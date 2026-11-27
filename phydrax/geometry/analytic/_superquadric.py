@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any, NoReturn
+from typing import Any, final, NoReturn
 
 import equinox as eqx
 import jax
@@ -71,6 +71,7 @@ _SUPERQUADRIC_CERTIFICATE = FieldCertificate(
 )
 
 
+@final
 class Superquadric(GeometrySource):
     """Smooth convex superquadric with certified level-set contact geometry."""
 
@@ -163,6 +164,7 @@ class Superquadric(GeometrySource):
         )
 
 
+@final
 class _SuperquadricKernel(GeometryKernel):
     center: ParameterBinding = eqx.field(static=True)
     semi_axes: ParameterBinding = eqx.field(static=True)

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
@@ -74,6 +74,7 @@ def _rebuild_planar_source(source: NativePlanarSource, /) -> NativePlanarSource:
     return rebuilt
 
 
+@final
 class NativePlanarMotionSource(StrictModule, NonTrainableState):
     """An authored source and its explicitly translated successor.
 

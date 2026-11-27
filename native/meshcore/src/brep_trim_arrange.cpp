@@ -315,7 +315,7 @@ std::array<double, 2> unwrap_step(const std::array<double, 2>& prev,
 std::array<double, 2> compute_interior_point(
     const std::vector<std::array<double, 2>>& vertices, const std::vector<int32_t>& outer_vids,
     const std::vector<std::vector<int32_t>>& hole_vids) {
-  // O(1) zero-allocation fast path for triangles and convex quads without holes!
+  // O(1) zero-allocation fast path for triangles and convex quads without holes.
   if (hole_vids.empty() && outer_vids.size() == 3) {
     const auto& a = vertices[static_cast<std::size_t>(outer_vids[0])];
     const auto& b = vertices[static_cast<std::size_t>(outer_vids[1])];
@@ -357,7 +357,7 @@ std::array<double, 2> compute_interior_point(
     return true;
   };
 
-  // O(n log n) horizontal scanline midpoint: fast even for huge polygons with many holes!
+  // O(n log n) horizontal scanline midpoint for polygons with holes.
   {
     std::vector<double> ys;
     ys.reserve(outer_poly.size());
@@ -487,71 +487,88 @@ int32_t exact_winding_number_2d(const double point[2],
   return wn;
 }
 
-TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
-  GradualNearestScope fp_scope;
-  TrimArrangeResult result;
+namespace {
 
-  if (input.boundary_arcs.empty()) {
-    result.status = TrimArrangeStatus::kInvalidInput;
-    return result;
-  }
-  if (!std::isfinite(input.snap_tolerance) || input.snap_tolerance < 0.0 ||
-      !std::isfinite(input.periods[0]) || input.periods[0] < 0.0 ||
-      !std::isfinite(input.periods[1]) || input.periods[1] < 0.0) {
-    result.status = TrimArrangeStatus::kInvalidInput;
-    return result;
-  }
+struct AtomicSeg {
+  std::array<double, 2> a{};
+  std::array<double, 2> b{};
+  int32_t src_va = -1;
+  int32_t src_vb = -1;
+  int32_t source_arc_id = -1;
+  int32_t curve_id = -1;
+  double t0 = 0.0;
+  double t1 = 1.0;
+  bool is_boundary = false;
+  bool is_pole = false;
+  int32_t loop_id = -1;
+};
 
-  const double tol = input.snap_tolerance > 0.0 ? input.snap_tolerance : 1e-11;
-  const double tol2 = tol * tol;
-  const double periods[2] = {input.periods[0] > 0.0 ? input.periods[0] : 0.0,
-                             input.periods[1] > 0.0 ? input.periods[1] : 0.0};
+struct RawVertex {
+  std::array<double, 2> pt{};
+  int32_t source_id = -1;
+  int32_t priority = 2;
+};
 
-  // Validate all UV points in boundary and intersection arcs are finite (no NaN/Inf).
-  for (const TrimArc2D& arc : input.boundary_arcs) {
-    for (const auto& pt : arc.uv_points) {
-      if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) {
-        result.status = TrimArrangeStatus::kInvalidInput;
-        return result;
+struct SplitPoint {
+  double param = 0.0;
+  int32_t raw_vid = -1;
+};
+
+struct UndirectedEdge {
+  uint64_t key = 0;
+  int32_t u = -1;
+  int32_t v = -1;
+  int32_t source_arc_id = -1;
+  int32_t curve_id = -1;
+  double t0 = 0.0;
+  double t1 = 1.0;
+  bool from_boundary = false;
+  bool canonical_forward = true;
+  std::vector<int32_t> all_parent_arcs;
+  bool alive = true;
+};
+
+struct HalfEdge {
+  int32_t origin = -1;
+  int32_t target = -1;
+  int32_t edge_idx = -1;
+  int32_t next = -1;
+};
+
+// O(n) zero-allocation lexicographically minimal cyclic rotation (Booth/Duval two-pointer).
+std::size_t lexicographically_min_rotation(const std::vector<int32_t>& seq) noexcept {
+  const std::size_t n = seq.size();
+  if (n <= 1) return 0;
+  std::size_t i = 0;
+  std::size_t j = 1;
+  std::size_t k = 0;
+  while (i < n && j < n && k < n) {
+    const int32_t a = seq[(i + k) % n];
+    const int32_t b = seq[(j + k) % n];
+    if (a == b) {
+      ++k;
+    } else {
+      if (a > b) {
+        i += k + 1;
+      } else {
+        j += k + 1;
       }
+      if (i == j) ++j;
+      k = 0;
     }
   }
-  for (const TrimArc2D& arc : input.intersection_arcs) {
-    for (const auto& pt : arc.uv_points) {
-      if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) {
-        result.status = TrimArrangeStatus::kInvalidInput;
-        return result;
-      }
-    }
-  }
+  return std::min(i, j);
+}
 
-  // ------------------------------------------------------------------
-  // Stage 1: Unwrap boundary loops & lift periodic segments cleanly.
-  // ------------------------------------------------------------------
-  struct AtomicSeg {
-    std::array<double, 2> a{};
-    std::array<double, 2> b{};
-    int32_t src_va = -1;
-    int32_t src_vb = -1;
-    int32_t source_arc_id = -1;
-    int32_t curve_id = -1;
-    double t0 = 0.0;
-    double t1 = 1.0;
-    bool is_boundary = false;
-    bool is_pole = false;
-    int32_t loop_id = -1;
-  };
-
-  std::vector<AtomicSeg> segments;
-  std::vector<std::vector<std::array<double, 2>>> lifted_boundary_loops;
-
-  // Group boundary arcs by loop_id (preserving input order within each loop).
+// Stage 1: Unwrap boundary loops, verify global boundary closure, and lift periodic cuts.
+TrimArrangeStatus arrange_stage1_unwrap_and_lift(
+    const TrimArrangeInput& input, double tol, double tol2, const double periods[2],
+    std::vector<AtomicSeg>& segments,
+    std::vector<std::vector<std::array<double, 2>>>& lifted_boundary_loops,
+    double sheet_min[2], double sheet_max[2]) {
   std::vector<int32_t> loop_ids;
   for (const TrimArc2D& arc : input.boundary_arcs) {
-    if (arc.uv_points.size() < 2) {
-      result.status = TrimArrangeStatus::kInvalidInput;
-      return result;
-    }
+    if (arc.uv_points.size() < 2) return TrimArrangeStatus::kInvalidInput;
     if (std::find(loop_ids.begin(), loop_ids.end(), arc.loop_id) == loop_ids.end()) {
       loop_ids.push_back(arc.loop_id);
     }
@@ -566,8 +583,8 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
   std::vector<PeriodicBandLoop> periodic_band_loops;
 
   constexpr double kInf = std::numeric_limits<double>::infinity();
-  double sheet_min[2] = {kInf, kInf};
-  double sheet_max[2] = {-kInf, -kInf};
+  sheet_min[0] = sheet_min[1] = kInf;
+  sheet_max[0] = sheet_max[1] = -kInf;
 
   auto expand_sheet = [&](const std::array<double, 2>& p) {
     sheet_min[0] = std::min(sheet_min[0], p[0]);
@@ -612,7 +629,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     }
 
     if (lid < 0) {
-      // Unlabeled boundary arcs: unwrap each arc individually and verify closure globally below.
       for (const TrimArc2D* arc : arcs) {
         std::vector<std::array<double, 2>> pts;
         pts.reserve(arc->uv_points.size());
@@ -627,8 +643,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       continue;
     }
 
-    // Labeled boundary loop: if raw arcs already chain continuously and close in UV,
-    // preserve their lifted canonical coordinates without altering full-period edges.
     bool raw_already_closed = true;
     for (std::size_t ai = 0; ai < arcs.size(); ++ai) {
       const auto& next_start = arcs[(ai + 1) % arcs.size()]->uv_points.front();
@@ -657,9 +671,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
         std::array<double, 2> a_start = arc->uv_points[0];
         double junction_shift[2] = {0.0, 0.0};
         if (ai > 0) {
-          // Translate the entire next arc by whole periods to align its start vertex
-          // with the previous arc's end vertex, while preserving integral turns inside
-          // each individual arc via unwrap_step below.
           for (int a = 0; a < 2; ++a) {
             if (periods[a] > 0.0) {
               junction_shift[a] =
@@ -670,10 +681,8 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
               a_start[static_cast<std::size_t>(a)] += junction_shift[a];
             }
           }
-          // Check continuity between consecutive arcs of the same loop.
           if (dist2_2d(cur.data(), a_start.data()) > tol2 * 16.0) {
-            result.status = TrimArrangeStatus::kOpenLoop;
-            return result;
+            return TrimArrangeStatus::kOpenLoop;
           }
           a_start = cur;
         }
@@ -692,7 +701,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       emit_polyline_segments(pts, *arc, true);
     }
 
-    // Check loop closure (exact or periodic wrap).
     const double gap2 = dist2_2d(cur.data(), loop_start.data());
     if (gap2 <= tol2 * 16.0) {
       if (loop_poly.size() >= 3) lifted_boundary_loops.push_back(std::move(loop_poly));
@@ -713,16 +721,12 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       if ((turn_u != 0 || turn_v != 0) && (res_u * res_u + res_v * res_v) <= tol2 * 16.0) {
         periodic_match = true;
       }
-      if (!periodic_match) {
-        result.status = TrimArrangeStatus::kOpenLoop;
-        return result;
-      }
+      if (!periodic_match) return TrimArrangeStatus::kOpenLoop;
       loop_poly.push_back(cur);
       periodic_band_loops.push_back({std::move(loop_poly), turn_u, turn_v, lid});
     }
   }
 
-  // Handle periodic band loops (e.g. cylinder without explicit seam edges): close with virtual seams.
   if (!periodic_band_loops.empty()) {
     int64_t sum_u = 0;
     int64_t sum_v = 0;
@@ -731,10 +735,8 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       sum_v += bl.turn_v;
     }
     if (sum_u != 0 || sum_v != 0 || periodic_band_loops.size() != 2) {
-      result.status = TrimArrangeStatus::kOpenLoop;
-      return result;
+      return TrimArrangeStatus::kOpenLoop;
     }
-    // Align b1 onto b0's periodic sheet so b1.start aligns with b0.end modulo periods.
     const auto& b0 = periodic_band_loops[0];
     auto b1 = periodic_band_loops[1];
     double shift[2] = {0.0, 0.0};
@@ -759,12 +761,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
         }
       }
     }
-    const auto p0_start = b0.pts.front();
-    const auto p0_end = b0.pts.back();
-    const auto p1_start = b1.pts.front();
-    const auto p1_end = b1.pts.back();
-
-    // Seam edge 1: b0.end -> b1.start; Seam edge 2: b1.end -> b0.start.
     auto add_seam = [&](const std::array<double, 2>& a, const std::array<double, 2>& b) {
       AtomicSeg seg;
       seg.a = {snap_tiny(a[0]), snap_tiny(a[1])};
@@ -774,8 +770,8 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       seg.curve_id = -1;
       segments.push_back(seg);
     };
-    add_seam(p0_end, p1_start);
-    add_seam(p1_end, p0_start);
+    add_seam(b0.pts.back(), b1.pts.front());
+    add_seam(b1.pts.back(), b0.pts.front());
 
     std::vector<std::array<double, 2>> closed_band;
     closed_band.insert(closed_band.end(), b0.pts.begin(), b0.pts.end());
@@ -783,17 +779,14 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     lifted_boundary_loops.push_back(std::move(closed_band));
   }
 
-  if (segments.empty()) {
-    result.status = TrimArrangeStatus::kInvalidInput;
-    return result;
-  }
+  if (segments.empty()) return TrimArrangeStatus::kInvalidInput;
 
-  // Verify global boundary closure (every boundary vertex has balanced in-degree == out-degree).
+  // Verify global boundary closure (balanced in-degree == out-degree at every boundary vertex).
   {
     struct BEnd {
       std::array<double, 2> pt;
       int32_t src_id;
-      int8_t dir;  // +1 out, -1 in
+      int8_t dir;
     };
     std::vector<BEnd> bends;
     bends.reserve(segments.size() * 2);
@@ -822,23 +815,17 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     } else {
       std::vector<double> lo(bn * 2), hi(bn * 2);
       for (std::size_t i = 0; i < bn; ++i) {
-        lo[i * 2 + 0] = bends[i].pt[0];
-        lo[i * 2 + 1] = bends[i].pt[1];
-        hi[i * 2 + 0] = bends[i].pt[0];
-        hi[i * 2 + 1] = bends[i].pt[1];
+        lo[i * 2 + 0] = hi[i * 2 + 0] = bends[i].pt[0];
+        lo[i * 2 + 1] = hi[i * 2 + 1] = bends[i].pt[1];
       }
       FlatBvh2D pbvh;
-      if (pbvh.build(lo, hi) != PHX_MC_OK) {
-        result.status = TrimArrangeStatus::kUnresolved;
-        return result;
-      }
+      if (pbvh.build(lo, hi) != PHX_MC_OK) return TrimArrangeStatus::kUnresolved;
       for (const auto& [i, j] : pbvh.self_pairs(tol * 4.0)) {
         if (dist2_2d(bends[static_cast<std::size_t>(i)].pt.data(),
                      bends[static_cast<std::size_t>(j)].pt.data()) <= tol2 * 16.0) {
           unite(i, j);
         }
       }
-      // Also merge matching source vertex IDs.
       std::vector<std::pair<int32_t, int32_t>> id_list;
       for (std::size_t i = 0; i < bn; ++i) {
         if (bends[i].src_id >= 0) id_list.emplace_back(bends[i].src_id, static_cast<int32_t>(i));
@@ -857,13 +844,9 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       balance[static_cast<std::size_t>(r)] += bends[i].dir;
     }
     for (int32_t bal : balance) {
-      if (bal != 0) {
-        result.status = TrimArrangeStatus::kOpenLoop;
-        return result;
-      }
+      if (bal != 0) return TrimArrangeStatus::kOpenLoop;
     }
 
-    // If unlabeled boundary arcs were supplied, trace lifted_boundary_loops from them now.
     if (lifted_boundary_loops.empty()) {
       std::vector<int32_t> b_vmap(bn, -1);
       std::vector<std::array<double, 2>> b_verts;
@@ -913,20 +896,18 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     }
   }
 
-  // Guard against degenerate tiny periods spanning excessive sheet copies on the boundary itself.
   constexpr int64_t kMaxPeriodicCopies = 1024;
   for (int a = 0; a < 2; ++a) {
     if (periods[a] > 0.0) {
       const double span = sheet_max[a] - sheet_min[a];
       if (!std::isfinite(span) ||
           span > static_cast<double>(kMaxPeriodicCopies) * periods[a]) {
-        result.status = TrimArrangeStatus::kUnresolved;
-        return result;
+        return TrimArrangeStatus::kUnresolved;
       }
     }
   }
 
-  // Lift incoming intersection arcs into all canonical periodic sheet copies overlapping boundary.
+  std::vector<std::array<double, 2>> shifted;
   for (const TrimArc2D& arc : input.intersection_arcs) {
     if (arc.uv_points.size() < 2) continue;
     std::vector<std::array<double, 2>> unwrapped;
@@ -952,17 +933,18 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       const double lo_f = std::floor((sheet_min[0] - tol - arc_max[0]) / periods[0]);
       const double hi_f = std::ceil((sheet_max[0] + tol - arc_min[0]) / periods[0]);
       if (!std::isfinite(lo_f) || !std::isfinite(hi_f) || std::fabs(lo_f) > kMaxSheetIndex ||
-          std::fabs(hi_f) > kMaxSheetIndex || (hi_f - lo_f) > static_cast<double>(kMaxPeriodicCopies)) {
-        result.status = TrimArrangeStatus::kUnresolved;
-        return result;
+          std::fabs(hi_f) > kMaxSheetIndex ||
+          (hi_f - lo_f) > static_cast<double>(kMaxPeriodicCopies)) {
+        return TrimArrangeStatus::kUnresolved;
       }
       ku_lo = static_cast<int64_t>(lo_f);
       ku_hi = static_cast<int64_t>(hi_f);
-      // Clamp shifts to exact overlapping range.
-      while (ku_lo <= ku_hi && arc_max[0] + static_cast<double>(ku_lo) * periods[0] < sheet_min[0] - tol) {
+      while (ku_lo <= ku_hi &&
+             arc_max[0] + static_cast<double>(ku_lo) * periods[0] < sheet_min[0] - tol) {
         ++ku_lo;
       }
-      while (ku_hi >= ku_lo && arc_min[0] + static_cast<double>(ku_hi) * periods[0] > sheet_max[0] + tol) {
+      while (ku_hi >= ku_lo &&
+             arc_min[0] + static_cast<double>(ku_hi) * periods[0] > sheet_max[0] + tol) {
         --ku_hi;
       }
     }
@@ -970,16 +952,18 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       const double lo_f = std::floor((sheet_min[1] - tol - arc_max[1]) / periods[1]);
       const double hi_f = std::ceil((sheet_max[1] + tol - arc_min[1]) / periods[1]);
       if (!std::isfinite(lo_f) || !std::isfinite(hi_f) || std::fabs(lo_f) > kMaxSheetIndex ||
-          std::fabs(hi_f) > kMaxSheetIndex || (hi_f - lo_f) > static_cast<double>(kMaxPeriodicCopies)) {
-        result.status = TrimArrangeStatus::kUnresolved;
-        return result;
+          std::fabs(hi_f) > kMaxSheetIndex ||
+          (hi_f - lo_f) > static_cast<double>(kMaxPeriodicCopies)) {
+        return TrimArrangeStatus::kUnresolved;
       }
       kv_lo = static_cast<int64_t>(lo_f);
       kv_hi = static_cast<int64_t>(hi_f);
-      while (kv_lo <= kv_hi && arc_max[1] + static_cast<double>(kv_lo) * periods[1] < sheet_min[1] - tol) {
+      while (kv_lo <= kv_hi &&
+             arc_max[1] + static_cast<double>(kv_lo) * periods[1] < sheet_min[1] - tol) {
         ++kv_lo;
       }
-      while (kv_hi >= kv_lo && arc_min[1] + static_cast<double>(kv_hi) * periods[1] > sheet_max[1] + tol) {
+      while (kv_hi >= kv_lo &&
+             arc_min[1] + static_cast<double>(kv_hi) * periods[1] > sheet_max[1] + tol) {
         --kv_hi;
       }
     }
@@ -987,29 +971,34 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     const int64_t nv_copies = (kv_hi >= kv_lo) ? (kv_hi - kv_lo + 1) : 0;
     if (nu_copies > kMaxPeriodicCopies || nv_copies > kMaxPeriodicCopies ||
         nu_copies * nv_copies > kMaxPeriodicCopies) {
-      result.status = TrimArrangeStatus::kUnresolved;
-      return result;
+      return TrimArrangeStatus::kUnresolved;
     }
 
     for (int64_t ku = ku_lo; ku <= ku_hi; ++ku) {
       for (int64_t kv = kv_lo; kv <= kv_hi; ++kv) {
-        std::vector<std::array<double, 2>> shifted = unwrapped;
         const double du = static_cast<double>(ku) * periods[0];
         const double dv = static_cast<double>(kv) * periods[1];
-        if (du != 0.0 || dv != 0.0) {
-          for (auto& p : shifted) {
-            p[0] += du;
-            p[1] += dv;
+        if (du == 0.0 && dv == 0.0) {
+          emit_polyline_segments(unwrapped, arc, false);
+        } else {
+          shifted.resize(unwrapped.size());
+          for (std::size_t pi = 0; pi < unwrapped.size(); ++pi) {
+            shifted[pi] = {unwrapped[pi][0] + du, unwrapped[pi][1] + dv};
           }
+          emit_polyline_segments(shifted, arc, false);
         }
-        emit_polyline_segments(shifted, arc, false);
       }
     }
   }
+  return TrimArrangeStatus::kOk;
+}
 
-  // ------------------------------------------------------------------
-  // Stage 2: BVH broad-phase + Exact Shewchuk orient2d segment splitting.
-  // ------------------------------------------------------------------
+// Stage 2: BVH broad-phase and exact Shewchuk orient2d segment splitting.
+TrimArrangeStatus arrange_stage2_split_segments(const TrimArrangeInput& input,
+                                                const std::vector<AtomicSeg>& segments,
+                                                double tol, double tol2,
+                                                std::vector<RawVertex>& raw_verts,
+                                                std::vector<std::vector<SplitPoint>>& seg_splits) {
   const std::size_t nseg = segments.size();
   std::vector<std::pair<int32_t, int32_t>> cand_pairs;
   if (nseg <= 16) {
@@ -1035,28 +1024,13 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       hi[i * 2 + 1] = std::max(segments[i].a[1], segments[i].b[1]);
     }
     FlatBvh2D sbvh;
-    if (sbvh.build(lo, hi) != PHX_MC_OK) {
-      result.status = TrimArrangeStatus::kUnresolved;
-      return result;
-    }
+    if (sbvh.build(lo, hi) != PHX_MC_OK) return TrimArrangeStatus::kUnresolved;
     cand_pairs = sbvh.self_pairs(tol);
   }
 
-  // Raw vertex pool: first 2*nseg entries are segment endpoints (priority for canonical coords),
-  // followed by computed crossing points.
-  struct RawVertex {
-    std::array<double, 2> pt{};
-    int32_t source_id = -1;
-    int32_t priority = 2;  // 0 = boundary with source_id, 1 = boundary, 2 = cut endpoint, 3 = crossing
-  };
-  std::vector<RawVertex> raw_verts;
+  raw_verts.clear();
   raw_verts.reserve(nseg * 2 + cand_pairs.size());
-
-  struct SplitPoint {
-    double param = 0.0;
-    int32_t raw_vid = -1;
-  };
-  std::vector<std::vector<SplitPoint>> seg_splits(nseg);
+  seg_splits.assign(nseg, {});
 
   for (std::size_t i = 0; i < nseg; ++i) {
     const AtomicSeg& s = segments[i];
@@ -1104,46 +1078,35 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     const int o3 = orient2d_filtered(sb.a.data(), sb.b.data(), sa.a.data());
     const int o4 = orient2d_filtered(sb.a.data(), sb.b.data(), sa.b.data());
 
-    // Endpoint-on-segment / collinear overlap splits.
     const bool hit_c = try_add_endpoint_split(i, vc);
     const bool hit_d = try_add_endpoint_split(i, vd);
     const bool hit_a = try_add_endpoint_split(j, va);
     const bool hit_b = try_add_endpoint_split(j, vb);
 
     if (hit_c || hit_d || hit_a || hit_b) {
-      // Check non-collinear boundary T-junction self-intersection.
       if (sa.is_boundary && sb.is_boundary && input.reject_boundary_self_intersection) {
         const bool collinear = (o1 == 0 && o2 == 0) || (o3 == 0 && o4 == 0);
-        if (!collinear && !share_end) {
-          result.status = TrimArrangeStatus::kSelfIntersecting;
-          return result;
-        }
+        if (!collinear && !share_end) return TrimArrangeStatus::kSelfIntersecting;
       }
       continue;
     }
 
     if (share_end) continue;
 
-    // Proper interior crossing detected by exact Shewchuk orient2d.
     if (o1 * o2 < 0 && o3 * o4 < 0) {
       if (sa.is_boundary && sb.is_boundary && input.reject_boundary_self_intersection) {
-        result.status = TrimArrangeStatus::kSelfIntersecting;
-        return result;
+        return TrimArrangeStatus::kSelfIntersecting;
       }
       const double abx = sa.b[0] - sa.a[0];
       const double aby = sa.b[1] - sa.a[1];
       const double cdx = sb.b[0] - sb.a[0];
       const double cdy = sb.b[1] - sb.a[1];
       const double denom = abx * cdy - aby * cdx;
-      if (denom == 0.0) {
-        result.status = TrimArrangeStatus::kUnresolved;
-        return result;
-      }
+      if (denom == 0.0) return TrimArrangeStatus::kUnresolved;
       const double acx = sb.a[0] - sa.a[0];
       const double acy = sb.a[1] - sa.a[1];
       const double s_param = std::clamp((acx * cdy - acy * cdx) / denom, 0.0, 1.0);
       const double t_param = std::clamp((acx * aby - acy * abx) / denom, 0.0, 1.0);
-      // Canonical intersection point from the lower-indexed segment i.
       const std::array<double, 2> xpt = {
           snap_tiny(sa.a[0] + s_param * abx),
           snap_tiny(sa.a[1] + s_param * aby),
@@ -1154,10 +1117,15 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       seg_splits[j].push_back({t_param, xvid});
     }
   }
+  return TrimArrangeStatus::kOk;
+}
 
-  // ------------------------------------------------------------------
-  // Stage 3: Deterministic vertex merging, splitting & collinear deduplication.
-  // ------------------------------------------------------------------
+// Stage 3: Deterministic vertex merging, atomic sub-edge dedup, and degree-1 spur pruning.
+TrimArrangeStatus arrange_stage3_weld_and_dedup(const std::vector<AtomicSeg>& segments,
+                                                const std::vector<RawVertex>& raw_verts,
+                                                std::vector<std::vector<SplitPoint>>& seg_splits,
+                                                double tol, double tol2, TrimArrangeResult& result,
+                                                std::vector<UndirectedEdge>& alive_edges) {
   const std::size_t nv_raw = raw_verts.size();
   std::vector<int32_t> vparent(nv_raw);
   std::iota(vparent.begin(), vparent.end(), 0);
@@ -1183,7 +1151,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     }
   };
 
-  // Merge by shared topological source vertex ID first.
   {
     std::vector<std::pair<int32_t, int32_t>> by_src;
     for (std::size_t i = 0; i < nv_raw; ++i) {
@@ -1199,8 +1166,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     }
   }
 
-  // Geometric merge within snap_tolerance: pre-sort exact coordinates first so duplicate
-  // corners collapse in O(N log N) before 2D BVH tolerance welding.
   if (nv_raw <= 32) {
     for (std::size_t i = 0; i < nv_raw; ++i) {
       for (std::size_t j = i + 1; j < nv_raw; ++j) {
@@ -1235,16 +1200,11 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     std::vector<double> plo(nu * 2), phi(nu * 2);
     for (std::size_t i = 0; i < nu; ++i) {
       const auto& pt = raw_verts[static_cast<std::size_t>(uniq_reps[i])].pt;
-      plo[i * 2 + 0] = pt[0];
-      plo[i * 2 + 1] = pt[1];
-      phi[i * 2 + 0] = pt[0];
-      phi[i * 2 + 1] = pt[1];
+      plo[i * 2 + 0] = phi[i * 2 + 0] = pt[0];
+      plo[i * 2 + 1] = phi[i * 2 + 1] = pt[1];
     }
     FlatBvh2D pbvh;
-    if (pbvh.build(plo, phi) != PHX_MC_OK) {
-      result.status = TrimArrangeStatus::kUnresolved;
-      return result;
-    }
+    if (pbvh.build(plo, phi) != PHX_MC_OK) return TrimArrangeStatus::kUnresolved;
     for (const auto& [i, j] : pbvh.self_pairs(tol)) {
       const int32_t ri = uniq_reps[static_cast<std::size_t>(i)];
       const int32_t rj = uniq_reps[static_cast<std::size_t>(j)];
@@ -1255,7 +1215,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     }
   }
 
-  // Assign canonical compact vertex indices sorted by (u, v).
   std::vector<int32_t> roots;
   roots.reserve(nv_raw);
   for (std::size_t i = 0; i < nv_raw; ++i) {
@@ -1285,21 +1244,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     raw_to_canon[i] = raw_to_canon[static_cast<std::size_t>(r)];
   }
 
-  // Emit atomic split sub-segments and deduplicate canonical undirected edges.
-  struct UndirectedEdge {
-    uint64_t key = 0;
-    int32_t u = -1;
-    int32_t v = -1;
-    int32_t source_arc_id = -1;
-    int32_t curve_id = -1;
-    double t0 = 0.0;
-    double t1 = 1.0;
-    bool from_boundary = false;
-    bool canonical_forward = true;  // true if source arc goes u->v
-    std::vector<int32_t> all_parent_arcs;
-    bool alive = true;
-  };
-
   struct RawSubEdge {
     uint64_t key = 0;
     int32_t u = -1;
@@ -1311,6 +1255,7 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     bool from_boundary = false;
     bool forward = true;
   };
+  const std::size_t nseg = segments.size();
   std::vector<RawSubEdge> raw_edges;
   raw_edges.reserve(nseg * 2);
 
@@ -1367,7 +1312,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     i = j;
   }
 
-  // Iteratively prune dead-end degree-1 non-boundary spurs so DCEL cycles stay clean.
   const std::size_t nv = result.vertices.size();
   {
     std::vector<std::vector<int32_t>> vinc(nv);
@@ -1398,29 +1342,22 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     }
   }
 
-  // Compact alive undirected edges.
-  std::vector<UndirectedEdge> alive_edges;
+  alive_edges.clear();
   alive_edges.reserve(uedges.size());
   for (auto& ue : uedges) {
     if (ue.alive) alive_edges.push_back(std::move(ue));
   }
-  if (alive_edges.empty()) {
-    result.status = TrimArrangeStatus::kOpenLoop;
-    return result;
-  }
+  return alive_edges.empty() ? TrimArrangeStatus::kOpenLoop : TrimArrangeStatus::kOk;
+}
 
-  // ------------------------------------------------------------------
-  // Stage 4: Planar DCEL / Half-Edge Graph with Exact Angular Ordering.
-  // ------------------------------------------------------------------
-  struct HalfEdge {
-    int32_t origin = -1;
-    int32_t target = -1;
-    int32_t edge_idx = -1;
-    int32_t next = -1;
-  };
+// Stage 4: Planar DCEL half-edge graph with exact CCW angular ordering.
+void arrange_stage4_build_dcel(const std::vector<std::array<double, 2>>& vertices,
+                               const std::vector<UndirectedEdge>& alive_edges,
+                               std::vector<HalfEdge>& half_edges) {
+  const std::size_t nv = vertices.size();
   const std::size_t ne = alive_edges.size();
   const std::size_t nhe = ne * 2;
-  std::vector<HalfEdge> half_edges(nhe);
+  half_edges.resize(nhe);
   std::vector<std::vector<int32_t>> outgoing(nv);
 
   for (std::size_t e = 0; e < ne; ++e) {
@@ -1434,7 +1371,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     outgoing[static_cast<std::size_t>(alive_edges[e].v)].push_back(h1);
   }
 
-  // Sort outgoing half-edges strictly CCW around every vertex using exact quadrant + orient2d.
   auto half_plane_2d = [](const double o[2], const double p[2]) -> int {
     const double dx = p[0] - o[0];
     const double dy = p[1] - o[1];
@@ -1444,10 +1380,14 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
   for (std::size_t v = 0; v < nv; ++v) {
     auto& list = outgoing[v];
     if (list.size() <= 1) continue;
-    const double* o = result.vertices[v].data();
+    const double* o = vertices[v].data();
     std::sort(list.begin(), list.end(), [&](int32_t ha, int32_t hb) {
-      const double* pa = result.vertices[static_cast<std::size_t>(half_edges[static_cast<std::size_t>(ha)].target)].data();
-      const double* pb = result.vertices[static_cast<std::size_t>(half_edges[static_cast<std::size_t>(hb)].target)].data();
+      const double* pa =
+          vertices[static_cast<std::size_t>(half_edges[static_cast<std::size_t>(ha)].target)]
+              .data();
+      const double* pb =
+          vertices[static_cast<std::size_t>(half_edges[static_cast<std::size_t>(hb)].target)]
+              .data();
       const int hpa = half_plane_2d(o, pa);
       const int hpb = half_plane_2d(o, pb);
       if (hpa != hpb) return hpa < hpb;
@@ -1457,7 +1397,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     });
   }
 
-  // Link next pointers: sharpest LEFT turn from incoming h = immediately CW from twin(h).
   std::vector<int32_t> pos_in_out(nhe, 0);
   for (std::size_t v = 0; v < nv; ++v) {
     const auto& list = outgoing[v];
@@ -1473,10 +1412,14 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     const std::size_t pos = static_cast<std::size_t>(pos_in_out[static_cast<std::size_t>(twin)]);
     half_edges[h].next = list[(pos + deg - 1) % deg];
   }
+}
 
-  // ------------------------------------------------------------------
-  // Stage 5: Extract minimal cycles, classify holes, compute interior points & filter.
-  // ------------------------------------------------------------------
+// Stage 5: Extract minimal cycles, nest holes via 2D BVH, filter by boundary winding, and emit.
+TrimArrangeStatus arrange_stage5_extract_and_emit_cells(
+    const std::vector<UndirectedEdge>& alive_edges, const std::vector<HalfEdge>& half_edges,
+    const std::vector<std::vector<std::array<double, 2>>>& lifted_boundary_loops,
+    const double sheet_min[2], const double sheet_max[2], double tol, TrimArrangeResult& result) {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
   struct Cycle {
     std::vector<int32_t> he_indices;
     std::vector<int32_t> vids;
@@ -1486,6 +1429,7 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     double bbox_max[2] = {0.0, 0.0};
   };
 
+  const std::size_t nhe = half_edges.size();
   std::vector<uint8_t> he_visited(nhe, 0);
   std::vector<Cycle> pos_cycles;
   std::vector<Cycle> neg_cycles;
@@ -1505,7 +1449,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       cur = half_edges[static_cast<std::size_t>(cur)].next;
     }
 
-    // Strip any antenna/filament (back-to-back twin pairs h, twin(h)) from the cycle.
     bool changed = true;
     while (changed && cyc.size() >= 2) {
       changed = false;
@@ -1553,8 +1496,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     }
   }
 
-  // Assign each negative-area (CW) cycle to its smallest-area strictly-enclosing positive cycle.
-  // Use a 2D BVH over positive-cycle AABBs for O(C log C) scaling on dense arrangements.
   std::vector<std::vector<std::size_t>> cell_holes(pos_cycles.size());
   FlatBvh2D pos_bvh;
   const bool use_pos_bvh = (pos_cycles.size() > 16 && !neg_cycles.empty());
@@ -1566,10 +1507,7 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       phi[pi * 2 + 0] = pos_cycles[pi].bbox_max[0];
       phi[pi * 2 + 1] = pos_cycles[pi].bbox_max[1];
     }
-    if (pos_bvh.build(plo, phi) != PHX_MC_OK) {
-      result.status = TrimArrangeStatus::kUnresolved;
-      return result;
-    }
+    if (pos_bvh.build(plo, phi) != PHX_MC_OK) return TrimArrangeStatus::kUnresolved;
   }
   std::vector<int32_t> cand_parents;
 
@@ -1589,7 +1527,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
         return;
       }
 
-      // Find an edge midpoint of `hole` not lying on `parent`'s boundary.
       bool found_probe = false;
       std::array<double, 2> probe = {0.0, 0.0};
       for (std::size_t k = 0; k < hole.poly.size(); ++k) {
@@ -1627,19 +1564,7 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     loop.signed_area = clean_zero(c.signed_area);
     const std::size_t m = c.he_indices.size();
     loop.edges.reserve(m);
-
-    // Canonical cyclic rotation: start at lexicographically smallest vertex index sequence.
-    std::size_t best_start = 0;
-    for (std::size_t s = 1; s < m; ++s) {
-      for (std::size_t k = 0; k < m; ++k) {
-        const int32_t va = c.vids[(s + k) % m];
-        const int32_t vb = c.vids[(best_start + k) % m];
-        if (va != vb) {
-          if (va < vb) best_start = s;
-          break;
-        }
-      }
-    }
+    const std::size_t best_start = lexicographically_min_rotation(c.vids);
 
     for (std::size_t k = 0; k < m; ++k) {
       const int32_t he_id = c.he_indices[(best_start + k) % m];
@@ -1663,7 +1588,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     return loop;
   };
 
-  // Filter positive cells against original boundary winding number and emit final ArrangedCell2D.
   for (std::size_t pi = 0; pi < pos_cycles.size(); ++pi) {
     const Cycle& outer = pos_cycles[pi];
     std::vector<std::vector<int32_t>> h_vids;
@@ -1676,8 +1600,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     if (net_area <= area_eps) continue;
 
     const std::array<double, 2> sample = compute_interior_point(result.vertices, outer.vids, h_vids);
-
-    // Sum exact winding number across all original lifted boundary loops.
     int32_t orig_winding = 0;
     for (const auto& bloop : lifted_boundary_loops) {
       orig_winding += exact_winding_number_2d(sample.data(), bloop);
@@ -1706,7 +1628,6 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     result.cells.push_back(std::move(cell));
   }
 
-  // Canonical deterministic ordering of output cells.
   std::sort(result.cells.begin(), result.cells.end(),
             [](const ArrangedCell2D& a, const ArrangedCell2D& b) {
               const std::size_t n = std::min(a.outer_loop.edges.size(), b.outer_loop.edges.size());
@@ -1723,8 +1644,84 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
               }
               return a.interior_point[1] < b.interior_point[1];
             });
+  return TrimArrangeStatus::kOk;
+}
 
-  result.status = TrimArrangeStatus::kOk;
+}  // namespace
+
+TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
+  const GradualNearestScope fp_scope;
+  TrimArrangeResult result;
+  if (!fp_scope.established()) {
+    result.status = TrimArrangeStatus::kUnresolved;
+    return result;
+  }
+
+  if (input.boundary_arcs.empty()) {
+    result.status = TrimArrangeStatus::kInvalidInput;
+    return result;
+  }
+  if (!std::isfinite(input.snap_tolerance) || input.snap_tolerance < 0.0 ||
+      !std::isfinite(input.periods[0]) || input.periods[0] < 0.0 ||
+      !std::isfinite(input.periods[1]) || input.periods[1] < 0.0) {
+    result.status = TrimArrangeStatus::kInvalidInput;
+    return result;
+  }
+
+  const double tol = input.snap_tolerance > 0.0 ? input.snap_tolerance : 1e-11;
+  const double tol2 = tol * tol;
+  const double periods[2] = {input.periods[0] > 0.0 ? input.periods[0] : 0.0,
+                             input.periods[1] > 0.0 ? input.periods[1] : 0.0};
+
+  for (const TrimArc2D& arc : input.boundary_arcs) {
+    for (const auto& pt : arc.uv_points) {
+      if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) {
+        result.status = TrimArrangeStatus::kInvalidInput;
+        return result;
+      }
+    }
+  }
+  for (const TrimArc2D& arc : input.intersection_arcs) {
+    for (const auto& pt : arc.uv_points) {
+      if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) {
+        result.status = TrimArrangeStatus::kInvalidInput;
+        return result;
+      }
+    }
+  }
+
+  std::vector<AtomicSeg> segments;
+  std::vector<std::vector<std::array<double, 2>>> lifted_boundary_loops;
+  double sheet_min[2]{}, sheet_max[2]{};
+  TrimArrangeStatus st = arrange_stage1_unwrap_and_lift(
+      input, tol, tol2, periods, segments, lifted_boundary_loops, sheet_min, sheet_max);
+  if (st != TrimArrangeStatus::kOk) {
+    result.status = st;
+    return result;
+  }
+
+  std::vector<RawVertex> raw_verts;
+  std::vector<std::vector<SplitPoint>> seg_splits;
+  st = arrange_stage2_split_segments(input, segments, tol, tol2, raw_verts, seg_splits);
+  if (st != TrimArrangeStatus::kOk) {
+    result.status = st;
+    return result;
+  }
+
+  std::vector<UndirectedEdge> alive_edges;
+  st = arrange_stage3_weld_and_dedup(segments, raw_verts, seg_splits, tol, tol2, result,
+                                     alive_edges);
+  if (st != TrimArrangeStatus::kOk) {
+    result.status = st;
+    return result;
+  }
+
+  std::vector<HalfEdge> half_edges;
+  arrange_stage4_build_dcel(result.vertices, alive_edges, half_edges);
+
+  st = arrange_stage5_extract_and_emit_cells(alive_edges, half_edges, lifted_boundary_loops,
+                                             sheet_min, sheet_max, tol, result);
+  result.status = st;
   return result;
 }
 

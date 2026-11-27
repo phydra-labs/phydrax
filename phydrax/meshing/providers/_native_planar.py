@@ -42,13 +42,14 @@ from ...typing import checked
 from .._certification_schedule import MeshCertificationSchedule
 from .._controls import FeatureKind
 from .._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
 )
 from .._organization import MeshLabel, MeshPatch
 from .._plc_planar_support import planar_region_domain
-from .._scope import MeshingEntityKind, MeshingScope
+from .._scope import MeshingEntityKind
 from . import _native_sources as sources_owner
 from ._native_options import NativeMeshingOptions
 from ._native_planar_domain import (
@@ -573,20 +574,6 @@ def _compliance(
         issues=tuple(issues),
         requested=tuple(requested),
         achieved=tuple(achieved),
-    )
-
-
-def _mesh_scope(
-    mesh: cell_mesh_owner.CellMesh, dimension: int, ids: np.ndarray, /
-) -> MeshingScope:
-    entity_set = mesh.entity_set(dimension)
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        entity_set.entity_set_id,
-        ids,
     )
 
 

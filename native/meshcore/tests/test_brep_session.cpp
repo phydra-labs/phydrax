@@ -795,12 +795,12 @@ void test_industrial_1000_face_boolean_benchmark() {
   }
 }
 
-void test_brep_session_audit_regressions() {
+void test_brep_session_edge_case_regressions() {
   static_assert(sizeof(phx_mc_brep_session_create_request) == 240);
   static_assert(offsetof(phx_mc_brep_session_create_request, coedge_uv_point_count) == 104);
   static_assert(offsetof(phx_mc_brep_session_create_request, cad_model) == 232);
 
-  // 1. C-ABI preflight bounds & CSR checks (C1 / B 10.3) and CAD model cloning (B 2.10).
+  // 1. C-ABI preflight bounds & CSR checks and CAD model cloning.
   {
     const double vp[9] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
     const int32_t bad_ev[2] = {0, 99};  // OOB vertex
@@ -855,7 +855,7 @@ void test_brep_session_audit_regressions() {
     PHX_CHECK(phx_mc_brep_session_create(&req, &h) == PHX_MC_INVALID_ARGUMENT);
     PHX_CHECK(h == nullptr);
 
-    // Valid session + cloned cad_model lifetime independence + export error atomicity (H4).
+    // Valid session + cloned cad_model lifetime independence + export error atomicity.
     const double nrm[3] = {0.0, 0.0, 1.0};
     const double off[1] = {0.0};
     req.face_plane_normals = nrm;
@@ -904,7 +904,7 @@ void test_brep_session_audit_regressions() {
     phx_mc_brep_session_free(h);
   }
 
-  // 2. Thin positive-volume solid 1 x 2^-26 x 2^-26 (vol = 2^-52 < 1e-15*diag^3) (B 10.2).
+  // 2. Thin positive-volume solid 1 x 2^-26 x 2^-26 (vol = 2^-52 < 1e-15*diag^3).
   {
     const double eps = std::ldexp(1.0, -26);
     const double lo[3] = {0.0, 0.0, 0.0};
@@ -920,7 +920,7 @@ void test_brep_session_audit_regressions() {
     PHX_CHECK(loc.solid_id == 0);
   }
 
-  // 3. Closed non-degenerate curve (v0 == v1) edge pairing across faces (B 2.12).
+  // 3. Closed non-degenerate curve (v0 == v1) edge pairing across faces.
   {
     // Two planar circular disks at z=0 and z=1 joined by a closed-loop seam:
     // Use 2 vertices (seam bottom/top) + 2 closed circle edges (v0==v1) + 1 vertical seam edge.
@@ -933,7 +933,7 @@ void test_brep_session_audit_regressions() {
     const int32_t e_top = cyl.add_edge(1, 1, -1, 0.0, 2.0 * phx::mc::angle::kPi, false);
     const int32_t e_seam = cyl.add_edge(0, 1, -1, 0.0, 1.0, false);
 
-    // 16-segment UV circles projected into each planar cap's PlaneFrame (1 coedge per loop -> B 2.2 + B 2.12).
+    // 16-segment UV circles projected into each planar cap's PlaneFrame (1 coedge per loop).
     const double nz_m[3] = {0.0, 0.0, -1.0};
     const double nz_p[3] = {0.0, 0.0, 1.0};
     PlaneFrame f_bot{}, f_top{};
@@ -987,7 +987,7 @@ void test_brep_session_audit_regressions() {
     PHX_CHECK(cyl.face_tri_coord_offsets()[2] > cyl.face_tri_coord_offsets()[1]);
   }
 
-  // 4. Infinite bbox preservation in BrepSession::commit() + radial-sort degenerate tangent safety (H2).
+  // 4. Infinite bbox preservation in BrepSession::commit() + radial-sort degenerate tangent safety.
   {
     BrepSession inf_s;
     const double per0[2] = {0.0, 0.0};
@@ -1000,7 +1000,7 @@ void test_brep_session_audit_regressions() {
     PHX_CHECK(std::isinf(inf_s.face_bbox_max()[0]) && inf_s.face_bbox_max()[0] > 0.0);
   }
 
-  // 5. Periodic junction +P shift (B 2.13) and NaN / tiny-period refusal (M3) in TrimArrangement2D.
+  // 5. Periodic junction +P shift and NaN / tiny-period refusal in TrimArrangement2D.
   {
     const double two_pi = 2.0 * phx::mc::angle::kPi;
     TrimArrangeInput in = make_rect_input(0.0, 0.0, two_pi, 1.0);
@@ -1027,7 +1027,7 @@ void test_brep_session_audit_regressions() {
     PHX_CHECK(TrimArrangement2D::arrange(tiny_p).status == TrimArrangeStatus::kUnresolved);
   }
 
-  // 6. Open-shell operand must return BooleanStatus::kNonClosedOperand (H10).
+  // 6. Open-shell operand must return BooleanStatus::kNonClosedOperand.
   {
     BrepSession open_sheet;
     const double p[4][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
@@ -1060,6 +1060,6 @@ int main() {
   test_box_booleans_and_cavity();
   test_curved_ssi_hook();
   test_industrial_1000_face_boolean_benchmark();
-  test_brep_session_audit_regressions();
+  test_brep_session_edge_case_regressions();
   return phx::mc::test::finish("test_brep_session");
 }

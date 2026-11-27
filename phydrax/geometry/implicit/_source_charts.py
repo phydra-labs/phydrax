@@ -963,13 +963,13 @@ def _triangle_arguments(
 
 @dataclass(frozen=True, slots=True)
 class _EnclosedPolynomial:
-    """A face polynomial on the standard triangle as rational centre plus error.
+    """A face polynomial on the standard triangle as rational center plus error.
 
     Rational coefficients stay exact. Each quadratic-radical coefficient is
     enclosed once by an outward-rounded binary64 (dyadic) interval and replaced
     by its dyadic midpoint, with the radius kept per monomial. Every monomial
     ``u^a v^b`` lies in ``[0, 1]`` on the standard triangle and its
-    subtriangles, so the polynomial is within ``error`` of its centre there and
+    subtriangles, so the polynomial is within ``error`` of its center there and
     interval proofs compose only rational coefficients.
     """
 
@@ -2492,7 +2492,7 @@ def _face_piece_steps(
     residual = (value_low, value_high)
     exact_on_source = value_low == 0.0 and value_high == 0.0
     # The normal-line root parameter interval T contains 0 and the root estimated
-    # at the piece centre with a margin for the residual spread across the piece;
+    # at the piece center with a margin for the residual spread across the piece;
     # strict field signs at both ends of T certify it below.
     if exact_on_source:
         root_parameters: Interval = (0.0, 0.0)
@@ -2738,7 +2738,7 @@ def _face_piece_steps(
             True,
         )
     # The normal of DP K is det K times the normal of DP, so a conditioned
-    # needle face measures its normal from the non-cancelling tangent pair.
+    # needle face measures its normal from the non-canceling tangent pair.
     normal_derivatives = target_derivatives
     normal_orientation = source_orientation
     if conditioned_derivatives is not None and face.conditioner is not None:
@@ -2794,7 +2794,10 @@ def _face_piece_steps(
         return None, detail, False
     normal_unresolved = normal_limit is not None and target_normal[1] > normal_limit
     if unresolved_requirement and not normal_unresolved and not exact_on_source:
-        assert tolerance is not None
+        if tolerance is None:
+            raise RuntimeError(
+                "Unresolved tolerance refinement requires a declared tolerance."
+            )
         # The tolerance alone is undecided. Both distance bounds above use
         # slope enclosures over the whole normal tube, which do not shrink
         # with the piece, so subdividing a near-band face alone never decides
@@ -2845,7 +2848,7 @@ def _face_piece_steps(
             for low, high in base_box
         ):
             # Either both endpoints sit at the tolerance in binary64, or the
-            # piece's physical points already are binary64 neighbours: the
+            # piece's physical points already are binary64 neighbors: the
             # enclosure can no longer contract past the tolerance by splitting.
             return (
                 None,
@@ -6655,7 +6658,7 @@ def certify_implicit_sign_coverage(
     region_lower = np.concatenate(far_lower)
     region_upper = np.concatenate(far_upper)
     region_signs = np.concatenate(far_signs)
-    far_count = int(region_lower.shape[0])
+    far_count = region_lower.shape[0]
     if far_count == 0:
         return outcome(
             "unresolved", "No zero-free leaf lies away from the target boundary."
@@ -7265,6 +7268,7 @@ def _restricted_certificate(
     )
 
 
+@final
 class _AdaptiveImplicitProjectionResult(StrictModule, NonTrainableState):
     """Conservative globally scoped result; candidates never imply uniqueness."""
 

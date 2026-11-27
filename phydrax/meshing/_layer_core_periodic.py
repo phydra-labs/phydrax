@@ -774,8 +774,8 @@ def bind_refined_core_periodic(
         raise ValueError(
             "Refined periodic seam records differ from the current source partition."
         )
-    count = int(mesh.coordinates.shape[0])
-    layer_count = int(partition.vertex_ids.size)
+    count = mesh.coordinates.shape[0]
+    layer_count = partition.vertex_ids.size
     if count < layer_count or not np.array_equal(
         np.asarray(mesh.vertex_global_ids, dtype=np.int64)[:layer_count],
         partition.vertex_ids,

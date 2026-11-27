@@ -65,13 +65,14 @@ from phydrax.meshing._contracts import (
 )
 from phydrax.meshing._controls import FeatureKind
 from phydrax.meshing._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
 )
 from phydrax.meshing._organization import MeshLabel, MeshPatch
 from phydrax.meshing._result import MeshingComplianceReport
-from phydrax.meshing._scope import MeshingEntityKind, MeshingScope
+from phydrax.meshing._scope import MeshingEntityKind
 from phydrax.meshing._sizing import (
     resolve_size_controls,
     SizeFieldDomain,
@@ -4551,7 +4552,10 @@ def _add_global_vertex(
     elif key[0] == 1:
         dimension, index = 1, int(key[1])
         source_parameter = key[2]
-        assert isinstance(source_parameter, Fraction)
+        if not isinstance(source_parameter, Fraction):
+            raise TypeError(
+                "Curve vertex keys require an exact rational source parameter."
+            )
         if source_point is None:
             raise ValueError("Missing canonical source-curve point.")
         point = source_point
@@ -5263,7 +5267,10 @@ def _refine_charts(
                     elif bc is not None:
                         children.extend(((b, bc, a), (bc, c, a)))
                     else:
-                        assert ca is not None
+                        if ca is None:
+                            raise RuntimeError(
+                                "Single-split surface triangle is missing its split vertex."
+                            )
                         children.extend(((c, ca, b), (ca, a, b)))
                 elif split_count == 2:
                     if ca is None:
@@ -5272,7 +5279,10 @@ def _refine_charts(
                         center, left, right, left_mid, right_mid = c, b, a, bc, ca
                     else:
                         center, left, right, left_mid, right_mid = a, c, b, ca, ab
-                    assert left_mid is not None and right_mid is not None
+                    if left_mid is None or right_mid is None:
+                        raise RuntimeError(
+                            "Double-split surface triangle is missing its split vertices."
+                        )
                     children.extend(
                         (
                             (center, right_mid, left_mid),
@@ -5281,7 +5291,10 @@ def _refine_charts(
                         )
                     )
                 else:
-                    assert ab is not None and bc is not None and ca is not None
+                    if ab is None or bc is None or ca is None:
+                        raise RuntimeError(
+                            "Triple-split surface triangle is missing its split vertices."
+                        )
                     children.extend(
                         (
                             (a, ab, ca),
@@ -5540,7 +5553,7 @@ def _triangle_sampled_deviations(
         ),
         dtype=np.float64,
     )
-    parameters = np.einsum("qv,cvd->cqd", weights, refined.triangle_parameters)
+    parameters = weights @ refined.triangle_parameters
     patches = np.repeat(refined.triangle_patches, weights.shape[0])
     source_points = domain.evaluate(patches, parameters.reshape((-1, 2))).reshape(
         (-1, weights.shape[0], 3)
@@ -5713,19 +5726,6 @@ def _surface_construction(
         curve_parameters,
         tuple((lower, upper) for _, lower, upper in intervals),
         refined.minimum_angle,
-    )
-
-
-def _mesh_scope(
-    mesh: cell_mesh_owner.CellMesh, dimension: int, identifiers: np.ndarray, /
-) -> MeshingScope:
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        mesh.entity_set(dimension).entity_set_id,
-        identifiers,
     )
 
 

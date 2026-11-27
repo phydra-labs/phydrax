@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from math import comb, isfinite, lcm
-from typing import cast, Literal, overload
+from typing import cast, final, Literal, overload
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -127,6 +127,7 @@ def _array_digest(value: object, /) -> dict[str, object]:
     return array_tree_fingerprint(value)
 
 
+@final
 class TVertex2D(StrictModule, NonTrainableState):
     """One immutable vertex of a rectilinear T-mesh."""
 
@@ -143,6 +144,7 @@ class TVertex2D(StrictModule, NonTrainableState):
         self.parameter = _coordinate(parameter)
 
 
+@final
 class TEdge2D(StrictModule, NonTrainableState):
     """One atomic, axis-aligned T-mesh edge."""
 
@@ -176,6 +178,7 @@ class TEdge2D(StrictModule, NonTrainableState):
         self.axis = axis
 
 
+@final
 class TCell2D(StrictModule, NonTrainableState):
     """One immutable axis-aligned cell, including atomic boundary routes."""
 
@@ -230,6 +233,7 @@ class TCell2D(StrictModule, NonTrainableState):
         return (u1 - u0) * (v1 - v0)
 
 
+@final
 class LocalKnotVector2D(StrictModule, NonTrainableState):
     """The two five-knot vectors defining one bicubic blending function."""
 
@@ -257,6 +261,7 @@ class LocalKnotVector2D(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TAnchor2D(StrictModule, NonTrainableState):
     """One bicubic T-spline anchor and its complete local knot evidence."""
 
@@ -280,6 +285,7 @@ class TAnchor2D(StrictModule, NonTrainableState):
         self.local_knots = local_knots
 
 
+@final
 class TJunctionExtension2D(StrictModule, NonTrainableState):
     """Odd-degree T-junction extension: one edge span back, two face spans forward."""
 
@@ -373,6 +379,7 @@ def _tmesh_derived_id(mesh: TMesh2D, /) -> str:
     )
 
 
+@final
 class TMesh2D(StrictModule, NonTrainableState):
     """Immutable rectilinear bicubic T-mesh with explicit blending anchors."""
 
@@ -410,7 +417,7 @@ class TMesh2D(StrictModule, NonTrainableState):
     ) -> None:
         degrees = tuple(degree)
         if degrees != (_BICUBIC_DEGREE, _BICUBIC_DEGREE):
-            raise NotImplementedError("F7 supports bicubic ASTS2D bases only.")
+            raise NotImplementedError("ASTS2D supports bicubic bases only.")
         degree_u, degree_v = degrees
         if proprietary_format is not None:
             raise NotImplementedError(
@@ -1221,6 +1228,7 @@ def _univariate_extraction(
     )
 
 
+@final
 class ExtractedBernstein(StrictModule, NonTrainableState):
     """Exact cell-local extraction with one prepared binary64 realization."""
 
@@ -1304,7 +1312,7 @@ class ExtractedBernstein(StrictModule, NonTrainableState):
             16,
         ).evidence.rank
         self.cell_id = cell_id_
-        self.piece_id = int(piece_id_)
+        self.piece_id = piece_id_
         self.parameter_bounds = bounds
         self.anchor_ids = anchors
         self.exact_extraction_operator = exact
@@ -1412,6 +1420,7 @@ class ExtractedBernstein(StrictModule, NonTrainableState):
         return scale * self.evaluate_reference(reference, derivative=derivative)
 
 
+@final
 class LocalExtractedBernsteinRealization(StrictModule, NonTrainableState):
     """Fixed-route Bernstein pieces over a separate control T-mesh topology."""
 
@@ -1701,6 +1710,40 @@ class LocalExtractedBernsteinRealization(StrictModule, NonTrainableState):
         local_values = values[local_rows]
         return contract("nl,nl...->n...", local_basis, local_values, backend="jax")
 
+    def _evaluate_routed_piece_basis(
+        self,
+        points: Array,
+        piece_rows: Array,
+        derivatives: Sequence[tuple[int, int]],
+        /,
+    ) -> Array:
+        """Evaluate padded local basis functions for routed points and derivatives."""
+        bounds = self.piece_bounds[piece_rows]
+        du_width = bounds[:, 1] - bounds[:, 0]
+        dv_width = bounds[:, 3] - bounds[:, 2]
+        ref_u = (points[:, 0] - bounds[:, 0]) / du_width
+        ref_v = (points[:, 1] - bounds[:, 2]) / dv_width
+        bu_cache: dict[int, Array] = {}
+        bv_cache: dict[int, Array] = {}
+        tensors: list[Array] = []
+        scales: list[Array] = []
+        for du, dv in derivatives:
+            if du not in bu_cache:
+                bu_cache[du] = _bernstein_cubic(ref_u, du)
+            if dv not in bv_cache:
+                bv_cache[dv] = _bernstein_cubic(ref_v, dv)
+            tensors.append(
+                (bu_cache[du][:, :, None] * bv_cache[dv][:, None, :]).reshape(
+                    (points.shape[0], 16)
+                )
+            )
+            scales.append(du_width ** (-du) * dv_width ** (-dv))
+        stacked_tensors = jnp.stack(tensors, axis=1)
+        stacked_scales = jnp.stack(scales, axis=1)
+        local_operators = self.piece_extraction_operators[piece_rows]
+        basis = contract("nkp,nlp->nlk", stacked_tensors, local_operators, backend="jax")
+        return basis * stacked_scales[:, None, :]
+
     def exact_homogeneous_piece(
         self,
         piece_id: int,
@@ -1858,6 +1901,7 @@ class LocalExtractedBernsteinRealization(StrictModule, NonTrainableState):
         return TSplineRationalJet(values, gradients, hessians, denominator)
 
 
+@final
 class TSplineRationalJet(StrictModule):
     """Raw-weight rational map and fixed-topology parameter derivatives."""
 
@@ -2180,6 +2224,7 @@ def _traces_are_continuous(
     return True
 
 
+@final
 class ASTSCertificate(StrictModule, NonTrainableState):
     """Fail-closed evidence for the complete basis-only ASTS2D claim."""
 
@@ -2216,7 +2261,7 @@ class ASTSCertificate(StrictModule, NonTrainableState):
     def qualification_payload(self) -> dict[str, object]:
         """Return JSON-ready qualification producer evidence without publishing it."""
         return {
-            "profile": "F7-ASTS2D-bicubic-basis-only",
+            "profile": "ASTS2D-bicubic-basis-only",
             "mesh_id": self.mesh_id,
             "certificate_id": self.certificate_id,
             "passed": self.passed,
@@ -2276,6 +2321,7 @@ def _bernstein_product(
     return tuple(tuple(row) for row in result)
 
 
+@final
 class TSplineGeometryCertificate(StrictModule, NonTrainableState):
     """Exact regularity and global embedding evidence for a rational ASTS map."""
 
@@ -2643,7 +2689,7 @@ def _exact_numeric_rows(
 ) -> tuple[tuple[Fraction, ...], ...]:
     try:
         array = np.asarray(values)
-    except Exception as exc:
+    except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a concrete real numeric bank.") from exc
     if array.ndim != 2 or np.iscomplexobj(array) or array.dtype == np.bool_:
         raise ValueError(f"{name} must be a rank-2 real numeric bank.")
@@ -2920,6 +2966,7 @@ def certify_tspline_geometry(
     )
 
 
+@final
 class ASTSTransferPlan(StrictModule, NonTrainableState):
     """Exact sparse target-by-source prolongation for one nested ASTS basis."""
 
@@ -3457,6 +3504,7 @@ class _ProvedRefinementInclusion:
     plan_id: str
 
 
+@final
 class ASTSRefinement(StrictModule, NonTrainableState):
     """Atomic local refinement with exact basis and entity lineage evidence."""
 
@@ -3823,12 +3871,15 @@ def _exact_basis_transfer_routes(
     piece_data: list[
         tuple[dict[int, tuple[Fraction, ...]], dict[int, tuple[Fraction, ...]]]
     ] = []
+    piece_indices_by_source: dict[int, list[int]] = {}
+    piece_indices_by_target: dict[int, list[int]] = {}
     target_rows_by_source: dict[int, set[int]] = {}
     for target_cell in target.cells:
         for bounds in _common_extraction_piece_bounds(
             (source, target), target_cell.parameter_bounds
         ):
-            piece = _ExtractionPiece(len(piece_data), target_cell.cell_id, bounds)
+            piece_index = len(piece_data)
+            piece = _ExtractionPiece(piece_index, target_cell.cell_id, bounds)
             source_piece = _cell_extraction(
                 source,
                 piece,
@@ -3855,7 +3906,10 @@ def _exact_basis_transfer_routes(
             )
             piece_data.append((source_local, target_local))
             for source_row in source_local:
+                piece_indices_by_source.setdefault(source_row, []).append(piece_index)
                 target_rows_by_source.setdefault(source_row, set()).update(target_local)
+            for target_row in target_local:
+                piece_indices_by_target.setdefault(target_row, []).append(piece_index)
 
     source_groups: dict[tuple[int, ...], list[int]] = {}
     for source_row in source_anchor_by_row:
@@ -3883,10 +3937,23 @@ def _exact_basis_transfer_routes(
             )
         )
         target_columns = {row: column for column, row in enumerate(target_rows)}
+        active_piece_indices = sorted(
+            {
+                piece_index
+                for row in target_rows
+                for piece_index in piece_indices_by_target.get(row, ())
+            }
+            | {
+                piece_index
+                for row in source_rows
+                for piece_index in piece_indices_by_source.get(row, ())
+            }
+        )
         matrix: list[dict[int, Fraction]] = []
         right: list[tuple[Fraction, ...]] = []
         equation_ids: list[int] = []
-        for piece_index, (source_local, target_local) in enumerate(piece_data):
+        for piece_index in active_piece_indices:
+            source_local, target_local = piece_data[piece_index]
             active_target_rows = tuple(row for row in target_rows if row in target_local)
             for coefficient in range(16):
                 operator_row = {
@@ -4135,7 +4202,7 @@ def analysis_suitable_refinement_closure(
             key=_record_order,
         )
     )
-    maximum_id = int(np.iinfo(np.int64).max)
+    maximum_id = np.iinfo(np.int64).max
     next_cell_id = max(mesh.reserved_cell_ids, default=-1) + 1
     if next_cell_id + len(created_records) - 1 > maximum_id:
         raise OverflowError("T-mesh cell identity allocation exceeds int64.")
@@ -4272,6 +4339,7 @@ def analysis_suitable_refinement_closure(
     )
 
 
+@final
 class ASTSConsumerRequirement(StrictModule, NonTrainableState):
     """Declarative requirements a downstream surface or shell consumer must satisfy."""
 
@@ -4288,10 +4356,10 @@ class ASTSConsumerRequirement(StrictModule, NonTrainableState):
 
 ASTS2D_CONSUMER_REQUIREMENTS: Mapping[str, ASTSConsumerRequirement] = {
     "surface": ASTSConsumerRequirement(
-        "surface", 2, (2, 3), 1, True, True, True, False, "F7-ASTS2D-bicubic-basis-only"
+        "surface", 2, (2, 3), 1, True, True, True, False, "ASTS2D-bicubic-basis-only"
     ),
     "shell": ASTSConsumerRequirement(
-        "shell", 2, (3,), 2, True, True, True, True, "F7-ASTS2D-bicubic-basis-only"
+        "shell", 2, (3,), 2, True, True, True, True, "ASTS2D-bicubic-basis-only"
     ),
 }
 

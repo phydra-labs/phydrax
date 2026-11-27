@@ -137,7 +137,7 @@ bool binomial(std::int64_t n, std::int64_t k, std::uint64_t& out) noexcept {
   k = std::min(k, n - k);
   std::uint64_t value = 1;
   for (std::int64_t step = 1; step <= k; ++step) {
-    // value (n - k + step) / step is the integer C(n - k + step, step). Cancelling
+    // value (n - k + step) / step is the integer C(n - k + step, step). Canceling
     // g = gcd(value, step) leaves a divisor step / g coprime to value / g, so it
     // divides n - k + step and the remaining product is the exact result.
     const std::uint64_t factor = static_cast<std::uint64_t>(n - k + step);

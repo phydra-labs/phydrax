@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
 from itertools import combinations
+from typing import final
 
 import equinox as eqx
 import jax
@@ -224,6 +225,7 @@ class MaterialOverlapSchedule:
     certificate_id: str
 
 
+@final
 class _SurfaceBox(StrictModule):
     lower: np.ndarray
     upper: np.ndarray
@@ -236,6 +238,9 @@ class _Context:
     state: Arrangement
     completeness_id: str
     surface_boxes: dict[FaceOwner, tuple[_SurfaceBox, ...]] = field(default_factory=dict)
+    prepared_evaluators: dict[
+        str, tuple[PreparedIntervalFunction, PreparedIntervalFunction]
+    ] = field(default_factory=dict)
     correspondences: dict[
         tuple[FaceOwner, str, int], CoincidentSurfaceCorrespondence | None
     ] = field(default_factory=dict)
@@ -657,22 +662,24 @@ def _normal_function(evaluator: AbstractSurfacePatch, parameters: Array) -> Arra
 def _surface_boxes(context: _Context, owner: FaceOwner) -> tuple[_SurfaceBox, ...]:
     if owner in context.surface_boxes:
         return context.surface_boxes[owner]
+    from ._carrier_pieces import carrier_content_id
+
     model = context.state.models[owner[0]]
     chart = context.state.face_chart(owner)
     pieces = (SurfacePiece(model.patches[owner[1]], chart[0], chart[1], 0),)
     boxes = []
     for piece in pieces:
-        coefficients = child_coefficient_enclosures(piece.evaluator)
+        eval_id = carrier_content_id(piece.evaluator)
+        prepared_pair = context.prepared_evaluators.get(eval_id)
+        if prepared_pair is None:
+            coefficients = child_coefficient_enclosures(piece.evaluator)
 
-        def normal(
-            parameters: Array, evaluator: AbstractSurfacePatch = piece.evaluator
-        ) -> Array:
-            return _normal_function(evaluator, parameters)
+            def normal(
+                parameters: Array, evaluator: AbstractSurfacePatch = piece.evaluator
+            ) -> Array:
+                return _normal_function(evaluator, parameters)
 
-        boxes.append(
-            _SurfaceBox(
-                piece.lower,
-                piece.upper,
+            prepared_pair = (
                 prepare_interval_function(
                     piece.evaluator.evaluate,
                     2,
@@ -682,6 +689,14 @@ def _surface_boxes(context: _Context, owner: FaceOwner) -> tuple[_SurfaceBox, ..
                 prepare_interval_function(
                     normal, 2, batch_capacity=1, constant_bounds=coefficients
                 ),
+            )
+            context.prepared_evaluators[eval_id] = prepared_pair
+        boxes.append(
+            _SurfaceBox(
+                piece.lower,
+                piece.upper,
+                prepared_pair[0],
+                prepared_pair[1],
             )
         )
     result = tuple(boxes)
@@ -1000,15 +1015,15 @@ def _solid_label(
     label = label_from(seed)
     if label is not None:
         return label
-    # A seed on a tangent contact with the other solid (the loop's centre on a
+    # A seed on a tangent contact with the other solid (the loop's center on a
     # tangent generator) never separates; any other strict-interior seed of
     # the same cell labels it equally.
-    off_centre = boolean_cells_owner._seed_box(
+    off_center = boolean_cells_owner._seed_box(
         cell.domain,
         tuple(boolean_arrangement_owner.piece_trim(piece) for piece in cell.loops[0]),
         0.381966,
     )
-    label = label_from(off_centre)
+    label = label_from(off_center)
     if label is not None:
         return label
     raise BRepBooleanFailure(
@@ -1532,14 +1547,17 @@ def _pair_overlap(
     )
 
 
+@final
 class _TargetLabelPhase(StrictModule):
     labels: tuple[TargetCellMaterialLabel, ...] = eqx.field(static=True)
 
 
+@final
 class _TargetCellLabelPhase(StrictModule):
     label: TargetCellMaterialLabel = eqx.field(static=True)
 
 
+@final
 class _SelectedSourceMaterial(StrictModule):
     source: FaceMaterialLabel = eqx.field(static=True)
     owner: SolidMaterialLabel = eqx.field(static=True)

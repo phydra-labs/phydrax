@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -168,6 +169,7 @@ def _placed_curve_evaluate(
     return definition.evaluate(parameters) @ rotation.T + translation
 
 
+@final
 class PlacedSurface(AbstractSurfacePatch):
     affine: BRepAffinePlacement = eqx.field(static=True)
     definition: AbstractSurfacePatch
@@ -247,6 +249,7 @@ class PlacedSurface(AbstractSurfacePatch):
         }
 
 
+@final
 class PlacedCurve(AbstractCurve):
     definition: AbstractCurve
     affine: BRepAffinePlacement = eqx.field(static=True)

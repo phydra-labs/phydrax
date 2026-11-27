@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from fractions import Fraction
 from functools import partial
 from math import tau
-from typing import NamedTuple
+from typing import final, NamedTuple
 
 import equinox as eqx
 import jax
@@ -415,6 +415,12 @@ class _PairJacobian:
         return result_lower, result_upper
 
 
+@eqx.filter_jit
+def _eval_tspline_patch(spline: TSplineSurfacePatch, parameters: Array, /) -> Array:
+    return spline.evaluate(parameters)
+
+
+@final
 class _TSplinePairPrepared(StrictModule):
     system: SurfacePairSystem
     source_regions: tuple[SurfaceRegion, SurfaceRegion] | None
@@ -744,7 +750,6 @@ class _LevelSet:
         self.region = spline_region
         self.other = other
         self.source = source
-        self._evaluate = eqx.filter_jit(spline.evaluate)
         self.normal: Interval | None = None
         if isinstance(other, PlanePatch):
             self.normal = _plane_normal_interval(other)
@@ -867,7 +872,7 @@ class _LevelSet:
 
     def _point_value(self, parameters: np.ndarray, /) -> float:
         point = np.asarray(
-            self._evaluate(jnp.asarray(parameters, dtype=jnp.float64)),
+            _eval_tspline_patch(self.spline, jnp.asarray(parameters, dtype=jnp.float64)),
             dtype=np.float64,
         )
         bounds = self._implicit_value((point, point))
@@ -906,7 +911,10 @@ class _LevelSet:
                     break
             root = left + 0.5 * (right - left)
         parameters = np.asarray((value, root), dtype=np.float64)
-        point = np.asarray(self._evaluate(jnp.asarray(parameters)), dtype=np.float64)
+        point = np.asarray(
+            _eval_tspline_patch(self.spline, jnp.asarray(parameters, dtype=jnp.float64)),
+            dtype=np.float64,
+        )
         if isinstance(other_region.patch, PlanePatch):
             plane = other_region.patch
             axes = np.column_stack(

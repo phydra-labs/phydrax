@@ -1,8 +1,8 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
-"""Phase 3B verification: certified Tier-2 rolling-ball fillets, variable-radius
-blends, G2 quintic blends, curved chamfers, smooth G1 chains, blend-on-blend,
+"""Unit tests for certified rolling-ball fillets, variable-radius blends,
+G2 quintic blends, curved chamfers, smooth G1 chains, blend-on-blend,
 N-sided setback corners, curvature-limit refusal, and differentiable blend maps.
 """
 
@@ -49,8 +49,7 @@ from phydrax.geometry.brep._patches import (
 from phydrax.geometry.brep._rolling_ball import (
     BlendProfileMode,
     BlendRadiusLaw,
-    brep_corner_blend,
-    brep_fillet_chain,
+    brep_rolling_ball_blend,
     CornerBlendStrategy,
     propagate_g1_edge_chain,
     trace_certified_blend_ribbon,
@@ -544,11 +543,11 @@ def _assert_ad_matches_central_fd(
 
 
 # ---------------------------------------------------------------------------
-# 1. Fail-closed Tier-1 / Tier-2 boundary & BlendRadiusLaw contract
+# 1. Fail-closed exact-vs-rolling-ball boundary & BlendRadiusLaw contract
 # ---------------------------------------------------------------------------
 
 
-def test_tier1_exact_analytic_path_unchanged_without_policy() -> None:
+def test_exact_analytic_blend_path_unchanged_without_policy() -> None:
     box = _box_model()
     vert_idx = next(
         i
@@ -561,31 +560,31 @@ def test_tier1_exact_analytic_path_unchanged_without_policy() -> None:
     )
     res = brep_fillet(box, (box.edge_ids[vert_idx],), 0.2)
     assert res.status == "certified", res.reason
-    assert res.approximation_evidence is None
+    assert res.evidence is None
     assert res.model is not None
     assert any(isinstance(p, CylinderPatch) for p in res.model.patches)
 
     ch = brep_chamfer(box, (box.edge_ids[vert_idx],), (0.15, 0.25))
     assert ch.status == "certified", ch.reason
-    assert ch.approximation_evidence is None
+    assert ch.evidence is None
     assert ch.model is not None
 
 
 def test_fail_closed_defaults_require_explicit_approximation_policy() -> None:
     box = _box_model()
     corner_ids = _corner_edge_ids(box)
-    # 3-edge corner without policy refuses on Tier-1!
+    # 3-edge corner without policy refuses on the exact analytic path
     res_corner = brep_fillet(box, corner_ids, 0.15)
     assert res_corner.status == "unsupported"
     assert res_corner.model is None
 
-    # NURBS edge without policy refuses on Tier-1!
+    # NURBS edge without policy refuses on the exact analytic path
     nurbs_box, nurbs_edge = _smooth_nurbs_box(0.25, 0.0)
     res_nurbs = brep_fillet(nurbs_box, (nurbs_edge,), 0.2)
     assert res_nurbs.status == "unsupported"
     assert res_nurbs.model is None
 
-    # Tier-2 options without approximation_policy raise explicit ValueError!
+    # Certified rolling-ball options without approximation_policy raise explicit ValueError
     law = BlendRadiusLaw.linear(0.15, 0.25)
     with pytest.raises(ValueError, match="CertifiedApproximationPolicy"):
         brep_fillet(box, (box.edge_ids[0],), radius_law=law)
@@ -596,7 +595,7 @@ def test_fail_closed_defaults_require_explicit_approximation_policy() -> None:
     with pytest.raises(ValueError, match="CertifiedApproximationPolicy"):
         brep_chamfer(box, (box.edge_ids[0],), (0.15, 0.15), chamfer_angle=math.pi / 6.0)
 
-    # exact_only policy explicitly refuses Tier-2 requests with refusal evidence!
+    # exact_only policy explicitly refuses rolling-ball requests with refusal evidence
     exact_policy = CertifiedApproximationPolicy(mode="exact_only")
     refused = brep_fillet(
         box,
@@ -607,8 +606,8 @@ def test_fail_closed_defaults_require_explicit_approximation_policy() -> None:
     )
     assert refused.status == "unsupported"
     assert refused.model is None
-    assert refused.approximation_evidence is not None
-    assert refused.approximation_evidence.status == "refused"
+    assert refused.evidence is not None
+    assert refused.evidence.status == "refused"
 
 
 def test_blend_radius_law_constructors_and_jax_differentiability() -> None:
@@ -649,13 +648,13 @@ def test_blend_radius_law_constructors_and_jax_differentiability() -> None:
 def test_three_edge_equal_radius_box_corner(strategy: CornerBlendStrategy) -> None:
     box = _box_model()
     corner_ids = _corner_edge_ids(box)
-    res = brep_corner_blend(
+    res = brep_rolling_ball_blend(
         box, corner_ids, 0.2, corner_strategy=strategy, approximation_policy=_POLICY
     )
     assert res.status == "certified", res.reason
     assert res.model is not None
-    assert res.approximation_evidence is not None
-    assert res.approximation_evidence.within_policy(_POLICY)
+    assert res.evidence is not None
+    assert res.evidence.within_policy(_POLICY)
     dom = MeshingDomain.from_brep(res.model)
     expected_faces = 12 if strategy == "analytic_sphere" else 15
     assert len(dom.patches) == expected_faces
@@ -668,7 +667,7 @@ def test_three_edge_equal_radius_box_corner(strategy: CornerBlendStrategy) -> No
 def test_three_edge_unequal_radius_setback_corner_and_native_meshing() -> None:
     box = _box_model()
     corner_ids = _corner_edge_ids(box)
-    res = brep_corner_blend(
+    res = brep_rolling_ball_blend(
         box,
         corner_ids,
         (0.12, 0.18, 0.25),
@@ -677,8 +676,8 @@ def test_three_edge_unequal_radius_setback_corner_and_native_meshing() -> None:
     )
     assert res.status == "certified", res.reason
     assert res.model is not None
-    assert res.approximation_evidence is not None
-    assert res.approximation_evidence.within_policy(_POLICY)
+    assert res.evidence is not None
+    assert res.evidence.within_policy(_POLICY)
 
     mp = brep_mass_properties(res.model, relative_tolerance=1.0e-3)
     assert mp.status == ("certified",)
@@ -703,7 +702,7 @@ def test_three_edge_unequal_radius_setback_corner_and_native_meshing() -> None:
 
 def test_four_edge_unequal_radius_pyramid_apex_setback_corner() -> None:
     pyr, apex_edges = _pyramid_model()
-    res = brep_corner_blend(
+    res = brep_rolling_ball_blend(
         pyr,
         apex_edges,
         (0.08, 0.11, 0.14, 0.10),
@@ -712,10 +711,10 @@ def test_four_edge_unequal_radius_pyramid_apex_setback_corner() -> None:
     )
     assert res.status == "certified", res.reason
     assert res.model is not None
-    assert res.approximation_evidence is not None
-    assert res.approximation_evidence.within_policy(_POLICY)
-    assert res.approximation_evidence.position_bound < 1.0e-6
-    assert res.approximation_evidence.angular_bound < 1.0e-10
+    assert res.evidence is not None
+    assert res.evidence.within_policy(_POLICY)
+    assert res.evidence.position_bound < 1.0e-6
+    assert res.evidence.angular_bound < 1.0e-10
     dom = MeshingDomain.from_brep(res.model)
     # 5 source faces + 4 ribbons + 8 biquintic cap patches
     assert len(dom.patches) == 17
@@ -735,8 +734,8 @@ def test_nurbs_to_plane_rolling_ball_fillet(profile: BlendProfileMode) -> None:
     )
     assert res.status == "certified", res.reason
     assert res.model is not None
-    assert res.approximation_evidence is not None
-    assert res.approximation_evidence.within_policy(policy)
+    assert res.evidence is not None
+    assert res.evidence.within_policy(policy)
     dom = MeshingDomain.from_brep(res.model)
     assert len(dom.patches) == 7
 
@@ -750,8 +749,8 @@ def test_nurbs_to_nurbs_rolling_ball_fillet(profile: BlendProfileMode) -> None:
     )
     assert res.status == "certified", res.reason
     assert res.model is not None
-    assert res.approximation_evidence is not None
-    assert res.approximation_evidence.within_policy(policy)
+    assert res.evidence is not None
+    assert res.evidence.within_policy(policy)
     dom = MeshingDomain.from_brep(res.model)
     assert len(dom.patches) == 7
 
@@ -763,14 +762,14 @@ def test_variable_radius_wavy_and_curved_chamfers_on_nurbs_edge() -> None:
         model, (edge_id,), radius_law=law_hermite, approximation_policy=_POLICY
     )
     assert r_var.status == "certified", r_var.reason
-    assert r_var.model is not None and r_var.approximation_evidence is not None
-    assert r_var.approximation_evidence.within_policy(_POLICY)
+    assert r_var.model is not None and r_var.evidence is not None
+    assert r_var.evidence.within_policy(_POLICY)
     assert len(MeshingDomain.from_brep(r_var.model).patches) == 7
 
     r_ch2 = brep_chamfer(model, (edge_id,), (0.15, 0.25), approximation_policy=_POLICY)
     assert r_ch2.status == "certified", r_ch2.reason
-    assert r_ch2.model is not None and r_ch2.approximation_evidence is not None
-    assert r_ch2.approximation_evidence.within_policy(_POLICY)
+    assert r_ch2.model is not None and r_ch2.evidence is not None
+    assert r_ch2.evidence.within_policy(_POLICY)
 
     r_cha = brep_chamfer(
         model,
@@ -780,8 +779,8 @@ def test_variable_radius_wavy_and_curved_chamfers_on_nurbs_edge() -> None:
         approximation_policy=_POLICY,
     )
     assert r_cha.status == "certified", r_cha.reason
-    assert r_cha.model is not None and r_cha.approximation_evidence is not None
-    assert r_cha.approximation_evidence.within_policy(_POLICY)
+    assert r_cha.model is not None and r_cha.evidence is not None
+    assert r_cha.evidence.within_policy(_POLICY)
 
     # Wavy B-spline radius law on a straight edge (exercises end-plane refitting when dR != 0)
     box = _box_model()
@@ -794,8 +793,8 @@ def test_variable_radius_wavy_and_curved_chamfers_on_nurbs_edge() -> None:
         box, (box.edge_ids[0],), radius_law=law_bs, approximation_policy=_WAVY_POLICY
     )
     assert r_wavy.status == "certified", r_wavy.reason
-    assert r_wavy.model is not None and r_wavy.approximation_evidence is not None
-    assert r_wavy.approximation_evidence.within_policy(_WAVY_POLICY)
+    assert r_wavy.model is not None and r_wavy.evidence is not None
+    assert r_wavy.evidence.within_policy(_WAVY_POLICY)
     assert len(MeshingDomain.from_brep(r_wavy.model).patches) == 7
 
 
@@ -836,13 +835,17 @@ def test_smooth_g1_chain_propagation_and_blend_on_blend() -> None:
     chain = propagate_g1_edge_chain(first.model, (arc_edge,))
     assert len(chain) == 3
 
-    second = brep_fillet_chain(
-        first.model, (arc_edge,), 0.08, approximation_policy=_POLICY
+    second = brep_rolling_ball_blend(
+        first.model,
+        (arc_edge,),
+        0.08,
+        propagate_tangent_chain=True,
+        approximation_policy=_POLICY,
     )
     assert second.status == "certified", second.reason
     assert second.model is not None
-    assert second.approximation_evidence is not None
-    assert second.approximation_evidence.within_policy(_POLICY)
+    assert second.evidence is not None
+    assert second.evidence.within_policy(_POLICY)
     dom = MeshingDomain.from_brep(second.model)
     assert len(dom.patches) == 10
 
@@ -888,8 +891,8 @@ def test_curvature_limit_refusal_reports_failure_s_and_rk_product() -> None:
     solid_res = brep_fillet(cyl, (top_edge,), 0.6, approximation_policy=_POLICY)
     assert solid_res.status == "unresolved"
     assert solid_res.model is None
-    assert solid_res.approximation_evidence is not None
-    assert solid_res.approximation_evidence.status == "refused"
+    assert solid_res.evidence is not None
+    assert solid_res.evidence.status == "refused"
     assert "curvature_violation" in solid_res.reason
 
 
@@ -943,7 +946,7 @@ def test_differentiable_rolling_ball_ad_variable_bspline_and_chamfers() -> None:
 def test_differentiable_rolling_ball_ad_unequal_setback_corner() -> None:
     box = _box_model()
     corner_ids = _corner_edge_ids(box)
-    r_corner = brep_corner_blend(
+    r_corner = brep_rolling_ball_blend(
         box,
         corner_ids,
         (0.12, 0.18, 0.25),

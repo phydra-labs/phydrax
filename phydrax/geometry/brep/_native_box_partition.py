@@ -739,7 +739,7 @@ def _face_loops(
     second_axis: int,
     /,
 ) -> tuple[tuple[tuple[Point, Point], ...], ...]:
-    """Trace the cancelled directed boundary of edge-connected grid rectangles."""
+    """Trace the canceled directed boundary of edge-connected grid rectangles."""
     directed: set[tuple[Point, Point]] = set()
     for lower, upper in cells:
         first_corner = _replace(lower, first_axis, upper[first_axis])
@@ -1117,30 +1117,22 @@ def _build_model(
     return model, layout
 
 
-def partition_native_boxes(
-    plan: BRepPartitionPlan,
-    /,
-    *,
-    tessellation: BRepTessellationPolicy | None = None,
-) -> BRepPartitionResult:
-    """Partition exact native ``brep_box`` operands without external CAD engines."""
-    from ._partition import (
-        _entity_occurrence_id,
-        _operand_selection,
-        BRepPartitionHistoryError,
-        BRepPartitionPatch,
-        BRepPartitionRegion,
-        BRepPartitionReport,
-        BRepPartitionResult,
-        cad_revision_from_brep_model,
-    )
+@dataclass(frozen=True, slots=True)
+class _BoxSourceEntities:
+    occurrence_by_operand: dict[str, tuple[str, ...]]
+    face_keys: dict[str, tuple[tuple[str, FaceKey], ...]]
+    face_context: dict[str, tuple[BRepPartitionOperand, int]]
+    edges: list[tuple[str, Point, Point]]
+    vertices: list[tuple[str, Point]]
 
-    atoms, operand_boxes = _arrangement(plan)
-    model, layout = _build_model(atoms, plan, tessellation)
-    source_revision, source_occurrence_ids = _composite_revision(plan, plan.operands)
-    target_revision = cad_revision_from_brep_model(model)
-    rank = {name: index for index, name in enumerate(plan.policy.region_precedence)}
-    solid_owner = layout.solid_owners
+
+def _collect_box_source_entities(
+    plan: BRepPartitionPlan,
+    source_occurrence_ids: dict[tuple[str, str], str],
+    /,
+) -> _BoxSourceEntities:
+    from ._partition import _entity_occurrence_id, _operand_selection
+
     source_occurrence_by_operand: dict[str, tuple[str, ...]] = {}
     source_face_keys: dict[str, tuple[tuple[str, FaceKey], ...]] = {}
     source_face_context: dict[str, tuple[BRepPartitionOperand, int]] = {}
@@ -1206,284 +1198,257 @@ def partition_native_boxes(
                     )
                 else:
                     source_vertices.append((source_id, _source_vertex(geometry, index)))
-    target_solid_occurrences: dict[int, tuple[str, tuple[str, ...]]] = {}
-    target_face_occurrences: dict[tuple[int, int], str] = {}
-    for occurrence in model.geometry.iter_occurrences():
-        solid = occurrence.solid_index
-        path = occurrence.path
-        target_solid_occurrences[solid] = (
-            _entity_occurrence_id(
-                BRepEntityId(model.source_id, model.source_revision, "solid", solid, path)
-            ),
-            path,
-        )
-        for face in model.topology.solid_faces[solid]:
-            target_face_occurrences[(solid, face)] = _entity_occurrence_id(
-                BRepEntityId(model.source_id, model.source_revision, "face", face, path)
-            )
+    return _BoxSourceEntities(
+        source_occurrence_by_operand,
+        source_face_keys,
+        source_face_context,
+        source_edges,
+        source_vertices,
+    )
 
-    def assembly_chain(revision: CADRevision, occurrence_id: str, /) -> tuple[str, ...]:
-        chain: list[str] = []
-        parent = revision.occurrence(occurrence_id).parent_occurrence_id
-        while parent is not None:
-            chain.append(parent)
-            parent = revision.occurrence(parent).parent_occurrence_id
-        return tuple(chain)
 
-    correspondence_pairs: set[tuple[str, str]] = set()
-    face_rebases: dict[tuple[str, str], tuple[int, str]] = {}
-    face_ancestry: dict[tuple[str, str], str] = {}
-    for solid_index, atom_indices in enumerate(layout.solid_atoms):
-        target_solid_id, occurrence_path = target_solid_occurrences[solid_index]
-        target_assemblies = assembly_chain(target_revision, target_solid_id)
-        for operand_id, (lower, upper) in operand_boxes.items():
-            # A region solid descends from every operand containing one of its atoms.
-            if any(
-                all(
-                    a >= b and c <= d
-                    for a, c, b, d in zip(
-                        atoms[index].bounds[0],
-                        atoms[index].bounds[1],
-                        lower,
-                        upper,
+def _assembly_chain(revision: CADRevision, occurrence_id: str, /) -> tuple[str, ...]:
+    chain: list[str] = []
+    parent = revision.occurrence(occurrence_id).parent_occurrence_id
+    while parent is not None:
+        chain.append(parent)
+        parent = revision.occurrence(parent).parent_occurrence_id
+    return tuple(chain)
+
+
+def _match_box_face_ancestry(
+    plan: BRepPartitionPlan,
+    model: BRepModel,
+    atoms: tuple[_Atom, ...],
+    layout: _PartitionLayout,
+    operand_boxes: dict[str, Box],
+    source_revision: CADRevision,
+    target_revision: CADRevision,
+    sources: _BoxSourceEntities,
+    solid_index: int,
+    atom_indices: tuple[int, ...],
+    occurrence_path: tuple[str, ...],
+    target_face_occurrences: dict[tuple[int, int], str],
+    correspondence_pairs: set[tuple[str, str]],
+    face_rebases: dict[tuple[str, str], tuple[int, str]],
+    face_ancestry: dict[tuple[str, str], str],
+    /,
+) -> None:
+    from ._partition import _entity_occurrence_id, BRepPartitionHistoryError
+
+    solid_owner = layout.solid_owners
+    for face_index in model.topology.solid_faces[solid_index]:
+        target_face_id = target_face_occurrences[(solid_index, face_index)]
+        for face_sources in sources.face_keys.values():
+            for source_id, source_key in face_sources:
+                # Faces, edges and vertices descend from a source face through
+                # positive-area grid cells, positive-length grid segments and
+                # exact incident points of its closed rectangle.
+                if not any(
+                    _contained_face(cell, source_key)
+                    for cell in layout.face_cells[face_index]
+                ):
+                    continue
+                operand, source_face = sources.face_context[source_id]
+                axis, fixed = source_key[:2]
+                source_normal = _carrier_normal(operand.model.patches[source_face])
+                target_normal = _carrier_normal(model.patches[face_index])
+                if source_normal is None or target_normal is None:
+                    raise BRepPartitionHistoryError(
+                        "Native box face ancestry requires certified plane carriers."
+                    )
+                source_bounds = operand_boxes[operand.operand_id]
+                target_shell = dict(
+                    zip(
+                        model.topology.solid_faces[solid_index],
+                        model.topology.solid_face_orientations[solid_index],
                         strict=True,
                     )
+                )[face_index]
+                source_axis = source_normal[axis]
+                target_axis = target_normal[axis]
+                source_orientation = source_revision.occurrence(source_id).orientation
+                source_sign = int(np.asarray(operand.model.orientation)[source_face])
+                target_sign = int(np.asarray(model.orientation)[face_index])
+                source_outward = -1 if fixed == source_bounds[0][axis] else 1
+                target_outward = 1 if target_axis * target_sign * target_shell > 0 else -1
+                role = operand.role.value
+                compatible_side = (
+                    True
+                    if role == "region"
+                    else target_outward == -source_outward
+                    and solid_owner[solid_index] in operand.target_region_ids
+                    and operand_boxes[solid_owner[solid_index]][0][axis]
+                    < fixed
+                    < operand_boxes[solid_owner[solid_index]][1][axis]
                 )
-                for index in atom_indices
-            ):
-                source_id = source_occurrence_by_operand[operand_id][0]
-                correspondence_pairs.add((source_id, target_solid_id))
-                source_assemblies = assembly_chain(source_revision, source_id)
-                if source_assemblies and not target_assemblies:
-                    raise RuntimeError(
-                        "Native box partition cells must retain their source assembly occurrence."
+                adjacent_atoms: list[int] = []
+                interface_neighbors: list[int] = []
+                for atom_index in atom_indices:
+                    lower, upper = atoms[atom_index].bounds
+                    side = upper[axis] if target_outward > 0 else lower[axis]
+                    cell = _cell_key(_replace(lower, axis, fixed), upper, axis)
+                    inside = all(
+                        a >= b and c <= d
+                        for a, c, b, d in zip(lower, upper, *source_bounds, strict=True)
                     )
-                for depth, source_assembly in enumerate(source_assemblies):
-                    correspondence_pairs.add(
-                        (
-                            source_assembly,
-                            target_assemblies[min(depth, len(target_assemblies) - 1)],
-                        )
-                    )
-        for face_index in model.topology.solid_faces[solid_index]:
-            target_face_id = target_face_occurrences[(solid_index, face_index)]
-            for face_sources in source_face_keys.values():
-                for source_id, source_key in face_sources:
-                    # Faces, edges and vertices descend from a source face through
-                    # positive-area grid cells, positive-length grid segments and
-                    # exact incident points of its closed rectangle.
-                    if not any(
-                        _contained_face(cell, source_key)
-                        for cell in layout.face_cells[face_index]
+                    if (
+                        side != fixed
+                        or cell not in layout.face_cells[face_index]
+                        or not _contained_face(cell, source_key)
                     ):
                         continue
-                    operand, source_face = source_face_context[source_id]
-                    axis, fixed = source_key[:2]
-                    source_normal = _carrier_normal(operand.model.patches[source_face])
-                    target_normal = _carrier_normal(model.patches[face_index])
-                    if source_normal is None or target_normal is None:
-                        raise BRepPartitionHistoryError(
-                            "Native box face ancestry requires certified plane carriers."
-                        )
-                    source_bounds = operand_boxes[operand.operand_id]
-                    target_shell = dict(
-                        zip(
-                            model.topology.solid_faces[solid_index],
-                            model.topology.solid_face_orientations[solid_index],
-                            strict=True,
-                        )
-                    )[face_index]
-                    if source_normal is not None and target_normal is not None:
-                        source_axis = source_normal[axis]
-                        target_axis = target_normal[axis]
-                        source_orientation = source_revision.occurrence(
-                            source_id
-                        ).orientation
-                        source_sign = int(
-                            np.asarray(operand.model.orientation)[source_face]
-                        )
-                        target_sign = int(np.asarray(model.orientation)[face_index])
-                        source_outward = -1 if fixed == source_bounds[0][axis] else 1
-                        target_outward = (
-                            1 if target_axis * target_sign * target_shell > 0 else -1
-                        )
-                        role = operand.role.value
-                        compatible_side = (
-                            True
-                            if role == "region"
-                            else target_outward == -source_outward
-                            and solid_owner[solid_index] in operand.target_region_ids
-                            and operand_boxes[solid_owner[solid_index]][0][axis]
-                            < fixed
-                            < operand_boxes[solid_owner[solid_index]][1][axis]
-                        )
-                        adjacent_atoms = []
-                        interface_neighbors: list[int] = []
-                        for atom_index in atom_indices:
-                            lower, upper = atoms[atom_index].bounds
-                            side = upper[axis] if target_outward > 0 else lower[axis]
-                            cell = _cell_key(_replace(lower, axis, fixed), upper, axis)
-                            inside = all(
+                    if role == "void":
+                        if not inside:
+                            adjacent_atoms.append(atom_index)
+                    elif target_outward == source_outward:
+                        if inside:
+                            adjacent_atoms.append(atom_index)
+                    elif not inside:
+                        neighbors = [
+                            index
+                            for index, neighbor in enumerate(atoms)
+                            if (
+                                neighbor.bounds[0][axis]
+                                if target_outward > 0
+                                else neighbor.bounds[1][axis]
+                            )
+                            == fixed
+                            and _cell_key(
+                                _replace(neighbor.bounds[0], axis, fixed),
+                                neighbor.bounds[1],
+                                axis,
+                            )
+                            == cell
+                            and all(
                                 a >= b and c <= d
                                 for a, c, b, d in zip(
-                                    lower, upper, *source_bounds, strict=True
+                                    *neighbor.bounds, *source_bounds, strict=True
                                 )
                             )
-                            if (
-                                side != fixed
-                                or cell not in layout.face_cells[face_index]
-                                or not _contained_face(cell, source_key)
-                            ):
-                                continue
-                            if role == "void":
-                                if not inside:
-                                    adjacent_atoms.append(atom_index)
-                            elif target_outward == source_outward:
-                                if inside:
-                                    adjacent_atoms.append(atom_index)
-                            elif not inside:
-                                neighbors = [
-                                    index
-                                    for index, neighbor in enumerate(atoms)
-                                    if (
-                                        neighbor.bounds[0][axis]
-                                        if target_outward > 0
-                                        else neighbor.bounds[1][axis]
+                        ]
+                        if neighbors:
+                            adjacent_atoms.append(atom_index)
+                            interface_neighbors.extend(neighbors)
+                if not compatible_side or not adjacent_atoms:
+                    continue
+                correspondence_pairs.add((source_id, target_face_id))
+                face_ancestry[(source_id, target_face_id)] = canonical_fingerprint(
+                    {
+                        "kind": "native-box-face-atom-ancestry",
+                        "plan": plan.plan_id,
+                        "operand": operand.operand_id,
+                        "role": role,
+                        "source": source_id,
+                        "target": target_face_id,
+                        "region": solid_owner[solid_index],
+                        "axis": axis,
+                        "source_outward": source_outward,
+                        "target_outward": target_outward,
+                        "adjacent_atoms": tuple(adjacent_atoms),
+                        "interface_neighbors": tuple(sorted(set(interface_neighbors))),
+                    }
+                )
+                if (
+                    source_axis != 0
+                    and target_axis != 0
+                    and all(
+                        source_normal[index] == 0 and target_normal[index] == 0
+                        for index in range(3)
+                        if index != axis
+                    )
+                    and source_axis * source_sign * source_orientation * source_outward
+                    > 0
+                    and compatible_side
+                    and adjacent_atoms
+                    and (role != "region" or target_outward == source_outward)
+                ):
+                    target_occurrence_orientation = target_revision.occurrence(
+                        target_face_id
+                    ).orientation
+                    transform = source_orientation * target_occurrence_orientation
+                    evidence = canonical_fingerprint(
+                        {
+                            "kind": "native-box-face-incidence-rebase",
+                            "plan": plan.plan_id,
+                            "operand": operand.operand_id,
+                            "role": role,
+                            "target_regions": tuple(sorted(operand.target_region_ids)),
+                            "region": solid_owner[solid_index],
+                            "source": source_id,
+                            "target": target_face_id,
+                            "axis": axis,
+                            "source_carrier_sign": 1 if source_axis > 0 else -1,
+                            "target_carrier_sign": 1 if target_axis > 0 else -1,
+                            "source_model_orientation": source_sign,
+                            "target_model_orientation": target_sign,
+                            "source_incidence": source_orientation,
+                            "target_incidence": target_shell,
+                            "target_occurrence_orientation": target_occurrence_orientation,
+                            "source_outward": source_outward,
+                            "target_outward": target_outward,
+                            "adjacent_atoms": tuple(adjacent_atoms),
+                            "interface_neighbors": tuple(
+                                sorted(set(interface_neighbors))
+                            ),
+                            "transform": transform,
+                        }
+                    )
+                    face_rebases[(source_id, target_face_id)] = (
+                        transform,
+                        evidence,
+                    )
+                for edge in model.topology.face_edges[face_index]:
+                    if any(
+                        _point_in_face(start, source_key)
+                        and _point_in_face(end, source_key)
+                        for start, end in layout.edge_segments[edge]
+                    ):
+                        correspondence_pairs.add(
+                            (
+                                source_id,
+                                _entity_occurrence_id(
+                                    BRepEntityId(
+                                        model.source_id,
+                                        model.source_revision,
+                                        "edge",
+                                        edge,
+                                        occurrence_path,
                                     )
-                                    == fixed
-                                    and _cell_key(
-                                        _replace(neighbor.bounds[0], axis, fixed),
-                                        neighbor.bounds[1],
-                                        axis,
-                                    )
-                                    == cell
-                                    and all(
-                                        a >= b and c <= d
-                                        for a, c, b, d in zip(
-                                            *neighbor.bounds, *source_bounds, strict=True
-                                        )
-                                    )
-                                ]
-                                if neighbors:
-                                    adjacent_atoms.append(atom_index)
-                                    interface_neighbors.extend(neighbors)
-                        if not compatible_side or not adjacent_atoms:
-                            continue
-                        correspondence_pairs.add((source_id, target_face_id))
-                        face_ancestry[(source_id, target_face_id)] = (
-                            canonical_fingerprint(
-                                {
-                                    "kind": "native-box-face-atom-ancestry",
-                                    "plan": plan.plan_id,
-                                    "operand": operand.operand_id,
-                                    "role": role,
-                                    "source": source_id,
-                                    "target": target_face_id,
-                                    "region": solid_owner[solid_index],
-                                    "axis": axis,
-                                    "source_outward": source_outward,
-                                    "target_outward": target_outward,
-                                    "adjacent_atoms": tuple(adjacent_atoms),
-                                    "interface_neighbors": tuple(
-                                        sorted(set(interface_neighbors))
-                                    ),
-                                }
+                                ),
                             )
                         )
-                        if (
-                            source_axis != 0
-                            and target_axis != 0
-                            and all(
-                                source_normal[index] == 0 and target_normal[index] == 0
-                                for index in range(3)
-                                if index != axis
-                            )
-                            and source_axis
-                            * source_sign
-                            * source_orientation
-                            * source_outward
-                            > 0
-                            and compatible_side
-                            and adjacent_atoms
-                            and (role != "region" or target_outward == source_outward)
+                    for vertex in model.geometry.edge_vertices[edge]:
+                        exact_point = model.geometry.vertex_exact_points[vertex]
+                        if exact_point is None or not _point_in_face(
+                            exact_point, source_key
                         ):
-                            target_occurrence_orientation = target_revision.occurrence(
-                                target_face_id
-                            ).orientation
-                            transform = source_orientation * target_occurrence_orientation
-                            evidence = canonical_fingerprint(
-                                {
-                                    "kind": "native-box-face-incidence-rebase",
-                                    "plan": plan.plan_id,
-                                    "operand": operand.operand_id,
-                                    "role": role,
-                                    "target_regions": tuple(
-                                        sorted(operand.target_region_ids)
-                                    ),
-                                    "region": solid_owner[solid_index],
-                                    "source": source_id,
-                                    "target": target_face_id,
-                                    "axis": axis,
-                                    "source_carrier_sign": 1 if source_axis > 0 else -1,
-                                    "target_carrier_sign": 1 if target_axis > 0 else -1,
-                                    "source_model_orientation": source_sign,
-                                    "target_model_orientation": target_sign,
-                                    "source_incidence": source_orientation,
-                                    "target_incidence": target_shell,
-                                    "target_occurrence_orientation": target_occurrence_orientation,
-                                    "source_outward": source_outward,
-                                    "target_outward": target_outward,
-                                    "adjacent_atoms": tuple(adjacent_atoms),
-                                    "interface_neighbors": tuple(
-                                        sorted(set(interface_neighbors))
-                                    ),
-                                    "transform": transform,
-                                }
+                            continue
+                        correspondence_pairs.add(
+                            (
+                                source_id,
+                                _entity_occurrence_id(
+                                    BRepEntityId(
+                                        model.source_id,
+                                        model.source_revision,
+                                        "vertex",
+                                        vertex,
+                                        occurrence_path,
+                                    )
+                                ),
                             )
-                            face_rebases[(source_id, target_face_id)] = (
-                                transform,
-                                evidence,
-                            )
-                    for edge in model.topology.face_edges[face_index]:
-                        if any(
-                            _point_in_face(start, source_key)
-                            and _point_in_face(end, source_key)
-                            for start, end in layout.edge_segments[edge]
-                        ):
-                            correspondence_pairs.add(
-                                (
-                                    source_id,
-                                    _entity_occurrence_id(
-                                        BRepEntityId(
-                                            model.source_id,
-                                            model.source_revision,
-                                            "edge",
-                                            edge,
-                                            occurrence_path,
-                                        )
-                                    ),
-                                )
-                            )
-                        for vertex in model.geometry.edge_vertices[edge]:
-                            exact_point = model.geometry.vertex_exact_points[vertex]
-                            if exact_point is None or not _point_in_face(
-                                exact_point, source_key
-                            ):
-                                continue
-                            correspondence_pairs.add(
-                                (
-                                    source_id,
-                                    _entity_occurrence_id(
-                                        BRepEntityId(
-                                            model.source_id,
-                                            model.source_revision,
-                                            "vertex",
-                                            vertex,
-                                            occurrence_path,
-                                        )
-                                    ),
-                                )
-                            )
+                        )
+
+
+def _match_box_edge_and_vertex_ancestry(
+    model: BRepModel,
+    layout: _PartitionLayout,
+    sources: _BoxSourceEntities,
+    correspondence_pairs: set[tuple[str, str]],
+    /,
+) -> None:
+    from ._partition import _entity_occurrence_id
+
     for occurrence in model.geometry.iter_occurrences():
         for edge in {
             edge
@@ -1499,7 +1464,7 @@ def partition_native_boxes(
                     occurrence.path,
                 )
             )
-            for source_id, first, last in source_edges:
+            for source_id, first, last in sources.edges:
                 if any(
                     all(
                         min(first[axis], last[axis])
@@ -1527,9 +1492,264 @@ def partition_native_boxes(
                     occurrence.path,
                 )
             )
-            for source_id, source_point in source_vertices:
+            for source_id, source_point in sources.vertices:
                 if point == source_point:
                     correspondence_pairs.add((source_id, target_id))
+
+
+def _build_box_operand_graphs(
+    plan: BRepPartitionPlan,
+    source_revision: CADRevision,
+    source_occurrence_ids: dict[tuple[str, str], str],
+    /,
+) -> tuple[tuple[str, AssociationGraph], ...]:
+    from ._partition import (
+        _entity_occurrence_id,
+        _operand_selection,
+        BRepPartitionHistoryError,
+        cad_revision_from_brep_model,
+    )
+
+    operand_graphs: list[tuple[str, AssociationGraph]] = []
+    for operand in sorted(plan.operands, key=lambda value: value.operand_id):
+        local = cad_revision_from_brep_model(operand.model)
+        geometry = operand.model.geometry
+        occurrence = next(geometry.iter_occurrences())
+        solid_id = _operand_selection(operand).selectors[0].occurrence_id
+        composite_solid = source_occurrence_ids[(operand.operand_id, solid_id)]
+        face_orientations = {
+            _entity_occurrence_id(
+                BRepEntityId(
+                    operand.model.source_id,
+                    operand.model.source_revision,
+                    "face",
+                    face,
+                    occurrence.path,
+                )
+            ): orientation
+            for face, orientation in zip(
+                geometry.topology.solid_faces[occurrence.solid_index],
+                geometry.topology.solid_face_orientations[occurrence.solid_index],
+                strict=True,
+            )
+        }
+        member_ids = {
+            _entity_occurrence_id(
+                BRepEntityId(
+                    operand.model.source_id,
+                    operand.model.source_revision,
+                    kind,
+                    index,
+                    occurrence.path,
+                )
+            )
+            for kind, indices in (
+                ("face", geometry.topology.solid_faces[occurrence.solid_index]),
+                (
+                    "edge",
+                    {
+                        edge
+                        for face in geometry.topology.solid_faces[occurrence.solid_index]
+                        for edge in geometry.topology.face_edges[face]
+                    },
+                ),
+                (
+                    "vertex",
+                    {
+                        vertex
+                        for face in geometry.topology.solid_faces[occurrence.solid_index]
+                        for edge in geometry.topology.face_edges[face]
+                        for vertex in geometry.edge_vertices[edge]
+                    },
+                ),
+            )
+            for index in indices
+        }
+        bindings: list[OccurrenceCorrespondence] = []
+        for item in local.occurrences:
+            target_id = source_occurrence_ids.get(
+                (operand.operand_id, item.occurrence_id)
+            )
+            if target_id is None:
+                raise BRepPartitionHistoryError(
+                    "Box operand occurrence has no composite binding."
+                )
+            target_item = source_revision.occurrence(target_id)
+            if item.kind in ("face", "edge", "vertex"):
+                if item.occurrence_id not in member_ids:
+                    raise BRepPartitionHistoryError(
+                        "Box operand occurrence is not a solid member."
+                    )
+                expected_path = (
+                    *(
+                        source_occurrence_ids[(operand.operand_id, part)]
+                        for part in item.path[:-1]
+                    ),
+                    composite_solid,
+                    target_id,
+                )
+                expected_orientation = face_orientations.get(item.occurrence_id, 1)
+            else:
+                expected_path = tuple(
+                    source_occurrence_ids[(operand.operand_id, part)]
+                    for part in item.path
+                )
+                expected_orientation = item.orientation
+            if (
+                target_item.entity_id != item.entity_id
+                or target_item.kind != item.kind
+                or target_item.path != expected_path
+                or target_item.orientation != expected_orientation
+            ):
+                raise BRepPartitionHistoryError(
+                    "Box operand incidence binding is inconsistent."
+                )
+            evidence = canonical_fingerprint(
+                {
+                    "kind": "native-box-operand-incidence",
+                    "operand": operand.operand_id,
+                    "role": operand.role.value,
+                    "target_regions": tuple(sorted(operand.target_region_ids)),
+                    "solid": solid_id,
+                    "source": item.occurrence_id,
+                    "source_path": item.path,
+                    "source_orientation": item.orientation,
+                    "target": target_id,
+                    "target_path": target_item.path,
+                    "target_orientation": target_item.orientation,
+                }
+            )
+            bindings.append(
+                OccurrenceCorrespondence(
+                    item.occurrence_id,
+                    target_id,
+                    evidence,
+                    item.orientation * target_item.orientation,
+                )
+            )
+        binding_certificate = canonical_fingerprint(
+            {
+                "kind": "native-box-partition-operand-binding",
+                "plan": plan.plan_id,
+                "operand": operand.operand_id,
+                "source": local.revision_id,
+                "target": source_revision.revision_id,
+                "evidence": tuple(sorted(edge.evidence_id for edge in bindings)),
+            }
+        )
+        binding_transaction = OccurrenceCorrespondenceTransaction(
+            binding_certificate,
+            local.revision_id,
+            source_revision.revision_id,
+            tuple(bindings),
+            frozenset(),
+            frozenset(item.occurrence_id for item in source_revision.occurrences)
+            - frozenset(edge.target_occurrence_id for edge in bindings),
+            AssociationCoverageEvidence(
+                True, True, binding_certificate, "native-axis-box-operand-incidence"
+            ),
+        )
+        operand_graphs.append(
+            (
+                operand.operand_id,
+                AssociationGraph(local, source_revision, binding_transaction),
+            )
+        )
+    return tuple(operand_graphs)
+
+
+def partition_native_boxes(
+    plan: BRepPartitionPlan,
+    /,
+    *,
+    tessellation: BRepTessellationPolicy | None = None,
+) -> BRepPartitionResult:
+    """Partition exact native ``brep_box`` operands without external CAD engines."""
+    from ._partition import (
+        _entity_occurrence_id,
+        BRepPartitionPatch,
+        BRepPartitionRegion,
+        BRepPartitionReport,
+        BRepPartitionResult,
+        cad_revision_from_brep_model,
+    )
+
+    atoms, operand_boxes = _arrangement(plan)
+    model, layout = _build_model(atoms, plan, tessellation)
+    source_revision, source_occurrence_ids = _composite_revision(plan, plan.operands)
+    target_revision = cad_revision_from_brep_model(model)
+    rank = {name: index for index, name in enumerate(plan.policy.region_precedence)}
+    solid_owner = layout.solid_owners
+    sources = _collect_box_source_entities(plan, source_occurrence_ids)
+    target_solid_occurrences: dict[int, tuple[str, tuple[str, ...]]] = {}
+    target_face_occurrences: dict[tuple[int, int], str] = {}
+    for occurrence in model.geometry.iter_occurrences():
+        solid = occurrence.solid_index
+        path = occurrence.path
+        target_solid_occurrences[solid] = (
+            _entity_occurrence_id(
+                BRepEntityId(model.source_id, model.source_revision, "solid", solid, path)
+            ),
+            path,
+        )
+        for face in model.topology.solid_faces[solid]:
+            target_face_occurrences[(solid, face)] = _entity_occurrence_id(
+                BRepEntityId(model.source_id, model.source_revision, "face", face, path)
+            )
+
+    correspondence_pairs: set[tuple[str, str]] = set()
+    face_rebases: dict[tuple[str, str], tuple[int, str]] = {}
+    face_ancestry: dict[tuple[str, str], str] = {}
+    for solid_index, atom_indices in enumerate(layout.solid_atoms):
+        target_solid_id, occurrence_path = target_solid_occurrences[solid_index]
+        target_assemblies = _assembly_chain(target_revision, target_solid_id)
+        for operand_id, (lower, upper) in operand_boxes.items():
+            # A region solid descends from every operand containing one of its atoms.
+            if any(
+                all(
+                    a >= b and c <= d
+                    for a, c, b, d in zip(
+                        atoms[index].bounds[0],
+                        atoms[index].bounds[1],
+                        lower,
+                        upper,
+                        strict=True,
+                    )
+                )
+                for index in atom_indices
+            ):
+                source_id = sources.occurrence_by_operand[operand_id][0]
+                correspondence_pairs.add((source_id, target_solid_id))
+                source_assemblies = _assembly_chain(source_revision, source_id)
+                if source_assemblies and not target_assemblies:
+                    raise RuntimeError(
+                        "Native box partition cells must retain their source assembly occurrence."
+                    )
+                for depth, source_assembly in enumerate(source_assemblies):
+                    correspondence_pairs.add(
+                        (
+                            source_assembly,
+                            target_assemblies[min(depth, len(target_assemblies) - 1)],
+                        )
+                    )
+        _match_box_face_ancestry(
+            plan,
+            model,
+            atoms,
+            layout,
+            operand_boxes,
+            source_revision,
+            target_revision,
+            sources,
+            solid_index,
+            atom_indices,
+            occurrence_path,
+            target_face_occurrences,
+            correspondence_pairs,
+            face_rebases,
+            face_ancestry,
+        )
+    _match_box_edge_and_vertex_ancestry(model, layout, sources, correspondence_pairs)
     certificate_id = canonical_fingerprint(
         {
             "kind": "native-axis-box-partition-history",
@@ -1630,151 +1850,9 @@ def partition_native_boxes(
             for value in target_revision.occurrences
         ),
     )
-    operand_graphs = []
-    for operand in sorted(plan.operands, key=lambda value: value.operand_id):
-        local = cad_revision_from_brep_model(operand.model)
-        geometry = operand.model.geometry
-        occurrence = next(geometry.iter_occurrences())
-        solid_id = _operand_selection(operand).selectors[0].occurrence_id
-        composite_solid = source_occurrence_ids[(operand.operand_id, solid_id)]
-        face_orientations = {
-            _entity_occurrence_id(
-                BRepEntityId(
-                    operand.model.source_id,
-                    operand.model.source_revision,
-                    "face",
-                    face,
-                    occurrence.path,
-                )
-            ): orientation
-            for face, orientation in zip(
-                geometry.topology.solid_faces[occurrence.solid_index],
-                geometry.topology.solid_face_orientations[occurrence.solid_index],
-                strict=True,
-            )
-        }
-        member_ids = {
-            _entity_occurrence_id(
-                BRepEntityId(
-                    operand.model.source_id,
-                    operand.model.source_revision,
-                    kind,
-                    index,
-                    occurrence.path,
-                )
-            )
-            for kind, indices in (
-                ("face", geometry.topology.solid_faces[occurrence.solid_index]),
-                (
-                    "edge",
-                    {
-                        edge
-                        for face in geometry.topology.solid_faces[occurrence.solid_index]
-                        for edge in geometry.topology.face_edges[face]
-                    },
-                ),
-                (
-                    "vertex",
-                    {
-                        vertex
-                        for face in geometry.topology.solid_faces[occurrence.solid_index]
-                        for edge in geometry.topology.face_edges[face]
-                        for vertex in geometry.edge_vertices[edge]
-                    },
-                ),
-            )
-            for index in indices
-        }
-        bindings = []
-        for item in local.occurrences:
-            target_id = source_occurrence_ids.get(
-                (operand.operand_id, item.occurrence_id)
-            )
-            if target_id is None:
-                raise BRepPartitionHistoryError(
-                    "Box operand occurrence has no composite binding."
-                )
-            target_item = source_revision.occurrence(target_id)
-            if item.kind in ("face", "edge", "vertex"):
-                if item.occurrence_id not in member_ids:
-                    raise BRepPartitionHistoryError(
-                        "Box operand occurrence is not a solid member."
-                    )
-                expected_path = (
-                    *(
-                        source_occurrence_ids[(operand.operand_id, part)]
-                        for part in item.path[:-1]
-                    ),
-                    composite_solid,
-                    target_id,
-                )
-                expected_orientation = face_orientations.get(item.occurrence_id, 1)
-            else:
-                expected_path = tuple(
-                    source_occurrence_ids[(operand.operand_id, part)]
-                    for part in item.path
-                )
-                expected_orientation = item.orientation
-            if (
-                target_item.entity_id != item.entity_id
-                or target_item.kind != item.kind
-                or target_item.path != expected_path
-                or target_item.orientation != expected_orientation
-            ):
-                raise BRepPartitionHistoryError(
-                    "Box operand incidence binding is inconsistent."
-                )
-            evidence = canonical_fingerprint(
-                {
-                    "kind": "native-box-operand-incidence",
-                    "operand": operand.operand_id,
-                    "role": operand.role.value,
-                    "target_regions": tuple(sorted(operand.target_region_ids)),
-                    "solid": solid_id,
-                    "source": item.occurrence_id,
-                    "source_path": item.path,
-                    "source_orientation": item.orientation,
-                    "target": target_id,
-                    "target_path": target_item.path,
-                    "target_orientation": target_item.orientation,
-                }
-            )
-            bindings.append(
-                OccurrenceCorrespondence(
-                    item.occurrence_id,
-                    target_id,
-                    evidence,
-                    item.orientation * target_item.orientation,
-                )
-            )
-        binding_certificate = canonical_fingerprint(
-            {
-                "kind": "native-box-partition-operand-binding",
-                "plan": plan.plan_id,
-                "operand": operand.operand_id,
-                "source": local.revision_id,
-                "target": source_revision.revision_id,
-                "evidence": tuple(sorted(edge.evidence_id for edge in bindings)),
-            }
-        )
-        binding_transaction = OccurrenceCorrespondenceTransaction(
-            binding_certificate,
-            local.revision_id,
-            source_revision.revision_id,
-            tuple(bindings),
-            frozenset(),
-            frozenset(item.occurrence_id for item in source_revision.occurrences)
-            - frozenset(edge.target_occurrence_id for edge in bindings),
-            AssociationCoverageEvidence(
-                True, True, binding_certificate, "native-axis-box-operand-incidence"
-            ),
-        )
-        operand_graphs.append(
-            (
-                operand.operand_id,
-                AssociationGraph(local, source_revision, binding_transaction),
-            )
-        )
+    operand_graphs = _build_box_operand_graphs(
+        plan, source_revision, source_occurrence_ids
+    )
     return BRepPartitionResult(
         model,
         target_revision,
@@ -1783,7 +1861,7 @@ def partition_native_boxes(
         patches,
         report,
         plan,
-        operand_association_graphs=tuple(operand_graphs),
+        operand_association_graphs=operand_graphs,
         tessellation_policy=tessellation,
     )
 

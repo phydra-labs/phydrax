@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import cache, lru_cache
 from math import prod
-from typing import Any, NamedTuple
+from typing import Any, final, NamedTuple
 
 import equinox as eqx
 import jax
@@ -70,6 +70,7 @@ from ._metric import interpolate_mesh_metric, MeshMetricField
 from ._scope import MeshingEntityKind
 
 
+@final
 class CellQualityEvaluation(StrictModule):
     """Per-cell quality in mesh block order.
 
@@ -231,6 +232,7 @@ def _triangle_minimum_sine_violations(
     return result
 
 
+@final
 class CellQualityReport(StrictModule, NonTrainableState):
     """Sampled quality diagnostics with exact threshold decisions.
 
@@ -2544,6 +2546,15 @@ def _padded_sum(values: _Enclosure, owners: np.ndarray, count: int, /) -> _Enclo
     return total
 
 
+def _owner_csr(owners: np.ndarray, total: int, /) -> tuple[np.ndarray, np.ndarray]:
+    order = np.argsort(owners, kind="stable")
+    counts = np.bincount(owners, minlength=total)
+    offsets = np.empty((total + 1,), dtype=np.intp)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    return order, offsets
+
+
 def _polyhedral_gate_failures(
     tables: PolyhedralStarTables,
     cells: np.ndarray,
@@ -2653,34 +2664,51 @@ def _polyhedral_gate_failures(
         )
 
     ratio = Fraction(thresholds.mean_ratio)
-    for row in np.flatnonzero(undecided):
-        exact_center = exact_mean(vertex_rows[vertex_owner == row])
-        volume_total = Fraction(0)
-        ratio_fail = False
-        lengths_exact = []
-        for star in np.flatnonzero(local == row):
-            first_exact = tuple(Fraction(float(value)) for value in first[star])
-            second_exact = tuple(Fraction(float(value)) for value in second[star])
-            star_volume, star_orientation, star_margin = star_margins(
-                Fraction(0),
-                exact_center,
-                exact_mean(corner_rows[corner_owner == star_face[star]]),
-                first_exact,
-                second_exact,
-                ratio,
+    undecided_rows = np.flatnonzero(undecided)
+    if undecided_rows.size:
+        vertex_order, vertex_offsets = _owner_csr(vertex_owner, count)
+        star_order, star_offsets = _owner_csr(local, count)
+        corner_order, corner_offsets = _owner_csr(corner_owner, faces.size)
+        exact_face_centers: dict[int, tuple[Fraction, ...]] = {}
+        for row in undecided_rows.tolist():
+            exact_center = exact_mean(
+                vertex_rows[vertex_order[vertex_offsets[row] : vertex_offsets[row + 1]]]
             )
-            volume_total += star_volume
-            if ratio_active:
-                ratio_fail = ratio_fail or star_orientation <= 0 or star_margin > 0
-            edge_exact = _difference(second_exact, first_exact)
-            lengths_exact.append(_dot(edge_exact, edge_exact))
-        if thresholds.measure is not None:
-            measure_failures[row] = volume_total <= 6 * Fraction(thresholds.measure)
-        ratio_failures[row] = ratio_fail
-        if aspect_active:
-            aspect_failures[row] = max(lengths_exact) > Fraction(
-                thresholds.aspect_ratio
-            ) ** 2 * min(lengths_exact)
+            volume_total = Fraction(0)
+            ratio_fail = False
+            lengths_exact = []
+            for star in star_order[star_offsets[row] : star_offsets[row + 1]].tolist():
+                first_exact = tuple(Fraction(float(value)) for value in first[star])
+                second_exact = tuple(Fraction(float(value)) for value in second[star])
+                face = int(star_face[star])
+                face_center_exact = exact_face_centers.get(face)
+                if face_center_exact is None:
+                    face_center_exact = exact_mean(
+                        corner_rows[
+                            corner_order[corner_offsets[face] : corner_offsets[face + 1]]
+                        ]
+                    )
+                    exact_face_centers[face] = face_center_exact
+                star_volume, star_orientation, star_margin = star_margins(
+                    Fraction(0),
+                    exact_center,
+                    face_center_exact,
+                    first_exact,
+                    second_exact,
+                    ratio,
+                )
+                volume_total += star_volume
+                if ratio_active:
+                    ratio_fail = ratio_fail or star_orientation <= 0 or star_margin > 0
+                edge_exact = _difference(second_exact, first_exact)
+                lengths_exact.append(_dot(edge_exact, edge_exact))
+            if thresholds.measure is not None:
+                measure_failures[row] = volume_total <= 6 * Fraction(thresholds.measure)
+            ratio_failures[row] = ratio_fail
+            if aspect_active:
+                aspect_failures[row] = max(lengths_exact) > Fraction(
+                    thresholds.aspect_ratio
+                ) ** 2 * min(lengths_exact)
     return measure_failures, ratio_failures, aspect_failures
 
 
@@ -2871,6 +2899,7 @@ def _summarized_cell_quality(
 # Straight sweep layers -------------------------------------------------------------
 
 
+@final
 class SweptLayerQualityEvaluation(StrictModule, NonTrainableState):
     """Measured straight-sweep quality for one exact layer schedule."""
 
@@ -2976,6 +3005,7 @@ def evaluate_swept_layer_quality(
 # Finite-volume face quality ------------------------------------------------------
 
 
+@final
 class FiniteVolumeQualityEvaluation(StrictModule, NonTrainableState):
     """Interior-face skewness and non-orthogonality of a full-dimensional mesh.
 

@@ -174,6 +174,22 @@ def _evaluate(
     return low, high
 
 
+def _has_native_curve_derivative(curve: AbstractCurve, /) -> bool:
+    return type(
+        curve
+    ).derivative_bounds is not AbstractCurve.derivative_bounds or isinstance(
+        curve, SurfaceIsoparametricCurve
+    )
+
+
+def _has_native_curve_box(curve: AbstractCurve, /) -> bool:
+    return type(curve).bounding_box is not AbstractCurve.bounding_box
+
+
+def _has_native_surface_jacobian(surface: AbstractSurfacePatch, /) -> bool:
+    return type(surface).derivative_bounds is not AbstractSurfacePatch.derivative_bounds
+
+
 def _curve_derivative_bounds(
     curve: AbstractCurve,
     prepared: PreparedIntervalFunction | None,
@@ -187,7 +203,6 @@ def _curve_derivative_bounds(
         except (
             IntervalExtensionError,
             NotImplementedError,
-            TypeError,
             ValueError,
             FloatingPointError,
         ):
@@ -214,7 +229,10 @@ def _curve_derivative_bounds(
         derivatives = _surface_jacobian_bounds(curve.surface, None, lower, upper)
         if derivatives is not None and derivatives[0].shape == (3, 2):
             return derivatives[0][:, free_axis], derivatives[1][:, free_axis]
-    return _evaluate(prepared, np.asarray((first,)), np.asarray((last,)))
+    plan = (
+        prepared if prepared is not None else _prepare(_curve_tangent_function(curve), 1)
+    )
+    return _evaluate(plan, np.asarray((first,)), np.asarray((last,)))
 
 
 def _surface_jacobian_bounds(
@@ -244,7 +262,6 @@ def _surface_jacobian_bounds(
         except (
             IntervalExtensionError,
             NotImplementedError,
-            TypeError,
             ValueError,
             FloatingPointError,
         ):
@@ -262,7 +279,8 @@ def _surface_jacobian_bounds(
                 and not np.any(low_ > high_)
             ):
                 return low_, high_
-    return _evaluate(prepared, lower, upper)
+    plan = prepared if prepared is not None else _prepare(jax.jacfwd(surface.evaluate), 2)
+    return _evaluate(plan, lower, upper)
 
 
 def _source_curve_box(
@@ -278,19 +296,20 @@ def _source_curve_box(
         except (
             IntervalExtensionError,
             NotImplementedError,
-            TypeError,
             ValueError,
             FloatingPointError,
         ):
+            pass
+        else:
+            if (
+                box.shape == (2, curve.ambient_dimension)
+                and np.all(np.isfinite(box))
+                and not np.any(box[1] < box[0])
+            ):
+                return box[0], box[1]
             return None
-        if (
-            box.shape != (2, curve.ambient_dimension)
-            or not np.all(np.isfinite(box))
-            or np.any(box[1] < box[0])
-        ):
-            return None
-        return box[0], box[1]
-    return _evaluate(prepared, np.asarray((first,)), np.asarray((last,)))
+    plan = prepared if prepared is not None else _prepare(_curve_point_function(curve), 1)
+    return _evaluate(plan, np.asarray((first,)), np.asarray((last,)))
 
 
 def _normal(
@@ -837,7 +856,17 @@ def _edge_classification(
             )
             regular = (
                 shell_directions[0] == -shell_directions[1]
-                and all(plan is not None for plan in (*pair_pcurves, *pair_surfaces))
+                and all(
+                    (
+                        pair_pcurves[index] is not None
+                        or _has_native_curve_box(pair_pcurve_sources[index])
+                    )
+                    and (
+                        pair_surfaces[index] is not None
+                        or _has_native_surface_jacobian(pair_surface_sources[index])
+                    )
+                    for index in range(2)
+                )
                 and all(
                     _coedge_source_lift(model, geometry, coedges[index], face_pair[index])
                     and _coedge_path_c1(
@@ -980,13 +1009,22 @@ def brep_edge_classification(
     orientations = _material_orientations(model)
     owners = _coedge_face_owners(geometry)
     patch_plans = tuple(
-        _prepare(jax.jacfwd(patch.evaluate), 2) for patch in model.patches
+        None
+        if _has_native_surface_jacobian(patch)
+        else _prepare(jax.jacfwd(patch.evaluate), 2)
+        for patch in model.patches
     )
     pcurve_plans = tuple(
-        _prepare(_curve_point_function(pcurve), 1) for pcurve in geometry.pcurves
+        None
+        if _has_native_curve_box(pcurve)
+        else _prepare(_curve_point_function(pcurve), 1)
+        for pcurve in geometry.pcurves
     )
     curve_plans = tuple(
-        _prepare(_curve_tangent_function(curve), 1) for curve in geometry.curves
+        None
+        if _has_native_curve_derivative(curve)
+        else _prepare(_curve_tangent_function(curve), 1)
+        for curve in geometry.curves
     )
     uses: list[list[int]] = [[] for _ in geometry.edge_curves]
     for coedge, edge in enumerate(geometry.coedge_edges):

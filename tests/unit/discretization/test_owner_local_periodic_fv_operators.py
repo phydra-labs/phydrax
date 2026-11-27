@@ -843,7 +843,7 @@ _OBSTACLE_RATE = 2.0
 
 
 def _rotating_obstacle(time: Any, vertices: Any, args: Any) -> Any:
-    """The obstacle rotates rigidly about its centre; outer walls stay fixed.
+    """The obstacle rotates rigidly about its center; outer walls stay fixed.
 
     Vertex trajectories are circular, so cell volumes are not polynomial in
     time: stage volumes match the coordinates only through swept volumes.

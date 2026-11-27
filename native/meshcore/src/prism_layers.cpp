@@ -49,12 +49,17 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <numeric>
+#include <thread>
 #include <utility>
 #include <vector>
 
-#include "intersections.hpp"
-#include "phydrax_meshcore.h"
+#include "brep_session.hpp"
 #include "expansion.hpp"
+#include "floating_point_mode.hpp"
+#include "intersections.hpp"
+#include "parallel.hpp"
+#include "phydrax_meshcore.h"
 #include "predicates.hpp"
 
 namespace phx::mc::prism_layers {
@@ -66,6 +71,14 @@ using Clock = std::chrono::steady_clock;
 constexpr double kThinning = 0.8;
 constexpr double kRelaxationTolerance = 1e-4;  // of the total height
 constexpr double kDecayFactor = 4.0;           // decay length / largest ridge offset
+constexpr std::size_t kVertexChunk = 128;
+constexpr std::size_t kPrismChunk = 128;
+constexpr std::size_t kCrossingChunk = 64;
+
+uint32_t resolve_parallelism() noexcept {
+  const unsigned int hw = std::thread::hardware_concurrency();
+  return hw > 1u ? static_cast<uint32_t>(hw) : 1u;
+}
 
 inline Vec sub(const double* a, const double* b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
 inline Vec sub(const Vec& a, const Vec& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
@@ -126,7 +139,7 @@ double corrected_height(double depth, double kappa, double offset) {
 
 // Solves the symmetric positive definite k x k system in place (Cholesky);
 // false when a pivot is not positive relative to the diagonal scale.
-bool cholesky_solve(std::vector<double>& m, std::vector<double>& rhs, int k) {
+bool cholesky_solve(double* m, double* rhs, int k) {
   double scale = 0.0;
   for (int i = 0; i < k; ++i) scale = std::max(scale, m[i * k + i]);
   if (!(scale > 0.0)) return false;
@@ -261,13 +274,14 @@ struct Sector {
   int64_t begin, end;
 };
 
-void vertex_sectors(const Wall& w, int64_t v, std::vector<Sector>& sectors) {
+void vertex_sectors(const Wall& w, int64_t v, std::vector<Sector>& sectors,
+                    std::vector<int64_t>& cuts) {
   sectors.clear();
+  cuts.clear();
   const int64_t b = w.fan_offsets[static_cast<size_t>(v)];
   const int64_t size = w.fan_offsets[static_cast<size_t>(v) + 1] - b;
   // Fan position j is crossed into from j - 1 across the incoming edge of
   // its face, which is the outgoing half-edge of position j - 1.
-  std::vector<int64_t> cuts;
   for (int64_t j = 0; j < size; ++j) {
     const int64_t h = w.fan[static_cast<size_t>(b + j)];
     if (w.feature[static_cast<size_t>(h)]) cuts.push_back(j + 1);  // cut before position j + 1
@@ -361,7 +375,10 @@ Jet fit_jet(const Wall& w, int64_t v, const Sector& sector, std::vector<int32_t>
   }
   if (used < 2 || !(reach > 0.0)) return jet;
   reach /= used;
-  std::vector<double> m5(25, 0.0), r5(5, 0.0), m2(4, 0.0), r2(2, 0.0);
+  double m5[25] = {};
+  double r5[5] = {};
+  double m2[4] = {};
+  double r2[2] = {};
   for (const int32_t q : scratch) {
     if (q == v) continue;
     const Vec d = mul(sub(w.x + 3 * q, p), 1.0 / reach);
@@ -411,7 +428,7 @@ bool medial(const std::vector<Jet>& jets, const std::vector<double>& heights, Ve
     for (int j = 0; j < k; ++j) m[static_cast<size_t>(i * k + j)] = dot(jets[i].g, jets[j].g);
     m[static_cast<size_t>(i * k + i)] += 1e-12;
   }
-  if (!cholesky_solve(m, r, k)) return false;
+  if (!cholesky_solve(m.data(), r.data(), k)) return false;
   w = {0.0, 0.0, 0.0};
   for (int i = 0; i < k; ++i) w = add(w, mul(jets[i].g, r[static_cast<size_t>(i)]));
   return std::isfinite(w[0]) && std::isfinite(w[1]) && std::isfinite(w[2]);
@@ -466,27 +483,6 @@ int mixed_control_sign(const double* const q[6], int i) {
   return total.sign();
 }
 
-struct Grid {
-  static constexpr int64_t kMaxCoord = (int64_t{1} << 21) - 1;
-  double lo[3] = {0, 0, 0};
-  double cell = 1.0;
-  int64_t coord(double x, int a) const {
-    if (!(cell > 0.0) || !std::isfinite(cell)) return 0;
-    const double q = std::floor((x - lo[a]) / cell);
-    if (!std::isfinite(q) || q <= 0.0) return 0;
-    if (q >= static_cast<double>(kMaxCoord)) return kMaxCoord;
-    return static_cast<int64_t>(q);
-  }
-  static uint64_t pack(int64_t i, int64_t j, int64_t k) {
-    return (static_cast<uint64_t>(i & kMaxCoord) << 42) |
-           (static_cast<uint64_t>(j & kMaxCoord) << 21) |
-           static_cast<uint64_t>(k & kMaxCoord);
-  }
-  uint64_t key(const double* x) const {
-    return pack(coord(x[0], 0), coord(x[1], 1), coord(x[2], 2));
-  }
-};
-
 }  // namespace
 
 int32_t grow(const Input& in, const Output& out) {
@@ -513,21 +509,36 @@ int32_t grow(const Input& in, const Output& out) {
 
   // Jets and directions.
   Clock::time_point stage = Clock::now();
+  const uint32_t workers = resolve_parallelism();
   std::vector<Jet> smooth_jet(static_cast<size_t>(n));
   std::vector<Vec> disp(static_cast<size_t>(n));
   std::vector<uint8_t> kind(static_cast<size_t>(n), 0);
   std::vector<std::vector<Jet>> sector_jets(static_cast<size_t>(n));
-  std::vector<Sector> sectors;
-  std::vector<int32_t> scratch;
-  for (int64_t v = 0; v < n; ++v) {
-    vertex_sectors(w, v, sectors);
-    if (sectors.size() == 1) {
-      smooth_jet[static_cast<size_t>(v)] = fit_jet(w, v, sectors[0], scratch);
-      continue;
-    }
-    kind[static_cast<size_t>(v)] = sectors.size() == 2 ? 1 : 2;
-    auto& jets = sector_jets[static_cast<size_t>(v)];
-    for (const Sector& s : sectors) jets.push_back(fit_jet(w, v, s, scratch));
+  {
+    const int32_t pf_status = parallel_for(
+        static_cast<std::size_t>(n), ParallelRequest{kVertexChunk, workers},
+        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+          const GradualNearestScope fp_scope;
+          if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+          std::vector<Sector> sectors;
+          std::vector<int64_t> cuts;
+          std::vector<int32_t> scratch;
+          for (std::size_t v = begin; v < end; ++v) {
+            vertex_sectors(w, static_cast<int64_t>(v), sectors, cuts);
+            if (sectors.size() == 1) {
+              smooth_jet[v] = fit_jet(w, static_cast<int64_t>(v), sectors[0], scratch);
+              continue;
+            }
+            kind[v] = sectors.size() == 2 ? 1 : 2;
+            auto& jets = sector_jets[v];
+            jets.reserve(sectors.size());
+            for (const Sector& s : sectors) {
+              jets.push_back(fit_jet(w, static_cast<int64_t>(v), s, scratch));
+            }
+          }
+          return PHX_MC_OK;
+        });
+    if (pf_status != PHX_MC_OK) return pf_status;
   }
   stats[1] = seconds(stage);
   stage = Clock::now();
@@ -669,7 +680,14 @@ int32_t grow(const Input& in, const Output& out) {
       for (int a = 0; a < 3; ++a) q[a] = p[a] + t * disp[static_cast<size_t>(v)][a];
     }
   };
-  for (int64_t v = 0; v < n; ++v) place(v);
+  {
+    const int32_t pf_status = parallel_for(
+        static_cast<std::size_t>(n), ParallelRequest{kVertexChunk, workers},
+        [&](std::size_t begin, std::size_t end, ChunkContext&) {
+          for (std::size_t v = begin; v < end; ++v) place(static_cast<int64_t>(v));
+        });
+    if (pf_status != PHX_MC_OK) return pf_status;
+  }
   for (int32_t k = 0; k < layers; ++k) {
     for (int64_t t = 0; t < m; ++t) {
       int32_t* row = out.prisms + 6 * (k * m + t);
@@ -699,39 +717,125 @@ int32_t grow(const Input& in, const Output& out) {
     }
   };
   std::vector<uint8_t> marked(static_cast<size_t>(n), 0);
+  std::vector<int32_t> marked_cols;
+  auto mark_vertex = [&](int32_t v) {
+    const size_t idx = static_cast<size_t>(v);
+    if (!marked[idx]) {
+      marked[idx] = 1;
+      marked_cols.push_back(v);
+    }
+  };
   int64_t rounds = 0;
-  // Thins the marked columns; false when every marked column is at the minimum.
-  auto thin = [&]() {
-    bool any = false;
-    for (int64_t v = 0; v < n; ++v) {
-      if (!marked[static_cast<size_t>(v)]) continue;
-      marked[static_cast<size_t>(v)] = 0;
-      double& s = scale[static_cast<size_t>(v)];
+  // Thins the marked columns and records those whose scale actually decreased;
+  // false when every marked column is already at the minimum scale.
+  auto thin = [&](std::vector<int64_t>& changed_cols) -> int32_t {
+    changed_cols.clear();
+    for (const int32_t v : marked_cols) {
+      const size_t idx = static_cast<size_t>(v);
+      marked[idx] = 0;
+      double& s = scale[idx];
       if (s <= in.minimum_scale) continue;
       s = std::max(in.minimum_scale, s * kThinning);
-      place(v);
-      any = true;
+      changed_cols.push_back(static_cast<int64_t>(v));
     }
-    return any;
+    marked_cols.clear();
+    if (changed_cols.empty()) return PHX_MC_OK;
+    if (changed_cols.size() > kVertexChunk) {
+      return parallel_for(changed_cols.size(), ParallelRequest{kVertexChunk, workers},
+                          [&](std::size_t begin, std::size_t end, ChunkContext&) {
+                            for (std::size_t i = begin; i < end; ++i) place(changed_cols[i]);
+                          });
+    }
+    for (const int64_t v : changed_cols) place(v);
+    return PHX_MC_OK;
   };
+  std::vector<uint8_t> tri_dirty(static_cast<size_t>(m), 0);
+  auto collect_dirty_tris = [&](const std::vector<int64_t>& changed_cols,
+                                std::vector<int64_t>& out_tris) {
+    out_tris.clear();
+    for (const int64_t v : changed_cols) {
+      const int64_t b = w.fan_offsets[static_cast<size_t>(v)];
+      const int64_t e = w.fan_offsets[static_cast<size_t>(v) + 1];
+      for (int64_t j = b; j < e; ++j) {
+        const int64_t t = w.fan[static_cast<size_t>(j)] / 3;
+        const size_t idx = static_cast<size_t>(t);
+        if (!tri_dirty[idx]) {
+          tri_dirty[idx] = 1;
+          out_tris.push_back(t);
+        }
+      }
+    }
+    std::sort(out_tris.begin(), out_tris.end());
+  };
+
+  // Incremental float validity: each triangle owns its column stack of `layers`
+  // prisms, so only triangles incident to thinned columns are re-evaluated.
+  std::vector<int32_t> tri_float_invalid(static_cast<size_t>(m), 0);
+  std::vector<double> tri_min_ratio(static_cast<size_t>(m),
+                                    std::numeric_limits<double>::infinity());
+  std::vector<uint8_t> in_float_invalid(static_cast<size_t>(m), 0);
+  std::vector<int64_t> active_float_invalid_tris;
+  std::vector<int64_t> dirty_tris(static_cast<size_t>(m));
+  std::iota(dirty_tris.begin(), dirty_tris.end(), int64_t{0});
+  std::vector<int64_t> changed_cols;
+  std::vector<int32_t> new_tri_invalid;
+  std::vector<double> new_tri_min_ratio;
   int64_t float_invalid = 0;
   int64_t detected = 0;  // failures over every construction and certification round
-  double minimum_ratio = std::numeric_limits<double>::infinity();
   while (true) {
-    float_invalid = 0;
-    minimum_ratio = std::numeric_limits<double>::infinity();
-    for (int64_t prism = 0; prism < layers * m; ++prism) {
-      double lowest = 0.0, largest = 0.0, mixed = 0.0;
-      corners(prism, lowest, largest, mixed);
-      minimum_ratio = std::min(minimum_ratio, largest > 0.0 ? lowest / largest : -1.0);
-      if (lowest > 0.0 && mixed > 0.0) continue;
-      ++float_invalid;
-      const int64_t t = prism % m;
-      for (int c = 0; c < 3; ++c) marked[static_cast<size_t>(w.f[3 * t + c])] = 1;
+    const std::size_t dirty_count = dirty_tris.size();
+    new_tri_invalid.assign(dirty_count, 0);
+    new_tri_min_ratio.assign(dirty_count, std::numeric_limits<double>::infinity());
+    const int32_t pf_status = parallel_for(
+        dirty_count, ParallelRequest{kPrismChunk, workers},
+        [&](std::size_t begin, std::size_t end, ChunkContext&) {
+          for (std::size_t idx = begin; idx < end; ++idx) {
+            const int64_t t = dirty_tris[idx];
+            int32_t tri_inv = 0;
+            double tri_ratio = std::numeric_limits<double>::infinity();
+            for (int32_t k = 0; k < layers; ++k) {
+              double lowest = 0.0, largest = 0.0, mixed = 0.0;
+              corners(static_cast<int64_t>(k) * m + t, lowest, largest, mixed);
+              tri_ratio = std::min(tri_ratio, largest > 0.0 ? lowest / largest : -1.0);
+              if (!(lowest > 0.0 && mixed > 0.0)) ++tri_inv;
+            }
+            new_tri_invalid[idx] = tri_inv;
+            new_tri_min_ratio[idx] = tri_ratio;
+          }
+        });
+    if (pf_status != PHX_MC_OK) return pf_status;
+    for (std::size_t idx = 0; idx < dirty_count; ++idx) {
+      const int64_t t = dirty_tris[idx];
+      const size_t t_idx = static_cast<size_t>(t);
+      float_invalid += static_cast<int64_t>(new_tri_invalid[idx]) -
+                       static_cast<int64_t>(tri_float_invalid[t_idx]);
+      tri_float_invalid[t_idx] = new_tri_invalid[idx];
+      tri_min_ratio[t_idx] = new_tri_min_ratio[idx];
+      tri_dirty[t_idx] = 0;
+      if (new_tri_invalid[idx] > 0 && !in_float_invalid[t_idx]) {
+        in_float_invalid[t_idx] = 1;
+        active_float_invalid_tris.push_back(t);
+      }
     }
+    size_t keep = 0;
+    for (size_t i = 0; i < active_float_invalid_tris.size(); ++i) {
+      const int64_t t = active_float_invalid_tris[i];
+      const size_t t_idx = static_cast<size_t>(t);
+      if (tri_float_invalid[t_idx] > 0) {
+        active_float_invalid_tris[keep++] = t;
+        for (int c = 0; c < 3; ++c) mark_vertex(w.f[3 * t + c]);
+      } else {
+        in_float_invalid[t_idx] = 0;
+      }
+    }
+    active_float_invalid_tris.resize(keep);
     detected += float_invalid;
-    if (float_invalid == 0 || !thin()) break;
+    if (float_invalid == 0) break;
+    const int32_t thin_status = thin(changed_cols);
+    if (thin_status != PHX_MC_OK) return thin_status;
+    if (changed_cols.empty()) break;
     ++rounds;
+    collect_dirty_tris(changed_cols, dirty_tris);
   }
   const int64_t float_rounds = rounds;
   stats[4] = seconds(stage);
@@ -739,154 +843,259 @@ int32_t grow(const Input& in, const Output& out) {
   // Certification.
   stage = Clock::now();
   int64_t invalid = float_invalid, crossings = -1;
+  std::vector<uint8_t> tri_ratio_dirty;
   if (in.prove && float_invalid == 0) {
-    while (true) {
-      invalid = 0;
-      for (int64_t prism = 0; prism < layers * m; ++prism) {
-        const int32_t* r = out.prisms + 6 * prism;
-        const double* q[6];
-        for (int c = 0; c < 6; ++c) q[c] = out.points + 3 * static_cast<int64_t>(r[c]);
-        bool ok = true;
-        for (int c = 0; c < 3 && ok; ++c) {
-          ok = orient3d_filtered(q[0], q[1], q[2], q[3 + c]) > 0 &&
-               orient3d_filtered(q[3], q[4], q[5], q[c]) < 0 && mixed_control_sign(q, c) > 0;
-        }
-        if (ok) continue;
-        ++invalid;
-        const int64_t t = prism % m;
-        for (int c = 0; c < 3; ++c) marked[static_cast<size_t>(w.f[3 * t + c])] = 1;
-      }
-      // Top level against itself and the wall, on a uniform grid of the
-      // triangles' boxes; a pair is decided in the cell holding the lower
-      // corner of its box overlap.
-      crossings = 0;
-      const int64_t top = static_cast<int64_t>(layers) * level_rows;
-      struct Box {
-        double lo[3], hi[3];
-      };
-      std::vector<Box> box(static_cast<size_t>(2 * m));
-      double edge = 0.0;
-      Grid grid;
-      for (int a = 0; a < 3; ++a) grid.lo[a] = std::numeric_limits<double>::infinity();
-      double hi[3] = {-grid.lo[0], -grid.lo[1], -grid.lo[2]};
-      auto vertex = [&](int64_t tri, int c) {
-        const int64_t v = w.f[3 * (tri % m) + c];
-        return out.points + 3 * (tri < m ? top + v : v);
-      };
-      for (int64_t tri = 0; tri < 2 * m; ++tri) {
-        Box& bx = box[static_cast<size_t>(tri)];
+    if (m > std::numeric_limits<int32_t>::max()) return PHX_MC_INDEX_RANGE_ERROR;
+    tri_ratio_dirty.assign(static_cast<size_t>(m), 0);
+    const int64_t top = static_cast<int64_t>(layers) * level_rows;
+    auto write_tri_box = [&](int64_t t, int64_t vertex_offset, double* lo_out, double* hi_out) {
+      double lo[3] = {std::numeric_limits<double>::infinity(),
+                      std::numeric_limits<double>::infinity(),
+                      std::numeric_limits<double>::infinity()};
+      double hi[3] = {-std::numeric_limits<double>::infinity(),
+                      -std::numeric_limits<double>::infinity(),
+                      -std::numeric_limits<double>::infinity()};
+      for (int c = 0; c < 3; ++c) {
+        const double* p = out.points + 3 * (vertex_offset + w.f[3 * t + c]);
         for (int a = 0; a < 3; ++a) {
-          bx.lo[a] = std::numeric_limits<double>::infinity();
-          bx.hi[a] = -bx.lo[a];
+          lo[a] = std::min(lo[a], p[a]);
+          hi[a] = std::max(hi[a], p[a]);
         }
-        for (int c = 0; c < 3; ++c) {
-          const double* p = vertex(tri, c);
-          for (int a = 0; a < 3; ++a) {
-            bx.lo[a] = std::min(bx.lo[a], p[a]);
-            bx.hi[a] = std::max(bx.hi[a], p[a]);
+      }
+      for (int a = 0; a < 3; ++a) {
+        lo_out[a] = lo[a];
+        hi_out[a] = hi[a];
+      }
+    };
+    auto pair_crosses = [&](int64_t a, int64_t b) -> bool {
+      int64_t ida[3], idb[3];
+      const double* first[3];
+      const double* second[3];
+      const int64_t b_tri = b < m ? b : b - m;
+      const int64_t b_off = b < m ? top : 0;
+      for (int c = 0; c < 3; ++c) {
+        ida[c] = w.f[3 * a + c] + top;
+        idb[c] = w.f[3 * b_tri + c] + b_off;
+        first[c] = out.points + 3 * ida[c];
+        second[c] = out.points + 3 * idb[c];
+      }
+      Contact contact;
+      const int32_t result = intersect_triangles(first, second, ida, idb, contact);
+      return !(result == PHX_MC_OK &&
+               (contact.kind == PHX_MC_DISJOINT || contact.kind == PHX_MC_SHARED_VERTEX ||
+                contact.kind == PHX_MC_SHARED_EDGE));
+    };
+
+    // Build the immutable wall BVH once and the initial top-level BVH.
+    std::vector<double> wall_min(static_cast<size_t>(3 * m));
+    std::vector<double> wall_max(static_cast<size_t>(3 * m));
+    std::vector<double> top_min(static_cast<size_t>(3 * m));
+    std::vector<double> top_max(static_cast<size_t>(3 * m));
+    {
+      const int32_t box_status = parallel_for(
+          static_cast<std::size_t>(m), ParallelRequest{kPrismChunk, workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) {
+            for (std::size_t t = begin; t < end; ++t) {
+              const int64_t tri = static_cast<int64_t>(t);
+              write_tri_box(tri, 0, wall_min.data() + 3 * t, wall_max.data() + 3 * t);
+              write_tri_box(tri, top, top_min.data() + 3 * t, top_max.data() + 3 * t);
+            }
+          });
+      if (box_status != PHX_MC_OK) return box_status;
+    }
+    brep::FlatBvh3D wall_bvh;
+    int32_t bvh_status = wall_bvh.build(m, wall_min.data(), wall_max.data());
+    if (bvh_status != PHX_MC_OK) return bvh_status;
+    brep::FlatBvh3D base_top_bvh;
+    bvh_status = base_top_bvh.build(m, top_min.data(), top_max.data());
+    if (bvh_status != PHX_MC_OK) return bvh_status;
+
+    std::vector<int32_t> tri_exact_invalid(static_cast<size_t>(m), 0);
+    std::vector<uint8_t> in_exact_invalid(static_cast<size_t>(m), 0);
+    std::vector<int64_t> active_exact_invalid_tris;
+    std::vector<uint8_t> stale(static_cast<size_t>(m), 0);
+    std::vector<int64_t> stale_tris;
+    std::vector<double> stale_min;
+    std::vector<double> stale_max;
+    brep::FlatBvh3D stale_bvh;
+    std::vector<std::pair<int64_t, int64_t>> active_crossings;
+
+    std::vector<int64_t> cert_dirty_tris(static_cast<size_t>(m));
+    std::iota(cert_dirty_tris.begin(), cert_dirty_tris.end(), int64_t{0});
+    std::fill(tri_dirty.begin(), tri_dirty.end(), uint8_t{1});
+    bool first_cert_round = true;
+    invalid = 0;
+    crossings = 0;
+    while (true) {
+      const std::size_t dirty_count = cert_dirty_tris.size();
+      new_tri_invalid.assign(dirty_count, 0);
+      const int32_t exact_status = parallel_for(
+          dirty_count, ParallelRequest{kPrismChunk, workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            const GradualNearestScope fp_scope;
+            if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+            for (std::size_t idx = begin; idx < end; ++idx) {
+              const int64_t t = cert_dirty_tris[idx];
+              int32_t tri_inv = 0;
+              for (int32_t k = 0; k < layers; ++k) {
+                const int32_t* r = out.prisms + 6 * (static_cast<int64_t>(k) * m + t);
+                const double* q[6];
+                for (int c = 0; c < 6; ++c) q[c] = out.points + 3 * static_cast<int64_t>(r[c]);
+                bool ok = true;
+                for (int c = 0; c < 3 && ok; ++c) {
+                  ok = orient3d_filtered(q[0], q[1], q[2], q[3 + c]) > 0 &&
+                       orient3d_filtered(q[3], q[4], q[5], q[c]) < 0 &&
+                       mixed_control_sign(q, c) > 0;
+                }
+                if (!ok) ++tri_inv;
+              }
+              new_tri_invalid[idx] = tri_inv;
+            }
+            return PHX_MC_OK;
+          });
+      if (exact_status != PHX_MC_OK) return exact_status;
+      for (std::size_t idx = 0; idx < dirty_count; ++idx) {
+        const int64_t t = cert_dirty_tris[idx];
+        const size_t t_idx = static_cast<size_t>(t);
+        invalid += static_cast<int64_t>(new_tri_invalid[idx]) -
+                   static_cast<int64_t>(tri_exact_invalid[t_idx]);
+        tri_exact_invalid[t_idx] = new_tri_invalid[idx];
+        if (new_tri_invalid[idx] > 0 && !in_exact_invalid[t_idx]) {
+          in_exact_invalid[t_idx] = 1;
+          active_exact_invalid_tris.push_back(t);
+        }
+      }
+      size_t keep_inv = 0;
+      for (size_t i = 0; i < active_exact_invalid_tris.size(); ++i) {
+        const int64_t t = active_exact_invalid_tris[i];
+        const size_t t_idx = static_cast<size_t>(t);
+        if (tri_exact_invalid[t_idx] > 0) {
+          active_exact_invalid_tris[keep_inv++] = t;
+        } else {
+          in_exact_invalid[t_idx] = 0;
+        }
+      }
+      active_exact_invalid_tris.resize(keep_inv);
+
+      // Top level against itself and the wall via FlatBvh3D. On incremental
+      // thinning rounds only pairs touching at least one dirty triangle are
+      // re-evaluated; stationary crossing pairs persist unchanged.
+      if (!first_cert_round) {
+        size_t keep_cross = 0;
+        for (size_t i = 0; i < active_crossings.size(); ++i) {
+          const auto [a, b] = active_crossings[i];
+          const bool dirty_pair =
+              tri_dirty[static_cast<size_t>(a)] != 0 ||
+              (b < m && tri_dirty[static_cast<size_t>(b)] != 0);
+          if (!dirty_pair) active_crossings[keep_cross++] = active_crossings[i];
+        }
+        active_crossings.resize(keep_cross);
+
+        for (const int64_t t : cert_dirty_tris) {
+          const size_t t_idx = static_cast<size_t>(t);
+          write_tri_box(t, top, top_min.data() + 3 * t_idx, top_max.data() + 3 * t_idx);
+          if (!stale[t_idx]) {
+            stale[t_idx] = 1;
+            stale_tris.push_back(t);
           }
         }
-        for (int a = 0; a < 3; ++a) {
-          grid.lo[a] = std::min(grid.lo[a], bx.lo[a]);
-          hi[a] = std::max(hi[a], bx.hi[a]);
-        }
-        if (tri < m) edge += norm(sub(vertex(tri, 1), vertex(tri, 0)));
-      }
-      double extent = 0.0;
-      for (int a = 0; a < 3; ++a) extent = std::max(extent, hi[a] - grid.lo[a]);
-      grid.cell = std::max(
-          {edge / static_cast<double>(m), extent / static_cast<double>(1 << 20), 1e-300});
-      const bool grid_usable = std::isfinite(grid.cell) && grid.cell > 0.0 && std::isfinite(extent);
-      std::vector<std::pair<uint64_t, int64_t>> entries;
-      entries.reserve(static_cast<size_t>(16 * m));
-      std::vector<int64_t> large_tris;
-      std::vector<uint8_t> is_large(static_cast<size_t>(2 * m), 0);
-      constexpr uint64_t kMaxCellsPerTri = 512;
-      for (int64_t tri = 0; tri < 2 * m; ++tri) {
-        if (!grid_usable) {
-          is_large[static_cast<size_t>(tri)] = 1;
-          large_tris.push_back(tri);
-          continue;
-        }
-        const Box& bx = box[static_cast<size_t>(tri)];
-        int64_t lo[3], up[3];
-        for (int a = 0; a < 3; ++a) {
-          lo[a] = grid.coord(bx.lo[a], a);
-          up[a] = grid.coord(bx.hi[a], a);
-        }
-        const uint64_t sx = static_cast<uint64_t>(up[0] - lo[0]) + 1ULL;
-        const uint64_t sy = static_cast<uint64_t>(up[1] - lo[1]) + 1ULL;
-        const uint64_t sz = static_cast<uint64_t>(up[2] - lo[2]) + 1ULL;
-        if (!(sx <= kMaxCellsPerTri && sy <= kMaxCellsPerTri / sx &&
-              sz <= kMaxCellsPerTri / (sx * sy))) {
-          is_large[static_cast<size_t>(tri)] = 1;
-          large_tris.push_back(tri);
-          continue;
-        }
-        for (int64_t i = lo[0]; i <= up[0]; ++i) {
-          for (int64_t j = lo[1]; j <= up[1]; ++j) {
-            for (int64_t k = lo[2]; k <= up[2]; ++k) {
-              entries.emplace_back(Grid::pack(i, j, k), tri);
+        if (stale_tris.size() * 4 >= static_cast<size_t>(m)) {
+          bvh_status = base_top_bvh.build(m, top_min.data(), top_max.data());
+          if (bvh_status != PHX_MC_OK) return bvh_status;
+          for (const int64_t t : stale_tris) stale[static_cast<size_t>(t)] = 0;
+          stale_tris.clear();
+          stale_bvh.clear();
+        } else if (!stale_tris.empty()) {
+          const size_t s_count = stale_tris.size();
+          stale_min.resize(3 * s_count);
+          stale_max.resize(3 * s_count);
+          for (size_t i = 0; i < s_count; ++i) {
+            const size_t t_idx = static_cast<size_t>(stale_tris[i]);
+            for (int a = 0; a < 3; ++a) {
+              stale_min[3 * i + a] = top_min[3 * t_idx + a];
+              stale_max[3 * i + a] = top_max[3 * t_idx + a];
             }
           }
+          bvh_status =
+              stale_bvh.build(static_cast<int64_t>(s_count), stale_min.data(), stale_max.data());
+          if (bvh_status != PHX_MC_OK) return bvh_status;
         }
       }
-      auto test_pair = [&](int64_t ta, int64_t tb, bool check_key, uint64_t cell_key) {
-        if (ta >= m && tb >= m) return;  // wall pairs are the input
-        const Box& ba = box[static_cast<size_t>(ta)];
-        const Box& bb = box[static_cast<size_t>(tb)];
-        double corner[3];
-        bool overlap = true;
-        for (int a = 0; a < 3; ++a) {
-          overlap = overlap && ba.lo[a] <= bb.hi[a] && bb.lo[a] <= ba.hi[a];
-          corner[a] = std::max(ba.lo[a], bb.lo[a]);
-        }
-        if (!overlap) return;
-        if (check_key && grid.key(corner) != cell_key) return;
-        const double* first[3] = {vertex(ta, 0), vertex(ta, 1), vertex(ta, 2)};
-        const double* second[3] = {vertex(tb, 0), vertex(tb, 1), vertex(tb, 2)};
-        int64_t ida[3], idb[3];
-        for (int c = 0; c < 3; ++c) {
-          ida[c] = w.f[3 * (ta % m) + c] + (ta < m ? top : 0);
-          idb[c] = w.f[3 * (tb % m) + c] + (tb < m ? top : 0);
-        }
-        Contact contact;
-        const int32_t result = intersect_triangles(first, second, ida, idb, contact);
-        if (result == PHX_MC_OK &&
-            (contact.kind == PHX_MC_DISJOINT || contact.kind == PHX_MC_SHARED_VERTEX ||
-             contact.kind == PHX_MC_SHARED_EDGE)) {
-          return;
-        }
-        ++crossings;
-        for (const int64_t tri : {ta, tb}) {
-          if (tri >= m) continue;
-          for (int c = 0; c < 3; ++c) marked[static_cast<size_t>(w.f[3 * tri + c])] = 1;
-        }
-      };
-      std::sort(entries.begin(), entries.end());
-      for (size_t s = 0; s < entries.size();) {
-        size_t e = s;
-        while (e < entries.size() && entries[e].first == entries[s].first) ++e;
-        for (size_t i = s; i < e; ++i) {
-          const int64_t ta = entries[i].second;
-          for (size_t j = i + 1; j < e; ++j) {
-            test_pair(ta, entries[j].second, true, entries[s].first);
-          }
-        }
-        s = e;
+
+      const bool use_stale_bvh = !stale_tris.empty();
+      const std::size_t num_chunks =
+          dirty_count / kCrossingChunk + (dirty_count % kCrossingChunk != 0);
+      std::vector<std::vector<std::pair<int64_t, int64_t>>> chunk_crossings(num_chunks);
+      const int32_t cross_status = parallel_for(
+          dirty_count, ParallelRequest{kCrossingChunk, workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext& ctx) -> int32_t {
+            const GradualNearestScope fp_scope;
+            if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+            auto& local_crossings = chunk_crossings[ctx.chunk_index];
+            std::vector<int32_t> hits;
+            for (std::size_t idx = begin; idx < end; ++idx) {
+              const int64_t ta = cert_dirty_tris[idx];
+              const double* qmin = top_min.data() + 3 * static_cast<size_t>(ta);
+              const double* qmax = top_max.data() + 3 * static_cast<size_t>(ta);
+
+              base_top_bvh.query_box(qmin, qmax, 0.0, hits);
+              for (const int32_t tb_i32 : hits) {
+                const int64_t tb = static_cast<int64_t>(tb_i32);
+                if (use_stale_bvh) {
+                  if (stale[static_cast<size_t>(tb)]) continue;
+                } else {
+                  if (tri_dirty[static_cast<size_t>(tb)] && tb <= ta) continue;
+                }
+                const int64_t a = ta < tb ? ta : tb;
+                const int64_t b = ta < tb ? tb : ta;
+                if (pair_crosses(a, b)) local_crossings.emplace_back(a, b);
+              }
+
+              if (use_stale_bvh) {
+                stale_bvh.query_box(qmin, qmax, 0.0, hits);
+                for (const int32_t sidx : hits) {
+                  const int64_t tb = stale_tris[static_cast<size_t>(sidx)];
+                  if (tri_dirty[static_cast<size_t>(tb)] && tb <= ta) continue;
+                  const int64_t a = ta < tb ? ta : tb;
+                  const int64_t b = ta < tb ? tb : ta;
+                  if (pair_crosses(a, b)) local_crossings.emplace_back(a, b);
+                }
+              }
+
+              wall_bvh.query_box(qmin, qmax, 0.0, hits);
+              for (const int32_t wb : hits) {
+                const int64_t b = m + static_cast<int64_t>(wb);
+                if (pair_crosses(ta, b)) local_crossings.emplace_back(ta, b);
+              }
+            }
+            return PHX_MC_OK;
+          });
+      if (cross_status != PHX_MC_OK) return cross_status;
+      for (std::size_t c = 0; c < num_chunks; ++c) {
+        const auto& local = chunk_crossings[c];
+        active_crossings.insert(active_crossings.end(), local.begin(), local.end());
       }
-      for (size_t idx_a = 0; idx_a < large_tris.size(); ++idx_a) {
-        const int64_t ta = large_tris[idx_a];
-        for (int64_t tb = 0; tb < 2 * m; ++tb) {
-          if (!is_large[static_cast<size_t>(tb)]) test_pair(ta, tb, false, 0);
-        }
-        for (size_t idx_b = idx_a + 1; idx_b < large_tris.size(); ++idx_b) {
-          test_pair(ta, large_tris[idx_b], false, 0);
+      crossings = static_cast<int64_t>(active_crossings.size());
+      first_cert_round = false;
+
+      for (const int64_t t : cert_dirty_tris) tri_dirty[static_cast<size_t>(t)] = 0;
+      for (const int64_t t : active_exact_invalid_tris) {
+        for (int c = 0; c < 3; ++c) mark_vertex(w.f[3 * t + c]);
+      }
+      for (const auto& [a, b] : active_crossings) {
+        for (int c = 0; c < 3; ++c) mark_vertex(w.f[3 * a + c]);
+        if (b < m) {
+          for (int c = 0; c < 3; ++c) mark_vertex(w.f[3 * b + c]);
         }
       }
       detected += invalid + crossings;
-      if ((invalid == 0 && crossings == 0) || !thin()) break;
+      if (invalid == 0 && crossings == 0) break;
+      const int32_t thin_status = thin(changed_cols);
+      if (thin_status != PHX_MC_OK) return thin_status;
+      if (changed_cols.empty()) break;
       ++rounds;
+      collect_dirty_tris(changed_cols, cert_dirty_tris);
+      for (const int64_t t : cert_dirty_tris) tri_ratio_dirty[static_cast<size_t>(t)] = 1;
       // Thinning may invert a prism in float again; the exact pass decides.
     }
   }
@@ -906,13 +1115,30 @@ int32_t grow(const Input& in, const Output& out) {
     }
   }
   if (rounds > float_rounds) {
-    // Certification thinned columns: the float ratio of the final levels.
-    minimum_ratio = std::numeric_limits<double>::infinity();
-    for (int64_t prism = 0; prism < layers * m; ++prism) {
-      double lowest = 0.0, largest = 0.0, mixed = 0.0;
-      corners(prism, lowest, largest, mixed);
-      minimum_ratio = std::min(minimum_ratio, largest > 0.0 ? lowest / largest : -1.0);
+    // Certification thinned columns: update the float ratio on touched triangles.
+    std::vector<int64_t> ratio_dirty_tris;
+    for (int64_t t = 0; t < m; ++t) {
+      if (tri_ratio_dirty[static_cast<size_t>(t)]) ratio_dirty_tris.push_back(t);
     }
+    const int32_t ratio_status = parallel_for(
+        ratio_dirty_tris.size(), ParallelRequest{kPrismChunk, workers},
+        [&](std::size_t begin, std::size_t end, ChunkContext&) {
+          for (std::size_t idx = begin; idx < end; ++idx) {
+            const int64_t t = ratio_dirty_tris[idx];
+            double tri_ratio = std::numeric_limits<double>::infinity();
+            for (int32_t k = 0; k < layers; ++k) {
+              double lowest = 0.0, largest = 0.0, mixed = 0.0;
+              corners(static_cast<int64_t>(k) * m + t, lowest, largest, mixed);
+              tri_ratio = std::min(tri_ratio, largest > 0.0 ? lowest / largest : -1.0);
+            }
+            tri_min_ratio[static_cast<size_t>(t)] = tri_ratio;
+          }
+        });
+    if (ratio_status != PHX_MC_OK) return ratio_status;
+  }
+  double minimum_ratio = std::numeric_limits<double>::infinity();
+  for (int64_t t = 0; t < m; ++t) {
+    minimum_ratio = std::min(minimum_ratio, tri_min_ratio[static_cast<size_t>(t)]);
   }
   const bool certified = in.prove && invalid == 0 && crossings == 0;
   stats[12] = minimum_scale;

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, final
 from uuid import uuid4
 
 import equinox as eqx
@@ -56,6 +56,7 @@ from ._mesh import (
 from ._topology import SegmentTopology
 
 
+@final
 class SegmentQueryResult(StrictModule):
     closest_point: Array
     distance: Array
@@ -71,6 +72,7 @@ class SegmentQueryResult(StrictModule):
         self.normal = jnp.asarray(normal, dtype=jnp.float64)
 
 
+@final
 class SegmentMesh(StrictModule):
     """Immutable planar segment embedding with canonical topology."""
 
@@ -126,6 +128,7 @@ class SegmentMesh(StrictModule):
         return self.index.query(points)
 
 
+@final
 class _LoopBoundaryMap(AbstractBoundaryMap):
     vertices: Array
     edges: Array
@@ -155,6 +158,7 @@ class _LoopBoundaryMap(AbstractBoundaryMap):
         return jnp.linalg.norm(segment[..., 1, :] - segment[..., 0, :], axis=-1)
 
 
+@final
 class PlanarMeshRegion(GeometrySource):
     """Planar polygonal region with explicit outer and hole loops."""
 
@@ -224,6 +228,7 @@ class PlanarMeshRegion(GeometrySource):
         )
 
 
+@final
 class _PlanarMeshRegionKernel(GeometryKernel):
     vertices: ParameterBinding = eqx.field(static=True)
     edges: Array
@@ -435,6 +440,7 @@ _MESH_CERTIFICATE = FieldCertificate(
 )
 
 
+@final
 class MeshRegion(GeometrySource):
     """Watertight oriented triangular region with differentiable vertices."""
 
@@ -499,6 +505,7 @@ class MeshRegion(GeometrySource):
         )
 
 
+@final
 class _MeshRegionKernel(GeometryKernel):
     vertices: ParameterBinding = eqx.field(static=True)
     faces: Array
@@ -705,6 +712,7 @@ class _MeshRegionKernel(GeometryKernel):
         )
 
 
+@final
 class TriangleSurface(StrictModule):
     """Canonical codimension-one triangular surface realization."""
 

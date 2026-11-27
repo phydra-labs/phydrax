@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from typing import final
 
 import equinox as eqx
 import jax
@@ -16,6 +17,7 @@ from ..._strict import StrictModule
 from ...metrix import CoordinateAtlas
 
 
+@final
 class DivisorChart(StrictModule):
     defining_function: Callable[[Array], Array]
     chart_index: int = eqx.field(static=True)
@@ -46,6 +48,7 @@ class DivisorChart(StrictModule):
         self.component_id = str(component_id)
 
 
+@final
 class DivisorClearanceEvidence(StrictModule):
     lower_bounds: Array
     sampled: Array
@@ -67,6 +70,7 @@ class DivisorClearanceEvidence(StrictModule):
         self.clear = jnp.asarray(clear, dtype=jnp.bool_)
 
 
+@final
 class DivisorIntersection(StrictModule):
     point: Array
     jacobian_rank: Array
@@ -90,6 +94,7 @@ class DivisorIntersection(StrictModule):
         self.valid = jnp.asarray(valid, dtype=jnp.bool_)
 
 
+@final
 class CartierDivisor(StrictModule):
     """Finite-chart Cartier data with explicit nowhere-zero overlap units."""
 
@@ -245,6 +250,7 @@ class CartierDivisor(StrictModule):
         )
 
 
+@final
 class MeromorphicSection(StrictModule):
     divisor: CartierDivisor
     numerators: tuple[Callable[[Array], Array], ...]

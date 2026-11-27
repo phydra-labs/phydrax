@@ -3616,7 +3616,7 @@ def _control_point_id_bank(surface: BSplineSurfacePatch, /) -> tuple[int, ...]:
     if supplied_ids is None:
         # Integers address extraction rows only; scientific identity is bound
         # separately to the authored patch and tensor lattice coordinates.
-        return tuple(range(int(controls.shape[0] * controls.shape[1])))
+        return tuple(range(controls.shape[0] * controls.shape[1]))
     identifiers = np.asarray(supplied_ids)
     if identifiers.shape != controls.shape[:2] or identifiers.dtype.kind not in "iu":
         raise ValueError(

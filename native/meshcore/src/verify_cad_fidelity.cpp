@@ -2895,7 +2895,7 @@ bool seam_lens_bound(const CadGeometry& geometry, IntervalEvaluationWorkspace& w
 // size). The coverage argument uses rho_strip = the largest colatitude over
 // the region's corners, and P is injective on the strip for every 0 < rho.
 //
-// Contract (MAC bc1b665 option (i), seam lens charge). For R's rows the
+// Contract (seam lens charge). For R's rows the
 // mesh trace is paired by reference coordinates with the pole-chart corners
 // (pole_corners). Phi is affine on each uv triangle and continuous on R
 // (shared chart corners share their pole-chart points). Each boundary

@@ -11,27 +11,9 @@
 #include <type_traits>
 #include <vector>
 
+#include "cad_codec_parse.hpp"
+
 namespace phx::mc::codec {
-
-#ifndef PHX_MC_CODEC_SPAN_DEFINED
-#define PHX_MC_CODEC_SPAN_DEFINED
-// Byte slice [offset, offset + length) into a caller-owned or document-owned
-// contiguous ASCII buffer.
-struct Span {
-  uint32_t offset = 0;
-  uint32_t length = 0;
-
-  constexpr bool empty() const noexcept { return length == 0; }
-
-  std::string_view slice(const char* buffer) const noexcept {
-    if (length == 0 || buffer == nullptr) {
-      return {};
-    }
-    return std::string_view(buffer + offset, length);
-  }
-};
-static_assert(std::is_trivially_copyable_v<Span>);
-#endif
 
 inline constexpr uint32_t kInvalidIndex = std::numeric_limits<uint32_t>::max();
 

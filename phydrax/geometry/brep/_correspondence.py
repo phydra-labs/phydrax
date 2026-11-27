@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from math import comb
-from typing import cast, TYPE_CHECKING
+from typing import cast, Protocol, runtime_checkable, TYPE_CHECKING
 
 import numpy as np
 
@@ -67,14 +67,19 @@ if TYPE_CHECKING:
     from ._trim_helpers import PeriodOffset
 
 
+@runtime_checkable
+class _IdentityPayloadCarrier(Protocol):
+    def identity_payload(self, /) -> dict[str, object]: ...
+
+
 def _same_source_definition(first: StrictModule, second: StrictModule, /) -> bool:
     if type(first) is not type(second):
         return False
-    first_identity = getattr(first, "identity_payload", None)
-    second_identity = getattr(second, "identity_payload", None)
-    if callable(first_identity) and callable(second_identity):
-        return canonical_fingerprint(first_identity()) == canonical_fingerprint(
-            second_identity()
+    if isinstance(first, _IdentityPayloadCarrier) and isinstance(
+        second, _IdentityPayloadCarrier
+    ):
+        return canonical_fingerprint(first.identity_payload()) == canonical_fingerprint(
+            second.identity_payload()
         )
     return canonical_fingerprint(carrier_payload(first)) == canonical_fingerprint(
         carrier_payload(second)
@@ -794,56 +799,6 @@ def _same_cylinder_chart_line_lift(
     )
 
 
-def _same_mapped_cylinder_plane_lift(
-    curve: SurfaceMappedCurve,
-    pcurve: AbstractCurve,
-    plane: PlanePatch,
-    first: float,
-    last: float,
-    /,
-) -> bool:
-    """Prove an exact fixed-angle cylinder generator maps to its plane line."""
-    data = _cylinder_chart_line(curve)
-    chart = _affine_curve_coefficients(pcurve, (Fraction(0),) * pcurve.ambient_dimension)
-    if data is None or chart is None:
-        return False
-    cylinder, uv_origin, uv_direction = data
-    if uv_origin[0] != 0 or uv_direction[0] != 0:
-        return False
-    source_domain = curve.parameter_domain
-    if source_domain is not None and (
-        first < source_domain[0] or last > source_domain[1]
-    ):
-        return False
-    chart_domain = pcurve.parameter_domain
-    if chart_domain is not None and (first < chart_domain[0] or last > chart_domain[1]):
-        return False
-    origin = cylinder.origin_exact
-    first_axis = cylinder.first_axis_exact
-    axis = cylinder.axis_exact
-    radius = cylinder.radius_exact
-    curve_origin = tuple(
-        origin[index] + radius * first_axis[index] + uv_origin[1] * axis[index]
-        for index in range(3)
-    )
-    curve_direction = tuple(uv_direction[1] * value for value in axis)
-    plane_origin = rational_vector(np.asarray(plane.origin))
-    plane_first = rational_vector(np.asarray(plane.first_axis))
-    plane_second = rational_vector(np.asarray(plane.second_axis))
-    chart_origin, chart_direction = chart
-    lifted_origin = tuple(
-        plane_origin[index]
-        + chart_origin[0] * plane_first[index]
-        + chart_origin[1] * plane_second[index]
-        for index in range(3)
-    )
-    lifted_direction = tuple(
-        chart_direction[0] * plane_first[index] + chart_direction[1] * plane_second[index]
-        for index in range(3)
-    )
-    return curve_origin == lifted_origin and curve_direction == lifted_direction
-
-
 def _same_cylinder_generator_line_lift(
     curve: AbstractCurve,
     pcurve: AbstractCurve,
@@ -1202,12 +1157,10 @@ def _revolution_region_box(
 def _periodic_pcurve_source(
     curve: AbstractCurve, patch: AbstractSurfacePatch, /
 ) -> tuple[AbstractCurve, tuple[int, int]] | None:
-    if not (hasattr(curve, "period_shifts") and hasattr(curve, "source_curve")):
-        return curve, (0, 0)
     from ._boolean_core import PeriodicPCurve
 
     if not isinstance(curve, PeriodicPCurve):
-        return None
+        return curve, (0, 0)
     symbols = patch.native_period_symbols()
     shifts = [0, 0]
     source: AbstractCurve = curve

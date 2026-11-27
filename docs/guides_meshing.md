@@ -482,7 +482,7 @@ statistic (`SizeCompliancePolicy.target_statistics`) and compares it with
 | Route | Statistic | Comparison | Bound | Guarantee |
 | --- | --- | --- | --- | --- |
 | native CAD solid boundary triangles | triangle circumradius | at most | h/sqrt(2) | chart kernel: metric circumradius <= sqrt(1/2) under I/h^2 |
-| S3/PLC volume boundary faces | edge length | at most | h | S3 splits boundary edges above 4/sqrt(6) of the stored sqrt(6)/4 h |
+| PLC volume boundary faces | edge length | at most | h | The native PLC volume kernel splits boundary edges above 4/sqrt(6) of the stored sqrt(6)/4 h |
 | implicit volume carrier, implicit surface | edge length | two-sided | h | octree cell diagonal <= h(1+rel)+abs |
 | restricted implicit volume facets | edge length | at most | h | facet longest edge <= min(h, reach diameter) |
 | point-cloud reconstruction | edge length | two-sided | h | red refinement until the statistic is met |
@@ -1257,7 +1257,7 @@ exactly collinear/coplanar with their sources even when `S` is not a binary64
 point. After recovery such points are suppressed again: under `FIXED` every
 boundary split point, under `CONFORMING` every split point that is not a binary64
 point. Suppression retriangulates the subfaces through the point within their own
-planes and refills each wedge of its star by contraction onto a neighbour, else by
+planes and refills each wedge of its star by contraction onto a neighbor, else by
 the first of: the exact constrained Delaunay gift-wrapped fill, cones from one
 cavity vertex, the constrained Delaunay fill with interior volume points, cones
 from one binary64 interior point, and finally an exact exhaustive Steiner-free
@@ -1380,7 +1380,7 @@ contour-certification overhead.
 
 Discovery re-anchors its
 lattice only when a lattice vertex lies on a sign crossing (its point enclosure
-contains zero while its neighbour stencil takes both certified signs): it
+contains zero while its neighbor stencil takes both certified signs): it
 restarts on a deterministic shifted lattice at the declared resolution. Touching
 or degenerate vertex zeros and other singular cells refuse on the current
 lattice. A `NativeImplicitSource` republishes the discovery under its own
@@ -1923,7 +1923,7 @@ distance of its points to the region's zero set:
   values plus the interval Hessian's spectral bound times `e²/6`, `e` the
   longest edge) and `m` bounds `‖∇F‖` from below on the triangle's box grown
   by `δ ≥ U/m`; `m` is the larger of the componentwise interval bound and the
-  centred form `‖∇F(c)‖ − M·(s + δ)` about the centroid `c`, `s` its largest
+  centered form `‖∇F(c)‖ − M·(s + δ)` about the centroid `c`, `s` its largest
   vertex distance. A triangle this does not prove is split at its edge
   midpoints, and the pieces are bounded in turn, while the Taylor term still
   dominates `U`;
@@ -2557,11 +2557,11 @@ bound to the source vertices). Routes:
 
 - `NATIVE_BISECTION`: Maubach/Stevenson tagged-simplex bisection of triangle
   (newest-vertex bisection) and tetrahedron meshes. The initial refinement edge
-  is the longest edge (ties by global IDs). A triangle labelling that violates
+  is the longest edge (ties by global IDs). A triangle labeling that violates
   the matching condition is rejected unless
   `BisectionCompatibility.UNIFORM_REFINEMENT` explicitly requests one barycentric
-  compatibility refinement. An incompatible tetrahedral labelling under the
-  default `REJECT` is instead relabelled as Arnold–Mukherjee–Pouly marked
+  compatibility refinement. An incompatible tetrahedral labeling under the
+  default `REJECT` is instead relabeled as Arnold–Mukherjee–Pouly marked
   tetrahedra: every face marks its longest edge under the same strict global
   order, so neighbors agree on shared faces and the conformity closure of any
   conforming tetrahedral mesh terminates without the matching condition.
@@ -3530,7 +3530,7 @@ without moving it.
 
 Constrained nodes without a finite projection frame are pinned to their foot
 during relaxation. Global embedding of curved maps (triangles in the plane,
-tetrahedra and prisms in space) proves that neighbours meet only in their
+tetrahedra and prisms in space) proves that neighbors meet only in their
 declared shared stratum. Cells sharing a vertex or an edge are handled by exact
 Bernstein subdivision (tensor triangle-times-line pieces for prisms), using
 hull separation or stratum-residual cones. A quadratic parameterization can have
@@ -3584,11 +3584,11 @@ compliance checks remain unchanged.
 Voronoi polyhedra for a uniform cell size h (the finest uniform control).
 One native call places the seeds: interior seeds mirrored across the surface
 by exterior ghost seeds, sector seeds about sharp edges (dihedral angle above
-20 degrees) and corners, and a body-centred cubic lattice inside. Every cell
+20 degrees) and corners, and a body-centered cubic lattice inside. Every cell
 is the exact Voronoi cell of its seed in the diagram of all seeds, so cells
 are closed and convex, and the boundary is formed by the bisector faces
 towards the ghosts. A seed of a nearly cospherical configuration (adjacent
-circumcentres within 2^-14 h) moves 2^-10 h off the other circumsphere before
+circumcenters within 2^-14 h) moves 2^-10 h off the other circumsphere before
 the final diagram, so no cell carries near-degenerate edges or faces. The
 route reports the signed volume error, a bound of its absolute value, whether
 the boundary is exact, and the largest boundary vertex distance over h

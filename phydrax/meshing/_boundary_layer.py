@@ -29,7 +29,7 @@ import hashlib
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -127,6 +127,7 @@ _SECTOR, _FAN, _CENTER = 0, 1, 2
 # ---------------------------------------------------------------- public records
 
 
+@final
 class BoundaryLayerPolicy(StrictModule, NonTrainableState):
     """Numerical controls of native advancing-layer generation.
 
@@ -204,6 +205,7 @@ class BoundaryLayerPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class BoundaryLayerEvidence(StrictModule, NonTrainableState):
     """Measured layer realization and collision-resolution evidence.
 
@@ -353,6 +355,7 @@ class BoundaryLayerEvidence(StrictModule, NonTrainableState):
         )
 
 
+@final
 class BoundaryLayerMesh(StrictModule, NonTrainableState):
     """Certified layer cells, the exact cap surface, and their evidence.
 
@@ -635,7 +638,9 @@ class BoundaryLayerMesh(StrictModule, NonTrainableState):
             raise ValueError("Column parent ancestry CSR is invalid.")
         has_parents = np.diff(parent_offsets) > 0
         parent_sums = _segment_sums(parent_weights, parent_offsets)
-        if np.any(np.abs(parent_sums[has_parents] - 1.0) > 64.0 * np.finfo(float).eps):
+        if np.any(
+            np.abs(parent_sums[has_parents] - 1.0) > 64.0 * np.finfo(np.float64).eps
+        ):
             raise ValueError("Column parent interpolation weights must sum to one.")
         row_ids = np.asarray(front_row_ids)
         row_identity = tuple(front_row_identity)
@@ -805,7 +810,7 @@ class BoundaryLayerMesh(StrictModule, NonTrainableState):
         vertex_parent_sums = _segment_sums(vertex_parent_weights, vertex_parent_offsets)
         if np.any(
             np.abs(vertex_parent_sums[vertex_parent_counts > 0] - 1.0)
-            > 64.0 * np.finfo(float).eps
+            > 64.0 * np.finfo(np.float64).eps
         ):
             raise ValueError("Layer-vertex source-column weights must sum to one.")
         cap_ids = np.asarray(cap_vertices)
@@ -1422,7 +1427,10 @@ def _periodic_sectors(
 ) -> tuple[_Sectors, np.ndarray]:
     """Join sector incidences using the authored quotient edge orbits."""
     topology = source.periodic_topology
-    assert topology is not None
+    if topology is None:
+        raise RuntimeError(
+            "Periodic boundary-layer sector join requires periodic topology."
+        )
     start, stop = np.asarray(topology.lifted_offsets, dtype=np.int64)[1:3]
     orbit = np.asarray(topology.orbit_indices, dtype=np.int64)[start:stop]
     vertex_roots = np.asarray(topology.vertex_representatives, dtype=np.int64)
@@ -2785,7 +2793,10 @@ def _periodic_layer_vertices(
     source: CellMesh, front: _Front, columns: _Columns, point_count: int, /
 ) -> tuple[np.ndarray, np.ndarray]:
     topology = source.periodic_topology
-    assert topology is not None
+    if topology is None:
+        raise RuntimeError(
+            "Periodic boundary-layer sector join requires periodic topology."
+        )
     base = source.coordinates.shape[0]
     total = front.column_vertex.size
     roots = np.arange(point_count, dtype=np.int64)
@@ -2813,7 +2824,10 @@ def _bind_layer_periodic_mesh(
     /,
 ) -> CellMesh:
     topology = source.periodic_topology
-    assert topology is not None
+    if topology is None:
+        raise RuntimeError(
+            "Periodic boundary-layer sector join requires periodic topology."
+        )
     _, first, inverse = np.unique(roots[retained], return_index=True, return_inverse=True)
     representatives = first[inverse]
     exponents = shifts[retained] - shifts[retained[representatives]]
@@ -3172,7 +3186,10 @@ def _certify_obstacle_cell_containment(
                     obstacle_charts = prepare_embedding_cells(
                         obstacle_mesh, CellGeometrySpec.affine(obstacle_mesh)
                     )
-                assert obstacle_charts is not None
+                if obstacle_charts is None:
+                    raise RuntimeError(
+                        "Periodic boundary-layer obstacle witness requires source charts."
+                    )
                 for face_row, obstacle_row in zip(
                     face_rows[warped], obstacle_rows[warped], strict=True
                 ):
@@ -3263,7 +3280,7 @@ def _certify_obstacle_cell_containment(
         hits = hits[hits >= 0]
         if hits.size:
             bad[block.cell_kind][hits] = True
-            hit_count += int(hits.size)
+            hit_count += hits.size
     return hit_count
 
 

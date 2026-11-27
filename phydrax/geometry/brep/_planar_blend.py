@@ -578,10 +578,12 @@ def _merged_cap_loop(model: BRepModel, cap: int, /) -> tuple[tuple[int, ...], np
             and len(geometry.face_loops[face]) == 1
             and int(orientation[face]) == int(orientation[cap])
             and all(
-                np.array_equal(
-                    np.asarray(getattr(other, name)), np.asarray(getattr(patch, name))
+                np.array_equal(np.asarray(first_vec), np.asarray(second_vec))
+                for first_vec, second_vec in (
+                    (other.origin, patch.origin),
+                    (other.first_axis, patch.first_axis),
+                    (other.second_axis, patch.second_axis),
                 )
-                for name in ("origin", "first_axis", "second_axis")
             )
         )
 

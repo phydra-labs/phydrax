@@ -28,8 +28,6 @@ from ..discretization._coordinate_enclosure import (
 from ..discretization._reference_cell import reference_cell_topology
 from ..discretization.fem._reference import FiniteElementSpec
 from ._approximate_source_coverage import (
-    _cross3,
-    _dot3,
     _fraction,
     _interval_dot,
     _point3,
@@ -39,6 +37,7 @@ from ._approximate_source_coverage import (
 )
 from ._domain_numerics import evaluate_map
 from ._domain_planar_boundary import _fraction_point, _reference_corner_image
+from ._rational import rational_cross, rational_dot, rational_sub
 
 
 if TYPE_CHECKING:
@@ -116,11 +115,15 @@ def prove_implicit_target_coverage(
         signs = []
         for face in faces:
             points = tuple(vertices[i] for i in face)
-            normal = _cross3(_triangle3(points))
+            tri = _triangle3(points)
+            normal = rational_cross(
+                rational_sub(tri[1], tri[0]),
+                rational_sub(tri[2], tri[0]),
+            )
             face_center = tuple(
                 sum((p[k] for p in points), Fraction(0)) / len(points) for k in range(3)
             )
-            outward = _dot3(
+            outward = rational_dot(
                 normal,
                 (
                     face_center[0] - center[0],
@@ -446,8 +449,15 @@ def prove_implicit_target_coverage(
         )
         _c, _f, target_points, _chart, _s = face_data(int(target_by_source[source_row]))
         target_order = _triangle3(target_points)
-        target_normal = _cross3(target_order)
-        if _dot3(_cross3(source_order), target_normal) <= 0:
+        target_normal = rational_cross(
+            rational_sub(target_order[1], target_order[0]),
+            rational_sub(target_order[2], target_order[0]),
+        )
+        source_normal = rational_cross(
+            rational_sub(source_order[1], source_order[0]),
+            rational_sub(source_order[2], source_order[0]),
+        )
+        if rational_dot(source_normal, target_normal) <= 0:
             raise SourceCoverageUnavailable(
                 "Implicit target boundary winding reverses a source root triangle.",
                 status="violated",

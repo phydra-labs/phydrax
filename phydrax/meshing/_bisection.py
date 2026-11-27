@@ -25,13 +25,13 @@ a dimension-dependent bound for tetrahedra; Maubach 1995, Traxler 1997), so ever
 shape measure of every descendant is bounded below by its minimum over the
 classes of the initial mesh. The matching condition (Stevenson 2008) makes the
 conformity closure terminate with the optimal closure-size bound; initial
-labellings that violate it are rejected or first made compatible by one
+labelings that violate it are rejected or first made compatible by one
 barycentric subdivision, whose simplices are pairwise reflected neighbors. That
 subdivision is a recorded refinement level of the forest: coarsening removes it
 once every created vertex's star is undone, restoring the source cells exactly.
 
 Tetrahedral meshes whose longest-edge labels violate the matching condition are
-otherwise labelled as the marked tetrahedra of Arnold, Mukherjee and Pouly
+otherwise labeled as the marked tetrahedra of Arnold, Mukherjee and Pouly
 (2000): each face marks its longest edge under the global strict edge order, so
 neighbors agree on every shared face and the closure terminates on any
 conforming mesh. Planar, mixed and flagged-planar marked tetrahedra are Maubach
@@ -72,9 +72,9 @@ from ._topology_edit import (
 
 
 class BisectionCompatibility(StrEnum):
-    """Handling of an initial labelling that violates the matching condition.
+    """Handling of an initial labeling that violates the matching condition.
 
-    ``REJECT`` refuses an incompatible triangle labelling and relabels an
+    ``REJECT`` refuses an incompatible triangle labeling and relabels an
     incompatible tetrahedral one as marked tetrahedra, whose closure needs no
     matching condition. ``UNIFORM_REFINEMENT`` first subdivides every source cell
     barycentrically into a compatible mesh in both dimensions.
@@ -1470,7 +1470,7 @@ def _labelled_start(
                 request,
                 compatibility,
                 f"{incompatible} interior facets violate the bisection matching "
-                "condition of the longest-edge labelling",
+                "condition of the longest-edge labeling",
                 dimension,
             )
             uniform = True

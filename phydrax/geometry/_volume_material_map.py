@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from fractions import Fraction
-from typing import Any, NamedTuple
+from typing import Any, final, NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -241,6 +241,7 @@ class MaterialMapActionEvidence(NamedTuple):
     target_coverage_defects: tuple[Array, ...]
 
 
+@final
 class MaterialSourceMapCapability(StrictModule, NonTrainableState):
     """Stable source/material identity shared by geometric cell realizations."""
 
@@ -488,6 +489,7 @@ def _require_endpoint_source_coverage(
     return coverage
 
 
+@final
 class EulerianVolumeOverlapMap(StrictModule, NonTrainableState):
     """Eulerian physical overlap between exact mesh/coordinate epochs."""
 
@@ -930,6 +932,7 @@ def _tree_content_equal(first: Any, second: Any, /) -> bool:
     return equal is True or bool(np.asarray(equal))
 
 
+@final
 class EulerianVolumeOverlapChain(StrictModule, NonTrainableState):
     """Compact chronological composition of validated Eulerian volume overlaps."""
 
@@ -1131,6 +1134,7 @@ def _sparse_material_transpose(
     return result.at[source_rows].add(contributions)
 
 
+@final
 class VolumeMaterialMap(StrictModule, NonTrainableState):
     """Lagrangian volume transfer over one explicitly declared material reference."""
 
@@ -1891,6 +1895,7 @@ class VolumeMaterialMap(StrictModule, NonTrainableState):
         )
 
 
+@final
 class VolumeMaterialChain(StrictModule, NonTrainableState):
     """Chronological composition of validated maps over one material reference."""
 

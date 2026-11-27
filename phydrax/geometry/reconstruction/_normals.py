@@ -18,7 +18,7 @@ neighbor conflict is counted in :class:`NormalEstimationEvidence`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import assert_never, Literal, TypeAlias
+from typing import assert_never, final, Literal, TypeAlias
 
 import jax.numpy as jnp
 import numpy as np
@@ -71,6 +71,7 @@ class NormalEstimationEvidence:
     orientation_tolerance: float
 
 
+@final
 class PointNormals(StrictModule, NonTrainableState):
     """Return consistently oriented unit normals with bounded nearest-sample neighborhoods.
 

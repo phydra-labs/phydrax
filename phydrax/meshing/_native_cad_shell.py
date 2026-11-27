@@ -188,7 +188,8 @@ def _reference_loops(
     carries that junction's root box and the coedge's endpoint root enclosure.
     """
     authority = domain.brep_authority
-    assert authority is not None
+    if authority is None:
+        raise RuntimeError("Direct CAD shell requires a B-Rep authority on the domain.")
     face = domain.source_indices[2][patch]
     offsets = np.asarray(model.loop_use_offsets, dtype=np.int64)
     loops = np.flatnonzero(np.asarray(model.loop_surfaces) == patch)

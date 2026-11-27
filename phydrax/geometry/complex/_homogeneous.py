@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import final
 
 import equinox as eqx
 import jax
@@ -15,6 +16,7 @@ from jax.typing import ArrayLike
 from ..._strict import StrictModule
 
 
+@final
 class HomogeneousPolynomialReport(StrictModule):
     homogeneous_residual: Array
     euler_residual: Array
@@ -39,6 +41,7 @@ class HomogeneousPolynomialReport(StrictModule):
         )
 
 
+@final
 class HomogeneousPolynomial(StrictModule):
     function: Callable[[Array], Array]
     projective_dimension: int = eqx.field(static=True)

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import cast, final
 
 import equinox as eqx
 import jax
@@ -28,6 +28,7 @@ from ._certificate import (
 from ._contracts import CompiledGeometry
 
 
+@final
 class VoxelGeometrySamplingEvidence(NonTrainableState, StrictModule):
     """Numerical and enclosure evidence for sampled voxel geometry."""
 
@@ -40,6 +41,7 @@ class VoxelGeometrySamplingEvidence(NonTrainableState, StrictModule):
     successful: jax.Array
 
 
+@final
 class PreparedVoxelGeometrySamples(StrictModule):
     """Sampled boundary field with explicit sign-enclosure authority."""
 
@@ -53,6 +55,7 @@ class PreparedVoxelGeometrySamples(StrictModule):
     sampling_id: str = eqx.field(static=True)
 
 
+@final
 class VoxelGeometrySamplingPlan(StrictModule, NonTrainableState):
     """Sample a compiled boundary field on an existing sparse voxel topology."""
 
@@ -121,21 +124,17 @@ class VoxelGeometrySamplingPlan(StrictModule, NonTrainableState):
                     }
                 ),
             }
-        object.__setattr__(self, "grid", grid)
-        object.__setattr__(self, "enclosure", enclosure)
-        object.__setattr__(self, "enclosure_geometry", enclosure_geometry)
-        object.__setattr__(self, "narrow_band_width", width)
-        object.__setattr__(
-            self,
-            "plan_id",
-            canonical_fingerprint(
-                {
-                    "kind": "voxel-geometry-sampling-plan",
-                    "grid_id": grid.grid_id,
-                    "enclosure": enclosure_record,
-                    "narrow_band_width": width,
-                }
-            ),
+        self.grid = grid
+        self.enclosure = enclosure
+        self.enclosure_geometry = enclosure_geometry
+        self.narrow_band_width = width
+        self.plan_id = canonical_fingerprint(
+            {
+                "kind": "voxel-geometry-sampling-plan",
+                "grid_id": grid.grid_id,
+                "enclosure": enclosure_record,
+                "narrow_band_width": width,
+            }
         )
 
     @checked

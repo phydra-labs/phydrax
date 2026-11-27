@@ -53,6 +53,7 @@ from ._exact_polyhedral_geometry import (
 )
 from ._periodic_image_frame import prepare_periodic_image_frame
 from ._planar_chain_embedding import triangulate_planar_polygon
+from ._rational import exact_det3, rational_point3
 
 
 type PeriodicVertexKey = tuple[int, tuple[int, ...]]
@@ -306,7 +307,7 @@ def _quotient_faces_pair_oriented(
     if face_boundary.shape != (face_count,):
         return None
     # Each quotient face bounds one cell on the boundary (with unit sign) or two
-    # cells with cancelling unit signs. Counts and sign sums of unit signs are
+    # cells with canceling unit signs. Counts and sign sums of unit signs are
     # exact in binary64.
     listed = (face_indices >= 0) & (face_indices < face_count)
     listed_faces, listed_signs = face_indices[listed], face_signs[listed]
@@ -1049,12 +1050,8 @@ def certify_periodic_mapped_torus_degree(
             ),
         )
     raw_lattice = np.asarray(period.vectors, dtype=np.float64)
-    lattice = tuple(tuple(Fraction(float(value)) for value in row) for row in raw_lattice)
-    lattice_determinant = (
-        lattice[0][0] * (lattice[1][1] * lattice[2][2] - lattice[1][2] * lattice[2][1])
-        - lattice[0][1] * (lattice[1][0] * lattice[2][2] - lattice[1][2] * lattice[2][0])
-        + lattice[0][2] * (lattice[1][0] * lattice[2][1] - lattice[1][1] * lattice[2][0])
-    )
+    lattice = tuple(rational_point3(row) for row in raw_lattice)
+    lattice_determinant = exact_det3(lattice[0], lattice[1], lattice[2])
     if not lattice_determinant:
         return PeriodicMappedDegreeResult(
             True,

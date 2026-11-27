@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, final, Protocol, runtime_checkable
 
 import equinox as eqx
 
@@ -20,6 +20,24 @@ from ._volume_material_map import MaterialSourceMapCapability
 from .implicit._analytic_profile import AnalyticImplicitProfile
 
 
+@runtime_checkable
+class _CurrentCertificate(Protocol):
+    def require_current(
+        self,
+        mesh: CellMesh,
+        geometry: CellGeometrySpec,
+        profile: AnalyticImplicitProfile,
+        /,
+    ) -> None: ...
+
+
+@runtime_checkable
+class _BoundEmbedding(Protocol):
+    binding: Any
+    status: str
+
+
+@final
 class ImplicitCavityAtlas(StrictModule, NonTrainableState):
     """Stable source/material classes for one or more certified implicit regions."""
 
@@ -141,7 +159,7 @@ class ImplicitCavityAtlas(StrictModule, NonTrainableState):
         )
         certificates = tuple(source_fidelity_certificates[name] for name in region_names)
         for profile, certificate in zip(profiles, certificates, strict=True):
-            if not callable(getattr(certificate, "require_current", None)):
+            if not isinstance(certificate, _CurrentCertificate):
                 raise TypeError(
                     "Every implicit region requires a current source-fidelity certificate."
                 )
@@ -151,13 +169,15 @@ class ImplicitCavityAtlas(StrictModule, NonTrainableState):
             raise ValueError(
                 "Implicit cavity atlas requires certified whole-cell validity."
             )
-        binding = getattr(source_embedding, "binding", None)
-        if binding is None:
+        if (
+            not isinstance(source_embedding, _BoundEmbedding)
+            or source_embedding.binding is None
+        ):
             raise ValueError(
                 "Implicit cavity atlas requires a source-bound global embedding certificate."
             )
-        binding.require(mesh, geometry)
-        if getattr(source_embedding, "status", None) != "certified":
+        source_embedding.binding.require(mesh, geometry)
+        if source_embedding.status != "certified":
             raise ValueError("Implicit cavity atlas requires certified global embedding.")
         mesh_id = mesh.mesh_id
         topology_id = mesh.topology_id

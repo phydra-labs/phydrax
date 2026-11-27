@@ -117,7 +117,7 @@ DoubleWord horner_stride(DoubleWord z, const DoubleWord* table, int first, int t
 
 // Endpoint enclosures below 2^-27 in magnitude, from the alternating Taylor
 // bounds |f(x) - x| <= |x|^3 / 3 (sin: /6), which lie strictly inside the gap
-// between x and its binary64 neighbour toward zero (2^(2e+3) / 3 < 2^-53 for
+// between x and its binary64 neighbor toward zero (2^(2e+3) / 3 < 2^-53 for
 // |x| < 2^(e+1) <= 2^-27). Signed zeros map to themselves.
 Enclosure toward_zero(double x) noexcept {  // sin, atan, tanh: |f(x)| < |x|
   if (x > 0.0) return {next_down(x), x};

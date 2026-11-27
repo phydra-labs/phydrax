@@ -227,8 +227,21 @@ physical map. Exact rational and radical source coefficients retain their
 algebraic identity in fingerprints without rounding them to display values.
 
 Native CAD operations are available through `phydrax.geometry.brep`:
-`boolean_brep`, `sew_brep`, `brep_fillet`, `brep_chamfer`, `brep_surface_bridge`,
-`brep_offset`, and `brep_defeature`, together with their typed results and failure evidence.
+`boolean_brep`, `sew_brep`, `brep_fillet`, `brep_chamfer`,
+`brep_rolling_ball_blend`, `brep_surface_bridge`, `brep_offset`, `brep_loft`,
+`brep_sweep`, `brep_shell`, `brep_thicken`, `brep_draft`, `brep_move_faces`,
+`brep_offset_faces`, `brep_sheet_flange`, `brep_unfold`, `brep_defeature`,
+`intersect_surfaces_native`, `fit_intersection_branches`, `repair_brep_source`,
+and `heal_brep_model`, together with their typed specs, results, and failure
+evidence. Exact analytic and rational constructions remain the fail-closed
+default; opt-in certified bounded-approximation routes require an explicit
+`approximation_policy=CertifiedApproximationPolicy(...)` (on
+`brep_rolling_ball_blend`, `brep_fillet`, `brep_chamfer`, `BRepLoftSpec`,
+`BRepSweepSpec`, `brep_shell`, `brep_thicken`, `BRepDraftSpec`,
+`intersect_surfaces_native`, and `fit_intersection_branches`) and report
+certified bounds on `BRepBlendResult.evidence` and the corresponding operation
+results. Sheet-metal results use `BRepSheetMetalFlangeResult` and
+`BRepSheetMetalUnfoldResult`.
 Assembly definitions and uses are authored through `BRepAssemblyGraph`;
 occurrences retain exact placements and are expanded only when needed.
 Boolean operations return source geometry without generating triangles unless
@@ -697,19 +710,17 @@ ambiguous, unproved, or out-of-budget constructions instead of welding nearby
 entities or silently fitting curves. The repaired result is not a lossless
 import of the original source.
 
-`repair_brep_source` is an explicit geometry- and interpretation-changing
-operation, separate from exact sewing and STEP import repair. It retains the
-input model and returns a separately identified source revision with entity
-correspondence and certified displacement evidence. Its completion policy
-identifies the bounded interpretation of gapped source trims, including the
-authored incidence, sheets, and winding; whole-region displacement is relative
-to that completed interpretation, not an asserted filled region of an
-otherwise undefined gapped loop. The tolerance is a caller-supplied upper
-bound in the model's length unit; use the original source's admitted tolerance,
-not a larger Boolean or meshing tolerance. Repair refuses unsupported,
-ambiguous, unproved, or out-of-budget constructions instead of welding nearby
-entities or silently fitting curves. The repaired result is not a lossless
-import of the original source.
+Opt-in displacement-bounded B-Rep healing uses `BRepHealingPolicy` (for example
+`BRepHealingPolicy.industrial_solid(...)`) via
+`CadImportPolicy(coordinate_contract, healing_policy=...)` or
+`heal_brep_model(model, policy)`. Every geometry-moving switch defaults to
+disabled (`healing_policy=None` keeps strict fail-closed import). Accepted
+healing records structured `BRepHealingEvidence`, including grouped
+`displacements.{vertex,edge,face,maximum}`,
+`counts.{recovered_pcurves,stitched_edges,merged_vertices,collapsed_micro_edges,removed_sliver_faces,normalized_seams,flipped_shells,capped_faces}`,
+per-entity provenance in `entity_map`, and any `defects`. Unhealable or
+out-of-tolerance inputs refuse with `BRepHealingFailure` and support explicit
+surface-mesh fallback via `handoff_unhealed_brep_to_surface_mesh`.
 
 When a file omits p-curves, import recovers only exact source maps. A circle
 that is a height section of a cylinder, with the cylinder's own phase, maps to

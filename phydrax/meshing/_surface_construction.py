@@ -541,14 +541,7 @@ class LatticeSpecimenSurface(StrictModule, NonTrainableState):
     def enclosed_volume(self) -> float:
         """Volume enclosed by the oriented boundary (divergence theorem)."""
         corners = self.vertices[self.triangles]
-        return float(
-            np.sum(
-                np.einsum(
-                    "ij,ij->i", corners[:, 0], np.cross(corners[:, 1], corners[:, 2])
-                )
-            )
-            / 6.0
-        )
+        return float(np.sum(corners[:, 0] * np.cross(corners[:, 1], corners[:, 2])) / 6.0)
 
 
 def _require_closed_oriented(triangles: np.ndarray, /) -> None:
@@ -617,7 +610,7 @@ def _face_cap(
     Each chart leaf inside the region is one cap polygon: its corners and every
     leaf corner of this or an adjacent face lying on its sides (``used``), so
     the cap is conforming within the face and across parameter-box edges. A
-    polygon with hanging vertices is fanned from its centre. A crease cell
+    polygon with hanging vertices is fanned from its center. A crease cell
     (target level) keeps the convex part on the region side of its segment.
     """
     from ._periodic_implicit_volume import _triangulate_convex
@@ -824,7 +817,7 @@ def _gradient_flow_distances(
     ``||grad g|| >= m > 0`` on ``B`` grown by ``delta`` and
     ``U / m <= delta``, the gradient flow from ``p`` reaches the zero set
     within ``U / m``. ``m`` is the larger of the componentwise interval
-    bound and the centred form ``||grad g(c)|| - M_delta (s + delta)`` about
+    bound and the centered form ``||grad g(c)|| - M_delta (s + delta)`` about
     the centroid ``c`` (``s`` its largest vertex distance, so ``s + delta``
     covers every point within ``delta`` of the triangle; ``M_delta`` the
     Hessian bound on the grown box): componentwise intervals alone contain
@@ -879,10 +872,10 @@ def _gradient_flow_distances(
         )
         radius = np.nextafter(spread[rows] + delta, np.inf)
         curvature = hessian.spectral_upper(low, high)
-        centred = np.nextafter(
+        centered = np.nextafter(
             center_slope[rows] - np.nextafter(curvature * radius, np.inf), -np.inf
         )
-        return np.maximum(componentwise, centred), curvature
+        return np.maximum(componentwise, centered), curvature
 
     def growable(rows: np.ndarray, /) -> np.ndarray:
         """The rows whose box grown by ``reach`` is still a finite float box."""
@@ -1043,7 +1036,7 @@ def _collapse_short_edges(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Collapse short edges of a closed oriented surface onto existing vertices.
 
-    A candidate moves a free vertex ``v`` onto a neighbour ``u`` when the
+    A candidate moves a free vertex ``v`` onto a neighbor ``u`` when the
     edge is no longer than ``ratio`` times the longest edge of the triangles
     around ``v``. It is admissible when the link condition holds (``u`` and
     ``v`` share exactly the two opposite vertices, so the surface stays a
@@ -1078,19 +1071,19 @@ def _collapse_short_edges(
         moved, target, length = moved[candidate], target[candidate], length[candidate]
         if not moved.size:
             break
-        # Neighbour lists (CSR over sorted directed edges) and triangle stars.
+        # Neighbor lists (CSR over sorted directed edges) and triangle stars.
         directed = np.concatenate((edges, edges[:, ::-1]))
         directed = directed[np.lexsort((directed[:, 1], directed[:, 0]))]
-        neighbour_start = np.searchsorted(directed[:, 0], np.arange(count + 1))
+        neighbor_start = np.searchsorted(directed[:, 0], np.arange(count + 1))
         corner_owner = np.repeat(np.arange(current.shape[0]), 3)
         order = np.argsort(current.reshape(-1), kind="stable")
         star_vertex = current.reshape(-1)[order]
         star_triangle = corner_owner[order]
         star_start = np.searchsorted(star_vertex, np.arange(count + 1))
 
-        # Link condition: exactly two common neighbours.
-        owner_v, slot_v = _expand_rows(neighbour_start, moved)
-        owner_u, slot_u = _expand_rows(neighbour_start, target)
+        # Link condition: exactly two common neighbors.
+        owner_v, slot_v = _expand_rows(neighbor_start, moved)
+        owner_u, slot_u = _expand_rows(neighbor_start, target)
         keys = np.concatenate(
             (
                 owner_v * count + directed[slot_v, 1],
@@ -1116,7 +1109,7 @@ def _collapse_short_edges(
             points[after[:, 1]] - points[after[:, 0]],
             points[after[:, 2]] - points[after[:, 0]],
         )
-        flipped = ~removed & (np.einsum("ij,ij->i", old_normal, new_normal) <= 0.0)
+        flipped = ~removed & (np.sum(old_normal * new_normal, axis=1) <= 0.0)
         after_corners = points[after]
         after_longest = np.max(
             np.linalg.norm(after_corners - np.roll(after_corners, 1, axis=1), axis=2),
@@ -1182,7 +1175,7 @@ def construct_lattice_specimen_surface(
     raises ``LatticeSpecimenEventError``; nothing is meshed.
 
     Polygonization roots near lattice corners leave implicit-face edges far
-    shorter than their neighbours, which pin flat tetrahedra in a fixed
+    shorter than their neighbors, which pin flat tetrahedra in a fixed
     boundary fill. Each implicit-face edge no longer than ``short_edge_ratio``
     times the longest edge of the triangles around its free end is collapsed
     onto its other end (``_collapse_short_edges``): crease, rim and cap

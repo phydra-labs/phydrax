@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import final, TypeAlias
+from typing import final
 
 import equinox as eqx
 import numpy as np
@@ -20,10 +20,10 @@ from ..typing import ConvertibleToArray
 from ._hex_cut_preparation import BalancedCutGridPlan
 
 
-_ExactAxis3: TypeAlias = tuple[Fraction, Fraction, Fraction]
-_ExactFrame3: TypeAlias = tuple[_ExactAxis3, _ExactAxis3, _ExactAxis3]
-_ExactKnotAxis: TypeAlias = tuple[Fraction, ...]
-_ExactKnots3: TypeAlias = tuple[_ExactKnotAxis, _ExactKnotAxis, _ExactKnotAxis]
+type _ExactAxis3 = tuple[Fraction, Fraction, Fraction]
+type _ExactFrame3 = tuple[_ExactAxis3, _ExactAxis3, _ExactAxis3]
+type _ExactKnotAxis = tuple[Fraction, ...]
+type _ExactKnots3 = tuple[_ExactKnotAxis, _ExactKnotAxis, _ExactKnotAxis]
 
 
 class FrameFieldRefusal(ValueError):

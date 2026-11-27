@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import final, Generic, Protocol, runtime_checkable, TypeVar
 
 import equinox as eqx
 import jax
@@ -21,14 +21,22 @@ from ..._strict import StrictModule
 _CarrierT = TypeVar("_CarrierT", bound=StrictModule, covariant=True)
 
 
+@runtime_checkable
+class _IdentityPayloadProvider(Protocol):
+    def identity_payload(self, /) -> dict[str, object]: ...
+
+
 def carrier_payload(carrier: StrictModule, /) -> dict[str, object]:
     """Fingerprint the complete immutable source definition, not query state."""
-    identity = getattr(carrier, "identity_payload", None)
     return {
         "type": f"{type(carrier).__module__}.{type(carrier).__qualname__}",
         "structure": str(jax.tree_util.tree_structure(carrier)),
         "arrays": array_tree_fingerprint(carrier),
-        "definition": identity() if callable(identity) else None,
+        "definition": (
+            carrier.identity_payload()
+            if isinstance(carrier, _IdentityPayloadProvider)
+            else None
+        ),
     }
 
 
@@ -63,6 +71,7 @@ class CurvePiece(Generic[_CarrierT]):
     index: int
 
 
+@final
 class AffineTrimChordEvidence(StrictModule):
     """Exact rational endpoints with separate outward numerical images."""
 

@@ -191,10 +191,15 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
   std::vector<int32_t> use_loop(static_cast<std::size_t>(model.use_count), -1);
   mesh.chart.use_patch.resize(static_cast<std::size_t>(model.use_count));
   mesh.chart.use_range.resize(static_cast<std::size_t>(model.use_count));
+  std::vector<std::vector<int64_t>> face_loops(static_cast<std::size_t>(model.surface_count));
   for (int64_t loop = 0; loop < model.loop_count; ++loop) {
+    const int32_t surf = model.loop_surfaces[loop];
+    if (surf >= 0 && surf < model.surface_count) {
+      face_loops[static_cast<std::size_t>(surf)].push_back(loop);
+    }
     for (int64_t use = model.loop_use_offsets[loop]; use < model.loop_use_offsets[loop+1]; ++use) {
       use_loop[use] = static_cast<int32_t>(loop);
-      mesh.chart.use_patch[use] = model.loop_surfaces[loop];
+      mesh.chart.use_patch[use] = surf;
       const bool forward = model.use_senses[use] > 0;
       mesh.chart.use_range[use] = {model.use_ranges[2*use+(forward ? 0 : 1)],
                                    model.use_ranges[2*use+(forward ? 1 : 0)]};
@@ -263,8 +268,7 @@ int32_t cad_mesh_surface(const cad::CadGeometry& geometry, const CadCurveDiscret
     const bool reverse_chords = area.sign() != 0 &&
                                 area.sign() != model.surface_orientations[face];
     if (reverse_chords) {
-      for (int64_t loop = 0; loop < model.loop_count; ++loop) {
-        if (model.loop_surfaces[loop] != face) continue;
+      for (const int64_t loop : face_loops[static_cast<std::size_t>(face)]) {
         for (int64_t use = model.loop_use_offsets[loop]; use < model.loop_use_offsets[loop+1]; ++use)
           std::swap(mesh.chart.use_range[use][0], mesh.chart.use_range[use][1]);
       }
@@ -780,7 +784,7 @@ struct TetMeshDeleter {
 };
 using PlcHandle = std::unique_ptr<phx_mc_plc3d_result, PlcResultDeleter>;
 
-// S3 fixed-boundary recovery: one facet per surface triangle (its row), the
+// Fixed-boundary PLC recovery: one facet per surface triangle (its row), the
 // triangle's region sides, curve segments as protected PLC edges.
 int32_t recover_surface(const CadSurfaceMesh& s, PlcHandle& handle,
                         double uniform_radius = 0.0, int32_t parallelism = 1) {
@@ -1113,7 +1117,7 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
       stats.recovery_reason = reason;
       stats.failure_kind = first_kind;
       stats.failure_entity = first;
-      // S3 refuses a flat-to-rounding triangle (smallest-angle sine below the
+      // PLC recovery refuses a flat-to-rounding triangle (smallest-angle sine below the
       // determinant floor) before recovery; its sine is the evidence.
       if (reason == PHX_MC_PLC_INVALID_FACET) stats.failure_measure = deviation;
       if (reason == PHX_MC_PLC_FIXED_SEGMENT || reason == PHX_MC_PLC_FIXED_FACET ||
@@ -1152,14 +1156,13 @@ int32_t cad_mesh_volume(const cad::CadGeometry& geometry, cad::CurveDiscretizati
     result.splits.push_back(split);
     ++stats.boundary_splits;
   }
-  // S3's size is an upper bound on each cell's circumradius; the request h is
-  // passed as that bound unchanged. Refinement seeds the interior with the
-  // coarsest lattice meeting it (refine3d.cpp): on Gmsh's quadric surface at
-  // h = 0.02286 every cell has circumradius at most h, interior edges median
-  // 1.52 h (HXT's 1.45 h), at 0.69x HXT's tet count; the regular-tet value
-  // h * sqrt(6) / 4 would give several times that. Each surface point takes
-  // the smallest h of its faces, the rest the smallest h overall; refinement
-  // interpolates inside.
+  // Volume refinement size is an upper bound on each cell's circumradius; the
+  // request h is passed as that bound unchanged. Refinement seeds the interior
+  // with the coarsest lattice meeting it (refine3d.cpp): at requested size h
+  // every cell has circumradius at most h, whereas passing the regular-tet
+  // circumradius h * sqrt(6) / 4 would oversample by several multiples. Each
+  // surface point takes the smallest h of its faces, the rest the smallest h
+  // overall; refinement interpolates inside.
   const auto surface_points = surface.points.size();
   const auto& recovered = recovery->recovery;
   const std::size_t point_count = recovered.points.size() / 3;

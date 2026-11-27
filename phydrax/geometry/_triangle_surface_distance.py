@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 from fractions import Fraction
 
@@ -20,6 +21,8 @@ from ._rational import (
     fraction_up,
     rational_cross,
     rational_dot,
+    rational_point3,
+    rational_sub,
 )
 
 
@@ -38,27 +41,11 @@ def _diameters(triangles: np.ndarray, /) -> np.ndarray:
     return np.max(np.linalg.norm(edges, axis=-1), axis=-1)
 
 
-def _exact_difference(first: _ExactPoint, second: _ExactPoint, /) -> _ExactPoint:
-    return (first[0] - second[0], first[1] - second[1], first[2] - second[2])
-
-
 def _rational_triangle(corners: np.ndarray, /) -> _ExactTriangle:
     return (
-        (
-            Fraction(float(corners[0, 0])),
-            Fraction(float(corners[0, 1])),
-            Fraction(float(corners[0, 2])),
-        ),
-        (
-            Fraction(float(corners[1, 0])),
-            Fraction(float(corners[1, 1])),
-            Fraction(float(corners[1, 2])),
-        ),
-        (
-            Fraction(float(corners[2, 0])),
-            Fraction(float(corners[2, 1])),
-            Fraction(float(corners[2, 2])),
-        ),
+        rational_point3(corners[0]),
+        rational_point3(corners[1]),
+        rational_point3(corners[2]),
     )
 
 
@@ -67,16 +54,16 @@ def _exact_point_triangle_distance_squared(
 ) -> Fraction:
     """Exact rational squared Euclidean distance from ``query`` to closed ``triangle``."""
     a, b, c = triangle
-    edge_ab = _exact_difference(b, a)
-    edge_ac = _exact_difference(c, a)
+    edge_ab = rational_sub(b, a)
+    edge_ac = rational_sub(c, a)
     normal = rational_cross(edge_ab, edge_ac)
     normal_sq = rational_dot(normal, normal)
     if normal_sq > 0:
-        qa = _exact_difference(query, a)
-        qb = _exact_difference(query, b)
-        qc = _exact_difference(query, c)
-        edge_bc = _exact_difference(c, b)
-        edge_ca = _exact_difference(a, c)
+        qa = rational_sub(query, a)
+        qb = rational_sub(query, b)
+        qc = rational_sub(query, c)
+        edge_bc = rational_sub(c, b)
+        edge_ca = rational_sub(a, c)
         if (
             rational_dot(rational_cross(edge_ab, qa), normal) >= 0
             and rational_dot(rational_cross(edge_bc, qb), normal) >= 0
@@ -86,9 +73,9 @@ def _exact_point_triangle_distance_squared(
             return (height * height) / normal_sq
     best: Fraction | None = None
     for start, end in ((a, b), (b, c), (c, a)):
-        edge = _exact_difference(end, start)
+        edge = rational_sub(end, start)
         edge_sq = rational_dot(edge, edge)
-        delta = _exact_difference(query, start)
+        delta = rational_sub(query, start)
         if edge_sq == 0:
             candidate = rational_dot(delta, delta)
         else:
@@ -119,16 +106,33 @@ def _fraction_sqrt_down(value: Fraction, /) -> float:
     return root
 
 
+def _aabb_distance_lower(
+    box_min: np.ndarray,
+    box_max: np.ndarray,
+    query_low: np.ndarray,
+    query_high: np.ndarray,
+    /,
+) -> np.ndarray:
+    """Certified binary64 lower bound of distance from ``[query_low, query_high]`` to boxes."""
+    dx_low = np.maximum(
+        0.0,
+        np.maximum(
+            np.nextafter(box_min - query_high, -np.inf),
+            np.nextafter(query_low - box_max, -np.inf),
+        ),
+    )
+    return binary64_norm_lower(dx_low)
+
+
 def _certified_centroid_surface_lower(
     piece: np.ndarray,
     hint_face: int,
     surface: np.ndarray,
-    face_min: np.ndarray,
-    face_max: np.ndarray,
+    tree: tuple[np.ndarray, ...],
     current_lower: float,
     /,
 ) -> float:
-    """Certified binary64 lower bound of ``dist(centroid(piece), S)``."""
+    """Certified binary64 lower bound of ``dist(centroid(piece), S)`` via BVH pruning."""
     query: _ExactPoint = (
         (
             Fraction(float(piece[0, 0]))
@@ -162,30 +166,55 @@ def _certified_centroid_surface_lower(
         (fraction_up(query[0]), fraction_up(query[1]), fraction_up(query[2])),
         dtype=np.float64,
     )
-    dx_low = np.maximum(
-        0.0,
-        np.maximum(
-            np.nextafter(face_min - query_high, -np.inf),
-            np.nextafter(query_low - face_max, -np.inf),
-        ),
-    )
-    aabb_lower = binary64_norm_lower(dx_low)
     limit = math.nextafter(math.sqrt(fraction_up(best_sq)), math.inf)
-    candidates = np.flatnonzero(aabb_lower <= limit)
-    order = candidates[np.argsort(aabb_lower[candidates], kind="stable")]
-    for face_index in order.tolist():
-        if face_index == hint_face:
-            continue
-        if aabb_lower[face_index] > limit:
+    bbox_min, bbox_max, left, right, leaf_id, leaf_items, item_min, item_max = tree
+    root_lower = float(
+        _aabb_distance_lower(bbox_min[0], bbox_max[0], query_low, query_high)
+    )
+    if root_lower > limit:
+        return _fraction_sqrt_down(best_sq)
+    heap: list[tuple[float, int]] = [(root_lower, 0)]
+    while heap:
+        node_lower, node = heapq.heappop(heap)
+        if node_lower > limit:
             break
-        distance_sq = _exact_point_triangle_distance_squared(
-            query, _rational_triangle(surface[face_index])
-        )
-        if distance_sq < best_sq:
-            best_sq = distance_sq
-            if best_sq == 0 or _fraction_sqrt_down(best_sq) <= current_lower:
-                return 0.0
-            limit = math.nextafter(math.sqrt(fraction_up(best_sq)), math.inf)
+        leaf = int(leaf_id[node])
+        if leaf >= 0:
+            raw_items = leaf_items[leaf]
+            items = raw_items[raw_items >= 0]
+            if not items.size:
+                continue
+            item_lower = _aabb_distance_lower(
+                item_min[items], item_max[items], query_low, query_high
+            )
+            keep = np.flatnonzero(item_lower <= limit)
+            if not keep.size:
+                continue
+            order = keep[np.argsort(item_lower[keep], kind="stable")]
+            for position in order.tolist():
+                if float(item_lower[position]) > limit:
+                    break
+                face_index = int(items[position])
+                if face_index == hint_face:
+                    continue
+                distance_sq = _exact_point_triangle_distance_squared(
+                    query, _rational_triangle(surface[face_index])
+                )
+                if distance_sq < best_sq:
+                    best_sq = distance_sq
+                    if best_sq == 0 or _fraction_sqrt_down(best_sq) <= current_lower:
+                        return 0.0
+                    limit = math.nextafter(math.sqrt(fraction_up(best_sq)), math.inf)
+        else:
+            children = np.asarray((int(left[node]), int(right[node])), dtype=np.int64)
+            child_lowers = _aabb_distance_lower(
+                bbox_min[children], bbox_max[children], query_low, query_high
+            )
+            for child, child_lower in zip(
+                children.tolist(), child_lowers.tolist(), strict=True
+            ):
+                if child >= 0 and child_lower <= limit:
+                    heapq.heappush(heap, (child_lower, child))
     return _fraction_sqrt_down(best_sq)
 
 
@@ -236,8 +265,7 @@ def directed_distance_bounds(
                     pieces[row],
                     int(nearest.faces[row, 0]),
                     surface,
-                    face_min,
-                    face_max,
+                    tree,
                     lower,
                 )
                 if certified > lower:

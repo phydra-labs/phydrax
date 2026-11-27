@@ -3,7 +3,7 @@
 #
 
 from functools import partial
-from typing import Literal
+from typing import final, Literal
 
 import jax
 import jax.numpy as jnp
@@ -109,6 +109,7 @@ def _integrate_atlas_quadrature(
     return chart_results[0], chart_results[1]
 
 
+@final
 class GeometryMeasurePartition(StrictModule):
     """A finite simplex partition of a geometric measure.
 
@@ -234,6 +235,7 @@ class GeometryMeasurePartition(StrictModule):
         return points[permutation], strata[permutation], represented[permutation]
 
 
+@final
 class BoundaryAtlasPartition(StrictModule):
     """Physical-measure strata induced by a representation-independent atlas."""
 

@@ -148,10 +148,10 @@ event set `SurfaceEventKind` (`SPLIT`, `COLLAPSE`, `FLIP`, `T1_POP`, `PINCH`,
    and degenerate faces, label/orientation wedges, valence and slot capacity,
    singular fans, region-graph completeness (dry foams), region extinction,
    face folding (`maximum_normal_rotation`) and welded triangle-pair
-   intersection against the neighbourhood;
+   intersection against the neighborhood;
 6. every motion leg of the event and the restoration motion are certified by
    conservative inclusion CCD (`InclusionCCDPlan`) against the static
-   neighbourhood; a flip is certified as the motion of a virtual split vertex
+   neighborhood; a flip is certified as the motion of a virtual split vertex
    from the old to the new diagonal midpoint, which sweeps the flip
    tetrahedron;
 7. the candidate topology is assembled, admitted against the capacity plan and
@@ -229,7 +229,7 @@ the host boundary and returns `EdgeSplitProposal`, `EdgeCollapseProposal` and
 - A collapse keeps the higher-ranked endpoint (sheet interior, feature curve,
   feature corner, fixed wire); equal-ranked curve vertices collapse only along
   their curve and corners or fixed vertices are never removed
-  (`FEATURE_NOT_PRESERVED`). The generalized link condition (common neighbours
+  (`FEATURE_NOT_PRESERVED`). The generalized link condition (common neighbors
   equal the opposite vertices of the collapsing faces) refuses necks and
   duplicate edges (`LINK_CONDITION_VIOLATED`).
 - A flip never crosses a junction, border or label change.

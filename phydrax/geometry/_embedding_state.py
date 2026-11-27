@@ -38,6 +38,7 @@ type MeshCertificateEntityKind = Literal[
 type CoordinateMapScope = Literal["affine", "mapped"]
 
 
+@final
 class MeshCertificateFinding(StrictModule, NonTrainableState):
     """One mathematical violation or unresolved check and its source entities."""
 
@@ -87,6 +88,7 @@ class MeshCertificateFinding(StrictModule, NonTrainableState):
         )
 
 
+@final
 class EmbeddingCounts(StrictModule, NonTrainableState):
     """Counts of bound cells and mathematical boundary entities."""
 
@@ -116,6 +118,7 @@ class EmbeddingCounts(StrictModule, NonTrainableState):
         ) = values
 
 
+@final
 class MeshEmbeddingWitness(StrictModule, NonTrainableState):
     """Input-bound exact premises retained by one global embedding result."""
 
@@ -212,6 +215,7 @@ class MeshEmbeddingWitnessArchiveRecipe(NamedTuple):
         return renewed
 
 
+@final
 class EmbeddingState(StrictModule):
     """Request-local ordered collection of mathematical embedding findings."""
 

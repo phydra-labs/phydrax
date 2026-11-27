@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import mmap
+from typing import final
 
 import equinox as eqx
 import jax
@@ -170,6 +171,7 @@ def _face_components(
     return relabel[labels], component_count
 
 
+@final
 class SegmentTopology(StrictModule):
     """Validated unoriented segment connectivity with vertex incidence CSR."""
 
@@ -245,6 +247,7 @@ class SegmentTopology(StrictModule):
         )
 
 
+@final
 class TriangleTopology(StrictModule):
     """Canonical oriented half-edge topology for a triangular two-complex."""
 

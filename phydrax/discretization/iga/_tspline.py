@@ -12,7 +12,7 @@ from typing import cast, NamedTuple, overload
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from jax import Array, core as jax_core
+from jax import Array, core as jax_core, device_get
 from jax.typing import ArrayLike
 
 from ..._dtype_names import inexact_result_type
@@ -2081,74 +2081,74 @@ class PreparedTSplineIsogeometricDiscretization(AbstractPreparedLocalDiscretizat
         gradients = np.zeros((entity_count, point_count, width, 2), dtype=np.float64)
         hessians = np.zeros((entity_count, point_count, width, 2, 2), dtype=np.float64)
         global_rows = np.asarray(self.basis_realization.cell_coefficient_rows)
-        extractions = self.basis_realization.extractions
-        parent_cell_ids = np.asarray(self.basis_realization.cell_ids)[cell_rows]
-        routed_piece_rows = np.asarray(
-            self.basis_realization._route_cells(
-                jnp.asarray(points.reshape((-1, 2))),
+        total_points = entity_count * point_count
+        if total_points > 0:
+            extractions = self.basis_realization.extractions
+            parent_cell_ids = np.asarray(self.basis_realization.cell_ids)[cell_rows]
+            flat_points = jnp.asarray(
+                points.reshape((total_points, 2)), dtype=jnp.float64
+            )
+            routed_piece_rows_jnp = self.basis_realization._route_cells(
+                flat_points,
                 jnp.asarray(np.repeat(parent_cell_ids, point_count)),
-            ),
-            dtype=np.int32,
-        ).reshape((entity_count, point_count))
-        derivative_requests = ((1, 0), (0, 1)) if maximum_derivative_order >= 1 else ()
-        hessian_requests = (
-            ((2, 0), (1, 1), (0, 2)) if maximum_derivative_order >= 2 else ()
-        )
-        for entity, cell_row in enumerate(cell_rows):
-            support_rows = self.basis_realization.cell_support_rows[int(cell_row)]
-            support_columns = {
-                coefficient_row: column
-                for column, coefficient_row in enumerate(support_rows)
-            }
-            for piece_row in np.unique(routed_piece_rows[entity]):
-                point_rows = np.flatnonzero(routed_piece_rows[entity] == piece_row)
-                extraction = extractions[int(piece_row)]
-                local_columns = np.asarray(
-                    [support_columns[row] for row in extraction.coefficient_row_ids],
-                    dtype=np.int32,
-                )
-                routed_points = points[entity, point_rows]
-                index = np.ix_(
-                    point_rows,
-                    local_columns,
-                    np.arange(2),
-                )
-                values[entity][np.ix_(point_rows, local_columns)] = np.asarray(
-                    extraction.evaluate(routed_points)
-                )
-                if derivative_requests:
-                    local_gradients = np.stack(
-                        tuple(
-                            np.asarray(
-                                extraction.evaluate(routed_points, derivative=derivative)
-                            )
-                            for derivative in derivative_requests
-                        ),
-                        axis=-1,
-                    )
-                    gradients[entity][index] = local_gradients
-                if hessian_requests:
-                    local_hessians = np.zeros(
-                        (point_rows.size, extraction.local_width, 2, 2),
-                        dtype=np.float64,
-                    )
-                    local_hessians[:, :, 0, 0] = np.asarray(
-                        extraction.evaluate(routed_points, derivative=(2, 0))
-                    )
-                    local_hessians[:, :, 0, 1] = np.asarray(
-                        extraction.evaluate(routed_points, derivative=(1, 1))
-                    )
-                    local_hessians[:, :, 1, 0] = local_hessians[:, :, 0, 1]
-                    local_hessians[:, :, 1, 1] = np.asarray(
-                        extraction.evaluate(routed_points, derivative=(0, 2))
-                    )
-                    hessian_index = np.ix_(
-                        point_rows,
-                        local_columns,
-                        np.arange(2),
-                        np.arange(2),
-                    )
-                    hessians[entity][hessian_index] = local_hessians
+            )
+            requests: list[tuple[int, int]] = [(0, 0)]
+            if maximum_derivative_order >= 1:
+                requests.extend(((1, 0), (0, 1)))
+            if maximum_derivative_order >= 2:
+                requests.extend(((2, 0), (1, 1), (0, 2)))
+            raw_basis_jnp = self.basis_realization._evaluate_routed_piece_basis(
+                flat_points,
+                routed_piece_rows_jnp,
+                tuple(requests),
+            )
+            routed_piece_rows_host, raw_basis_host = device_get(
+                (routed_piece_rows_jnp, raw_basis_jnp)
+            )
+            routed_piece_rows_flat = np.asarray(routed_piece_rows_host, dtype=np.int32)
+            raw_basis = np.asarray(raw_basis_host, dtype=np.float64)
+            piece_width = raw_basis.shape[1]
+            piece_cell_rows = np.asarray(
+                self.basis_realization.piece_cell_rows, dtype=np.int32
+            )
+            piece_columns = np.full(
+                (len(extractions), piece_width), width, dtype=np.int32
+            )
+            support_columns_by_cell: dict[int, dict[int, int]] = {}
+            for piece_row in np.unique(routed_piece_rows_flat).tolist():
+                cell_row = int(piece_cell_rows[piece_row])
+                support_columns = support_columns_by_cell.get(cell_row)
+                if support_columns is None:
+                    support_columns = {
+                        coefficient_row: column
+                        for column, coefficient_row in enumerate(
+                            self.basis_realization.cell_support_rows[cell_row]
+                        )
+                    }
+                    support_columns_by_cell[cell_row] = support_columns
+                extraction = extractions[piece_row]
+                piece_columns[piece_row, : extraction.local_width] = [
+                    support_columns[row] for row in extraction.coefficient_row_ids
+                ]
+            scattered = np.zeros(
+                (total_points, width + 1, len(requests)), dtype=np.float64
+            )
+            scattered[
+                np.arange(total_points)[:, None],
+                piece_columns[routed_piece_rows_flat],
+                :,
+            ] = raw_basis
+            assembled = scattered[:, :width, :].reshape(
+                (entity_count, point_count, width, len(requests))
+            )
+            values = assembled[:, :, :, 0].copy()
+            if maximum_derivative_order >= 1:
+                gradients = assembled[:, :, :, 1:3].copy()
+            if maximum_derivative_order >= 2:
+                hessians[:, :, :, 0, 0] = assembled[:, :, :, 3]
+                hessians[:, :, :, 0, 1] = assembled[:, :, :, 4]
+                hessians[:, :, :, 1, 0] = assembled[:, :, :, 4]
+                hessians[:, :, :, 1, 1] = assembled[:, :, :, 5]
         gather_rows = global_rows[cell_rows]
         return TSplineReferenceActions(
             values,

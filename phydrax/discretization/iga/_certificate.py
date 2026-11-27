@@ -247,7 +247,7 @@ class MappingDegreeCertificate:
 
 @dataclass(frozen=True, slots=True)
 class GlobalInjectivityCertificate:
-    """F1 global one-to-one certificate for an oriented tensor-block complex."""
+    """Global one-to-one certificate for an oriented tensor-block complex."""
 
     disposition: CertificateDisposition
     local_certificates: tuple[LocalGeometryCertificate, ...]
@@ -267,7 +267,9 @@ class GlobalInjectivityCertificate:
             and all(value.accepted for value in self.local_certificates)
         )
 
-    def qualification_payload(self, profile: str = "F1", /) -> dict[str, object]:
+    def qualification_payload(
+        self, profile: str = "global-injectivity-tensor-block", /
+    ) -> dict[str, object]:
         return {
             "profile": str(profile),
             "certificate_id": self.certificate_id,
@@ -436,7 +438,6 @@ def _insert_knot_axis(
 ) -> tuple[np.ndarray, np.ndarray]:
     values = np.moveaxis(controls, axis, 0)
     control_count = values.shape[0]
-    control_count - 1
     multiplicity = int(np.count_nonzero(knots == knot))
     if multiplicity >= degree:
         return controls, knots
@@ -971,7 +972,7 @@ def certify_global_injectivity(
     *,
     policy: TensorNURBSCertificatePolicy | None = None,
 ) -> GlobalInjectivityCertificate:
-    """Certify F1 using local orientation, univalence, incidence, and separation."""
+    """Certify global injectivity using local orientation, univalence, incidence, and separation."""
     if not isinstance(complex_, BlockComplex):
         raise TypeError("complex_ must be a BlockComplex.")
     policy_ = TensorNURBSCertificatePolicy() if policy is None else policy
@@ -1123,7 +1124,7 @@ def certify_global_injectivity(
     )
     identifier = canonical_fingerprint(
         {
-            "kind": "f1-global-injectivity",
+            "kind": "global-injectivity-tensor-block",
             "complex": complex_.complex_id,
             "locals": [value.certificate_id for value in local],
             "boundary": boundary_id,

@@ -41,6 +41,7 @@ from .._contracts import (
     SurfaceMeshingSpec,
 )
 from .._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -533,20 +534,6 @@ def _refine_to_size(
                 f"Further conforming refinement would change or lose the exact reconstructed surface: {error}",
                 stage="specification_compliance",
             ) from error
-
-
-def _mesh_scope(
-    mesh: cell_mesh_owner.CellMesh, dimension: int, identifiers: np.ndarray, /
-) -> MeshingScope:
-    entity_set = mesh.entity_set(dimension)
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        entity_set.entity_set_id,
-        identifiers,
-    )
 
 
 def _triangle_chart_orientation(points: np.ndarray, /) -> int:

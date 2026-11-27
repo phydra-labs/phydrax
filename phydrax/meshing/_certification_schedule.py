@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import assert_never, Literal
+from typing import assert_never, final, Literal
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
@@ -90,6 +90,7 @@ def route_checks(
             assert_never(route)
 
 
+@final
 class MeshCertificationSchedule(StrictModule, NonTrainableState):
     """Mathematical checks one native route must certify."""
 

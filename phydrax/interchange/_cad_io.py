@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import hashlib
-import mmap
+import io
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -25,9 +25,9 @@ from ._cad import CadImportPolicy, CadImportResult, refuse
 
 @dataclass(frozen=True, slots=True)
 class CadResource:
-    """One parser input backed by caller bytes or a held read-only file mapping."""
+    """One parser input backed by caller-owned bytes."""
 
-    data: bytes | mmap.mmap
+    data: bytes
     digest: str
     source_path: str | None = None
 
@@ -43,10 +43,11 @@ type CadResourceDecoder = Callable[[CadResource, CadImportPolicy], CadImportResu
 
 _MAX_CAD_RESOURCE_DEPTH = 32
 _MAX_CAD_RESOURCE_BYTES = 512 * 1024 * 1024
+_READ_CHUNK_BYTES = 1024 * 1024
 
 
 @contextmanager
-def _mapped_resource(
+def _read_confined_resource(
     path: str | os.PathLike[str],
     trusted_root: str | os.PathLike[str],
     /,
@@ -63,26 +64,51 @@ def _mapped_resource(
         trusted_root=trusted_root,
         maximum_depth=maximum_depth,
     ) as opened:
-        if opened.file_status.st_size > maximum_bytes:
+        expected_size = opened.file_status.st_size
+        if expected_size > maximum_bytes:
             raise OverflowError(
                 f"CAD resource exceeds the configured {maximum_bytes}-byte size limit."
             )
         with opened.duplicate_stream() as stream:
             hasher = hashlib.sha256()
-            chunks: list[bytes] = []
-            total = 0
-            while chunk := stream.read(1024 * 1024):
-                total += len(chunk)
-                if total > maximum_bytes:
-                    raise OverflowError(
-                        f"CAD resource exceeds the configured {maximum_bytes}-byte size limit."
-                    )
-                hasher.update(chunk)
-                chunks.append(chunk)
+            if isinstance(stream, (io.RawIOBase, io.BufferedIOBase)):
+                buf = bytearray(expected_size)
+                view = memoryview(buf)
+                total = 0
+                while total < expected_size:
+                    end = min(total + _READ_CHUNK_BYTES, expected_size)
+                    n_read = stream.readinto(view[total:end])
+                    if not n_read:
+                        break
+                    hasher.update(view[total : total + n_read])
+                    total += n_read
+                view.release()
+                if total < expected_size:
+                    del buf[total:]
+                else:
+                    while chunk := stream.read(_READ_CHUNK_BYTES):
+                        total += len(chunk)
+                        if total > maximum_bytes:
+                            raise OverflowError(
+                                f"CAD resource exceeds the configured {maximum_bytes}-byte size limit."
+                            )
+                        hasher.update(chunk)
+                        buf.extend(chunk)
+            else:
+                buf = bytearray()
+                total = 0
+                while chunk := stream.read(_READ_CHUNK_BYTES):
+                    total += len(chunk)
+                    if total > maximum_bytes:
+                        raise OverflowError(
+                            f"CAD resource exceeds the configured {maximum_bytes}-byte size limit."
+                        )
+                    hasher.update(chunk)
+                    buf.extend(chunk)
             digest = hasher.hexdigest()
-            payload = b"".join(chunks)
+            payload = bytes(buf)
         # Verify stability before yielding caller-owned bytes so concurrent
-        # file truncation cannot trigger SIGBUS on a live file mapping.
+        # file mutation cannot alter the digested snapshot.
         opened.verify_stable()
         yield CadResource(payload, digest, os.fspath(path))
         opened.verify_stable()
@@ -98,8 +124,6 @@ def decode_cad_bytes(
     source_path: str | None = None,
 ) -> CadImportResult:
     """Decode caller-owned bytes with the native CAD codec."""
-    if not isinstance(data, bytes):
-        raise TypeError("CAD input must be bytes.")
     resource = CadResource(data, hashlib.sha256(data).hexdigest(), source_path)
     return decoder(resource, policy)
 
@@ -114,7 +138,7 @@ def read_cad_file(
     trusted_root: str | os.PathLike[str],
 ) -> CadImportResult:
     """Decode one indexed file while its confined source descriptor remains held."""
-    with _mapped_resource(path, trusted_root) as resource:
+    with _read_confined_resource(path, trusted_root) as resource:
         return decoder(resource, policy)
 
 

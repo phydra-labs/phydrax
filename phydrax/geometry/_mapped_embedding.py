@@ -773,7 +773,7 @@ def _least_eigenpairs(
 
 
 def _seed_indices(count: int, /) -> np.ndarray:
-    return np.unique(np.linspace(0, count - 1, 8).astype(int))
+    return np.unique(np.linspace(0, count - 1, 8).astype(np.int64))
 
 
 def _search_starts(controls: np.ndarray, /) -> list[np.ndarray]:
@@ -782,6 +782,9 @@ def _search_starts(controls: np.ndarray, /) -> list[np.ndarray]:
     starts = []
     for matrix in (controls.mean(axis=0), *controls[_seed_indices(len(controls))]):
         try:
+            # Kelley's cutting-plane search directly takes the preconditioner
+            # matrix M itself as an initial point, so the explicit inverse of
+            # each seed control is genuinely required here.
             inverse = np.linalg.inv(matrix)
         except np.linalg.LinAlgError:
             continue
@@ -850,12 +853,14 @@ def _singular_control_hull(
         )
     for partner in partners:
         try:
-            inverse = np.linalg.inv(floats[partner])
+            transformed = np.linalg.solve(
+                np.broadcast_to(floats[partner], floats.shape), floats
+            )
         except np.linalg.LinAlgError:
             continue
-        if not np.all(np.isfinite(inverse)):
+        if not np.all(np.isfinite(transformed)):
             continue
-        eigenvalues = np.linalg.eigvals(inverse @ floats)
+        eigenvalues = np.linalg.eigvals(transformed)
         hits = np.argwhere((eigenvalues.imag == 0.0) & (eigenvalues.real < 0.0))
         order = np.argsort(eigenvalues.real[hits[:, 0], hits[:, 1]], kind="stable")
         for control, column in hits[order]:
@@ -902,8 +907,8 @@ def _float_search_preconditioner(controls: np.ndarray, /) -> np.ndarray | None:
 
     def cuts(vectors: np.ndarray, selected: np.ndarray, /) -> list[np.ndarray]:
         # Row of t - v^T M (C v) <= 0 over the unknowns (M row-major, t).
-        applied = np.einsum("kij,kj->ki", controls[selected], vectors[selected])
-        coefficients = np.einsum("ki,kj->kij", vectors[selected], applied)
+        applied = (controls[selected] @ vectors[selected][..., None])[..., 0]
+        coefficients = vectors[selected][:, :, None] * applied[:, None, :]
         return [np.concatenate((-row.ravel(), (1.0,))) for row in coefficients]
 
     starts = _search_starts(controls)

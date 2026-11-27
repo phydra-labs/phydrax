@@ -254,13 +254,20 @@ class Input {
     if (!host_is_little_endian())
       throw std::runtime_error("Exchange requires a little-endian host");
     Input input;
-    std::ifstream manifest_stream(directory + "/manifest.json", std::ios::binary);
+    std::ifstream manifest_stream(directory + "/manifest.json",
+                                  std::ios::binary | std::ios::ate);
     if (!manifest_stream) throw std::invalid_argument("Exchange manifest is missing");
-    std::string manifest((std::istreambuf_iterator<char>(manifest_stream)),
-                         std::istreambuf_iterator<char>());
-    if (manifest.size() > maximum_bytes - std::min(total, maximum_bytes))
+    std::streamoff const manifest_size = manifest_stream.tellg();
+    if (manifest_size < 0) throw std::runtime_error("Cannot measure exchange manifest size");
+    std::uint64_t const size = static_cast<std::uint64_t>(manifest_size);
+    if (size > maximum_bytes - std::min(total, maximum_bytes))
       throw std::length_error("Exchange manifest exceeds its byte bound");
-    total += manifest.size();
+    std::string manifest(static_cast<std::size_t>(size), '\0');
+    manifest_stream.seekg(0, std::ios::beg);
+    if (size > 0 && (!manifest_stream.read(manifest.data(), manifest_size) ||
+                     manifest_stream.gcount() != manifest_size))
+      throw std::runtime_error("Exchange manifest is truncated");
+    total += size;
     input.manifest_sha256 = sha256::hexdigest(manifest.data(), manifest.size());
     json::Value const parsed = json::parse(manifest, 8);
     if (parsed.as_object().size() != 2 || !parsed.has("arrays") || !parsed.has("parts"))

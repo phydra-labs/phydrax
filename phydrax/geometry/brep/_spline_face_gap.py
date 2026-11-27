@@ -23,15 +23,22 @@ from __future__ import annotations
 
 import heapq
 import itertools
+from collections import OrderedDict
 from collections.abc import Sequence
 from fractions import Fraction
-from math import comb, factorial
+from math import factorial
 
 import numpy as np
 
 from ...discretization._exact_algebraic_geometry import (
     coefficient_interval,
     ExactScalar,
+)
+from .._bernstein_interval import (
+    exact_bernstein_bisect as _bisect,
+    exact_bernstein_to_power as _bernstein_to_power,
+    exact_power_to_bernstein as _power_to_bernstein,
+    exact_trim_poly as _trim,
 )
 from .._interval_enclosure import interval_cos, interval_sin
 from .._rational import fraction_down, fraction_up, rational_vector
@@ -57,13 +64,11 @@ _TRIG_WIDTH = Fraction(1, 2)
 _TAYLOR_REMAINDER = Fraction(1, 2**80)
 _ZERO = (Fraction(0),)
 _ONE = (Fraction(1),)
-
-
-def _trim(poly: Sequence[Fraction], /) -> _Poly:
-    values = list(poly)
-    while len(values) > 1 and values[-1] == 0:
-        values.pop()
-    return tuple(values) if values else _ZERO
+_MAX_REFINEMENT_SPLITS = 4096
+_MAX_PIECE_CACHE_SIZE = 128
+_MAX_CURVE_SPAN_CACHE_SIZE = 256
+_SURFACE_PIECES_CACHE: OrderedDict[str, tuple[_Piece, ...] | None] = OrderedDict()
+_CURVE_SPANS_CACHE: OrderedDict[str, tuple[_Span, ...] | None] = OrderedDict()
 
 
 def _add(first: _Poly, second: _Poly, /) -> _Poly:
@@ -97,49 +102,6 @@ def _compose_affine(poly: _Poly, offset: Fraction, slope: Fraction, /) -> _Poly:
     for value in reversed(poly):
         result = _add(_multiply(result, (offset, slope)), (value,))
     return result
-
-
-def _bernstein_to_power(coefficients: Sequence[Fraction], /) -> _Poly:
-    degree = len(coefficients) - 1
-    power = [Fraction(0)] * (degree + 1)
-    for index, coefficient in enumerate(coefficients):
-        if coefficient == 0:
-            continue
-        for exponent in range(index, degree + 1):
-            power[exponent] += (
-                coefficient
-                * comb(degree, index)
-                * comb(degree - index, exponent - index)
-                * (-1) ** (exponent - index)
-            )
-    return _trim(power)
-
-
-def _power_to_bernstein(poly: _Poly, degree: int, /) -> tuple[Fraction, ...]:
-    if len(poly) - 1 > degree:
-        raise ValueError("Bernstein degree must cover the polynomial degree.")
-    return tuple(
-        sum(
-            (
-                poly[index] * Fraction(comb(target, index), comb(degree, index))
-                for index in range(min(target, len(poly) - 1) + 1)
-            ),
-            Fraction(0),
-        )
-        for target in range(degree + 1)
-    )
-
-
-def _bisect(
-    coefficients: tuple[Fraction, ...], /
-) -> tuple[tuple[Fraction, ...], tuple[Fraction, ...]]:
-    left, right = [coefficients[0]], [coefficients[-1]]
-    row = list(coefficients)
-    while len(row) > 1:
-        row = [(row[index] + row[index + 1]) / 2 for index in range(len(row) - 1)]
-        left.append(row[0])
-        right.append(row[-1])
-    return tuple(left), tuple(reversed(right))
 
 
 def _fractions(
@@ -248,9 +210,15 @@ type _Piece = _SurfacePiece | _PlanePiece
 
 def _surface_pieces(surface: AbstractSurfacePatch, /) -> tuple[_Piece, ...] | None:
     from .._meshing_domain import _prepare_surface_spans
+    from ._carrier_pieces import carrier_content_id
 
     if isinstance(surface, PlanePatch):
         return (_PlanePiece(surface),)
+
+    cache_key = carrier_content_id(surface)
+    if cache_key in _SURFACE_PIECES_CACHE:
+        _SURFACE_PIECES_CACHE.move_to_end(cache_key)
+        return _SURFACE_PIECES_CACHE[cache_key]
 
     prepared = _prepare_surface_spans(surface)
     if prepared is None or not prepared.spans:
@@ -311,7 +279,11 @@ def _surface_pieces(surface: AbstractSurfacePatch, /) -> tuple[_Piece, ...] | No
                 power,
             )
         )
-    return tuple(pieces)
+    result = tuple(pieces)
+    _SURFACE_PIECES_CACHE[cache_key] = result
+    if len(_SURFACE_PIECES_CACHE) > _MAX_PIECE_CACHE_SIZE:
+        _SURFACE_PIECES_CACHE.popitem(last=False)
+    return result
 
 
 def _padded(poly: _Poly, degree: int, /) -> _Poly:
@@ -319,7 +291,13 @@ def _padded(poly: _Poly, degree: int, /) -> _Poly:
 
 
 def _exact_curve_spans(curve: BSplineCurve, /) -> tuple[_Span, ...] | None:
+    from ._carrier_pieces import carrier_content_id
     from ._correspondence import _exact_bspline_curve_spans
+
+    cache_key = carrier_content_id(curve)
+    if cache_key in _CURVE_SPANS_CACHE:
+        _CURVE_SPANS_CACHE.move_to_end(cache_key)
+        return _CURVE_SPANS_CACHE[cache_key]
 
     spans = _exact_bspline_curve_spans(curve)
     if spans is None:
@@ -330,7 +308,11 @@ def _exact_curve_spans(curve: BSplineCurve, /) -> tuple[_Span, ...] | None:
         if any(row is None or row[-1] <= 0 for row in rows):
             return None
         result.append((lower, upper, tuple(row for row in rows if row is not None)))
-    return tuple(result)
+    packed = tuple(result)
+    _CURVE_SPANS_CACHE[cache_key] = packed
+    if len(_CURVE_SPANS_CACHE) > _MAX_CURVE_SPAN_CACHE_SIZE:
+        _CURVE_SPANS_CACHE.popitem(last=False)
+    return packed
 
 
 def _span_on_interval(span: _Span, first: Fraction, last: Fraction, /) -> _Homogeneous:
@@ -682,6 +664,161 @@ def _affine_breakpoints(
     return breakpoints
 
 
+def _fast_binary64_gap_upper_squared(
+    curve: AbstractCurve,
+    pcurve: AbstractCurve,
+    source_region: SurfaceRegion,
+    first: float,
+    last: float,
+    tolerance: float,
+    /,
+) -> Fraction | None:
+    """Outward-rounded binary64 MVT fast path certifying ``sup |C - S(p)| <= tolerance``.
+
+    Returns an exact rational upper bound on the squared gap when certified within
+    ``tolerance``, or ``None`` to fall through to exact polynomial composition.
+    """
+    from .._bernstein_interval import (
+        iv_add,
+        iv_mul,
+        iv_sub,
+        iv_vector_norm_upper,
+    )
+    from ._patches import BSplineSurfacePatch
+
+    if not (np.isfinite(tolerance) and tolerance > 0.0 and first < last):
+        return None
+    surface = source_region.patch
+    if not isinstance(surface, (PlanePatch, BSplineSurfacePatch)):
+        return None
+    if (
+        type(curve).bounding_box is AbstractCurve.bounding_box
+        or type(curve).derivative_bounds is AbstractCurve.derivative_bounds
+        or type(pcurve).bounding_box is AbstractCurve.bounding_box
+        or type(pcurve).derivative_bounds is AbstractCurve.derivative_bounds
+    ):
+        return None
+    region_box = np.asarray(source_region.parameter_box, dtype=np.float64)
+    if region_box.shape != (2, 2) or not np.all(np.isfinite(region_box)):
+        return None
+    spans = (
+        surface.prepare_spans().spans if isinstance(surface, BSplineSurfacePatch) else ()
+    )
+
+    def enclose_surface_point(
+        uv_lo: np.ndarray, uv_hi: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        if isinstance(surface, PlanePatch):
+            o = np.asarray(surface.origin, dtype=np.float64)
+            e1 = np.asarray(surface.first_axis, dtype=np.float64)
+            e2 = np.asarray(surface.second_axis, dtype=np.float64)
+            t1_lo, t1_hi = iv_mul(uv_lo[0], uv_hi[0], e1, e1)
+            t2_lo, t2_hi = iv_mul(uv_lo[1], uv_hi[1], e2, e2)
+            s_lo, s_hi = iv_add(t1_lo, t1_hi, t2_lo, t2_hi)
+            return iv_add(o, o, s_lo, s_hi)
+        q_u0, q_u1 = (
+            Fraction.from_float(float(uv_lo[0])),
+            Fraction.from_float(float(uv_hi[0])),
+        )
+        q_v0, q_v1 = (
+            Fraction.from_float(float(uv_lo[1])),
+            Fraction.from_float(float(uv_hi[1])),
+        )
+        lo_acc: list[np.ndarray] = []
+        hi_acc: list[np.ndarray] = []
+        for sp in spans:
+            pb = sp.parameter_bounds
+            ru0, ru1 = max(q_u0, pb[0][0]), min(q_u1, pb[0][1])
+            rv0, rv1 = max(q_v0, pb[1][0]), min(q_v1, pb[1][1])
+            if ru0 > ru1 or rv0 > rv1:
+                continue
+            enc = sp.enclose(((ru0, ru1), (rv0, rv1)))
+            if not enc.positive_denominator:
+                return None
+            lo_acc.append(
+                np.asarray(
+                    [fraction_down(b[0]) for b in enc.value_bounds], dtype=np.float64
+                )
+            )
+            hi_acc.append(
+                np.asarray(
+                    [fraction_up(b[1]) for b in enc.value_bounds], dtype=np.float64
+                )
+            )
+        if not lo_acc:
+            return None
+        return np.min(np.stack(lo_acc, axis=0), axis=0), np.max(
+            np.stack(hi_acc, axis=0), axis=0
+        )
+
+    def eval_cell(a: float, b: float) -> float | None:
+        mid = a + 0.5 * (b - a)
+        h_val = float(np.nextafter(max(mid - a, b - mid), np.inf))
+        try:
+            uv_box = np.asarray(pcurve.bounding_box(a, b), dtype=np.float64)
+            if (
+                uv_box.shape != (2, 2)
+                or not np.all(np.isfinite(uv_box))
+                or np.any(uv_box[0] < region_box[0])
+                or np.any(uv_box[1] > region_box[1])
+            ):
+                return None
+            uv_mid = np.asarray(pcurve.bounding_box(mid, mid), dtype=np.float64)
+            c_mid = np.asarray(curve.bounding_box(mid, mid), dtype=np.float64)
+            dc_lo, dc_hi = curve.derivative_bounds(a, b)
+            dp_lo, dp_hi = pcurve.derivative_bounds(a, b)
+            jac_lo, jac_hi = surface.derivative_bounds(uv_box)
+        except (NotImplementedError, ValueError, FloatingPointError):
+            return None
+        s_mid = enclose_surface_point(uv_mid[0], uv_mid[1])
+        if s_mid is None:
+            return None
+        # Chain rule enclosure: d/dt S(p(t)) = J_S(p) @ p'(t).
+        dp_lo_a = np.asarray(dp_lo, dtype=np.float64)
+        dp_hi_a = np.asarray(dp_hi, dtype=np.float64)
+        j0_lo, j0_hi = iv_mul(jac_lo[:, 0], jac_hi[:, 0], dp_lo_a[0], dp_hi_a[0])
+        j1_lo, j1_hi = iv_mul(jac_lo[:, 1], jac_hi[:, 1], dp_lo_a[1], dp_hi_a[1])
+        ds_lo, ds_hi = iv_add(j0_lo, j0_hi, j1_lo, j1_hi)
+        dd_lo, dd_hi = iv_sub(
+            np.asarray(dc_lo, dtype=np.float64),
+            np.asarray(dc_hi, dtype=np.float64),
+            ds_lo,
+            ds_hi,
+        )
+        m_lo, m_hi = iv_sub(c_mid[0], c_mid[1], s_mid[0], s_mid[1])
+        rem_lo, rem_hi = iv_mul(-h_val, h_val, dd_lo, dd_hi)
+        tot_lo, tot_hi = iv_add(m_lo, m_hi, rem_lo, rem_hi)
+        upper = float(iv_vector_norm_upper(tot_lo, tot_hi))
+        return upper if np.isfinite(upper) else None
+
+    heap: list[tuple[float, int, float, float]] = []
+    counter = itertools.count()
+    init_ub = eval_cell(first, last)
+    if init_ub is None:
+        return None
+    heapq.heappush(heap, (-init_ub, next(counter), first, last))
+    for _ in range(64):
+        worst = -heap[0][0]
+        if worst <= tolerance:
+            sq = float(np.nextafter(worst * worst, np.inf))
+            return Fraction.from_float(sq) if np.isfinite(sq) else None
+        _, _, a, b = heapq.heappop(heap)
+        mid = a + 0.5 * (b - a)
+        if not (a < mid < b):
+            return None
+        left_ub = eval_cell(a, mid)
+        right_ub = eval_cell(mid, b)
+        if left_ub is None or right_ub is None:
+            return None
+        heapq.heappush(heap, (-left_ub, next(counter), a, mid))
+        heapq.heappush(heap, (-right_ub, next(counter), mid, b))
+    worst = -heap[0][0]
+    if worst <= tolerance:
+        sq = float(np.nextafter(worst * worst, np.inf))
+        return Fraction.from_float(sq) if np.isfinite(sq) else None
+    return None
+
+
 def rational_spline_face_gap_squared(
     curve: AbstractCurve,
     pcurve: AbstractCurve,
@@ -689,6 +826,8 @@ def rational_spline_face_gap_squared(
     first: float,
     last: float,
     /,
+    *,
+    tolerance: float | None = None,
 ) -> Fraction | None:
     """Certified squared gap of ``curve`` against its p-curve lift on a spline face.
 
@@ -701,6 +840,12 @@ def rational_spline_face_gap_squared(
             return None
     if curve.ambient_dimension != 3:
         return None
+    if tolerance is not None and tolerance > 0.0:
+        fast_sq = _fast_binary64_gap_upper_squared(
+            curve, pcurve, source_region, first, last, tolerance
+        )
+        if fast_sq is not None:
+            return fast_sq
     source = _Source(curve)
     if not source.supported:
         return None
@@ -792,11 +937,12 @@ def rational_spline_face_gap_squared(
     return _refine(intervals)
 
 
-def _refine(intervals: list[_Interval], /) -> Fraction:
+def _refine(intervals: list[_Interval], /) -> Fraction | None:
     """Bisect the worst interval until its bound is within four times an attained gap.
 
     ``floor`` is the irreducible trigonometric resolution; without it a curve
     that matches its lift up to that resolution could never be decided.
+    Fails closed with ``None`` if the split cap is exhausted on degenerate input.
     """
     floor = sum(
         (
@@ -822,10 +968,14 @@ def _refine(intervals: list[_Interval], /) -> Fraction:
 
     for interval in intervals:
         push(interval)
+    splits = 0
     while heap:
         bounded, negative_upper, _, worst = heap[0]
         if bounded and -negative_upper <= 4 * (attained + floor):
             return -negative_upper
+        if splits >= _MAX_REFINEMENT_SPLITS:
+            return -negative_upper if bounded else None
+        splits += 1
         heapq.heappop(heap)
         for child in worst.bisect():
             push(child)

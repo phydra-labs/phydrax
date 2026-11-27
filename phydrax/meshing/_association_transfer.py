@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import NamedTuple, TYPE_CHECKING
+from typing import final, NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
@@ -280,6 +280,7 @@ def propagate_material_association_rows(
     )
 
 
+@final
 class EulerianMaterialSourceAssociationTransfer(StrictModule, NonTrainableState):
     """Sparse, overlap-weighted source-side relations for every target material cell.
 

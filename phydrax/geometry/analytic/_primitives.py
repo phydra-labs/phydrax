@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, final
 from uuid import uuid4
 
 import equinox as eqx
@@ -119,6 +119,7 @@ def _check_points(points: Array, dimension: int) -> Array:
     return points_
 
 
+@final
 class _RadialCubatureMap(AbstractCubatureMap):
     center: Array
     radius: Array
@@ -222,6 +223,7 @@ def _compile_ball(
     )
 
 
+@final
 class Ball(GeometrySource):
     """Analytic solid ball in arbitrary positive dimension."""
 
@@ -249,6 +251,7 @@ class Ball(GeometrySource):
         )
 
 
+@final
 class Circle(GeometrySource):
     """Analytic filled circle source."""
 
@@ -276,6 +279,7 @@ class Circle(GeometrySource):
         )
 
 
+@final
 class Sphere(GeometrySource):
     """Analytic solid sphere source."""
 
@@ -303,6 +307,7 @@ class Sphere(GeometrySource):
         )
 
 
+@final
 class _BallKernel(GeometryKernel):
     center: ParameterBinding = eqx.field(static=True)
     radius: ParameterBinding = eqx.field(static=True)
@@ -535,6 +540,7 @@ def _compile_orthotope(
     )
 
 
+@final
 class Orthotope(GeometrySource):
     """Analytic axis-aligned region in arbitrary positive dimension."""
 
@@ -568,6 +574,7 @@ class Orthotope(GeometrySource):
         )
 
 
+@final
 class Box(GeometrySource):
     """Analytic axis-aligned solid box source."""
 
@@ -599,6 +606,7 @@ class Box(GeometrySource):
         )
 
 
+@final
 class _OrthotopeKernel(GeometryKernel):
     center: ParameterBinding = eqx.field(static=True)
     size: ParameterBinding = eqx.field(static=True)

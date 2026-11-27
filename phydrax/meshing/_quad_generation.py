@@ -253,18 +253,18 @@ def _triangle_data(mesh: CellMesh, /) -> _TriangleData:
                 if len(adjacent) != 2:
                     continue
                 own_direction = next(sign for row, sign in adjacent if row == face)
-                neighbour, neighbour_direction = next(
+                neighbor, neighbor_direction = next(
                     (row, sign) for row, sign in adjacent if row != face
                 )
-                required = -int(orientation[face]) * own_direction * neighbour_direction
-                if orientation[neighbour] == 0:
-                    orientation[neighbour] = required
-                    pending.append(neighbour)
-                elif orientation[neighbour] != required:
+                required = -int(orientation[face]) * own_direction * neighbor_direction
+                if orientation[neighbor] == 0:
+                    orientation[neighbor] = required
+                    pending.append(neighbor)
+                elif orientation[neighbor] != required:
                     raise QuadLayoutObstruction(
                         "nonorientable_surface",
                         "The source triangle surface has no globally consistent orientation.",
-                        source_cell_rows=(face, neighbour),
+                        source_cell_rows=(face, neighbor),
                     )
     reversed_rows = np.flatnonzero(orientation < 0)
     cells[reversed_rows, 1], cells[reversed_rows, 2] = (
@@ -298,10 +298,10 @@ def _triangle_data(mesh: CellMesh, /) -> _TriangleData:
         pending = [star[0]]
         while pending:
             face = pending.pop()
-            for neighbour in vertex_links[vertex].get(face, ()):
-                if neighbour not in reachable:
-                    reachable.add(neighbour)
-                    pending.append(neighbour)
+            for neighbor in vertex_links[vertex].get(face, ()):
+                if neighbor not in reachable:
+                    reachable.add(neighbor)
+                    pending.append(neighbor)
         degrees = [len(vertex_links[vertex].get(face, ())) for face in star]
         if (
             reachable != set(star)
@@ -330,10 +330,10 @@ def _triangle_data(mesh: CellMesh, /) -> _TriangleData:
 
 
 def _surface_patch_ids(face_count: int, adjacent: np.ndarray, /) -> np.ndarray:
-    neighbours: list[list[int]] = [[] for _ in range(face_count)]
+    neighbors: list[list[int]] = [[] for _ in range(face_count)]
     for left, right in adjacent.tolist():
-        neighbours[left].append(right)
-        neighbours[right].append(left)
+        neighbors[left].append(right)
+        neighbors[right].append(left)
     labels = np.full((face_count,), -1, dtype=np.int32)
     patch = 0
     for start in range(face_count):
@@ -343,10 +343,10 @@ def _surface_patch_ids(face_count: int, adjacent: np.ndarray, /) -> np.ndarray:
         pending = [start]
         while pending:
             row = pending.pop()
-            for neighbour in neighbours[row]:
-                if labels[neighbour] < 0:
-                    labels[neighbour] = patch
-                    pending.append(neighbour)
+            for neighbor in neighbors[row]:
+                if labels[neighbor] < 0:
+                    labels[neighbor] = patch
+                    pending.append(neighbor)
         patch += 1
     return labels
 

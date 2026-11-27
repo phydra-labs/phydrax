@@ -31,6 +31,23 @@ from ._hp_runtime import FiniteElementHPEpoch
 from ._mortar import FiniteElementMortarPlan
 
 
+def _all_orientation_actions_full_rank(
+    transform_array: np.ndarray, expected_rank: int, /
+) -> bool:
+    """Verify full rank across all cell orientation matrices in one batched SVD."""
+    if transform_array.shape[0] == 0 or expected_rank == 0:
+        return True
+    singular_values = np.linalg.svd(transform_array, compute_uv=False)
+    tolerance = (
+        singular_values.max(axis=-1, keepdims=True)
+        * expected_rank
+        * np.finfo(singular_values.dtype).eps
+    )
+    return bool(
+        np.all(np.count_nonzero(singular_values > tolerance, axis=-1) == expected_rank)
+    )
+
+
 @final
 class FiniteElementDofOwnership(StrictModule, NonTrainableState):
     """Semantic DOF identities and owner ranks for one accepted FE shard."""
@@ -501,9 +518,8 @@ def finite_element_dof_identity_plan(
             )
             for row, cell_id in enumerate(block_ids)
         )
-        if element.form_basis is not None and any(
-            np.linalg.matrix_rank(transform_array[row]) != element.local_dof_count
-            for row in range(block.cell_count)
+        if element.form_basis is not None and not _all_orientation_actions_full_rank(
+            transform_array, element.local_dof_count
         ):
             raise ValueError("Form FE orientation action is singular.")
         match dof_map.association:
@@ -796,9 +812,8 @@ def _periodic_finite_element_dof_identity_plan(
             raise ValueError(
                 "Periodic FE local routes or orientation actions are invalid."
             )
-        if any(
-            np.linalg.matrix_rank(transform_array[row]) != element.local_dof_count
-            for row in range(block.cell_count)
+        if not _all_orientation_actions_full_rank(
+            transform_array, element.local_dof_count
         ):
             raise ValueError("Periodic FE full form orientation action is singular.")
         for cell_row, cell_vertices in enumerate(block_vertices):

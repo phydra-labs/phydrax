@@ -327,7 +327,10 @@ def _resolve_core_edge_images(
             physical = target_maps.expressions(cell)
             root_image = None
             if local_maps is not None:
-                assert root_reference is not None
+                if root_reference is None:
+                    raise RuntimeError(
+                        "Local mapped strata replay requires a root reference chart."
+                    )
                 original_cell, original_arguments = local_maps[cell]
                 root_image = tuple(
                     compose_expression(component, original_arguments)
@@ -1036,7 +1039,8 @@ def match_core_source_edges(
                     "Incident core cells disagree on source-edge parameters."
                 )
             interval = intervals[0]
-            assert interval is not None
+            if interval is None:
+                raise RuntimeError("Matched source curve interval cannot be None.")
             if source.mapped_domain is not None:
                 binding = bindings.get(row)
                 if row not in curves:
@@ -1056,7 +1060,8 @@ def match_core_source_edges(
                 ):
                     raise ValueError("A mapped edge does not equal its source curve.")
             target_interval = target_intervals[0]
-            assert target_interval is not None
+            if target_interval is None:
+                raise RuntimeError("Matched target curve interval cannot be None.")
             matches.append((row, interval, target_interval))
         if matches:
             result[edge_id] = tuple(matches)
@@ -1727,9 +1732,12 @@ def _replay_core_strata(
         if not keys & source_keys:
             continue
         scoped_witness = _require_layer_fidelity_token(mesh, geometry, token, source)
-        assert isinstance(
+        if not isinstance(
             scoped_witness, (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness)
-        )
+        ):
+            raise TypeError(
+                "Layer fidelity token requires a chart or face-image witness."
+            )
         for key, (vertices, edges) in _source_face_support(
             mesh, geometry, scoped_witness, preparation
         ).items():

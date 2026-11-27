@@ -443,7 +443,7 @@ class MeshAdaptationCandidate(StrictModule, NonTrainableState):
 class MeshAdaptationObjective(StrictModule, NonTrainableState):
     """Scientific error/QoI target and deterministic ranking of feasible actions.
 
-    The tolerance applies to a non-cancelling sum of physical contributions.
+    The tolerance applies to a non-canceling sum of physical contributions.
     Route feasibility and the solver's own numerical check are hard scientific
     gates; measured time only ranks alternatives that pass every gate.
     ``improve`` explicitly requests a strict improvement even when the baseline

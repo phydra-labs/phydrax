@@ -213,7 +213,7 @@ class SpecimenEnvelope(StrictModule):
         parameter faces ``faces`` ``(n, 2)`` rows ``(axis, side)``. A planar
         face bounds by vertex rounding only; a curved face (cylinder side,
         sphere) by the radius minus the triangle's distance to the axis or
-        centre, which the flat triangle never undercuts.
+        center, which the flat triangle never undercuts.
         """
         points = np.asarray(triangles, dtype=np.float64)
         rows = np.asarray(faces, dtype=np.int64)
@@ -348,6 +348,7 @@ class SpecimenParameterField(GeometrySource):
         return _SpecimenParameterKernel(child, self.envelope)
 
 
+@final
 class _SpecimenParameterKernel(GeometryKernel):
     child: GeometryKernel
     envelope: SpecimenEnvelope

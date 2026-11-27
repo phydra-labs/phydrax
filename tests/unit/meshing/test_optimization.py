@@ -90,41 +90,54 @@ def test_shape_energy_is_invariant_under_uniform_scale(
     np.testing.assert_allclose(plan.evaluate(coordinates), expected, rtol=1.0e-12)
 
 
-def test_optimization_scenario_1() -> None:
-    for objective, method in (
+@pytest.mark.parametrize(
+    ("objective", "method"),
+    (
         (meshing.MeshQualityObjective.SHAPE_SIZE, None),
         (meshing.MeshQualityObjective.SHAPE, None),
         (meshing.MeshQualityObjective.GRAM_DETERMINANT, None),
         (meshing.MeshQualityObjective.SHAPE_SIZE, phx.optim.NewtonTrustRegion()),
-    ):
-        mesh = _mesh((0.75, 0.25))
-        plan = meshing.TargetMatrixOptimizationPlan(
-            mesh,
-            objective=objective,
-            target_coordinates=_TARGET,
-            fixed_vertices=_BOUNDARY,
-            method=method,
-            termination=phx.optim.OptimizationTermination(maximum_steps=30),
-        )
+    ),
+    ids=(
+        "shape-size-default",
+        "shape-default",
+        "gram-determinant-default",
+        "shape-size-newton-trust-region",
+    ),
+)
+def test_target_matrix_optimization_recovers_center_across_objectives_and_methods(
+    objective: meshing.MeshQualityObjective,
+    method: phx.optim.NewtonTrustRegion | None,
+) -> None:
+    mesh = _mesh((0.75, 0.25))
+    plan = meshing.TargetMatrixOptimizationPlan(
+        mesh,
+        objective=objective,
+        target_coordinates=_TARGET,
+        fixed_vertices=_BOUNDARY,
+        method=method,
+        termination=phx.optim.OptimizationTermination(maximum_steps=30),
+    )
 
-        result = meshing.optimize_cell_mesh(plan, phx.SpatialCoordinateContract.si())
+    result = meshing.optimize_cell_mesh(plan, phx.SpatialCoordinateContract.si())
 
-        assert result.status is meshing.MeshOptimizationStatus.OPTIMIZED
-        assert result.optimizer_status is phx.optim.OptimizationStatus.SUCCESS
-        assert result.accepted_steps > 0
-        assert result.final_objective < result.initial_objective
-        np.testing.assert_array_equal(
-            # ty: ignore[unresolved-attribute]
-            result.result.mesh.coordinates[:4],
-            np.asarray(mesh.coordinates)[:4],
-        )
+    assert result.status is meshing.MeshOptimizationStatus.OPTIMIZED
+    assert result.optimizer_status is phx.optim.OptimizationStatus.SUCCESS
+    assert result.accepted_steps > 0
+    assert result.final_objective < result.initial_objective
+    np.testing.assert_array_equal(
         # ty: ignore[unresolved-attribute]
-        np.testing.assert_allclose(
-            result.result.mesh.coordinates[4], (0.5, 0.5), atol=1e-6
-        )
-        initial = meshing.evaluate_cell_quality(mesh).mean_ratios
-        # ty: ignore[unresolved-attribute]
-        assert np.min(result.result.quality.evaluation.mean_ratios) > np.min(initial)
+        result.result.mesh.coordinates[:4],
+        np.asarray(mesh.coordinates)[:4],
+    )
+    # ty: ignore[unresolved-attribute]
+    np.testing.assert_allclose(result.result.mesh.coordinates[4], (0.5, 0.5), atol=1e-6)
+    initial = meshing.evaluate_cell_quality(mesh).mean_ratios
+    # ty: ignore[unresolved-attribute]
+    assert np.min(result.result.quality.evaluation.mean_ratios) > np.min(initial)
+
+
+def test_target_matrix_optimization_respects_coordinate_bounds() -> None:
     plan = meshing.TargetMatrixOptimizationPlan(
         _mesh((0.75, 0.25)),
         target_coordinates=_TARGET,
@@ -136,6 +149,9 @@ def test_optimization_scenario_1() -> None:
     assert result.accepted
     assert np.asarray(result.coordinates)[4, 0] >= 0.6
     np.testing.assert_allclose(np.asarray(result.coordinates)[4], (0.6, 0.5), atol=1e-6)
+
+
+def test_metric_alignment_optimization_shifts_vertex_toward_refined_region() -> None:
     mesh = _mesh((0.5, 0.5))
     vertices = mesh.entity_set(0)
     scope = meshing.MeshingScope(
@@ -163,7 +179,7 @@ def test_optimization_scenario_1() -> None:
     assert np.asarray(result.coordinates)[4, 0] < 0.5
 
 
-def test_optimization_scenario_2() -> None:
+def test_optimization_untangles_folded_mesh_before_smoothing() -> None:
     mesh = _mesh((1.3, 0.5))
     plan = meshing.TargetMatrixOptimizationPlan(
         mesh, target_coordinates=_TARGET, fixed_vertices=_BOUNDARY
@@ -180,6 +196,9 @@ def test_optimization_scenario_2() -> None:
     assert np.isinf(result.initial_objective)
     # ty: ignore[unresolved-attribute]
     assert np.all(np.asarray(result.result.quality.evaluation.sampled_valid))
+
+
+def test_optimization_fails_untangling_when_audit_policy_is_unattainable() -> None:
     folded = _mesh((1.3, 0.5))
     plan = meshing.TargetMatrixOptimizationPlan(
         folded,
@@ -199,6 +218,9 @@ def test_optimization_scenario_2() -> None:
     assert not result.untangling.audit_passed
     # ty: ignore[unresolved-attribute]
     assert len(result.untangling.minimizations) == 2
+
+
+def test_optimization_refuses_inverted_input_without_untangling_policy() -> None:
     folded = _mesh((1.3, 0.5))
     unguarded = meshing.TargetMatrixOptimizationPlan(
         folded, target_coordinates=_TARGET, fixed_vertices=_BOUNDARY, untangling=None
@@ -208,6 +230,8 @@ def test_optimization_scenario_2() -> None:
     assert refused.result is None
     np.testing.assert_array_equal(refused.coordinates, folded.coordinates)
 
+
+def test_optimization_reports_untangling_failure_when_bounds_trap_inversion() -> None:
     points = np.asarray(((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-0.4, -0.4)))
     trapped = phx.discretization.CellMesh.from_triangles(
         points, np.asarray(((0, 1, 2), (1, 3, 2)), dtype=np.int32)
@@ -225,6 +249,9 @@ def test_optimization_scenario_2() -> None:
     # ty: ignore[unresolved-attribute]
     assert not failed.untangling.succeeded
     np.testing.assert_array_equal(failed.coordinates, trapped.coordinates)
+
+
+def test_optimize_cell_geometry_coordinates_moves_only_free_high_order_nodes() -> None:
     element = phx.discretization.lagrange_element("triangle", 2)
     coordinates = np.array(element.reference_nodes, copy=True)
     coordinates[3:] += 0.1
@@ -379,31 +406,35 @@ def _polyhedral_mesh(center: Any) -> Any:
     return mesh, target
 
 
-def test_prism_pyramid_and_polyhedral_optimization_improves_quality() -> None:
-    for build, perturbed, free in [
+@pytest.mark.parametrize(
+    ("build", "perturbed", "free"),
+    (
         (_prism_mesh, (0.7, 0.35, 0.62), 9),
         (_pyramid_mesh, (0.62, 0.41, 0.58), 8),
         (_polyhedral_mesh, (0.64, 0.4, 0.57), 13),
-    ]:
-        mesh, target = build(perturbed)
-        fixed = np.ones((mesh.coordinates.shape[0],), dtype=np.bool_)
-        fixed[free] = False
-        initial = np.min(np.asarray(meshing.evaluate_cell_quality(mesh).mean_ratios))
+    ),
+    ids=("prism", "pyramid", "polyhedron"),
+)
+def test_prism_pyramid_and_polyhedral_optimization_improves_quality(
+    build: Any, perturbed: tuple[float, float, float], free: int
+) -> None:
+    mesh, target = build(perturbed)
+    fixed = np.ones((mesh.coordinates.shape[0],), dtype=np.bool_)
+    fixed[free] = False
+    initial = np.min(np.asarray(meshing.evaluate_cell_quality(mesh).mean_ratios))
 
-        result = meshing.optimize_cell_mesh(
-            meshing.TargetMatrixOptimizationPlan(
-                mesh, target_coordinates=target, fixed_vertices=fixed
-            ),
-            phx.SpatialCoordinateContract.si(),
-        )
+    result = meshing.optimize_cell_mesh(
+        meshing.TargetMatrixOptimizationPlan(
+            mesh, target_coordinates=target, fixed_vertices=fixed
+        ),
+        phx.SpatialCoordinateContract.si(),
+    )
 
-        assert result.status is meshing.MeshOptimizationStatus.OPTIMIZED
-        assert result.final_objective < result.initial_objective
-        optimized = np.asarray(result.coordinates)
-        np.testing.assert_array_equal(
-            optimized[fixed], np.asarray(mesh.coordinates)[fixed]
-        )
-        np.testing.assert_allclose(optimized[free], target[free], atol=1e-5)
-        # ty: ignore[unresolved-attribute]
-        final = np.min(np.asarray(result.result.quality.evaluation.mean_ratios))
-        assert final > initial
+    assert result.status is meshing.MeshOptimizationStatus.OPTIMIZED
+    assert result.final_objective < result.initial_objective
+    optimized = np.asarray(result.coordinates)
+    np.testing.assert_array_equal(optimized[fixed], np.asarray(mesh.coordinates)[fixed])
+    np.testing.assert_allclose(optimized[free], target[free], atol=1e-5)
+    # ty: ignore[unresolved-attribute]
+    final = np.min(np.asarray(result.result.quality.evaluation.mean_ratios))
+    assert final > initial

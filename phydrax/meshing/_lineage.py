@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from enum import IntEnum, StrEnum
 from fractions import Fraction
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -85,6 +86,7 @@ def interpolation_rows_preserve_constants(
     )
 
 
+@final
 class EntityLineage(StrictModule, NonTrainableState):
     dimension: int = eqx.field(static=True)
     source_entity_set_id: str = eqx.field(static=True)
@@ -172,6 +174,7 @@ class EntityLineage(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshLineage(StrictModule, NonTrainableState):
     source_topology_id: str = eqx.field(static=True)
     target_topology_id: str = eqx.field(static=True)
@@ -236,6 +239,7 @@ def _exact_weight_identity(
     return value.numerator, value.denominator
 
 
+@final
 class VertexInterpolationStencil(StrictModule, NonTrainableState):
     """Exact source rows with binary64 action weights and exact field coefficients.
 
@@ -476,6 +480,7 @@ class VertexInterpolationStencil(StrictModule, NonTrainableState):
         ).mv(source_values)
 
 
+@final
 class CellMeshTransition(StrictModule, NonTrainableState):
     source_mesh_id: str = eqx.field(static=True)
     source_topology_id: str = eqx.field(static=True)

@@ -366,7 +366,7 @@ def discover_leaves(
             offset = start % _EVALUATION_BLOCK
             if offset == 0:
                 # Enclose a whole block in one call; each box's enclosure is
-                # independent of its neighbours, so the batches below see the
+                # independent of its neighbors, so the batches below see the
                 # same values as when they were evaluated one at a time.
                 block = frontier[start : start + _EVALUATION_BLOCK]
                 block_lower = coords.values(block, 0)
@@ -401,7 +401,7 @@ def discover_leaves(
                     np.full((n, 3), -np.inf),
                     np.full((n, 3), np.inf),
                     np.full(n, representability, dtype=np.int64),
-                    surface=np.zeros(n, dtype=bool),
+                    surface=np.zeros(n, dtype=np.bool_),
                 )
             valid = ~invalid
             if not np.any(valid):
@@ -414,7 +414,10 @@ def discover_leaves(
             band = ~((value_upper < 0.0) | (value_lower > 0.0))
             issue = np.zeros(len(p), dtype=np.int64)
             if level < target_level:
-                assert middle_coords is not None
+                if middle_coords is None:
+                    raise RuntimeError(
+                        "Subdivision requires midpoint coordinates below target_level."
+                    )
                 lower_sample = coords.values(p, 2)
                 upper_sample = coords.values(p + 1, 2)
                 middle_sample = middle_coords.values(2 * p + 1, 2)
@@ -436,7 +439,7 @@ def discover_leaves(
                 emit = ~subdivide
                 surface = stalled
             else:
-                emit = np.ones(len(p), dtype=bool)
+                emit = np.ones(len(p), dtype=np.bool_)
                 surface = band
             rows = np.flatnonzero(emit)
             if len(rows):

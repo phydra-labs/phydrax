@@ -48,6 +48,7 @@ from .._input_forced_quality import (
     input_forced_radius_edge_exemptions,
 )
 from .._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -1339,20 +1340,6 @@ def _organization(
         labels=labels,
         associations=_source_associations(source, construction),
         region_boundary_evidence=region_boundary_evidence,
-    )
-
-
-def _mesh_scope(
-    mesh: CellMesh, dimension: int, identifiers: np.ndarray, /
-) -> MeshingScope:
-    entity_set = mesh.entity_set(dimension)
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        entity_set.entity_set_id,
-        np.asarray(identifiers, dtype=np.int64),
     )
 
 

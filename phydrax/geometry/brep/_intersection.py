@@ -9,7 +9,19 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Callable, cast, Literal, Protocol, Sequence, TypeAlias
+from importlib import import_module
+from typing import (
+    Any,
+    Callable,
+    cast,
+    final,
+    Literal,
+    Protocol,
+    runtime_checkable,
+    Sequence,
+    TYPE_CHECKING,
+    TypeAlias,
+)
 
 import equinox as eqx
 import jax
@@ -25,7 +37,6 @@ from ...discretization._exact_algebraic_geometry import (
     coefficient_payload,
     ExactScalar,
     RadicalElement,
-    rational_coefficient,
 )
 from ...typing import checked, parse
 from .._interval_enclosure import (
@@ -42,10 +53,8 @@ from .._rational import (
     rational_dot,
     rational_vector,
 )
+from ._bspline_ops import eval_bspline_curve_host, eval_surface_patch_host
 from ._intersection_curve import (
-    _DisjointOrthogonalCylinderFamily,
-    _OrthogonalCylinderFamily,
-    _SingularOrthogonalCylinderFamily,
     _UnresolvedChartEnclosure,
     CurveTrimSegment,
     IntersectionCurve,
@@ -53,23 +62,22 @@ from ._intersection_curve import (
     IntersectionPCurve,
     IntersectionSide,
     interval_context,
-    orthogonal_cylinder_family,
     SurfacePairSystem,
     SurfaceRegion,
 )
 from ._intersection_kernel import IntervalEvaluator, krawczyk, KrawczykEvaluator
 from ._patches import (
-    _combine_conic_parameter_roots,
     AbstractCurve,
     AbstractSurfacePatch,
+    BSplineCurve,
     CircleCurve,
     ConicParameterRoot,
     CylinderPatch,
     EllipseCurve,
-    PlaneCylinderSectionPCurve,
+    ExactLineCurve,
+    LineCurve,
     PlanePatch,
     SpherePatch,
-    TorusPatch,
 )
 from ._trim_helpers import period_offset, period_scalar_bounds, PeriodOffset
 
@@ -95,6 +103,66 @@ class _SourceEdgeLift(Protocol):
     last: float
 
 
+@runtime_checkable
+class _HasCurveBoundingBox(Protocol):
+    def bounding_box(self, first: float, last: float, /) -> np.ndarray: ...
+
+
+@runtime_checkable
+class _HasIdentityPayload(Protocol):
+    def identity_payload(self) -> dict[str, object]: ...
+
+
+def _eval_curve_points_host(curve: AbstractCurve, params: np.ndarray, /) -> np.ndarray:
+    """Fast host batch evaluation of curve points with shape ``(N, dim)``."""
+    ts = np.asarray(params, dtype=np.float64).reshape((-1,))
+    count = ts.shape[0]
+    dim = curve.ambient_dimension
+    if count == 0:
+        return np.empty((0, dim), dtype=np.float64)
+    if isinstance(curve, LineCurve):
+        origin = np.asarray(curve.origin, dtype=np.float64)
+        direction = np.asarray(curve.direction, dtype=np.float64)
+        return origin[None, :] + ts[:, None] * direction[None, :]
+    if isinstance(curve, ExactLineCurve):
+        first = np.asarray(curve.first, dtype=np.float64)
+        last = np.asarray(curve.last, dtype=np.float64)
+        return first[None, :] + ts[:, None] * (last - first)[None, :]
+    if isinstance(curve, CircleCurve):
+        center = np.asarray(curve.center, dtype=np.float64)
+        e1 = np.asarray(curve.first_axis, dtype=np.float64)
+        e2 = np.asarray(curve.second_axis, dtype=np.float64)
+        radius = float(curve.radius)
+        return center[None, :] + radius * (
+            np.cos(ts)[:, None] * e1[None, :] + np.sin(ts)[:, None] * e2[None, :]
+        )
+    if isinstance(curve, EllipseCurve):
+        center = np.asarray(curve.center, dtype=np.float64)
+        e1 = np.asarray(curve.first_axis, dtype=np.float64)
+        e2 = np.asarray(curve.second_axis, dtype=np.float64)
+        r1 = float(curve.first_radius)
+        r2 = float(curve.second_radius)
+        return (
+            center[None, :]
+            + (r1 * np.cos(ts))[:, None] * e1[None, :]
+            + (r2 * np.sin(ts))[:, None] * e2[None, :]
+        )
+    if isinstance(curve, BSplineCurve):
+        points, _ = eval_bspline_curve_host(
+            np.asarray(curve.knots, dtype=np.float64),
+            np.asarray(curve.control_points, dtype=np.float64),
+            np.asarray(curve.weights, dtype=np.float64),
+            curve.degree,
+            ts,
+            max_order=0,
+        )
+        return points
+    return np.asarray(
+        curve.evaluate(jnp.asarray(ts, dtype=jnp.float64)), dtype=np.float64
+    ).reshape((count, dim))
+
+
+@final
 class ParametricIntersectionPolicy(StrictModule):
     """Physical coincidence/tangency and finite mathematical resolution controls."""
 
@@ -133,6 +201,7 @@ class ParametricIntersectionPolicy(StrictModule):
         self.relative_junction = float(relative_junction)
 
 
+@final
 class ParametricIntersectionPoint(StrictModule):
     """A root equation plus isolating source-parameter box and rounded realization."""
 
@@ -219,6 +288,7 @@ class ParametricIntersectionPoint(StrictModule):
         )
 
 
+@final
 class CoincidentParameterRegion(StrictModule):
     """Certified parameter cells in which the source operands coincide."""
 
@@ -258,6 +328,7 @@ class CoincidentParameterRegion(StrictModule):
         self.distance_bound = float(distance_bound)
 
 
+@final
 class UnresolvedParameterRegion(StrictModule):
     lower: Array
     upper: Array
@@ -284,6 +355,7 @@ class UnresolvedParameterRegion(StrictModule):
         )
 
 
+@final
 class CurveIntersectionResult(StrictModule):
     points: tuple[ParametricIntersectionPoint, ...]
     coincident: tuple[CoincidentParameterRegion, ...]
@@ -308,6 +380,7 @@ class CurveIntersectionResult(StrictModule):
         )
 
 
+@final
 class SurfaceIntersectionResult(StrictModule):
     curves: tuple[IntersectionCurve, ...]
     points: tuple[ParametricIntersectionPoint, ...]
@@ -338,6 +411,7 @@ class SurfaceIntersectionResult(StrictModule):
         )
 
 
+@final
 class CurveRange(StrictModule):
     curve: AbstractCurve
     first: float = eqx.field(static=True)
@@ -593,6 +667,7 @@ def _trim_chart_boxes_disjoint(
     return False
 
 
+@final
 class _CurveSurfaceSourceBounds(StrictModule):
     """Source enclosures, distinct from curve and surface execution shadows."""
 
@@ -664,6 +739,7 @@ class _CurveSurfaceSourceBounds(StrictModule):
         return result_lower, result_upper
 
 
+@final
 class _TrimSourceBounds(StrictModule):
     """Use native source enclosures, not the numerical solver inside a p-curve."""
 
@@ -797,6 +873,7 @@ def _curve_surface_residual(
     return curve.evaluate(values[0]) - surface.evaluate(values[1:])
 
 
+@final
 class _RootEquation(StrictModule):
     function: Callable[[Array], Array]
     dimension: int = eqx.field(static=True)
@@ -855,6 +932,7 @@ def _root_witness(
     )
 
 
+@final
 class TrimIntersectionRoot(StrictModule):
     first: AbstractCurve
     second: AbstractCurve
@@ -979,6 +1057,7 @@ class TrimIntersectionRoot(StrictModule):
         )
 
 
+@final
 class CurveSurfaceIntersectionRoot(StrictModule):
     curve: AbstractCurve | IntersectionCurve
     surface: SurfaceRegion
@@ -1127,6 +1206,7 @@ class CurveSurfaceIntersectionRoot(StrictModule):
         )
 
 
+@final
 class IntersectionCurvePointRoot(StrictModule):
     curve: IntersectionCurve
     parameter: float = eqx.field(static=True)
@@ -1170,6 +1250,7 @@ class IntersectionCurvePointRoot(StrictModule):
         return np.asarray(self.curve.evaluate_coupled(jnp.asarray(self.parameter)).point)
 
 
+@final
 class TripleSurfaceIntersectionRoot(StrictModule):
     first: SurfaceRegion
     second: SurfaceRegion
@@ -1302,10 +1383,9 @@ def _curve_parameter_box(
 ) -> np.ndarray | None:
     if not (math.isfinite(first) and math.isfinite(last) and first <= last):
         return None
-    method = getattr(curve, "bounding_box", None)
-    if callable(method):
+    if isinstance(curve, _HasCurveBoundingBox):
         try:
-            box = np.asarray(method(first, last), dtype=np.float64)
+            box = np.asarray(curve.bounding_box(first, last), dtype=np.float64)
         except (NotImplementedError, TypeError, ValueError, RuntimeError):
             return None
     else:
@@ -1565,10 +1645,9 @@ def _float_hex(values: ArrayLike, /) -> tuple[str, ...]:
 def _curve_payload(
     curve: AbstractCurve | AbstractSurfacePatch | IntersectionCurve, /
 ) -> dict[str, object]:
-    identity = getattr(curve, "identity_payload", None)
     return (
-        identity()
-        if callable(identity)
+        curve.identity_payload()
+        if isinstance(curve, _HasIdentityPayload)
         else {
             "type": f"{type(curve).__module__}.{type(curve).__qualname__}",
             "arrays": array_tree_fingerprint(curve),
@@ -1624,6 +1703,7 @@ def _retained_conic_endpoint_lift(
     )
 
 
+@final
 class ConicRootLineEndpointWitness(StrictModule):
     """Source-bound proof for one endpoint of a rooted conic chart line."""
 
@@ -2478,6 +2558,7 @@ class ConicRootLineEndpointWitness(StrictModule):
         return uv_box, np.stack((point_lower, point_upper))
 
 
+@final
 class TrimRootEndpoint(StrictModule):
     root: TrimIntersectionRoot | CurveSurfaceIntersectionRoot | IntersectionCurvePointRoot
     operand: IntersectionSide = eqx.field(static=True)
@@ -2590,6 +2671,7 @@ def _cardinal_conic_angle_bounds(
     return min(values), max(values)
 
 
+@final
 class BranchRootEndpoint(StrictModule):
     root: CurveSurfaceIntersectionRoot | TripleSurfaceIntersectionRoot
     curve: IntersectionCurve
@@ -2986,6 +3068,7 @@ class BranchRootEndpoint(StrictModule):
         return True
 
 
+@final
 class NativePeriodEndpoint(StrictModule):
     curve: AbstractCurve | IntersectionCurve
     patch: AbstractSurfacePatch | None
@@ -3102,6 +3185,7 @@ def closes_native_turn(end: object, start: object, /) -> bool:
     )
 
 
+@final
 class ConicParameterEndpoint(StrictModule):
     """Exact conic-root endpoint on one unchanged edge or coedge carrier."""
 
@@ -3271,10 +3355,6 @@ def endpoint_root_payload(root: RootEndpoint, /) -> dict[str, object]:
     }
 
 
-class _IntersectionClassification(StrictModule):
-    pass
-
-
 def _unresolved_surface(
     first: SurfaceRegion,
     second: SurfaceRegion,
@@ -3285,162 +3365,6 @@ def _unresolved_surface(
     )
     return SurfaceIntersectionResult(
         unresolved=(UnresolvedParameterRegion(bounds[0], bounds[1], reason),)
-    )
-
-
-def _coincident_planes(
-    first: SurfaceRegion, second: SurfaceRegion, /
-) -> CoincidentParameterRegion | Literal[False] | None:
-    a, b = first.patch, second.patch
-    if not isinstance(a, PlanePatch) or not isinstance(b, PlanePatch):
-        raise TypeError("_coincident_planes requires two PlanePatch regions.")
-    a1, a2 = (
-        rational_vector(np.asarray(a.first_axis)),
-        rational_vector(np.asarray(a.second_axis)),
-    )
-    b1, b2 = (
-        rational_vector(np.asarray(b.first_axis)),
-        rational_vector(np.asarray(b.second_axis)),
-    )
-    normal_a = (
-        a1[1] * a2[2] - a1[2] * a2[1],
-        a1[2] * a2[0] - a1[0] * a2[2],
-        a1[0] * a2[1] - a1[1] * a2[0],
-    )
-    normal_b = (
-        b1[1] * b2[2] - b1[2] * b2[1],
-        b1[2] * b2[0] - b1[0] * b2[2],
-        b1[0] * b2[1] - b1[1] * b2[0],
-    )
-    if all(value == 0 for value in normal_a) or all(value == 0 for value in normal_b):
-        return None
-    if any(
-        normal_a[i] * normal_b[j] != normal_a[j] * normal_b[i]
-        for i in range(3)
-        for j in range(3)
-    ):
-        return None
-    origin_a = rational_vector(np.asarray(a.origin))
-    origin_b = rational_vector(np.asarray(b.origin))
-    origin_delta = tuple(
-        first_val - second_val
-        for first_val, second_val in zip(origin_a, origin_b, strict=True)
-    )
-    if rational_dot(normal_b, origin_delta) != 0:
-        return None
-    g00, g01, g11 = rational_dot(b1, b1), rational_dot(b1, b2), rational_dot(b2, b2)
-    determinant = g00 * g11 - g01 * g01
-    if determinant == 0:
-        return None
-    matrix = []
-    for axis in (a1, a2):
-        rhs0, rhs1 = rational_dot(b1, axis), rational_dot(b2, axis)
-        matrix.append(
-            (
-                (g11 * rhs0 - g01 * rhs1) / determinant,
-                (g00 * rhs1 - g01 * rhs0) / determinant,
-            )
-        )
-    matrix = [(matrix[0][0], matrix[1][0]), (matrix[0][1], matrix[1][1])]
-    offset_rhs0 = rational_dot(b1, origin_delta)
-    offset_rhs1 = rational_dot(b2, origin_delta)
-    offset = (
-        (g11 * offset_rhs0 - g01 * offset_rhs1) / determinant,
-        (g00 * offset_rhs1 - g01 * offset_rhs0) / determinant,
-    )
-    lower = tuple(
-        Fraction.from_float(float(value)) for value in np.asarray(first.parameter_box[0])
-    )
-    upper = tuple(
-        Fraction.from_float(float(value)) for value in np.asarray(first.parameter_box[1])
-    )
-    second_lower = tuple(
-        Fraction.from_float(float(value)) for value in np.asarray(second.parameter_box[0])
-    )
-    second_upper = tuple(
-        Fraction.from_float(float(value)) for value in np.asarray(second.parameter_box[1])
-    )
-    polygon = [
-        (lower[0], lower[1]),
-        (upper[0], lower[1]),
-        (upper[0], upper[1]),
-        (lower[0], upper[1]),
-    ]
-
-    for axis in range(2):
-        row = matrix[axis]
-
-        # Keep the affine source image inside the second trim rectangle.
-        def signed_value(point: tuple[Fraction, Fraction]) -> Fraction:
-            return row[0] * point[0] + row[1] * point[1] + offset[axis]
-
-        for bound, above in ((second_lower[axis], True), (second_upper[axis], False)):
-            if not polygon:
-                break
-            result: list[tuple[Fraction, Fraction]] = []
-            previous = polygon[-1]
-            previous_raw = signed_value(previous) - bound
-            previous_value = previous_raw if above else -previous_raw
-            for current in polygon:
-                current_raw = signed_value(current) - bound
-                current_value = current_raw if above else -current_raw
-                previous_inside, current_inside = previous_value >= 0, current_value >= 0
-                if previous_inside != current_inside:
-                    fraction = previous_value / (previous_value - current_value)
-                    result.append(
-                        (
-                            previous[0] + fraction * (current[0] - previous[0]),
-                            previous[1] + fraction * (current[1] - previous[1]),
-                        )
-                    )
-                if current_inside:
-                    result.append(current)
-                previous, previous_value = current, current_value
-            polygon = result
-    if not polygon:
-        return False
-    first_box = tuple(
-        (min(point[axis] for point in polygon), max(point[axis] for point in polygon))
-        for axis in range(2)
-    )
-    second_points = [
-        tuple(
-            matrix[axis][0] * point[0] + matrix[axis][1] * point[1] + offset[axis]
-            for axis in range(2)
-        )
-        for point in polygon
-    ]
-    second_box = tuple(
-        (
-            min(point[axis] for point in second_points),
-            max(point[axis] for point in second_points),
-        )
-        for axis in range(2)
-    )
-    corners = {
-        (first_box[0][0], first_box[1][0]),
-        (first_box[0][1], first_box[1][0]),
-        (first_box[0][1], first_box[1][1]),
-        (first_box[0][0], first_box[1][1]),
-    }
-    full_rectangle = len(polygon) == 4 and set(polygon) == corners
-    cell_lower = np.asarray(
-        [
-            tuple(float(value[0]) for value in first_box)
-            + tuple(float(value[0]) for value in second_box)
-        ]
-    )
-    cell_upper = np.asarray(
-        [
-            tuple(float(value[1]) for value in first_box)
-            + tuple(float(value[1]) for value in second_box)
-        ]
-    )
-    return CoincidentParameterRegion(
-        cell_lower=cell_lower,
-        cell_upper=cell_upper,
-        partial=np.asarray([not full_rectangle]),
-        distance_bound=0.0,
     )
 
 
@@ -3486,226 +3410,6 @@ def _sphere_region_parameters(
         if values[axis] < lower or values[axis] > upper:
             return None
     return values[0], values[1]
-
-
-def _exact_contact_point(
-    first: SpherePatch, second: SpherePatch, /, *, external: bool
-) -> tuple[Fraction, Fraction, Fraction] | None:
-    center_a, center_b = (
-        rational_vector(np.asarray(first.center)),
-        rational_vector(np.asarray(second.center)),
-    )
-    radius_a, radius_b = (
-        Fraction.from_float(float(first.radius)),
-        Fraction.from_float(float(second.radius)),
-    )
-    delta = tuple(center_b[i] - center_a[i] for i in range(3))
-    distance_squared = rational_dot(delta, delta)
-    if external:
-        denominator = radius_a + radius_b
-        if denominator <= 0 or distance_squared != denominator * denominator:
-            return None
-        factor = radius_a / denominator
-    else:
-        denominator = radius_a - radius_b
-        if denominator == 0 or distance_squared != denominator * denominator:
-            return None
-        factor = radius_a / denominator
-    return (
-        center_a[0] + factor * delta[0],
-        center_a[1] + factor * delta[1],
-        center_a[2] + factor * delta[2],
-    )
-
-
-def _sphere_sphere_contact(
-    first: SurfaceRegion, second: SurfaceRegion, policy: ParametricIntersectionPolicy
-) -> ParametricIntersectionPoint | None:
-    a, b = first.patch, second.patch
-    if not isinstance(a, SpherePatch) or not isinstance(b, SpherePatch):
-        return None
-    if not (_sphere_frame_valid(a) and _sphere_frame_valid(b)):
-        return None
-    center_a, center_b = (
-        rational_vector(np.asarray(a.center)),
-        rational_vector(np.asarray(b.center)),
-    )
-    radius_a, radius_b = (
-        Fraction.from_float(float(a.radius)),
-        Fraction.from_float(float(b.radius)),
-    )
-    delta = tuple(center_b[i] - center_a[i] for i in range(3))
-    distance_squared = rational_dot(delta, delta)
-    external = (radius_a + radius_b) > 0 and distance_squared == (
-        radius_a + radius_b
-    ) ** 2
-    internal = radius_a != radius_b and distance_squared == (radius_a - radius_b) ** 2
-    if not (external or internal):
-        return None
-    exact = _exact_contact_point(a, b, external=external)
-    if exact is None:
-        return None
-    point = np.asarray(tuple(float(value) for value in exact), dtype=np.float64)
-    uv_a = _sphere_region_parameters(a, exact, first)
-    uv_b = _sphere_region_parameters(b, exact, second)
-    if uv_a is None or uv_b is None:
-        return None
-    parameters = np.asarray((*uv_a, *uv_b), dtype=np.float64)
-    lower = np.asarray(
-        (*np.asarray(first.parameter_box[0]), *np.asarray(second.parameter_box[0])),
-        dtype=np.float64,
-    )
-    upper = np.asarray(
-        (*np.asarray(first.parameter_box[1]), *np.asarray(second.parameter_box[1])),
-        dtype=np.float64,
-    )
-    root_id = canonical_fingerprint(
-        {
-            "kind": "sphere-sphere-exact-tangency",
-            "first": first.identity_payload(),
-            "second": second.identity_payload(),
-            "point": tuple((value.numerator, value.denominator) for value in exact),
-        }
-    )
-    return ParametricIntersectionPoint(
-        kind="tangent_point",
-        certificate="analytic-contact",
-        parameters=parameters,
-        parameter_lower=lower,
-        parameter_upper=upper,
-        point=point,
-        point_exact=exact,
-        gap_bound=0.0,
-        condition_estimate=float("inf"),
-        branch_count=0,
-        root_id=root_id,
-    )
-
-
-def _plane_sphere_contact(
-    first: SurfaceRegion, second: SurfaceRegion, policy: ParametricIntersectionPolicy
-) -> ParametricIntersectionPoint | None:
-    if isinstance(first.patch, PlanePatch) and isinstance(second.patch, SpherePatch):
-        plane, sphere, plane_region, sphere_region = (
-            first.patch,
-            second.patch,
-            first,
-            second,
-        )
-        plane_first = True
-    elif isinstance(first.patch, SpherePatch) and isinstance(second.patch, PlanePatch):
-        plane, sphere, plane_region, sphere_region = (
-            second.patch,
-            first.patch,
-            second,
-            first,
-        )
-        plane_first = False
-    else:
-        return None
-    if not _sphere_frame_valid(sphere):
-        return None
-    u, v = (
-        rational_vector(np.asarray(plane.first_axis)),
-        rational_vector(np.asarray(plane.second_axis)),
-    )
-    normal = (
-        u[1] * v[2] - u[2] * v[1],
-        u[2] * v[0] - u[0] * v[2],
-        u[0] * v[1] - u[1] * v[0],
-    )
-    norm_squared = rational_dot(normal, normal)
-    if norm_squared == 0:
-        return None
-    center = rational_vector(np.asarray(sphere.center))
-    origin = rational_vector(np.asarray(plane.origin))
-    radius = Fraction.from_float(float(sphere.radius))
-    signed = rational_dot(tuple(center[i] - origin[i] for i in range(3)), normal)
-    if signed * signed != radius * radius * norm_squared:
-        return None
-    exact = tuple(center[i] - signed * normal[i] / norm_squared for i in range(3))
-    delta = tuple(exact[i] - origin[i] for i in range(3))
-    g00, g01, g11 = rational_dot(u, u), rational_dot(u, v), rational_dot(v, v)
-    determinant = g00 * g11 - g01 * g01
-    if determinant == 0:
-        return None
-    rhs0, rhs1 = rational_dot(u, delta), rational_dot(v, delta)
-    uv = (
-        (g11 * rhs0 - g01 * rhs1) / determinant,
-        (g00 * rhs1 - g01 * rhs0) / determinant,
-    )
-    plane_lower = tuple(
-        Fraction.from_float(float(value))
-        for value in np.asarray(plane_region.parameter_box[0])
-    )
-    plane_upper = tuple(
-        Fraction.from_float(float(value))
-        for value in np.asarray(plane_region.parameter_box[1])
-    )
-    if any(uv[i] < plane_lower[i] or uv[i] > plane_upper[i] for i in range(2)):
-        return None
-    point = np.asarray(tuple(float(value) for value in exact), dtype=np.float64)
-    sphere_uv = _sphere_region_parameters(sphere, exact, sphere_region)
-    if sphere_uv is None:
-        return None
-    params = np.asarray(
-        (*uv, *sphere_uv) if plane_first else (*sphere_uv, *uv), dtype=np.float64
-    )
-    first_lower, second_lower = (
-        np.asarray(first.parameter_box[0]),
-        np.asarray(second.parameter_box[0]),
-    )
-    first_upper, second_upper = (
-        np.asarray(first.parameter_box[1]),
-        np.asarray(second.parameter_box[1]),
-    )
-    lower = np.asarray((*first_lower, *second_lower), dtype=np.float64)
-    upper = np.asarray((*first_upper, *second_upper), dtype=np.float64)
-    root_id = canonical_fingerprint(
-        {
-            "kind": "plane-sphere-exact-tangency",
-            "first": first.identity_payload(),
-            "second": second.identity_payload(),
-            "point": tuple((value.numerator, value.denominator) for value in exact),
-        }
-    )
-    return ParametricIntersectionPoint(
-        kind="tangent_point",
-        certificate="analytic-contact",
-        parameters=params,
-        parameter_lower=lower,
-        parameter_upper=upper,
-        point=point,
-        point_exact=exact,
-        gap_bound=0.0,
-        condition_estimate=float("inf"),
-        branch_count=0,
-        root_id=root_id,
-    )
-
-
-__all__ = [
-    "BranchRootEndpoint",
-    "CoincidentParameterRegion",
-    "ConicRootLineEndpointWitness",
-    "ConicParameterEndpoint",
-    "CurveIntersectionResult",
-    "CurveRange",
-    "CurveSurfaceIntersectionRoot",
-    "IntersectionCurvePointRoot",
-    "NativePeriodEndpoint",
-    "ParametricIntersectionKind",
-    "ParametricIntersectionPoint",
-    "ParametricIntersectionPolicy",
-    "RootEndpoint",
-    "SurfaceIntersectionResult",
-    "TripleSurfaceIntersectionRoot",
-    "TrimIntersectionRoot",
-    "TrimRootEndpoint",
-    "UnresolvedParameterRegion",
-    "endpoint_root_payload",
-    "intersect_surface_regions",
-]
 
 
 def _contains_zero(lower: np.ndarray, upper: np.ndarray, /) -> bool:
@@ -3879,7 +3583,7 @@ def intersect_trim_curves(
             root_records.extend(isolated.roots)
             unresolved.extend(isolated.unresolved)
 
-    points: list[ParametricIntersectionPoint] = []
+    accepted: list[tuple[TrimIntersectionRoot, np.ndarray, np.ndarray, np.ndarray]] = []
     seen_roots: set[str] = set()
     for parameters, lower, upper, _ in root_records:
         try:
@@ -3895,25 +3599,28 @@ def intersect_trim_curves(
         if root.root_id in seen_roots:
             continue
         seen_roots.add(root.root_id)
-        point = np.asarray(a.curve.evaluate(jnp.asarray(parameters[0])))
-        gap = float(
-            binary64_norm(
-                point - np.asarray(b.curve.evaluate(jnp.asarray(parameters[1])))
+        accepted.append((root, parameters, lower, upper))
+    points: list[ParametricIntersectionPoint] = []
+    if accepted:
+        param_batch = np.stack([item[1] for item in accepted], axis=0)
+        a_points = _eval_curve_points_host(a.curve, param_batch[:, 0])
+        b_points = _eval_curve_points_host(b.curve, param_batch[:, 1])
+        for idx, (root, parameters, lower, upper) in enumerate(accepted):
+            point = a_points[idx]
+            gap = float(binary64_norm(point - b_points[idx]))
+            points.append(
+                ParametricIntersectionPoint(
+                    kind="crossing",
+                    certificate="krawczyk",
+                    parameters=parameters,
+                    parameter_lower=lower,
+                    parameter_upper=upper,
+                    point=point,
+                    gap_bound=gap,
+                    condition_estimate=1.0,
+                    root_id=root.root_id,
+                )
             )
-        )
-        points.append(
-            ParametricIntersectionPoint(
-                kind="crossing",
-                certificate="krawczyk",
-                parameters=parameters,
-                parameter_lower=lower,
-                parameter_upper=upper,
-                point=point,
-                gap_bound=gap,
-                condition_estimate=1.0,
-                root_id=root.root_id,
-            )
-        )
     return CurveIntersectionResult(points, unresolved=tuple(unresolved))
 
 
@@ -4089,6 +3796,7 @@ def exact_surface_point_parameters(
     )
 
 
+@final
 class ExactLineCylinderTangency(StrictModule):
     """An edge tangent to a straight cylinder: a double root with exact evidence.
 
@@ -4248,9 +3956,9 @@ def _line_cylinder_region_intersections(
             tangent_witness=tangency,
         )
         parameters = np.asarray(root.parameters, dtype=np.float64)
-        source_point = np.asarray(
-            source.curve.evaluate(jnp.asarray(parameters[0])), dtype=np.float64
-        )
+        source_point = _eval_curve_points_host(
+            source.curve, np.asarray((parameters[0],), dtype=np.float64)
+        )[0]
         return CurveIntersectionResult(
             points=(
                 ParametricIntersectionPoint(
@@ -4383,12 +4091,12 @@ def _line_cylinder_region_intersections(
                 unresolved=(UnresolvedParameterRegion(lower, upper, "continuation"),),
             )
         parameters = np.asarray(root.parameters, dtype=np.float64)
-        source_point = np.asarray(
-            source.curve.evaluate(jnp.asarray(parameters[0])), dtype=np.float64
-        )
-        surface_point = np.asarray(
-            surface.patch.evaluate(jnp.asarray(parameters[1:])), dtype=np.float64
-        )
+        source_point = _eval_curve_points_host(
+            source.curve, np.asarray((parameters[0],), dtype=np.float64)
+        )[0]
+        surface_point = eval_surface_patch_host(
+            surface.patch, np.asarray((parameters[1:],), dtype=np.float64)
+        )[0]
         points.append(
             ParametricIntersectionPoint(
                 kind="crossing",
@@ -4645,8 +4353,12 @@ def _line_cone_region_intersections(
             curve, surface, parameter_lower=lower, parameter_upper=upper
         )
         parameters = np.asarray(root.parameters, dtype=np.float64)
-        source_point = np.asarray(curve.evaluate(jnp.asarray(parameters[0])))
-        surface_point = np.asarray(surface.patch.evaluate(jnp.asarray(parameters[1:])))
+        source_point = _eval_curve_points_host(
+            curve, np.asarray((parameters[0],), dtype=np.float64)
+        )[0]
+        surface_point = eval_surface_patch_host(
+            surface.patch, np.asarray((parameters[1:],), dtype=np.float64)
+        )[0]
         points.append(
             ParametricIntersectionPoint(
                 kind="crossing",
@@ -4790,12 +4502,12 @@ def _circle_plane_region_intersections(
             circle, surface, parameter_lower=lower, parameter_upper=upper
         )
         parameters = np.asarray(root.parameters, dtype=np.float64)
-        source_point = np.asarray(
-            circle.evaluate(jnp.asarray(parameters[0])), dtype=np.float64
-        )
-        surface_point = np.asarray(
-            plane.evaluate(jnp.asarray(parameters[1:])), dtype=np.float64
-        )
+        source_point = _eval_curve_points_host(
+            circle, np.asarray((parameters[0],), dtype=np.float64)
+        )[0]
+        surface_point = eval_surface_patch_host(
+            plane, np.asarray((parameters[1:],), dtype=np.float64)
+        )[0]
         points.append(
             ParametricIntersectionPoint(
                 kind="crossing",
@@ -4871,7 +4583,9 @@ def intersect_curve_region(
         domain_upper,
         selected,
     )
-    points: list[ParametricIntersectionPoint] = []
+    accepted_roots: list[
+        tuple[CurveSurfaceIntersectionRoot, np.ndarray, np.ndarray, np.ndarray]
+    ] = []
     for parameters, lower, upper, _ in roots.roots:
         root = CurveSurfaceIntersectionRoot(
             source.curve,
@@ -4879,30 +4593,29 @@ def intersect_curve_region(
             parameter_lower=lower,
             parameter_upper=upper,
         )
-        spatial = np.asarray(source.curve.evaluate(jnp.asarray(parameters[0])))
-        target = np.asarray(surface.patch.evaluate(jnp.asarray(parameters[1:])))
-        points.append(
-            ParametricIntersectionPoint(
-                kind="crossing",
-                certificate="krawczyk",
-                parameters=parameters,
-                parameter_lower=lower,
-                parameter_upper=upper,
-                point=spatial,
-                gap_bound=float(binary64_norm(spatial - target)),
-                condition_estimate=1.0,
-                root_id=root.root_id,
+        accepted_roots.append((root, parameters, lower, upper))
+    points: list[ParametricIntersectionPoint] = []
+    if accepted_roots:
+        param_batch = np.stack([item[1] for item in accepted_roots], axis=0)
+        spatial_batch = _eval_curve_points_host(source.curve, param_batch[:, 0])
+        target_batch = eval_surface_patch_host(surface.patch, param_batch[:, 1:])
+        for idx, (root, parameters, lower, upper) in enumerate(accepted_roots):
+            spatial = spatial_batch[idx]
+            target = target_batch[idx]
+            points.append(
+                ParametricIntersectionPoint(
+                    kind="crossing",
+                    certificate="krawczyk",
+                    parameters=parameters,
+                    parameter_lower=lower,
+                    parameter_upper=upper,
+                    point=spatial,
+                    gap_bound=float(binary64_norm(spatial - target)),
+                    condition_estimate=1.0,
+                    root_id=root.root_id,
+                )
             )
-        )
     return CurveIntersectionResult(points, unresolved=roots.unresolved)
-
-
-__all__ = [
-    *__all__,
-    "intersect_curve_ranges",
-    "intersect_curve_region",
-    "intersect_trim_curves",
-]
 
 
 def _exact_unit_frame_values(
@@ -4955,43 +4668,6 @@ def _exact_unit_frame(
     if _exact_unit_frame_values(first_exact, second_exact, axis_exact) is None:
         return None
     return first_exact, second_exact, axis_exact
-
-
-def _cylinder_chart_point(
-    first: CylinderPatch,
-    second: CylinderPatch,
-    n: np.ndarray,
-    delta_n: float,
-    delta_a: float,
-    delta_b: float,
-    phi: float,
-    orientation: float,
-    radius_first: float,
-    radius_second: float,
-    sign: int,
-    parameter: float,
-    first_angle_reference: float,
-) -> np.ndarray:
-    first_axis = np.asarray(first.axis, dtype=np.float64)
-    second_axis = np.asarray(second.axis, dtype=np.float64)
-    radial_b = second_axis
-    theta = phi + orientation * parameter
-    y = delta_n + radius_second * math.cos(theta)
-    z = delta_a + radius_second * math.sin(theta)
-    x = sign * math.sqrt(radius_first * radius_first - y * y)
-    point = (
-        np.asarray(first.origin, dtype=np.float64) + x * radial_b + y * n + z * first_axis
-    )
-    radial_first = point - np.asarray(first.origin, dtype=np.float64) - z * first_axis
-    angle_first = math.atan2(
-        float(binary64_dot(radial_first, np.asarray(first.second_axis))),
-        float(binary64_dot(radial_first, np.asarray(first.first_axis))),
-    )
-    angle_first += math.tau * round((first_angle_reference - angle_first) / math.tau)
-    height_second = float(
-        binary64_dot(point - np.asarray(second.origin, dtype=np.float64), second_axis)
-    )
-    return np.asarray((angle_first, z, parameter, height_second), dtype=np.float64)
 
 
 def _surface_branch_node_box(
@@ -5091,747 +4767,6 @@ def _periodic_endpoint_deck_shift(
     return shifts
 
 
-def _orthogonal_cylinder_branch(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    sign: int,
-    policy: ParametricIntersectionPolicy,
-    /,
-    *,
-    source_regions: tuple[SurfaceRegion, SurfaceRegion] | None = None,
-    source_slopes: tuple[Fraction, Fraction] | None = None,
-    pair_preparation: Callable[
-        [SurfacePairSystem, tuple[SurfaceRegion, SurfaceRegion] | None],
-        KrawczykEvaluator,
-    ]
-    | None = None,
-) -> tuple[IntersectionCurve | None, tuple[UnresolvedParameterRegion, ...]]:
-    from ._intersection_curve import _prepare_pair
-
-    a, b = first.patch, second.patch
-    if not isinstance(a, CylinderPatch) or not isinstance(b, CylinderPatch):
-        return None, ()
-    frame_a = _exact_unit_frame(a.first_axis, a.second_axis, a.axis)
-    frame_b = _exact_unit_frame(b.first_axis, b.second_axis, b.axis)
-    if frame_a is None or frame_b is None:
-        return None, ()
-    aa, ae, axis_a = frame_a
-    ba, be, axis_b = frame_b
-    if rational_dot(axis_a, axis_b) != 0:
-        return None, ()
-    cross = (
-        axis_a[1] * axis_b[2] - axis_a[2] * axis_b[1],
-        axis_a[2] * axis_b[0] - axis_a[0] * axis_b[2],
-        axis_a[0] * axis_b[1] - axis_a[1] * axis_b[0],
-    )
-    if rational_dot(cross, cross) != 1:
-        return None, ()
-    n = np.asarray(tuple(float(value) for value in cross), dtype=np.float64)
-    first_axis = np.asarray(a.axis, dtype=np.float64)
-    second_axis = np.asarray(b.axis, dtype=np.float64)
-    radial_b = np.asarray(b.first_axis, dtype=np.float64)
-    radial_b_second = np.asarray(b.second_axis, dtype=np.float64)
-    phase = math.atan2(
-        float(binary64_dot(radial_b, first_axis)), float(binary64_dot(radial_b, n))
-    )
-    orientation = (
-        1.0
-        if float(binary64_dot(np.cross(radial_b, radial_b_second), second_axis)) > 0.0
-        else -1.0
-    )
-    radius_first, radius_second = float(a.radius), float(b.radius)
-    if not (radius_first > 0.0 and radius_second > 0.0):
-        return None, ()
-    origin_delta = np.asarray(b.origin, dtype=np.float64) - np.asarray(
-        a.origin, dtype=np.float64
-    )
-    exact_delta_n = rational_dot(rational_vector(origin_delta), rational_vector(n))
-    exact_delta_a = rational_dot(
-        rational_vector(origin_delta), rational_vector(first_axis)
-    )
-    exact_delta_b = rational_dot(
-        rational_vector(origin_delta), rational_vector(second_axis)
-    )
-    if abs(exact_delta_n) + Fraction.from_float(radius_second) >= Fraction.from_float(
-        radius_first
-    ):
-        return None, ()
-    delta_n, delta_a, delta_b = (
-        float(exact_delta_n),
-        float(exact_delta_a),
-        float(exact_delta_b),
-    )
-    first_box, second_box = (
-        np.asarray(first.parameter_box),
-        np.asarray(second.parameter_box),
-    )
-    if (
-        a.native_period_symbols()[0] != "two_pi"
-        or b.native_period_symbols()[0] != "two_pi"
-    ):
-        return None, ()
-    period_a_value, period_b_value = a.periods[0], b.periods[0]
-    if period_a_value is None or period_b_value is None:
-        return None, ()
-    period_a, period_b = float(period_a_value), float(period_b_value)
-    first_period = Fraction.from_float(float(first_box[1, 0])) - Fraction.from_float(
-        float(first_box[0, 0])
-    )
-    second_period = Fraction.from_float(float(second_box[1, 0])) - Fraction.from_float(
-        float(second_box[0, 0])
-    )
-    if first_period != Fraction.from_float(
-        period_a
-    ) or second_period != Fraction.from_float(period_b):
-        return None, ()
-    u_lower, u_upper = float(second_box[0, 0]), float(second_box[1, 0])
-    z_lower, z_upper = delta_a - radius_second, delta_a + radius_second
-    x_min = math.sqrt(radius_first * radius_first - (abs(delta_n) + radius_second) ** 2)
-    v2_lower, v2_upper = sorted((sign * x_min - delta_b, sign * radius_first - delta_b))
-    if z_lower < float(first_box[0, 1]) or z_upper > float(first_box[1, 1]):
-        return None, ()
-    if v2_lower < float(second_box[0, 1]) or v2_upper > float(second_box[1, 1]):
-        return None, ()
-    if (source_regions is None) != (source_slopes is None):
-        return None, ()
-    if source_slopes is not None and any(slope == 0 for slope in source_slopes):
-        return None, ()
-    pair = SurfacePairSystem(a, b)
-    prepared = (
-        _prepare_pair(pair) if pair_preparation is None else pair_preparation(pair, None)
-    )
-    source_pair = None
-    source_prepared = None
-    source_lower = source_upper = None
-    if source_regions is not None and source_slopes is not None:
-        source_pair = SurfacePairSystem(source_regions[0].patch, source_regions[1].patch)
-        source_prepared = (
-            _prepare_pair(source_pair, source_regions=source_regions)
-            if pair_preparation is None
-            else pair_preparation(source_pair, source_regions)
-        )
-        first_source_box = np.asarray(source_regions[0].parameter_box, dtype=np.float64)
-        second_source_box = np.asarray(source_regions[1].parameter_box, dtype=np.float64)
-        source_lower = np.concatenate((first_source_box[0], second_source_box[0]))
-        source_upper = np.concatenate((first_source_box[1], second_source_box[1]))
-
-    def source_point(point: np.ndarray, /) -> np.ndarray:
-        result = point.copy()
-        if source_slopes is not None:
-            for axis, slope in ((1, source_slopes[0]), (3, source_slopes[1])):
-                result[axis] = float(Fraction.from_float(float(point[axis])) / slope)
-        return result
-
-    def source_box(
-        lower: np.ndarray, upper: np.ndarray, /
-    ) -> tuple[np.ndarray, np.ndarray]:
-        result_lower, result_upper = lower.copy(), upper.copy()
-        if source_slopes is not None:
-            from .._rational import fraction_down, fraction_up
-
-            for axis, slope in ((1, source_slopes[0]), (3, source_slopes[1])):
-                first_value = Fraction.from_float(float(lower[axis])) / slope
-                last_value = Fraction.from_float(float(upper[axis])) / slope
-                result_lower[axis] = fraction_down(min(first_value, last_value))
-                result_upper[axis] = fraction_up(max(first_value, last_value))
-        return result_lower, result_upper
-
-    def source_bounds_admit(lower: np.ndarray, upper: np.ndarray, /) -> bool:
-        if source_regions is None or source_lower is None or source_upper is None:
-            return False
-        for axis in range(4):
-            if source_lower[axis] <= lower[axis] and upper[axis] <= source_upper[axis]:
-                continue
-            region_index, local_axis = divmod(axis, 2)
-            patch = source_regions[region_index].patch
-            period = patch.periods[local_axis]
-            symbols = patch.native_period_symbols()
-            if period is None or symbols[local_axis] != "two_pi":
-                return False
-            region_box = np.asarray(
-                source_regions[region_index].parameter_box, dtype=np.float64
-            )
-            exact_span = Fraction.from_float(float(region_box[1, local_axis])) - (
-                Fraction.from_float(float(region_box[0, local_axis]))
-            )
-            exact_period = Fraction.from_float(float(period))
-            exact_width = Fraction.from_float(float(upper[axis])) - Fraction.from_float(
-                float(lower[axis])
-            )
-            if exact_span != exact_period or exact_width > exact_period:
-                return False
-        return True
-
-    def certify_source_chart(
-        lower: np.ndarray,
-        upper: np.ndarray,
-        start: np.ndarray,
-        end: np.ndarray,
-        /,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-        if source_prepared is None or source_lower is None or source_upper is None:
-            return source_point(start), source_point(end), lower.copy(), upper.copy()
-        chart_lower, chart_upper = source_box(lower, upper)
-        chart_start, chart_end = source_point(start), source_point(end)
-        if not source_bounds_admit(chart_lower, chart_upper):
-            return None
-        witness = krawczyk(
-            source_prepared,
-            chart_lower[None, :],
-            chart_upper[None, :],
-            parameter_axis=2,
-        )
-        if not (
-            bool(witness.certified[0])
-            and np.all(np.isfinite(witness.lower[0]))
-            and np.all(np.isfinite(witness.upper[0]))
-        ):
-            return None
-        if (
-            np.any(chart_start < chart_lower)
-            or np.any(chart_start > chart_upper)
-            or np.any(chart_end < chart_lower)
-            or np.any(chart_end > chart_upper)
-        ):
-            return None
-        return chart_start, chart_end, chart_lower, chart_upper
-
-    start_angle = float(np.asarray(first_box[0, 0]))
-    starts: list[float] = [u_lower, u_upper]
-    theta_start, theta_end = phase + orientation * u_lower, phase + orientation * u_upper
-    theta_lo, theta_hi = sorted((theta_start, theta_end))
-    first_multiple = math.floor(theta_lo / (math.pi / 2.0)) - 1
-    last_multiple = math.ceil(theta_hi / (math.pi / 2.0)) + 1
-    for multiple in range(first_multiple, last_multiple + 1):
-        theta = multiple * (math.pi / 2.0)
-        u = orientation * (theta - phase)
-        if u_lower < u < u_upper:
-            starts.append(u)
-    if abs(delta_n) < radius_second:
-        root_angle = math.acos(-delta_n / radius_second)
-        for theta_base in (root_angle, -root_angle):
-            low_k = math.floor((theta_lo - theta_base) / math.tau) - 1
-            high_k = math.ceil((theta_hi - theta_base) / math.tau) + 1
-            for winding in range(low_k, high_k + 1):
-                theta = theta_base + winding * math.tau
-                u = orientation * (theta - phase)
-                if u_lower < u < u_upper:
-                    starts.append(u)
-    breakpoints = sorted(set(starts))
-    pending = [
-        (breakpoints[index], breakpoints[index + 1])
-        for index in range(len(breakpoints) - 1)
-    ]
-    segments: list[
-        tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-    ] = []
-    unresolved: list[UnresolvedParameterRegion] = []
-    while pending:
-        lo, hi = pending.pop()
-        middle = lo + 0.5 * (hi - lo)
-        reference = _cylinder_chart_point(
-            a,
-            b,
-            n,
-            delta_n,
-            delta_a,
-            delta_b,
-            phase,
-            orientation,
-            radius_first,
-            radius_second,
-            sign,
-            middle,
-            start_angle,
-        )[0]
-        values = [lo, middle, hi]
-        theta_l, theta_h = phase + orientation * lo, phase + orientation * hi
-        theta_min, theta_max = sorted((theta_l, theta_h))
-        for multiple in range(
-            math.floor(theta_min / (math.pi / 2.0)) - 1,
-            math.ceil(theta_max / (math.pi / 2.0)) + 2,
-        ):
-            u = orientation * (multiple * (math.pi / 2.0) - phase)
-            if lo < u < hi:
-                values.append(u)
-        if abs(delta_n) < radius_second:
-            angle = math.acos(-delta_n / radius_second)
-            for base in (angle, -angle):
-                for winding in range(
-                    math.floor((theta_min - base) / math.tau) - 1,
-                    math.ceil((theta_max - base) / math.tau) + 2,
-                ):
-                    u = orientation * (base + winding * math.tau - phase)
-                    if lo < u < hi:
-                        values.append(u)
-        q_values = np.stack(
-            [
-                _cylinder_chart_point(
-                    a,
-                    b,
-                    n,
-                    delta_n,
-                    delta_a,
-                    delta_b,
-                    phase,
-                    orientation,
-                    radius_first,
-                    radius_second,
-                    sign,
-                    u,
-                    reference,
-                )
-                for u in values
-            ]
-        )
-        chart_lo, chart_hi = np.min(q_values, axis=0), np.max(q_values, axis=0)
-        chart_lo[2], chart_hi[2] = lo, hi
-        free = np.asarray((0, 1, 3))
-        pad = np.maximum(
-            0.2 * (chart_hi[free] - chart_lo[free]),
-            128
-            * np.finfo(np.float64).eps
-            * (1 + np.maximum(np.abs(chart_lo[free]), np.abs(chart_hi[free]))),
-        )
-        chart_lo[free] -= pad
-        chart_hi[free] += pad
-        result = krawczyk(prepared, chart_lo[None], chart_hi[None], parameter_axis=2)
-        if bool(result.certified[0]):
-            q_lo = _cylinder_chart_point(
-                a,
-                b,
-                n,
-                delta_n,
-                delta_a,
-                delta_b,
-                phase,
-                orientation,
-                radius_first,
-                radius_second,
-                sign,
-                lo,
-                reference,
-            )
-            q_hi = _cylinder_chart_point(
-                a,
-                b,
-                n,
-                delta_n,
-                delta_a,
-                delta_b,
-                phase,
-                orientation,
-                radius_first,
-                radius_second,
-                sign,
-                hi,
-                reference,
-            )
-            source_chart = certify_source_chart(chart_lo, chart_hi, q_lo, q_hi)
-            if source_chart is not None:
-                chart_start, chart_end, chart_lower, chart_upper = source_chart
-                segments.append(
-                    (lo, hi, chart_start, chart_end, chart_lower, chart_upper)
-                )
-                continue
-        physical_resolution = policy.relative_resolution * max(1.0, abs(hi - lo))
-        if hi - lo <= physical_resolution or not lo < middle < hi:
-            unresolved_lower, unresolved_upper = (
-                source_box(chart_lo, chart_hi)
-                if source_regions is not None
-                else (chart_lo, chart_hi)
-            )
-            unresolved.append(
-                UnresolvedParameterRegion(
-                    unresolved_lower, unresolved_upper, "resolution"
-                )
-            )
-            continue
-        pending.append((middle, hi))
-        pending.append((lo, middle))
-    if unresolved:
-        return None, tuple(unresolved)
-    segments.sort(key=lambda value: value[0])
-    node_values = [segments[0][0]] + [segment[1] for segment in segments]
-    node_boxes: list[tuple[np.ndarray, np.ndarray]] = []
-    pair_for_curve = pair if source_pair is None else source_pair
-    curve_first = first if source_regions is None else source_regions[0]
-    curve_second = second if source_regions is None else source_regions[1]
-    for index, value in enumerate(node_values):
-        reference = segments[0][2] if index == 0 else segments[index - 1][3]
-        root_prepared = prepared if source_prepared is None else source_prepared
-        root_box = _surface_branch_node_box(
-            pair_for_curve,
-            reference,
-            2,
-            value,
-            policy,
-            pair_prepared=root_prepared,
-        )
-        if root_box is None:
-            unresolved_lower, unresolved_upper = (
-                (source_lower, source_upper)
-                if source_lower is not None and source_upper is not None
-                else (reference - 1.0e-6, reference + 1.0e-6)
-            )
-            return None, (
-                UnresolvedParameterRegion(
-                    unresolved_lower, unresolved_upper, "resolution"
-                ),
-            )
-        node_boxes.append(root_box)
-    charts = list(segments)
-    node_shifts = np.zeros((len(node_values), 2, 4), dtype=np.int32)
-    source_patches = (curve_first.patch, curve_second.patch)
-    for index, (root_lower, root_upper) in enumerate(node_boxes):
-        endpoints = (
-            (0, segments[index - 1][3]) if index > 0 else None,
-            (1, segments[index][2]) if index < len(segments) else None,
-        )
-        for endpoint_data in endpoints:
-            if endpoint_data is None:
-                continue
-            direction, endpoint = endpoint_data
-            shifts = _periodic_endpoint_deck_shift(
-                endpoint, root_lower, root_upper, source_patches
-            )
-            if shifts is None:
-                unresolved_lower, unresolved_upper = (
-                    (source_lower, source_upper)
-                    if source_lower is not None and source_upper is not None
-                    else (
-                        np.concatenate((first_box[0], second_box[0])),
-                        np.concatenate((first_box[1], second_box[1])),
-                    )
-                )
-                return None, (
-                    UnresolvedParameterRegion(
-                        unresolved_lower, unresolved_upper, "continuation"
-                    ),
-                )
-            node_shifts[index, direction] = shifts
-    try:
-        curve = IntersectionCurve(
-            curve_first,
-            curve_second,
-            chart_axes=np.full((len(charts),), 2, dtype=np.int32),
-            chart_start=np.stack([chart[2] for chart in charts]),
-            chart_end=np.stack([chart[3] for chart in charts]),
-            chart_lower=np.stack([chart[4] for chart in charts]),
-            chart_upper=np.stack([chart[5] for chart in charts]),
-            node_axes=np.full((len(node_values),), 2, dtype=np.int32),
-            node_values=np.asarray(node_values),
-            node_lower=np.stack([box[0] for box in node_boxes]),
-            node_upper=np.stack([box[1] for box in node_boxes]),
-            node_period_shifts=node_shifts,
-            closed=True,
-            start_kind="closed",
-            end_kind="closed",
-        )
-    except ValueError:
-        unresolved_lower, unresolved_upper = (
-            (source_lower, source_upper)
-            if source_lower is not None and source_upper is not None
-            else (
-                np.concatenate((first_box[0], second_box[0])),
-                np.concatenate((first_box[1], second_box[1])),
-            )
-        )
-        return None, (
-            UnresolvedParameterRegion(unresolved_lower, unresolved_upper, "continuation"),
-        )
-    return curve, ()
-
-
-def _orthogonal_equal_cylinder_singular(
-    first: SurfaceRegion, second: SurfaceRegion, policy: ParametricIntersectionPolicy, /
-) -> SurfaceIntersectionResult | None:
-    a, b = first.patch, second.patch
-    if not isinstance(a, CylinderPatch) or not isinstance(b, CylinderPatch):
-        return None
-    frame_a, frame_b = (
-        _exact_unit_frame(a.first_axis, a.second_axis, a.axis),
-        _exact_unit_frame(b.first_axis, b.second_axis, b.axis),
-    )
-    if frame_a is None or frame_b is None:
-        return None
-    _, _, axis_a = frame_a
-    _, _, axis_b = frame_b
-    if rational_dot(axis_a, axis_b) != 0:
-        return None
-    normal = (
-        axis_a[1] * axis_b[2] - axis_a[2] * axis_b[1],
-        axis_a[2] * axis_b[0] - axis_a[0] * axis_b[2],
-        axis_a[0] * axis_b[1] - axis_a[1] * axis_b[0],
-    )
-    if rational_dot(normal, normal) != 1:
-        return None
-    radius_a, radius_b = (
-        Fraction.from_float(float(a.radius)),
-        Fraction.from_float(float(b.radius)),
-    )
-    if radius_a <= 0 or radius_a != radius_b:
-        return None
-    origin_delta = tuple(
-        rational_vector(np.asarray(b.origin))[i]
-        - rational_vector(np.asarray(a.origin))[i]
-        for i in range(3)
-    )
-    delta_n, delta_a, delta_b = (
-        rational_dot(origin_delta, normal),
-        rational_dot(origin_delta, axis_a),
-        rational_dot(origin_delta, axis_b),
-    )
-    if delta_n != 0:
-        return None
-    n = np.asarray(tuple(float(value) for value in normal), dtype=np.float64)
-    origin = rational_vector(np.asarray(a.origin))
-    axis = rational_vector(np.asarray(a.axis))
-    frame_a1, frame_a2 = np.asarray(a.first_axis), np.asarray(a.second_axis)
-    frame_b1, frame_b2 = np.asarray(b.first_axis), np.asarray(b.second_axis)
-    events: list[ParametricIntersectionPoint] = []
-    unresolved: list[UnresolvedParameterRegion] = []
-    for sign in (-1, 1):
-        exact = tuple(
-            origin[i] + sign * radius_a * normal[i] + delta_a * axis[i] for i in range(3)
-        )
-        point = np.asarray(tuple(float(value) for value in exact), dtype=np.float64)
-        radial = sign * float(radius_a) * n
-        u1 = math.atan2(
-            float(binary64_dot(radial, frame_a2)), float(binary64_dot(radial, frame_a1))
-        )
-        u2 = math.atan2(
-            float(binary64_dot(radial, frame_b2)), float(binary64_dot(radial, frame_b1))
-        )
-        uv1 = _region_periodic_angle(u1, first, 0)
-        uv2 = _region_periodic_angle(u2, second, 0)
-        v1, v2 = float(delta_a), float(-delta_b)
-        if uv1 is None or uv2 is None:
-            continue
-        if not (
-            float(np.asarray(first.parameter_box[0, 1]))
-            <= v1
-            <= float(np.asarray(first.parameter_box[1, 1]))
-            and float(np.asarray(second.parameter_box[0, 1]))
-            <= v2
-            <= float(np.asarray(second.parameter_box[1, 1]))
-        ):
-            continue
-        parameters = np.asarray((uv1, v1, uv2, v2), dtype=np.float64)
-        lower = np.asarray(
-            (*np.asarray(first.parameter_box[0]), *np.asarray(second.parameter_box[0])),
-            dtype=np.float64,
-        )
-        upper = np.asarray(
-            (*np.asarray(first.parameter_box[1]), *np.asarray(second.parameter_box[1])),
-            dtype=np.float64,
-        )
-        root_id = canonical_fingerprint(
-            {
-                "kind": "orthogonal-cylinder-singular-root",
-                "first": first.identity_payload(),
-                "second": second.identity_payload(),
-                "point": tuple((value.numerator, value.denominator) for value in exact),
-            }
-        )
-        events.append(
-            ParametricIntersectionPoint(
-                kind="singular_point",
-                certificate="analytic-contact",
-                parameters=parameters,
-                parameter_lower=lower,
-                parameter_upper=upper,
-                point=point,
-                point_exact=exact,
-                gap_bound=0.0,
-                condition_estimate=float("inf"),
-                branch_count=4,
-                root_id=root_id,
-            )
-        )
-        radius = policy.relative_junction * np.maximum(upper - lower, 1.0)
-        unresolved.append(
-            UnresolvedParameterRegion(
-                np.maximum(lower, parameters - radius),
-                np.minimum(upper, parameters + radius),
-                "singular",
-            )
-        )
-    return (
-        None
-        if not events
-        else SurfaceIntersectionResult(points=events, unresolved=unresolved)
-    )
-
-
-def _region_periodic_angle(
-    value: float, region: SurfaceRegion, axis: int, /
-) -> float | None:
-    patch = region.patch
-    symbol = patch.native_period_symbols()[axis]
-    period = patch.periods[axis]
-    lower = float(np.asarray(region.parameter_box[0, axis]))
-    upper = float(np.asarray(region.parameter_box[1, axis]))
-    if symbol == "two_pi" and period is not None and upper - lower == float(period):
-        while value < lower:
-            value += float(period)
-        while value > upper:
-            value -= float(period)
-    return value if lower <= value <= upper else None
-
-
-def _swap_intersection_curve_order(
-    curve: IntersectionCurve, first: SurfaceRegion, second: SurfaceRegion, /
-) -> IntersectionCurve:
-    columns = np.asarray((2, 3, 0, 1), dtype=np.int64)
-    axis_map = (2, 3, 0, 1)
-    return IntersectionCurve(
-        first,
-        second,
-        chart_axes=np.asarray(
-            [axis_map[int(axis)] for axis in np.asarray(curve.chart_axes)], dtype=np.int32
-        ),
-        chart_start=np.asarray(curve.chart_start)[:, columns],
-        chart_end=np.asarray(curve.chart_end)[:, columns],
-        chart_lower=np.asarray(curve.chart_lower)[:, columns],
-        chart_upper=np.asarray(curve.chart_upper)[:, columns],
-        node_axes=np.asarray(
-            [axis_map[int(axis)] for axis in np.asarray(curve.node_axes)], dtype=np.int32
-        ),
-        node_values=curve.node_values,
-        node_lower=np.asarray(curve.node_lower)[:, columns],
-        node_upper=np.asarray(curve.node_upper)[:, columns],
-        node_period_shifts=np.asarray(curve.node_period_shifts)[:, :, columns],
-        closed=curve.closed,
-        start_kind=curve.start_kind,
-        end_kind=curve.end_kind,
-    )
-
-
-def _orthogonal_cylinder_intersection(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-    *,
-    source_regions: tuple[SurfaceRegion, SurfaceRegion] | None = None,
-    source_slopes: tuple[Fraction, Fraction] | None = None,
-) -> SurfaceIntersectionResult | None:
-    if (source_regions is None) != (source_slopes is None):
-        return None
-    if not isinstance(first.patch, CylinderPatch) or not isinstance(
-        second.patch, CylinderPatch
-    ):
-        return None
-    singular = _orthogonal_equal_cylinder_singular(first, second, policy)
-    if singular is not None:
-        if source_regions is None:
-            return singular
-        return _unresolved_surface(source_regions[0], source_regions[1], "continuation")
-    from ._intersection_curve import _prepare_pair
-
-    pair_preparations: dict[
-        tuple[int, int, int, int],
-        tuple[
-            SurfacePairSystem,
-            tuple[SurfaceRegion, SurfaceRegion] | None,
-            KrawczykEvaluator,
-        ],
-    ] = {}
-
-    def prepare_pair(
-        system: SurfacePairSystem,
-        regions: tuple[SurfaceRegion, SurfaceRegion] | None,
-        /,
-    ) -> KrawczykEvaluator:
-        first_region, second_region = (
-            (0, 0) if regions is None else (id(regions[0]), id(regions[1]))
-        )
-        key = (
-            id(system.first),
-            id(system.second),
-            first_region,
-            second_region,
-        )
-        cached = pair_preparations.get(key)
-        if cached is not None:
-            cached_system, cached_regions, cached_prepared = cached
-            if (
-                cached_system.first is system.first
-                and cached_system.second is system.second
-                and (
-                    (cached_regions is None and regions is None)
-                    or (
-                        cached_regions is not None
-                        and regions is not None
-                        and cached_regions[0] is regions[0]
-                        and cached_regions[1] is regions[1]
-                    )
-                )
-            ):
-                return cached_prepared
-        prepared = (
-            _prepare_pair(system)
-            if regions is None
-            else _prepare_pair(system, source_regions=regions)
-        )
-        pair_preparations[key] = (system, regions, prepared)
-        return prepared
-
-    direct_curves = []
-    direct_unresolved = []
-    for sign in (-1, 1):
-        curve, pending = _orthogonal_cylinder_branch(
-            first,
-            second,
-            sign,
-            policy,
-            source_regions=source_regions,
-            source_slopes=source_slopes,
-            pair_preparation=prepare_pair,
-        )
-        if curve is not None:
-            direct_curves.append(curve)
-        direct_unresolved.extend(pending)
-    if len(direct_curves) == 2 and not direct_unresolved:
-        return SurfaceIntersectionResult(curves=direct_curves)
-    reverse_curves = []
-    reverse_unresolved = []
-    reverse_regions = (
-        None if source_regions is None else (source_regions[1], source_regions[0])
-    )
-    reverse_slopes = (
-        None if source_slopes is None else (source_slopes[1], source_slopes[0])
-    )
-    for sign in (-1, 1):
-        curve, pending = _orthogonal_cylinder_branch(
-            second,
-            first,
-            sign,
-            policy,
-            source_regions=reverse_regions,
-            source_slopes=reverse_slopes,
-            pair_preparation=prepare_pair,
-        )
-        if curve is not None:
-            reverse_curves.append(curve)
-        reverse_unresolved.extend(pending)
-    if len(reverse_curves) == 2 and not reverse_unresolved:
-        source_first, source_second = (
-            (first, second) if source_regions is None else source_regions
-        )
-        return SurfaceIntersectionResult(
-            curves=tuple(
-                _swap_intersection_curve_order(curve, source_first, source_second)
-                for curve in reverse_curves
-            )
-        )
-    unresolved_first, unresolved_second = (
-        (first, second) if source_regions is None else source_regions
-    )
-    return _unresolved_surface(unresolved_first, unresolved_second, "continuation")
-
-
 def _plane_uv_affine_exact(
     patch: PlanePatch,
     origin: tuple[ExactScalar, ...],
@@ -5879,267 +4814,6 @@ def _plane_uv_affine(
     ):
         return None
     return cast(tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]], values)
-
-
-def _plane_plane_intersection(
-    first: SurfaceRegion, second: SurfaceRegion, policy: ParametricIntersectionPolicy, /
-) -> SurfaceIntersectionResult | None:
-    from ...linalg._exact import solve_exact
-    from ._intersection_curve import _NodeSystem, _PreparedNode, _PreparedPair
-
-    a, b = first.patch, second.patch
-    if not isinstance(a, PlanePatch) or not isinstance(b, PlanePatch):
-        return None
-    a1, a2 = (
-        rational_vector(np.asarray(a.first_axis)),
-        rational_vector(np.asarray(a.second_axis)),
-    )
-    b1, b2 = (
-        rational_vector(np.asarray(b.first_axis)),
-        rational_vector(np.asarray(b.second_axis)),
-    )
-    normal_a = (
-        a1[1] * a2[2] - a1[2] * a2[1],
-        a1[2] * a2[0] - a1[0] * a2[2],
-        a1[0] * a2[1] - a1[1] * a2[0],
-    )
-    normal_b = (
-        b1[1] * b2[2] - b1[2] * b2[1],
-        b1[2] * b2[0] - b1[0] * b2[2],
-        b1[0] * b2[1] - b1[1] * b2[0],
-    )
-    if all(value == 0 for value in normal_a) or all(value == 0 for value in normal_b):
-        return _unresolved_surface(first, second, "singular")
-    direction = (
-        normal_a[1] * normal_b[2] - normal_a[2] * normal_b[1],
-        normal_a[2] * normal_b[0] - normal_a[0] * normal_b[2],
-        normal_a[0] * normal_b[1] - normal_a[1] * normal_b[0],
-    )
-    origin_a, origin_b = (
-        rational_vector(np.asarray(a.origin)),
-        rational_vector(np.asarray(b.origin)),
-    )
-    if all(value == 0 for value in direction):
-        origin_delta = tuple(
-            first_val - second_val
-            for first_val, second_val in zip(origin_a, origin_b, strict=True)
-        )
-        if rational_dot(normal_b, origin_delta) != 0:
-            return SurfaceIntersectionResult()
-        return None
-    rhs = (
-        rational_dot(normal_a, origin_a),
-        rational_dot(normal_b, origin_b),
-        Fraction(0),
-    )
-    try:
-        point0 = tuple(
-            row[0]
-            for row in solve_exact(
-                (normal_a, normal_b, direction), tuple((value,) for value in rhs)
-            )
-        )
-    except ValueError:
-        return None
-    map_a = _plane_uv_affine(a, point0, direction)
-    map_b = _plane_uv_affine(b, point0, direction)
-    if map_a is None or map_b is None:
-        return None
-    map_a_source: tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]] = map_a
-    map_b_source: tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]] = map_b
-    first_bounds = np.asarray(first.parameter_box)
-    second_bounds = np.asarray(second.parameter_box)
-    interval: tuple[Fraction | None, Fraction | None] = (None, None)
-    for mapping, box in ((map_a, first_bounds), (map_b, second_bounds)):
-        offset, slope = mapping
-        for axis in range(2):
-            low, high = (
-                Fraction.from_float(float(box[0, axis])),
-                Fraction.from_float(float(box[1, axis])),
-            )
-            value, rate = offset[axis], slope[axis]
-            if rate == 0:
-                if not low <= value <= high:
-                    return SurfaceIntersectionResult()
-                continue
-            ta, tb = (low - value) / rate, (high - value) / rate
-            local_low, local_high = min(ta, tb), max(ta, tb)
-            interval = (
-                local_low if interval[0] is None else max(interval[0], local_low),
-                local_high if interval[1] is None else min(interval[1], local_high),
-            )
-            if (
-                interval[0] is not None
-                and interval[1] is not None
-                and interval[0] > interval[1]
-            ):
-                return SurfaceIntersectionResult()
-    t_lower, t_upper = interval
-    if t_lower is None or t_upper is None:
-        return _unresolved_surface(first, second, "continuation")
-
-    def coupled(t: Fraction, /) -> tuple[Fraction, ...]:
-        uv_a = tuple(
-            map_a_source[0][axis] + t * map_a_source[1][axis] for axis in range(2)
-        )
-        uv_b = tuple(
-            map_b_source[0][axis] + t * map_b_source[1][axis] for axis in range(2)
-        )
-        return (*uv_a, *uv_b)
-
-    def world(t: Fraction, /) -> tuple[Fraction, ...]:
-        return tuple(point0[i] + t * direction[i] for i in range(3))
-
-    if t_lower == t_upper:
-        params = coupled(t_lower)
-        point_exact = world(t_lower)
-        parameters = np.asarray(tuple(float(value) for value in params))
-        point = np.asarray(tuple(float(value) for value in point_exact))
-        root_id = canonical_fingerprint(
-            {
-                "kind": "plane-plane-boundary-root",
-                "first": first.identity_payload(),
-                "second": second.identity_payload(),
-                "parameters": tuple((v.numerator, v.denominator) for v in params),
-            }
-        )
-        event = ParametricIntersectionPoint(
-            kind="crossing",
-            certificate="analytic-contact",
-            parameters=parameters,
-            parameter_lower=parameters,
-            parameter_upper=parameters,
-            point=point,
-            point_exact=point_exact,
-            gap_bound=0.0,
-            condition_estimate=1.0,
-            root_id=root_id,
-        )
-        return SurfaceIntersectionResult(points=(event,))
-    domain_width = np.concatenate(
-        (first_bounds[1] - first_bounds[0], second_bounds[1] - second_bounds[0])
-    )
-    slopes = tuple(float(value) for value in (*map_a[1], *map_b[1]))
-    axis = int(
-        np.argmax(
-            np.abs(np.asarray(slopes))
-            / np.maximum(domain_width, np.finfo(np.float64).tiny)
-        )
-    )
-    if slopes[axis] == 0.0:
-        return _unresolved_surface(first, second, "continuation")
-    pair = SurfacePairSystem(a, b)
-    prepared = _PreparedPair(pair)
-    pending = [(t_lower, t_upper)]
-    segments = []
-    unresolved = []
-    while pending:
-        low_t, high_t = pending.pop()
-        ql, qh = coupled(low_t), coupled(high_t)
-        qlf, qhf = (
-            np.asarray(tuple(float(value) for value in ql)),
-            np.asarray(tuple(float(value) for value in qh)),
-        )
-        chart_low, chart_high = np.minimum(qlf, qhf), np.maximum(qlf, qhf)
-        free = np.asarray([index for index in range(4) if index != axis], dtype=np.int64)
-        pad = (
-            128
-            * np.finfo(np.float64).eps
-            * (1 + np.maximum(np.abs(chart_low[free]), np.abs(chart_high[free])))
-        )
-        chart_low[free] -= pad
-        chart_high[free] += pad
-        chart_low[axis], chart_high[axis] = (
-            min(qlf[axis], qhf[axis]),
-            max(qlf[axis], qhf[axis]),
-        )
-        witness = krawczyk(
-            prepared, chart_low[None], chart_high[None], parameter_axis=axis
-        )
-        if bool(witness.certified[0]):
-            segments.append((low_t, high_t, qlf, qhf, chart_low, chart_high))
-            continue
-        middle = low_t + (high_t - low_t) / 2
-        threshold = Fraction.from_float(
-            policy.relative_resolution * max(1.0, float(high_t - low_t))
-        )
-        if high_t - low_t <= threshold or not low_t < middle < high_t:
-            unresolved.append(
-                UnresolvedParameterRegion(chart_low, chart_high, "resolution")
-            )
-            continue
-        pending.append((middle, high_t))
-        pending.append((low_t, middle))
-    if unresolved:
-        return SurfaceIntersectionResult(unresolved=unresolved)
-    segments.sort(key=lambda value: value[0])
-    node_ts = [segments[0][0]] + [segment[1] for segment in segments]
-    node_values = np.asarray([float(coupled(value)[axis]) for value in node_ts])
-    node_boxes = []
-    for value, q_exact in zip(node_ts, (coupled(t) for t in node_ts), strict=True):
-        q = np.asarray(tuple(float(component) for component in q_exact))
-        system = _NodeSystem(pair, axis, float(q[axis]))
-        isolated = _PreparedNode(system)
-        radius = 128 * np.finfo(np.float64).eps * (1 + float(np.max(np.abs(q))))
-        upper_radius = policy.relative_probe * (1 + float(np.max(np.abs(q))))
-        root_box = None
-        while radius <= upper_radius:
-            low, high = q - radius, q + radius
-            proof = krawczyk(isolated, low[None], high[None])
-            if bool(proof.certified[0]):
-                root_box = (low, high)
-                break
-            radius *= 2.0
-        if root_box is None:
-            return _unresolved_surface(first, second, "resolution")
-        node_boxes.append(root_box)
-    charts = segments
-    curve = IntersectionCurve(
-        first,
-        second,
-        chart_axes=np.full((len(charts),), axis, dtype=np.int32),
-        chart_start=np.stack([item[2] for item in charts]),
-        chart_end=np.stack([item[3] for item in charts]),
-        chart_lower=np.stack([item[4] for item in charts]),
-        chart_upper=np.stack([item[5] for item in charts]),
-        node_axes=np.full((len(node_ts),), axis, dtype=np.int32),
-        node_values=node_values,
-        node_lower=np.stack([item[0] for item in node_boxes]),
-        node_upper=np.stack([item[1] for item in node_boxes]),
-        node_period_shifts=np.zeros((len(node_ts), 2, 4), dtype=np.int32),
-        closed=False,
-        start_kind="boundary",
-        end_kind="boundary",
-    )
-    events = []
-    for t, box in ((node_ts[0], node_boxes[0]), (node_ts[-1], node_boxes[-1])):
-        params = coupled(t)
-        point_exact = world(t)
-        parameters = np.asarray(tuple(float(value) for value in params))
-        point = np.asarray(tuple(float(value) for value in point_exact))
-        root_id = canonical_fingerprint(
-            {
-                "kind": "plane-plane-boundary-root",
-                "first": first.identity_payload(),
-                "second": second.identity_payload(),
-                "parameters": tuple((v.numerator, v.denominator) for v in params),
-            }
-        )
-        events.append(
-            ParametricIntersectionPoint(
-                kind="crossing",
-                certificate="analytic-contact",
-                parameters=parameters,
-                parameter_lower=box[0],
-                parameter_upper=box[1],
-                point=point,
-                point_exact=point_exact,
-                gap_bound=0.0,
-                condition_estimate=1.0,
-                root_id=root_id,
-            )
-        )
-    return SurfaceIntersectionResult(curves=(curve,), points=events)
 
 
 def _angular_surface_branch(
@@ -6396,1611 +5070,12 @@ def _angular_surface_branch(
         return None
 
 
-def _parallel_plane_sphere_circle(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    """Certify a complete regular circle when a plane is normal to a sphere axis."""
-    if isinstance(first.patch, PlanePatch) and isinstance(second.patch, SpherePatch):
-        plane, sphere, plane_region, sphere_region = (
-            first.patch,
-            second.patch,
-            first,
-            second,
-        )
-        plane_first = True
-    elif isinstance(first.patch, SpherePatch) and isinstance(second.patch, PlanePatch):
-        plane, sphere, plane_region, sphere_region = (
-            second.patch,
-            first.patch,
-            second,
-            first,
-        )
-        plane_first = False
-    else:
-        return None
-    if not _sphere_frame_valid(sphere):
-        return None
-
-    from .._interval_enclosure import (
-        interval_add,
-        interval_cos,
-        interval_multiply,
-        interval_sin,
-    )
-    from .._rational import fraction_down, fraction_up
-    from ._exact import square_root_interval
-
-    plane_first_axis = rational_vector(np.asarray(plane.first_axis))
-    plane_second_axis = rational_vector(np.asarray(plane.second_axis))
-    plane_normal = (
-        plane_first_axis[1] * plane_second_axis[2]
-        - plane_first_axis[2] * plane_second_axis[1],
-        plane_first_axis[2] * plane_second_axis[0]
-        - plane_first_axis[0] * plane_second_axis[2],
-        plane_first_axis[0] * plane_second_axis[1]
-        - plane_first_axis[1] * plane_second_axis[0],
-    )
-    sphere_axis = rational_vector(np.asarray(sphere.axis))
-    if all(value == 0 for value in plane_normal) or any(
-        plane_normal[i] * sphere_axis[j] != plane_normal[j] * sphere_axis[i]
-        for i in range(3)
-        for j in range(3)
-    ):
-        return None
-    sphere_center = rational_vector(np.asarray(sphere.center))
-    plane_origin = rational_vector(np.asarray(plane.origin))
-    height = rational_dot(
-        tuple(plane_origin[i] - sphere_center[i] for i in range(3)), sphere_axis
-    )
-    radius = Fraction.from_float(float(sphere.radius))
-    if radius <= 0:
-        return None
-    squared_radius = radius * radius - height * height
-    if squared_radius < 0:
-        return SurfaceIntersectionResult()
-    if squared_radius == 0:
-        contact = _plane_sphere_contact(first, second, policy)
-        return (
-            SurfaceIntersectionResult(points=(contact,))
-            if contact is not None
-            else SurfaceIntersectionResult()
-        )
-
-    theta_lower, theta_upper = (
-        float(value) for value in np.asarray(sphere_region.parameter_box)[:, 0]
-    )
-    period = sphere.periods[0]
-    if (
-        sphere.native_period_symbols()[0] != "two_pi"
-        or period is None
-        or Fraction.from_float(theta_upper) - Fraction.from_float(theta_lower)
-        != Fraction.from_float(float(period))
-    ):
-        return _unresolved_surface(first, second, "continuation")
-
-    circle_center = tuple(sphere_center[i] + height * sphere_axis[i] for i in range(3))
-    first_map = _plane_uv_affine(
-        plane, circle_center, rational_vector(np.asarray(sphere.first_axis))
-    )
-    second_map = _plane_uv_affine(
-        plane, circle_center, rational_vector(np.asarray(sphere.second_axis))
-    )
-    if first_map is None or second_map is None:
-        return None
-    uv_center, uv_cosine = first_map
-    _, uv_sine = second_map
-    radius_lower, radius_upper = square_root_interval(squared_radius)
-    radius_interval = np.asarray(radius_lower), np.asarray(radius_upper)
-    plane_box = np.asarray(plane_region.parameter_box, dtype=np.float64)
-    for axis in range(2):
-        amplitude_squared = squared_radius * (
-            uv_cosine[axis] * uv_cosine[axis] + uv_sine[axis] * uv_sine[axis]
-        )
-        amplitude_lower, amplitude_upper = square_root_interval(amplitude_squared)
-        center_bounds = (
-            np.asarray(fraction_down(uv_center[axis])),
-            np.asarray(fraction_up(uv_center[axis])),
-        )
-        lower_bounds = interval_add(
-            center_bounds,
-            (np.asarray(-amplitude_upper), np.asarray(-amplitude_lower)),
-        )
-        upper_bounds = interval_add(
-            center_bounds,
-            (np.asarray(amplitude_lower), np.asarray(amplitude_upper)),
-        )
-        lower_value, upper_value = float(lower_bounds[0]), float(upper_bounds[1])
-        if upper_value < plane_box[0, axis] or lower_value > plane_box[1, axis]:
-            return SurfaceIntersectionResult()
-        if lower_value < plane_box[0, axis] or upper_value > plane_box[1, axis]:
-            return _unresolved_surface(first, second, "continuation")
-
-    latitude = math.asin(float(height / radius))
-    latitude_domain = np.asarray(sphere_region.parameter_box, dtype=np.float64)[:, 1]
-    chart_axis = 2 if plane_first else 0
-    radius_midpoint = 0.5 * radius_interval[0] + 0.5 * radius_interval[1]
-
-    def coupled(angle: float, /) -> np.ndarray:
-        cosine, sine = math.cos(angle), math.sin(angle)
-        plane_uv = tuple(
-            float(uv_center[index])
-            + radius_midpoint
-            * (float(uv_cosine[index]) * cosine + float(uv_sine[index]) * sine)
-            for index in range(2)
-        )
-        sphere_uv = (angle, latitude)
-        return np.asarray(
-            (*plane_uv, *sphere_uv) if plane_first else (*sphere_uv, *plane_uv),
-            dtype=np.float64,
-        )
-
-    def chart_box(
-        lower_angle: float,
-        upper_angle: float,
-        lower_latitude: float,
-        upper_latitude: float,
-        /,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        cosine = interval_cos((np.asarray(lower_angle), np.asarray(upper_angle)))
-        sine = interval_sin((np.asarray(lower_angle), np.asarray(upper_angle)))
-        plane_lower = np.empty((2,), dtype=np.float64)
-        plane_upper = np.empty((2,), dtype=np.float64)
-        for index in range(2):
-            center_bounds = (
-                np.asarray(fraction_down(uv_center[index])),
-                np.asarray(fraction_up(uv_center[index])),
-            )
-            cosine_term = interval_multiply(
-                (
-                    np.asarray(fraction_down(uv_cosine[index])),
-                    np.asarray(fraction_up(uv_cosine[index])),
-                ),
-                interval_multiply(radius_interval, cosine),
-            )
-            sine_term = interval_multiply(
-                (
-                    np.asarray(fraction_down(uv_sine[index])),
-                    np.asarray(fraction_up(uv_sine[index])),
-                ),
-                interval_multiply(radius_interval, sine),
-            )
-            bounds = interval_add(interval_add(center_bounds, cosine_term), sine_term)
-            plane_lower[index], plane_upper[index] = float(bounds[0]), float(bounds[1])
-        if plane_first:
-            lower = np.asarray(
-                (*plane_lower, lower_angle, lower_latitude), dtype=np.float64
-            )
-            upper = np.asarray(
-                (*plane_upper, upper_angle, upper_latitude), dtype=np.float64
-            )
-        else:
-            lower = np.asarray(
-                (lower_angle, lower_latitude, *plane_lower), dtype=np.float64
-            )
-            upper = np.asarray(
-                (upper_angle, upper_latitude, *plane_upper), dtype=np.float64
-            )
-        return lower, upper
-
-    def build_curve(
-        lower_latitude: float, upper_latitude: float, /
-    ) -> IntersectionCurve | None:
-        if not lower_latitude <= latitude <= upper_latitude:
-            return None
-        return _angular_surface_branch(
-            first,
-            second,
-            chart_axis,
-            theta_lower,
-            theta_upper,
-            policy,
-            coupled,
-            lambda lower, upper: chart_box(lower, upper, lower_latitude, upper_latitude),
-        )
-
-    initial_pad = max(
-        policy.relative_resolution * max(1.0, abs(latitude)),
-        64.0 * np.finfo(np.float64).eps * max(1.0, abs(latitude)),
-    )
-    maximum_pad = max(
-        abs(latitude - float(latitude_domain[0])),
-        abs(float(latitude_domain[1]) - latitude),
-    )
-    pad = initial_pad
-    while True:
-        lower_latitude = max(float(latitude_domain[0]), latitude - pad)
-        upper_latitude = min(float(latitude_domain[1]), latitude + pad)
-        curve = build_curve(lower_latitude, upper_latitude)
-        if curve is not None:
-            return SurfaceIntersectionResult(curves=(curve,))
-        if pad >= maximum_pad:
-            return _unresolved_surface(first, second, "resolution")
-        next_pad = min(2.0 * pad, maximum_pad)
-        if next_pad <= pad:
-            return _unresolved_surface(first, second, "resolution")
-        pad = next_pad
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class _PlaneCylinderAngularData:
-    first: SurfaceRegion
-    second: SurfaceRegion
-    plane: PlanePatch
-    cylinder: CylinderPatch
-    plane_region: SurfaceRegion
-    cylinder_region: SurfaceRegion
-    plane_first: bool
-    cylinder_origin: tuple[ExactScalar, ExactScalar, ExactScalar]
-    cylinder_axis: tuple[ExactScalar, ExactScalar, ExactScalar]
-    radial_first: tuple[ExactScalar, ExactScalar, ExactScalar]
-    radial_second: tuple[ExactScalar, ExactScalar, ExactScalar]
-    height_center: ExactScalar
-    height_cosine: ExactScalar
-    height_sine: ExactScalar
-    uv_center: tuple[ExactScalar, ExactScalar]
-    uv_cosine: tuple[ExactScalar, ExactScalar]
-    uv_sine: tuple[ExactScalar, ExactScalar]
-    theta_lower: float
-    theta_upper: float
-    closed: bool
-
-
-def _prepare_plane_cylinder_angular_data(
-    first: SurfaceRegion, second: SurfaceRegion, /
-) -> _PlaneCylinderAngularData | None:
-    if isinstance(first.patch, PlanePatch) and isinstance(second.patch, CylinderPatch):
-        plane, cylinder, plane_region, cylinder_region = (
-            first.patch,
-            second.patch,
-            first,
-            second,
-        )
-        plane_first = True
-    elif isinstance(first.patch, CylinderPatch) and isinstance(second.patch, PlanePatch):
-        plane, cylinder, plane_region, cylinder_region = (
-            second.patch,
-            first.patch,
-            second,
-            first,
-        )
-        plane_first = False
-    else:
-        return None
-
-    frame = _exact_unit_frame_values(
-        cylinder.first_axis_exact,
-        cylinder.second_axis_exact,
-        rational_cross(cylinder.first_axis_exact, cylinder.second_axis_exact),
-    )
-    if frame is None:
-        return None
-    radial_first, radial_second, _ = frame
-    # The cylinder axis is an authored parameter rate, not necessarily a unit
-    # direction. Keep that rate in the coupled height and spatial lift.
-    cylinder_axis = (
-        cylinder.axis_exact[0],
-        cylinder.axis_exact[1],
-        cylinder.axis_exact[2],
-    )
-    plane_first_axis = rational_vector(np.asarray(plane.first_axis))
-    plane_second_axis = rational_vector(np.asarray(plane.second_axis))
-    plane_normal = (
-        plane_first_axis[1] * plane_second_axis[2]
-        - plane_first_axis[2] * plane_second_axis[1],
-        plane_first_axis[2] * plane_second_axis[0]
-        - plane_first_axis[0] * plane_second_axis[2],
-        plane_first_axis[0] * plane_second_axis[1]
-        - plane_first_axis[1] * plane_second_axis[0],
-    )
-
-    def exact_dot(
-        left: tuple[ExactScalar, ...], right: tuple[ExactScalar, ...], /
-    ) -> ExactScalar:
-        return sum((a * b for a, b in zip(left, right, strict=True)), Fraction(0))
-
-    if (
-        all(value == 0 for value in cylinder_axis)
-        or exact_dot(radial_first, cylinder_axis) != 0
-        or exact_dot(radial_second, cylinder_axis) != 0
-    ):
-        return None
-
-    denominator = exact_dot(plane_normal, cylinder_axis)
-    radius = cylinder.radius_exact
-    if denominator == 0 or radius <= 0:
-        return None
-    cylinder_origin = (
-        cylinder.origin_exact[0],
-        cylinder.origin_exact[1],
-        cylinder.origin_exact[2],
-    )
-    plane_origin = rational_vector(np.asarray(plane.origin))
-    height_center = (
-        exact_dot(
-            plane_normal,
-            tuple(plane_origin[index] - cylinder_origin[index] for index in range(3)),
-        )
-        / denominator
-    )
-    height_cosine = -radius * exact_dot(plane_normal, radial_first) / denominator
-    height_sine = -radius * exact_dot(plane_normal, radial_second) / denominator
-    world_center = tuple(
-        cylinder_origin[index] + height_center * cylinder_axis[index]
-        for index in range(3)
-    )
-    world_cosine = tuple(
-        radius * radial_first[index] + height_cosine * cylinder_axis[index]
-        for index in range(3)
-    )
-    world_sine = tuple(
-        radius * radial_second[index] + height_sine * cylinder_axis[index]
-        for index in range(3)
-    )
-    center_map = _plane_uv_affine_exact(plane, world_center, world_cosine)
-    sine_map = _plane_uv_affine_exact(plane, world_center, world_sine)
-    if center_map is None or sine_map is None:
-        return None
-    theta_lower, theta_upper = (
-        float(value) for value in np.asarray(cylinder_region.parameter_box)[:, 0]
-    )
-    period = cylinder.periods[0]
-    if cylinder.native_period_symbols()[0] != "two_pi" or period is None:
-        return None
-    angle_span = Fraction.from_float(theta_upper) - Fraction.from_float(theta_lower)
-    period_span = Fraction.from_float(float(period))
-    if angle_span <= 0 or angle_span > period_span:
-        return None
-    return _PlaneCylinderAngularData(
-        first,
-        second,
-        plane,
-        cylinder,
-        plane_region,
-        cylinder_region,
-        plane_first,
-        cylinder_origin,
-        cylinder_axis,
-        radial_first,
-        radial_second,
-        height_center,
-        height_cosine,
-        height_sine,
-        center_map[0],
-        center_map[1],
-        sine_map[1],
-        theta_lower,
-        theta_upper,
-        angle_span == period_span,
-    )
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class PlaneCylinderConicSection:
-    """Exact conic and coupled p-curves for a trimmed plane/cylinder section."""
-
-    edge_curve: EllipseCurve
-    plane_pcurve: PlaneCylinderSectionPCurve
-    cylinder_pcurve: PlaneCylinderSectionPCurve
-    parameter_range: tuple[float, float]
-    endpoint_roots: tuple[ConicParameterRoot, ConicParameterRoot]
-
-
-def exact_plane_cylinder_conic_section(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    cylinder_angle_roots: tuple[ConicParameterRoot, ConicParameterRoot],
-    /,
-) -> PlaneCylinderConicSection | None:
-    """Build exact ellipse carriers from exact cylinder-angle endpoint roots.
-
-    The supplied roots must name the two endpoints of the cylinder region's
-    native angular interval.  Their directions and turns, rather than rounded
-    endpoint coordinates, define the resulting conic trim.
-    """
-
-    data = _prepare_plane_cylinder_angular_data(first, second)
-    if (
-        data is None
-        or data.closed
-        or not isinstance(cylinder_angle_roots, tuple)
-        or len(cylinder_angle_roots) != 2
-        or any(not isinstance(root, ConicParameterRoot) for root in cylinder_angle_roots)
-    ):
-        return None
-    expected_circle = (
-        (Fraction(0), Fraction(0), Fraction(0)),
-        data.radial_first,
-        data.radial_second,
-        Fraction(1),
-    )
-    for root, parameter in zip(
-        cylinder_angle_roots, (data.theta_lower, data.theta_upper), strict=True
-    ):
-        source = root.conic
-        if (
-            not isinstance(source, CircleCurve)
-            or (
-                source.center_exact,
-                source.first_axis_exact,
-                source.second_axis_exact,
-                source.radius_exact,
-            )
-            != expected_circle
-            or source.native_period_symbol() != "two_pi"
-            or root.parameter != parameter
-        ):
-            return None
-
-    height_squared = (
-        data.height_cosine * data.height_cosine + data.height_sine * data.height_sine
-    )
-    radius_squared = data.cylinder.radius_exact * data.cylinder.radius_exact
-    try:
-        height_squared_rational = rational_coefficient(
-            height_squared, role="plane-cylinder height harmonic norm"
-        )
-        radius_squared_rational = rational_coefficient(
-            radius_squared, role="plane-cylinder radius squared"
-        )
-    except (TypeError, ValueError):
-        return None
-    if height_squared_rational < 0 or radius_squared_rational <= 0:
-        return None
-    phase_cosine: ExactScalar
-    phase_sine: ExactScalar
-    phase_root: ConicParameterRoot | None
-    if height_squared_rational == 0:
-        phase_cosine, phase_sine = Fraction(1), Fraction(0)
-        height_amplitude: ExactScalar = Fraction(0)
-        phase_root = None
-    else:
-        height_amplitude = RadicalElement.sqrt(height_squared_rational)
-        phase_cosine = data.height_cosine / height_amplitude
-        phase_sine = data.height_sine / height_amplitude
-        unit_circle = CircleCurve(
-            (0.0, 0.0),
-            (1.0, 0.0),
-            (0.0, 1.0),
-            1.0,
-            center_exact=(Fraction(0), Fraction(0)),
-            first_axis_exact=(Fraction(1), Fraction(0)),
-            second_axis_exact=(Fraction(0), Fraction(1)),
-            radius_exact=Fraction(1),
-        )
-        try:
-            phase_root = ConicParameterRoot(
-                unit_circle, phase_cosine, phase_sine, turns=0
-            )
-        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
-            return None
-
-    def exact_dot(
-        left: tuple[ExactScalar, ...], right: tuple[ExactScalar, ...], /
-    ) -> ExactScalar:
-        return sum((a * b for a, b in zip(left, right, strict=True)), Fraction(0))
-
-    world_center = tuple(
-        data.cylinder_origin[axis] + data.height_center * data.cylinder_axis[axis]
-        for axis in range(3)
-    )
-    world_cosine = tuple(
-        data.cylinder.radius_exact * data.radial_first[axis]
-        + data.height_cosine * data.cylinder_axis[axis]
-        for axis in range(3)
-    )
-    world_sine = tuple(
-        data.cylinder.radius_exact * data.radial_second[axis]
-        + data.height_sine * data.cylinder_axis[axis]
-        for axis in range(3)
-    )
-    principal_cosine = tuple(
-        world_cosine[axis] * phase_cosine + world_sine[axis] * phase_sine
-        for axis in range(3)
-    )
-    principal_sine = tuple(
-        -world_cosine[axis] * phase_sine + world_sine[axis] * phase_cosine
-        for axis in range(3)
-    )
-    first_radius_squared = exact_dot(principal_cosine, principal_cosine)
-    second_radius_squared = exact_dot(principal_sine, principal_sine)
-    if (
-        exact_dot(principal_cosine, principal_sine) != 0
-        or first_radius_squared
-        != radius_squared
-        + height_squared * exact_dot(data.cylinder_axis, data.cylinder_axis)
-        or second_radius_squared != radius_squared
-    ):
-        return None
-    try:
-        first_radius_squared = rational_coefficient(
-            first_radius_squared, role="plane-cylinder ellipse first radius squared"
-        )
-        second_radius_squared = rational_coefficient(
-            second_radius_squared, role="plane-cylinder ellipse second radius squared"
-        )
-        first_radius = RadicalElement.sqrt(first_radius_squared)
-        second_radius = RadicalElement.sqrt(second_radius_squared)
-        first_axis = tuple(value / first_radius for value in principal_cosine)
-        second_axis = tuple(value / second_radius for value in principal_sine)
-        edge = EllipseCurve(
-            tuple(float(value) for value in world_center),
-            tuple(float(value) for value in first_axis),
-            tuple(float(value) for value in second_axis),
-            float(first_radius),
-            float(second_radius),
-            center_exact=world_center,
-            first_axis_exact=first_axis,
-            second_axis_exact=second_axis,
-            first_radius_exact=first_radius,
-            second_radius_exact=second_radius,
-        )
-    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
-        return None
-
-    first_uv_cosine = (
-        data.uv_cosine[0] * phase_cosine + data.uv_sine[0] * phase_sine,
-        data.uv_cosine[1] * phase_cosine + data.uv_sine[1] * phase_sine,
-    )
-    first_uv_sine = (
-        -data.uv_cosine[0] * phase_sine + data.uv_sine[0] * phase_cosine,
-        -data.uv_cosine[1] * phase_sine + data.uv_sine[1] * phase_cosine,
-    )
-    try:
-        endpoint_roots: list[ConicParameterRoot] = []
-        for cylinder_root in cylinder_angle_roots:
-            if phase_root is None:
-                endpoint_roots.append(
-                    ConicParameterRoot(
-                        edge,
-                        cylinder_root.cosine_exact,
-                        cylinder_root.sine_exact,
-                        turns=cylinder_root.turns,
-                    )
-                )
-                continue
-            combined = _combine_conic_parameter_roots(
-                cylinder_root, phase_root, subtract=True
-            )
-            if combined is None:
-                return None
-            endpoint_roots.append(
-                ConicParameterRoot(
-                    edge,
-                    combined.cosine_exact,
-                    combined.sine_exact,
-                    turns=combined.turns,
-                )
-            )
-    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
-        return None
-    start_root, end_root = endpoint_roots
-    if (
-        start_root.cosine_exact == end_root.cosine_exact
-        and start_root.sine_exact == end_root.sine_exact
-    ):
-        return None
-    parameter_range = (start_root.parameter, end_root.parameter)
-    if not parameter_range[0] < parameter_range[1]:
-        return None
-
-    try:
-        plane_pcurve = PlaneCylinderSectionPCurve(
-            data.uv_center,
-            (Fraction(0), Fraction(0)),
-            first_uv_cosine,
-            first_uv_sine,
-            parameter_range=parameter_range,
-        )
-        cylinder_pcurve = PlaneCylinderSectionPCurve(
-            (Fraction(0), data.height_center),
-            (Fraction(1), Fraction(0)),
-            (Fraction(0), height_amplitude),
-            (Fraction(0), Fraction(0)),
-            parameter_range=parameter_range,
-            angle_offset_root=phase_root,
-        )
-    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
-        return None
-
-    height_range = _plane_cylinder_harmonic_interval(
-        data.height_center,
-        data.height_cosine,
-        data.height_sine,
-        data.theta_lower,
-        data.theta_upper,
-    )
-    cylinder_bounds = np.asarray(data.cylinder_region.parameter_box, dtype=np.float64)
-    if height_range[0] < cylinder_bounds[0, 1] or height_range[1] > cylinder_bounds[1, 1]:
-        return None
-    plane_bounds = np.asarray(data.plane_region.parameter_box, dtype=np.float64)
-    for axis in range(2):
-        uv_range = _plane_cylinder_harmonic_interval(
-            data.uv_center[axis],
-            data.uv_cosine[axis],
-            data.uv_sine[axis],
-            data.theta_lower,
-            data.theta_upper,
-        )
-        if uv_range[0] < plane_bounds[0, axis] or uv_range[1] > plane_bounds[1, axis]:
-            return None
-    return PlaneCylinderConicSection(
-        edge,
-        plane_pcurve,
-        cylinder_pcurve,
-        parameter_range,
-        (start_root, end_root),
-    )
-
-
-def _plane_cylinder_harmonic_interval(
-    base: ExactScalar,
-    cosine_coefficient: ExactScalar,
-    sine_coefficient: ExactScalar,
-    angle_lower: float,
-    angle_upper: float,
-    /,
-) -> tuple[float, float]:
-    from ...discretization._exact_algebraic_geometry import coefficient_interval
-    from .._interval_enclosure import (
-        interval_add,
-        interval_cos,
-        interval_multiply,
-        interval_sin,
-    )
-    from .._rational import fraction_down, fraction_up
-
-    def coefficient(value: ExactScalar, /) -> tuple[np.ndarray, np.ndarray]:
-        lower, upper = coefficient_interval(value, bits=128)
-        return np.asarray(fraction_down(lower)), np.asarray(fraction_up(upper))
-
-    cosine = interval_cos((np.asarray(angle_lower), np.asarray(angle_upper)))
-    sine = interval_sin((np.asarray(angle_lower), np.asarray(angle_upper)))
-    cosine_term = interval_multiply(coefficient(cosine_coefficient), cosine)
-    sine_term = interval_multiply(coefficient(sine_coefficient), sine)
-    bounds = interval_add(interval_add(coefficient(base), cosine_term), sine_term)
-    return float(bounds[0]), float(bounds[1])
-
-
-def _plane_cylinder_angular_branch(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    data = _prepare_plane_cylinder_angular_data(first, second)
-    if data is None:
-        return None
-    cylinder_bounds = np.asarray(data.cylinder_region.parameter_box, dtype=np.float64)
-    height_range = _plane_cylinder_harmonic_interval(
-        data.height_center,
-        data.height_cosine,
-        data.height_sine,
-        data.theta_lower,
-        data.theta_upper,
-    )
-    if height_range[1] < cylinder_bounds[0, 1] or height_range[0] > cylinder_bounds[1, 1]:
-        return SurfaceIntersectionResult()
-    if height_range[0] < cylinder_bounds[0, 1] or height_range[1] > cylinder_bounds[1, 1]:
-        return _unresolved_surface(first, second, "continuation")
-    plane_bounds = np.asarray(data.plane_region.parameter_box, dtype=np.float64)
-    for axis in range(2):
-        image_range = _plane_cylinder_harmonic_interval(
-            data.uv_center[axis],
-            data.uv_cosine[axis],
-            data.uv_sine[axis],
-            data.theta_lower,
-            data.theta_upper,
-        )
-        if (
-            image_range[1] < plane_bounds[0, axis]
-            or image_range[0] > plane_bounds[1, axis]
-        ):
-            return SurfaceIntersectionResult()
-        if (
-            image_range[0] < plane_bounds[0, axis]
-            or image_range[1] > plane_bounds[1, axis]
-        ):
-            return _unresolved_surface(first, second, "continuation")
-
-    branch_data: _PlaneCylinderAngularData = data
-    chart_axis = 2 if data.plane_first else 0
-
-    def point_at(angle: float, /) -> np.ndarray:
-        cosine, sine = math.cos(angle), math.sin(angle)
-        plane_uv = tuple(
-            float(branch_data.uv_center[index])
-            + float(branch_data.uv_cosine[index]) * cosine
-            + float(branch_data.uv_sine[index]) * sine
-            for index in range(2)
-        )
-        height = (
-            float(branch_data.height_center)
-            + float(branch_data.height_cosine) * cosine
-            + float(branch_data.height_sine) * sine
-        )
-        cylinder_uv = (angle, height)
-        return np.asarray(
-            (*plane_uv, *cylinder_uv)
-            if branch_data.plane_first
-            else (*cylinder_uv, *plane_uv),
-            dtype=np.float64,
-        )
-
-    def box_for(
-        lower_angle: float, upper_angle: float, /
-    ) -> tuple[np.ndarray, np.ndarray]:
-        plane_uv_bounds = tuple(
-            _plane_cylinder_harmonic_interval(
-                branch_data.uv_center[index],
-                branch_data.uv_cosine[index],
-                branch_data.uv_sine[index],
-                lower_angle,
-                upper_angle,
-            )
-            for index in range(2)
-        )
-        height_bounds = _plane_cylinder_harmonic_interval(
-            branch_data.height_center,
-            branch_data.height_cosine,
-            branch_data.height_sine,
-            lower_angle,
-            upper_angle,
-        )
-        if branch_data.plane_first:
-            lower = np.asarray(
-                (
-                    plane_uv_bounds[0][0],
-                    plane_uv_bounds[1][0],
-                    lower_angle,
-                    height_bounds[0],
-                ),
-                dtype=np.float64,
-            )
-            upper = np.asarray(
-                (
-                    plane_uv_bounds[0][1],
-                    plane_uv_bounds[1][1],
-                    upper_angle,
-                    height_bounds[1],
-                ),
-                dtype=np.float64,
-            )
-        else:
-            lower = np.asarray(
-                (
-                    lower_angle,
-                    height_bounds[0],
-                    plane_uv_bounds[0][0],
-                    plane_uv_bounds[1][0],
-                ),
-                dtype=np.float64,
-            )
-            upper = np.asarray(
-                (
-                    upper_angle,
-                    height_bounds[1],
-                    plane_uv_bounds[0][1],
-                    plane_uv_bounds[1][1],
-                ),
-                dtype=np.float64,
-            )
-        return lower, upper
-
-    endpoint_kind = "closed" if branch_data.closed else "boundary"
-    curve = _angular_surface_branch(
-        first,
-        second,
-        chart_axis,
-        branch_data.theta_lower,
-        branch_data.theta_upper,
-        policy,
-        point_at,
-        box_for,
-        closed=branch_data.closed,
-        start_kind=endpoint_kind,
-        end_kind=endpoint_kind,
-    )
-    return (
-        SurfaceIntersectionResult(curves=(curve,))
-        if curve is not None
-        else _unresolved_surface(first, second, "resolution")
-    )
-
-
-def _horizontal_torus_plane_circles(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    """Certify the two regular circles cut from an aligned ring torus."""
-    if isinstance(first.patch, TorusPatch) and isinstance(second.patch, PlanePatch):
-        torus, plane, torus_region, plane_region = (
-            first.patch,
-            second.patch,
-            first,
-            second,
-        )
-        torus_first = True
-    elif isinstance(first.patch, PlanePatch) and isinstance(second.patch, TorusPatch):
-        torus, plane, torus_region, plane_region = (
-            second.patch,
-            first.patch,
-            second,
-            first,
-        )
-        torus_first = False
-    else:
-        return None
-    frame = _exact_unit_frame(torus.first_axis, torus.second_axis, torus.axis)
-    if frame is None:
-        return None
-
-    from .._interval_enclosure import (
-        interval_add,
-        interval_cos,
-        interval_multiply,
-        interval_sin,
-    )
-    from .._rational import fraction_down, fraction_up
-    from ._exact import square_root_interval
-
-    first_axis, second_axis, torus_axis = frame
-    plane_first_axis = rational_vector(np.asarray(plane.first_axis))
-    plane_second_axis = rational_vector(np.asarray(plane.second_axis))
-    plane_normal = (
-        plane_first_axis[1] * plane_second_axis[2]
-        - plane_first_axis[2] * plane_second_axis[1],
-        plane_first_axis[2] * plane_second_axis[0]
-        - plane_first_axis[0] * plane_second_axis[2],
-        plane_first_axis[0] * plane_second_axis[1]
-        - plane_first_axis[1] * plane_second_axis[0],
-    )
-    center = rational_vector(np.asarray(torus.center))
-    plane_origin = rational_vector(np.asarray(plane.origin))
-    if any(
-        plane_normal[i] * torus_axis[j] != plane_normal[j] * torus_axis[i]
-        for i in range(3)
-        for j in range(3)
-    ):
-        return None
-    if all(value == 0 for value in plane_normal):
-        return None
-    height = rational_dot(
-        tuple(plane_origin[i] - center[i] for i in range(3)), torus_axis
-    )
-    major_radius = Fraction.from_float(float(torus.major_radius))
-    minor_radius = Fraction.from_float(float(torus.minor_radius))
-    if major_radius <= 0 or minor_radius <= 0:
-        return None
-    radial_squared = minor_radius * minor_radius - height * height
-    if radial_squared < 0:
-        return SurfaceIntersectionResult()
-    if radial_squared == 0:
-        return _unresolved_surface(first, second, "singular")
-
-    theta_lower, theta_upper = (
-        float(value) for value in np.asarray(torus_region.parameter_box)[:, 0]
-    )
-    period = torus.periods[0]
-    tube_period = torus.periods[1]
-    tube_lower, tube_upper = (
-        float(value) for value in np.asarray(torus_region.parameter_box)[:, 1]
-    )
-    if (
-        torus.native_period_symbols()[0] != "two_pi"
-        or period is None
-        or Fraction.from_float(theta_upper) - Fraction.from_float(theta_lower)
-        != Fraction.from_float(float(period))
-        or torus.native_period_symbols()[1] != "two_pi"
-        or tube_period is None
-        or Fraction.from_float(tube_upper) - Fraction.from_float(tube_lower)
-        != Fraction.from_float(float(tube_period))
-    ):
-        return _unresolved_surface(first, second, "continuation")
-
-    radial_interval = square_root_interval(radial_squared)
-    radius_down, radius_up = fraction_down(major_radius), fraction_up(major_radius)
-    tube_angle = math.asin(float(height / minor_radius))
-    tube_domain = np.asarray((tube_lower, tube_upper), dtype=np.float64)
-    center_circle = tuple(center[i] + height * torus_axis[i] for i in range(3))
-    cosine_map = _plane_uv_affine(plane, center_circle, first_axis)
-    sine_map = _plane_uv_affine(plane, center_circle, second_axis)
-    if cosine_map is None or sine_map is None:
-        return None
-    uv_center, uv_cosine = cosine_map
-    _, uv_sine = sine_map
-    plane_bounds = np.asarray(plane_region.parameter_box, dtype=np.float64)
-    curves: list[IntersectionCurve] = []
-
-    for outer in (True, False):
-        radius_interval = (
-            interval_add(
-                (np.asarray(radius_down), np.asarray(radius_up)),
-                (np.asarray(radial_interval[0]), np.asarray(radial_interval[1])),
-            )
-            if outer
-            else interval_add(
-                (np.asarray(radius_down), np.asarray(radius_up)),
-                (np.asarray(-radial_interval[1]), np.asarray(-radial_interval[0])),
-            )
-        )
-        if float(radius_interval[0]) <= 0.0:
-            return _unresolved_surface(first, second, "singular")
-        disjoint = False
-        partial = False
-        for axis in range(2):
-            norm_interval = square_root_interval(
-                uv_cosine[axis] * uv_cosine[axis] + uv_sine[axis] * uv_sine[axis]
-            )
-            amplitude = interval_multiply(
-                radius_interval,
-                (np.asarray(norm_interval[0]), np.asarray(norm_interval[1])),
-            )
-            center_bounds = (
-                np.asarray(fraction_down(uv_center[axis])),
-                np.asarray(fraction_up(uv_center[axis])),
-            )
-            image_lower = interval_add(
-                center_bounds,
-                (np.negative(amplitude[1]), np.negative(amplitude[0])),
-            )
-            image_upper = interval_add(center_bounds, amplitude)
-            low, high = float(image_lower[0]), float(image_upper[1])
-            if high < plane_bounds[0, axis] or low > plane_bounds[1, axis]:
-                disjoint = True
-                break
-            if low < plane_bounds[0, axis] or high > plane_bounds[1, axis]:
-                partial = True
-        if disjoint:
-            continue
-        if partial:
-            return _unresolved_surface(first, second, "continuation")
-
-        branch_angle = tube_angle if outer else math.pi - tube_angle
-        tube_period_value = float(tube_period)
-        turns = math.ceil((tube_domain[0] - branch_angle) / tube_period_value)
-        branch_angle += turns * tube_period_value
-        if branch_angle > tube_domain[1]:
-            branch_angle -= tube_period_value
-        if branch_angle < tube_domain[0] or branch_angle > tube_domain[1]:
-            return _unresolved_surface(first, second, "continuation")
-        radius_midpoint = 0.5 * float(radius_interval[0]) + 0.5 * float(
-            radius_interval[1]
-        )
-        chart_axis = 0 if torus_first else 2
-
-        def point_at(angle: float, /) -> np.ndarray:
-            cosine, sine = math.cos(angle), math.sin(angle)
-            plane_uv = tuple(
-                float(uv_center[index])
-                + radius_midpoint
-                * (float(uv_cosine[index]) * cosine + float(uv_sine[index]) * sine)
-                for index in range(2)
-            )
-            torus_uv = (angle, branch_angle)
-            return np.asarray(
-                (*torus_uv, *plane_uv) if torus_first else (*plane_uv, *torus_uv),
-                dtype=np.float64,
-            )
-
-        def box_for(
-            lower_angle: float, upper_angle: float, /
-        ) -> tuple[np.ndarray, np.ndarray]:
-            cosine = interval_cos((np.asarray(lower_angle), np.asarray(upper_angle)))
-            sine = interval_sin((np.asarray(lower_angle), np.asarray(upper_angle)))
-            uv_lower = np.empty((2,), dtype=np.float64)
-            uv_upper = np.empty((2,), dtype=np.float64)
-            for axis in range(2):
-                center_bounds = (
-                    np.asarray(fraction_down(uv_center[axis])),
-                    np.asarray(fraction_up(uv_center[axis])),
-                )
-                cosine_coefficient = interval_multiply(
-                    radius_interval,
-                    (
-                        np.asarray(fraction_down(uv_cosine[axis])),
-                        np.asarray(fraction_up(uv_cosine[axis])),
-                    ),
-                )
-                sine_coefficient = interval_multiply(
-                    radius_interval,
-                    (
-                        np.asarray(fraction_down(uv_sine[axis])),
-                        np.asarray(fraction_up(uv_sine[axis])),
-                    ),
-                )
-                cosine_term = interval_multiply(cosine_coefficient, cosine)
-                sine_term = interval_multiply(sine_coefficient, sine)
-                bounds = interval_add(interval_add(center_bounds, cosine_term), sine_term)
-                uv_lower[axis], uv_upper[axis] = float(bounds[0]), float(bounds[1])
-            if torus_first:
-                lower = np.asarray(
-                    (lower_angle, branch_angle, *uv_lower), dtype=np.float64
-                )
-                upper = np.asarray(
-                    (upper_angle, branch_angle, *uv_upper), dtype=np.float64
-                )
-            else:
-                lower = np.asarray(
-                    (*uv_lower, lower_angle, branch_angle), dtype=np.float64
-                )
-                upper = np.asarray(
-                    (*uv_upper, upper_angle, branch_angle), dtype=np.float64
-                )
-            return lower, upper
-
-        pad = max(
-            policy.relative_resolution * max(1.0, abs(branch_angle)),
-            64.0 * np.finfo(np.float64).eps * max(1.0, abs(branch_angle)),
-        )
-        maximum_pad = max(
-            abs(branch_angle - float(tube_domain[0])),
-            abs(float(tube_domain[1]) - branch_angle),
-        )
-        curve = None
-        while True:
-            # The fixed tube-angle enclosure is included in each chart box.
-            lower_tube = max(float(tube_domain[0]), branch_angle - pad)
-            upper_tube = min(float(tube_domain[1]), branch_angle + pad)
-            if lower_tube <= branch_angle <= upper_tube:
-
-                def branch_box(
-                    lower_angle: float, upper_angle: float, /
-                ) -> tuple[np.ndarray, np.ndarray]:
-                    lower, upper = box_for(lower_angle, upper_angle)
-                    tube_index = 1 if torus_first else 3
-                    lower[tube_index] = lower_tube
-                    upper[tube_index] = upper_tube
-                    return lower, upper
-
-                curve = _angular_surface_branch(
-                    first,
-                    second,
-                    chart_axis,
-                    theta_lower,
-                    theta_upper,
-                    policy,
-                    point_at,
-                    branch_box,
-                )
-            if curve is not None:
-                curves.append(curve)
-                break
-            if pad >= maximum_pad:
-                return _unresolved_surface(first, second, "resolution")
-            next_pad = min(2.0 * pad, maximum_pad)
-            if next_pad <= pad:
-                return _unresolved_surface(first, second, "resolution")
-            pad = next_pad
-    return SurfaceIntersectionResult(curves=curves)
-
-
-def _revolution_plane_conic_circles(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    """Intersect a circle-profile revolution with a transverse plane exactly."""
-    from ._patches import CircleCurve, RevolutionSurface
-
-    if isinstance(first.patch, RevolutionSurface) and isinstance(
-        second.patch, PlanePatch
-    ):
-        revolution, plane, revolution_region, plane_region = (
-            first.patch,
-            second.patch,
-            first,
-            second,
-        )
-        plane_is_first = False
-    elif isinstance(first.patch, PlanePatch) and isinstance(
-        second.patch, RevolutionSurface
-    ):
-        revolution, plane, revolution_region, plane_region = (
-            second.patch,
-            first.patch,
-            second,
-            first,
-        )
-        plane_is_first = True
-    else:
-        return None
-    profile = revolution.curve
-    if not isinstance(profile, CircleCurve) or profile.ambient_dimension != 3:
-        return None
-
-    from .._rational import rational_cross, rational_vector
-
-    def exact_dot(
-        first_vector: tuple[ExactScalar, ...], second_vector: tuple[ExactScalar, ...], /
-    ) -> ExactScalar:
-        return sum(
-            (
-                left * right
-                for left, right in zip(first_vector, second_vector, strict=True)
-            ),
-            Fraction(0),
-        )
-
-    def fraction_vector(
-        values: tuple[ExactScalar, ...], /
-    ) -> tuple[Fraction, ...] | None:
-        result: list[Fraction] = []
-        for value in values:
-            if not isinstance(value, Fraction):
-                return None
-            result.append(value)
-        return tuple(result)
-
-    profile_center = fraction_vector(profile.center_exact)
-    profile_first = fraction_vector(profile.first_axis_exact)
-    profile_second = fraction_vector(profile.second_axis_exact)
-    if profile_center is None or profile_first is None or profile_second is None:
-        return None
-    if not isinstance(profile.radius_exact, Fraction) or profile.radius_exact <= 0:
-        return None
-    radius = profile.radius_exact
-
-    axis_origin = rational_vector(np.asarray(revolution.axis_origin))
-    axis = rational_vector(np.asarray(revolution.axis_direction))
-    plane_origin = rational_vector(np.asarray(plane.origin))
-    plane_first_axis = rational_vector(np.asarray(plane.first_axis))
-    plane_second_axis = rational_vector(np.asarray(plane.second_axis))
-    plane_normal = rational_cross(plane_first_axis, plane_second_axis)
-    profile_normal = rational_cross(profile_first, profile_second)
-    if (
-        rational_dot(axis, axis) != 1
-        or rational_dot(profile_first, profile_first) != 1
-        or rational_dot(profile_second, profile_second) != 1
-        or rational_dot(profile_first, profile_second) != 0
-        or rational_dot(axis, profile_normal) != 0
-        or rational_dot(
-            tuple(profile_center[index] - axis_origin[index] for index in range(3)),
-            profile_normal,
-        )
-        != 0
-        or all(value == 0 for value in plane_normal)
-        or any(
-            plane_normal[i] * axis[j] != plane_normal[j] * axis[i]
-            for i in range(3)
-            for j in range(3)
-        )
-    ):
-        return None
-    radial_axis = rational_cross(axis, profile_normal)
-    if rational_dot(radial_axis, radial_axis) != 1:
-        return None
-
-    height = rational_dot(
-        tuple(plane_origin[index] - axis_origin[index] for index in range(3)), axis
-    )
-    profile_height = rational_dot(
-        tuple(profile_center[index] - axis_origin[index] for index in range(3)), axis
-    )
-    offset = height - profile_height
-    first_height = rational_dot(profile_first, axis)
-    second_height = rational_dot(profile_second, axis)
-
-    frame_norm = first_height * first_height + second_height * second_height
-    if frame_norm == 0:
-        return (
-            SurfaceIntersectionResult()
-            if offset != 0
-            else _unresolved_surface(first, second, "singular")
-        )
-    ratio = offset / radius
-    discriminant = Fraction(1) - ratio * ratio / frame_norm
-    if discriminant < 0:
-        return SurfaceIntersectionResult()
-    if discriminant == 0:
-        return _unresolved_surface(first, second, "singular")
-
-    angle_lower, angle_upper = (
-        float(value) for value in np.asarray(revolution_region.parameter_box)[:, 0]
-    )
-    angle_period = revolution.periods[0]
-    if (
-        revolution.native_period_symbols()[0] != "two_pi"
-        or angle_period is None
-        or Fraction.from_float(angle_upper) - Fraction.from_float(angle_lower)
-        != Fraction.from_float(float(angle_period))
-    ):
-        return _unresolved_surface(first, second, "continuation")
-    profile_period = profile.period
-    if profile.native_period_symbol() != "two_pi" or profile_period is None:
-        return _unresolved_surface(first, second, "continuation")
-    profile_box = np.asarray(revolution_region.parameter_box, dtype=np.float64)
-    profile_lower, profile_upper = float(profile_box[0, 1]), float(profile_box[1, 1])
-    if Fraction.from_float(profile_upper) - Fraction.from_float(
-        profile_lower
-    ) > Fraction.from_float(float(profile_period)):
-        return _unresolved_surface(first, second, "continuation")
-
-    root_square = RadicalElement.sqrt(discriminant)
-    frame_square = RadicalElement.sqrt(frame_norm)
-    center_cosine = ratio * first_height / frame_norm
-    center_sine = ratio * second_height / frame_norm
-    curves: list[IntersectionCurve] = []
-    unresolved_root = False
-
-    for sign in (-1, 1):
-        cosine_exact = center_cosine + sign * root_square * (
-            -second_height / frame_square
-        )
-        sine_exact = center_sine + sign * root_square * (first_height / frame_square)
-        try:
-            source_root = ConicParameterRoot(profile, cosine_exact, sine_exact)
-        except ValueError:
-            return _unresolved_surface(first, second, "resolution")
-        center_parameter = 0.5 * (profile_lower + profile_upper)
-        nearest_turn = round(
-            (center_parameter - source_root.parameter) / float(profile_period)
-        )
-        root_candidates: list[ConicParameterRoot] = []
-        partial_root = False
-        for turns in (nearest_turn - 1, nearest_turn, nearest_turn + 1):
-            candidate = ConicParameterRoot(profile, cosine_exact, sine_exact, turns=turns)
-            candidate_lower, candidate_upper = candidate.parameter_enclosure()
-            if candidate_upper < profile_lower or candidate_lower > profile_upper:
-                continue
-            if candidate_lower >= profile_lower and candidate_upper <= profile_upper:
-                root_candidates.append(candidate)
-            else:
-                partial_root = True
-        if not root_candidates:
-            if partial_root:
-                unresolved_root = True
-            continue
-        profile_root = min(
-            root_candidates,
-            key=lambda candidate: abs(candidate.parameter - center_parameter),
-        )
-        profile_root_lower, profile_root_upper = profile_root.parameter_enclosure()
-        profile_point = profile_root.exact_point()
-        relative_point = tuple(
-            profile_point[index] - axis_origin[index] for index in range(3)
-        )
-        radial_vector = tuple(
-            relative_point[index] - height * axis[index] for index in range(3)
-        )
-        radial_radius = exact_dot(radial_vector, radial_axis)
-        if radial_radius == 0:
-            return _unresolved_surface(first, second, "singular")
-        if any(
-            radial_vector[index] != radial_radius * radial_axis[index]
-            for index in range(3)
-        ):
-            return None
-        branch = _revolution_plane_isoline(
-            first,
-            second,
-            policy,
-            plane_is_first=plane_is_first,
-            plane_region=plane_region,
-            axis_origin=axis_origin,
-            axis=axis,
-            height=height,
-            radial_vector=radial_vector,
-            parameter=profile_root.parameter,
-            parameter_enclosure=(profile_root_lower, profile_root_upper),
-            profile_range=(profile_lower, profile_upper),
-            angle_range=(angle_lower, angle_upper),
-        )
-        if branch is None:
-            return None
-        if isinstance(branch, SurfaceIntersectionResult):
-            if branch.unresolved:
-                return branch
-            continue
-        curves.append(branch)
-    if unresolved_root:
-        return _unresolved_surface(first, second, "continuation")
-    return SurfaceIntersectionResult(curves=curves)
-
-
 def _exact_dot(
     first: Sequence[ExactScalar], second: Sequence[ExactScalar], /
 ) -> ExactScalar:
     return sum(
         (left * right for left, right in zip(first, second, strict=True)), Fraction(0)
     )
-
-
-def _exact_harmonic_range(
-    base: ExactScalar,
-    cosine_coefficient: ExactScalar,
-    sine_coefficient: ExactScalar,
-    /,
-) -> tuple[float, float] | None:
-    """Enclose ``base + a cos t + b sin t`` over a full turn."""
-    from .._interval_enclosure import interval_add
-    from ._exact import square_root_interval
-
-    squared_amplitude = (
-        cosine_coefficient * cosine_coefficient + sine_coefficient * sine_coefficient
-    )
-    amplitude_bounds = coefficient_interval(squared_amplitude, bits=128)
-    if amplitude_bounds[1] < 0:
-        return None
-    amplitude_lower = square_root_interval(max(Fraction(0), amplitude_bounds[0]))[0]
-    amplitude_upper = square_root_interval(max(Fraction(0), amplitude_bounds[1]))[1]
-    center_lower, center_upper = coefficient_interval(base, bits=128)
-    center_bounds = (
-        np.asarray(fraction_down(center_lower)),
-        np.asarray(fraction_up(center_upper)),
-    )
-    lower_bounds = interval_add(
-        center_bounds, (np.asarray(-amplitude_upper), np.asarray(-amplitude_lower))
-    )
-    upper_bounds = interval_add(
-        center_bounds, (np.asarray(amplitude_lower), np.asarray(amplitude_upper))
-    )
-    return float(lower_bounds[0]), float(upper_bounds[1])
-
-
-@dataclass(frozen=True, slots=True)
-class _IsolineArc:
-    """One arc of a plane circle inside a plane chart rectangle.
-
-    Each end is a crossing of one rectangle edge: the chart coordinate
-    ``*_axis`` equals the exact edge value ``*_value`` there, at an angle
-    enclosed by ``[*_lower, *_upper]``. Each ``touches`` entry
-    ``(angle, axis, value)`` is an interior tangency with an edge: the arc
-    stays inside and meets the edge at the one node where chart coordinate
-    ``axis`` (along the edge) has the exact value ``value``.
-    """
-
-    start_lower: float
-    start_upper: float
-    start_axis: int
-    start_value: float
-    end_lower: float
-    end_upper: float
-    end_axis: int
-    end_value: float
-    across_seam: bool = False
-    touches: tuple[tuple[float, int, float], ...] = ()
-
-
-def _edge_tangency(
-    center: Sequence[ExactScalar],
-    cosine: Sequence[ExactScalar],
-    sine: Sequence[ExactScalar],
-    bounds: np.ndarray,
-    axis: int,
-    edge: int,
-    /,
-) -> bool | tuple[Fraction, Fraction, Fraction]:
-    """Decide a circle that reaches one rectangle edge line by a double root.
-
-    ``c + a cos t + b sin t = e`` has a double root exactly when the rational
-    discriminant ``a^2 + b^2 - (e - c)^2`` vanishes; the circle then touches
-    the edge line once, at the unit direction ``(a, b) / (e - c)``, where the
-    other chart coordinate is rational. Returns True when the circle never
-    enters the chart there: a negative discriminant, a touch outside the edge,
-    or one from the rectangle's exterior side (the circle's extreme coordinate
-    is the edge value of a lower edge, or its least that of an upper edge).
-    An interior touch strictly inside the edge returns its exact
-    ``(cos t, sin t, other coordinate)``; anything else returns False.
-    """
-    other = 1 - axis
-    values = (
-        center[axis],
-        cosine[axis],
-        sine[axis],
-        center[other],
-        cosine[other],
-        sine[other],
-    )
-    if not all(isinstance(item, Fraction) for item in values):
-        return False
-    c, a, b, other_center, other_cosine, other_sine = cast(tuple[Fraction, ...], values)
-    gap = Fraction.from_float(float(bounds[edge, axis])) - c
-    discriminant = a * a + b * b - gap * gap
-    if discriminant < 0:
-        return True
-    if discriminant > 0 or gap == 0:
-        return False
-    # The double root has cos t = a / gap and sin t = b / gap exactly.
-    touch = other_center + (other_cosine * a + other_sine * b) / gap
-    other_lower = Fraction.from_float(float(bounds[0, other]))
-    other_upper = Fraction.from_float(float(bounds[1, other]))
-    if (gap > 0) == (edge == 0) or touch < other_lower or touch > other_upper:
-        return True
-    if touch == other_lower or touch == other_upper:
-        return False
-    return a / gap, b / gap, touch
-
-
-def _isoline_rectangle_arcs(
-    center: Sequence[ExactScalar],
-    cosine: Sequence[ExactScalar],
-    sine: Sequence[ExactScalar],
-    bounds: np.ndarray,
-    window_lower: float,
-    /,
-) -> tuple[_IsolineArc, ...] | Literal["full"] | None:
-    """Split the circle ``center + cosine cos t + sine sin t`` by a chart rectangle.
-
-    Edge crossings solve ``c + a cos t + b sin t = e`` in closed form and are
-    enclosed at 80 digits; between consecutive crossings the circle stays on
-    one side of every edge line, so one interior sample decides each arc.
-    Returns ``"full"`` for a circle inside the rectangle, the inside arcs (an
-    arc that passes the angle window's seam is marked), or ``None`` for a
-    tangency or a corner crossing.
-    """
-    context = interval_context(80)
-
-    def interval(value: ExactScalar, /) -> Any:
-        lower, upper = coefficient_interval(value, bits=256)
-        first = context.mpf(lower.numerator) / context.mpf(lower.denominator)
-        last = context.mpf(upper.numerator) / context.mpf(upper.denominator)
-        return context.mpf([first.a, last.b])
-
-    centers = [interval(value) for value in center]
-    cosines = [interval(value) for value in cosine]
-    sines = [interval(value) for value in sine]
-    two_pi = 2 * context.pi
-    window = interval(Fraction.from_float(float(window_lower)))
-
-    def side(angle: Any, /) -> int | None:
-        # +1 strictly inside the rectangle, -1 strictly outside, None undecided.
-        inside = True
-        for axis in range(2):
-            value = (
-                centers[axis]
-                + cosines[axis] * context.cos(angle)
-                + sines[axis] * context.sin(angle)
-            )
-            lower = interval(Fraction.from_float(float(bounds[0, axis])))
-            upper = interval(Fraction.from_float(float(bounds[1, axis])))
-            if value.b < lower.a or value.a > upper.b:
-                return -1
-            if not (value.a > lower.b and value.b < upper.a):
-                inside = False
-        return 1 if inside else None
-
-    events: list[tuple[Any, int, float]] = []
-    touches: list[tuple[Any, int, float]] = []
-
-    def in_window(angle: Any, /) -> Any | None:
-        middle = 0.5 * float(angle.a) + 0.5 * float(angle.b)
-        angle = angle - math.floor((middle - window_lower) / math.tau) * two_pi
-        if not (window.b < angle.a and angle.b < (window + two_pi).a):
-            return None
-        return angle
-
-    # A circle through a rectangle corner crosses both edges there at one
-    # angle: the corner is one event, found exactly where (cos t, sin t)
-    # solved from the corner is a rational unit vector.
-    corners: list[tuple[Any, int, float]] = []
-    coefficients = (*center, *cosine, *sine)
-    if all(isinstance(value, Fraction) for value in coefficients):
-        c0, c1, a0, a1, b0, b1 = cast(tuple[Fraction, ...], coefficients)
-        determinant = a0 * b1 - a1 * b0
-        if determinant == 0:
-            return None
-        for corner_u in (bounds[0, 0], bounds[1, 0]):
-            for corner_v in (bounds[0, 1], bounds[1, 1]):
-                du = Fraction.from_float(float(corner_u)) - c0
-                dv = Fraction.from_float(float(corner_v)) - c1
-                corner_cosine = (du * b1 - dv * b0) / determinant
-                corner_sine = (a0 * dv - a1 * du) / determinant
-                if corner_cosine**2 + corner_sine**2 != 1:
-                    continue
-                rates = (
-                    b0 * corner_cosine - a0 * corner_sine,
-                    b1 * corner_cosine - a1 * corner_sine,
-                )
-                # The node fixes the coordinate the circle crosses faster.
-                fixed = 0 if abs(rates[0]) >= abs(rates[1]) else 1
-                corner_angle = in_window(
-                    context.atan2(interval(corner_sine), interval(corner_cosine))
-                )
-                if rates[fixed] == 0 or corner_angle is None:
-                    return None
-                corners.append((corner_angle, fixed, float((corner_u, corner_v)[fixed])))
-
-    def at_corner(angle: Any, /) -> bool:
-        return any(
-            not (angle.b < corner[0].a or corner[0].b < angle.a) for corner in corners
-        )
-
-    for axis in range(2):
-        amplitude = context.sqrt(cosines[axis] ** 2 + sines[axis] ** 2)
-        if not amplitude.a > 0:
-            return None
-        phase = context.atan2(sines[axis], cosines[axis])
-        for edge in range(2):
-            value = float(bounds[edge, axis])
-            ratio = (interval(Fraction.from_float(value)) - centers[axis]) / amplitude
-            if ratio.b < -1 or ratio.a > 1:
-                continue
-            if not (-1 < ratio.a and ratio.b < 1):
-                tangency = _edge_tangency(center, cosine, sine, bounds, axis, edge)
-                if tangency is True:
-                    continue
-                if tangency is False:
-                    return None
-                touch_cosine, touch_sine, touch_value = tangency
-                touch_angle = in_window(
-                    context.atan2(interval(touch_sine), interval(touch_cosine))
-                )
-                if touch_angle is None or float(touch_value) != touch_value:
-                    return None
-                touches.append((touch_angle, 1 - axis, float(touch_value)))
-                continue
-            offset = context.atan2(context.sqrt(1 - ratio**2), ratio)
-            for angle in (phase - offset, phase + offset):
-                angle = in_window(angle)
-                if angle is None:
-                    return None
-                if not at_corner(angle):
-                    events.append((angle, axis, value))
-    events.extend(corners)
-    if not events:
-        state = side(window + context.pi)
-        if state is None or touches:
-            return None
-        return "full" if state > 0 else ()
-    events.sort(key=lambda event: float(event[0].a))
-    if any(
-        not events[index][0].b < events[index + 1][0].a
-        for index in range(len(events) - 1)
-    ):
-        return None
-    arcs = []
-    placed = 0
-    for index, (start, start_axis, start_value) in enumerate(events):
-        across_seam = index == len(events) - 1
-        end, end_axis, end_value = events[(index + 1) % len(events)]
-        stop = end + (two_pi if across_seam else 0)
-        # Interior touches strictly inside this arc's angle span become nodes.
-        arc_touches = []
-        for touch_angle, touch_axis, touch_value in touches:
-            for turn in (0, 1) if across_seam else (0,):
-                shifted = touch_angle + turn * two_pi
-                if start.b < shifted.a and shifted.b < stop.a:
-                    middle = 0.5 * float(touch_angle.a) + 0.5 * float(touch_angle.b)
-                    arc_touches.append((middle, touch_axis, touch_value))
-                elif not (shifted.b < start.a or stop.b < shifted.a):
-                    return None
-        # The arc stays on one side of every edge line; only a tangent touch
-        # can sit on a boundary, so further samples settle it.
-        state = None
-        for weight in (0.5, 0.381966, 0.618034, 0.25, 0.75):
-            state = side(start + weight * (stop - start))
-            if state is not None:
-                break
-        if state is None:
-            return None
-        if state < 0:
-            if arc_touches:
-                return None
-            continue
-        placed += len(arc_touches)
-        arcs.append(
-            _IsolineArc(
-                float(np.nextafter(float(start.a), -np.inf)),
-                float(np.nextafter(float(start.b), np.inf)),
-                start_axis,
-                start_value,
-                float(np.nextafter(float(end.a), -np.inf)),
-                float(np.nextafter(float(end.b), np.inf)),
-                end_axis,
-                end_value,
-                across_seam,
-                tuple(sorted(arc_touches)),
-            )
-        )
-    if placed != len(touches):
-        return None
-    return tuple(arcs)
 
 
 def _plane_chart_coordinates(
@@ -8023,1213 +5098,6 @@ def _plane_chart_coordinates(
         (g11 * rhs0 - g01 * rhs1) / determinant,
         (g00 * rhs1 - g01 * rhs0) / determinant,
     )
-
-
-def _revolution_plane_isoline(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-    *,
-    plane_is_first: bool,
-    plane_region: SurfaceRegion,
-    axis_origin: Sequence[Fraction],
-    axis: Sequence[Fraction],
-    height: Fraction,
-    radial_vector: Sequence[ExactScalar],
-    parameter: float,
-    parameter_enclosure: tuple[float, float],
-    profile_range: tuple[float, float],
-    angle_range: tuple[float, float],
-) -> IntersectionCurve | SurfaceIntersectionResult | None:
-    """Certify one transverse-plane circle at a fixed revolution profile parameter.
-
-    Returns the angular branch, an empty result when the circle misses the
-    plane chart, an unresolved result, or None for unsupported coefficients.
-    """
-    plane = plane_region.patch
-    if not isinstance(plane, PlanePatch):
-        return None
-    profile_lower, profile_upper = profile_range
-    angle_lower, angle_upper = angle_range
-    parameter_lower, parameter_upper = parameter_enclosure
-    plane_bounds = np.asarray(plane_region.parameter_box, dtype=np.float64)
-    tangent_axis = (
-        axis[1] * radial_vector[2] - axis[2] * radial_vector[1],
-        axis[2] * radial_vector[0] - axis[0] * radial_vector[2],
-        axis[0] * radial_vector[1] - axis[1] * radial_vector[0],
-    )
-    circle_center = tuple(axis_origin[index] + height * axis[index] for index in range(3))
-    uv_center = _plane_chart_coordinates(plane, circle_center, point=True)
-    uv_cosine = _plane_chart_coordinates(plane, radial_vector, point=False)
-    uv_sine = _plane_chart_coordinates(plane, tangent_axis, point=False)
-    if uv_center is None or uv_cosine is None or uv_sine is None:
-        return None
-    uv_center_source: tuple[ExactScalar, ExactScalar] = uv_center
-    uv_cosine_source: tuple[ExactScalar, ExactScalar] = uv_cosine
-    uv_sine_source: tuple[ExactScalar, ExactScalar] = uv_sine
-
-    for parameter_axis in range(2):
-        image_range = _exact_harmonic_range(
-            uv_center_source[parameter_axis],
-            uv_cosine_source[parameter_axis],
-            uv_sine_source[parameter_axis],
-        )
-        if image_range is None:
-            return None
-        if (
-            image_range[1] < plane_bounds[0, parameter_axis]
-            or image_range[0] > plane_bounds[1, parameter_axis]
-        ):
-            return SurfaceIntersectionResult()
-    arcs = _isoline_rectangle_arcs(
-        uv_center_source, uv_cosine_source, uv_sine_source, plane_bounds, angle_lower
-    )
-    if arcs is None:
-        return _unresolved_surface(first, second, "continuation")
-    if not arcs:
-        return SurfaceIntersectionResult()
-
-    chart_axis = 2 if plane_is_first else 0
-    profile_chart_lower = parameter_lower
-    profile_chart_upper = parameter_upper
-    # A trimmed arc's chart boxes enclose the arc's own plane image; the whole
-    # plane chart would make every enclosure of the arc cover the face.
-    trimmed = False
-
-    def point_at(angle: float, /) -> np.ndarray:
-        cosine, sine = math.cos(angle), math.sin(angle)
-        plane_uv = tuple(
-            float(uv_center_source[index])
-            + float(uv_cosine_source[index]) * cosine
-            + float(uv_sine_source[index]) * sine
-            for index in range(2)
-        )
-        revolution_uv = (angle, parameter)
-        return np.asarray(
-            (*plane_uv, *revolution_uv)
-            if plane_is_first
-            else (*revolution_uv, *plane_uv),
-            dtype=np.float64,
-        )
-
-    def box_for(
-        lower_angle: float, upper_angle: float, /
-    ) -> tuple[np.ndarray, np.ndarray]:
-        plane_lower = np.asarray(plane_region.parameter_box[0], dtype=np.float64)
-        plane_upper = np.asarray(plane_region.parameter_box[1], dtype=np.float64)
-        if trimmed:
-            harmonic = [
-                _plane_cylinder_harmonic_interval(
-                    uv_center_source[index],
-                    uv_cosine_source[index],
-                    uv_sine_source[index],
-                    lower_angle,
-                    upper_angle,
-                )
-                for index in range(2)
-            ]
-            plane_lower = np.asarray([value[0] for value in harmonic])
-            plane_upper = np.asarray([value[1] for value in harmonic])
-        if plane_is_first:
-            lower = np.asarray(
-                (plane_lower[0], plane_lower[1], lower_angle, profile_chart_lower),
-                dtype=np.float64,
-            )
-            upper = np.asarray(
-                (plane_upper[0], plane_upper[1], upper_angle, profile_chart_upper),
-                dtype=np.float64,
-            )
-        else:
-            lower = np.asarray(
-                (lower_angle, profile_chart_lower, plane_lower[0], plane_lower[1]),
-                dtype=np.float64,
-            )
-            upper = np.asarray(
-                (upper_angle, profile_chart_upper, plane_upper[0], plane_upper[1]),
-                dtype=np.float64,
-            )
-        return lower, upper
-
-    initial_pad = max(
-        policy.relative_probe * max(1.0, abs(parameter)),
-        128.0 * np.finfo(np.float64).eps * max(1.0, abs(parameter)),
-    )
-    maximum_pad = max(
-        abs(parameter_lower - profile_lower),
-        abs(profile_upper - parameter_upper),
-    )
-    plane_offset = 0 if plane_is_first else 2
-
-    def inner_angle(angle: float, step: float, limit: float, /) -> float | None:
-        # The float that represents a trim crossing lies on the arc's side, so
-        # the chart endpoint stays inside the plane chart it is authored in;
-        # the search ends only past the arc's other end.
-        while True:
-            angle = float(np.nextafter(angle, step))
-            if (angle >= limit) if step > 0 else (angle <= limit):
-                return None
-            plane_uv = point_at(angle)[plane_offset : plane_offset + 2]
-            if np.all(plane_uv >= plane_bounds[0]) and np.all(
-                plane_uv <= plane_bounds[1]
-            ):
-                return angle
-
-    def certified_branch(
-        arc: _IsolineArc | None, /
-    ) -> IntersectionCurve | SurfaceIntersectionResult:
-        nonlocal profile_chart_lower, profile_chart_upper, trimmed
-        trimmed = arc is not None
-        end_nodes: tuple[tuple[int, float], tuple[int, float]] | None = None
-        if arc is None:
-            theta_lower, theta_upper = angle_lower, angle_upper
-        else:
-            start = inner_angle(
-                arc.start_upper,
-                np.inf,
-                angle_upper if arc.across_seam else arc.end_lower,
-            )
-            end = inner_angle(
-                arc.end_lower,
-                -np.inf,
-                angle_lower if arc.across_seam else arc.start_upper,
-            )
-            if (
-                start is None
-                or end is None
-                or not (arc.across_seam or start < end)
-                or (arc.across_seam and not (end < angle_upper and angle_lower < start))
-            ):
-                return _unresolved_surface(first, second, "continuation")
-            theta_lower, theta_upper = start, end
-            end_nodes = (
-                (plane_offset + arc.start_axis, arc.start_value),
-                (plane_offset + arc.end_axis, arc.end_value),
-            )
-        pad = initial_pad
-        while True:
-            profile_chart_lower = max(profile_lower, parameter_lower - pad)
-            profile_chart_upper = min(profile_upper, parameter_upper + pad)
-            curve = _angular_surface_branch(
-                first,
-                second,
-                chart_axis,
-                theta_lower,
-                theta_upper,
-                policy,
-                point_at,
-                box_for,
-                closed=arc is None,
-                start_kind="closed" if arc is None else "boundary",
-                end_kind="closed" if arc is None else "boundary",
-                end_nodes=end_nodes,
-                interior_nodes=(
-                    ()
-                    if arc is None
-                    else tuple(
-                        (angle, plane_offset + axis, value)
-                        for angle, axis, value in arc.touches
-                    )
-                ),
-                seam=(
-                    (angle_lower, angle_upper)
-                    if arc is not None and arc.across_seam
-                    else None
-                ),
-            )
-            if curve is not None:
-                return curve
-            if pad >= maximum_pad:
-                return _unresolved_surface(first, second, "resolution")
-            next_pad = min(2.0 * pad, maximum_pad)
-            if next_pad <= pad:
-                return _unresolved_surface(first, second, "resolution")
-            pad = next_pad
-
-    if arcs == "full":
-        return certified_branch(None)
-    curves = []
-    for arc in arcs:
-        branch = certified_branch(arc)
-        if isinstance(branch, SurfaceIntersectionResult):
-            return branch
-        curves.append(branch)
-    return SurfaceIntersectionResult(curves=tuple(curves))
-
-
-def _revolution_plane_line_circle(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    """Intersect a straight-profile revolution with a plane normal to its axis.
-
-    The plane meets the profile line at one exact rational parameter, whose
-    revolution isoline is the complete intersection circle.
-    """
-    from ._patches import ExactLineCurve, LineCurve, RevolutionSurface
-
-    if isinstance(first.patch, RevolutionSurface) and isinstance(
-        second.patch, PlanePatch
-    ):
-        revolution, plane = first.patch, second.patch
-        revolution_region, plane_region, plane_is_first = first, second, False
-    elif isinstance(first.patch, PlanePatch) and isinstance(
-        second.patch, RevolutionSurface
-    ):
-        revolution, plane = second.patch, first.patch
-        revolution_region, plane_region, plane_is_first = second, first, True
-    else:
-        return None
-    profile = revolution.curve
-    if isinstance(profile, LineCurve):
-        origin_values, direction_values = profile.origin_exact, profile.direction_exact
-    elif isinstance(profile, ExactLineCurve):
-        origin_values = profile.first_exact
-        direction_values = tuple(
-            last - start
-            for start, last in zip(profile.first_exact, profile.last_exact, strict=True)
-        )
-    else:
-        return None
-    if len(origin_values) != 3 or any(
-        not isinstance(value, Fraction) for value in (*origin_values, *direction_values)
-    ):
-        return None
-    origin = cast(tuple[Fraction, Fraction, Fraction], tuple(origin_values))
-    direction = cast(tuple[Fraction, Fraction, Fraction], tuple(direction_values))
-    axis_origin = rational_vector(np.asarray(revolution.axis_origin))
-    axis = rational_vector(np.asarray(revolution.axis_direction))
-    plane_origin = rational_vector(np.asarray(plane.origin))
-    plane_normal = rational_cross(
-        rational_vector(np.asarray(plane.first_axis)),
-        rational_vector(np.asarray(plane.second_axis)),
-    )
-    if (
-        rational_dot(axis, axis) != 1
-        or all(value == 0 for value in plane_normal)
-        or any(rational_cross(plane_normal, axis))
-    ):
-        return None
-    height = rational_dot(
-        tuple(plane_origin[index] - axis_origin[index] for index in range(3)), axis
-    )
-    rate = rational_dot(direction, axis)
-    offset = height - rational_dot(
-        tuple(origin[index] - axis_origin[index] for index in range(3)), axis
-    )
-    if rate == 0:
-        return (
-            SurfaceIntersectionResult()
-            if offset != 0
-            else _unresolved_surface(first, second, "singular")
-        )
-    box = np.asarray(revolution_region.parameter_box, dtype=np.float64)
-    angle_lower, angle_upper = float(box[0, 0]), float(box[1, 0])
-    period = revolution.periods[0]
-    if (
-        revolution.native_period_symbols()[0] != "two_pi"
-        or period is None
-        or Fraction.from_float(angle_upper) - Fraction.from_float(angle_lower)
-        != Fraction.from_float(float(period))
-    ):
-        return _unresolved_surface(first, second, "continuation")
-    profile_lower, profile_upper = float(box[0, 1]), float(box[1, 1])
-    parameter = offset / rate
-    if parameter < Fraction.from_float(profile_lower) or parameter > Fraction.from_float(
-        profile_upper
-    ):
-        return SurfaceIntersectionResult()
-    if parameter in (
-        Fraction.from_float(profile_lower),
-        Fraction.from_float(profile_upper),
-    ):
-        # A boundary isoline is a source edge, not an interior branch.
-        return _unresolved_surface(first, second, "continuation")
-    radial_vector = tuple(
-        origin[index]
-        + parameter * direction[index]
-        - axis_origin[index]
-        - height * axis[index]
-        for index in range(3)
-    )
-    if all(value == 0 for value in radial_vector):
-        return _unresolved_surface(first, second, "singular")
-    branch = _revolution_plane_isoline(
-        first,
-        second,
-        policy,
-        plane_is_first=plane_is_first,
-        plane_region=plane_region,
-        axis_origin=axis_origin,
-        axis=axis,
-        height=height,
-        radial_vector=radial_vector,
-        parameter=float(parameter),
-        parameter_enclosure=(fraction_down(parameter), fraction_up(parameter)),
-        profile_range=(profile_lower, profile_upper),
-        angle_range=(angle_lower, angle_upper),
-    )
-    if branch is None or isinstance(branch, SurfaceIntersectionResult):
-        return branch
-    return SurfaceIntersectionResult(curves=(branch,))
-
-
-def _generator_on_chart_edge(
-    line: tuple[ExactScalar, ExactScalar, ExactScalar],
-    cylinder: tuple[Fraction, Fraction, Fraction],
-    value: float,
-    angle: Any,
-    context: Any,
-    /,
-) -> bool:
-    """Prove the generator at ``angle`` lies exactly on a plane chart edge.
-
-    The generator's chart coordinate ``base + r cos t + s sin t`` equals the
-    edge value and the plane equation ``a cos t + b sin t = h`` holds: two
-    linear equations in ``(cos t, sin t)``. Their exact solution must be a
-    unit vector whose angle is the generator's enclosed angle.
-    """
-    if not all(isinstance(item, Fraction) for item in line):
-        return False
-    base, radial, tangent = cast(tuple[Fraction, Fraction, Fraction], line)
-    cosine_coefficient, sine_coefficient, offset = cylinder
-    determinant = radial * sine_coefficient - tangent * cosine_coefficient
-    if determinant == 0:
-        return False
-    target = Fraction.from_float(value) - base
-    cosine = (target * sine_coefficient - tangent * offset) / determinant
-    sine = (radial * offset - target * cosine_coefficient) / determinant
-    if cosine * cosine + sine * sine != 1:
-        return False
-
-    def scalar(item: Fraction, /) -> Any:
-        return context.mpf(item.numerator) / context.mpf(item.denominator)
-
-    exact_angle = context.atan2(scalar(sine), scalar(cosine))
-    turns = round(
-        (0.5 * float(angle.a) + 0.5 * float(angle.b) - float(exact_angle.a)) / math.tau
-    )
-    exact_angle = exact_angle + turns * 2 * context.pi
-    return bool(not (exact_angle.b < angle.a or angle.b < exact_angle.a))
-
-
-def _revolution_plane_generator_lines(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    """Intersect a straight cylinder revolution with a plane parallel to its axis.
-
-    The plane meets the cylinder in at most two generator lines at the angles
-    solving ``a cos t + b sin t = h`` exactly (rational ``a``, ``b``, ``h``).
-    Each line is affine in the profile parameter on the plane chart, so its
-    trim against the plane rectangle and the profile range is decided by
-    certified interval comparisons. A trimmed end fixes the exact coordinate
-    of the edge it ends on: a plane chart edge value or a profile range end.
-    """
-    from ._patches import ExactLineCurve, LineCurve, RevolutionSurface
-
-    if isinstance(first.patch, RevolutionSurface) and isinstance(
-        second.patch, PlanePatch
-    ):
-        revolution, plane = first.patch, second.patch
-        revolution_region, plane_region, plane_is_first = first, second, False
-    elif isinstance(first.patch, PlanePatch) and isinstance(
-        second.patch, RevolutionSurface
-    ):
-        revolution, plane = second.patch, first.patch
-        revolution_region, plane_region, plane_is_first = second, first, True
-    else:
-        return None
-    profile = revolution.curve
-    if isinstance(profile, LineCurve):
-        origin_values, direction_values = profile.origin_exact, profile.direction_exact
-    elif isinstance(profile, ExactLineCurve):
-        origin_values = profile.first_exact
-        direction_values = tuple(
-            last - start
-            for start, last in zip(profile.first_exact, profile.last_exact, strict=True)
-        )
-    else:
-        return None
-    if len(origin_values) != 3 or any(
-        not isinstance(value, Fraction) for value in (*origin_values, *direction_values)
-    ):
-        return None
-    origin = cast(tuple[Fraction, Fraction, Fraction], tuple(origin_values))
-    direction = cast(tuple[Fraction, Fraction, Fraction], tuple(direction_values))
-    axis_origin = rational_vector(np.asarray(revolution.axis_origin))
-    axis = rational_vector(np.asarray(revolution.axis_direction))
-    plane_origin = rational_vector(np.asarray(plane.origin))
-    plane_normal = rational_cross(
-        rational_vector(np.asarray(plane.first_axis)),
-        rational_vector(np.asarray(plane.second_axis)),
-    )
-    if (
-        rational_dot(axis, axis) != 1
-        or all(value == 0 for value in plane_normal)
-        or rational_dot(plane_normal, axis) != 0
-        or any(rational_cross(direction, axis))
-        or all(value == 0 for value in direction)
-    ):
-        return None
-    relative = tuple(origin[index] - axis_origin[index] for index in range(3))
-    axial = rational_dot(relative, axis)
-    radial = tuple(relative[index] - axial * axis[index] for index in range(3))
-    if all(value == 0 for value in radial):
-        return None
-    tangent = rational_cross(axis, radial)
-    box = np.asarray(revolution_region.parameter_box, dtype=np.float64)
-    angle_lower, angle_upper = float(box[0, 0]), float(box[1, 0])
-    profile_lower, profile_upper = float(box[0, 1]), float(box[1, 1])
-    period = revolution.periods[0]
-    if (
-        revolution.native_period_symbols()[0] != "two_pi"
-        or period is None
-        or Fraction.from_float(angle_upper) - Fraction.from_float(angle_lower)
-        != Fraction.from_float(float(period))
-    ):
-        return _unresolved_surface(first, second, "continuation")
-    # The plane through ``plane_origin`` holds the axis direction, so only the
-    # radial point ``cos t * radial + sin t * tangent`` decides incidence.
-    cosine_coefficient = rational_dot(plane_normal, radial)
-    sine_coefficient = rational_dot(plane_normal, tangent)
-    offset = rational_dot(
-        plane_normal,
-        tuple(
-            plane_origin[index] - axis_origin[index] - axial * axis[index]
-            for index in range(3)
-        ),
-    )
-    squared_amplitude = cosine_coefficient**2 + sine_coefficient**2
-    if offset**2 > squared_amplitude:
-        return SurfaceIntersectionResult()
-    base_point = tuple(axis_origin[index] + axial * axis[index] for index in range(3))
-    uv_base = _plane_chart_coordinates(plane, base_point, point=True)
-    uv_radial = _plane_chart_coordinates(plane, radial, point=False)
-    uv_tangent = _plane_chart_coordinates(plane, tangent, point=False)
-    uv_rate = _plane_chart_coordinates(plane, direction, point=False)
-    if uv_base is None or uv_radial is None or uv_tangent is None or uv_rate is None:
-        return None
-    plane_bounds = np.asarray(plane_region.parameter_box, dtype=np.float64)
-    if offset**2 == squared_amplitude:
-        # A tangent plane touches along the one generator at the exact unit
-        # direction (a, b) / h. Only a touch outside the trimmed plane chart
-        # and profile range is proved empty here.
-        touch = [
-            uv_base[index]
-            + (
-                cosine_coefficient * uv_radial[index]
-                + sine_coefficient * uv_tangent[index]
-            )
-            / offset
-            for index in range(2)
-        ]
-        touch_rates = [uv_rate[index] for index in range(2)]
-        if not all(isinstance(value, Fraction) for value in (*touch, *touch_rates)):
-            return _unresolved_surface(first, second, "singular")
-        lowest = Fraction.from_float(profile_lower)
-        highest = Fraction.from_float(profile_upper)
-        for index in range(2):
-            base = cast(Fraction, touch[index])
-            rate = cast(Fraction, touch_rates[index])
-            edge_lower = Fraction.from_float(float(plane_bounds[0, index]))
-            edge_upper = Fraction.from_float(float(plane_bounds[1, index]))
-            if rate == 0:
-                if not edge_lower <= base <= edge_upper:
-                    return SurfaceIntersectionResult()
-                continue
-            ends = sorted(((edge_lower - base) / rate, (edge_upper - base) / rate))
-            lowest, highest = max(lowest, ends[0]), min(highest, ends[1])
-        if lowest > highest:
-            return SurfaceIntersectionResult()
-        # The cylinder lies on one side of its tangent plane, so the contact
-        # never crosses material: it is a typed tangent-curve contact with the
-        # exact touching generator, not a branch.
-        cosine_value = cosine_coefficient / offset
-        sine_value = sine_coefficient / offset
-        touch_angle = math.atan2(float(sine_value), float(cosine_value))
-        touch_angle += math.ceil((angle_lower - touch_angle) / math.tau) * math.tau
-        segment = [lowest, highest]
-        plane_points = [
-            [
-                float(cast(Fraction, touch[index]) + rate_value * value)
-                for index, rate_value in enumerate(
-                    cast(Fraction, rate_item) for rate_item in touch_rates
-                )
-            ]
-            for value in segment
-        ]
-        middle = [0.5 * (start + stop) for start, stop in zip(*plane_points, strict=True)]
-        profile_middle = 0.5 * (float(lowest) + float(highest))
-        revolution_values = (touch_angle, profile_middle)
-        revolution_lower = (touch_angle, float(lowest))
-        revolution_upper = (touch_angle, float(highest))
-        plane_lower = [
-            min(start, stop) for start, stop in zip(*plane_points, strict=True)
-        ]
-        plane_upper = [
-            max(start, stop) for start, stop in zip(*plane_points, strict=True)
-        ]
-
-        def ordered(
-            plane_part: Sequence[float], revolution_part: Sequence[float]
-        ) -> np.ndarray:
-            values = (
-                (*plane_part, *revolution_part)
-                if plane_is_first
-                else (*revolution_part, *plane_part)
-            )
-            return np.asarray(values, dtype=np.float64)
-
-        contact_point = np.asarray(
-            revolution.evaluate(jnp.asarray(revolution_values, dtype=jnp.float64)),
-            dtype=np.float64,
-        )
-        contact = ParametricIntersectionPoint(
-            kind="tangent_curve",
-            certificate="analytic-contact",
-            parameters=ordered(middle, revolution_values),
-            parameter_lower=np.nextafter(ordered(plane_lower, revolution_lower), -np.inf),
-            parameter_upper=np.nextafter(ordered(plane_upper, revolution_upper), np.inf),
-            point=contact_point,
-            gap_bound=0.0,
-            condition_estimate=float("inf"),
-            branch_count=0,
-            root_id=canonical_fingerprint(
-                {
-                    "kind": "plane-cylinder-exact-tangent-generator",
-                    "first": first.identity_payload(),
-                    "second": second.identity_payload(),
-                    "direction": (
-                        (cosine_value.numerator, cosine_value.denominator),
-                        (sine_value.numerator, sine_value.denominator),
-                    ),
-                    "profile": (
-                        (lowest.numerator, lowest.denominator),
-                        (highest.numerator, highest.denominator),
-                    ),
-                }
-            ),
-        )
-        return SurfaceIntersectionResult(points=(contact,))
-    context = interval_context(80)
-
-    def interval(value: ExactScalar, /) -> Any:
-        lower, upper = coefficient_interval(value, bits=256)
-        start = context.mpf(lower.numerator) / context.mpf(lower.denominator)
-        stop = context.mpf(upper.numerator) / context.mpf(upper.denominator)
-        return context.mpf([start.a, stop.b])
-
-    def exact(value: float, /) -> Any:
-        return interval(Fraction.from_float(value))
-
-    amplitude = context.sqrt(interval(squared_amplitude))
-    phase = context.atan2(interval(sine_coefficient), interval(cosine_coefficient))
-    ratio = interval(offset) / amplitude
-    half_width = context.atan2(context.sqrt(1 - ratio**2), ratio)
-    window = exact(angle_lower)
-    two_pi = 2 * context.pi
-    revolution_offset = 2 if plane_is_first else 0
-    plane_offset = 0 if plane_is_first else 2
-    chart_axis = revolution_offset + 1
-    curves = []
-    for angle in (phase - half_width, phase + half_width):
-        middle = 0.5 * float(angle.a) + 0.5 * float(angle.b)
-        angle = angle - math.floor((middle - angle_lower) / math.tau) * two_pi
-        if not (window.b < angle.a and angle.b < (window + two_pi).a):
-            # A generator on the revolution seam is a source edge contact.
-            return _unresolved_surface(first, second, "continuation")
-        cosine, sine = context.cos(angle), context.sin(angle)
-        line_base = [
-            interval(uv_base[index])
-            + interval(uv_radial[index]) * cosine
-            + interval(uv_tangent[index]) * sine
-            for index in range(2)
-        ]
-        # Each trim constraint is a lower or upper bound on the profile
-        # parameter, tagged with the coordinate and exact value it fixes.
-        lowers: list[tuple[Any, int, float]] = [
-            (exact(profile_lower), chart_axis, profile_lower)
-        ]
-        uppers: list[tuple[Any, int, float]] = [
-            (exact(profile_upper), chart_axis, profile_upper)
-        ]
-        outside = False
-        # Chart coordinates the generator holds exactly on a trim edge value.
-        on_edge: dict[int, float] = {}
-        for index in range(2):
-            rate = uv_rate[index]
-            for edge in range(2):
-                value = float(plane_bounds[edge, index])
-                if rate == 0:
-                    gap = line_base[index] - exact(value)
-                    if gap.a <= 0 <= gap.b:
-                        if _generator_on_chart_edge(
-                            (uv_base[index], uv_radial[index], uv_tangent[index]),
-                            (cosine_coefficient, sine_coefficient, offset),
-                            value,
-                            angle,
-                            context,
-                        ):
-                            # The generator is this trim edge: no constraint.
-                            on_edge[index] = value
-                            continue
-                        return _unresolved_surface(first, second, "continuation")
-                    if (gap.a > 0) == (edge == 1):
-                        outside = True
-                    continue
-                bound = (exact(value) - line_base[index]) / interval(rate)
-                is_lower = (edge == 0) == (rate > 0)
-                (lowers if is_lower else uppers).append(
-                    (bound, plane_offset + index, value)
-                )
-        if outside:
-            continue
-
-        def binding(
-            candidates: list[tuple[Any, int, float]], largest: bool, /
-        ) -> tuple[Any, int, float] | None:
-            ordered = sorted(
-                candidates, key=lambda item: float(item[0].a), reverse=largest
-            )
-            first_bound, second_bound = ordered[0], ordered[1]
-            separated = (
-                first_bound[0].a > second_bound[0].b
-                if largest
-                else first_bound[0].b < second_bound[0].a
-            )
-            return first_bound if separated else None
-
-        start = binding(lowers, True)
-        stop = binding(uppers, False)
-        if start is None or stop is None:
-            return _unresolved_surface(first, second, "continuation")
-        if stop[0].b < start[0].a:
-            continue
-        if not start[0].b < stop[0].a:
-            return _unresolved_surface(first, second, "continuation")
-        angle_value = 0.5 * float(angle.a) + 0.5 * float(angle.b)
-        # Chart boxes only need to contain the line and certify one root per
-        # profile slice. The angle margin absorbs the Krawczyk coupling of the
-        # constant angle to the chart's wide plane coordinates and the interval
-        # spread of the source surfaces around the transcendental angle.
-        margin = 2.0**-24 * max(1.0, abs(angle_value))
-        angle_bounds = (
-            float(np.nextafter(float(angle.a), -np.inf)) - margin,
-            float(np.nextafter(float(angle.b), np.inf)) + margin,
-        )
-        base_bounds = [
-            (
-                float(np.nextafter(float(value.a), -np.inf)),
-                float(np.nextafter(float(value.b), np.inf)),
-            )
-            for value in line_base
-        ]
-        rates = [float(uv_rate[index]) for index in range(2)]
-        line_point: tuple[float, ...] = tuple(
-            on_edge.get(index, 0.5 * (low + high))
-            for index, (low, high) in enumerate(base_bounds)
-        )
-
-        def point_at(parameter: float, /) -> np.ndarray:
-            plane_uv = tuple(
-                line_point[index] + rates[index] * parameter for index in range(2)
-            )
-            revolution_uv = (angle_value, parameter)
-            return np.asarray(
-                (*plane_uv, *revolution_uv)
-                if plane_is_first
-                else (*revolution_uv, *plane_uv),
-                dtype=np.float64,
-            )
-
-        def box_for(
-            lower_parameter: float, upper_parameter: float, /
-        ) -> tuple[np.ndarray, np.ndarray]:
-            plane_lower, plane_upper = [], []
-            for index in range(2):
-                ends = [
-                    base_bounds[index][side] + rates[index] * parameter
-                    for side in range(2)
-                    for parameter in (lower_parameter, upper_parameter)
-                ]
-                # Plane coordinates move with the angle, and those that advance
-                # with the profile parameter get the chart's own advance again
-                # as slack: the Krawczyk image of a parameter chart overshoots
-                # the exact image range by about that much.
-                plane_margin = 2.0**-20 * max(1.0, abs(min(ends)), abs(max(ends))) + abs(
-                    rates[index]
-                ) * (upper_parameter - lower_parameter)
-                plane_lower.append(float(np.nextafter(min(ends) - plane_margin, -np.inf)))
-                plane_upper.append(float(np.nextafter(max(ends) + plane_margin, np.inf)))
-            revolution_lower = (angle_bounds[0], lower_parameter)
-            revolution_upper = (angle_bounds[1], upper_parameter)
-            if plane_is_first:
-                return (
-                    np.asarray((*plane_lower, *revolution_lower), dtype=np.float64),
-                    np.asarray((*plane_upper, *revolution_upper), dtype=np.float64),
-                )
-            return (
-                np.asarray((*revolution_lower, *plane_lower), dtype=np.float64),
-                np.asarray((*revolution_upper, *plane_upper), dtype=np.float64),
-            )
-
-        def inner(
-            bound: tuple[Any, int, float], step: float, limit: float, /
-        ) -> float | None:
-            # An exact profile end is its own representative; a plane edge
-            # crossing is represented by the nearest float on the line's side,
-            # searched up to the other end of the trimmed line.
-            if bound[1] == chart_axis:
-                return bound[2]
-            parameter = float(bound[0].b if step > 0 else bound[0].a)
-            while True:
-                parameter = float(np.nextafter(parameter, step))
-                if (parameter >= limit) if step > 0 else (parameter <= limit):
-                    return None
-                plane_uv = point_at(parameter)[plane_offset : plane_offset + 2]
-                if (
-                    np.all(plane_uv >= plane_bounds[0])
-                    and np.all(plane_uv <= plane_bounds[1])
-                    and profile_lower <= parameter <= profile_upper
-                ):
-                    return parameter
-
-        start_parameter = inner(start, np.inf, float(stop[0].b))
-        stop_parameter = inner(stop, -np.inf, float(start[0].a))
-        if (
-            start_parameter is None
-            or stop_parameter is None
-            or not start_parameter < stop_parameter
-        ):
-            return _unresolved_surface(first, second, "continuation")
-        curve = _angular_surface_branch(
-            first,
-            second,
-            chart_axis,
-            start_parameter,
-            stop_parameter,
-            policy,
-            point_at,
-            box_for,
-            closed=False,
-            start_kind="boundary",
-            end_kind="boundary",
-            end_nodes=((start[1], start[2]), (stop[1], stop[2])),
-        )
-        if curve is None:
-            return _unresolved_surface(first, second, "resolution")
-        curves.append(curve)
-    return SurfaceIntersectionResult(curves=tuple(curves))
-
-
-def _revolution_plane_axial_sections(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    """Intersect a straight slanted revolution (a cone) with a plane holding its axis direction.
-
-    The cone point is ``O + (a0 + a1 v) k + s (cos t r + sin t (k x r))`` with
-    ``s = 1 + l v``; on the plane ``s (alpha cos t + beta sin t) = gamma``. Off
-    the axis (``gamma != 0``) the section is a graph ``s = gamma / g(t)`` over
-    the angle, and every trim constraint (a plane chart edge value or a profile
-    end) multiplied by ``g`` becomes an exact harmonic sign condition
-    ``A cos t + B sin t + C``. Their roots split the angle circle; one
-    interval sample per piece decides it, and each inside piece is an angular
-    branch whose ends fix the exact coordinate of the constraint they meet.
-    """
-    from ._patches import ExactLineCurve, LineCurve, RevolutionSurface
-
-    if isinstance(first.patch, RevolutionSurface) and isinstance(
-        second.patch, PlanePatch
-    ):
-        revolution, plane = first.patch, second.patch
-        revolution_region, plane_region, plane_is_first = first, second, False
-    elif isinstance(first.patch, PlanePatch) and isinstance(
-        second.patch, RevolutionSurface
-    ):
-        revolution, plane = second.patch, first.patch
-        revolution_region, plane_region, plane_is_first = second, first, True
-    else:
-        return None
-    profile = revolution.curve
-    if isinstance(profile, LineCurve):
-        origin_values, direction_values = profile.origin_exact, profile.direction_exact
-    elif isinstance(profile, ExactLineCurve):
-        origin_values = profile.first_exact
-        direction_values = tuple(
-            last - start
-            for start, last in zip(profile.first_exact, profile.last_exact, strict=True)
-        )
-    else:
-        return None
-    if len(origin_values) != 3 or any(
-        not isinstance(value, Fraction) for value in (*origin_values, *direction_values)
-    ):
-        return None
-    origin = cast(tuple[Fraction, ...], tuple(origin_values))
-    direction = cast(tuple[Fraction, ...], tuple(direction_values))
-    axis_origin = rational_vector(np.asarray(revolution.axis_origin))
-    axis = rational_vector(np.asarray(revolution.axis_direction))
-    plane_origin = rational_vector(np.asarray(plane.origin))
-    normal = rational_cross(
-        rational_vector(np.asarray(plane.first_axis)),
-        rational_vector(np.asarray(plane.second_axis)),
-    )
-    if (
-        rational_dot(axis, axis) != 1
-        or all(value == 0 for value in normal)
-        or rational_dot(normal, axis) != 0
-    ):
-        return None
-    relative = tuple(origin[index] - axis_origin[index] for index in range(3))
-    axial_origin = rational_dot(relative, axis)
-    axial_rate = rational_dot(direction, axis)
-    radial = tuple(relative[index] - axial_origin * axis[index] for index in range(3))
-    radial_rate = tuple(direction[index] - axial_rate * axis[index] for index in range(3))
-    squared_radius = rational_dot(radial, radial)
-    if squared_radius == 0:
-        return None
-    slope = rational_dot(radial_rate, radial) / squared_radius
-    if slope == 0 or any(
-        radial_rate[index] != slope * radial[index] for index in range(3)
-    ):
-        # An axial profile is a cylinder; a profile leaving its meridian
-        # half-plane is not a cone of this form.
-        return None
-    tangent = rational_cross(axis, radial)
-    alpha = rational_dot(normal, radial)
-    beta = rational_dot(normal, tangent)
-    gamma = rational_dot(
-        normal, tuple(plane_origin[index] - axis_origin[index] for index in range(3))
-    )
-    box = np.asarray(revolution_region.parameter_box, dtype=np.float64)
-    if gamma == 0 or any(
-        1 + slope * Fraction.from_float(float(box[edge, 1])) <= 0 for edge in range(2)
-    ):
-        # A plane through the axis, or a face reaching the apex.
-        return _unresolved_surface(first, second, "continuation")
-    angle_lower, angle_upper = float(box[0, 0]), float(box[1, 0])
-    period = revolution.periods[0]
-    if (
-        revolution.native_period_symbols()[0] != "two_pi"
-        or period is None
-        or Fraction.from_float(angle_upper) - Fraction.from_float(angle_lower)
-        != Fraction.from_float(float(period))
-    ):
-        return _unresolved_surface(first, second, "continuation")
-    uv_offset = _plane_chart_coordinates(
-        plane,
-        tuple(axis_origin[index] - plane_origin[index] for index in range(3)),
-        point=False,
-    )
-    uv_axis = _plane_chart_coordinates(plane, axis, point=False)
-    uv_radial = _plane_chart_coordinates(plane, radial, point=False)
-    uv_tangent = _plane_chart_coordinates(plane, tangent, point=False)
-    if (
-        uv_offset is None
-        or uv_axis is None
-        or uv_radial is None
-        or uv_tangent is None
-        or not all(
-            isinstance(value, Fraction)
-            for value in (*uv_offset, *uv_axis, *uv_radial, *uv_tangent)
-        )
-    ):
-        return None
-    offset_uv = cast(tuple[Fraction, Fraction], uv_offset)
-    axis_uv = cast(tuple[Fraction, Fraction], uv_axis)
-    radial_uv = cast(tuple[Fraction, Fraction], uv_radial)
-    tangent_uv = cast(tuple[Fraction, Fraction], uv_tangent)
-    # uv_i = K_i + s (c_i + cos t radial_i + sin t tangent_i) with s = gamma / g.
-    rise = axial_rate / slope
-    constant_uv = tuple(
-        offset_uv[index] + (axial_origin - rise) * axis_uv[index] for index in range(2)
-    )
-    lift_uv = tuple(rise * axis_uv[index] for index in range(2))
-    sign = 1 if gamma > 0 else -1
-    plane_bounds = np.asarray(plane_region.parameter_box, dtype=np.float64)
-    revolution_offset = 0 if plane_is_first is False else 2
-    plane_offset = 2 - revolution_offset
-    chart_axis = revolution_offset
-    profile_axis = revolution_offset + 1
-    # Each constraint: (A, B, C, fixed coordinate, exact value, strict); its
-    # harmonic sign(gamma) * (A cos t + B sin t + C) is positive inside.
-    constraints: list[tuple[Fraction, Fraction, Fraction, int | None, float]] = [
-        (sign * alpha, sign * beta, Fraction(0), None, 0.0)
-    ]
-    for index in range(2):
-        for edge, orientation in ((0, 1), (1, -1)):
-            value = float(plane_bounds[edge, index])
-            gap = constant_uv[index] - Fraction.from_float(value)
-            constraints.append(
-                (
-                    orientation * sign * (gap * alpha + gamma * radial_uv[index]),
-                    orientation * sign * (gap * beta + gamma * tangent_uv[index]),
-                    orientation * sign * gamma * lift_uv[index],
-                    plane_offset + index,
-                    value,
-                )
-            )
-    for edge, orientation in ((0, 1), (1, -1)):
-        value = float(box[edge, 1])
-        bound = 1 + slope * Fraction.from_float(value)
-        # v >= v_lower is s >= s_lower when the slope is positive.
-        direction_sign = orientation * (1 if slope > 0 else -1)
-        constraints.append(
-            (
-                -direction_sign * sign * bound * alpha,
-                -direction_sign * sign * bound * beta,
-                direction_sign * sign * gamma,
-                profile_axis,
-                value,
-            )
-        )
-    context = interval_context(80)
-
-    def interval(value: Fraction, /) -> Any:
-        return context.mpf(value.numerator) / context.mpf(value.denominator)
-
-    window = interval(Fraction.from_float(angle_lower))
-    two_pi = 2 * context.pi
-
-    def in_window(angle: Any, /) -> Any | None:
-        middle = 0.5 * float(angle.a) + 0.5 * float(angle.b)
-        angle = angle - math.floor((middle - angle_lower) / math.tau) * two_pi
-        if not (window.b < angle.a and angle.b < (window + two_pi).a):
-            return None
-        return angle
-
-    events: list[tuple[Any, int | None, float]] = []
-    for a, b, c, fixed, value in constraints:
-        squared = a * a + b * b
-        if squared == 0:
-            if c == 0:
-                return _unresolved_surface(first, second, "singular")
-            continue
-        if c * c > squared:
-            continue
-        if c * c == squared:
-            # A double root is a tangency of the section with a trim.
-            return _unresolved_surface(first, second, "singular")
-        phase = context.atan2(interval(b), interval(a))
-        ratio = -interval(c) / context.sqrt(interval(squared))
-        width = context.atan2(context.sqrt(1 - ratio**2), ratio)
-        for angle in (phase - width, phase + width):
-            placed = in_window(angle)
-            if placed is None:
-                return _unresolved_surface(first, second, "continuation")
-            events.append((placed, fixed, value))
-    events.sort(key=lambda event: float(event[0].a))
-    if any(
-        not events[index][0].b < events[index + 1][0].a
-        for index in range(len(events) - 1)
-    ):
-        return _unresolved_surface(first, second, "continuation")
-
-    def inside(angle: Any, /) -> bool | None:
-        cosine, sine = context.cos(angle), context.sin(angle)
-        decided = True
-        for a, b, c, _, _ in constraints:
-            value = interval(a) * cosine + interval(b) * sine + interval(c)
-            if value.b < 0:
-                return False
-            if not value.a > 0:
-                decided = False
-        return True if decided else None
-
-    def scalars(cosine: Any, sine: Any, /) -> tuple[Any, Any, Any]:
-        g = interval(alpha) * cosine + interval(beta) * sine
-        s = interval(gamma) / g
-        plane = tuple(
-            interval(constant_uv[index])
-            + s
-            * (
-                interval(lift_uv[index])
-                + interval(radial_uv[index]) * cosine
-                + interval(tangent_uv[index]) * sine
-            )
-            for index in range(2)
-        )
-        return plane[0], plane[1], (s - 1) / interval(slope)
-
-    def point_at(angle: float, /) -> np.ndarray:
-        values = scalars(context.cos(context.mpf(angle)), context.sin(context.mpf(angle)))
-        plane_uv = (float(values[0].mid), float(values[1].mid))
-        revolution_uv = (angle, float(values[2].mid))
-        return np.asarray(
-            (*plane_uv, *revolution_uv)
-            if plane_is_first
-            else (*revolution_uv, *plane_uv),
-            dtype=np.float64,
-        )
-
-    def box_for(
-        lower_angle: float, upper_angle: float, /
-    ) -> tuple[np.ndarray, np.ndarray]:
-        span = context.mpf([lower_angle, upper_angle])
-        values = scalars(context.cos(span), context.sin(span))
-        lows = [float(np.nextafter(float(value.a), -np.inf)) for value in values]
-        highs = [float(np.nextafter(float(value.b), np.inf)) for value in values]
-        plane_lower, plane_upper = lows[:2], highs[:2]
-        revolution_lower = (lower_angle, lows[2])
-        revolution_upper = (upper_angle, highs[2])
-        if plane_is_first:
-            return (
-                np.asarray((*plane_lower, *revolution_lower), dtype=np.float64),
-                np.asarray((*plane_upper, *revolution_upper), dtype=np.float64),
-            )
-        return (
-            np.asarray((*revolution_lower, *plane_lower), dtype=np.float64),
-            np.asarray((*revolution_upper, *plane_upper), dtype=np.float64),
-        )
-
-    def inner(angle: Any, step: float, limit: float, /) -> float | None:
-        # The representative float of a trim crossing lies inside the arc,
-        # searched up to the arc's other end.
-        value = float(angle.b if step > 0 else angle.a)
-        while True:
-            value = float(np.nextafter(value, step))
-            if (value >= limit) if step > 0 else (value <= limit):
-                return None
-            if inside(context.mpf(value)):
-                return value
-
-    curves = []
-    for index, (start, start_fixed, start_value) in enumerate(events):
-        across_seam = index == len(events) - 1
-        end, end_fixed, end_value = events[(index + 1) % len(events)]
-        stop = end + (two_pi if across_seam else 0)
-        state = None
-        for weight in (0.5, 0.381966, 0.618034, 0.25, 0.75):
-            state = inside(start + weight * (stop - start))
-            if state is not None:
-                break
-        if state is None:
-            return _unresolved_surface(first, second, "continuation")
-        if not state:
-            continue
-        if start_fixed is None or end_fixed is None:
-            # The section leaves through the axis-parallel asymptote only
-            # where the profile range is unbounded.
-            return _unresolved_surface(first, second, "continuation")
-        theta_lower = inner(start, np.inf, angle_upper if across_seam else float(end.b))
-        theta_upper = inner(end, -np.inf, angle_lower if across_seam else float(start.a))
-        if (
-            theta_lower is None
-            or theta_upper is None
-            or not (across_seam or theta_lower < theta_upper)
-        ):
-            return _unresolved_surface(first, second, "continuation")
-        curve = _angular_surface_branch(
-            first,
-            second,
-            chart_axis,
-            theta_lower,
-            theta_upper,
-            policy,
-            point_at,
-            box_for,
-            closed=False,
-            start_kind="boundary",
-            end_kind="boundary",
-            end_nodes=((start_fixed, start_value), (end_fixed, end_value)),
-            seam=(angle_lower, angle_upper) if across_seam else None,
-        )
-        if curve is None:
-            return _unresolved_surface(first, second, "resolution")
-        curves.append(curve)
-    return SurfaceIntersectionResult(curves=tuple(curves))
-
-
-def _exact_cylinder_axis(
-    region: SurfaceRegion, /
-) -> (
-    tuple[
-        tuple[Fraction, Fraction, Fraction], tuple[Fraction, Fraction, Fraction], Fraction
-    ]
-    | None
-):
-    """Return the exact axis point, axis direction and radius of a circular cylinder."""
-    patch = region.patch
-    if not isinstance(patch, CylinderPatch):
-        view = _revolution_cylinder_view(region)
-        if view is None:
-            return None
-        patch = view[0].patch
-        if not isinstance(patch, CylinderPatch):
-            return None
-    vectors = (
-        patch.origin_exact,
-        patch.axis_exact,
-        patch.first_axis_exact,
-        patch.second_axis_exact,
-    )
-    if any(
-        vector is None
-        or len(vector) != 3
-        or not all(isinstance(value, Fraction) for value in vector)
-        for vector in vectors
-    ) or not isinstance(patch.radius_exact, Fraction):
-        return None
-    origin, axis, first_axis, second_axis = (
-        cast(tuple[Fraction, Fraction, Fraction], vector) for vector in vectors
-    )
-    radius = patch.radius_exact
-    # The section normal to the axis is a circle of the stated radius only for
-    # an orthonormal radial frame orthogonal to the axis.
-    if (
-        radius <= 0
-        or rational_dot(first_axis, first_axis) != 1
-        or rational_dot(second_axis, second_axis) != 1
-        or rational_dot(first_axis, second_axis) != 0
-        or rational_dot(first_axis, axis) != 0
-        or rational_dot(second_axis, axis) != 0
-        or rational_dot(axis, axis) == 0
-    ):
-        return None
-    return origin, axis, radius
-
-
-def _parallel_cylinder_separation(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    """Prove two parallel circular cylinders disjoint from their exact axes.
-
-    Parallel cylinders with axis distance ``d`` and radii ``r`` and ``s`` are
-    disjoint exactly when ``d > r + s`` (separated) or ``d < |r - s|``
-    (nested). Both comparisons are made on exact squared rationals, so the
-    empty result is a proof for every parameter box of either cylinder.
-    """
-    del policy
-    first_data = _exact_cylinder_axis(first)
-    if first_data is None:
-        return None
-    second_data = _exact_cylinder_axis(second)
-    if second_data is None:
-        return None
-    first_origin, axis, first_radius = first_data
-    second_origin, second_axis, second_radius = second_data
-    if any(rational_cross(axis, second_axis)):
-        return None
-    displacement = tuple(second_origin[index] - first_origin[index] for index in range(3))
-    axial = rational_dot(displacement, axis) / rational_dot(axis, axis)
-    radial = tuple(displacement[index] - axial * axis[index] for index in range(3))
-    distance_squared = rational_dot(radial, radial)
-    outer = (first_radius + second_radius) ** 2
-    inner = (first_radius - second_radius) ** 2
-    if distance_squared > outer or distance_squared < inner:
-        return SurfaceIntersectionResult()
-    return None
 
 
 def _revolution_cylinder_view(
@@ -9353,864 +5221,6 @@ def _revolution_cylinder_view(
     return cylinder_region, axial_direction
 
 
-def _orthogonal_cylinder_family_intersection(
-    family: _OrthogonalCylinderFamily, /
-) -> SurfaceIntersectionResult:
-    """Construct the exact two-loop analytic branch atlas for a cylinder family."""
-    from ._intersection_curve import (
-        IntersectionCurve,
-        orthogonal_cylinder_closing_root_bounds,
-        orthogonal_cylinder_graph_bounds,
-        orthogonal_cylinder_graph_point,
-        orthogonal_cylinder_seam_crossings,
-        OrthogonalCylinderSeamCrossing,
-    )
-
-    regions = family.source_regions
-    small_region = regions[family.small_index]
-    small_box = np.asarray(small_region.parameter_box, dtype=np.float64)
-    theta_lower, theta_upper = float(small_box[0, 0]), float(small_box[1, 0])
-    phase_n = math.atan2(
-        float(family.small_normal_coefficients[1]),
-        float(family.small_normal_coefficients[0]),
-    )
-    phase_a = math.atan2(
-        float(family.small_large_axis_coefficients[1]),
-        float(family.small_large_axis_coefficients[0]),
-    )
-    breakpoints = {theta_lower, theta_upper}
-
-    def add_periodic(base: float, period: float, /) -> None:
-        first_turn = math.floor((theta_lower - base) / period) - 1
-        last_turn = math.ceil((theta_upper - base) / period) + 1
-        for turn in range(first_turn, last_turn + 1):
-            value = base + turn * period
-            if theta_lower < value < theta_upper:
-                breakpoints.add(value)
-
-    add_periodic(phase_n, math.pi)
-    add_periodic(phase_a, math.pi)
-    if abs(family.delta_n) < family.small_radius:
-        root_angle = math.acos(float(-family.delta_n / family.small_radius))
-        for phase in (phase_n + root_angle, phase_n - root_angle):
-            add_periodic(phase, math.tau)
-    ordered_breakpoints = tuple(sorted(breakpoints))
-    if len(ordered_breakpoints) < 2:
-        return _unresolved_surface(regions[0], regions[1], "continuation")
-
-    large_angle_axis = 2 * family.large_index
-    theta_axis = 2 * family.small_index
-    source_patches = regions[0].patch, regions[1].patch
-    large_box = np.asarray(regions[family.large_index].parameter_box, dtype=np.float64)
-    large_lower, large_upper = float(large_box[0, 0]), float(large_box[1, 0])
-
-    periods = np.asarray(
-        tuple(
-            0.0 if value is None else float(value)
-            for value in (*source_patches[0].periods, *source_patches[1].periods)
-        ),
-        dtype=np.float64,
-    )
-
-    def sheet_reference(bounds: tuple[np.ndarray, np.ndarray], /) -> float:
-        # The large angle is monotone on every chart: the breakpoints isolate
-        # each extremum of the normal offset, and the large angle is monotone
-        # in that offset on one branch. The chart midpoint therefore selects
-        # the one authored large-source sheet that holds the whole chart.
-        middle = 0.5 * float(bounds[0][large_angle_axis]) + 0.5 * float(
-            bounds[1][large_angle_axis]
-        )
-        return middle - math.floor((middle - large_lower) / math.tau) * math.tau
-
-    def meets_sheet(lower: np.ndarray, upper: np.ndarray, turn: int, /) -> bool:
-        # A node seen through an exact deck turn must touch the authored large
-        # sheet; otherwise its chart crosses a seam strictly inside.
-        shift_lower, shift_upper = (
-            period_scalar_bounds(PeriodOffset(Fraction(0), Fraction(turn)))
-            if turn
-            else (np.asarray(0.0), np.asarray(0.0))
-        )
-        return Fraction.from_float(float(lower[large_angle_axis])) + Fraction.from_float(
-            float(shift_lower)
-        ) <= Fraction.from_float(large_upper) and Fraction.from_float(
-            float(upper[large_angle_axis])
-        ) + Fraction.from_float(float(shift_upper)) >= Fraction.from_float(large_lower)
-
-    curves = []
-    for branch_sign in (-1, 1):
-        crossings = orthogonal_cylinder_seam_crossings(family, branch_sign)
-        if crossings is None:
-            return _unresolved_surface(regions[0], regions[1], "continuation")
-        start_on_seam = any(item.start for item in crossings)
-        seam_crossings = tuple(item for item in crossings if not item.start)
-        # A seam crossing becomes a node fixing the large angle at the exact
-        # seam value; a float breakpoint that only represents the same closed
-        # form is replaced by it.
-        thetas = tuple(
-            value
-            for value in ordered_breakpoints
-            if value in (theta_lower, theta_upper)
-            or not any(
-                item.theta_lower - 8.0 * math.ulp(value)
-                <= value
-                <= item.theta_upper + 8.0 * math.ulp(value)
-                for item in seam_crossings
-            )
-        )
-        layout: list[tuple[float, OrthogonalCylinderSeamCrossing | None]] = sorted(
-            (
-                *((value, None) for value in thetas),
-                *(
-                    (0.5 * item.theta_lower + 0.5 * item.theta_upper, item)
-                    for item in seam_crossings
-                ),
-            ),
-            key=lambda entry: entry[0],
-        )
-        chart_spans = tuple(
-            (layout[index][0], layout[index + 1][0]) for index in range(len(layout) - 1)
-        )
-        chart_references = []
-        for first, last in chart_spans:
-            if not first < last:
-                return _unresolved_surface(regions[0], regions[1], "continuation")
-            bounds = orthogonal_cylinder_graph_bounds(
-                family, first, last, branch_sign, 0.0
-            )
-            if bounds is None:
-                return _unresolved_surface(regions[0], regions[1], "continuation")
-            chart_references.append(sheet_reference(bounds))
-        # Seam nodes take the sheet holding the exact seam value. Every other
-        # node takes the sheet of the chart leaving it, and the closing node
-        # that of the chart entering it. Seam crossings then appear as exact
-        # per-node deck turns, and the closure turn of every source chart
-        # follows from the start and closing nodes.
-        node_references = [
-            large_lower
-            if crossing is not None or (node == 0 and start_on_seam)
-            else chart_references[min(node, len(chart_spans) - 1)]
-            for node, (_, crossing) in enumerate(layout)
-        ]
-        node_axes = np.asarray(
-            [
-                theta_axis if crossing is None else large_angle_axis
-                for _, crossing in layout
-            ],
-            dtype=np.int32,
-        )
-        node_values = np.asarray(
-            [theta if crossing is None else large_lower for theta, crossing in layout],
-            dtype=np.float64,
-        )
-        node_lower: list[np.ndarray] = []
-        node_upper: list[np.ndarray] = []
-        node_points: list[np.ndarray] = []
-        for node, (theta, crossing) in enumerate(layout):
-            reference = node_references[node]
-            point = orthogonal_cylinder_graph_point(family, theta, branch_sign, reference)
-            if crossing is None:
-                bounds = orthogonal_cylinder_graph_bounds(
-                    family, theta, theta, branch_sign, reference
-                )
-            else:
-                theta_range = (
-                    float(
-                        np.nextafter(np.nextafter(crossing.theta_lower, -np.inf), -np.inf)
-                    ),
-                    float(
-                        np.nextafter(np.nextafter(crossing.theta_upper, np.inf), np.inf)
-                    ),
-                )
-                bounds = orthogonal_cylinder_graph_bounds(
-                    family, *theta_range, branch_sign, reference
-                )
-            if bounds is None or point is None:
-                return _unresolved_surface(regions[0], regions[1], "continuation")
-            lower, upper = bounds[0].copy(), bounds[1].copy()
-            if node == len(layout) - 1:
-                # The closing node is the start root's exact one-turn deck image,
-                # not only the root on the float slice that represents it.
-                closing = orthogonal_cylinder_closing_root_bounds(
-                    family, float(node_values[0]), branch_sign, reference
-                )
-                if closing is None:
-                    return _unresolved_surface(regions[0], regions[1], "continuation")
-                lower = np.minimum(lower, closing[0])
-                upper = np.maximum(upper, closing[1])
-            lower = np.minimum(np.nextafter(lower, -np.inf), point)
-            upper = np.maximum(np.nextafter(upper, np.inf), point)
-            if crossing is not None:
-                # The small angle is the free variable of a seam node's box.
-                lower[theta_axis], upper[theta_axis] = theta_range
-            node_lower.append(lower)
-            node_upper.append(upper)
-            node_points.append(point)
-
-        charts = []
-        node_shifts = np.zeros((len(node_values), 2, 4), dtype=np.int32)
-        for chart, (first, last) in enumerate(chart_spans):
-            reference = chart_references[chart]
-            bounds = orthogonal_cylinder_graph_bounds(
-                family, first, last, branch_sign, reference
-            )
-            if bounds is None:
-                return _unresolved_surface(regions[0], regions[1], "continuation")
-            endpoints = []
-            for node, direction in ((chart, 1), (chart + 1, 0)):
-                turn = round((reference - node_references[node]) / math.tau)
-                deck = np.zeros((4,), dtype=np.int32)
-                deck[large_angle_axis] = turn
-                point = node_points[node] + deck * periods
-                shifts = _periodic_endpoint_deck_shift(
-                    point, node_lower[node], node_upper[node], source_patches
-                )
-                if (
-                    shifts is None
-                    or np.any(shifts != deck)
-                    or not meets_sheet(node_lower[node], node_upper[node], turn)
-                ):
-                    return _unresolved_surface(regions[0], regions[1], "continuation")
-                node_shifts[node, direction] = shifts
-                endpoints.append(point)
-            start, end = endpoints
-            lower = np.nextafter(np.minimum(bounds[0], np.minimum(start, end)), -np.inf)
-            upper = np.nextafter(np.maximum(bounds[1], np.maximum(start, end)), np.inf)
-            if np.any(lower >= upper):
-                return _unresolved_surface(regions[0], regions[1], "continuation")
-            charts.append((start, end, lower, upper))
-        try:
-            curve = IntersectionCurve(
-                regions[0],
-                regions[1],
-                chart_axes=np.full((len(charts),), theta_axis, dtype=np.int32),
-                chart_start=np.stack([item[0] for item in charts]),
-                chart_end=np.stack([item[1] for item in charts]),
-                chart_lower=np.stack([item[2] for item in charts]),
-                chart_upper=np.stack([item[3] for item in charts]),
-                node_axes=node_axes,
-                node_values=node_values,
-                node_lower=np.stack(node_lower),
-                node_upper=np.stack(node_upper),
-                node_period_shifts=node_shifts,
-                closed=True,
-                start_kind="closed",
-                end_kind="closed",
-            )
-        except ValueError:
-            return _unresolved_surface(regions[0], regions[1], "continuation")
-        curves.append(curve)
-    return SurfaceIntersectionResult(curves=curves)
-
-
-def _revolution_cylinder_intersection(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    singular = _orthogonal_equal_cylinder_singular(first, second, policy)
-    if singular is not None:
-        return singular
-    try:
-        family = orthogonal_cylinder_family(first, second)
-    except _DisjointOrthogonalCylinderFamily:
-        return SurfaceIntersectionResult()
-    except _SingularOrthogonalCylinderFamily:
-        return _unresolved_surface(first, second, "singular")
-    if family is not None:
-        return _orthogonal_cylinder_family_intersection(family)
-    first_view = _revolution_cylinder_view(first)
-    second_view = _revolution_cylinder_view(second)
-    if first_view is None or second_view is None:
-        return None
-    return _orthogonal_cylinder_intersection(
-        first_view[0],
-        second_view[0],
-        policy,
-        source_regions=(first, second),
-        source_slopes=(first_view[1], second_view[1]),
-    )
-
-
-def _coaxial_revolution_line_intersection(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    from ._intersection_curve import _PreparedPair
-    from ._patches import ExactLineCurve, LineCurve, RevolutionSurface
-
-    if not isinstance(first.patch, RevolutionSurface) or not isinstance(
-        second.patch, RevolutionSurface
-    ):
-        return None
-    first_surface, second_surface = first.patch, second.patch
-    if (
-        first_surface.native_period_symbols()[0] != "two_pi"
-        or second_surface.native_period_symbols()[0] != "two_pi"
-        or first_surface.periods[0] is None
-        or second_surface.periods[0] != first_surface.periods[0]
-    ):
-        return None
-    first_box = np.asarray(first.parameter_box, dtype=np.float64)
-    second_box = np.asarray(second.parameter_box, dtype=np.float64)
-    period = Fraction.from_float(float(first_surface.periods[0]))
-    if (
-        Fraction.from_float(float(first_box[1, 0]))
-        - Fraction.from_float(float(first_box[0, 0]))
-        != period
-        or Fraction.from_float(float(second_box[1, 0]))
-        - Fraction.from_float(float(second_box[0, 0]))
-        != period
-        or Fraction.from_float(float(first_box[0, 0]))
-        != Fraction.from_float(float(second_box[0, 0]))
-    ):
-        return None
-
-    def profile_line(
-        curve: AbstractCurve, /
-    ) -> (
-        tuple[
-            tuple[Fraction, Fraction, Fraction],
-            tuple[Fraction, Fraction, Fraction],
-        ]
-        | None
-    ):
-        if isinstance(curve, LineCurve):
-            origin, direction = curve.origin_exact, curve.direction_exact
-        elif isinstance(curve, ExactLineCurve):
-            origin = curve.first_exact
-            direction = tuple(
-                last - first
-                for first, last in zip(curve.first_exact, curve.last_exact, strict=True)
-            )
-        else:
-            return None
-        if (
-            len(origin) != 3
-            or len(direction) != 3
-            or any(not isinstance(value, Fraction) for value in (*origin, *direction))
-        ):
-            return None
-        return (
-            cast(tuple[Fraction, Fraction, Fraction], tuple(origin)),
-            cast(tuple[Fraction, Fraction, Fraction], tuple(direction)),
-        )
-
-    line_a, line_b = profile_line(first_surface.curve), profile_line(second_surface.curve)
-    if line_a is None or line_b is None:
-        return None
-    origin_a, direction_a = line_a
-    origin_b, direction_b = line_b
-    axis_origin_values = rational_vector(np.asarray(first_surface.axis_origin))
-    axis_values = rational_vector(np.asarray(first_surface.axis_direction))
-    second_axis_origin = rational_vector(np.asarray(second_surface.axis_origin))
-    second_axis = rational_vector(np.asarray(second_surface.axis_direction))
-    if any(
-        not isinstance(value, Fraction)
-        for value in (
-            *axis_origin_values,
-            *axis_values,
-            *second_axis_origin,
-            *second_axis,
-        )
-    ):
-        return None
-    axis_origin = cast(tuple[Fraction, Fraction, Fraction], axis_origin_values)
-    axis = cast(tuple[Fraction, Fraction, Fraction], axis_values)
-    second_axis_origin = cast(tuple[Fraction, Fraction, Fraction], second_axis_origin)
-    second_axis = cast(tuple[Fraction, Fraction, Fraction], second_axis)
-    if (
-        axis_origin != second_axis_origin
-        or axis != second_axis
-        or sum((value * value for value in axis), Fraction(0)) != 1
-    ):
-        return None
-
-    def dot(
-        first_vector: tuple[Fraction, ...], second_vector: tuple[Fraction, ...], /
-    ) -> Fraction:
-        return sum(
-            (
-                left * right
-                for left, right in zip(first_vector, second_vector, strict=True)
-            ),
-            Fraction(0),
-        )
-
-    def cross(
-        first_vector: tuple[Fraction, Fraction, Fraction],
-        second_vector: tuple[Fraction, Fraction, Fraction],
-        /,
-    ) -> tuple[Fraction, Fraction, Fraction]:
-        return (
-            first_vector[1] * second_vector[2] - first_vector[2] * second_vector[1],
-            first_vector[2] * second_vector[0] - first_vector[0] * second_vector[2],
-            first_vector[0] * second_vector[1] - first_vector[1] * second_vector[0],
-        )
-
-    def meridian_normal(
-        origin: tuple[Fraction, Fraction, Fraction],
-        direction: tuple[Fraction, Fraction, Fraction],
-        /,
-    ) -> tuple[Fraction, Fraction, Fraction] | None:
-        relative = cast(
-            tuple[Fraction, Fraction, Fraction],
-            tuple(value - base for value, base in zip(origin, axis_origin, strict=True)),
-        )
-        axial = dot(relative, axis)
-        radial = cast(
-            tuple[Fraction, Fraction, Fraction],
-            tuple(relative[i] - axial * axis[i] for i in range(3)),
-        )
-        if not any(radial):
-            axial_direction = dot(direction, axis)
-            radial = cast(
-                tuple[Fraction, Fraction, Fraction],
-                tuple(direction[i] - axial_direction * axis[i] for i in range(3)),
-            )
-        normal = cross(axis, radial)
-        if not any(normal):
-            return None
-        if dot(normal, relative) != 0 or dot(normal, direction) != 0:
-            return None
-        return normal
-
-    normal_a = meridian_normal(origin_a, direction_a)
-    normal_b = meridian_normal(origin_b, direction_b)
-    if normal_a is None or normal_b is None or any(cross(normal_a, normal_b)):
-        return None
-
-    def reflected_line(
-        origin: tuple[Fraction, ...],
-        direction: tuple[Fraction, ...],
-        /,
-    ) -> tuple[tuple[Fraction, ...], tuple[Fraction, ...]]:
-        relative = tuple(
-            value - base for value, base in zip(origin, axis_origin, strict=True)
-        )
-        axial = dot(relative, axis)
-        reflected_origin = tuple(
-            base + 2 * axial * axis[i] - relative[i] for i, base in enumerate(axis_origin)
-        )
-        axial_direction = dot(direction, axis)
-        reflected_direction = tuple(
-            2 * axial_direction * axis[i] - direction[i] for i in range(3)
-        )
-        return reflected_origin, reflected_direction
-
-    def line_intersection(
-        first_origin: tuple[Fraction, ...],
-        first_direction: tuple[Fraction, ...],
-        second_origin: tuple[Fraction, ...],
-        second_direction: tuple[Fraction, ...],
-        /,
-    ) -> tuple[Fraction, Fraction, tuple[Fraction, ...]] | None:
-        delta = tuple(second_origin[axis] - first_origin[axis] for axis in range(3))
-        for first_axis in range(3):
-            for second_axis in range(first_axis + 1, 3):
-                determinant = (
-                    first_direction[first_axis] * -second_direction[second_axis]
-                    - first_direction[second_axis] * -second_direction[first_axis]
-                )
-                if determinant == 0:
-                    continue
-                first_parameter = (
-                    delta[first_axis] * -second_direction[second_axis]
-                    - delta[second_axis] * -second_direction[first_axis]
-                ) / determinant
-                second_parameter = (
-                    first_direction[first_axis] * delta[second_axis]
-                    - first_direction[second_axis] * delta[first_axis]
-                ) / determinant
-                first_point = tuple(
-                    first_origin[axis] + first_parameter * first_direction[axis]
-                    for axis in range(3)
-                )
-                second_point = tuple(
-                    second_origin[axis] + second_parameter * second_direction[axis]
-                    for axis in range(3)
-                )
-                if first_point == second_point:
-                    return first_parameter, second_parameter, first_point
-                return None
-        return None
-
-    profile_a = tuple(
-        Fraction.from_float(float(first_box[index, 1])) for index in range(2)
-    )
-    profile_b = tuple(
-        Fraction.from_float(float(second_box[index, 1])) for index in range(2)
-    )
-    branches: list[tuple[Fraction, Fraction, float]] = []
-    signatures: set[tuple[Fraction, Fraction]] = set()
-    for sign in (1, -1):
-        origin_b_, direction_b_ = (
-            (origin_b, direction_b) if sign > 0 else reflected_line(origin_b, direction_b)
-        )
-        isolated = line_intersection(origin_a, direction_a, origin_b_, direction_b_)
-        if isolated is None:
-            continue
-        parameter_a, parameter_b, point = isolated
-        if not (
-            profile_a[0] <= parameter_a <= profile_a[1]
-            and profile_b[0] <= parameter_b <= profile_b[1]
-        ):
-            continue
-        relative = tuple(point[index] - axis_origin[index] for index in range(3))
-        height = dot(relative, axis)
-        radial = tuple(relative[index] - height * axis[index] for index in range(3))
-        radius_squared = dot(radial, radial)
-        if radius_squared == 0:
-            return _unresolved_surface(first, second, "singular")
-        signature = radius_squared, height
-        if signature in signatures:
-            return _unresolved_surface(first, second, "singular")
-        signatures.add(signature)
-        branches.append((parameter_a, parameter_b, 0.0 if sign > 0 else math.pi))
-    if not branches:
-        return SurfaceIntersectionResult()
-
-    pair = SurfacePairSystem(first.patch, second.patch)
-
-    prepared = _PreparedPair(pair)
-    theta_lower = float(first_box[0, 0])
-    theta_upper = float(first_box[1, 0])
-    curves: list[IntersectionCurve] = []
-    for parameter_a, parameter_b, phase in branches:
-        radius_a = max(
-            128.0 * np.finfo(np.float64).eps * (1.0 + abs(float(parameter_a))),
-            min(
-                policy.relative_probe,
-                0.25 * float(profile_a[1] - profile_a[0]),
-            ),
-        )
-        radius_b = max(
-            128.0 * np.finfo(np.float64).eps * (1.0 + abs(float(parameter_b))),
-            min(
-                policy.relative_probe,
-                0.25 * float(profile_b[1] - profile_b[0]),
-            ),
-        )
-        resolution_margin = policy.relative_resolution * max(
-            1.0, abs(theta_upper), abs(phase)
-        )
-        initial = [
-            (
-                theta_lower + (theta_upper - theta_lower) * index / 4.0,
-                theta_lower + (theta_upper - theta_lower) * (index + 1) / 4.0,
-            )
-            for index in range(4)
-        ]
-        pending = list(initial)
-        chart_data: list[
-            tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-        ] = []
-        while pending:
-            lower_angle, upper_angle = pending.pop()
-            # The second angle follows the chart angle with unit slope, so a
-            # Krawczyk image wider than the chart by O(width * profile radius)
-            # fits a margin proportional to the chart, as in an angular branch;
-            # a fixed resolution margin would force charts of that order.
-            angle_margin = max(0.25 * (upper_angle - lower_angle), resolution_margin)
-            start = np.asarray(
-                (
-                    lower_angle,
-                    float(parameter_a),
-                    lower_angle + phase,
-                    float(parameter_b),
-                ),
-                dtype=np.float64,
-            )
-            end = np.asarray(
-                (
-                    upper_angle,
-                    float(parameter_a),
-                    upper_angle + phase,
-                    float(parameter_b),
-                ),
-                dtype=np.float64,
-            )
-            lower = np.asarray(
-                (
-                    lower_angle,
-                    float(parameter_a) - radius_a,
-                    lower_angle + phase - angle_margin,
-                    float(parameter_b) - radius_b,
-                ),
-                dtype=np.float64,
-            )
-            upper = np.asarray(
-                (
-                    upper_angle,
-                    float(parameter_a) + radius_a,
-                    upper_angle + phase + angle_margin,
-                    float(parameter_b) + radius_b,
-                ),
-                dtype=np.float64,
-            )
-            witness = krawczyk(
-                prepared,
-                lower[None],
-                upper[None],
-                parameter_axis=0,
-            )
-            if bool(witness.certified[0]):
-                chart_data.append((lower_angle, upper_angle, start, end, lower, upper))
-                continue
-            middle = lower_angle + 0.5 * (upper_angle - lower_angle)
-            if not lower_angle < middle < upper_angle:
-                return _unresolved_surface(first, second, "resolution")
-            pending.append((lower_angle, middle))
-            pending.append((middle, upper_angle))
-        chart_data.sort(key=lambda item: item[0])
-        nodes = [theta_lower] + [segment[1] for segment in chart_data[:-1]]
-        nodes.append(theta_lower)
-        node_lower: list[np.ndarray] = []
-        node_upper: list[np.ndarray] = []
-        for node_index, node in enumerate(nodes):
-            reference_angle = theta_lower if node_index == len(nodes) - 1 else node
-            reference = np.asarray(
-                (
-                    reference_angle,
-                    float(parameter_a),
-                    reference_angle + phase,
-                    float(parameter_b),
-                ),
-                dtype=np.float64,
-            )
-            box = _surface_branch_node_box(pair, reference, 0, reference_angle, policy)
-            if box is None:
-                return _unresolved_surface(first, second, "resolution")
-            node_lower.append(box[0])
-            node_upper.append(box[1])
-        node_shifts = np.zeros((len(nodes), 2, 4), dtype=np.int32)
-        node_shifts[-1, 0, 0] = 1
-        node_shifts[-1, 0, 2] = 1
-        try:
-            curves.append(
-                IntersectionCurve(
-                    first,
-                    second,
-                    chart_axes=np.zeros((len(chart_data),), dtype=np.int32),
-                    chart_start=np.stack([item[2] for item in chart_data]),
-                    chart_end=np.stack([item[3] for item in chart_data]),
-                    chart_lower=np.stack([item[4] for item in chart_data]),
-                    chart_upper=np.stack([item[5] for item in chart_data]),
-                    node_axes=np.zeros((len(nodes),), dtype=np.int32),
-                    node_values=np.asarray(nodes, dtype=np.float64),
-                    node_lower=np.stack(node_lower),
-                    node_upper=np.stack(node_upper),
-                    node_period_shifts=node_shifts,
-                    closed=True,
-                    start_kind="closed",
-                    end_kind="closed",
-                )
-            )
-        except (ValueError, np.linalg.LinAlgError):
-            return _unresolved_surface(first, second, "continuation")
-    return SurfaceIntersectionResult(curves=curves)
-
-
-def _ruled_plane_cap_section(
-    first: SurfaceRegion,
-    second: SurfaceRegion,
-    policy: ParametricIntersectionPolicy,
-    /,
-) -> SurfaceIntersectionResult | None:
-    from ...discretization._exact_algebraic_geometry import rational_coefficient
-    from ._patches import (
-        ConicRootLinePCurve,
-        PlanePatch,
-        RuledSurface,
-        SurfaceMappedCurve,
-    )
-
-    if isinstance(first.patch, RuledSurface) and isinstance(second.patch, PlanePatch):
-        ruled_region, plane_region = first, second
-        ruled_first = True
-    elif isinstance(first.patch, PlanePatch) and isinstance(second.patch, RuledSurface):
-        ruled_region, plane_region = second, first
-        ruled_first = False
-    else:
-        return None
-    ruled_patch, plane_patch = ruled_region.patch, plane_region.patch
-    if not isinstance(ruled_patch, RuledSurface) or not isinstance(
-        plane_patch, PlanePatch
-    ):
-        return None
-    ruled, plane = ruled_patch, plane_patch
-    first_rail, second_rail = ruled.first, ruled.second
-    if not isinstance(first_rail, SurfaceMappedCurve) or not isinstance(
-        second_rail, SurfaceMappedCurve
-    ):
-        return None
-    rail_first, rail_second = first_rail, second_rail
-    normal = rational_cross(
-        rational_vector(np.asarray(plane.first_axis)),
-        rational_vector(np.asarray(plane.second_axis)),
-    )
-    plane_origin = rational_vector(np.asarray(plane.origin))
-
-    def dot(left: Sequence[ExactScalar], right: Sequence[ExactScalar], /) -> ExactScalar:
-        return sum((a * b for a, b in zip(left, right, strict=True)), Fraction(0))
-
-    source_data = []
-    for rail in (rail_first, rail_second):
-        source, patch = rail.pcurve, rail.surface
-        if not isinstance(patch, CylinderPatch) or not isinstance(
-            source, ConicRootLinePCurve
-        ):
-            return None
-        if (
-            dot(normal, patch.first_axis_exact) != 0
-            or dot(normal, patch.second_axis_exact) != 0
-        ):
-            return None
-        speed = tuple(source.height_direction_exact * value for value in patch.axis_exact)
-        origin = tuple(
-            patch.origin_exact[axis]
-            + source.height_origin_exact * patch.axis_exact[axis]
-            - plane_origin[axis]
-            for axis in range(3)
-        )
-        source_data.append((dot(normal, origin), dot(normal, speed)))
-    if source_data[0][1] == 0 or source_data[0][1] != source_data[1][1]:
-        return None
-    try:
-        source_parameter = rational_coefficient(
-            -source_data[0][0] / source_data[0][1],
-            role="ruled cap plane source parameter",
-        )
-        second_parameter = rational_coefficient(
-            -source_data[1][0] / source_data[1][1],
-            role="ruled cap plane source parameter",
-        )
-    except (TypeError, ValueError, ZeroDivisionError):
-        return None
-    if source_parameter != second_parameter:
-        return None
-    ruled_box = np.asarray(ruled_region.parameter_box, dtype=np.float64)
-    source_lower = Fraction.from_float(float(ruled_box[0, 0]))
-    source_upper = Fraction.from_float(float(ruled_box[1, 0]))
-    if not source_lower <= source_parameter <= source_upper:
-        return SurfaceIntersectionResult()
-    first_v, last_v = float(ruled_box[0, 1]), float(ruled_box[1, 1])
-    if not first_v < last_v:
-        return None
-
-    axes = np.column_stack(
-        (
-            np.asarray(plane.first_axis, dtype=np.float64),
-            np.asarray(plane.second_axis, dtype=np.float64),
-        )
-    )
-    gram = binary64_matmul(axes.T, axes)
-    try:
-        inverse_gram = np.linalg.inv(gram)
-    except np.linalg.LinAlgError:
-        return None
-    origin = np.asarray(plane.origin, dtype=np.float64)
-    fixed = float(source_parameter)
-    pair = SurfacePairSystem(first.patch, second.patch)
-    from ._intersection_curve import (
-        _exact_ruled_plane_pair_prepared,
-        _PreparedPair,
-    )
-
-    prepared = _exact_ruled_plane_pair_prepared(first.patch, second.patch)
-    if prepared is None:
-        prepared = _PreparedPair(pair)
-    chart_axis = 1 if ruled_first else 3
-
-    def chart_parameters(v: float, /) -> np.ndarray:
-        point = np.asarray(
-            ruled.evaluate(jnp.asarray((fixed, v), dtype=jnp.float64)),
-            dtype=np.float64,
-        )
-        uv = binary64_matmul(binary64_matmul(inverse_gram, axes.T), point - origin)
-        return (
-            np.asarray((fixed, v, *uv), dtype=np.float64)
-            if ruled_first
-            else np.asarray((*uv, fixed, v), dtype=np.float64)
-        )
-
-    pending = [(first_v, last_v)]
-    charts: list[tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-    fixed_radius = max(
-        policy.relative_resolution * max(1.0, abs(fixed)),
-        128.0 * np.finfo(np.float64).eps * max(1.0, abs(fixed)),
-    )
-    fixed_box_lower = fixed - fixed_radius
-    fixed_box_upper = fixed + fixed_radius
-    while pending:
-        start_v, end_v = pending.pop()
-        start = chart_parameters(start_v)
-        end = chart_parameters(end_v)
-        uv_start = start[2:] if ruled_first else start[:2]
-        uv_end = end[2:] if ruled_first else end[:2]
-        scale = max(1.0, float(np.max(np.abs(uv_start))), float(np.max(np.abs(uv_end))))
-        padding = max(
-            policy.relative_resolution * scale,
-            128.0 * np.finfo(np.float64).eps * scale,
-        )
-        uv_lower = np.minimum(uv_start, uv_end) - padding
-        uv_upper = np.maximum(uv_start, uv_end) + padding
-        if ruled_first:
-            lower = np.asarray((fixed_box_lower, start_v, *uv_lower), dtype=np.float64)
-            upper = np.asarray((fixed_box_upper, end_v, *uv_upper), dtype=np.float64)
-        else:
-            lower = np.asarray((*uv_lower, fixed_box_lower, start_v), dtype=np.float64)
-            upper = np.asarray((*uv_upper, fixed_box_upper, end_v), dtype=np.float64)
-        witness = krawczyk(
-            prepared,
-            lower[None],
-            upper[None],
-            parameter_axis=chart_axis,
-        )
-        if bool(witness.certified[0]):
-            charts.append((start_v, end_v, start, end, lower, upper))
-            continue
-        middle = start_v + 0.5 * (end_v - start_v)
-        if not start_v < middle < end_v:
-            return _unresolved_surface(first, second, "resolution")
-        pending.append((middle, end_v))
-        pending.append((start_v, middle))
-    charts.sort(key=lambda chart: chart[0])
-    nodes = [first_v] + [chart[1] for chart in charts]
-    node_lower: list[np.ndarray] = []
-    node_upper: list[np.ndarray] = []
-    for value in nodes:
-        reference = chart_parameters(value)
-        box = _surface_branch_node_box(pair, reference, chart_axis, value, policy)
-        if box is None:
-            return _unresolved_surface(first, second, "resolution")
-        node_lower.append(box[0])
-        node_upper.append(box[1])
-    try:
-        curve = IntersectionCurve(
-            first,
-            second,
-            chart_axes=np.full((len(charts),), chart_axis, dtype=np.int32),
-            chart_start=np.stack([chart[2] for chart in charts]),
-            chart_end=np.stack([chart[3] for chart in charts]),
-            chart_lower=np.stack([chart[4] for chart in charts]),
-            chart_upper=np.stack([chart[5] for chart in charts]),
-            node_axes=np.full((len(nodes),), chart_axis, dtype=np.int32),
-            node_values=np.asarray(nodes, dtype=np.float64),
-            node_lower=np.stack(node_lower),
-            node_upper=np.stack(node_upper),
-            node_period_shifts=np.zeros((len(nodes), 2, 4), dtype=np.int32),
-            closed=False,
-            start_kind="boundary",
-            end_kind="boundary",
-        )
-    except (ValueError, np.linalg.LinAlgError):
-        return _unresolved_surface(first, second, "continuation")
-    return SurfaceIntersectionResult(curves=(curve,))
-
-
 def _placed_surface_result(
     result: SurfaceIntersectionResult,
     first: object,
@@ -10303,58 +5313,6 @@ def _placed_surface_result(
     )
 
 
-def _coaxial_radial_separation(first: object, second: object, /) -> bool:
-    """Separate exact cylinder/torus supports by disjoint coaxial radial ranges.
-
-    Cartesian boxes of concentric annuli overlap even when their surfaces
-    cannot meet. This uses whole-support radial bounds, so it remains valid
-    for every trim and does not infer separation from samples.
-    """
-    from ._patches import TorusPatch
-
-    supports = []
-    for patch in (first, second):
-        if isinstance(patch, CylinderPatch):
-            origin = patch.origin_exact
-            lower = upper = patch.radius_exact
-        elif isinstance(patch, TorusPatch):
-            origin = patch.center_exact
-            lower = max(Fraction(0), patch.major_radius_exact - patch.minor_radius_exact)
-            upper = patch.major_radius_exact + patch.minor_radius_exact
-        else:
-            return False
-        axis, radial, tangent = (
-            patch.axis_exact,
-            patch.first_axis_exact,
-            patch.second_axis_exact,
-        )
-        if not all(
-            isinstance(value, Fraction)
-            for value in (*origin, *axis, *radial, *tangent, lower, upper)
-        ):
-            return False
-        axis = cast(tuple[Fraction, ...], axis)
-        radial = cast(tuple[Fraction, ...], radial)
-        tangent = cast(tuple[Fraction, ...], tangent)
-        if (
-            rational_dot(axis, axis) != 1
-            or rational_dot(radial, radial) != 1
-            or rational_dot(tangent, tangent) != 1
-            or rational_dot(axis, radial) != 0
-            or rational_dot(axis, tangent) != 0
-            or rational_dot(radial, tangent) != 0
-        ):
-            return False
-        supports.append((origin, axis, lower, upper))
-    origin, axis, lower, upper = supports[0]
-    other_origin, other_axis, other_lower, other_upper = supports[1]
-    if any(rational_cross(axis, other_axis)) or any(
-        rational_cross(tuple(other_origin[i] - origin[i] for i in range(3)), axis)
-    ):
-        return False
-    return upper < other_lower or other_upper < lower
-
-
 def _is_continuation_refusal(result: SurfaceIntersectionResult, /) -> bool:
     return (
         not result.complete
@@ -10410,6 +5368,30 @@ def intersect_surface_regions(
         if native is not None:
             return native
         return _unresolved_surface(first, second, "continuation")
+    from ._intersection_cylinder_cylinder import (
+        _coaxial_radial_separation,
+        _orthogonal_cylinder_intersection,
+        _parallel_cylinder_separation,
+        _revolution_cylinder_intersection,
+        _sphere_sphere_contact,
+    )
+    from ._intersection_quadric_plane import (
+        _coincident_planes,
+        _horizontal_torus_plane_circles,
+        _parallel_plane_sphere_circle,
+        _plane_cylinder_angular_branch,
+        _plane_plane_intersection,
+        _plane_sphere_contact,
+    )
+    from ._intersection_revolution import (
+        _coaxial_revolution_line_intersection,
+        _revolution_plane_axial_sections,
+        _revolution_plane_conic_circles,
+        _revolution_plane_generator_lines,
+        _revolution_plane_line_circle,
+        _ruled_plane_cap_section,
+    )
+
     if _coaxial_radial_separation(first.patch, second.patch):
         return SurfaceIntersectionResult()
     if isinstance(first.patch, PlanePatch) and isinstance(second.patch, PlanePatch):
@@ -10525,9 +5507,128 @@ def intersect_surface_regions(
     return _unresolved_surface(first, second)
 
 
+_SUBMODULE_EXPORTS: dict[str, str] = {
+    "PlaneCylinderConicSection": "._intersection_quadric_plane",
+    "_PlaneCylinderAngularData": "._intersection_quadric_plane",
+    "_coincident_planes": "._intersection_quadric_plane",
+    "_horizontal_torus_plane_circles": "._intersection_quadric_plane",
+    "_parallel_plane_sphere_circle": "._intersection_quadric_plane",
+    "_plane_cylinder_angular_branch": "._intersection_quadric_plane",
+    "_plane_cylinder_harmonic_interval": "._intersection_quadric_plane",
+    "_plane_plane_intersection": "._intersection_quadric_plane",
+    "_plane_sphere_contact": "._intersection_quadric_plane",
+    "_prepare_plane_cylinder_angular_data": "._intersection_quadric_plane",
+    "exact_plane_cylinder_conic_section": "._intersection_quadric_plane",
+    "_coaxial_radial_separation": "._intersection_cylinder_cylinder",
+    "_cylinder_chart_point": "._intersection_cylinder_cylinder",
+    "_exact_contact_point": "._intersection_cylinder_cylinder",
+    "_exact_cylinder_axis": "._intersection_cylinder_cylinder",
+    "_orthogonal_cylinder_branch": "._intersection_cylinder_cylinder",
+    "_orthogonal_cylinder_family_intersection": "._intersection_cylinder_cylinder",
+    "_orthogonal_cylinder_intersection": "._intersection_cylinder_cylinder",
+    "_orthogonal_equal_cylinder_singular": "._intersection_cylinder_cylinder",
+    "_parallel_cylinder_separation": "._intersection_cylinder_cylinder",
+    "_region_periodic_angle": "._intersection_cylinder_cylinder",
+    "_revolution_cylinder_intersection": "._intersection_cylinder_cylinder",
+    "_sphere_sphere_contact": "._intersection_cylinder_cylinder",
+    "_swap_intersection_curve_order": "._intersection_cylinder_cylinder",
+    "_IsolineArc": "._intersection_revolution",
+    "_coaxial_revolution_line_intersection": "._intersection_revolution",
+    "_edge_tangency": "._intersection_revolution",
+    "_exact_harmonic_range": "._intersection_revolution",
+    "_generator_on_chart_edge": "._intersection_revolution",
+    "_isoline_rectangle_arcs": "._intersection_revolution",
+    "_revolution_plane_axial_sections": "._intersection_revolution",
+    "_revolution_plane_conic_circles": "._intersection_revolution",
+    "_revolution_plane_generator_lines": "._intersection_revolution",
+    "_revolution_plane_isoline": "._intersection_revolution",
+    "_revolution_plane_line_circle": "._intersection_revolution",
+    "_ruled_plane_cap_section": "._intersection_revolution",
+}
+
+
+def __getattr__(name: str) -> Any:
+    owner = _SUBMODULE_EXPORTS.get(name)
+    if owner is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(owner, __package__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_SUBMODULE_EXPORTS))
+
+
+if TYPE_CHECKING:
+    from ._intersection_cylinder_cylinder import (
+        _coaxial_radial_separation as _coaxial_radial_separation,
+        _cylinder_chart_point as _cylinder_chart_point,
+        _exact_contact_point as _exact_contact_point,
+        _exact_cylinder_axis as _exact_cylinder_axis,
+        _orthogonal_cylinder_branch as _orthogonal_cylinder_branch,
+        _orthogonal_cylinder_family_intersection as _orthogonal_cylinder_family_intersection,
+        _orthogonal_cylinder_intersection as _orthogonal_cylinder_intersection,
+        _orthogonal_equal_cylinder_singular as _orthogonal_equal_cylinder_singular,
+        _parallel_cylinder_separation as _parallel_cylinder_separation,
+        _region_periodic_angle as _region_periodic_angle,
+        _revolution_cylinder_intersection as _revolution_cylinder_intersection,
+        _sphere_sphere_contact as _sphere_sphere_contact,
+        _swap_intersection_curve_order as _swap_intersection_curve_order,
+    )
+    from ._intersection_quadric_plane import (
+        _coincident_planes as _coincident_planes,
+        _horizontal_torus_plane_circles as _horizontal_torus_plane_circles,
+        _parallel_plane_sphere_circle as _parallel_plane_sphere_circle,
+        _plane_cylinder_angular_branch as _plane_cylinder_angular_branch,
+        _plane_cylinder_harmonic_interval as _plane_cylinder_harmonic_interval,
+        _plane_plane_intersection as _plane_plane_intersection,
+        _plane_sphere_contact as _plane_sphere_contact,
+        _PlaneCylinderAngularData as _PlaneCylinderAngularData,
+        _prepare_plane_cylinder_angular_data as _prepare_plane_cylinder_angular_data,
+        exact_plane_cylinder_conic_section as exact_plane_cylinder_conic_section,
+        PlaneCylinderConicSection as PlaneCylinderConicSection,
+    )
+    from ._intersection_revolution import (
+        _coaxial_revolution_line_intersection as _coaxial_revolution_line_intersection,
+        _edge_tangency as _edge_tangency,
+        _exact_harmonic_range as _exact_harmonic_range,
+        _generator_on_chart_edge as _generator_on_chart_edge,
+        _isoline_rectangle_arcs as _isoline_rectangle_arcs,
+        _IsolineArc as _IsolineArc,
+        _revolution_plane_axial_sections as _revolution_plane_axial_sections,
+        _revolution_plane_conic_circles as _revolution_plane_conic_circles,
+        _revolution_plane_generator_lines as _revolution_plane_generator_lines,
+        _revolution_plane_isoline as _revolution_plane_isoline,
+        _revolution_plane_line_circle as _revolution_plane_line_circle,
+        _ruled_plane_cap_section as _ruled_plane_cap_section,
+    )
+
+
 __all__ = [
-    *__all__,
+    "BranchRootEndpoint",
+    "CoincidentParameterRegion",
+    "ConicParameterEndpoint",
+    "ConicRootLineEndpointWitness",
+    "CurveIntersectionResult",
+    "CurveRange",
+    "CurveSurfaceIntersectionRoot",
+    "IntersectionCurvePointRoot",
+    "NativePeriodEndpoint",
+    "ParametricIntersectionKind",
+    "ParametricIntersectionPoint",
+    "ParametricIntersectionPolicy",
     "PlaneCylinderConicSection",
+    "RootEndpoint",
+    "SurfaceIntersectionResult",
+    "TrimIntersectionRoot",
+    "TrimRootEndpoint",
+    "TripleSurfaceIntersectionRoot",
+    "UnresolvedParameterRegion",
+    "endpoint_root_payload",
     "exact_plane_cylinder_conic_section",
+    "intersect_curve_ranges",
+    "intersect_curve_region",
     "intersect_surface_regions",
+    "intersect_trim_curves",
 ]

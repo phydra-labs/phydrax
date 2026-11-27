@@ -24,7 +24,7 @@ centroids.
 from __future__ import annotations
 
 import math
-from typing import assert_never, Literal, TypeAlias
+from typing import assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
 import numpy as np
@@ -60,6 +60,7 @@ TriangulationProvider: TypeAlias = Literal["meshcore", "qhull"]
 _QHULL_OPTIONS = "Qbb Qc Qz Q12"
 
 
+@final
 class TriangulationEvidence(StrictModule, NonTrainableState):
     """Route, provider status and identity, and counts of a triangulation.
 
@@ -280,6 +281,7 @@ def _qhull_delaunay(points: np.ndarray, /) -> tuple[np.ndarray, np.ndarray, int,
 # ------------------------------------------------------------------ triangulations
 
 
+@final
 class DelaunayTriangulation(StrictModule, NonTrainableState):
     """Delaunay triangulation (2D) or tetrahedralization (3D).
 
@@ -355,6 +357,7 @@ class DelaunayTriangulation(StrictModule, NonTrainableState):
         return self.points.shape[1]
 
 
+@final
 class ConstrainedDelaunayTriangulation(StrictModule, NonTrainableState):
     """Constrained Delaunay mesh and per-vertex source-edge ancestry."""
 
@@ -525,6 +528,7 @@ def _restorations(
     return restore
 
 
+@final
 class SimplexQualityEvidence(StrictModule, NonTrainableState):
     """Threshold and counts of a quality-screened simplicial subcomplex."""
 
@@ -537,6 +541,7 @@ class SimplexQualityEvidence(StrictModule, NonTrainableState):
     minimum_retained_quality: float = eqx.field(static=True)
 
 
+@final
 class SimplexQualitySubcomplex(StrictModule, NonTrainableState):
     """Quality-screened subcomplex of a simplicial triangulation.
 
@@ -617,6 +622,7 @@ class SimplexQualitySubcomplex(StrictModule, NonTrainableState):
 # ------------------------------------------------------------------ diagrams
 
 
+@final
 class DiagramCells(StrictModule, NonTrainableState):
     """Convex cells as polygon/polyhedron CSR with measures and centroids.
 
@@ -998,6 +1004,7 @@ def _domain(
     return lower, upper, normals, offsets
 
 
+@final
 class VoronoiDiagram(StrictModule, NonTrainableState):
     """Bounded Voronoi cells clipped to a box and optional convex domain.
 
@@ -1065,6 +1072,7 @@ class VoronoiDiagram(StrictModule, NonTrainableState):
         )
 
 
+@final
 class PowerDiagram(StrictModule, NonTrainableState):
     """Bounded power (Laguerre) cells of weighted generators.
 

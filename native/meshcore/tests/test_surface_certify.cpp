@@ -114,8 +114,8 @@ double envelope_roundoff(const Point& a, const Point& b, const Point& c) {
 
 // The free radius must bound the exact one for binary64 needles, whose
 // floating cross product loses relative accuracy of about eps / theta. The
-// first rows are the Windows audit's escapes (C8); the random needles and caps
-// repeat its probe.
+// first rows are adversarial needle witnesses; the random needles and caps
+// repeat that probe.
 void certified_free_radius_is_exact() {
   using phx::mc::remesh::certified_free_radius;
   const std::array<std::array<Point, 3>, 5> escapes{{

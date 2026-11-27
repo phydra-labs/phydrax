@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from math import comb, factorial
-from typing import final, Literal, TypeAlias
+from typing import final, Literal
 
 import equinox as eqx
 import numpy as np
@@ -59,17 +59,15 @@ from ._hex_cut_generation import (
     _require_global_embedding,
     _require_tetrahedral_global_embedding,
     _tetrahedral_mesh_incidence,
+    ExactPoint3,
     GlobalEmbeddingCertificate,
+    Point3,
 )
 from ._hex_generation import (
     _compose_restricted_dual_chart,
     _trilinear_chart,
     extract_volume_hexes,
 )
-
-
-Point3: TypeAlias = tuple[Fraction, Fraction, Fraction]
-ExactPoint3: TypeAlias = tuple[ExactScalar, ExactScalar, ExactScalar]
 
 
 def _fraction_point3(values: Sequence[float], /) -> Point3:

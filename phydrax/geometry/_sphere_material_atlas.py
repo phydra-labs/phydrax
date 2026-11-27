@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Literal, TYPE_CHECKING
+from typing import final, Literal, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -24,6 +24,7 @@ from ..geometry._source_identity import source_entity_id
 from ..linalg._exact import determinant_exact, solve_exact
 from ..typing import checked
 from ._global_embedding import GlobalEmbeddingCertificate
+from ._rational import rational_dot as _dot, rational_signed_area2
 from ._volume_material_map import require_polyhedral_carrier_geometry
 from .implicit._analytic_profile import AnalyticImplicitProfile
 
@@ -51,6 +52,7 @@ class SphereProjectiveTriangleBounds:
     jacobian_upper: Fraction
 
 
+@final
 class SphereProjectiveReferenceMap(StrictModule, NonTrainableState):
     """Exact projective action between two radial sphere reference cells."""
 
@@ -175,10 +177,6 @@ class SphereProjectiveReferenceMap(StrictModule, NonTrainableState):
             )
         values = tuple(self.orientation_ratio / (value**3) for value in (lower, upper))
         return SphereProjectiveTriangleBounds(lower, upper, min(values), max(values))
-
-
-def _dot(first: _Ray, second: _Ray, /) -> Fraction:
-    return sum((a * b for a, b in zip(first, second, strict=True)), Fraction(0))
 
 
 def _sqrt_fraction_bounds(value: Fraction, /) -> tuple[Fraction, Fraction]:
@@ -392,6 +390,7 @@ def _query_cone_tree(
     )
 
 
+@final
 class _SphereMaterialFidelityBinding(StrictModule, NonTrainableState):
     mesh_id: str = eqx.field(static=True)
     topology_id: str = eqx.field(static=True)
@@ -445,6 +444,7 @@ class _SphereMaterialFidelityBinding(StrictModule, NonTrainableState):
             )
 
 
+@final
 class SphereMaterialFidelityCertificate(StrictModule, NonTrainableState):
     """Exact radial distance bounds between a P1 atlas and an analytic sphere."""
 
@@ -510,6 +510,7 @@ class SphereMaterialFidelityCertificate(StrictModule, NonTrainableState):
         source.validate_source_integrity()
 
 
+@final
 class SphereMaterialCellAtlas(StrictModule, NonTrainableState):
     """Exact radial projective atlas for an embedded affine triangulation of a sphere."""
 
@@ -862,16 +863,7 @@ def _clip_polygon(
 
 
 def _signed_area2(points: tuple[_Point, ...], /) -> Fraction:
-    return (
-        sum(
-            (
-                first[0] * second[1] - second[0] * first[1]
-                for first, second in zip(points, (*points[1:], points[0]), strict=True)
-            ),
-            Fraction(0),
-        )
-        / 2
-    )
+    return rational_signed_area2(points) / 2
 
 
 def sphere_chart_overlap_pieces(

@@ -151,9 +151,8 @@ def _mapped_corner_minimum_angle(mesh: CellMesh, geometry: CellGeometrySpec, /) 
             derivative_rows = np.broadcast_to(
                 np.asarray(gradients), (block.cell_count, *np.asarray(gradients).shape)
             )
-        jacobians = np.einsum(
-            "cvjd,cjk->cvkd", derivative_rows, control_values[np.asarray(route)]
-        )
+        cell_controls = control_values[np.asarray(route)]
+        jacobians = cell_controls.swapaxes(-1, -2)[:, None, :, :] @ derivative_rows
         for corner, vertex in enumerate(vertices):
             neighbors = [
                 second if first == corner else first
@@ -163,7 +162,7 @@ def _mapped_corner_minimum_angle(mesh: CellMesh, geometry: CellGeometrySpec, /) 
             if len(neighbors) != 2:
                 raise ValueError("Surface corner quality requires two incident edges.")
             directions = vertices[neighbors] - vertex
-            tangents = np.einsum("ckd,ed->cek", jacobians[:, corner], directions)
+            tangents = directions @ jacobians[:, corner].swapaxes(-1, -2)
             lengths = np.linalg.norm(tangents, axis=-1)
             if not np.all(np.isfinite(lengths)) or np.any(lengths <= 0.0):
                 raise ValueError(

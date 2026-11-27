@@ -953,7 +953,7 @@ void test_parallel_worker_invariance() {
   }
 }
 
-void test_audit_regressions() {
+void test_edge_case_regressions() {
   ModelBuilder mb;
   const int32_t bsp_unit = mb.add_bicubic_bspline_surface(
       0.0, 1.0, 0.0, 1.0, [](double u, double v) -> std::array<double, 3> { return {u, 0.0, v}; });
@@ -986,7 +986,7 @@ void test_audit_regressions() {
   CadGeometry geom;
   PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
 
-  // H15: Disjoint guide vs B-spline knot domain returns kInvalidInput cleanly (no std::clamp UB).
+  // Disjoint guide vs B-spline knot domain returns kInvalidInput cleanly (no std::clamp UB).
   {
     BlendGuide guide;
     guide.edge_node = edge_x;
@@ -1003,7 +1003,7 @@ void test_audit_regressions() {
     PHX_CHECK(res.status == BlendStatus::kInvalidInput);
   }
 
-  // H17: Cubic Hermite RadiusLaw positive at endpoints {0, 1} but dipping <= 0 in interior rejected.
+  // Cubic Hermite RadiusLaw positive at endpoints {0, 1} but dipping <= 0 in interior rejected.
   {
     BlendGuide guide;
     guide.edge_node = edge_x;
@@ -1236,6 +1236,6 @@ int main() {
   test_chamfers_on_cylinder_plane_edge();
   test_curvature_limit_refusal();
   test_parallel_worker_invariance();
-  test_audit_regressions();
+  test_edge_case_regressions();
   return phx::mc::test::finish("test_cad_blend");
 }

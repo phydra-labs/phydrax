@@ -1474,7 +1474,7 @@ def _open_wall_bindings(
     wall_ids = np.asarray(charts.mesh.vertex_global_ids, dtype=np.int64)
     wall_row_of_id = {int(value): row for row, value in enumerate(wall_ids.tolist())}
     wall_map = np.asarray(layers.wall_vertices, dtype=np.int64)
-    layer_count = int(np.asarray(layers.mesh.coordinates).shape[0])
+    layer_count = np.asarray(layers.mesh.coordinates).shape[0]
     layer_sources = np.asarray(layers.vertex_source_vertex_ids, dtype=np.int64)
     chart_row_of_cell = {
         int(cell): row for row, cell in enumerate(np.asarray(charts.cell_global_ids))

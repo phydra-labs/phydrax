@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -2306,7 +2307,7 @@ struct StencilTally {
 
 // Moves witness-free facet vertices s to dyadic points of their face
 // group's rectangle (no source point), then collapses a witness-free
-// neighbour r of the same group into s: refused without a stencil, refused
+// neighbor r of the same group into s: refused without a stencil, refused
 // with a stencil whose combination misses s (one weight quantum moved
 // between two points) or whose exact support leaves r's carrier, and with
 // the exact stencil equal to apply_edit_batch in verdict and state.

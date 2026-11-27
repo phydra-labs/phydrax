@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, TypeAlias
+from typing import final, Literal, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -33,6 +33,7 @@ class SketchDimensionBinding:
     attribute: SketchDimensionAttribute
 
 
+@final
 class SketchDimensionSensitivity(StrictModule):
     """One fixed-topology implicit sensitivity of sketch variables to a dimension."""
 

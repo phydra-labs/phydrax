@@ -524,9 +524,11 @@ def test_native_sphere_polygon_matches_legacy_identity_and_replay() -> None:
     assert candidate.status == 0
     # Captured before the packed cutover from the original scalar implementation,
     # then with every triangle (and its root-edge row) cyclically rotated to
-    # start at its corner opposite the longest edge; all other arrays and the
-    # cyclic faces are bit-identical to the original capture. The sphere has no
-    # lattice-face tangency, so its tangency resolution record is empty.
+    # start at its corner opposite the longest edge and root/witness error bounds
+    # certified outward from the represented binary64 midpoint; all other arrays
+    # (vertices, faces, brackets, roots, topology) remain bit-identical to the
+    # original capture. The sphere has no lattice-face tangency, so its local
+    # resolution record is empty.
     arrays = dict(candidate.scaffold_arrays)
     assert arrays.pop("local_resolutions").shape == (0, 8)
     arrays.update(
@@ -547,7 +549,7 @@ def test_native_sphere_polygon_matches_legacy_identity_and_replay() -> None:
         digest.update(np.ascontiguousarray(array).tobytes())
     assert (
         digest.hexdigest()
-        == "d6f248998ad51b46bbe59c3951714015aa8cea1491be22e64fa53ef06114c529"
+        == "c2c5f9c283904bedbf667e3b50d1ac78b342c3062b2e5ee7d033baac533b8ce4"
     )
     scaffold = SimpleNamespace(**candidate.scaffold_arrays, domain=domain)
     surface = SimpleNamespace(

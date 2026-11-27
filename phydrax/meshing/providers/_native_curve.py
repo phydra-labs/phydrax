@@ -77,12 +77,13 @@ from ...typing import checked
 from .._certification_schedule import MeshCertificationSchedule
 from .._controls import FeatureKind
 from .._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
 )
 from .._organization import MeshLabel, MeshPatch
-from .._scope import MeshingEntityKind, MeshingScope
+from .._scope import MeshingEntityKind
 from .._trace import MeshingStageKind, MeshingStageReport, MeshingStageStatus
 from . import _native_sources as sources_owner
 from ._native_options import NativeMeshingOptions
@@ -256,6 +257,7 @@ def _curve_source_query(
     )
 
 
+@final
 class CurveCharts(StrictModule, NonTrainableState):
     """Selected source entities and their explicit parameter-chart rows."""
 
@@ -282,7 +284,7 @@ class CurveCharts(StrictModule, NonTrainableState):
         elif isinstance(curves, SegmentMesh):
             self.mapping = None
             self.segments = jnp.asarray(curves.segments, dtype=jnp.float64)
-            self.ambient_dimension = int(curves.vertices.shape[1])
+            self.ambient_dimension = curves.vertices.shape[1]
         else:
             raise TypeError("CurveCharts.curves must be BoundaryAtlas or SegmentMesh.")
         ids = np.asarray(curve_ids, dtype=np.int64)
@@ -2007,20 +2009,6 @@ def _source_vertex_index(
             else _source_vertex_numeric_id(source_vertex_ids_by_key, key)
         )
     return -1
-
-
-def _mesh_scope(
-    mesh: cell_mesh_owner.CellMesh, dimension: int, ids: np.ndarray, /
-) -> MeshingScope:
-    entity_set = mesh.entity_set(dimension)
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        entity_set.entity_set_id,
-        ids,
-    )
 
 
 def _organization(

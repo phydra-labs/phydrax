@@ -13,7 +13,9 @@
 #include <utility>
 #include <vector>
 
+#include "cad_bspline_eval.hpp"
 #include "cad_krawczyk.hpp"
+#include "cad_math.hpp"
 #include "directed_interval.hpp"
 #include "elementary.hpp"
 #include "floating_point_mode.hpp"
@@ -40,43 +42,6 @@ using remesh::point;
 using remesh::subtract;
 
 constexpr double kPi = 2.0 * elementary::constants::kHalfPi.high;
-
-inline double clean_zero(double x) noexcept { return x == 0.0 ? 0.0 : x; }
-
-inline double dot3(const double a[3], const double b[3]) noexcept {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-inline void cross3(const double a[3], const double b[3], double out[3]) noexcept {
-  out[0] = a[1] * b[2] - a[2] * b[1];
-  out[1] = a[2] * b[0] - a[0] * b[2];
-  out[2] = a[0] * b[1] - a[1] * b[0];
-}
-
-inline double norm3(const double v[3]) noexcept { return std::sqrt(dot3(v, v)); }
-
-inline double dist3(const double a[3], const double b[3]) noexcept {
-  const double dx = a[0] - b[0];
-  const double dy = a[1] - b[1];
-  const double dz = a[2] - b[2];
-  return std::sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-inline double dist3_upper(const double a[3], const double b[3]) noexcept {
-  if (a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) return 0.0;
-  const std::array<double, 3> pa = {a[0], a[1], a[2]};
-  const std::array<double, 3> pb = {b[0], b[1], b[2]};
-  return norm_upper(enclosed_difference(pa, pb));
-}
-
-inline bool solve_2x2(double a00, double a01, double a10, double a11, double b0, double b1,
-                      double& x0, double& x1) noexcept {
-  const double det = a00 * a11 - a01 * a10;
-  if (!(std::fabs(det) > 0.0) || !std::isfinite(det)) return false;
-  x0 = (a11 * b0 - a01 * b1) / det;
-  x1 = (a00 * b1 - a10 * b0) / det;
-  return std::isfinite(x0) && std::isfinite(x1);
-}
 
 inline bool solve_3x3(const double col0[3], const double col1[3], const double col2[3],
                       const double rhs[3], double sol[3]) noexcept {
@@ -199,7 +164,8 @@ int detect_pole_kind(const double* surf_jet) noexcept {
 // --------------------------------------------------- Closed-Form & General Projection
 
 bool closed_form_project(const CadGeometry& geom, int32_t surface_node, const double target[3],
-                         const SurfaceDomainInfo& dom, double uv_out[2], bool& is_pole) {
+                         const SurfaceDomainInfo& dom, double uv_out[2], bool& is_pole,
+                         EvaluationWorkspace& ws) {
   is_pole = false;
   const Node& node = geom.node(surface_node);
   if (node.closed == ClosedForm::kNone) return false;
@@ -250,7 +216,6 @@ bool closed_form_project(const CadGeometry& geom, int32_t surface_node, const do
       double cand[2][2] = {{u_pos, v_pos}, {u_neg, v_neg}};
       double best_d = std::numeric_limits<double>::infinity();
       int best_i = 0;
-      EvaluationWorkspace ws;
       for (int i = 0; i < 2; ++i) {
         if (dom.periods[0] > 0.0) {
           const double base = std::isfinite(dom.uv_lo[0]) ? dom.uv_lo[0] : 0.0;
@@ -309,7 +274,6 @@ bool closed_form_project(const CadGeometry& geom, int32_t surface_node, const do
       double cand[2][2] = {{u0, v0}, {u1, v1}};
       double best_d = std::numeric_limits<double>::infinity();
       int best_i = 0;
-      EvaluationWorkspace ws;
       for (int i = 0; i < 2; ++i) {
         for (int a = 0; a < 2; ++a) {
           if (dom.periods[a] > 0.0) {
@@ -497,7 +461,7 @@ bool general_project_point(const CadGeometry& geom, int32_t surface_node, const 
   // 1. Try closed-form analytic projection first when available.
   bool cf_pole = false;
   double cf_uv[2] = {0.0, 0.0};
-  if (closed_form_project(geom, surface_node, target, dom, cf_uv, cf_pole)) {
+  if (closed_form_project(geom, surface_node, target, dom, cf_uv, cf_pole, pt_ws)) {
     double res = 0.0;
     int pkind = 0;
     if (newton_project_point(geom, surface_node, target, dom, cf_uv, res, pkind, pt_ws)) {
@@ -738,31 +702,6 @@ void assign_pole_azimuths(const CadGeometry& geom, int32_t curve_node, int32_t s
 
 // --------------------------------------------------- Clamped B-Spline Fitting & Eval
 
-int find_knot_span(int degree, int ctrl_count, const double* knots, double t) noexcept {
-  if (t >= knots[ctrl_count]) return ctrl_count - 1;
-  if (t <= knots[degree]) return degree;
-  const double* it = std::upper_bound(knots + degree, knots + ctrl_count + 1, t);
-  const int span = static_cast<int>(it - knots) - 1;
-  return std::clamp(span, degree, ctrl_count - 1);
-}
-
-void bspline_basis(int degree, int span, const double* knots, double t, double* basis) noexcept {
-  double left[8]{}, right[8]{};
-  basis[0] = 1.0;
-  for (int j = 1; j <= degree; ++j) {
-    left[j] = t - knots[span + 1 - j];
-    right[j] = knots[span + j] - t;
-    double saved = 0.0;
-    for (int r = 0; r < j; ++r) {
-      const double denom = right[r + 1] + left[j - r];
-      const double temp = (denom > 0.0) ? (basis[r] / denom) : 0.0;
-      basis[r] = saved + right[r + 1] * temp;
-      saved = left[j - r] * temp;
-    }
-    basis[j] = saved;
-  }
-}
-
 // Global clamped B-spline interpolation (Piegl & Tiller A9.1 with knot averaging Eq. 9.8).
 // Solves banded collocation system with partial pivoting for 2D control points.
 bool fit_clamped_bspline_2d(int degree, const std::vector<double>& params,
@@ -802,9 +741,9 @@ bool fit_clamped_bspline_2d(int degree, const std::vector<double>& params,
 
   for (int i = 0; i < n; ++i) {
     const double t = params[static_cast<std::size_t>(i)];
-    const int span = find_knot_span(degree, n, knots_out.data(), t);
+    const int span = find_knot_span(knots_out.data(), degree, n, t);
     double basis[8]{};
-    bspline_basis(degree, span, knots_out.data(), t, basis);
+    bspline_basis(knots_out.data(), span, degree, t, basis);
     for (int j = 0; j <= degree; ++j) {
       const int col = span - degree + j;
       if (col >= i - kl && col <= i + ku) {
@@ -1008,6 +947,8 @@ bool extract_bezier_span_iv(int degree, const std::vector<double>& knots,
 }
 
 // Blossom restriction of a degree-d univariate interval Bernstein polynomial to [alpha, beta].
+// Uses exact identity shortcuts at s = 0, 1 and intersects each convex combination step with the
+// operand hull so outward rounding cannot leak outside the original control-point convex hull.
 void restrict_bernstein_iv(const Interval* in, int degree, double alpha, double beta,
                            Interval* out) noexcept {
   if (degree <= 0) {
@@ -1019,10 +960,24 @@ void restrict_bernstein_iv(const Interval* in, int degree, double alpha, double 
     for (int i = 0; i <= degree; ++i) work[i] = in[i];
     for (int step = 0; step < degree; ++step) {
       const double s = (step < degree - k) ? alpha : beta;
+      if (s == 0.0) {
+        continue;
+      }
+      if (s == 1.0) {
+        for (int i = 0; i < degree - step; ++i) work[i] = work[i + 1];
+        continue;
+      }
       const Interval w = point(s);
       const Interval om = subtract(point(1.0), w);
       for (int i = 0; i < degree - step; ++i) {
-        work[i] = add(multiply(om, work[i]), multiply(w, work[i + 1]));
+        const double hull_lo = std::min(work[i].lower, work[i + 1].lower);
+        const double hull_hi = std::max(work[i].upper, work[i + 1].upper);
+        Interval next = add(multiply(om, work[i]), multiply(w, work[i + 1]));
+        if (s > 0.0 && s < 1.0 && finite(next)) {
+          next.lower = std::max(next.lower, hull_lo);
+          next.upper = std::min(next.upper, hull_hi);
+        }
+        work[i] = next;
       }
     }
     out[k] = work[0];
@@ -1039,67 +994,25 @@ Interval bernstein_hull_iv(const Interval* coeffs, int degree, double alpha, dou
 
 Interval eval_bernstein_iv(const Interval* coeffs, int degree, const Interval& s) noexcept {
   if (degree <= 0) return coeffs[0];
+  if (s.lower == 0.0 && s.upper == 0.0) return coeffs[0];
+  if (s.lower == 1.0 && s.upper == 1.0) return coeffs[degree];
   Interval work[4];
   for (int i = 0; i <= degree; ++i) work[i] = coeffs[i];
+  const bool in_unit = (s.lower >= 0.0 && s.upper <= 1.0);
   const Interval om = subtract(point(1.0), s);
   for (int step = 0; step < degree; ++step) {
     for (int i = 0; i < degree - step; ++i) {
-      work[i] = add(multiply(om, work[i]), multiply(s, work[i + 1]));
+      const double hull_lo = std::min(work[i].lower, work[i + 1].lower);
+      const double hull_hi = std::max(work[i].upper, work[i + 1].upper);
+      Interval next = add(multiply(om, work[i]), multiply(s, work[i + 1]));
+      if (in_unit && finite(next)) {
+        next.lower = std::max(next.lower, hull_lo);
+        next.upper = std::min(next.upper, hull_hi);
+      }
+      work[i] = next;
     }
   }
   return work[0];
-}
-
-// Determines guaranteed C^k smoothness order (0, 1, or 2) of a CAD surface over [uv_lo, uv_hi].
-int surface_smoothness_order(const CadGeometry& geom, int32_t node_idx, const double uv_lo[2],
-                             const double uv_hi[2]) {
-  const Node& node = geom.node(node_idx);
-  switch (node.kind) {
-    case PHX_MC_CAD_NODE_TEMPLATE:
-      return 2;
-    case PHX_MC_CAD_NODE_AFFINE:
-      return surface_smoothness_order(geom, static_cast<int32_t>(node.integers[0]), uv_lo, uv_hi);
-    case PHX_MC_CAD_NODE_OFFSET_SURFACE: {
-      const int base =
-          surface_smoothness_order(geom, static_cast<int32_t>(node.integers[0]), uv_lo, uv_hi);
-      return std::max(0, base - 1);
-    }
-    case PHX_MC_CAD_NODE_BSPLINE_SURFACE: {
-      const int p = static_cast<int>(node.integers[0]);
-      const int q = static_cast<int>(node.integers[1]);
-      const int nu = static_cast<int>(node.integers[2]);
-      const int nv = static_cast<int>(node.integers[3]);
-      const double* uk = node.reals;
-      const double* vk = uk + nu + p + 1;
-      int order = 2;
-      if (uv_lo[0] < uk[p] || uv_hi[0] > uk[nu]) order = std::min(order, 1);
-      if (uv_lo[1] < vk[q] || uv_hi[1] > vk[nv]) order = std::min(order, 1);
-      auto check_knots = [&](const double* kvec, int deg, int cnt, double lo, double hi) {
-        int i = deg + 1;
-        while (i < cnt) {
-          const double val = kvec[i];
-          int j = i + 1;
-          while (j < cnt && kvec[j] == val) ++j;
-          const int mult = j - i;
-          if (val > lo && val < hi) {
-            order = std::min(order, std::max(0, deg - mult));
-          }
-          i = j;
-        }
-      };
-      check_knots(uk, p, nu, uv_lo[0], uv_hi[0]);
-      check_knots(vk, q, nv, uv_lo[1], uv_hi[1]);
-      return order;
-    }
-    case PHX_MC_CAD_NODE_TSPLINE_SURFACE:
-      return 2;
-    case PHX_MC_CAD_NODE_EXTRUSION:
-    case PHX_MC_CAD_NODE_RULED:
-    case PHX_MC_CAD_NODE_REVOLUTION:
-      return 1;
-    default:
-      return 0;
-  }
 }
 
 // Determines guaranteed C^k smoothness order (0, 1, or 2) of a CAD curve over [t_lo, t_hi].
@@ -1150,7 +1063,8 @@ int curve_smoothness_order(const CadGeometry& geom, int32_t node_idx, double t_l
       s_lo[fixed] = s_hi[fixed] = node.reals[0];
       s_lo[1 - fixed] = t_lo;
       s_hi[1 - fixed] = t_hi;
-      return surface_smoothness_order(geom, static_cast<int32_t>(node.integers[0]), s_lo, s_hi);
+      return surface_smoothness_order(geom, static_cast<int32_t>(node.integers[0]), s_lo, s_hi,
+                                      /*allow_swept_c1=*/true);
     }
     case PHX_MC_CAD_NODE_SURFACE_MAPPED: {
       const int32_t host_id = static_cast<int32_t>(node.integers[0]);
@@ -1164,7 +1078,8 @@ int curve_smoothness_order(const CadGeometry& geom, int32_t node_idx, double t_l
         if (eval_interval_jets_tight(geom, pcurve_id, &t_lo, &t_hi, 0, p_lo, p_hi, *iv_ws) &&
             std::isfinite(p_lo[0]) && std::isfinite(p_hi[0]) && std::isfinite(p_lo[1]) &&
             std::isfinite(p_hi[1])) {
-          return std::min(p_ord, surface_smoothness_order(geom, host_id, p_lo, p_hi));
+          return std::min(p_ord, surface_smoothness_order(geom, host_id, p_lo, p_hi,
+                                                          /*allow_swept_c1=*/true));
         }
       }
       return 0;
@@ -1301,8 +1216,9 @@ GapBound bound_span_subinterval(const CadGeometry& geom, int32_t curve_node, int
   const double uv_lo[2] = {uv_hull[0].lower, uv_hull[1].lower};
   const double uv_hi[2] = {uv_hull[0].upper, uv_hull[1].upper};
 
-  const int max_smooth = std::min(surface_smoothness_order(geom, surface_node, uv_lo, uv_hi),
-                                  curve_smoothness_order(geom, curve_node, a, b, &iv_ws));
+  const int max_smooth =
+      std::min(surface_smoothness_order(geom, surface_node, uv_lo, uv_hi, /*allow_swept_c1=*/true),
+               curve_smoothness_order(geom, curve_node, a, b, &iv_ws));
 
   // Evaluate C_3d and S over [a, b] and uv_hull at highest supported order <= max_smooth.
   double c_lo[9]{}, c_hi[9]{}, s_lo[18]{}, s_hi[18]{};
@@ -1422,12 +1338,6 @@ GapBound bound_span_subinterval(const CadGeometry& geom, int32_t curve_node, int
   return res;
 }
 
-struct SpanCertResult {
-  double max_upper = std::numeric_limits<double>::infinity();
-  double max_lower = 0.0;
-  bool valid = false;
-};
-
 // Recursively subdivides a single polynomial span [a0, b0] up to `max_depth` to tighten
 // the certified upper bound below `target_tol` (or tighten around a proven excess gap).
 SpanCertResult certify_single_span(const CadGeometry& geom, int32_t curve_node,
@@ -1481,89 +1391,185 @@ SpanCertResult certify_single_span(const CadGeometry& geom, int32_t curve_node,
   return out;
 }
 
-// Whole-domain parallel interval certification across all knot spans (also split at C_3d breaks).
-struct WholeDomainCert {
-  double max_upper = std::numeric_limits<double>::infinity();
-  double max_lower = 0.0;
-  bool valid = false;
-  std::vector<double> sub_a;
-  std::vector<double> sub_b;
-  std::vector<SpanCertResult> sub_res;
-};
-
-WholeDomainCert certify_pcurve_whole_domain(
-    const CadGeometry& geom, int32_t curve_node, int32_t surface_node, int degree,
-    const std::vector<double>& knots, const std::vector<double>& ctrl_uv,
-    const std::vector<double>& curve_breaks, const double* coeff_lo, const double* coeff_hi,
-    int64_t coeff_count, double target_tol, int32_t max_depth, uint32_t parallelism) {
-  WholeDomainCert result{};
-  const int ctrl_count = static_cast<int>(ctrl_uv.size() / 2);
-  if (ctrl_count <= degree) return result;
-
-  // Extract each non-empty knot span and subdivide at any C_3d breakpoints inside it.
-  std::vector<BezierSpan2D> spans;
-  std::vector<int> task_span_idx;
-  for (int s = degree; s < ctrl_count; ++s) {
-    const double a = knots[static_cast<std::size_t>(s)];
-    const double b = knots[static_cast<std::size_t>(s + 1)];
-    if (!(a < b)) continue;
-    BezierSpan2D bspan;
-    if (!extract_bezier_span_iv(degree, knots, ctrl_uv, s, bspan)) return result;
-    const int sid = static_cast<int>(spans.size());
-    spans.push_back(bspan);
-
-    std::vector<double> pts{a};
-    for (double brk : curve_breaks) {
-      if (brk > a && brk < b) pts.push_back(brk);
+// Bounds ||C_3d(t) - S(p_node(t))|| over [a, b] for any 1D->2D CadGeometry pcurve_node.
+GapBound bound_node_subinterval(const CadGeometry& geom, int32_t curve_node, int32_t pcurve_node,
+                                int32_t surface_node, double a, double b,
+                                IntervalEvaluationWorkspace& iv_ws) {
+  GapBound res{};
+  const int p_smooth = curve_smoothness_order(geom, pcurve_node, a, b, &iv_ws);
+  const int c_smooth = curve_smoothness_order(geom, curve_node, a, b, &iv_ws);
+  double p_lo[6]{}, p_hi[6]{};
+  int p_order = p_smooth;
+  bool p_ok = false;
+  while (p_order >= 0) {
+    if (eval_interval_jets_tight(geom, pcurve_node, &a, &b, p_order, p_lo, p_hi, iv_ws)) {
+      p_ok = true;
+      break;
     }
-    pts.push_back(b);
-    std::sort(pts.begin(), pts.end());
-    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
-    for (std::size_t k = 0; k + 1 < pts.size(); ++k) {
-      if (pts[k] < pts[k + 1]) {
-        task_span_idx.push_back(sid);
-        result.sub_a.push_back(pts[k]);
-        result.sub_b.push_back(pts[k + 1]);
+    --p_order;
+  }
+  if (!p_ok) return res;
+  const Interval uv_hull[2] = {{p_lo[0], p_hi[0]}, {p_lo[1], p_hi[1]}};
+  if (!finite(uv_hull[0]) || !finite(uv_hull[1])) return res;
+  const double uv_lo[2] = {uv_hull[0].lower, uv_hull[1].lower};
+  const double uv_hi[2] = {uv_hull[0].upper, uv_hull[1].upper};
+
+  const int s_smooth =
+      surface_smoothness_order(geom, surface_node, uv_lo, uv_hi, /*allow_swept_c1=*/true);
+  int box_order = std::min({p_order, c_smooth, s_smooth});
+  double c_lo[9]{}, c_hi[9]{}, s_lo[18]{}, s_hi[18]{};
+  bool box_ok = false;
+  while (box_order >= 0) {
+    if (eval_interval_jets_tight(geom, curve_node, &a, &b, box_order, c_lo, c_hi, iv_ws) &&
+        eval_interval_jets_tight(geom, surface_node, uv_lo, uv_hi, box_order, s_lo, s_hi, iv_ws)) {
+      box_ok = true;
+      break;
+    }
+    --box_order;
+  }
+  if (!box_ok) return res;
+
+  IntervalVector g_enc;
+  for (int c = 0; c < 3; ++c) {
+    g_enc[static_cast<std::size_t>(c)] =
+        subtract(Interval{c_lo[c], c_hi[c]}, Interval{s_lo[c], s_hi[c]});
+    if (!finite(g_enc[static_cast<std::size_t>(c)])) return res;
+  }
+
+  const double m = interval_midpoint({a, b});
+  const int mid_req = (box_order >= 2) ? 1 : 0;
+  double pm_lo[4]{}, pm_hi[4]{}, cm_lo[6]{}, cm_hi[6]{}, sm_lo[9]{}, sm_hi[9]{};
+  int mid_order = mid_req;
+  bool mid_ok = false;
+  while (mid_order >= 0) {
+    if (eval_interval_jets_tight(geom, pcurve_node, &m, &m, mid_order, pm_lo, pm_hi, iv_ws) &&
+        finite(Interval{pm_lo[0], pm_hi[0]}) && finite(Interval{pm_lo[1], pm_hi[1]}) &&
+        eval_interval_jets_tight(geom, curve_node, &m, &m, mid_order, cm_lo, cm_hi, iv_ws) &&
+        eval_interval_jets_tight(geom, surface_node, pm_lo, pm_hi, mid_order, sm_lo, sm_hi,
+                                 iv_ws)) {
+      mid_ok = true;
+      break;
+    }
+    --mid_order;
+  }
+
+  if (mid_ok) {
+    IntervalVector g_mid;
+    bool mid_fin = true;
+    for (int c = 0; c < 3; ++c) {
+      g_mid[static_cast<std::size_t>(c)] =
+          subtract(Interval{cm_lo[c], cm_hi[c]}, Interval{sm_lo[c], sm_hi[c]});
+      if (!finite(g_mid[static_cast<std::size_t>(c)])) mid_fin = false;
+    }
+    if (mid_fin) {
+      res.lower = norm_lower(g_mid);
+      const Interval dt = subtract(Interval{a, b}, point(m));
+      if (box_order >= 1) {
+        const Interval duv_hull[2] = {{p_lo[2], p_hi[2]}, {p_lo[3], p_hi[3]}};
+        if (finite(duv_hull[0]) && finite(duv_hull[1])) {
+          for (int c = 0; c < 3; ++c) {
+            const Interval cp{c_lo[3 + c], c_hi[3 + c]};
+            const Interval su{s_lo[3 + c], s_hi[3 + c]};
+            const Interval sv{s_lo[6 + c], s_hi[6 + c]};
+            const Interval gp =
+                subtract(cp, add(multiply(su, duv_hull[0]), multiply(sv, duv_hull[1])));
+            const Interval mvt = add(g_mid[static_cast<std::size_t>(c)], multiply(gp, dt));
+            Interval inter;
+            if (finite(mvt) && interval_intersect(g_enc[static_cast<std::size_t>(c)], mvt, inter)) {
+              g_enc[static_cast<std::size_t>(c)] = inter;
+            }
+          }
+          if (box_order >= 2 && mid_order >= 1) {
+            const Interval d2uv_hull[2] = {{p_lo[4], p_hi[4]}, {p_lo[5], p_hi[5]}};
+            const Interval dpm_u{pm_lo[2], pm_hi[2]};
+            const Interval dpm_v{pm_lo[3], pm_hi[3]};
+            if (finite(d2uv_hull[0]) && finite(d2uv_hull[1]) && finite(dpm_u) && finite(dpm_v)) {
+              const Interval half_dt2 = multiply(point(0.5), interval_sq(dt));
+              const Interval u1_sq = interval_sq(duv_hull[0]);
+              const Interval v1_sq = interval_sq(duv_hull[1]);
+              const Interval two_u1v1 = multiply(point(2.0), multiply(duv_hull[0], duv_hull[1]));
+              for (int c = 0; c < 3; ++c) {
+                const Interval gpm = subtract(
+                    Interval{cm_lo[3 + c], cm_hi[3 + c]},
+                    add(multiply(Interval{sm_lo[3 + c], sm_hi[3 + c]}, dpm_u),
+                        multiply(Interval{sm_lo[6 + c], sm_hi[6 + c]}, dpm_v)));
+                const Interval su{s_lo[3 + c], s_hi[3 + c]};
+                const Interval sv{s_lo[6 + c], s_hi[6 + c]};
+                const Interval suu{s_lo[9 + c], s_hi[9 + c]};
+                const Interval suv{s_lo[12 + c], s_hi[12 + c]};
+                const Interval svv{s_lo[15 + c], s_hi[15 + c]};
+                const Interval s_dd =
+                    add(add(add(multiply(suu, u1_sq), multiply(suv, two_u1v1)),
+                            multiply(svv, v1_sq)),
+                        add(multiply(su, d2uv_hull[0]), multiply(sv, d2uv_hull[1])));
+                const Interval gpp = subtract(Interval{c_lo[6 + c], c_hi[6 + c]}, s_dd);
+                const Interval t2_enc =
+                    add(add(g_mid[static_cast<std::size_t>(c)], multiply(gpm, dt)),
+                        multiply(gpp, half_dt2));
+                Interval inter;
+                if (finite(t2_enc) &&
+                    interval_intersect(g_enc[static_cast<std::size_t>(c)], t2_enc, inter)) {
+                  g_enc[static_cast<std::size_t>(c)] = inter;
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
-  if (task_span_idx.empty()) return result;
 
-  const std::size_t task_count = task_span_idx.size();
-  result.sub_res.resize(task_count);
-  const uint32_t workers = std::max<uint32_t>(1u, parallelism);
-  const std::size_t chunk_size = std::max<std::size_t>(1, task_count / (workers * 4u + 1u));
+  res.upper = norm_upper(g_enc);
+  res.valid = std::isfinite(res.upper);
+  return res;
+}
 
-  const int32_t status = parallel_for(
-      task_count, ParallelRequest{chunk_size, workers},
-      [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-        const GradualNearestScope mode;
-        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-        IntervalEvaluationWorkspace iv_ws;
-        bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
-        for (std::size_t i = begin; i < end; ++i) {
-          result.sub_res[i] = certify_single_span(
-              geom, curve_node, surface_node,
-              spans[static_cast<std::size_t>(task_span_idx[i])], result.sub_a[i], result.sub_b[i],
-              target_tol, max_depth, iv_ws);
-        }
-        return PHX_MC_OK;
-      });
-  if (status != PHX_MC_OK) return result;
+SpanCertResult certify_single_node_span(const CadGeometry& geom, int32_t curve_node,
+                                        int32_t pcurve_node, int32_t surface_node, double a0,
+                                        double b0, double target_tol, int32_t max_depth,
+                                        IntervalEvaluationWorkspace& iv_ws) {
+  struct SubItem {
+    double a;
+    double b;
+    int32_t depth;
+  };
+  std::vector<SubItem> stack;
+  stack.reserve(static_cast<std::size_t>(max_depth) * 2 + 4);
+  stack.push_back({a0, b0, 0});
 
-  result.max_upper = 0.0;
-  result.max_lower = 0.0;
-  result.valid = true;
-  for (std::size_t i = 0; i < task_count; ++i) {
-    if (!result.sub_res[i].valid) {
-      result.valid = false;
-      result.max_upper = std::numeric_limits<double>::infinity();
-      return result;
+  SpanCertResult out{};
+  out.max_upper = 0.0;
+  out.max_lower = 0.0;
+  out.valid = true;
+
+  while (!stack.empty()) {
+    const SubItem cur = stack.back();
+    stack.pop_back();
+    const GapBound gb =
+        bound_node_subinterval(geom, curve_node, pcurve_node, surface_node, cur.a, cur.b, iv_ws);
+    if (!gb.valid) {
+      out.valid = false;
+      out.max_upper = std::numeric_limits<double>::infinity();
+      return out;
     }
-    result.max_upper = std::max(result.max_upper, result.sub_res[i].max_upper);
-    result.max_lower = std::max(result.max_lower, result.sub_res[i].max_lower);
+    out.max_lower = std::max(out.max_lower, gb.lower);
+    const bool within_tol = (gb.upper <= target_tol);
+    const bool proven_exceeded_tight =
+        (gb.lower > target_tol) &&
+        (gb.upper <= std::max(gb.lower * 1.05, gb.lower + 1e-7));
+    if (within_tol || proven_exceeded_tight || cur.depth >= max_depth) {
+      out.max_upper = std::max(out.max_upper, gb.upper);
+      continue;
+    }
+    const double mid = interval_midpoint({cur.a, cur.b});
+    if (!(mid > cur.a && mid < cur.b)) {
+      out.max_upper = std::max(out.max_upper, gb.upper);
+      continue;
+    }
+    stack.push_back({mid, cur.b, cur.depth + 1});
+    stack.push_back({cur.a, mid, cur.depth + 1});
   }
-  return result;
+  return out;
 }
 
 // =================================================== Editable B-Rep Topology Healing
@@ -2079,9 +2085,8 @@ void compute_vertex_displacements(const EditableBrep& brep, HealingReport& repor
 // Fail-closed: returns +inf whenever either edge is curved (curve_node >= 0) and no CAD graph
 // is bound (never certifies curved edges from endpoint distances alone).
 double certified_edge_hausdorff_gap(const EditableBrep& brep, const CadGeometry* cad_geom,
-                                    const double* coeff_lo, const double* coeff_hi,
-                                    int64_t coeff_count, int32_t ea_id, int32_t eb_id,
-                                    bool reversed, double stop_tol = 0.0) {
+                                    IntervalEvaluationWorkspace& iv_ws, int32_t ea_id,
+                                    int32_t eb_id, bool reversed, double stop_tol = 0.0) {
   const WorkEdge& ea = brep.edges[static_cast<std::size_t>(ea_id)];
   const WorkEdge& eb = brep.edges[static_cast<std::size_t>(eb_id)];
   const double* a0 = ea.orig_p0;
@@ -2108,9 +2113,6 @@ double certified_edge_hausdorff_gap(const EditableBrep& brep, const CadGeometry*
                     cad_geom->node(eb.curve_node).outputs != 3))) {
     return std::numeric_limits<double>::infinity();
   }
-
-  IntervalEvaluationWorkspace iv_ws;
-  bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
 
   const Interval dt_a = subtract(point(ea.t1), point(ea.t0));
   const Interval dt_b = subtract(point(eb.t1), point(eb.t0));
@@ -2457,22 +2459,8 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
 
       // Optional CAD geometry binding for curved edge Hausdorff certification.
       CadGeometry cad_geom;
-      const CadGeometry* cad_ptr = nullptr;
-      std::vector<int64_t> dummy_zero{0};
-      if (brep.cad_nodes.node_count() > 0) {
-        phx_mc_cad_model m{};
-        m.node_count = brep.cad_nodes.node_count();
-        m.node_kinds = brep.cad_nodes.node_kinds.data();
-        m.node_integer_offsets = brep.cad_nodes.node_integer_offsets.data();
-        m.node_integers =
-            brep.cad_nodes.node_integers.empty() ? nullptr : brep.cad_nodes.node_integers.data();
-        m.node_real_offsets = brep.cad_nodes.node_real_offsets.data();
-        m.node_reals =
-            brep.cad_nodes.node_reals.empty() ? nullptr : brep.cad_nodes.node_reals.data();
-        m.loop_use_offsets = dummy_zero.data();
-        m.region_surface_offsets = dummy_zero.data();
-        if (cad_geom.bind(m) == PHX_MC_OK) cad_ptr = &cad_geom;
-      }
+      const CadGeometry* cad_ptr =
+          bind_cad_geometry(brep.cad_nodes, cad_geom) ? &cad_geom : nullptr;
 
       struct EdgeCand {
         double gap = std::numeric_limits<double>::infinity();
@@ -2486,20 +2474,22 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
       const std::size_t n_pairs = raw_pairs.size();
       const uint32_t uworkers = static_cast<uint32_t>(workers);
       const std::size_t chunk_size = std::max<std::size_t>(1, n_pairs / (uworkers * 4u + 1u));
+      const double* clo =
+          brep.cad_nodes.node_reals.empty() ? nullptr : brep.cad_nodes.node_reals.data();
+      const int64_t ccnt = static_cast<int64_t>(brep.cad_nodes.node_reals.size());
 
       const int32_t pf_rc = parallel_for(
           n_pairs, ParallelRequest{chunk_size, uworkers},
           [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
             const GradualNearestScope mode;
             if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+            IntervalEvaluationWorkspace iv_ws;
+            bind_interval_workspace(iv_ws, clo, clo, ccnt);
             for (std::size_t i = begin; i < end; ++i) {
               const int32_t ea_id = open_edges[static_cast<std::size_t>(raw_pairs[i].a)];
               const int32_t eb_id = open_edges[static_cast<std::size_t>(raw_pairs[i].b)];
               const WorkEdge& ea = brep.edges[static_cast<std::size_t>(ea_id)];
               const WorkEdge& eb = brep.edges[static_cast<std::size_t>(eb_id)];
-              const double* clo =
-                  brep.cad_nodes.node_reals.empty() ? nullptr : brep.cad_nodes.node_reals.data();
-              const int64_t ccnt = static_cast<int64_t>(brep.cad_nodes.node_reals.size());
 
               bool matched = false;
               bool rev = false;
@@ -2507,10 +2497,10 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
               if (ea.v0 == ea.v1 && eb.v0 == eb.v1 && ea.v0 == eb.v0) {
                 // Non-degenerate closed curves sharing seam vertex: test both orientations.
                 matched = true;
-                const double g_fwd = certified_edge_hausdorff_gap(
-                    brep, cad_ptr, clo, clo, ccnt, ea_id, eb_id, false, tol);
-                const double g_rev = certified_edge_hausdorff_gap(
-                    brep, cad_ptr, clo, clo, ccnt, ea_id, eb_id, true, tol);
+                const double g_fwd =
+                    certified_edge_hausdorff_gap(brep, cad_ptr, iv_ws, ea_id, eb_id, false, tol);
+                const double g_rev =
+                    certified_edge_hausdorff_gap(brep, cad_ptr, iv_ws, ea_id, eb_id, true, tol);
                 if (g_rev < g_fwd) {
                   rev = true;
                   h_gap = g_rev;
@@ -2521,13 +2511,13 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
               } else if (ea.v0 == eb.v0 && ea.v1 == eb.v1) {
                 matched = true;
                 rev = false;
-                h_gap = certified_edge_hausdorff_gap(
-                    brep, cad_ptr, clo, clo, ccnt, ea_id, eb_id, false, tol);
+                h_gap =
+                    certified_edge_hausdorff_gap(brep, cad_ptr, iv_ws, ea_id, eb_id, false, tol);
               } else if (ea.v0 == eb.v1 && ea.v1 == eb.v0) {
                 matched = true;
                 rev = true;
-                h_gap = certified_edge_hausdorff_gap(
-                    brep, cad_ptr, clo, clo, ccnt, ea_id, eb_id, true, tol);
+                h_gap =
+                    certified_edge_hausdorff_gap(brep, cad_ptr, iv_ws, ea_id, eb_id, true, tol);
               }
               if (!matched) continue;
               if (h_gap <= tol) {
@@ -2581,9 +2571,161 @@ int32_t run_stitch_gapped_topology(EditableBrep& brep, const HealingOptions& opt
 
 // --------------------------------------------------- Pass 2: Micro-Edge Collapse
 
+// Maintained local vertex->edge and edge->face incidence index avoiding O(E^2 F) scans.
+struct EditableBrepIncidence {
+  std::vector<std::vector<int32_t>> vert_edges;
+  std::vector<std::vector<int32_t>> edge_faces;
+  std::vector<int32_t> edge_use_count;
+
+  static void add_unique(std::vector<int32_t>& vec, int32_t val) {
+    if (std::find(vec.begin(), vec.end(), val) == vec.end()) vec.push_back(val);
+  }
+  static void erase_val(std::vector<int32_t>& vec, int32_t val) {
+    vec.erase(std::remove(vec.begin(), vec.end(), val), vec.end());
+  }
+
+  void build(const EditableBrep& brep) {
+    vert_edges.assign(brep.verts.size(), {});
+    edge_faces.assign(brep.edges.size(), {});
+    edge_use_count.assign(brep.edges.size(), 0);
+    for (std::size_t ei = 0; ei < brep.edges.size(); ++ei) {
+      const WorkEdge& we = brep.edges[ei];
+      if (!we.alive) continue;
+      if (we.v0 >= 0 && static_cast<std::size_t>(we.v0) < vert_edges.size()) {
+        add_unique(vert_edges[static_cast<std::size_t>(we.v0)], static_cast<int32_t>(ei));
+      }
+      if (we.v1 >= 0 && static_cast<std::size_t>(we.v1) < vert_edges.size()) {
+        add_unique(vert_edges[static_cast<std::size_t>(we.v1)], static_cast<int32_t>(ei));
+      }
+    }
+    for (std::size_t fi = 0; fi < brep.faces.size(); ++fi) {
+      const WorkFace& f = brep.faces[fi];
+      if (!f.alive) continue;
+      for (const WorkLoop& l : f.loops) {
+        for (const WorkCoedge& c : l.coedges) {
+          if (c.edge_id < 0 || static_cast<std::size_t>(c.edge_id) >= edge_faces.size()) continue;
+          const std::size_t eu = static_cast<std::size_t>(c.edge_id);
+          if (!brep.edges[eu].alive) continue;
+          ++edge_use_count[eu];
+          add_unique(edge_faces[eu], static_cast<int32_t>(fi));
+        }
+      }
+    }
+  }
+
+  void unlink_face(const EditableBrep& brep, int32_t fid) {
+    const WorkFace& f = brep.faces[static_cast<std::size_t>(fid)];
+    for (const WorkLoop& l : f.loops) {
+      for (const WorkCoedge& c : l.coedges) {
+        if (c.edge_id < 0 || static_cast<std::size_t>(c.edge_id) >= edge_faces.size()) continue;
+        const std::size_t eu = static_cast<std::size_t>(c.edge_id);
+        if (edge_use_count[eu] > 0) --edge_use_count[eu];
+        erase_val(edge_faces[eu], fid);
+      }
+    }
+  }
+
+  void link_face(const EditableBrep& brep, int32_t fid) {
+    const WorkFace& f = brep.faces[static_cast<std::size_t>(fid)];
+    if (!f.alive) return;
+    for (const WorkLoop& l : f.loops) {
+      for (const WorkCoedge& c : l.coedges) {
+        if (c.edge_id < 0 || static_cast<std::size_t>(c.edge_id) >= edge_faces.size()) continue;
+        const std::size_t eu = static_cast<std::size_t>(c.edge_id);
+        if (!brep.edges[eu].alive) continue;
+        ++edge_use_count[eu];
+        add_unique(edge_faces[eu], fid);
+      }
+    }
+  }
+
+  void merge_edge_local(EditableBrep& brep, int32_t keep_e, int32_t drop_e, bool reversed) {
+    const std::vector<int32_t> touched = edge_faces[static_cast<std::size_t>(drop_e)];
+    for (int32_t fid : touched) {
+      WorkFace& f = brep.faces[static_cast<std::size_t>(fid)];
+      if (!f.alive) continue;
+      bool moved = false;
+      for (WorkLoop& l : f.loops) {
+        for (WorkCoedge& c : l.coedges) {
+          if (c.edge_id == drop_e) {
+            c.edge_id = keep_e;
+            if (reversed) c.sense = static_cast<int8_t>(-c.sense);
+            --edge_use_count[static_cast<std::size_t>(drop_e)];
+            ++edge_use_count[static_cast<std::size_t>(keep_e)];
+            moved = true;
+          }
+        }
+      }
+      if (moved) add_unique(edge_faces[static_cast<std::size_t>(keep_e)], fid);
+    }
+    edge_faces[static_cast<std::size_t>(drop_e)].clear();
+    edge_use_count[static_cast<std::size_t>(drop_e)] = 0;
+    WorkEdge& wd = brep.edges[static_cast<std::size_t>(drop_e)];
+    if (wd.v0 >= 0) erase_val(vert_edges[static_cast<std::size_t>(wd.v0)], drop_e);
+    if (wd.v1 >= 0) erase_val(vert_edges[static_cast<std::size_t>(wd.v1)], drop_e);
+    wd.alive = false;
+  }
+};
+
+// Lightweight delta log recording only the few entities mutated by one edge collapse,
+// enabling O(1) rollback without copying EditableBrep.
+struct CollapseUndoLog {
+  std::vector<std::pair<int32_t, WorkVertex>> saved_verts;
+  std::vector<std::pair<int32_t, WorkEdge>> saved_edges;
+  std::vector<std::pair<int32_t, WorkFace>> saved_faces;
+  HealingReport saved_report;
+
+  void save_vert(const EditableBrep& brep, int32_t vid) {
+    for (const auto& [id, _] : saved_verts) {
+      if (id == vid) return;
+    }
+    saved_verts.emplace_back(vid, brep.verts[static_cast<std::size_t>(vid)]);
+  }
+  void save_edge(const EditableBrep& brep, int32_t eid) {
+    for (const auto& [id, _] : saved_edges) {
+      if (id == eid) return;
+    }
+    saved_edges.emplace_back(eid, brep.edges[static_cast<std::size_t>(eid)]);
+  }
+  void save_face(const EditableBrep& brep, int32_t fid) {
+    for (const auto& [id, _] : saved_faces) {
+      if (id == fid) return;
+    }
+    saved_faces.emplace_back(fid, brep.faces[static_cast<std::size_t>(fid)]);
+  }
+
+  void rollback(EditableBrep& brep, EditableBrepIncidence& inc, HealingReport& report) {
+    // Unlink currently alive versions of touched faces and edges before restoring snapshots.
+    for (const auto& [fid, _] : saved_faces) {
+      if (brep.faces[static_cast<std::size_t>(fid)].alive) inc.unlink_face(brep, fid);
+    }
+    for (const auto& [eid, _] : saved_edges) {
+      const WorkEdge& cur = brep.edges[static_cast<std::size_t>(eid)];
+      if (cur.v0 >= 0) EditableBrepIncidence::erase_val(inc.vert_edges[cur.v0], eid);
+      if (cur.v1 >= 0) EditableBrepIncidence::erase_val(inc.vert_edges[cur.v1], eid);
+    }
+    for (auto& [vid, wv] : saved_verts) brep.verts[static_cast<std::size_t>(vid)] = std::move(wv);
+    for (auto& [eid, we] : saved_edges) {
+      brep.edges[static_cast<std::size_t>(eid)] = std::move(we);
+      const WorkEdge& rest = brep.edges[static_cast<std::size_t>(eid)];
+      if (rest.alive) {
+        if (rest.v0 >= 0) EditableBrepIncidence::add_unique(inc.vert_edges[rest.v0], eid);
+        if (rest.v1 >= 0) EditableBrepIncidence::add_unique(inc.vert_edges[rest.v1], eid);
+      }
+    }
+    for (auto& [fid, wf] : saved_faces) {
+      brep.faces[static_cast<std::size_t>(fid)] = std::move(wf);
+      inc.link_face(brep, fid);
+    }
+    report = std::move(saved_report);
+  }
+};
+
 // Collapses edge `e_id` (merging v0 and v1 to midpoint M) if topological link condition and
 // displacement budget hold cleanly without creating non-manifold edges.
-bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, HealingReport& report) {
+bool try_collapse_edge(EditableBrep& brep, EditableBrepIncidence& inc, int32_t e_id, double max_tol,
+                       HealingReport& report, CollapseUndoLog* undo = nullptr,
+                       std::vector<int32_t>* affected_faces = nullptr) {
   const WorkEdge& edge = brep.edges[static_cast<std::size_t>(e_id)];
   if (!edge.alive || edge.degenerate || edge.v0 == edge.v1) return false;
   const int32_t u = std::min(edge.v0, edge.v1);
@@ -2602,7 +2744,6 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
       brep.verts[static_cast<std::size_t>(v)].sources, merged_pos);
   if (max_d > max_tol) return false;
 
-  // Inspect every loop containing e_id.
   struct TriCollapse {
     int32_t face_id = -1;
     int32_t e_keep = -1;
@@ -2610,12 +2751,11 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
     bool reversed = false;
   };
   std::vector<TriCollapse> tri_collapses;
-  std::vector<int32_t> collapsed_faces;
 
-  auto uses = compute_edge_uses(brep);
-
-  for (std::size_t fi = 0; fi < brep.faces.size(); ++fi) {
-    const WorkFace& f = brep.faces[fi];
+  // Inspect only alive faces incident to e_id via incidence index.
+  const std::vector<int32_t> inc_faces = inc.edge_faces[static_cast<std::size_t>(e_id)];
+  for (int32_t fi : inc_faces) {
+    const WorkFace& f = brep.faces[static_cast<std::size_t>(fi)];
     if (!f.alive) continue;
     for (std::size_t li = 0; li < f.loops.size(); ++li) {
       const WorkLoop& l = f.loops[li];
@@ -2628,7 +2768,6 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
       if (l.coedges.size() <= 2) return false;
       if (l.coedges.size() == 3) {
         if (!l.is_outer) return false;  // Do not destroy an entire face for a hole loop.
-        // Identify the two remaining edges (e_u incident to u, e_v incident to v).
         int32_t other[2] = {-1, -1};
         int oi = 0;
         for (const WorkCoedge& c : l.coedges) {
@@ -2639,14 +2778,10 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
         if (oi != 2 || other[0] == other[1]) return false;
         const int32_t ek = std::min(other[0], other[1]);
         const int32_t ed = std::max(other[0], other[1]);
-        // External uses on ek and ed outside this collapsing triangle must sum to <= 2.
-        const int32_t ext_uses = (uses[static_cast<std::size_t>(ek)].total - 1) +
-                                 (uses[static_cast<std::size_t>(ed)].total - 1);
+        const int32_t ext_uses = (inc.edge_use_count[static_cast<std::size_t>(ek)] - 1) +
+                                 (inc.edge_use_count[static_cast<std::size_t>(ed)] - 1);
         if (ext_uses > 2) return false;
-        // Determine whether ed runs opposite to ek once u and v merge.
-        // In the 3-edge loop of this face, other[0] and other[1] traverse u->w and w->v
-        // (opposite to each other after u==v), so after mapping v->u, ek and ed are aligned
-        // iff other_sense[0] != other_sense[1]? Let's compute directly from endpoints!
+        // Compute relative alignment of ek and ed directly from post-merge endpoints.
         const WorkEdge& wek = brep.edges[static_cast<std::size_t>(ek)];
         const WorkEdge& wed = brep.edges[static_cast<std::size_t>(ed)];
         const int32_t ek_v0 = (wek.v0 == v) ? u : wek.v0;
@@ -2661,14 +2796,12 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
         } else {
           return false;
         }
-        tri_collapses.push_back({static_cast<int32_t>(fi), ek, ed, rev});
-        collapsed_faces.push_back(static_cast<int32_t>(fi));
+        tri_collapses.push_back({fi, ek, ed, rev});
       }
     }
   }
 
-  // Guard against conflicting non-manifold triangle collapses where two collapsing triangles
-  // share an edge (e.g. tc[1].e_keep == tc[0].e_drop would merge into a dead edge).
+  // Guard against conflicting non-manifold triangle collapses sharing an edge.
   if (tri_collapses.size() > 1) {
     std::vector<int32_t> touched_edges;
     touched_edges.reserve(tri_collapses.size() * 2);
@@ -2682,17 +2815,19 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
     }
   }
 
-  // Link condition check: no parallel surviving edge (u, v) AND no OTHER pair of distinct
-  // edges (u, w) and (v, w) may collide into a non-manifold edge once v is remapped to u.
+  // Link condition check via local vertex->edge incidence only.
   std::vector<int32_t> u_nbrs, v_nbrs;
-  for (std::size_t ei = 0; ei < brep.edges.size(); ++ei) {
-    if (!brep.edges[ei].alive || static_cast<int32_t>(ei) == e_id) continue;
-    const WorkEdge& we = brep.edges[ei];
-    if ((we.v0 == u && we.v1 == v) || (we.v0 == v && we.v1 == u)) {
-      return false;  // Surviving parallel edge (u, v) would degenerate to v0 == v1.
-    }
+  for (int32_t ei : inc.vert_edges[static_cast<std::size_t>(u)]) {
+    if (ei == e_id || !brep.edges[static_cast<std::size_t>(ei)].alive) continue;
+    const WorkEdge& we = brep.edges[static_cast<std::size_t>(ei)];
+    if ((we.v0 == u && we.v1 == v) || (we.v0 == v && we.v1 == u)) return false;
     if (we.v0 == u) u_nbrs.push_back(we.v1);
     if (we.v1 == u) u_nbrs.push_back(we.v0);
+  }
+  for (int32_t ei : inc.vert_edges[static_cast<std::size_t>(v)]) {
+    if (ei == e_id || !brep.edges[static_cast<std::size_t>(ei)].alive) continue;
+    const WorkEdge& we = brep.edges[static_cast<std::size_t>(ei)];
+    if ((we.v0 == u && we.v1 == v) || (we.v0 == v && we.v1 == u)) return false;
     if (we.v0 == v) v_nbrs.push_back(we.v1);
     if (we.v1 == v) v_nbrs.push_back(we.v0);
   }
@@ -2702,7 +2837,6 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
   v_nbrs.erase(std::unique(v_nbrs.begin(), v_nbrs.end()), v_nbrs.end());
   for (int32_t w : u_nbrs) {
     if (!std::binary_search(v_nbrs.begin(), v_nbrs.end(), w)) continue;
-    // w is a common neighbor of u and v: must be explained by a collapsing triangle.
     bool explained = false;
     for (const TriCollapse& tc : tri_collapses) {
       const WorkEdge& we = brep.edges[static_cast<std::size_t>(tc.e_keep)];
@@ -2714,6 +2848,25 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
     if (!explained) return false;
   }
 
+  // Record lightweight undo snapshots before mutating if requested.
+  const std::vector<int32_t> v_edges_snap = inc.vert_edges[static_cast<std::size_t>(v)];
+  if (undo != nullptr) {
+    undo->saved_report = report;
+    undo->save_vert(brep, u);
+    undo->save_vert(brep, v);
+    undo->save_edge(brep, e_id);
+    for (int32_t ei : v_edges_snap) undo->save_edge(brep, ei);
+    for (const TriCollapse& tc : tri_collapses) {
+      undo->save_edge(brep, tc.e_keep);
+      undo->save_edge(brep, tc.e_drop);
+      undo->save_face(brep, tc.face_id);
+      for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(tc.e_drop)]) {
+        undo->save_face(brep, fid);
+      }
+    }
+    for (int32_t fid : inc_faces) undo->save_face(brep, fid);
+  }
+
   // Execute collapse cleanly.
   WorkVertex& wu = brep.verts[static_cast<std::size_t>(u)];
   WorkVertex& wv = brep.verts[static_cast<std::size_t>(v)];
@@ -2723,16 +2876,26 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
   wv.sources.clear();
   wv.alive = false;
 
-  // Kill collapsed 3-edge faces and stitch their twin edges.
+  // Kill collapsed 3-edge faces and stitch their twin edges via local incidence.
   for (const TriCollapse& tc : tri_collapses) {
+    inc.unlink_face(brep, tc.face_id);
     brep.faces[static_cast<std::size_t>(tc.face_id)].alive = false;
   }
   for (const TriCollapse& tc : tri_collapses) {
-    brep.merge_edge_into(tc.e_keep, tc.e_drop, tc.reversed);
+    if (affected_faces != nullptr) {
+      for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(tc.e_drop)]) {
+        affected_faces->push_back(fid);
+      }
+      for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(tc.e_keep)]) {
+        affected_faces->push_back(fid);
+      }
+    }
+    inc.merge_edge_local(brep, tc.e_keep, tc.e_drop, tc.reversed);
   }
 
-  // Remove e_id from surviving loops with >= 4 coedges.
-  for (WorkFace& f : brep.faces) {
+  // Remove e_id from surviving incident loops.
+  for (int32_t fid : inc_faces) {
+    WorkFace& f = brep.faces[static_cast<std::size_t>(fid)];
     if (!f.alive) continue;
     for (WorkLoop& l : f.loops) {
       l.coedges.erase(
@@ -2740,15 +2903,31 @@ bool try_collapse_edge(EditableBrep& brep, int32_t e_id, double max_tol, Healing
                          [e_id](const WorkCoedge& c) { return c.edge_id == e_id; }),
           l.coedges.end());
     }
+    if (affected_faces != nullptr) affected_faces->push_back(fid);
   }
+  inc.edge_faces[static_cast<std::size_t>(e_id)].clear();
+  inc.edge_use_count[static_cast<std::size_t>(e_id)] = 0;
 
-  // Remap vertex v -> u on all surviving edges and retire e_id.
-  for (WorkEdge& we : brep.edges) {
+  // Remap vertex v -> u on incident edges and retire e_id.
+  for (int32_t ei : v_edges_snap) {
+    if (ei == e_id) continue;
+    WorkEdge& we = brep.edges[static_cast<std::size_t>(ei)];
     if (!we.alive) continue;
     if (we.v0 == v) we.v0 = u;
     if (we.v1 == v) we.v1 = u;
+    EditableBrepIncidence::add_unique(inc.vert_edges[static_cast<std::size_t>(u)], ei);
   }
+  EditableBrepIncidence::erase_val(inc.vert_edges[static_cast<std::size_t>(u)], e_id);
+  inc.vert_edges[static_cast<std::size_t>(v)].clear();
   brep.edges[static_cast<std::size_t>(e_id)].alive = false;
+
+  if (affected_faces != nullptr) {
+    for (int32_t ei : inc.vert_edges[static_cast<std::size_t>(u)]) {
+      for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(ei)]) {
+        affected_faces->push_back(fid);
+      }
+    }
+  }
   ++report.vertices_merged;
   ++report.micro_edges_collapsed;
   return true;
@@ -2760,33 +2939,60 @@ void run_collapse_micro_edges(EditableBrep& brep, const HealingOptions& opts,
   const double max_tol = opts.max_healing_tolerance;
   bool any_mutated = false;
 
-  bool progress = true;
-  while (progress) {
-    progress = false;
-    struct MicroCand {
-      double len;
-      int32_t eid;
-    };
-    std::vector<MicroCand> cands;
-    for (std::size_t e = 0; e < brep.edges.size(); ++e) {
-      const WorkEdge& we = brep.edges[e];
-      if (!we.alive || we.degenerate || we.v0 == we.v1) continue;
-      const double len = dist3_upper(brep.verts[static_cast<std::size_t>(we.v0)].pt,
-                                     brep.verts[static_cast<std::size_t>(we.v1)].pt);
-      if (len < opts.min_edge_length && 0.5 * len <= max_tol) {
-        cands.push_back({len, static_cast<int32_t>(e)});
-      }
+  EditableBrepIncidence inc;
+  inc.build(brep);
+
+  struct MicroItem {
+    double len;
+    int32_t eid;
+    uint32_t gen;
+    bool operator>(const MicroItem& o) const noexcept {
+      if (len != o.len) return len > o.len;
+      return eid > o.eid;
     }
-    std::sort(cands.begin(), cands.end(), [](const MicroCand& a, const MicroCand& b) {
-      if (a.len != b.len) return a.len < b.len;
-      return a.eid < b.eid;
-    });
-    for (const MicroCand& c : cands) {
-      if (try_collapse_edge(brep, c.eid, max_tol, report)) {
-        progress = true;
-        any_mutated = true;
-        break;  // Re-evaluate sorted lengths after topology update.
+  };
+  std::vector<uint32_t> edge_gen(brep.edges.size(), 0u);
+  std::priority_queue<MicroItem, std::vector<MicroItem>, std::greater<MicroItem>> pq;
+
+  auto push_edge_if_eligible = [&](int32_t eid) {
+    const WorkEdge& we = brep.edges[static_cast<std::size_t>(eid)];
+    if (!we.alive || we.degenerate || we.v0 == we.v1) return;
+    const double len = dist3_upper(brep.verts[static_cast<std::size_t>(we.v0)].pt,
+                                   brep.verts[static_cast<std::size_t>(we.v1)].pt);
+    if (len < opts.min_edge_length && 0.5 * len <= max_tol) {
+      const uint32_t g = ++edge_gen[static_cast<std::size_t>(eid)];
+      pq.push({len, eid, g});
+    }
+  };
+
+  for (std::size_t e = 0; e < brep.edges.size(); ++e) {
+    push_edge_if_eligible(static_cast<int32_t>(e));
+  }
+
+  std::vector<int32_t> affected_faces;
+  while (!pq.empty()) {
+    const MicroItem cur = pq.top();
+    pq.pop();
+    if (cur.gen != edge_gen[static_cast<std::size_t>(cur.eid)]) continue;
+    const WorkEdge& we = brep.edges[static_cast<std::size_t>(cur.eid)];
+    if (!we.alive || we.degenerate || we.v0 == we.v1) continue;
+    const int32_t u = std::min(we.v0, we.v1);
+    affected_faces.clear();
+    if (try_collapse_edge(brep, inc, cur.eid, max_tol, report, nullptr, &affected_faces)) {
+      any_mutated = true;
+      // Re-evaluate incident edges of merged vertex u and edges of affected faces so
+      // previously refused neighbors that are now topologically valid are retried in exact order.
+      std::vector<int32_t> dirty_edges = inc.vert_edges[static_cast<std::size_t>(u)];
+      for (int32_t fid : affected_faces) {
+        const WorkFace& f = brep.faces[static_cast<std::size_t>(fid)];
+        if (!f.alive) continue;
+        for (const WorkLoop& l : f.loops) {
+          for (const WorkCoedge& c : l.coedges) dirty_edges.push_back(c.edge_id);
+        }
       }
+      std::sort(dirty_edges.begin(), dirty_edges.end());
+      dirty_edges.erase(std::unique(dirty_edges.begin(), dirty_edges.end()), dirty_edges.end());
+      for (int32_t de : dirty_edges) push_edge_if_eligible(de);
     }
   }
   if (any_mutated) brep.refresh_planar_face_uvs();
@@ -2842,8 +3048,8 @@ bool split_uv_polyline_at_fraction(const std::vector<std::array<double, 2>>& uv_
   return true;
 }
 
-double compute_face_max_width(const EditableBrep& brep, int32_t f_id,
-                              const CadGeometry* cad_ptr) {
+double compute_face_max_width(const EditableBrep& brep, int32_t f_id, const CadGeometry* cad_ptr,
+                              EvaluationWorkspace& ws) {
   const WorkFace& f = brep.faces[static_cast<std::size_t>(f_id)];
   if (!f.alive || f.loops.size() != 1 || !f.loops[0].is_outer) {
     return std::numeric_limits<double>::infinity();
@@ -2859,11 +3065,9 @@ double compute_face_max_width(const EditableBrep& brep, int32_t f_id,
   brep::PlaneFrame frame{};
   const bool has_frame =
       f.is_planar && brep::make_plane_frame(f.plane_normal, f.plane_offset, frame);
-  EvaluationWorkspace ws;
 
-  // Collect boundary 3D sample points across ALL coedges, including intermediate UV points
-  // and CAD curve samples so curved 2-edge lenses (e.g. planar circular disks) measure their
-  // true transverse width instead of 0.
+  // Collect boundary 3D sample points across all coedges, including intermediate UV points
+  // and CAD curve samples so curved 2-edge lenses measure their true transverse width.
   std::vector<std::array<double, 3>> pts;
   pts.reserve(m * 4);
   for (std::size_t i = 0; i < m; ++i) {
@@ -2907,7 +3111,6 @@ double compute_face_max_width(const EditableBrep& brep, int32_t f_id,
         if (ok) sampled_interior = true;
       }
       if (!sampled_interior) {
-        // Multi-point bowed UV path exists, but cannot map it to 3D: refuse to classify as sliver.
         return std::numeric_limits<double>::infinity();
       }
     }
@@ -2924,14 +3127,12 @@ double compute_face_max_width(const EditableBrep& brep, int32_t f_id,
           pts.push_back({p3[0], p3[1], p3[2]});
         }
       } else if (!sampled_interior) {
-        // Curved edge with no CAD carrier and no intermediate UV points: fail closed.
         return std::numeric_limits<double>::infinity();
       }
     }
   }
 
   const std::size_t np = pts.size();
-  // Find longest edge / chord direction across boundary samples.
   double best_edge_len = -1.0;
   double edge_dir[3] = {1.0, 0.0, 0.0};
   double edge_origin[3] = {pts[0][0], pts[0][1], pts[0][2]};
@@ -2953,7 +3154,6 @@ double compute_face_max_width(const EditableBrep& brep, int32_t f_id,
   }
   if (!(best_edge_len > 0.0)) return 0.0;
 
-  // Compute maximum transverse distance between projected points orthogonal to edge_dir.
   std::vector<std::array<double, 3>> perp(np);
   for (std::size_t i = 0; i < np; ++i) {
     const double rel[3] = {pts[i][0] - edge_origin[0], pts[i][1] - edge_origin[1],
@@ -2972,21 +3172,22 @@ double compute_face_max_width(const EditableBrep& brep, int32_t f_id,
   return width;
 }
 
-bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
-                            const CadGeometry* cad_ptr, HealingReport& report) {
+bool try_remove_sliver_face(EditableBrep& brep, EditableBrepIncidence& inc, int32_t f_id,
+                            double max_tol, const CadGeometry* cad_ptr, EvaluationWorkspace& pt_ws,
+                            IntervalEvaluationWorkspace& iv_ws, HealingReport& report,
+                            std::vector<int32_t>& affected_faces) {
   const WorkFace& f = brep.faces[static_cast<std::size_t>(f_id)];
   if (!f.alive || f.loops.size() != 1 || !f.loops[0].is_outer) return false;
   const WorkLoop& l = f.loops[0];
   const std::size_t m = l.coedges.size();
-
-  auto uses = compute_edge_uses(brep);
 
   // Case A: 2-edge degenerate lens sliver.
   if (m == 2) {
     const int32_t e0 = l.coedges[0].edge_id;
     const int32_t e1 = l.coedges[1].edge_id;
     if (e0 == e1) {
-      if (compute_face_max_width(brep, f_id, cad_ptr) > max_tol) return false;
+      if (compute_face_max_width(brep, f_id, cad_ptr, pt_ws) > max_tol) return false;
+      inc.unlink_face(brep, f_id);
       brep.faces[static_cast<std::size_t>(f_id)].alive = false;
       ++report.sliver_faces_removed;
       return true;
@@ -3003,30 +3204,28 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
     } else {
       return false;
     }
-    const int32_t ext = (uses[static_cast<std::size_t>(ek)].total - 1) +
-                        (uses[static_cast<std::size_t>(ed)].total - 1);
+    const int32_t ext = (inc.edge_use_count[static_cast<std::size_t>(ek)] - 1) +
+                        (inc.edge_use_count[static_cast<std::size_t>(ed)] - 1);
     if (ext > 2) return false;
 
-    // Certify actual arc-to-arc Hausdorff gap and transverse width before deleting a 2-edge face
-    // so curved planar disks bounded by two semicircles are NEVER deleted as slivers.
-    const double* clo =
-        brep.cad_nodes.node_reals.empty() ? nullptr : brep.cad_nodes.node_reals.data();
-    const int64_t ccnt = static_cast<int64_t>(brep.cad_nodes.node_reals.size());
     const double h_gap =
-        certified_edge_hausdorff_gap(brep, cad_ptr, clo, clo, ccnt, ek, ed, rev, max_tol);
+        certified_edge_hausdorff_gap(brep, cad_ptr, iv_ws, ek, ed, rev, max_tol);
     if (h_gap > max_tol) return false;
-    const double face_w = compute_face_max_width(brep, f_id, cad_ptr);
+    const double face_w = compute_face_max_width(brep, f_id, cad_ptr, pt_ws);
     if (face_w > max_tol) return false;
 
+    for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(ek)]) affected_faces.push_back(fid);
+    for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(ed)]) affected_faces.push_back(fid);
+    inc.unlink_face(brep, f_id);
     brep.faces[static_cast<std::size_t>(f_id)].alive = false;
-    brep.merge_edge_into(ek, ed, rev);
+    inc.merge_edge_local(brep, ek, ed, rev);
     ++report.sliver_faces_removed;
     ++report.edges_stitched;
     report.max_edge_displacement = std::max(report.max_edge_displacement, std::max(h_gap, face_w));
     return true;
   }
 
-  // Case B: 3-edge sliver (needle triangle with 1 short edge <= tol, OR flat cap triangle).
+  // Case B: 3-edge sliver (needle triangle with 1 short edge <= tol, or flat cap triangle).
   if (m == 3) {
     double lens[3];
     int32_t eids[3];
@@ -3043,11 +3242,9 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
       if (lens[i] < lens[short_idx]) short_idx = i;
     }
     if (lens[short_idx] <= max_tol) {
-      // Needle triangle: collapse its shortest edge (which removes this sliver face and stitches
-      // its two opposite long edges cleanly).
       const int64_t prev_micro = report.micro_edges_collapsed;
-      if (try_collapse_edge(brep, eids[short_idx], max_tol, report)) {
-        // Attribute this removal to sliver_faces_removed (restore micro_edges_collapsed count).
+      if (try_collapse_edge(brep, inc, eids[short_idx], max_tol, report, nullptr,
+                            &affected_faces)) {
         report.micro_edges_collapsed = prev_micro;
         ++report.sliver_faces_removed;
         ++report.edges_stitched;
@@ -3056,7 +3253,6 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
       }
     }
 
-    // Flat cap triangle: find longest edge e_long = (va -> vb) and opposite vertex vc.
     int long_idx = 0;
     for (int i = 1; i < 3; ++i) {
       if (lens[i] > lens[long_idx]) long_idx = i;
@@ -3083,26 +3279,25 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
           std::max(max_vc_disp, dist3_upper(brep.orig_pts[static_cast<std::size_t>(orig_id)].data(), proj));
     }
     if (max_vc_disp > max_tol) return false;
-    if (uses[static_cast<std::size_t>(e_long)].total != 2) return false;
+    if (inc.edge_use_count[static_cast<std::size_t>(e_long)] != 2) return false;
 
-    // Verify strictly 1 use of e_long in f_id and strictly 1 use in a distinct alive neighbor face.
     int32_t uses_in_self = 0;
     int32_t uses_in_other = 0;
     std::size_t other_fi = brep.faces.size();
     std::size_t other_li = 0;
     std::size_t other_ci = 0;
-    for (std::size_t fi = 0; fi < brep.faces.size(); ++fi) {
-      const WorkFace& of = brep.faces[fi];
+    for (int32_t fi : inc.edge_faces[static_cast<std::size_t>(e_long)]) {
+      const WorkFace& of = brep.faces[static_cast<std::size_t>(fi)];
       if (!of.alive) continue;
       for (std::size_t li = 0; li < of.loops.size(); ++li) {
         const WorkLoop& ol = of.loops[li];
         for (std::size_t ci = 0; ci < ol.coedges.size(); ++ci) {
           if (ol.coedges[ci].edge_id != e_long) continue;
-          if (static_cast<int32_t>(fi) == f_id) {
+          if (fi == f_id) {
             ++uses_in_self;
           } else {
             ++uses_in_other;
-            other_fi = fi;
+            other_fi = static_cast<std::size_t>(fi);
             other_li = li;
             other_ci = ci;
           }
@@ -3111,8 +3306,6 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
     }
     if (uses_in_self != 1 || uses_in_other != 1 || other_fi >= brep.faces.size()) return false;
 
-    // Preserve/split the neighboring face's UV lifts BEFORE mutating any state;
-    // refuse the edit if a non-planar neighbor lacks splittable valid UV lifts.
     const int8_t s_long_in_f = l.coedges[static_cast<std::size_t>(long_idx)].sense;
     const int8_t s_next_in_f = l.coedges[static_cast<std::size_t>((long_idx + 1) % 3)].sense;
     const int8_t s_prev_in_f = l.coedges[static_cast<std::size_t>((long_idx + 2) % 3)].sense;
@@ -3122,13 +3315,11 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
 
     WorkCoedge c1{}, c2{};
     if (opp_dir) {
-      // Opposite face goes vb -> va; replace with (vb -> vc) then (vc -> va).
       c1.edge_id = e_next;
       c1.sense = s_next_in_f;
       c2.edge_id = e_prev;
       c2.sense = s_prev_in_f;
     } else {
-      // Same dir va -> vb; replace with (va -> vc) then (vc -> vb).
       c1.edge_id = e_prev;
       c1.sense = static_cast<int8_t>(-s_prev_in_f);
       c2.edge_id = e_next;
@@ -3158,34 +3349,45 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
           of_const.surface_node < cad_ptr->model().node_count &&
           cad_ptr->node(of_const.surface_node).inputs == 2 &&
           cad_ptr->node(of_const.surface_node).outputs == 3) {
-        EvaluationWorkspace ws;
         double p3_mid[3];
-        if (!cad_ptr->jets(of_const.surface_node, uv_mid.data(), 0, p3_mid, ws) ||
+        if (!cad_ptr->jets(of_const.surface_node, uv_mid.data(), 0, p3_mid, pt_ws) ||
             dist3_upper(p3_mid, proj) > max_tol) {
           return false;
         }
       }
     } else if (!of_const.is_planar) {
-      // Non-planar neighbor has no UV lift to split: refuse edit instead of wiping its lifts.
       return false;
     }
 
-    // All preflight checks passed: commit edit cleanly.
+    // Commit edit and update local incidence incrementally.
     for (int a = 0; a < 3; ++a) brep.verts[static_cast<std::size_t>(vc)].pt[a] = clean_zero(proj[a]);
+    inc.unlink_face(brep, f_id);
     brep.faces[static_cast<std::size_t>(f_id)].alive = false;
+    inc.unlink_face(brep, static_cast<int32_t>(other_fi));
     WorkLoop& ol = brep.faces[other_fi].loops[other_li];
     ol.coedges[other_ci] = std::move(c1);
     ol.coedges.insert(ol.coedges.begin() + static_cast<std::ptrdiff_t>(other_ci + 1),
                       std::move(c2));
-    brep.edges[static_cast<std::size_t>(e_long)].alive = false;
+    WorkEdge& wel = brep.edges[static_cast<std::size_t>(e_long)];
+    if (wel.v0 >= 0) EditableBrepIncidence::erase_val(inc.vert_edges[wel.v0], e_long);
+    if (wel.v1 >= 0) EditableBrepIncidence::erase_val(inc.vert_edges[wel.v1], e_long);
+    wel.alive = false;
+    inc.edge_faces[static_cast<std::size_t>(e_long)].clear();
+    inc.edge_use_count[static_cast<std::size_t>(e_long)] = 0;
+    inc.link_face(brep, static_cast<int32_t>(other_fi));
+    affected_faces.push_back(static_cast<int32_t>(other_fi));
+    for (int32_t ei : inc.vert_edges[static_cast<std::size_t>(vc)]) {
+      for (int32_t fid : inc.edge_faces[static_cast<std::size_t>(ei)]) {
+        affected_faces.push_back(fid);
+      }
+    }
     ++report.sliver_faces_removed;
     ++report.edges_stitched;
     report.max_edge_displacement = std::max(report.max_edge_displacement, max_vc_disp);
     return true;
   }
 
-  // Case C: 4-edge thin rectangular/trapezoidal sliver strip (2 short end-caps <= tol,
-  // 2 long opposite boundary edges).
+  // Case C: 4-edge thin rectangular/trapezoidal sliver strip.
   if (m == 4) {
     double lens[4];
     int32_t eids[4];
@@ -3195,7 +3397,6 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
       lens[i] = dist3_upper(brep.verts[static_cast<std::size_t>(we.v0)].pt,
                             brep.verts[static_cast<std::size_t>(we.v1)].pt);
     }
-    // Check which opposite pair (0, 2) or (1, 3) are the short end-cap edges.
     int short_pair = -1;
     if (lens[1] <= max_tol && lens[3] <= max_tol &&
         (lens[0] > max_tol || lens[2] > max_tol || (lens[1] + lens[3] <= lens[0] + lens[2]))) {
@@ -3212,12 +3413,10 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
       const int32_t es1 = eids[s1];
       const int32_t el0 = eids[l0];
       const int32_t el1 = eids[l1];
-      // Verify external uses of the two long opposite edges stay manifold (<= 2).
-      const int32_t ext_long = (uses[static_cast<std::size_t>(el0)].total - 1) +
-                               (uses[static_cast<std::size_t>(el1)].total - 1);
+      const int32_t ext_long = (inc.edge_use_count[static_cast<std::size_t>(el0)] - 1) +
+                               (inc.edge_use_count[static_cast<std::size_t>(el1)] - 1);
       if (ext_long > 2) return false;
 
-      // Verify both short end-caps can collapse within displacement budget.
       const WorkEdge& wes0 = brep.edges[static_cast<std::size_t>(es0)];
       const WorkEdge& wes1 = brep.edges[static_cast<std::size_t>(es1)];
       if (wes0.v0 == wes1.v0 || wes0.v0 == wes1.v1 || wes0.v1 == wes1.v0 || wes0.v1 == wes1.v1) {
@@ -3232,13 +3431,11 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
           brep.verts[static_cast<std::size_t>(wes1.v1)].sources, m1);
       if (d0 > max_tol || d1 > max_tol) return false;
 
-      // Execute both end-cap collapses as one atomic transaction: snapshot before the first
-      // collapse and roll back completely if the second collapse refuses.
-      EditableBrep brep_snap = brep;
-      HealingReport report_snap = report;
+      // Execute both end-cap collapses atomically using a lightweight local undo log.
+      CollapseUndoLog undo;
       const int64_t prev_micro = report.micro_edges_collapsed;
-      if (try_collapse_edge(brep, es0, max_tol, report)) {
-        if (try_collapse_edge(brep, es1, max_tol, report)) {
+      if (try_collapse_edge(brep, inc, es0, max_tol, report, &undo, &affected_faces)) {
+        if (try_collapse_edge(brep, inc, es1, max_tol, report, nullptr, &affected_faces)) {
           report.micro_edges_collapsed = prev_micro;
           ++report.sliver_faces_removed;
           ++report.edges_stitched;
@@ -3246,8 +3443,8 @@ bool try_remove_sliver_face(EditableBrep& brep, int32_t f_id, double max_tol,
               std::max({report.max_edge_displacement, 0.5 * lens[s0], 0.5 * lens[s1]});
           return true;
         }
-        brep = std::move(brep_snap);
-        report = std::move(report_snap);
+        undo.rollback(brep, inc, report);
+        affected_faces.clear();
       }
     }
   }
@@ -3260,47 +3457,57 @@ void run_remove_sliver_faces(EditableBrep& brep, const HealingOptions& opts,
   bool any_mutated = false;
 
   CadGeometry cad_geom;
-  const CadGeometry* cad_ptr = nullptr;
-  std::vector<int64_t> dummy_zero{0};
-  if (brep.cad_nodes.node_count() > 0) {
-    phx_mc_cad_model m{};
-    m.node_count = brep.cad_nodes.node_count();
-    m.node_kinds = brep.cad_nodes.node_kinds.data();
-    m.node_integer_offsets = brep.cad_nodes.node_integer_offsets.data();
-    m.node_integers =
-        brep.cad_nodes.node_integers.empty() ? nullptr : brep.cad_nodes.node_integers.data();
-    m.node_real_offsets = brep.cad_nodes.node_real_offsets.data();
-    m.node_reals = brep.cad_nodes.node_reals.empty() ? nullptr : brep.cad_nodes.node_reals.data();
-    m.loop_use_offsets = dummy_zero.data();
-    m.region_surface_offsets = dummy_zero.data();
-    if (cad_geom.bind(m) == PHX_MC_OK) cad_ptr = &cad_geom;
+  const CadGeometry* cad_ptr = bind_cad_geometry(brep.cad_nodes, cad_geom) ? &cad_geom : nullptr;
+
+  EditableBrepIncidence inc;
+  inc.build(brep);
+
+  EvaluationWorkspace pt_ws;
+  IntervalEvaluationWorkspace iv_ws;
+  const double* clo =
+      brep.cad_nodes.node_reals.empty() ? nullptr : brep.cad_nodes.node_reals.data();
+  const int64_t ccnt = static_cast<int64_t>(brep.cad_nodes.node_reals.size());
+  bind_interval_workspace(iv_ws, clo, clo, ccnt);
+
+  struct SliverItem {
+    double width;
+    int32_t fid;
+    uint32_t gen;
+    bool operator>(const SliverItem& o) const noexcept {
+      if (width != o.width) return width > o.width;
+      return fid > o.fid;
+    }
+  };
+  std::vector<uint32_t> face_gen(brep.faces.size(), 0u);
+  std::priority_queue<SliverItem, std::vector<SliverItem>, std::greater<SliverItem>> pq;
+
+  auto push_face_if_sliver = [&](int32_t fid) {
+    if (!brep.faces[static_cast<std::size_t>(fid)].alive) return;
+    const double w = compute_face_max_width(brep, fid, cad_ptr, pt_ws);
+    if (w <= tol) {
+      const uint32_t g = ++face_gen[static_cast<std::size_t>(fid)];
+      pq.push({w, fid, g});
+    }
+  };
+
+  for (std::size_t f = 0; f < brep.faces.size(); ++f) {
+    push_face_if_sliver(static_cast<int32_t>(f));
   }
 
-  bool progress = true;
-  while (progress) {
-    progress = false;
-    struct SliverCand {
-      double width;
-      int32_t fid;
-    };
-    std::vector<SliverCand> cands;
-    for (std::size_t f = 0; f < brep.faces.size(); ++f) {
-      if (!brep.faces[f].alive) continue;
-      const double w = compute_face_max_width(brep, static_cast<int32_t>(f), cad_ptr);
-      if (w <= tol) {
-        cands.push_back({w, static_cast<int32_t>(f)});
-      }
-    }
-    std::sort(cands.begin(), cands.end(), [](const SliverCand& a, const SliverCand& b) {
-      if (a.width != b.width) return a.width < b.width;
-      return a.fid < b.fid;
-    });
-    for (const SliverCand& c : cands) {
-      if (try_remove_sliver_face(brep, c.fid, tol, cad_ptr, report)) {
-        progress = true;
-        any_mutated = true;
-        break;
-      }
+  std::vector<int32_t> affected_faces;
+  while (!pq.empty()) {
+    const SliverItem cur = pq.top();
+    pq.pop();
+    if (cur.gen != face_gen[static_cast<std::size_t>(cur.fid)]) continue;
+    if (!brep.faces[static_cast<std::size_t>(cur.fid)].alive) continue;
+    affected_faces.clear();
+    if (try_remove_sliver_face(brep, inc, cur.fid, tol, cad_ptr, pt_ws, iv_ws, report,
+                               affected_faces)) {
+      any_mutated = true;
+      std::sort(affected_faces.begin(), affected_faces.end());
+      affected_faces.erase(std::unique(affected_faces.begin(), affected_faces.end()),
+                           affected_faces.end());
+      for (int32_t af : affected_faces) push_face_if_sliver(af);
     }
   }
   if (any_mutated) brep.refresh_planar_face_uvs();
@@ -3346,21 +3553,21 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
               for (int a = 0; a < 2; ++a) {
                 if (!per[a]) continue;
                 const double P = f.periods[a];
+                double accum_shift = 0.0;
                 for (std::size_t k = 1; k < c.uv_points.size(); ++k) {
                   const double prev = c.uv_points[k - 1][static_cast<std::size_t>(a)];
-                  const double cur = c.uv_points[k][static_cast<std::size_t>(a)];
+                  const double cur =
+                      clean_zero(c.uv_points[k][static_cast<std::size_t>(a)] + accum_shift);
                   const double diff = cur - prev;
                   const double turns = std::round(diff / P);
-                  if (turns != 0.0) {
-                    // Preserve authored integral-period spans (|diff - turns * P| <= 1e-6 * P).
-                    if (std::fabs(diff - turns * P) <= 1e-6 * P) continue;
+                  if (turns != 0.0 && std::fabs(diff - turns * P) > 1e-6 * P) {
                     const double delta = -turns * P;
-                    for (std::size_t j = k; j < c.uv_points.size(); ++j) {
-                      c.uv_points[j][static_cast<std::size_t>(a)] =
-                          clean_zero(c.uv_points[j][static_cast<std::size_t>(a)] + delta);
-                    }
+                    accum_shift += delta;
+                    c.uv_points[k][static_cast<std::size_t>(a)] = clean_zero(cur + delta);
                     coedge_unwrapped = true;
                     ++repairs;
+                  } else if (accum_shift != 0.0) {
+                    c.uv_points[k][static_cast<std::size_t>(a)] = cur;
                   }
                 }
               }
@@ -3441,31 +3648,38 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
               return true;
             };
             if (l.coedges.size() >= 2) {
-              std::size_t ci = 0;
-              while (ci + 1 < l.coedges.size()) {
-                if (can_merge_seam(l.coedges[ci], l.coedges[ci + 1])) {
-                  WorkCoedge& ca = l.coedges[ci];
-                  const WorkCoedge& cb = l.coedges[ci + 1];
+              std::size_t write_idx = 0;
+              for (std::size_t read_idx = 1; read_idx < l.coedges.size(); ++read_idx) {
+                if (can_merge_seam(l.coedges[write_idx], l.coedges[read_idx])) {
+                  WorkCoedge& ca = l.coedges[write_idx];
+                  const WorkCoedge& cb = l.coedges[read_idx];
                   ca.uv_points.insert(ca.uv_points.end(), cb.uv_points.begin() + 1,
                                       cb.uv_points.end());
                   ca.t1 = cb.t1;
                   ca.pcurve_node = -1;
-                  l.coedges.erase(l.coedges.begin() + static_cast<std::ptrdiff_t>(ci + 1));
                   ++repairs;
                 } else {
-                  ++ci;
+                  ++write_idx;
+                  if (write_idx != read_idx) l.coedges[write_idx] = std::move(l.coedges[read_idx]);
                 }
               }
-              // Check wrap-around merge between back and front coedges.
-              while (l.coedges.size() >= 2 && can_merge_seam(l.coedges.back(), l.coedges.front())) {
+              l.coedges.resize(write_idx + 1);
+              // Check wrap-around merge between back and front coedges in O(L).
+              std::size_t head = 0;
+              while (l.coedges.size() - head >= 2 &&
+                     can_merge_seam(l.coedges.back(), l.coedges[head])) {
                 WorkCoedge& ca = l.coedges.back();
-                const WorkCoedge& cb = l.coedges.front();
+                const WorkCoedge& cb = l.coedges[head];
                 ca.uv_points.insert(ca.uv_points.end(), cb.uv_points.begin() + 1,
                                     cb.uv_points.end());
                 ca.t1 = cb.t1;
                 ca.pcurve_node = -1;
-                l.coedges.erase(l.coedges.begin());
+                ++head;
                 ++repairs;
+              }
+              if (head > 0) {
+                l.coedges.erase(l.coedges.begin(),
+                                l.coedges.begin() + static_cast<std::ptrdiff_t>(head));
               }
             }
 
@@ -3495,45 +3709,50 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
 
 // --------------------------------------------------- Pass 5: General Shell Orientation
 
-int32_t run_orient_general_shells(EditableBrep& brep, const HealingOptions& opts,
-                                  HealingReport& report) {
-  const std::size_t fc = brep.faces.size();
-  if (fc == 0) return PHX_MC_OK;
-  bool any_mutated = false;
+struct ShellComp {
+  std::vector<int32_t> faces;
+  bool is_closed = false;
+  double signed_vol = 0.0;
+  int8_t vol_sign = 0;
+  double bbox_min[3]{0.0, 0.0, 0.0};
+  double bbox_max[3]{0.0, 0.0, 0.0};
+  double sample_pt[3]{0.0, 0.0, 0.0};
+  bool has_sample = false;
+};
 
-  // Ensure planar faces have face.orientation synchronized with their outer loop 3D winding
-  // before BFS coorientation, so rebuild_face_triangulations always succeeds cleanly.
-  for (std::size_t fi = 0; fi < fc; ++fi) {
-    WorkFace& f = brep.faces[fi];
+bool sync_planar_face_orientations(EditableBrep& brep) {
+  bool mutated = false;
+  for (WorkFace& f : brep.faces) {
     if (!f.alive || !f.is_planar || f.loops.empty()) continue;
     brep::PlaneFrame frame{};
     if (!brep::make_plane_frame(f.plane_normal, f.plane_offset, frame)) continue;
     for (const WorkLoop& l : f.loops) {
       if (!l.is_outer || l.coedges.size() < 3) continue;
       double area2 = 0.0;
-      const std::size_t m = l.coedges.size();
-      for (std::size_t ci = 0; ci < m; ++ci) {
-        const WorkEdge& e = brep.edges[static_cast<std::size_t>(l.coedges[ci].edge_id)];
-        const int32_t va = (l.coedges[ci].sense > 0) ? e.v0 : e.v1;
-        const int32_t vb = (l.coedges[ci].sense > 0) ? e.v1 : e.v0;
+      for (const WorkCoedge& c : l.coedges) {
+        const WorkEdge& e = brep.edges[static_cast<std::size_t>(c.edge_id)];
+        const int32_t va = (c.sense > 0) ? e.v0 : e.v1;
+        const int32_t vb = (c.sense > 0) ? e.v1 : e.v0;
         const auto pa = brep::project_to_plane(frame, brep.verts[static_cast<std::size_t>(va)].pt);
         const auto pb = brep::project_to_plane(frame, brep.verts[static_cast<std::size_t>(vb)].pt);
         area2 += pa[0] * pb[1] - pb[0] * pa[1];
       }
       if (area2 > 0.0 && f.orientation < 0) {
         f.orientation = 1;
-        any_mutated = true;
+        mutated = true;
       }
       if (area2 < 0.0 && f.orientation > 0) {
         f.orientation = -1;
-        any_mutated = true;
+        mutated = true;
       }
       break;
     }
   }
+  return mutated;
+}
 
-  // Step 5a: Build topological manifold edge-to-face adjacency (including non-degenerate
-  // closed curves where v0 == v1, such as full-circle cylinder rims).
+bool coorient_shell_components(EditableBrep& brep, std::vector<ShellComp>& comps) {
+  const std::size_t fc = brep.faces.size();
   struct FaceEdgeInc {
     int32_t face_id = -1;
     int8_t sense = 1;
@@ -3554,7 +3773,7 @@ int32_t run_orient_general_shells(EditableBrep& brep, const HealingOptions& opts
   struct AdjLink {
     int32_t nb_face = -1;
     int32_t edge_id = -1;
-    int8_t rel_parity = 1;  // +1 if senses already opposite, -1 if senses match (need flip)
+    int8_t rel_parity = 1;
   };
   std::vector<std::vector<AdjLink>> adj(fc);
   std::vector<uint8_t> face_has_open_edge(fc, 0);
@@ -3586,21 +3805,9 @@ int32_t run_orient_general_shells(EditableBrep& brep, const HealingOptions& opts
     });
   }
 
-  // Connected-component manifold edge-BFS coorientation.
-  struct ShellComp {
-    std::vector<int32_t> faces;
-    bool is_closed = false;
-    double signed_vol = 0.0;
-    int8_t vol_sign = 0;
-    double bbox_min[3]{0.0, 0.0, 0.0};
-    double bbox_max[3]{0.0, 0.0, 0.0};
-    double sample_pt[3]{0.0, 0.0, 0.0};
-    bool has_sample = false;
-  };
-  std::vector<ShellComp> comps;
+  bool mutated = false;
   std::vector<int8_t> flip_mark(fc, 0);
   std::queue<int32_t> q;
-
   for (std::size_t seed = 0; seed < fc; ++seed) {
     if (!brep.faces[seed].alive || flip_mark[seed] != 0) continue;
     ShellComp comp;
@@ -3627,64 +3834,32 @@ int32_t run_orient_general_shells(EditableBrep& brep, const HealingOptions& opts
           flip_mark[nbu] = expected;
           q.push(lk.nb_face);
         } else if (flip_mark[nbu] != expected) {
-          // Non-orientable Mobius junction: cannot orient as closed shell.
           comp.is_closed = false;
         }
       }
     }
 
-    // Align minority faces to majority so coherently inverted shells keep all faces intact
-    // until the signed-volume + nesting-parity flip pass.
     const int8_t majority = (pos_cnt >= neg_cnt) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
     std::sort(comp.faces.begin(), comp.faces.end());
     for (int32_t fid : comp.faces) {
       if (flip_mark[static_cast<std::size_t>(fid)] != majority) {
         brep.flip_face(fid);
-        any_mutated = true;
+        mutated = true;
       }
     }
     comps.push_back(std::move(comp));
   }
+  return mutated;
+}
 
-  if (any_mutated) brep.refresh_planar_face_uvs();
-
-  // Build committed working BrepSession to obtain face triangles, AABBs, and interior samples.
-  brep::BrepSession probe_base;
-  brep.export_to(probe_base, false, opts.parallelism);
-
-  // Build compacted face index map (WorkFace index -> probe_base face index).
-  std::vector<int32_t> fmap(fc, -1);
-  {
-    int32_t next_fid = 0;
-    for (std::size_t f = 0; f < fc; ++f) {
-      if (brep.faces[f].alive) fmap[f] = next_fid++;
-    }
-  }
-
-  // Optional CAD geometry binding for trimmed curved divergence-theorem volume integration.
-  CadGeometry cad_geom;
-  const CadGeometry* cad_ptr = nullptr;
-  std::vector<int64_t> dummy_zero{0};
-  if (brep.cad_nodes.node_count() > 0) {
-    phx_mc_cad_model m{};
-    m.node_count = brep.cad_nodes.node_count();
-    m.node_kinds = brep.cad_nodes.node_kinds.data();
-    m.node_integer_offsets = brep.cad_nodes.node_integer_offsets.data();
-    m.node_integers =
-        brep.cad_nodes.node_integers.empty() ? nullptr : brep.cad_nodes.node_integers.data();
-    m.node_real_offsets = brep.cad_nodes.node_real_offsets.data();
-    m.node_reals = brep.cad_nodes.node_reals.empty() ? nullptr : brep.cad_nodes.node_reals.data();
-    m.loop_use_offsets = dummy_zero.data();
-    m.region_surface_offsets = dummy_zero.data();
-    if (cad_geom.bind(m) == PHX_MC_OK) cad_ptr = &cad_geom;
-  }
-
-  // Step 5b: Parallel signed volume computation via trimmed divergence theorem.
+int32_t compute_shell_signed_volumes_parallel(const EditableBrep& brep,
+                                              const brep::BrepSession& probe_base,
+                                              const std::vector<int32_t>& fmap,
+                                              const CadGeometry* cad_ptr, uint32_t workers,
+                                              std::vector<ShellComp>& comps) {
   const std::size_t n_comps = comps.size();
-  const uint32_t workers = static_cast<uint32_t>(std::max<int32_t>(1, opts.parallelism));
   const std::size_t comp_chunk = std::max<std::size_t>(1, n_comps / (workers * 4u + 1u));
-
-  const int32_t pf_vol_rc = parallel_for(
+  return parallel_for(
       n_comps, ParallelRequest{comp_chunk, workers},
       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
         const GradualNearestScope mode;
@@ -3765,13 +3940,7 @@ int32_t run_orient_general_shells(EditableBrep& brep, const HealingOptions& opts
             if (all_resolved && std::isfinite(vol)) {
               comp.signed_vol = clean_zero(vol);
               const double vtol = 1e-12 * std::max(abs_vol_sum, 0.0);
-              if (comp.signed_vol > vtol) {
-                comp.vol_sign = 1;
-              } else if (comp.signed_vol < -vtol) {
-                comp.vol_sign = -1;
-              } else {
-                comp.vol_sign = 0;
-              }
+              comp.vol_sign = (comp.signed_vol > vtol) ? 1 : (comp.signed_vol < -vtol ? -1 : 0);
             } else {
               comp.signed_vol = 0.0;
               comp.vol_sign = 0;
@@ -3850,142 +4019,117 @@ int32_t run_orient_general_shells(EditableBrep& brep, const HealingOptions& opts
         }
         return PHX_MC_OK;
       });
-  if (pf_vol_rc != PHX_MC_OK) return pf_vol_rc;
+}
 
-  // Step 5c: Nesting parity via BVH exact ray parity (`locate_single_point`).
-  // For each closed shell S_j with non-zero volume, build a positively-oriented single-solid
-  // probe session (including owned CAD nodes so curved <3-coedge loops triangulate!) so
-  // locate_single_point classifies containment of every other shell S_i.
+// Single-BVH exact SoS +X ray parity nesting over probe_base without cloning sessions.
+int32_t compute_shell_nesting_depths_bvh(const brep::BrepSession& probe_base,
+                                         const std::vector<int32_t>& fmap,
+                                         const std::vector<ShellComp>& comps, uint32_t workers,
+                                         std::vector<int32_t>& nesting_depth) {
+  const std::size_t n_comps = comps.size();
+  nesting_depth.assign(n_comps, 0);
+
   std::vector<int32_t> closed_idx;
   for (std::size_t ci = 0; ci < n_comps; ++ci) {
     if (comps[ci].is_closed && comps[ci].vol_sign != 0 && comps[ci].has_sample) {
       closed_idx.push_back(static_cast<int32_t>(ci));
     }
   }
-
   const std::size_t n_closed = closed_idx.size();
-  std::vector<int32_t> nesting_depth(n_comps, 0);
+  if (n_closed < 2) return PHX_MC_OK;
 
-  if (n_closed >= 2) {
-    std::vector<brep::BrepSession> probes(n_closed);
-    for (std::size_t j = 0; j < n_closed; ++j) {
-      const ShellComp& cj = comps[static_cast<std::size_t>(closed_idx[j])];
-      brep::BrepSession& pj = probes[j];
-      pj.cad_nodes() = brep.cad_nodes;
-      std::vector<int32_t> vmap(brep.verts.size(), -1);
-      std::vector<int32_t> emap(brep.edges.size(), -1);
-      const bool need_flip = (cj.vol_sign < 0);
-      std::vector<int32_t> sfaces;
-      std::vector<int8_t> sorients;
-      sfaces.reserve(cj.faces.size());
-      sorients.reserve(cj.faces.size());
-
-      auto map_vert = [&](int32_t v) -> int32_t {
-        int32_t& slot = vmap[static_cast<std::size_t>(v)];
-        if (slot < 0) slot = pj.add_vertex(brep.verts[static_cast<std::size_t>(v)].pt);
-        return slot;
-      };
-      auto map_edge = [&](int32_t e) -> int32_t {
-        int32_t& slot = emap[static_cast<std::size_t>(e)];
-        if (slot < 0) {
-          const WorkEdge& we = brep.edges[static_cast<std::size_t>(e)];
-          slot = pj.add_edge(map_vert(we.v0), map_vert(we.v1), we.curve_node, we.t0, we.t1,
-                             we.degenerate, we.has_explicit_bbox ? we.bbox_min : nullptr,
-                             we.has_explicit_bbox ? we.bbox_max : nullptr);
-        }
-        return slot;
-      };
-
-      for (int32_t wf_id : cj.faces) {
-        const WorkFace& wf = brep.faces[static_cast<std::size_t>(wf_id)];
-        const int32_t new_fid = pj.face_count();
-        const int64_t loop_off = static_cast<int64_t>(pj.loop_count());
-        for (const WorkLoop& wl : wf.loops) {
-          const int64_t coedge_off = static_cast<int64_t>(pj.coedge_count());
-          const std::size_t m = wl.coedges.size();
-          for (std::size_t k = 0; k < m; ++k) {
-            const WorkCoedge& wc = wl.coedges[need_flip ? (m - 1 - k) : k];
-            const int32_t ne = map_edge(wc.edge_id);
-            const int8_t ns = need_flip ? static_cast<int8_t>(-wc.sense) : wc.sense;
-            std::vector<double> flat_uv;
-            flat_uv.reserve(wc.uv_points.size() * 2);
-            if (need_flip) {
-              for (auto it = wc.uv_points.rbegin(); it != wc.uv_points.rend(); ++it) {
-                flat_uv.push_back((*it)[0]);
-                flat_uv.push_back((*it)[1]);
-              }
-            } else {
-              for (const auto& pt : wc.uv_points) {
-                flat_uv.push_back(pt[0]);
-                flat_uv.push_back(pt[1]);
-              }
-            }
-            pj.add_coedge(ne, ns, flat_uv.empty() ? nullptr : flat_uv.data(),
-                          static_cast<int32_t>(wc.uv_points.size()), wc.pcurve_node, wc.t0, wc.t1,
-                          wc.periodic_shift[0], wc.periodic_shift[1]);
-          }
-          pj.add_loop(new_fid, coedge_off, static_cast<int32_t>(m), wl.is_outer);
-        }
-        const int8_t nf_orient =
-            need_flip ? static_cast<int8_t>(-wf.orientation) : wf.orientation;
-        pj.add_face(wf.surface_node, nf_orient, wf.periods, wf.uv_domain, loop_off,
-                    static_cast<int32_t>(wf.loops.size()), wf.is_planar,
-                    wf.is_planar ? wf.plane_normal : nullptr, wf.plane_offset,
-                    wf.has_explicit_bbox ? wf.bbox_min : nullptr,
-                    wf.has_explicit_bbox ? wf.bbox_max : nullptr);
-        sfaces.push_back(new_fid);
-        sorients.push_back(1);
-      }
-
-      brep::ReconstructedShells rs;
-      rs.shell_face_offset = {0};
-      rs.shell_face_count = {static_cast<int32_t>(sfaces.size())};
-      rs.shell_faces = std::move(sfaces);
-      rs.shell_face_orientations = std::move(sorients);
-      rs.shell_is_closed = {1u};
-      rs.shell_signed_volume_sign = {1};
-      rs.shell_signed_volume = {std::fabs(cj.signed_vol)};
-      rs.solid_shell_offset = {0};
-      rs.solid_shell_count = {1};
-      rs.solid_shells = {0};
-      pj.set_shells_and_solids(rs);
-      pj.commit();
+  // Map probe_base face_id -> (closed_shell_slot, orientation_sign_for_outward_shell).
+  std::vector<std::pair<int32_t, int8_t>> face_owner(
+      static_cast<std::size_t>(probe_base.face_count()), {-1, 0});
+  for (std::size_t j = 0; j < n_closed; ++j) {
+    const ShellComp& cj = comps[static_cast<std::size_t>(closed_idx[j])];
+    for (int32_t wf_id : cj.faces) {
+      const int32_t pf = fmap[static_cast<std::size_t>(wf_id)];
+      if (pf >= 0) face_owner[static_cast<std::size_t>(pf)] = {static_cast<int32_t>(j), cj.vol_sign};
     }
-
-    const std::size_t pchunk = std::max<std::size_t>(1, n_closed / (workers * 4u + 1u));
-    const int32_t pf_nest_rc = parallel_for(
-        n_closed, ParallelRequest{pchunk, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope mode;
-          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-          for (std::size_t i = begin; i < end; ++i) {
-            const std::size_t ci_idx = static_cast<std::size_t>(closed_idx[i]);
-            const ShellComp& ci = comps[ci_idx];
-            int32_t depth = 0;
-            for (std::size_t j = 0; j < n_closed; ++j) {
-              if (i == j) continue;
-              const ShellComp& cj = comps[static_cast<std::size_t>(closed_idx[j])];
-              if (!(std::fabs(cj.signed_vol) > std::fabs(ci.signed_vol))) continue;
-              if (ci.sample_pt[0] < cj.bbox_min[0] || ci.sample_pt[0] > cj.bbox_max[0] ||
-                  ci.sample_pt[1] < cj.bbox_min[1] || ci.sample_pt[1] > cj.bbox_max[1] ||
-                  ci.sample_pt[2] < cj.bbox_min[2] || ci.sample_pt[2] > cj.bbox_max[2]) {
-                continue;
-              }
-              const brep::PointLocationResult loc =
-                  probes[j].locate_single_point(ci.sample_pt, 1e-12);
-              if (loc.status == brep::PointSolidStatus::kInside) ++depth;
-            }
-            nesting_depth[ci_idx] = depth;
-          }
-          return PHX_MC_OK;
-        });
-    if (pf_nest_rc != PHX_MC_OK) return pf_nest_rc;
   }
 
-  // Flip every closed shell whose signed volume sign disagrees with its nesting parity:
+  const std::size_t pchunk = std::max<std::size_t>(1, n_closed / (workers * 4u + 1u));
+  return parallel_for(
+      n_closed, ParallelRequest{pchunk, workers},
+      [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+        const GradualNearestScope mode;
+        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+        std::vector<int32_t> hit_faces;
+        std::vector<int32_t> windings(n_closed, 0);
+        for (std::size_t i = begin; i < end; ++i) {
+          const std::size_t ci_idx = static_cast<std::size_t>(closed_idx[i]);
+          const ShellComp& ci = comps[ci_idx];
+          std::fill(windings.begin(), windings.end(), 0);
+          probe_base.face_bvh().query_ray_plus_x(ci.sample_pt, 0.0, hit_faces);
+          for (int32_t pf : hit_faces) {
+            const auto [j_slot, vsign] = face_owner[static_cast<std::size_t>(pf)];
+            if (j_slot < 0 || static_cast<std::size_t>(j_slot) == i) continue;
+            const std::size_t pfu = static_cast<std::size_t>(pf);
+            const int64_t tb = probe_base.face_tri_coord_offsets()[pfu];
+            const int64_t te = probe_base.face_tri_coord_offsets()[pfu + 1];
+            int32_t fw = 0;
+            for (int64_t t = tb; t < te; ++t) {
+              const auto& tri = probe_base.face_tri_coords()[static_cast<std::size_t>(t)];
+              fw += brep::ray_plus_x_triangle_winding(ci.sample_pt, &tri[0], &tri[3], &tri[6]);
+            }
+            if (fw != 0) windings[static_cast<std::size_t>(j_slot)] += fw * static_cast<int32_t>(vsign);
+          }
+
+          int32_t depth = 0;
+          for (std::size_t j = 0; j < n_closed; ++j) {
+            if (i == j || windings[j] <= 0) continue;
+            const ShellComp& cj = comps[static_cast<std::size_t>(closed_idx[j])];
+            if (!(std::fabs(cj.signed_vol) > std::fabs(ci.signed_vol))) continue;
+            if (ci.sample_pt[0] < cj.bbox_min[0] || ci.sample_pt[0] > cj.bbox_max[0] ||
+                ci.sample_pt[1] < cj.bbox_min[1] || ci.sample_pt[1] > cj.bbox_max[1] ||
+                ci.sample_pt[2] < cj.bbox_min[2] || ci.sample_pt[2] > cj.bbox_max[2]) {
+              continue;
+            }
+            ++depth;
+          }
+          nesting_depth[ci_idx] = depth;
+        }
+        return PHX_MC_OK;
+      });
+}
+
+int32_t run_orient_general_shells(EditableBrep& brep, const HealingOptions& opts,
+                                  HealingReport& report) {
+  const std::size_t fc = brep.faces.size();
+  if (fc == 0) return PHX_MC_OK;
+
+  bool any_mutated = sync_planar_face_orientations(brep);
+  std::vector<ShellComp> comps;
+  if (coorient_shell_components(brep, comps)) any_mutated = true;
+  if (any_mutated) brep.refresh_planar_face_uvs();
+
+  brep::BrepSession probe_base;
+  brep.export_to(probe_base, false, opts.parallelism);
+
+  std::vector<int32_t> fmap(fc, -1);
+  int32_t next_fid = 0;
+  for (std::size_t f = 0; f < fc; ++f) {
+    if (brep.faces[f].alive) fmap[f] = next_fid++;
+  }
+
+  CadGeometry cad_geom;
+  const CadGeometry* cad_ptr = bind_cad_geometry(brep.cad_nodes, cad_geom) ? &cad_geom : nullptr;
+  const uint32_t workers = static_cast<uint32_t>(std::max<int32_t>(1, opts.parallelism));
+
+  const int32_t vol_rc =
+      compute_shell_signed_volumes_parallel(brep, probe_base, fmap, cad_ptr, workers, comps);
+  if (vol_rc != PHX_MC_OK) return vol_rc;
+
+  std::vector<int32_t> nesting_depth;
+  const int32_t nest_rc =
+      compute_shell_nesting_depths_bvh(probe_base, fmap, comps, workers, nesting_depth);
+  if (nest_rc != PHX_MC_OK) return nest_rc;
+
+  // Flip closed shells whose signed volume sign disagrees with nesting parity:
   // even depth => outer shell (+1); odd depth => internal cavity shell (-1).
   bool any_flipped = false;
-  for (std::size_t ci = 0; ci < n_comps; ++ci) {
+  for (std::size_t ci = 0; ci < comps.size(); ++ci) {
     const ShellComp& comp = comps[ci];
     if (!comp.is_closed || comp.vol_sign == 0) continue;
     const int8_t desired =
@@ -4004,6 +4148,206 @@ int32_t run_orient_general_shells(EditableBrep& brep, const HealingOptions& opts
 
 // =================================================== Public API: P-Curve Recovery
 
+WholeDomainCert certify_pcurve_whole_domain(
+    const CadGeometry& geom, int32_t curve_node, int32_t surface_node, int degree,
+    const std::vector<double>& knots, const std::vector<double>& ctrl_uv,
+    const std::vector<double>& curve_breaks, const double* coeff_lo, const double* coeff_hi,
+    int64_t coeff_count, double target_tol, int32_t max_depth, uint32_t parallelism) {
+  WholeDomainCert result{};
+  const int ctrl_count = static_cast<int>(ctrl_uv.size() / 2);
+  if (ctrl_count <= degree) return result;
+
+  std::vector<BezierSpan2D> spans;
+  std::vector<int> task_span_idx;
+  for (int s = degree; s < ctrl_count; ++s) {
+    const double a = knots[static_cast<std::size_t>(s)];
+    const double b = knots[static_cast<std::size_t>(s + 1)];
+    if (!(a < b)) continue;
+    BezierSpan2D bspan;
+    if (!extract_bezier_span_iv(degree, knots, ctrl_uv, s, bspan)) return result;
+    const int sid = static_cast<int>(spans.size());
+    spans.push_back(bspan);
+
+    std::vector<double> pts{a};
+    for (double brk : curve_breaks) {
+      if (brk > a && brk < b) pts.push_back(brk);
+    }
+    pts.push_back(b);
+    std::sort(pts.begin(), pts.end());
+    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+    for (std::size_t k = 0; k + 1 < pts.size(); ++k) {
+      if (pts[k] < pts[k + 1]) {
+        task_span_idx.push_back(sid);
+        result.sub_a.push_back(pts[k]);
+        result.sub_b.push_back(pts[k + 1]);
+      }
+    }
+  }
+  if (task_span_idx.empty()) return result;
+
+  const std::size_t task_count = task_span_idx.size();
+  result.sub_res.resize(task_count);
+  const uint32_t workers = std::max<uint32_t>(1u, parallelism);
+  const std::size_t chunk_size = std::max<std::size_t>(1, task_count / (workers * 4u + 1u));
+
+  const int32_t status = parallel_for(
+      task_count, ParallelRequest{chunk_size, workers},
+      [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+        const GradualNearestScope mode;
+        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+        IntervalEvaluationWorkspace iv_ws;
+        bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
+        for (std::size_t i = begin; i < end; ++i) {
+          result.sub_res[i] = certify_single_span(
+              geom, curve_node, surface_node,
+              spans[static_cast<std::size_t>(task_span_idx[i])], result.sub_a[i], result.sub_b[i],
+              target_tol, max_depth, iv_ws);
+        }
+        return PHX_MC_OK;
+      });
+  if (status != PHX_MC_OK) return result;
+
+  result.max_upper = 0.0;
+  result.max_lower = 0.0;
+  result.valid = true;
+  for (std::size_t i = 0; i < task_count; ++i) {
+    if (!result.sub_res[i].valid) {
+      result.valid = false;
+      result.max_upper = std::numeric_limits<double>::infinity();
+      return result;
+    }
+    result.max_upper = std::max(result.max_upper, result.sub_res[i].max_upper);
+    result.max_lower = std::max(result.max_lower, result.sub_res[i].max_lower);
+  }
+  return result;
+}
+
+WholeDomainCert certify_pcurve_node_whole_domain(
+    const CadGeometry& geom, int32_t curve_node, int32_t pcurve_node, int32_t surface_node,
+    double t_lo, double t_hi, const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
+    double target_tol, int32_t max_depth, uint32_t parallelism) {
+  WholeDomainCert result{};
+  if (!std::isfinite(t_lo) || !std::isfinite(t_hi) || !(t_lo <= t_hi)) return result;
+
+  // Fast Bernstein hull path when pcurve_node is an exact polynomial B-spline of degree 1..3
+  // spanning [t_lo, t_hi] identically.
+  const Node& pnode = geom.node(pcurve_node);
+  if (t_lo < t_hi && pnode.kind == PHX_MC_CAD_NODE_BSPLINE_CURVE && pnode.integer_count == 3) {
+    const int64_t p = pnode.integers[0];
+    const int64_t n = pnode.integers[1];
+    const int64_t dim = pnode.integers[2];
+    if (p >= 1 && p <= 3 && n > p && dim == 2) {
+      const int64_t real_off = geom.model().node_real_offsets[pcurve_node];
+      const int64_t n_knots = n + p + 1;
+      const double* kv = pnode.reals;
+      const double* cv = kv + n_knots;
+      const double* wv = cv + n * 2;
+      bool exact_poly = (kv[p] == t_lo && kv[n] == t_hi && coeff_lo != nullptr &&
+                         coeff_hi != nullptr && real_off + pnode.real_count <= coeff_count);
+      if (exact_poly) {
+        for (int64_t k = 0; k < n; ++k) {
+          if (wv[k] != 1.0) {
+            exact_poly = false;
+            break;
+          }
+        }
+      }
+      if (exact_poly) {
+        for (int64_t r = 0; r < pnode.real_count; ++r) {
+          if (coeff_lo[real_off + r] != coeff_hi[real_off + r]) {
+            exact_poly = false;
+            break;
+          }
+        }
+      }
+      if (exact_poly) {
+        std::vector<double> knots(kv, kv + n_knots);
+        std::vector<double> ctrl_uv(cv, cv + n * 2);
+        std::vector<double> cbreaks;
+        collect_curve_breakpoints_exact(geom, curve_node, t_lo, t_hi, cbreaks);
+        std::sort(cbreaks.begin(), cbreaks.end());
+        cbreaks.erase(std::unique(cbreaks.begin(), cbreaks.end()), cbreaks.end());
+        return certify_pcurve_whole_domain(geom, curve_node, surface_node, static_cast<int>(p),
+                                           knots, ctrl_uv, cbreaks, coeff_lo, coeff_hi, coeff_count,
+                                           target_tol, max_depth, parallelism);
+      }
+    }
+  }
+
+  // General CadGeometry node path: partition [t_lo, t_hi] at exact breakpoints of both curves.
+  if (t_lo == t_hi) {
+    IntervalEvaluationWorkspace iv_ws;
+    bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
+    const GapBound gb =
+        bound_node_subinterval(geom, curve_node, pcurve_node, surface_node, t_lo, t_hi, iv_ws);
+    if (!gb.valid) return result;
+    result.valid = true;
+    result.max_lower = gb.lower;
+    result.max_upper = gb.upper;
+    result.sub_a = {t_lo};
+    result.sub_b = {t_hi};
+    result.sub_res = {{gb.upper, gb.lower, true}};
+    return result;
+  }
+
+  std::vector<double> pts{t_lo, t_hi};
+  collect_curve_breakpoints_exact(geom, curve_node, t_lo, t_hi, pts);
+  collect_curve_breakpoints_exact(geom, pcurve_node, t_lo, t_hi, pts);
+  std::sort(pts.begin(), pts.end());
+  pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+  for (std::size_t k = 0; k + 1 < pts.size(); ++k) {
+    if (pts[k] < pts[k + 1]) {
+      result.sub_a.push_back(pts[k]);
+      result.sub_b.push_back(pts[k + 1]);
+    }
+  }
+  const std::size_t task_count = result.sub_a.size();
+  if (task_count == 0) return result;
+  result.sub_res.resize(task_count);
+
+  const uint32_t workers = std::max<uint32_t>(1u, parallelism);
+  if (workers <= 1u || task_count <= 1u) {
+    IntervalEvaluationWorkspace iv_ws;
+    bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
+    for (std::size_t i = 0; i < task_count; ++i) {
+      result.sub_res[i] = certify_single_node_span(geom, curve_node, pcurve_node, surface_node,
+                                                   result.sub_a[i], result.sub_b[i], target_tol,
+                                                   max_depth, iv_ws);
+    }
+  } else {
+    const std::size_t chunk_size = std::max<std::size_t>(1, task_count / (workers * 4u + 1u));
+    const int32_t status = parallel_for(
+        task_count, ParallelRequest{chunk_size, workers},
+        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+          const GradualNearestScope mode;
+          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+          IntervalEvaluationWorkspace iv_ws;
+          bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
+          for (std::size_t i = begin; i < end; ++i) {
+            result.sub_res[i] = certify_single_node_span(
+                geom, curve_node, pcurve_node, surface_node, result.sub_a[i], result.sub_b[i],
+                target_tol, max_depth, iv_ws);
+          }
+          return PHX_MC_OK;
+        });
+    if (status != PHX_MC_OK) return result;
+  }
+
+  result.max_upper = 0.0;
+  result.max_lower = 0.0;
+  result.valid = true;
+  for (std::size_t i = 0; i < task_count; ++i) {
+    if (!result.sub_res[i].valid) {
+      result.valid = false;
+      result.max_upper = std::numeric_limits<double>::infinity();
+      return result;
+    }
+    result.max_upper = std::max(result.max_upper, result.sub_res[i].max_upper);
+    result.max_lower = std::max(result.max_lower, result.sub_res[i].max_lower);
+  }
+  return result;
+}
+
 bool eval_bspline_2d(int32_t degree, const std::vector<double>& knots,
                      const std::vector<double>& ctrl_uv, double t, double uv_out[2]) noexcept {
   if (degree < 1 || degree > 3 || uv_out == nullptr) return false;
@@ -4016,9 +4360,9 @@ bool eval_bspline_2d(int32_t degree, const std::vector<double>& knots,
   const double t_lo = knots[static_cast<std::size_t>(degree)];
   const double t_hi = knots[static_cast<std::size_t>(ctrl_count)];
   if (t < t_lo || t > t_hi) return false;
-  const int span = find_knot_span(degree, ctrl_count, knots.data(), t);
+  const int span = find_knot_span(knots.data(), degree, ctrl_count, t);
   double basis[8]{};
-  bspline_basis(degree, span, knots.data(), t, basis);
+  bspline_basis(knots.data(), span, degree, t, basis);
   double u = 0.0, v = 0.0;
   for (int j = 0; j <= degree; ++j) {
     const std::size_t idx = static_cast<std::size_t>(span - degree + j);

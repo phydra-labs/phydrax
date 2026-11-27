@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import final
+from typing import final, Protocol, runtime_checkable
 
 import numpy as np
 from jax.typing import ArrayLike
@@ -25,6 +25,12 @@ from ..typing import Dim, HostInt64, parse
 from ._domain_coverage import PiecewiseLinearDomain
 from ._mapped_coverage import integrate_jacobians
 from ._source_identity import source_entity_id
+
+
+@runtime_checkable
+class _StorageCarrier(Protocol):
+    @property
+    def storage(self) -> object: ...
 
 
 def _coordinate_route_matrix(value: ArrayLike, /) -> np.ndarray:
@@ -95,8 +101,11 @@ class MappedReferenceDomain(StrictModule, NonTrainableState):
                 "MappedReferenceDomain source_geometry must use Cartesian physical coordinates."
             )
         if (
-            getattr(reference_mesh, "storage", None) is not None
-            or getattr(source_geometry, "storage", None) is not None
+            isinstance(reference_mesh, _StorageCarrier)
+            and reference_mesh.storage is not None
+        ) or (
+            isinstance(source_geometry, _StorageCarrier)
+            and source_geometry.storage is not None
         ):
             raise ValueError(
                 "MappedReferenceDomain requires serial root mesh and geometry."

@@ -499,7 +499,7 @@ void test_sliver_many_caps_boundary_link_and_cumulative_displacement() {
 }
 
 void test_shifted_volume_orient_after_prune_and_touching_shells() {
-  // 1) Unit tetrahedron translated by D = 2^27 (audit B 11.1):
+  // 1) Unit tetrahedron translated by D = 2^27 (large-coordinate translation invariance):
   // unshifted world-origin triple products suffer catastrophic cancellation.
   const double D = 134217728.0;  // 2^27
   Mesh tet;

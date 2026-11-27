@@ -70,8 +70,9 @@ def test_canonical_acceptance_phase_matches_published_result_and_is_ephemeral() 
         pickle.dumps(acceptance)
 
 
-def test_audit_quality_scenario_1() -> None:
-    for cell_kind in (
+@pytest.mark.parametrize(
+    "cell_kind",
+    (
         "interval",
         "triangle",
         "quadrilateral",
@@ -79,37 +80,69 @@ def test_audit_quality_scenario_1() -> None:
         "prism",
         "pyramid",
         "hexahedron",
-    ):
-        mesh = _mesh(cell_kind)
-        result = phx.meshing.certify_cell_mesh(mesh, phx.SpatialCoordinateContract.si())
+    ),
+    ids=(
+        "interval",
+        "triangle",
+        "quadrilateral",
+        "tetrahedron",
+        "prism",
+        "pyramid",
+        "hexahedron",
+    ),
+)
+def test_reference_cell_certifies_positive_quality(cell_kind: str) -> None:
+    mesh = _mesh(cell_kind)
+    result = phx.meshing.certify_cell_mesh(mesh, phx.SpatialCoordinateContract.si())
 
-        assert result.audit.passed
-        assert result.quality.minimum_measure > 0.0
-        assert result.quality.minimum_mean_ratio > 0.0
-        assert result.quality.maximum_aspect_ratio >= 1.0
-    for cell_kind in ("prism", "pyramid", "hexahedron"):
-        # The first evaluation of a kind may happen under a trace; the cached host
-        # quadrature rule must not capture tracers.
-        _measure_rule.cache_clear()
-        mesh = _mesh(cell_kind)
+    assert result.audit.passed
+    assert result.quality.minimum_measure > 0.0
+    assert result.quality.minimum_mean_ratio > 0.0
+    assert result.quality.maximum_aspect_ratio >= 1.0
 
-        compiled = jax.jit(
-            lambda coordinates: phx.meshing.evaluate_cell_quality(mesh, coordinates)
-        )(mesh.coordinates)
 
-        eager = phx.meshing.evaluate_cell_quality(mesh)
-        np.testing.assert_allclose(compiled.measures, eager.measures, rtol=1e-14)
-        assert float(compiled.measures[0]) > 0.0
-    for cell_kind in ("triangle", "tetrahedron", "hexahedron", "prism"):
-        mesh = _two_cells(cell_kind)
-        canonical = phx.meshing.canonicalize_cell_mesh(mesh)
+@pytest.mark.parametrize(
+    "cell_kind",
+    ("prism", "pyramid", "hexahedron"),
+    ids=("prism", "pyramid", "hexahedron"),
+)
+def test_jitted_cell_quality_matches_eager_after_clearing_measure_rule_cache(
+    cell_kind: str,
+) -> None:
+    # The first evaluation of a kind may happen under a trace; the cached host
+    # quadrature rule must not capture tracers.
+    _measure_rule.cache_clear()
+    mesh = _mesh(cell_kind)
 
-        assert np.array_equal(canonical.blocks[0].global_ids, [10, 20])
-        for dimension in range(mesh.topological_dimension + 1):
-            assert _entity_ids_by_vertices(
-                canonical, dimension
-            ) == _entity_ids_by_vertices(mesh, dimension)
-        assert phx.meshing.canonicalize_cell_mesh(canonical) is canonical
+    compiled = jax.jit(
+        lambda coordinates: phx.meshing.evaluate_cell_quality(mesh, coordinates)
+    )(mesh.coordinates)
+
+    eager = phx.meshing.evaluate_cell_quality(mesh)
+    np.testing.assert_allclose(compiled.measures, eager.measures, rtol=1e-14)
+    assert float(compiled.measures[0]) > 0.0
+
+
+@pytest.mark.parametrize(
+    "cell_kind",
+    ("triangle", "tetrahedron", "hexahedron", "prism"),
+    ids=("triangle", "tetrahedron", "hexahedron", "prism"),
+)
+def test_canonicalize_cell_mesh_orders_cells_preserves_entity_ids_and_is_idempotent(
+    cell_kind: str,
+) -> None:
+    mesh = _two_cells(cell_kind)
+    canonical = phx.meshing.canonicalize_cell_mesh(mesh)
+
+    assert np.array_equal(canonical.blocks[0].global_ids, [10, 20])
+    for dimension in range(mesh.topological_dimension + 1):
+        assert _entity_ids_by_vertices(canonical, dimension) == _entity_ids_by_vertices(
+            mesh, dimension
+        )
+    assert phx.meshing.canonicalize_cell_mesh(canonical) is canonical
+
+
+def test_certify_cell_mesh_rejects_label_on_non_canonical_mesh() -> None:
     mesh = _two_cells()
     label = _label(mesh, [20])
     with pytest.raises(phx.meshing.MeshingFailure, match="organization_"):
@@ -221,7 +254,7 @@ def _quadratic_geometry(mesh: Any) -> Any:
     )
 
 
-def test_audit_quality_scenario_2() -> None:
+def test_certify_cell_mesh_rejects_reordering_supplied_geometry() -> None:
     mesh = _two_cells()
     geometry = _quadratic_geometry(mesh)
 
@@ -231,19 +264,29 @@ def test_audit_quality_scenario_2() -> None:
             phx.SpatialCoordinateContract.si(),
             geometry=geometry,
         )
-    for stale_source in (False, True):
-        mesh = _mesh("triangle")
-        label = _label(
+
+
+@pytest.mark.parametrize(
+    "stale_source",
+    (False, True),
+    ids=("unknown-entity-id", "stale-source-id"),
+)
+def test_certify_cell_mesh_rejects_invalid_or_stale_label(stale_source: bool) -> None:
+    mesh = _mesh("triangle")
+    label = _label(
+        mesh,
+        [0] if stale_source else [999],
+        source_id="old-mesh" if stale_source else None,
+    )
+    with pytest.raises(phx.meshing.MeshingFailure, match="organization_"):
+        phx.meshing.certify_cell_mesh(
             mesh,
-            [0] if stale_source else [999],
-            source_id="old-mesh" if stale_source else None,
+            phx.SpatialCoordinateContract.si(),
+            labels=(label,),
         )
-        with pytest.raises(phx.meshing.MeshingFailure, match="organization_"):
-            phx.meshing.certify_cell_mesh(
-                mesh,
-                phx.SpatialCoordinateContract.si(),
-                labels=(label,),
-            )
+
+
+def test_canonical_mesh_with_quadratic_geometry_audits_and_certifies() -> None:
     mesh = phx.meshing.canonicalize_cell_mesh(_two_cells())
     geometry = _quadratic_geometry(mesh)
     audit = phx.meshing.audit_cell_mesh(mesh, geometry)
@@ -255,6 +298,9 @@ def test_audit_quality_scenario_2() -> None:
         mesh, phx.SpatialCoordinateContract.si(), geometry=geometry
     )
     assert result.audit.validity.certificate_id == audit.validity.certificate_id
+
+
+def test_p2_triangle_interior_inversion_is_detected_and_rejected() -> None:
     mesh = _single_triangle()
     # The Jacobian determinant is positive at all six Lagrange nodes and at the
     # corners, but negative inside the cell.
@@ -269,6 +315,9 @@ def test_audit_quality_scenario_2() -> None:
         phx.meshing.certify_cell_mesh(
             mesh, phx.SpatialCoordinateContract.si(), geometry=geometry
         )
+
+
+def test_p2_triangle_with_negative_bernstein_coefficient_certifies_when_valid() -> None:
     mesh = _single_triangle()
     # Valid everywhere, but one Bernstein edge coefficient is negative.
     geometry = _p2_triangle(((0.86, -0.17), (0.54, 0.29), (-0.06, 0.51)))
@@ -279,6 +328,8 @@ def test_audit_quality_scenario_2() -> None:
     )
     assert float(certified.determinant_lower[0]) > 0.0
 
+
+def test_exact_affine_zero_margin_is_decided_invalid_not_unresolved() -> None:
     equality_mesh = phx.discretization.CellMesh(
         np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0))),
         (phx.discretization.CellBlock("cells", "triangle", np.asarray(((0, 1, 2),))),),
@@ -330,7 +381,7 @@ def _p2_triangle(edge_nodes: Any) -> Any:
     )
 
 
-def test_audit_quality_scenario_3() -> None:
+def test_hexahedron_interior_inversion_is_caught_by_validity_certificate() -> None:
     points = np.asarray(
         (
             (-0.62, 0.9, 0.43),
@@ -355,27 +406,33 @@ def test_audit_quality_scenario_3() -> None:
     assert int(certificate.status[0]) == phx.discretization.CellValidityStatus.INVALID
     assert float(certificate.determinant_lower[0]) < 0.0
     assert int(certificate.depth[0]) > 0
-    for reflex in range(4):
-        points = np.asarray(
-            phx.discretization.reference_cell_topology("quadrilateral").vertices
-        )
-        points[reflex] = 0.75 * points[(reflex + 2) % 4] + 0.25 * points[reflex]
-        mesh = phx.discretization.CellMesh(
-            points,
-            (
-                phx.discretization.CellBlock(
-                    "cells", "quadrilateral", np.arange(4)[None, :]
-                ),
-            ),
-        )
-        quality = phx.meshing.evaluate_cell_quality(mesh)
-        certificate = phx.discretization.certify_cell_geometry_validity(mesh)
 
-        assert float(quality.measures[0]) > 0.0
-        assert not bool(quality.sampled_valid[0])
-        assert float(quality.scaled_jacobian[0]) < 0.0
-        assert float(quality.maximum_angle[0]) > np.pi
-        assert int(certificate.status[0]) == phx.discretization.CellValidityStatus.INVALID
+
+@pytest.mark.parametrize(
+    "reflex",
+    (0, 1, 2, 3),
+    ids=("vertex-0", "vertex-1", "vertex-2", "vertex-3"),
+)
+def test_reflex_quadrilateral_is_marked_invalid(reflex: int) -> None:
+    points = np.asarray(
+        phx.discretization.reference_cell_topology("quadrilateral").vertices
+    )
+    points[reflex] = 0.75 * points[(reflex + 2) % 4] + 0.25 * points[reflex]
+    mesh = phx.discretization.CellMesh(
+        points,
+        (phx.discretization.CellBlock("cells", "quadrilateral", np.arange(4)[None, :]),),
+    )
+    quality = phx.meshing.evaluate_cell_quality(mesh)
+    certificate = phx.discretization.certify_cell_geometry_validity(mesh)
+
+    assert float(quality.measures[0]) > 0.0
+    assert not bool(quality.sampled_valid[0])
+    assert float(quality.scaled_jacobian[0]) < 0.0
+    assert float(quality.maximum_angle[0]) > np.pi
+    assert int(certificate.status[0]) == phx.discretization.CellValidityStatus.INVALID
+
+
+def test_tetrahedron_quality_distinguishes_sliver_from_regular() -> None:
     height = 1.0e-3
     points = np.asarray(
         ((0.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, height), (1.0, 0.0, height))
@@ -440,7 +497,7 @@ def test_warped_quadrilateral_reports_warpage_but_planar_does_not() -> None:
     assert bool(quality.sampled_valid[0])
 
 
-def test_audit_quality_scenario_4() -> None:
+def test_audit_detects_and_optionally_records_coincident_vertices() -> None:
     points = np.asarray(
         ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
     )
@@ -469,6 +526,9 @@ def test_audit_quality_scenario_4() -> None:
     # The welded edge is shared consistently, so no other topology finding.
     assert dict(recorded.check_counts)["inconsistent_orientation"] == 0
     assert dict(recorded.check_counts)["nonmanifold_vertices"] == 0
+
+
+def test_audit_rejects_nonmanifold_pinched_vertex() -> None:
     points = np.asarray(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (-1.0, 0.0), (-1.0, -1.0)))
     mesh = phx.discretization.CellMesh(
         points,
@@ -485,6 +545,9 @@ def test_audit_quality_scenario_4() -> None:
     assert not audit.passed
     assert audit.issues == ("nonmanifold_vertices",)
     assert dict(audit.check_counts)["nonmanifold_vertices"] == 1
+
+
+def test_audit_detects_and_optionally_skips_self_intersection() -> None:
     points = np.asarray(
         ((0.0, 0.0), (2.0, 0.0), (0.0, 2.0), (0.5, 0.5), (2.5, 0.5), (0.5, 2.5))
     )
@@ -768,7 +831,7 @@ def test_welded_contact_batch_retains_pair_order() -> None:
     np.testing.assert_array_equal(certain, (True, True, True))
 
 
-def test_audit_quality_scenario_5() -> None:
+def test_audit_accepts_nonconvex_notched_polygon_without_self_intersection() -> None:
     # Notched square: the vertex-zero fan folds over itself, the cell does not.
     points = np.asarray(((0.0, 0.0), (3.0, 0.0), (3.0, 3.0), (1.5, 1.0), (0.0, 3.0)))
     mesh = phx.discretization.CellMesh(
@@ -785,20 +848,30 @@ def test_audit_quality_scenario_5() -> None:
 
     assert audit.passed
     assert dict(audit.check_counts)["self_intersection"] == 0
-    for bad_set in (False, True):
-        mesh = _mesh("triangle")
-        association = _association(
+
+
+@pytest.mark.parametrize(
+    "bad_set",
+    (False, True),
+    ids=("unknown-entity-id", "stale-entity-set-id"),
+)
+def test_certify_cell_mesh_rejects_invalid_or_stale_association(bad_set: bool) -> None:
+    mesh = _mesh("triangle")
+    association = _association(
+        mesh,
+        [0] if bad_set else [999],
+        entity_set_id="stale-entity-set" if bad_set else None,
+    )
+    assert association.complete
+    with pytest.raises(phx.meshing.MeshingFailure, match="association_"):
+        phx.meshing.certify_cell_mesh(
             mesh,
-            [0] if bad_set else [999],
-            entity_set_id="stale-entity-set" if bad_set else None,
+            phx.SpatialCoordinateContract.si(),
+            associations=(association,),
         )
-        assert association.complete
-        with pytest.raises(phx.meshing.MeshingFailure, match="association_"):
-            phx.meshing.certify_cell_mesh(
-                mesh,
-                phx.SpatialCoordinateContract.si(),
-                associations=(association,),
-            )
+
+
+def test_certify_cell_mesh_enforces_complete_association_policy() -> None:
     mesh = phx.meshing.canonicalize_cell_mesh(_two_cells())
     first = _association(mesh, [10], residual=100.0)
     second = _association(mesh, [20], residual=100.0)
@@ -818,6 +891,9 @@ def test_audit_quality_scenario_5() -> None:
         audit_policy=policy,
     )
     assert result.audit.passed
+
+
+def test_certify_cell_mesh_rejects_conflicting_geometry_associations() -> None:
     mesh = _mesh("triangle")
     first = _association(mesh, [0])
     second = phx.meshing.GeometryAssociation(
@@ -1084,7 +1160,7 @@ def _label(mesh: Any, ids: Any, *, source_id: Any = None) -> Any:
     )
 
 
-def test_audit_quality_scenario_6() -> None:
+def test_audit_rejects_mismatched_quality_binding() -> None:
     mesh = _mesh("triangle")
     quality = phx.meshing.evaluate_cell_quality(mesh, 2.0 * mesh.coordinates)
     audit = phx.meshing.audit_cell_mesh(
@@ -1094,6 +1170,9 @@ def test_audit_quality_scenario_6() -> None:
     )
     assert not audit.passed
     assert "quality_binding" in audit.issues
+
+
+def test_audit_rejects_mismatched_geometry_corner_binding() -> None:
     mesh = phx.meshing.canonicalize_cell_mesh(_two_cells())
     geometry = phx.discretization.CellGeometrySpec(
         {"cells": phx.discretization.fem.lagrange_element("triangle", 1)},
@@ -1105,6 +1184,9 @@ def test_audit_quality_scenario_6() -> None:
     )
     assert not audit.passed
     assert "geometry_corner_binding" in audit.issues
+
+
+def test_cell_meshing_result_rejects_altered_geometry_values() -> None:
     result = phx.meshing.certify_cell_mesh(
         _mesh("triangle"), phx.SpatialCoordinateContract.si()
     )
@@ -1118,6 +1200,9 @@ def test_audit_quality_scenario_6() -> None:
     assert geometry.geometry_layout_id == result.geometry.geometry_layout_id
     with pytest.raises(ValueError, match="geometry values"):
         _rebuild_result(result, geometry=geometry)
+
+
+def test_cell_meshing_result_rejects_unaudited_labels() -> None:
     result = phx.meshing.certify_cell_mesh(
         _mesh("triangle"), phx.SpatialCoordinateContract.si()
     )

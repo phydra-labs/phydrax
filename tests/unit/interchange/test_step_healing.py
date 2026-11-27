@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import os
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -33,7 +34,7 @@ from phydrax.geometry.brep._patches import (
     TorusPatch,
 )
 from phydrax.geometry.brep._source_repair import (
-    BRepRepairPolicy,
+    BRepHealingPolicy as BRepSourceHealingPolicy,
     heal_brep_model,
 )
 from phydrax.geometry.surface._repair import repair_surface_mesh
@@ -49,10 +50,10 @@ from phydrax.interchange._step import decode_step_bytes, read_step
 from phydrax.interchange._step_repair import (
     BRepHealingEvidence,
     BRepHealingFailure,
+    BRepHealingPolicy,
     handoff_unhealed_brep_to_surface_mesh,
     heal_cad_stage,
     recover_certified_pcurve_native,
-    StepHealingPolicy,
     UnhealedBRepMeshHandoff,
 )
 
@@ -66,7 +67,7 @@ def _industrial_policy(
     max_healing_tolerance: float = 1.0e-3,
     min_edge_length: float = 1.0e-4,
 ) -> CadImportPolicy:
-    healing = StepHealingPolicy.industrial_solid(
+    healing = BRepHealingPolicy.industrial_solid(
         max_healing_tolerance=max_healing_tolerance,
         min_edge_length=min_edge_length,
     )
@@ -288,8 +289,9 @@ END-ISO-10303-21;
     return text.encode("ascii")
 
 
-def test_step_healing_policy_defaults_and_validation() -> None:
-    default = StepHealingPolicy()
+def test_brep_healing_policy_defaults_and_validation() -> None:
+    assert BRepSourceHealingPolicy is BRepHealingPolicy
+    default = BRepHealingPolicy()
     assert default.add_missing_seams is False
     assert default.reverse_inverted_shells is False
     assert default.orient_face_senses is False
@@ -302,47 +304,44 @@ def test_step_healing_policy_defaults_and_validation() -> None:
     assert default.orient_general_shells is False
     assert default.cap_missing_faces is False
     assert default.max_healing_tolerance == 0.0
-    assert default.policy_id == StepHealingPolicy().policy_id
+    assert default.exact_only is True
+    assert default.changes_geometry is False
+    assert default.any_healing_enabled is False
+    assert default.policy_id == BRepHealingPolicy().policy_id
 
-    with pytest.raises(TypeError, match="bool"):
-        StepHealingPolicy(stitch_gapped_topology=1)  # ty: ignore[invalid-argument-type]
-
-    with pytest.raises(ValueError, match="nonnegative"):
-        StepHealingPolicy(max_healing_tolerance=-1.0e-4)
-
-    with pytest.raises(ValueError, match="max_healing_tolerance"):
-        StepHealingPolicy(stitch_gapped_topology=True, max_healing_tolerance=0.0)
-
-    with pytest.raises(ValueError, match="max_healing_tolerance"):
-        StepHealingPolicy(recover_general_pcurves=True, max_healing_tolerance=0.0)
-
-    with pytest.raises(ValueError, match="min_edge_length"):
-        StepHealingPolicy(
-            collapse_micro_edges=True,
-            min_edge_length=2.0e-3,
-            max_healing_tolerance=1.0e-3,
-        )
-
-
-def test_brep_repair_policy_defaults_and_validation() -> None:
-    default = BRepRepairPolicy()
-    assert default.stitch_gapped_topology is False
-    assert default.max_healing_tolerance == 0.0
-    assert default.policy_id == BRepRepairPolicy().policy_id
-
-    opt_in = BRepRepairPolicy(
+    opt_in = BRepHealingPolicy(
         orient_general_shells=True,
         stitch_gapped_topology=True,
         max_healing_tolerance=1.0e-3,
     )
-    converted = opt_in.to_step_healing_policy()
-    assert isinstance(converted, StepHealingPolicy)
-    assert converted.orient_general_shells is True
-    assert converted.stitch_gapped_topology is True
-    assert converted.max_healing_tolerance == 1.0e-3
+    assert opt_in.orient_general_shells is True
+    assert opt_in.stitch_gapped_topology is True
+    assert opt_in.max_healing_tolerance == 1.0e-3
+    assert opt_in.changes_geometry is True
+    assert opt_in.any_healing_enabled is True
+    assert opt_in.exact_only is False
+
+    with pytest.raises(TypeError, match="bool"):
+        BRepHealingPolicy(stitch_gapped_topology=1)  # ty: ignore[invalid-argument-type]
+
+    with pytest.raises(ValueError, match="nonnegative"):
+        BRepHealingPolicy(max_healing_tolerance=-1.0e-4)
 
     with pytest.raises(ValueError, match="max_healing_tolerance"):
-        BRepRepairPolicy(cap_missing_faces=True, max_healing_tolerance=0.0)
+        BRepHealingPolicy(stitch_gapped_topology=True, max_healing_tolerance=0.0)
+
+    with pytest.raises(ValueError, match="max_healing_tolerance"):
+        BRepHealingPolicy(recover_general_pcurves=True, max_healing_tolerance=0.0)
+
+    with pytest.raises(ValueError, match="max_healing_tolerance"):
+        BRepHealingPolicy(cap_missing_faces=True, max_healing_tolerance=0.0)
+
+    with pytest.raises(ValueError, match="min_edge_length"):
+        BRepHealingPolicy(
+            collapse_micro_edges=True,
+            min_edge_length=2.0e-3,
+            max_healing_tolerance=1.0e-3,
+        )
 
 
 def test_cad_import_policy_and_result_fingerprints_unchanged_without_healing() -> None:
@@ -545,9 +544,10 @@ def test_heal_gapped_vertices_and_t_junction_split_edges() -> None:
     ev = res.healing_evidence
     assert isinstance(ev, BRepHealingEvidence)
     assert ev.source_revision != ev.healed_revision
-    assert 0.0 < ev.max_displacement <= 1.0e-3
-    assert ev.merged_vertices > 0
-    assert ev.stitched_edges > 0
+    assert 0.0 < ev.displacements.maximum <= 1.0e-3
+    assert ev.counts.merged_vertices > 0
+    assert ev.counts.stitched_edges > 0
+    assert ev.counts.total >= ev.counts.merged_vertices + ev.counts.stitched_edges
     assert len(ev.entity_map) > 0
     assert ev.changes_interpretation is True
 
@@ -577,7 +577,7 @@ def test_heal_gapped_vertices_and_t_junction_split_edges() -> None:
     )
     assert res_tj.model.geometry.topology.num_solids == 1
     assert res_tj.healing_evidence is not None
-    assert res_tj.healing_evidence.max_displacement <= 1.0e-3
+    assert res_tj.healing_evidence.displacements.maximum <= 1.0e-3
 
 
 def test_heal_micro_edges_collapsed_within_tolerance() -> None:
@@ -605,8 +605,8 @@ def test_heal_micro_edges_collapsed_within_tolerance() -> None:
     assert res.model.geometry.topology.num_faces == 6
     ev = res.healing_evidence
     assert ev is not None
-    assert ev.collapsed_micro_edges >= 1
-    assert ev.max_displacement <= 1.0e-3
+    assert ev.counts.collapsed_micro_edges >= 1
+    assert ev.displacements.maximum <= 1.0e-3
 
 
 def test_heal_sliver_face_removed_and_restitched() -> None:
@@ -650,8 +650,8 @@ def test_heal_sliver_face_removed_and_restitched() -> None:
     assert res.model.geometry.topology.num_faces == 6
     ev = res.healing_evidence
     assert ev is not None
-    assert ev.removed_sliver_faces >= 1
-    assert ev.max_displacement <= 1.0e-3
+    assert ev.counts.removed_sliver_faces >= 1
+    assert ev.displacements.maximum <= 1.0e-3
 
 
 def test_heal_shifted_phase_periodic_seam_and_inverted_curved_solid() -> None:
@@ -664,9 +664,9 @@ def test_heal_shifted_phase_periodic_seam_and_inverted_curved_solid() -> None:
     assert res.model.geometry.topology.num_solids == 1
     ev = res.healing_evidence
     assert ev is not None
-    assert ev.normalized_seams >= 1
-    assert ev.recovered_pcurves >= 1
-    assert ev.max_displacement <= 1.0e-3
+    assert ev.counts.normalized_seams >= 1
+    assert ev.counts.recovered_pcurves >= 1
+    assert ev.displacements.maximum <= 1.0e-3
 
     inverted = _shifted_cylinder_step_bytes(angle_deg=37.0, inverted=True)
     res_inv = decode_step_bytes(
@@ -676,7 +676,7 @@ def test_heal_shifted_phase_periodic_seam_and_inverted_curved_solid() -> None:
     )
     assert res_inv.model.geometry.topology.num_solids == 1
     assert res_inv.healing_evidence is not None
-    assert res_inv.healing_evidence.flipped_shells >= 1
+    assert res_inv.healing_evidence.counts.flipped_shells >= 1
 
 
 def test_heal_nested_cavity_shells_with_nesting_parity() -> None:
@@ -694,7 +694,7 @@ def test_heal_nested_cavity_shells_with_nesting_parity() -> None:
     assert brep_shell_volume_sign(res.model, 0) == 1
     assert brep_shell_volume_sign(res.model, 1) == -1
     assert res.healing_evidence is not None
-    assert res.healing_evidence.flipped_shells == 2
+    assert res.healing_evidence.counts.flipped_shells == 2
 
 
 def test_heal_missing_cap_face_planar_and_coons_curved() -> None:
@@ -711,7 +711,7 @@ def test_heal_missing_cap_face_planar_and_coons_curved() -> None:
     assert res.model.geometry.topology.num_solids == 1
     assert res.model.geometry.topology.num_faces == 6
     assert res.healing_evidence is not None
-    assert res.healing_evidence.capped_faces == 1
+    assert res.healing_evidence.counts.capped_faces == 1
 
     # (b) Open 5-face shell with curved B-spline saddle top loop -> Coons B-spline cap.
     stage = CadStage(1.0, None, healing_tolerance=1.0e-3)
@@ -797,7 +797,7 @@ def test_heal_missing_cap_face_planar_and_coons_curved() -> None:
     stage.shells = [([f0, f1, f2, f3, f4], False)]
     stage.shell_orientations = {0: [1, 1, 1, 1, 1]}
 
-    hp = StepHealingPolicy(
+    hp = BRepHealingPolicy(
         recover_general_pcurves=True,
         cap_missing_faces=True,
         orient_general_shells=True,
@@ -815,8 +815,8 @@ def test_heal_missing_cap_face_planar_and_coons_curved() -> None:
     )
     assert coons_model.geometry.topology.num_solids == 1
     assert coons_model.geometry.topology.num_faces == 6
-    assert coons_ev.capped_faces == 1
-    assert coons_ev.max_displacement <= 1.0e-3
+    assert coons_ev.counts.capped_faces == 1
+    assert coons_ev.displacements.maximum <= 1.0e-3
     assert any(isinstance(p, BSplineSurfacePatch) for p in coons_model.patches)
 
 
@@ -872,11 +872,11 @@ def test_iges_healing_and_strict_default_preservation() -> None:
     )
     assert healed_res.report.valid is True
     assert healed_res.healing_evidence is not None
-    assert healed_res.healing_evidence.max_displacement <= 1.0e-3
+    assert healed_res.healing_evidence.displacements.maximum <= 1.0e-3
     assert healed_res.model.geometry.topology.num_faces == 6
 
 
-def test_heal_brep_model_with_brep_repair_policy() -> None:
+def test_heal_brep_model_with_brep_healing_policy() -> None:
     box = brep_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), coordinate_contract=_COORDINATES)
     src_geom = box.geometry
     inverted_geom = BRepGeometry(
@@ -915,40 +915,46 @@ def test_heal_brep_model_with_brep_repair_policy() -> None:
     assert brep_shell_volume_sign(inverted_model, 0) == -1
 
     healed_model, evidence = heal_brep_model(
-        inverted_model, BRepRepairPolicy(orient_general_shells=True)
+        inverted_model, BRepHealingPolicy(orient_general_shells=True)
     )
     assert isinstance(evidence, BRepHealingEvidence)
     assert evidence.source_revision == inverted_model.source_revision
     assert evidence.healed_revision == healed_model.source_revision
     assert evidence.source_revision != evidence.healed_revision
-    assert evidence.flipped_shells == 1
-    assert evidence.max_displacement == 0.0
+    assert evidence.counts.flipped_shells == 1
+    assert evidence.displacements.maximum == 0.0
     assert brep_shell_volume_sign(healed_model, 0) == 1
 
 
 def test_real_industrial_step_files_heal_cleanly() -> None:
-    nist_path = Path("/tmp/ledger/cad/nist_ftc_11_asme1_rb.stp")
-    comp8_path = Path(
-        "/tmp/takeover/gmsh-venv/share/doc/gmsh/examples/boolean/component8.step"
+    corpus_env = os.environ.get("PHYDRAX_STEP_CORPUS_DIR", "").strip()
+    if not corpus_env:
+        pytest.skip("PHYDRAX_STEP_CORPUS_DIR is not set.")
+    corpus_dir = Path(corpus_env)
+    if not corpus_dir.is_dir():
+        pytest.skip(f"External industrial STEP corpus directory not found: {corpus_dir}")
+
+    step_files = sorted(
+        path
+        for path in corpus_dir.iterdir()
+        if path.is_file() and path.suffix.lower() in {".step", ".stp"}
     )
-    if not nist_path.exists() and not comp8_path.exists():
-        pytest.skip("External industrial STEP corpus files are not present on disk.")
+    if not step_files:
+        pytest.skip(f"No .step/.stp corpus files found in {corpus_dir}")
 
     policy = _industrial_policy(max_healing_tolerance=1.0e-3)
-    if nist_path.exists():
-        res_nist = read_step(nist_path, policy, trusted_root=nist_path.parent)
-        assert res_nist.report.valid is True
-        assert res_nist.model.geometry.topology.num_solids == 1
-        assert res_nist.healing_evidence is not None
-        assert res_nist.healing_evidence.max_displacement == 0.0
-
-    if comp8_path.exists():
-        with pytest.raises(CadInterchangeError):
-            read_step(comp8_path, _STRICT_POLICY, trusted_root=comp8_path.parent)
-        res_comp8 = read_step(comp8_path, policy, trusted_root=comp8_path.parent)
-        assert res_comp8.report.valid is True
-        assert res_comp8.model.geometry.topology.num_solids == 1
-        assert res_comp8.model.geometry.topology.num_faces == 21
-        assert res_comp8.healing_evidence is not None
-        assert res_comp8.healing_evidence.recovered_pcurves > 0
-        assert res_comp8.healing_evidence.max_displacement <= 1.0e-3
+    for step_path in step_files:
+        res = read_step(step_path, policy, trusted_root=corpus_dir)
+        assert res.report.valid is True
+        assert res.model.geometry.topology.num_solids >= 1
+        assert res.healing_evidence is not None
+        assert res.healing_evidence.displacements.maximum <= 1.0e-3
+        if step_path.name == "nist_ftc_11_asme1_rb.stp":
+            assert res.model.geometry.topology.num_solids == 1
+            assert res.healing_evidence.displacements.maximum == 0.0
+        elif step_path.name == "component8.step":
+            with pytest.raises(CadInterchangeError):
+                read_step(step_path, _STRICT_POLICY, trusted_root=corpus_dir)
+            assert res.model.geometry.topology.num_solids == 1
+            assert res.model.geometry.topology.num_faces == 21
+            assert res.healing_evidence.counts.recovered_pcurves > 0

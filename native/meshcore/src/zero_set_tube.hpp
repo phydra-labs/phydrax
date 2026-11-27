@@ -81,7 +81,7 @@ int32_t certify_tube(const std::vector<Point>& points, const std::vector<Triangl
 
 // An upper bound of the distance from every point of the closed box to the
 // mesh bound to `mesh` (+inf when it cannot be formed). Derivation: with c
-// the computed box centre, every box point x has |x_d - c_d| <= h_d =
+// the computed box center, every box point x has |x_d - c_d| <= h_d =
 // max(c_d - lower_d, upper_d - c_d) (each difference enclosed outward), so
 // |x - c| <= |h|. The mesh query names a triangle (p0, p1, p2) near c with
 // barycentric weights; s = w1 / W and t = w2 / W (W the sum of the weights

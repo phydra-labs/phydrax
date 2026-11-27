@@ -610,7 +610,8 @@ def _cad_segment_incidence(
     vertex_assoc = _association_for(surface, 0, required=True)
     edge_assoc = _association_for(surface, 1, required=True)
     face_assoc = _association_for(surface, 2, required=True)
-    assert vertex_assoc is not None and edge_assoc is not None and face_assoc is not None
+    if vertex_assoc is None or edge_assoc is None or face_assoc is None:
+        raise RuntimeError("Required PLC surface associations were not resolved.")
     if any(
         (assoc.source_id, assoc.source_revision)
         != (domain.source_id, domain.source_revision)
@@ -1077,9 +1078,17 @@ class PiecewiseLinearComplex(StrictModule, NonTrainableState):
         normalized_segment_edge_ids: np.ndarray | None = None
         normalized_polygon_cell_ids: np.ndarray | None = None
         if cad_source_charts is not None:
-            assert cad_fidelity_tolerance is not None and cad_vertex_rows is not None
-            assert cad_embedding is not None and cad_fidelity is not None
-            assert cad_segment_edge_ids is not None and cad_polygon_cell_ids is not None
+            if (
+                cad_fidelity_tolerance is None
+                or cad_vertex_rows is None
+                or cad_embedding is None
+                or cad_fidelity is None
+                or cad_segment_edge_ids is None
+                or cad_polygon_cell_ids is None
+            ):
+                raise RuntimeError(
+                    "CAD-sourced PLC requires complete CAD fidelity and chart metadata."
+                )
             normalized_vertex_rows = _integer_array(
                 cad_vertex_rows, "cad_vertex_rows"
             ).copy()

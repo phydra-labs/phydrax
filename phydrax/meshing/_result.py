@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, TYPE_CHECKING
+from typing import Any, final, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
 
@@ -64,9 +64,12 @@ if TYPE_CHECKING:
     from ..geometry._nested_restriction_embedding import NestedRestrictionPremise
     from ..geometry.multiregion_surface._topology import MultiRegionSurfaceTopology
     from ._canonical import _CellMeshAcceptance
+    from ._certification_inputs import MeshCertificationInputs
+    from ._native_construction import NativeMeshOrganization
     from .providers._native_sources import NativeLayerCoreSource
 
 
+@final
 class MeshingComplianceReport(StrictModule, NonTrainableState):
     specification_id: str = eqx.field(static=True)
     passed: bool = eqx.field(static=True)
@@ -106,6 +109,7 @@ class MeshingComplianceReport(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshingRuntimeInfo(StrictModule, NonTrainableState):
     provider_id: str = eqx.field(static=True)
     actual_version: str = eqx.field(static=True)
@@ -654,6 +658,777 @@ def _restore_mesh_and_geometry(
     return mesh, geometry
 
 
+class _RestoredResultOrganization(NamedTuple):
+    boundary: SurfaceModel | None
+    patches: tuple[MeshPatch, ...]
+    zones: tuple[MeshZone, ...]
+    labels: tuple[MeshLabel, ...]
+    attributes: tuple[MeshAttribute, ...]
+    associations: tuple[GeometryAssociation, ...]
+    surface_source: SurfaceSourceCharts | None
+    region_boundaries: tuple[RegionBoundaryEvidence, ...]
+    embedding: PlanarEmbedding | None
+
+
+def _validate_replayed_layer_evidence(
+    value: CellMeshingResult,
+    /,
+    *,
+    layer_curving_evidence: LayerCurvingSourceEvidence | None,
+    layer_core_carrier_witness: NativeLayerCoreCarrierWitness | None,
+    layer_core_overlap_stencils: OverlapSourceStencils | None,
+    layer_core_column_certification: RefinedColumnCertification | None,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+) -> None:
+    from ._model_codec import _same_model_content
+
+    for stored, regenerated, name in (
+        (value.layer_curving_evidence, layer_curving_evidence, "layer curving"),
+        (
+            value.layer_core_carrier_witness,
+            layer_core_carrier_witness,
+            "layer core carrier",
+        ),
+        (
+            value.layer_core_overlap_stencils,
+            layer_core_overlap_stencils,
+            "layer core overlap source stencils",
+        ),
+        (
+            value.layer_core_column_certification,
+            layer_core_column_certification,
+            "layer core column certification",
+        ),
+        (
+            value.layer_core_root_geometry,
+            layer_core_root_geometry,
+            "layer core root geometry",
+        ),
+    ):
+        if (stored is None) != (regenerated is None) or (
+            stored is not None and not _same_model_content(stored, regenerated)
+        ):
+            raise ValueError(
+                f"Stored {name} evidence requires independent lifecycle replay."
+            )
+
+
+def _restore_result_carrier_and_contract(
+    value: CellMeshingResult,
+    multiregion_surface: MultiRegionSurfaceTopology | None,
+    /,
+    *,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+    layer_core_feature_source: NativeLayerCoreSource | None,
+    computed_root: ComputedLayerCoreRoot | None,
+) -> tuple[CellMesh, CellGeometrySpec, SpatialCoordinateContract]:
+    from ._model_codec import _same_model_content
+    from .providers._native_sources import NativeLayerCoreSource
+
+    mesh, geometry = _restore_mesh_and_geometry(
+        value.mesh, value.geometry, multiregion_surface=multiregion_surface
+    )
+    if computed_root is not None:
+        root = layer_core_root_geometry
+        if (
+            type(root) is not LayerCoreRootGeometry
+            or type(layer_core_feature_source) is not NativeLayerCoreSource
+        ):
+            raise ValueError("A computed root requires its actual source and root.")
+        computed_root.require(
+            layer_core_feature_source,
+            root.specification,
+            root.mesh,
+            root.geometry,
+            root,
+        )
+        if mesh.mesh_id == root.mesh.mesh_id:
+            if (
+                cell_geometry_id(geometry) != cell_geometry_id(root.geometry)
+                or not _same_tree_content(mesh, root.mesh)
+                or not _same_tree_content(geometry, root.geometry)
+                or not _same_model_content(mesh, root.mesh)
+                or not _same_model_content(geometry, root.geometry)
+            ):
+                raise ValueError("Stored root endpoint differs from its proved operands.")
+            mesh, geometry = root.mesh, root.geometry
+    contract = SpatialCoordinateContract.from_dict(value.coordinate_contract.to_dict())
+    if contract.spatial_id != value.coordinate_contract.spatial_id:
+        raise ValueError("Stored result coordinate contract changed.")
+    return mesh, geometry, contract
+
+
+def _restore_stored_boundary(stored_boundary: SurfaceModel, /) -> SurfaceModel:
+    from ..geometry.surface._contracts import (
+        SurfaceInterface,
+        SurfaceMetadata,
+        SurfaceOrientationRepair,
+        SurfaceSelection,
+    )
+
+    stored_metadata = stored_boundary.metadata
+    metadata = SurfaceMetadata(
+        source_id=stored_metadata.source_id,
+        source_revision=stored_metadata.source_revision,
+        coordinate_contract=SpatialCoordinateContract.from_dict(
+            stored_metadata.coordinate_contract.to_dict()
+        ),
+        provenance=stored_metadata.provenance,
+        cell_tags=stored_metadata.cell_tags,
+    )
+    if metadata.metadata_id != stored_metadata.metadata_id:
+        raise ValueError("Stored surface metadata changed.")
+
+    def selection(item: SurfaceSelection) -> SurfaceSelection:
+        rebuilt = SurfaceSelection(
+            item.name,
+            item.cell_global_ids,
+            cell_entity_set_id=item.cell_entity_set_id,
+            role=item.role,
+        )
+        if rebuilt.selection_id != item.selection_id:
+            raise ValueError("Stored surface selection changed.")
+        return rebuilt
+
+    selections = tuple(selection(item) for item in stored_boundary.selections)
+    interfaces = tuple(
+        SurfaceInterface(
+            item.name,
+            selection(item.support),
+            minus_region=item.minus_region,
+            plus_region=item.plus_region,
+        )
+        for item in stored_boundary.interfaces
+    )
+    if any(
+        a.interface_id != b.interface_id
+        for a, b in zip(stored_boundary.interfaces, interfaces, strict=True)
+    ):
+        raise ValueError("Stored surface interface changed.")
+    repair = stored_boundary.orientation_repair
+    if repair is not None:
+        rebuilt_repair = SurfaceOrientationRepair(
+            source_face_indices=repair.source_face_indices,
+            orientation_signs=repair.orientation_signs,
+            component_ids=repair.component_ids,
+            source_topology_id=repair.source_topology_id,
+            repaired_topology_id=repair.repaired_topology_id,
+        )
+        if rebuilt_repair.repair_id != repair.repair_id:
+            raise ValueError("Stored surface orientation repair changed.")
+        repair = rebuilt_repair
+    boundary = SurfaceModel(
+        CellMesh.from_stored_fields(stored_boundary.mesh),
+        metadata,
+        selections=selections,
+        interfaces=interfaces,
+        orientation_repair=repair,
+    )
+    if boundary.model_id != stored_boundary.model_id:
+        raise ValueError("Stored boundary differs from its reconstructed owners.")
+    return boundary
+
+
+def _restore_result_organization(
+    value: CellMeshingResult, mesh: CellMesh, /
+) -> _RestoredResultOrganization:
+    from .._model._structure import model_archive_projection
+    from ..geometry._surface_source_archive import restore_surface_source_charts
+    from ..interchange._cad_archive import _reconstruct_brep_graph
+    from ._association import GeometryAssociationArchiveRecipe
+    from ._scope import MeshingScope
+
+    def scope(item: MeshingScope) -> MeshingScope:
+        return MeshingScope.from_stored_fields(item)
+
+    patches = tuple(
+        MeshPatch(
+            item.name,
+            scope(item.scope),
+            connected=item.connected,
+            adjacent_zone_ids=item.adjacent_zone_ids,
+            source_adjacent_region_ids=item.source_adjacent_region_ids,
+            source_adjacent_region_occurrence_paths=item.source_adjacent_region_occurrence_paths,
+        )
+        for item in value.patches
+    )
+    zones = tuple(
+        MeshZone(
+            item.name,
+            item.role,
+            scope(item.scope),
+            material_id=item.material_id,
+            region_role=item.region_role,
+        )
+        for item in value.zones
+    )
+    labels = tuple(MeshLabel(item.name, scope(item.scope)) for item in value.labels)
+    attributes = tuple(
+        MeshAttribute(
+            item.name,
+            item.role,
+            scope(item.scope),
+            item.values,
+            unit=None if item.unit is None else _reconstruct_brep_graph(item.unit),
+        )
+        for item in value.attributes
+    )
+    associations = tuple(
+        GeometryAssociationArchiveRecipe.from_association(item).restore()
+        for item in value.associations
+    )
+    for original, rebuilt, identity in (
+        (value.patches, patches, "patch_id"),
+        (value.zones, zones, "zone_id"),
+        (value.labels, labels, "label_id"),
+        (value.attributes, attributes, "attribute_id"),
+    ):
+        if any(
+            getattr(a, identity) != getattr(b, identity)
+            for a, b in zip(original, rebuilt, strict=True)
+        ):
+            raise ValueError("Stored mesh organization differs from its constructor.")
+
+    boundary = (
+        None if value.boundary is None else _restore_stored_boundary(value.boundary)
+    )
+    surface_source = (
+        None
+        if value.surface_source is None
+        else restore_surface_source_charts(model_archive_projection(value.surface_source))
+    )
+    region_boundaries = tuple(
+        RegionBoundaryEvidence(
+            mesh,
+            scope(item.source_scope),
+            item.source_region_id,
+            item.control_id,
+            item.material_id,
+            item.role,
+            MeshLabel(item.boundary_label.name, scope(item.boundary_label.scope)),
+            item.patch_sides,
+            source_occurrence_path=item.source_occurrence_path,
+        )
+        for item in value.region_boundary_evidence
+    )
+    if any(
+        a.evidence_id != b.evidence_id
+        for a, b in zip(value.region_boundary_evidence, region_boundaries, strict=True)
+    ):
+        raise ValueError("Stored region boundaries differ from their source evidence.")
+    embedding = None
+    if value.planar_embedding is not None:
+        item = value.planar_embedding
+        embedding = PlanarEmbedding(item.origin, item.x_axis, item.y_axis, item.normal)
+        if embedding.embedding_id != item.embedding_id:
+            raise ValueError("Stored planar embedding changed.")
+    return _RestoredResultOrganization(
+        boundary=boundary,
+        patches=patches,
+        zones=zones,
+        labels=labels,
+        attributes=attributes,
+        associations=associations,
+        surface_source=surface_source,
+        region_boundaries=region_boundaries,
+        embedding=embedding,
+    )
+
+
+def _restore_certification_owners(
+    original: MeshCertificationInputs,
+    layer_core_feature_source: NativeLayerCoreSource | None,
+    /,
+) -> tuple[Any, Any, Any, bool]:
+    from .._model._structure import (
+        AdaptiveImplicitBoundarySourceArchiveRecipe,
+        LayerCoreFidelitySourceReferenceArchiveRecipe,
+        LayerCoreSourceReferenceArchiveRecipe,
+        NativeImplicitBoundaryQueryArchiveRecipe,
+    )
+    from ..geometry._mapped_reference_boundary import MappedReferenceBoundarySource
+    from ..geometry.implicit._adaptive_discovery import AdaptiveImplicitBoundarySource
+    from ._model_codec import (
+        _same_implicit_archive,
+        _same_model_content,
+        restore_model_archive_value,
+    )
+    from .providers._native_sources import (
+        NativeLayerCoreSource,
+        NativeStructuredSource,
+        NativeSweepSource,
+    )
+
+    # One owner often plays several certification roles (an analytic profile
+    # is domain, fidelity query and feature source); restore each distinct
+    # stored owner once so the roles keep one exact object.
+    restored_owners: list[tuple[Any, Any]] = []
+
+    def restored_owner(stored: Any, /) -> Any:
+        for previous, owner in restored_owners:
+            if previous is stored or _same_model_content(previous, stored):
+                return owner
+        owner = restore_model_archive_value(stored)
+        restored_owners.append((stored, owner))
+        return owner
+
+    implicit_query = (
+        original.source.query
+        if type(original.source) is NativeImplicitBoundaryQueryArchiveRecipe
+        else original.source
+    )
+    shared_implicit = type(
+        implicit_query
+    ) is AdaptiveImplicitBoundarySourceArchiveRecipe and _same_implicit_archive(
+        original.domain, implicit_query.surface
+    )
+    if shared_implicit:
+        # The complete stored discovery recipes agree byte-for-byte. Restore
+        # their shared scientific owner once through the query's normal
+        # constructor and full discovery replay, rather than independently
+        # rebuilding callback-bearing interval owners that compare by identity.
+        source = restored_owner(original.source)
+        adaptive = (
+            source.adaptive_source
+            if type(original.source) is NativeImplicitBoundaryQueryArchiveRecipe
+            else source
+        )
+        if type(adaptive) is not AdaptiveImplicitBoundarySource:
+            raise TypeError("Restored implicit query lost its adaptive source owner.")
+        domain = adaptive.surface
+        restored_owners.append((original.domain, domain))
+    else:
+        domain = None if original.domain is None else restored_owner(original.domain)
+        source = (
+            None
+            if original.source is None
+            or type(original.source) is LayerCoreFidelitySourceReferenceArchiveRecipe
+            else restored_owner(original.source)
+        )
+    if type(original.feature_source) is LayerCoreSourceReferenceArchiveRecipe:
+        reference = original.feature_source
+        if (
+            type(layer_core_feature_source) is not NativeLayerCoreSource
+            or reference.binding_id != layer_core_feature_source.binding_id
+            or reference.source_id != layer_core_feature_source.source_id
+            or reference.source_revision != layer_core_feature_source.source_revision
+        ):
+            raise ValueError(
+                "Restored layer core feature source differs from the stored source binding."
+            )
+        restored_feature_source: Any = layer_core_feature_source
+        actual_source = layer_core_feature_source.fidelity_source
+        if type(original.source) is LayerCoreFidelitySourceReferenceArchiveRecipe:
+            stored_source = original.source
+            if (
+                type(actual_source) is not MappedReferenceBoundarySource
+                or stored_source.source_id != layer_core_feature_source.source_id
+                or stored_source.source_revision
+                != layer_core_feature_source.source_revision
+                or stored_source.binding_id != layer_core_feature_source.binding_id
+                or actual_source.source_id != stored_source.source_id
+                or actual_source.source_revision != stored_source.source_revision
+                or stored_source.query_id != actual_source.query_id
+            ):
+                raise ValueError(
+                    "Stored fidelity query reference differs from the restored layer core source."
+                )
+        elif not _same_model_content(source, actual_source):
+            raise ValueError(
+                "Stored fidelity query differs from the restored layer core source."
+            )
+        source = actual_source
+    else:
+        if type(original.source) is LayerCoreFidelitySourceReferenceArchiveRecipe:
+            raise ValueError(
+                "Layer core fidelity reference requires its restored source owner."
+            )
+        if layer_core_feature_source is not None:
+            raise ValueError(
+                "Layer core source override requires a stored source reference."
+            )
+        restored_feature_source = (
+            None
+            if original.feature_source is None
+            else restored_owner(original.feature_source)
+        )
+        if (
+            type(restored_feature_source) is NativeStructuredSource
+            or type(restored_feature_source) is NativeSweepSource
+        ):
+            if not _same_model_content(
+                source, restored_feature_source.fidelity_source
+            ) or not _same_model_content(domain, restored_feature_source.domain):
+                raise ValueError(
+                    "Stored structured or sweep certification differs from its "
+                    "restored source authority."
+                )
+            source = restored_feature_source.fidelity_source
+            domain = restored_feature_source.domain
+    return domain, source, restored_feature_source, shared_implicit
+
+
+def _restore_certification_inputs(
+    value: CellMeshingResult,
+    report: MeshCertificationReport,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    multiregion_surface: MultiRegionSurfaceTopology | None,
+    /,
+    *,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+    layer_core_feature_source: NativeLayerCoreSource | None,
+    computed_root: ComputedLayerCoreRoot | None,
+) -> tuple[MeshCertificationInputs, tuple[ValidatedSourceFidelityWitness, ...]]:
+    from .._model._structure import (
+        MappedCoreFacetAuthorityArchiveRecipe,
+        MappedReferenceBoundarySourceArchiveRecipe,
+    )
+    from ..geometry._source_boundary_records import SurfaceEnvelopeDistanceWitness
+    from ._certification_inputs import (
+        MeshCertificationInputs,
+        validate_fidelity_witnesses,
+    )
+    from ._certification_schedule import MeshCertificationSchedule
+    from ._controls import ProtectedFeature
+    from ._model_codec import (
+        _same_implicit_archive,
+        _same_model_content,
+        restore_mapped_layer_core_boundary_source,
+        restore_model_archive_value,
+        restore_native_cad_association_authority,
+    )
+
+    original = report.inputs
+    input_mesh, input_geometry = _restore_mesh_and_geometry(
+        original.mesh, original.geometry, multiregion_surface=multiregion_surface
+    )
+    if input_mesh.mesh_id != mesh.mesh_id or not _same_model_content(
+        input_geometry, geometry
+    ):
+        raise ValueError("Stored certification inputs bind another mesh or geometry.")
+    schedule = MeshCertificationSchedule(original.schedule.route)
+    if not _same_tree_content(schedule, original.schedule):
+        raise ValueError("Stored certification schedule changed.")
+    domain, source, restored_feature_source, shared_implicit = (
+        _restore_certification_owners(original, layer_core_feature_source)
+    )
+    if not _same_model_content(
+        original.layer_core_root_geometry, value.layer_core_root_geometry
+    ):
+        raise ValueError(
+            "Stored certification and result name different layer core root geometry."
+        )
+    features = (
+        None
+        if original.protected_features is None
+        else tuple(
+            ProtectedFeature.from_stored_fields(item)
+            for item in original.protected_features
+        )
+    )
+
+    def stored_witness[W](witness: W, /) -> W:
+        # An envelope witness retains its derived chart source and witness
+        # as archive recipes; they are rebuilt through their owners.
+        return (
+            restore_model_archive_value(witness)
+            if type(witness) is SurfaceEnvelopeDistanceWitness
+            else witness
+        )
+
+    fidelity_witness = (
+        stored_witness(original.fidelity_witness) if shared_implicit else None
+    )
+
+    def restore_scoped(
+        query: Any, witness: Any, tolerance: float
+    ) -> tuple[Any, Any, float]:
+        same_query = shared_implicit and _same_implicit_archive(query, original.source)
+        if same_query:
+            restored_query = source
+        elif (
+            type(query) is MappedReferenceBoundarySourceArchiveRecipe
+            and type(query.authority) is MappedCoreFacetAuthorityArchiveRecipe
+        ):
+            restored_query = restore_mapped_layer_core_boundary_source(
+                query, layer_core_feature_source
+            )
+        else:
+            restored_query = restore_model_archive_value(query)
+        restored_witness = (
+            fidelity_witness
+            if same_query and _same_implicit_archive(witness, original.fidelity_witness)
+            else stored_witness(witness)
+        )
+        return restored_query, restored_witness, tolerance
+
+    scoped = tuple(
+        restore_scoped(query, witness, tolerance)
+        for query, witness, tolerance in original.scoped_fidelity
+    )
+    if not shared_implicit:
+        fidelity_witness = stored_witness(original.fidelity_witness)
+    validated = validate_fidelity_witnesses(
+        mesh, geometry, source, fidelity_witness, scoped
+    )
+    cad_surface, cad_records = restore_native_cad_association_authority(
+        original, mesh, domain
+    )
+    inputs = MeshCertificationInputs(
+        mesh,
+        geometry,
+        schedule,
+        source_id=original.source_id,
+        source_revision=original.source_revision,
+        domain=domain,
+        cell_regions=original.cell_regions,
+        source=source,
+        fidelity_tolerance=original.fidelity_tolerance,
+        maximum_normal_deviation=original.maximum_normal_deviation,
+        junction_vertices=original.junction_vertices,
+        protected_features=features,
+        scoped_fidelity=scoped,
+        fidelity_witness=fidelity_witness,
+        feature_source=restored_feature_source,
+        layer_core_root_geometry=layer_core_root_geometry,
+        computed_root=computed_root,
+        validated=validated,
+        source_coverage_witness=(
+            None
+            if original.source_coverage_witness is None
+            else restore_model_archive_value(original.source_coverage_witness)
+        ),
+        native_cad_surface=cad_surface,
+        native_cad_records=cad_records,
+    )
+    if inputs.request_id != original.request_id:
+        raise ValueError("Stored certification request changed.")
+    return inputs, validated
+
+
+def _verify_restored_associations_and_premises(
+    report: MeshCertificationReport,
+    inputs: MeshCertificationInputs,
+    org: _RestoredResultOrganization,
+    multiregion_surface: MultiRegionSurfaceTopology | None,
+    /,
+) -> tuple[
+    CellMeshAuditPolicy,
+    NativeMeshOrganization,
+    CellQualityReport,
+    NestedRestrictionPremise | None,
+]:
+    from ..geometry._domain_certification import DomainCoverageCertificate
+    from ..geometry._source_boundary_records import (
+        SourceBoundaryChartWitness,
+        SourceBoundaryFaceImageWitness,
+    )
+    from ._model_codec import _same_model_content, restore_model_archive_value
+    from ._native_construction import NativeMeshOrganization
+
+    witness_sources = ((inputs.source, inputs.fidelity_witness),) + tuple(
+        (query, witness) for query, witness, _ in inputs.scoped_fidelity
+    )
+    checked_associations: set[tuple[str, str, str]] = set()
+    for association in org.associations:
+        if association.source_boundary_witness_id is None:
+            continue
+        key = (
+            association.source_boundary_witness_id,
+            association.source_id,
+            association.source_revision,
+        )
+        if key in checked_associations:
+            continue
+        matches: list[tuple[Any, Any]] = []
+        for query, witness in witness_sources:
+            if (
+                query is None
+                or not isinstance(
+                    witness,
+                    (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness),
+                )
+                or witness.witness_id != association.source_boundary_witness_id
+                or witness.source_id != association.source_id
+                or witness.source_revision != association.source_revision
+            ):
+                continue
+            if not any(
+                _same_model_content(query, existing_query)
+                and _same_model_content(witness, existing_witness)
+                for existing_query, existing_witness in matches
+            ):
+                matches.append((query, witness))
+        if len(matches) != 1:
+            raise ValueError(
+                "Partial source association requires one independently restored "
+                "matching boundary query and source witness."
+            )
+        # Reproof of each exact association row and its source-side support
+        # is performed by canonical recertification using this same token bank.
+        checked_associations.add(key)
+    policy = _restored_audit_policy(report.audit_policy)
+    organization = NativeMeshOrganization(
+        boundary=org.boundary,
+        patches=org.patches,
+        zones=org.zones,
+        labels=org.labels,
+        attributes=org.attributes,
+        associations=org.associations,
+        surface_source=org.surface_source,
+        region_boundary_evidence=org.region_boundaries,
+        multiregion_surface=multiregion_surface,
+    )
+    stored_report = report
+    if report.coverage is not None:
+        if type(report.coverage) is not DomainCoverageCertificate:
+            raise TypeError("Stored domain coverage must be DomainCoverageCertificate.")
+        register_strict_reconstruction(DomainCoverageCertificate)
+        register_strict_reconstruction(MeshCertificationReport)
+        coverage = reconstruct_strict(
+            DomainCoverageCertificate,
+            {
+                **{
+                    field.name: getattr(report.coverage, field.name)
+                    for field in dataclasses.fields(DomainCoverageCertificate)
+                },
+                "source": restore_model_archive_value(report.coverage.source),
+            },
+        )
+        stored_report = reconstruct_strict(
+            MeshCertificationReport,
+            {
+                **{
+                    field.name: getattr(report, field.name)
+                    for field in dataclasses.fields(MeshCertificationReport)
+                },
+                "coverage": coverage,
+            },
+        )
+    stored_report.require_premises(inputs, audit_policy=policy, organization=organization)
+    stored_quality = CellQualityReport.from_stored_fields(report.audit.quality)
+    stored_embedding = report.embedding
+    embedding_premise = (
+        None
+        if stored_embedding is None or stored_embedding.nested_restriction_premise is None
+        else _restored_nested_restriction_premise(
+            stored_embedding.nested_restriction_premise
+        )
+    )
+    return policy, organization, stored_quality, embedding_premise
+
+
+def _reprove_certified_acceptance(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    contract: SpatialCoordinateContract,
+    report: MeshCertificationReport,
+    inputs: MeshCertificationInputs,
+    validated: tuple[ValidatedSourceFidelityWitness, ...],
+    policy: CellMeshAuditPolicy,
+    organization: NativeMeshOrganization,
+    org: _RestoredResultOrganization,
+    embedding_premise: NestedRestrictionPremise | None,
+    multiregion_surface: MultiRegionSurfaceTopology | None,
+    /,
+    *,
+    layer_curving_evidence: LayerCurvingSourceEvidence | None,
+    layer_core_carrier_witness: NativeLayerCoreCarrierWitness | None,
+    layer_core_overlap_stencils: OverlapSourceStencils | None,
+    layer_core_column_certification: RefinedColumnCertification | None,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+    computed_root: ComputedLayerCoreRoot | None,
+    computed_embedding: ValidatedGlobalEmbedding | None,
+    _validated_chart_parent_embedding: ValidatedGlobalEmbedding | None,
+) -> CellMeshingResult | _CellMeshAcceptance:
+    from ._canonical import (
+        _CellMeshAcceptance,
+        _certify_cell_mesh_acceptance,
+        canonicalize_cell_mesh,
+    )
+
+    if multiregion_surface is None:
+        return _certify_cell_mesh_acceptance(
+            mesh,
+            contract,
+            geometry=geometry,
+            audit_policy=policy,
+            boundary=org.boundary,
+            certification_inputs=inputs,
+            patches=org.patches,
+            zones=org.zones,
+            labels=org.labels,
+            attributes=org.attributes,
+            associations=org.associations,
+            surface_source=org.surface_source,
+            region_boundary_evidence=org.region_boundaries,
+            planar_embedding=org.embedding,
+            layer_curving_evidence=layer_curving_evidence,
+            layer_core_carrier_witness=layer_core_carrier_witness,
+            layer_core_overlap_stencils=layer_core_overlap_stencils,
+            layer_core_column_certification=layer_core_column_certification,
+            layer_core_root_geometry=layer_core_root_geometry,
+            computed_root=computed_root,
+            _validated_embedding=computed_embedding,
+            _validated_chart_parent_embedding=_validated_chart_parent_embedding,
+            embedding_premise=embedding_premise,
+            validated_witnesses=validated,
+            # Certified fidelity bounds are stored evidence: each recomputed
+            # certificate must reproduce the stored one, which is then kept.
+            stored_fidelity=(report.fidelity, report.scoped_fidelity),
+        )
+    canonical = canonicalize_cell_mesh(mesh)
+    if canonical is not mesh:
+        raise ValueError(
+            "Canonicalization would reorder supplied geometry DOF rows; canonicalize "
+            "the mesh before constructing CellGeometrySpec."
+        )
+    validated_current = inputs.require_current(
+        canonical,
+        geometry,
+        domain=inputs.domain,
+        source=inputs.source,
+        validated=validated,
+    )
+    reproved_certification = MeshCertificationReport(
+        inputs,
+        audit_policy=policy,
+        organization=organization,
+        embedding_premise=embedding_premise,
+        validated=validated_current,
+        computed_root=computed_root,
+        validated_embedding=computed_embedding,
+        _validated_chart_parent_embedding=_validated_chart_parent_embedding,
+        stored_fidelity=(report.fidelity, report.scoped_fidelity),
+    )
+    reproved_certification.require_passed()
+    reproved_certification.audit.require_passed()
+    return _CellMeshAcceptance(
+        canonical,
+        geometry,
+        contract,
+        reproved_certification.audit,
+        reproved_certification,
+        org.boundary,
+        org.patches,
+        org.zones,
+        org.labels,
+        org.attributes,
+        org.associations,
+        org.surface_source,
+        org.region_boundaries,
+        org.embedding,
+        layer_curving_evidence,
+        layer_core_carrier_witness,
+        layer_core_overlap_stencils,
+        layer_core_column_certification,
+        layer_core_root_geometry,
+        validated_current,
+    )
+
+
+@final
 class CellMeshingResult(StrictModule, NonTrainableState):
     mesh: CellMesh
     geometry: CellGeometrySpec
@@ -944,6 +1719,81 @@ class CellMeshingResult(StrictModule, NonTrainableState):
                 transfer._validate_source(self, computed_root=computed_root)
 
     @classmethod
+    def _restore_uncertified(
+        cls: type[CellMeshingResult],
+        value: CellMeshingResult,
+        mesh: CellMesh,
+        geometry: CellGeometrySpec,
+        contract: SpatialCoordinateContract,
+        org: _RestoredResultOrganization,
+        /,
+        *,
+        layer_curving_evidence: LayerCurvingSourceEvidence | None,
+        layer_core_carrier_witness: NativeLayerCoreCarrierWitness | None,
+        layer_core_overlap_stencils: OverlapSourceStencils | None,
+        layer_core_column_certification: RefinedColumnCertification | None,
+        layer_core_root_geometry: LayerCoreRootGeometry | None,
+        layer_core_feature_source: NativeLayerCoreSource | None,
+        computed_root: ComputedLayerCoreRoot | None,
+        _computed_embedding_out: list[ValidatedGlobalEmbedding] | None,
+        _validated_chart_parent_embedding: ValidatedGlobalEmbedding | None,
+    ) -> CellMeshingResult:
+        from ._audit import CellMeshManifoldScope
+        from ._canonical import _certify_cell_mesh_acceptance
+
+        if (
+            computed_root is not None
+            or layer_core_feature_source is not None
+            or _computed_embedding_out is not None
+            or _validated_chart_parent_embedding is not None
+        ):
+            raise ValueError(
+                "An uncertified stored result has no certified source authority."
+            )
+        audit_policy = _restored_audit_policy(value.audit.policy)
+        stored_scope = value.audit.manifold_scope
+        manifold_scope = None
+        if stored_scope is not None:
+            manifold_scope = CellMeshManifoldScope(
+                stored_scope.kind,
+                stored_scope.vertex_ids,
+                star_cells=tuple(
+                    zip(
+                        stored_scope.star_cell_kinds,
+                        stored_scope.star_cell_ids,
+                        stored_scope.star_cell_vertex_ids,
+                        strict=True,
+                    )
+                ),
+            )
+            if manifold_scope.scope_id != stored_scope.scope_id:
+                raise ValueError("Stored audit manifold scope changed.")
+        audited = _certify_cell_mesh_acceptance(
+            mesh,
+            contract,
+            geometry=geometry,
+            audit_policy=audit_policy,
+            boundary=org.boundary,
+            patches=org.patches,
+            zones=org.zones,
+            labels=org.labels,
+            attributes=org.attributes,
+            associations=org.associations,
+            surface_source=org.surface_source,
+            region_boundary_evidence=org.region_boundaries,
+            planar_embedding=org.embedding,
+            layer_curving_evidence=layer_curving_evidence,
+            layer_core_carrier_witness=layer_core_carrier_witness,
+            layer_core_overlap_stencils=layer_core_overlap_stencils,
+            layer_core_column_certification=layer_core_column_certification,
+            layer_core_root_geometry=layer_core_root_geometry,
+            manifold_scope=manifold_scope,
+        )
+        return cls._complete_reproved_acceptance(
+            value, audited, CellQualityReport.from_stored_fields(value.audit.quality)
+        )
+
+    @classmethod
     def from_stored_fields(
         cls: type[CellMeshingResult],
         value: CellMeshingResult,
@@ -970,38 +1820,11 @@ class CellMeshingResult(StrictModule, NonTrainableState):
         without certification inputs) is re-audited under the audit policy its
         stored audit report retains.
         """
-        from .._model._structure import (
-            AdaptiveImplicitBoundarySourceArchiveRecipe,
-            LayerCoreFidelitySourceReferenceArchiveRecipe,
-            LayerCoreSourceReferenceArchiveRecipe,
-            MappedCoreFacetAuthorityArchiveRecipe,
-            MappedReferenceBoundarySourceArchiveRecipe,
-            model_archive_projection,
-            NativeImplicitBoundaryQueryArchiveRecipe,
+        from ..discretization._cell_geometry_validity import (
+            CellValidityPolicy,
+            ComputedCellValidity,
         )
-        from ..discretization._cell_geometry_validity import CellValidityPolicy
-        from ..geometry._surface_source_archive import restore_surface_source_charts
-        from ..interchange._cad_archive import _reconstruct_brep_graph
-        from ._association import GeometryAssociationArchiveRecipe
-        from ._audit import CellMeshManifoldScope
-        from ._canonical import _certify_cell_mesh_acceptance
-        from ._certification_inputs import (
-            MeshCertificationInputs,
-            validate_fidelity_witnesses,
-        )
-        from ._certification_schedule import MeshCertificationSchedule
-        from ._controls import ProtectedFeature
-        from ._model_codec import (
-            _register_model_archive_types,
-            _same_implicit_archive,
-            _same_model_content,
-            restore_mapped_layer_core_boundary_source,
-            restore_model_archive_value,
-            restore_native_cad_association_authority,
-        )
-        from ._native_construction import NativeMeshOrganization
-        from ._scope import MeshingScope
-        from .providers._native_sources import NativeLayerCoreSource
+        from ._model_codec import _register_model_archive_types
 
         if type(value) is not cls or (
             value.certification is not None
@@ -1011,614 +1834,59 @@ class CellMeshingResult(StrictModule, NonTrainableState):
                 "Stored result certification must be a MeshCertificationReport or absent."
             )
         _register_model_archive_types()
-        for stored, regenerated, name in (
-            (value.layer_curving_evidence, layer_curving_evidence, "layer curving"),
-            (
-                value.layer_core_carrier_witness,
-                layer_core_carrier_witness,
-                "layer core carrier",
-            ),
-            (
-                value.layer_core_overlap_stencils,
-                layer_core_overlap_stencils,
-                "layer core overlap source stencils",
-            ),
-            (
-                value.layer_core_column_certification,
-                layer_core_column_certification,
-                "layer core column certification",
-            ),
-            (
-                value.layer_core_root_geometry,
-                layer_core_root_geometry,
-                "layer core root geometry",
-            ),
-        ):
-            if (stored is None) != (regenerated is None) or (
-                stored is not None and not _same_model_content(stored, regenerated)
-            ):
-                raise ValueError(
-                    f"Stored {name} evidence requires independent lifecycle replay."
-                )
-
+        _validate_replayed_layer_evidence(
+            value,
+            layer_curving_evidence=layer_curving_evidence,
+            layer_core_carrier_witness=layer_core_carrier_witness,
+            layer_core_overlap_stencils=layer_core_overlap_stencils,
+            layer_core_column_certification=layer_core_column_certification,
+            layer_core_root_geometry=layer_core_root_geometry,
+        )
         multiregion_surface = (
             None
             if value.certification is None
             or value.certification.multiregion_surface is None
             else _restore_multiregion_surface(value.certification.multiregion_surface)
         )
-        mesh, geometry = _restore_mesh_and_geometry(
-            value.mesh, value.geometry, multiregion_surface=multiregion_surface
+        mesh, geometry, contract = _restore_result_carrier_and_contract(
+            value,
+            multiregion_surface,
+            layer_core_root_geometry=layer_core_root_geometry,
+            layer_core_feature_source=layer_core_feature_source,
+            computed_root=computed_root,
         )
-        if computed_root is not None:
-            root = layer_core_root_geometry
-            if (
-                type(root) is not LayerCoreRootGeometry
-                or type(layer_core_feature_source) is not NativeLayerCoreSource
-            ):
-                raise ValueError("A computed root requires its actual source and root.")
-            computed_root.require(
-                layer_core_feature_source,
-                root.specification,
-                root.mesh,
-                root.geometry,
-                root,
-            )
-            if mesh.mesh_id == root.mesh.mesh_id:
-                if (
-                    cell_geometry_id(geometry) != cell_geometry_id(root.geometry)
-                    or not _same_tree_content(mesh, root.mesh)
-                    or not _same_tree_content(geometry, root.geometry)
-                    or not _same_model_content(mesh, root.mesh)
-                    or not _same_model_content(geometry, root.geometry)
-                ):
-                    raise ValueError(
-                        "Stored root endpoint differs from its proved operands."
-                    )
-                mesh, geometry = root.mesh, root.geometry
-        contract = SpatialCoordinateContract.from_dict(
-            value.coordinate_contract.to_dict()
-        )
-        if contract.spatial_id != value.coordinate_contract.spatial_id:
-            raise ValueError("Stored result coordinate contract changed.")
-
-        def scope(item: MeshingScope) -> MeshingScope:
-            return MeshingScope.from_stored_fields(item)
-
-        patches = tuple(
-            MeshPatch(
-                item.name,
-                scope(item.scope),
-                connected=item.connected,
-                adjacent_zone_ids=item.adjacent_zone_ids,
-                source_adjacent_region_ids=item.source_adjacent_region_ids,
-                source_adjacent_region_occurrence_paths=item.source_adjacent_region_occurrence_paths,
-            )
-            for item in value.patches
-        )
-        zones = tuple(
-            MeshZone(
-                item.name,
-                item.role,
-                scope(item.scope),
-                material_id=item.material_id,
-                region_role=item.region_role,
-            )
-            for item in value.zones
-        )
-        labels = tuple(MeshLabel(item.name, scope(item.scope)) for item in value.labels)
-        attributes = tuple(
-            MeshAttribute(
-                item.name,
-                item.role,
-                scope(item.scope),
-                item.values,
-                unit=None if item.unit is None else _reconstruct_brep_graph(item.unit),
-            )
-            for item in value.attributes
-        )
-        associations = tuple(
-            GeometryAssociationArchiveRecipe.from_association(item).restore()
-            for item in value.associations
-        )
-        for original, rebuilt, identity in (
-            (value.patches, patches, "patch_id"),
-            (value.zones, zones, "zone_id"),
-            (value.labels, labels, "label_id"),
-            (value.attributes, attributes, "attribute_id"),
-        ):
-            if any(
-                getattr(a, identity) != getattr(b, identity)
-                for a, b in zip(original, rebuilt, strict=True)
-            ):
-                raise ValueError("Stored mesh organization differs from its constructor.")
-
-        boundary = None
-        if value.boundary is not None:
-            from ..geometry.surface._contracts import (
-                SurfaceInterface,
-                SurfaceMetadata,
-                SurfaceOrientationRepair,
-                SurfaceSelection,
-            )
-
-            stored_boundary = value.boundary
-            stored_metadata = stored_boundary.metadata
-            metadata = SurfaceMetadata(
-                source_id=stored_metadata.source_id,
-                source_revision=stored_metadata.source_revision,
-                coordinate_contract=SpatialCoordinateContract.from_dict(
-                    stored_metadata.coordinate_contract.to_dict()
-                ),
-                provenance=stored_metadata.provenance,
-                cell_tags=stored_metadata.cell_tags,
-            )
-            if metadata.metadata_id != stored_metadata.metadata_id:
-                raise ValueError("Stored surface metadata changed.")
-
-            def selection(item: SurfaceSelection) -> SurfaceSelection:
-                rebuilt = SurfaceSelection(
-                    item.name,
-                    item.cell_global_ids,
-                    cell_entity_set_id=item.cell_entity_set_id,
-                    role=item.role,
-                )
-                if rebuilt.selection_id != item.selection_id:
-                    raise ValueError("Stored surface selection changed.")
-                return rebuilt
-
-            selections = tuple(selection(item) for item in stored_boundary.selections)
-            interfaces = tuple(
-                SurfaceInterface(
-                    item.name,
-                    selection(item.support),
-                    minus_region=item.minus_region,
-                    plus_region=item.plus_region,
-                )
-                for item in stored_boundary.interfaces
-            )
-            if any(
-                a.interface_id != b.interface_id
-                for a, b in zip(stored_boundary.interfaces, interfaces, strict=True)
-            ):
-                raise ValueError("Stored surface interface changed.")
-            repair = stored_boundary.orientation_repair
-            if repair is not None:
-                rebuilt_repair = SurfaceOrientationRepair(
-                    source_face_indices=repair.source_face_indices,
-                    orientation_signs=repair.orientation_signs,
-                    component_ids=repair.component_ids,
-                    source_topology_id=repair.source_topology_id,
-                    repaired_topology_id=repair.repaired_topology_id,
-                )
-                if rebuilt_repair.repair_id != repair.repair_id:
-                    raise ValueError("Stored surface orientation repair changed.")
-                repair = rebuilt_repair
-            boundary = SurfaceModel(
-                CellMesh.from_stored_fields(stored_boundary.mesh),
-                metadata,
-                selections=selections,
-                interfaces=interfaces,
-                orientation_repair=repair,
-            )
-            if boundary.model_id != stored_boundary.model_id:
-                raise ValueError("Stored boundary differs from its reconstructed owners.")
-        surface_source = (
-            None
-            if value.surface_source is None
-            else restore_surface_source_charts(
-                model_archive_projection(value.surface_source)
-            )
-        )
-        region_boundaries = tuple(
-            RegionBoundaryEvidence(
-                mesh,
-                scope(item.source_scope),
-                item.source_region_id,
-                item.control_id,
-                item.material_id,
-                item.role,
-                MeshLabel(item.boundary_label.name, scope(item.boundary_label.scope)),
-                item.patch_sides,
-                source_occurrence_path=item.source_occurrence_path,
-            )
-            for item in value.region_boundary_evidence
-        )
-        if any(
-            a.evidence_id != b.evidence_id
-            for a, b in zip(
-                value.region_boundary_evidence, region_boundaries, strict=True
-            )
-        ):
-            raise ValueError(
-                "Stored region boundaries differ from their source evidence."
-            )
-        embedding = None
-        if value.planar_embedding is not None:
-            item = value.planar_embedding
-            embedding = PlanarEmbedding(
-                item.origin, item.x_axis, item.y_axis, item.normal
-            )
-            if embedding.embedding_id != item.embedding_id:
-                raise ValueError("Stored planar embedding changed.")
-
+        org = _restore_result_organization(value, mesh)
         if value.certification is None:
-            if (
-                computed_root is not None
-                or layer_core_feature_source is not None
-                or _computed_embedding_out is not None
-                or _validated_chart_parent_embedding is not None
-            ):
-                raise ValueError(
-                    "An uncertified stored result has no certified source authority."
-                )
-            audit_policy = _restored_audit_policy(value.audit.policy)
-            stored_scope = value.audit.manifold_scope
-            manifold_scope = None
-            if stored_scope is not None:
-                manifold_scope = CellMeshManifoldScope(
-                    stored_scope.kind,
-                    stored_scope.vertex_ids,
-                    star_cells=tuple(
-                        zip(
-                            stored_scope.star_cell_kinds,
-                            stored_scope.star_cell_ids,
-                            stored_scope.star_cell_vertex_ids,
-                            strict=True,
-                        )
-                    ),
-                )
-                if manifold_scope.scope_id != stored_scope.scope_id:
-                    raise ValueError("Stored audit manifold scope changed.")
-            audited = _certify_cell_mesh_acceptance(
+            return cls._restore_uncertified(
+                value,
                 mesh,
+                geometry,
                 contract,
-                geometry=geometry,
-                audit_policy=audit_policy,
-                boundary=boundary,
-                patches=patches,
-                zones=zones,
-                labels=labels,
-                attributes=attributes,
-                associations=associations,
-                surface_source=surface_source,
-                region_boundary_evidence=region_boundaries,
-                planar_embedding=embedding,
+                org,
                 layer_curving_evidence=layer_curving_evidence,
                 layer_core_carrier_witness=layer_core_carrier_witness,
                 layer_core_overlap_stencils=layer_core_overlap_stencils,
                 layer_core_column_certification=layer_core_column_certification,
                 layer_core_root_geometry=layer_core_root_geometry,
-                manifold_scope=manifold_scope,
-            )
-            return cls._complete_reproved_acceptance(
-                value, audited, CellQualityReport.from_stored_fields(value.audit.quality)
+                layer_core_feature_source=layer_core_feature_source,
+                computed_root=computed_root,
+                _computed_embedding_out=_computed_embedding_out,
+                _validated_chart_parent_embedding=_validated_chart_parent_embedding,
             )
         report = value.certification
-        original = report.inputs
-        input_mesh, input_geometry = _restore_mesh_and_geometry(
-            original.mesh, original.geometry, multiregion_surface=multiregion_surface
-        )
-        if input_mesh.mesh_id != mesh.mesh_id or not _same_model_content(
-            input_geometry, geometry
-        ):
-            raise ValueError("Stored certification inputs bind another mesh or geometry.")
-        schedule = MeshCertificationSchedule(original.schedule.route)
-        if not _same_tree_content(schedule, original.schedule):
-            raise ValueError("Stored certification schedule changed.")
-        # One owner often plays several certification roles (an analytic profile
-        # is domain, fidelity query and feature source); restore each distinct
-        # stored owner once so the roles keep one exact object.
-        restored_owners: list[tuple[Any, Any]] = []
-
-        def restored_owner(stored: Any, /) -> Any:
-            for previous, owner in restored_owners:
-                if previous is stored or _same_model_content(previous, stored):
-                    return owner
-            owner = restore_model_archive_value(stored)
-            restored_owners.append((stored, owner))
-            return owner
-
-        implicit_query = (
-            original.source.query
-            if type(original.source) is NativeImplicitBoundaryQueryArchiveRecipe
-            else original.source
-        )
-        shared_implicit = type(
-            implicit_query
-        ) is AdaptiveImplicitBoundarySourceArchiveRecipe and _same_implicit_archive(
-            original.domain, implicit_query.surface
-        )
-        if shared_implicit:
-            # The complete stored discovery recipes agree byte-for-byte. Restore
-            # their shared scientific owner once through the query's normal
-            # constructor and full discovery replay, rather than independently
-            # rebuilding callback-bearing interval owners that compare by identity.
-            source = restored_owner(original.source)
-            adaptive = (
-                source.adaptive_source
-                if type(original.source) is NativeImplicitBoundaryQueryArchiveRecipe
-                else source
-            )
-            from ..geometry.implicit._adaptive_discovery import (
-                AdaptiveImplicitBoundarySource,
-            )
-
-            if type(adaptive) is not AdaptiveImplicitBoundarySource:
-                raise TypeError("Restored implicit query lost its adaptive source owner.")
-            domain = adaptive.surface
-            restored_owners.append((original.domain, domain))
-        else:
-            domain = None if original.domain is None else restored_owner(original.domain)
-            source = (
-                None
-                if original.source is None
-                or type(original.source) is LayerCoreFidelitySourceReferenceArchiveRecipe
-                else restored_owner(original.source)
-            )
-        if type(original.feature_source) is LayerCoreSourceReferenceArchiveRecipe:
-            reference = original.feature_source
-            if (
-                type(layer_core_feature_source) is not NativeLayerCoreSource
-                or reference.binding_id != layer_core_feature_source.binding_id
-                or reference.source_id != layer_core_feature_source.source_id
-                or reference.source_revision != layer_core_feature_source.source_revision
-            ):
-                raise ValueError(
-                    "Restored layer core feature source differs from the stored source binding."
-                )
-            restored_feature_source = layer_core_feature_source
-            actual_source = layer_core_feature_source.fidelity_source
-            if type(original.source) is LayerCoreFidelitySourceReferenceArchiveRecipe:
-                from ..geometry._mapped_reference_boundary import (
-                    MappedReferenceBoundarySource,
-                )
-
-                stored_source = original.source
-                if (
-                    type(actual_source) is not MappedReferenceBoundarySource
-                    or stored_source.source_id != layer_core_feature_source.source_id
-                    or stored_source.source_revision
-                    != layer_core_feature_source.source_revision
-                    or stored_source.binding_id != layer_core_feature_source.binding_id
-                    or actual_source.source_id != stored_source.source_id
-                    or actual_source.source_revision != stored_source.source_revision
-                    or stored_source.query_id != actual_source.query_id
-                ):
-                    raise ValueError(
-                        "Stored fidelity query reference differs from the restored layer core source."
-                    )
-            elif not _same_model_content(source, actual_source):
-                raise ValueError(
-                    "Stored fidelity query differs from the restored layer core source."
-                )
-            source = actual_source
-        else:
-            if type(original.source) is LayerCoreFidelitySourceReferenceArchiveRecipe:
-                raise ValueError(
-                    "Layer core fidelity reference requires its restored source owner."
-                )
-            if layer_core_feature_source is not None:
-                raise ValueError(
-                    "Layer core source override requires a stored source reference."
-                )
-            restored_feature_source = (
-                None
-                if original.feature_source is None
-                else restored_owner(original.feature_source)
-            )
-            from .providers._native_sources import (
-                NativeStructuredSource,
-                NativeSweepSource,
-            )
-
-            if (
-                type(restored_feature_source) is NativeStructuredSource
-                or type(restored_feature_source) is NativeSweepSource
-            ):
-                if not _same_model_content(
-                    source, restored_feature_source.fidelity_source
-                ) or not _same_model_content(domain, restored_feature_source.domain):
-                    raise ValueError(
-                        "Stored structured or sweep certification differs from its "
-                        "restored source authority."
-                    )
-                source = restored_feature_source.fidelity_source
-                domain = restored_feature_source.domain
-        if not _same_model_content(
-            original.layer_core_root_geometry, value.layer_core_root_geometry
-        ):
-            raise ValueError(
-                "Stored certification and result name different layer core root geometry."
-            )
-        features = (
-            None
-            if original.protected_features is None
-            else tuple(
-                ProtectedFeature.from_stored_fields(item)
-                for item in original.protected_features
-            )
-        )
-        from ..geometry._source_boundary_records import SurfaceEnvelopeDistanceWitness
-
-        def stored_witness[W](witness: W, /) -> W:
-            # An envelope witness retains its derived chart source and witness
-            # as archive recipes; they are rebuilt through their owners.
-            return (
-                restore_model_archive_value(witness)
-                if type(witness) is SurfaceEnvelopeDistanceWitness
-                else witness
-            )
-
-        fidelity_witness = (
-            stored_witness(original.fidelity_witness) if shared_implicit else None
-        )
-
-        def restore_scoped(
-            query: Any, witness: Any, tolerance: float
-        ) -> tuple[Any, Any, float]:
-            same_query = shared_implicit and _same_implicit_archive(
-                query, original.source
-            )
-            if same_query:
-                restored_query = source
-            elif (
-                type(query) is MappedReferenceBoundarySourceArchiveRecipe
-                and type(query.authority) is MappedCoreFacetAuthorityArchiveRecipe
-            ):
-                restored_query = restore_mapped_layer_core_boundary_source(
-                    query, layer_core_feature_source
-                )
-            else:
-                restored_query = restore_model_archive_value(query)
-            restored_witness = (
-                fidelity_witness
-                if same_query
-                and _same_implicit_archive(witness, original.fidelity_witness)
-                else stored_witness(witness)
-            )
-            return restored_query, restored_witness, tolerance
-
-        scoped = tuple(
-            restore_scoped(query, witness, tolerance)
-            for query, witness, tolerance in original.scoped_fidelity
-        )
-        if not shared_implicit:
-            fidelity_witness = stored_witness(original.fidelity_witness)
-        validated = validate_fidelity_witnesses(
-            mesh, geometry, source, fidelity_witness, scoped
-        )
-        cad_surface, cad_records = restore_native_cad_association_authority(
-            original, mesh, domain
-        )
-        inputs = MeshCertificationInputs(
+        inputs, validated = _restore_certification_inputs(
+            value,
+            report,
             mesh,
             geometry,
-            schedule,
-            source_id=original.source_id,
-            source_revision=original.source_revision,
-            domain=domain,
-            cell_regions=original.cell_regions,
-            source=source,
-            fidelity_tolerance=original.fidelity_tolerance,
-            maximum_normal_deviation=original.maximum_normal_deviation,
-            junction_vertices=original.junction_vertices,
-            protected_features=features,
-            scoped_fidelity=scoped,
-            fidelity_witness=fidelity_witness,
-            feature_source=restored_feature_source,
+            multiregion_surface,
             layer_core_root_geometry=layer_core_root_geometry,
+            layer_core_feature_source=layer_core_feature_source,
             computed_root=computed_root,
-            validated=validated,
-            source_coverage_witness=(
-                None
-                if original.source_coverage_witness is None
-                else restore_model_archive_value(original.source_coverage_witness)
-            ),
-            native_cad_surface=cad_surface,
-            native_cad_records=cad_records,
         )
-        if inputs.request_id != original.request_id:
-            raise ValueError("Stored certification request changed.")
-        from ..geometry._source_boundary_records import (
-            SourceBoundaryChartWitness,
-            SourceBoundaryFaceImageWitness,
-        )
-
-        witness_sources = ((inputs.source, inputs.fidelity_witness),) + tuple(
-            (query, witness) for query, witness, _ in inputs.scoped_fidelity
-        )
-        checked_associations: set[tuple[str, str, str]] = set()
-        for association in associations:
-            if association.source_boundary_witness_id is None:
-                continue
-            key = (
-                association.source_boundary_witness_id,
-                association.source_id,
-                association.source_revision,
-            )
-            if key in checked_associations:
-                continue
-            matches = []
-            for query, witness in witness_sources:
-                if (
-                    query is None
-                    or not isinstance(
-                        witness,
-                        (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness),
-                    )
-                    or witness.witness_id != association.source_boundary_witness_id
-                    or witness.source_id != association.source_id
-                    or witness.source_revision != association.source_revision
-                ):
-                    continue
-                if not any(
-                    _same_model_content(query, existing_query)
-                    and _same_model_content(witness, existing_witness)
-                    for existing_query, existing_witness in matches
-                ):
-                    matches.append((query, witness))
-            if len(matches) != 1:
-                raise ValueError(
-                    "Partial source association requires one independently restored "
-                    "matching boundary query and source witness."
-                )
-            # Reproof of each exact association row and its source-side support
-            # is performed by canonical recertification using this same token bank.
-            checked_associations.add(key)
-        policy = _restored_audit_policy(report.audit_policy)
-        organization = NativeMeshOrganization(
-            boundary=boundary,
-            patches=patches,
-            zones=zones,
-            labels=labels,
-            attributes=attributes,
-            associations=associations,
-            surface_source=surface_source,
-            region_boundary_evidence=region_boundaries,
-            multiregion_surface=multiregion_surface,
-        )
-        stored_report = report
-        if report.coverage is not None:
-            from ..geometry._domain_certification import DomainCoverageCertificate
-
-            if type(report.coverage) is not DomainCoverageCertificate:
-                raise TypeError(
-                    "Stored domain coverage must be DomainCoverageCertificate."
-                )
-            register_strict_reconstruction(DomainCoverageCertificate)
-            register_strict_reconstruction(MeshCertificationReport)
-            coverage = reconstruct_strict(
-                DomainCoverageCertificate,
-                {
-                    **{
-                        field.name: getattr(report.coverage, field.name)
-                        for field in dataclasses.fields(DomainCoverageCertificate)
-                    },
-                    "source": restore_model_archive_value(report.coverage.source),
-                },
-            )
-            stored_report = reconstruct_strict(
-                MeshCertificationReport,
-                {
-                    **{
-                        field.name: getattr(report, field.name)
-                        for field in dataclasses.fields(MeshCertificationReport)
-                    },
-                    "coverage": coverage,
-                },
-            )
-        stored_report.require_premises(
-            inputs, audit_policy=policy, organization=organization
-        )
-        stored_quality = CellQualityReport.from_stored_fields(report.audit.quality)
-        stored_embedding = report.embedding
-        embedding_premise = (
-            None
-            if stored_embedding is None
-            or stored_embedding.nested_restriction_premise is None
-            else _restored_nested_restriction_premise(
-                stored_embedding.nested_restriction_premise
+        policy, organization, stored_quality, embedding_premise = (
+            _verify_restored_associations_and_premises(
+                report, inputs, org, multiregion_surface
             )
         )
         computed_embedding = None
@@ -1636,8 +1904,6 @@ class CellMeshingResult(StrictModule, NonTrainableState):
                 and inputs.junction_vertices is None
                 and policy.validity_policy.policy_id == CellValidityPolicy().policy_id
             ):
-                from ..discretization._cell_geometry_validity import ComputedCellValidity
-
                 computed_validity = ComputedCellValidity(
                     geometry, mesh, policy.validity_policy, ()
                 )
@@ -1647,87 +1913,27 @@ class CellMeshingResult(StrictModule, NonTrainableState):
                     computed_validity.certificate,
                     validated_validity=computed_validity,
                 )
-        if multiregion_surface is None:
-            result = _certify_cell_mesh_acceptance(
-                mesh,
-                contract,
-                geometry=geometry,
-                audit_policy=policy,
-                boundary=boundary,
-                certification_inputs=inputs,
-                patches=patches,
-                zones=zones,
-                labels=labels,
-                attributes=attributes,
-                associations=associations,
-                surface_source=surface_source,
-                region_boundary_evidence=region_boundaries,
-                planar_embedding=embedding,
-                layer_curving_evidence=layer_curving_evidence,
-                layer_core_carrier_witness=layer_core_carrier_witness,
-                layer_core_overlap_stencils=layer_core_overlap_stencils,
-                layer_core_column_certification=layer_core_column_certification,
-                layer_core_root_geometry=layer_core_root_geometry,
-                computed_root=computed_root,
-                _validated_embedding=computed_embedding,
-                _validated_chart_parent_embedding=_validated_chart_parent_embedding,
-                embedding_premise=embedding_premise,
-                validated_witnesses=validated,
-                # Certified fidelity bounds are stored evidence: each recomputed
-                # certificate must reproduce the stored one, which is then kept.
-                stored_fidelity=(report.fidelity, report.scoped_fidelity),
-            )
-        else:
-            from ._canonical import _CellMeshAcceptance, canonicalize_cell_mesh
-
-            canonical = canonicalize_cell_mesh(mesh)
-            if canonical is not mesh:
-                raise ValueError(
-                    "Canonicalization would reorder supplied geometry DOF rows; canonicalize "
-                    "the mesh before constructing CellGeometrySpec."
-                )
-            validated_current = inputs.require_current(
-                canonical,
-                geometry,
-                domain=inputs.domain,
-                source=inputs.source,
-                validated=validated,
-            )
-            reproved_certification = MeshCertificationReport(
-                inputs,
-                audit_policy=policy,
-                organization=organization,
-                embedding_premise=embedding_premise,
-                validated=validated_current,
-                computed_root=computed_root,
-                validated_embedding=computed_embedding,
-                _validated_chart_parent_embedding=_validated_chart_parent_embedding,
-                stored_fidelity=(report.fidelity, report.scoped_fidelity),
-            )
-            reproved_certification.require_passed()
-            reproved_certification.audit.require_passed()
-            result = _CellMeshAcceptance(
-                canonical,
-                geometry,
-                contract,
-                reproved_certification.audit,
-                reproved_certification,
-                boundary,
-                patches,
-                zones,
-                labels,
-                attributes,
-                associations,
-                surface_source,
-                region_boundaries,
-                embedding,
-                layer_curving_evidence,
-                layer_core_carrier_witness,
-                layer_core_overlap_stencils,
-                layer_core_column_certification,
-                layer_core_root_geometry,
-                validated_current,
-            )
+        result = _reprove_certified_acceptance(
+            mesh,
+            geometry,
+            contract,
+            report,
+            inputs,
+            validated,
+            policy,
+            organization,
+            org,
+            embedding_premise,
+            multiregion_surface,
+            layer_curving_evidence=layer_curving_evidence,
+            layer_core_carrier_witness=layer_core_carrier_witness,
+            layer_core_overlap_stencils=layer_core_overlap_stencils,
+            layer_core_column_certification=layer_core_column_certification,
+            layer_core_root_geometry=layer_core_root_geometry,
+            computed_root=computed_root,
+            computed_embedding=computed_embedding,
+            _validated_chart_parent_embedding=_validated_chart_parent_embedding,
+        )
         rebuilt = cls._complete_reproved_acceptance(
             value, result, stored_quality, computed_root=computed_root
         )

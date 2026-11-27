@@ -10,7 +10,7 @@ trim is a full sphere; the projective atlas separately proves the target map.
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -177,6 +177,7 @@ def _require_full_sphere_source(charts: object, /) -> None:
         raise ValueError("The pole occurrences do not bind the meridian endpoints.")
 
 
+@final
 class BRepSphereMaterialMap(StrictModule, NonTrainableState):
     """Exact-projective spherical cells over a current closed B-Rep sphere."""
 

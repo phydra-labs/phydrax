@@ -83,7 +83,7 @@ type FitPolicy = CadCurveFitPolicy | CertifiedApproximationPolicy
 
 @final
 class FittedIntersectionBranch(StrictModule):
-    """A certified implicit SSI branch paired with its Tier-2 fitted B-splines."""
+    """A certified implicit SSI branch paired with its certified bounded-approximation fitted B-splines."""
 
     branch: IntersectionCurve
     curve_3d: BSplineCurve
@@ -161,20 +161,22 @@ def _resolve_step_size(
     return max(policy.relative_resolution, min(0.12, 0.1 * min_extent))
 
 
-def _resolve_fit_tolerances(fit_policy: FitPolicy, /) -> tuple[float, float, str]:
-    if isinstance(fit_policy, CertifiedApproximationPolicy):
-        if fit_policy.mode == "exact_only":
+def _resolve_fit_tolerances(
+    approximation_policy: FitPolicy, /
+) -> tuple[float, float, str]:
+    if isinstance(approximation_policy, CertifiedApproximationPolicy):
+        if approximation_policy.mode == "exact_only":
             raise ValueError(
                 "Certified SSI spline fitting requires mode='certified_bounded'."
             )
         return (
-            fit_policy.position_tolerance,
-            fit_policy.angular_tolerance,
-            fit_policy.policy_id,
+            approximation_policy.position_tolerance,
+            approximation_policy.angular_tolerance,
+            approximation_policy.policy_id,
         )
-    pos_tol = fit_policy.tolerance
+    pos_tol = approximation_policy.tolerance
     ang_tol = max(1.0e-4, min(1.0e-1, 100.0 * pos_tol))
-    return pos_tol, ang_tol, fit_policy.policy_id
+    return pos_tol, ang_tol, approximation_policy.policy_id
 
 
 def _lower_surfaces_with_bounds(
@@ -1131,7 +1133,7 @@ def intersect_surfaces_native(
     /,
     *,
     policy: ParametricIntersectionPolicy | None = None,
-    fit_policy: FitPolicy | None = None,
+    approximation_policy: FitPolicy | None = None,
     step_size: float | None = None,
     max_steps: int = 4096,
     max_depth: int = 14,
@@ -1144,8 +1146,8 @@ def intersect_surfaces_native(
     lowered to a native geometry bundle so callers can fall back cleanly.
     """
     selected = ParametricIntersectionPolicy() if policy is None else policy
-    if fit_policy is not None:
-        _resolve_fit_tolerances(fit_policy)
+    if approximation_policy is not None:
+        _resolve_fit_tolerances(approximation_policy)
     native = _invoke_native_ssi(
         first,
         second,
@@ -1169,7 +1171,7 @@ def _build_fitted_branch(
     branch_row: np.void,
     native: NativeSsiResult,
     source_revisions: tuple[str, str],
-    fit_policy: FitPolicy,
+    approximation_policy: FitPolicy,
     policy_id: str,
     fit_pos_tol: float,
     fit_ang_tol: float,
@@ -1200,7 +1202,7 @@ def _build_fitted_branch(
     curve_3d = BSplineCurve(ctrl_3d, weights, knots, degree)
     pcurve_first = BSplineCurve(ctrl_uv1, weights, knots, degree)
     pcurve_second = BSplineCurve(ctrl_uv2, weights, knots, degree)
-    n_spans = max(0, int(np.unique(knots).size) - 1)
+    n_spans = max(0, np.unique(knots).size - 1)
     raw_pos = float(branch_row["certified_position_bound"])
     raw_ang = float(branch_row["certified_angular_bound"])
     reasons: list[str] = []
@@ -1231,34 +1233,37 @@ def _build_fitted_branch(
     )
     regularity = bool(not is_parabolic and jac_lower > 0.0)
     non_self_intersection = False
-    if isinstance(fit_policy, CertifiedApproximationPolicy):
-        if degree > fit_policy.max_degree:
+    if isinstance(approximation_policy, CertifiedApproximationPolicy):
+        if degree > approximation_policy.max_degree:
             reasons.append(
-                f"Fitted spline degree {degree} exceeds max_degree {fit_policy.max_degree}."
+                f"Fitted spline degree {degree} exceeds max_degree {approximation_policy.max_degree}."
             )
-        if n_spans > fit_policy.max_spans:
+        if n_spans > approximation_policy.max_spans:
             reasons.append(
-                f"Fitted spline span count {n_spans} exceeds max_spans {fit_policy.max_spans}."
+                f"Fitted spline span count {n_spans} exceeds max_spans {approximation_policy.max_spans}."
             )
         if (
-            fit_policy.required_continuity in ("G1", "G2")
-            and ang_bound > fit_policy.angular_tolerance
+            approximation_policy.required_continuity in ("G1", "G2")
+            and ang_bound > approximation_policy.angular_tolerance
         ):
             reasons.append(
-                f"Angular bound {ang_bound:g} exceeds policy tolerance {fit_policy.angular_tolerance:g}."
+                f"Angular bound {ang_bound:g} exceeds policy tolerance {approximation_policy.angular_tolerance:g}."
             )
         if (
-            fit_policy.required_continuity == "G2"
-            or fit_policy.curvature_tolerance is not None
+            approximation_policy.required_continuity == "G2"
+            or approximation_policy.curvature_tolerance is not None
         ):
             reasons.append(
                 "Native SSI spline fitter does not certify G2 curvature bounds."
             )
-        if fit_policy.require_regularity_proof and not regularity:
+        if approximation_policy.require_regularity_proof and not regularity:
             reasons.append(
                 "Fitted branch lacks a positive Jacobian regularity lower bound."
             )
-        if fit_policy.require_non_self_intersection_proof and not non_self_intersection:
+        if (
+            approximation_policy.require_non_self_intersection_proof
+            and not non_self_intersection
+        ):
             reasons.append(
                 "Native SSI spline fitter does not certify global non-self-intersection."
             )
@@ -1293,9 +1298,9 @@ def _build_fitted_branch(
         reason="; ".join(reasons),
     )
     if (
-        isinstance(fit_policy, CertifiedApproximationPolicy)
+        isinstance(approximation_policy, CertifiedApproximationPolicy)
         and evidence.status == "certified"
-        and not evidence.within_policy(fit_policy)
+        and not evidence.within_policy(approximation_policy)
     ):
         evidence = CertifiedApproximationEvidence(
             status="unresolved",
@@ -1328,7 +1333,7 @@ def fit_intersection_branches(
     second: SurfaceRegion,
     /,
     *,
-    fit_policy: FitPolicy,
+    approximation_policy: FitPolicy,
     policy: ParametricIntersectionPolicy | None = None,
     step_size: float | None = None,
     max_steps: int = 4096,
@@ -1336,9 +1341,9 @@ def fit_intersection_branches(
     max_boxes: int = 4096,
     parallelism: int | None = None,
 ) -> tuple[FittedIntersectionBranch, ...]:
-    """Compute certified Tier-2 B-spline approximations for every native SSI branch."""
+    """Compute certified bounded-approximation B-splines for every native SSI branch."""
     selected = ParametricIntersectionPolicy() if policy is None else policy
-    fit_pos_tol, fit_ang_tol, policy_id = _resolve_fit_tolerances(fit_policy)
+    fit_pos_tol, fit_ang_tol, policy_id = _resolve_fit_tolerances(approximation_policy)
     native = _invoke_native_ssi(
         first,
         second,
@@ -1394,7 +1399,7 @@ def fit_intersection_branches(
                 branch_row,
                 native,
                 source_revisions,
-                fit_policy,
+                approximation_policy,
                 policy_id,
                 fit_pos_tol,
                 fit_ang_tol,

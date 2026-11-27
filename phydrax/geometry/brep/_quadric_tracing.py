@@ -109,7 +109,7 @@ def _revolution_quadric(frame: _StraightRevolution, /) -> _Quadric:
 
 @dataclass(frozen=True, slots=True)
 class _SphereFrame:
-    """A sphere as a revolution of a meridian circle centred on its axis.
+    """A sphere as a revolution of a meridian circle centered on its axis.
 
     ``radial`` spans the meridian half-plane at angle zero, ``tangent`` is
     ``axis x radial``, and the profile parameter is the meridian circle's own
@@ -303,7 +303,12 @@ class _Tracer:
         tracer, partner = (
             (frames[0], frames[1]) if tracer_first else (frames[1], frames[0])
         )
-        assert isinstance(tracer, _StraightRevolution) and partner is not None
+        if not isinstance(tracer, _StraightRevolution):
+            raise TypeError(
+                "Quadric pair tracing requires a straight-revolution tracer frame."
+            )
+        if partner is None:
+            raise RuntimeError("Quadric pair tracing requires a non-None partner frame.")
         self.tracer, self.partner = tracer, partner
         self.tracer_region = first if tracer_first else second
         self.partner_region = second if tracer_first else first

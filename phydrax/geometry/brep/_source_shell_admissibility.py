@@ -247,7 +247,7 @@ def certify_same_chart_face_separation(
             embedding.source_id,
             canonical_fingerprint(payload),
         )
-    except (ArithmeticError, TypeError, ValueError, OverflowError, NotImplementedError):
+    except (ArithmeticError, ValueError, NotImplementedError):
         return None
 
 
@@ -302,7 +302,7 @@ def certify_coaxial_radial_separation(
             (first, second),
             identity,
         )
-    except (ArithmeticError, TypeError, ValueError, OverflowError, NotImplementedError):
+    except (ArithmeticError, ValueError, NotImplementedError):
         return None
 
 
@@ -436,7 +436,7 @@ def certify_source_ring_face_pair(
             coverage.certificate_id,
             canonical_fingerprint(payload),
         )
-    except (ArithmeticError, TypeError, ValueError, OverflowError, NotImplementedError):
+    except (ArithmeticError, ValueError, NotImplementedError):
         return None
 
 
@@ -651,7 +651,7 @@ def certify_tangent_cylinder_torus_pair(
             tuple(edges),
             identity,
         )
-    except (ArithmeticError, TypeError, ValueError, OverflowError, NotImplementedError):
+    except (ArithmeticError, ValueError, NotImplementedError):
         return None
 
 
@@ -814,7 +814,7 @@ def certify_plane_torus_pair(
             edges,
             identity,
         )
-    except (ArithmeticError, TypeError, ValueError, OverflowError, NotImplementedError):
+    except (ArithmeticError, ValueError, NotImplementedError):
         return None
 
 
@@ -1153,7 +1153,7 @@ def certify_retained_branch_pair(
             branch_content_ids,
             certificate,
         )
-    except (ArithmeticError, TypeError, ValueError, OverflowError, NotImplementedError):
+    except (ArithmeticError, ValueError, NotImplementedError):
         return None
 
 
@@ -1315,7 +1315,7 @@ def certify_revolution_rim_pair(
             tuple(common),
             identity,
         )
-    except (ArithmeticError, TypeError, ValueError, OverflowError, NotImplementedError):
+    except (ArithmeticError, ValueError, NotImplementedError):
         return None
 
 
@@ -2400,7 +2400,7 @@ def certify_source_regions(domain: MeshingDomain, /) -> SourceRegionAdmissibilit
                 {positive} - {-1},
             ):
                 return None
-    except (ArithmeticError, TypeError, ValueError, NotImplementedError):
+    except (ArithmeticError, ValueError, NotImplementedError):
         return None
     certificate_id = canonical_fingerprint(
         {
@@ -2512,5 +2512,5 @@ def _prove_single_source_shell(
             sheets,
             identity,
         )
-    except (ArithmeticError, TypeError, ValueError, OverflowError, NotImplementedError):
+    except (ArithmeticError, ValueError, NotImplementedError):
         return None

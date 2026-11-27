@@ -1522,8 +1522,10 @@ def _polynomial_span_flux(net: np.ndarray, /) -> Fraction:
         # sum over (i, j, k, l, m, n) of W1[i, k, m] W2[j, l, n] P_a[i, j]
         # D1_b[k, l] D2_c[m, n], contracted one operand at a time.
         stage = np.tensordot(net[..., a], second_weights, axes=([1], [0]))
-        stage = np.einsum("ilm,kl->ikm", stage, along_first[..., b])
-        stage = np.einsum("ikm,qm->ikq", stage, along_second[..., c])
+        stage = np.swapaxes(
+            np.tensordot(stage, along_first[..., b], axes=([1], [1])), 1, 2
+        )
+        stage = np.tensordot(stage, along_second[..., c], axes=([2], [1]))
         total += sign * np.sum(stage * first_weights)
     return total / 3
 
@@ -1873,10 +1875,14 @@ def _new_family(
         refinable=np.empty((0,), dtype=np.bool_),
         rounding=np.empty((0,)),
     )
-    for name, values in zip(
-        _CELL_FIELDS, _enclose(family, boxes, family.status), strict=True
-    ):
-        setattr(family, name, values)
+    (
+        family.status,
+        family.lower,
+        family.upper,
+        family.axis,
+        family.refinable,
+        family.rounding,
+    ) = _enclose(family, boxes, family.status)
     return family
 
 
@@ -1911,10 +1917,16 @@ def _refine(family: _Family, rows: np.ndarray, /) -> int:
     keep = np.ones((family.boxes.shape[0],), dtype=np.bool_)
     keep[rows] = False
     new_boxes = np.stack(boxes)
-    computed = _enclose(family, new_boxes, np.asarray(inherited, dtype=np.int8))
+    status, lower, upper, axis, refinable, rounding = _enclose(
+        family, new_boxes, np.asarray(inherited, dtype=np.int8)
+    )
     family.boxes = np.concatenate((family.boxes[keep], new_boxes))
-    for name, values in zip(_CELL_FIELDS, computed, strict=True):
-        setattr(family, name, np.concatenate((getattr(family, name)[keep], values)))
+    family.status = np.concatenate((family.status[keep], status))
+    family.lower = np.concatenate((family.lower[keep], lower))
+    family.upper = np.concatenate((family.upper[keep], upper))
+    family.axis = np.concatenate((family.axis[keep], axis))
+    family.refinable = np.concatenate((family.refinable[keep], refinable))
+    family.rounding = np.concatenate((family.rounding[keep], rounding))
     return new_boxes.shape[0]
 
 

@@ -47,7 +47,7 @@ struct FacePairSsiResult {
   std::vector<std::vector<std::array<double, 2>>> extra_cuts_b;
 };
 
-// Extensible general curved surface-surface intersection callback (Phase 2 cad_ssi hook).
+// Extensible general curved surface-surface intersection callback (cad_ssi hook).
 // Return true on valid evaluation (even if no intersection), false on unresolved failure.
 using CurvedSsiCallback = std::function<bool(
     const BrepSession& session_a, int32_t face_a,

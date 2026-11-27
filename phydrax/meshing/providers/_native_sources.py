@@ -111,26 +111,26 @@ def _entity_ids(
 def _plc_scope_bank(
     complex_: PiecewiseLinearComplex, dimension: int, /
 ) -> tuple[tuple[str, tuple[str, ...], int], ...]:
-    fields = {
-        0: ("vertex_ids", "vertex_entity_ids", "vertex_occurrence_paths"),
-        1: ("plc_edge_ids", "plc_edge_entity_ids", "plc_edge_occurrence_paths"),
-        2: ("facet_ids", "facet_entity_ids", "facet_occurrence_paths"),
-        3: ("region_ids", "region_entity_ids", "region_occurrence_paths"),
-    }
-    try:
-        names_field, numeric_field, paths_field = fields[dimension]
-    except KeyError as error:
-        raise ValueError(
-            "PLC source dimensions must be between zero and three."
-        ) from error
-    names = tuple(getattr(complex_, names_field))
-    numeric = np.asarray(getattr(complex_, numeric_field), dtype=np.int64)
-    raw_paths = getattr(complex_, paths_field, None)
-    paths = (
-        tuple(() for _ in names)
-        if raw_paths is None
-        else tuple(tuple(str(part) for part in path) for path in raw_paths)
-    )
+    match dimension:
+        case 0:
+            names = tuple(complex_.vertex_ids)
+            numeric = np.asarray(complex_.vertex_entity_ids, dtype=np.int64)
+            raw_paths = complex_.vertex_occurrence_paths
+        case 1:
+            names = tuple(complex_.plc_edge_ids)
+            numeric = np.asarray(complex_.plc_edge_entity_ids, dtype=np.int64)
+            raw_paths = complex_.plc_edge_occurrence_paths
+        case 2:
+            names = tuple(complex_.facet_ids)
+            numeric = np.asarray(complex_.facet_entity_ids, dtype=np.int64)
+            raw_paths = complex_.facet_occurrence_paths
+        case 3:
+            names = tuple(complex_.region_ids)
+            numeric = np.asarray(complex_.region_entity_ids, dtype=np.int64)
+            raw_paths = complex_.region_occurrence_paths
+        case _:
+            raise ValueError("PLC source dimensions must be between zero and three.")
+    paths = tuple(tuple(str(part) for part in path) for path in raw_paths)
     if (
         numeric.shape != (len(names),)
         or len(paths) != len(names)
@@ -2642,6 +2642,8 @@ class NativeCurveSource(StrictModule, NonTrainableState):
             raise ValueError(
                 "Curve boundary query must cover every requested authored chart and full parameter range."
             )
+        from ._native_curve import _AtlasCurveCarrier
+
         query_row_by_chart = {chart_id: row for row, chart_id in enumerate(query_charts)}
         for chart_id in expected:
             query_row = query_row_by_chart[chart_id]
@@ -2662,10 +2664,11 @@ class NativeCurveSource(StrictModule, NonTrainableState):
                         "Curve boundary query changed its SegmentMesh source chart."
                     )
             elif (
-                getattr(carrier, "mapping", None) is not self.curves.mapping
-                or getattr(carrier, "chart_row", None) != source_row
-                or getattr(carrier, "first", None) != first
-                or getattr(carrier, "last", None) != last
+                not isinstance(carrier, _AtlasCurveCarrier)
+                or carrier.mapping is not self.curves.mapping
+                or carrier.chart_row != source_row
+                or carrier.first != first
+                or carrier.last != last
             ):
                 raise ValueError(
                     "Curve boundary query changed its BoundaryAtlas source chart."
@@ -2822,11 +2825,14 @@ class NativeCurveSource(StrictModule, NonTrainableState):
                         "Curve point query changed its SegmentMesh source chart."
                     )
             else:
+                from ._native_curve import _AtlasCurveCarrier
+
                 if (
-                    getattr(carrier, "mapping", None) is not self.curves.mapping
-                    or getattr(carrier, "chart_row", None) != chart_row
-                    or getattr(carrier, "first", None) != first
-                    or getattr(carrier, "last", None) != last
+                    not isinstance(carrier, _AtlasCurveCarrier)
+                    or carrier.mapping is not self.curves.mapping
+                    or carrier.chart_row != chart_row
+                    or carrier.first != first
+                    or carrier.last != last
                 ):
                     raise ValueError(
                         "Curve point query changed its BoundaryAtlas source chart."

@@ -12,7 +12,17 @@ import weakref
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import partial
-from typing import Any, Callable, cast, Literal, TypeAlias, TypeGuard
+from typing import (
+    Any,
+    Callable,
+    cast,
+    final,
+    Literal,
+    Protocol,
+    runtime_checkable,
+    TypeAlias,
+    TypeGuard,
+)
 
 import equinox as eqx
 import jax
@@ -26,6 +36,15 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._live_proofs import live_content_fingerprint, LiveProofLedger
 from ..._strict import StrictModule
 from ...discretization._exact_algebraic_geometry import ExactScalar
+from ...linalg import (
+    DenseLinearOperator,
+    DenseLU,
+    LinearSolvePolicy,
+    LinearSystem,
+    prepare as prepare_linear_solve,
+    solve as solve_linear,
+    solve_transpose as solve_linear_transpose,
+)
 from ...typing import checked, parse
 from .._interval_enclosure import prepare_interval_function, PreparedIntervalFunction
 from ._intersection_kernel import IntervalEvaluator, krawczyk, KrawczykEvaluator
@@ -46,6 +65,7 @@ class _UnresolvedChartEnclosure(ValueError):
 _FREE_AXES = jnp.asarray(((1, 2, 3), (0, 2, 3), (0, 1, 3), (0, 1, 2)), dtype=jnp.int32)
 
 
+@final
 class SurfaceRegion(StrictModule):
     """A source surface restricted to one closed parameter rectangle."""
 
@@ -82,6 +102,7 @@ class SurfaceRegion(StrictModule):
         }
 
 
+@final
 class SurfacePairSystem(StrictModule):
     """The common spatial zero set of two generating surface maps."""
 
@@ -99,6 +120,7 @@ class SurfacePairSystem(StrictModule):
         )
 
 
+@final
 class _NodeSystem(StrictModule):
     pair: SurfacePairSystem
     axis: int = eqx.field(static=True)
@@ -120,6 +142,7 @@ class _NodeSystem(StrictModule):
         )
 
 
+@final
 class _PreparedPairValue(StrictModule):
     """Enclose the source maps, not merely their floating-point realizations."""
 
@@ -172,6 +195,7 @@ class _PreparedPairValue(StrictModule):
         return result_lower, result_upper
 
 
+@final
 class _PreparedPairJacobian(StrictModule):
     """Outward pair Jacobian from source derivative enclosures when available."""
 
@@ -228,6 +252,7 @@ class _PreparedPairJacobian(StrictModule):
         return result_lower, result_upper
 
 
+@final
 class _PreparedPair(StrictModule):
     system: SurfacePairSystem
     value: _PreparedPairValue
@@ -334,6 +359,7 @@ class _RevolutionCylinderPairValue:
         return self.proxy_value.evaluate(proxy_lower, proxy_upper)
 
 
+@final
 class _RevolutionCylinderPairPrepared(StrictModule):
     """Source-bound Krawczyk preparation for exact line-profile revolutions.
 
@@ -1937,6 +1963,7 @@ def _prepare_pair(
     return revolution if revolution is not None else _PreparedPair(system)
 
 
+@final
 class _PreparedNodeJacobian(StrictModule):
     """Pair source Jacobian plus the exact fixed-parameter equation row."""
 
@@ -2005,6 +2032,22 @@ class _PreparedNodeValue:
         )
 
 
+@runtime_checkable
+class _HasPairSystem(Protocol):
+    system: SurfacePairSystem
+
+
+@runtime_checkable
+class _HasSourceRegions(Protocol):
+    source_regions: tuple[SurfaceRegion, SurfaceRegion] | None
+
+
+@runtime_checkable
+class _HasIdentityPayload(Protocol):
+    def identity_payload(self) -> dict[str, object]: ...
+
+
+@final
 class _PreparedNode(StrictModule):
     system: _NodeSystem
     pair_prepared: KrawczykEvaluator | None
@@ -2020,11 +2063,13 @@ class _PreparedNode(StrictModule):
         source_regions: tuple[SurfaceRegion, SurfaceRegion] | None = None,
     ) -> None:
         if pair_prepared is not None:
-            prepared_system = getattr(pair_prepared, "system", None)
-            if not isinstance(prepared_system, SurfacePairSystem):
+            if not isinstance(pair_prepared, _HasPairSystem) or not isinstance(
+                pair_prepared.system, SurfacePairSystem
+            ):
                 raise TypeError(
                     "Prepared node bounds require a source-bound surface-pair preparation."
                 )
+            prepared_system = pair_prepared.system
             if (
                 prepared_system.first is not system.pair.first
                 or prepared_system.second is not system.pair.second
@@ -2032,21 +2077,22 @@ class _PreparedNode(StrictModule):
                 raise ValueError(
                     "Prepared node bounds must bind the exact surface-pair sources."
                 )
-            prepared_regions = getattr(pair_prepared, "source_regions", None)
-            if prepared_regions is not None and (
-                source_regions is None
-                or any(
-                    prepared is not expected
-                    for prepared, expected in zip(
-                        prepared_regions,
-                        source_regions,
-                        strict=True,
+            if isinstance(pair_prepared, _HasSourceRegions):
+                prepared_regions = pair_prepared.source_regions
+                if prepared_regions is not None and (
+                    source_regions is None
+                    or any(
+                        prepared is not expected
+                        for prepared, expected in zip(
+                            prepared_regions,
+                            source_regions,
+                            strict=True,
+                        )
                     )
-                )
-            ):
-                raise ValueError(
-                    "Prepared node bounds must bind the exact source regions."
-                )
+                ):
+                    raise ValueError(
+                        "Prepared node bounds must bind the exact source regions."
+                    )
         self.system = system
         self.pair_prepared = pair_prepared
         self.value = _PreparedNodeValue(
@@ -2506,6 +2552,7 @@ def _exact_ruled_plane_node_prepared(
     return None if pair is None else _ExactAffineNodePrepared(pair, axis, value)
 
 
+@final
 class IntersectionCurvePoint(StrictModule):
     """One coupled JAX realization of a spatial branch and both source charts."""
 
@@ -2823,6 +2870,8 @@ def _implicit_chart_derivative_bounds(
     if not np.all(np.isfinite(jacobian_lower)) or not np.all(np.isfinite(jacobian_upper)):
         raise ValueError("IntersectionPCurve derivative needs finite surface Jacobians.")
     matrix = (jacobian_lower[:, free], jacobian_upper[:, free])
+    # Krawczyk interval enclosure mathematically requires an explicit midpoint
+    # preconditioner matrix Y to form I - Y * F'(X) and enclose Y * rhs.
     try:
         preconditioner = np.linalg.inv(0.5 * (matrix[0] + matrix[1]))
     except np.linalg.LinAlgError as error:
@@ -2974,6 +3023,32 @@ def _solve_chart_free_dynamic(
     )
 
 
+_DENSE_LU_POLICY = LinearSolvePolicy(DenseLU())
+
+
+def _solve_dense_linear(matrix: Array, rhs: Array, /) -> Array:
+    """Solve a small dense linear system through native ``phydrax.linalg``."""
+    return solve_linear(
+        LinearSystem(DenseLinearOperator(matrix)),
+        rhs,
+        policy=_DENSE_LU_POLICY,
+    ).value
+
+
+def _solve_dense_tangent_linear(matrix: Array, rhs: Array, /) -> Array:
+    """Solve a tangent linear system with exact transpose support for reverse AD."""
+    prepared = prepare_linear_solve(
+        LinearSystem(DenseLinearOperator(matrix)),
+        _DENSE_LU_POLICY,
+    )
+    return jax.lax.custom_linear_solve(
+        lambda x: matrix @ x,
+        rhs,
+        solve=lambda _mv, right: solve_linear(prepared, right).value,
+        transpose_solve=lambda _mv, right: solve_linear_transpose(prepared, right).value,
+    )
+
+
 def _solve_ift_tangent(
     jac_free: Array,
     d_residual: Array,
@@ -3000,7 +3075,7 @@ def _solve_ift_tangent(
     projected_rhs = jnp.where(clamped, clamped_rhs, -(preconditioner @ d_residual))
     matrix = jnp.where(any_clamped, projected_matrix, jac_free)
     rhs = jnp.where(any_clamped, projected_rhs, -d_residual)
-    return jnp.linalg.solve(matrix, rhs)
+    return _solve_dense_tangent_linear(matrix, rhs)
 
 
 @_solve_chart_free_dynamic.defjvp
@@ -3253,7 +3328,7 @@ def _evaluate_curve_point_on_chart_impl(
     full_jacobian = _curve_jacobian(curve.first.patch, curve.second.patch, q)
     jacobian = full_jacobian[:, free]
     axis_column = full_jacobian[:, axis]
-    dq_free = -jnp.linalg.solve(jacobian, axis_column) * (end[axis] - start[axis])
+    dq_free = -_solve_dense_linear(jacobian, axis_column) * (end[axis] - start[axis])
     dq = (
         jnp.zeros((4,), dtype=jnp.float64)
         .at[axis]
@@ -3330,7 +3405,7 @@ def _evaluate_curve_point_on_fixed_chart(
     full_jacobian = _curve_jacobian(curve.first.patch, curve.second.patch, q)
     jacobian = full_jacobian[:, free]
     axis_column = full_jacobian[:, axis]
-    dq_free = -jnp.linalg.solve(jacobian, axis_column) * (end[axis] - start[axis])
+    dq_free = -_solve_dense_linear(jacobian, axis_column) * (end[axis] - start[axis])
     dq = coordinates(end[axis] - start[axis], dq_free)
     first = curve.first.patch.evaluate(q[:2])
     second = curve.second.patch.evaluate(q[2:])
@@ -3372,6 +3447,7 @@ _batched_cylinder_points_large_second = jax.vmap(
 )
 
 
+@final
 class IntersectionCurve(AbstractCurve):
     """One certified branch of two source surfaces, never a fitted point cloud.
 
@@ -3671,7 +3747,7 @@ class IntersectionCurve(AbstractCurve):
 
     @property
     def num_charts(self) -> int:
-        return int(self.chart_axes.shape[0])
+        return self.chart_axes.shape[0]
 
     @property
     def parameter_interval(self) -> tuple[float, float]:
@@ -4285,6 +4361,7 @@ def orthogonal_chart_parameters(
     return parameters[:2] if side == "first" else parameters[2:]
 
 
+@final
 class IntersectionPCurve(AbstractCurve):
     """Source p-curve coupled to the exact same implicit root as its 3D branch."""
 
@@ -4741,11 +4818,9 @@ def _same_carrier_source(first: object, second: object, /) -> bool:
         return True
     if type(first) is not type(second):
         return False
-    first_identity = getattr(first, "identity_payload", None)
-    second_identity = getattr(second, "identity_payload", None)
-    if callable(first_identity) and callable(second_identity):
-        return canonical_fingerprint(first_identity()) == canonical_fingerprint(
-            second_identity()
+    if isinstance(first, _HasIdentityPayload) and isinstance(second, _HasIdentityPayload):
+        return canonical_fingerprint(first.identity_payload()) == canonical_fingerprint(
+            second.identity_payload()
         )
     return array_tree_fingerprint(first) == array_tree_fingerprint(second)
 
@@ -4886,6 +4961,7 @@ def _is_root_endpoint(endpoint: object, /) -> TypeGuard[intersection_owner.RootE
     )
 
 
+@final
 class CurveTrimSegment(AbstractCurve):
     """A source curve restricted and oriented by an exact trim interval."""
 

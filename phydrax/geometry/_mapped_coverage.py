@@ -203,7 +203,7 @@ def integrate_jacobians(
             prepared.append(jacobian)
             if polynomial is not None:
                 candidates.setdefault(len(jacobian), []).append((index, polynomial))
-    except Exception as error:
+    except (ArithmeticError, TypeError, ValueError) as error:
         # A later cell must not mask an earlier orientation or integration error.
         preparation_error = error
 

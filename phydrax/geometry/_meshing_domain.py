@@ -335,6 +335,7 @@ def _outward_surface_parameter_box(
 type PatchBoundaryUse = PatchCurveUse | PatchPoleUse
 
 
+@final
 class PatchCurveUse(StrictModule, NonTrainableState):
     """One traversal of a declared curve along a source surface trim."""
 
@@ -420,6 +421,7 @@ class PatchCurveUse(StrictModule, NonTrainableState):
         return bool(np.array_equal(ends[0], ends[1]))
 
 
+@final
 class PatchPoleUse(StrictModule, NonTrainableState):
     """A source trim side collapsed to a declared physical corner."""
 
@@ -515,6 +517,7 @@ def _lift_native_period_loop(
     return tuple(lifted)
 
 
+@final
 class MeshingSurfacePatch(StrictModule, NonTrainableState):
     """One source surface and its authored oriented p-curve loops."""
 
@@ -550,6 +553,7 @@ class MeshingSurfacePatch(StrictModule, NonTrainableState):
         self.orientation = orientation
 
 
+@final
 class MeshingDomainCurve(StrictModule, NonTrainableState):
     """A declared curve stratum joining two source corners."""
 
@@ -567,6 +571,7 @@ class MeshingDomainCurve(StrictModule, NonTrainableState):
         self.start, self.end = start, end
 
 
+@final
 class MeshingDomainRegion(StrictModule, NonTrainableState):
     """A material region bounded by oriented source patches."""
 
@@ -587,6 +592,7 @@ class MeshingDomainRegion(StrictModule, NonTrainableState):
         self.name, self.boundary = name_, rows
 
 
+@final
 class MeshingDomainProjection(StrictModule, NonTrainableState):
     """Batched closest-point representatives with per-query convergence status."""
 
@@ -609,6 +615,7 @@ class MeshingDomainProjection(StrictModule, NonTrainableState):
         self.converged = jnp.asarray(converged, dtype=jnp.bool_)
 
 
+@final
 class DomainCurveMap(AbstractBoundaryMap):
     """Physical source curves evaluated from their owning p-curves and surfaces."""
 

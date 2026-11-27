@@ -46,7 +46,13 @@ from ._meshing_domain import (
     SourcePreparation,
     ValidatedMeshingDomain,
 )
-from ._rational import fraction_down, fraction_endpoint, fraction_up, rational_vector
+from ._rational import (
+    fraction_down,
+    fraction_endpoint,
+    fraction_up,
+    rational_signed_area2 as _signed_area2,
+    rational_vector,
+)
 from ._source_boundary_records import (
     SourceBoundaryChartCover,
     SourceBoundaryDistance,
@@ -104,16 +110,6 @@ def _cross2(
 ) -> Fraction:
     return (second[0] - first[0]) * (third[1] - first[1]) - (second[1] - first[1]) * (
         third[0] - first[0]
-    )
-
-
-def _signed_area2(points: tuple[tuple[Fraction, Fraction], ...], /) -> Fraction:
-    return sum(
-        (
-            first[0] * second[1] - second[0] * first[1]
-            for first, second in zip(points, (*points[1:], points[0]), strict=True)
-        ),
-        Fraction(0),
     )
 
 

@@ -976,7 +976,7 @@ def _rim_source_facets(
     (a, b) joins the facet of the fixed PLC polygon that holds the tops of the
     columns grown from wall vertices a and b.
     """
-    layer_count = int(np.asarray(source.layers.mesh.coordinates).shape[0])
+    layer_count = np.asarray(source.layers.mesh.coordinates).shape[0]
     column_sources = np.asarray(source.layers.vertex_source_vertex_ids, dtype=np.int64)
     cap_polygons = frozenset(np.asarray(cap_ids, dtype=np.int64).tolist())
     rim_facets: dict[tuple[int, int], set[int]] = {}

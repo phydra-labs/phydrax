@@ -19,13 +19,13 @@ from .._interval_enclosure import (
     prepare_interval_function,
 )
 from ._interval_source import evaluate_interval
-from ._patches import AbstractSurfacePatch
+from ._patches import AbstractSurfacePatch, PlanePatch
 
 
 ContactIndicatrixKind: TypeAlias = Literal[
     "tangent_point", "singular_point", "unresolved"
 ]
-Bounds: TypeAlias = tuple[np.ndarray, np.ndarray]
+type Bounds = tuple[np.ndarray, np.ndarray]
 
 
 @final
@@ -168,6 +168,27 @@ def _graph_form(
     return _pullback_form(corrected, directions)
 
 
+def _patch_jet_and_hessian_bounds(
+    patch: AbstractSurfacePatch,
+    box_lower: np.ndarray,
+    box_upper: np.ndarray,
+    /,
+) -> tuple[Bounds, Bounds]:
+    if isinstance(patch, PlanePatch):
+        e1 = np.asarray(patch.first_axis, dtype=np.float64)
+        e2 = np.asarray(patch.second_axis, dtype=np.float64)
+        jac = np.stack((e1, e2), axis=-1)
+        zeros = np.zeros((3, 2, 2), dtype=np.float64)
+        return (jac, jac), (zeros, zeros)
+    first_deriv = jax.jacfwd(patch.evaluate)
+    second_deriv = jax.jacfwd(first_deriv)
+    prep_j = prepare_interval_function(first_deriv, 2)
+    prep_h = prepare_interval_function(second_deriv, 2)
+    j_lo, j_hi = evaluate_interval(prep_j, box_lower, box_upper)
+    h_lo, h_hi = evaluate_interval(prep_h, box_lower, box_upper)
+    return (j_lo[0], j_hi[0]), (h_lo[0], h_hi[0])
+
+
 def contact_indicatrix(
     first: AbstractSurfacePatch,
     second: AbstractSurfacePatch,
@@ -183,17 +204,13 @@ def contact_indicatrix(
     jets: list[Bounds] = []
     hessians: list[Bounds] = []
     for patch, offset in ((first, 0), (second, 2)):
-        for order, destination in ((1, jets), (2, hessians)):
-            derivative = jax.jacfwd(patch.evaluate)
-            if order == 2:
-                derivative = jax.jacfwd(derivative)
-            prepared = prepare_interval_function(derivative, 2)
-            lo, hi = evaluate_interval(
-                prepared,
-                lower[None, offset : offset + 2],
-                upper[None, offset : offset + 2],
-            )
-            destination.append((lo[0], hi[0]))
+        jet_bounds, hess_bounds = _patch_jet_and_hessian_bounds(
+            patch,
+            lower[None, offset : offset + 2],
+            upper[None, offset : offset + 2],
+        )
+        jets.append(jet_bounds)
+        hessians.append(hess_bounds)
     unresolved = ContactIndicatrix("unresolved", -1, -np.inf, np.inf)
     for normal_axis in range(3):
         axes = tuple(k for k in range(3) if k != normal_axis)

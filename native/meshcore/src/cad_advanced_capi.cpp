@@ -1,5 +1,5 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
-// C-ABI adapters for Phase 2 SSI, Phase 3 Rolling-Ball Blends, and Phase 5 P-Curve Recovery.
+// C-ABI adapters for native SSI, Rolling-Ball Blends, and P-Curve Recovery.
 
 #include <cmath>
 #include <cstring>
@@ -82,7 +82,7 @@ struct phx_mc_cad_pcurve_result {
 
 extern "C" {
 
-// -------------------------------------------------- Phase 2: Complete Native SSI
+// -------------------------------------------------- Native Surface-Surface Intersection
 
 int32_t phx_mc_cad_intersect_surfaces(const phx_mc_cad_ssi_request* request,
                                       phx_mc_cad_ssi_result** out_result,
@@ -276,7 +276,7 @@ int32_t phx_mc_cad_ssi_export(
 
 void phx_mc_cad_ssi_free(phx_mc_cad_ssi_result* result) { delete result; }
 
-// -------------------------------------------------- Phase 3: Rolling-Ball Blends
+// -------------------------------------------------- Rolling-Ball Blends
 
 int32_t phx_mc_cad_trace_blend_ribbon(const phx_mc_cad_blend_request* request,
                                       phx_mc_cad_blend_result** out_result,
@@ -499,7 +499,7 @@ int32_t phx_mc_cad_blend_export(const phx_mc_cad_blend_result* result,
 
 void phx_mc_cad_blend_free(phx_mc_cad_blend_result* result) { delete result; }
 
-// -------------------------------------------------- Phase 5: Certified P-Curve Recovery
+// -------------------------------------------------- Certified P-Curve Recovery
 
 int32_t phx_mc_cad_recover_pcurve(const phx_mc_cad_pcurve_request* request,
                                   phx_mc_cad_pcurve_result** out_result,

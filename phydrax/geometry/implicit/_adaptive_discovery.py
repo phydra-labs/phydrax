@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from fractions import Fraction
-from typing import final, Protocol, TypeAlias
+from typing import final, Protocol
 
 import equinox as eqx
 import jax
@@ -51,9 +51,9 @@ from ._policy import (
 )
 
 
-_GridIndex: TypeAlias = tuple[int, int, int]
-_GridEdge: TypeAlias = tuple[_GridIndex, _GridIndex]
-_GridFaceKey: TypeAlias = tuple[_GridIndex, ...]
+type _GridIndex = tuple[int, int, int]
+type _GridEdge = tuple[_GridIndex, _GridIndex]
+type _GridFaceKey = tuple[_GridIndex, ...]
 
 
 class _PolygonVertices(Protocol):
@@ -499,6 +499,7 @@ def _discovery_array(
     return array.reshape(shape)
 
 
+@final
 class AdaptiveImplicitCover(StrictModule, NonTrainableState):
     """Exhaustive domain cover retaining value enclosures of every final leaf."""
 
@@ -655,6 +656,7 @@ def _fraction_up(value: Fraction, /) -> float:
     return float(np.nextafter(nearest, np.inf)) if Fraction(nearest) < value else nearest
 
 
+@final
 class ImplicitCoverVolume(StrictModule):
     """Certified, mesh-independent volume of a source region within a cover domain.
 
@@ -697,6 +699,7 @@ class ImplicitCoverVolume(StrictModule):
         self.cover_id = cover_id
 
 
+@final
 class ImplicitVolumeQuery(StrictModule, NonTrainableState):
     """Point and box classification against the retained implicit source."""
 
@@ -772,6 +775,7 @@ def _classes(lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
     return result
 
 
+@final
 class AdaptiveImplicitSurfaceEvidence(StrictModule, NonTrainableState):
     """Adaptive-discovery issues and numerical termination evidence.
 
@@ -855,13 +859,14 @@ class AdaptiveImplicitSurfaceEvidence(StrictModule, NonTrainableState):
 
     @property
     def unresolved_count(self) -> int:
-        return int(self.unresolved_issues.shape[0])
+        return self.unresolved_issues.shape[0]
 
     @property
     def status_flags(self) -> AdaptiveImplicitSurfaceStatus:
         return AdaptiveImplicitSurfaceStatus(self.status)
 
 
+@final
 class AdaptiveImplicitScaffold(StrictModule, NonTrainableState):
     """Retained boundary-band P1 scaffold and source-root ancestry.
 
@@ -1139,6 +1144,7 @@ jax.tree_util.register_dataclass(
 )
 
 
+@final
 class AdaptiveImplicitSurface(StrictModule, NonTrainableState):
     """Adaptive discovery product: source, boundary scaffold and enclosure cover."""
 
@@ -1687,7 +1693,7 @@ class AdaptiveImplicitBoundarySource(StrictModule, NonTrainableState):
         if np.any(unresolved & terminal_issues):
             return True
         # Finer lattices shrink edge-ambiguous, multiple-sheet and tangency
-        # boxes toward their witnessed neighbours, so they stay refinable for
+        # boxes toward their witnessed neighbors, so they stay refinable for
         # the cover radius even though a tangency never drives discovery.
         refinement_issues = int(
             AdaptiveImplicitBoxIssue.EDGE
@@ -1837,7 +1843,7 @@ def _constant_sign_search(
     (``NaN`` rows where there is none). Each box's pieces evolve independently
     of the others, so all three results are row-wise.
     """
-    count = int(lower.shape[0])
+    count = lower.shape[0]
     points = np.full((count, _DIMENSION), np.nan, dtype=np.float64)
     stalls = np.full((count, _DIMENSION), np.nan, dtype=np.float64)
     if not count or not bounds.value_rigorous:
@@ -1922,7 +1928,7 @@ def _tangency_faces(
     the box extent along ``axis``, removed. Every possible zero of the box then
     lies in that slab. A slab bound that rounds onto a box face proves nothing.
     """
-    count = int(lower.shape[0])
+    count = lower.shape[0]
     faces = np.zeros((count, 6), dtype=np.bool_)
     if not count:
         return faces
@@ -1951,11 +1957,11 @@ def _tangency_faces(
 def _tangency_slabs(
     bounds: _FieldEnclosures, boxes: np.ndarray, /
 ) -> tuple[tuple[int, float, float], ...]:
-    """Closed ``(axis, low, high)`` neighbourhoods of every tangency face of ``boxes``.
+    """Closed ``(axis, low, high)`` neighborhoods of every tangency face of ``boxes``.
 
     Each box is a ``TANGENCY`` box: corners of one strict sign and possible
     zeros confined to the slab of one or more faces (`_tangency_faces`, with
-    the box's own value and gradient enclosures). The neighbourhood of a face
+    the box's own value and gradient enclosures). The neighborhood of a face
     at coordinate ``p`` with slab width ``w`` is ``[p - w, p + w]`` widened
     outward by one rounding step; a lattice with no plane in it separates the
     face. A box whose lower corner has no strict sign proves no face.
@@ -2214,63 +2220,81 @@ def _hug_certificate(
 _WITNESS_STEPS = 44
 
 
-def _tangency_witness(
+def _tangency_witnesses(
     bounds: _FieldEnclosures,
-    corner: np.ndarray,
-    extent: np.ndarray,
-    sign: int,
+    corners: np.ndarray,
+    extents: np.ndarray,
+    signs: np.ndarray,
     opposite: np.ndarray,
-    stall: np.ndarray,
+    stalls: np.ndarray,
     tolerance: float,
     /,
-) -> tuple[np.ndarray, float] | None:
-    """A point of a tangency cell and a certified bound on its distance to ``Z``.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Points of tangency cells and certified bounds on their distances to ``Z``.
 
-    With a point of the opposite sign in the cell, the witness is the root
+    With a point of the opposite sign in a cell, the witness is the root
     bracketed between it and the cell's lattice corner ``corner``
     (`_root_on_edges`): a zero in the cell, with its root error. A zero set
     that only touches the cell (a pole on a lattice face) has no such point;
     then the witness is the stalled point ``stall`` of the cell's search, and
-    its bound is the half-length of the shortest axis segment centred there
+    its bound is the half-length of the shortest axis segment centered there
     whose endpoints have strict opposite signs, which therefore holds a zero.
-    ``None`` when neither is available.
+    Rows where neither is available remain ``NaN`` with ``found[row] == False``.
     """
-    if np.all(np.isfinite(opposite)):
-        point, error, issue = _root_on_edges(
-            bounds,
-            np.stack((opposite, corner))[None, :, :],
-            np.asarray([[-sign, sign]], dtype=np.int8),
-            tolerance,
-        )[0][:3]
-        return None if issue else (np.asarray(point, dtype=np.float64), float(error))
-    if not np.all(np.isfinite(stall)):
-        return None
-    steps = [
-        (axis, 2.0 ** (-power) * float(extent[axis]))
-        for axis in range(_DIMENSION)
-        for power in range(_WITNESS_STEPS, -1, -1)
-    ]
-    ends = np.empty((len(steps), 2, _DIMENSION), dtype=np.float64)
-    for row, (axis, length) in enumerate(steps):
-        ends[row] = stall
-        ends[row, 0, axis] = stall[axis] - length
-        ends[row, 1, axis] = stall[axis] + length
-    value_lower, value_upper = bounds.point_values(ends.reshape(-1, _DIMENSION))
-    signs = np.where(value_lower > 0.0, 1, np.where(value_upper < 0.0, -1, 0)).reshape(
-        -1, 2
-    )
-    bracketed = np.flatnonzero(signs[:, 0] * signs[:, 1] == -1)
-    if not len(bracketed):
-        return None
-    row = int(bracketed[0])
-    axis = steps[row][0]
-    error = float(
-        np.nextafter(
-            max(stall[axis] - ends[row, 0, axis], ends[row, 1, axis] - stall[axis]),
-            np.inf,
+    count = corners.shape[0]
+    points = np.full((count, _DIMENSION), np.nan, dtype=np.float64)
+    errors = np.full(count, np.nan, dtype=np.float64)
+    found = np.zeros(count, dtype=np.bool_)
+    if not count:
+        return points, errors, found
+    has_opposite = np.all(np.isfinite(opposite), axis=1)
+    opposite_rows = np.flatnonzero(has_opposite)
+    if opposite_rows.size:
+        brackets = np.stack((opposite[opposite_rows], corners[opposite_rows]), axis=1)
+        row_signs = np.asarray(signs[opposite_rows], dtype=np.int8)
+        endpoint_signs = np.stack((-row_signs, row_signs), axis=1)
+        records = _root_on_edges(bounds, brackets, endpoint_signs, tolerance)
+        for row, record in zip(opposite_rows.tolist(), records, strict=True):
+            point, error, issue = record[:3]
+            if not issue:
+                points[row] = np.asarray(point, dtype=np.float64)
+                errors[row] = float(error)
+                found[row] = True
+    stall_rows = np.flatnonzero(~has_opposite & np.all(np.isfinite(stalls), axis=1))
+    if stall_rows.size:
+        powers = np.asarray(
+            [2.0 ** (-power) for power in range(_WITNESS_STEPS, -1, -1)],
+            dtype=np.float64,
         )
-    )
-    return np.array(stall, dtype=np.float64), error
+        per_axis = powers.shape[0]
+        step_count = _DIMENSION * per_axis
+        stall_points = stalls[stall_rows]
+        stall_extents = extents[stall_rows]
+        ends = np.broadcast_to(
+            stall_points[:, None, None, :],
+            (stall_rows.size, step_count, 2, _DIMENSION),
+        ).copy()
+        for axis in range(_DIMENSION):
+            slot = slice(axis * per_axis, (axis + 1) * per_axis)
+            lengths = powers[None, :] * stall_extents[:, axis : axis + 1]
+            ends[:, slot, 0, axis] = stall_points[:, axis : axis + 1] - lengths
+            ends[:, slot, 1, axis] = stall_points[:, axis : axis + 1] + lengths
+        value_lower, value_upper = bounds.point_values(ends.reshape(-1, _DIMENSION))
+        end_signs = np.where(
+            value_lower > 0.0, 1, np.where(value_upper < 0.0, -1, 0)
+        ).reshape(stall_rows.size, step_count, 2)
+        bracketed = (end_signs[:, :, 0] * end_signs[:, :, 1]) == -1
+        hit = np.flatnonzero(np.any(bracketed, axis=1))
+        if hit.size:
+            first = np.argmax(bracketed[hit], axis=1)
+            axes = first // per_axis
+            target_rows = stall_rows[hit]
+            low_diff = stall_points[hit, axes] - ends[hit, first, 0, axes]
+            high_diff = ends[hit, first, 1, axes] - stall_points[hit, axes]
+            points[target_rows] = stall_points[hit]
+            errors[target_rows] = np.nextafter(np.maximum(low_diff, high_diff), np.inf)
+            found[target_rows] = True
+    return points, errors, found
 
 
 def _resolve_tangencies(
@@ -2292,7 +2316,7 @@ def _resolve_tangencies(
     ``signs[i]``, and where ``opposite[i]`` and ``stalls[i]`` are where its
     constant-sign search stopped (`_constant_sign_search`). The cell first
     needs a witness, a point of the cell within a certified distance of the
-    zero set like every other band cell's root (`_tangency_witness`). The
+    zero set like every other band cell's root (`_tangency_witnesses`). The
     candidate groups of each marked face (`_hug_groups`) are then tried in
     order, and the first proved one (`_hug_certificate`) resolves the cell:
     its own contour is empty, because the contours of its group already span
@@ -2306,22 +2330,20 @@ def _resolve_tangencies(
     result = np.full((count, 2 * _DIMENSION + 1), -1, dtype=np.int64)
     witness_points = np.full((count, _DIMENSION), np.nan, dtype=np.float64)
     witness_errors = np.full(count, np.nan, dtype=np.float64)
-    if not (bounds.value_rigorous and bounds.gradient_rigorous):
+    if not count or not (bounds.value_rigorous and bounds.gradient_rigorous):
         return result, witness_points, witness_errors
-    for row in range(count):
+    corners, far_corners = _lattice_cells_corners(domain, level, indices)
+    candidate_points, candidate_errors, has_witness = _tangency_witnesses(
+        bounds,
+        corners,
+        far_corners - corners,
+        signs,
+        opposite,
+        stalls,
+        tolerance,
+    )
+    for row in np.flatnonzero(has_witness).tolist():
         cell = tuple(int(value) for value in indices[row])
-        corner, far = _lattice_cell_corners(domain, level, cell)
-        witness = _tangency_witness(
-            bounds,
-            corner,
-            far - corner,
-            int(signs[row]),
-            opposite[row],
-            stalls[row],
-            tolerance,
-        )
-        if witness is None:
-            continue
         for column in np.flatnonzero(faces[row]).tolist():
             for offset_lower, offset_upper in _hug_groups(column // 2, column % 2):
                 lower = (
@@ -2337,7 +2359,8 @@ def _resolve_tangencies(
                 axis = _hug_certificate(bounds, domain, level, lower, upper)
                 if axis is not None:
                     result[row] = (*lower, *upper, axis)
-                    witness_points[row], witness_errors[row] = witness
+                    witness_points[row] = candidate_points[row]
+                    witness_errors[row] = candidate_errors[row]
                     break
             if result[row, -1] >= 0:
                 break
@@ -2373,7 +2396,7 @@ def _ledger_crease_cells(
     witness bound. A box of a smooth field, or one the ledger proves smooth,
     is never a crease box.
     """
-    count = int(np.asarray(lower).shape[0])
+    count = np.asarray(lower).shape[0]
     values = bounds._values
     if (
         not count
@@ -2492,23 +2515,34 @@ def _branch_bounds(
     )
 
 
-def _lattice_cell_corners(
-    domain: np.ndarray, level: int, cell: tuple[int, ...], /
+def _lattice_cells_corners(
+    domain: np.ndarray, level: int, indices: np.ndarray, /
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Binary64 lattice points of a target-level cell's lower and upper corners."""
-
-    def point(offset: int, /) -> np.ndarray:
-        return np.asarray(
+    """Binary64 lattice points of target-level cells' lower and upper corners."""
+    rows = np.asarray(indices, dtype=np.int64).reshape((-1, _DIMENSION))
+    count = rows.shape[0]
+    if not count:
+        empty = np.empty((0, _DIMENSION), dtype=np.float64)
+        return empty, empty.copy()
+    lower = np.empty((count, _DIMENSION), dtype=np.float64)
+    upper = np.empty((count, _DIMENSION), dtype=np.float64)
+    for axis in range(_DIMENSION):
+        axis_lower = rows[:, axis]
+        combined = np.concatenate((axis_lower, axis_lower + 1))
+        unique, inverse = np.unique(combined, return_inverse=True)
+        inverse = inverse.reshape(-1)
+        coords = np.asarray(
             [
                 _grid_coordinate(
-                    cell[axis] + offset, level, domain[0, axis], domain[1, axis]
+                    int(value), level, float(domain[0, axis]), float(domain[1, axis])
                 )
-                for axis in range(_DIMENSION)
+                for value in unique.tolist()
             ],
             dtype=np.float64,
         )
-
-    return point(0), point(1)
+        lower[:, axis] = coords[inverse[:count]]
+        upper[:, axis] = coords[inverse[count:]]
+    return lower, upper
 
 
 def _resolve_creases(
@@ -2538,7 +2572,7 @@ def _resolve_creases(
     2. a crease is certified in the cell: two of its corners have different
        top-level branches strictly extremal there, so the switching set of
        those branches meets the cell; and
-    3. the cell has a witness (`_tangency_witness`).
+    3. the cell has a witness (`_tangency_witnesses`).
 
     The cell is then contoured by its corner signs, with no triangle, as any
     crease cell is: its zeros lie in the cell, within its witness's reach.
@@ -2573,26 +2607,38 @@ def _resolve_creases(
         else:
             strict = np.all(low[branch][None] > high[others], axis=0)
         extremal[strict] = branch
+    candidate_rows: list[int] = []
+    candidate_axes: list[int] = []
     for row in range(count):
         axes = np.flatnonzero(slopes[row])
         decided = extremal[row][extremal[row] >= 0]
         if not len(axes) or len(np.unique(decided)) < 2:
             continue
+        candidate_rows.append(row)
+        candidate_axes.append(int(axes[0]))
+    if not candidate_rows:
+        return result, witness_points, witness_errors
+    selected = np.asarray(candidate_rows, dtype=np.int64)
+    cell_corners, far_corners = _lattice_cells_corners(domain, level, indices[selected])
+    candidate_points, candidate_errors, has_witness = _tangency_witnesses(
+        bounds,
+        cell_corners,
+        far_corners - cell_corners,
+        signs[selected],
+        opposite[selected],
+        stalls[selected],
+        tolerance,
+    )
+    for position in np.flatnonzero(has_witness).tolist():
+        row = candidate_rows[position]
         cell = tuple(int(value) for value in indices[row])
-        corner, far = _lattice_cell_corners(domain, level, cell)
-        witness = _tangency_witness(
-            bounds,
-            corner,
-            far - corner,
-            int(signs[row]),
-            opposite[row],
-            stalls[row],
-            tolerance,
+        result[row] = (
+            *cell,
+            *(value + 1 for value in cell),
+            candidate_axes[position],
         )
-        if witness is None:
-            continue
-        result[row] = (*cell, *(value + 1 for value in cell), int(axes[0]))
-        witness_points[row], witness_errors[row] = witness
+        witness_points[row] = candidate_points[position]
+        witness_errors[row] = candidate_errors[position]
     return result, witness_points, witness_errors
 
 
@@ -2612,7 +2658,7 @@ def _empty_cell_witnesses(
     """Witnesses of possible-zero cells proved free of the zero set.
 
     The cell's enclosure admitted a zero that `_constant_sign_search`
-    refuted, so no root lies in it; its witness is its centre ``c``, of the
+    refuted, so no root lies in it; its witness is its center ``c``, of the
     corners' sign, with the distance to the zero set bounded by the first
     probe ``c ± 2**k h_a e_a`` (``k`` first, then axis, then ``-`` before
     ``+``) whose point enclosure has the opposite sign: the segment between
@@ -2623,22 +2669,17 @@ def _empty_cell_witnesses(
     errors = np.full(count, np.nan, dtype=np.float64)
     if not count:
         return points, errors
-    corners = [
-        _lattice_cell_corners(domain, level, tuple(int(value) for value in row))
-        for row in indices
-    ]
-    lower = np.stack([corner for corner, _ in corners])
-    upper = np.stack([far for _, far in corners])
-    centres = 0.5 * lower + 0.5 * upper
+    lower, upper = _lattice_cells_corners(domain, level, indices)
+    centers = 0.5 * lower + 0.5 * upper
     steps = [
         (2.0**power, axis, side)
         for power in range(_EMPTY_WITNESS_STEPS)
         for axis in range(_DIMENSION)
         for side in (-1.0, 1.0)
     ]
-    probes = np.repeat(centres[:, None, :], len(steps), axis=1)
+    probes = np.repeat(centers[:, None, :], len(steps), axis=1)
     for column, (scale, axis, side) in enumerate(steps):
-        probes[:, column, axis] = centres[:, axis] + side * scale * (
+        probes[:, column, axis] = centers[:, axis] + side * scale * (
             upper[:, axis] - lower[:, axis]
         )
     value_lower, value_upper = bounds.point_values(probes.reshape(-1, _DIMENSION))
@@ -2650,9 +2691,9 @@ def _empty_cell_witnesses(
     found = np.flatnonzero(np.any(opposite, axis=1))
     first = np.argmax(opposite[found], axis=1)
     axes = np.asarray([steps[column][1] for column in first], dtype=np.int64)
-    points[found] = centres[found]
+    points[found] = centers[found]
     errors[found] = np.nextafter(
-        np.abs(probes[found, first, axes] - centres[found, axes]), np.inf
+        np.abs(probes[found, first, axes] - centers[found, axes]), np.inf
     )
     return points, errors
 
@@ -2686,7 +2727,7 @@ def _classify_constant_sign_cells(
     distance bounds of the resolved cells and of the cells proved free of the
     zero set (`_empty_cell_witnesses`; ``NaN`` where none).
     """
-    count = int(lower.shape[0])
+    count = lower.shape[0]
     issues = np.zeros(count, dtype=np.int64)
     resolutions = np.full((count, 2 * _DIMENSION + 1), -1, dtype=np.int64)
     witness_points = np.full((count, _DIMENSION), np.nan, dtype=np.float64)
@@ -2806,7 +2847,7 @@ _LATTICE_ANCHORS: tuple[tuple[float, float, float], ...] = (
     (0.8541019662496847, 0.2426406871192854, 0.1961524227066316),
 )
 
-# Neighbour stencil of the lattice-independent vertex-root probe, in units of
+# Neighbor stencil of the lattice-independent vertex-root probe, in units of
 # ``_ROOT_PROBE_SCALE`` target-level cells.
 _ROOT_PROBE_OFFSETS = np.asarray(
     [offset for offset in itertools.product((-1.0, 0.0, 1.0), repeat=3) if any(offset)],
@@ -2860,10 +2901,10 @@ def _vertex_roots_are_lattice_coincidences(
     """Whether every undecided lattice vertex lies on a sign crossing of the field.
 
     A vertex whose point enclosure contains zero is a lattice coincidence when the
-    field takes both certified signs on its neighbour stencil a small fraction of
+    field takes both certified signs on its neighbor stencil a small fraction of
     a cell away: the zero set separates the stencil there, so a shifted lattice
     brackets it by corner signs. A vertex without such a crossing (a touching or
-    degenerate zero, or a field too uncertain to sign its neighbourhood) is
+    degenerate zero, or a field too uncertain to sign its neighborhood) is
     singular for the field independently of the lattice; re-anchoring cannot
     resolve it, so the current lattice's refusal stands.
     """
@@ -3915,7 +3956,7 @@ def _separating_anchor(
 
     ``tangencies`` are the ``TANGENCY`` boxes of the lattice being left and of
     every lattice left before it. A candidate lattice separates them when none
-    of its exact target-level planes lies in the neighbourhood of a tangency
+    of its exact target-level planes lies in the neighborhood of a tangency
     face (`_tangency_slabs`), so its cells meet each touching or hugging zero
     set away from their faces. Without tangencies the next anchor is taken.
     ``None`` when no later anchor of the fixed sequence separates them.
@@ -4121,7 +4162,7 @@ def discover_adaptive_implicit_surface(
     where the lattice falls:
 
     - a lattice vertex whose point enclosure contains zero while the field
-      takes both certified signs on its small neighbour stencil lies on a
+      takes both certified signs on its small neighbor stencil lies on a
       crossing of the zero set;
     - a ``TANGENCY`` box has corners of one sign and possible zeros proved to
       lie in a slab of ``2**-8`` of its width along one face: the zero set
@@ -4137,7 +4178,7 @@ def discover_adaptive_implicit_surface(
     the first later lattice of a fixed sequence of deterministic, exactly
     computed re-anchored lattices (covering the declared domain at the
     declared physical resolution) whose target-level planes are proved to
-    avoid the neighbourhood of every unresolved tangency face. A tangency
+    avoid the neighborhood of every unresolved tangency face. A tangency
     defect leaves a lattice at once; refinement never targets it. Any other
     singular cell (a touching or degenerate vertex zero, or a possible zero
     without a corner sign change or a nonvanishing gradient component) is

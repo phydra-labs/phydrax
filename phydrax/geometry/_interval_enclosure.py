@@ -2371,7 +2371,7 @@ class _BranchLedger:
     """Per-box decisions of the non-smooth operations of one host evaluation.
 
     A box is *smooth* when the traced map is one fixed composition of
-    C-infinity primitives on a neighbourhood of the box: every min/max,
+    C-infinity primitives on a neighborhood of the box: every min/max,
     absolute value and extremum reduction has a strict winner or a sign over
     the box, every selection index, comparison and other integer or Boolean
     result is decided, and square roots, reciprocals, logarithms and
@@ -2718,8 +2718,8 @@ class PreparedIntervalFunction:
         default_factory=list, init=False, repr=False, compare=False
     )
     # The native program with branch-evidence events, lowered on first query.
-    native_branch_program: NativeIntervalProgram | None = field(
-        default=None, init=False, repr=False, compare=False
+    _native_branch_program: list[NativeIntervalProgram] = field(
+        default_factory=list, init=False, repr=False, compare=False
     )
     # Whether a min/max selects among values: evaluation then tracks value
     # identities so a decided selection is decided in every comparison.
@@ -2875,7 +2875,7 @@ class PreparedIntervalFunction:
         """Enclosures with per-box branch decisions from the same evaluation.
 
         Returns ``(lower, upper, smooth, continuous)``. ``smooth[i]`` proves
-        the traced map C-infinity on a neighbourhood of box ``i`` (see
+        the traced map C-infinity on a neighborhood of box ``i`` (see
         `_BranchLedger`), so derivative programs of the same map enclose its
         true derivatives there; it assumes custom-JVP rules are derivatives
         of their primal maps where those are smooth. ``continuous[i]`` proves
@@ -2921,17 +2921,21 @@ class PreparedIntervalFunction:
             continuous[start:stop] = chunk_continuous[:active]
         return low_result, high_result, smooth, continuous
 
+    @property
+    def native_branch_program(self) -> NativeIntervalProgram | None:
+        return self._native_branch_program[0] if self._native_branch_program else None
+
     def native_branches(self, /) -> NativeIntervalProgram:
         """The native program with branch-evidence events, lowered on first query."""
         if self.native_program is None or self.execution == "batched":
             raise IntervalExtensionError(
                 "native branch evidence requires a native, non-batched program."
             )
-        native = self.native_branch_program
-        if native is None:
-            native = self._lower_native(self.branch_batch_axes())
-            object.__setattr__(self, "native_branch_program", native)
-        return native
+        if not self._native_branch_program:
+            self._native_branch_program.append(
+                self._lower_native(self.branch_batch_axes())
+            )
+        return self._native_branch_program[0]
 
     def branch_batch_axes(self) -> dict[jax_core.Var, int | None]:
         """The vmapped box axis of every variable of this program's jaxpr."""

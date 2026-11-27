@@ -61,8 +61,11 @@ def tet_mesh_periodic_identity_map(mesh: CellMesh, /) -> TetMeshPeriodicIdentity
     """Project a validated periodic tetra mesh onto native TetMesh orbit maps."""
     _require_periodic_tetra_mesh(mesh)
     topology = mesh.periodic_topology
-    assert topology is not None
-    rank = int(np.asarray(topology.vertex_shifts).shape[1])
+    if topology is None:
+        raise ValueError(
+            "TetMesh periodic maps require an attached PeriodicMeshTopology."
+        )
+    rank = np.asarray(topology.vertex_shifts).shape[1]
     entity_maps = []
     for degree in range(4):
         orbit_map = periodic_entity_orbit_map(mesh, degree)
@@ -115,7 +118,10 @@ def tet_mesh_periodic_state(
     """
     identity_map = tet_mesh_periodic_identity_map(mesh)
     topology = mesh.periodic_topology
-    assert topology is not None
+    if topology is None:
+        raise ValueError(
+            "TetMesh periodic state requires an attached PeriodicMeshTopology."
+        )
     vertex_map = periodic_entity_orbit_map(mesh, 0)
     vertex_lifted_ids = np.asarray(vertex_map.lifted_entity_ids, dtype=np.int64)
     vertex_quotient_ids = np.asarray(vertex_map.quotient_entity_ids, dtype=np.int64)

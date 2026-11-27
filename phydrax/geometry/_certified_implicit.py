@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
@@ -15,6 +17,7 @@ from .._trainable import NonTrainableState
 from ..discretization._topology import CellComplexTopology
 
 
+@final
 class CertifiedImplicitCover(StrictModule, NonTrainableState):
     """Validated boxwise sign and regular-value evidence for an implicit set."""
 
@@ -78,6 +81,7 @@ class CertifiedImplicitCover(StrictModule, NonTrainableState):
         )
 
 
+@final
 class CertifiedImplicitTopology(StrictModule, NonTrainableState):
     """Finite topology bound to separately supplied implicit-geometry evidence."""
 

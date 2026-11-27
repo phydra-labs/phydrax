@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -16,6 +18,7 @@ from ...typing import PRNGKey
 from ._sketch import SketchSolution
 
 
+@final
 class SketchSearchResult(StrictModule):
     """Global search evidence kept distinct from the final local sketch root."""
 

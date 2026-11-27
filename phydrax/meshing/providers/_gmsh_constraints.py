@@ -12,6 +12,12 @@ from typing import Any
 import numpy as np
 
 from ...discretization import CellMesh
+from ...discretization._cell_complex import (
+    PolygonalConnectivity,
+    PolyhedralConnectivity,
+    TetrahedralConnectivity,
+)
+from ...discretization._hexahedral import HexahedralConnectivity
 from ...geometry.brep import BRepModel
 from .._contracts import MeshingFailure, MeshingFailureCategory
 from .._controls import ProtectedFeature
@@ -262,13 +268,28 @@ def _entity_elements(gmsh: Any, dimension: int, tag: int, /) -> Any:
 
 
 def _mesh_entity_rows(mesh: CellMesh, dimension: int, /) -> set[tuple[int, ...]]:
+    connectivity = mesh.connectivity
     if dimension == 1:
-        # ty: ignore[unresolved-attribute]
-        rows = np.asarray(mesh.connectivity.edges, dtype=np.int64)
-    else:
-        # ty: ignore[invalid-argument-type]
-        rows = _connectivity_face_rows(mesh.connectivity)
-    return {tuple(sorted(int(value) for value in row)) for row in rows}
+        if not isinstance(
+            connectivity,
+            (
+                PolygonalConnectivity,
+                TetrahedralConnectivity,
+                HexahedralConnectivity,
+                PolyhedralConnectivity,
+            ),
+        ):
+            raise TypeError(
+                "Protected edge checking requires two- or three-dimensional connectivity."
+            )
+        rows = np.asarray(connectivity.edges, dtype=np.int64)
+        return {tuple(sorted(int(value) for value in row)) for row in rows}
+    if not isinstance(connectivity, (TetrahedralConnectivity, PolyhedralConnectivity)):
+        raise TypeError(
+            "Protected face checking requires tetrahedral or polyhedral connectivity."
+        )
+    face_rows = _connectivity_face_rows(connectivity)
+    return {tuple(sorted(int(value) for value in row)) for row in face_rows}
 
 
 def _protected_deviation(

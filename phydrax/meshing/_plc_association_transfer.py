@@ -769,14 +769,12 @@ class PlcAssociationTransfer(StrictModule, NonTrainableState):
             reference = (
                 strata.vertices[endpoints[:, 1]] - strata.vertices[endpoints[:, 0]]
             )
-            measure = np.einsum("ij,ij->i", corners[:, 1] - corners[:, 0], reference)
+            measure = np.sum((corners[:, 1] - corners[:, 0]) * reference, axis=1)
         else:
             normal = np.cross(
                 corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
             )
-            measure = np.einsum(
-                "ij,ij->i", normal, strata.facet_normals[indices[oriented]]
-            )
+            measure = np.sum(normal * strata.facet_normals[indices[oriented]], axis=1)
         if np.any(measure == 0.0) or not np.all(np.isfinite(measure)):
             raise AssociationPropagationError(
                 "Oriented PLC rows must not degenerate against their source direction.",
@@ -1227,10 +1225,10 @@ _CORNER_PARAMETERS: tuple[_Parameters, ...] = (
 )
 
 
-def _float_neighbours(value: Fraction, /) -> tuple[float, ...]:
-    centre = float(value)
-    output = [centre]
-    up = down = centre
+def _float_neighbors(value: Fraction, /) -> tuple[float, ...]:
+    center = float(value)
+    output = [center]
+    up = down = center
     for _ in range(3):
         up = math.nextafter(up, math.inf)
         down = math.nextafter(down, -math.inf)
@@ -1360,7 +1358,7 @@ def renew_plc_source_point_witness(
     plane) shared by all of its exact stencil parents. Its parameters are
     binary64 values whose exact source point the actual carrier is, or rounds
     to; the exact stencil combination and the exact carrier projection are
-    tried with their nearest binary64 neighbours.
+    tried with their nearest binary64 neighbors.
 
     Nested refinement places a created carrier at the rounded combination of
     its parents' carriers; between rounded source points no chart point need
@@ -1501,8 +1499,8 @@ def renew_plc_source_point_witness(
                 if value is not None
             ]
             for base in bases:
-                for first in _float_neighbours(base[0]):
-                    seconds = (0.0,) if space[0] == 1 else _float_neighbours(base[1])
+                for first in _float_neighbors(base[0]):
+                    seconds = (0.0,) if space[0] == 1 else _float_neighbors(base[1])
                     for second in seconds:
                         candidate = (Fraction(first), Fraction(second))
                         if not tables.admissible(space, candidate):
@@ -1629,8 +1627,8 @@ def _nested_source_point(
             or tables.point(space, base) != combined
         ):
             continue
-        for first in _float_neighbours(base[0]):
-            seconds = (0.0,) if space[0] == 1 else _float_neighbours(base[1])
+        for first in _float_neighbors(base[0]):
+            seconds = (0.0,) if space[0] == 1 else _float_neighbors(base[1])
             for second in seconds:
                 candidate = (Fraction(first), Fraction(second))
                 if tables.admissible(space, candidate):

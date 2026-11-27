@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import Enum
-from typing import NamedTuple
+from typing import final, NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -65,6 +65,7 @@ class SurfacePreparationError(ValueError):
         super().__init__(message_)
 
 
+@final
 class SurfaceMetadata(StrictModule, NonTrainableState):
     """Static units and source provenance for one authoritative surface."""
 
@@ -152,6 +153,7 @@ class SurfaceMetadataArchiveRecipe(NamedTuple):
         return restored
 
 
+@final
 class SurfaceSelection(StrictModule, NonTrainableState):
     """Named cell selection bound to one exact CellMesh entity set."""
 
@@ -201,6 +203,7 @@ class SurfaceSelection(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SurfaceInterface(StrictModule, NonTrainableState):
     """Oriented two-region interface over an exact surface selection."""
 
@@ -247,6 +250,7 @@ class SurfaceInterface(StrictModule, NonTrainableState):
         return self.minus_region if side is InterfaceSide.MINUS else self.plus_region
 
 
+@final
 class SurfaceAuditPolicy(StrictModule, NonTrainableState):
     """Scale-aware metric and orientation requirements for surface audits."""
 
@@ -295,6 +299,7 @@ class SurfaceAuditPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SurfaceOrientationRepair(StrictModule, NonTrainableState):
     """Explicit mapping from input triangle orientation to repaired orientation."""
 
@@ -350,6 +355,7 @@ class SurfaceOrientationRepair(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SurfaceChartMappingEvidence(StrictModule, NonTrainableState):
     """Exact deterministic chart-local to CellMesh-global cell-ID mapping."""
 
@@ -391,6 +397,7 @@ class SurfaceChartMappingEvidence(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SurfaceAuditReport(StrictModule, NonTrainableState):
     """Immutable computed evidence for one exact surface realization."""
 
@@ -559,6 +566,7 @@ class SurfaceAuditReport(StrictModule, NonTrainableState):
         return not self.closed
 
 
+@final
 class SurfaceValidityCertificate(StrictModule, NonTrainableState):
     """Fail-closed validity certificate bound to one computed audit report."""
 

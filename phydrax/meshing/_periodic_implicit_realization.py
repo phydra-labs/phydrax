@@ -115,6 +115,7 @@ def _boundary_levels(
     return level[None]
 
 
+@final
 class _DesignLevelKernel(GeometryKernel):
     """Reduced-coordinate level field whose level and half-width are design state."""
 

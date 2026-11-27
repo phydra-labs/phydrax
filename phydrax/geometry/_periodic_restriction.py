@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import numpy as np
 
@@ -35,6 +35,12 @@ from ..discretization._periodic_exact import identification_id
 from ..discretization._periodic_topology import PeriodicMeshTopology
 from ..discretization._reference_cell import reference_cell_topology
 from ._embedding_state import EmbeddingState
+from ._rational import (
+    rational_cross,
+    rational_dot,
+    rational_signed_area2,
+    rational_sub,
+)
 
 
 if TYPE_CHECKING:
@@ -50,6 +56,7 @@ type _FaceRecord = tuple[tuple[_Ratio, ...], ...]
 type _CellPlaneRecord = tuple[int, tuple[_PlaneRecord, ...], tuple[_FaceRecord, ...]]
 
 
+@final
 class PeriodicRestrictionPremise(StrictModule):
     """Retain the current source proof and exact endpoint-bound cell transition."""
 
@@ -89,6 +96,7 @@ class PeriodicRestrictionPremise(StrictModule):
         self.transition = transition
 
 
+@final
 class _ConvexCell(StrictModule):
     cell_id: int
     points: tuple[_Point, ...]
@@ -97,37 +105,17 @@ class _ConvexCell(StrictModule):
     boundary_faces: tuple[tuple[_Point, ...], ...]
 
 
-def _cross(first: _Point, second: _Point) -> _Point:
-    return (
-        first[1] * second[2] - first[2] * second[1],
-        first[2] * second[0] - first[0] * second[2],
-        first[0] * second[1] - first[1] * second[0],
-    )
-
-
-def _dot(first: _Point, second: _Point) -> Fraction:
-    return first[0] * second[0] + first[1] * second[1] + first[2] * second[2]
-
-
 def _face_plane(points: tuple[_Point, ...]) -> _Plane | None:
     anchor = points[0]
     for second in points[1:]:
-        first_vector = (
-            second[0] - anchor[0],
-            second[1] - anchor[1],
-            second[2] - anchor[2],
-        )
+        first_vector = rational_sub(second, anchor)
         if not any(first_vector):
             continue
         for third in points[1:]:
-            second_vector = (
-                third[0] - anchor[0],
-                third[1] - anchor[1],
-                third[2] - anchor[2],
-            )
-            normal = _cross(first_vector, second_vector)
+            second_vector = rational_sub(third, anchor)
+            normal = rational_cross(first_vector, second_vector)
             if any(normal):
-                return (*normal, -_dot(normal, anchor))
+                return (*normal, -rational_dot(normal, anchor))
         return None
     return None
 
@@ -166,17 +154,6 @@ def _projection(plane: _Plane) -> tuple[tuple[int, int], int]:
     return ((axis + 1) % 3, (axis + 2) % 3), 1 if plane[axis] > 0 else -1
 
 
-def _signed_area2(points: tuple[tuple[Fraction, Fraction], ...]) -> Fraction:
-    return sum(
-        (
-            points[index][0] * points[(index + 1) % len(points)][1]
-            - points[index][1] * points[(index + 1) % len(points)][0]
-            for index in range(len(points))
-        ),
-        Fraction(0),
-    )
-
-
 def _convex_hull(
     points: tuple[tuple[Fraction, Fraction], ...],
 ) -> tuple[tuple[Fraction, Fraction], ...]:
@@ -207,7 +184,7 @@ def _convex_hull(
 
 
 def _simple_convex_loop(points: tuple[tuple[Fraction, Fraction], ...]) -> bool:
-    if len(points) < 3 or _signed_area2(points) <= 0:
+    if len(points) < 3 or rational_signed_area2(points) <= 0:
         return False
     for index, first in enumerate(points):
         second = points[(index + 1) % len(points)]
@@ -393,7 +370,7 @@ def _convex_cell(
             return None
         axes, handedness = _projection(outward)
         projected = tuple((point[axes[0]], point[axes[1]]) for point in loop)
-        area2 = _signed_area2(projected)
+        area2 = rational_signed_area2(projected)
         if not area2:
             return None
         sign = 1 if area2 * handedness > 0 else -1
@@ -437,7 +414,7 @@ def _convex_cell(
             (points[vertex][axes[0]], points[vertex][axes[1]])
             for vertex in facet_vertices
         )
-        hull_area2 = abs(_signed_area2(_convex_hull(projected_support)))
+        hull_area2 = abs(rational_signed_area2(_convex_hull(projected_support)))
         if hull_area2 != sum(areas, Fraction(0)):
             return None
 
@@ -449,22 +426,10 @@ def _convex_cell(
                 continue
             corners = tuple(points[vertex] for vertex in loop)
             for index in range(1, len(corners) - 1):
-                first = (
-                    corners[0][0] - apex[0],
-                    corners[0][1] - apex[1],
-                    corners[0][2] - apex[2],
-                )
-                second = (
-                    corners[index][0] - apex[0],
-                    corners[index][1] - apex[1],
-                    corners[index][2] - apex[2],
-                )
-                third = (
-                    corners[index + 1][0] - apex[0],
-                    corners[index + 1][1] - apex[1],
-                    corners[index + 1][2] - apex[2],
-                )
-                determinant = _dot(first, _cross(second, third))
+                first = rational_sub(corners[0], apex)
+                second = rational_sub(corners[index], apex)
+                third = rational_sub(corners[index + 1], apex)
+                determinant = rational_dot(first, rational_cross(second, third))
                 if determinant < 0:
                     return None
                 six_volume += determinant

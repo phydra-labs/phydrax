@@ -57,13 +57,25 @@ from ._patches import (
     LineCurve,
     PlanePatch,
 )
+from ._planar_ops import (
+    cayley_rational_rotation,
+    fraction_sqrt_exact as _fraction_sqrt_exact,
+    rational_unit_angle as _rational_unit_angle,
+    vec3_add as _add3,
+    vec3_cross as _cross3,
+    vec3_dot as _dot3,
+    vec3_scale as _scale3,
+    vec3_sub as _sub3,
+    Vec3F,
+)
 
 
+SheetMetalStatus: TypeAlias = Literal["certified", "unsupported", "unresolved"]
 SheetMetalReliefKind: TypeAlias = Literal["none", "miter", "rectangular"]
 SheetMetalBendAllowanceMode: TypeAlias = Literal["k_factor"]
 SheetMetalBendDirection: TypeAlias = Literal["up", "down"]
 
-type _Vec3F = tuple[Fraction, Fraction, Fraction]
+type _Vec3F = Vec3F
 type _Vec2F = tuple[Fraction, Fraction]
 type _Pt2 = tuple[float, float]
 type _Seg2 = tuple[_Pt2, _Pt2]
@@ -109,30 +121,6 @@ def _nonnegative_float(value: float, name: str, /) -> float:
     return numeric
 
 
-def _add3(a: _Vec3F, b: _Vec3F, /) -> _Vec3F:
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
-
-
-def _sub3(a: _Vec3F, b: _Vec3F, /) -> _Vec3F:
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _scale3(factor: Fraction, vector: _Vec3F, /) -> _Vec3F:
-    return (factor * vector[0], factor * vector[1], factor * vector[2])
-
-
-def _dot3(a: _Vec3F, b: _Vec3F, /) -> Fraction:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _cross3(a: _Vec3F, b: _Vec3F, /) -> _Vec3F:
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
-
-
 def _to_f3(vector: _Vec3F, /) -> tuple[float, float, float]:
     return (float(vector[0]), float(vector[1]), float(vector[2]))
 
@@ -153,19 +141,6 @@ def _exact3_from_array(values: np.ndarray, /) -> _Vec3F:
     )
 
 
-def _fraction_sqrt_exact(value: Fraction, /) -> Fraction | None:
-    if value < 0:
-        return None
-    num_root = math.isqrt(value.numerator)
-    den_root = math.isqrt(value.denominator)
-    if (
-        num_root * num_root == value.numerator
-        and den_root * den_root == value.denominator
-    ):
-        return Fraction(num_root, den_root)
-    return None
-
-
 def _rational_cos_sin(angle: float, /) -> tuple[Fraction, Fraction]:
     """Exact rational unit direction (cos, sin) matching ``angle`` in (0, pi)."""
     if abs(angle - 0.5 * math.pi) <= 1.0e-15:
@@ -176,73 +151,6 @@ def _rational_cos_sin(angle: float, /) -> tuple[Fraction, Fraction]:
         t_exact = Fraction.from_float(half_tan)
     denom = _ONE_F + t_exact * t_exact
     return (_ONE_F - t_exact * t_exact) / denom, (2 * t_exact) / denom
-
-
-def _rational_unit_angle(angle: float, /) -> tuple[Fraction, Fraction]:
-    """Exact rational (cos, sin) on the unit circle for any angle."""
-    a = math.atan2(math.sin(angle), math.cos(angle))
-    if abs(a) <= 1.0e-15:
-        return _ONE_F, _ZERO_F
-    if abs(abs(a) - math.pi) <= 1.0e-15:
-        return Fraction(-1), _ZERO_F
-    if abs(a - 0.5 * math.pi) <= 1.0e-15:
-        return _ZERO_F, _ONE_F
-    if abs(a + 0.5 * math.pi) <= 1.0e-15:
-        return _ZERO_F, Fraction(-1)
-    if abs(a) > 0.5 * math.pi:
-        shifted = a - math.pi if a > 0.0 else a + math.pi
-        c_s, s_s = _rational_unit_angle(shifted)
-        return -c_s, -s_s
-    half_tan = math.tan(0.5 * a)
-    t_ex = Fraction.from_float(half_tan).limit_denominator(10**9)
-    denom = _ONE_F + t_ex * t_ex
-    return (_ONE_F - t_ex * t_ex) / denom, (2 * t_ex) / denom
-
-
-def _cayley_rational_rotation(matrix: np.ndarray, /) -> tuple[_Vec3F, _Vec3F, _Vec3F]:
-    """Approximate an SO(3) matrix by an exact rational orthogonal matrix in SO(3, Q)."""
-    flips = (
-        np.diag((1.0, 1.0, 1.0)),
-        np.diag((1.0, -1.0, -1.0)),
-        np.diag((-1.0, 1.0, -1.0)),
-        np.diag((-1.0, -1.0, 1.0)),
-    )
-    best_flip = max(flips, key=lambda diag: float(np.trace(diag @ matrix)))
-    r_mat = best_flip @ matrix
-    identity = np.eye(3, dtype=np.float64)
-    skew = np.linalg.solve(identity + r_mat, identity - r_mat)
-    skew = 0.5 * (skew - skew.T)
-    ax = Fraction.from_float(float(skew[2, 1])).limit_denominator(10**7)
-    ay = Fraction.from_float(float(skew[0, 2])).limit_denominator(10**7)
-    az = Fraction.from_float(float(skew[1, 0])).limit_denominator(10**7)
-    denom = _ONE_F + ax * ax + ay * ay + az * az
-    q_rows: tuple[_Vec3F, _Vec3F, _Vec3F] = (
-        (
-            (_ONE_F + ax * ax - ay * ay - az * az) / denom,
-            (2 * (ax * ay + az)) / denom,
-            (2 * (ax * az - ay)) / denom,
-        ),
-        (
-            (2 * (ax * ay - az)) / denom,
-            (_ONE_F - ax * ax + ay * ay - az * az) / denom,
-            (2 * (ay * az + ax)) / denom,
-        ),
-        (
-            (2 * (ax * az + ay)) / denom,
-            (2 * (ay * az - ax)) / denom,
-            (_ONE_F - ax * ax - ay * ay + az * az) / denom,
-        ),
-    )
-    signs = tuple(Fraction(int(best_flip[i, i])) for i in range(3))
-    rows = tuple(
-        (signs[r] * q_rows[r][0], signs[r] * q_rows[r][1], signs[r] * q_rows[r][2])
-        for r in range(3)
-    )
-    return (
-        (rows[0][0], rows[1][0], rows[2][0]),
-        (rows[0][1], rows[1][1], rows[2][1]),
-        (rows[0][2], rows[1][2], rows[2][2]),
-    )
 
 
 def _exact_orthonormal_frame(
@@ -269,7 +177,9 @@ def _exact_orthonormal_frame(
     if float(np.dot(u_f, _to_np3(u_vec))) < 0.0:
         v_f = -v_f
         u_f = -u_f
-    return _cayley_rational_rotation(np.column_stack((u_f, v_f, n_f)))
+    return cayley_rational_rotation(
+        np.column_stack((u_f, v_f, n_f)), max_denominator=10**7, as_columns=True
+    )
 
 
 def _line3(start: _Vec3F, end: _Vec3F, /) -> LineCurve:
@@ -567,9 +477,11 @@ def _bend_line_payload(line: SheetMetalBendLine, /) -> dict[str, object]:
 
 
 @final
-class SheetMetalFlangeResult(StrictModule):
+class BRepSheetMetalFlangeResult(StrictModule):
     """Certified sheet-metal solid after adding one cylindrical bend and planar flange."""
 
+    status: SheetMetalStatus = eqx.field(static=True)
+    reason: str = eqx.field(static=True)
     model: BRepModel
     source_model_id: str = eqx.field(static=True)
     base_face_id: BRepEntityId = eqx.field(static=True)
@@ -587,9 +499,14 @@ class SheetMetalFlangeResult(StrictModule):
         bend_edge_id: BRepEntityId,
         bend_line: SheetMetalBendLine,
         association_graph: AssociationGraph,
+        status: SheetMetalStatus = "certified",
+        reason: str = "",
     ) -> None:
+        status_ = parse(status, SheetMetalStatus, "status")
+        if not isinstance(reason, str):
+            raise TypeError("BRepSheetMetalFlangeResult.reason must be a string.")
         if not isinstance(model, BRepModel):
-            raise TypeError("SheetMetalFlangeResult.model must be a BRepModel.")
+            raise TypeError("BRepSheetMetalFlangeResult.model must be a BRepModel.")
         source_id_ = canonical_identifier(source_model_id, "source_model_id")
         if not isinstance(base_face_id, BRepEntityId) or base_face_id.kind != "face":
             raise TypeError("base_face_id must be a face BRepEntityId.")
@@ -599,6 +516,8 @@ class SheetMetalFlangeResult(StrictModule):
             raise TypeError("bend_line must be a SheetMetalBendLine.")
         if not isinstance(association_graph, AssociationGraph):
             raise TypeError("association_graph must be an AssociationGraph.")
+        self.status = status_
+        self.reason = reason
         self.model = model
         self.source_model_id = source_id_
         self.base_face_id = base_face_id
@@ -608,6 +527,8 @@ class SheetMetalFlangeResult(StrictModule):
         self.result_id = canonical_fingerprint(
             {
                 "kind": "sheet-metal-flange-result",
+                "status": status_,
+                "reason": reason,
                 "model_id": model.model_id,
                 "source_model_id": source_id_,
                 "base_face_id": _entity_tuple(base_face_id),
@@ -619,9 +540,11 @@ class SheetMetalFlangeResult(StrictModule):
 
 
 @final
-class SheetMetalUnfoldResult(StrictModule):
+class BRepSheetMetalUnfoldResult(StrictModule):
     """Exact flat-pattern solid and independently certified neutral-area parity."""
 
+    status: SheetMetalStatus = eqx.field(static=True)
+    reason: str = eqx.field(static=True)
     flat_model: BRepModel
     source_model_id: str = eqx.field(static=True)
     stationary_face_id: BRepEntityId = eqx.field(static=True)
@@ -647,9 +570,14 @@ class SheetMetalUnfoldResult(StrictModule):
         folded_neutral_area: float,
         area_relative_error: float,
         flat_volume: float,
+        status: SheetMetalStatus = "certified",
+        reason: str = "",
     ) -> None:
+        status_ = parse(status, SheetMetalStatus, "status")
+        if not isinstance(reason, str):
+            raise TypeError("BRepSheetMetalUnfoldResult.reason must be a string.")
         if not isinstance(flat_model, BRepModel):
-            raise TypeError("SheetMetalUnfoldResult.flat_model must be a BRepModel.")
+            raise TypeError("BRepSheetMetalUnfoldResult.flat_model must be a BRepModel.")
         source_id_ = canonical_identifier(source_model_id, "source_model_id")
         if (
             not isinstance(stationary_face_id, BRepEntityId)
@@ -672,6 +600,8 @@ class SheetMetalUnfoldResult(StrictModule):
                 f"exceeds {_AREA_CERT_TOL:.1e}."
             )
         flat_vol_ = positive_finite_float(flat_volume, "flat_volume")
+        self.status = status_
+        self.reason = reason
         self.flat_model = flat_model
         self.source_model_id = source_id_
         self.stationary_face_id = stationary_face_id
@@ -685,6 +615,8 @@ class SheetMetalUnfoldResult(StrictModule):
         self.result_id = canonical_fingerprint(
             {
                 "kind": "sheet-metal-unfold-result",
+                "status": status_,
+                "reason": reason,
                 "flat_model_id": flat_model.model_id,
                 "source_model_id": source_id_,
                 "stationary_face_id": _entity_tuple(stationary_face_id),
@@ -3198,8 +3130,8 @@ def brep_sheet_flange(
     bend_direction: SheetMetalBendDirection = "up",
     tessellation: BRepTessellationPolicy | None = None,
     source_id: str = "native-sheet-flange",
-) -> SheetMetalFlangeResult:
-    """Attach an exact cylindrical bend and planar flange to a sheet-metal solid."""
+) -> BRepSheetMetalFlangeResult:
+    """Add an exact cylindrical bend and planar flange to a sheet-metal B-Rep solid."""
     direction_ = parse(bend_direction, SheetMetalBendDirection, "bend_direction")
     source_id_ = canonical_identifier(source_id, "source_id")
     _require_single_closed_solid(model, "brep_sheet_flange")
@@ -3322,7 +3254,7 @@ def brep_sheet_flange(
         flat_end=jnp.asarray(q1 + 0.5 * bend_allowance * u_2d, dtype=jnp.float64),
         bend_direction=direction_,
     )
-    return SheetMetalFlangeResult(
+    return BRepSheetMetalFlangeResult(
         model=new_model,
         source_model_id=model.source_revision,
         base_face_id=base_face,
@@ -4474,16 +4406,6 @@ def _build_flat_planar_solid(
     )
 
 
-def _rodrigues_rotation(axis_unit: np.ndarray, angle: float, /) -> np.ndarray:
-    kx, ky, kz = float(axis_unit[0]), float(axis_unit[1]), float(axis_unit[2])
-    k_mat = np.asarray(((0.0, -kz, ky), (kz, 0.0, -kx), (-ky, kx, 0.0)), dtype=np.float64)
-    return (
-        np.eye(3, dtype=np.float64)
-        + math.sin(angle) * k_mat
-        + (1.0 - math.cos(angle)) * (k_mat @ k_mat)
-    )
-
-
 def _validate_developable_sheet_faces(model: BRepModel, /) -> None:
     for face_idx, patch in enumerate(model.patches):
         if not isinstance(patch, (PlanePatch, CylinderPatch, ConePatch)):
@@ -4861,8 +4783,8 @@ def brep_unfold(
     thickness: float | None = None,
     tessellation: BRepTessellationPolicy | None = None,
     source_id: str = "native-sheet-unfold",
-) -> SheetMetalUnfoldResult:
-    """Unfold a developable sheet-metal B-Rep into an exact planar flat-pattern solid."""
+) -> BRepSheetMetalUnfoldResult:
+    """Unfold a developable sheet-metal B-Rep solid into a certified planar flat pattern."""
     source_id_ = canonical_identifier(source_id, "source_id")
     k_val, _ = _exact_real(k_factor, "k_factor")
     if not (0.0 < k_val < 1.0):
@@ -4924,7 +4846,7 @@ def brep_unfold(
             f"Flat-pattern neutral area parity failed: flat_area={flat_area:.12g}, "
             f"folded_neutral_area={folded_neutral_area:.12g}, rel_err={area_rel_err:.3e}."
         )
-    return SheetMetalUnfoldResult(
+    return BRepSheetMetalUnfoldResult(
         flat_model=flat_model,
         source_model_id=model.source_revision,
         stationary_face_id=stationary_face,
@@ -4939,13 +4861,14 @@ def brep_unfold(
 
 
 __all__ = [
+    "BRepSheetMetalFlangeResult",
+    "BRepSheetMetalUnfoldResult",
     "SheetMetalBendAllowanceMode",
     "SheetMetalBendDirection",
     "SheetMetalBendLine",
     "SheetMetalBendSpec",
-    "SheetMetalFlangeResult",
     "SheetMetalReliefKind",
-    "SheetMetalUnfoldResult",
+    "SheetMetalStatus",
     "brep_sheet_flange",
     "brep_unfold",
 ]

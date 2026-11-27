@@ -1,5 +1,5 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
-// Phase 2 Surface-Surface Intersection (SSI) over CadGeometry:
+// Surface-Surface Intersection (SSI) over CadGeometry:
 // - Coincident / overlapping curved surface certification
 // - Exact algebraic reductions & Sturm sequence root isolation for Tori & Quadrics
 // - Certified Gauss-map loop exclusion + 4x4 critical-point Krawczyk loop detection

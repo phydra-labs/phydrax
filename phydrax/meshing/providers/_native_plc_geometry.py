@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
+from typing import final
 
 import numpy as np
 
@@ -48,6 +49,7 @@ from .._volume_generation import VolumeConstruction
 from ._native_sources import NativePlcSource
 
 
+@final
 class _PlcCurveAuthority(StrictModule, NonTrainableState):
     """Exact source-edge scope backed by the original PLC and its domain."""
 

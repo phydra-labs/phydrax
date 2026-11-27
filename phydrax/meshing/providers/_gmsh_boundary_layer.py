@@ -23,7 +23,13 @@ from scipy.sparse.csgraph import connected_components
 
 from ..._fingerprint import canonical_fingerprint
 from ..._identity import SemanticProvenance
-from ...discretization import CellBlock, CellGeometrySpec, CellMesh
+from ...discretization import (
+    CellBlock,
+    CellGeometrySpec,
+    CellMesh,
+    PolyhedralConnectivity,
+    TetrahedralConnectivity,
+)
 from ...geometry.surface import SurfaceMetadata, SurfaceModel
 from ...geometry.surface._model import _repair_orientations
 from .._association import GeometryAssociation
@@ -547,22 +553,21 @@ def _merge_advancing(
 
 
 def _cap_triangles(layers: BoundaryLayerMesh, /) -> np.ndarray:
-    if not layers.closed_cap:
+    cap = layers.cap
+    if not layers.closed_cap or cap is None:
         raise MeshingFailure(
             MeshingFailureCategory.UNSUPPORTED_COMBINATION,
             "Core fill requires a closed layer cap; open wall rims need EXACT_SWEEP.",
             stage=_FILL_STAGE,
         )
-    # ty: ignore[unresolved-attribute]
-    if any(block.cell_kind != "triangle" for block in layers.cap.blocks):
+    if any(block.cell_kind != "triangle" for block in cap.blocks):
         raise MeshingFailure(
             MeshingFailureCategory.UNSUPPORTED_COMBINATION,
             "A simplex core requires a triangle layer cap (enable transition pyramids).",
             stage=_FILL_STAGE,
         )
     cap_vertices = np.asarray(layers.cap_vertices, dtype=np.int64)
-    # ty: ignore[unresolved-attribute]
-    blocks = [np.asarray(block.vertices, dtype=np.int64) for block in layers.cap.blocks]
+    blocks = [np.asarray(block.vertices, dtype=np.int64) for block in cap.blocks]
     return cap_vertices[np.concatenate(blocks)]
 
 
@@ -819,7 +824,12 @@ def _organization(
             )
         )
     connectivity = mesh.connectivity
-    # ty: ignore[invalid-argument-type]
+    if not isinstance(connectivity, (TetrahedralConnectivity, PolyhedralConnectivity)):
+        raise MeshingFailure(
+            MeshingFailureCategory.CONVERSION_FAILED,
+            "Boundary-layer merged mesh requires tetrahedral or polyhedral connectivity.",
+            stage=MeshingStageKind.CANONICALIZATION.value,
+        )
     rows = _connectivity_face_rows(connectivity)
     faces = mesh.entity_set(2)
     face_ids = np.asarray(faces.entity_ids, dtype=np.int64)
@@ -831,7 +841,6 @@ def _organization(
                 np.stack([rows[index] for index in selected]), axis=1
             )
     incidents = np.asarray(
-        # ty: ignore[invalid-argument-type]
         [len(adjacent) for adjacent in _connectivity_face_incidents(connectivity)]
     )
     patches = []
@@ -872,7 +881,6 @@ def _organization(
                     faces.entity_set_id,
                     face_ids[selected],
                 ),
-                # ty: ignore[invalid-argument-type]
                 connected=_patch_is_connected(connectivity, selected),
                 adjacent_zone_ids=tuple(zone.zone_id for zone in zones),
             )
@@ -1334,9 +1342,13 @@ def _wall_triangles(layers: BoundaryLayerMesh, /) -> np.ndarray:
     on_wall = np.zeros((layers.mesh.coordinates.shape[0],), dtype=np.bool_)
     on_wall[wall_vertices[wall_vertices >= 0]] = True
     connectivity = layers.mesh.connectivity
-    # ty: ignore[invalid-argument-type]
+    if not isinstance(connectivity, (TetrahedralConnectivity, PolyhedralConnectivity)):
+        raise MeshingFailure(
+            MeshingFailureCategory.CONVERSION_FAILED,
+            "Boundary-layer wall extraction requires tetrahedral or polyhedral connectivity.",
+            stage=_FILL_STAGE,
+        )
     rows = _connectivity_face_rows(connectivity)
-    # ty: ignore[invalid-argument-type]
     incidents = _connectivity_face_incidents(connectivity)
     faces = [
         row

@@ -235,56 +235,69 @@ def test_native_metric_route_escapes_the_split_collapse_hysteresis() -> None:
     assert np.all(_signed_areas(result.target.mesh) > 0.0)
 
 
-def test_device_metric_adaptation_reaches_a_certified_unit_mesh() -> None:
-    angle = np.deg2rad(31.0)
-    rotation = np.asarray(
-        ((np.cos(angle), -np.sin(angle)), (np.sin(angle), np.cos(angle)))
-    )
-    rotated = rotation @ np.diag((1.0 / 0.45**2, 1.0 / 0.22**2)) @ rotation.T
-    for tensor, perturbation in [
-        (np.eye(2) / 0.2**2, 0.0),
-        (rotated, 0.2),
-        (np.diag((1.0 / 0.5**2, 1.0 / 0.1**2)), 0.3),
-    ]:
-        source = _source(perturbation=perturbation)
-        result = _adapt(source, MetricMeshAdaptation(_metric(source, tensor)))
-
-        assert result.route is MeshAdaptationRoute.DEVICE_METRIC_2D
-        assert result.status is MeshAdaptationStatus.COMPLETE
-        assert result.evidence.converged and result.evidence.unit_fraction == 1.0
-        assert result.evidence.splits > 0
-        result.target.audit.require_passed()
-        lengths = _edge_metric_lengths(result.target.mesh, tensor)
-        assert np.all((lengths >= _LOWER - 1.0e-12) & (lengths <= _UPPER + 1.0e-12))
-        areas = _signed_areas(result.target.mesh)
-        assert np.all(areas > 0.0)
-        assert np.isclose(np.sum(areas), 1.0, rtol=0.0, atol=1.0e-14)
-
-        def field(points: Any) -> Any:
-            return 2.0 + 3.0 * points[:, 0] - 1.5 * points[:, 1]
-
-        target = result.target.mesh
-        if result.transfer is None:
-            assert not np.all(
-                np.any(np.asarray(result.stencil.valid, dtype=np.bool_), axis=1)
-            )
-            continue
-        values = result.stencil.apply(
-            np.asarray(source.mesh.vertex_global_ids),
-            field(np.asarray(source.mesh.coordinates)),
+@pytest.mark.parametrize(
+    ("case", "perturbation"),
+    (
+        ("isotropic", 0.0),
+        ("rotated-anisotropic", 0.2),
+        ("axis-aligned-anisotropic", 0.3),
+    ),
+    ids=("isotropic", "rotated-anisotropic", "axis-aligned-anisotropic"),
+)
+def test_device_metric_adaptation_reaches_a_certified_unit_mesh(
+    case: str,
+    perturbation: float,
+) -> None:
+    if case == "isotropic":
+        tensor = np.eye(2) / 0.2**2
+    elif case == "rotated-anisotropic":
+        angle = np.deg2rad(31.0)
+        rotation = np.asarray(
+            ((np.cos(angle), -np.sin(angle)), (np.sin(angle), np.cos(angle)))
         )
-        order = np.argsort(np.asarray(target.vertex_global_ids))
-        rows = order[
-            np.searchsorted(
-                np.asarray(target.vertex_global_ids)[order],
-                np.asarray(result.stencil.target_global_ids),
-            )
-        ]
-        expected = field(np.asarray(target.coordinates)[rows])
-        np.testing.assert_allclose(np.asarray(values), expected, rtol=0.0, atol=1.0e-13)
+        tensor = rotation @ np.diag((1.0 / 0.45**2, 1.0 / 0.22**2)) @ rotation.T
+    else:
+        tensor = np.diag((1.0 / 0.5**2, 1.0 / 0.1**2))
+
+    source = _source(perturbation=perturbation)
+    result = _adapt(source, MetricMeshAdaptation(_metric(source, tensor)))
+
+    assert result.route is MeshAdaptationRoute.DEVICE_METRIC_2D
+    assert result.status is MeshAdaptationStatus.COMPLETE
+    assert result.evidence.converged and result.evidence.unit_fraction == 1.0
+    assert result.evidence.splits > 0
+    result.target.audit.require_passed()
+    lengths = _edge_metric_lengths(result.target.mesh, tensor)
+    assert np.all((lengths >= _LOWER - 1.0e-12) & (lengths <= _UPPER + 1.0e-12))
+    areas = _signed_areas(result.target.mesh)
+    assert np.all(areas > 0.0)
+    assert np.isclose(np.sum(areas), 1.0, rtol=0.0, atol=1.0e-14)
+
+    def field(points: Any) -> Any:
+        return 2.0 + 3.0 * points[:, 0] - 1.5 * points[:, 1]
+
+    target = result.target.mesh
+    if result.transfer is None:
+        assert not np.all(
+            np.any(np.asarray(result.stencil.valid, dtype=np.bool_), axis=1)
+        )
+        return
+    values = result.stencil.apply(
+        np.asarray(source.mesh.vertex_global_ids),
+        field(np.asarray(source.mesh.coordinates)),
+    )
+    order = np.argsort(np.asarray(target.vertex_global_ids))
+    rows = order[
+        np.searchsorted(
+            np.asarray(target.vertex_global_ids)[order],
+            np.asarray(result.stencil.target_global_ids),
+        )
+    ]
+    expected = field(np.asarray(target.coordinates)[rows])
+    np.testing.assert_allclose(np.asarray(values), expected, rtol=0.0, atol=1.0e-13)
 
 
-def test_device_metric_scenario_1() -> None:
+def test_device_metric_adaptation_preserves_zones_and_boundary_patches() -> None:
     source = _source(organized=True)
     result = _adapt(source, MetricMeshAdaptation(_metric(source, np.eye(2) / 0.12**2)))
     mesh = result.target.mesh
@@ -305,6 +318,11 @@ def test_device_metric_scenario_1() -> None:
     assert np.all(points[patch_edges][:, :, 1] == 0.0)
     patch_length = np.sum(np.abs(np.diff(points[patch_edges][:, :, 0], axis=1)))
     assert patch_length == pytest.approx(1.0, abs=1.0e-14)
+
+
+def test_device_metric_adaptation_is_deterministic_across_direct_and_staged_execution() -> (
+    None
+):
     source = _source(perturbation=0.3)
     request = MetricMeshAdaptation(
         _metric(source, np.diag((1.0 / 0.3**2, 1.0 / 0.12**2)))
@@ -318,6 +336,11 @@ def test_device_metric_scenario_1() -> None:
 
     assert first.result_id == second.result_id == epoch.result_id
     assert first.target.mesh.mesh_id == second.target.mesh.mesh_id
+
+
+def test_device_metric_relocation_moves_vertices_with_exact_stencils_and_fixed_topology() -> (
+    None
+):
     source = _source(6, perturbation=0.35)
     result = _adapt(
         source, RelocationMeshAdaptation(_metric(source, np.eye(2) / 0.17**2))
@@ -364,6 +387,11 @@ def test_device_metric_scenario_1() -> None:
                 and int(support[0]) == identifier
                 and weights[row, valid[row]][0] == 1.0
             )
+
+
+def test_device_metric_capacity_overflow_rolls_back_and_grows_to_matching_result() -> (
+    None
+):
     source = _source()
     request = MetricMeshAdaptation(_metric(source, np.eye(2) / 0.2**2))
     tiny = AdaptiveSimplexPolicy(vertex_capacity=25, cell_capacity=32)
@@ -401,6 +429,9 @@ def test_device_metric_scenario_1() -> None:
     assert result.result_id == default.result_id
     assert result.evidence.evidence_id == default.evidence.evidence_id
     result.target.audit.require_passed()
+
+
+def test_device_metric_stalls_unchanged_when_all_edges_are_protected() -> None:
     source = _source()
     mesh = source.mesh
     edges = mesh.entity_set(1)
@@ -418,6 +449,9 @@ def test_device_metric_scenario_1() -> None:
     assert result.transition is result.lineage is result.transfer is None
     assert result.evidence.stalled and not result.evidence.converged
     assert result.evidence.out_of_range_edges > 0
+
+
+def test_device_metric_flags_uncertain_slanted_boundary_for_host_resolution() -> None:
     # The slanted sides x = y / 2 and x = 1 + y / 2 are exactly straight, but
     # FILTERED_DEVICE certifies zero orientations only structurally: collapsing
     # or sliding a vertex of a slanted side needs host resolution.
@@ -1060,25 +1094,38 @@ def test_source_box_detects_single_and_crossing_cells() -> None:
     assert piece.weight_upper[1] == 1 / (Fraction(1) + Fraction(1, 2**54))
 
 
-def test_candidate_box_encloses_rounded_and_exact_affine_values() -> None:
-    origin = np.asarray((-0.3, 0.7))
-    target = np.asarray((0.8, -0.2))
+@pytest.mark.parametrize(
+    "t",
+    (0.1, 0.125, 0.175, 0.2),
+    ids=("t=0.1", "t=0.125", "t=0.175", "t=0.2"),
+)
+def test_candidate_box_encloses_rounded_and_exact_affine_values(t: float) -> None:
+    origin = np.asarray((-0.3, 0.7), dtype=np.float64)
+    target = np.asarray((0.8, -0.2), dtype=np.float64)
     lower, upper = local_metric._candidate_box(origin, target, 0.1, 0.2)
-    for t in (0.1, 0.125, 0.175, 0.2):
-        rounded = origin + t * (target - origin)
-        for axis in range(2):
-            exact = Fraction(float(origin[axis])) + Fraction(t) * (
-                Fraction(float(target[axis])) - Fraction(float(origin[axis]))
-            )
-            assert Fraction(float(lower[axis])) <= exact <= Fraction(float(upper[axis]))
-            assert lower[axis] <= rounded[axis] <= upper[axis]
+    rounded = origin + t * (target - origin)
+    for axis in range(2):
+        exact = Fraction(float(origin[axis])) + Fraction(t) * (
+            Fraction(float(target[axis])) - Fraction(float(origin[axis]))
+        )
+        assert Fraction(float(lower[axis])) <= exact <= Fraction(float(upper[axis]))
+        assert lower[axis] <= rounded[axis] <= upper[axis]
+
+
+@pytest.mark.parametrize(
+    "t",
+    (Fraction(1, 4), Fraction(1, 2), Fraction(3, 4)),
+    ids=("t=1/4", "t=1/2", "t=3/4"),
+)
+def test_exact_candidate_box_encloses_exact_and_float_affine_values(
+    t: Fraction,
+) -> None:
     exact_origin = (Fraction(1, 3), Fraction(-2, 7))
     exact_target = (Fraction(5, 11), Fraction(4, 9))
     lower, upper = local_metric._exact_candidate_box(
         exact_origin, exact_target, Fraction(1, 4), Fraction(3, 4)
     )
-    for t in (Fraction(1, 4), Fraction(1, 2), Fraction(3, 4)):
-        for axis in range(2):
-            exact = exact_origin[axis] + t * (exact_target[axis] - exact_origin[axis])
-            assert Fraction(float(lower[axis])) <= exact <= Fraction(float(upper[axis]))
-            assert lower[axis] <= float(exact) <= upper[axis]
+    for axis in range(2):
+        exact = exact_origin[axis] + t * (exact_target[axis] - exact_origin[axis])
+        assert Fraction(float(lower[axis])) <= exact <= Fraction(float(upper[axis]))
+        assert lower[axis] <= float(exact) <= upper[axis]

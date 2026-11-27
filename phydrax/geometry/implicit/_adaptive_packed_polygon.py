@@ -358,7 +358,7 @@ def polygonize(
 
     In quotient mode the domain box is a fundamental cell of a fully periodic
     field. Every evaluation is made once at the canonical representative of
-    its lattice orbit (corners, root edges and ambiguous face centres on an
+    its lattice orbit (corners, root edges and ambiguous face centers on an
     upper domain face move to the lower one), so identified entities carry
     bitwise-identical signs and roots, and there is no domain boundary.
 
@@ -673,7 +673,7 @@ def polygonize(
     if len(amb):
         # Full records sort by key, then by original insertion order.
         _records(amb).sort(kind="quicksort")
-        keep = np.ones(len(amb), dtype=bool)
+        keep = np.ones(len(amb), dtype=np.bool_)
         for start in range(1, len(amb), _CHUNK):
             stop = min(start + _CHUNK, len(amb))
             keep[start:stop] = np.any(

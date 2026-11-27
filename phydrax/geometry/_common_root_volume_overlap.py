@@ -6,12 +6,13 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, permutations
 from math import factorial, gcd, lcm
-from typing import Any, final, NamedTuple, TYPE_CHECKING
+from typing import Any, final, NamedTuple, Protocol, runtime_checkable, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from scipy.linalg import lu_factor, lu_solve
 
 from .. import _meshcore
 from .._bvh import bvh_overlap_pair_blocks, prepare_bvh
@@ -546,8 +547,15 @@ def _publish_nested_overlap(
     status = None if failure is None else failure.status
     reason = "" if failure is None else str(failure)
     if failure is None:
-        assert partition is not None and state.fine_is_target is not None
-        assert state.source_moments is not None and state.target_moments is not None
+        if (
+            partition is None
+            or state.fine_is_target is None
+            or state.source_moments is None
+            or state.target_moments is None
+        ):
+            raise RuntimeError(
+                "Successful nested overlap publication requires partition and cell moments."
+            )
         fine_rows = {int(value): row for row, value in enumerate(partition.fine_ids)}
         coarse_rows = {int(value): row for row, value in enumerate(partition.coarse_ids)}
         count = len(partition.mapped_fine)
@@ -894,6 +902,7 @@ def _root_embedding_proof(
     return validity, embedding, ("computed-global-embedding", embedding.certificate_id)
 
 
+@final
 class CommonRootVolumeWitness(StrictModule, NonTrainableState):
     """Exact endpoint-to-root reference maps over one authoritative curved root."""
 
@@ -1074,6 +1083,7 @@ class CommonRootVolumeWitness(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class MaterialReferenceVolumeWitness(StrictModule, NonTrainableState):
     """Exact endpoint charts into one root reference mesh for moving volumes.
 
@@ -1316,6 +1326,7 @@ class MaterialReferenceVolumeWitness(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class CurvedOverlapIntegrationPolicy(StrictModule, NonTrainableState):
     """Relative and absolute physical-integral error requirements."""
 
@@ -1349,6 +1360,7 @@ class CurvedOverlapIntegrationPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class CurvedOverlapIntegrationEvidence(StrictModule, NonTrainableState):
     """Per-overlap and endpoint integral errors and exact reference coverage."""
 
@@ -1506,6 +1518,7 @@ def _exact_zero_reference_defects(values: Sequence[Any], role: str, /) -> tuple[
     return tuple(result)
 
 
+@final
 class MaterialReferenceVolumeOverlap(StrictModule, NonTrainableState):
     """Sparse target-major material overlap with distinct endpoint volume forms.
 
@@ -2002,6 +2015,7 @@ def apply_physical_overlap_extensive_with_evidence(
     )
 
 
+@final
 class PhysicalOverlapTransfer(StrictModule, NonTrainableState):
     """Label-free sparse cell-content and cell-average actions over a prepared overlap."""
 
@@ -2154,6 +2168,11 @@ def _require_exact_source_bank(geometry: CellGeometrySpec, /) -> None:
         )
 
 
+@runtime_checkable
+class _TabulatableCoordinateElement(Protocol):
+    def tabulate(self, *args: Any, **kwargs: Any) -> Any: ...
+
+
 def _coordinate_expression_rows(
     mesh: CellMesh,
     geometry: CellGeometrySpec,
@@ -2169,8 +2188,13 @@ def _coordinate_expression_rows(
                 "Common-root overlap requires an exact scalar cell-coordinate map."
             )
         if not isinstance(
-            element, (FiniteElementSpec, PerCellRestrictedCellGeometryElement)
-        ) and not hasattr(element, "tabulate"):
+            element,
+            (
+                FiniteElementSpec,
+                PerCellRestrictedCellGeometryElement,
+                _TabulatableCoordinateElement,
+            ),
+        ):
             raise ValueError("Common-root overlap requires a supported coordinate basis.")
         route_rows = np.asarray(block_routes, dtype=np.int64)
         for row in range(block.cell_count):
@@ -4094,28 +4118,45 @@ def _chart_newton_terms(
     return mapped, jacobian
 
 
+_MAX_DAMPED_CHART_INVERSE_ITERATIONS = 64
+_MAX_DAMPED_CHART_LINE_SEARCH_STEPS = 53
+_UNIT_BASIS_3 = (
+    np.asarray((1.0, 0.0, 0.0), dtype=np.float64),
+    np.asarray((0.0, 1.0, 0.0), dtype=np.float64),
+    np.asarray((0.0, 0.0, 1.0), dtype=np.float64),
+)
+
+
 def _damped_chart_inverse(
     target_chart: Sequence[Expression],
     target_value: np.ndarray,
     reference: np.ndarray,
     /,
 ) -> np.ndarray | None:
-    """Continue Newton with step halving until convergence or binary64 stagnation.
+    """Continue Newton with step halving up to explicit iteration and halving caps.
 
     Every accepted step strictly decreases the binary64 residual norm, and a step
-    is halved only until the candidate no longer differs from the current point,
-    so both loops end on a decided outcome or at binary64 resolution. The point is
-    only a Krawczyk center: the caller's inclusion test certifies or rejects it.
+    is halved only until the candidate no longer differs from the current point
+    or the halving budget is exhausted. The returned point is only a Krawczyk
+    center: the caller's inclusion test certifies or rejects it.
     """
     mapped, jacobian = _chart_newton_terms(target_chart, reference)
     residual = mapped - target_value
     norm = float(np.linalg.norm(residual, ord=np.inf))
-    while True:
+    step_tolerance = 8.0 * float(np.finfo(np.float64).eps)
+    for _ in range(_MAX_DAMPED_CHART_INVERSE_ITERATIONS):
+        if not np.all(np.isfinite(jacobian)) or not np.all(np.isfinite(residual)):
+            return None
         step = np.linalg.solve(jacobian, residual)
         if not np.all(np.isfinite(step)):
             return None
         scale = 1.0
-        while True:
+        accepted = False
+        candidate = reference
+        candidate_residual = residual
+        candidate_jacobian = jacobian
+        candidate_norm = norm
+        for _ in range(_MAX_DAMPED_CHART_LINE_SEARCH_STEPS):
             candidate = reference - scale * step
             if not np.all(np.isfinite(candidate)):
                 return None
@@ -4125,16 +4166,20 @@ def _damped_chart_inverse(
             candidate_residual = mapped - target_value
             candidate_norm = float(np.linalg.norm(candidate_residual, ord=np.inf))
             if candidate_norm < norm:
+                accepted = True
                 break
             scale *= 0.5
+        if not accepted:
+            return reference
         reference, residual, jacobian, norm = (
             candidate,
             candidate_residual,
             candidate_jacobian,
             candidate_norm,
         )
-        if scale * float(np.linalg.norm(step, ord=np.inf)) <= 8.0 * np.finfo(float).eps:
+        if scale * float(np.linalg.norm(step, ord=np.inf)) <= step_tolerance:
             return reference
+    return reference
 
 
 def _parametric_inverse_inclusion(
@@ -4169,10 +4214,11 @@ def _parametric_inverse_inclusion(
     )
     target_value = np.asarray(source_value)
     target_reference = np.full((3,), 0.25, dtype=np.float64)
+    eps64 = float(np.finfo(np.float64).eps)
     try:
         # Plain Newton from the reference barycenter is the fast path; a start
         # outside its quadratic basin falls through to the residual-decreasing
-        # continuation, which ends only on convergence or binary64 stagnation.
+        # continuation, which ends on convergence, stagnation, or cap.
         converged = False
         for _ in range(16):
             mapped, jacobian = _chart_newton_terms(target_chart, target_reference)
@@ -4180,7 +4226,7 @@ def _parametric_inverse_inclusion(
             target_reference -= step
             if not np.all(np.isfinite(target_reference)):
                 return False
-            if float(np.linalg.norm(step, ord=np.inf)) <= 8.0 * np.finfo(float).eps:
+            if float(np.linalg.norm(step, ord=np.inf)) <= 8.0 * eps64:
                 converged = True
                 break
         if not converged:
@@ -4205,7 +4251,13 @@ def _parametric_inverse_inclusion(
             ],
             dtype=np.float64,
         )
-        inverse = np.linalg.solve(jacobian, np.eye(3))
+        # Krawczyk interval contraction (I - Y [J(X)]) requires explicit scalar
+        # entries of the real preconditioner matrix Y; factor once and solve each
+        # coordinate basis column directly.
+        factored = lu_factor(jacobian)
+        inverse = np.column_stack(
+            tuple(lu_solve(factored, unit) for unit in _UNIT_BASIS_3)
+        )
     except (ArithmeticError, FloatingPointError, np.linalg.LinAlgError, ValueError):
         return False
     if not np.all(np.isfinite(inverse)):
@@ -4227,7 +4279,7 @@ def _parametric_inverse_inclusion(
         dtype=np.float64,
     )
     radius = 4.0 * (np.abs(inverse) @ source_radii)
-    radius += 128.0 * np.finfo(float).eps * np.maximum(1.0, np.abs(target_reference))
+    radius += 128.0 * eps64 * np.maximum(1.0, np.abs(target_reference))
     lower = _as_point(
         tuple(
             Fraction.from_float(float(np.nextafter(value - extent, -np.inf)))
@@ -4743,80 +4795,90 @@ def _material_coverage_diagnostics(
     return defects, tolerances, error_bounds
 
 
-def prepare_material_reference_volume_overlap(
-    source_mesh: CellMesh,
-    source_geometry: CellGeometrySpec,
-    target_mesh: CellMesh,
-    target_geometry: CellGeometrySpec,
-    reference_witness: MaterialReferenceVolumeWitness,
-    /,
-    *,
-    policy: supermesh_owner.CommonRefinementPolicy,
-    integration_policy: CurvedOverlapIntegrationPolicy,
-) -> MaterialReferenceVolumeOverlap:
-    """Prepare a sparse material-reference overlap with independent physical Jacobians.
+@dataclass(slots=True)
+class _MaterialOverlapSetup:
+    witness: MaterialReferenceVolumeWitness
+    root_determinants: tuple[Expression, ...]
+    source_determinants: tuple[Expression, ...]
+    target_determinants: tuple[Expression, ...]
+    source_records: tuple[_CellRef, ...]
+    target_records: tuple[_CellRef, ...]
+    source_embedding: GlobalEmbeddingCertificate
+    target_embedding: GlobalEmbeddingCertificate
+    reference_overlap_pieces: dict[tuple[int, int], tuple[Tet, ...]]
+    reference_overlap_exact: dict[tuple[int, int], Fraction]
+    source_reference_exact: tuple[Fraction, ...]
+    target_reference_exact: tuple[Fraction, ...]
+    source_ref_defects: tuple[Fraction | str, ...]
+    target_ref_defects: tuple[Fraction | str, ...]
+    source_exact_defects: tuple[Fraction, ...]
+    target_exact_defects: tuple[Fraction, ...]
+    unmatched_source: np.ndarray
+    unmatched_target: np.ndarray
+    candidates: tuple[tuple[int, int], ...]
+    source_self_candidates: int
+    target_self_candidates: int
+    curved_partitioned: bool
+    curved_general: bool
 
-    Certified nonlinear/rational charts use exact corner-image and triangular
-    slab fast paths where applicable. General intersections classify whole
-    parameter subtetrahedra by Bernstein image exclusion and parametric
-    Krawczyk inverse inclusion; unresolved boundary leaves carry a rigorous
-    integral enclosure through finite binary64 resolution.
-    """
-    if not isinstance(reference_witness, MaterialReferenceVolumeWitness):
-        raise TypeError("reference_witness must be MaterialReferenceVolumeWitness.")
-    if not isinstance(policy, supermesh_owner.CommonRefinementPolicy) or not isinstance(
-        integration_policy, CurvedOverlapIntegrationPolicy
-    ):
-        raise TypeError(
-            "Material overlap requires common-refinement and integration policies."
-        )
-    if (
-        policy.coverage is not supermesh_owner.CommonRefinementCoverage.COMPLETE
-        or policy.overlap_simplices
-    ):
-        raise ValueError(
-            "Material-reference overlap requires complete coverage without physical overlap simplices."
-        )
-    witness = reference_witness.revalidate(
-        reference_witness.root_mesh,
-        reference_witness.root_geometry,
-        source_mesh,
-        source_geometry,
-        target_mesh,
-        target_geometry,
-    )
-    root_validity = witness.root_validity
-    root_validity.require_current(witness.root_geometry, mesh=witness.root_mesh)
-    witness.source_validity.require_current(source_geometry, mesh=source_mesh)
-    witness.target_validity.require_current(target_geometry, mesh=target_mesh)
-    _root_cell_rows(witness.root_mesh)
-    root_elements, root_routes, _ = witness.root_geometry.resolve(witness.root_mesh)
-    source_elements, source_routes, _ = source_geometry.resolve(source_mesh)
-    target_elements, target_routes, _ = target_geometry.resolve(target_mesh)
-    root_expressions = _coordinate_expression_rows(
-        witness.root_mesh, witness.root_geometry, root_elements, root_routes
-    )
-    source_expressions = _coordinate_expression_rows(
-        source_mesh, source_geometry, source_elements, source_routes
-    )
-    target_expressions = _coordinate_expression_rows(
-        target_mesh, target_geometry, target_elements, target_routes
-    )
-    root_determinants = tuple(
-        _coordinate_jacobian_determinant(row) for row in root_expressions
-    )
-    source_determinants = tuple(
-        _coordinate_jacobian_determinant(row) for row in source_expressions
-    )
-    target_determinants = tuple(
-        _coordinate_jacobian_determinant(row) for row in target_expressions
-    )
-    source_records = _cell_records(
-        source_mesh, witness.source_reference_maps, allow_curved=True
-    )
-    target_records = _cell_records(
-        target_mesh, witness.target_reference_maps, allow_curved=True
-    )
+
+@dataclass(slots=True)
+class _MaterialCellMeasures:
+    source_reference: np.ndarray
+    target_reference: np.ndarray
+    source_reference_errors: np.ndarray
+    target_reference_errors: np.ndarray
+    source_physical: np.ndarray
+    target_physical: np.ndarray
+    source_physical_errors: np.ndarray
+    target_physical_errors: np.ndarray
+    root_row_offsets: dict[int, int]
+    rule_points: np.ndarray
+    rule_weights: np.ndarray
+    exact_integral_count: int
+    enclosed_integral_count: int
+
+
+@dataclass(slots=True)
+class _MaterialPairAccumulator:
+    source_rows: list[int]
+    target_rows: list[int]
+    reference_values: list[float]
+    reference_errors: list[float]
+    source_values: list[float]
+    target_values: list[float]
+    source_errors: list[float]
+    target_errors: list[float]
+    source_reference_omitted: np.ndarray
+    target_reference_omitted: np.ndarray
+    source_physical_omitted: np.ndarray
+    target_physical_omitted: np.ndarray
+    exact_integral_count: int
+    enclosed_integral_count: int
+
+
+def _classify_material_reference_overlaps(
+    source_records: tuple[_CellRef, ...],
+    target_records: tuple[_CellRef, ...],
+    /,
+) -> tuple[
+    dict[tuple[int, int], tuple[Tet, ...]],
+    dict[tuple[int, int], Fraction],
+    tuple[Fraction, ...],
+    tuple[Fraction, ...],
+    tuple[Fraction | str, ...],
+    tuple[Fraction | str, ...],
+    tuple[Fraction, ...],
+    tuple[Fraction, ...],
+    np.ndarray,
+    np.ndarray,
+    tuple[tuple[int, int], ...],
+    int,
+    int,
+    bool,
+    bool,
+]:
+    """Classify endpoint chart pairs and certify exact reference-domain coverage."""
     curved_images = any(
         not record.corner_image or affine_map(tuple(record.chart_arguments), 3) is None
         for record in (*source_records, *target_records)
@@ -4826,6 +4888,8 @@ def prepare_material_reference_volume_overlap(
     curved_partitioned = False
     curved_general = False
     curved_exact_cover = False
+    source_reference_exact: tuple[Fraction, ...] = ()
+    target_reference_exact: tuple[Fraction, ...] = ()
     if curved_images:
         same_chart = (
             len(source_records) == 1
@@ -4854,11 +4918,11 @@ def prepare_material_reference_volume_overlap(
             _triangular_chart_vertical_bounds(record.chart_arguments) is not None
             for record in (*source_records, *target_records)
         )
+        source_self_candidates = 0
+        target_self_candidates = 0
         if same_chart:
             curved_exact_cover = True
-            source_self_candidates = target_self_candidates = 0
-            candidates = ((0, 0),)
-            source_self_overlap = target_self_overlap = None
+            candidates: tuple[tuple[int, int], ...] = ((0, 0),)
             unit_measure = _tetrahedron_measure(_canonical_reference_tetrahedron())
             reference_overlap_pieces[(0, 0)] = ()
             reference_overlap_exact[(0, 0)] = unit_measure
@@ -4871,15 +4935,11 @@ def prepare_material_reference_volume_overlap(
         ):
             curved_partitioned = True
             curved_exact_cover = True
-            source_self_candidates = target_self_candidates = 0
-            source_self_overlap = target_self_overlap = None
             candidates = _candidate_pairs(source_records, target_records)
             reference_overlap_pieces.update({pair: () for pair in candidates})
         else:
             curved_general = True
             curved_exact_cover = exact_root_cover
-            source_self_candidates = target_self_candidates = 0
-            source_self_overlap = target_self_overlap = None
             candidates = _candidate_pairs(source_records, target_records)
             reference_overlap_pieces.update({pair: () for pair in candidates})
     else:
@@ -4919,8 +4979,12 @@ def prepare_material_reference_volume_overlap(
             _tetrahedron_measure(record.vertices) for record in target_records
         )
     if curved_exact_cover:
-        source_ref_defects = tuple(Fraction(0) for _ in source_records)
-        target_ref_defects = tuple(Fraction(0) for _ in target_records)
+        source_ref_defects: tuple[Fraction | str, ...] = tuple(
+            Fraction(0) for _ in source_records
+        )
+        target_ref_defects: tuple[Fraction | str, ...] = tuple(
+            Fraction(0) for _ in target_records
+        )
         unmatched_source = np.empty((0,), dtype=np.int64)
         unmatched_target = np.empty((0,), dtype=np.int64)
     elif curved_general:
@@ -4974,7 +5038,107 @@ def prepare_material_reference_volume_overlap(
             unmatched_source_rows=unmatched_source.tolist(),
             unmatched_target_rows=unmatched_target.tolist(),
         )
+    return (
+        reference_overlap_pieces,
+        reference_overlap_exact,
+        source_reference_exact,
+        target_reference_exact,
+        source_ref_defects,
+        target_ref_defects,
+        source_exact_defects,
+        target_exact_defects,
+        unmatched_source,
+        unmatched_target,
+        candidates,
+        source_self_candidates,
+        target_self_candidates,
+        curved_partitioned,
+        curved_general,
+    )
 
+
+def _prepare_material_overlap_setup(
+    source_mesh: CellMesh,
+    source_geometry: CellGeometrySpec,
+    target_mesh: CellMesh,
+    target_geometry: CellGeometrySpec,
+    reference_witness: MaterialReferenceVolumeWitness,
+    policy: supermesh_owner.CommonRefinementPolicy,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    /,
+) -> _MaterialOverlapSetup:
+    """Validate operands, resolve Jacobian determinants, and certify endpoint embeddings."""
+    if not isinstance(reference_witness, MaterialReferenceVolumeWitness):
+        raise TypeError("reference_witness must be MaterialReferenceVolumeWitness.")
+    if not isinstance(policy, supermesh_owner.CommonRefinementPolicy) or not isinstance(
+        integration_policy, CurvedOverlapIntegrationPolicy
+    ):
+        raise TypeError(
+            "Material overlap requires common-refinement and integration policies."
+        )
+    if (
+        policy.coverage is not supermesh_owner.CommonRefinementCoverage.COMPLETE
+        or policy.overlap_simplices
+    ):
+        raise ValueError(
+            "Material-reference overlap requires complete coverage without physical overlap simplices."
+        )
+    witness = reference_witness.revalidate(
+        reference_witness.root_mesh,
+        reference_witness.root_geometry,
+        source_mesh,
+        source_geometry,
+        target_mesh,
+        target_geometry,
+    )
+    witness.root_validity.require_current(witness.root_geometry, mesh=witness.root_mesh)
+    witness.source_validity.require_current(source_geometry, mesh=source_mesh)
+    witness.target_validity.require_current(target_geometry, mesh=target_mesh)
+    _root_cell_rows(witness.root_mesh)
+    root_elements, root_routes, _ = witness.root_geometry.resolve(witness.root_mesh)
+    source_elements, source_routes, _ = source_geometry.resolve(source_mesh)
+    target_elements, target_routes, _ = target_geometry.resolve(target_mesh)
+    root_expressions = _coordinate_expression_rows(
+        witness.root_mesh, witness.root_geometry, root_elements, root_routes
+    )
+    source_expressions = _coordinate_expression_rows(
+        source_mesh, source_geometry, source_elements, source_routes
+    )
+    target_expressions = _coordinate_expression_rows(
+        target_mesh, target_geometry, target_elements, target_routes
+    )
+    root_determinants = tuple(
+        _coordinate_jacobian_determinant(row) for row in root_expressions
+    )
+    source_determinants = tuple(
+        _coordinate_jacobian_determinant(row) for row in source_expressions
+    )
+    target_determinants = tuple(
+        _coordinate_jacobian_determinant(row) for row in target_expressions
+    )
+    source_records = _cell_records(
+        source_mesh, witness.source_reference_maps, allow_curved=True
+    )
+    target_records = _cell_records(
+        target_mesh, witness.target_reference_maps, allow_curved=True
+    )
+    (
+        reference_overlap_pieces,
+        reference_overlap_exact,
+        source_reference_exact,
+        target_reference_exact,
+        source_ref_defects,
+        target_ref_defects,
+        source_exact_defects,
+        target_exact_defects,
+        unmatched_source,
+        unmatched_target,
+        candidates,
+        source_self_candidates,
+        target_self_candidates,
+        curved_partitioned,
+        curved_general,
+    ) = _classify_material_reference_overlaps(source_records, target_records)
     source_embedding = certify_global_embedding(
         source_mesh, source_geometry, witness.source_validity
     )
@@ -4986,43 +5150,73 @@ def prepare_material_reference_volume_overlap(
             "Material endpoint deformations lack computed global-injectivity evidence.",
             supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
         )
+    return _MaterialOverlapSetup(
+        witness=witness,
+        root_determinants=root_determinants,
+        source_determinants=source_determinants,
+        target_determinants=target_determinants,
+        source_records=source_records,
+        target_records=target_records,
+        source_embedding=source_embedding,
+        target_embedding=target_embedding,
+        reference_overlap_pieces=reference_overlap_pieces,
+        reference_overlap_exact=reference_overlap_exact,
+        source_reference_exact=source_reference_exact,
+        target_reference_exact=target_reference_exact,
+        source_ref_defects=source_ref_defects,
+        target_ref_defects=target_ref_defects,
+        source_exact_defects=source_exact_defects,
+        target_exact_defects=target_exact_defects,
+        unmatched_source=unmatched_source,
+        unmatched_target=unmatched_target,
+        candidates=candidates,
+        source_self_candidates=source_self_candidates,
+        target_self_candidates=target_self_candidates,
+        curved_partitioned=curved_partitioned,
+        curved_general=curved_general,
+    )
 
+
+def _compute_material_cell_measures(
+    setup: _MaterialOverlapSetup,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    /,
+) -> _MaterialCellMeasures:
+    """Integrate reference and physical measures for every source and target cell."""
     rule = cubature_rule_data("tetrahedron", 8)
     rule_points = np.asarray(rule.points, dtype=np.float64)
     rule_weights = np.asarray(rule.weights, dtype=np.float64)
-    root_rows_ordered = _root_cell_rows(witness.root_mesh)
-
-    def root_row(root_id: int) -> int:
-        block_index, local_row = root_rows_ordered[root_id]
-        return (
-            sum(block.cell_count for block in witness.root_mesh.blocks[:block_index])
-            + local_row
-        )
-
+    root_rows_ordered = _root_cell_rows(setup.witness.root_mesh)
+    block_starts: list[int] = []
+    running = 0
+    for block in setup.witness.root_mesh.blocks:
+        block_starts.append(running)
+        running += block.cell_count
+    root_row_offsets = {
+        root_id: block_starts[block_index] + local_row
+        for root_id, (block_index, local_row) in root_rows_ordered.items()
+    }
+    standard_tetrahedron = _canonical_reference_tetrahedron()
     exact_integral_count = 0
     enclosed_integral_count = 0
 
-    def integrate_root_pieces(pieces: Sequence[Tet], root_id: int) -> tuple[float, float]:
+    def integrate_reference_cell(record: _CellRef) -> tuple[float, float]:
         nonlocal exact_integral_count, enclosed_integral_count
-        values, errors, exact_count, enclosed_count = _integrate_piece_bank(
-            pieces,
-            (root_determinants[root_row(root_id)],),
-            integration_policy,
-            rule_points,
-            rule_weights,
-        )
-        exact_integral_count += exact_count
-        enclosed_integral_count += enclosed_count
-        return float(values[0]), float(errors[0])
-
-    standard_tetrahedron = _canonical_reference_tetrahedron()
-
-    def integrate_root_chart_cell(record: _CellRef) -> tuple[float, float]:
-        nonlocal exact_integral_count, enclosed_integral_count
+        if record.corner_image:
+            values, errors, exact_count, enclosed_count = _integrate_piece_bank(
+                (record.vertices,),
+                (setup.root_determinants[root_row_offsets[record.root_id]],),
+                integration_policy,
+                rule_points,
+                rule_weights,
+            )
+            exact_integral_count += exact_count
+            enclosed_integral_count += enclosed_count
+            return float(values[0]), float(errors[0])
         chart_determinant = _coordinate_jacobian_determinant(record.chart_arguments)
-        root_row_index = root_row(record.root_id)
         composed_root_determinant = compose_expression(
-            root_determinants[root_row_index], record.chart_arguments
+            setup.root_determinants[root_row_offsets[record.root_id]],
+            record.chart_arguments,
         )
         integrand = multiply(composed_root_determinant, chart_determinant)
         value, error, exact = _integrate_expression(
@@ -5036,57 +5230,53 @@ def prepare_material_reference_volume_overlap(
         enclosed_integral_count += int(not exact)
         return value, error
 
-    source_reference_measures = np.zeros((len(source_records),), dtype=np.float64)
-    target_reference_measures = np.zeros((len(target_records),), dtype=np.float64)
-    source_reference_errors = np.zeros_like(source_reference_measures)
-    target_reference_errors = np.zeros_like(target_reference_measures)
-    for record in source_records:
-        source_reference_measures[record.row], source_reference_errors[record.row] = (
-            integrate_root_pieces((record.vertices,), record.root_id)
-            if record.corner_image
-            else integrate_root_chart_cell(record)
+    source_reference = np.zeros((len(setup.source_records),), dtype=np.float64)
+    target_reference = np.zeros((len(setup.target_records),), dtype=np.float64)
+    source_reference_errors = np.zeros_like(source_reference)
+    target_reference_errors = np.zeros_like(target_reference)
+    for record in setup.source_records:
+        source_reference[record.row], source_reference_errors[record.row] = (
+            integrate_reference_cell(record)
         )
-    for record in target_records:
-        target_reference_measures[record.row], target_reference_errors[record.row] = (
-            integrate_root_pieces((record.vertices,), record.root_id)
-            if record.corner_image
-            else integrate_root_chart_cell(record)
+    for record in setup.target_records:
+        target_reference[record.row], target_reference_errors[record.row] = (
+            integrate_reference_cell(record)
         )
-    source_physical_measures = np.zeros((len(source_records),), dtype=np.float64)
-    target_physical_measures = np.zeros((len(target_records),), dtype=np.float64)
-    source_physical_errors = np.zeros_like(source_physical_measures)
-    target_physical_errors = np.zeros_like(target_physical_measures)
-    for record in source_records:
+    source_physical = np.zeros((len(setup.source_records),), dtype=np.float64)
+    target_physical = np.zeros((len(setup.target_records),), dtype=np.float64)
+    source_physical_errors = np.zeros_like(source_physical)
+    target_physical_errors = np.zeros_like(target_physical)
+    for record in setup.source_records:
         value, error, exact = _integrate_expression(
-            source_determinants[record.row],
+            setup.source_determinants[record.row],
             standard_tetrahedron,
             integration_policy,
             rule_points,
             rule_weights,
         )
-        source_physical_measures[record.row] = value
+        source_physical[record.row] = value
         source_physical_errors[record.row] = error
         exact_integral_count += int(exact)
         enclosed_integral_count += int(not exact)
-    for record in target_records:
+    for record in setup.target_records:
         value, error, exact = _integrate_expression(
-            target_determinants[record.row],
+            setup.target_determinants[record.row],
             standard_tetrahedron,
             integration_policy,
             rule_points,
             rule_weights,
         )
-        target_physical_measures[record.row] = value
+        target_physical[record.row] = value
         target_physical_errors[record.row] = error
         exact_integral_count += int(exact)
         enclosed_integral_count += int(not exact)
     if any(
         not np.all(np.isfinite(values)) or np.any(values <= 0.0)
         for values in (
-            source_reference_measures,
-            target_reference_measures,
-            source_physical_measures,
-            target_physical_measures,
+            source_reference,
+            target_reference,
+            source_physical,
+            target_physical,
         )
     ) or any(
         not np.all(np.isfinite(values)) or np.any(values < 0.0)
@@ -5109,68 +5299,640 @@ def prepare_material_reference_volume_overlap(
                 )
             ),
         )
+    return _MaterialCellMeasures(
+        source_reference=source_reference,
+        target_reference=target_reference,
+        source_reference_errors=source_reference_errors,
+        target_reference_errors=target_reference_errors,
+        source_physical=source_physical,
+        target_physical=target_physical,
+        source_physical_errors=source_physical_errors,
+        target_physical_errors=target_physical_errors,
+        root_row_offsets=root_row_offsets,
+        rule_points=rule_points,
+        rule_weights=rule_weights,
+        exact_integral_count=exact_integral_count,
+        enclosed_integral_count=enclosed_integral_count,
+    )
 
-    overlap_source_rows: list[int] = []
-    overlap_target_rows: list[int] = []
-    reference_overlap_values: list[float] = []
-    reference_overlap_errors: list[float] = []
-    source_overlap_values: list[float] = []
-    target_overlap_values: list[float] = []
-    source_overlap_errors: list[float] = []
-    target_overlap_errors: list[float] = []
-    source_reference_omitted_bounds = np.zeros_like(source_reference_measures)
-    target_reference_omitted_bounds = np.zeros_like(target_reference_measures)
-    source_physical_omitted_bounds = np.zeros_like(source_physical_measures)
-    target_physical_omitted_bounds = np.zeros_like(target_physical_measures)
-    if curved_general:
-        source_lower, source_upper = _reference_image_bounds(source_records)
-        target_lower, target_upper = _reference_image_bounds(target_records)
+
+def _integrate_curved_pair_helper(
+    chart: Sequence[Expression],
+    other: _CellRef,
+    integrand: Expression,
+    other_bounds: Sequence[tuple[float, float]],
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    rule_points: np.ndarray,
+    rule_weights: np.ndarray,
+    /,
+) -> tuple[float, float, int, int]:
+    if other.corner_image:
+        return _integrate_pulled_reference_overlap(
+            chart,
+            integrand,
+            (other.vertices,),
+            integration_policy,
+            rule_points,
+            rule_weights,
+        )
+    return _integrate_general_chart_overlap(
+        chart,
+        other.chart_arguments,
+        integrand,
+        other_bounds,
+        integration_policy,
+        rule_points,
+        rule_weights,
+    )
+
+
+def _integrate_corner_image_pair(
+    source_row: int,
+    target_row: int,
+    setup: _MaterialOverlapSetup,
+    measures: _MaterialCellMeasures,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    accumulator: _MaterialPairAccumulator,
+    /,
+) -> tuple[float, float, float, float, float, float] | None:
+    source_record = setup.source_records[source_row]
+    target_record = setup.target_records[target_row]
+    exact_pieces = _clip_exact_tetrahedra(source_record.vertices, target_record.vertices)
+    if not exact_pieces:
+        return None
+    exact_measure = sum(
+        (_tetrahedron_measure(piece) for piece in exact_pieces), Fraction(0)
+    )
+    root_values, root_errors, exact_count, enclosed_count = _integrate_piece_bank(
+        exact_pieces,
+        (setup.root_determinants[measures.root_row_offsets[source_record.root_id]],),
+        integration_policy,
+        measures.rule_points,
+        measures.rule_weights,
+    )
+    accumulator.exact_integral_count += exact_count
+    accumulator.enclosed_integral_count += enclosed_count
+    root_value, root_error = float(root_values[0]), float(root_errors[0])
+    source_value, source_error, exact_count, enclosed_count = (
+        (
+            measures.source_physical[source_row],
+            measures.source_physical_errors[source_row],
+            0,
+            0,
+        )
+        if exact_measure == _tetrahedron_measure(source_record.vertices)
+        else _integrate_pulled_reference_overlap(
+            source_record.chart_arguments,
+            setup.source_determinants[source_row],
+            exact_pieces,
+            integration_policy,
+            measures.rule_points,
+            measures.rule_weights,
+        )
+    )
+    accumulator.exact_integral_count += exact_count
+    accumulator.enclosed_integral_count += enclosed_count
+    target_value, target_error, exact_count, enclosed_count = (
+        (
+            measures.target_physical[target_row],
+            measures.target_physical_errors[target_row],
+            0,
+            0,
+        )
+        if exact_measure == _tetrahedron_measure(target_record.vertices)
+        else _integrate_pulled_reference_overlap(
+            target_record.chart_arguments,
+            setup.target_determinants[target_row],
+            exact_pieces,
+            integration_policy,
+            measures.rule_points,
+            measures.rule_weights,
+        )
+    )
+    accumulator.exact_integral_count += exact_count
+    accumulator.enclosed_integral_count += enclosed_count
+    if root_value <= root_error or any(
+        value <= error
+        for value, error in ((source_value, source_error), (target_value, target_error))
+    ):
+        raise CommonRootOverlapError(
+            "A certified corner-image overlap is unresolved at the requested integration tolerance.",
+            supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
+            integration_error=max(root_error, source_error, target_error),
+            unresolved_reference_tetrahedron=source_record.vertices,
+        )
+    return root_value, root_error, source_value, source_error, target_value, target_error
+
+
+def _integrate_affine_preimage_pair(
+    source_row: int,
+    target_row: int,
+    affine_preimage: Tet,
+    setup: _MaterialOverlapSetup,
+    measures: _MaterialCellMeasures,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    accumulator: _MaterialPairAccumulator,
+    /,
+) -> tuple[float, float, float, float, float, float]:
+    source_record = setup.source_records[source_row]
+    root_value = measures.source_reference[source_row]
+    root_error = measures.source_reference_errors[source_row]
+    source_value = measures.source_physical[source_row]
+    source_error = measures.source_physical_errors[source_row]
+    if affine_preimage == _canonical_reference_tetrahedron():
+        target_value = measures.target_physical[target_row]
+        target_error = measures.target_physical_errors[target_row]
+    else:
+        values, errors, exact_count, enclosed_count = _integrate_piece_bank(
+            (affine_preimage,),
+            (setup.target_determinants[target_row],),
+            integration_policy,
+            measures.rule_points,
+            measures.rule_weights,
+        )
+        target_value = float(values[0])
+        target_error = float(errors[0])
+        accumulator.exact_integral_count += exact_count
+        accumulator.enclosed_integral_count += enclosed_count
+    if any(
+        value <= error
+        for value, error in (
+            (root_value, root_error),
+            (source_value, source_error),
+            (target_value, target_error),
+        )
+    ):
+        raise CommonRootOverlapError(
+            "An exact affine inverse-chart inclusion is not finitely representable.",
+            supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
+            integration_error=max(root_error, source_error, target_error),
+            unresolved_reference_tetrahedron=source_record.vertices,
+        )
+    return root_value, root_error, source_value, source_error, target_value, target_error
+
+
+def _integrate_shared_pieces_pair(
+    source_row: int,
+    target_row: int,
+    shared_pieces: tuple[tuple[Tet, ...], tuple[Tet, ...]],
+    setup: _MaterialOverlapSetup,
+    measures: _MaterialCellMeasures,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    accumulator: _MaterialPairAccumulator,
+    /,
+) -> tuple[float, float, float, float, float, float] | None:
+    source_pieces, target_pieces = shared_pieces
+    if not source_pieces:
+        return None
+    source_record = setup.source_records[source_row]
+    root_integrand = multiply(
+        compose_expression(
+            setup.root_determinants[measures.root_row_offsets[source_record.root_id]],
+            source_record.chart_arguments,
+        ),
+        _coordinate_jacobian_determinant(source_record.chart_arguments),
+    )
+    values, errors, exact_count, enclosed_count = _integrate_piece_bank(
+        source_pieces,
+        (root_integrand, setup.source_determinants[source_row]),
+        integration_policy,
+        measures.rule_points,
+        measures.rule_weights,
+    )
+    accumulator.exact_integral_count += exact_count
+    accumulator.enclosed_integral_count += enclosed_count
+    root_value, source_value = float(values[0]), float(values[1])
+    root_error, source_error = float(errors[0]), float(errors[1])
+    values, errors, exact_count, enclosed_count = _integrate_piece_bank(
+        target_pieces,
+        (setup.target_determinants[target_row],),
+        integration_policy,
+        measures.rule_points,
+        measures.rule_weights,
+    )
+    accumulator.exact_integral_count += exact_count
+    accumulator.enclosed_integral_count += enclosed_count
+    target_value, target_error = float(values[0]), float(errors[0])
+    if any(
+        value <= error
+        for value, error in (
+            (root_value, root_error),
+            (source_value, source_error),
+            (target_value, target_error),
+        )
+    ):
+        raise CommonRootOverlapError(
+            "An exact shared-chart overlap is not finitely representable.",
+            supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
+            integration_error=max(root_error, source_error, target_error),
+            unresolved_reference_tetrahedron=source_record.vertices,
+        )
+    return root_value, root_error, source_value, source_error, target_value, target_error
+
+
+def _integrate_curved_general_pair(
+    source_row: int,
+    target_row: int,
+    source_image_bounds: tuple[tuple[tuple[float, float], ...], ...],
+    target_image_bounds: tuple[tuple[tuple[float, float], ...], ...],
+    setup: _MaterialOverlapSetup,
+    measures: _MaterialCellMeasures,
+    policy: supermesh_owner.CommonRefinementPolicy,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    accumulator: _MaterialPairAccumulator,
+    /,
+) -> tuple[float, float, float, float, float, float] | None:
+    source_record = setup.source_records[source_row]
+    target_record = setup.target_records[target_row]
+    root_integrand = multiply(
+        compose_expression(
+            setup.root_determinants[measures.root_row_offsets[source_record.root_id]],
+            source_record.chart_arguments,
+        ),
+        _coordinate_jacobian_determinant(source_record.chart_arguments),
+    )
+    root_value, root_error, exact_count, enclosed_count = _integrate_curved_pair_helper(
+        source_record.chart_arguments,
+        target_record,
+        root_integrand,
+        target_image_bounds[target_row],
+        integration_policy,
+        measures.rule_points,
+        measures.rule_weights,
+    )
+    accumulator.exact_integral_count += exact_count
+    accumulator.enclosed_integral_count += enclosed_count
+    if root_value == 0.0 and root_error == 0.0:
+        return None
+    source_value, source_error, exact_count, enclosed_count = (
+        _integrate_curved_pair_helper(
+            source_record.chart_arguments,
+            target_record,
+            setup.source_determinants[source_row],
+            target_image_bounds[target_row],
+            integration_policy,
+            measures.rule_points,
+            measures.rule_weights,
+        )
+    )
+    accumulator.exact_integral_count += exact_count
+    accumulator.enclosed_integral_count += enclosed_count
+    target_value, target_error, exact_count, enclosed_count = (
+        _integrate_curved_pair_helper(
+            target_record.chart_arguments,
+            source_record,
+            setup.target_determinants[target_row],
+            source_image_bounds[source_row],
+            integration_policy,
+            measures.rule_points,
+            measures.rule_weights,
+        )
+    )
+    accumulator.exact_integral_count += exact_count
+    accumulator.enclosed_integral_count += enclosed_count
+    if (
+        root_value <= root_error
+        or source_value <= source_error
+        or target_value <= target_error
+    ):
+        root_upper = float(np.nextafter(max(root_value, 0.0) + root_error, np.inf))
+        source_upper = float(np.nextafter(max(source_value, 0.0) + source_error, np.inf))
+        target_upper = float(np.nextafter(max(target_value, 0.0) + target_error, np.inf))
+        source_reference_budget = float(
+            np.nextafter(
+                policy.coverage_tolerance * measures.source_reference[source_row]
+                + measures.source_reference_errors[source_row],
+                np.inf,
+            )
+        )
+        target_reference_budget = float(
+            np.nextafter(
+                policy.coverage_tolerance * measures.target_reference[target_row]
+                + measures.target_reference_errors[target_row],
+                np.inf,
+            )
+        )
+        source_physical_budget = float(
+            np.nextafter(
+                policy.coverage_tolerance * measures.source_physical[source_row]
+                + measures.source_physical_errors[source_row],
+                np.inf,
+            )
+        )
+        target_physical_budget = float(
+            np.nextafter(
+                policy.coverage_tolerance * measures.target_physical[target_row]
+                + measures.target_physical_errors[target_row],
+                np.inf,
+            )
+        )
+        if (
+            root_upper <= source_reference_budget
+            and root_upper <= target_reference_budget
+            and source_upper <= source_physical_budget
+            and target_upper <= target_physical_budget
+        ):
+            accumulator.source_reference_omitted[source_row] = np.nextafter(
+                accumulator.source_reference_omitted[source_row] + root_upper,
+                np.inf,
+            )
+            accumulator.target_reference_omitted[target_row] = np.nextafter(
+                accumulator.target_reference_omitted[target_row] + root_upper,
+                np.inf,
+            )
+            accumulator.source_physical_omitted[source_row] = np.nextafter(
+                accumulator.source_physical_omitted[source_row] + source_upper,
+                np.inf,
+            )
+            accumulator.target_physical_omitted[target_row] = np.nextafter(
+                accumulator.target_physical_omitted[target_row] + target_upper,
+                np.inf,
+            )
+            return None
+        raise CommonRootOverlapError(
+            "A general curved material-reference boundary remains unresolved at the declared coverage tolerance.",
+            supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
+            integration_error=max(root_error, source_error, target_error),
+            integration_tolerance=max(
+                source_reference_budget,
+                target_reference_budget,
+                source_physical_budget,
+                target_physical_budget,
+            ),
+            unresolved_reference_tetrahedron=source_record.vertices,
+        )
+    return root_value, root_error, source_value, source_error, target_value, target_error
+
+
+def _integrate_curved_partitioned_pair(
+    source_row: int,
+    target_row: int,
+    setup: _MaterialOverlapSetup,
+    measures: _MaterialCellMeasures,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    accumulator: _MaterialPairAccumulator,
+    /,
+) -> tuple[float, float, float, float, float, float] | None:
+    source_record = setup.source_records[source_row]
+    target_record = setup.target_records[target_row]
+    source_slab = _triangular_affine_overlap_slab(
+        source_record.chart_arguments, target_record.chart_arguments
+    )
+    target_slab = _triangular_affine_overlap_slab(
+        target_record.chart_arguments, source_record.chart_arguments
+    )
+    if (source_slab is not None and source_slab[0] == "empty") or (
+        target_slab is not None and target_slab[0] == "empty"
+    ):
+        return None
+    source_image_is_full = _triangular_chart_contains(
+        source_record.chart_arguments, target_record.chart_arguments
+    )
+    target_image_is_full = _triangular_chart_contains(
+        target_record.chart_arguments, source_record.chart_arguments
+    )
+    if source_image_is_full:
+        root_value = measures.source_reference[source_row]
+        root_error = measures.source_reference_errors[source_row]
+    elif target_image_is_full:
+        root_value = measures.target_reference[target_row]
+        root_error = measures.target_reference_errors[target_row]
+    else:
+        root_integrand = multiply(
+            compose_expression(
+                setup.root_determinants[measures.root_row_offsets[source_record.root_id]],
+                source_record.chart_arguments,
+            ),
+            _coordinate_jacobian_determinant(source_record.chart_arguments),
+        )
+        if source_slab is not None and source_slab[0] == "positive":
+            root_value, root_error, exact_count, enclosed_count = (
+                _integrate_triangular_overlap_slab(
+                    root_integrand,
+                    source_slab[1],
+                    source_slab[2],
+                    integration_policy,
+                    measures.rule_points,
+                    measures.rule_weights,
+                )
+            )
+        else:
+            root_value, root_error, exact_count, enclosed_count = (
+                _integrate_triangular_chart_overlap(
+                    source_record.chart_arguments,
+                    target_record.chart_arguments,
+                    root_integrand,
+                    integration_policy,
+                    measures.rule_points,
+                    measures.rule_weights,
+                )
+            )
+        accumulator.exact_integral_count += exact_count
+        accumulator.enclosed_integral_count += enclosed_count
+    if root_value == 0.0 and root_error == 0.0:
+        return None
+    if root_value <= root_error:
+        raise CommonRootOverlapError(
+            "A curved material-reference pair is unresolved at the requested integration tolerance.",
+            supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
+            integration_error=root_error,
+            integration_tolerance=(
+                integration_policy.absolute_tolerance
+                + integration_policy.relative_tolerance * root_value
+            ),
+            unresolved_reference_tetrahedron=source_record.vertices,
+        )
+    if source_image_is_full:
+        source_value = measures.source_physical[source_row]
+        source_error = measures.source_physical_errors[source_row]
+    elif source_slab is not None and source_slab[0] == "positive":
+        source_value, source_error, exact_count, enclosed_count = (
+            _integrate_triangular_overlap_slab(
+                setup.source_determinants[source_row],
+                source_slab[1],
+                source_slab[2],
+                integration_policy,
+                measures.rule_points,
+                measures.rule_weights,
+            )
+        )
+        accumulator.exact_integral_count += exact_count
+        accumulator.enclosed_integral_count += enclosed_count
+    else:
+        source_value, source_error, exact_count, enclosed_count = (
+            _integrate_triangular_chart_overlap(
+                source_record.chart_arguments,
+                target_record.chart_arguments,
+                setup.source_determinants[source_row],
+                integration_policy,
+                measures.rule_points,
+                measures.rule_weights,
+            )
+        )
+        accumulator.exact_integral_count += exact_count
+        accumulator.enclosed_integral_count += enclosed_count
+    if target_image_is_full:
+        target_value = measures.target_physical[target_row]
+        target_error = measures.target_physical_errors[target_row]
+    elif target_slab is not None and target_slab[0] == "positive":
+        target_value, target_error, exact_count, enclosed_count = (
+            _integrate_triangular_overlap_slab(
+                setup.target_determinants[target_row],
+                target_slab[1],
+                target_slab[2],
+                integration_policy,
+                measures.rule_points,
+                measures.rule_weights,
+            )
+        )
+        accumulator.exact_integral_count += exact_count
+        accumulator.enclosed_integral_count += enclosed_count
+    else:
+        target_value, target_error, exact_count, enclosed_count = (
+            _integrate_triangular_chart_overlap(
+                target_record.chart_arguments,
+                source_record.chart_arguments,
+                setup.target_determinants[target_row],
+                integration_policy,
+                measures.rule_points,
+                measures.rule_weights,
+            )
+        )
+        accumulator.exact_integral_count += exact_count
+        accumulator.enclosed_integral_count += enclosed_count
+    if any(
+        value <= error
+        for value, error in ((source_value, source_error), (target_value, target_error))
+    ):
+        raise CommonRootOverlapError(
+            "A curved material-reference endpoint overlap is unresolved at the requested integration tolerance.",
+            supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
+            integration_error=max(source_error, target_error),
+            unresolved_reference_tetrahedron=source_record.vertices,
+        )
+    return root_value, root_error, source_value, source_error, target_value, target_error
+
+
+def _integrate_plain_pieces_pair(
+    source_row: int,
+    target_row: int,
+    pieces: tuple[Tet, ...],
+    setup: _MaterialOverlapSetup,
+    measures: _MaterialCellMeasures,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    accumulator: _MaterialPairAccumulator,
+    /,
+) -> tuple[float, float, float, float, float, float]:
+    source_record = setup.source_records[source_row]
+    target_record = setup.target_records[target_row]
+    exact_reference_measure = setup.reference_overlap_exact[(source_row, target_row)]
+    source_image_is_full = (
+        exact_reference_measure == setup.source_reference_exact[source_row]
+    )
+    target_image_is_full = (
+        exact_reference_measure == setup.target_reference_exact[target_row]
+    )
+    if source_image_is_full:
+        root_value = measures.source_reference[source_row]
+        root_error = measures.source_reference_errors[source_row]
+    elif target_image_is_full:
+        root_value = measures.target_reference[target_row]
+        root_error = measures.target_reference_errors[target_row]
+    else:
+        root_values, root_errors, exact_count, enclosed_count = _integrate_piece_bank(
+            pieces,
+            (setup.root_determinants[measures.root_row_offsets[source_record.root_id]],),
+            integration_policy,
+            measures.rule_points,
+            measures.rule_weights,
+        )
+        accumulator.exact_integral_count += exact_count
+        accumulator.enclosed_integral_count += enclosed_count
+        root_value, root_error = float(root_values[0]), float(root_errors[0])
+    if source_image_is_full:
+        source_value = measures.source_physical[source_row]
+        source_error = measures.source_physical_errors[source_row]
+    else:
+        source_value, source_error, exact_count, enclosed_count = (
+            _integrate_pulled_reference_overlap(
+                source_record.chart_arguments,
+                setup.source_determinants[source_row],
+                pieces,
+                integration_policy,
+                measures.rule_points,
+                measures.rule_weights,
+            )
+        )
+        accumulator.exact_integral_count += exact_count
+        accumulator.enclosed_integral_count += enclosed_count
+    if target_image_is_full:
+        target_value = measures.target_physical[target_row]
+        target_error = measures.target_physical_errors[target_row]
+    else:
+        target_value, target_error, exact_count, enclosed_count = (
+            _integrate_pulled_reference_overlap(
+                target_record.chart_arguments,
+                setup.target_determinants[target_row],
+                pieces,
+                integration_policy,
+                measures.rule_points,
+                measures.rule_weights,
+            )
+        )
+        accumulator.exact_integral_count += exact_count
+        accumulator.enclosed_integral_count += enclosed_count
+    return root_value, root_error, source_value, source_error, target_value, target_error
+
+
+def _integrate_material_overlap_pairs(
+    setup: _MaterialOverlapSetup,
+    measures: _MaterialCellMeasures,
+    policy: supermesh_owner.CommonRefinementPolicy,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    /,
+) -> _MaterialPairAccumulator:
+    """Integrate every candidate material-reference pair in deterministic target order."""
+    accumulator = _MaterialPairAccumulator(
+        source_rows=[],
+        target_rows=[],
+        reference_values=[],
+        reference_errors=[],
+        source_values=[],
+        target_values=[],
+        source_errors=[],
+        target_errors=[],
+        source_reference_omitted=np.zeros_like(measures.source_reference),
+        target_reference_omitted=np.zeros_like(measures.target_reference),
+        source_physical_omitted=np.zeros_like(measures.source_physical),
+        target_physical_omitted=np.zeros_like(measures.target_physical),
+        exact_integral_count=measures.exact_integral_count,
+        enclosed_integral_count=measures.enclosed_integral_count,
+    )
+    source_image_bounds: tuple[tuple[tuple[float, float], ...], ...] = ()
+    target_image_bounds: tuple[tuple[tuple[float, float], ...], ...] = ()
+    if setup.curved_general:
+        source_lower, source_upper = _reference_image_bounds(setup.source_records)
+        target_lower, target_upper = _reference_image_bounds(setup.target_records)
         source_image_bounds = tuple(
             tuple(
                 (float(source_lower[row, axis]), float(source_upper[row, axis]))
                 for axis in range(3)
             )
-            for row in range(len(source_records))
+            for row in range(len(setup.source_records))
         )
         target_image_bounds = tuple(
             tuple(
                 (float(target_lower[row, axis]), float(target_upper[row, axis]))
                 for axis in range(3)
             )
-            for row in range(len(target_records))
-        )
-
-    def integrate_curved_pair(
-        chart: Sequence[Expression],
-        other: _CellRef,
-        integrand: Expression,
-        other_bounds: Sequence[tuple[float, float]],
-        /,
-    ) -> tuple[float, float, int, int]:
-        if other.corner_image:
-            return _integrate_pulled_reference_overlap(
-                chart,
-                integrand,
-                (other.vertices,),
-                integration_policy,
-                rule_points,
-                rule_weights,
-            )
-        return _integrate_general_chart_overlap(
-            chart,
-            other.chart_arguments,
-            integrand,
-            other_bounds,
-            integration_policy,
-            rule_points,
-            rule_weights,
+            for row in range(len(setup.target_records))
         )
 
     for (source_row, target_row), pieces in sorted(
-        reference_overlap_pieces.items(), key=lambda item: (item[0][1], item[0][0])
+        setup.reference_overlap_pieces.items(), key=lambda item: (item[0][1], item[0][0])
     ):
-        source_record = source_records[source_row]
-        target_record = target_records[target_row]
+        source_record = setup.source_records[source_row]
+        target_record = setup.target_records[target_row]
         affine_preimage = (
             _exact_affine_target_reference_preimage(
                 source_record.chart_arguments,
@@ -5178,7 +5940,7 @@ def prepare_material_reference_volume_overlap(
                 source_record.vertices,
                 target_record.vertices,
             )
-            if curved_general
+            if setup.curved_general
             and not (source_record.corner_image and target_record.corner_image)
             else None
         )
@@ -5189,459 +5951,70 @@ def prepare_material_reference_volume_overlap(
                 source_record.vertices,
                 target_record.vertices,
             )
-            if curved_general
+            if setup.curved_general
             and affine_preimage is None
             and not (source_record.corner_image and target_record.corner_image)
             else None
         )
-        if curved_general and source_record.corner_image and target_record.corner_image:
-            exact_pieces = _clip_exact_tetrahedra(
-                source_record.vertices, target_record.vertices
+        if (
+            setup.curved_general
+            and source_record.corner_image
+            and target_record.corner_image
+        ):
+            integrated = _integrate_corner_image_pair(
+                source_row, target_row, setup, measures, integration_policy, accumulator
             )
-            if not exact_pieces:
-                continue
-            exact_measure = sum(
-                (_tetrahedron_measure(piece) for piece in exact_pieces),
-                Fraction(0),
-            )
-            root_value, root_error = integrate_root_pieces(
-                exact_pieces, source_record.root_id
-            )
-            source_value, source_error, exact_count, enclosed_count = (
-                (
-                    source_physical_measures[source_row],
-                    source_physical_errors[source_row],
-                    0,
-                    0,
-                )
-                if exact_measure == _tetrahedron_measure(source_record.vertices)
-                else _integrate_pulled_reference_overlap(
-                    source_record.chart_arguments,
-                    source_determinants[source_row],
-                    exact_pieces,
-                    integration_policy,
-                    rule_points,
-                    rule_weights,
-                )
-            )
-            exact_integral_count += exact_count
-            enclosed_integral_count += enclosed_count
-            target_value, target_error, exact_count, enclosed_count = (
-                (
-                    target_physical_measures[target_row],
-                    target_physical_errors[target_row],
-                    0,
-                    0,
-                )
-                if exact_measure == _tetrahedron_measure(target_record.vertices)
-                else _integrate_pulled_reference_overlap(
-                    target_record.chart_arguments,
-                    target_determinants[target_row],
-                    exact_pieces,
-                    integration_policy,
-                    rule_points,
-                    rule_weights,
-                )
-            )
-            exact_integral_count += exact_count
-            enclosed_integral_count += enclosed_count
-            if root_value <= root_error or any(
-                value <= error
-                for value, error in (
-                    (source_value, source_error),
-                    (target_value, target_error),
-                )
-            ):
-                raise CommonRootOverlapError(
-                    "A certified corner-image overlap is unresolved at the requested integration tolerance.",
-                    supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
-                    integration_error=max(root_error, source_error, target_error),
-                    unresolved_reference_tetrahedron=source_record.vertices,
-                )
         elif affine_preimage is not None:
-            root_value = source_reference_measures[source_row]
-            root_error = source_reference_errors[source_row]
-            source_value = source_physical_measures[source_row]
-            source_error = source_physical_errors[source_row]
-            if affine_preimage == _canonical_reference_tetrahedron():
-                target_value = target_physical_measures[target_row]
-                target_error = target_physical_errors[target_row]
-            else:
-                values, errors, exact_count, enclosed_count = _integrate_piece_bank(
-                    (affine_preimage,),
-                    (target_determinants[target_row],),
-                    integration_policy,
-                    rule_points,
-                    rule_weights,
-                )
-                target_value = float(values[0])
-                target_error = float(errors[0])
-                exact_integral_count += exact_count
-                enclosed_integral_count += enclosed_count
-            if any(
-                value <= error
-                for value, error in (
-                    (root_value, root_error),
-                    (source_value, source_error),
-                    (target_value, target_error),
-                )
-            ):
-                raise CommonRootOverlapError(
-                    "An exact affine inverse-chart inclusion is not finitely representable.",
-                    supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
-                    integration_error=max(root_error, source_error, target_error),
-                    unresolved_reference_tetrahedron=source_record.vertices,
-                )
+            integrated = _integrate_affine_preimage_pair(
+                source_row,
+                target_row,
+                affine_preimage,
+                setup,
+                measures,
+                integration_policy,
+                accumulator,
+            )
         elif shared_pieces is not None:
-            source_pieces, target_pieces = shared_pieces
-            if not source_pieces:
-                continue
-            root_integrand = multiply(
-                compose_expression(
-                    root_determinants[root_row(source_record.root_id)],
-                    source_record.chart_arguments,
-                ),
-                _coordinate_jacobian_determinant(source_record.chart_arguments),
-            )
-            values, errors, exact_count, enclosed_count = _integrate_piece_bank(
-                source_pieces,
-                (root_integrand, source_determinants[source_row]),
+            integrated = _integrate_shared_pieces_pair(
+                source_row,
+                target_row,
+                shared_pieces,
+                setup,
+                measures,
                 integration_policy,
-                rule_points,
-                rule_weights,
+                accumulator,
             )
-            exact_integral_count += exact_count
-            enclosed_integral_count += enclosed_count
-            root_value, source_value = float(values[0]), float(values[1])
-            root_error, source_error = float(errors[0]), float(errors[1])
-            values, errors, exact_count, enclosed_count = _integrate_piece_bank(
-                target_pieces,
-                (target_determinants[target_row],),
+        elif setup.curved_general:
+            integrated = _integrate_curved_general_pair(
+                source_row,
+                target_row,
+                source_image_bounds,
+                target_image_bounds,
+                setup,
+                measures,
+                policy,
                 integration_policy,
-                rule_points,
-                rule_weights,
+                accumulator,
             )
-            exact_integral_count += exact_count
-            enclosed_integral_count += enclosed_count
-            target_value, target_error = float(values[0]), float(errors[0])
-            if any(
-                value <= error
-                for value, error in (
-                    (root_value, root_error),
-                    (source_value, source_error),
-                    (target_value, target_error),
-                )
-            ):
-                raise CommonRootOverlapError(
-                    "An exact shared-chart overlap is not finitely representable.",
-                    supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
-                    integration_error=max(root_error, source_error, target_error),
-                    unresolved_reference_tetrahedron=source_record.vertices,
-                )
-        elif curved_general:
-            root_integrand = multiply(
-                compose_expression(
-                    root_determinants[root_row(source_record.root_id)],
-                    source_record.chart_arguments,
-                ),
-                _coordinate_jacobian_determinant(source_record.chart_arguments),
+        elif setup.curved_partitioned:
+            integrated = _integrate_curved_partitioned_pair(
+                source_row, target_row, setup, measures, integration_policy, accumulator
             )
-            root_value, root_error, exact_count, enclosed_count = integrate_curved_pair(
-                source_record.chart_arguments,
-                target_record,
-                root_integrand,
-                target_image_bounds[target_row],
-            )
-            exact_integral_count += exact_count
-            enclosed_integral_count += enclosed_count
-            if root_value == 0.0 and root_error == 0.0:
-                continue
-            source_value, source_error, exact_count, enclosed_count = (
-                integrate_curved_pair(
-                    source_record.chart_arguments,
-                    target_record,
-                    source_determinants[source_row],
-                    target_image_bounds[target_row],
-                )
-            )
-            exact_integral_count += exact_count
-            enclosed_integral_count += enclosed_count
-            target_value, target_error, exact_count, enclosed_count = (
-                integrate_curved_pair(
-                    target_record.chart_arguments,
-                    source_record,
-                    target_determinants[target_row],
-                    source_image_bounds[source_row],
-                )
-            )
-            exact_integral_count += exact_count
-            enclosed_integral_count += enclosed_count
-            if (
-                root_value <= root_error
-                or source_value <= source_error
-                or target_value <= target_error
-            ):
-                root_upper = float(
-                    np.nextafter(max(root_value, 0.0) + root_error, np.inf)
-                )
-                source_upper = float(
-                    np.nextafter(max(source_value, 0.0) + source_error, np.inf)
-                )
-                target_upper = float(
-                    np.nextafter(max(target_value, 0.0) + target_error, np.inf)
-                )
-                source_reference_budget = float(
-                    np.nextafter(
-                        policy.coverage_tolerance * source_reference_measures[source_row]
-                        + source_reference_errors[source_row],
-                        np.inf,
-                    )
-                )
-                target_reference_budget = float(
-                    np.nextafter(
-                        policy.coverage_tolerance * target_reference_measures[target_row]
-                        + target_reference_errors[target_row],
-                        np.inf,
-                    )
-                )
-                source_physical_budget = float(
-                    np.nextafter(
-                        policy.coverage_tolerance * source_physical_measures[source_row]
-                        + source_physical_errors[source_row],
-                        np.inf,
-                    )
-                )
-                target_physical_budget = float(
-                    np.nextafter(
-                        policy.coverage_tolerance * target_physical_measures[target_row]
-                        + target_physical_errors[target_row],
-                        np.inf,
-                    )
-                )
-                if (
-                    root_upper <= source_reference_budget
-                    and root_upper <= target_reference_budget
-                    and source_upper <= source_physical_budget
-                    and target_upper <= target_physical_budget
-                ):
-                    source_reference_omitted_bounds[source_row] = np.nextafter(
-                        source_reference_omitted_bounds[source_row] + root_upper,
-                        np.inf,
-                    )
-                    target_reference_omitted_bounds[target_row] = np.nextafter(
-                        target_reference_omitted_bounds[target_row] + root_upper,
-                        np.inf,
-                    )
-                    source_physical_omitted_bounds[source_row] = np.nextafter(
-                        source_physical_omitted_bounds[source_row] + source_upper,
-                        np.inf,
-                    )
-                    target_physical_omitted_bounds[target_row] = np.nextafter(
-                        target_physical_omitted_bounds[target_row] + target_upper,
-                        np.inf,
-                    )
-                    continue
-                raise CommonRootOverlapError(
-                    "A general curved material-reference boundary remains unresolved at the declared coverage tolerance.",
-                    supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
-                    integration_error=max(root_error, source_error, target_error),
-                    integration_tolerance=max(
-                        source_reference_budget,
-                        target_reference_budget,
-                        source_physical_budget,
-                        target_physical_budget,
-                    ),
-                    unresolved_reference_tetrahedron=source_record.vertices,
-                )
-        elif curved_partitioned:
-            source_slab = _triangular_affine_overlap_slab(
-                source_record.chart_arguments, target_record.chart_arguments
-            )
-            target_slab = _triangular_affine_overlap_slab(
-                target_record.chart_arguments, source_record.chart_arguments
-            )
-            if (source_slab is not None and source_slab[0] == "empty") or (
-                target_slab is not None and target_slab[0] == "empty"
-            ):
-                continue
-            source_image_is_full = _triangular_chart_contains(
-                source_record.chart_arguments, target_record.chart_arguments
-            )
-            target_image_is_full = _triangular_chart_contains(
-                target_record.chart_arguments, source_record.chart_arguments
-            )
-            if source_image_is_full:
-                root_value = source_reference_measures[source_row]
-                root_error = source_reference_errors[source_row]
-            elif target_image_is_full:
-                root_value = target_reference_measures[target_row]
-                root_error = target_reference_errors[target_row]
-            else:
-                root_integrand = multiply(
-                    compose_expression(
-                        root_determinants[root_row(source_record.root_id)],
-                        source_record.chart_arguments,
-                    ),
-                    _coordinate_jacobian_determinant(source_record.chart_arguments),
-                )
-                if source_slab is not None and source_slab[0] == "positive":
-                    root_value, root_error, exact_count, enclosed_count = (
-                        _integrate_triangular_overlap_slab(
-                            root_integrand,
-                            source_slab[1],
-                            source_slab[2],
-                            integration_policy,
-                            rule_points,
-                            rule_weights,
-                        )
-                    )
-                else:
-                    root_value, root_error, exact_count, enclosed_count = (
-                        _integrate_triangular_chart_overlap(
-                            source_record.chart_arguments,
-                            target_record.chart_arguments,
-                            root_integrand,
-                            integration_policy,
-                            rule_points,
-                            rule_weights,
-                        )
-                    )
-                exact_integral_count += exact_count
-                enclosed_integral_count += enclosed_count
-            if root_value == 0.0 and root_error == 0.0:
-                continue
-            if root_value <= root_error:
-                raise CommonRootOverlapError(
-                    "A curved material-reference pair is unresolved at the requested integration tolerance.",
-                    supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
-                    integration_error=root_error,
-                    integration_tolerance=(
-                        integration_policy.absolute_tolerance
-                        + integration_policy.relative_tolerance * root_value
-                    ),
-                    unresolved_reference_tetrahedron=source_record.vertices,
-                )
-            if source_image_is_full:
-                source_value = source_physical_measures[source_row]
-                source_error = source_physical_errors[source_row]
-            elif source_slab is not None and source_slab[0] == "positive":
-                source_value, source_error, exact_count, enclosed_count = (
-                    _integrate_triangular_overlap_slab(
-                        source_determinants[source_row],
-                        source_slab[1],
-                        source_slab[2],
-                        integration_policy,
-                        rule_points,
-                        rule_weights,
-                    )
-                )
-                exact_integral_count += exact_count
-                enclosed_integral_count += enclosed_count
-            else:
-                source_value, source_error, exact_count, enclosed_count = (
-                    _integrate_triangular_chart_overlap(
-                        source_record.chart_arguments,
-                        target_record.chart_arguments,
-                        source_determinants[source_row],
-                        integration_policy,
-                        rule_points,
-                        rule_weights,
-                    )
-                )
-                exact_integral_count += exact_count
-                enclosed_integral_count += enclosed_count
-            if target_image_is_full:
-                target_value = target_physical_measures[target_row]
-                target_error = target_physical_errors[target_row]
-            elif target_slab is not None and target_slab[0] == "positive":
-                target_value, target_error, exact_count, enclosed_count = (
-                    _integrate_triangular_overlap_slab(
-                        target_determinants[target_row],
-                        target_slab[1],
-                        target_slab[2],
-                        integration_policy,
-                        rule_points,
-                        rule_weights,
-                    )
-                )
-                exact_integral_count += exact_count
-                enclosed_integral_count += enclosed_count
-            else:
-                target_value, target_error, exact_count, enclosed_count = (
-                    _integrate_triangular_chart_overlap(
-                        target_record.chart_arguments,
-                        source_record.chart_arguments,
-                        target_determinants[target_row],
-                        integration_policy,
-                        rule_points,
-                        rule_weights,
-                    )
-                )
-                exact_integral_count += exact_count
-                enclosed_integral_count += enclosed_count
-            if any(
-                value <= error
-                for value, error in (
-                    (source_value, source_error),
-                    (target_value, target_error),
-                )
-            ):
-                raise CommonRootOverlapError(
-                    "A curved material-reference endpoint overlap is unresolved at the requested integration tolerance.",
-                    supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
-                    integration_error=max(source_error, target_error),
-                    unresolved_reference_tetrahedron=source_record.vertices,
-                )
         else:
-            exact_reference_measure = reference_overlap_exact[(source_row, target_row)]
-            source_image_is_full = (
-                exact_reference_measure == source_reference_exact[source_row]
+            integrated = _integrate_plain_pieces_pair(
+                source_row,
+                target_row,
+                pieces,
+                setup,
+                measures,
+                integration_policy,
+                accumulator,
             )
-            target_image_is_full = (
-                exact_reference_measure == target_reference_exact[target_row]
-            )
-            if source_image_is_full:
-                root_value = source_reference_measures[source_row]
-                root_error = source_reference_errors[source_row]
-            elif target_image_is_full:
-                root_value = target_reference_measures[target_row]
-                root_error = target_reference_errors[target_row]
-            else:
-                root_value, root_error = integrate_root_pieces(
-                    pieces, source_record.root_id
-                )
-            if source_image_is_full:
-                source_value = source_physical_measures[source_row]
-                source_error = source_physical_errors[source_row]
-            else:
-                source_value, source_error, exact_count, enclosed_count = (
-                    _integrate_pulled_reference_overlap(
-                        source_record.chart_arguments,
-                        source_determinants[source_row],
-                        pieces,
-                        integration_policy,
-                        rule_points,
-                        rule_weights,
-                    )
-                )
-                exact_integral_count += exact_count
-                enclosed_integral_count += enclosed_count
-            if target_image_is_full:
-                target_value = target_physical_measures[target_row]
-                target_error = target_physical_errors[target_row]
-            else:
-                target_value, target_error, exact_count, enclosed_count = (
-                    _integrate_pulled_reference_overlap(
-                        target_record.chart_arguments,
-                        target_determinants[target_row],
-                        pieces,
-                        integration_policy,
-                        rule_points,
-                        rule_weights,
-                    )
-                )
-                exact_integral_count += exact_count
-                enclosed_integral_count += enclosed_count
+        if integrated is None:
+            continue
+        root_value, root_error, source_value, source_error, target_value, target_error = (
+            integrated
+        )
         if not all(
             np.isfinite(value) and value > 0.0
             for value in (root_value, source_value, target_value)
@@ -5651,29 +6024,44 @@ def prepare_material_reference_volume_overlap(
                 supermesh_owner.CommonRefinementStatus.PREDICATE_UNCERTAIN,
                 integration_error=max(root_error, source_error, target_error),
             )
-        overlap_source_rows.append(source_row)
-        overlap_target_rows.append(target_row)
-        reference_overlap_values.append(root_value)
-        reference_overlap_errors.append(root_error)
-        source_overlap_values.append(source_value)
-        target_overlap_values.append(target_value)
-        source_overlap_errors.append(source_error)
-        target_overlap_errors.append(target_error)
+        accumulator.source_rows.append(source_row)
+        accumulator.target_rows.append(target_row)
+        accumulator.reference_values.append(root_value)
+        accumulator.reference_errors.append(root_error)
+        accumulator.source_values.append(source_value)
+        accumulator.target_values.append(target_value)
+        accumulator.source_errors.append(source_error)
+        accumulator.target_errors.append(target_error)
+    return accumulator
 
-    source_overlap_index = np.asarray(overlap_source_rows, dtype=np.int64)
-    target_overlap_index = np.asarray(overlap_target_rows, dtype=np.int64)
-    source_overlap_array = np.asarray(source_overlap_values, dtype=np.float64)
-    target_overlap_array = np.asarray(target_overlap_values, dtype=np.float64)
-    source_overlap_error_array = np.asarray(source_overlap_errors, dtype=np.float64)
-    target_overlap_error_array = np.asarray(target_overlap_errors, dtype=np.float64)
-    reference_overlap_array = np.asarray(reference_overlap_values, dtype=np.float64)
-    reference_overlap_error_array = np.asarray(reference_overlap_errors, dtype=np.float64)
-    if curved_general:
+
+def _build_material_reference_overlap(
+    setup: _MaterialOverlapSetup,
+    measures: _MaterialCellMeasures,
+    accumulator: _MaterialPairAccumulator,
+    policy: supermesh_owner.CommonRefinementPolicy,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+    /,
+) -> MaterialReferenceVolumeOverlap:
+    """Certify reference and physical coverage defects and construct the overlap."""
+    source_overlap_index = np.asarray(accumulator.source_rows, dtype=np.int64)
+    target_overlap_index = np.asarray(accumulator.target_rows, dtype=np.int64)
+    source_overlap_array = np.asarray(accumulator.source_values, dtype=np.float64)
+    target_overlap_array = np.asarray(accumulator.target_values, dtype=np.float64)
+    source_overlap_error_array = np.asarray(accumulator.source_errors, dtype=np.float64)
+    target_overlap_error_array = np.asarray(accumulator.target_errors, dtype=np.float64)
+    reference_overlap_array = np.asarray(accumulator.reference_values, dtype=np.float64)
+    reference_overlap_error_array = np.asarray(
+        accumulator.reference_errors, dtype=np.float64
+    )
+    unmatched_source = setup.unmatched_source
+    unmatched_target = setup.unmatched_target
+    if setup.curved_general:
         unmatched_source = np.flatnonzero(
-            np.bincount(source_overlap_index, minlength=len(source_records)) == 0
+            np.bincount(source_overlap_index, minlength=len(setup.source_records)) == 0
         )
         unmatched_target = np.flatnonzero(
-            np.bincount(target_overlap_index, minlength=len(target_records)) == 0
+            np.bincount(target_overlap_index, minlength=len(setup.target_records)) == 0
         )
         if unmatched_source.size or unmatched_target.size:
             raise CommonRootOverlapError(
@@ -5690,8 +6078,8 @@ def prepare_material_reference_volume_overlap(
         source_overlap_index,
         reference_overlap_array,
         reference_overlap_error_array,
-        source_reference_measures,
-        source_reference_errors,
+        measures.source_reference,
+        measures.source_reference_errors,
         policy.coverage_tolerance,
     )
     (
@@ -5702,22 +6090,22 @@ def prepare_material_reference_volume_overlap(
         target_overlap_index,
         reference_overlap_array,
         reference_overlap_error_array,
-        target_reference_measures,
-        target_reference_errors,
+        measures.target_reference,
+        measures.target_reference_errors,
         policy.coverage_tolerance,
     )
     source_reference_coverage_tolerances = np.where(
-        source_reference_omitted_bounds > 0.0,
+        accumulator.source_reference_omitted > 0.0,
         np.nextafter(
-            source_reference_coverage_tolerances + source_reference_omitted_bounds,
+            source_reference_coverage_tolerances + accumulator.source_reference_omitted,
             np.inf,
         ),
         source_reference_coverage_tolerances,
     )
     target_reference_coverage_tolerances = np.where(
-        target_reference_omitted_bounds > 0.0,
+        accumulator.target_reference_omitted > 0.0,
         np.nextafter(
-            target_reference_coverage_tolerances + target_reference_omitted_bounds,
+            target_reference_coverage_tolerances + accumulator.target_reference_omitted,
             np.inf,
         ),
         target_reference_coverage_tolerances,
@@ -5734,8 +6122,8 @@ def prepare_material_reference_volume_overlap(
             "Root-Jacobian-weighted material-reference overlap does not certify complete coverage: "
             f"{reference_reason}.",
             reference_status,
-            source_reference_defects=source_exact_defects,
-            target_reference_defects=target_exact_defects,
+            source_reference_defects=setup.source_exact_defects,
+            target_reference_defects=setup.target_exact_defects,
             unmatched_source_rows=unmatched_source.tolist(),
             unmatched_target_rows=unmatched_target.tolist(),
             integration_error=float(
@@ -5756,8 +6144,8 @@ def prepare_material_reference_volume_overlap(
             source_overlap_index,
             source_overlap_array,
             source_overlap_error_array,
-            source_physical_measures,
-            source_physical_errors,
+            measures.source_physical,
+            measures.source_physical_errors,
             policy.coverage_tolerance,
         )
     )
@@ -5766,19 +6154,19 @@ def prepare_material_reference_volume_overlap(
             target_overlap_index,
             target_overlap_array,
             target_overlap_error_array,
-            target_physical_measures,
-            target_physical_errors,
+            measures.target_physical,
+            measures.target_physical_errors,
             policy.coverage_tolerance,
         )
     )
     source_tolerance = np.where(
-        source_physical_omitted_bounds > 0.0,
-        np.nextafter(source_tolerance + source_physical_omitted_bounds, np.inf),
+        accumulator.source_physical_omitted > 0.0,
+        np.nextafter(source_tolerance + accumulator.source_physical_omitted, np.inf),
         source_tolerance,
     )
     target_tolerance = np.where(
-        target_physical_omitted_bounds > 0.0,
-        np.nextafter(target_tolerance + target_physical_omitted_bounds, np.inf),
+        accumulator.target_physical_omitted > 0.0,
+        np.nextafter(target_tolerance + accumulator.target_physical_omitted, np.inf),
         target_tolerance,
     )
     status, reason = supermesh_owner._coverage_status(
@@ -5793,8 +6181,8 @@ def prepare_material_reference_volume_overlap(
             "Independent source/target physical Jacobians do not certify complete material overlap: "
             f"{reason}.",
             status,
-            source_reference_defects=source_exact_defects,
-            target_reference_defects=target_exact_defects,
+            source_reference_defects=setup.source_exact_defects,
+            target_reference_defects=setup.target_exact_defects,
             unmatched_source_rows=unmatched_source.tolist(),
             unmatched_target_rows=unmatched_target.tolist(),
             integration_error=float(
@@ -5804,30 +6192,29 @@ def prepare_material_reference_volume_overlap(
                 )
             ),
         )
-
-    target_counts = np.bincount(target_overlap_index, minlength=len(target_records))
+    target_counts = np.bincount(target_overlap_index, minlength=len(setup.target_records))
     target_offsets = np.concatenate(
         (np.asarray((0,), dtype=np.int64), np.cumsum(target_counts, dtype=np.int64))
     )
     return MaterialReferenceVolumeOverlap(
         target_offsets,
         source_overlap_index,
-        np.asarray(reference_overlap_values, dtype=np.float64),
-        np.asarray(reference_overlap_errors, dtype=np.float64),
+        reference_overlap_array,
+        reference_overlap_error_array,
         source_overlap_array,
         target_overlap_array,
         source_overlap_error_array,
         target_overlap_error_array,
-        source_reference_measures,
-        target_reference_measures,
-        source_reference_errors,
-        target_reference_errors,
-        source_physical_measures,
-        target_physical_measures,
-        source_physical_errors,
-        target_physical_errors,
-        source_ref_defects,
-        target_ref_defects,
+        measures.source_reference,
+        measures.target_reference,
+        measures.source_reference_errors,
+        measures.target_reference_errors,
+        measures.source_physical,
+        measures.target_physical,
+        measures.source_physical_errors,
+        measures.target_physical_errors,
+        setup.source_ref_defects,
+        setup.target_ref_defects,
         np.empty((0,), dtype=np.int64),
         np.empty((0,), dtype=np.int64),
         source_defects,
@@ -5841,19 +6228,58 @@ def prepare_material_reference_volume_overlap(
         status,
         True,
         reason,
-        witness.witness_id,
-        root_validity.certificate_id,
-        witness.source_validity.certificate_id,
-        witness.target_validity.certificate_id,
-        source_embedding.certificate_id,
-        target_embedding.certificate_id,
-        source_embedding,
-        target_embedding,
+        setup.witness.witness_id,
+        setup.witness.root_validity.certificate_id,
+        setup.witness.source_validity.certificate_id,
+        setup.witness.target_validity.certificate_id,
+        setup.source_embedding.certificate_id,
+        setup.target_embedding.certificate_id,
+        setup.source_embedding,
+        setup.target_embedding,
         integration_policy,
-        len(candidates) + source_self_candidates + target_self_candidates,
-        len(overlap_source_rows),
-        exact_integral_count,
-        enclosed_integral_count,
+        len(setup.candidates)
+        + setup.source_self_candidates
+        + setup.target_self_candidates,
+        len(accumulator.source_rows),
+        accumulator.exact_integral_count,
+        accumulator.enclosed_integral_count,
+    )
+
+
+def prepare_material_reference_volume_overlap(
+    source_mesh: CellMesh,
+    source_geometry: CellGeometrySpec,
+    target_mesh: CellMesh,
+    target_geometry: CellGeometrySpec,
+    reference_witness: MaterialReferenceVolumeWitness,
+    /,
+    *,
+    policy: supermesh_owner.CommonRefinementPolicy,
+    integration_policy: CurvedOverlapIntegrationPolicy,
+) -> MaterialReferenceVolumeOverlap:
+    """Prepare a sparse material-reference overlap with independent physical Jacobians.
+
+    Certified nonlinear/rational charts use exact corner-image and triangular
+    slab fast paths where applicable. General intersections classify whole
+    parameter subtetrahedra by Bernstein image exclusion and parametric
+    Krawczyk inverse inclusion; unresolved boundary leaves carry a rigorous
+    integral enclosure through finite binary64 resolution.
+    """
+    setup = _prepare_material_overlap_setup(
+        source_mesh,
+        source_geometry,
+        target_mesh,
+        target_geometry,
+        reference_witness,
+        policy,
+        integration_policy,
+    )
+    measures = _compute_material_cell_measures(setup, integration_policy)
+    accumulator = _integrate_material_overlap_pairs(
+        setup, measures, policy, integration_policy
+    )
+    return _build_material_reference_overlap(
+        setup, measures, accumulator, policy, integration_policy
     )
 
 

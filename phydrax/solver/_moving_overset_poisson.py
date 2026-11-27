@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
 from typing import Any, final, NamedTuple
@@ -453,27 +454,45 @@ def _owner_local_row_routes(
     return tuple(routes)
 
 
+class _RouteLayout(NamedTuple):
+    sender: int
+    receiver: int
+    count: int
+    forward_send_slot: int
+    forward_receive_slot: int
+    reverse_send_slot: int
+    reverse_receive_slot: int
+
+
 def _route_forward(
-    routes: tuple[_OwnerRowRoute, ...], values: Array, rank: Array, axis: str, /
+    route_layouts: tuple[_RouteLayout, ...],
+    forward_plans: tuple[DistributedHaloPlan, ...],
+    send_rows_bank: tuple[Array, ...],
+    ghost_rows_bank: tuple[Array, ...],
+    values: Array,
+    rank: Array,
+    axis: str,
+    /,
 ) -> Array:
     """Overwrite ghost rows with their owners' values."""
-    for route in routes:
+    for layout, forward, send_rows, ghost_rows in zip(
+        route_layouts, forward_plans, send_rows_bank, ghost_rows_bank, strict=True
+    ):
         payload = jnp.where(
-            rank == route.sender,
-            values[jnp.asarray(route.send_rows)],
-            jnp.zeros((route.count,), dtype=values.dtype),
+            rank == layout.sender,
+            values[send_rows],
+            jnp.zeros((layout.count,), dtype=values.dtype),
         )
         packed = (
-            jnp.zeros((route.forward.local_capacity, route.count), dtype=values.dtype)
-            .at[route.forward_send_slot]
+            jnp.zeros((forward.local_capacity, layout.count), dtype=values.dtype)
+            .at[layout.forward_send_slot]
             .set(payload)
         )
-        received = route.forward.exchange(packed, rank, axis_name=axis)[
-            route.forward_receive_slot
+        received = forward.exchange(packed, rank, axis_name=axis)[
+            layout.forward_receive_slot
         ]
-        ghost_rows = jnp.asarray(route.ghost_rows)
         values = jax.lax.cond(
-            rank == route.receiver,
+            rank == layout.receiver,
             lambda current, rows=ghost_rows, data=received: current.at[rows].set(data),
             lambda current: current,
             values,
@@ -482,7 +501,10 @@ def _route_forward(
 
 
 def _route_reverse(
-    routes: tuple[_OwnerRowRoute, ...],
+    route_layouts: tuple[_RouteLayout, ...],
+    reverse_plans: tuple[DistributedHaloPlan, ...],
+    send_rows_bank: tuple[Array, ...],
+    ghost_rows_bank: tuple[Array, ...],
     values: Array,
     owned_mask: Array,
     rank: Array,
@@ -490,28 +512,143 @@ def _route_reverse(
     /,
 ) -> Array:
     """Add ghost-row contributions into their owners' rows; ghosts become zero."""
-    for route in routes:
+    for layout, reverse, send_rows, ghost_rows in zip(
+        route_layouts, reverse_plans, send_rows_bank, ghost_rows_bank, strict=True
+    ):
         payload = jnp.where(
-            rank == route.receiver,
-            values[jnp.asarray(route.ghost_rows)],
-            jnp.zeros((route.count,), dtype=values.dtype),
+            rank == layout.receiver,
+            values[ghost_rows],
+            jnp.zeros((layout.count,), dtype=values.dtype),
         )
         packed = (
-            jnp.zeros((route.reverse.local_capacity, route.count), dtype=values.dtype)
-            .at[route.reverse_send_slot]
+            jnp.zeros((reverse.local_capacity, layout.count), dtype=values.dtype)
+            .at[layout.reverse_send_slot]
             .set(payload)
         )
-        received = route.reverse.exchange(packed, rank, axis_name=axis)[
-            route.reverse_receive_slot
+        received = reverse.exchange(packed, rank, axis_name=axis)[
+            layout.reverse_receive_slot
         ]
-        send_rows = jnp.asarray(route.send_rows)
         values = jax.lax.cond(
-            rank == route.sender,
+            rank == layout.sender,
             lambda current, rows=send_rows, data=received: current.at[rows].add(data),
             lambda current: current,
             values,
         )
     return jnp.where(owned_mask, values, jnp.zeros_like(values))
+
+
+@functools.lru_cache(maxsize=64)
+def _compiled_owner_local_poisson_kernel(
+    route_layouts: tuple[_RouteLayout, ...],
+    capacity: int,
+    maximum_steps: int,
+    solve_tolerance: float,
+    axis: str,
+    devices: tuple[jax.Device, ...],
+) -> Callable[..., tuple[Array, ...]]:
+    """Build and cache a compiled pmap kernel keyed only on immutable static metadata."""
+    policy = DistributedKrylovPolicy(
+        maximum_steps, relative_tolerance=0.0, absolute_tolerance=solve_tolerance
+    )
+    operator_id = f"owner-local-moving-poisson-operator:{axis}:{capacity}"
+
+    def kernel(
+        rows: Array,
+        cols: Array,
+        values: Array,
+        residual_zero: Array,
+        carried: Array,
+        boundary: Array,
+        receptor_flag: Array,
+        receptor_sum: Array,
+        owned: Array,
+        send_rows_bank: tuple[Array, ...],
+        ghost_rows_bank: tuple[Array, ...],
+        forward_plans: tuple[DistributedHaloPlan, ...],
+        reverse_plans: tuple[DistributedHaloPlan, ...],
+    ) -> tuple[Array, ...]:
+        index = jax.lax.axis_index(axis)
+
+        def assemble(local: Array, /) -> Array:
+            return _route_reverse(
+                route_layouts,
+                reverse_plans,
+                send_rows_bank,
+                ghost_rows_bank,
+                local,
+                owned,
+                index,
+                axis,
+            )
+
+        def stiffness(state: Array, /) -> Array:
+            refreshed = _route_forward(
+                route_layouts,
+                forward_plans,
+                send_rows_bank,
+                ghost_rows_bank,
+                state,
+                index,
+                axis,
+            )
+            return assemble(
+                jax.ops.segment_sum(values * refreshed[cols], rows, num_segments=capacity)
+            )
+
+        boundary_rows = owned & (assemble(boundary) > 0.0)
+        receptor_count = assemble(receptor_flag)
+        receptor_rows = owned & (receptor_count > 0.0)
+        receptor_value = jnp.where(
+            receptor_rows,
+            assemble(receptor_sum) / jnp.where(receptor_rows, receptor_count, 1.0),
+            0.0,
+        )
+        constrained = boundary_rows | receptor_rows
+        free = owned & ~constrained
+        dirichlet = jnp.where(
+            receptor_rows, receptor_value, jnp.where(boundary_rows, carried, 0.0)
+        )
+        load = assemble(residual_zero)
+        right_hand_side = jnp.where(free, -(stiffness(dirichlet) + load), 0.0)
+
+        def action(state: Array, /) -> Array:
+            return jnp.where(free, stiffness(jnp.where(free, state, 0.0)), 0.0)
+
+        result = solve_distributed_pcg(
+            DistributedLinearOperator(
+                action, action, (capacity,), (capacity,), operator_id=operator_id
+            ),
+            right_hand_side,
+            DistributedPairing(free, axis_name=axis, pairing_id=operator_id),
+            policy,
+        )
+        solution = jnp.where(free, result.value, dirichlet)
+        residual = stiffness(solution) + load
+        physical = boundary_rows & ~receptor_rows
+        return (
+            _route_forward(
+                route_layouts,
+                forward_plans,
+                send_rows_bank,
+                ghost_rows_bank,
+                solution,
+                index,
+                axis,
+            ),
+            result.converged,
+            jax.lax.pmax(
+                jnp.max(jnp.where(free, jnp.abs(residual), 0.0), initial=0.0), axis
+            ),
+            jax.lax.psum(jnp.sum(jnp.where(physical, residual, 0.0)), axis),
+            jax.lax.psum(jnp.sum(jnp.where(receptor_rows, residual, 0.0)), axis),
+        )
+
+    return jax.pmap(
+        kernel,
+        axis_name=axis,
+        in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, None),
+        devices=devices,
+    )
 
 
 def _owned_cell_submesh(
@@ -718,76 +855,41 @@ def _owner_local_poisson_part(
         )
     )
     axis = f"{axis_name}_pcg"
-    policy = DistributedKrylovPolicy(
-        maximum_steps, relative_tolerance=0.0, absolute_tolerance=solve_tolerance
+    route_layouts = tuple(
+        _RouteLayout(
+            route.sender,
+            route.receiver,
+            route.count,
+            route.forward_send_slot,
+            route.forward_receive_slot,
+            route.reverse_send_slot,
+            route.reverse_receive_slot,
+        )
+        for route in routes
     )
-    operator_id = canonical_fingerprint(
-        {"kind": "owner-local-moving-poisson-operator", "view": target_view.local_view_id}
+    send_rows_bank = tuple(
+        jnp.asarray(route.send_rows[None, :], dtype=jnp.int32) for route in routes
     )
-
-    def kernel(
-        rows: Array,
-        cols: Array,
-        values: Array,
-        residual_zero: Array,
-        carried: Array,
-        boundary: Array,
-        receptor_flag: Array,
-        receptor_sum: Array,
-        owned: Array,
-    ) -> tuple[Array, ...]:
-        index = jax.lax.axis_index(axis)
-
-        def assemble(local: Array, /) -> Array:
-            return _route_reverse(routes, local, owned, index, axis)
-
-        def stiffness(state: Array, /) -> Array:
-            refreshed = _route_forward(routes, state, index, axis)
-            return assemble(
-                jax.ops.segment_sum(values * refreshed[cols], rows, num_segments=capacity)
-            )
-
-        boundary_rows = owned & (assemble(boundary) > 0.0)
-        receptor_count = assemble(receptor_flag)
-        receptor_rows = owned & (receptor_count > 0.0)
-        receptor_value = jnp.where(
-            receptor_rows,
-            assemble(receptor_sum) / jnp.where(receptor_rows, receptor_count, 1.0),
-            0.0,
-        )
-        constrained = boundary_rows | receptor_rows
-        free = owned & ~constrained
-        dirichlet = jnp.where(
-            receptor_rows, receptor_value, jnp.where(boundary_rows, carried, 0.0)
-        )
-        load = assemble(residual_zero)
-        right_hand_side = jnp.where(free, -(stiffness(dirichlet) + load), 0.0)
-
-        def action(state: Array, /) -> Array:
-            return jnp.where(free, stiffness(jnp.where(free, state, 0.0)), 0.0)
-
-        result = solve_distributed_pcg(
-            DistributedLinearOperator(
-                action, action, (capacity,), (capacity,), operator_id=operator_id
-            ),
-            right_hand_side,
-            DistributedPairing(free, axis_name=axis, pairing_id=operator_id),
-            policy,
-        )
-        solution = jnp.where(free, result.value, dirichlet)
-        residual = stiffness(solution) + load
-        physical = boundary_rows & ~receptor_rows
-        return (
-            _route_forward(routes, solution, index, axis),
-            result.converged,
-            jax.lax.pmax(
-                jnp.max(jnp.where(free, jnp.abs(residual), 0.0), initial=0.0), axis
-            ),
-            jax.lax.psum(jnp.sum(jnp.where(physical, residual, 0.0)), axis),
-            jax.lax.psum(jnp.sum(jnp.where(receptor_rows, residual, 0.0)), axis),
-        )
-
-    solved = jax.pmap(kernel, axis_name=axis, devices=devices)(*arguments)
+    ghost_rows_bank = tuple(
+        jnp.asarray(route.ghost_rows[None, :], dtype=jnp.int32) for route in routes
+    )
+    forward_plans = tuple(route.forward for route in routes)
+    reverse_plans = tuple(route.reverse for route in routes)
+    compiled_kernel = _compiled_owner_local_poisson_kernel(
+        route_layouts,
+        capacity,
+        maximum_steps,
+        float(solve_tolerance),
+        axis,
+        tuple(devices),
+    )
+    solved = compiled_kernel(
+        *arguments,
+        send_rows_bank,
+        ghost_rows_bank,
+        forward_plans,
+        reverse_plans,
+    )
     solution, converged, linear_residual, boundary_flux, overset_flux = (
         value[0] for value in solved
     )

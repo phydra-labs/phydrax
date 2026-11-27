@@ -91,7 +91,9 @@ def _compiled_fv(part: Any) -> Any:
     return phx.equations.compile_conservation_problem(problem, discretization, method)
 
 
-def test_distribution_scenario_1() -> None:
+def test_mesh_distribution_gathers_and_lowers_reordered_cells_and_rejects_mismatches() -> (
+    None
+):
     part = _cell_part()
     native_ids = np.concatenate(
         [np.asarray(block.global_ids) for block in part.carrier.mesh.blocks]
@@ -115,6 +117,9 @@ def test_distribution_scenario_1() -> None:
         distribution.lower_finite_element(_cell_part(scale=2.0), _fe(part))
     with pytest.raises(ValueError, match="exact distribution mesh"):
         distribution.lower_finite_element(part, _fe(_cell_part(scale=2.0)))
+
+
+def test_single_cell_distribution_handles_empty_interior_facets() -> None:
     part = _cell_part(single=True)
     distribution = MeshDistribution(
         part, phx.discretization.CellPartition(np.asarray([0]), 1)
@@ -124,6 +129,9 @@ def test_distribution_scenario_1() -> None:
     np.testing.assert_allclose(
         phases.facet_ownership.route_equal_opposite(jnp.empty((0,))), [0.0]
     )
+
+
+def test_hilbert_distribution_lowers_finite_element_ownership_and_worksets() -> None:
     part, _ = _quad_mesh(8, 6)
     distribution = phx.meshing.prepare_mesh_distribution(
         part,
@@ -153,11 +161,17 @@ def test_distribution_scenario_1() -> None:
     )
     assert phases.worksets.owned_cells.shape[1] == np.max(np.bincount(owner))
     assert phases.worksets.halo_cells.shape[1] < owner.size
-    part = _cell_part()
+
+
+def test_cell_partition_rejects_non_integer_and_empty_partitions() -> None:
     with pytest.raises(TypeError, match="integer vector"):
         phx.discretization.CellPartition(np.asarray([0.2, 1.0]), 2)
     with pytest.raises(ValueError, match="every partition|Every partition"):
         phx.discretization.CellPartition(np.asarray([0, 0]), 2)
+
+
+def test_mesh_distribution_rejects_incomplete_or_owned_halos() -> None:
+    part = _cell_part()
     with pytest.raises(ValueError, match="adjacency reach"):
         MeshDistribution(
             part,
@@ -172,6 +186,9 @@ def test_distribution_scenario_1() -> None:
             # ty: ignore[invalid-argument-type]
             halo_global_ids=([0, 1], [0]),
         )
+
+
+def test_mesh_distribution_rejects_inconsistent_cartesian_split_factors() -> None:
     grid = _grid_part()
     with pytest.raises(ValueError, match="reproduce"):
         MeshDistribution(
@@ -181,7 +198,7 @@ def test_distribution_scenario_1() -> None:
         )
 
 
-def test_distribution_scenario_2() -> None:
+def test_cartesian_distribution_computes_periodic_and_bounded_halos() -> None:
     part = _grid_part()
     distribution = MeshDistribution.cartesian(part, (2,))
     np.testing.assert_array_equal(distribution.halo_global_ids[0], [4, 7])
@@ -193,6 +210,10 @@ def test_distribution_scenario_2() -> None:
         bounded, phx.discretization.FiniteVolumePlan(bounded.carrier).prepare()
     )
     assert not bounded_plan.periodic[0]
+
+
+def test_cartesian_finite_volume_runtime_matches_serial_and_rejects_stale_grid() -> None:
+    part = _grid_part()
     compiled = _compiled_fv(part)
     serial_distribution = MeshDistribution.cartesian(part, (1,))
     plan = serial_distribution.lower_finite_volume(part, compiled.discretization)
@@ -211,79 +232,92 @@ def test_distribution_scenario_2() -> None:
         serial_distribution.lower_finite_volume(changed, compiled.discretization)
     with pytest.raises(ValueError, match="grid revision"):
         runtime.compile_residual(_compiled_fv(changed).dynamics, 0.0)
-    for kind in [
+
+
+@pytest.mark.parametrize(
+    "kind",
+    (
         phx.meshing.MeshPartitionKind.MORTON,
         phx.meshing.MeshPartitionKind.HILBERT,
-    ]:
-        part, _ = _quad_mesh(12, 10)
-        weight_by_id = np.random.default_rng(7).uniform(0.5, 3.0, size=240)
-        native = np.asarray(part.carrier.mesh.blocks[0].global_ids)
-        weights = weight_by_id[native]
-        policy = phx.meshing.MeshPartitionPolicy(kind, 5)
-        distribution = phx.meshing.prepare_mesh_distribution(
-            part, policy=policy, cell_weights=weights
-        )
-        part_weights = np.bincount(
-            np.asarray(distribution.partition.cell_owner), weights=weights, minlength=5
-        )
-        np.testing.assert_allclose(distribution.evidence.part_weights, part_weights)
-        assert np.all(part_weights > 0)
-        assert (
-            float(distribution.evidence.imbalance)
-            <= 1 + 5 * weights.max() / weights.sum()
-        )
-        again = phx.meshing.prepare_mesh_distribution(
-            part, policy=policy, cell_weights=weights
-        )
-        assert again.distribution_id == distribution.distribution_id
-        block = part.carrier.mesh.blocks[0]
-        order = np.random.default_rng(3).permutation(240)
-        shuffled = MeshPart(
-            "shuffled",
-            phx.meshing.certify_cell_mesh(
-                phx.discretization.CellMesh.from_triangles(
-                    np.asarray(part.carrier.mesh.coordinates),
-                    np.asarray(block.vertices)[order],
-                    cell_global_ids=native[order],
-                ),
-                phx.SpatialCoordinateContract.si(),
+    ),
+    ids=("morton", "hilbert"),
+)
+def test_space_filling_curve_partitioning_is_weighted_deterministic_and_order_invariant(
+    kind: phx.meshing.MeshPartitionKind,
+) -> None:
+    part, _ = _quad_mesh(12, 10)
+    weight_by_id = np.random.default_rng(7).uniform(0.5, 3.0, size=240)
+    native = np.asarray(part.carrier.mesh.blocks[0].global_ids)
+    weights = weight_by_id[native]
+    policy = phx.meshing.MeshPartitionPolicy(kind, 5)
+    distribution = phx.meshing.prepare_mesh_distribution(
+        part, policy=policy, cell_weights=weights
+    )
+    part_weights = np.bincount(
+        np.asarray(distribution.partition.cell_owner), weights=weights, minlength=5
+    )
+    np.testing.assert_allclose(distribution.evidence.part_weights, part_weights)
+    assert np.all(part_weights > 0)
+    assert float(distribution.evidence.imbalance) <= 1 + 5 * weights.max() / weights.sum()
+    again = phx.meshing.prepare_mesh_distribution(
+        part, policy=policy, cell_weights=weights
+    )
+    assert again.distribution_id == distribution.distribution_id
+    block = part.carrier.mesh.blocks[0]
+    order = np.random.default_rng(3).permutation(240)
+    shuffled = MeshPart(
+        "shuffled",
+        phx.meshing.certify_cell_mesh(
+            phx.discretization.CellMesh.from_triangles(
+                np.asarray(part.carrier.mesh.coordinates),
+                np.asarray(block.vertices)[order],
+                cell_global_ids=native[order],
             ),
-        )
-        # ty: ignore[unresolved-attribute]
-        shuffled_native = np.asarray(shuffled.carrier.mesh.blocks[0].global_ids)
-        permuted = phx.meshing.prepare_mesh_distribution(
-            shuffled, policy=policy, cell_weights=weight_by_id[shuffled_native]
-        )
-        owner_by_id = np.empty((240,), dtype=np.int32)
-        owner_by_id[native] = np.asarray(distribution.partition.cell_owner)
+            phx.SpatialCoordinateContract.si(),
+        ),
+    )
+    # ty: ignore[unresolved-attribute]
+    shuffled_native = np.asarray(shuffled.carrier.mesh.blocks[0].global_ids)
+    permuted = phx.meshing.prepare_mesh_distribution(
+        shuffled, policy=policy, cell_weights=weight_by_id[shuffled_native]
+    )
+    owner_by_id = np.empty((240,), dtype=np.int32)
+    owner_by_id[native] = np.asarray(distribution.partition.cell_owner)
+    np.testing.assert_array_equal(
+        permuted.partition.cell_owner, owner_by_id[shuffled_native]
+    )
+
+
+@pytest.mark.parametrize(
+    "width",
+    (0, 1, 2, 3),
+    ids=("halo-0", "halo-1", "halo-2", "halo-3"),
+)
+def test_morton_distribution_halos_and_dependencies_match_brute_force(
+    width: int,
+) -> None:
+    part, _ = _quad_mesh(9, 7)
+    distribution = phx.meshing.prepare_mesh_distribution(
+        part,
+        policy=phx.meshing.MeshPartitionPolicy(
+            phx.meshing.MeshPartitionKind.MORTON, 3, halo_width=width
+        ),
+    )
+    owner = np.asarray(distribution.partition.cell_owner)
+    expected = _brute_force_halos(part, owner, 3, width)
+    native = np.asarray(distribution.cell_global_ids)
+    for rank in range(3):
+        np.testing.assert_array_equal(distribution.halo_global_ids[rank], expected[rank])
         np.testing.assert_array_equal(
-            permuted.partition.cell_owner, owner_by_id[shuffled_native]
+            native[np.asarray(distribution.halo_rows[rank])], expected[rank]
         )
-    for width in [0, 1, 2, 3]:
-        part, _ = _quad_mesh(9, 7)
-        distribution = phx.meshing.prepare_mesh_distribution(
-            part,
-            policy=phx.meshing.MeshPartitionPolicy(
-                phx.meshing.MeshPartitionKind.MORTON, 3, halo_width=width
-            ),
+        owned = native[np.asarray(distribution.owned_rows[rank])]
+        np.testing.assert_array_equal(owned, np.sort(native[owner == rank]))
+        np.testing.assert_array_equal(
+            np.asarray(distribution.dependencies[rank]),
+            np.isin(np.arange(3), owner[np.isin(native, expected[rank])]),
         )
-        owner = np.asarray(distribution.partition.cell_owner)
-        expected = _brute_force_halos(part, owner, 3, width)
-        native = np.asarray(distribution.cell_global_ids)
-        for rank in range(3):
-            np.testing.assert_array_equal(
-                distribution.halo_global_ids[rank], expected[rank]
-            )
-            np.testing.assert_array_equal(
-                native[np.asarray(distribution.halo_rows[rank])], expected[rank]
-            )
-            owned = native[np.asarray(distribution.owned_rows[rank])]
-            np.testing.assert_array_equal(owned, np.sort(native[owner == rank]))
-            np.testing.assert_array_equal(
-                np.asarray(distribution.dependencies[rank]),
-                np.isin(np.arange(3), owner[np.isin(native, expected[rank])]),
-            )
-        assert int(distribution.evidence.halo_replicas) == sum(map(len, expected))
+    assert int(distribution.evidence.halo_replicas) == sum(map(len, expected))
 
 
 def _quad_mesh(nx: Any, ny: Any, *, refine: Any = (), extend: Any = 0) -> Any:

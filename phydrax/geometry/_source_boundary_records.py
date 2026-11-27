@@ -83,6 +83,7 @@ class SourceBoundaryOccurrenceDim(Dim, minimum=3):
     """Loop, use ordinal, and authored traversal orientation."""
 
 
+@final
 class SourceBoundaryDistance(StrictModule, NonTrainableState):
     """Lower and upper Euclidean-distance bounds in query-point order."""
 
@@ -130,6 +131,7 @@ _SOURCE_BOUNDARY_SAMPLES_OWNERSHIP = object()
 _SOURCE_BOUNDARY_SAMPLE_BATCH = 16384
 
 
+@final
 class SourceBoundarySamples(StrictModule, NonTrainableState):
     """Source representatives with point-error and continuous cover radii."""
 
@@ -215,6 +217,7 @@ class SourceBoundarySamples(StrictModule, NonTrainableState):
         self.complete = bool(complete)
 
 
+@final
 class SourceBoundaryChartCover(StrictModule, NonTrainableState):
     """Independent continuous source cover by affine physical chart triangles."""
 
@@ -301,7 +304,7 @@ class SourceBoundaryChartCover(StrictModule, NonTrainableState):
                 "kind": "source-boundary-chart-cover",
                 "source": self.source_id,
                 "revision": self.source_revision,
-                "simplices": int(np.shape(self.simplices)[0]),
+                "simplices": self.simplices.shape[0],
                 "semantics": self.semantics,
                 "complete": self.complete,
                 "findings": tuple(finding.finding_id for finding in self.findings),
@@ -586,6 +589,7 @@ def _fraction_charts_from_tokens(
     return tuple(rows)
 
 
+@final
 class SourceBoundaryFaceImageWitness(StrictModule, NonTrainableState):
     """Exact physical overlap pieces with implicit full-target-face pullbacks.
 
@@ -840,6 +844,7 @@ def _source_patch_chart_capability(
     return capability
 
 
+@final
 class SourceBoundaryChartWitness(StrictModule, NonTrainableState):
     """Cell-bound source chart pieces for curves and oriented surface boundaries.
 
@@ -1435,6 +1440,7 @@ class SourceBoundaryChartWitness(StrictModule, NonTrainableState):
         validate_source_fidelity_witness(mesh, geometry, source, self)
 
 
+@final
 class SourceBoundaryPointWitness(StrictModule, NonTrainableState):
     """Input-bound source point to target vertex correspondence for 0D scopes."""
 

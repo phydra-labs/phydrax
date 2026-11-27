@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from enum import IntEnum, StrEnum
-from typing import Any, assert_never, Literal
+from typing import Any, assert_never, final, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -60,6 +60,7 @@ class CouplingSearchStatus(IntEnum):
     UNRESOLVED = 5
 
 
+@final
 class CouplingSearchEvidence(StrictModule, NonTrainableState):
     """Per-receptor donor search outcome in target scope order.
 
@@ -271,6 +272,7 @@ class _PointPairCoupling(MeshCoupling):
         )
 
 
+@final
 class ConformalCoupling(_PointPairCoupling):
     """A geometry-checked point bijection; topology remains owned by each part."""
 
@@ -312,6 +314,7 @@ class ConformalCoupling(_PointPairCoupling):
         )
 
 
+@final
 class PeriodicCoupling(_PointPairCoupling):
     """Point bijection under an explicitly checked Euclidean isometry."""
 
@@ -418,6 +421,7 @@ class PeriodicCoupling(_PointPairCoupling):
         return source_rows, np.arange(right.shape[0], dtype=np.int64)
 
 
+@final
 class ContactCoupling(_PointPairCoupling):
     """Frozen node-to-node, frictionless normal contact.
 
@@ -673,6 +677,7 @@ def _require_field_query_binding(
 type OversetValueAction = Literal["invariant", "polar-vector"]
 
 
+@final
 class OversetCoupling(MeshCoupling):
     """Interpolation coupling by explicit stencil or a prepared physical-field query.
 

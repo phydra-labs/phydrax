@@ -11,6 +11,7 @@ from fractions import Fraction
 from numbers import Integral
 from typing import (
     assert_never,
+    final,
     Literal,
     NamedTuple,
     NoReturn,
@@ -264,7 +265,7 @@ def _reconstructed_mesh_identity_records(
         edge_values.setflags(write=False)
     else:
         edge_values = _persistent_id_vector(
-            edge_ids, int(edges.shape[0]), source_id, "reconstructed_edge"
+            edge_ids, edges.shape[0], source_id, "reconstructed_edge"
         )
     if np.unique(edge_values).size != edge_values.size:
         raise ValueError("Reconstructed edge persistent IDs collide.")
@@ -287,7 +288,7 @@ def _reconstructed_mesh_identity_records(
         facet_values.setflags(write=False)
     else:
         facet_values = _persistent_id_vector(
-            facet_ids, int(faces.shape[0]), source_id, "reconstructed_facet"
+            facet_ids, faces.shape[0], source_id, "reconstructed_facet"
         )
     if np.unique(facet_values).size != facet_values.size:
         raise ValueError("Reconstructed facet persistent IDs collide.")
@@ -381,6 +382,7 @@ def _reconstructed_triangle_point(values: np.ndarray, /) -> _ReconstructedTriang
     )
 
 
+@final
 class _ReconstructedTrianglePatch(AbstractSurfacePatch, NonTrainableState):
     """Affine unit-square chart trimmed to one retained source triangle.
 
@@ -781,6 +783,7 @@ def _scope_entity_ids_by_mesh_row(
     return tuple(row_banks)
 
 
+@final
 class ReconstructedGeometrySource(GeometrySource):
     """Geometry, persistent topology identity, and provenance of a reconstruction.
 
@@ -975,6 +978,7 @@ class ReconstructedGeometrySource(GeometrySource):
         return _ReconstructedGeometryKernel(self.source._compile(context), self.report)
 
 
+@final
 class _ReconstructedGeometryKernel(GeometryKernel):
     child: GeometryKernel
     report: ReconstructionReport = eqx.field(static=True)

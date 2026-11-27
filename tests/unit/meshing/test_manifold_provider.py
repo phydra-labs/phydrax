@@ -50,7 +50,7 @@ def _cube(offset: Any) -> Any:
         dtype=np.int64,
     )
     return SurfaceModel.from_triangles(
-        vertices + np.asarray(offset, dtype=float),
+        vertices + np.asarray(offset, dtype=np.float64),
         faces,
         SurfaceMetadata(
             source_id=str(offset),
@@ -61,39 +61,54 @@ def _cube(offset: Any) -> Any:
     )
 
 
-def test_manifold_provider_scenario_1() -> None:
-    for operation, volume in [
+@pytest.mark.parametrize(
+    ("operation", "volume"),
+    (
         (SurfaceBooleanOperation.UNION, 1.5),
         (SurfaceBooleanOperation.DIFFERENCE, 0.5),
         (SurfaceBooleanOperation.INTERSECTION, 0.5),
-    ]:
-        result = ManifoldProvider().execute(
-            (_cube((0, 0, 0)), _cube((0.5, 0, 0))), operation
-        )
-        faces = np.asarray(result.mesh.blocks[0].vertices)
-        points = np.asarray(result.mesh.coordinates)[faces]
-        signed_volume = (
-            np.sum(np.sum(points[:, 0] * np.cross(points[:, 1], points[:, 2]), axis=1))
-            / 6
-        )
-        assert signed_volume == pytest.approx(volume)
-        assert result.audit.passed
-        assert result.boundary is not None
+    ),
+    ids=("union", "difference", "intersection"),
+)
+def test_manifold_provider_two_cube_boolean_volumes(
+    operation: SurfaceBooleanOperation, volume: float
+) -> None:
+    result = ManifoldProvider().execute((_cube((0, 0, 0)), _cube((0.5, 0, 0))), operation)
+    faces = np.asarray(result.mesh.blocks[0].vertices)
+    points = np.asarray(result.mesh.coordinates)[faces]
+    signed_volume = (
+        np.sum(np.sum(points[:, 0] * np.cross(points[:, 1], points[:, 2]), axis=1)) / 6
+    )
+    assert signed_volume == pytest.approx(volume)
+    assert result.audit.passed
+    assert result.boundary is not None
+
+
+def test_manifold_provider_rejects_empty_intersection() -> None:
     with pytest.raises(MeshingFailure, match="empty"):
         ManifoldProvider().execute(
             (_cube((0, 0, 0)), _cube((2, 0, 0))), SurfaceBooleanOperation.INTERSECTION
         )
-    for operation, volume in [
+
+
+@pytest.mark.parametrize(
+    ("operation", "volume"),
+    (
         (SurfaceBooleanOperation.UNION, 1.75),
         (SurfaceBooleanOperation.DIFFERENCE, 0.5),
         (SurfaceBooleanOperation.INTERSECTION, 0.25),
-    ]:
-        operands = (_cube((0, 0, 0)), _cube((0.5, 0, 0)), _cube((0.75, 0, 0)))
+    ),
+    ids=("union", "difference", "intersection"),
+)
+def test_manifold_provider_three_cube_boolean_volumes(
+    operation: SurfaceBooleanOperation, volume: float
+) -> None:
+    operands = (_cube((0, 0, 0)), _cube((0.5, 0, 0)), _cube((0.75, 0, 0)))
 
-        result = ManifoldProvider().execute(operands, operation)
+    result = ManifoldProvider().execute(operands, operation)
 
-        assert _signed_volume(result) == pytest.approx(volume)
-        assert result.audit.passed
+    assert _signed_volume(result) == pytest.approx(volume)
+    assert result.audit.passed
 
 
 def _signed_volume(result: Any) -> Any:

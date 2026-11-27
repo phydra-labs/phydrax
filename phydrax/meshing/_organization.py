@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -52,6 +53,7 @@ class MeshAttributeRole(StrEnum):
     USER = "user"
 
 
+@final
 class MeshPatch(StrictModule, NonTrainableState):
     """One connected same-dimensional mesh subset."""
 
@@ -164,6 +166,7 @@ class MeshPatch(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshZone(StrictModule, NonTrainableState):
     """Named exclusive semantic assignment on one entity set."""
 
@@ -220,6 +223,7 @@ class MeshZone(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshLabel(StrictModule, NonTrainableState):
     """Named overlapping semantic selection."""
 
@@ -239,6 +243,7 @@ class MeshLabel(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshAttribute(StrictModule, NonTrainableState):
     """Typed numeric data associated with one exact mesh scope."""
 
@@ -329,6 +334,7 @@ def validate_mesh_labels(labels: tuple[MeshLabel, ...], /) -> tuple[MeshLabel, .
     return labels
 
 
+@final
 class RegionBoundaryEvidence(StrictModule, NonTrainableState):
     """Bind a source region and oriented patches to a target boundary selection."""
 

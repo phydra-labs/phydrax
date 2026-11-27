@@ -27,7 +27,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Literal, NoReturn, TYPE_CHECKING, TypeAlias
+from typing import Any, BinaryIO, Literal, NoReturn, TYPE_CHECKING
 
 import jax
 import jax.core
@@ -109,8 +109,8 @@ def _limits(max_bytes: int) -> ResourceLimits:
     )
 
 
-ExternalIsolation: TypeAlias = Literal["trusted-local"]
-ExternalEnforcement: TypeAlias = Literal[
+type ExternalIsolation = Literal["trusted-local"]
+type ExternalEnforcement = Literal[
     "trusted-local-direct-descriptor",
     "trusted-local-private-snapshot",
     "trusted-local-verified-path",
@@ -685,6 +685,7 @@ def run_pinned_command(
                         stderr=err,
                         start_new_session=True,
                     )
+                    poll_interval = 0.0005
                     while process.poll() is None:
                         if time.monotonic() - start >= timeout:
                             timed_out = True
@@ -697,7 +698,8 @@ def run_pinned_command(
                         ):
                             error = "Command logs exceed max_output_bytes."
                             break
-                        time.sleep(0.01)
+                        time.sleep(poll_interval)
+                        poll_interval = min(poll_interval * 2.0, 0.01)
             except (OSError, ValueError) as failure:
                 error = f"{type(failure).__name__}: {failure}"
             finally:
@@ -1235,9 +1237,81 @@ _WORKER_REJECTIONS = (
 # Rejections after which the native library state is not trusted for reuse.
 _WORKER_FATAL_REJECTIONS = ("resource_exhausted", "library_failure")
 
-NativeWorkerFailureKind: TypeAlias = Literal[
+type NativeWorkerFailureKind = Literal[
     "unavailable", "startup", "timeout", "resource", "protocol", "exited", "rejected"
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class BoundedProcessResult:
+    """Outcome of a single bounded host subprocess invocation."""
+
+    returncode: int | None
+    log: str
+    timed_out: bool
+    log_exceeded: bool
+    elapsed_seconds: float
+
+
+def run_bounded_process(
+    command: Sequence[str],
+    /,
+    *,
+    cwd: str | os.PathLike[str],
+    timeout: float,
+    maximum_log_bytes: int,
+    log_tail_bytes: int = 4000,
+    env: Mapping[str, str] | None = None,
+) -> BoundedProcessResult:
+    """Run one subprocess in its own process group with timeout and log bounds."""
+    _host_only()
+    timeout_ = _positive_timeout(timeout)
+    if type(maximum_log_bytes) is not int or maximum_log_bytes <= 0:
+        raise ValueError("maximum_log_bytes must be a positive integer.")
+    started = time.monotonic()
+    timed_out = False
+    log_exceeded = False
+    with tempfile.TemporaryFile(mode="w+b") as log_file:
+        process = subprocess.Popen(
+            list(command),
+            cwd=str(cwd),
+            env=None if env is None else dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            poll_interval = 0.0005
+            while process.poll() is None:
+                if time.monotonic() - started >= timeout_:
+                    timed_out = True
+                    _kill_process_group(process)
+                    break
+                if os.fstat(log_file.fileno()).st_size > maximum_log_bytes:
+                    log_exceeded = True
+                    _kill_process_group(process)
+                    break
+                time.sleep(poll_interval)
+                poll_interval = min(poll_interval * 2.0, 0.01)
+            else:
+                if os.fstat(log_file.fileno()).st_size > maximum_log_bytes:
+                    log_exceeded = True
+        finally:
+            if process.poll() is None:
+                _kill_process_group(process)
+        log_file.flush()
+        size = os.fstat(log_file.fileno()).st_size
+        log_file.seek(max(0, size - log_tail_bytes))
+        tail = log_file.read(log_tail_bytes).decode("utf-8", errors="replace").strip()
+        returncode = process.returncode
+    return BoundedProcessResult(
+        returncode=returncode,
+        log=tail,
+        timed_out=timed_out,
+        log_exceeded=log_exceeded,
+        elapsed_seconds=time.monotonic() - started,
+    )
 
 
 class NativeWorkerError(RuntimeError):
@@ -1576,7 +1650,8 @@ class NativeWorker:
 
     def _receive(self, deadline: float, stage: str) -> dict[str, Any]:
         stdout = self._process.stdout
-        assert stdout is not None
+        if stdout is None:
+            raise RuntimeError("Native worker stdout pipe is not open.")
         descriptor = stdout.fileno()
         while True:
             newline = self._buffer.find(b"\n")
@@ -1631,7 +1706,8 @@ class NativeWorker:
 
     def _send(self, request: Mapping[str, Any], stage: str) -> None:
         stdin = self._process.stdin
-        assert stdin is not None
+        if stdin is None:
+            raise RuntimeError("Native worker stdin pipe is not open.")
         line = canonical_json(request).encode("ascii") + b"\n"
         if len(line) > self.policy.maximum_message_bytes:
             raise ValueError("Worker request exceeds maximum_message_bytes.")
@@ -1826,8 +1902,8 @@ class NativeWorker:
 
 # External model tiers ---------------------------------------------------------------
 
-ExternalTransport: TypeAlias = Literal["copy", "dlpack"]
-ExternalDerivativeRoute: TypeAlias = Literal["external-adjoint", "none"]
+type ExternalTransport = Literal["copy", "dlpack"]
+type ExternalDerivativeRoute = Literal["external-adjoint", "none"]
 
 # Phydrax methods that need only function values. A provider without an adjoint
 # reports them; none is ever selected on the caller's behalf.
@@ -2362,6 +2438,7 @@ class ExternalAdjointAction(ABC):
 
 
 __all__ = [
+    "BoundedProcessResult",
     "ExternalAdjointAction",
     "ExternalDerivativeSupport",
     "ExternalExecutionPolicy",
@@ -2383,6 +2460,7 @@ __all__ = [
     "PinnedOutput",
     "PinnedRunResult",
     "pin_executable",
+    "run_bounded_process",
     "run_energyplus",
     "run_opendss",
     "run_pinned_command",

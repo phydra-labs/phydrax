@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import final
 
 import equinox as eqx
 import jax
@@ -39,6 +40,7 @@ class HighOrderGeometryMismatchError(ValueError):
     """Raised when high-order corner geometry disagrees with the CellMesh."""
 
 
+@final
 class HighOrderSurfacePolicy(StrictModule, NonTrainableState):
     """Geometry agreement and Jacobian requirements for high-order realization."""
 
@@ -69,6 +71,7 @@ class HighOrderSurfacePolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class HighOrderSurfaceReport(StrictModule, NonTrainableState):
     """Immutable binding, units, reference layout, and differentiation evidence."""
 
@@ -133,6 +136,7 @@ class HighOrderSurfaceReport(StrictModule, NonTrainableState):
         )
 
 
+@final
 class HighOrderSurfaceFrameEvidence(StrictModule, NonTrainableState):
     """Pointwise metric, oriented normal, and surface-Jacobian evidence."""
 
@@ -208,6 +212,7 @@ def _batched_differential(
     return values.reshape((*leading, 3, 2))
 
 
+@final
 class _PatchTriangleMap(AbstractBoundaryMap):
     patch: BSplineSurfacePatch
     cell_parameters: Array
@@ -245,6 +250,7 @@ class _PatchTriangleMap(AbstractBoundaryMap):
         )
 
 
+@final
 class _AtlasTriangleMap(AbstractBoundaryMap):
     atlas: BoundaryAtlas
     source_chart_indices: Array
@@ -290,6 +296,7 @@ class _AtlasTriangleMap(AbstractBoundaryMap):
         )
 
 
+@final
 class _IsoparametricTriangleMap(AbstractBoundaryMap):
     coordinate_nodes: Array
     coefficients: Array
@@ -349,6 +356,7 @@ class _IsoparametricTriangleMap(AbstractBoundaryMap):
 HighOrderMapping = _PatchTriangleMap | _AtlasTriangleMap | _IsoparametricTriangleMap
 
 
+@final
 class HighOrderSurfaceRealization(StrictModule, NonTrainableState):
     """High-order coordinates bound to an authoritative SurfaceModel."""
 

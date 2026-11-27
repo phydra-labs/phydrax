@@ -9,7 +9,7 @@
 // regular-triangulation adjacency. Selected requests clip selected sites and
 // their actual face neighbors as bounded support, without recursive expansion.
 // Each piece is the exact clip of T by the bisector halfspaces of its site
-// (clip3d.cpp); the bisector of i towards j is the exact negation of j towards i.
+// (clip3d.cpp); the bisector of i toward j is the exact negation of j toward i.
 // Only selected cells are published; support components identify remote faces.
 //
 // Vertex identity.  A vertex of a piece (s, T) lies on bisector faces, each
@@ -26,7 +26,7 @@
 // cell per connected component; constrained faces (boundary, interfaces,
 // internal sheets) always separate cells.  Fragments between one cell and one
 // neighbor (another cell, or one boundary facet) are merged into loops by
-// cancelling opposite edges when the union is a set of disjoint simple disks,
+// canceling opposite edges when the union is a set of disjoint simple disks,
 // and kept as separate faces otherwise.  Both sides of every interior face
 // must produce the same boundary edges.  Vertices left on exactly two edges
 // (collinear hanging vertices of merged fragments) are removed everywhere.
@@ -847,7 +847,7 @@ class Builder {
     }
   }
 
-  // Remaining directed boundary edges of a fragment group after cancelling
+  // Remaining directed boundary edges of a fragment group after canceling
   // every edge against its reverse, sorted.
   std::vector<Edge> boundary_edges(const std::vector<int32_t>& group) const {
     std::map<Edge, int32_t> count;
@@ -1310,7 +1310,7 @@ int32_t refuse_image_source(const phx_mc_restricted_power_cells_exact_request& i
 }
 
 // Degree-six coordinate polynomials require the same 2^-172 quantum and
-// absolute envelope as the authored sites, even for cancelling expansions.
+// absolute envelope as the authored sites, even for canceling expansions.
 int32_t validate_image_coordinate(const phx_mc_restricted_power_cells_exact_request& in,
                                   int64_t coordinate) {
   const int64_t first = in.image_coordinate_offsets[coordinate];

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from enum import IntEnum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, final, Protocol, runtime_checkable
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -23,6 +23,7 @@ class GeometryValidityDisposition(IntEnum):
     INCONCLUSIVE = 2
 
 
+@final
 class GeometryValidityEvidence(StrictModule):
     """JAX-safe evidence for state-dependent geometry validity."""
 

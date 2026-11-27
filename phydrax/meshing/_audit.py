@@ -10,7 +10,7 @@ from enum import StrEnum
 from fractions import Fraction
 from itertools import repeat
 from operator import is_
-from typing import Any, TYPE_CHECKING
+from typing import Any, final, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -113,6 +113,7 @@ def _disposition(
     return value
 
 
+@final
 class CellMeshAuditPolicy(StrictModule, NonTrainableState):
     """Dispositions and mathematical tolerances of the cell-mesh audit.
 
@@ -220,6 +221,7 @@ class CellMeshAuditPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class CellMeshManifoldScope(StrictModule, NonTrainableState):
     """Declared vertex scope of the manifold (star-connectivity) checks.
 
@@ -308,6 +310,7 @@ class CellMeshManifoldScope(StrictModule, NonTrainableState):
         )
 
 
+@final
 class CellMeshAuditReport(StrictModule, NonTrainableState):
     """Audit verdict with rejected issues, recorded findings, and evidence.
 

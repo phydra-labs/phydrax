@@ -5,19 +5,30 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import final
 
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
 
 from ..._strict import StrictModule
-from ...linalg import FactorizationPolicy, inverse, OperatorProperties
+from ...linalg import (
+    DenseLinearOperator,
+    FactorizationPolicy,
+    factorize,
+    LinearDerivativeSolvePolicy,
+    OperatorProperties,
+)
 from ...metrix import KahlerPotentialGeometry
 from ...typing import checked
 from ._hypersurface import ProjectiveHypersurface
-from ._hypersurface_patch import HypersurfacePatchGeometry
+from ._hypersurface_patch import (
+    _minimum_hermitian_eigenvalue,
+    HypersurfacePatchGeometry,
+)
 
 
+@final
 class HypersurfaceKahlerEvaluation(StrictModule):
     metric: Array
     inverse_metric: Array
@@ -56,6 +67,7 @@ class HypersurfaceKahlerEvaluation(StrictModule):
         self.pivot_index = int(pivot_index)
 
 
+@final
 class HypersurfaceKahlerGeometry(StrictModule):
     """Kähler-potential metric evaluated on fixed projective hypersurface patches."""
 
@@ -107,21 +119,26 @@ class HypersurfaceKahlerGeometry(StrictModule):
         )
         ambient_metric = local_geometry.metric()(patch.affine_coordinates)
         induced = patch.tangent_basis.T @ ambient_metric @ patch.tangent_basis
-        inverse_result = inverse(
-            induced,
-            FactorizationPolicy("cholesky"),
-            properties=OperatorProperties(
-                self_adjoint=True,
-                positive_definite=True,
-                evidence={
-                    "self_adjoint": "construction",
-                    "positive_definite": "asserted",
-                },
+        factorization = factorize(
+            DenseLinearOperator(
+                induced,
+                properties=OperatorProperties(
+                    self_adjoint=True,
+                    positive_definite=True,
+                    evidence={
+                        "self_adjoint": "construction",
+                        "positive_definite": "asserted",
+                    },
+                ),
+            ),
+            FactorizationPolicy(
+                "cholesky",
+                derivative_solve=LinearDerivativeSolvePolicy(route="primal-factors"),
             ),
         )
-        eigenvalues = jnp.linalg.eigvalsh(induced)
-        margin = jnp.min(eigenvalues)
-        log_determinant = 0.5 * jnp.linalg.slogdet(induced)[1]
+        inverse_result = factorization.materialize_inverse()
+        margin = _minimum_hermitian_eigenvalue(induced)
+        log_determinant = 0.5 * factorization.log_abs_determinant()
         target_log_volume = 2.0 * jnp.log(jnp.abs(patch.residue_coefficient))
         residual = log_determinant - target_log_volume - self.normalization
         valid = (

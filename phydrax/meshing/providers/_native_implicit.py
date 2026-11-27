@@ -19,7 +19,7 @@ from jax.typing import ArrayLike
 
 import phydrax.discretization._cell_mesh as cell_mesh_owner
 
-from ..._bvh import bvh_overlap_pair_blocks, prepare_bvh
+from ..._bvh import bvh_nearest_items, prepare_bvh
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._meshcore import (
     IntervalBoxProgram,
@@ -64,6 +64,10 @@ from ...geometry.implicit._adaptive_discovery import (
     AdaptiveImplicitBoundarySource,
 )
 from ...geometry.implicit._policy import _DEFAULT_RELATIVE_CELL_DIAMETER
+from ...geometry.implicit._source_charts import (
+    _AdaptiveImplicitBoundaryCarrier,
+    _AdaptiveImplicitProjectionResult,
+)
 from ...geometry.implicit._zero_set_programs import implicit_zero_set_programs
 from ...geometry.surface import SurfaceMetadata, SurfaceModel
 from ...typing import checked
@@ -92,6 +96,7 @@ from .._implicit_volume import (
     PreparedRestrictedImplicitVolume,
 )
 from .._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -1191,13 +1196,19 @@ class _NativeImplicitProjectionResult:
 
     @property
     def candidate_root_rows(self) -> np.ndarray:
-        return np.asarray(
-            getattr(self.adaptive_projection, "candidate_root_rows"), dtype=np.int64
-        )
+        if not isinstance(self.adaptive_projection, _AdaptiveImplicitProjectionResult):
+            raise TypeError(
+                "Adaptive projection evidence must be _AdaptiveImplicitProjectionResult."
+            )
+        return np.asarray(self.adaptive_projection.candidate_root_rows, dtype=np.int64)
 
     @property
     def reasons(self) -> tuple[str, ...]:
-        return tuple(getattr(self.adaptive_projection, "reasons"))
+        if not isinstance(self.adaptive_projection, _AdaptiveImplicitProjectionResult):
+            raise TypeError(
+                "Adaptive projection evidence must be _AdaptiveImplicitProjectionResult."
+            )
+        return tuple(self.adaptive_projection.reasons)
 
     def entity_ids(self, /) -> tuple[str, ...]:
         surface_key = source_entity_id(
@@ -1355,20 +1366,6 @@ class _NativeImplicitBoundaryQuery(StrictModule, NonTrainableState):
 
     def boundary_cover(self, maximum_radius: float, /) -> SourceBoundarySamples:
         return self.query.boundary_cover(maximum_radius)
-
-
-def _mesh_scope(
-    mesh: cell_mesh_owner.CellMesh, dimension: int, identifiers: np.ndarray, /
-) -> MeshingScope:
-    entity_set = mesh.entity_set(dimension)
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        entity_set.entity_set_id,
-        identifiers,
-    )
 
 
 def _mesh_connected(faces: np.ndarray, /) -> bool:
@@ -1676,18 +1673,30 @@ def _implicit_region_authority(
     discovery: AdaptiveImplicitSurface,
     /,
 ) -> tuple[str, tuple[str, ...], tuple[str, tuple[str, ...]]]:
-    domain_id = getattr(discovery, "domain_id", None)
-    region_ids = tuple(getattr(discovery, "region_ids", ()))
+    if not isinstance(discovery, AdaptiveImplicitSurface):
+        raise _failure(
+            MeshingFailureCategory.INVALID_SOURCE,
+            "Implicit volume meshing requires an immutable source-bound discovery domain with authored region identities.",
+            provider_code="native_implicit_domain",
+            stage="source_inspection",
+        )
+    region_ids = discovery.region_ids
     if (
-        not isinstance(domain_id, str)
-        or not domain_id
-        or not region_ids
+        not region_ids
         or len(set(region_ids)) != len(region_ids)
         or any(not isinstance(value, str) or not value for value in region_ids)
         or discovery.source_id != source.source_id
         or array_tree_fingerprint(discovery.geometry)
         != array_tree_fingerprint(source.geometry)
     ):
+        raise _failure(
+            MeshingFailureCategory.INVALID_SOURCE,
+            "Implicit volume meshing requires an immutable source-bound discovery domain with authored region identities.",
+            provider_code="native_implicit_domain",
+            stage="source_inspection",
+        )
+    domain_id = discovery.domain_id
+    if not domain_id:
         raise _failure(
             MeshingFailureCategory.INVALID_SOURCE,
             "Implicit volume meshing requires an immutable source-bound discovery domain with authored region identities.",
@@ -1701,7 +1710,7 @@ def _implicit_region_authority(
             provider_code="native_implicit_domain",
             stage="source_inspection",
         )
-    region_paths = tuple(getattr(discovery, "region_occurrence_paths", ((),)))
+    region_paths: tuple[tuple[str, ...], ...] = ((),)
     if len(region_paths) != len(region_ids):
         raise _failure(
             MeshingFailureCategory.INVALID_SOURCE,
@@ -2031,73 +2040,53 @@ def _nearest_scaffold_rows(
             if use_bvh and np.any(finite_points[pending])
             else None
         )
-        for start in range(0, len(pending), 32):
-            selected = pending[start : start + 32]
-            points = centroids[selected]
-            accelerated = finite_points[selected] & use_bvh & np.isfinite(best[selected])
-            local = np.full(len(selected), -1, dtype=np.int64)
-            if np.any(accelerated):
-                subset = np.flatnonzero(accelerated)
-                radius = reach[selected[subset], None]
-                low = np.nextafter(points[subset] - radius, -np.inf)
-                high = np.nextafter(points[subset] + radius, np.inf)
-                finite_box = np.all(np.isfinite(low) & np.isfinite(high), axis=1)
-                if np.any(~finite_box):
-                    selected_fallback = subset[~finite_box]
-                    local[selected_fallback] = exhaustive(
-                        points[selected_fallback], source
-                    )
-                if np.any(finite_box):
-                    if source_bvh is None:
-                        raise RuntimeError("Finite BVH candidates require a source BVH.")
-                    selected_bvh = subset[finite_box]
-                    query_bvh = prepare_bvh(
-                        low[finite_box], high[finite_box], dtype=np.float64
-                    )
-                    least = np.full(len(selected_bvh), np.inf, dtype=np.float64)
-                    nearest = np.full(
-                        len(selected_bvh), np.iinfo(np.int64).max, dtype=np.int64
-                    )
-                    for owners, columns in bvh_overlap_pair_blocks(
-                        query_bvh, source_bvh, include_touching=True, item_block=4096
-                    ):
-                        squared = np.sum(
-                            (points[selected_bvh[owners]] - source[columns]) ** 2,
-                            axis=1,
-                        )
-                        prior = least.copy()
-                        np.minimum.at(least, owners, squared)
-                        nearest[least < prior] = np.iinfo(np.int64).max
-                        equal = squared == least[owners]
-                        np.minimum.at(nearest, owners[equal], columns[equal])
-                    del query_bvh
-                    found_local = nearest != np.iinfo(np.int64).max
-                    local[selected_bvh[found_local]] = nearest[found_local]
-            if np.any(~accelerated):
-                local[~accelerated] = exhaustive(points[~accelerated], source)
-            found = local >= 0
-            if np.any(found):
-                found_rows = selected[found]
-                found_local = local[found]
-                squared = np.sum(
-                    (centroids[found_rows] - source[found_local]) ** 2, axis=1
+        local_all = np.full(len(pending), -1, dtype=np.int64)
+        accelerated_all = finite_points[pending] & use_bvh & np.isfinite(best[pending])
+        if np.any(accelerated_all):
+            if source_bvh is None:
+                raise RuntimeError("Finite BVH candidates require a source BVH.")
+            accel_positions = np.flatnonzero(accelerated_all)
+            for start in range(0, len(accel_positions), 4096):
+                chunk_pos = accel_positions[start : start + 4096]
+                chunk_points = centroids[pending[chunk_pos]]
+                nearest = np.asarray(
+                    bvh_nearest_items(source_bvh, chunk_points, k=1).items[:, 0],
+                    dtype=np.int64,
                 )
-                candidate_rows = source_start + found_local
-                replace = (
-                    (rows[found_rows] < 0)
-                    | (squared < best[found_rows])
-                    | (np.isnan(squared) & ~np.isnan(best[found_rows]))
-                    | (
-                        (
-                            (squared == best[found_rows])
-                            | (np.isnan(squared) & np.isnan(best[found_rows]))
-                        )
-                        & (candidate_rows < rows[found_rows])
+                found_bvh = nearest >= 0
+                if np.any(found_bvh):
+                    local_all[chunk_pos[found_bvh]] = nearest[found_bvh]
+                if np.any(~found_bvh):
+                    fallback_pos = chunk_pos[~found_bvh]
+                    local_all[fallback_pos] = exhaustive(
+                        centroids[pending[fallback_pos]], source
                     )
+        if np.any(~accelerated_all):
+            fallback_positions = np.flatnonzero(~accelerated_all)
+            for start in range(0, len(fallback_positions), 32):
+                chunk_pos = fallback_positions[start : start + 32]
+                local_all[chunk_pos] = exhaustive(centroids[pending[chunk_pos]], source)
+        found = local_all >= 0
+        if np.any(found):
+            found_rows = pending[found]
+            found_local = local_all[found]
+            squared = np.sum((centroids[found_rows] - source[found_local]) ** 2, axis=1)
+            candidate_rows = source_start + found_local
+            replace = (
+                (rows[found_rows] < 0)
+                | (squared < best[found_rows])
+                | (np.isnan(squared) & ~np.isnan(best[found_rows]))
+                | (
+                    (
+                        (squared == best[found_rows])
+                        | (np.isnan(squared) & np.isnan(best[found_rows]))
+                    )
+                    & (candidate_rows < rows[found_rows])
                 )
-                changed = found_rows[replace]
-                rows[changed] = candidate_rows[replace]
-                best[changed] = squared[replace]
+            )
+            changed = found_rows[replace]
+            rows[changed] = candidate_rows[replace]
+            best[changed] = squared[replace]
         del source_bvh
     return rows
 
@@ -2497,9 +2486,7 @@ def _implicit_plc_carrier(
         facet_occurrence_paths=tuple(() for _ in source_triangle_ids),
         segment_ids=(),
         segment_occurrence_paths=(),
-        region_occurrence_paths=tuple(
-            getattr(discovery, "region_occurrence_paths", ((),))
-        ),
+        region_occurrence_paths=tuple(() for _ in region_ids),
         boundary="fixed",
     )
     carrier = NativePlcSource(
@@ -2693,7 +2680,9 @@ def _implicit_layer_wall_chart_witness(
     adaptive_query = (
         source_query
         if isinstance(source_query, AdaptiveImplicitBoundarySource)
-        else getattr(source_query, "adaptive_source", None)
+        else source_query.adaptive_source
+        if isinstance(source_query, _AdaptiveImplicitBoundaryCarrier)
+        else None
     )
     if not isinstance(adaptive_query, AdaptiveImplicitBoundarySource):
         raise ValueError(

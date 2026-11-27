@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "cad_math.hpp"
+#include "cad_ssi_common.hpp"
 #include "elementary.hpp"
 #include "floating_point_mode.hpp"
 #include "parallel.hpp"
@@ -35,60 +37,6 @@ using remesh::subtract;
 constexpr double kPi = 2.0 * elementary::constants::kHalfPi.high;
 constexpr double kTwoPi = 4.0 * elementary::constants::kHalfPi.high;
 constexpr double kHalfPi = elementary::constants::kHalfPi.high;
-
-inline double clean_zero(double x) noexcept { return x == 0.0 ? 0.0 : x; }
-
-inline double dot3(const double a[3], const double b[3]) noexcept {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-inline void cross3(const double a[3], const double b[3], double out[3]) noexcept {
-  out[0] = a[1] * b[2] - a[2] * b[1];
-  out[1] = a[2] * b[0] - a[0] * b[2];
-  out[2] = a[0] * b[1] - a[1] * b[0];
-}
-
-inline double norm3(const double v[3]) noexcept { return std::sqrt(dot3(v, v)); }
-
-inline double dist3(const double a[3], const double b[3]) noexcept {
-  const double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
-  return std::sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-inline bool normalize3(const double v[3], double out[3]) noexcept {
-  const double len = norm3(v);
-  if (!(len > 0.0) || !std::isfinite(len)) return false;
-  out[0] = v[0] / len;
-  out[1] = v[1] / len;
-  out[2] = v[2] / len;
-  return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
-}
-
-inline void build_tangent_frame(const double normal[3], double ea[3], double eb[3]) noexcept {
-  const double ax = std::fabs(normal[0]);
-  const double ay = std::fabs(normal[1]);
-  const double az = std::fabs(normal[2]);
-  double ref[3] = {0.0, 0.0, 0.0};
-  if (ax <= ay && ax <= az) {
-    ref[0] = 1.0;
-  } else if (ay <= az) {
-    ref[1] = 1.0;
-  } else {
-    ref[2] = 1.0;
-  }
-  double proj[3];
-  const double d = dot3(ref, normal);
-  for (int c = 0; c < 3; ++c) proj[c] = ref[c] - d * normal[c];
-  normalize3(proj, ea);
-  cross3(normal, ea, eb);
-  normalize3(eb, eb);
-}
-
-inline IntervalVector jet_vec(const double* lo, const double* hi, int term) noexcept {
-  return {Interval{lo[3 * term + 0], hi[3 * term + 0]},
-          Interval{lo[3 * term + 1], hi[3 * term + 1]},
-          Interval{lo[3 * term + 2], hi[3 * term + 2]}};
-}
 
 inline double periodic_diff(double a, double b, double period) noexcept {
   double d = a - b;
@@ -231,100 +179,6 @@ void jacobi_eigen_4x4(const double mat[16], double evals[4], double evecs[16]) n
       evecs[4 * row + col] = v[row][src];
     }
   }
-}
-
-bool solve_surface_point_uv(const CadGeometry& geom, int32_t surf, const double target[3],
-                            const double uv_init[2], double uv_out[2], EvaluationWorkspace& ws) {
-  uv_out[0] = uv_init[0];
-  uv_out[1] = uv_init[1];
-  for (int iter = 0; iter < 16; ++iter) {
-    double jet[9];
-    if (!geom.jets(surf, uv_out, 1, jet, ws)) return false;
-    const double diff[3] = {target[0] - jet[0], target[1] - jet[1], target[2] - jet[2]};
-    const double *su = jet + 3, *sv = jet + 6;
-    const double a[4] = {dot3(su, su), dot3(su, sv), dot3(su, sv), dot3(sv, sv)};
-    const double b[2] = {dot3(diff, su), dot3(diff, sv)};
-    double duv[2];
-    if (!solve_dense_linear(2, a, b, duv)) return false;
-    uv_out[0] += duv[0];
-    uv_out[1] += duv[1];
-    if (!std::isfinite(uv_out[0]) || !std::isfinite(uv_out[1])) return false;
-    if (std::fabs(duv[0]) <= 1e-13 * std::max(1.0, std::fabs(uv_out[0])) &&
-        std::fabs(duv[1]) <= 1e-13 * std::max(1.0, std::fabs(uv_out[1]))) {
-      break;
-    }
-  }
-  double p[3];
-  if (!geom.jets(surf, uv_out, 0, p, ws)) return false;
-  return dist3(p, target) <= 1e-9 * std::max(1.0, norm3(target));
-}
-
-bool newton_polish_ssi_slice(const CadGeometry& geom, int32_t s1, int32_t s2, int32_t fixed_axis,
-                             double fixed_val, double q[4], EvaluationWorkspace& ws) {
-  int32_t free_axes[3];
-  for (int32_t k = 0, f = 0; k < 4; ++k) {
-    if (k != fixed_axis) free_axes[f++] = k;
-  }
-  q[fixed_axis] = fixed_val;
-  for (int iter = 0; iter < 14; ++iter) {
-    double j1[9], j2[9];
-    if (!geom.jets(s1, q, 1, j1, ws) || !geom.jets(s2, q + 2, 1, j2, ws)) return false;
-    double res[3], jac[9], dx[3];
-    for (int c = 0; c < 3; ++c) {
-      res[c] = j1[c] - j2[c];
-      for (int f = 0; f < 3; ++f) {
-        const int32_t k = free_axes[f];
-        jac[3 * c + f] = (k < 2) ? j1[3 * (1 + k) + c] : -j2[3 * (1 + k - 2) + c];
-      }
-    }
-    const double scale = std::max({1.0, norm3(j1), norm3(j2)});
-    const double r_norm = norm3(res);
-    if (!solve_dense_linear(3, jac, res, dx)) return r_norm <= 1e-10 * scale;
-    bool settled = true;
-    for (int f = 0; f < 3; ++f) {
-      const int32_t k = free_axes[f];
-      q[k] -= dx[f];
-      if (!std::isfinite(q[k])) return false;
-      if (std::fabs(dx[f]) >
-          32.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::fabs(q[k]))) {
-        settled = false;
-      }
-    }
-    if (settled && r_norm <= 1e-10 * scale) break;
-  }
-  double p1[3], p2[3];
-  if (!geom.jets(s1, q, 0, p1, ws) || !geom.jets(s2, q + 2, 0, p2, ws)) return false;
-  return dist3(p1, p2) <= 1e-10 * std::max({1.0, norm3(p1), norm3(p2)});
-}
-
-bool compute_ssi_tangent(const CadGeometry& geom, int32_t s1, int32_t s2, const double q[4],
-                         int32_t tangent_sign, EvaluationWorkspace& ws, double point_out[3],
-                         double t3_out[3], double dq_out[4]) {
-  double j1[9], j2[9];
-  if (!geom.jets(s1, q, 1, j1, ws) || !geom.jets(s2, q + 2, 1, j2, ws)) return false;
-  for (int c = 0; c < 3; ++c) point_out[c] = 0.5 * (j1[c] + j2[c]);
-  double m1[3], m2[3], n1[3], n2[3], tc[3];
-  cross3(j1 + 3, j1 + 6, m1);
-  cross3(j2 + 3, j2 + 6, m2);
-  if (!normalize3(m1, n1) || !normalize3(m2, n2)) return false;
-  cross3(n1, n2, tc);
-  const double tc_len = norm3(tc);
-  if (!(tc_len > 1e-13) || !std::isfinite(tc_len)) return false;
-  const double sgn = tangent_sign >= 0 ? 1.0 : -1.0;
-  for (int c = 0; c < 3; ++c) t3_out[c] = sgn * tc[c] / tc_len;
-  const auto project_uv = [&](const double* jet, double uv[2]) -> bool {
-    const double *su = jet + 3, *sv = jet + 6;
-    const double a[4] = {dot3(su, su), dot3(su, sv), dot3(su, sv), dot3(sv, sv)};
-    const double b[2] = {dot3(t3_out, su), dot3(t3_out, sv)};
-    return solve_dense_linear(2, a, b, uv);
-  };
-  double uv1[2], uv2[2];
-  if (!project_uv(j1, uv1) || !project_uv(j2, uv2)) return false;
-  dq_out[0] = uv1[0];
-  dq_out[1] = uv1[1];
-  dq_out[2] = uv2[0];
-  dq_out[3] = uv2[1];
-  return true;
 }
 
 // ============================================================================
@@ -1600,6 +1454,8 @@ struct EphemeralIsoModel {
   std::vector<double> coeff_hi;
   std::vector<int64_t> loop_use_offsets{0};
   std::vector<int64_t> region_surface_offsets{0};
+  int32_t mapped_s1 = -1;
+  int32_t mapped_s2 = -1;
   int32_t iso_nodes[8]{-1, -1, -1, -1, -1, -1, -1, -1};
   CadGeometry geom;
   bool valid = false;
@@ -1609,16 +1465,96 @@ struct EphemeralIsoModel {
              const double* chi, int64_t ccount) {
     const phx_mc_cad_model& m = src.model();
     const int64_t n = m.node_count;
-    const int64_t n_ints = m.node_integer_offsets[n];
     const int64_t n_reals = m.node_real_offsets[n];
-    if (ccount < n_reals) return false;
-    kinds.assign(m.node_kinds, m.node_kinds + n);
-    int_offsets.assign(m.node_integer_offsets, m.node_integer_offsets + n + 1);
-    ints.assign(m.node_integers, m.node_integers + n_ints);
-    real_offsets.assign(m.node_real_offsets, m.node_real_offsets + n + 1);
-    reals.assign(m.node_reals, m.node_reals + n_reals);
-    coeff_lo.assign(clo, clo + n_reals);
-    coeff_hi.assign(chi, chi + n_reals);
+    if (ccount < n_reals || s1 < 0 || s1 >= n || s2 < 0 || s2 >= n) return false;
+
+    auto node_child_count = [](int32_t kind) noexcept -> int {
+      switch (kind) {
+        case PHX_MC_CAD_NODE_AFFINE:
+        case PHX_MC_CAD_NODE_REPARAMETERIZED:
+        case PHX_MC_CAD_NODE_OFFSET_SURFACE:
+        case PHX_MC_CAD_NODE_OFFSET_CURVE:
+        case PHX_MC_CAD_NODE_EXTRUSION:
+        case PHX_MC_CAD_NODE_REVOLUTION:
+        case PHX_MC_CAD_NODE_ISOPARAMETRIC:
+          return 1;
+        case PHX_MC_CAD_NODE_RULED:
+        case PHX_MC_CAD_NODE_SURFACE_MAPPED:
+        case PHX_MC_CAD_NODE_INTERSECTION:
+          return 2;
+        default:
+          return 0;
+      }
+    };
+
+    // Extract only the ancestor subgraph reachable from (s1, s2), keeping ascending node IDs so
+    // topological ordering (child < parent) is preserved without copying unrelated solid nodes.
+    std::vector<int32_t> kept;
+    std::vector<int32_t> work;
+    kept.reserve(8);
+    work.reserve(8);
+    auto mark = [&](int32_t id) -> bool {
+      if (id < 0 || id >= n) return false;
+      const auto it = std::lower_bound(kept.begin(), kept.end(), id);
+      if (it == kept.end() || *it != id) {
+        kept.insert(it, id);
+        work.push_back(id);
+      }
+      return true;
+    };
+    if (!mark(s1) || !mark(s2)) return false;
+    while (!work.empty()) {
+      const int32_t cur = work.back();
+      work.pop_back();
+      const int cc = node_child_count(m.node_kinds[cur]);
+      const int64_t ib = m.node_integer_offsets[cur];
+      const int64_t ie = m.node_integer_offsets[cur + 1];
+      if (ie - ib < cc) return false;
+      for (int j = 0; j < cc; ++j) {
+        if (!mark(static_cast<int32_t>(m.node_integers[ib + j]))) return false;
+      }
+    }
+
+    auto remap_node = [&](int32_t old_id) -> int32_t {
+      const auto it = std::lower_bound(kept.begin(), kept.end(), old_id);
+      return static_cast<int32_t>(it - kept.begin());
+    };
+
+    kinds.clear();
+    int_offsets.clear();
+    ints.clear();
+    real_offsets.clear();
+    reals.clear();
+    coeff_lo.clear();
+    coeff_hi.clear();
+    kinds.reserve(kept.size() + 8);
+    int_offsets.reserve(kept.size() + 9);
+    real_offsets.reserve(kept.size() + 9);
+    int_offsets.push_back(0);
+    real_offsets.push_back(0);
+
+    for (const int32_t old_id : kept) {
+      const int32_t kind = m.node_kinds[old_id];
+      const int cc = node_child_count(kind);
+      const int64_t ib = m.node_integer_offsets[old_id];
+      const int64_t ie = m.node_integer_offsets[old_id + 1];
+      const int64_t rb = m.node_real_offsets[old_id];
+      const int64_t re = m.node_real_offsets[old_id + 1];
+      kinds.push_back(kind);
+      for (int64_t k = ib; k < ie; ++k) {
+        const int64_t val = m.node_integers[k];
+        ints.push_back((k - ib) < cc ? static_cast<int64_t>(remap_node(static_cast<int32_t>(val)))
+                                     : val);
+      }
+      int_offsets.push_back(static_cast<int64_t>(ints.size()));
+      reals.insert(reals.end(), m.node_reals + rb, m.node_reals + re);
+      coeff_lo.insert(coeff_lo.end(), clo + rb, clo + re);
+      coeff_hi.insert(coeff_hi.end(), chi + rb, chi + re);
+      real_offsets.push_back(static_cast<int64_t>(reals.size()));
+    }
+
+    mapped_s1 = remap_node(s1);
+    mapped_s2 = remap_node(s2);
 
     auto add_iso = [&](int32_t surf, int64_t fixed_axis, double fixed_val) -> int32_t {
       const auto id = static_cast<int32_t>(kinds.size());
@@ -1633,14 +1569,14 @@ struct EphemeralIsoModel {
       return id;
     };
 
-    iso_nodes[0] = add_iso(s1, 0, b1_lo[0]);
-    iso_nodes[1] = add_iso(s1, 0, b1_hi[0]);
-    iso_nodes[2] = add_iso(s1, 1, b1_lo[1]);
-    iso_nodes[3] = add_iso(s1, 1, b1_hi[1]);
-    iso_nodes[4] = add_iso(s2, 0, b2_lo[0]);
-    iso_nodes[5] = add_iso(s2, 0, b2_hi[0]);
-    iso_nodes[6] = add_iso(s2, 1, b2_lo[1]);
-    iso_nodes[7] = add_iso(s2, 1, b2_hi[1]);
+    iso_nodes[0] = add_iso(mapped_s1, 0, b1_lo[0]);
+    iso_nodes[1] = add_iso(mapped_s1, 0, b1_hi[0]);
+    iso_nodes[2] = add_iso(mapped_s1, 1, b1_lo[1]);
+    iso_nodes[3] = add_iso(mapped_s1, 1, b1_hi[1]);
+    iso_nodes[4] = add_iso(mapped_s2, 0, b2_lo[0]);
+    iso_nodes[5] = add_iso(mapped_s2, 0, b2_hi[0]);
+    iso_nodes[6] = add_iso(mapped_s2, 1, b2_lo[1]);
+    iso_nodes[7] = add_iso(mapped_s2, 1, b2_hi[1]);
 
     phx_mc_cad_model view{};
     view.node_count = static_cast<int64_t>(kinds.size());
@@ -1698,14 +1634,14 @@ void seed_boundary_intersections(const CadGeometry& geom, int32_t s1, const doub
     double uv_hi[2];
   };
   const EdgeSpec specs[8] = {
-      {0, 0, false, b1_lo[0], b1_lo[1], b1_hi[1], s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
-      {1, 0, true,  b1_hi[0], b1_lo[1], b1_hi[1], s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
-      {2, 1, false, b1_lo[1], b1_lo[0], b1_hi[0], s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
-      {3, 1, true,  b1_hi[1], b1_lo[0], b1_hi[0], s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
-      {4, 2, false, b2_lo[0], b2_lo[1], b2_hi[1], s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
-      {5, 2, true,  b2_hi[0], b2_lo[1], b2_hi[1], s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
-      {6, 3, false, b2_lo[1], b2_lo[0], b2_hi[0], s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
-      {7, 3, true,  b2_hi[1], b2_lo[0], b2_hi[0], s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
+      {0, 0, false, b1_lo[0], b1_lo[1], b1_hi[1], iso.mapped_s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
+      {1, 0, true,  b1_hi[0], b1_lo[1], b1_hi[1], iso.mapped_s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
+      {2, 1, false, b1_lo[1], b1_lo[0], b1_hi[0], iso.mapped_s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
+      {3, 1, true,  b1_hi[1], b1_lo[0], b1_hi[0], iso.mapped_s2, {b2_lo[0], b2_lo[1]}, {b2_hi[0], b2_hi[1]}},
+      {4, 2, false, b2_lo[0], b2_lo[1], b2_hi[1], iso.mapped_s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
+      {5, 2, true,  b2_hi[0], b2_lo[1], b2_hi[1], iso.mapped_s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
+      {6, 3, false, b2_lo[1], b2_lo[0], b2_hi[0], iso.mapped_s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
+      {7, 3, true,  b2_hi[1], b2_lo[0], b2_hi[0], iso.mapped_s1, {b1_lo[0], b1_lo[1]}, {b1_hi[0], b1_hi[1]}},
   };
 
   for (const EdgeSpec& sp : specs) {
@@ -1785,9 +1721,9 @@ bool eval_critical_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2,
       !eval_interval_jets_tight(geom, s2, lo + 2, hi + 2, order, lo2, hi2, ws)) {
     return false;
   }
-  const IntervalVector s1p = jet_vec(lo1, hi1, 0), s2p = jet_vec(lo2, hi2, 0);
-  const IntervalVector s1u = jet_vec(lo1, hi1, 1), s1v = jet_vec(lo1, hi1, 2);
-  const IntervalVector s2u = jet_vec(lo2, hi2, 1), s2v = jet_vec(lo2, hi2, 2);
+  const IntervalVector s1p = jet_iv(lo1, hi1, 0), s2p = jet_iv(lo2, hi2, 0);
+  const IntervalVector s1u = jet_iv(lo1, hi1, 1), s1v = jet_iv(lo1, hi1, 2);
+  const IntervalVector s2u = jet_iv(lo2, hi2, 1), s2v = jet_iv(lo2, hi2, 2);
   const IntervalVector m1 = cross(s1u, s1v), m2 = cross(s2u, s2v);
   const IntervalVector mc = cross(m1, m2);
   const IntervalVector dir_iv = {point(dir[0]), point(dir[1]), point(dir[2])};
@@ -1806,14 +1742,14 @@ bool eval_critical_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2,
   const auto add_vec = [](const IntervalVector& u, const IntervalVector& v) -> IntervalVector {
     return {add(u[0], v[0]), add(u[1], v[1]), add(u[2], v[2])};
   };
-  const IntervalVector dm1u = add_vec(cross(jet_vec(lo1, hi1, 3), s1v),
-                                      cross(s1u, jet_vec(lo1, hi1, 4)));
-  const IntervalVector dm1v = add_vec(cross(jet_vec(lo1, hi1, 4), s1v),
-                                      cross(s1u, jet_vec(lo1, hi1, 5)));
-  const IntervalVector dm2u = add_vec(cross(jet_vec(lo2, hi2, 3), s2v),
-                                      cross(s2u, jet_vec(lo2, hi2, 4)));
-  const IntervalVector dm2v = add_vec(cross(jet_vec(lo2, hi2, 4), s2v),
-                                      cross(s2u, jet_vec(lo2, hi2, 5)));
+  const IntervalVector dm1u = add_vec(cross(jet_iv(lo1, hi1, 3), s1v),
+                                      cross(s1u, jet_iv(lo1, hi1, 4)));
+  const IntervalVector dm1v = add_vec(cross(jet_iv(lo1, hi1, 4), s1v),
+                                      cross(s1u, jet_iv(lo1, hi1, 5)));
+  const IntervalVector dm2u = add_vec(cross(jet_iv(lo2, hi2, 3), s2v),
+                                      cross(s2u, jet_iv(lo2, hi2, 4)));
+  const IntervalVector dm2v = add_vec(cross(jet_iv(lo2, hi2, 4), s2v),
+                                      cross(s2u, jet_iv(lo2, hi2, 5)));
   const IntervalVector dmc[4] = {cross(dm1u, m2), cross(dm1v, m2), cross(m1, dm2u),
                                  cross(m1, dm2v)};
   for (int k = 0; k < 4; ++k) j_out[12 + k] = dot(dmc[k], dir_iv);
@@ -1883,7 +1819,7 @@ void isolate_critical_points_in_box(const CadGeometry& geom, int32_t s1, int32_t
                                     IntervalEvaluationWorkspace& iv_ws, EvaluationWorkspace& pt_ws,
                                     std::vector<SsiSeed>& seeds,
                                     std::vector<SsiBoxPair>* unresolved_out = nullptr) {
-  // Fast order-1 exclusion filter: if 0 not in S1-S2 or 0 not in (M1 x M2).dir, prune!
+  // Fast order-1 exclusion filter: if 0 is not in S1-S2 or (M1 x M2).dir, prune.
   Interval f_init[4];
   if (!eval_critical_4d_interval(geom, s1, s2, dir, box.lo, box.hi, false, f_init, nullptr,
                                  iv_ws)) {
@@ -2213,9 +2149,9 @@ bool certify_parabolic_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s
         !eval_interval_jets_tight(geom, s2, qlo + 2, qhi + 2, order, lo2, hi2, iv_ws)) {
       return false;
     }
-    const IntervalVector s1p = jet_vec(lo1, hi1, 0), s2p = jet_vec(lo2, hi2, 0);
-    const IntervalVector s1u = jet_vec(lo1, hi1, 1), s1v = jet_vec(lo1, hi1, 2);
-    const IntervalVector s2u = jet_vec(lo2, hi2, 1), s2v = jet_vec(lo2, hi2, 2);
+    const IntervalVector s1p = jet_iv(lo1, hi1, 0), s2p = jet_iv(lo2, hi2, 0);
+    const IntervalVector s1u = jet_iv(lo1, hi1, 1), s1v = jet_iv(lo1, hi1, 2);
+    const IntervalVector s2u = jet_iv(lo2, hi2, 1), s2v = jet_iv(lo2, hi2, 2);
     const IntervalVector m1 = cross(s1u, s1v), m2 = cross(s2u, s2v), mc = cross(m1, m2);
     IntervalVector diff;
     for (int c = 0; c < 3; ++c) diff[c] = subtract(s1p[c], s2p[c]);
@@ -2231,14 +2167,14 @@ bool certify_parabolic_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s
     const auto add_vec = [](const IntervalVector& u, const IntervalVector& v) -> IntervalVector {
       return {add(u[0], v[0]), add(u[1], v[1]), add(u[2], v[2])};
     };
-    const IntervalVector dm1u = add_vec(cross(jet_vec(lo1, hi1, 3), s1v),
-                                        cross(s1u, jet_vec(lo1, hi1, 4)));
-    const IntervalVector dm1v = add_vec(cross(jet_vec(lo1, hi1, 4), s1v),
-                                        cross(s1u, jet_vec(lo1, hi1, 5)));
-    const IntervalVector dm2u = add_vec(cross(jet_vec(lo2, hi2, 3), s2v),
-                                        cross(s2u, jet_vec(lo2, hi2, 4)));
-    const IntervalVector dm2v = add_vec(cross(jet_vec(lo2, hi2, 4), s2v),
-                                        cross(s2u, jet_vec(lo2, hi2, 5)));
+    const IntervalVector dm1u = add_vec(cross(jet_iv(lo1, hi1, 3), s1v),
+                                        cross(s1u, jet_iv(lo1, hi1, 4)));
+    const IntervalVector dm1v = add_vec(cross(jet_iv(lo1, hi1, 4), s1v),
+                                        cross(s1u, jet_iv(lo1, hi1, 5)));
+    const IntervalVector dm2u = add_vec(cross(jet_iv(lo2, hi2, 3), s2v),
+                                        cross(s2u, jet_iv(lo2, hi2, 4)));
+    const IntervalVector dm2v = add_vec(cross(jet_iv(lo2, hi2, 4), s2v),
+                                        cross(s2u, jet_iv(lo2, hi2, 5)));
     const IntervalVector dmc[4] = {cross(dm1u, m2), cross(dm1v, m2), cross(m1, dm2u),
                                    cross(m1, dm2v)};
     for (int f = 0; f < 3; ++f) {
@@ -2282,8 +2218,8 @@ bool certify_parabolic_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s
           !eval_interval_jets_tight(geom, s2, tube_lo + 2, tube_hi + 2, 1, lo2, hi2, iv_ws)) {
         continue;
       }
-      const IntervalVector m1 = cross(jet_vec(lo1, hi1, 1), jet_vec(lo1, hi1, 2));
-      const IntervalVector m2 = cross(jet_vec(lo2, hi2, 1), jet_vec(lo2, hi2, 2));
+      const IntervalVector m1 = cross(jet_iv(lo1, hi1, 1), jet_iv(lo1, hi1, 2));
+      const IntervalVector m2 = cross(jet_iv(lo2, hi2, 1), jet_iv(lo2, hi2, 2));
       if (!(remesh::norm_lower(m1) > 0.0) || !(remesh::norm_lower(m2) > 0.0) ||
           !(remesh::mignitude(dot(m1, m2)) > 0.0)) {
         continue;
@@ -2853,7 +2789,7 @@ TracedHalf trace_regular_half(const CadGeometry& geom, int32_t s1, const double 
     }
   }
 
-  // March stopped early (likely approaching a singularity!). Refine approach with smaller steps.
+  // March stopped early (likely approaching a singularity). Refine approach with smaller steps.
   double q_tail[4];
   for (int k = 0; k < 4; ++k) q_tail[k] = res.branch.charts.back().end[k];
   for (double sub_h = step_size * 0.25; sub_h >= 1e-4 * step_size; sub_h *= 0.25) {
@@ -2885,7 +2821,7 @@ TracedHalf trace_regular_half(const CadGeometry& geom, int32_t s1, const double 
     }
   }
 
-  // Check if tail terminated at a known singularity (or discover & deflate a new singularity!).
+  // Check if tail terminated at a known singularity (or discover and deflate a new singularity).
   int32_t end_s = find_matching_singularity(geom, s1, q_tail, per, sings,
                                             std::max(1e-2, 2.0 * step_size), pt_ws);
   if (end_s == start_sing_idx && arc_len <= 4.0 * step_size) end_s = -1;
@@ -3159,8 +3095,8 @@ bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t 
     if (!has_ord2 && !eval_interval_jets_tight(geom, surf, bl, bh, 1, sb_lo, sb_hi, iv_ws)) {
       return false;
     }
-    const IntervalVector su_b = jet_vec(sb_lo, sb_hi, 1);
-    const IntervalVector sv_b = jet_vec(sb_lo, sb_hi, 2);
+    const IntervalVector su_b = jet_iv(sb_lo, sb_hi, 1);
+    const IntervalVector sv_b = jet_iv(sb_lo, sb_hi, 2);
     n_surf_b = cross(su_b, sv_b);
     for (int c = 0; c < 3; ++c) {
       t_surf_b[c] = add(multiply(su_b[c], uv_b[1][0]), multiply(sv_b[c], uv_b[1][1]));
@@ -3169,9 +3105,9 @@ bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t 
     const Interval half_h2{0.0, geometry::next_up(0.5 * h * h)};
     IntervalVector err, dt_vec;
     if (has_ord2) {
-      const IntervalVector suu = jet_vec(sb_lo, sb_hi, 3);
-      const IntervalVector suv = jet_vec(sb_lo, sb_hi, 4);
-      const IntervalVector svv = jet_vec(sb_lo, sb_hi, 5);
+      const IntervalVector suu = jet_iv(sb_lo, sb_hi, 3);
+      const IntervalVector suv = jet_iv(sb_lo, sb_hi, 4);
+      const IntervalVector svv = jet_iv(sb_lo, sb_hi, 5);
       const Interval du_sq = interval_sq(uv_b[1][0]);
       const Interval dv_sq = interval_sq(uv_b[1][1]);
       const Interval du_dv = multiply(point(2.0), multiply(uv_b[1][0], uv_b[1][1]));
@@ -3216,7 +3152,7 @@ bool verify_fitted_spline_interval(const CadGeometry& geom, int32_t s1, int32_t 
     if (!(t1 > t0)) continue;
 
     // On a single cubic span, C'''(t) is constant: compute outward-rounded C''' = (C''(t1) - C''(t0))/(t1 - t0)
-    // so Taylor expansion around sub-interval midpoints has zero 1/dt^2 Cox-de Boor blowup!
+    // so Taylor expansion around sub-interval midpoints avoids 1/dt^2 Cox-de Boor blowup.
     Interval e0_c3[3][3], e0_uv1[3][2], e0_uv2[3][2];
     Interval e1_c3[3][3], e1_uv1[3][2], e1_uv2[3][2];
     if (!eval_spline_point_iv(span, t0, e0_c3, e0_uv1, e0_uv2) ||
@@ -3584,7 +3520,7 @@ bool certify_coincident_surfaces(const CadGeometry& geom, int32_t s1, const doub
       return check_closed_carrier_coincidence(geom, s1, f1, b1_lo, b1_hi, per1, s2, f2, b2_lo,
                                               b2_hi, per2, iv_ws, out);
     }
-    // Distinct closed-form quadric/torus families (e.g. plane vs sphere) cannot be 2D coincident!
+    // Distinct closed-form quadric/torus families (e.g. plane vs sphere) cannot be 2D coincident.
     return false;
   }
 
@@ -3968,7 +3904,7 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
         }
       }
     }
-    // Seed regular interior midpoints between consecutive v_events (and cyclic wrap) where P4 > 0!
+    // Seed regular interior midpoints between consecutive v_events (and cyclic wrap) where P4 > 0.
     v_events.push_back(-kPi);
     v_events.push_back(kPi);
     std::sort(v_events.begin(), v_events.end());
@@ -4049,7 +3985,7 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
   }
 
   // Torus x {Cylinder, Cone, Torus}: exact degree-4 Sturm reductions on meridian circles,
-  // latitude circles, and (for cylinder/cone) straight rulings!
+  // latitude circles, and (for cylinder/cone) straight rulings.
   auto seed_torus_meridian = [&](double u_slice) {
     const double cu = std::cos(u_slice), su = std::sin(u_slice);
     double radial[3], m_center[3];
@@ -4115,7 +4051,7 @@ void torus_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b1_
     seed_torus_latitude(b1_lo[1] + frac * (b1_hi[1] - b1_lo[1]));
   }
 
-  // For Cylinder or Cone: also intersect straight rulings of s2 with torus via exact degree-4 Sturm!
+  // For Cylinder or Cone: also intersect straight rulings of s2 with torus via exact degree-4 Sturm.
   if (f2.kind == ClosedForm::kCylinder || f2.kind == ClosedForm::kCone) {
     for (int i = 0; i <= 12; ++i) {
       const double u2 = b2_lo[0] + (static_cast<double>(i) / 12.0) * (b2_hi[0] - b2_lo[0]);
@@ -4248,7 +4184,7 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
       const double R = f1.s0;
       const double nxy = std::hypot(nx, ny);
       if (std::fabs(nz) <= 1e-11 * std::max(1.0, nxy)) {
-        // Plane parallel to cylinder axis -> 0, 1 (parabolic tangent line), or 2 generator lines!
+        // Plane parallel to cylinder axis -> 0, 1 (parabolic tangent line), or 2 generator lines.
         if (!(nxy * std::fabs(R) > 0.0)) return;
         const double ratio = d / (nxy * R);
         if (std::fabs(ratio) > 1.0 + 1e-8) return;
@@ -4268,7 +4204,7 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
         }
         return;
       }
-      // Oblique plane: v(u) = (d - R*(nx cos u + ny sin u)) / nz -> exact ellipse!
+      // Oblique plane: v(u) = (d - R*(nx cos u + ny sin u)) / nz -> exact ellipse.
       for (int i = 0; i < 8; ++i) {
         const double u = b1_lo[0] + (static_cast<double>(i) + 0.5) / 8.0 * (b1_hi[0] - b1_lo[0]);
         const double v = (d - R * (nx * std::cos(u) + ny * std::sin(u))) / nz;
@@ -4319,7 +4255,7 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
     return;
   }
 
-  // 3. Sphere x Sphere: radical plane -> exact circle or elliptic tangent point!
+  // 3. Sphere x Sphere: radical plane -> exact circle or elliptic tangent point.
   if (f1.kind == ClosedForm::kSphere && f2.kind == ClosedForm::kSphere && f1.orthonormal &&
       f2.orthonormal) {
     const double diff[3] = {f2.origin[0] - f1.origin[0], f2.origin[1] - f1.origin[1],
@@ -4353,8 +4289,8 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
   }
 
   // 4. General Quadric x Quadric:
-  //    (a) Exact pencil discriminant det(lambda Q1 - Q2) via Sturm isolation -> isolates ALL
-  //        singular cone apices & rank-2 pair-of-planes X-crossing lines!
+  //    (a) Exact pencil discriminant det(lambda Q1 - Q2) via Sturm isolation -> isolates all
+  //        singular cone apices and rank-2 pair-of-planes X-crossing lines.
   double q1[16], q2[16];
   if (!build_quadric_matrix(f1, q1) || !build_quadric_matrix(f2, q2)) return;
 
@@ -4390,7 +4326,7 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
         }
       }
     } else if (null_cols.size() >= 2) {
-      // Rank-2 pair-of-planes member: nullspace spans the intersection line of the two planes!
+      // Rank-2 pair-of-planes member: nullspace spans the intersection line of the two planes.
       const int c0 = null_cols[0], c1 = null_cols[1];
       double v0[4] = {evecs[0 + c0], evecs[4 + c0], evecs[8 + c0], evecs[12 + c0]};
       double v1[4] = {evecs[0 + c1], evecs[4 + c1], evecs[8 + c1], evecs[12 + c1]};
@@ -4415,8 +4351,8 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
   }
 
   //    (b) Exact ruling discriminant Sturm reduction for ruled quadrics (Cylinder/Cone vs Any):
-  //        For Cylinder: delta(u) = B(u)^2 - A * C(u) is exact degree-4 in t = tan(u/2)!
-  //        For Cone: delta(u) = B(u)^2 - A(u) * C(u) is exact degree-8 in t = tan(u/2)!
+  //        For Cylinder: delta(u) = B(u)^2 - A * C(u) is exact degree-4 in t = tan(u/2).
+  //        For Cone: delta(u) = B(u)^2 - A(u) * C(u) is exact degree-8 in t = tan(u/2).
   auto seed_ruled_against = [&](const ClosedFrame& fr, const double br_lo[2],
                                 const double br_hi[2], const double pr[2],
                                 const ClosedFrame& fo, const double bo_lo[2], const double bo_hi[2],
@@ -4472,7 +4408,7 @@ void quadric_algebraic_seeds(const CadGeometry& geom, int32_t s1, const double b
       const Poly C_t = poly_quad_form(1.0, r0, r0, 0.0, 1.0, r0, r0, 0.0);
       disc_poly = poly_sub(poly_mul(B_t, B_t), poly_mul({A_const}, C_t));
     } else {
-      // Cone: A(t), B(t), C(t) each multiplied by (1+t^2)^2 -> disc = B^2 - A*C has degree <= 8!
+      // Cone: A(t), B(t), C(t) each multiplied by (1+t^2)^2 -> disc = B^2 - A*C has degree <= 8.
       const Poly A_t = poly_quad_form(0.0, sl, sl, 1.0, 0.0, sl, sl, 1.0);
       const Poly B_t = poly_quad_form(0.0, sl, sl, 1.0, 1.0, r0, r0, 0.0);
       const Poly C_t = poly_quad_form(1.0, r0, r0, 0.0, 1.0, r0, r0, 0.0);
@@ -4641,7 +4577,7 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
   }
   if (samples.size() < 4) return false;
 
-  // Adaptive C2 cubic B-spline fitting + whole-domain interval verification loop!
+  // Adaptive C2 cubic B-spline fitting and whole-domain interval verification loop.
   SsiFittedSpline best_fit;
   for (int round = 0; round < 12; ++round) {
     std::vector<SplineNode7> nodes(samples.size());
@@ -4776,113 +4712,352 @@ bool fit_ssi_branch_spline(const CadGeometry& geom, int32_t s1, int32_t s2,
   return out.certified;
 }
 
-int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_lo[2],
-                           const double b1_hi[2], const double p1[2], int32_t s2,
-                           const double b2_lo[2], const double b2_hi[2], const double p2[2],
-                           const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
-                           const SsiOptions& opts, SsiResult& out) {
-  out = SsiResult{};
-  const GradualNearestScope mode;
-  if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+namespace {
 
-  // Validate inputs.
-  if (s1 < 0 || s1 >= geom.model().node_count || s2 < 0 || s2 >= geom.model().node_count ||
-      geom.node(s1).inputs != 2 || geom.node(s1).outputs != 3 || geom.node(s2).inputs != 2 ||
-      geom.node(s2).outputs != 3 || b1_lo == nullptr || b1_hi == nullptr || b2_lo == nullptr ||
-      b2_hi == nullptr || coeff_count < 0 ||
-      (coeff_count > 0 && (coeff_lo == nullptr || coeff_hi == nullptr)) ||
-      !(opts.step_size > 0.0) || !std::isfinite(opts.step_size) || opts.max_steps <= 0 ||
-      opts.max_depth < 0 || opts.max_boxes <= 0) {
-    return PHX_MC_INVALID_ARGUMENT;
+// Periodic-aware two-level 4D AABB index over traced SSI branch charts (branch + 16-chart blocks).
+struct ChartSpatialIndex4D {
+  static constexpr std::size_t kBlockSize = 16;
+
+  struct BlockBox {
+    double lo[4]{};
+    double hi[4]{};
+    uint8_t full[4]{};
+    std::size_t start = 0;
+    std::size_t end = 0;
+  };
+
+  struct BranchBox {
+    double lo[4]{};
+    double hi[4]{};
+    uint8_t full[4]{};
+    bool is_parabolic = false;
+    std::size_t branch_idx = 0;
+    std::size_t blk_start = 0;
+    std::size_t blk_end = 0;
+  };
+
+  double per[4]{};
+  std::vector<BranchBox> branch_boxes;
+  std::vector<BlockBox> block_boxes;
+
+  explicit ChartSpatialIndex4D(const double p[4]) noexcept {
+    for (int k = 0; k < 4; ++k) per[k] = p[k];
   }
-  const double per1[2] = {p1 != nullptr ? p1[0] : 0.0, p1 != nullptr ? p1[1] : 0.0};
-  const double per2[2] = {p2 != nullptr ? p2[0] : 0.0, p2 != nullptr ? p2[1] : 0.0};
-  const double orig_blo[4] = {b1_lo[0], b1_lo[1], b2_lo[0], b2_lo[1]};
-  const double orig_bhi[4] = {b1_hi[0], b1_hi[1], b2_hi[0], b2_hi[1]};
-  const double per[4] = {per1[0], per1[1], per2[0], per2[1]};
+
+  void append_branch(std::size_t branch_idx, const SsiBranchResult& br, bool is_parabolic) {
+    const auto& charts = br.branch.charts;
+    if (charts.empty()) return;
+    BranchBox bb{};
+    bb.branch_idx = branch_idx;
+    bb.is_parabolic = is_parabolic;
+    bb.blk_start = block_boxes.size();
+    for (int k = 0; k < 4; ++k) {
+      bb.lo[k] = std::numeric_limits<double>::infinity();
+      bb.hi[k] = -std::numeric_limits<double>::infinity();
+    }
+    for (std::size_t s = 0; s < charts.size(); s += kBlockSize) {
+      const std::size_t e = std::min(charts.size(), s + kBlockSize);
+      BlockBox blk{};
+      blk.start = s;
+      blk.end = e;
+      for (int k = 0; k < 4; ++k) {
+        blk.lo[k] = std::numeric_limits<double>::infinity();
+        blk.hi[k] = -std::numeric_limits<double>::infinity();
+      }
+      for (std::size_t ci = s; ci < e; ++ci) {
+        const SsiChart& ch = charts[ci];
+        for (int k = 0; k < 4; ++k) {
+          blk.lo[k] = std::min(blk.lo[k], ch.lower[k]);
+          blk.hi[k] = std::max(blk.hi[k], ch.upper[k]);
+        }
+      }
+      for (int k = 0; k < 4; ++k) {
+        blk.full[k] =
+            (per[k] > 0.0 && (blk.hi[k] - blk.lo[k]) >= per[k] - 1e-9 * std::max(1.0, per[k]))
+                ? 1u
+                : 0u;
+        bb.lo[k] = std::min(bb.lo[k], blk.lo[k]);
+        bb.hi[k] = std::max(bb.hi[k], blk.hi[k]);
+      }
+      block_boxes.push_back(blk);
+    }
+    for (int k = 0; k < 4; ++k) {
+      bb.full[k] =
+          (per[k] > 0.0 && (bb.hi[k] - bb.lo[k]) >= per[k] - 1e-9 * std::max(1.0, per[k])) ? 1u
+                                                                                           : 0u;
+    }
+    bb.blk_end = block_boxes.size();
+    branch_boxes.push_back(bb);
+  }
+
+  void rebuild(const std::vector<SsiBranchResult>& branches,
+               const std::vector<uint8_t>& is_parabolic) {
+    branch_boxes.clear();
+    block_boxes.clear();
+    branch_boxes.reserve(branches.size());
+    for (std::size_t i = 0; i < branches.size(); ++i) {
+      append_branch(i, branches[i], i < is_parabolic.size() && is_parabolic[i] != 0);
+    }
+  }
+
+  bool boxes_overlap(const double q_lo[4], const double q_hi[4], const double q_mid[4],
+                     const double q_half[4], const double r_lo[4], const double r_hi[4],
+                     const uint8_t r_full[4]) const noexcept {
+    for (int k = 0; k < 4; ++k) {
+      if (per[k] > 0.0) {
+        if (r_full[k] != 0) continue;
+        const double r_mid = interval_midpoint({r_lo[k], r_hi[k]});
+        const double r_half = 0.5 * (r_hi[k] - r_lo[k]);
+        const double d = std::fabs(periodic_diff(q_mid[k], r_mid, per[k]));
+        if (d > r_half + q_half[k] + 1e-11 * std::max(1.0, per[k])) return false;
+      } else {
+        if (q_hi[k] < r_lo[k] || q_lo[k] > r_hi[k]) return false;
+      }
+    }
+    return true;
+  }
+
+  bool is_point_covered(const std::vector<SsiBranchResult>& branches, const double q[4],
+                        double pad = 1e-7) const noexcept {
+    double q_lo[4], q_hi[4], q_half[4];
+    for (int k = 0; k < 4; ++k) {
+      q_lo[k] = q[k] - pad;
+      q_hi[k] = q[k] + pad;
+      q_half[k] = pad;
+    }
+    for (const BranchBox& bb : branch_boxes) {
+      if (!boxes_overlap(q_lo, q_hi, q, q_half, bb.lo, bb.hi, bb.full)) continue;
+      const auto& charts = branches[bb.branch_idx].branch.charts;
+      for (std::size_t bi = bb.blk_start; bi < bb.blk_end; ++bi) {
+        const BlockBox& blk = block_boxes[bi];
+        if (!boxes_overlap(q_lo, q_hi, q, q_half, blk.lo, blk.hi, blk.full)) continue;
+        for (std::size_t ci = blk.start; ci < blk.end; ++ci) {
+          if (point_in_chart_periodic(q, charts[ci], per, pad)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool contained_in_chart(const std::vector<SsiBranchResult>& branches, const double q_lo[4],
+                          const double q_hi[4], bool require_regular = false) const noexcept {
+    double mid[4], half[4];
+    for (int k = 0; k < 4; ++k) {
+      mid[k] = interval_midpoint({q_lo[k], q_hi[k]});
+      half[k] = 0.5 * (q_hi[k] - q_lo[k]);
+    }
+    for (const BranchBox& bb : branch_boxes) {
+      if (require_regular && bb.is_parabolic) continue;
+      if (!boxes_overlap(q_lo, q_hi, mid, half, bb.lo, bb.hi, bb.full)) continue;
+      const auto& charts = branches[bb.branch_idx].branch.charts;
+      for (std::size_t bi = bb.blk_start; bi < bb.blk_end; ++bi) {
+        const BlockBox& blk = block_boxes[bi];
+        if (!boxes_overlap(q_lo, q_hi, mid, half, blk.lo, blk.hi, blk.full)) continue;
+        for (std::size_t ci = blk.start; ci < blk.end; ++ci) {
+          const SsiChart& ch = charts[ci];
+          bool inside = true;
+          for (int k = 0; k < 4; ++k) {
+            const double cmid = interval_midpoint({ch.lower[k], ch.upper[k]});
+            const double shift =
+                (per[k] > 0.0) ? std::round((mid[k] - cmid) / per[k]) * per[k] : 0.0;
+            if (q_lo[k] < ch.lower[k] + shift || q_hi[k] > ch.upper[k] + shift) {
+              inside = false;
+              break;
+            }
+          }
+          if (inside) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool find_chart_seam_split(const std::vector<SsiBranchResult>& branches, const double q_lo[4],
+                             const double q_hi[4], int32_t& split_ax_out,
+                             double& split_val_out) const noexcept {
+    double mid[4], half[4];
+    for (int k = 0; k < 4; ++k) {
+      mid[k] = interval_midpoint({q_lo[k], q_hi[k]});
+      half[k] = 0.5 * (q_hi[k] - q_lo[k]);
+    }
+    for (const BranchBox& bb : branch_boxes) {
+      if (!boxes_overlap(q_lo, q_hi, mid, half, bb.lo, bb.hi, bb.full)) continue;
+      const auto& charts = branches[bb.branch_idx].branch.charts;
+      for (std::size_t bi = bb.blk_start; bi < bb.blk_end; ++bi) {
+        const BlockBox& blk = block_boxes[bi];
+        if (!boxes_overlap(q_lo, q_hi, mid, half, blk.lo, blk.hi, blk.full)) continue;
+        for (std::size_t ci = blk.start; ci < blk.end; ++ci) {
+          const SsiChart& ch = charts[ci];
+          const int32_t ax = ch.axis;
+          if (ax < 0 || ax >= 4) continue;
+          bool free_inside = true;
+          for (int k = 0; k < 4; ++k) {
+            if (k == ax) continue;
+            const double cmid = interval_midpoint({ch.lower[k], ch.upper[k]});
+            const double shift =
+                (per[k] > 0.0) ? std::round((mid[k] - cmid) / per[k]) * per[k] : 0.0;
+            if (q_lo[k] < ch.lower[k] + shift || q_hi[k] > ch.upper[k] + shift) {
+              free_inside = false;
+              break;
+            }
+          }
+          if (!free_inside) continue;
+          const double cmid = interval_midpoint({ch.lower[ax], ch.upper[ax]});
+          const double shift =
+              (per[ax] > 0.0) ? std::round((mid[ax] - cmid) / per[ax]) * per[ax] : 0.0;
+          const double c_lo = ch.lower[ax] + shift;
+          const double c_hi = ch.upper[ax] + shift;
+          if (c_lo > q_lo[ax] && c_lo < q_hi[ax]) {
+            split_ax_out = ax;
+            split_val_out = c_lo;
+            return true;
+          }
+          if (c_hi > q_lo[ax] && c_hi < q_hi[ax]) {
+            split_ax_out = ax;
+            split_val_out = c_hi;
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+};
+
+struct SsiWorkingContext {
+  const CadGeometry& geom;
+  int32_t s1;
+  int32_t s2;
+  double orig_blo[4];
+  double orig_bhi[4];
+  double march_b1_lo[2];
+  double march_b1_hi[2];
+  double march_b2_lo[2];
+  double march_b2_hi[2];
+  double march_blo[4];
+  double march_bhi[4];
+  double per1[2];
+  double per2[2];
+  double per[4];
+  const double* coeff_lo;
+  const double* coeff_hi;
+  int64_t coeff_count;
+  const SsiOptions& opts;
+  uint32_t workers;
+};
+
+struct SsiWorkingState {
+  EvaluationWorkspace pt_ws;
+  IntervalEvaluationWorkspace iv_ws;
+  std::vector<SsiBranchResult> traced_branches;
+  std::vector<uint8_t> branch_is_parabolic;
+  std::vector<SsiSingularity> kept_sings;
+  std::vector<SsiBoxPair> failed_seed_boxes;
+};
+
+void record_failed_ssi_seed(const SsiWorkingContext& ctx, const double q0[4],
+                            std::vector<SsiBoxPair>& failed_seed_boxes) {
+  SsiBoxPair fb{};
   for (int k = 0; k < 4; ++k) {
-    if (!std::isfinite(orig_blo[k]) || !std::isfinite(orig_bhi[k]) ||
-        !(orig_blo[k] <= orig_bhi[k]) || !std::isfinite(per[k]) || per[k] < 0.0) {
-      return PHX_MC_INVALID_ARGUMENT;
+    const double span = std::max(0.0, ctx.orig_bhi[k] - ctx.orig_blo[k]);
+    const double pad = std::min(0.5 * ctx.opts.step_size, std::max(1e-6, 1e-3 * span));
+    const double qc = std::clamp(q0[k], ctx.orig_blo[k], ctx.orig_bhi[k]);
+    fb.lo[k] = std::max(ctx.orig_blo[k], qc - pad);
+    fb.hi[k] = std::min(ctx.orig_bhi[k], qc + pad);
+  }
+  fb.depth = 0;
+  fb.loop_free = false;
+  failed_seed_boxes.push_back(fb);
+}
+
+bool is_at_certified_ssi_singularity(const SsiWorkingContext& ctx, SsiWorkingState& st,
+                                     const double q[4]) {
+  const int32_t sidx =
+      find_matching_singularity(ctx.geom, ctx.s1, q, ctx.per, st.kept_sings, 1e-5, st.pt_ws);
+  return sidx >= 0 && st.kept_sings[static_cast<std::size_t>(sidx)].certified &&
+         periodic_dist4(q, st.kept_sings[static_cast<std::size_t>(sidx)].q, ctx.per) <= 1e-4;
+}
+
+bool trace_ssi_from_interior_seed(const SsiWorkingContext& ctx, SsiWorkingState& st,
+                                  const double q0[4], bool prefer_one_dir, int32_t forced_sign,
+                                  bool is_boundary_seed = false,
+                                  ChartSpatialIndex4D* live_index = nullptr) {
+  const bool covered = live_index != nullptr
+                           ? live_index->is_point_covered(st.traced_branches, q0)
+                           : is_point_covered_by_branches(q0, ctx.per, st.traced_branches);
+  if (covered || is_at_certified_ssi_singularity(ctx, st, q0)) return true;
+
+  double p_pt[3], t3[3], dq[4];
+  if (!compute_ssi_tangent(ctx.geom, ctx.s1, ctx.s2, q0, +1, st.pt_ws, p_pt, t3, dq)) {
+    record_failed_ssi_seed(ctx, q0, st.failed_seed_boxes);
+    return false;
+  }
+  const int32_t sign0 = prefer_one_dir ? forced_sign : +1;
+  TracedHalf fwd = trace_regular_half(
+      ctx.geom, ctx.s1, ctx.march_b1_lo, ctx.march_b1_hi, ctx.s2, ctx.march_b2_lo, ctx.march_b2_hi,
+      ctx.per, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count, q0, sign0, ctx.opts.step_size,
+      ctx.opts.max_steps, st.kept_sings, ctx.orig_blo, ctx.orig_bhi, st.pt_ws);
+  if (!fwd.ok) {
+    record_failed_ssi_seed(ctx, q0, st.failed_seed_boxes);
+    return false;
+  }
+  if (fwd.branch.closed || prefer_one_dir) {
+    if (fwd.branch.charts.empty()) {
+      if (is_boundary_seed) return true;
+      record_failed_ssi_seed(ctx, q0, st.failed_seed_boxes);
+      return false;
     }
+    SsiBranchResult br;
+    br.branch = std::move(fwd.branch);
+    br.end_singularity = fwd.end_sing;
+    const std::size_t bidx = st.traced_branches.size();
+    st.traced_branches.push_back(std::move(br));
+    st.branch_is_parabolic.push_back(0u);
+    if (live_index != nullptr) live_index->append_branch(bidx, st.traced_branches.back(), false);
+    return true;
   }
-  const uint32_t workers = std::max<uint32_t>(1u, opts.parallelism);
-
-  // ------------------------------------------------------------------
-  // Stage 1: Coincident / Overlapping Curved Surface Check
-  // ------------------------------------------------------------------
-  if (certify_coincident_surfaces(geom, s1, b1_lo, b1_hi, per1, s2, b2_lo, b2_hi, per2, coeff_lo,
-                                  coeff_hi, coeff_count, out.overlap)) {
-    out.status = SsiStatus::kCoincident;
-    return PHX_MC_OK;
+  TracedHalf bwd = trace_regular_half(
+      ctx.geom, ctx.s1, ctx.march_b1_lo, ctx.march_b1_hi, ctx.s2, ctx.march_b2_lo, ctx.march_b2_hi,
+      ctx.per, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count, q0, -sign0, ctx.opts.step_size,
+      ctx.opts.max_steps, st.kept_sings, ctx.orig_blo, ctx.orig_bhi, st.pt_ws);
+  if (!bwd.ok) {
+    record_failed_ssi_seed(ctx, q0, st.failed_seed_boxes);
+    return false;
   }
-
-  // ------------------------------------------------------------------
-  // Stage 2: 4D AABB + Gauss-Map Normal-Cone Subdivision
-  // ------------------------------------------------------------------
-  SubdivideOptions sub_opts;
-  sub_opts.max_depth = opts.max_depth;
-  sub_opts.max_boxes = opts.max_boxes;
-  sub_opts.min_width = 1e-8;
-  sub_opts.parallelism = workers;
-
-  std::vector<SsiBoxPair> candidate_boxes, loop_free_boxes;
-  const int32_t sub_st = subdivide_ssi_boxes(geom, s1, b1_lo, b1_hi, s2, b2_lo, b2_hi, coeff_lo,
-                                             coeff_hi, coeff_count, sub_opts, candidate_boxes,
-                                             &loop_free_boxes);
-  if (sub_st != PHX_MC_OK) return sub_st;
-  if (candidate_boxes.empty() && loop_free_boxes.empty()) {
-    out.status = SsiStatus::kEmpty;
-    return PHX_MC_OK;
+  if (fwd.branch.charts.empty() && bwd.branch.charts.empty()) {
+    record_failed_ssi_seed(ctx, q0, st.failed_seed_boxes);
+    return false;
   }
-
-  // Expanded marching bounds for full-period seamless axes.
-  double march_b1_lo[2] = {b1_lo[0], b1_lo[1]};
-  double march_b1_hi[2] = {b1_hi[0], b1_hi[1]};
-  double march_b2_lo[2] = {b2_lo[0], b2_lo[1]};
-  double march_b2_hi[2] = {b2_hi[0], b2_hi[1]};
-  for (int k = 0; k < 2; ++k) {
-    if (is_full_period_axis(b1_lo[k], b1_hi[k], per1[k])) {
-      march_b1_lo[k] -= 4.0 * per1[k];
-      march_b1_hi[k] += 4.0 * per1[k];
-    }
-    if (is_full_period_axis(b2_lo[k], b2_hi[k], per2[k])) {
-      march_b2_lo[k] -= 4.0 * per2[k];
-      march_b2_hi[k] += 4.0 * per2[k];
-    }
+  SsiBranchResult br;
+  if (!bwd.branch.charts.empty()) {
+    reverse_branch_in_place(bwd.branch);
+    br.branch.charts.insert(br.branch.charts.end(), bwd.branch.charts.begin(),
+                            bwd.branch.charts.end());
+    br.start_singularity = bwd.end_sing;
   }
-  const double march_blo[4] = {march_b1_lo[0], march_b1_lo[1], march_b2_lo[0], march_b2_lo[1]};
-  const double march_bhi[4] = {march_b1_hi[0], march_b1_hi[1], march_b2_hi[0], march_b2_hi[1]};
+  br.branch.charts.insert(br.branch.charts.end(), fwd.branch.charts.begin(),
+                          fwd.branch.charts.end());
+  br.end_singularity = fwd.end_sing;
+  br.branch.closed = false;
+  br.branch.complete = !br.branch.charts.empty();
+  const std::size_t bidx = st.traced_branches.size();
+  st.traced_branches.push_back(std::move(br));
+  st.branch_is_parabolic.push_back(0u);
+  if (live_index != nullptr) live_index->append_branch(bidx, st.traced_branches.back(), false);
+  return true;
+}
 
-  // ------------------------------------------------------------------
-  // Stage 3: Algebraic Seeding (Torus & Quadric Sturm) + Boundary Seeding
-  // ------------------------------------------------------------------
-  std::vector<SsiSeed> algebraic_seeds;
-  torus_algebraic_seeds(geom, s1, b1_lo, b1_hi, per1, s2, b2_lo, b2_hi, per2, coeff_lo, coeff_hi,
-                        coeff_count, algebraic_seeds);
-  quadric_algebraic_seeds(geom, s1, b1_lo, b1_hi, per1, s2, b2_lo, b2_hi, per2, coeff_lo, coeff_hi,
-                          coeff_count, algebraic_seeds);
-
-  std::vector<BoundarySeed> boundary_seeds;
-  std::vector<SsiBoxPair> boundary_sing_boxes;
-  seed_boundary_intersections(geom, s1, b1_lo, b1_hi, per1, s2, b2_lo, b2_hi, per2, coeff_lo,
-                              coeff_hi, coeff_count, opts, boundary_seeds, boundary_sing_boxes);
-
-  // Merge boundary singularity boxes with subdivision candidate boxes (deduplicated & sorted).
-  std::vector<SsiBoxPair> all_sing_boxes = candidate_boxes;
-  all_sing_boxes.insert(all_sing_boxes.end(), boundary_sing_boxes.begin(), boundary_sing_boxes.end());
-  std::sort(all_sing_boxes.begin(), all_sing_boxes.end(), [](const SsiBoxPair& a, const SsiBoxPair& b) {
-    return box_less4(a.lo, a.hi, b.lo, b.hi);
-  });
-
-  // ------------------------------------------------------------------
-  // Stage 4: Parallel Certified Singularity Deflation
-  // ------------------------------------------------------------------
+// Stage 4: Parallel certified singularity deflation with worker-hoisted evaluation workspaces.
+int32_t run_ssi_singularity_deflation(const SsiWorkingContext& ctx,
+                                      const std::vector<SsiBoxPair>& all_sing_boxes,
+                                      const std::vector<SsiSeed>& algebraic_seeds,
+                                      std::vector<SsiSingularity>& raw_sings,
+                                      std::vector<uint8_t>& cand_resolved) {
   struct SingJob {
     double q_init[4]{};
     double lo[4]{};
     double hi[4]{};
-    int32_t source_cand_idx = -1;  // >= 0 if from candidate_boxes
+    int32_t source_cand_idx = -1;
   };
   std::vector<SingJob> sing_jobs;
   sing_jobs.reserve(all_sing_boxes.size() + algebraic_seeds.size());
@@ -4902,9 +5077,9 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
     SingJob job;
     for (int k = 0; k < 4; ++k) {
       job.q_init[k] = s.q[k];
-      const double rad = std::min(0.25, 0.25 * std::max(1e-3, orig_bhi[k] - orig_blo[k]));
-      job.lo[k] = std::max(orig_blo[k], s.q[k] - rad);
-      job.hi[k] = std::min(orig_bhi[k], s.q[k] + rad);
+      const double rad = std::min(0.25, 0.25 * std::max(1e-3, ctx.orig_bhi[k] - ctx.orig_blo[k]));
+      job.lo[k] = std::max(ctx.orig_blo[k], s.q[k] - rad);
+      job.hi[k] = std::min(ctx.orig_bhi[k], s.q[k] + rad);
     }
     sing_jobs.push_back(job);
   }
@@ -4915,26 +5090,29 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
   };
   std::vector<SingJobResult> sing_results(sing_jobs.size());
   if (!sing_jobs.empty()) {
-    const std::size_t chunk_sz = std::max<std::size_t>(1, sing_jobs.size() / (workers * 4u + 1u));
+    const std::size_t chunk_sz =
+        std::max<std::size_t>(1, sing_jobs.size() / (ctx.workers * 4u + 1u));
     const int32_t pst = parallel_for(
-        sing_jobs.size(), ParallelRequest{chunk_sz, workers},
+        sing_jobs.size(), ParallelRequest{chunk_sz, ctx.workers},
         [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
           const GradualNearestScope wmode;
           if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
+          EvaluationWorkspace w_pt;
+          IntervalEvaluationWorkspace w_iv;
           for (std::size_t idx = begin; idx < end; ++idx) {
             const SingJob& j = sing_jobs[idx];
             sing_results[idx].status =
-                deflate_ssi_singularity(geom, s1, s2, j.q_init, j.lo, j.hi, coeff_lo, coeff_hi,
-                                        coeff_count, sing_results[idx].sing);
+                deflate_ssi_singularity(ctx.geom, ctx.s1, ctx.s2, j.q_init, j.lo, j.hi,
+                                        ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count, w_pt, w_iv,
+                                        sing_results[idx].sing);
           }
           return PHX_MC_OK;
         });
     if (pst != PHX_MC_OK) return pst;
   }
 
-  // Deduplicate discovered singularities canonically (preserving deterministic order).
-  std::vector<SsiSingularity> raw_sings;
-  std::vector<uint8_t> cand_resolved(all_sing_boxes.size(), 0);
+  raw_sings.clear();
+  cand_resolved.assign(all_sing_boxes.size(), 0);
   auto add_unique_singularity = [&](const SsiSingularity& cand) {
     if (cand.kind != SingularityKind::kElliptic && cand.kind != SingularityKind::kHyperbolic &&
         cand.kind != SingularityKind::kParabolic) {
@@ -4943,7 +5121,7 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
     const double scale = std::max(1.0, norm3(cand.point));
     for (SsiSingularity& existing : raw_sings) {
       if (dist3(existing.point, cand.point) <= 1e-5 * scale &&
-          periodic_dist4(existing.q, cand.q, per) <= 1e-3) {
+          periodic_dist4(existing.q, cand.q, ctx.per) <= 1e-3) {
         if (cand.certified && !existing.certified) existing = cand;
         return;
       }
@@ -4964,70 +5142,67 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
     }
   }
 
-  // Canonically sort singularities before tracing so indices are completely deterministic.
-  std::sort(raw_sings.begin(), raw_sings.end(), [](const SsiSingularity& a, const SsiSingularity& b) {
-    for (int c = 0; c < 3; ++c) {
-      if (a.point[c] != b.point[c]) return a.point[c] < b.point[c];
-    }
-    for (int k = 0; k < 4; ++k) {
-      if (a.q[k] != b.q[k]) return a.q[k] < b.q[k];
-    }
-    return static_cast<int32_t>(a.kind) < static_cast<int32_t>(b.kind);
-  });
+  std::sort(raw_sings.begin(), raw_sings.end(),
+            [](const SsiSingularity& a, const SsiSingularity& b) {
+              for (int c = 0; c < 3; ++c) {
+                if (a.point[c] != b.point[c]) return a.point[c] < b.point[c];
+              }
+              for (int k = 0; k < 4; ++k) {
+                if (a.q[k] != b.q[k]) return a.q[k] < b.q[k];
+              }
+              return static_cast<int32_t>(a.kind) < static_cast<int32_t>(b.kind);
+            });
+  return PHX_MC_OK;
+}
 
-  // ------------------------------------------------------------------
-  // Stage 5: Parabolic Tangency Tracing, Hyperbolic Branch Launching,
-  //          and Regular Branch Marching (Algebraic + Boundary Seeds)
-  // ------------------------------------------------------------------
-  EvaluationWorkspace pt_ws;
-  IntervalEvaluationWorkspace iv_ws;
-  bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
-
-  std::vector<SsiBranchResult> traced_branches;
-  std::vector<uint8_t> branch_is_parabolic;
-  std::vector<SsiSingularity> kept_sings;
-
-  // 5A. Keep elliptic & hyperbolic singularities; trace & deduplicate 1D parabolic curves!
+// Stage 5: Parabolic tangency tracing, hyperbolic ray launching, and boundary/algebraic marching.
+void run_ssi_branch_tracing(const SsiWorkingContext& ctx,
+                            const std::vector<SsiSingularity>& raw_sings,
+                            std::vector<BoundarySeed>& boundary_seeds,
+                            std::vector<SsiSeed>& algebraic_seeds, SsiWorkingState& st) {
+  // 5A. Keep elliptic and hyperbolic singularities; trace and deduplicate 1D parabolic curves.
   for (const SsiSingularity& s : raw_sings) {
     if (s.kind != SingularityKind::kParabolic) {
-      kept_sings.push_back(s);
+      st.kept_sings.push_back(s);
       continue;
     }
-    // Skip duplicate parabolic points lying along an already-traced parabolic tangency branch!
-    if (is_point_covered_by_branches(s.q, per, traced_branches)) continue;
-    const auto sing_idx = static_cast<int32_t>(kept_sings.size());
-    kept_sings.push_back(s);
+    // Skip duplicate parabolic points lying along an already-traced parabolic tangency branch.
+    if (is_point_covered_by_branches(s.q, ctx.per, st.traced_branches)) continue;
+    const auto sing_idx = static_cast<int32_t>(st.kept_sings.size());
+    st.kept_sings.push_back(s);
 
-    // Polish parabolic starting point to machine precision before tracing both directions.
     double q_par[4] = {s.q[0], s.q[1], s.q[2], s.q[3]};
     {
       ParabolicDeflationFrame pf;
       double dq_p[4];
-      if (setup_parabolic_frame(geom, s1, s2, q_par, pt_ws, pf, dq_p)) {
+      if (setup_parabolic_frame(ctx.geom, ctx.s1, ctx.s2, q_par, st.pt_ws, pf, dq_p)) {
         int32_t pax = 0;
         for (int32_t k = 1; k < 4; ++k) {
           if (std::fabs(dq_p[k]) > std::fabs(dq_p[pax])) pax = k;
         }
-        newton_polish_parabolic_slice(geom, s1, s2, pf, pax, q_par[pax], q_par, pt_ws);
+        newton_polish_parabolic_slice(ctx.geom, ctx.s1, ctx.s2, pf, pax, q_par[pax], q_par,
+                                      st.pt_ws);
       }
     }
     double dir_pos[4] = {s.branch_tangents[0][0], s.branch_tangents[0][1], s.branch_tangents[0][2],
                          s.branch_tangents[0][3]};
     double dir_neg[4] = {-dir_pos[0], -dir_pos[1], -dir_pos[2], -dir_pos[3]};
     SsiBranch fwd, bwd;
-    const bool ok_f = trace_parabolic_half(geom, s1, s2, march_blo, march_bhi, per, q_par, dir_pos,
-                                           opts.step_size, opts.max_steps, pt_ws, iv_ws, fwd);
+    const bool ok_f = trace_parabolic_half(ctx.geom, ctx.s1, ctx.s2, ctx.march_blo, ctx.march_bhi,
+                                           ctx.per, q_par, dir_pos, ctx.opts.step_size,
+                                           ctx.opts.max_steps, st.pt_ws, st.iv_ws, fwd);
     if (ok_f && fwd.closed) {
       SsiBranchResult br;
       br.branch = std::move(fwd);
       br.start_singularity = sing_idx;
       br.end_singularity = sing_idx;
-      traced_branches.push_back(std::move(br));
-      branch_is_parabolic.push_back(1u);
+      st.traced_branches.push_back(std::move(br));
+      st.branch_is_parabolic.push_back(1u);
       continue;
     }
-    const bool ok_b = trace_parabolic_half(geom, s1, s2, march_blo, march_bhi, per, q_par, dir_neg,
-                                           opts.step_size, opts.max_steps, pt_ws, iv_ws, bwd);
+    const bool ok_b = trace_parabolic_half(ctx.geom, ctx.s1, ctx.s2, ctx.march_blo, ctx.march_bhi,
+                                           ctx.per, q_par, dir_neg, ctx.opts.step_size,
+                                           ctx.opts.max_steps, st.pt_ws, st.iv_ws, bwd);
     if (ok_f || ok_b) {
       SsiBranch full;
       if (!bwd.charts.empty()) {
@@ -5044,117 +5219,31 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
         br.branch = std::move(full);
         br.start_singularity = sing_idx;
         br.end_singularity = sing_idx;
-        traced_branches.push_back(std::move(br));
-        branch_is_parabolic.push_back(1u);
+        st.traced_branches.push_back(std::move(br));
+        st.branch_is_parabolic.push_back(1u);
       }
     }
   }
 
-  // Record seeds whose regular march failed or hit budget so Stage 7 never certifies kEmpty.
-  std::vector<SsiBoxPair> failed_seed_boxes;
-  auto record_failed_seed = [&](const double q0[4]) {
-    SsiBoxPair fb{};
-    for (int k = 0; k < 4; ++k) {
-      const double span = std::max(0.0, orig_bhi[k] - orig_blo[k]);
-      const double pad = std::min(0.5 * opts.step_size, std::max(1e-6, 1e-3 * span));
-      const double qc = std::clamp(q0[k], orig_blo[k], orig_bhi[k]);
-      fb.lo[k] = std::max(orig_blo[k], qc - pad);
-      fb.hi[k] = std::min(orig_bhi[k], qc + pad);
+  for (std::size_t si = 0; si < st.kept_sings.size(); ++si) {
+    if (st.kept_sings[si].kind != SingularityKind::kParabolic || !st.kept_sings[si].certified) {
+      continue;
     }
-    fb.depth = 0;
-    fb.loop_free = false;
-    failed_seed_boxes.push_back(fb);
-  };
-
-  // Also record any parabolic singularity whose branch failed to complete.
-  for (std::size_t si = 0; si < kept_sings.size(); ++si) {
-    if (kept_sings[si].kind != SingularityKind::kParabolic || !kept_sings[si].certified) continue;
     bool has_branch = false;
-    for (const auto& br : traced_branches) {
+    for (const auto& br : st.traced_branches) {
       if (br.start_singularity == static_cast<int32_t>(si) ||
           br.end_singularity == static_cast<int32_t>(si)) {
         has_branch = true;
         break;
       }
     }
-    if (!has_branch) record_failed_seed(kept_sings[si].q);
+    if (!has_branch) record_failed_ssi_seed(ctx, st.kept_sings[si].q, st.failed_seed_boxes);
   }
 
-  auto is_at_certified_singularity = [&](const double q[4]) -> bool {
-    const int32_t sidx = find_matching_singularity(geom, s1, q, per, kept_sings, 1e-5, pt_ws);
-    return sidx >= 0 && kept_sings[static_cast<std::size_t>(sidx)].certified &&
-           periodic_dist4(q, kept_sings[static_cast<std::size_t>(sidx)].q, per) <= 1e-4;
-  };
-
-  // Helper: trace a full regular branch from an interior or boundary seed q0.
-  auto trace_from_interior_seed = [&](const double q0[4], bool prefer_one_dir,
-                                      int32_t forced_sign, bool is_boundary_seed = false) -> bool {
-    if (is_point_covered_by_branches(q0, per, traced_branches) ||
-        is_at_certified_singularity(q0)) {
-      return true;
-    }
-    double p_pt[3], t3[3], dq[4];
-    if (!compute_ssi_tangent(geom, s1, s2, q0, +1, pt_ws, p_pt, t3, dq)) {
-      record_failed_seed(q0);
-      return false;
-    }
-    const int32_t sign0 = prefer_one_dir ? forced_sign : +1;
-    TracedHalf fwd = trace_regular_half(geom, s1, march_b1_lo, march_b1_hi, s2, march_b2_lo,
-                                        march_b2_hi, per, coeff_lo, coeff_hi, coeff_count, q0,
-                                        sign0, opts.step_size, opts.max_steps, kept_sings, orig_blo,
-                                        orig_bhi, pt_ws);
-    if (!fwd.ok) {
-      record_failed_seed(q0);
-      return false;
-    }
-    if (fwd.branch.closed || prefer_one_dir) {
-      if (fwd.branch.charts.empty()) {
-        // Outward graze on a boundary corner (immediately exits another non-periodic face): ok.
-        if (is_boundary_seed) return true;
-        record_failed_seed(q0);
-        return false;
-      }
-      SsiBranchResult br;
-      br.branch = std::move(fwd.branch);
-      br.end_singularity = fwd.end_sing;
-      traced_branches.push_back(std::move(br));
-      branch_is_parabolic.push_back(0u);
-      return true;
-    }
-    TracedHalf bwd = trace_regular_half(geom, s1, march_b1_lo, march_b1_hi, s2, march_b2_lo,
-                                        march_b2_hi, per, coeff_lo, coeff_hi, coeff_count, q0,
-                                        -sign0, opts.step_size, opts.max_steps, kept_sings,
-                                        orig_blo, orig_bhi, pt_ws);
-    if (!bwd.ok) {
-      record_failed_seed(q0);
-      return false;
-    }
-    if (fwd.branch.charts.empty() && bwd.branch.charts.empty()) {
-      record_failed_seed(q0);
-      return false;
-    }
-    SsiBranchResult br;
-    if (!bwd.branch.charts.empty()) {
-      reverse_branch_in_place(bwd.branch);
-      br.branch.charts.insert(br.branch.charts.end(), bwd.branch.charts.begin(),
-                              bwd.branch.charts.end());
-      br.start_singularity = bwd.end_sing;
-    }
-    br.branch.charts.insert(br.branch.charts.end(), fwd.branch.charts.begin(),
-                            fwd.branch.charts.end());
-    br.end_singularity = fwd.end_sing;
-    br.branch.closed = false;
-    br.branch.complete = !br.branch.charts.empty();
-    traced_branches.push_back(std::move(br));
-    branch_is_parabolic.push_back(0u);
-    return true;
-  };
-
-  // 5B. Hyperbolic Singularity Branch Launching: launch all 4 outgoing rays +-branch_tangents[0..1]!
-  // Loop over kept_sings by index (kept_sings may grow if marching discovers another singularity).
-  for (std::size_t si = 0; si < kept_sings.size(); ++si) {
-    if (kept_sings[si].kind != SingularityKind::kHyperbolic) continue;
-    const SsiSingularity sing = kept_sings[si];
+  // 5B. Hyperbolic singularity branch launching: launch all 4 outgoing rays +-branch_tangents[0..1].
+  for (std::size_t si = 0; si < st.kept_sings.size(); ++si) {
+    if (st.kept_sings[si].kind != SingularityKind::kHyperbolic) continue;
+    const SsiSingularity sing = st.kept_sings[si];
     for (int b = 0; b < 2; ++b) {
       for (int sgn : {1, -1}) {
         double ray[4];
@@ -5163,44 +5252,50 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
         for (int32_t k = 1; k < 4; ++k) {
           if (std::fabs(ray[k]) > std::fabs(ray[dom_axis])) dom_axis = k;
         }
-        // Step a small certified distance off x* along ray and polish onto S1 = S2.
         bool launched = false;
         for (double delta : {2e-3, 5e-3, 1e-2, 5e-4, 2e-2}) {
           double q_off[4];
           for (int k = 0; k < 4; ++k) q_off[k] = sing.q[k] + delta * ray[k];
-          if (!inside_box4(q_off, march_blo, march_bhi, 0.0)) continue;
-          if (!newton_polish_ssi_slice(geom, s1, s2, dom_axis, q_off[dom_axis], q_off, pt_ws)) {
+          if (!inside_box4(q_off, ctx.march_blo, ctx.march_bhi, 0.0)) continue;
+          if (!newton_polish_ssi_slice(ctx.geom, ctx.s1, ctx.s2, dom_axis, q_off[dom_axis], q_off,
+                                       st.pt_ws)) {
             continue;
           }
-          if (!inside_box4(q_off, march_blo, march_bhi, 0.0)) continue;
-          // Ensure this ray hasn't already been traced from the other end!
-          if (is_point_covered_by_branches(q_off, per, traced_branches)) {
+          if (!inside_box4(q_off, ctx.march_blo, ctx.march_bhi, 0.0)) continue;
+          // Ensure this ray has not already been traced from the opposite end.
+          if (is_point_covered_by_branches(q_off, ctx.per, st.traced_branches)) {
             launched = true;
             break;
           }
-          // Also probe slightly further along the ray in case charts stopped just shy of delta.
           double q_probe[4];
-          for (int k = 0; k < 4; ++k) q_probe[k] = sing.q[k] + std::max(0.03, 5.0 * delta) * ray[k];
-          if (inside_box4(q_probe, march_blo, march_bhi, 0.0) &&
-              newton_polish_ssi_slice(geom, s1, s2, dom_axis, q_probe[dom_axis], q_probe, pt_ws) &&
-              is_point_covered_by_branches(q_probe, per, traced_branches)) {
+          for (int k = 0; k < 4; ++k) {
+            q_probe[k] = sing.q[k] + std::max(0.03, 5.0 * delta) * ray[k];
+          }
+          if (inside_box4(q_probe, ctx.march_blo, ctx.march_bhi, 0.0) &&
+              newton_polish_ssi_slice(ctx.geom, ctx.s1, ctx.s2, dom_axis, q_probe[dom_axis],
+                                      q_probe, st.pt_ws) &&
+              is_point_covered_by_branches(q_probe, ctx.per, st.traced_branches)) {
             launched = true;
             break;
           }
 
           double p_off[3], t3_pos[3], dq_pos[4];
-          if (!compute_ssi_tangent(geom, s1, s2, q_off, +1, pt_ws, p_off, t3_pos, dq_pos)) continue;
+          if (!compute_ssi_tangent(ctx.geom, ctx.s1, ctx.s2, q_off, +1, st.pt_ws, p_off, t3_pos,
+                                   dq_pos)) {
+            continue;
+          }
           double align = 0.0;
           for (int k = 0; k < 4; ++k) align += dq_pos[k] * ray[k];
           const int32_t tsign = (align >= 0.0) ? +1 : -1;
 
-          // Warm-up march directly (without premature singularity snapping!) to clear x*,
-          // then hand off to trace_regular_half at full opts.step_size!
-          const double h_init = std::min(opts.step_size, std::max(0.5 * delta, 1e-3));
+          // Warm-up march directly (without premature singularity snapping) to clear x*,
+          // then hand off to trace_regular_half at full opts.step_size.
+          const double h_init = std::min(ctx.opts.step_size, std::max(0.5 * delta, 1e-3));
           SsiBranch warmup;
-          const int32_t wst = march_ssi_branch(geom, s1, march_b1_lo, march_b1_hi, s2, march_b2_lo,
-                                               march_b2_hi, coeff_lo, coeff_hi, coeff_count, q_off,
-                                               tsign, h_init, 12, warmup);
+          const int32_t wst = march_ssi_branch(
+              ctx.geom, ctx.s1, ctx.march_b1_lo, ctx.march_b1_hi, ctx.s2, ctx.march_b2_lo,
+              ctx.march_b2_hi, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count, q_off, tsign, h_init,
+              12, warmup);
           if (warmup.charts.empty()) continue;
 
           SsiBranchResult br;
@@ -5212,9 +5307,10 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
             double q_cont[4];
             for (int k = 0; k < 4; ++k) q_cont[k] = br.branch.charts.back().end[k];
             TracedHalf rest = trace_regular_half(
-                geom, s1, march_b1_lo, march_b1_hi, s2, march_b2_lo, march_b2_hi, per, coeff_lo,
-                coeff_hi, coeff_count, q_cont, tsign, opts.step_size, opts.max_steps, kept_sings,
-                orig_blo, orig_bhi, pt_ws, static_cast<int32_t>(si));
+                ctx.geom, ctx.s1, ctx.march_b1_lo, ctx.march_b1_hi, ctx.s2, ctx.march_b2_lo,
+                ctx.march_b2_hi, ctx.per, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count, q_cont,
+                tsign, ctx.opts.step_size, ctx.opts.max_steps, st.kept_sings, ctx.orig_blo,
+                ctx.orig_bhi, st.pt_ws, static_cast<int32_t>(si));
             if (!rest.ok) continue;
             br.branch.charts.insert(br.branch.charts.end(), rest.branch.charts.begin(),
                                     rest.branch.charts.end());
@@ -5222,23 +5318,24 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
             br.branch.complete = true;
             br.end_singularity = rest.end_sing;
           }
-          // Check if the ray returned back to the SAME hyperbolic singularity (figure-8 / Viviani!).
+          // Check whether the ray returned to the same hyperbolic singularity (figure-8 / Viviani).
           if (br.end_singularity < 0 && !br.branch.closed && !br.branch.charts.empty()) {
-            const int32_t near_end =
-                find_matching_singularity(geom, s1, br.branch.charts.back().end, per, kept_sings,
-                                          std::max(1e-2, 2.0 * opts.step_size), pt_ws);
+            const int32_t near_end = find_matching_singularity(
+                ctx.geom, ctx.s1, br.branch.charts.back().end, ctx.per, st.kept_sings,
+                std::max(1e-2, 2.0 * ctx.opts.step_size), st.pt_ws);
             if (near_end >= 0) br.end_singularity = near_end;
           }
-          traced_branches.push_back(std::move(br));
-          branch_is_parabolic.push_back(0u);
+          st.traced_branches.push_back(std::move(br));
+          st.branch_is_parabolic.push_back(0u);
           launched = true;
           break;
         }
         if (!launched) {
-          // Only flag failed launch when the ray actually enters the interior of the domain.
           double q_in[4];
           for (int k = 0; k < 4; ++k) q_in[k] = sing.q[k] + 2e-3 * ray[k];
-          if (inside_box4(q_in, orig_blo, orig_bhi, 0.0)) record_failed_seed(q_in);
+          if (inside_box4(q_in, ctx.orig_blo, ctx.orig_bhi, 0.0)) {
+            record_failed_ssi_seed(ctx, q_in, st.failed_seed_boxes);
+          }
         }
       }
     }
@@ -5253,25 +5350,25 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
               return a.boundary_axis < b.boundary_axis;
             });
   for (const BoundarySeed& bs : boundary_seeds) {
-    if (is_point_covered_by_branches(bs.q, per, traced_branches) ||
-        is_at_certified_singularity(bs.q)) {
+    if (is_point_covered_by_branches(bs.q, ctx.per, st.traced_branches) ||
+        is_at_certified_ssi_singularity(ctx, st, bs.q)) {
       continue;
     }
     if (bs.is_periodic_seam) {
-      trace_from_interior_seed(bs.q, false, +1, true);
+      trace_ssi_from_interior_seed(ctx, st, bs.q, false, +1, true);
       continue;
     }
     double p_pt[3], t3[3], dq[4];
-    if (!compute_ssi_tangent(geom, s1, s2, bs.q, +1, pt_ws, p_pt, t3, dq)) {
-      record_failed_seed(bs.q);
+    if (!compute_ssi_tangent(ctx.geom, ctx.s1, ctx.s2, bs.q, +1, st.pt_ws, p_pt, t3, dq)) {
+      record_failed_ssi_seed(ctx, bs.q, st.failed_seed_boxes);
       continue;
     }
     const double comp = dq[bs.boundary_axis];
     if (std::fabs(comp) > 1e-10) {
       const int32_t inward = bs.is_upper ? (comp < 0.0 ? +1 : -1) : (comp > 0.0 ? +1 : -1);
-      trace_from_interior_seed(bs.q, true, inward, true);
+      trace_ssi_from_interior_seed(ctx, st, bs.q, true, inward, true);
     } else {
-      trace_from_interior_seed(bs.q, false, +1, true);
+      trace_ssi_from_interior_seed(ctx, st, bs.q, false, +1, true);
     }
   }
 
@@ -5285,235 +5382,247 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
             });
   for (const SsiSeed& s : algebraic_seeds) {
     if (s.is_singular_hint) continue;
-    trace_from_interior_seed(s.q, false, +1);
+    trace_ssi_from_interior_seed(ctx, st, s.q, false, +1);
   }
+}
 
-  // ------------------------------------------------------------------
-  // Stage 6: Certified 4x4 Critical-Point Krawczyk Interior Loop Detection
-  //          (Guarantees catching EVERY interior closed loop with zero boundary crossings!)
-  // ------------------------------------------------------------------
-  std::vector<SsiBoxPair> crit_boxes = loop_free_boxes;
+// Stage 6: Certified 4x4 critical-point Krawczyk interior loop detection.
+// Guarantees isolating every interior closed loop with zero boundary crossings.
+int32_t run_ssi_critical_point_detection(const SsiWorkingContext& ctx,
+                                         const std::vector<SsiBoxPair>& loop_free_boxes,
+                                         const std::vector<SsiBoxPair>& all_sing_boxes,
+                                         const std::vector<uint8_t>& cand_resolved,
+                                         SsiWorkingState& st,
+                                         std::vector<SsiBoxPair>& crit_unresolved) {
+  ChartSpatialIndex4D stage5_index(ctx.per);
+  stage5_index.rebuild(st.traced_branches, st.branch_is_parabolic);
+
+  // Boxes strictly contained inside a Krawczyk-certified regular Stage-5 chart cannot contain
+  // any disconnected interior closed loop (uniqueness of the chart graph holds throughout the box).
+  std::vector<SsiBoxPair> crit_boxes;
+  crit_boxes.reserve(loop_free_boxes.size() + all_sing_boxes.size());
+  for (const SsiBoxPair& bp : loop_free_boxes) {
+    if (!stage5_index.contained_in_chart(st.traced_branches, bp.lo, bp.hi,
+                                         /*require_regular=*/true)) {
+      crit_boxes.push_back(bp);
+    }
+  }
   for (std::size_t i = 0; i < all_sing_boxes.size(); ++i) {
-    if (cand_resolved[i] == 0) crit_boxes.push_back(all_sing_boxes[i]);
+    if (cand_resolved[i] == 0 &&
+        !stage5_index.contained_in_chart(st.traced_branches, all_sing_boxes[i].lo,
+                                         all_sing_boxes[i].hi, /*require_regular=*/true)) {
+      crit_boxes.push_back(all_sing_boxes[i]);
+    }
   }
-  std::vector<SsiBoxPair> crit_unresolved;
-  if (!crit_boxes.empty()) {
-    std::vector<std::vector<SsiSeed>> crit_slots(crit_boxes.size());
-    std::vector<std::vector<SsiBoxPair>> crit_unres_slots(crit_boxes.size());
-    const std::size_t chunk_sz = std::max<std::size_t>(1, crit_boxes.size() / (workers * 4u + 1u));
-    const double dirs[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
-    const int32_t pst = parallel_for(
-        crit_boxes.size(), ParallelRequest{chunk_sz, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope wmode;
-          if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
-          IntervalEvaluationWorkspace w_iv;
-          bind_interval_workspace(w_iv, coeff_lo, coeff_hi, coeff_count);
-          EvaluationWorkspace w_pt;
-          for (std::size_t idx = begin; idx < end; ++idx) {
-            bool any_dir_complete = false;
-            std::vector<SsiBoxPair> best_unres;
-            for (int d = 0; d < 3; ++d) {
-              std::vector<SsiBoxPair> dir_unres;
-              isolate_critical_points_in_box(geom, s1, s2, dirs[d], crit_boxes[idx], w_iv, w_pt,
-                                             crit_slots[idx], &dir_unres);
-              if (dir_unres.empty()) {
-                any_dir_complete = true;
-              } else if (best_unres.empty() || dir_unres.size() < best_unres.size()) {
-                best_unres = std::move(dir_unres);
+
+  crit_unresolved.clear();
+  if (crit_boxes.empty()) return PHX_MC_OK;
+
+  std::vector<std::vector<SsiSeed>> crit_slots(crit_boxes.size());
+  std::vector<std::vector<SsiBoxPair>> crit_unres_slots(crit_boxes.size());
+  const std::size_t chunk_sz =
+      std::max<std::size_t>(1, crit_boxes.size() / (ctx.workers * 4u + 1u));
+  const double dirs[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+  const int32_t pst = parallel_for(
+      crit_boxes.size(), ParallelRequest{chunk_sz, ctx.workers},
+      [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+        const GradualNearestScope wmode;
+        if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
+        IntervalEvaluationWorkspace w_iv;
+        bind_interval_workspace(w_iv, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count);
+        EvaluationWorkspace w_pt;
+        for (std::size_t idx = begin; idx < end; ++idx) {
+          bool any_dir_complete = false;
+          std::vector<SsiBoxPair> best_unres;
+          for (int d = 0; d < 3; ++d) {
+            std::vector<SsiBoxPair> dir_unres;
+            isolate_critical_points_in_box(ctx.geom, ctx.s1, ctx.s2, dirs[d], crit_boxes[idx], w_iv,
+                                           w_pt, crit_slots[idx], &dir_unres);
+            if (dir_unres.empty()) {
+              // Every interior closed loop attains extrema along any axis unless planar-orthogonal
+              // (which produces non-empty unresolved boxes), so one complete axis suffices.
+              any_dir_complete = true;
+              break;
+            }
+            if (best_unres.empty() || dir_unres.size() < best_unres.size()) {
+              best_unres = std::move(dir_unres);
+            }
+          }
+          if (!any_dir_complete && !best_unres.empty()) {
+            crit_unres_slots[idx] = std::move(best_unres);
+          }
+        }
+        return PHX_MC_OK;
+      });
+  if (pst != PHX_MC_OK) return pst;
+
+  std::vector<SsiSeed> critical_seeds;
+  for (auto& slot : crit_slots) {
+    critical_seeds.insert(critical_seeds.end(), slot.begin(), slot.end());
+  }
+  for (auto& slot : crit_unres_slots) {
+    crit_unresolved.insert(crit_unresolved.end(), slot.begin(), slot.end());
+  }
+  std::sort(critical_seeds.begin(), critical_seeds.end(),
+            [](const SsiSeed& a, const SsiSeed& b) {
+              for (int k = 0; k < 4; ++k) {
+                if (a.q[k] != b.q[k]) return a.q[k] < b.q[k];
               }
-            }
-            if (!any_dir_complete && !best_unres.empty()) {
-              crit_unres_slots[idx] = std::move(best_unres);
-            }
-          }
-          return PHX_MC_OK;
-        });
-    if (pst != PHX_MC_OK) return pst;
-
-    std::vector<SsiSeed> critical_seeds;
-    for (auto& slot : crit_slots) {
-      critical_seeds.insert(critical_seeds.end(), slot.begin(), slot.end());
-    }
-    for (auto& slot : crit_unres_slots) {
-      crit_unresolved.insert(crit_unresolved.end(), slot.begin(), slot.end());
-    }
-    std::sort(critical_seeds.begin(), critical_seeds.end(),
-              [](const SsiSeed& a, const SsiSeed& b) {
-                for (int k = 0; k < 4; ++k) {
-                  if (a.q[k] != b.q[k]) return a.q[k] < b.q[k];
-                }
-                return false;
-              });
-    for (const SsiSeed& s : critical_seeds) {
-      trace_from_interior_seed(s.q, false, +1);
-    }
+              return false;
+            });
+  for (const SsiSeed& s : critical_seeds) {
+    trace_ssi_from_interior_seed(ctx, st, s.q, false, +1, false, &stage5_index);
   }
+  return PHX_MC_OK;
+}
 
-  // ------------------------------------------------------------------
-  // Stage 7: Verify Remaining Candidate Boxes (Resolve or Report Unresolved)
-  // ------------------------------------------------------------------
-  // Sound recursive check: a 4D box is resolved iff every sub-piece is either AABB-disjoint,
-  // strictly contained inside a certified chart tube, or a small certified singularity box.
-  auto is_box_covered_or_empty = [&](const SsiBoxPair& root_bp) -> bool {
-    struct B4 {
-      double lo[4];
-      double hi[4];
-      int32_t depth;
-    };
-    auto contained_in_chart = [&](const B4& cur) -> bool {
-      double mid[4];
-      for (int k = 0; k < 4; ++k) mid[k] = interval_midpoint({cur.lo[k], cur.hi[k]});
-      for (const SsiBranchResult& br : traced_branches) {
-        for (const SsiChart& ch : br.branch.charts) {
-          bool inside = true;
-          for (int k = 0; k < 4; ++k) {
-            const double cmid = interval_midpoint({ch.lower[k], ch.upper[k]});
-            const double shift =
-                (per[k] > 0.0) ? std::round((mid[k] - cmid) / per[k]) * per[k] : 0.0;
-            if (cur.lo[k] < ch.lower[k] + shift || cur.hi[k] > ch.upper[k] + shift) {
-              inside = false;
-              break;
-            }
-          }
-          if (inside) return true;
-        }
-      }
-      return false;
-    };
-    auto covered_by_certified_sing = [&](const B4& cur) -> bool {
-      double mid[4];
-      double max_w = 0.0;
-      for (int k = 0; k < 4; ++k) {
-        mid[k] = interval_midpoint({cur.lo[k], cur.hi[k]});
-        max_w = std::max(max_w, cur.hi[k] - cur.lo[k]);
-      }
-      const double sing_rad = std::max(0.05, 2.0 * opts.step_size);
-      if (max_w > sing_rad) return false;
-      for (const SsiSingularity& s : kept_sings) {
-        if (!s.certified) continue;
-        bool in_box = true;
-        for (int k = 0; k < 4; ++k) {
-          const double sw = wrap_near(s.q[k], mid[k], per[k]);
-          if (sw < cur.lo[k] - 1e-4 || sw > cur.hi[k] + 1e-4) {
-            in_box = false;
-            break;
-          }
-        }
-        if (in_box) return true;
-      }
-      return false;
-    };
-
-    auto find_chart_seam_split = [&](const B4& cur, int32_t& split_ax_out,
-                                     double& split_val_out) -> bool {
-      double mid[4];
-      for (int k = 0; k < 4; ++k) mid[k] = interval_midpoint({cur.lo[k], cur.hi[k]});
-      for (const SsiBranchResult& br : traced_branches) {
-        for (const SsiChart& ch : br.branch.charts) {
-          const int32_t ax = ch.axis;
-          if (ax < 0 || ax >= 4) continue;
-          bool free_inside = true;
-          for (int k = 0; k < 4; ++k) {
-            if (k == ax) continue;
-            const double cmid = interval_midpoint({ch.lower[k], ch.upper[k]});
-            const double shift =
-                (per[k] > 0.0) ? std::round((mid[k] - cmid) / per[k]) * per[k] : 0.0;
-            if (cur.lo[k] < ch.lower[k] + shift || cur.hi[k] > ch.upper[k] + shift) {
-              free_inside = false;
-              break;
-            }
-          }
-          if (!free_inside) continue;
-          const double cmid = interval_midpoint({ch.lower[ax], ch.upper[ax]});
-          const double shift =
-              (per[ax] > 0.0) ? std::round((mid[ax] - cmid) / per[ax]) * per[ax] : 0.0;
-          const double c_lo = ch.lower[ax] + shift;
-          const double c_hi = ch.upper[ax] + shift;
-          if (c_lo > cur.lo[ax] && c_lo < cur.hi[ax]) {
-            split_ax_out = ax;
-            split_val_out = c_lo;
-            return true;
-          }
-          if (c_hi > cur.lo[ax] && c_hi < cur.hi[ax]) {
-            split_ax_out = ax;
-            split_val_out = c_hi;
-            return true;
-          }
-        }
-      }
-      return false;
-    };
-
-    std::vector<B4> stack;
-    B4 r{};
-    for (int k = 0; k < 4; ++k) r.lo[k] = root_bp.lo[k], r.hi[k] = root_bp.hi[k];
-    stack.push_back(r);
-    int32_t visited = 0;
-    while (!stack.empty() && visited < 512) {
-      const B4 cur = stack.back();
-      stack.pop_back();
-      ++visited;
-      double a1_lo[3], a1_hi[3], a2_lo[3], a2_hi[3];
-      if (surface_box_aabb(geom, s1, cur.lo, cur.hi, iv_ws, a1_lo, a1_hi) &&
-          surface_box_aabb(geom, s2, cur.lo + 2, cur.hi + 2, iv_ws, a2_lo, a2_hi)) {
-        bool disj = false;
-        for (int c = 0; c < 3; ++c) {
-          if (a1_hi[c] < a2_lo[c] || a2_hi[c] < a1_lo[c]) disj = true;
-        }
-        if (disj) continue;
-      }
-      if (contained_in_chart(cur) || covered_by_certified_sing(cur)) continue;
-      if (cur.depth >= 14) return false;
-      int32_t split_ax = 0;
-      double m = 0.0;
-      if (!find_chart_seam_split(cur, split_ax, m)) {
-        double widest = -1.0;
-        for (int k = 0; k < 4; ++k) {
-          const double w = cur.hi[k] - cur.lo[k];
-          if (w > widest) widest = w, split_ax = k;
-        }
-        m = interval_midpoint({cur.lo[split_ax], cur.hi[split_ax]});
-      }
-      if (!(m > cur.lo[split_ax] && m < cur.hi[split_ax])) return false;
-      B4 c0 = cur, c1 = cur;
-      c0.hi[split_ax] = m;
-      c1.lo[split_ax] = m;
-      c0.depth = c1.depth = cur.depth + 1;
-      stack.push_back(c1);
-      stack.push_back(c0);
+bool is_ssi_box_covered_or_empty(const SsiWorkingContext& ctx,
+                                 const std::vector<SsiBranchResult>& traced_branches,
+                                 const std::vector<SsiSingularity>& kept_sings,
+                                 const ChartSpatialIndex4D& chart_idx, const SsiBoxPair& root_bp,
+                                 IntervalEvaluationWorkspace& iv_ws) {
+  struct B4 {
+    double lo[4];
+    double hi[4];
+    int32_t depth;
+  };
+  auto covered_by_certified_sing = [&](const B4& cur) -> bool {
+    double mid[4];
+    double max_w = 0.0;
+    for (int k = 0; k < 4; ++k) {
+      mid[k] = interval_midpoint({cur.lo[k], cur.hi[k]});
+      max_w = std::max(max_w, cur.hi[k] - cur.lo[k]);
     }
-    return stack.empty();
+    const double sing_rad = std::max(0.05, 2.0 * ctx.opts.step_size);
+    if (max_w > sing_rad) return false;
+    for (const SsiSingularity& s : kept_sings) {
+      if (!s.certified) continue;
+      bool in_box = true;
+      for (int k = 0; k < 4; ++k) {
+        const double sw = wrap_near(s.q[k], mid[k], ctx.per[k]);
+        if (sw < cur.lo[k] - 1e-4 || sw > cur.hi[k] + 1e-4) {
+          in_box = false;
+          break;
+        }
+      }
+      if (in_box) return true;
+    }
+    return false;
   };
 
-  // Sound seed generator for uncovered boundary/corner boxes (e.g. a transverse intersection
-  // entering/exiting through a simultaneous codimension-2 domain corner where 3D Krawczyk cannot
-  // certify strict interior inclusion on a single face). Never certifies resolution by itself:
-  // callers MUST still verify full coverage via `is_box_covered_or_empty` against certified charts.
+  std::vector<B4> stack;
+  B4 r{};
+  for (int k = 0; k < 4; ++k) r.lo[k] = root_bp.lo[k], r.hi[k] = root_bp.hi[k];
+  stack.push_back(r);
+  int32_t visited = 0;
+  while (!stack.empty() && visited < 512) {
+    const B4 cur = stack.back();
+    stack.pop_back();
+    ++visited;
+    double a1_lo[3], a1_hi[3], a2_lo[3], a2_hi[3];
+    if (surface_box_aabb(ctx.geom, ctx.s1, cur.lo, cur.hi, iv_ws, a1_lo, a1_hi) &&
+        surface_box_aabb(ctx.geom, ctx.s2, cur.lo + 2, cur.hi + 2, iv_ws, a2_lo, a2_hi)) {
+      bool disj = false;
+      for (int c = 0; c < 3; ++c) {
+        if (a1_hi[c] < a2_lo[c] || a2_hi[c] < a1_lo[c]) disj = true;
+      }
+      if (disj) continue;
+    }
+    if (chart_idx.contained_in_chart(traced_branches, cur.lo, cur.hi) ||
+        covered_by_certified_sing(cur)) {
+      continue;
+    }
+    if (cur.depth >= 14) return false;
+    int32_t split_ax = 0;
+    double m = 0.0;
+    if (!chart_idx.find_chart_seam_split(traced_branches, cur.lo, cur.hi, split_ax, m)) {
+      double widest = -1.0;
+      for (int k = 0; k < 4; ++k) {
+        const double w = cur.hi[k] - cur.lo[k];
+        if (w > widest) widest = w, split_ax = k;
+      }
+      m = interval_midpoint({cur.lo[split_ax], cur.hi[split_ax]});
+    }
+    if (!(m > cur.lo[split_ax] && m < cur.hi[split_ax])) return false;
+    B4 c0 = cur, c1 = cur;
+    c0.hi[split_ax] = m;
+    c1.lo[split_ax] = m;
+    c0.depth = c1.depth = cur.depth + 1;
+    stack.push_back(c1);
+    stack.push_back(c0);
+  }
+  return stack.empty();
+}
+
+// Stage 7: Verify remaining candidate boxes via 4D spatial chart index and parallel screening.
+int32_t run_ssi_coverage_verification(const SsiWorkingContext& ctx,
+                                      const std::vector<SsiBoxPair>& all_sing_boxes,
+                                      const std::vector<uint8_t>& cand_resolved,
+                                      const std::vector<SsiBoxPair>& crit_unresolved,
+                                      SsiWorkingState& st, std::vector<SsiBoxPair>& unresolved_out) {
+  ChartSpatialIndex4D chart_idx(ctx.per);
+  chart_idx.rebuild(st.traced_branches, st.branch_is_parabolic);
+
+  // Screen candidate boxes in parallel (read-only over traced_branches, kept_sings, and chart_idx).
+  std::vector<std::size_t> active_sing_indices;
+  active_sing_indices.reserve(all_sing_boxes.size());
+  for (std::size_t i = 0; i < all_sing_boxes.size(); ++i) {
+    if (cand_resolved[i] == 0) active_sing_indices.push_back(i);
+  }
+  std::vector<uint8_t> sing_screened_ok(active_sing_indices.size(), 0);
+  if (!active_sing_indices.empty()) {
+    const std::size_t n_act = active_sing_indices.size();
+    if (n_act < 8 || ctx.workers <= 1u) {
+      for (std::size_t idx = 0; idx < n_act; ++idx) {
+        if (is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings, chart_idx,
+                                        all_sing_boxes[active_sing_indices[idx]], st.iv_ws)) {
+          sing_screened_ok[idx] = 1u;
+        }
+      }
+    } else {
+      const std::size_t chunk_sz = std::max<std::size_t>(1, n_act / (ctx.workers * 4u + 1u));
+      const int32_t pst = parallel_for(
+          n_act, ParallelRequest{chunk_sz, ctx.workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            const GradualNearestScope wmode;
+            if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
+            IntervalEvaluationWorkspace w_iv;
+            bind_interval_workspace(w_iv, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count);
+            for (std::size_t idx = begin; idx < end; ++idx) {
+              if (is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings, chart_idx,
+                                              all_sing_boxes[active_sing_indices[idx]], w_iv)) {
+                sing_screened_ok[idx] = 1u;
+              }
+            }
+            return PHX_MC_OK;
+          });
+      if (pst != PHX_MC_OK) return pst;
+    }
+  }
+
   auto try_seed_regular_from_box = [&](const SsiBoxPair& box) -> void {
     double q_mid[4];
     for (int k = 0; k < 4; ++k) q_mid[k] = interval_midpoint({box.lo[k], box.hi[k]});
     for (int32_t ax = 0; ax < 4; ++ax) {
       double qt[4] = {q_mid[0], q_mid[1], q_mid[2], q_mid[3]};
-      if (!newton_polish_ssi_slice(geom, s1, s2, ax, qt[ax], qt, pt_ws)) continue;
-      if (!inside_box4(qt, orig_blo, orig_bhi, 1e-9)) continue;
-      for (int k = 0; k < 4; ++k) qt[k] = std::clamp(qt[k], orig_blo[k], orig_bhi[k]);
-      // Snap-polish onto the dominant near-boundary face (largest |dq[k]|) so the traced chart's
-      // marching axis starts exactly on orig_blo[axis] / orig_bhi[axis] with zero 1-ULP gap.
+      if (!newton_polish_ssi_slice(ctx.geom, ctx.s1, ctx.s2, ax, qt[ax], qt, st.pt_ws)) continue;
+      if (!inside_box4(qt, ctx.orig_blo, ctx.orig_bhi, 1e-9)) continue;
+      for (int k = 0; k < 4; ++k) qt[k] = std::clamp(qt[k], ctx.orig_blo[k], ctx.orig_bhi[k]);
       double p_t0[3], t3_t0[3], dq_t0[4];
-      const bool have_dq0 = compute_ssi_tangent(geom, s1, s2, qt, +1, pt_ws, p_t0, t3_t0, dq_t0);
+      const bool have_dq0 =
+          compute_ssi_tangent(ctx.geom, ctx.s1, ctx.s2, qt, +1, st.pt_ws, p_t0, t3_t0, dq_t0);
       int32_t snap_k = -1;
       double snap_bound = 0.0;
       double best_dq = -1.0;
       for (int32_t k = 0; k < 4; ++k) {
-        if (is_full_period_axis(orig_blo[k], orig_bhi[k], per[k])) continue;
+        if (is_full_period_axis(ctx.orig_blo[k], ctx.orig_bhi[k], ctx.per[k])) continue;
         double bound = 0.0;
         bool near_face = false;
-        if (qt[k] - orig_blo[k] <= 1e-9) {
-          bound = orig_blo[k];
+        if (qt[k] - ctx.orig_blo[k] <= 1e-9) {
+          bound = ctx.orig_blo[k];
           near_face = true;
-        } else if (orig_bhi[k] - qt[k] <= 1e-9) {
-          bound = orig_bhi[k];
+        } else if (ctx.orig_bhi[k] - qt[k] <= 1e-9) {
+          bound = ctx.orig_bhi[k];
           near_face = true;
         }
         if (near_face) {
@@ -5528,105 +5637,151 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
       if (snap_k >= 0) {
         double qb[4] = {qt[0], qt[1], qt[2], qt[3]};
         qb[snap_k] = snap_bound;
-        if (newton_polish_ssi_slice(geom, s1, s2, snap_k, snap_bound, qb, pt_ws) &&
-            inside_box4(qb, orig_blo, orig_bhi, 1e-9)) {
-          for (int j = 0; j < 4; ++j) qt[j] = std::clamp(qb[j], orig_blo[j], orig_bhi[j]);
+        if (newton_polish_ssi_slice(ctx.geom, ctx.s1, ctx.s2, snap_k, snap_bound, qb, st.pt_ws) &&
+            inside_box4(qb, ctx.orig_blo, ctx.orig_bhi, 1e-9)) {
+          for (int j = 0; j < 4; ++j) qt[j] = std::clamp(qb[j], ctx.orig_blo[j], ctx.orig_bhi[j]);
         }
       }
       double p1_pt[3], p2_pt[3];
-      if (!geom.jets(s1, qt, 0, p1_pt, pt_ws) || !geom.jets(s2, qt + 2, 0, p2_pt, pt_ws)) continue;
+      if (!ctx.geom.jets(ctx.s1, qt, 0, p1_pt, st.pt_ws) ||
+          !ctx.geom.jets(ctx.s2, qt + 2, 0, p2_pt, st.pt_ws)) {
+        continue;
+      }
       const double sc = std::max({1.0, norm3(p1_pt), norm3(p2_pt)});
       if (dist3(p1_pt, p2_pt) > 1e-10 * sc) continue;
-      if (is_point_covered_by_branches(qt, per, traced_branches) ||
-          is_at_certified_singularity(qt)) {
+      if (chart_idx.is_point_covered(st.traced_branches, qt) ||
+          is_at_certified_ssi_singularity(ctx, st, qt)) {
         continue;
       }
       double p_t[3], t3_t[3], dq_t[4];
-      if (!compute_ssi_tangent(geom, s1, s2, qt, +1, pt_ws, p_t, t3_t, dq_t)) continue;
-      if (trace_from_interior_seed(qt, false, +1, /*is_boundary_seed=*/true)) {
+      if (!compute_ssi_tangent(ctx.geom, ctx.s1, ctx.s2, qt, +1, st.pt_ws, p_t, t3_t, dq_t)) {
+        continue;
+      }
+      if (trace_ssi_from_interior_seed(ctx, st, qt, false, +1, /*is_boundary_seed=*/true,
+                                       &chart_idx)) {
         return;
       }
     }
   };
 
-  for (std::size_t i = 0; i < all_sing_boxes.size(); ++i) {
-    if (cand_resolved[i] != 0) continue;
-    const SsiBoxPair& bp = all_sing_boxes[i];
-    if (is_box_covered_or_empty(bp)) continue;
+  // Deterministic serial refinement only for boxes not cleared by the parallel coverage screen.
+  bool added_branches_in_stage7 = false;
+  for (std::size_t idx = 0; idx < active_sing_indices.size(); ++idx) {
+    if (sing_screened_ok[idx] != 0) continue;
+    const SsiBoxPair& bp = all_sing_boxes[active_sing_indices[idx]];
+    if (added_branches_in_stage7 &&
+        is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings, chart_idx, bp,
+                                    st.iv_ws)) {
+      continue;
+    }
 
-    // Check whether local normal-cone refinement proves loop-freeness over bp (with any remaining
-    // normal-overlapping subboxes strictly covered or AABB-empty) AND certified 3D Krawczyk
-    // boundary root isolation on all 8 faces of bp accounts for every crossing arc.
     SubdivideOptions loc_opts;
     loc_opts.max_depth = 12;
     loc_opts.max_boxes = 1024;
     loc_opts.min_width = 1e-11;
     loc_opts.parallelism = 1;
     std::vector<SsiBoxPair> loc_cands, loc_lf;
-    if (subdivide_ssi_boxes(geom, s1, bp.lo, bp.hi, s2, bp.lo + 2, bp.hi + 2, coeff_lo, coeff_hi,
-                            coeff_count, loc_opts, loc_cands, &loc_lf) == PHX_MC_OK) {
+    if (subdivide_ssi_boxes(ctx.geom, ctx.s1, bp.lo, bp.hi, ctx.s2, bp.lo + 2, bp.hi + 2,
+                            ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count, loc_opts, loc_cands,
+                            &loc_lf) == PHX_MC_OK) {
       bool all_loc_cands_covered = true;
       for (const SsiBoxPair& lc : loc_cands) {
-        if (!is_box_covered_or_empty(lc)) {
+        if (!is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings, chart_idx, lc,
+                                         st.iv_ws)) {
           all_loc_cands_covered = false;
           break;
         }
       }
       if (all_loc_cands_covered) {
-        SsiOptions loc_ssi_opts = opts;
+        SsiOptions loc_ssi_opts = ctx.opts;
         loc_ssi_opts.max_depth = 10;
         loc_ssi_opts.max_boxes = 512;
         loc_ssi_opts.parallelism = 1;
         const double zero_p[2] = {0.0, 0.0};
         std::vector<BoundarySeed> loc_bseeds;
         std::vector<SsiBoxPair> loc_bsing;
-        seed_boundary_intersections(geom, s1, bp.lo, bp.hi, zero_p, s2, bp.lo + 2, bp.hi + 2,
-                                    zero_p, coeff_lo, coeff_hi, coeff_count, loc_ssi_opts,
-                                    loc_bseeds, loc_bsing, /*pad_fixed_axis=*/false);
+        seed_boundary_intersections(ctx.geom, ctx.s1, bp.lo, bp.hi, zero_p, ctx.s2, bp.lo + 2,
+                                    bp.hi + 2, zero_p, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count,
+                                    loc_ssi_opts, loc_bseeds, loc_bsing,
+                                    /*pad_fixed_axis=*/false);
+        const std::size_t prev_branches = st.traced_branches.size();
         bool all_bdry_resolved = true;
         for (const BoundarySeed& lbs : loc_bseeds) {
-          if (is_point_covered_by_branches(lbs.q, per, traced_branches) ||
-              is_at_certified_singularity(lbs.q)) {
+          if (chart_idx.is_point_covered(st.traced_branches, lbs.q) ||
+              is_at_certified_ssi_singularity(ctx, st, lbs.q)) {
             continue;
           }
-          if (!trace_from_interior_seed(lbs.q, false, +1) ||
-              !is_point_covered_by_branches(lbs.q, per, traced_branches)) {
+          if (!trace_ssi_from_interior_seed(ctx, st, lbs.q, false, +1, false, &chart_idx) ||
+              !chart_idx.is_point_covered(st.traced_branches, lbs.q)) {
             all_bdry_resolved = false;
           }
         }
         if (all_bdry_resolved) {
           for (const SsiBoxPair& ub : loc_bsing) {
-            if (!is_box_covered_or_empty(ub)) {
+            if (!is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings, chart_idx, ub,
+                                             st.iv_ws)) {
               try_seed_regular_from_box(ub);
             }
-            if (!is_box_covered_or_empty(ub)) {
+            if (!is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings, chart_idx, ub,
+                                             st.iv_ws)) {
               all_bdry_resolved = false;
               break;
             }
           }
         }
+        if (st.traced_branches.size() != prev_branches) added_branches_in_stage7 = true;
         if (all_bdry_resolved) continue;
       }
     }
-    out.unresolved.push_back(bp);
+    unresolved_out.push_back(bp);
   }
 
-  // Emit any unresolved critical-point search subboxes not already covered or empty.
-  for (const SsiBoxPair& cb : crit_unresolved) {
-    if (!is_box_covered_or_empty(cb)) out.unresolved.push_back(cb);
+  // Screen unresolved critical-point subboxes in parallel against the final chart index.
+  if (!crit_unresolved.empty()) {
+    const std::size_t nc = crit_unresolved.size();
+    std::vector<uint8_t> crit_ok(nc, 0);
+    if (nc < 8 || ctx.workers <= 1u) {
+      for (std::size_t i = 0; i < nc; ++i) {
+        if (is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings, chart_idx,
+                                        crit_unresolved[i], st.iv_ws)) {
+          crit_ok[i] = 1u;
+        }
+      }
+    } else {
+      const std::size_t chunk_sz = std::max<std::size_t>(1, nc / (ctx.workers * 4u + 1u));
+      const int32_t pst = parallel_for(
+          nc, ParallelRequest{chunk_sz, ctx.workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            const GradualNearestScope wmode;
+            if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
+            IntervalEvaluationWorkspace w_iv;
+            bind_interval_workspace(w_iv, ctx.coeff_lo, ctx.coeff_hi, ctx.coeff_count);
+            for (std::size_t i = begin; i < end; ++i) {
+              if (is_ssi_box_covered_or_empty(ctx, st.traced_branches, st.kept_sings, chart_idx,
+                                              crit_unresolved[i], w_iv)) {
+                crit_ok[i] = 1u;
+              }
+            }
+            return PHX_MC_OK;
+          });
+      if (pst != PHX_MC_OK) return pst;
+    }
+    for (std::size_t i = 0; i < nc; ++i) {
+      if (crit_ok[i] == 0) unresolved_out.push_back(crit_unresolved[i]);
+    }
   }
 
   // Emit any failed regular/parabolic/hyperbolic march seeds not covered by a complete branch.
-  for (const SsiBoxPair& fb : failed_seed_boxes) {
+  for (const SsiBoxPair& fb : st.failed_seed_boxes) {
     double mid[4];
     for (int k = 0; k < 4; ++k) mid[k] = interval_midpoint({fb.lo[k], fb.hi[k]});
-    if (is_point_covered_by_branches(mid, per, traced_branches)) continue;
+    if (chart_idx.is_point_covered(st.traced_branches, mid)) continue;
     bool is_certified_elliptic = false;
-    for (const SsiSingularity& s : kept_sings) {
+    for (const SsiSingularity& s : st.kept_sings) {
       if (s.certified && s.kind == SingularityKind::kElliptic) {
         bool near = true;
         for (int k = 0; k < 4; ++k) {
-          const double sw = wrap_near(s.q[k], mid[k], per[k]);
+          const double sw = wrap_near(s.q[k], mid[k], ctx.per[k]);
           if (sw < fb.lo[k] - 1e-4 || sw > fb.hi[k] + 1e-4) near = false;
         }
         if (near) {
@@ -5635,18 +5790,18 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
         }
       }
     }
-    if (!is_certified_elliptic) out.unresolved.push_back(fb);
+    if (!is_certified_elliptic) unresolved_out.push_back(fb);
   }
+  return PHX_MC_OK;
+}
 
-  // ------------------------------------------------------------------
-  // Stage 8: Canonical Ordering & Index Remapping
-  // ------------------------------------------------------------------
-  // Sort kept_sings canonically and remap branch singularity indices.
-  std::vector<std::size_t> sing_order(kept_sings.size());
+// Stages 8 & 9: Canonical ordering, index remapping, optional parallel spline fitting, and status.
+int32_t finalize_ssi_results(const SsiWorkingContext& ctx, SsiWorkingState& st, SsiResult& out) {
+  std::vector<std::size_t> sing_order(st.kept_sings.size());
   std::iota(sing_order.begin(), sing_order.end(), 0);
   std::sort(sing_order.begin(), sing_order.end(), [&](std::size_t ia, std::size_t ib) {
-    const SsiSingularity& a = kept_sings[ia];
-    const SsiSingularity& b = kept_sings[ib];
+    const SsiSingularity& a = st.kept_sings[ia];
+    const SsiSingularity& b = st.kept_sings[ib];
     for (int c = 0; c < 3; ++c) {
       if (a.point[c] != b.point[c]) return a.point[c] < b.point[c];
     }
@@ -5655,17 +5810,19 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
     }
     return static_cast<int32_t>(a.kind) < static_cast<int32_t>(b.kind);
   });
-  std::vector<int32_t> old_to_new(kept_sings.size(), -1);
-  out.singularities.reserve(kept_sings.size());
+  std::vector<int32_t> old_to_new(st.kept_sings.size(), -1);
+  out.singularities.reserve(st.kept_sings.size());
   for (std::size_t new_i = 0; new_i < sing_order.size(); ++new_i) {
     old_to_new[sing_order[new_i]] = static_cast<int32_t>(new_i);
-    SsiSingularity s = kept_sings[sing_order[new_i]];
+    SsiSingularity s = st.kept_sings[sing_order[new_i]];
     for (int k = 0; k < 4; ++k) s.q[k] = clean_zero(s.q[k]);
-    for (int c = 0; c < 3; ++c) s.point[c] = clean_zero(s.point[c]), s.normal[c] = clean_zero(s.normal[c]);
+    for (int c = 0; c < 3; ++c) {
+      s.point[c] = clean_zero(s.point[c]);
+      s.normal[c] = clean_zero(s.normal[c]);
+    }
     out.singularities.push_back(s);
   }
 
-  // Pair branches with parabolic flag for sorting, canonicalize orientation, and remap indices.
   struct IndexedBranch {
     SsiBranchResult br;
     bool is_parabolic = false;
@@ -5673,22 +5830,22 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
     std::array<double, 3> p_end{};
   };
   std::vector<IndexedBranch> sortable;
-  sortable.reserve(traced_branches.size());
-  for (std::size_t i = 0; i < traced_branches.size(); ++i) {
-    if (traced_branches[i].branch.charts.empty()) continue;
+  sortable.reserve(st.traced_branches.size());
+  for (std::size_t i = 0; i < st.traced_branches.size(); ++i) {
+    if (st.traced_branches[i].branch.charts.empty()) continue;
     IndexedBranch ib;
-    ib.br = std::move(traced_branches[i]);
-    ib.is_parabolic = (branch_is_parabolic[i] != 0);
+    ib.br = std::move(st.traced_branches[i]);
+    ib.is_parabolic = (st.branch_is_parabolic[i] != 0);
     if (ib.br.start_singularity >= 0) {
       ib.br.start_singularity = old_to_new[static_cast<std::size_t>(ib.br.start_singularity)];
     }
     if (ib.br.end_singularity >= 0) {
       ib.br.end_singularity = old_to_new[static_cast<std::size_t>(ib.br.end_singularity)];
     }
-    canonicalize_branch_orientation(geom, s1, per, ib.br, pt_ws);
+    canonicalize_branch_orientation(ctx.geom, ctx.s1, ctx.per, ib.br, st.pt_ws);
     double ps[3]{}, pe[3]{};
-    geom.jets(s1, ib.br.branch.charts.front().start, 0, ps, pt_ws);
-    geom.jets(s1, ib.br.branch.charts.back().end, 0, pe, pt_ws);
+    ctx.geom.jets(ctx.s1, ib.br.branch.charts.front().start, 0, ps, st.pt_ws);
+    ctx.geom.jets(ctx.s1, ib.br.branch.charts.back().end, 0, pe, st.pt_ws);
     ib.p_start = {clean_zero(ps[0]), clean_zero(ps[1]), clean_zero(ps[2])};
     ib.p_end = {clean_zero(pe[0]), clean_zero(pe[1]), clean_zero(pe[2])};
     sortable.push_back(std::move(ib));
@@ -5717,13 +5874,10 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
   std::sort(out.unresolved.begin(), out.unresolved.end(),
             [](const SsiBoxPair& a, const SsiBoxPair& b) { return box_less4(a.lo, a.hi, b.lo, b.hi); });
 
-  // ------------------------------------------------------------------
-  // Stage 9: Optional Parallel Certified C2 Cubic B-Spline Fitting
-  // ------------------------------------------------------------------
-  if (opts.fit_splines && !out.branches.empty()) {
+  if (ctx.opts.fit_splines && !out.branches.empty()) {
     const std::size_t nb = out.branches.size();
     const int32_t pst = parallel_for(
-        nb, ParallelRequest{1, workers},
+        nb, ParallelRequest{1, ctx.workers},
         [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
           const GradualNearestScope wmode;
           if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -5737,10 +5891,10 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
                 (br.end_singularity >= 0 && !final_parabolic[idx])
                     ? &out.singularities[static_cast<std::size_t>(br.end_singularity)]
                     : nullptr;
-            fit_ssi_branch_spline(geom, s1, s2, coeff_lo, coeff_hi, coeff_count, br.branch,
-                                  final_parabolic[idx] != 0, s_start, s_end, per1, per2,
-                                  opts.fit_position_tolerance, opts.fit_angular_tolerance,
-                                  br.fitted);
+            fit_ssi_branch_spline(ctx.geom, ctx.s1, ctx.s2, ctx.coeff_lo, ctx.coeff_hi,
+                                  ctx.coeff_count, br.branch, final_parabolic[idx] != 0, s_start,
+                                  s_end, ctx.per1, ctx.per2, ctx.opts.fit_position_tolerance,
+                                  ctx.opts.fit_angular_tolerance, br.fitted);
             br.has_fitted = !br.fitted.knots.empty();
           }
           return PHX_MC_OK;
@@ -5762,6 +5916,151 @@ int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_
   out.status = (out.branches.empty() && out.singularities.empty()) ? SsiStatus::kEmpty
                                                                    : SsiStatus::kComplete;
   return PHX_MC_OK;
+}
+
+}  // namespace
+
+int32_t intersect_surfaces(const CadGeometry& geom, int32_t s1, const double b1_lo[2],
+                           const double b1_hi[2], const double p1[2], int32_t s2,
+                           const double b2_lo[2], const double b2_hi[2], const double p2[2],
+                           const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
+                           const SsiOptions& opts, SsiResult& out) {
+  out = SsiResult{};
+  const GradualNearestScope mode;
+  if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+
+  if (s1 < 0 || s1 >= geom.model().node_count || s2 < 0 || s2 >= geom.model().node_count ||
+      geom.node(s1).inputs != 2 || geom.node(s1).outputs != 3 || geom.node(s2).inputs != 2 ||
+      geom.node(s2).outputs != 3 || b1_lo == nullptr || b1_hi == nullptr || b2_lo == nullptr ||
+      b2_hi == nullptr || coeff_count < 0 ||
+      (coeff_count > 0 && (coeff_lo == nullptr || coeff_hi == nullptr)) ||
+      !(opts.step_size > 0.0) || !std::isfinite(opts.step_size) || opts.max_steps <= 0 ||
+      opts.max_depth < 0 || opts.max_boxes <= 0) {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
+  const double per1[2] = {p1 != nullptr ? p1[0] : 0.0, p1 != nullptr ? p1[1] : 0.0};
+  const double per2[2] = {p2 != nullptr ? p2[0] : 0.0, p2 != nullptr ? p2[1] : 0.0};
+  const double orig_blo[4] = {b1_lo[0], b1_lo[1], b2_lo[0], b2_lo[1]};
+  const double orig_bhi[4] = {b1_hi[0], b1_hi[1], b2_hi[0], b2_hi[1]};
+  const double per[4] = {per1[0], per1[1], per2[0], per2[1]};
+  for (int k = 0; k < 4; ++k) {
+    if (!std::isfinite(orig_blo[k]) || !std::isfinite(orig_bhi[k]) ||
+        !(orig_blo[k] <= orig_bhi[k]) || !std::isfinite(per[k]) || per[k] < 0.0) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+  }
+  const uint32_t workers = std::max<uint32_t>(1u, opts.parallelism);
+
+  // Stage 1: Coincident / overlapping curved surface certification.
+  if (certify_coincident_surfaces(geom, s1, b1_lo, b1_hi, per1, s2, b2_lo, b2_hi, per2, coeff_lo,
+                                  coeff_hi, coeff_count, out.overlap)) {
+    out.status = SsiStatus::kCoincident;
+    return PHX_MC_OK;
+  }
+
+  // Stage 2: 4D AABB and Gauss-map normal-cone subdivision.
+  SubdivideOptions sub_opts;
+  sub_opts.max_depth = opts.max_depth;
+  sub_opts.max_boxes = opts.max_boxes;
+  sub_opts.min_width = 1e-8;
+  sub_opts.parallelism = workers;
+
+  std::vector<SsiBoxPair> candidate_boxes, loop_free_boxes;
+  const int32_t sub_st = subdivide_ssi_boxes(geom, s1, b1_lo, b1_hi, s2, b2_lo, b2_hi, coeff_lo,
+                                             coeff_hi, coeff_count, sub_opts, candidate_boxes,
+                                             &loop_free_boxes);
+  if (sub_st != PHX_MC_OK) return sub_st;
+  if (candidate_boxes.empty() && loop_free_boxes.empty()) {
+    out.status = SsiStatus::kEmpty;
+    return PHX_MC_OK;
+  }
+
+  // Build immutable working context with expanded marching bounds for full-period axes.
+  SsiWorkingContext ctx{
+      geom,
+      s1,
+      s2,
+      {orig_blo[0], orig_blo[1], orig_blo[2], orig_blo[3]},
+      {orig_bhi[0], orig_bhi[1], orig_bhi[2], orig_bhi[3]},
+      {b1_lo[0], b1_lo[1]},
+      {b1_hi[0], b1_hi[1]},
+      {b2_lo[0], b2_lo[1]},
+      {b2_hi[0], b2_hi[1]},
+      {b1_lo[0], b1_lo[1], b2_lo[0], b2_lo[1]},
+      {b1_hi[0], b1_hi[1], b2_hi[0], b2_hi[1]},
+      {per1[0], per1[1]},
+      {per2[0], per2[1]},
+      {per[0], per[1], per[2], per[3]},
+      coeff_lo,
+      coeff_hi,
+      coeff_count,
+      opts,
+      workers,
+  };
+  for (int k = 0; k < 2; ++k) {
+    if (is_full_period_axis(b1_lo[k], b1_hi[k], per1[k])) {
+      ctx.march_b1_lo[k] -= 4.0 * per1[k];
+      ctx.march_b1_hi[k] += 4.0 * per1[k];
+    }
+    if (is_full_period_axis(b2_lo[k], b2_hi[k], per2[k])) {
+      ctx.march_b2_lo[k] -= 4.0 * per2[k];
+      ctx.march_b2_hi[k] += 4.0 * per2[k];
+    }
+  }
+  ctx.march_blo[0] = ctx.march_b1_lo[0];
+  ctx.march_blo[1] = ctx.march_b1_lo[1];
+  ctx.march_blo[2] = ctx.march_b2_lo[0];
+  ctx.march_blo[3] = ctx.march_b2_lo[1];
+  ctx.march_bhi[0] = ctx.march_b1_hi[0];
+  ctx.march_bhi[1] = ctx.march_b1_hi[1];
+  ctx.march_bhi[2] = ctx.march_b2_hi[0];
+  ctx.march_bhi[3] = ctx.march_b2_hi[1];
+
+  // Stage 3: Algebraic seeding (torus and quadric Sturm) plus boundary seeding.
+  std::vector<SsiSeed> algebraic_seeds;
+  torus_algebraic_seeds(geom, s1, b1_lo, b1_hi, per1, s2, b2_lo, b2_hi, per2, coeff_lo, coeff_hi,
+                        coeff_count, algebraic_seeds);
+  quadric_algebraic_seeds(geom, s1, b1_lo, b1_hi, per1, s2, b2_lo, b2_hi, per2, coeff_lo, coeff_hi,
+                          coeff_count, algebraic_seeds);
+
+  std::vector<BoundarySeed> boundary_seeds;
+  std::vector<SsiBoxPair> boundary_sing_boxes;
+  seed_boundary_intersections(geom, s1, b1_lo, b1_hi, per1, s2, b2_lo, b2_hi, per2, coeff_lo,
+                              coeff_hi, coeff_count, opts, boundary_seeds, boundary_sing_boxes);
+
+  std::vector<SsiBoxPair> all_sing_boxes = candidate_boxes;
+  all_sing_boxes.insert(all_sing_boxes.end(), boundary_sing_boxes.begin(),
+                        boundary_sing_boxes.end());
+  std::sort(all_sing_boxes.begin(), all_sing_boxes.end(),
+            [](const SsiBoxPair& a, const SsiBoxPair& b) {
+              return box_less4(a.lo, a.hi, b.lo, b.hi);
+            });
+
+  // Stage 4: Parallel certified singularity deflation.
+  std::vector<SsiSingularity> raw_sings;
+  std::vector<uint8_t> cand_resolved;
+  int32_t st_code =
+      run_ssi_singularity_deflation(ctx, all_sing_boxes, algebraic_seeds, raw_sings, cand_resolved);
+  if (st_code != PHX_MC_OK) return st_code;
+
+  // Stage 5: Branch tracing from singularities, boundaries, and algebraic seeds.
+  SsiWorkingState state;
+  bind_interval_workspace(state.iv_ws, coeff_lo, coeff_hi, coeff_count);
+  run_ssi_branch_tracing(ctx, raw_sings, boundary_seeds, algebraic_seeds, state);
+
+  // Stage 6: Certified 4x4 critical-point Krawczyk interior loop detection.
+  std::vector<SsiBoxPair> crit_unresolved;
+  st_code = run_ssi_critical_point_detection(ctx, loop_free_boxes, all_sing_boxes, cand_resolved,
+                                             state, crit_unresolved);
+  if (st_code != PHX_MC_OK) return st_code;
+
+  // Stage 7: Verify remaining candidate boxes against certified charts and singularities.
+  st_code = run_ssi_coverage_verification(ctx, all_sing_boxes, cand_resolved, crit_unresolved,
+                                          state, out.unresolved);
+  if (st_code != PHX_MC_OK) return st_code;
+
+  // Stages 8 & 9: Canonical ordering, index remapping, optional spline fitting, and status.
+  return finalize_ssi_results(ctx, state, out);
 }
 
 phx::mc::brep::CurvedSsiCallback make_cad_ssi_callback(const CadGeometry& geom_a,

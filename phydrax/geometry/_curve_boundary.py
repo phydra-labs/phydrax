@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
-from typing import final, TYPE_CHECKING
+from typing import final, Protocol, runtime_checkable, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -218,10 +218,28 @@ def _interior_interval(
     return endpoint_bounds[1][1], endpoint_bounds[0][0]
 
 
+@runtime_checkable
+class _BoundedCurve(Protocol):
+    def bounding_box(self, first: float, last: float, /) -> np.ndarray: ...
+
+
+@runtime_checkable
+class _CurveFeatureSourceIdentity(Protocol):
+    source_id: str
+    source_revision: str
+
+
+@runtime_checkable
+class _CurveBoundaryQueryValidator(Protocol):
+    def validate_curve_boundary_query(
+        self, query: ParametricCurveBoundarySource, identifiers: np.ndarray, /
+    ) -> None: ...
+
+
 def _prepare_curve(
     curve: AbstractCurve, first: float, last: float, /
 ) -> PreparedIntervalFunction | None:
-    if not callable(getattr(curve, "bounding_box", None)):
+    if not isinstance(curve, _BoundedCurve):
         return prepare_interval_function(
             lambda parameters: curve.evaluate(parameters[..., 0]),
             1,
@@ -249,9 +267,8 @@ def _interval_bounds(
     /,
 ) -> tuple[np.ndarray, np.ndarray]:
     lower, upper = sorted((first, last))
-    bounding_box = getattr(curve, "bounding_box", None)
-    if callable(bounding_box) and evaluator is None:
-        bounds = np.asarray(bounding_box(lower, upper), dtype=np.float64)
+    if isinstance(curve, _BoundedCurve) and evaluator is None:
+        bounds = np.asarray(curve.bounding_box(lower, upper), dtype=np.float64)
         if bounds.shape != (2, curve.ambient_dimension):
             raise ValueError(
                 "Curve bounding_box must return lower and upper coordinate vectors."
@@ -701,8 +718,9 @@ class ParametricCurveBoundarySource(StrictModule, NonTrainableState):
             identifiers.size == 0
             or np.unique(identifiers).size != identifiers.size
             or len(occurrences) != identifiers.size
-            or getattr(feature_source, "source_id", None) != self.source_id
-            or getattr(feature_source, "source_revision", None) != self.source_revision
+            or not isinstance(feature_source, _CurveFeatureSourceIdentity)
+            or feature_source.source_id != self.source_id
+            or feature_source.source_revision != self.source_revision
         ):
             raise ValueError(
                 "Requested curve feature scope must bind unique IDs and this source revision."
@@ -723,10 +741,9 @@ class ParametricCurveBoundarySource(StrictModule, NonTrainableState):
             raise ValueError(
                 "Curve source query omits a requested authored feature entity."
             )
-        validator = getattr(feature_source, "validate_curve_boundary_query", None)
-        if not callable(validator):
+        if not isinstance(feature_source, _CurveBoundaryQueryValidator):
             raise TypeError("feature_source cannot validate authored curve chart ranges.")
-        validator(self, identifiers)
+        feature_source.validate_curve_boundary_query(self, identifiers)
 
     def boundary_distance(self, points: ArrayLike, /) -> SourceBoundaryDistance:
         values = np.asarray(points, dtype=np.float64)

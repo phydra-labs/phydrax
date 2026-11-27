@@ -412,12 +412,17 @@ def _cell_geometry(
     if geometry_order == 1:
         return _CurvedGeometry(CellGeometrySpec.affine(mesh), None)
     elements = {}
-    permutations = {}
+    permutations: dict[str, np.ndarray] = {}
+    all_permuted = True
     for block in rows:
         element = lagrange_element(block.cell_kind, geometry_order)
         elements[block.block_name] = element
-        permutations[block.block_name] = _reference_permutation(gmsh, block, element)
-    if all(value is not None for value in permutations.values()):
+        permutation = _reference_permutation(gmsh, block, element)
+        if permutation is None:
+            all_permuted = False
+        else:
+            permutations[block.block_name] = permutation
+    if all_permuted:
         return _CurvedGeometry(
             _routed_geometry(
                 mesh,
@@ -427,7 +432,6 @@ def _cell_geometry(
                 corner_nodes,
                 output_points,
                 elements,
-                # ty: ignore[invalid-argument-type]
                 permutations,
                 flip_surface_routes,
             ),

@@ -384,7 +384,7 @@ def _rows(mesh: Any, points: Any) -> Any:
     )
 
 
-def test_cad_curving_scenario_1() -> None:
+def test_bisection_propagates_brep_association_by_lineage() -> None:
     projection = _plate_projection()
     mesh = _plate_mesh((1.2, 1.2))
     association = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)
@@ -430,6 +430,11 @@ def test_cad_curving_scenario_1() -> None:
     )
     assert np.all(classes[interior, 0] == 2)
     assert np.all(classes[~interior, 0] < 2)
+
+
+def test_collapse_association_propagation_allows_corner_and_rejects_cross_feature() -> (
+    None
+):
     projection = _plate_projection()
     mesh = _plate_mesh((1.2, 1.2))
     association = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)
@@ -458,6 +463,9 @@ def test_cad_curving_scenario_1() -> None:
             vertex_stencil=stencil,
         )
     assert error.value.target_ids.tolist() == [int(mesh.vertex_global_ids[hole])]
+
+
+def test_rederive_association_reclassifies_remeshed_plate_vertices() -> None:
     projection = _plate_projection()
     source_mesh = _plate_mesh((1.2, 1.2))
     association = phx.meshing.associate_mesh_vertices(
@@ -517,7 +525,7 @@ def _collapse(mesh: Any, removed: Any, kept: Any) -> Any:
     return target, lineage, stencil
 
 
-def test_cad_curving_scenario_2() -> None:
+def test_p2_sphere_curving_achieves_high_order_geometric_convergence() -> None:
     projection = _bound(BRepPrimAPI_MakeSphere(1.0).Shape())
     policy = phx.meshing.HighOrderCurvingPolicy(degree=2, relaxation_rounds=1)
     errors = []
@@ -537,6 +545,9 @@ def test_cad_curving_scenario_2() -> None:
     # Straight facets converge at second order; P2 curving at least at third.
     assert 3.0 < straight_coarse / straight_fine < 5.0
     assert curved_coarse / curved_fine > 7.0
+
+
+def test_p2_cylinder_curving_preserves_periodic_cap_coupling() -> None:
     projection = _bound(BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape())
     mesh = _cylinder_mesh(2, 2)
     association = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)
@@ -599,6 +610,9 @@ def test_cad_curving_scenario_2() -> None:
         nodes[top_nodes[target_rows]], nodes[bottom_nodes[source_rows]] + translation
     )
     assert np.max(np.abs(nodes[top_nodes] - straight[top_nodes])) > 0.01
+
+
+def test_verify_curved_geometry_accepts_curved_and_rejects_straight_sphere() -> None:
     projection = _bound(BRepPrimAPI_MakeSphere(1.0).Shape())
     mesh = _icosphere(1)
     association = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)

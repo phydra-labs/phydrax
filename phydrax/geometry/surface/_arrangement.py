@@ -13,7 +13,7 @@ published only after the native arrangement is complete.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, TypeAlias
+from typing import final, Literal, TypeAlias
 
 import equinox as eqx
 import numpy as np
@@ -72,6 +72,7 @@ class SurfaceArrangementError(ValueError):
         super().__init__(f"{message} (status {status})")
 
 
+@final
 class SurfaceArrangementEvidence(StrictModule, NonTrainableState):
     """Geometric facts about the published arrangement."""
 
@@ -119,6 +120,7 @@ class SurfaceArrangementEvidence(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SurfaceArrangement(StrictModule, NonTrainableState):
     """Conforming oriented fragments and exact source-face ancestry.
 
@@ -406,7 +408,7 @@ def _candidate_pairs(
             keep = first_ids < second_ids
             first_ids, second_ids = first_ids[keep], second_ids[keep]
         if first_ids.size:
-            pair_count += int(first_ids.size)
+            pair_count += first_ids.size
             if pair_count > _PAIR_INDEX_MAX:
                 raise OverflowError(
                     "Triangle candidate pairs exceed host index capacity."
@@ -531,8 +533,8 @@ def _prepare_arrangement(
         _prepared_surface(vertices, faces, i)
         for i, (vertices, faces) in enumerate(inputs)
     )
-    vertex_counts = [int(surface.points.shape[0]) for surface in surfaces]
-    face_counts = [int(surface.faces.shape[0]) for surface in surfaces]
+    vertex_counts = [surface.points.shape[0] for surface in surfaces]
+    face_counts = [surface.faces.shape[0] for surface in surfaces]
     native_index_max = int(np.iinfo(np.int32).max) - 1
     if sum(vertex_counts) > native_index_max or sum(face_counts) > native_index_max:
         raise OverflowError("Surface arrangement exceeds native signed-index capacity.")
@@ -555,7 +557,7 @@ def _contacts(prepared: _PreparedArrangement, /) -> np.ndarray:
                 first_surface, surfaces[second_index], self_pairs=False
             )
             if local_pairs.size:
-                candidate_count += int(local_pairs.shape[0])
+                candidate_count += local_pairs.shape[0]
                 if candidate_count > _PAIR_INDEX_MAX:
                     raise OverflowError(
                         "Arrangement candidate pairs exceed host index capacity."

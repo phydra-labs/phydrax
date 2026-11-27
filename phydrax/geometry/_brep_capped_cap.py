@@ -26,6 +26,7 @@ from ._interval_enclosure import (
     interval_sin,
     interval_subtract,
 )
+from ._rational import rational_dot as _dot
 from ._surface_source_support import _cad_root_edges, SurfaceSourceCharts
 from .brep._boolean_core import ChartScalar
 from .brep._carrier_pieces import carrier_content_id
@@ -46,10 +47,6 @@ type CapPoint = ExactPoint | CirclePoint
 class PreparedCapCells(NamedTuple):
     corners: dict[int, tuple[CapPoint, CapPoint, CapPoint]]
     fans: dict[int, tuple[CircleFanMaterialMap, tuple[int, int, int]]]
-
-
-def _dot(a: tuple[ExactScalar, ...], b: tuple[ExactScalar, ...], /) -> ExactScalar:
-    return sum((x * y for x, y in zip(a, b, strict=True)), Fraction(0))
 
 
 def _project(plane: ExactPlaneChart, coordinate: np.ndarray, /) -> ExactPoint:

@@ -26,6 +26,7 @@ from ...discretization._cell_geometry_validity import cell_geometry_id
 from ...discretization._cell_mesh import CellMesh
 from ...typing import Identifier
 from .._planar_coverage import FacetOverlap
+from .._rational import rational_cross, rational_dot
 from .._source_boundary_records import SourceBoundaryDistanceWitness
 from ._analytic_profile import AnalyticImplicitProfile
 
@@ -481,20 +482,6 @@ def _subtract3(first: ReferencePoint3, second: ReferencePoint3, /) -> ReferenceP
     )
 
 
-def _cross3(first: ReferencePoint3, second: ReferencePoint3, /) -> ReferencePoint3:
-    return (
-        first[1] * second[2] - first[2] * second[1],
-        first[2] * second[0] - first[0] * second[2],
-        first[0] * second[1] - first[1] * second[0],
-    )
-
-
-def _dot3(first: ReferencePoint3, second: ReferencePoint3, /) -> Fraction:
-    return sum(
-        (left * right for left, right in zip(first, second, strict=True)), Fraction(0)
-    )
-
-
 def _canonical_analytic_profile(
     profile: AnalyticImplicitProfile, /
 ) -> AnalyticImplicitProfile:
@@ -607,7 +594,7 @@ def _face_normal_interval(
             Fraction.from_float(float(profile.center[2])),
         )
         projections = tuple(
-            _dot3(outward_normal, _subtract3(point, center)) for point in triangle
+            rational_dot(outward_normal, _subtract3(point, center)) for point in triangle
         )
         if any(value <= 0 for value in projections):
             raise _unavailable(
@@ -778,15 +765,15 @@ def _line_triangle_intersection(
     /,
 ) -> tuple[bool, int]:
     first, second, third = triangle
-    normal = _cross3(_subtract3(second, first), _subtract3(third, first))
+    normal = rational_cross(_subtract3(second, first), _subtract3(third, first))
     if normal == (Fraction(0), Fraction(0), Fraction(0)):
         raise _unavailable(
             "projection_target_boundary",
             "A target boundary triangle has zero exact area.",
             status="violated",
         )
-    denominator = _dot3(normal, direction)
-    numerator = _dot3(normal, _subtract3(first, point))
+    denominator = rational_dot(normal, direction)
+    numerator = rational_dot(normal, _subtract3(first, point))
     if denominator == 0:
         if numerator != 0:
             return False, 0
@@ -878,7 +865,7 @@ def _sphere_or_torus_anchors(
                         center[1] + radial * sine_longitude,
                         center[2] + radius * sine_latitude,
                     )
-                if _dot3(normal, normal) != 1:
+                if rational_dot(normal, normal) != 1:
                     raise _unavailable(
                         "analytic_projection_anchor",
                         "Canonical rational source normal is not exactly unit length.",
@@ -1428,7 +1415,7 @@ def validate_tubular_projection_boundary_witness(
         )
         first_edge = _subtract3(triangle[1], triangle[0])
         second_edge = _subtract3(triangle[2], triangle[0])
-        outward_normal = _cross3(first_edge, second_edge)
+        outward_normal = rational_cross(first_edge, second_edge)
         if outward_normal == (Fraction(0), Fraction(0), Fraction(0)):
             raise _unavailable(
                 "projection_target_boundary",
@@ -1448,7 +1435,9 @@ def validate_tubular_projection_boundary_witness(
             sum((triangle[index][1] for index in range(3)), Fraction(0)) / 3,
             sum((triangle[index][2] for index in range(3)), Fraction(0)) / 3,
         )
-        inward_measure = _dot3(outward_normal, _subtract3(cell_center, face_center))
+        inward_measure = rational_dot(
+            outward_normal, _subtract3(cell_center, face_center)
+        )
         if inward_measure == 0:
             raise _unavailable(
                 "projection_target_boundary",

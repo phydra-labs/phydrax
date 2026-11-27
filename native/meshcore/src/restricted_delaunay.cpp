@@ -37,7 +37,7 @@
 //      requested shapes go through the fixed-boundary quality improvement.
 //
 // Construction only: floating-point evaluation proposes; the volume, source
-// fidelity and topology certificates run on the result afterwards.
+// fidelity and topology certificates run on the result afterward.
 #include "restricted_delaunay.hpp"
 
 #include <algorithm>
@@ -197,14 +197,14 @@ constexpr int kRootIterations = 60;
 constexpr double kRootStep = 0x1p-32;
 constexpr double kRootWidth = 0x1p-44;
 // Construction roots then move along their segment by an offset of at most
-// this fraction of it (CGAL's implicit oracle stops at 1e-6). Without it,
-// points on a zero set that is a sphere or a plane are cospherical or
-// coplanar to rounding, so the Delaunay predicates on them fall through to
-// exact arithmetic (three times the construction time on the ledger
-// sphere). The offset is a hash of the bracket's endpoint bits, a function
-// of the input alone (no addresses, clocks or random state), so equal
-// inputs give equal meshes. The restricted surface's vertices are moved
-// onto the zero set to float accuracy after the refinement.
+// this fraction of it. Without this perturbation, points on a zero set that is
+// a sphere or a plane are cospherical or coplanar to rounding, so the Delaunay
+// predicates on them fall through to exact arithmetic and slow down
+// construction substantially on spherical surfaces. The offset is a hash of
+// the bracket's endpoint bits, a function of the input alone (no addresses,
+// clocks or random state), so equal inputs give equal meshes. The restricted
+// surface's vertices are moved onto the zero set to float accuracy after the
+// refinement.
 constexpr double kRootOffset = 0x1p-24;
 constexpr int kNewtonSteps = 8;
 constexpr int kPolishSteps = 3;

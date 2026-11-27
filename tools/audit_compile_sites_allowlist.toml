@@ -213,12 +213,6 @@ kind = "per-call-compile"
 rationale = "Prepare-time: native method state is prepared once per training run on one representative attempt."
 
 [[site]]
-file = "phydrax/solver/_moving_overset_poisson.py"
-function = "_owner_local_poisson_part"
-kind = "per-call-compile"
-rationale = "One-shot owner-part solve: constructs and executes a pmap over this solve's route indices and shapes. Separate calls, including identical topology, rebuild it; no cross-solve reuse or speedup is claimed."
-
-[[site]]
 file = "phydrax/solver/_production_resources.py"
 function = "PreparedCompilationService.compile"
 kind = "per-call-compile"

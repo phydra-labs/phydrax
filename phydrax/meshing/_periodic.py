@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, pairwise, product
 from types import MappingProxyType
-from typing import Any, NamedTuple, TYPE_CHECKING
+from typing import Any, final, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from ._topology_edit import CellTopologyEdit
 
 
+@final
 class PeriodicPointOrbits(StrictModule, NonTrainableState):
     """Authored source sites in one full-rank periodic lattice."""
 
@@ -146,6 +147,7 @@ class PeriodicPointOrbits(StrictModule, NonTrainableState):
         return renewed
 
 
+@final
 class PeriodicMeshConstruction(StrictModule, NonTrainableState):
     """Native lifted cell complex and its validated quotient descriptor."""
 
@@ -181,6 +183,7 @@ class PeriodicMeshConstruction(StrictModule, NonTrainableState):
         )
 
 
+@final
 class OwnerLocalPeriodicCandidate(StrictModule, NonTrainableState):
     """One rank's exact local periodic candidate and collective closure receipts.
 
@@ -867,6 +870,7 @@ def _entity_layout(mesh: CellMesh, degree: int, /) -> _PeriodicEntityLayout:
     return _PeriodicEntityLayout(orbit_rows, representative_rows, quotient_ids)
 
 
+@final
 class PeriodicEntityOrbitMap(StrictModule, NonTrainableState):
     """Lifted entity-to-quotient actions with packed ragged corner permutations.
 
@@ -1327,7 +1331,7 @@ def periodic_quotient_facet_cell_classes(
     selected = representative[cells]
     orbit_rows = facet_orbits[facets[selected]]
     incident_classes = classes[cells[selected]]
-    orbit_count = int(facet_map.quotient_entity_ids.size)
+    orbit_count = facet_map.quotient_entity_ids.size
     incident = np.bincount(orbit_rows, minlength=orbit_count)
     lowest = np.full((orbit_count,), np.iinfo(np.int64).max, dtype=np.int64)
     highest = np.full((orbit_count,), -1, dtype=np.int64)
@@ -1387,6 +1391,7 @@ def _periodic_cell_layout(mesh: CellMesh, /) -> _PeriodicCellLayout | None:
     return _PeriodicCellLayout(*layout)
 
 
+@final
 class PeriodicOrbitClosure(StrictModule, NonTrainableState):
     """Orbit-complete entity marks bound to one exact lifted source revision."""
 
@@ -1507,6 +1512,7 @@ def periodic_orbit_closure(
     return PeriodicOrbitClosure(mesh, degree, requested, closed)
 
 
+@final
 class PeriodicRefinementEdgeLock(StrictModule, NonTrainableState):
     """One selected lifted edge per marked cell, closed over periodic orbits."""
 
@@ -1921,6 +1927,7 @@ def _stencil_orbit_signature(
     return signature, anchor
 
 
+@final
 class PeriodicQuotientHistory(StrictModule, NonTrainableState):
     """Compact issued quotient identities, bound to the latest source epoch."""
 
@@ -3015,6 +3022,7 @@ def _periodic_edge_operation_signatures(
     return tuple(signatures)
 
 
+@final
 class PeriodicCellEditCandidate(StrictModule, NonTrainableState):
     """Fully rebound periodic mesh staged against one immutable source revision."""
 

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from math import prod
-from typing import Any, Literal, Sequence, TypeAlias
+from typing import Any, final, Literal, Sequence, TypeAlias
 
 import equinox as eqx
 import jax
@@ -54,6 +54,7 @@ def _canonical_nodes(size: int, dtype: DTypeLike, /) -> Array:
     return (jnp.arange(int(size), dtype=dtype) + 0.5) / float(size)
 
 
+@final
 class TensorGridLatentGeometry(StrictModule, NonTrainableState):
     """Persisted structured latent geometry for grid-based processors.
 
@@ -273,6 +274,7 @@ class TensorGridLatentGeometry(StrictModule, NonTrainableState):
         return weights.reshape(cases + self.shape)
 
 
+@final
 class RegionalPointLatentGeometry(StrictModule, NonTrainableState):
     """Fixed-size regional point geometry for graph latent processors."""
 

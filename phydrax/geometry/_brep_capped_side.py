@@ -244,7 +244,7 @@ def prepare_cylindrical_side_charts(
         if len(side) == 1:
             if edge not in rims:
                 raise ValueError(
-                    "A cylindrical side edge has no matching material neighbour."
+                    "A cylindrical side edge has no matching material neighbor."
                 )
             rim = rims[edge]
             cell, _ = side[0]

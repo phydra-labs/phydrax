@@ -526,7 +526,7 @@ void test_translation_and_scale_invariance() {
   const Cells ref = run(origin_cube, 0.35, 1);
   PHX_CHECK(ref.status == PHX_MC_OK);
 
-  // Audit B 11.2: unit cube translated by 2^50 must produce the exact same cell
+  // Translation invariance: unit cube translated by 2^50 must produce the exact same cell
   // count, volume, and certification as the cube at the origin.
   const double shift = std::ldexp(1.0, 50);
   Surface far_cube;

@@ -1303,7 +1303,7 @@ def _volume_lifecycle(
     archive_directory: Path,
     /,
 ) -> dict[str, object]:
-    """Accept, solve, refine every cell, transfer all fields, reanalyse and archive."""
+    """Accept, solve, refine every cell, transfer all fields, reanalyze and archive."""
     _capture_accepted_volume(plc, archived_source, result, profile, label)
     _stage(profile, "volume-acceptance")
     initial_acceptance = _volume_acceptance(plc, result)
@@ -1953,7 +1953,7 @@ _ENVELOPE_SHAPE_AIM_CITATION = (
 
 
 def _flat_convex_offset_volume(area: float, perimeter: float, radius: float, /) -> float:
-    """Steiner volume of the closed ``radius`` neighbourhood of a planar convex set."""
+    """Steiner volume of the closed ``radius`` neighborhood of a planar convex set."""
     return (
         2.0 * area * radius
         + 0.5 * np.pi * perimeter * radius**2

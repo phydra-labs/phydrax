@@ -615,7 +615,7 @@ class _Patch:
     def _relax_target(self, vertex: int, /) -> tuple[np.ndarray, int] | None:
         planes = self.planes[vertex]
         if not planes:
-            weights, centre = 0.0, np.zeros(3)
+            weights, center = 0.0, np.zeros(3)
             for row in self.stars[vertex]:
                 corners = np.stack([self.points[v] for v in self.triangle(row)])
                 area = 0.5 * float(
@@ -624,11 +624,11 @@ class _Patch:
                     )
                 )
                 weights += area
-                centre += area * corners.mean(axis=0)
+                center += area * corners.mean(axis=0)
             if weights == 0.0:
                 return None
             normal = self.gradients[vertex] / np.linalg.norm(self.gradients[vertex])
-            shift = centre / weights - self.points[vertex]
+            shift = center / weights - self.points[vertex]
             return self.points[vertex] + shift - np.dot(shift, normal) * normal, -1
         if len(planes) > 1 or self.seams_frozen:
             return None

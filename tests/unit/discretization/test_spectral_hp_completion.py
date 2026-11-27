@@ -6,7 +6,6 @@
 from typing import Any, Literal
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -44,7 +43,7 @@ from phydrax.exterior._form_type import FormType, FormValueSpec
 @pytest.mark.strict_jax
 @pytest.mark.parametrize("x64", (False, True))
 def test_linear_prism_certifies_the_exact_unit_map(x64: bool) -> None:
-    with jax.enable_x64(x64):
+    with phx.config.context(phx.config.NumericsConfig(enable_x64=x64)):
         family = HybridReferenceFamily("prism", 1)
         spec = CellGeometrySpec(
             {"layer": family.finite_element()},

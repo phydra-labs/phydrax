@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
+from scipy.spatial import KDTree
 
 from ...geometry._meshing_domain import MeshingDomain
 from ...geometry.brep import BRepModel, BRepPartitionResult, BRepSource
@@ -187,13 +189,18 @@ def _source_mapping_issue(
 
 
 def _source_entity_bindings(
-    source: BRepModel, dimension: int, source_rows: Any, /
+    source: BRepModel,
+    dimension: int,
+    source_rows: Any,
+    /,
+    *,
+    domain: MeshingDomain | None = None,
 ) -> tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]:
     """Resolve source definition rows to aligned canonical keys and occurrence paths."""
     identifiers = np.asarray(source_rows)
     if identifiers.ndim != 1 or not np.issubdtype(identifiers.dtype, np.integer):
         raise TypeError("Source entity rows must be a one-dimensional integer array.")
-    bank = _source_entity_key_banks(source)[dimension]
+    bank = _source_entity_key_banks(source, domain)[dimension]
     if identifiers.size and (np.any(identifiers < 0) or np.any(identifiers >= len(bank))):
         raise ValueError("A source entity row lies outside its BRep definition bank.")
     rows = tuple(bank[int(row)] for row in identifiers)
@@ -201,9 +208,14 @@ def _source_entity_bindings(
 
 
 def _source_entity_ids(
-    source: BRepModel, dimension: int, source_rows: Any, /
+    source: BRepModel,
+    dimension: int,
+    source_rows: Any,
+    /,
+    *,
+    domain: MeshingDomain | None = None,
 ) -> tuple[str, ...]:
-    return _source_entity_bindings(source, dimension, source_rows)[0]
+    return _source_entity_bindings(source, dimension, source_rows, domain=domain)[0]
 
 
 def _entity_scope(
@@ -322,6 +334,7 @@ class _CadImport:
     entity_maps: dict[str, _CadEntityMap]
     source_tag_entities: tuple[tuple[int, int, int], ...] | None = None
     source_mapping_mode: bool | None = None
+    snapshot_stat: tuple[int, int] | None = None
 
 
 class _CadImportCache:
@@ -359,12 +372,23 @@ class _CadImportCache:
         )
         entry = self._entries.get(key)
         if entry is not None:
-            if (
-                not entry.snapshot.is_file()
-                or hashlib.sha256(entry.snapshot.read_bytes()).hexdigest() != entry.digest
-            ):
+            try:
+                stat = os.stat(entry.snapshot)
+            except OSError:
                 self._evict(key)
                 entry = None
+            else:
+                current_stat = (stat.st_mtime_ns, stat.st_size)
+                if entry.snapshot_stat != current_stat:
+                    if (
+                        not entry.snapshot.is_file()
+                        or hashlib.sha256(entry.snapshot.read_bytes()).hexdigest()
+                        != entry.digest
+                    ):
+                        self._evict(key)
+                        entry = None
+                    else:
+                        entry.snapshot_stat = current_stat
         if entry is not None:
             self.hits += 1
             self._entries.move_to_end(key)
@@ -398,7 +422,6 @@ class _CadImportCache:
             source_entity_references = _source_entity_reference_banks(
                 source, export.provenance
             )
-            digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
             decoded = read_brep_text(
                 snapshot,
                 policy,
@@ -415,13 +438,7 @@ class _CadImportCache:
         except MeshingFailure:
             snapshot.unlink(missing_ok=True)
             raise
-        if decoded.source_digest != digest:
-            snapshot.unlink(missing_ok=True)
-            raise MeshingFailure(
-                MeshingFailureCategory.INVALID_SOURCE,
-                "The native BRep export changed during revision verification.",
-                stage=MeshingStageKind.SOURCE_INSPECTION.value,
-            )
+        digest = decoded.source_digest
         if decoded.model.source_revision != source.source_revision:
             snapshot.unlink(missing_ok=True)
             raise MeshingFailure(
@@ -437,6 +454,7 @@ class _CadImportCache:
                 "The verified native BRep export changed before OCCT import.",
                 stage=MeshingStageKind.SOURCE_INSPECTION.value,
             )
+        stat = os.stat(snapshot)
         entry = _CadImport(
             digest,
             snapshot,
@@ -444,6 +462,7 @@ class _CadImportCache:
             source_entity_references,
             None,
             {},
+            snapshot_stat=(stat.st_mtime_ns, stat.st_size),
         )
         self._entries[key] = entry
         while len(self._entries) > self._capacity:
@@ -501,11 +520,7 @@ class _CadImportCache:
         source_mapping: bool,
         /,
     ) -> None:
-        """Import native CAD and retain exact tags for scoped source definitions.
-
-        Scoped plans import each source entity by its exporter declaration and
-        accept only the explicit Gmsh OCC fragment correspondence.
-        """
+        """Import native CAD once and bind exact tags for scoped source definitions."""
         if (
             entry.source_mapping_mode is not None
             and entry.source_mapping_mode != source_mapping
@@ -513,7 +528,6 @@ class _CadImportCache:
             entry.inventory = None
             entry.source_tag_entities = None
             entry.entity_maps.clear()
-        full_imported: tuple[tuple[int, int], ...] | None = None
         if source_mapping:
             mapping_issue = _source_mapping_issue(source)
             if mapping_issue is not None:
@@ -522,147 +536,33 @@ class _CadImportCache:
                     mapping_issue,
                     stage=MeshingStageKind.SCOPE_RESOLUTION.value,
                 )
-            root_path, root_offset, root_width = self._entity_root_template(entry)
-            inputs: list[tuple[int, int, int]] = []
-            for dimension, references in enumerate(entry.source_entity_references):
-                for row, reference in enumerate(references):
-                    self._select_entity_root(
-                        root_path, root_offset, root_width, reference
-                    )
-                    root_imported = tuple(
-                        (int(entity_dimension), int(tag))
-                        for entity_dimension, tag in gmsh.model.occ.importShapes(
-                            str(root_path), highestDimOnly=False
-                        )
-                    )
-                    roots = tuple(
-                        tag
-                        for entity_dimension, tag in root_imported
-                        if entity_dimension == dimension
-                    )
-                    if len(roots) != 1:
-                        raise MeshingFailure(
-                            MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
-                            "A source declaration did not import as one identified Gmsh root entity.",
-                            stage=MeshingStageKind.SCOPE_RESOLUTION.value,
-                        )
-                    inputs.append((dimension, row, roots[0]))
-            input_entities = tuple((dimension, tag) for dimension, _, tag in inputs)
-            if not input_entities or len(set(input_entities)) != len(input_entities):
-                raise MeshingFailure(
-                    MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
-                    "Source-directed Gmsh inputs are empty or reuse one provider tag.",
-                    stage=MeshingStageKind.SCOPE_RESOLUTION.value,
-                )
-            gmsh.model.occ.synchronize()
-            source_scale = _source_scale(source)
-            geometry_tolerance = max(
-                float(source.report.curve_surface_tolerance),
-                64.0 * np.finfo(np.float64).eps * source_scale,
+        full_imported = tuple(
+            (int(dimension), int(tag))
+            for dimension, tag in gmsh.model.occ.importShapes(
+                str(entry.snapshot), highestDimOnly=False
             )
-            input_signatures = tuple(
-                _provider_entity_signature(gmsh, dimension, tag)
-                for dimension, tag in input_entities
+        )
+        gmsh.model.occ.synchronize()
+        if not full_imported:
+            raise MeshingFailure(
+                MeshingFailureCategory.CONVERSION_FAILED,
+                "Gmsh imported no entities from the verified native BRep snapshot.",
+                stage=MeshingStageKind.SOURCE_INSPECTION.value,
             )
-            # Gmsh documents this map by input order; each input is a specific
-            # exporter-provenance root, not an entity inferred by traversal.
-            output_entities, source_maps = gmsh.model.occ.fragment(
-                list(input_entities), [], removeObject=True, removeTool=True
-            )
-            gmsh.model.occ.synchronize()
-            if len(source_maps) != len(inputs):
-                raise MeshingFailure(
-                    MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
-                    "Gmsh fragmentation omitted a source-directed input correspondence.",
-                    stage=MeshingStageKind.SCOPE_RESOLUTION.value,
-                )
-            output_set = {
-                (int(dimension), int(tag)) for dimension, tag in output_entities
-            }
-            banks: list[list[int | None]] = [
-                [None] * len(references) for references in entry.source_entity_references
-            ]
-            for input_index, ((dimension, row, _), outputs) in enumerate(
-                zip(inputs, source_maps, strict=True)
-            ):
-                mapped = tuple(
-                    (int(output_dimension), int(tag)) for output_dimension, tag in outputs
-                )
-                same_dimension = tuple(
-                    entity for entity in mapped if entity[0] == dimension
-                )
-                if len(same_dimension) != 1 or any(
-                    entity not in output_set for entity in mapped
-                ):
-                    raise MeshingFailure(
-                        MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
-                        "Gmsh fragmentation did not preserve one source entity as one provider entity.",
-                        stage=MeshingStageKind.SCOPE_RESOLUTION.value,
-                    )
-                # The exporter-linked fragment map establishes identity; measures and
-                # bounds only corroborate that its output geometry was preserved.
-                output_signature = _provider_entity_signature(
-                    gmsh, dimension, same_dimension[0][1]
-                )
-                if not _provider_geometry_matches(
-                    dimension,
-                    input_signatures[input_index],
-                    output_signature,
-                    source_scale,
-                    geometry_tolerance,
-                ):
-                    raise MeshingFailure(
-                        MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
-                        "Gmsh fragmentation changed source entity geometry.",
-                        stage=MeshingStageKind.SCOPE_RESOLUTION.value,
-                    )
-                banks[dimension][row] = same_dimension[0][1]
-            if any(value is None for bank in banks for value in bank):
-                raise MeshingFailure(
-                    MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
-                    "Gmsh fragmentation omitted a source definition from its provider map.",
-                    stage=MeshingStageKind.SCOPE_RESOLUTION.value,
-                )
-            source_tag_entities = tuple(
-                (dimension, row, int(tag))
-                for dimension, bank in enumerate(banks)
-                for row, tag in enumerate(bank)
-                if tag is not None
-            )
-            mapped_tags = {(dimension, tag) for dimension, _, tag in source_tag_entities}
-            if len(mapped_tags) != len(source_tag_entities):
-                raise MeshingFailure(
-                    MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
-                    "Distinct source definitions collapsed to one Gmsh provider entity.",
-                    stage=MeshingStageKind.SCOPE_RESOLUTION.value,
-                )
-        else:
-            full_imported = tuple(
-                (int(dimension), int(tag))
-                for dimension, tag in gmsh.model.occ.importShapes(
-                    str(entry.snapshot), highestDimOnly=False
-                )
-            )
-            gmsh.model.occ.synchronize()
-            source_tag_entities = None
-            if not full_imported:
-                raise MeshingFailure(
-                    MeshingFailureCategory.CONVERSION_FAILED,
-                    "Gmsh imported no entities from the verified native BRep snapshot.",
-                    stage=MeshingStageKind.SOURCE_INSPECTION.value,
-                )
         inventory = tuple(
             (int(dimension), int(tag)) for dimension, tag in gmsh.model.getEntities()
         )
-        if full_imported is not None and (
-            len(set(full_imported)) != len(full_imported)
-            or set(inventory) != set(full_imported)
+        if len(set(full_imported)) != len(full_imported) or set(inventory) != set(
+            full_imported
         ):
             raise MeshingFailure(
                 MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
                 "Gmsh's CAD import result does not cover its full entity inventory.",
                 stage=MeshingStageKind.SOURCE_INSPECTION.value,
             )
+        source_tag_entities = (
+            _bind_single_pass_entities(gmsh, source) if source_mapping else None
+        )
         if source_tag_entities is not None and set(inventory) != {
             (dimension, tag) for dimension, _, tag in source_tag_entities
         }:
@@ -703,6 +603,230 @@ class _CadImportCache:
         self._workspace.cleanup()
 
 
+def _edge_interior_samples(source: BRepModel, edge: int, /) -> np.ndarray:
+    geometry = source.geometry
+    curve_index = geometry.edge_curves[edge]
+    if curve_index < 0:
+        vertex = geometry.edge_vertices[edge][0]
+        point = np.asarray(geometry.vertex_points[vertex], dtype=np.float64)
+        return np.repeat(point[None, :], 3, axis=0)
+    first, last = np.asarray(geometry.edge_ranges[edge], dtype=np.float64)
+    parameters = np.linspace(float(first), float(last), 5)[1:-1]
+    return np.asarray(
+        geometry.curves[curve_index].evaluate(jnp.asarray(parameters)), dtype=np.float64
+    )
+
+
+def _face_interior_samples(
+    source: BRepModel,
+    face: int,
+    /,
+    *,
+    face_tri_order: np.ndarray | None = None,
+    face_tri_ids: np.ndarray | None = None,
+    face_tri_params: np.ndarray | None = None,
+) -> np.ndarray:
+    if face_tri_ids is not None and face_tri_params is not None:
+        if face_tri_order is not None:
+            left = int(np.searchsorted(face_tri_ids, face, side="left"))
+            right = int(np.searchsorted(face_tri_ids, face, side="right"))
+            triangles = face_tri_order[left:right]
+        else:
+            triangles = np.flatnonzero(face_tri_ids == face)
+        if triangles.size:
+            selected = triangles[
+                np.linspace(0, len(triangles) - 1, min(3, len(triangles)), dtype=np.int64)
+            ]
+            uv = np.mean(face_tri_params[selected], axis=1)
+            return np.asarray(
+                source.patches[face].evaluate(jnp.asarray(uv)), dtype=np.float64
+            )
+    raise MeshingFailure(
+        MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+        "Source face has no interior samples for geometric disambiguation.",
+        stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+    )
+
+
+def _bind_single_pass_entities(
+    gmsh: Any, source: BRepModel, /
+) -> tuple[tuple[int, int, int], ...]:
+    """Bind source BRep rows to tags from one whole-model OCC import by exact geometry/topology."""
+    expected_counts = (
+        source.report.num_vertices,
+        source.report.num_edges,
+        source.report.num_faces,
+        source.topology.num_solids,
+    )
+    imported_by_dim = tuple(
+        tuple(sorted(int(tag) for _, tag in gmsh.model.getEntities(dimension)))
+        for dimension in range(4)
+    )
+    for dimension, (expected, imported) in enumerate(
+        zip(expected_counts, imported_by_dim, strict=True)
+    ):
+        if len(imported) != expected:
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                f"Gmsh imported dimension-{dimension} count differs from source BRep inventory.",
+                stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+            )
+    scale = _source_scale(source)
+    tolerance = max(
+        float(source.report.curve_surface_tolerance),
+        64.0 * np.finfo(np.float64).eps * scale,
+    )
+
+    # Dimension 0: exact spatial bijection via KDTree.
+    vertex_tags_imported = imported_by_dim[0]
+    vertex_tags: list[int] = []
+    if vertex_tags_imported:
+        gmsh_points = np.asarray(
+            [gmsh.model.getValue(0, tag, []) for tag in vertex_tags_imported],
+            dtype=np.float64,
+        ).reshape((-1, 3))
+        source_points = np.asarray(source.geometry.vertex_points, dtype=np.float64)
+        tree = KDTree(gmsh_points)
+        matches = tree.query_ball_point(source_points, r=tolerance)
+        for hits in matches:
+            if len(hits) != 1:
+                raise MeshingFailure(
+                    MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                    "Source BRep vertex does not resolve uniquely to one imported Gmsh point.",
+                    stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+                )
+            vertex_tags.append(vertex_tags_imported[int(hits[0])])
+        if len(set(vertex_tags)) != len(vertex_tags):
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Distinct source BRep vertices map to one imported Gmsh point.",
+                stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+            )
+
+    # Dimension 1: topological endpoint-set bucketing with exact curve-sample disambiguation.
+    curves_by_endpoints: dict[frozenset[int], list[int]] = {}
+    for curve in imported_by_dim[1]:
+        _, downward = gmsh.model.getAdjacencies(1, curve)
+        endpoints = frozenset(int(v) for v in np.asarray(downward, dtype=np.int64))
+        curves_by_endpoints.setdefault(endpoints, []).append(curve)
+    edge_buckets: dict[frozenset[int], list[int]] = {}
+    for edge_row in range(expected_counts[1]):
+        expected_endpoints = frozenset(
+            vertex_tags[int(v)] for v in source.geometry.edge_vertices[edge_row]
+        )
+        edge_buckets.setdefault(expected_endpoints, []).append(edge_row)
+    edge_tags = [0] * expected_counts[1]
+    for endpoints, rows in edge_buckets.items():
+        candidates = curves_by_endpoints.get(endpoints, [])
+        if len(candidates) != len(rows):
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Gmsh imported curve endpoint buckets do not match source BRep edges.",
+                stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+            )
+        if len(rows) == 1:
+            edge_tags[rows[0]] = candidates[0]
+        else:
+            samples = tuple(_edge_interior_samples(source, row) for row in rows)
+            matched = _match_entities(gmsh, 1, samples, candidates, tolerance)
+            for row, tag in zip(rows, matched, strict=True):
+                edge_tags[row] = tag
+    if len(set(edge_tags)) != expected_counts[1]:
+        raise MeshingFailure(
+            MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+            "Distinct source BRep edges map to one imported Gmsh curve.",
+            stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+        )
+
+    # Dimension 2: boundary curve-set bucketing with exact patch-sample disambiguation.
+    surfaces_by_edges: dict[frozenset[int], list[int]] = {}
+    for surface in imported_by_dim[2]:
+        boundary = gmsh.model.getBoundary(
+            [(2, surface)], combined=False, oriented=False, recursive=False
+        )
+        curve_set = frozenset(abs(int(t)) for d, t in boundary if d == 1)
+        surfaces_by_edges.setdefault(curve_set, []).append(surface)
+    face_buckets: dict[frozenset[int], list[int]] = {}
+    for face_row in range(expected_counts[2]):
+        expected_edges = frozenset(
+            edge_tags[int(e)] for e in source.topology.face_edges[face_row]
+        )
+        face_buckets.setdefault(expected_edges, []).append(face_row)
+    face_tags = [0] * expected_counts[2]
+    tri_order: np.ndarray | None = None
+    tri_sorted_ids: np.ndarray | None = None
+    tri_params: np.ndarray | None = None
+    for curve_set, rows in face_buckets.items():
+        candidates = surfaces_by_edges.get(curve_set, [])
+        if len(candidates) != len(rows):
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Gmsh imported surface edge buckets do not match source BRep faces.",
+                stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+            )
+        if len(rows) == 1:
+            face_tags[rows[0]] = candidates[0]
+        else:
+            if tri_sorted_ids is None:
+                raw_ids = np.asarray(source.triangle_face_ids, dtype=np.int64)
+                tri_order = np.argsort(raw_ids, kind="stable")
+                tri_sorted_ids = raw_ids[tri_order]
+                tri_params = np.asarray(source.triangle_parameters, dtype=np.float64)
+            samples = tuple(
+                _face_interior_samples(
+                    source,
+                    row,
+                    face_tri_order=tri_order,
+                    face_tri_ids=tri_sorted_ids,
+                    face_tri_params=tri_params,
+                )
+                for row in rows
+            )
+            matched = _match_entities(gmsh, 2, samples, candidates, tolerance)
+            for row, tag in zip(rows, matched, strict=True):
+                face_tags[row] = tag
+    if len(set(face_tags)) != expected_counts[2]:
+        raise MeshingFailure(
+            MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+            "Distinct source BRep faces map to one imported Gmsh surface.",
+            stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+        )
+
+    # Dimension 3: closed boundary surface-set bijection.
+    volumes_by_faces: dict[frozenset[int], list[int]] = {}
+    for volume in imported_by_dim[3]:
+        boundary = gmsh.model.getBoundary(
+            [(3, volume)], combined=False, oriented=False, recursive=False
+        )
+        surface_set = frozenset(abs(int(t)) for d, t in boundary if d == 2)
+        volumes_by_faces.setdefault(surface_set, []).append(volume)
+    solid_tags = [0] * expected_counts[3]
+    for solid_row in range(expected_counts[3]):
+        expected_faces = frozenset(
+            face_tags[int(f)] for f in source.topology.solid_faces[solid_row]
+        )
+        candidates = volumes_by_faces.get(expected_faces, [])
+        if len(candidates) != 1:
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Gmsh imported volume boundary faces do not match source BRep solids uniquely.",
+                stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+            )
+        solid_tags[solid_row] = candidates[0]
+    if len(set(solid_tags)) != expected_counts[3]:
+        raise MeshingFailure(
+            MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+            "Distinct source BRep solids map to one imported Gmsh volume.",
+            stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+        )
+
+    return tuple(
+        (dimension, row, tag)
+        for dimension, bank in enumerate((vertex_tags, edge_tags, face_tags, solid_tags))
+        for row, tag in enumerate(bank)
+    )
+
+
 def _scope_samples(
     source: BRepModel,
     scope: MeshingScope,
@@ -728,11 +852,18 @@ def _scope_samples(
             ) from error
     rows = tuple(row for _, _, row in records)
     if scope.entity_dimension == 2:
-        face_ids = np.asarray(source.triangle_face_ids)
-        parameters = np.asarray(source.triangle_parameters)
+        face_ids = np.asarray(source.triangle_face_ids, dtype=np.int64)
+        parameters = np.asarray(source.triangle_parameters, dtype=np.float64)
+        tri_order = np.argsort(face_ids, kind="stable") if len(rows) > 1 else None
+        sorted_ids = face_ids[tri_order] if tri_order is not None else face_ids
         result = []
         for face in rows:
-            triangles = np.flatnonzero(face_ids == face)
+            if tri_order is not None:
+                left = int(np.searchsorted(sorted_ids, face, side="left"))
+                right = int(np.searchsorted(sorted_ids, face, side="right"))
+                triangles = tri_order[left:right]
+            else:
+                triangles = np.flatnonzero(face_ids == face)
             if not triangles.size:
                 raise MeshingFailure(
                     MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
@@ -754,19 +885,7 @@ def _scope_samples(
     if scope.entity_dimension == 0:
         vertices = np.asarray(geometry.vertex_points, dtype=np.float64)
         return tuple(vertices[row : row + 1] for row in rows)
-    result = []
-    for edge in rows:
-        curve_index = geometry.edge_curves[edge]
-        if curve_index < 0:
-            vertex = geometry.edge_vertices[edge][0]
-            point = np.asarray(geometry.vertex_points[vertex], dtype=np.float64)
-            result.append(np.repeat(point[None, :], 3, axis=0))
-            continue
-        first, last = np.asarray(geometry.edge_ranges[edge], dtype=np.float64)
-        parameters = np.linspace(float(first), float(last), 5)[1:-1]
-        sampled = geometry.curves[curve_index].evaluate(jnp.asarray(parameters))
-        result.append(np.asarray(sampled, dtype=np.float64))
-    return tuple(result)
+    return tuple(_edge_interior_samples(source, edge) for edge in rows)
 
 
 def _resolve_entities(

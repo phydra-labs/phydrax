@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -17,6 +18,7 @@ from .._strict import StrictModule
 from .._validation import positive_integer
 
 
+@final
 class PhaseGeometryMetrics(StrictModule):
     """Quadrature-based phase measure and centroid evidence."""
 
@@ -36,6 +38,7 @@ class PhaseGeometryMetrics(StrictModule):
         self.centroid_defined = jnp.asarray(centroid_defined, dtype=jnp.bool_)
 
 
+@final
 class InterfaceDistanceMetrics(StrictModule):
     """Symmetric point-set distances between predicted and reference interfaces."""
 

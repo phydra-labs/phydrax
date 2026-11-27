@@ -4,7 +4,7 @@ import math
 from dataclasses import fields
 from fractions import Fraction
 from functools import lru_cache
-from typing import Protocol, runtime_checkable, Sequence
+from typing import final, Protocol, runtime_checkable, Sequence
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -425,15 +425,23 @@ def _determinant_3x3(
     )
 
 
+def _root_query_revision(query: SourceBoundaryQuery, /) -> str:
+    from .providers._native_implicit import _NativeImplicitBoundaryQuery
+
+    if isinstance(query, _NativeImplicitBoundaryQuery):
+        return query.boundary_source_revision
+    return query.source_revision
+
+
 def _query_frame_id(query: SourceBoundaryQuery, /) -> str | None:
-    frame = getattr(query, "frame_id", None)
-    if frame:
-        return str(frame)
-    contract = getattr(query, "coordinate_contract", None)
-    if contract is None:
-        contract = getattr(getattr(query, "domain", None), "coordinate_contract", None)
-    spatial_id = getattr(contract, "spatial_id", None)
-    return None if not spatial_id else str(spatial_id)
+    from ..geometry.implicit._analytic_profile import AnalyticImplicitProfile
+
+    if isinstance(query, (SourceBoundaryProjectionQuery, AnalyticImplicitProfile)):
+        return str(query.frame_id) if query.frame_id else None
+    if isinstance(query, MappedReferenceBoundarySource):
+        spatial_id = query.coordinate_contract.spatial_id
+        return str(spatial_id) if spatial_id else None
+    return None
 
 
 def _prepare_barycentric_solver_2d(
@@ -709,7 +717,9 @@ def _physical_distance_bounds(
 def _face_reference_element(element: object, cell_kind: str, /) -> _NodalReferenceElement:
     if isinstance(element, _NodalReferenceElement):
         return element
-    degree = getattr(element, "degree", None)
+    if not isinstance(element, ScalarCoordinateElement):
+        raise ValueError("Layer source trace has no supported nodal reference order.")
+    degree = element.degree
     if isinstance(degree, bool) or not isinstance(degree, (int, np.integer)):
         raise ValueError("Layer source trace has no supported nodal reference order.")
     return lagrange_element(cell_kind, int(degree))
@@ -1178,6 +1188,7 @@ def _validate_parametric_chart_geometry(
             )
 
 
+@final
 class LayerColumnProjectionIdentity(StrictModule, NonTrainableState):
     """Stable layer schedule, front-row, column, and source-root ancestry per node."""
 
@@ -1284,7 +1295,7 @@ class LayerColumnProjectionIdentity(StrictModule, NonTrainableState):
 
     @property
     def row_count(self) -> int:
-        return int(self.layer_indices.size)
+        return self.layer_indices.size
 
 
 def _column_identity_row(
@@ -1303,6 +1314,7 @@ def _column_identity_row(
     )
 
 
+@final
 class LayerCurvingProjectionTrace(StrictModule, NonTrainableState):
     """Row-aligned source projection results and failures at exact target chart nodes.
 
@@ -1529,6 +1541,7 @@ class LayerCurvingProjectionTrace(StrictModule, NonTrainableState):
         )
 
 
+@final
 class LayerCurvingImplicitRootTrace(StrictModule, NonTrainableState):
     """Per-node certified local adaptive-implicit root lifts; no global projection claim."""
 
@@ -1696,6 +1709,7 @@ class LayerCurvingImplicitRootTrace(StrictModule, NonTrainableState):
         )
 
 
+@final
 class LayerCurvingMappedChartTrace(StrictModule, NonTrainableState):
     """Exact mapped-root chart evaluations with physical distance/frame evidence."""
 
@@ -1894,6 +1908,7 @@ class LayerCurvingMappedChartTrace(StrictModule, NonTrainableState):
         )
 
 
+@final
 class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
     """Revalidatable parametric, mapped, or adaptive-implicit source and layer ancestry."""
 
@@ -1986,9 +2001,7 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
             else np.array(implicit_root_cell_vertex_global_ids, dtype=np.int64, copy=True)
         )
         mapped_maps = tuple(mapped_reference_maps)
-        root_query_id = getattr(
-            source_query, "boundary_source_revision", source_query.source_revision
-        )
+        root_query_id = _root_query_revision(source_query)
         if source_surface_charts is not None:
             if not isinstance(source_surface_charts, SurfaceSourceCharts):
                 raise TypeError(
@@ -2556,7 +2569,10 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
                 )
                 for row in range(trace.root_face_global_ids.size)
             )
-        assert self.implicit_root_trace is not None
+        if self.implicit_root_trace is None:
+            raise RuntimeError(
+                "Layer curving source evidence lacks an implicit root trace."
+            )
         return tuple(tuple(key) for key in self.implicit_root_trace.source_cell_keys)
 
     @property
@@ -2567,7 +2583,10 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
             return self.projection_trace.returned_entity_ids
         if self.mapped_chart_trace is not None:
             return self.mapped_chart_trace.source_entity_ids
-        assert self.implicit_root_trace is not None
+        if self.implicit_root_trace is None:
+            raise RuntimeError(
+                "Layer curving source evidence lacks an implicit root trace."
+            )
         return self.chart_witness.source_entity_ids
 
     @property
@@ -2578,7 +2597,10 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
             return self.projection_trace.returned_occurrence_paths
         if self.mapped_chart_trace is not None:
             return self.mapped_chart_trace.occurrence_paths
-        assert self.implicit_root_trace is not None
+        if self.implicit_root_trace is None:
+            raise RuntimeError(
+                "Layer curving source evidence lacks an implicit root trace."
+            )
         return tuple(() for _ in self.implicit_root_trace.source_cell_keys)
 
     @property
@@ -2587,7 +2609,10 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
             return self.source_surface_charts.source_chart_id
         if self.mapped_chart_trace is not None:
             return self.mapped_chart_trace.query_id
-        assert self.implicit_root_trace is not None
+        if self.implicit_root_trace is None:
+            raise RuntimeError(
+                "Layer curving source evidence lacks an implicit root trace."
+            )
         return self.implicit_root_trace.root_chart_witness_id
 
     def require_current(self, mesh: CellMesh, geometry: CellGeometrySpec, /) -> None:
@@ -2911,7 +2936,7 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
             trace = self.implicit_root_trace
             root_witness = self.implicit_root_chart_witness
             root_vertices = self.implicit_root_cell_vertex_global_ids
-            root_scope = getattr(query, "boundary_source_revision", query.source_revision)
+            root_scope = _root_query_revision(query)
             implicit_entity = source_entity_id(
                 self.source_id,
                 self.source_revision,

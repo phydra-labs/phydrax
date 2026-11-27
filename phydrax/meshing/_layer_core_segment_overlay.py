@@ -249,7 +249,7 @@ def _unmapped_face_edge_candidates(
                 }
             # Coordinates outside float32 remain filtered by the exact owner's
             # outward binary64 boxes, without narrowing or an unbounded pair bank.
-            keep = np.ones(len(rows), dtype=bool)
+            keep = np.ones(len(rows), dtype=np.bool_)
             for source_boxes, target_boxes in zip(boxes, valid_targets, strict=True):
                 keep &= np.all(
                     (source_boxes[0] <= target_boxes[1])
@@ -507,34 +507,40 @@ def _face_segment_overlays(
             if not authenticated:
                 _require_layer_fidelity_token(mesh, geometry, token, source)
                 authenticated = True
-            image_witness = isinstance(witness, SourceBoundaryFaceImageWitness)
-            if image_witness:
-                assert isinstance(witness, SourceBoundaryFaceImageWitness)
+            if isinstance(witness, SourceBoundaryFaceImageWitness):
                 physical = witness.image_triangle(index)
                 reference = ()
-            else:
-                assert isinstance(witness, SourceBoundaryChartWitness)
+            elif isinstance(witness, SourceBoundaryChartWitness):
                 reference = witness.target_reference_chart(index)
                 if reference_maps is None:
-                    assert maps is not None
+                    if maps is None:
+                        raise RuntimeError(
+                            "Affine segment overlay requires geometry map expressions."
+                        )
                     physical = _affine_witness_triangle(int(cell), reference, maps)
                 else:
                     from ._layer_core_mapped_segment_overlay import (
                         affine_mapped_reference_triangle,
                     )
 
-                    assert mapped_face_maps is not None
+                    if mapped_face_maps is None:
+                        raise RuntimeError(
+                            "Mapped segment overlay requires mapped face map expressions."
+                        )
                     physical = affine_mapped_reference_triangle(
                         mapped_face_maps, int(cell), reference
                     )
+            else:
+                raise TypeError(
+                    "Segment overlay witness must be a chart or face-image witness."
+                )
             face_candidates: set[int] | None = None
             triangle_checked = False
             candidates_prepared = False
             for edge, sides in relevant.items():
                 if not missing[edge]:
                     continue
-                if image_witness:
-                    assert isinstance(witness, SourceBoundaryFaceImageWitness)
+                if isinstance(witness, SourceBoundaryFaceImageWitness):
                     if witness.source_region_sides[index] != sides:
                         raise ValueError(
                             "Image edge support changes its source facet material sides."
@@ -546,7 +552,10 @@ def _face_segment_overlays(
                     first_row, last_row = complex_.plc_edge_vertices[edge]
                     first, last = points[first_row], points[last_row]
                 else:
-                    assert mapped_edges is not None
+                    if mapped_edges is None:
+                        raise RuntimeError(
+                            "Mapped segment overlay requires mapped root edge tables."
+                        )
                     root_id = reference_maps[int(cell)][0]
                     endpoints = mapped_edges.get(root_id, {}).get(edge)
                     if endpoints is None:
@@ -581,7 +590,7 @@ def _face_segment_overlays(
                         )
                         for parameter in (start, end)
                     )
-                    if image_witness:
+                    if isinstance(witness, SourceBoundaryFaceImageWitness):
                         start_ref, end_ref = endpoints
                         chart_id = witness.source_chart_ids[index]
                     else:
@@ -993,14 +1002,20 @@ def validate_source_edge_face_segments(
                 )
             arguments = _chart_from_corners("interval", chart)
             if reference_maps is None:
-                assert maps is not None
+                if maps is None:
+                    raise RuntimeError(
+                        "Affine segment overlay requires geometry map expressions."
+                    )
                 expressions = maps.expressions(cell)
                 source_first, source_last = (
                     source_points[first_row],
                     source_points[last_row],
                 )
             else:
-                assert mapped_edges is not None
+                if mapped_edges is None:
+                    raise RuntimeError(
+                        "Mapped segment overlay requires mapped root edge tables."
+                    )
                 root_id, expressions = reference_maps[cell]
                 endpoints = mapped_edges.get(root_id, {}).get(edge)
                 if endpoints is None:

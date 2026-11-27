@@ -624,11 +624,11 @@ void fan_triangles(PointTable& points, const CellView& cell, const std::vector<V
     wraps += halves[index] > halves[(index + 1) % count] ? 1 : 0;
   }
   if (wraps != 1) return;
-  const int64_t centre = points.derive({sum, size * scale}, cell.tets, 4 * cell.tet_count);
+  const int64_t center = points.derive({sum, size * scale}, cell.tets, 4 * cell.tet_count);
   for (std::size_t index = 0; index < count; ++index) {
     const std::size_t next = (index + 1) % count;
     stratum.polygons.push_back(
-        {{centre, loop[index], loop[next]}, cross(spokes[index], spokes[next])});
+        {{center, loop[index], loop[next]}, cross(spokes[index], spokes[next])});
   }
 }
 

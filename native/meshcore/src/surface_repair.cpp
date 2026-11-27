@@ -24,8 +24,10 @@
 #include <utility>
 #include <vector>
 
+#include "brep_session.hpp"
 #include "capi_guard.hpp"
 #include "expansion.hpp"
+#include "flat_hash.hpp"
 #include "floating_point_mode.hpp"
 #include "geometry3.hpp"
 #include "phydrax_meshcore.h"
@@ -220,22 +222,6 @@ void compact_mesh(std::vector<Point>& points, std::vector<Triangle>& faces,
 
 // -------------------------------------------------- Stage 0/1/2: weld & clean
 
-struct GridCell {
-  int64_t x;
-  int64_t y;
-  int64_t z;
-  bool operator==(const GridCell& other) const = default;
-};
-
-struct GridCellHash {
-  std::size_t operator()(const GridCell& c) const noexcept {
-    const auto h1 = static_cast<std::uint64_t>(c.x) * 73856093ULL;
-    const auto h2 = static_cast<std::uint64_t>(c.y) * 19349663ULL;
-    const auto h3 = static_cast<std::uint64_t>(c.z) * 83492791ULL;
-    return static_cast<std::size_t>(h1 ^ h2 ^ h3);
-  }
-};
-
 struct EdgeKey {
   int64_t u;
   int64_t v;
@@ -245,7 +231,59 @@ struct EdgeKey {
   bool operator==(const EdgeKey& other) const = default;
 };
 
+struct EdgeKeyHash {
+  std::size_t operator()(const EdgeKey& key) const noexcept {
+    return flat_hash_combine(flat_hash_mix64(static_cast<std::uint64_t>(key.u)),
+                             flat_hash_mix64(static_cast<std::uint64_t>(key.v)));
+  }
+};
+
+struct EdgeTriEntry {
+  EdgeKey edge;
+  std::size_t tri;
+};
+
+struct EdgeSpan {
+  EdgeKey edge;
+  std::size_t begin;
+  std::size_t end;
+};
+
 EdgeKey make_edge(int64_t a, int64_t b) { return {std::min(a, b), std::max(a, b)}; }
+
+// Build a canonically sorted edge-to-triangle CSR with optional O(1) index lookup.
+void build_edge_csr(const std::vector<Triangle>& faces, std::vector<EdgeTriEntry>& entries,
+                    std::vector<EdgeSpan>& spans,
+                    FlatHashMap<EdgeKey, std::size_t, EdgeKeyHash>* index = nullptr) {
+  entries.clear();
+  entries.reserve(faces.size() * 3);
+  for (std::size_t t = 0; t < faces.size(); ++t) {
+    for (int k = 0; k < 3; ++k) {
+      entries.push_back({make_edge(faces[t][static_cast<std::size_t>(k)],
+                                   faces[t][static_cast<std::size_t>((k + 1) % 3)]),
+                         t});
+    }
+  }
+  std::sort(entries.begin(), entries.end(), [](const EdgeTriEntry& a, const EdgeTriEntry& b) {
+    if (a.edge != b.edge) return a.edge < b.edge;
+    return a.tri < b.tri;
+  });
+  spans.clear();
+  if (index != nullptr) index->clear();
+  std::size_t i = 0;
+  while (i < entries.size()) {
+    std::size_t j = i + 1;
+    while (j < entries.size() && entries[j].edge == entries[i].edge) ++j;
+    spans.push_back({entries[i].edge, i, j});
+    i = j;
+  }
+  if (index != nullptr) {
+    index->reserve(spans.size());
+    for (std::size_t s = 0; s < spans.size(); ++s) {
+      index->emplace(spans[s].edge, s);
+    }
+  }
+}
 
 struct WeldCandidate {
   double dist2;
@@ -477,20 +515,15 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
                        double tolerance, int64_t& split_count) {
   if (tolerance <= 0.0 || faces.empty()) return;
   const double tol2 = tolerance * tolerance;
-  // Identify boundary vertices (vertices on any degree-1 edge).
-  std::map<EdgeKey, std::vector<std::size_t>> edge_faces;
-  for (std::size_t t = 0; t < faces.size(); ++t) {
-    for (int k = 0; k < 3; ++k) {
-      edge_faces[make_edge(faces[t][static_cast<std::size_t>(k)],
-                           faces[t][static_cast<std::size_t>((k + 1) % 3)])]
-          .push_back(t);
-    }
-  }
+  // Identify boundary vertices (vertices on any degree-1 edge) using a flat sorted edge CSR.
+  std::vector<EdgeTriEntry> edge_entries;
+  std::vector<EdgeSpan> edge_spans;
+  build_edge_csr(faces, edge_entries, edge_spans);
   std::vector<std::uint8_t> is_boundary_vertex(points.size(), 0);
-  for (const auto& [edge, list] : edge_faces) {
-    if (list.size() == 1) {
-      is_boundary_vertex[static_cast<std::size_t>(edge.u)] = 1;
-      is_boundary_vertex[static_cast<std::size_t>(edge.v)] = 1;
+  for (const EdgeSpan& span : edge_spans) {
+    if (span.end - span.begin == 1) {
+      is_boundary_vertex[static_cast<std::size_t>(span.edge.u)] = 1;
+      is_boundary_vertex[static_cast<std::size_t>(span.edge.v)] = 1;
     }
   }
   std::vector<int64_t> boundary_verts;
@@ -499,61 +532,39 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
   }
   if (boundary_verts.empty()) return;
 
-  // Spatial hash over boundary vertices anchored at their local bounding box.
-  double bbox_lo[3] = {points[static_cast<std::size_t>(boundary_verts[0])][0],
-                       points[static_cast<std::size_t>(boundary_verts[0])][1],
-                       points[static_cast<std::size_t>(boundary_verts[0])][2]};
-  double bbox_hi[3] = {bbox_lo[0], bbox_lo[1], bbox_lo[2]};
-  for (std::size_t idx = 1; idx < boundary_verts.size(); ++idx) {
+  // Index boundary vertices in a deterministic SAH/median BVH so long edges
+  // never degrade to an O(E * V_b) scan regardless of edge_len / tolerance.
+  std::vector<double> bv_coords(boundary_verts.size() * 3);
+  for (std::size_t idx = 0; idx < boundary_verts.size(); ++idx) {
     const Point& p = points[static_cast<std::size_t>(boundary_verts[idx])];
-    for (int d = 0; d < 3; ++d) {
-      bbox_lo[d] = std::min(bbox_lo[d], p[static_cast<std::size_t>(d)]);
-      bbox_hi[d] = std::max(bbox_hi[d], p[static_cast<std::size_t>(d)]);
-    }
+    bv_coords[3 * idx + 0] = p[0];
+    bv_coords[3 * idx + 1] = p[1];
+    bv_coords[3 * idx + 2] = p[2];
   }
-  const double max_extent =
-      std::max({bbox_hi[0] - bbox_lo[0], bbox_hi[1] - bbox_lo[1], bbox_hi[2] - bbox_lo[2]});
-  constexpr int64_t kMaxGridCoord = int64_t{1} << 20;
-  const bool grid_usable = std::isfinite(max_extent);
-  const double cell_h =
-      grid_usable
-          ? std::max({tolerance, 1.0e-12, max_extent / static_cast<double>(kMaxGridCoord)})
-          : 1.0;
-  const auto quantize = [&](double x, int axis) -> int64_t {
-    const double q = std::floor((x - bbox_lo[axis]) / cell_h);
-    if (!std::isfinite(q) || q <= 0.0) return 0;
-    if (q >= static_cast<double>(kMaxGridCoord)) return kMaxGridCoord;
-    return static_cast<int64_t>(q);
-  };
-  std::unordered_map<GridCell, std::vector<int64_t>, GridCellHash> v_grid;
-  if (grid_usable) {
-    v_grid.reserve(boundary_verts.size());
-    for (const int64_t v : boundary_verts) {
-      const Point& p = points[static_cast<std::size_t>(v)];
-      const GridCell cell{quantize(p[0], 0), quantize(p[1], 1), quantize(p[2], 2)};
-      v_grid[cell].push_back(v);
-    }
-  }
+  brep::FlatBvh3D bv_bvh;
+  const bool bvh_ready =
+      bv_bvh.build(static_cast<int64_t>(boundary_verts.size()), bv_coords.data(),
+                   bv_coords.data()) == PHX_MC_OK;
 
   struct EdgeSplitPoint {
     double t;
     int64_t vertex;
   };
-  std::map<EdgeKey, std::vector<EdgeSplitPoint>> splits_by_edge;
-  for (const auto& [edge, list] : edge_faces) {
+  FlatHashMap<EdgeKey, std::vector<EdgeSplitPoint>, EdgeKeyHash> splits_by_edge;
+  std::vector<int32_t> bvh_hits;
+  for (const EdgeSpan& span : edge_spans) {
+    const EdgeKey& edge = span.edge;
     const Point& pa = points[static_cast<std::size_t>(edge.u)];
     const Point& pb = points[static_cast<std::size_t>(edge.v)];
     const Point ab = sub3(pb, pa);
     const double len2 = norm2_3(ab);
     if (!(len2 > 0.0) || !std::isfinite(len2)) continue;
-    const double lo[3] = {std::min(pa[0], pb[0]) - tolerance, std::min(pa[1], pb[1]) - tolerance,
-                          std::min(pa[2], pb[2]) - tolerance};
-    const double hi[3] = {std::max(pa[0], pb[0]) + tolerance, std::max(pa[1], pb[1]) + tolerance,
-                          std::max(pa[2], pb[2]) + tolerance};
-    if (hi[0] < bbox_lo[0] || lo[0] > bbox_hi[0] || hi[1] < bbox_lo[1] || lo[1] > bbox_hi[1] ||
-        hi[2] < bbox_lo[2] || lo[2] > bbox_hi[2]) {
-      continue;
-    }
+    const double box_min[3] = {std::min(pa[0], pb[0]), std::min(pa[1], pb[1]),
+                               std::min(pa[2], pb[2])};
+    const double box_max[3] = {std::max(pa[0], pb[0]), std::max(pa[1], pb[1]),
+                               std::max(pa[2], pb[2])};
+    const double lo[3] = {box_min[0] - tolerance, box_min[1] - tolerance, box_min[2] - tolerance};
+    const double hi[3] = {box_max[0] + tolerance, box_max[1] + tolerance, box_max[2] + tolerance};
     std::vector<EdgeSplitPoint> found;
     const auto test_vertex = [&](int64_t v) {
       if (v == edge.u || v == edge.v) return;
@@ -569,34 +580,14 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
         found.push_back({t, v});
       }
     };
-    bool use_grid = false;
-    int64_t c0[3] = {0, 0, 0};
-    int64_t c1[3] = {0, 0, 0};
-    if (grid_usable) {
-      for (int d = 0; d < 3; ++d) {
-        c0[d] = quantize(std::max(lo[d], bbox_lo[d]), d);
-        c1[d] = quantize(std::min(hi[d], bbox_hi[d]), d);
+    if (bvh_ready) {
+      // Pad slightly above tolerance to guard against rounding mismatch on tight box bounds.
+      bv_bvh.query_box(box_min, box_max, tolerance * (1.0 + 1.0e-12) + 1.0e-15, bvh_hits);
+      for (const int32_t idx : bvh_hits) {
+        test_vertex(boundary_verts[static_cast<std::size_t>(idx)]);
       }
-      // Overflow-free span check against min(512, boundary_verts.size()).
-      const uint64_t dx = static_cast<uint64_t>(c1[0] - c0[0]) + 1ULL;
-      const uint64_t dy = static_cast<uint64_t>(c1[1] - c0[1]) + 1ULL;
-      const uint64_t dz = static_cast<uint64_t>(c1[2] - c0[2]) + 1ULL;
-      const uint64_t max_span =
-          std::min<uint64_t>(512ULL, static_cast<uint64_t>(boundary_verts.size()));
-      use_grid = (dx <= max_span) && (dy <= max_span / dx) && (dz <= max_span / (dx * dy));
-    }
-    if (!use_grid) {
-      for (const int64_t v : boundary_verts) test_vertex(v);
     } else {
-      for (int64_t ix = c0[0]; ix <= c1[0]; ++ix) {
-        for (int64_t iy = c0[1]; iy <= c1[1]; ++iy) {
-          for (int64_t iz = c0[2]; iz <= c1[2]; ++iz) {
-            const auto it = v_grid.find({ix, iy, iz});
-            if (it == v_grid.end()) continue;
-            for (const int64_t v : it->second) test_vertex(v);
-          }
-        }
-      }
+      for (const int64_t v : boundary_verts) test_vertex(v);
     }
     if (!found.empty()) {
       std::sort(found.begin(), found.end(), [](const EdgeSplitPoint& a, const EdgeSplitPoint& b) {
@@ -761,25 +752,53 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
   const std::size_t max_passes = std::max<std::size_t>(256, faces.size() + 64);
   std::size_t consecutive_flip_passes = 0;
   constexpr std::size_t kMaxConsecutiveFlipPasses = 64;
+  std::vector<EdgeTriEntry> edge_entries;
+  std::vector<EdgeSpan> edge_spans;
+  FlatHashMap<EdgeKey, std::size_t, EdgeKeyHash> edge_index;
+  std::vector<std::size_t> vert_offsets(points.size() + 1, 0);
+  std::vector<std::size_t> vert_cursor(points.size(), 0);
+  std::vector<std::size_t> vert_tris_flat;
+  std::vector<std::uint8_t> alive;
+  std::vector<std::uint8_t> touched_tri;
+  FlatHashSet<EdgeKey, EdgeKeyHash> created_edges;
+  std::vector<std::uint8_t> is_boundary_vert(points.size(), 0);
+  std::vector<std::uint8_t> locked_vert(points.size(), 0);
+  std::vector<int64_t> edge_opp;
+  std::vector<int64_t> nu;
+  std::vector<int64_t> nv;
+  std::vector<int64_t> common;
+  auto sort_unique = [](std::vector<int64_t>& vals) {
+    std::sort(vals.begin(), vals.end());
+    vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+  };
+
   for (std::size_t pass = 0; pass < max_passes; ++pass) {
     bool flipped_any = false;
     bool collapsed_any = false;
-    std::map<EdgeKey, std::vector<std::size_t>> edge_tris;
-    std::vector<std::vector<std::size_t>> vert_tris(points.size());
+    build_edge_csr(faces, edge_entries, edge_spans, &edge_index);
+    std::fill(vert_offsets.begin(), vert_offsets.end(), 0);
     for (std::size_t t = 0; t < faces.size(); ++t) {
       for (int k = 0; k < 3; ++k) {
-        const int64_t a = faces[t][static_cast<std::size_t>(k)];
-        const int64_t b = faces[t][static_cast<std::size_t>((k + 1) % 3)];
-        edge_tris[make_edge(a, b)].push_back(t);
-        vert_tris[static_cast<std::size_t>(a)].push_back(t);
+        ++vert_offsets[static_cast<std::size_t>(faces[t][static_cast<std::size_t>(k)]) + 1];
       }
     }
-    std::vector<std::uint8_t> alive(faces.size(), 1);
+    for (std::size_t v = 0; v < points.size(); ++v) {
+      vert_offsets[v + 1] += vert_offsets[v];
+      vert_cursor[v] = vert_offsets[v];
+    }
+    vert_tris_flat.resize(faces.size() * 3);
+    for (std::size_t t = 0; t < faces.size(); ++t) {
+      for (int k = 0; k < 3; ++k) {
+        const auto a = static_cast<std::size_t>(faces[t][static_cast<std::size_t>(k)]);
+        vert_tris_flat[vert_cursor[a]++] = t;
+      }
+    }
+    alive.assign(faces.size(), 1);
 
     // Pass A: batch face-disjoint flips of the longest edge of obtuse cap slivers.
     if (consecutive_flip_passes < kMaxConsecutiveFlipPasses) {
-      std::vector<std::uint8_t> touched_tri(faces.size(), 0);
-      std::set<EdgeKey> created_edges;
+      touched_tri.assign(faces.size(), 0);
+      created_edges.clear();
       for (std::size_t t = 0; t < faces.size(); ++t) {
         if (!alive[t] || touched_tri[t]) continue;
         const Triangle& tri = faces[t];
@@ -802,9 +821,13 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
         const int64_t u = tri[static_cast<std::size_t>(longest)];
         const int64_t v = tri[static_cast<std::size_t>((longest + 1) % 3)];
         const int64_t w = tri[static_cast<std::size_t>((longest + 2) % 3)];
-        const auto it = edge_tris.find(make_edge(u, v));
-        if (it == edge_tris.end() || it->second.size() != 2) continue;
-        const std::size_t other = (it->second[0] == t) ? it->second[1] : it->second[0];
+        const auto it = edge_index.find(make_edge(u, v));
+        if (it == edge_index.end()) continue;
+        const EdgeSpan& span = edge_spans[it->second];
+        if (span.end - span.begin != 2) continue;
+        const std::size_t f0 = edge_entries[span.begin].tri;
+        const std::size_t f1 = edge_entries[span.begin + 1].tri;
+        const std::size_t other = (f0 == t) ? f1 : f0;
         if (!alive[other] || touched_tri[other]) continue;
         const Triangle& ot = faces[other];
         int64_t x = -1;
@@ -818,8 +841,7 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
         }
         if (!opposite_dir || x < 0 || x == w) continue;
         const EdgeKey diag = make_edge(w, x);
-        if (edge_tris.find(diag) != edge_tris.end() ||
-            created_edges.find(diag) != created_edges.end()) {
+        if (edge_index.contains(diag) || created_edges.contains(diag)) {
           continue;
         }
         Point n_ref{}, n1{}, n2{};
@@ -862,23 +884,25 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
 
     // Pass B: batch 1-ring-disjoint link-condition collapses of short edges.
     if (min_edge_length > 0.0) {
-      std::vector<std::uint8_t> is_boundary_vert(points.size(), 0);
-      for (const auto& [edge, tris] : edge_tris) {
-        if (tris.size() == 1) {
-          is_boundary_vert[static_cast<std::size_t>(edge.u)] = 1;
-          is_boundary_vert[static_cast<std::size_t>(edge.v)] = 1;
+      std::fill(is_boundary_vert.begin(), is_boundary_vert.end(), 0);
+      for (const EdgeSpan& span : edge_spans) {
+        if (span.end - span.begin == 1) {
+          is_boundary_vert[static_cast<std::size_t>(span.edge.u)] = 1;
+          is_boundary_vert[static_cast<std::size_t>(span.edge.v)] = 1;
         }
       }
-      std::vector<std::uint8_t> locked_vert(points.size(), 0);
-      for (const auto& [edge, tris] : edge_tris) {
-        if (tris.empty() || tris.size() > 2) continue;
+      std::fill(locked_vert.begin(), locked_vert.end(), 0);
+      for (const EdgeSpan& span : edge_spans) {
+        const EdgeKey& edge = span.edge;
+        const std::size_t tri_count = span.end - span.begin;
+        if (tri_count == 0 || tri_count > 2) continue;
         if (locked_vert[static_cast<std::size_t>(edge.u)] ||
             locked_vert[static_cast<std::size_t>(edge.v)]) {
           continue;
         }
         // Boundary link condition: an interior edge connecting two boundary
         // vertices would pinch the boundary into a non-manifold vertex.
-        if (tris.size() == 2 && is_boundary_vert[static_cast<std::size_t>(edge.u)] &&
+        if (tri_count == 2 && is_boundary_vert[static_cast<std::size_t>(edge.u)] &&
             is_boundary_vert[static_cast<std::size_t>(edge.v)]) {
           continue;
         }
@@ -887,55 +911,66 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
                     points[static_cast<std::size_t>(edge.v)]);
         if (d2 > min_edge2) continue;
         // Collect opposite vertices of incident faces on edge (u, v).
-        std::set<int64_t> edge_opp;
+        edge_opp.clear();
         bool valid_incident = true;
-        for (const std::size_t f : tris) {
+        for (std::size_t ei = span.begin; ei < span.end; ++ei) {
+          const std::size_t f = edge_entries[ei].tri;
           if (!alive[f]) {
             valid_incident = false;
             break;
           }
           for (int k = 0; k < 3; ++k) {
             const int64_t cv = faces[f][static_cast<std::size_t>(k)];
-            if (cv != edge.u && cv != edge.v) edge_opp.insert(cv);
+            if (cv != edge.u && cv != edge.v) edge_opp.push_back(cv);
           }
         }
-        if (!valid_incident || edge_opp.size() != tris.size()) continue;
+        if (!valid_incident) continue;
+        sort_unique(edge_opp);
+        if (edge_opp.size() != tri_count) continue;
         // Link condition: N(u) intersect N(v) == edge_opp, and 1-ring unlocked.
-        std::set<int64_t> nu, nv;
+        nu.clear();
+        nv.clear();
         bool ring_locked = false;
-        for (const std::size_t f : vert_tris[static_cast<std::size_t>(edge.u)]) {
+        const auto u_idx = static_cast<std::size_t>(edge.u);
+        for (std::size_t wi = vert_offsets[u_idx]; wi < vert_offsets[u_idx + 1]; ++wi) {
+          const std::size_t f = vert_tris_flat[wi];
           if (!alive[f]) continue;
           for (int k = 0; k < 3; ++k) {
             const int64_t cv = faces[f][static_cast<std::size_t>(k)];
             if (locked_vert[static_cast<std::size_t>(cv)]) ring_locked = true;
-            if (cv != edge.u) nu.insert(cv);
+            if (cv != edge.u) nu.push_back(cv);
           }
         }
-        for (const std::size_t f : vert_tris[static_cast<std::size_t>(edge.v)]) {
+        const auto v_idx = static_cast<std::size_t>(edge.v);
+        for (std::size_t wi = vert_offsets[v_idx]; wi < vert_offsets[v_idx + 1]; ++wi) {
+          const std::size_t f = vert_tris_flat[wi];
           if (!alive[f]) continue;
           for (int k = 0; k < 3; ++k) {
             const int64_t cv = faces[f][static_cast<std::size_t>(k)];
             if (locked_vert[static_cast<std::size_t>(cv)]) ring_locked = true;
-            if (cv != edge.v) nv.insert(cv);
+            if (cv != edge.v) nv.push_back(cv);
           }
         }
         if (ring_locked) continue;
-        std::set<int64_t> common;
-        for (const int64_t x : nu) {
-          if (nv.find(x) != nv.end()) common.insert(x);
-        }
+        sort_unique(nu);
+        sort_unique(nv);
+        common.clear();
+        std::set_intersection(nu.begin(), nu.end(), nv.begin(), nv.end(),
+                              std::back_inserter(common));
         if (common != edge_opp) continue;
         // Preserve boundary geometry when one endpoint is on the boundary.
         int64_t keep_v = edge.u;
         int64_t drop_v = edge.v;
-        if (tris.size() == 2 && is_boundary_vert[static_cast<std::size_t>(edge.v)] &&
+        if (tri_count == 2 && is_boundary_vert[static_cast<std::size_t>(edge.v)] &&
             !is_boundary_vert[static_cast<std::size_t>(edge.u)]) {
           keep_v = edge.v;
           drop_v = edge.u;
         }
         // Collapse drop_v -> keep_v only if surviving stars keep positive normal alignment.
         bool flips = false;
-        for (const std::size_t f : vert_tris[static_cast<std::size_t>(drop_v)]) {
+        const auto drop_idx = static_cast<std::size_t>(drop_v);
+        for (std::size_t wi = vert_offsets[drop_idx]; wi < vert_offsets[drop_idx + 1]; ++wi) {
+          const std::size_t f = vert_tris_flat[wi];
           if (!alive[f]) continue;
           const Triangle& tri = faces[f];
           if (tri[0] == keep_v || tri[1] == keep_v || tri[2] == keep_v) continue;
@@ -957,8 +992,11 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
           }
         }
         if (flips) continue;
-        for (const std::size_t f : tris) alive[f] = 0;
-        for (const std::size_t f : vert_tris[static_cast<std::size_t>(drop_v)]) {
+        for (std::size_t ei = span.begin; ei < span.end; ++ei) {
+          alive[edge_entries[ei].tri] = 0;
+        }
+        for (std::size_t wi = vert_offsets[drop_idx]; wi < vert_offsets[drop_idx + 1]; ++wi) {
+          const std::size_t f = vert_tris_flat[wi];
           if (!alive[f]) continue;
           for (int k = 0; k < 3; ++k) {
             if (faces[f][static_cast<std::size_t>(k)] == drop_v) {
@@ -1314,8 +1352,11 @@ void triangulate_loop_liepa(const std::vector<Point>& points, const SimpleHoleLo
 void refine_and_fair_cap(std::vector<Point>& points, const SimpleHoleLoop& loop,
                          std::vector<Triangle>& cap_tris, bool refine, bool fair) {
   if ((!refine && !fair) || cap_tris.empty()) return;
-  std::set<int64_t> rim_verts(loop.vertices.begin(), loop.vertices.end());
-  std::set<EdgeKey> rim_edges;
+  FlatHashSet<int64_t> rim_verts;
+  rim_verts.reserve(loop.vertices.size());
+  for (const int64_t v : loop.vertices) rim_verts.insert(v);
+  FlatHashSet<EdgeKey, EdgeKeyHash> rim_edges;
+  rim_edges.reserve(loop.vertices.size());
   double rim_len_sum = 0.0;
   for (std::size_t i = 0; i < loop.vertices.size(); ++i) {
     const int64_t a = loop.vertices[i];
@@ -1328,35 +1369,34 @@ void refine_and_fair_cap(std::vector<Point>& points, const SimpleHoleLoop& loop,
 
   // Subdivide long interior cap edges (and centroid-split oversized triangles when fair && refine).
   if (refine && target_h > 0.0) {
+    std::vector<EdgeTriEntry> edge_entries;
+    std::vector<EdgeSpan> edge_spans;
     for (int iter = 0; iter < 6; ++iter) {
-      std::map<EdgeKey, std::vector<std::size_t>> edge_tris;
-      for (std::size_t t = 0; t < cap_tris.size(); ++t) {
-        for (int k = 0; k < 3; ++k) {
-          edge_tris[make_edge(cap_tris[t][static_cast<std::size_t>(k)],
-                              cap_tris[t][static_cast<std::size_t>((k + 1) % 3)])]
-              .push_back(t);
-        }
-      }
-      EdgeKey longest_edge{-1, -1};
+      build_edge_csr(cap_tris, edge_entries, edge_spans);
+      std::size_t longest_span_idx = edge_spans.size();
       double longest_len = split_thresh;
-      for (const auto& [edge, tris] : edge_tris) {
-        if (rim_edges.find(edge) != rim_edges.end() || tris.size() != 2) continue;
-        const double len = dist3(points[static_cast<std::size_t>(edge.u)],
-                                 points[static_cast<std::size_t>(edge.v)]);
+      for (std::size_t s = 0; s < edge_spans.size(); ++s) {
+        const EdgeSpan& span = edge_spans[s];
+        if (rim_edges.contains(span.edge) || span.end - span.begin != 2) continue;
+        const double len = dist3(points[static_cast<std::size_t>(span.edge.u)],
+                                 points[static_cast<std::size_t>(span.edge.v)]);
         if (len > longest_len) {
           longest_len = len;
-          longest_edge = edge;
+          longest_span_idx = s;
         }
       }
-      if (longest_edge.u < 0) break;
+      if (longest_span_idx == edge_spans.size()) break;
+      const EdgeSpan& chosen = edge_spans[longest_span_idx];
+      const EdgeKey longest_edge = chosen.edge;
       const Point mid = scale3(add3(points[static_cast<std::size_t>(longest_edge.u)],
                                     points[static_cast<std::size_t>(longest_edge.v)]),
                                0.5);
       const int64_t mid_id = static_cast<int64_t>(points.size());
       points.push_back(mid);
-      const auto& tris = edge_tris.at(longest_edge);
       std::vector<Triangle> added;
-      for (const std::size_t f : tris) {
+      added.reserve(2);
+      for (std::size_t ei = chosen.begin; ei < chosen.end; ++ei) {
+        const std::size_t f = edge_entries[ei].tri;
         const Triangle orig = cap_tris[f];
         for (int k = 0; k < 3; ++k) {
           const int64_t a = orig[static_cast<std::size_t>(k)];
@@ -1375,29 +1415,48 @@ void refine_and_fair_cap(std::vector<Point>& points, const SimpleHoleLoop& loop,
   }
 
   if (fair) {
-    // Collect strictly interior cap vertices (never move rim vertices).
-    std::map<int64_t, std::set<int64_t>> adj;
+    // Collect strictly interior cap vertices (never move rim vertices) as flat sorted CSR
+    // so neighbor averaging order matches ascending (vertex, neighbor) canonical order.
+    std::vector<std::pair<int64_t, int64_t>> adj_pairs;
+    adj_pairs.reserve(cap_tris.size() * 6);
     for (const Triangle& tri : cap_tris) {
       for (int k = 0; k < 3; ++k) {
         const int64_t a = tri[static_cast<std::size_t>(k)];
         const int64_t b = tri[static_cast<std::size_t>((k + 1) % 3)];
-        if (rim_verts.find(a) == rim_verts.end()) adj[a].insert(b);
-        if (rim_verts.find(b) == rim_verts.end()) adj[b].insert(a);
+        if (!rim_verts.contains(a)) adj_pairs.emplace_back(a, b);
+        if (!rim_verts.contains(b)) adj_pairs.emplace_back(b, a);
       }
     }
-    if (!adj.empty()) {
+    if (!adj_pairs.empty()) {
+      std::sort(adj_pairs.begin(), adj_pairs.end());
+      adj_pairs.erase(std::unique(adj_pairs.begin(), adj_pairs.end()), adj_pairs.end());
+      struct VertexRun {
+        int64_t vertex;
+        std::size_t begin;
+        std::size_t end;
+      };
+      std::vector<VertexRun> runs;
+      std::size_t i = 0;
+      while (i < adj_pairs.size()) {
+        std::size_t j = i + 1;
+        while (j < adj_pairs.size() && adj_pairs[j].first == adj_pairs[i].first) ++j;
+        runs.push_back({adj_pairs[i].first, i, j});
+        i = j;
+      }
+      std::vector<std::pair<int64_t, Point>> next_pos;
+      next_pos.reserve(runs.size());
       for (int iter = 0; iter < 12; ++iter) {
-        std::vector<std::pair<int64_t, Point>> next_pos;
-        next_pos.reserve(adj.size());
-        for (const auto& [v, neighbors] : adj) {
-          if (neighbors.empty()) continue;
+        next_pos.clear();
+        for (const VertexRun& run : runs) {
+          const std::size_t deg = run.end - run.begin;
+          if (deg == 0) continue;
           Point avg{0.0, 0.0, 0.0};
-          for (const int64_t nb : neighbors) {
-            avg = add3(avg, points[static_cast<std::size_t>(nb)]);
+          for (std::size_t k = run.begin; k < run.end; ++k) {
+            avg = add3(avg, points[static_cast<std::size_t>(adj_pairs[k].second)]);
           }
-          avg = scale3(avg, 1.0 / static_cast<double>(neighbors.size()));
-          const Point cur = points[static_cast<std::size_t>(v)];
-          next_pos.push_back({v, add3(scale3(cur, 0.5), scale3(avg, 0.5))});
+          avg = scale3(avg, 1.0 / static_cast<double>(deg));
+          const Point cur = points[static_cast<std::size_t>(run.vertex)];
+          next_pos.push_back({run.vertex, add3(scale3(cur, 0.5), scale3(avg, 0.5))});
         }
         for (const auto& [v, p] : next_pos) {
           points[static_cast<std::size_t>(v)] = p;

@@ -11,15 +11,14 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import reduce
 from math import gcd, inf, lcm, nextafter
-from typing import TypeAlias
 
 import numpy as np
 
 from .._bvh import bvh_overlap_pair_blocks, prepare_bvh
 
 
-Point: TypeAlias = tuple[Fraction, Fraction]
-Polygon: TypeAlias = tuple[Point, ...]
+type Point = tuple[Fraction, Fraction]
+type Polygon = tuple[Point, ...]
 
 
 def cross(first: Point, second: Point, third: Point, /) -> Fraction:

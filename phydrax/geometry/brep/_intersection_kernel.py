@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import final, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -46,6 +46,7 @@ class KrawczykEvaluator(Protocol):
     def point_jacobians(self, points: np.ndarray, /) -> np.ndarray: ...
 
 
+@final
 class KrawczykResult(StrictModule):
     certified: np.ndarray
     excluded: np.ndarray

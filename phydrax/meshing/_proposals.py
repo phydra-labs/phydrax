@@ -69,6 +69,7 @@ from ._metric import (
     MetricNormalizationPolicy,
     normalize_mesh_metric,
 )
+from ._native_construction import mesh_scope
 from ._optimization import (
     MeshOptimizationResult,
     optimize_cell_mesh,
@@ -192,6 +193,7 @@ class _AbstractMeshProposal(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshMarkingProposal(_AbstractMeshProposal):
     """Untrusted cell priorities; positive scores request native bisection."""
 
@@ -216,6 +218,7 @@ class MeshMarkingProposal(_AbstractMeshProposal):
         )
 
 
+@final
 class MeshSizeProposal(_AbstractMeshProposal):
     """Untrusted vertex sizes, expressed in the source coordinate length unit."""
 
@@ -240,6 +243,7 @@ class MeshSizeProposal(_AbstractMeshProposal):
         )
 
 
+@final
 class MeshMetricProposal(_AbstractMeshProposal):
     """Untrusted vertex tensors; projection repairs symmetry and definiteness."""
 
@@ -265,6 +269,7 @@ class MeshMetricProposal(_AbstractMeshProposal):
         )
 
 
+@final
 class MeshCoordinateProposal(_AbstractMeshProposal):
     """Untrusted vertex targets in one explicit, unchanged coordinate contract."""
 
@@ -411,6 +416,7 @@ def _model_value_shape(size: Any, /) -> tuple[int, ...]:
     return tuple(size)
 
 
+@final
 class LearnedMeshProposer(AbstractMeshProposer):
     """Pointwise learned marking, size, metric, or coordinate proposer.
 
@@ -616,6 +622,7 @@ class LearnedMeshProposer(AbstractMeshProposer):
                 assert_never(self.kind)
 
 
+@final
 class MeshProposalSafetyPolicy(StrictModule, NonTrainableState):
     """Trusted, revision-bound constraints, independent of proposer evidence.
 
@@ -815,6 +822,47 @@ def _project_metric(
     )
 
 
+def _project_coordinate_values_host(
+    values: np.ndarray,
+    base_points: np.ndarray,
+    fixed: np.ndarray,
+    bounds: np.ndarray | None,
+    maximum_displacement: float,
+) -> np.ndarray:
+    projected = values if bounds is None else np.clip(values, bounds[0], bounds[1])
+    delta = projected - base_points
+    lengths = np.linalg.norm(delta, axis=1, keepdims=True)
+    factor = np.minimum(
+        1.0,
+        maximum_displacement / np.maximum(lengths, np.finfo(base_points.dtype).tiny),
+    )
+    return np.where(fixed[:, None], base_points, base_points + delta * factor)
+
+
+def _backtrack_coordinate_target_host(
+    mesh: CellMesh,
+    start: np.ndarray,
+    base_points: np.ndarray,
+    fixed: np.ndarray,
+    bounds: np.ndarray | None,
+    maximum_displacement: float,
+) -> tuple[np.ndarray, bool]:
+    current = start
+    valid = bool(np.all(evaluate_cell_quality(mesh, current).sampled_valid))
+    step = 0
+    while not valid and step < 63:
+        current = _project_coordinate_values_host(
+            0.5 * (current + base_points),
+            base_points,
+            fixed,
+            bounds,
+            maximum_displacement,
+        )
+        valid = bool(np.all(evaluate_cell_quality(mesh, current).sampled_valid))
+        step += 1
+    return current, valid
+
+
 def _coordinate_projector(source: Any, proposal: Any, policy: Any) -> Any:
     points = jnp.asarray(source.mesh.coordinates)
     movable = np.zeros(points.shape[0], dtype=np.bool_)
@@ -823,9 +871,8 @@ def _coordinate_projector(source: Any, proposal: Any, policy: Any) -> Any:
     bounds = policy.coordinate_bounds
 
     def project(values: Any) -> Any:
-        if bounds is not None:
-            values = jnp.clip(values, bounds[0], bounds[1])
-        delta = values - points
+        projected = values if bounds is None else jnp.clip(values, bounds[0], bounds[1])
+        delta = projected - points
         lengths = jnp.linalg.norm(delta, axis=1, keepdims=True)
         factor = jnp.minimum(
             1.0,
@@ -861,6 +908,7 @@ def _safe_marks(proposal: MeshMarkingProposal, /) -> np.ndarray:
     return np.sort(cells[np.asarray(proposal.values) > 0])
 
 
+@final
 class MeshProposalProjection(StrictModule, NonTrainableState):
     """Projected proposal evidence; this is not a mesh or a certification."""
 
@@ -929,16 +977,38 @@ def project_mesh_proposal(
     sizes, metric, metric_evidence, target = None, None, None, None
     marks = np.empty(0, dtype=np.int64)
     if isinstance(proposal, MeshCoordinateProposal):
-        _, project = _coordinate_projector(source, proposal, policy)
-        target = project(jnp.asarray(mesh.coordinates).at[rows].set(proposal.values))
+        fixed, _ = _coordinate_projector(source, proposal, policy)
+        base_points_host = np.asarray(mesh.coordinates, dtype=np.float64)
+        fixed_host = np.asarray(fixed, dtype=np.bool_)
+        bounds_host = (
+            None
+            if policy.coordinate_bounds is None
+            else np.asarray(policy.coordinate_bounds, dtype=np.float64)
+        )
+        raw_target_host = base_points_host.copy()
+        raw_target_host[rows] = np.asarray(proposal.values, dtype=np.float64)
+        initial_target_host = _project_coordinate_values_host(
+            raw_target_host,
+            base_points_host,
+            fixed_host,
+            bounds_host,
+            policy.maximum_displacement,
+        )
+
         # A safe target must itself be a valid optimization reference. Backtrack
-        # toward the certified source, rather than accepting an inverted target.
-        for _ in range(64):
-            if bool(jnp.all(evaluate_cell_quality(mesh, target).sampled_valid)):
-                break
-            target = project(0.5 * (target + mesh.coordinates))
-        else:
+        # toward the certified source on host NumPy rather than accepting an
+        # inverted target or synchronizing per step across host/device.
+        target_host, valid = _backtrack_coordinate_target_host(
+            mesh,
+            initial_target_host,
+            base_points_host,
+            fixed_host,
+            bounds_host,
+            policy.maximum_displacement,
+        )
+        if not valid:
             raise ValueError("Coordinate proposal has no certifiable projected target.")
+        target = jnp.asarray(target_host, dtype=mesh.coordinates.dtype)
     else:
         if len(mesh.blocks) != 1 or (
             mesh.topological_dimension,
@@ -1093,6 +1163,7 @@ def _preservation_issues(source: Any, candidate: Any, projection: Any) -> Any:
     return tuple(dict.fromkeys(issues))
 
 
+@final
 class MeshProposalTransaction(StrictModule, NonTrainableState):
     """Prepared trusted result and separate safety evidence; source stays intact.
 
@@ -1233,24 +1304,15 @@ class MeshProposalTransaction(StrictModule, NonTrainableState):
         return self.trusted_result
 
 
-def _mesh_scope(source: CellMeshingResult, scope: MeshingScope, /) -> MeshingScope:
-    """Rebind a result-revision proposal scope to the mesh-revision binding."""
-    return MeshingScope(
-        source.mesh.mesh_id,
-        source.mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        scope.entity_dimension,
-        scope.entity_set_id,
-        scope.entity_ids,
-    )
-
-
 def _adaptation_metric(
     source: CellMeshingResult, projection: MeshProposalProjection, /
 ) -> MeshMetricField:
     """Projected metric, or the isotropic metric ``I / h**2`` of projected sizes."""
     policy = projection.policy
-    scope = _mesh_scope(source, projection.proposal.scope)
+    proposal_scope = projection.proposal.scope
+    scope = mesh_scope(
+        source.mesh, proposal_scope.entity_dimension, proposal_scope.entity_ids
+    )
     if projection.metric is not None:
         values = np.asarray(projection.metric.values)
     else:
@@ -1311,7 +1373,10 @@ def _execute_adaptation(
     /,
 ) -> MeshAdaptationResult:
     policy = projection.policy
-    protected = tuple(_mesh_scope(source, scope) for scope in policy.protected_scopes)
+    protected = tuple(
+        mesh_scope(source.mesh, scope.entity_dimension, scope.entity_ids)
+        for scope in policy.protected_scopes
+    )
     if isinstance(projection.proposal, MeshMarkingProposal):
         request = MarkedMeshAdaptation(projection.marked_cell_ids)
         route = MeshAdaptationRoute.NATIVE_BISECTION

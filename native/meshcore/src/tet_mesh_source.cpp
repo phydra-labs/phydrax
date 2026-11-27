@@ -705,7 +705,7 @@ bool TetMesh::plane_admits(std::int32_t row, const double* carrier) const {
   const int side = offset.sign();
   if (side == 0) return true;
   // The closed rounding box of coordinate k spans half the gap to each
-  // neighbouring binary64 value. Doubled: the plane meets the box iff
+  // neighboring binary64 value. Doubled: the plane meets the box iff
   // 2 n.(c - o) - side * sum_k |n_k| gap_k does not keep the sign of n.(c - o),
   // gap_k the gap on the side that moves c toward the plane.
   Expansion reach = offset.scaled(2.0);

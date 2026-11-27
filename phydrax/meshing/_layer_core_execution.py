@@ -17,7 +17,11 @@ from ._plc_source import PiecewiseLinearComplex
 from .providers._native_sources import NativeLayerCoreSource
 
 
-Stencil = tuple[tuple[int, Fraction], ...]
+type Stencil = tuple[tuple[int, Fraction], ...]
+type _Point3 = tuple[Fraction, Fraction, Fraction]
+type _Triangle = tuple[int, int, int]
+type _EdgeKey = tuple[int, int]
+type _StripTriangles = dict[int, list[tuple[_Triangle, tuple[int, ...]]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,22 +42,100 @@ class LayerCoreExecution:
     protected_facets: np.ndarray
 
 
-def build_layer_core_execution(
-    source: NativeLayerCoreSource,
-    partition: NestedLayerPartition,
-    /,
-    *,
-    source_authority: NativeLayerCoreSource | None = None,
-) -> LayerCoreExecution:
-    """Restrict cap triangles to actual child prisms and conform adjoining faces.
+class _ExecutionStencilBank:
+    """Mutable bank of exact source-vertex affine stencils for execution vertices."""
 
-    All stencils refer to original PLC vertex rows.  Original vertices and
-    source incidence remain available even where a coplanar periodic quad is
-    retriangulated across its former diagonal.
-    """
-    if source_authority is not None and source_authority.reference_source is not source:
-        raise ValueError("Mapped execution must retain its original reference source.")
-    complex_ = source.complex
+    __slots__ = ("lookup", "original_exact", "stencils", "target_rows")
+
+    def __init__(
+        self, original_exact: tuple[_Point3, ...], layer_rows: np.ndarray, /
+    ) -> None:
+        self.original_exact = original_exact
+        self.stencils: list[Stencil] = [
+            ((row, Fraction(1)),) for row in range(len(original_exact))
+        ]
+        self.lookup: dict[Stencil, int] = {
+            stencil: row for row, stencil in enumerate(self.stencils)
+        }
+        self.target_rows: list[int] = [-1] * len(self.stencils)
+        for row, layer_row in enumerate(layer_rows.tolist()):
+            if layer_row >= 0:
+                self.target_rows[row] = layer_row
+
+    def add(self, stencil: Stencil, layer_row: int = -1) -> int:
+        normalized = tuple(
+            sorted((int(row), weight) for row, weight in stencil if weight)
+        )
+        if not normalized or sum((weight for _, weight in normalized), Fraction()) != 1:
+            raise ValueError("An execution vertex must have an affine source stencil.")
+        row = self.lookup.get(normalized)
+        if row is None:
+            row = len(self.stencils)
+            self.lookup[normalized] = row
+            self.stencils.append(normalized)
+            self.target_rows.append(layer_row)
+        elif layer_row >= 0:
+            if self.target_rows[row] not in (-1, layer_row):
+                raise ValueError("An execution stencil names different layer vertices.")
+            self.target_rows[row] = layer_row
+        return row
+
+    def add_partition_vertex(
+        self,
+        row: int,
+        partition: NestedLayerPartition,
+        source_by_layer: dict[int, int],
+        /,
+    ) -> int:
+        stencil = partition.stencils[row]
+        if not all(identifier in source_by_layer for identifier, _ in stencil):
+            raise ValueError("A refined cap vertex has no original PLC ancestry.")
+        converted = tuple(
+            sorted(
+                (source_by_layer[identifier], weight) for identifier, weight in stencil
+            )
+        )
+        return self.add(converted, row)
+
+    def exact(self, row: int, /) -> _Point3:
+        coordinates = tuple(
+            sum(
+                (
+                    weight * self.original_exact[index][axis]
+                    for index, weight in self.stencils[row]
+                ),
+                Fraction(),
+            )
+            for axis in range(3)
+        )
+        return coordinates[0], coordinates[1], coordinates[2]
+
+    def interpolate(self, x: int, y: int, t: Fraction, /) -> int:
+        return self.add(
+            tuple(
+                sorted(
+                    (vertex, weight) for vertex, weight in ((x, 1 - t), (y, t)) if weight
+                )
+            )
+        )
+
+
+def _exact_triangle_normal(
+    vertices: _Triangle, points: tuple[_Point3, ...], /
+) -> _Point3:
+    a, b, c = (points[index] for index in vertices)
+    u = tuple(b[i] - a[i] for i in range(3))
+    v = tuple(c[i] - a[i] for i in range(3))
+    return (
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    )
+
+
+def _extract_source_triangles(
+    complex_: PiecewiseLinearComplex, /
+) -> tuple[_Triangle, ...]:
     offsets = np.asarray(complex_.polygon_offsets, dtype=np.int64)
     flat = np.asarray(complex_.polygon_vertices, dtype=np.int64)
     polygon_rows = tuple(
@@ -64,14 +146,12 @@ def build_layer_core_execution(
         raise ValueError(
             "Conforming layer execution requires triangular source polygons."
         )
-    polygons = tuple((row[0], row[1], row[2]) for row in polygon_rows)
-    original_points = np.asarray(complex_.vertices, dtype=np.float64)
-    original_exact = tuple(
-        (Fraction(float(point[0])), Fraction(float(point[1])), Fraction(float(point[2])))
-        for point in original_points
-    )
-    layer_rows = np.asarray(source.vertex_layer_ids, dtype=np.int64)
-    layer_ids = np.asarray(source.layers.mesh.vertex_global_ids, dtype=np.int64)
+    return tuple((row[0], row[1], row[2]) for row in polygon_rows)
+
+
+def _source_by_layer_map(
+    layer_rows: np.ndarray, layer_ids: np.ndarray, /
+) -> dict[int, int]:
     source_by_layer: dict[int, int] = {}
     for row, layer_row in enumerate(layer_rows.tolist()):
         if layer_row >= 0:
@@ -79,45 +159,19 @@ def build_layer_core_execution(
             if identifier in source_by_layer:
                 raise ValueError("A layer vertex has ambiguous PLC ancestry.")
             source_by_layer[identifier] = row
-    stencils: list[Stencil] = [
-        ((row, Fraction(1)),) for row in range(len(original_points))
-    ]
-    lookup = {stencil: row for row, stencil in enumerate(stencils)}
-    target_rows = [-1] * len(stencils)
-    for row, layer_row in enumerate(layer_rows.tolist()):
-        if layer_row >= 0:
-            target_rows[row] = layer_row
+    return source_by_layer
 
-    def add(stencil: Stencil, layer_row: int = -1) -> int:
-        stencil = tuple(sorted((int(row), weight) for row, weight in stencil if weight))
-        if not stencil or sum((weight for _, weight in stencil), Fraction()) != 1:
-            raise ValueError("An execution vertex must have an affine source stencil.")
-        row = lookup.get(stencil)
-        if row is None:
-            row = len(stencils)
-            lookup[stencil] = row
-            stencils.append(stencil)
-            target_rows.append(layer_row)
-        elif layer_row >= 0:
-            if target_rows[row] not in (-1, layer_row):
-                raise ValueError("An execution stencil names different layer vertices.")
-            target_rows[row] = layer_row
-        return row
 
-    def add_partition_vertex(row: int) -> int:
-        stencil = partition.stencils[row]
-        if not all(identifier in source_by_layer for identifier, _ in stencil):
-            raise ValueError("A refined cap vertex has no original PLC ancestry.")
-        converted = tuple(
-            sorted(
-                (source_by_layer[identifier], weight) for identifier, weight in stencil
-            )
-        )
-        return add(converted, row)
-
-    cap_ids = tuple(
-        int(row) for row in np.asarray(source.cap_polygon_ids, dtype=np.int64)
-    )
+def _build_cap_children(
+    source: NativeLayerCoreSource,
+    partition: NestedLayerPartition,
+    polygons: tuple[_Triangle, ...],
+    cap_ids: tuple[int, ...],
+    layer_ids: np.ndarray,
+    source_by_layer: dict[int, int],
+    bank: _ExecutionStencilBank,
+    /,
+) -> dict[int, list[_Triangle]]:
     cap_by_vertices = {frozenset(polygons[row]): row for row in cap_ids}
     if len(cap_by_vertices) != len(cap_ids):
         raise ValueError("Source cap triangles must have distinct vertex sets.")
@@ -135,30 +189,7 @@ def build_layer_core_execution(
                     if polygon is not None:
                         parent_caps[(int(identifier), side)] = polygon
 
-    def exact(row: int) -> tuple[Fraction, Fraction, Fraction]:
-        coordinates = tuple(
-            sum(
-                (weight * original_exact[index][axis] for index, weight in stencils[row]),
-                Fraction(),
-            )
-            for axis in range(3)
-        )
-        return coordinates[0], coordinates[1], coordinates[2]
-
-    def normal(
-        vertices: tuple[int, int, int],
-        points: tuple[tuple[Fraction, Fraction, Fraction], ...],
-    ) -> tuple[Fraction, Fraction, Fraction]:
-        a, b, c = (points[index] for index in vertices)
-        u = tuple(b[i] - a[i] for i in range(3))
-        v = tuple(c[i] - a[i] for i in range(3))
-        return (
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        )
-
-    cap_children: dict[int, list[tuple[int, int, int]]] = {row: [] for row in cap_ids}
+    cap_children: dict[int, list[_Triangle]] = {row: [] for row in cap_ids}
     for parent, vertices in zip(
         partition.parent_cell_ids, partition.prism_vertices, strict=True
     ):
@@ -167,13 +198,21 @@ def build_layer_core_execution(
             if source_row is None:
                 continue
             child = (
-                add_partition_vertex(int(vertices[local[0]])),
-                add_partition_vertex(int(vertices[local[1]])),
-                add_partition_vertex(int(vertices[local[2]])),
+                bank.add_partition_vertex(
+                    int(vertices[local[0]]), partition, source_by_layer
+                ),
+                bank.add_partition_vertex(
+                    int(vertices[local[1]]), partition, source_by_layer
+                ),
+                bank.add_partition_vertex(
+                    int(vertices[local[2]]), partition, source_by_layer
+                ),
             )
-            source_normal = normal(polygons[source_row], original_exact)
-            child_points = tuple(exact(row) for row in child)
-            child_normal = normal((0, 1, 2), child_points)
+            source_normal = _exact_triangle_normal(
+                polygons[source_row], bank.original_exact
+            )
+            child_points = tuple(bank.exact(row) for row in child)
+            child_normal = _exact_triangle_normal((0, 1, 2), child_points)
             orientation = sum(
                 (a * b for a, b in zip(source_normal, child_normal, strict=True)),
                 Fraction(),
@@ -185,35 +224,37 @@ def build_layer_core_execution(
             cap_children[source_row].append(child)
     if any(not children for children in cap_children.values()):
         raise ValueError("A source cap triangle has no refined prism descendants.")
+    return cap_children
 
-    removable_edges: frozenset[tuple[int, int]] = frozenset()
-    if source.noncap_refinement == "conforming":
-        from ._layer_core_edge_policy import noncap_source_edge_classification
 
-        classification = (
-            noncap_source_edge_classification(source)
-            if source_authority is None
-            else noncap_source_edge_classification(source_authority, partition=partition)
-        )
-        removable_edges = frozenset() if classification is None else classification[0]
-
+def _build_periodic_seams(
+    source: NativeLayerCoreSource,
+    partition: NestedLayerPartition,
+    source_authority: NativeLayerCoreSource | None,
+    polygons: tuple[_Triangle, ...],
+    removable_edges: frozenset[_EdgeKey],
+    bank: _ExecutionStencilBank,
+    /,
+) -> tuple[tuple[PeriodicSeamPartition, ...], set[int], _StripTriangles]:
+    complex_ = source.complex
     seams = (
         ()
         if source.core_seam_polygon_pairs is None
         else partition_periodic_seams(source, partition)
     )
+    explicit_segments = {
+        frozenset((int(a), int(b)))
+        for a, b in np.asarray(complex_.segments, dtype=np.int64)
+    }
+    facet_regions = np.asarray(complex_.facet_regions)
     seam_polygons: set[int] = set()
-    seam_triangles: dict[int, list[tuple[tuple[int, int, int], tuple[int, ...]]]] = {}
+    seam_triangles: _StripTriangles = {}
     for seam in seams:
         for source_pair, triangles in zip(
             seam.source_polygons, (seam.first, seam.second), strict=True
         ):
             first, second = source_pair
             shared = set(polygons[first]) & set(polygons[second])
-            explicit_segments = {
-                frozenset((int(a), int(b)))
-                for a, b in np.asarray(complex_.segments, dtype=np.int64)
-            }
             if len(shared) != 2 or frozenset(shared) in explicit_segments:
                 raise ValueError(
                     "A periodic seam cannot remove an explicit source segment."
@@ -228,8 +269,8 @@ def build_layer_core_execution(
             if first in seam_polygons or second in seam_polygons:
                 raise ValueError("A source seam polygon belongs to multiple strips.")
             if not np.array_equal(
-                np.asarray(complex_.facet_regions)[int(complex_.polygon_facets[first])],
-                np.asarray(complex_.facet_regions)[int(complex_.polygon_facets[second])],
+                facet_regions[int(complex_.polygon_facets[first])],
+                facet_regions[int(complex_.polygon_facets[second])],
             ):
                 raise ValueError(
                     "A retriangulated seam quad has incompatible material sides."
@@ -237,29 +278,30 @@ def build_layer_core_execution(
             seam_polygons.update(source_pair)
             seam_triangles[first] = [
                 (
-                    (add(triangle[0]), add(triangle[1]), add(triangle[2])),
+                    (bank.add(triangle[0]), bank.add(triangle[1]), bank.add(triangle[2])),
                     tuple(source_pair),
                 )
                 for triangle in triangles
             ]
+    return seams, seam_polygons, seam_triangles
 
-    # Retriangulate coplanar side quads across their synthetic diagonals.
-    cap_edges = {
-        tuple(sorted((polygon[i], polygon[(i + 1) % 3])))
-        for row in cap_ids
-        for polygon in (polygons[row],)
-        for i in range(3)
-    }
-    polygon_edges = tuple(
-        {tuple(sorted((polygon[i], polygon[(i + 1) % 3]))) for i in range(3)}
-        for polygon in polygons
-    )
-    explicit_edges = {
-        tuple(sorted((int(a), int(b))))
-        for a, b in np.asarray(complex_.segments, dtype=np.int64)
-    }
+
+def _build_coplanar_side_strips(
+    source_authority: NativeLayerCoreSource | None,
+    complex_: PiecewiseLinearComplex,
+    polygons: tuple[_Triangle, ...],
+    polygon_edges: tuple[set[_EdgeKey], ...],
+    cap_edges: set[_EdgeKey],
+    explicit_edges: set[_EdgeKey],
+    removable_edges: frozenset[_EdgeKey],
+    cap_children: dict[int, list[_Triangle]],
+    seam_polygons: set[int],
+    bank: _ExecutionStencilBank,
+    /,
+) -> tuple[set[int], _StripTriangles]:
+    """Retriangulate coplanar side quads across their synthetic diagonals."""
     strip_rows: set[int] = set()
-    strips: dict[int, list[tuple[tuple[int, int, int], tuple[int, ...]]]] = {}
+    strips: _StripTriangles = {}
     for row, polygon in enumerate(polygons):
         if row in cap_children or row in seam_polygons or row in strip_rows:
             continue
@@ -267,7 +309,7 @@ def build_layer_core_execution(
             a, b = edge
             divisions = sorted(
                 weight
-                for stencil in stencils
+                for stencil in bank.stencils
                 if len(stencil) == 2
                 for (first, _), (second, weight) in (stencil,)
                 if (first, second) == edge and 0 < weight < 1
@@ -313,9 +355,10 @@ def build_layer_core_execution(
                 upper_a, upper_b = a_next[0], b_next[0]
                 if tuple(sorted((upper_a, upper_b))) not in boundary:
                     continue
-                n = normal((a, b, upper_a), original_exact)
+                n = _exact_triangle_normal((a, b, upper_a), bank.original_exact)
                 delta = tuple(
-                    original_exact[upper_b][i] - original_exact[a][i] for i in range(3)
+                    bank.original_exact[upper_b][i] - bank.original_exact[a][i]
+                    for i in range(3)
                 )
                 if sum((n[i] * delta[i] for i in range(3)), Fraction()):
                     continue
@@ -324,35 +367,39 @@ def build_layer_core_execution(
                 ):
                     a, b, upper_a, upper_b = b, a, upper_b, upper_a
                     divisions = sorted(1 - t for t in divisions)
-
-                def interpolate(x: int, y: int, t: Fraction) -> int:
-                    return add(
-                        tuple(
-                            sorted(
-                                (vertex, weight)
-                                for vertex, weight in ((x, 1 - t), (y, t))
-                                if weight
-                            )
-                        )
-                    )
-
                 fractions = [Fraction(), *divisions, Fraction(1)]
-                triangles = []
+                triangles: list[_Triangle] = []
                 for left, right in zip(fractions[:-1], fractions[1:], strict=True):
-                    low_a, low_b = interpolate(a, b, left), interpolate(a, b, right)
-                    high_a, high_b = (
-                        interpolate(upper_a, upper_b, left),
-                        interpolate(upper_a, upper_b, right),
-                    )
+                    low_a = bank.interpolate(a, b, left)
+                    low_b = bank.interpolate(a, b, right)
+                    high_a = bank.interpolate(upper_a, upper_b, left)
+                    high_b = bank.interpolate(upper_a, upper_b, right)
                     triangles.extend(((low_a, low_b, high_b), (low_a, high_b, high_a)))
                 strips[row] = [(triangle, (row, other)) for triangle in triangles]
                 strip_rows.update((row, other))
                 break
             if row in strip_rows:
                 break
-    # Recover cap-to-opposite vertex incidence from the proved lateral quads.
-    # The top grid is only installed when it has exactly the same triangular
-    # source partition; no coordinate proximity or inferred source ID is used.
+    return strip_rows, strips
+
+
+def _build_opposite_top_children(
+    polygons: tuple[_Triangle, ...],
+    polygon_edges: tuple[set[_EdgeKey], ...],
+    cap_edges: set[_EdgeKey],
+    cap_children: dict[int, list[_Triangle]],
+    seam_polygons: set[int],
+    strip_rows: set[int],
+    strips: _StripTriangles,
+    seams: tuple[PeriodicSeamPartition, ...],
+    bank: _ExecutionStencilBank,
+    /,
+) -> dict[int, list[_Triangle]]:
+    """Recover cap-to-opposite vertex incidence from the proved lateral quads.
+
+    The top grid is only installed when it has exactly the same triangular
+    source partition; no coordinate proximity or inferred source ID is used.
+    """
     opposite: dict[int, int] = {}
     quad_pairs = [
         ancestry for triangles in strips.values() for _, ancestry in triangles[:1]
@@ -377,11 +424,13 @@ def build_layer_core_execution(
             previous = opposite.setdefault(vertex, neighbors[0])
             if previous != neighbors[0]:
                 raise ValueError("Lateral quads disagree on a cap vertex's opposite.")
+
     top_by_vertices: dict[frozenset[int], list[int]] = {}
     for row, polygon in enumerate(polygons):
         if row not in cap_children and row not in seam_polygons and row not in strip_rows:
             top_by_vertices.setdefault(frozenset(polygon), []).append(row)
-    top_children: dict[int, list[tuple[int, int, int]]] = {}
+
+    top_children: dict[int, list[_Triangle]] = {}
     for cap, children in cap_children.items():
         if not all(vertex in opposite for vertex in polygons[cap]):
             continue
@@ -392,37 +441,37 @@ def build_layer_core_execution(
         top = matches[0]
         if top in top_children:
             raise ValueError("Two cap triangles have the same opposite source triangle.")
-        top_normal = normal(polygons[top], original_exact)
-        target = []
+        top_normal = _exact_triangle_normal(polygons[top], bank.original_exact)
+        target: list[_Triangle] = []
         for child in children:
             mapped = (
-                add(
+                bank.add(
                     tuple(
                         sorted(
                             (opposite[vertex], weight)
-                            for vertex, weight in stencils[child[0]]
+                            for vertex, weight in bank.stencils[child[0]]
                         )
                     )
                 ),
-                add(
+                bank.add(
                     tuple(
                         sorted(
                             (opposite[vertex], weight)
-                            for vertex, weight in stencils[child[1]]
+                            for vertex, weight in bank.stencils[child[1]]
                         )
                     )
                 ),
-                add(
+                bank.add(
                     tuple(
                         sorted(
                             (opposite[vertex], weight)
-                            for vertex, weight in stencils[child[2]]
+                            for vertex, weight in bank.stencils[child[2]]
                         )
                     )
                 ),
             )
-            mapped_points = tuple(exact(row) for row in mapped)
-            mapped_normal = normal((0, 1, 2), mapped_points)
+            mapped_points = tuple(bank.exact(row) for row in mapped)
+            mapped_normal = _exact_triangle_normal((0, 1, 2), mapped_points)
             orientation = sum(
                 (a * b for a, b in zip(top_normal, mapped_normal, strict=True)),
                 Fraction(),
@@ -433,44 +482,292 @@ def build_layer_core_execution(
                 mapped if orientation > 0 else (mapped[0], mapped[2], mapped[1])
             )
         top_children[top] = target
+    return top_children
 
-    # Split all remaining source edges at every introduced point.  This also
-    # conforms the opposite seam edge to its neighboring, unprotected face.
-    edge_points: dict[tuple[int, int], list[tuple[Fraction, int]]] = {}
+
+def _collect_edge_points(
+    stencils: list[Stencil], /
+) -> dict[_EdgeKey, list[tuple[Fraction, int]]]:
+    edge_points: dict[_EdgeKey, list[tuple[Fraction, int]]] = {}
     for row, stencil in enumerate(stencils):
         if len(stencil) == 2 and all(weight > 0 for _, weight in stencil):
             (a, _), (b, t) = stencil
             edge_points.setdefault((a, b), []).append((t, row))
     for points in edge_points.values():
         points.sort()
+    return edge_points
 
-    def split_triangle(triangle: tuple[int, int, int]) -> list[tuple[int, int, int]]:
-        pieces = [triangle]
-        for i in range(3):
-            a, b = triangle[i], triangle[(i + 1) % 3]
-            key = (min(a, b), max(a, b))
-            points = edge_points.get(key, [])
-            ordered = points if a < b else list(reversed(points))
-            previous = a
-            for _, vertex in ordered:
-                for index, face in enumerate(pieces):
-                    for j in range(3):
-                        if face[j] == previous and face[(j + 1) % 3] == b:
-                            other = face[(j + 2) % 3]
-                            pieces[index : index + 1] = [
-                                (previous, vertex, other),
-                                (vertex, b, other),
-                            ]
-                            break
-                    else:
-                        continue
-                    break
+
+def _split_triangle(
+    triangle: _Triangle, edge_points: dict[_EdgeKey, list[tuple[Fraction, int]]], /
+) -> list[_Triangle]:
+    pieces = [triangle]
+    for i in range(3):
+        a, b = triangle[i], triangle[(i + 1) % 3]
+        key = (min(a, b), max(a, b))
+        points = edge_points.get(key, [])
+        ordered = points if a < b else list(reversed(points))
+        previous = a
+        for _, vertex in ordered:
+            for index, face in enumerate(pieces):
+                for j in range(3):
+                    if face[j] == previous and face[(j + 1) % 3] == b:
+                        other = face[(j + 2) % 3]
+                        pieces[index : index + 1] = [
+                            (previous, vertex, other),
+                            (vertex, b, other),
+                        ]
+                        break
                 else:
-                    raise ValueError("Cannot conform an execution PLC edge.")
-                previous = vertex
-        return pieces
+                    continue
+                break
+            else:
+                raise ValueError("Cannot conform an execution PLC edge.")
+            previous = vertex
+    return pieces
 
-    output: list[tuple[int, int, int]] = []
+
+def _merge_conforming_coplanar_components(
+    source: NativeLayerCoreSource,
+    source_authority: NativeLayerCoreSource | None,
+    output: list[_Triangle],
+    sources: list[tuple[int, ...]],
+    protected: list[bool],
+    source_facets: np.ndarray,
+    removable_edges: frozenset[_EdgeKey],
+    bank: _ExecutionStencilBank,
+    /,
+) -> list[int]:
+    """Merge non-protected execution triangles across proved removable coplanar edges.
+
+    Only remove synthetic triangulation locks when both incident execution
+    triangles have the same exact oriented plane, material sides, and
+    authoritative source face occurrence. Explicit PLC segments remain
+    constraints even when both sides belong to that face.
+    """
+    components = list(range(len(output)))
+    if source.noncap_refinement != "conforming":
+        return components
+    complex_ = source.complex
+
+    def find(row: int) -> int:
+        while components[row] != row:
+            components[row] = components[components[row]]
+            row = components[row]
+        return row
+
+    def signature(row: int) -> tuple[object, ...] | None:
+        if protected[row]:
+            return None
+        facets = tuple(int(source_facets[index]) for index in sources[row])
+        identities = {
+            (
+                source.core_facet_source_ids[facet],
+                source.core_facet_source_occurrence_paths[facet],
+            )
+            for facet in facets
+        }
+        if len(identities) != 1:
+            return None
+        identity = next(iter(identities))
+        if identity[0] is None or identity[1] is None:
+            return None
+        sides = tuple(int(value) for value in complex_.facet_regions[facets[0]])
+        if any(
+            tuple(int(value) for value in complex_.facet_regions[facet]) != sides
+            for facet in facets
+        ):
+            return None
+        points = tuple(bank.exact(vertex) for vertex in output[row])
+        n = _exact_triangle_normal((0, 1, 2), points)
+        pivot = next((abs(value) for value in n if value), None)
+        if pivot is None:
+            raise ValueError("An execution triangle is degenerate.")
+        plane = tuple(value / pivot for value in n)
+        offset = sum((plane[axis] * points[0][axis] for axis in range(3)), Fraction())
+        plane_metadata = tuple(
+            None
+            if values is None
+            else tuple(np.asarray(values[facet]).tobytes() for facet in facets)
+            for values in (complex_.facet_planes, complex_.facet_plane_tolerances)
+        )
+        if any(values is not None and len(set(values)) != 1 for values in plane_metadata):
+            return None
+        # For mapped sources the classifier proves the common actual root
+        # face across each removable edge; original per-facet identities
+        # remain in the source-polygon overlap relation.
+        return (
+            (None if source_authority is not None else identity),
+            sides,
+            plane,
+            offset,
+            tuple(None if values is None else values[0] for values in plane_metadata),
+        )
+
+    signatures = tuple(signature(row) for row in range(len(output)))
+    edge_rows: dict[_EdgeKey, list[int]] = {}
+    for row, triangle in enumerate(output):
+        for index in range(3):
+            edge = (
+                min(triangle[index], triangle[(index + 1) % 3]),
+                max(triangle[index], triangle[(index + 1) % 3]),
+            )
+            edge_rows.setdefault(edge, []).append(row)
+    for edge, rows in edge_rows.items():
+        if len(rows) != 2:
+            continue
+        roots = {
+            root for vertex in edge for root, weight in bank.stencils[vertex] if weight
+        }
+        if len(roots) != 2 or tuple(sorted(roots)) not in removable_edges:
+            continue
+        first, second = rows
+        if signatures[first] is None or signatures[first] != signatures[second]:
+            continue
+        left, right = find(first), find(second)
+        if left != right:
+            components[max(left, right)] = min(left, right)
+    return [find(row) for row in range(len(output))]
+
+
+def _build_execution_segments(
+    source: NativeLayerCoreSource,
+    complex_: PiecewiseLinearComplex,
+    edge_points: dict[_EdgeKey, list[tuple[Fraction, int]]],
+    removable_edges: frozenset[_EdgeKey],
+    explicit_edges: set[_EdgeKey],
+    cap_edges: set[_EdgeKey],
+    execution_path: tuple[str, ...],
+    /,
+) -> tuple[list[_EdgeKey], list[str], list[tuple[str, ...]]]:
+    segments: list[_EdgeKey] = []
+    segment_ids: list[str] = []
+    segment_paths: list[tuple[str, ...]] = []
+    for index, (a_, b_) in enumerate(
+        np.asarray(complex_.segments, dtype=np.int64).tolist()
+    ):
+        a, b = int(a_), int(b_)
+        points_on_edge = edge_points.get((min(a, b), max(a, b)), [])
+        ordered = points_on_edge if a < b else list(reversed(points_on_edge))
+        chain = [a] + [row for _, row in ordered] + [b]
+        for part, (start, end) in enumerate(zip(chain[:-1], chain[1:], strict=True)):
+            segments.append((start, end))
+            segment_ids.append(f"execution-{source.binding_id}-segment-{index}-{part}")
+            segment_paths.append(execution_path)
+    if source.noncap_refinement == "conforming":
+        # The classifier's complement is deliberately conservative: every
+        # unproved edge stays a hard native segment, even if the execution
+        # facet plane/material test alone would call it coplanar.
+        for index, edge in enumerate(complex_.plc_edge_vertices):
+            a, b = int(edge[0]), int(edge[1])
+            key = (min(a, b), max(a, b))
+            if key in removable_edges or key in explicit_edges or key in cap_edges:
+                continue
+            points_on_edge = edge_points.get(key, [])
+            ordered = points_on_edge if a < b else list(reversed(points_on_edge))
+            chain = [a] + [row for _, row in ordered] + [b]
+            for part, (start, end) in enumerate(zip(chain[:-1], chain[1:], strict=True)):
+                segments.append((start, end))
+                # Carrier labels share the execution facet occurrence; original
+                # source identity and exact intervals are replayed from PLC roots.
+                segment_ids.append(
+                    f"execution-{source.binding_id}-source-edge-{index}-{part}"
+                )
+                segment_paths.append(execution_path)
+    return segments, segment_ids, segment_paths
+
+
+def build_layer_core_execution(
+    source: NativeLayerCoreSource,
+    partition: NestedLayerPartition,
+    /,
+    *,
+    source_authority: NativeLayerCoreSource | None = None,
+) -> LayerCoreExecution:
+    """Restrict cap triangles to actual child prisms and conform adjoining faces.
+
+    All stencils refer to original PLC vertex rows.  Original vertices and
+    source incidence remain available even where a coplanar periodic quad is
+    retriangulated across its former diagonal.
+    """
+    if source_authority is not None and source_authority.reference_source is not source:
+        raise ValueError("Mapped execution must retain its original reference source.")
+    complex_ = source.complex
+    polygons = _extract_source_triangles(complex_)
+    original_points = np.asarray(complex_.vertices, dtype=np.float64)
+    original_exact = tuple(
+        (Fraction(float(point[0])), Fraction(float(point[1])), Fraction(float(point[2])))
+        for point in original_points
+    )
+    layer_rows = np.asarray(source.vertex_layer_ids, dtype=np.int64)
+    layer_ids = np.asarray(source.layers.mesh.vertex_global_ids, dtype=np.int64)
+    source_by_layer = _source_by_layer_map(layer_rows, layer_ids)
+    bank = _ExecutionStencilBank(original_exact, layer_rows)
+
+    cap_ids = tuple(
+        int(row) for row in np.asarray(source.cap_polygon_ids, dtype=np.int64)
+    )
+    cap_children = _build_cap_children(
+        source, partition, polygons, cap_ids, layer_ids, source_by_layer, bank
+    )
+
+    removable_edges: frozenset[_EdgeKey] = frozenset()
+    if source.noncap_refinement == "conforming":
+        from ._layer_core_edge_policy import noncap_source_edge_classification
+
+        classification = (
+            noncap_source_edge_classification(source)
+            if source_authority is None
+            else noncap_source_edge_classification(source_authority, partition=partition)
+        )
+        removable_edges = frozenset() if classification is None else classification[0]
+
+    seams, seam_polygons, seam_triangles = _build_periodic_seams(
+        source, partition, source_authority, polygons, removable_edges, bank
+    )
+    cap_edges = {
+        (min(polygon[i], polygon[(i + 1) % 3]), max(polygon[i], polygon[(i + 1) % 3]))
+        for row in cap_ids
+        for polygon in (polygons[row],)
+        for i in range(3)
+    }
+    polygon_edges = tuple(
+        {
+            (min(polygon[i], polygon[(i + 1) % 3]), max(polygon[i], polygon[(i + 1) % 3]))
+            for i in range(3)
+        }
+        for polygon in polygons
+    )
+    explicit_edges = {
+        (min(int(a), int(b)), max(int(a), int(b)))
+        for a, b in np.asarray(complex_.segments, dtype=np.int64)
+    }
+    strip_rows, strips = _build_coplanar_side_strips(
+        source_authority,
+        complex_,
+        polygons,
+        polygon_edges,
+        cap_edges,
+        explicit_edges,
+        removable_edges,
+        cap_children,
+        seam_polygons,
+        bank,
+    )
+    top_children = _build_opposite_top_children(
+        polygons,
+        polygon_edges,
+        cap_edges,
+        cap_children,
+        seam_polygons,
+        strip_rows,
+        strips,
+        seams,
+        bank,
+    )
+    edge_points = _collect_edge_points(bank.stencils)
+
+    output: list[_Triangle] = []
     sources: list[tuple[int, ...]] = []
     owners: list[int] = []
     protected: list[bool] = []
@@ -490,7 +787,9 @@ def build_layer_core_execution(
             triangles = [(triangle, (row,)) for triangle in top_children[row]]
             is_protected = False
         else:
-            triangles = [(triangle, (row,)) for triangle in split_triangle(polygon)]
+            triangles = [
+                (triangle, (row,)) for triangle in _split_triangle(polygon, edge_points)
+            ]
             is_protected = False
         for triangle, ancestry in triangles:
             if row in cap_children:
@@ -500,101 +799,23 @@ def build_layer_core_execution(
             owners.append(int(source_facets[row]))
             protected.append(is_protected)
 
-    # Only remove synthetic triangulation locks when both incident execution
-    # triangles have the same exact oriented plane, material sides, and
-    # authoritative source face occurrence. Explicit PLC segments remain
-    # constraints even when both sides belong to that face.
-    components = list(range(len(output)))
-    if source.noncap_refinement == "conforming":
-
-        def find(row: int) -> int:
-            while components[row] != row:
-                components[row] = components[components[row]]
-                row = components[row]
-            return row
-
-        def signature(row: int) -> tuple | None:
-            if protected[row]:
-                return None
-            facets = tuple(int(source_facets[index]) for index in sources[row])
-            identities = {
-                (
-                    source.core_facet_source_ids[facet],
-                    source.core_facet_source_occurrence_paths[facet],
-                )
-                for facet in facets
-            }
-            if len(identities) != 1:
-                return None
-            identity = next(iter(identities))
-            if identity[0] is None or identity[1] is None:
-                return None
-            sides = tuple(int(value) for value in complex_.facet_regions[facets[0]])
-            if any(
-                tuple(int(value) for value in complex_.facet_regions[facet]) != sides
-                for facet in facets
-            ):
-                return None
-            points = tuple(exact(vertex) for vertex in output[row])
-            n = normal((0, 1, 2), points)
-            pivot = next((abs(value) for value in n if value), None)
-            if pivot is None:
-                raise ValueError("An execution triangle is degenerate.")
-            plane = tuple(value / pivot for value in n)
-            offset = sum((plane[axis] * points[0][axis] for axis in range(3)), Fraction())
-            plane_metadata = tuple(
-                None
-                if values is None
-                else tuple(np.asarray(values[facet]).tobytes() for facet in facets)
-                for values in (complex_.facet_planes, complex_.facet_plane_tolerances)
-            )
-            if any(
-                values is not None and len(set(values)) != 1 for values in plane_metadata
-            ):
-                return None
-            # For mapped sources the classifier proves the common actual root
-            # face across each removable edge; original per-facet identities
-            # remain in the source-polygon overlap relation.
-            return (
-                (None if source_authority is not None else identity),
-                sides,
-                plane,
-                offset,
-                tuple(None if values is None else values[0] for values in plane_metadata),
-            )
-
-        signatures = tuple(signature(row) for row in range(len(output)))
-        edge_rows: dict[tuple[int, int], list[int]] = {}
-        for row, triangle in enumerate(output):
-            for index in range(3):
-                edge = (
-                    min(triangle[index], triangle[(index + 1) % 3]),
-                    max(triangle[index], triangle[(index + 1) % 3]),
-                )
-                edge_rows.setdefault(edge, []).append(row)
-        for edge, rows in edge_rows.items():
-            if len(rows) != 2:
-                continue
-            roots = {
-                root for vertex in edge for root, weight in stencils[vertex] if weight
-            }
-            if len(roots) != 2 or tuple(sorted(roots)) not in removable_edges:
-                continue
-            first, second = rows
-            if signatures[first] is None or signatures[first] != signatures[second]:
-                continue
-            left, right = find(first), find(second)
-            if left != right:
-                components[max(left, right)] = min(left, right)
-        components = [find(row) for row in range(len(output))]
+    components = _merge_conforming_coplanar_components(
+        source,
+        source_authority,
+        output,
+        sources,
+        protected,
+        source_facets,
+        removable_edges,
+        bank,
+    )
 
     # Facet groups must not mix protected and refinable triangles.
     groups: dict[tuple[int, bool, int], int] = {}
-    polygon_facets = []
+    polygon_facets: list[int] = []
     for output_row, (facet, guard, ancestry) in enumerate(
         zip(owners, protected, sources, strict=True)
     ):
-        # Protected triangles are individual facets; strip facets can merge.
         discriminator = (
             output_row + 1 if guard else (-min(ancestry) - 1 if len(ancestry) > 1 else 0)
         )
@@ -615,54 +836,34 @@ def build_layer_core_execution(
     candidates: list[set[int]] = [set() for _ in ordered_groups]
     for facet, ancestry in zip(polygon_facets, sources, strict=True):
         candidates[facet].update(ancestry)
+
     points = np.asarray(
-        [[float(value) for value in exact(row)] for row in range(len(stencils))],
+        [
+            [float(value) for value in bank.exact(row)]
+            for row in range(len(bank.stencils))
+        ],
         dtype=np.float64,
     )
     points[: len(original_points)] = original_points
-    for row, target in enumerate(target_rows):
+    for row, target in enumerate(bank.target_rows):
         if target >= 0:
             points[row] = partition.coordinates[target]
     vertex_ids = complex_.vertex_ids + tuple(
-        f"execution-vertex-{row}" for row in range(len(original_points), len(stencils))
+        f"execution-vertex-{row}"
+        for row in range(len(original_points), len(bank.stencils))
     )
     vertex_paths = complex_.vertex_occurrence_paths + tuple(
-        ("execution", str(row)) for row in range(len(original_points), len(stencils))
+        ("execution", str(row)) for row in range(len(original_points), len(bank.stencils))
     )
-    segments: list[tuple[int, int]] = []
-    segment_ids: list[str] = []
-    segment_paths: list[tuple[str, ...]] = []
-    for index, (a_, b_) in enumerate(
-        np.asarray(complex_.segments, dtype=np.int64).tolist()
-    ):
-        a, b = int(a_), int(b_)
-        points_on_edge = edge_points.get(tuple(sorted((a, b))), [])
-        ordered = points_on_edge if a < b else list(reversed(points_on_edge))
-        chain = [a] + [row for _, row in ordered] + [b]
-        for part, (start, end) in enumerate(zip(chain[:-1], chain[1:], strict=True)):
-            segments.append((start, end))
-            segment_ids.append(f"execution-{source.binding_id}-segment-{index}-{part}")
-            segment_paths.append(execution_path)
-    if source.noncap_refinement == "conforming":
-        # The classifier's complement is deliberately conservative: every
-        # unproved edge stays a hard native segment, even if the execution
-        # facet plane/material test alone would call it coplanar.
-        for index, edge in enumerate(complex_.plc_edge_vertices):
-            a, b = (int(value) for value in edge)
-            key = tuple(sorted((a, b)))
-            if key in removable_edges or key in explicit_edges or key in cap_edges:
-                continue
-            points_on_edge = edge_points.get(key, [])
-            ordered = points_on_edge if a < b else list(reversed(points_on_edge))
-            chain = [a] + [row for _, row in ordered] + [b]
-            for part, (start, end) in enumerate(zip(chain[:-1], chain[1:], strict=True)):
-                segments.append((start, end))
-                # Carrier labels share the execution facet occurrence; original
-                # source identity and exact intervals are replayed from PLC roots.
-                segment_ids.append(
-                    f"execution-{source.binding_id}-source-edge-{index}-{part}"
-                )
-                segment_paths.append(execution_path)
+    segments, segment_ids, segment_paths = _build_execution_segments(
+        source,
+        complex_,
+        edge_points,
+        removable_edges,
+        explicit_edges,
+        cap_edges,
+        execution_path,
+    )
     facet_indices = np.asarray([facet for facet, _, _ in ordered_groups], dtype=np.int64)
     execution = PiecewiseLinearComplex(
         points,
@@ -688,9 +889,9 @@ def build_layer_core_execution(
     )
     return LayerCoreExecution(
         execution,
-        np.asarray(target_rows, dtype=np.int64),
+        np.asarray(bank.target_rows, dtype=np.int64),
         np.asarray(output_caps, dtype=np.int64),
-        tuple(stencils),
+        tuple(bank.stencils),
         tuple(tuple(sorted(rows)) for rows in candidates),
         seams,
         np.asarray([guard for _, guard, _ in ordered_groups], dtype=np.bool_),

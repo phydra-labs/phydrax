@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from math import prod
-from typing import Any, assert_never, final
+from typing import Any, assert_never, final, NamedTuple
 
 import equinox as eqx
 import jax
@@ -1547,28 +1547,40 @@ def _owner_local_all_gather_rows(
     )
 
 
-def _owner_local_field_exchange_state(
+class _OwnerLocalFieldMetadata(NamedTuple):
+    local_ids: dict[str, np.ndarray]
+    local_owners: dict[str, np.ndarray]
+    local_components: dict[str, int]
+    shape_by_part: dict[str, tuple[int, ...]]
+    components_by_part: dict[str, int]
+    owner_by_coefficient: dict[tuple[str, int], int]
+    reconstruction_ids: tuple[tuple[str, int, str], ...]
+    value_shape: tuple[int, ...]
+    value_components: int
+
+
+def _resolve_owner_local_exchange_donors(
     transfer: PreparedOversetFieldTransfer,
-    coefficient_ids: Mapping[str, ConvertibleToArray],
     execution_group: ExecutionGroup,
     owner_local_geometry: Mapping[str, OwnerLocalCellGeometry],
+    axis: str,
     /,
-    *,
-    axis_name: str,
-) -> tuple[Any, ...]:
-    from ._overset import (
-        _to_target,
-        OversetConnectivityError,
-        OversetDonorPacket,
-    )
+) -> tuple[
+    OversetConnectivity,
+    tuple[tuple[str, int], ...],
+    tuple[int, ...],
+    dict[int, tuple[Any, ...]],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[str, ...],
+]:
+    from ._overset import OversetConnectivityError
 
     connectivity = transfer.connectivity
     devices = execution_group.devices
     group_ranks = execution_group.spec.process_indices
-    process_rank = jax.process_index()
-    partition_index = group_ranks.index(process_rank)
-    part_count = len(group_ranks)
-    axis = str(axis_name).strip()
     request_id = canonical_fingerprint(
         {
             "kind": "owner-local-overset-exchange-request",
@@ -1597,7 +1609,7 @@ def _owner_local_field_exchange_state(
             queries,
             query_owners,
             _candidate_owners,
-            points_by_query,
+            _points_by_query,
             local_best,
             found,
             winner_parts,
@@ -1621,8 +1633,6 @@ def _owner_local_field_exchange_state(
             resolved,
         )
     global_names = resolved.assembly.global_part_names
-    part_order = {name: index for index, name in enumerate(global_names)}
-    spec_by_name = {spec.part_name: spec for spec in resolved.specs}
     selected_donors = tuple(
         sorted(
             {
@@ -1633,47 +1643,86 @@ def _owner_local_field_exchange_state(
             }
         )
     )
-    if not selected_donors:
-        halo = DistributedHaloPlan(
-            np.zeros((1,), dtype=np.int32),
-            np.empty((0, 2), dtype=np.int32),
-            part_count,
-        )
-        route_indices = np.zeros((part_count, 1, 1), dtype=np.int32)
-        route_weights = np.zeros((part_count, 1, 1), dtype=np.float64)
-        route_valid = np.zeros((part_count, 1, 1), dtype=np.bool_)
-        output_local_indices = np.zeros((part_count, 1), dtype=np.int32)
-        output_valid = np.zeros((part_count, 1), dtype=np.bool_)
-        return (
-            resolved,
-            halo,
-            jnp.asarray(route_indices),
-            jnp.asarray(route_weights),
-            jnp.asarray(route_valid),
-            jnp.asarray(output_local_indices),
-            jnp.asarray(output_valid),
-            devices,
-            axis,
-            partition_index,
-            (),
-            (),
-            (),
-            (),
-            halo.local_capacity,
-            1,
-            transfer.transfer_id,
-            canonical_fingerprint(
-                {
-                    "kind": "owner-local-overset-exchange",
-                    "connectivity": resolved.connectivity_id,
-                    "transfer": transfer.transfer_id,
-                    "empty": True,
-                }
-            ),
-            (),
-        )
+    return (
+        resolved,
+        queries,
+        query_owners,
+        local_best,
+        np.asarray(found, dtype=np.bool_),
+        np.asarray(winner_parts, dtype=np.int32),
+        np.asarray(winner_cells, dtype=np.int64),
+        np.asarray(winner_ranks, dtype=np.int32),
+        selected_donors,
+    )
 
-    local_reconstructions = dict(transfer.local_reconstructions)
+
+def _empty_owner_local_field_exchange_state(
+    resolved: OversetConnectivity,
+    transfer: PreparedOversetFieldTransfer,
+    devices: tuple[Any, ...],
+    axis: str,
+    partition_index: int,
+    part_count: int,
+    /,
+) -> tuple[Any, ...]:
+    halo = DistributedHaloPlan(
+        np.zeros((1,), dtype=np.int32),
+        np.empty((0, 2), dtype=np.int32),
+        part_count,
+    )
+    route_indices = np.zeros((part_count, 1, 1), dtype=np.int32)
+    route_weights = np.zeros((part_count, 1, 1), dtype=np.float64)
+    route_valid = np.zeros((part_count, 1, 1), dtype=np.bool_)
+    output_local_indices = np.zeros((part_count, 1), dtype=np.int32)
+    output_valid = np.zeros((part_count, 1), dtype=np.bool_)
+    return (
+        resolved,
+        halo,
+        jnp.asarray(route_indices),
+        jnp.asarray(route_weights),
+        jnp.asarray(route_valid),
+        jnp.asarray(output_local_indices),
+        jnp.asarray(output_valid),
+        devices,
+        axis,
+        partition_index,
+        (),
+        (),
+        (),
+        (),
+        halo.local_capacity,
+        1,
+        transfer.transfer_id,
+        canonical_fingerprint(
+            {
+                "kind": "owner-local-overset-exchange",
+                "connectivity": resolved.connectivity_id,
+                "transfer": transfer.transfer_id,
+                "empty": True,
+            }
+        ),
+        (),
+    )
+
+
+def _validate_local_coefficient_bindings(
+    resolved: OversetConnectivity,
+    local_reconstructions: Mapping[str, Any],
+    coefficient_ids: Mapping[str, ConvertibleToArray],
+    owner_local_geometry: Mapping[str, OwnerLocalCellGeometry],
+    selected_donors: tuple[str, ...],
+    devices: tuple[Any, ...],
+    axis: str,
+    /,
+) -> tuple[
+    dict[str, np.ndarray],
+    dict[str, np.ndarray],
+    dict[str, tuple[int, ...]],
+    dict[str, int],
+    dict[str, int],
+]:
+    from ._overset import OversetConnectivityError
+
     local_error: Exception | None = None
     local_ids: dict[str, np.ndarray] = {}
     local_owners: dict[str, np.ndarray] = {}
@@ -1765,7 +1814,29 @@ def _owner_local_field_exchange_state(
         raise OversetConnectivityError(
             "Owner-local coefficient metadata failed collectively.", resolved
         )
+    return local_ids, local_owners, local_shapes, local_components, local_kinds
 
+
+def _gather_owner_local_field_tables(
+    local_reconstructions: Mapping[str, Any],
+    local_ids: Mapping[str, np.ndarray],
+    local_owners: Mapping[str, np.ndarray],
+    local_shapes: Mapping[str, tuple[int, ...]],
+    local_components: Mapping[str, int],
+    local_kinds: Mapping[str, int],
+    selected_donors: tuple[str, ...],
+    part_order: Mapping[str, int],
+    global_names: tuple[str, ...],
+    devices: tuple[Any, ...],
+    axis: str,
+    partition_index: int,
+    /,
+) -> tuple[
+    int,
+    tuple[np.ndarray, ...],
+    tuple[np.ndarray, ...],
+    tuple[tuple[str, int, str], ...],
+]:
     local_max_value_rank = max((len(shape) for shape in local_shapes.values()), default=0)
     rank_rows = _owner_local_all_gather_rows(
         np.asarray((local_max_value_rank,), dtype=np.int64),
@@ -1836,6 +1907,21 @@ def _owner_local_field_exchange_state(
             for row in rows
         )
     )
+    return max_value_rank, shape_rows, coefficient_rows, reconstruction_ids
+
+
+def _validate_gathered_field_shapes(
+    resolved: OversetConnectivity,
+    shape_rows: tuple[np.ndarray, ...],
+    max_value_rank: int,
+    selected_donors: tuple[str, ...],
+    global_names: tuple[str, ...],
+    /,
+) -> tuple[
+    dict[str, tuple[int, ...]], dict[str, int], dict[str, int], tuple[int, ...], int
+]:
+    from ._overset import OversetConnectivityError
+
     shape_by_part: dict[str, tuple[int, ...]] = {}
     components_by_part: dict[str, int] = {}
     kinds_by_part: dict[str, int] = {}
@@ -1888,6 +1974,57 @@ def _owner_local_field_exchange_state(
             "Overset receptor fields must have at least one scalar component.",
             resolved,
         )
+    return shape_by_part, components_by_part, kinds_by_part, value_shape, value_components
+
+
+def _collect_owner_local_field_metadata(
+    resolved: OversetConnectivity,
+    local_reconstructions: Mapping[str, Any],
+    coefficient_ids: Mapping[str, ConvertibleToArray],
+    owner_local_geometry: Mapping[str, OwnerLocalCellGeometry],
+    selected_donors: tuple[str, ...],
+    part_order: Mapping[str, int],
+    global_names: tuple[str, ...],
+    devices: tuple[Any, ...],
+    axis: str,
+    partition_index: int,
+    part_count: int,
+    /,
+) -> _OwnerLocalFieldMetadata:
+    from ._overset import OversetConnectivityError
+
+    local_ids, local_owners, local_shapes, local_components, local_kinds = (
+        _validate_local_coefficient_bindings(
+            resolved,
+            local_reconstructions,
+            coefficient_ids,
+            owner_local_geometry,
+            selected_donors,
+            devices,
+            axis,
+        )
+    )
+    max_value_rank, shape_rows, coefficient_rows, reconstruction_ids = (
+        _gather_owner_local_field_tables(
+            local_reconstructions,
+            local_ids,
+            local_owners,
+            local_shapes,
+            local_components,
+            local_kinds,
+            selected_donors,
+            part_order,
+            global_names,
+            devices,
+            axis,
+            partition_index,
+        )
+    )
+    shape_by_part, components_by_part, kinds_by_part, value_shape, value_components = (
+        _validate_gathered_field_shapes(
+            resolved, shape_rows, max_value_rank, selected_donors, global_names
+        )
+    )
     owner_by_coefficient: dict[tuple[str, int], int] = {}
     for rows in coefficient_rows:
         for name_index, identifier, owner, kind, components in rows:
@@ -1917,10 +2054,11 @@ def _owner_local_field_exchange_state(
         raise OversetConnectivityError(
             "A selected donor has no complete local coefficient owner bank.", resolved
         )
+    ownership_error: ValueError | None = None
     for name in selected_donors:
         view = owner_local_geometry.get(name)
         if view is None or view.part_name != name:
-            local_error = ValueError(
+            ownership_error = ValueError(
                 f"Selected donor {name!r} has no current compact local geometry view."
             )
             break
@@ -1932,156 +2070,296 @@ def _owner_local_field_exchange_state(
             owners = np.asarray(view.vertex_owner_ranks, dtype=np.int32)
         locally_owned = ids[owners == partition_index]
         if locally_owned.size and name not in local_ids:
-            local_error = ValueError(
+            ownership_error = ValueError(
                 f"Rank {partition_index} owns donor field coefficients for {name!r} "
                 "without a local source-bound reconstruction."
             )
             break
     if _synchronize_owner_search_failure(
-        local_error is not None, devices, f"{axis}_field_preflight"
+        ownership_error is not None, devices, f"{axis}_field_preflight"
     ):
         detail = (
-            str(local_error)
-            if local_error is not None
+            str(ownership_error)
+            if ownership_error is not None
             else "another owner lacks local field coefficients"
         )
         raise OversetConnectivityError(
             "Owner-local field ownership failed collectively: " + detail, resolved
         )
+    return _OwnerLocalFieldMetadata(
+        local_ids=local_ids,
+        local_owners=local_owners,
+        local_components=local_components,
+        shape_by_part=shape_by_part,
+        components_by_part=components_by_part,
+        owner_by_coefficient=owner_by_coefficient,
+        reconstruction_ids=reconstruction_ids,
+        value_shape=value_shape,
+        value_components=value_components,
+    )
+
+
+def _donor_locator_cell_rows(
+    resolved: OversetConnectivity,
+    donor_name: str,
+    reconstruction: Any,
+    /,
+) -> tuple[dict[int, int], frozenset[str] | None]:
+    from ._assembly import MeshPart
+    from ._overset import _cell_result
+
+    kernel = reconstruction.kernel
+    if not isinstance(
+        kernel,
+        (
+            FiniteElementFieldReconstructionKernel,
+            UnstructuredFiniteVolumeFieldReconstructionKernel,
+        ),
+    ):
+        raise TypeError("Selected donor requires a source-bound FE or FV reconstruction.")
+    locator = kernel.locator.canonical_locator
+    if not isinstance(
+        locator, (PreparedMappedCellLocator, PreparedPolyhedralCellLocator)
+    ):
+        raise TypeError("Selected donor requires a mapped or polyhedral source locator.")
+    if isinstance(locator, PreparedPolyhedralCellLocator):
+        cell_ids = np.asarray(locator.cell_map.cell_global_ids, dtype=np.int64)
+    else:
+        cell_map = locator.cell_map
+        if not isinstance(cell_map, PreparedOwnerLocalMappedCellMap):
+            raise TypeError(
+                "Selected donor map must retain its owner-local source binding."
+            )
+        cell_ids = np.asarray(cell_map.cell_global_ids, dtype=np.int64)
+    cell_row_by_id: dict[int, int] = {}
+    for row_index, identifier in enumerate(cell_ids.tolist()):
+        key = int(identifier)
+        cell_row_by_id[key] = -1 if key in cell_row_by_id else row_index
+    donor_part = resolved.assembly.declared_part(donor_name)
+    if isinstance(donor_part, MeshPart):
+        if isinstance(donor_part.carrier, OwnerLocalCellGeometry):
+            block_names: frozenset[str] | None = frozenset(
+                block.name for block in donor_part.carrier.blocks
+            )
+        else:
+            block_names = frozenset(
+                block.name for block in _cell_result(donor_part).mesh.blocks
+            )
+    else:
+        block_names = None
+    return cell_row_by_id, block_names
+
+
+def _group_local_donor_route_batches(
+    resolved: OversetConnectivity,
+    queries: tuple[tuple[str, int], ...],
+    query_owners: tuple[int, ...],
+    found: np.ndarray,
+    winner_parts: np.ndarray,
+    winner_cells: np.ndarray,
+    winner_ranks: np.ndarray,
+    local_best: Mapping[int, tuple[Any, ...]],
+    local_reconstructions: Mapping[str, Any],
+    global_names: tuple[str, ...],
+    partition_index: int,
+    /,
+) -> dict[tuple[str, str], list[tuple[int, int, np.ndarray]]]:
+    donor_index_cache: dict[str, tuple[dict[int, int], frozenset[str] | None]] = {}
+    batches: dict[tuple[str, str], list[tuple[int, int, np.ndarray]]] = {}
+    for query_index, (
+        (receptor_name, _receptor_id),
+        is_found,
+        part_index,
+        cell_id,
+        winner_rank,
+    ) in enumerate(
+        zip(
+            queries,
+            found,
+            winner_parts,
+            winner_cells,
+            winner_ranks,
+            strict=True,
+        )
+    ):
+        if not is_found or int(winner_rank) != partition_index:
+            continue
+        donor_name = global_names[int(part_index)]
+        reconstruction = local_reconstructions.get(donor_name)
+        if reconstruction is None:
+            raise ValueError(
+                "Selected donor cell owner lacks its local field reconstruction."
+            )
+        candidate = local_best.get(query_index)
+        if (
+            candidate is None
+            or candidate[1] != donor_name
+            or int(candidate[2]) != int(cell_id)
+        ):
+            raise ValueError(
+                "Collective donor winner lacks local source-location evidence."
+            )
+        cached = donor_index_cache.get(donor_name)
+        if cached is None:
+            cached = _donor_locator_cell_rows(resolved, donor_name, reconstruction)
+            donor_index_cache[donor_name] = cached
+        cell_row_by_id, block_names = cached
+        cell_row = cell_row_by_id.get(int(cell_id), -1)
+        if cell_row < 0:
+            raise ValueError(
+                "Selected donor cell is absent or duplicated in its field locator."
+            )
+        donor_block = str(candidate[3])
+        if block_names is not None:
+            if donor_block not in block_names:
+                raise ValueError(
+                    "Overset donor packet block is absent from its local part."
+                )
+        elif not donor_block:
+            raise ValueError("Owner-local donor packet requires a declared block name.")
+        if partition_index < 0 or int(query_owners[query_index]) < 0:
+            raise ValueError("Overset packet owner ranks must be non-negative.")
+        # Evaluate at the exact lattice image in which the donor was located;
+        # its receptor-frame site is the same periodic point's matching image.
+        donor_point = np.asarray(candidate[7], dtype=np.float64)
+        batches.setdefault((donor_name, receptor_name), []).append(
+            (query_index, cell_row, donor_point)
+        )
+    return batches
+
+
+def _evaluate_donor_route_batch(
+    resolved: OversetConnectivity,
+    transfer: PreparedOversetFieldTransfer,
+    donor_name: str,
+    receptor_name: str,
+    items: list[tuple[int, int, np.ndarray]],
+    reconstruction: Any,
+    donor_spec: Any,
+    target_spec: Any,
+    part_order: Mapping[str, int],
+    metadata: _OwnerLocalFieldMetadata,
+    route_rows_local: list[tuple[int, int, int, int, int]],
+    route_weights_local: list[float],
+    /,
+) -> None:
+    from ._overset import _relative_image, _to_target
+
+    resolved.assembly.declared_part(receptor_name)
+    donor_points = np.stack([item[2] for item in items], axis=0)
+    target_points = _to_target(donor_points, donor_spec, target_spec)
+    if not np.allclose(
+        _to_target(donor_points, donor_spec, target_spec),
+        target_points,
+        rtol=0.0,
+        atol=1e-10,
+    ):
+        raise ValueError(
+            "Overset donor and receptor sites do not share a physical frame."
+        )
+    rotation, _ = _relative_image(donor_spec, target_spec, donor_points.shape[1])
+    if reconstruction.trace_policy.kind == "cell-sided":
+        cell_rows = np.asarray([item[1] for item in items], dtype=np.int32)
+        query = reconstruction.prepare_query(
+            donor_points,
+            side="owner",
+            cell_ids=cell_rows,
+        )
+    else:
+        query = reconstruction.prepare_query(donor_points)
+    stencil = _scalar_stencil_action(query, transfer.value_action, rotation)
+    indices = np.asarray(stencil.indices, dtype=np.int64)
+    weights = np.asarray(stencil.weights, dtype=np.float64)
+    valid = np.asarray(stencil.valid, dtype=np.bool_)
+    value_components = metadata.value_components
+    source_components = metadata.local_components[donor_name]
+    expected_rows = len(items) * value_components
+    if (
+        indices.shape != weights.shape
+        or valid.shape != indices.shape
+        or indices.shape[0] != expected_rows
+    ):
+        raise ValueError("Prepared local field stencil does not match its value layout.")
+    donor_local_ids = metadata.local_ids[donor_name]
+    donor_id_count = donor_local_ids.size
+    donor_part_index = part_order[donor_name]
+    for item_slot, (query_index, _, _) in enumerate(items):
+        row_base = item_slot * value_components
+        for output_component in range(value_components):
+            stencil_row = row_base + output_component
+            for column in np.flatnonzero(valid[stencil_row]):
+                coefficient = int(indices[stencil_row, column])
+                source_row, source_component = divmod(coefficient, source_components)
+                if source_row < 0 or source_row >= donor_id_count:
+                    raise ValueError(
+                        "Local field route requests an absent stable coefficient row."
+                    )
+                route_rows_local.append(
+                    (
+                        query_index,
+                        output_component,
+                        donor_part_index,
+                        int(donor_local_ids[source_row]),
+                        source_component,
+                    )
+                )
+                route_weights_local.append(float(weights[stencil_row, column]))
+
+
+def _assemble_owner_local_field_routes(
+    resolved: OversetConnectivity,
+    transfer: PreparedOversetFieldTransfer,
+    queries: tuple[tuple[str, int], ...],
+    query_owners: tuple[int, ...],
+    found: np.ndarray,
+    winner_parts: np.ndarray,
+    winner_cells: np.ndarray,
+    winner_ranks: np.ndarray,
+    local_best: Mapping[int, tuple[Any, ...]],
+    local_reconstructions: Mapping[str, Any],
+    spec_by_name: Mapping[str, Any],
+    global_names: tuple[str, ...],
+    part_order: Mapping[str, int],
+    metadata: _OwnerLocalFieldMetadata,
+    devices: tuple[Any, ...],
+    axis: str,
+    partition_index: int,
+    /,
+) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
+    from ._overset import OversetConnectivityError
 
     route_rows_local: list[tuple[int, int, int, int, int]] = []
     route_weights_local: list[float] = []
     route_error: Exception | None = None
     try:
-        for query_index, (
-            (receptor_name, receptor_id),
-            is_found,
-            part_index,
-            cell_id,
-            winner_rank,
-        ) in enumerate(
-            zip(
-                queries,
-                np.asarray(found, dtype=np.bool_),
-                np.asarray(winner_parts, dtype=np.int32),
-                np.asarray(winner_cells, dtype=np.int64),
-                np.asarray(winner_ranks, dtype=np.int32),
-                strict=True,
+        batches = _group_local_donor_route_batches(
+            resolved,
+            queries,
+            query_owners,
+            found,
+            winner_parts,
+            winner_cells,
+            winner_ranks,
+            local_best,
+            local_reconstructions,
+            global_names,
+            partition_index,
+        )
+        for (donor_name, receptor_name), items in batches.items():
+            _evaluate_donor_route_batch(
+                resolved,
+                transfer,
+                donor_name,
+                receptor_name,
+                items,
+                local_reconstructions[donor_name],
+                spec_by_name[donor_name],
+                spec_by_name[receptor_name],
+                part_order,
+                metadata,
+                route_rows_local,
+                route_weights_local,
             )
-        ):
-            if not is_found or int(winner_rank) != partition_index:
-                continue
-            donor_name = global_names[int(part_index)]
-            reconstruction = local_reconstructions.get(donor_name)
-            if reconstruction is None:
-                raise ValueError(
-                    "Selected donor cell owner lacks its local field reconstruction."
-                )
-            candidate = local_best.get(query_index)
-            if (
-                candidate is None
-                or candidate[1] != donor_name
-                or int(candidate[2]) != int(cell_id)
-            ):
-                raise ValueError(
-                    "Collective donor winner lacks local source-location evidence."
-                )
-            kernel = reconstruction.kernel
-            if not isinstance(
-                kernel,
-                (
-                    FiniteElementFieldReconstructionKernel,
-                    UnstructuredFiniteVolumeFieldReconstructionKernel,
-                ),
-            ):
-                raise TypeError(
-                    "Selected donor requires a source-bound FE or FV reconstruction."
-                )
-            locator = kernel.locator.canonical_locator
-            if not isinstance(
-                locator, (PreparedMappedCellLocator, PreparedPolyhedralCellLocator)
-            ):
-                raise TypeError(
-                    "Selected donor requires a mapped or polyhedral source locator."
-                )
-            if isinstance(locator, PreparedPolyhedralCellLocator):
-                cell_ids = np.asarray(locator.cell_map.cell_global_ids, dtype=np.int64)
-            else:
-                cell_map = locator.cell_map
-                if not isinstance(cell_map, PreparedOwnerLocalMappedCellMap):
-                    raise TypeError(
-                        "Selected donor map must retain its owner-local source binding."
-                    )
-                cell_ids = np.asarray(cell_map.cell_global_ids, dtype=np.int64)
-            cell_rows = np.flatnonzero(cell_ids == int(cell_id))
-            if cell_rows.size != 1:
-                raise ValueError(
-                    "Selected donor cell is absent or duplicated in its field locator."
-                )
-            cell_row = int(cell_rows[0])
-            target_spec = spec_by_name[receptor_name]
-            donor_spec = spec_by_name[donor_name]
-            # Evaluate at the exact lattice image in which the donor was located;
-            # its receptor-frame site is the same periodic point's matching image.
-            donor_point = np.asarray(candidate[7], dtype=np.float64)[None, :]
-            target_point = _to_target(donor_point, donor_spec, target_spec)[0]
-            packet = OversetDonorPacket(
-                resolved.assembly.declared_part(donor_name),
-                resolved.assembly.declared_part(receptor_name),
-                donor_spec,
-                target_spec,
-                np.asarray((receptor_id,), dtype=np.int64),
-                np.asarray((0,), dtype=np.int32),
-                donor_point,
-                target_point[None, :],
-                np.asarray((cell_id,), dtype=np.int64),
-                np.asarray((candidate[4],), dtype=np.int32),
-                np.asarray(candidate[5], dtype=np.float64)[None, :],
-                donor_block=str(candidate[3]),
-                donor_rank=partition_index,
-                receptor_rank=int(query_owners[query_index]),
-            )
-            if reconstruction.trace_policy.kind == "cell-sided":
-                query = reconstruction.prepare_query(
-                    packet.query_points,
-                    side="owner",
-                    cell_ids=np.asarray((cell_row,), dtype=np.int32),
-                )
-            else:
-                query = reconstruction.prepare_query(packet.query_points)
-            stencil = _scalar_stencil_action(
-                query, transfer.value_action, packet.rotation
-            )
-            indices = np.asarray(stencil.indices, dtype=np.int64)
-            weights = np.asarray(stencil.weights, dtype=np.float64)
-            valid = np.asarray(stencil.valid, dtype=np.bool_)
-            source_components = local_components[donor_name]
-            if (
-                indices.shape != weights.shape
-                or valid.shape != indices.shape
-                or indices.shape[0] != value_components
-            ):
-                raise ValueError(
-                    "Prepared local field stencil does not match its value layout."
-                )
-            for output_component in range(value_components):
-                for column in np.flatnonzero(valid[output_component]):
-                    coefficient = int(indices[output_component, column])
-                    source_row, source_component = divmod(coefficient, source_components)
-                    if source_row < 0 or source_row >= local_ids[donor_name].size:
-                        raise ValueError(
-                            "Local field route requests an absent stable coefficient row."
-                        )
-                    route_rows_local.append(
-                        (
-                            query_index,
-                            output_component,
-                            part_order[donor_name],
-                            int(local_ids[donor_name][source_row]),
-                            source_component,
-                        )
-                    )
-                    route_weights_local.append(float(weights[output_component, column]))
     except MemoryError:
         route_error = MemoryError(
             "Owner-local field query preparation failed allocation."
@@ -2113,6 +2391,27 @@ def _owner_local_field_exchange_state(
     gathered_weights = _owner_local_all_gather_rows(
         local_route_weights, devices, f"{axis}_field_routes"
     )
+    return gathered_routes, gathered_weights
+
+
+def _build_owner_local_route_table(
+    resolved: OversetConnectivity,
+    queries: tuple[tuple[str, int], ...],
+    selected_donors: tuple[str, ...],
+    global_names: tuple[str, ...],
+    metadata: _OwnerLocalFieldMetadata,
+    gathered_routes: tuple[np.ndarray, ...],
+    gathered_weights: tuple[np.ndarray, ...],
+    /,
+) -> tuple[
+    list[tuple[str, str, int, int]],
+    list[int],
+    dict[tuple[str, int, int], int],
+    dict[tuple[str, int, int], int],
+    dict[int, list[tuple[int, float]]],
+    set[tuple[int, int]],
+]:
+    from ._overset import OversetConnectivityError
 
     entity_keys: list[tuple[str, str, int, int]] = []
     entity_owners: list[int] = []
@@ -2120,17 +2419,18 @@ def _owner_local_field_exchange_state(
     for name in selected_donors:
         identifiers = sorted(
             identifier
-            for part_name, identifier in owner_by_coefficient
+            for part_name, identifier in metadata.owner_by_coefficient
             if part_name == name
         )
         for identifier in identifiers:
-            for component in range(components_by_part[name]):
+            for component in range(metadata.components_by_part[name]):
                 row = len(entity_keys)
                 entity_keys.append(("coefficient", name, identifier, component))
-                entity_owners.append(owner_by_coefficient[name, identifier])
+                entity_owners.append(metadata.owner_by_coefficient[name, identifier])
                 coefficient_rows[name, identifier, component] = row
     receptor_keys: list[tuple[str, int, int]] = []
     output_entity_rows: dict[tuple[str, int, int], int] = {}
+    value_components = metadata.value_components
     for evidence in resolved.receptors:
         ids = np.asarray(evidence.receptor_ids, dtype=np.int64)
         owners = np.asarray(evidence.owner_ranks, dtype=np.int32)
@@ -2155,9 +2455,9 @@ def _owner_local_field_exchange_state(
             raise OversetConnectivityError(
                 "Collective field stencil rows lost their weights.", resolved
             )
-        for metadata, weight_row in zip(rows, weights, strict=True):
+        for metadata_row, weight_row in zip(rows, weights, strict=True):
             query_index, output_component, donor_index, identifier, source_component = (
-                int(value) for value in metadata
+                int(value) for value in metadata_row
             )
             if (
                 not 0 <= query_index < len(queries)
@@ -2206,6 +2506,36 @@ def _owner_local_field_exchange_state(
             "Owner-local field relation exceeds the canonical int32 index domain.",
             resolved,
         )
+    return (
+        entity_keys,
+        entity_owners,
+        coefficient_rows,
+        output_entity_rows,
+        route_table,
+        adjacency,
+    )
+
+
+def _pack_owner_local_exchange_plan(
+    resolved: OversetConnectivity,
+    transfer: PreparedOversetFieldTransfer,
+    selected_donors: tuple[str, ...],
+    metadata: _OwnerLocalFieldMetadata,
+    local_reconstructions: Mapping[str, Any],
+    entity_keys: list[tuple[str, str, int, int]],
+    entity_owners: list[int],
+    coefficient_rows: Mapping[tuple[str, int, int], int],
+    output_entity_rows: Mapping[tuple[str, int, int], int],
+    route_table: Mapping[int, list[tuple[int, float]]],
+    adjacency: set[tuple[int, int]],
+    devices: tuple[Any, ...],
+    axis: str,
+    partition_index: int,
+    part_count: int,
+    /,
+) -> tuple[Any, ...]:
+    from ._overset import OversetConnectivityError
+
     owners = np.asarray(entity_owners, dtype=np.int32)
     adjacency_rows = np.asarray(sorted(adjacency), dtype=np.int32).reshape((-1, 2))
     halo = DistributedHaloPlan(owners, adjacency_rows, part_count)
@@ -2262,24 +2592,25 @@ def _owner_local_field_exchange_state(
                 route_weights[part, slot, column] = weight
                 route_valid[part, slot, column] = True
 
-    local_donor_layouts = []
-    local_field_ids = []
+    local_donor_layouts: list[_LocalLayout] = []
+    local_field_ids: list[tuple[str, tuple[int, ...]]] = []
+    local_owned_grid = np.asarray(halo.local_owned)
     for name in selected_donors:
         reconstruction = local_reconstructions.get(name)
         if reconstruction is None:
             continue
-        ids = local_ids[name]
-        row_owners = local_owners[name]
+        ids = metadata.local_ids[name]
+        row_owners = metadata.local_owners[name]
         owned_rows = np.flatnonzero(row_owners == partition_index)
         if not owned_rows.size:
             continue
         scalar_rows = []
         for input_row in owned_rows:
-            for component in range(local_components[name]):
+            for component in range(metadata.local_components[name]):
                 global_row = coefficient_rows[name, int(ids[input_row]), component]
                 local_row = local_lookups[partition_index].get(global_row)
                 if local_row is None or not bool(
-                    np.asarray(halo.local_owned)[partition_index, local_row]
+                    local_owned_grid[partition_index, local_row]
                 ):
                     raise ValueError(
                         "Donor field owner lacks its canonical owned coefficient row."
@@ -2288,8 +2619,8 @@ def _owner_local_field_exchange_state(
         shape = (owned_rows.size, *reconstruction.coefficient_shape[1:])
         local_donor_layouts.append((name, shape, tuple(scalar_rows)))
         local_field_ids.append((name, tuple(int(value) for value in ids[owned_rows])))
-    local_receptor_layouts = []
-    receptor_global_ids = []
+    local_receptor_layouts: list[_LocalLayout] = []
+    receptor_global_ids: list[tuple[str, tuple[int, ...]]] = []
     for evidence in resolved.receptors:
         ids = np.asarray(evidence.receptor_ids, dtype=np.int64)
         row_owners = np.asarray(evidence.owner_ranks, dtype=np.int32)
@@ -2300,18 +2631,18 @@ def _owner_local_field_exchange_state(
         )
         if not owned_ids:
             continue
-        scalar_rows = tuple(
+        scalar_rows_tuple = tuple(
             local_lookups[partition_index][
                 output_entity_rows[(evidence.part_name, identifier, component)]
             ]
             for identifier in owned_ids
-            for component in range(value_components)
+            for component in range(metadata.value_components)
         )
         local_receptor_layouts.append(
             (
                 evidence.part_name,
-                (len(owned_ids), *value_shape),
-                scalar_rows,
+                (len(owned_ids), *metadata.value_shape),
+                scalar_rows_tuple,
             )
         )
         receptor_global_ids.append((evidence.part_name, owned_ids))
@@ -2321,7 +2652,7 @@ def _owner_local_field_exchange_state(
             tuple(
                 sorted(
                     identifier
-                    for part_name, identifier in owner_by_coefficient
+                    for part_name, identifier in metadata.owner_by_coefficient
                     if part_name == name
                 )
             ),
@@ -2334,11 +2665,11 @@ def _owner_local_field_exchange_state(
             "transfer": transfer.transfer_id,
             "connectivity": resolved.connectivity_id,
             "field_shapes": tuple(
-                (name, shape_by_part[name], components_by_part[name])
+                (name, metadata.shape_by_part[name], metadata.components_by_part[name])
                 for name in selected_donors
             ),
             "field_ids": global_field_ids,
-            "reconstructions": reconstruction_ids,
+            "reconstructions": metadata.reconstruction_ids,
             "entities": entity_keys,
             "owners": owners,
             "adjacency": adjacency_rows,
@@ -2366,7 +2697,109 @@ def _owner_local_field_exchange_state(
         output_capacity,
         transfer.transfer_id,
         exchange_id,
-        value_shape,
+        metadata.value_shape,
+    )
+
+
+def _owner_local_field_exchange_state(
+    transfer: PreparedOversetFieldTransfer,
+    coefficient_ids: Mapping[str, ConvertibleToArray],
+    execution_group: ExecutionGroup,
+    owner_local_geometry: Mapping[str, OwnerLocalCellGeometry],
+    /,
+    *,
+    axis_name: str,
+) -> tuple[Any, ...]:
+    devices = execution_group.devices
+    group_ranks = execution_group.spec.process_indices
+    partition_index = group_ranks.index(jax.process_index())
+    part_count = len(group_ranks)
+    axis = str(axis_name).strip()
+    (
+        resolved,
+        queries,
+        query_owners,
+        local_best,
+        found,
+        winner_parts,
+        winner_cells,
+        winner_ranks,
+        selected_donors,
+    ) = _resolve_owner_local_exchange_donors(
+        transfer, execution_group, owner_local_geometry, axis
+    )
+    if not selected_donors:
+        return _empty_owner_local_field_exchange_state(
+            resolved, transfer, devices, axis, partition_index, part_count
+        )
+    global_names = resolved.assembly.global_part_names
+    part_order = {name: index for index, name in enumerate(global_names)}
+    spec_by_name = {spec.part_name: spec for spec in resolved.specs}
+    local_reconstructions = dict(transfer.local_reconstructions)
+    metadata = _collect_owner_local_field_metadata(
+        resolved,
+        local_reconstructions,
+        coefficient_ids,
+        owner_local_geometry,
+        selected_donors,
+        part_order,
+        global_names,
+        devices,
+        axis,
+        partition_index,
+        part_count,
+    )
+    gathered_routes, gathered_weights = _assemble_owner_local_field_routes(
+        resolved,
+        transfer,
+        queries,
+        query_owners,
+        found,
+        winner_parts,
+        winner_cells,
+        winner_ranks,
+        local_best,
+        local_reconstructions,
+        spec_by_name,
+        global_names,
+        part_order,
+        metadata,
+        devices,
+        axis,
+        partition_index,
+    )
+    (
+        entity_keys,
+        entity_owners,
+        coefficient_rows,
+        output_entity_rows,
+        route_table,
+        adjacency,
+    ) = _build_owner_local_route_table(
+        resolved,
+        queries,
+        selected_donors,
+        global_names,
+        metadata,
+        gathered_routes,
+        gathered_weights,
+    )
+    return _pack_owner_local_exchange_plan(
+        resolved,
+        transfer,
+        selected_donors,
+        metadata,
+        local_reconstructions,
+        entity_keys,
+        entity_owners,
+        coefficient_rows,
+        output_entity_rows,
+        route_table,
+        adjacency,
+        devices,
+        axis,
+        partition_index,
+        part_count,
     )
 
 

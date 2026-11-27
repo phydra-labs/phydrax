@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from typing import Literal
+from typing import final, Literal
 
 import jax
 
@@ -104,6 +104,7 @@ def _same_tree_content(first: object, second: object, /) -> bool:
     return True
 
 
+@final
 class MeshCertificateBinding(StrictModule, NonTrainableState):
     """Retain the actual immutable scientific inputs of one certificate request."""
 

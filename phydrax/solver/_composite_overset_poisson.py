@@ -263,6 +263,7 @@ def solve_composite_poisson(
     ] = {}
     cell_triangles: dict[tuple[str, int], Polygon] = {}
     part_cell_counts: dict[str, int] = {}
+    block_gradients_by_part: dict[str, list[NDArray[np.float64]]] = {}
     offsets = {}
     size = 0
     for name, disc in discretizations.items():
@@ -277,6 +278,7 @@ def solve_composite_poisson(
         coordinates = np.asarray(disc.default_runtime.coordinates, dtype=np.float64)
         cell_index = 0
         geometries = disc.evaluate_geometry(field_name, disc.default_runtime.coordinates)
+        part_gradients: list[NDArray[np.float64]] = []
         for block, dofs, coordinate_dofs, geometry in zip(
             disc.mesh.blocks, dm.cell_dofs, disc.coordinate_dofs, geometries, strict=True
         ):
@@ -293,22 +295,32 @@ def solve_composite_poisson(
                 raise ValueError(
                     "Composite Poisson requires affine triangular P1 cells and coordinates."
                 )
-            for local_index, coordinate_rows in enumerate(coordinate_dofs):
-                points = coordinates[coordinate_rows]
-                jac = np.column_stack((points[1] - points[0], points[2] - points[0]))
-                det = np.linalg.det(jac)
-                if not np.isfinite(det) or det == 0:
-                    raise ValueError("Degenerate triangular cell.")
-                inverse = np.linalg.inv(jac)
-                gradients = physical_gradients[local_index, 0]
-                cell_dofs = tuple(
-                    offsets[name] + int(dofs[local_index, i]) for i in range(3)
-                )
+            block_points = coordinates[coordinate_dofs]
+            jacs = np.stack(
+                (
+                    block_points[:, 1, :] - block_points[:, 0, :],
+                    block_points[:, 2, :] - block_points[:, 0, :],
+                ),
+                axis=-1,
+            )
+            dets = jacs[:, 0, 0] * jacs[:, 1, 1] - jacs[:, 0, 1] * jacs[:, 1, 0]
+            if (
+                not np.all(np.isfinite(jacs))
+                or not np.all(np.isfinite(dets))
+                or np.any(dets == 0.0)
+            ):
+                raise ValueError("Degenerate triangular cell.")
+            block_gradients = physical_gradients[:, 0, :, :]
+            part_gradients.append(block_gradients)
+            global_dofs = offsets[name] + dofs
+            for local_index in range(block.cell_count):
+                points = block_points[local_index]
+                row_dofs = global_dofs[local_index]
                 cells[name, cell_index] = (
                     points[0],
-                    inverse,
-                    gradients,
-                    (cell_dofs[0], cell_dofs[1], cell_dofs[2]),
+                    jacs[local_index],
+                    block_gradients[local_index],
+                    (int(row_dofs[0]), int(row_dofs[1]), int(row_dofs[2])),
                 )
                 cell_triangles[name, cell_index] = oriented_polygon(
                     tuple(
@@ -318,6 +330,7 @@ def solve_composite_poisson(
                 )
                 cell_index += 1
         part_cell_counts[name] = cell_index
+        block_gradients_by_part[name] = part_gradients
     areas = {}
     active = set()
     for piece in partition.pieces:
@@ -355,14 +368,20 @@ def solve_composite_poisson(
     for name, disc in discretizations.items():
         tensors = []
         cell_index = 0
-        for block in disc.mesh.blocks:
-            block_tensors = np.zeros((block.cell_count, 3, 3))
-            for local_index in range(block.cell_count):
-                key = (name, cell_index)
-                if key in areas:
-                    gradients = cells[key][2]
-                    block_tensors[local_index] = areas[key] * (gradients @ gradients.T)
-                cell_index += 1
+        for block, block_gradients in zip(
+            disc.mesh.blocks, block_gradients_by_part[name], strict=True
+        ):
+            block_areas = np.asarray(
+                [areas.get((name, cell_index + i), 0.0) for i in range(block.cell_count)],
+                dtype=np.float64,
+            )
+            gram = block_gradients @ np.swapaxes(block_gradients, -1, -2)
+            block_tensors = np.where(
+                block_areas[:, None, None] != 0.0,
+                block_areas[:, None, None] * gram,
+                0.0,
+            )
+            cell_index += block.cell_count
             tensors.append(block_tensors)
         volume = disc.assemble_cell_operator(
             field_name, tensors, operator_id=f"composite-poisson-volume-{name}"
@@ -374,18 +393,21 @@ def solve_composite_poisson(
         sources = np.asarray(volume.relation.source_indices, dtype=np.int64)
         targets = np.asarray(volume.relation.target_indices, dtype=np.int64)
         coefficients = np.asarray(volume.coefficients, dtype=np.float64)
-        for target, source_dof, value in zip(targets, sources, coefficients, strict=True):
-            if value != 0.0:
-                key = (
-                    route[offsets[name] + int(target)],
-                    route[offsets[name] + int(source_dof)],
-                )
-                entries[key] = entries.get(key, 0.0) + float(value)
+        nonzero = coefficients != 0.0
+        part_offset = offsets[name]
+        for target, source_dof, value in zip(
+            targets[nonzero].tolist(),
+            sources[nonzero].tolist(),
+            coefficients[nonzero].tolist(),
+            strict=True,
+        ):
+            key = (route[part_offset + target], route[part_offset + source_dof])
+            entries[key] = entries.get(key, 0.0) + value
 
     def basis(key: tuple[str, int], points: NDArray[np.float64]) -> NDArray[np.float64]:
-        origin, inverse, _, _ = cells[key]
-        uv = (points - origin) @ inverse.T
-        return np.column_stack((1 - uv.sum(axis=1), uv))
+        origin, jac, _, _ = cells[key]
+        uv = np.linalg.solve(jac, (points - origin).T).T
+        return np.column_stack((1.0 - uv.sum(axis=1), uv))
 
     for piece in partition.pieces:
         key = (piece.part_name, piece.cell_index)

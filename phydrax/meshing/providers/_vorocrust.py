@@ -4,27 +4,29 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
-import select
 import shutil
-import signal
-import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
 
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from ..._external_runtime import NativeWorkerIdentity, NativeWorkerPolicy
+from ..._external_runtime import (
+    NativeWorkerIdentity,
+    NativeWorkerPolicy,
+    run_bounded_process,
+)
 from ..._host_io import open_regular_file
 from ..._identity import SemanticProvenance
 from ...discretization import CellMesh
 from ...geometry.surface import SurfaceModel
 from ...logging import emit
+from ...typing import checked
 from .._canonical import certify_cell_mesh
 from .._contracts import (
     MeshingCapability,
@@ -43,11 +45,13 @@ from .._trace import (
     MeshingStageStatus,
     MeshingTrace,
 )
+from ._external_common import _conversion
 from ._worker import ProviderWorker
 
 
 _SEED_HEADER = b"x1coord, x2coord, x3coord, radius"
 _DIGESTS = ("source_sha256", "config_sha256", "library_sha256")
+_EXECUTABLE_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
 # Hard ceilings enforced by native/providers/vorocrust/worker.cpp.
 _HARD_MAX_VERTICES = 10_000_000
 _HARD_MAX_FACES = 50_000_000
@@ -104,10 +108,6 @@ class VoroCrustOptions:
             raise TypeError("require_native_output_preallocation must be a bool.")
 
 
-def _conversion(message: str, /) -> MeshingFailure:
-    return MeshingFailure(MeshingFailureCategory.CONVERSION_FAILED, message)
-
-
 def _executable(value: str | Path) -> str:
     path = shutil.which(str(value))
     if path is None:
@@ -118,9 +118,16 @@ def _executable(value: str | Path) -> str:
     return str(Path(path).resolve())
 
 
-def _file_sha256(path: str | Path, /) -> str:
+def _executable_sha256(path: str, /) -> str:
+    stat = os.stat(path)
+    key = (path, stat.st_mtime_ns, stat.st_size)
+    cached = _EXECUTABLE_DIGEST_CACHE.get(key)
+    if cached is not None:
+        return cached
     with open_regular_file(path) as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    _EXECUTABLE_DIGEST_CACHE[key] = digest
+    return digest
 
 
 def _extraction_limits(policy: NativeWorkerPolicy, /) -> dict[str, int]:
@@ -133,22 +140,6 @@ def _extraction_limits(policy: NativeWorkerPolicy, /) -> dict[str, int]:
             _HARD_MAX_CONNECTIVITY, max(1, output_bytes // 8)
         ),
     }
-
-
-def _terminate_process(process: subprocess.Popen[bytes], /) -> None:
-    if process.poll() is None:
-        if os.name == "posix":
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        else:
-            process.kill()
-    try:
-        process.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
 
 
 def _closed_surface_volume(points: np.ndarray, faces: np.ndarray, /) -> float:
@@ -181,8 +172,6 @@ def _closed_surface_volume(points: np.ndarray, faces: np.ndarray, /) -> float:
 
 
 def _run(command: list[str], directory: Path, policy: NativeWorkerPolicy, /) -> None:
-    started = monotonic()
-    deadline = started + policy.operation_timeout_seconds
     emit(
         "DEBUG",
         "provider.process.started",
@@ -191,19 +180,17 @@ def _run(command: list[str], directory: Path, policy: NativeWorkerPolicy, /) -> 
         provider="vorocrust",
     )
     try:
-        process = subprocess.Popen(
+        outcome = run_bounded_process(
             command,
             cwd=directory,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=os.name == "posix",
+            timeout=policy.operation_timeout_seconds,
+            maximum_log_bytes=policy.maximum_log_bytes,
         )
     except OSError as error:
         emit(
             "ERROR",
             "provider.process.failed",
             "VoroCrust process was unavailable",
-            elapsed_seconds=monotonic() - started,
             failure_category="provider_unavailable",
             provider="vorocrust",
         )
@@ -211,119 +198,55 @@ def _run(command: list[str], directory: Path, policy: NativeWorkerPolicy, /) -> 
             MeshingFailureCategory.PROVIDER_UNAVAILABLE,
             "VoroCrust process could not be launched.",
         ) from error
-    written = 0
-    stdout = process.stdout
-    try:
-        with (directory / "provider.log").open("wb") as log:
-            if stdout is not None and os.name == "posix":
-                descriptor = stdout.fileno()
-                while True:
-                    remaining = deadline - monotonic()
-                    if remaining <= 0.0:
-                        _terminate_process(process)
-                        emit(
-                            "ERROR",
-                            "provider.process.failed",
-                            "VoroCrust process timed out",
-                            elapsed_seconds=monotonic() - started,
-                            failure_category="timeout",
-                            provider="vorocrust",
-                        )
-                        raise MeshingFailure(
-                            MeshingFailureCategory.TIMED_OUT,
-                            "VoroCrust sampler exceeded operation_timeout_seconds.",
-                            stage="sampling",
-                        )
-                    ready, _, _ = select.select(
-                        [descriptor], [], [], min(remaining, 0.05)
-                    )
-                    if not ready:
-                        continue
-                    chunk = os.read(descriptor, 65536)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > policy.maximum_log_bytes:
-                        _terminate_process(process)
-                        emit(
-                            "ERROR",
-                            "provider.process.failed",
-                            "VoroCrust sampler log exceeded bound",
-                            elapsed_seconds=monotonic() - started,
-                            failure_category="resource_exhausted",
-                            provider="vorocrust",
-                        )
-                        raise MeshingFailure(
-                            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-                            "VoroCrust sampler log exceeded maximum_log_bytes.",
-                            stage="sampling",
-                        )
-                    log.write(chunk)
-                remaining = max(0.0, deadline - monotonic())
-                try:
-                    returncode = process.wait(timeout=remaining)
-                except subprocess.TimeoutExpired as error:
-                    _terminate_process(process)
-                    emit(
-                        "ERROR",
-                        "provider.process.failed",
-                        "VoroCrust process timed out",
-                        elapsed_seconds=monotonic() - started,
-                        failure_category="timeout",
-                        provider="vorocrust",
-                    )
-                    raise MeshingFailure(
-                        MeshingFailureCategory.TIMED_OUT,
-                        "VoroCrust sampler exceeded operation_timeout_seconds.",
-                        stage="sampling",
-                    ) from error
-            else:
-                try:
-                    output, _ = process.communicate(
-                        timeout=policy.operation_timeout_seconds
-                    )
-                except subprocess.TimeoutExpired as error:
-                    _terminate_process(process)
-                    raise MeshingFailure(
-                        MeshingFailureCategory.TIMED_OUT,
-                        "VoroCrust sampler exceeded operation_timeout_seconds.",
-                        stage="sampling",
-                    ) from error
-                if output is not None:
-                    if len(output) > policy.maximum_log_bytes:
-                        raise MeshingFailure(
-                            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-                            "VoroCrust sampler log exceeded maximum_log_bytes.",
-                            stage="sampling",
-                        )
-                    log.write(output)
-                returncode = process.returncode
-    finally:
-        if stdout is not None:
-            stdout.close()
-        if process.poll() is None:
-            _terminate_process(process)
-    if returncode:
+    if outcome.timed_out:
+        emit(
+            "ERROR",
+            "provider.process.failed",
+            "VoroCrust process timed out",
+            elapsed_seconds=outcome.elapsed_seconds,
+            failure_category="timeout",
+            provider="vorocrust",
+        )
+        raise MeshingFailure(
+            MeshingFailureCategory.TIMED_OUT,
+            "VoroCrust sampler exceeded operation_timeout_seconds.",
+            stage="sampling",
+        )
+    if outcome.log_exceeded:
+        emit(
+            "ERROR",
+            "provider.process.failed",
+            "VoroCrust sampler log exceeded bound",
+            elapsed_seconds=outcome.elapsed_seconds,
+            failure_category="resource_exhausted",
+            provider="vorocrust",
+        )
+        raise MeshingFailure(
+            MeshingFailureCategory.RESOURCE_EXHAUSTED,
+            "VoroCrust sampler log exceeded maximum_log_bytes.",
+            stage="sampling",
+        )
+    if outcome.returncode:
         emit(
             "ERROR",
             "provider.process.failed",
             "VoroCrust process failed",
-            elapsed_seconds=monotonic() - started,
+            elapsed_seconds=outcome.elapsed_seconds,
             failure_category="nonzero_exit",
             provider="vorocrust",
-            return_code=returncode,
+            return_code=outcome.returncode,
         )
         raise MeshingFailure(
             MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-            f"VoroCrust process exited with code {returncode}.",
+            f"VoroCrust process exited with code {outcome.returncode}.",
         )
     emit(
         "DEBUG",
         "provider.process.completed",
         "VoroCrust process completed",
-        elapsed_seconds=monotonic() - started,
+        elapsed_seconds=outcome.elapsed_seconds,
         provider="vorocrust",
-        return_code=returncode,
+        return_code=outcome.returncode,
     )
 
 
@@ -333,7 +256,15 @@ def _provider_info(
     """Provider identity from the worker's hello record, probed once per session."""
     reported = identity.reported
     revision = reported.get("revision")
-    digests = {name: reported.get(name) for name in _DIGESTS}
+    raw_digests = {name: reported.get(name) for name in _DIGESTS}
+    validated_digests: dict[str, str] = {}
+    for name, value in raw_digests.items():
+        if (
+            isinstance(value, str)
+            and len(value) == 64
+            and all(character in "0123456789abcdef" for character in value)
+        ):
+            validated_digests[name] = value
     if (
         reported.get("provider") != "vorocrust"
         or not isinstance(revision, str)
@@ -341,12 +272,7 @@ def _provider_info(
         or any(character.isspace() for character in revision)
         or not isinstance(reported.get("operations"), list)
         or "extract" not in reported["operations"]
-        or any(
-            not isinstance(value, str)
-            or len(value) != 64
-            or any(character not in "0123456789abcdef" for character in value)
-            for value in digests.values()
-        )
+        or len(validated_digests) != len(_DIGESTS)
     ):
         raise MeshingFailure(
             MeshingFailureCategory.PROVIDER_UNAVAILABLE,
@@ -354,7 +280,6 @@ def _provider_info(
             "revision and source/configuration/library SHA-256 identities.",
             stage="startup",
         )
-    # ty: ignore[invalid-return-type]
     return (
         MeshingProviderInfo(
             "vorocrust",
@@ -367,30 +292,40 @@ def _provider_info(
             dimensions=(3,),
             execution_modes=(MeshingExecutionMode.SUBPROCESS,),
         ),
-        {"revision": revision, **digests},
+        {"revision": revision, **validated_digests},
     )
 
 
-def _read_seeds(
+def _read_seeds_with_digest(
     path: Path, /, *, maximum_bytes: int | None = None
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Parse vc_mesh seeds.csv into coordinates, sizing radii, and region IDs."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+    """Read, hash, and parse vc_mesh seeds.csv in a single bounded pass."""
     if maximum_bytes is not None and path.stat().st_size > maximum_bytes:
         raise MeshingFailure(
             MeshingFailureCategory.RESOURCE_EXHAUSTED,
             "VoroCrust seeds.csv exceeds the configured input exchange byte bound.",
             stage="sampling",
         )
-    with path.open("rb") as stream:
-        header = stream.readline().rstrip(b"\r\n")
-        if header != _SEED_HEADER:
-            raise _conversion("Unexpected VoroCrust seed CSV header.")
-        try:
-            table = np.loadtxt(
-                stream, delimiter=",", dtype=np.float64, ndmin=2, encoding=None
-            )
-        except ValueError as error:
-            raise _conversion(f"Invalid VoroCrust seed rows: {error}") from error
+    with open_regular_file(path) as stream:
+        raw = stream.read()
+    if maximum_bytes is not None and len(raw) > maximum_bytes:
+        raise MeshingFailure(
+            MeshingFailureCategory.RESOURCE_EXHAUSTED,
+            "VoroCrust seeds.csv exceeds the configured input exchange byte bound.",
+            stage="sampling",
+        )
+    digest = hashlib.sha256(raw).hexdigest()
+    newline = raw.find(b"\n")
+    header = (raw if newline < 0 else raw[:newline]).rstrip(b"\r\n")
+    if header != _SEED_HEADER:
+        raise _conversion("Unexpected VoroCrust seed CSV header.")
+    body = b"" if newline < 0 else raw[newline + 1 :]
+    try:
+        table = np.loadtxt(
+            io.BytesIO(body), delimiter=",", dtype=np.float64, ndmin=2, encoding=None
+        )
+    except ValueError as error:
+        raise _conversion(f"Invalid VoroCrust seed rows: {error}") from error
     if table.shape[0] == 0:
         raise _conversion("VoroCrust produced no seeds.")
     if table.shape[1] != 5:
@@ -407,7 +342,16 @@ def _read_seeds(
         np.ascontiguousarray(points),
         np.ascontiguousarray(radii),
         regions.astype(np.int64),
+        digest,
     )
+
+
+def _read_seeds(
+    path: Path, /, *, maximum_bytes: int | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parse vc_mesh seeds.csv into coordinates, sizing radii, and region IDs."""
+    points, radii, regions, _ = _read_seeds_with_digest(path, maximum_bytes=maximum_bytes)
+    return points, radii, regions
 
 
 def _extraction_arrays(arrays: Mapping[str, np.ndarray], /) -> tuple[np.ndarray, ...]:
@@ -473,7 +417,7 @@ def _polyhedra(
     keep = loops != loops[previous]
     kept = np.bincount(entry_faces[keep], minlength=widths.size)
     retained = kept >= 3
-    collapsed_faces = np.count_nonzero(~retained)
+    collapsed_faces = int(np.count_nonzero(~retained))
     keep &= retained[entry_faces]
     if not np.any(retained):
         raise _conversion("VoroCrust interior cells must be bounded by faces.")
@@ -538,7 +482,6 @@ def _polyhedra(
         )
     except ValueError as error:
         raise _conversion(f"VoroCrust cells are not closed polytopes: {error}") from error
-    # ty: ignore[invalid-return-type]
     return mesh, collapsed_faces
 
 
@@ -585,16 +528,13 @@ class VoroCrustProvider:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    @checked
     def execute(
         self,
         surface: SurfaceModel,
         options: VoroCrustOptions,
         /,
     ) -> CellMeshingResult:
-        if not isinstance(surface, SurfaceModel) or not isinstance(
-            options, VoroCrustOptions
-        ):
-            raise TypeError("Expected SurfaceModel and VoroCrustOptions.")
         if options.require_native_output_preallocation:
             raise MeshingFailure(
                 MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
@@ -625,13 +565,17 @@ class VoroCrustProvider:
                 MeshingFailureCategory.INVALID_SOURCE,
                 "VoroCrust requires outward-oriented positive-volume input.",
             )
-        _provider_info(self.worker.identity)
-        sampler_executable_sha256 = _file_sha256(self.executable)
+        sampler_executable_sha256 = _executable_sha256(self.executable)
         with TemporaryDirectory(prefix="phydrax-vorocrust-") as temporary:
             directory = Path(temporary)
             with (directory / "surface.obj").open("w") as stream:
-                np.savetxt(stream, points, fmt="v %.17g %.17g %.17g")
-                np.savetxt(stream, faces.astype(np.int64) + 1, fmt="f %d %d %d")
+                stream.writelines(
+                    f"v {x:.17g} {y:.17g} {z:.17g}\n" for x, y, z in points.tolist()
+                )
+                stream.writelines(
+                    f"f {a + 1} {b + 1} {c + 1}\n"
+                    for a, b, c in faces.astype(np.int64, copy=False).tolist()
+                )
             (directory / "vc.in").write_text(
                 f"INPUT_MESH_FILE = surface.obj\nR_MAX = {options.maximum_radius:.17g}\n"
                 f"LIP_CONST = {options.lipschitz_constant:.17g}\n"
@@ -644,12 +588,13 @@ class VoroCrustProvider:
                     MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
                     "VoroCrust produced no seeds.",
                 )
-            sampler_seeds_sha256 = _file_sha256(seeds)
-            seed_points, seed_radii, seed_regions = _read_seeds(
-                seeds, maximum_bytes=self.worker.policy.maximum_input_exchange_bytes
+            seed_points, seed_radii, seed_regions, sampler_seeds_sha256 = (
+                _read_seeds_with_digest(
+                    seeds, maximum_bytes=self.worker.policy.maximum_input_exchange_bytes
+                )
             )
-        with self.worker._lock:
-            identity = self.worker.session().identity
+        with self.worker.session_lock():
+            identity = self.worker.identity
             provider, extractor_identity = _provider_info(identity)
             call = self.worker.call(
                 "extract",

@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...typing import checked, parse
 from .._atlas import TrimDomain
@@ -80,6 +81,7 @@ from ._planar_arrangement import (
     Point,
 )
 from ._planar_offset import _dot, _solve, planar_carrier
+from ._planar_ops import plane_basis_from_normal
 from ._source_correspondence import _affine_curve_coefficients
 
 
@@ -276,6 +278,7 @@ class BRepDefeatureResult(StrictModule):
     intersection_kind: BRepDefeatureIntersectionKind = eqx.field(static=True)
     carrier_intent_points: tuple[_Vector, ...] = eqx.field(static=True)
     g1_edges: tuple[BRepEntityId, ...] = eqx.field(static=True)
+    result_id: str = eqx.field(static=True)
     model: BRepModel | None
     volume_change_enclosure: Array
     hausdorff_enclosure: Array
@@ -447,6 +450,28 @@ class BRepDefeatureResult(StrictModule):
                 "BRepDefeatureResult.g1_edges must key every angle row; got mismatched evidence rows"
             )
         self.g1_edges = g1_edges
+        self.result_id = canonical_fingerprint(
+            {
+                "kind": "brep-defeature-result",
+                "status": self.status,
+                "reason": reason,
+                "operation": self.operation,
+                "volume_kind": self.volume_kind,
+                "source_model_id": source_model_id,
+                "target_model_id": None if model is None else model.model_id,
+                "removed_face": (
+                    removed_face.source_id,
+                    removed_face.source_revision,
+                    removed_face.kind,
+                    removed_face.index,
+                    removed_face.occurrence_path,
+                ),
+                "intersection_kind": self.intersection_kind,
+                "graph_id": None
+                if association_graph is None
+                else association_graph.graph_id,
+            }
+        )
 
     @property
     def volume_change(self) -> Array:
@@ -3172,18 +3197,50 @@ def _line_parameter(
     return parameter if _vector3_affine(origin, parameter, direction) == point else None
 
 
-def _remove_revolved_torus(model: BRepModel, face: int, /) -> _BlendRemoval:
-    """Remove a torus blend between a revolved planar host and a revolved wall.
+@dataclass(frozen=True, slots=True)
+class _RevolvedTorusSpec:
+    cap_face: int
+    wall_face: int
+    cap_ring: int
+    wall_ring: int
+    cap_seam: int
+    wall_seam: int
+    cap: RevolutionSurface
+    wall: RevolutionSurface
+    cap_line: tuple[_Vector, _Vector]
+    wall_line: tuple[_Vector, _Vector]
+    cap_corner: Fraction
+    wall_corner: Fraction
+    corner: _Vector
+    center: _Vector
+    wall_circle: CircleCurve
+    radius: Fraction
+    minor_radius: Fraction
+    phase_error: Fraction
 
-    Both neighbors are revolutions of straight profile lines about the torus
-    axis. Their profile lines meet at an exact rational corner; the restored
-    sharp circle, its corner vertex and the extended profile seams are bound
-    to that corner's conic root, mirroring the revolution constructor.
-    """
-    from ._intersection import ConicParameterEndpoint
-    from ._patches import ConicParameterRoot
-    from ._root_bindings import BRepConicVertex, BRepVertexRoot
 
+def _validate_revolved_torus_axes(
+    model: BRepModel, face: int, /
+) -> tuple[
+    TorusPatch,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    RevolutionSurface,
+    RevolutionSurface,
+    _Vector,
+    _Vector,
+    _Vector,
+    tuple[_Vector, _Vector],
+    tuple[_Vector, _Vector],
+    Fraction,
+    Fraction,
+    _Vector,
+    _Vector,
+]:
     torus = model.patches[face]
     if not isinstance(torus, TorusPatch):
         raise RuntimeError("brep_defeature.certificate lost the selected torus carrier.")
@@ -3244,10 +3301,55 @@ def _remove_revolved_torus(model: BRepModel, face: int, /) -> _BlendRemoval:
         )
     height = _dot(axis, _offset(axis_origin, corner))
     center = _vector3_affine(axis_origin, height, axis)
-    rings = tuple(
+    return (
+        torus,
+        cap_face,
+        wall_face,
+        cap_ring,
+        wall_ring,
+        cap_seam,
+        wall_seam,
+        cap,
+        wall,
+        axis,
+        torus_center,
+        corner,
+        cap_line,
+        wall_line,
+        cap_corner,
+        wall_corner,
+        center,
+        axis_origin,
+    )
+
+
+def _validate_revolved_torus_removal(
+    model: BRepModel, face: int, /
+) -> _RevolvedTorusSpec:
+    (
+        torus,
+        cap_face,
+        wall_face,
+        cap_ring,
+        wall_ring,
+        cap_seam,
+        wall_seam,
+        cap,
+        wall,
+        axis,
+        torus_center,
+        corner,
+        cap_line,
+        wall_line,
+        cap_corner,
+        wall_corner,
+        center,
+        _,
+    ) = _validate_revolved_torus_axes(model, face)
+    geometry = model.geometry
+    cap_circle, wall_circle = (
         geometry.curves[geometry.edge_curves[edge]] for edge in (cap_ring, wall_ring)
     )
-    cap_circle, wall_circle = rings
     if not isinstance(cap_circle, CircleCurve) or not isinstance(
         wall_circle, CircleCurve
     ):
@@ -3277,10 +3379,10 @@ def _remove_revolved_torus(model: BRepModel, face: int, /) -> _BlendRemoval:
             "brep_defeature.family must have a supported analytic certificate; got "
             + "a restored corner off the revolution seam half-plane"
         )
-    r, major = torus.minor_radius_exact, torus.major_radius_exact
+    minor_radius, major = torus.minor_radius_exact, torus.major_radius_exact
     old_radius = cap_circle.radius_exact
     if (
-        not isinstance(r, Fraction)
+        not isinstance(minor_radius, Fraction)
         or not isinstance(major, Fraction)
         or not isinstance(old_radius, Fraction)
     ):
@@ -3289,8 +3391,8 @@ def _remove_revolved_torus(model: BRepModel, face: int, /) -> _BlendRemoval:
     old_height = _dot(axis, _offset(center, wall_center))
     if (
         any(rational_cross(delta, axis))
-        or abs(_dot(delta, axis)) != r
-        or abs(radius - major) != r
+        or abs(_dot(delta, axis)) != minor_radius
+        or abs(radius - major) != minor_radius
         or old_radius != major
         or wall_circle.radius_exact != radius
         or old_height != _dot(delta, axis)
@@ -3298,7 +3400,7 @@ def _remove_revolved_torus(model: BRepModel, face: int, /) -> _BlendRemoval:
         raise _Unresolved(
             "brep_defeature.certificate must decide the requested operation; got torus coefficients inconsistent with the signed-distance G1 equations"
         )
-    phase_error = _torus_phase_error(model, face, r)
+    phase_error = _torus_phase_error(model, face, minor_radius)
     _circular_clearance(
         model,
         face,
@@ -3309,24 +3411,227 @@ def _remove_revolved_torus(model: BRepModel, face: int, /) -> _BlendRemoval:
         old_radius,
         (Fraction(), old_height),
     )
+    return _RevolvedTorusSpec(
+        cap_face=cap_face,
+        wall_face=wall_face,
+        cap_ring=cap_ring,
+        wall_ring=wall_ring,
+        cap_seam=cap_seam,
+        wall_seam=wall_seam,
+        cap=cap,
+        wall=wall,
+        cap_line=cap_line,
+        wall_line=wall_line,
+        cap_corner=cap_corner,
+        wall_corner=wall_corner,
+        corner=corner,
+        center=center,
+        wall_circle=wall_circle,
+        radius=radius,
+        minor_radius=minor_radius,
+        phase_error=phase_error,
+    )
+
+
+def _extend_revolved_torus_neighbor(
+    geometry: BRepGeometry,
+    builder: Builder,
+    face_map: dict[int, int],
+    edge_map: dict[int, int],
+    spec: _RevolvedTorusSpec,
+    *,
+    is_cap: bool,
+    corner_root: object,
+    vertex: int,
+    new_edge: int,
+    period_roots: tuple[NativePeriodEndpoint, NativePeriodEndpoint],
+) -> None:
+    from ._intersection import ConicParameterEndpoint
+    from ._patches import ConicParameterRoot
+
+    if not isinstance(corner_root, ConicParameterRoot):
+        raise RuntimeError("Unexpected corner root kind in revolved torus extension.")
+    if is_cap:
+        source, patch, line, seam, ring, other_ring, level = (
+            spec.cap_face,
+            spec.cap,
+            spec.cap_line,
+            spec.cap_seam,
+            spec.cap_ring,
+            spec.wall_ring,
+            spec.cap_corner,
+        )
+    else:
+        source, patch, line, seam, ring, other_ring, level = (
+            spec.wall_face,
+            spec.wall,
+            spec.wall_line,
+            spec.wall_seam,
+            spec.wall_ring,
+            spec.cap_ring,
+            spec.wall_corner,
+        )
+    corner = spec.corner
+    ring_vertex = geometry.edge_vertices[ring][0]
+    start, end = geometry.edge_vertices[seam]
+    if start == end or ring_vertex not in (start, end):
+        raise _Refusal(
+            "brep_defeature.family must have a supported analytic certificate; got "
+            + "a revolved torus neighbor seam that does not end on its contact circle"
+        )
+    moving = 0 if start == ring_vertex else 1
+    old_roots = geometry.edge_endpoint_roots[seam]
+    fixed_root = old_roots[1 - moving]
+    if fixed_root is not None and not isinstance(fixed_root, ConicParameterEndpoint):
+        raise _Refusal(
+            "brep_defeature.source must preserve native endpoint period identity; "
+            "received an unsupported endpoint root."
+        )
+    fixed_point = (
+        _fraction_vector3(fixed_root.point_exact)
+        if fixed_root is not None
+        else _exact_vertex(geometry, (start, end)[1 - moving])
+    )
+    fixed_level = None if fixed_point is None else _line_parameter(line, fixed_point)
+    if fixed_point is None or fixed_level is None:
+        raise _Unresolved(
+            "brep_defeature.source must preserve rational vertex coordinates."
+        )
+    points = (corner, fixed_point) if moving == 0 else (fixed_point, corner)
+    levels = (level, fixed_level) if moving == 0 else (fixed_level, level)
+    span = _offset(points[0], points[1])
+    seam_line = LineCurve(
+        tuple(float(value) for value in points[0]),
+        tuple(float(value) for value in span),
+        origin_exact=points[0],
+        direction_exact=span,
+    )
+    seam_roots: list[ConicParameterEndpoint | None] = [None, None]
+    seam_roots[moving] = ConicParameterEndpoint(
+        corner_root, seam_line, Fraction(moving), corner
+    )
+    if fixed_root is not None:
+        seam_roots[1 - moving] = ConicParameterEndpoint(
+            fixed_root.root,
+            seam_line,
+            Fraction(1 - moving),
+            fixed_root.point_exact,
+        )
+    target_seam = edge_map[seam]
+    builder.curves[builder.edge_curves[target_seam]] = seam_line
+    builder.edge_ranges[target_seam] = (0.0, 1.0)
+    seam_vertices = list(builder.edge_vertices[target_seam])
+    seam_vertices[moving] = vertex
+    builder.edge_vertices[target_seam] = (seam_vertices[0], seam_vertices[1])
+    builder.edge_endpoint_roots[target_seam] = (seam_roots[0], seam_roots[1])
+    ring_pcurve = LineCurve(
+        (0.0, float(level)),
+        (1.0, 0.0),
+        origin_exact=(Fraction(0), level),
+        direction_exact=(Fraction(1), Fraction(0)),
+    )
+    old_level: float | None = None
+    loops: list[list[int]] = []
+    for loop in geometry.face_loops[source]:
+        staged: list[int] = []
+        for coedge in loop:
+            edge = geometry.coedge_edges[coedge]
+            pcurve = geometry.pcurves[coedge]
+            if edge == ring:
+                old_level = _isoline_level(pcurve)
+                target_edge, pcurve = new_edge, ring_pcurve
+                endpoint_roots: tuple[RootEndpoint | None, RootEndpoint | None] = (
+                    _coedge_roots(ring_pcurve, period_roots, patch=patch, axis=0)
+                )
+            elif edge == seam:
+                target_edge = target_seam
+                pcurve = _seam_pcurve(pcurve, patch, levels)
+                first_root, last_root = (
+                    None
+                    if root is None
+                    else ConicParameterEndpoint(
+                        root.root, pcurve, root.parameter_exact, root.point_exact
+                    )
+                    for root in seam_roots
+                )
+                endpoint_roots = (first_root, last_root)
+            elif edge == other_ring:
+                raise _Refusal(
+                    "brep_defeature.family must have a supported analytic certificate; got "
+                    + "a torus contact circle shared by both revolved neighbors"
+                )
+            else:
+                target_edge = edge_map[edge]
+                endpoint_roots = geometry.coedge_endpoint_roots[coedge]
+            staged.append(
+                builder.coedge(
+                    target_edge,
+                    geometry.coedge_senses[coedge],
+                    pcurve,
+                    endpoint_roots=endpoint_roots,
+                )
+            )
+        loops.append(staged)
+    target_face = builder.faces[face_map[source]]
+    target_face.loops = loops
+    box = np.asarray(target_face.bounds, dtype=np.float64).copy()
+    # Chart bounds are outward-rounded; the contact isoline owns the nearer
+    # profile bound and the opposite ring keeps the other one.
+    distances = (
+        None
+        if old_level is None
+        else tuple(abs(float(box[row, 1]) - old_level) for row in (0, 1))
+    )
+    if old_level is None or distances is None or distances[0] == distances[1]:
+        raise _Refusal(
+            "brep_defeature.family must have a supported analytic certificate; got "
+            + "a revolved torus neighbor chart not bounded by its contact isoline"
+        )
+    row = 0 if distances[0] < distances[1] else 1
+    other = Fraction(float(box[1 - row, 1]))
+    if (level - other) * (Fraction(old_level) - other) <= 0:
+        raise _Collision(
+            "brep_defeature.extension must avoid unrelated faces and reversed trims; got "
+            + "circular extension makes a revolved neighbor vanish"
+        )
+    bound = float(level)
+    if (row == 1 and Fraction(bound) < level) or (row == 0 and Fraction(bound) > level):
+        bound = float(np.nextafter(bound, np.inf if row == 1 else -np.inf))
+    box[row, 1] = bound
+    target_face.bounds = box
+
+
+def _remove_revolved_torus(model: BRepModel, face: int, /) -> _BlendRemoval:
+    """Remove a torus blend between a revolved planar host and a revolved wall.
+
+    Both neighbors are revolutions of straight profile lines about the torus
+    axis. Their profile lines meet at an exact rational corner; the restored
+    sharp circle, its corner vertex and the extended profile seams are bound
+    to that corner's conic root, mirroring the revolution constructor.
+    """
+    from ._patches import ConicParameterRoot
+    from ._root_bindings import BRepConicVertex, BRepVertexRoot
+
+    spec = _validate_revolved_torus_removal(model, face)
+    geometry = model.geometry
     retained = _retained_without(geometry, face)
     builder, edge_images = _copy_retained(model, retained)
     face_map = {source: target for target, (source, _) in enumerate(retained)}
     edge_map = dict(edge_images)
     circle = CircleCurve(
-        tuple(float(value) for value in center),
-        wall_circle.first_axis,
-        wall_circle.second_axis,
-        float(radius),
-        center_exact=center,
-        first_axis_exact=wall_circle.first_axis_exact,
-        second_axis_exact=wall_circle.second_axis_exact,
-        radius_exact=radius,
+        tuple(float(value) for value in spec.center),
+        spec.wall_circle.first_axis,
+        spec.wall_circle.second_axis,
+        float(spec.radius),
+        center_exact=spec.center,
+        first_axis_exact=spec.wall_circle.first_axis_exact,
+        second_axis_exact=spec.wall_circle.second_axis_exact,
+        radius_exact=spec.radius,
     )
     corner_root = ConicParameterRoot(circle, Fraction(1), Fraction(0))
     vertex = builder.vertex(
-        np.asarray(tuple(float(value) for value in corner)),
-        exact_point=corner,
+        np.asarray(tuple(float(value) for value in spec.corner)),
+        exact_point=spec.corner,
         root=BRepVertexRoot(BRepConicVertex(corner_root)),
     )
     period_roots = (
@@ -3336,148 +3641,28 @@ def _remove_revolved_torus(model: BRepModel, face: int, /) -> _BlendRemoval:
     new_edge = builder.edge(
         circle, 0.0, 2 * pi, vertex, vertex, endpoint_roots=period_roots
     )
-    for source, patch, line, seam, ring, level in (
-        (cap_face, cap, cap_line, cap_seam, cap_ring, cap_corner),
-        (wall_face, wall, wall_line, wall_seam, wall_ring, wall_corner),
-    ):
-        ring_vertex = geometry.edge_vertices[ring][0]
-        start, end = geometry.edge_vertices[seam]
-        if start == end or ring_vertex not in (start, end):
-            raise _Refusal(
-                "brep_defeature.family must have a supported analytic certificate; got "
-                + "a revolved torus neighbor seam that does not end on its contact circle"
-            )
-        moving = 0 if start == ring_vertex else 1
-        old_roots = geometry.edge_endpoint_roots[seam]
-        fixed_root = old_roots[1 - moving]
-        if fixed_root is not None and not isinstance(fixed_root, ConicParameterEndpoint):
-            raise _Refusal(
-                "brep_defeature.source must preserve native endpoint period identity; "
-                "received an unsupported endpoint root."
-            )
-        fixed_point = (
-            _fraction_vector3(fixed_root.point_exact)
-            if fixed_root is not None
-            else _exact_vertex(geometry, (start, end)[1 - moving])
+    for is_cap in (True, False):
+        _extend_revolved_torus_neighbor(
+            geometry,
+            builder,
+            face_map,
+            edge_map,
+            spec,
+            is_cap=is_cap,
+            corner_root=corner_root,
+            vertex=vertex,
+            new_edge=new_edge,
+            period_roots=period_roots,
         )
-        fixed_level = None if fixed_point is None else _line_parameter(line, fixed_point)
-        if fixed_point is None or fixed_level is None:
-            raise _Unresolved(
-                "brep_defeature.source must preserve rational vertex coordinates."
-            )
-        points = (corner, fixed_point) if moving == 0 else (fixed_point, corner)
-        levels = (level, fixed_level) if moving == 0 else (fixed_level, level)
-        span = _offset(points[0], points[1])
-        seam_line = LineCurve(
-            tuple(float(value) for value in points[0]),
-            tuple(float(value) for value in span),
-            origin_exact=points[0],
-            direction_exact=span,
-        )
-        seam_roots: list[ConicParameterEndpoint | None] = [None, None]
-        seam_roots[moving] = ConicParameterEndpoint(
-            corner_root, seam_line, Fraction(moving), corner
-        )
-        if fixed_root is not None:
-            seam_roots[1 - moving] = ConicParameterEndpoint(
-                fixed_root.root,
-                seam_line,
-                Fraction(1 - moving),
-                fixed_root.point_exact,
-            )
-        target_seam = edge_map[seam]
-        builder.curves[builder.edge_curves[target_seam]] = seam_line
-        builder.edge_ranges[target_seam] = (0.0, 1.0)
-        seam_vertices = list(builder.edge_vertices[target_seam])
-        seam_vertices[moving] = vertex
-        builder.edge_vertices[target_seam] = (seam_vertices[0], seam_vertices[1])
-        builder.edge_endpoint_roots[target_seam] = (seam_roots[0], seam_roots[1])
-        ring_pcurve = LineCurve(
-            (0.0, float(level)),
-            (1.0, 0.0),
-            origin_exact=(Fraction(0), level),
-            direction_exact=(Fraction(1), Fraction(0)),
-        )
-        old_level = None
-        loops = []
-        for loop in geometry.face_loops[source]:
-            staged = []
-            for coedge in loop:
-                edge = geometry.coedge_edges[coedge]
-                pcurve = geometry.pcurves[coedge]
-                if edge == ring:
-                    old_level = _isoline_level(pcurve)
-                    target, pcurve = new_edge, ring_pcurve
-                    endpoint_roots: tuple[RootEndpoint | None, RootEndpoint | None] = (
-                        _coedge_roots(ring_pcurve, period_roots, patch=patch, axis=0)
-                    )
-                elif edge == seam:
-                    target = target_seam
-                    pcurve = _seam_pcurve(pcurve, patch, levels)
-                    first_root, last_root = (
-                        None
-                        if root is None
-                        else ConicParameterEndpoint(
-                            root.root, pcurve, root.parameter_exact, root.point_exact
-                        )
-                        for root in seam_roots
-                    )
-                    endpoint_roots = (first_root, last_root)
-                elif edge in (cap_ring, wall_ring):
-                    raise _Refusal(
-                        "brep_defeature.family must have a supported analytic certificate; got "
-                        + "a torus contact circle shared by both revolved neighbors"
-                    )
-                else:
-                    target = edge_map[edge]
-                    endpoint_roots = geometry.coedge_endpoint_roots[coedge]
-                staged.append(
-                    builder.coedge(
-                        target,
-                        geometry.coedge_senses[coedge],
-                        pcurve,
-                        endpoint_roots=endpoint_roots,
-                    )
-                )
-            loops.append(staged)
-        target_face = builder.faces[face_map[source]]
-        target_face.loops = loops
-        box = np.asarray(target_face.bounds, dtype=np.float64).copy()
-        # Chart bounds are outward-rounded; the contact isoline owns the nearer
-        # profile bound and the opposite ring keeps the other one.
-        distances = (
-            None
-            if old_level is None
-            else tuple(abs(float(box[row, 1]) - old_level) for row in (0, 1))
-        )
-        if old_level is None or distances is None or distances[0] == distances[1]:
-            raise _Refusal(
-                "brep_defeature.family must have a supported analytic certificate; got "
-                + "a revolved torus neighbor chart not bounded by its contact isoline"
-            )
-        row = 0 if distances[0] < distances[1] else 1
-        other = Fraction(float(box[1 - row, 1]))
-        if (level - other) * (Fraction(old_level) - other) <= 0:
-            raise _Collision(
-                "brep_defeature.extension must avoid unrelated faces and reversed trims; got "
-                + "circular extension makes a revolved neighbor vanish"
-            )
-        bound = float(level)
-        if (row == 1 and Fraction(bound) < level) or (
-            row == 0 and Fraction(bound) > level
-        ):
-            bound = float(np.nextafter(bound, np.inf if row == 1 else -np.inf))
-        box[row, 1] = bound
-        target_face.bounds = box
     _compact_staging(builder)
     return (
         builder,
         tuple(face_map.items()),
         edge_images,
         None,
-        _torus_distance(r, phase_error),
-        (center,),
-        _g1_evidence(model, (cap_ring, wall_ring)),
+        _torus_distance(spec.minor_radius, spec.phase_error),
+        (spec.center,),
+        _g1_evidence(model, (spec.cap_ring, spec.wall_ring)),
     )
 
 
@@ -3872,7 +4057,7 @@ def _detect_boss_or_rib_cluster(model: BRepModel, seeds: set[int], /) -> set[int
     # 2. Planar protruding boss or rib on a planar host face:
     # Find a surviving planar face plane (n_h, d_h) such that seed faces lie on the
     # protruding side (n_h . v >= d_h with strict max > d_h), and take the connected
-    # component of protruding faces whose boundary lies cleanly in that host plane!
+    # component of protruding faces whose boundary lies cleanly in that host plane.
     seed_verts = [v for f in seeds for v in _face_exact_vertices(model, f)]
     face_verts_cache = {
         f: _face_exact_vertices(model, f) for f in range(len(model.patches))
@@ -4264,26 +4449,21 @@ def _volume_margin_from_gap(
     return fraction_up(vol_m)
 
 
-def _publish_general_defeature(
+def _certify_general_defeature_volume(
     model: BRepModel,
     target: BRepModel,
     removed_faces: set[int],
-    face_images_idx: _Images,
-    edge_images_idx: _Images,
-    vertex_images_idx: _Images,
-    support_faces: Sequence[int],
-    operation: BRepDefeatureOperation,
     *,
     coefficients: tuple[Fraction, Fraction, Fraction] | None,
     distance: tuple[float, float],
-    intersection_kind: BRepDefeatureIntersectionKind,
     points: tuple[_Vector, ...],
-    recipe_names: RecipeEntityNames | None,
     volume_relative_tolerance: float,
-    reason: str,
-    g1_edges: tuple[BRepEntityId, ...] = (),
-    g1_angle_bounds: Array | None = None,
-) -> BRepDefeatureResult:
+) -> tuple[
+    tuple[Fraction, Fraction, Fraction] | None,
+    tuple[float, float] | None,
+    tuple[float, float],
+    tuple[float, ...],
+]:
     source_gap = _gap_upper(model.geometry)
     target_gap = _gap_upper(target.geometry)
     rounding = vertex_rounding_bounds(points)
@@ -4333,6 +4513,28 @@ def _publish_general_defeature(
         max(0.0, float(np.nextafter(distance[0] - margin, -np.inf))),
         float(np.nextafter(distance[1] + margin, np.inf)),
     )
+    return coefficients, enclosure, distance_bounds, rounding
+
+
+def _build_general_defeature_lineage(
+    model: BRepModel,
+    target: BRepModel,
+    removed_faces: set[int],
+    face_images_idx: _Images,
+    edge_images_idx: _Images,
+    vertex_images_idx: _Images,
+    support_faces: Sequence[int],
+    operation: BRepDefeatureOperation,
+    recipe_names: RecipeEntityNames | None,
+) -> tuple[
+    tuple[tuple[BRepEntityId, BRepEntityId], ...],
+    tuple[tuple[BRepEntityId, BRepEntityId], ...],
+    tuple[tuple[BRepEntityId, BRepEntityId], ...],
+    tuple[tuple[BRepEntityId, BRepEntityId], ...],
+    tuple[tuple[BRepEntityId, tuple[BRepEntityId, ...]], ...],
+    AssociationGraph,
+    RecipeEntityNames | None,
+]:
     face_images = _entity_images(model, target, "face", dict(face_images_idx))
     edge_images = _entity_images(model, target, "edge", dict(edge_images_idx))
     vertex_images = _entity_images(model, target, "vertex", dict(vertex_images_idx))
@@ -4371,6 +4573,67 @@ def _publish_general_defeature(
         f"defeature-{operation}",
     )
     names = _transport_names(recipe_names, target, face_images_idx, edge_images_idx)
+    return (
+        face_images,
+        edge_images,
+        vertex_images,
+        solid_images,
+        created_entity_sources,
+        association_graph,
+        names,
+    )
+
+
+def _publish_general_defeature(
+    model: BRepModel,
+    target: BRepModel,
+    removed_faces: set[int],
+    face_images_idx: _Images,
+    edge_images_idx: _Images,
+    vertex_images_idx: _Images,
+    support_faces: Sequence[int],
+    operation: BRepDefeatureOperation,
+    *,
+    coefficients: tuple[Fraction, Fraction, Fraction] | None,
+    distance: tuple[float, float],
+    intersection_kind: BRepDefeatureIntersectionKind,
+    points: tuple[_Vector, ...],
+    recipe_names: RecipeEntityNames | None,
+    volume_relative_tolerance: float,
+    reason: str,
+    g1_edges: tuple[BRepEntityId, ...] = (),
+    g1_angle_bounds: Array | None = None,
+) -> BRepDefeatureResult:
+    coefficients, enclosure, distance_bounds, rounding = (
+        _certify_general_defeature_volume(
+            model,
+            target,
+            removed_faces,
+            coefficients=coefficients,
+            distance=distance,
+            points=points,
+            volume_relative_tolerance=volume_relative_tolerance,
+        )
+    )
+    (
+        face_images,
+        edge_images,
+        vertex_images,
+        solid_images,
+        created_entity_sources,
+        association_graph,
+        names,
+    ) = _build_general_defeature_lineage(
+        model,
+        target,
+        removed_faces,
+        face_images_idx,
+        edge_images_idx,
+        vertex_images_idx,
+        support_faces,
+        operation,
+        recipe_names,
+    )
     first_removed = model.face_ids[min(removed_faces)]
     return BRepDefeatureResult(
         status="certified",
@@ -5198,59 +5461,6 @@ def _try_inner_loop_removal(
     )
 
 
-def _plane_basis_from_normal(normal: _Vector, /) -> tuple[_Vector, _Vector]:
-    """Construct exact right-handed planar axes (u, v) with (u x v) aligned with normal."""
-    nx, ny, nz = normal
-    if nx == 0 and ny == 0:
-        if nz > 0:
-            return (Fraction(1), Fraction(0), Fraction(0)), (
-                Fraction(0),
-                Fraction(1),
-                Fraction(0),
-            )
-        return (Fraction(1), Fraction(0), Fraction(0)), (
-            Fraction(0),
-            Fraction(-1),
-            Fraction(0),
-        )
-    if ny == 0 and nz == 0:
-        if nx > 0:
-            return (Fraction(0), Fraction(1), Fraction(0)), (
-                Fraction(0),
-                Fraction(0),
-                Fraction(1),
-            )
-        return (Fraction(0), Fraction(1), Fraction(0)), (
-            Fraction(0),
-            Fraction(0),
-            Fraction(-1),
-        )
-    if nx == 0 and nz == 0:
-        if ny > 0:
-            return (Fraction(0), Fraction(0), Fraction(1)), (
-                Fraction(1),
-                Fraction(0),
-                Fraction(0),
-            )
-        return (Fraction(0), Fraction(0), Fraction(1)), (
-            Fraction(-1),
-            Fraction(0),
-            Fraction(0),
-        )
-    ref = (
-        (Fraction(1), Fraction(0), Fraction(0))
-        if abs(nx) <= abs(ny) and abs(nx) <= abs(nz)
-        else (Fraction(0), Fraction(1), Fraction(0))
-        if abs(ny) <= abs(nz)
-        else (Fraction(0), Fraction(0), Fraction(1))
-    )
-    u = rational_cross(normal, ref)
-    v = rational_cross(normal, u)
-    if _dot(rational_cross(u, v), normal) < 0:
-        v = _vector3_scale(v, Fraction(-1))
-    return u, v
-
-
 def _plane_pcurve_for_range(
     patch: PlanePatch,
     p0: _Vector,
@@ -5389,8 +5599,8 @@ def _try_planar_boundary_closure(
                 break
         if not has_coplanar_host:
             return None
-        u_ax, v_ax = _plane_basis_from_normal(newell)
-        cap_patch = PlanePatch(_vec3_to_np(p0), _vec3_to_np(u_ax), _vec3_to_np(v_ax))
+        u_ax, v_ax = plane_basis_from_normal(_vec3_to_np(newell))
+        cap_patch = PlanePatch(_vec3_to_np(p0), u_ax, v_ax)
         uv_ring = tuple(_coordinate(cap_patch, pt) for pt in pts)
         if _polygon_area(uv_ring) <= 0:
             return None
@@ -5422,7 +5632,7 @@ def _try_planar_boundary_closure(
         )
         cap_specs.append((cap_patch, cycle, uv_ring))
 
-    # Build the target model: copy all surviving faces verbatim, then append new cap faces!
+    # Build the target model: copy all surviving faces verbatim, then append new cap faces.
     retained = tuple(
         (source, geometry.face_loops[source])
         for source in range(len(model.patches))
@@ -5675,7 +5885,7 @@ def _try_halfspace_corner_blend_removal(
         if v_idx not in removed_vertices and pt not in new_vertex_set:
             return None
 
-    # Assemble exact watertight BRepModel with exact Fraction banks!
+    # Assemble exact watertight BRepModel with exact Fraction banks.
     builder = Builder()
     ordered_pts = sorted(new_vertex_set)
     pt_to_vid = {
@@ -5701,9 +5911,7 @@ def _try_halfspace_corner_blend_removal(
         raw_n = _normal(patch)
         ring = poly[face]
         # Ring is currently CCW viewed from +outward_normal (= eff_ori * raw_n).
-        # In the face's own chart (normal = raw_n), the UV loop must be CCW when
-        # eff_ori > 0 and also CCW when orient = -1 (Wait: brep_box uses CCW in UV
-        # for EVERY face, regardless of orientation = ±1!). Let's match chart normal!
+        # Orient the UV loop CCW relative to the chart normal raw_n.
         p0 = ring[0]
         ring_n: _Vector = (Fraction(0), Fraction(0), Fraction(0))
         for idx in range(1, len(ring) - 1):
@@ -5756,7 +5964,7 @@ def _try_halfspace_corner_blend_removal(
         tessellation=tessellation,
         trim_domains=staged_trims,
     )
-    # Match surviving edges by shared pair of surviving incident faces!
+    # Match surviving edges by shared pair of surviving incident faces.
     target_face_pair_to_edge: dict[tuple[int, int], int] = {}
     for t_edge, t_owners in enumerate(target.topology.edge_faces):
         if len(t_owners) == 2:
@@ -5811,7 +6019,7 @@ def _try_multi_blend_removal(
     source_id: str,
 ) -> BRepDefeatureResult | None:
     """Remove multi-face fillet/chamfer chains, including touching N-edge corners."""
-    # Phase 1: iterative peeling of single plane-pair / torus blends with lineage composition.
+    # Iterative peeling of single plane-pair and torus blends with lineage composition.
     cur_model = model
     cur_face_map = {i: i for i in range(len(model.patches))}
     cur_edge_map = {i: i for i in range(len(model.geometry.edge_curves))}
@@ -5939,7 +6147,7 @@ def _try_multi_blend_removal(
             g1_angle_bounds=g1_bounds_arr,
         )
 
-    # Phase 2: touching N-edge corner / multi-blend support-plane extension!
+    # Touching N-edge corner and multi-blend support-plane extension.
     rem_in_cur = {cur_face_map[f] for f in remaining_src if f in cur_face_map}
     if operation == "chamfer" and any(
         isinstance(cur_model.patches[f], (CylinderPatch, TorusPatch)) for f in rem_in_cur
@@ -5983,7 +6191,7 @@ def _try_multi_blend_removal(
             volume_relative_tolerance=volume_relative_tolerance,
             reason=corner_result.reason,
         )
-    # Compose Phase 1 + Phase 2 lineage back to original `model`.
+    # Compose peeled-chain and corner-extension lineage back to original `model`.
     c_f = {s.index: t.index for s, t in corner_result.face_images}
     c_e = {s.index: t.index for s, t in corner_result.edge_images}
     c_v = {s.index: t.index for s, t in corner_result.vertex_images}
@@ -6260,3 +6468,14 @@ def brep_defeature_faces(
         tessellation=tessellation,
         source_id=source_id,
     )
+
+
+__all__ = [
+    "BRepDefeatureIntersectionKind",
+    "BRepDefeatureOperation",
+    "BRepDefeatureResult",
+    "BRepDefeatureStatus",
+    "BRepDefeatureVolumeKind",
+    "brep_defeature",
+    "brep_defeature_faces",
+]

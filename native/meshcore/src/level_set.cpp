@@ -120,7 +120,7 @@ bool even_significand(double value) { return (std::bit_cast<std::uint64_t>(value
 Dyadic magnitude(const Dyadic& value) { return value.sign() < 0 ? -value : value; }
 
 // A binary64 value within a few units of the exact quotient (denominator > 0);
-// its finite saturation keeps the exact neighbour search well defined.
+// its finite saturation keeps the exact neighbor search well defined.
 double quotient_estimate(const Dyadic& numerator, const Dyadic& denominator) {
   std::int64_t numerator_exponent = 0;
   std::int64_t denominator_exponent = 0;

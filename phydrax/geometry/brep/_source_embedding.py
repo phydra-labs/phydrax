@@ -251,7 +251,7 @@ def _family(
             )
         ):
             return "ring-torus"
-        # A meridian centred on the axis whose first axis is radial revolves to
+        # A meridian centered on the axis whose first axis is radial revolves to
         # a sphere whose collapsed poles are exactly the latitudes ±τ/4.
         if (
             patch.exact_sphere_revolution_witness() is not None
@@ -1088,10 +1088,7 @@ def certify_brep_trim_sheet(domain: object, patch: int, /) -> BRepTrimSheetProof
         return BRepTrimSheetProof(domain, domain.domain_id, patch, embedding)
     except (
         ArithmeticError,
-        IndexError,
-        KeyError,
         NotImplementedError,
-        TypeError,
         ValueError,
     ):
         return None
@@ -1118,10 +1115,7 @@ def certify_cad_trim_sheet(
         )
     except (
         ArithmeticError,
-        IndexError,
-        KeyError,
         NotImplementedError,
-        TypeError,
         ValueError,
     ):
         return None
@@ -1147,10 +1141,7 @@ def _certify_cad_trim_sheet_validated(
             reference = _cad_trim_reference_loops(charts, bindings, patch)
     except (
         ArithmeticError,
-        IndexError,
-        KeyError,
         NotImplementedError,
-        TypeError,
         ValueError,
     ):
         return None
@@ -1499,10 +1490,7 @@ def certify_reference_trim_sheet(
         return _trim_reference_id(reference), embedding
     except (
         ArithmeticError,
-        IndexError,
-        KeyError,
         NotImplementedError,
-        TypeError,
         ValueError,
     ):
         return None

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import cmp_to_key
 from itertools import combinations
-from typing import assert_never, Literal
+from typing import assert_never, final, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -249,7 +249,8 @@ def _tangent_contact_order(
         return None
     edge, edge_tangent, edge_sign = edges[0]
     branch = branches[0][0].arc.branch
-    assert branch is not None
+    if branch is None:
+        raise RuntimeError("Tangency branch arc must reference an IntersectionCurve.")
     cylinder = witness.surface.identity_payload()
     surfaces = (branch.first, branch.second)
     owners = [region for region in surfaces if region.identity_payload() != cylinder]
@@ -359,6 +360,7 @@ def _box_status(
     return 1 if decision.inside[0] else -1
 
 
+@final
 class _NodeAliasPair(StrictModule):
     first: str
     second: str
@@ -542,6 +544,7 @@ def _fixed_point_nodes(
     return {node: resolve_node(node, aliases) for node in aliases}
 
 
+@final
 class _BoundFaceGraph(StrictModule):
     arrangement: Arrangement
     aliases: dict[str, str]
@@ -604,6 +607,7 @@ def _bind_face_graph(
     return _BoundFaceGraph(arrangement=local, aliases=aliases)
 
 
+@final
 class _OppositeBranchTrim(StrictModule):
     domain: TrimDomain
     pcurve: IntersectionPCurve
@@ -993,7 +997,7 @@ def _seed_box(
 ) -> np.ndarray:
     """Find a certified strict-interior probe box of one cell.
 
-    Probes sit at ``weight`` along each search box; an off-centre weight
+    Probes sit at ``weight`` along each search box; an off-center weight
     avoids symmetric points of the loop such as a tangent contact line.
     """
     enclosures = domain.prepare_enclosures()
@@ -1027,6 +1031,7 @@ def _seed_box(
     )
 
 
+@final
 class _PublishedFaceCells(StrictModule):
     cells: list[FaceArrangementCell]
     excluded: list[tuple[HalfedgeKey, ...]]
@@ -1403,6 +1408,7 @@ def _overlay_arcs(
     return tuple(result)
 
 
+@final
 class _OverlayGraph(StrictModule):
     arcs: tuple[Arc, ...]
     cuts: dict[str, list[Cut]]
@@ -1494,6 +1500,7 @@ def _prepare_overlay_graph(
     )
 
 
+@final
 class _ScalarPhases(StrictModule):
     phases: list[tuple[Arc, Arc, Fraction, Fraction]]
     unresolved: list[FaceCellUnresolved]
@@ -1538,6 +1545,7 @@ def _prepare_scalar_phases(
     return _ScalarPhases(phases=phases, unresolved=unresolved)
 
 
+@final
 class _OverlayEvents(StrictModule):
     roots: dict[str, TrimIntersectionRoot]
 
@@ -2048,6 +2056,7 @@ def _transport_phase_cut(
     return replace(cut, parameter=representative, lower=lo, upper=hi, endpoint=endpoint)
 
 
+@final
 class _PhaseCutMatches(StrictModule):
     unresolved: tuple[FaceCellUnresolved, ...]
 
@@ -2084,6 +2093,7 @@ def _merge_phase_cut_matches(
     return _PhaseCutMatches(unresolved=tuple(unresolved))
 
 
+@final
 class _PhaseCutTransport(StrictModule):
     aliases: dict[str, str]
 

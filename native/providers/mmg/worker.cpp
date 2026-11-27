@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -293,24 +294,43 @@ bool has_interior_referenced_facets(Mesh const& mesh, Backend backend) {
   auto const& facets = volume ? mesh.triangles : mesh.edges;
   auto const& refs = volume ? mesh.triangle_references : mesh.edge_references;
   int const width = volume ? 3 : 2;
-  std::map<std::vector<std::int64_t>, int> uses;
+  using FacetKey = std::array<std::int64_t, 3>;
+  auto make_key = [](std::int64_t a, std::int64_t b, std::int64_t c) -> FacetKey {
+    FacetKey key{a, b, c};
+    if (key[0] > key[1]) std::swap(key[0], key[1]);
+    if (key[1] > key[2]) std::swap(key[1], key[2]);
+    if (key[0] > key[1]) std::swap(key[0], key[1]);
+    return key;
+  };
+  std::vector<FacetKey> referenced;
+  referenced.reserve(refs.size());
   for (std::size_t facet = 0; facet < refs.size(); ++facet) {
     if (refs[facet] == 0) continue;
-    std::vector<std::int64_t> key(facets.begin() + facet * width, facets.begin() + (facet + 1) * width);
-    std::sort(key.begin(), key.end());
-    uses.emplace(std::move(key), 0);
+    std::size_t const base = facet * static_cast<std::size_t>(width);
+    referenced.push_back(
+        make_key(facets[base], facets[base + 1], width == 3 ? facets[base + 2] : -1));
   }
-  if (uses.empty()) return false;
+  if (referenced.empty()) return false;
+  std::sort(referenced.begin(), referenced.end());
+  referenced.erase(std::unique(referenced.begin(), referenced.end()), referenced.end());
+  std::vector<std::uint8_t> uses(referenced.size(), 0);
   int const arity = mesh.arity;
-  for (std::int64_t cell = 0; cell < mesh.cell_count(); ++cell)
+  for (std::int64_t cell = 0; cell < mesh.cell_count(); ++cell) {
+    std::size_t const base = static_cast<std::size_t>(cell) * static_cast<std::size_t>(arity);
     for (int omitted = 0; omitted < arity; ++omitted) {
-      std::vector<std::int64_t> key;
+      std::int64_t corners[3] = {-1, -1, -1};
+      int out = 0;
       for (int corner = 0; corner < arity; ++corner)
-        if (corner != omitted) key.push_back(mesh.cells[cell * arity + corner]);
-      std::sort(key.begin(), key.end());
-      auto found = uses.find(key);
-      if (found != uses.end() && ++found->second == 2) return true;
+        if (corner != omitted)
+          corners[out++] = mesh.cells[base + static_cast<std::size_t>(corner)];
+      FacetKey const key = make_key(corners[0], corners[1], corners[2]);
+      auto found = std::lower_bound(referenced.begin(), referenced.end(), key);
+      if (found != referenced.end() && *found == key) {
+        std::size_t const index = static_cast<std::size_t>(found - referenced.begin());
+        if (++uses[index] == 2) return true;
+      }
     }
+  }
   return false;
 }
 
@@ -791,23 +811,65 @@ std::vector<double> displaced_source(Backend backend, Mesh const& source, Soluti
   return moved.mesh.vertices;
 }
 
-std::vector<std::int64_t> required_vertex_targets(Mesh const& source, Mesh const& target) {
-  std::map<std::array<double, 3>, std::int64_t> positions;
+std::vector<double> collect_required_vertex_coordinates(Mesh const& source) {
+  int const d = source.dimension;
+  std::vector<double> coords;
+  for (std::int64_t vertex = 0; vertex < source.vertex_count(); ++vertex) {
+    if (!source.vertex_required[vertex]) continue;
+    for (int axis = 0; axis < d; ++axis)
+      coords.push_back(source.vertices[static_cast<std::size_t>(vertex * d + axis)]);
+  }
+  return coords;
+}
+
+std::vector<std::int64_t> match_required_vertex_targets(std::vector<double> const& required_coords,
+                                                        Mesh const& target) {
+  if (required_coords.empty()) return {};
   int const d = target.dimension;
+  std::size_t const required_count = required_coords.size() / static_cast<std::size_t>(d);
+  std::map<std::array<double, 3>, std::int64_t> positions;
   for (std::int64_t vertex = target.vertex_count() - 1; vertex >= 0; --vertex) {
     std::array<double, 3> key{0.0, 0.0, 0.0};
     for (int axis = 0; axis < d; ++axis) key[axis] = target.vertices[vertex * d + axis];
     positions[key] = vertex;
   }
   std::vector<std::int64_t> targets;
-  for (std::int64_t vertex = 0; vertex < source.vertex_count(); ++vertex) {
-    if (!source.vertex_required[vertex]) continue;
+  targets.reserve(required_count);
+  for (std::size_t item = 0; item < required_count; ++item) {
     std::array<double, 3> key{0.0, 0.0, 0.0};
-    for (int axis = 0; axis < d; ++axis) key[axis] = source.vertices[vertex * d + axis];
+    for (int axis = 0; axis < d; ++axis)
+      key[axis] = required_coords[item * static_cast<std::size_t>(d) + static_cast<std::size_t>(axis)];
     auto found = positions.find(key);
     targets.push_back(found == positions.end() ? -1 : found->second);
   }
   return targets;
+}
+
+std::vector<std::int64_t> required_vertex_targets(Mesh const& source, Mesh const& target) {
+  std::vector<double> const coords = collect_required_vertex_coordinates(source);
+  return match_required_vertex_targets(coords, target);
+}
+
+json::Value transfer_field_values(std::vector<double> const& configuration, int dimension,
+                                  std::vector<std::int64_t> const& cells, int arity,
+                                  std::vector<double> const& values, int width, bool displaced,
+                                  Adapted const& adapted, std::vector<std::uint8_t> const& counted,
+                                  exchange::Output& output) {
+  phydrax::mmg::TransferEvidence evidence;
+  std::vector<double> const transferred =
+      phydrax::mmg::transfer(configuration, dimension, cells, arity, values, width,
+                             adapted.mesh.vertices, 1.0e-12, counted, evidence);
+  output.add<double>("fields", {static_cast<std::uint64_t>(adapted.mesh.vertex_count()),
+                                static_cast<std::uint64_t>(width)},
+                     transferred);
+  return json::Object{
+      {"located", evidence.located},
+      {"maximum_projection_distance", evidence.maximum_projection_distance},
+      {"method", "p1-barycentric-closest-simplex"},
+      {"projected", evidence.projected},
+      {"source_configuration", displaced ? "lagrangian-displaced" : "source"},
+      {"tolerance", evidence.tolerance},
+  };
 }
 
 json::Value transfer_fields(Backend backend, exchange::Input const& input, Mesh const& source,
@@ -824,21 +886,8 @@ json::Value transfer_fields(Backend backend, exchange::Input const& input, Mesh 
   bool const displaced = controls.program == Program::lagrangian;
   std::vector<double> const configuration =
       displaced ? displaced_source(backend, source, solutions, controls) : source.vertices;
-  phydrax::mmg::TransferEvidence evidence;
-  std::vector<double> const transferred =
-      phydrax::mmg::transfer(configuration, source.dimension, source.cells, source.arity, values, width,
-                             adapted.mesh.vertices, 1.0e-12, counted, evidence);
-  output.add<double>("fields", {static_cast<std::uint64_t>(adapted.mesh.vertex_count()),
-                                static_cast<std::uint64_t>(width)},
-                     transferred);
-  return json::Object{
-      {"located", evidence.located},
-      {"maximum_projection_distance", evidence.maximum_projection_distance},
-      {"method", "p1-barycentric-closest-simplex"},
-      {"projected", evidence.projected},
-      {"source_configuration", displaced ? "lagrangian-displaced" : "source"},
-      {"tolerance", evidence.tolerance},
-  };
+  return transfer_field_values(configuration, source.dimension, source.cells, source.arity, values,
+                               width, displaced, adapted, counted, output);
 }
 
 char const* metric_label(int width) {

@@ -17,7 +17,7 @@ def _scope(ids: Any, *, revision: Any = "r1") -> Any:
     )
 
 
-def test_scopes_scenario_1() -> None:
+def test_meshing_scope_set_operations_and_binding_validation() -> None:
     first = _scope([1, 2, 3])
     second = _scope([3, 4])
 
@@ -28,6 +28,11 @@ def test_scopes_scenario_1() -> None:
         first.union(_scope([5], revision="r2"))
     with pytest.raises(ValueError, match="empty"):
         first.difference(first)
+
+
+def test_meshing_scope_from_selection_canonicalizes_active_ids_and_rejects_empty() -> (
+    None
+):
     entities = phx.discretization.EntitySet(
         "faces",
         2,
@@ -54,6 +59,9 @@ def test_scopes_scenario_1() -> None:
         phx.meshing.MeshingScope.from_selection(
             "mesh", "r1", entities, selection.difference(selection)
         )
+
+
+def test_meshing_scope_from_selection_rejects_foreign_entity_set() -> None:
     entities = phx.discretization.EntitySet(
         "faces", 2, np.asarray((10, 20), dtype=np.int64)
     )
@@ -64,19 +72,31 @@ def test_scopes_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="supplied entity set"):
         phx.meshing.MeshingScope.from_selection("mesh", "r1", entities, selection)
-    for mask, active_mask in (
+
+
+@pytest.mark.parametrize(
+    ("mask", "active_mask"),
+    (
         ((True,), (True,)),
         ((True, False), (True, False)),
-    ):
-        entities = phx.discretization.EntitySet(
-            "faces", 2, np.asarray((10, 20), dtype=np.int64)
-        )
-        selection = phx.discretization.EntitySelection(
-            entities.entity_set_id, np.asarray(mask), active_mask=np.asarray(active_mask)
-        )
+    ),
+    ids=("capacity-mismatch", "active-mask-mismatch"),
+)
+def test_meshing_scope_from_selection_rejects_capacity_and_active_mask_mismatch(
+    mask: tuple[bool, ...], active_mask: tuple[bool, ...]
+) -> None:
+    entities = phx.discretization.EntitySet(
+        "faces", 2, np.asarray((10, 20), dtype=np.int64)
+    )
+    selection = phx.discretization.EntitySelection(
+        entities.entity_set_id, np.asarray(mask), active_mask=np.asarray(active_mask)
+    )
 
-        with pytest.raises(ValueError, match="capacity and active mask"):
-            phx.meshing.MeshingScope.from_selection("mesh", "r1", entities, selection)
+    with pytest.raises(ValueError, match="capacity and active mask"):
+        phx.meshing.MeshingScope.from_selection("mesh", "r1", entities, selection)
+
+
+def test_mesh_zones_require_disjoint_scopes_while_labels_may_overlap() -> None:
     first = _scope([1, 2])
     second = _scope([2, 3])
     zones = (
@@ -91,6 +111,9 @@ def test_scopes_scenario_1() -> None:
         phx.meshing.MeshLabel("observed", second),
     )
     assert phx.meshing.validate_mesh_labels(labels) == labels
+
+
+def test_mesh_zone_and_patch_identity_and_region_role_validation() -> None:
     scope = _scope([1, 2])
     zone = phx.meshing.MeshZone(
         "fluid",

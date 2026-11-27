@@ -19,6 +19,7 @@ from jax.typing import ArrayLike
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._validation import finite_real_scalar
+from .._rational import rational_cross, rational_dot
 from .._source_boundary_records import (
     SourceBoundaryChartCover,
     SourceBoundaryDistance,
@@ -173,18 +174,6 @@ def _midpoint(first: _ExactPoint, second: _ExactPoint, /) -> _ExactPoint:
     )
 
 
-def _dot(first: _ExactPoint, second: _ExactPoint, /) -> Fraction:
-    return sum((a * b for a, b in zip(first, second, strict=True)), Fraction(0))
-
-
-def _cross(first: _ExactPoint, second: _ExactPoint, /) -> _ExactPoint:
-    return (
-        first[1] * second[2] - first[2] * second[1],
-        first[2] * second[0] - first[0] * second[2],
-        first[0] * second[1] - first[1] * second[0],
-    )
-
-
 def _segment_distance_squared(
     point: _ExactPoint,
     first: _ExactPoint,
@@ -193,8 +182,8 @@ def _segment_distance_squared(
 ) -> Fraction:
     edge = _subtract(last, first)
     offset = _subtract(point, first)
-    length_squared = _dot(edge, edge)
-    parameter = _dot(offset, edge) / length_squared
+    length_squared = rational_dot(edge, edge)
+    parameter = rational_dot(offset, edge) / length_squared
     if parameter <= 0:
         closest = first
     elif parameter >= 1:
@@ -205,7 +194,7 @@ def _segment_distance_squared(
             first[1] + parameter * edge[1],
             first[2] + parameter * edge[2],
         )
-    return _dot(_subtract(point, closest), _subtract(point, closest))
+    return rational_dot(_subtract(point, closest), _subtract(point, closest))
 
 
 def _point_triangle_distance_squared(
@@ -215,11 +204,11 @@ def _point_triangle_distance_squared(
     edge_first = _subtract(second, first)
     edge_second = _subtract(third, first)
     offset = _subtract(point, first)
-    dot_first_first = _dot(edge_first, edge_first)
-    dot_first_second = _dot(edge_first, edge_second)
-    dot_second_second = _dot(edge_second, edge_second)
-    dot_offset_first = _dot(offset, edge_first)
-    dot_offset_second = _dot(offset, edge_second)
+    dot_first_first = rational_dot(edge_first, edge_first)
+    dot_first_second = rational_dot(edge_first, edge_second)
+    dot_second_second = rational_dot(edge_second, edge_second)
+    dot_offset_first = rational_dot(offset, edge_first)
+    dot_offset_second = rational_dot(offset, edge_second)
     denominator = dot_first_first * dot_second_second - dot_first_second**2
     first_weight = (
         dot_second_second * dot_offset_first - dot_first_second * dot_offset_second
@@ -228,9 +217,9 @@ def _point_triangle_distance_squared(
         dot_first_first * dot_offset_second - dot_first_second * dot_offset_first
     ) / denominator
     if first_weight >= 0 and second_weight >= 0 and first_weight + second_weight <= 1:
-        normal = _cross(edge_first, edge_second)
-        signed = _dot(offset, normal)
-        return signed**2 / _dot(normal, normal)
+        normal = rational_cross(edge_first, edge_second)
+        signed = rational_dot(offset, normal)
+        return signed**2 / rational_dot(normal, normal)
     return min(
         _segment_distance_squared(point, first, second),
         _segment_distance_squared(point, second, third),
@@ -511,7 +500,7 @@ class ReconstructedTriangleBoundarySource(StrictModule, NonTrainableState):
                 )
                 represented_sample = _point(sample)
                 sample_error = _subtract(exact_sample, represented_sample)
-                point_error_squared = _dot(sample_error, sample_error)
+                point_error_squared = rational_dot(sample_error, sample_error)
                 if point_error_squared > radius_squared:
                     raise ArithmeticError(
                         "Reconstructed boundary cover cannot represent a source point "
@@ -519,7 +508,7 @@ class ReconstructedTriangleBoundarySource(StrictModule, NonTrainableState):
                     )
                 point_error = _sqrt_fraction_bounds(point_error_squared)[1]
                 covering_squared = max(
-                    _dot(difference, difference)
+                    rational_dot(difference, difference)
                     for difference in (
                         _subtract(vertex, exact_sample) for vertex in triangle
                     )

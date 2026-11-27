@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from enum import IntFlag
-from typing import Literal
+from typing import final, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -28,6 +28,7 @@ class FiniteRadiusErosionReason(IntFlag):
     CENTER_OUTSIDE_ERODED_DOMAIN = 1 << 11
 
 
+@final
 class FiniteRadiusErosionEvaluation(StrictModule):
     clearance: Array
     closest_point: Array
@@ -55,6 +56,7 @@ class AbstractFiniteRadiusWallPlan(StrictModule):
         raise NotImplementedError
 
 
+@final
 class FiniteRadiusErosionPlan(AbstractFiniteRadiusWallPlan, NonTrainableState):
     """Exact center-domain erosion from a physical closest-point contract."""
 

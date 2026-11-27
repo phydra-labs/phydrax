@@ -988,7 +988,7 @@ void test_worker_bit_invariance() {
   check_invariant(dome, d_lo, d_hi, no_per, plane_z05, d_lo, d_hi, no_per, true);
 }
 
-void test_audit_regressions() {
+void test_edge_case_regressions() {
   ModelBuilder mb;
   // 1. Identical spheres with non-parallel pole axes (Z vs X).
   const int32_t sph_z =
@@ -1017,7 +1017,7 @@ void test_audit_regressions() {
   const double no_per[2] = {0.0, 0.0};
   const double c_per[2] = {kTwoPi, 0.0};
 
-  // H6: Coincident spheres with non-parallel pole axes certify kCoincident.
+  // Coincident spheres with non-parallel pole axes certify kCoincident.
   {
     const double s_lo[2] = {-kPi, -1.2}, s_hi[2] = {kPi, 1.2};
     SsiOptions opts;
@@ -1028,7 +1028,7 @@ void test_audit_regressions() {
     PHX_CHECK(res.overlap.coincident);
   }
 
-  // B 2.9: Partial vs full coincidence extents & partial flag.
+  // Partial vs full coincidence extents and partial flag.
   {
     const double a_lo[2] = {0.0, 0.0}, a_hi[2] = {kTwoPi, 2.0};
     const double b_part_lo[2] = {0.0, 1.0}, b_part_hi[2] = {kTwoPi, 3.0};
@@ -1058,7 +1058,7 @@ void test_audit_regressions() {
                                            no_per, mb.reals.data(), mb.reals.data(), nreals, ov));
   }
 
-  // B 10.1: Uncertain coefficient enclosures (coeff_lo < coeff_hi) on coaxial cylinders refuse
+  // Uncertain coefficient enclosures (coeff_lo < coeff_hi) on coaxial cylinders refuse
   // coincidence and return kUnresolved.
   {
     std::vector<double> clo = mb.reals, chi = mb.reals;
@@ -1078,7 +1078,7 @@ void test_audit_regressions() {
     PHX_CHECK(!res.overlap.coincident);
   }
 
-  // B 2.8: Failed regular march under small step budget returns kUnresolved, NEVER kEmpty.
+  // Failed regular march under small step budget returns kUnresolved, never kEmpty.
   {
     const double p1_lo[2] = {-5.0, -5.0}, p1_hi[2] = {5.0, 5.0};
     const double p2_lo[2] = {-10.0, -10.0}, p2_hi[2] = {10.0, 10.0};
@@ -1094,7 +1094,7 @@ void test_audit_regressions() {
     PHX_CHECK(!res.unresolved.empty());
   }
 
-  // H8: Fitting a non-parabolic branch where 0 in N1 x N2 fails closed on angular bound.
+  // Fitting a non-parabolic branch where 0 in N1 x N2 fails closed on angular bound.
   {
     SsiBranch synthetic;
     synthetic.complete = true;
@@ -1224,6 +1224,6 @@ int main() {
   test_certified_spline_fitting();
   test_brep_boolean_callback_bridge();
   test_worker_bit_invariance();
-  test_audit_regressions();
+  test_edge_case_regressions();
   return phx::mc::test::finish("test_cad_ssi");
 }

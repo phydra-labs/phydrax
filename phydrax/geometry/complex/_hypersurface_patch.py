@@ -4,16 +4,51 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
 
 from ..._strict import StrictModule
+from ...linalg import DenseLinearOperator, OperatorProperties
+from ...linalg.eigen import DenseEigh, Eigenproblem, eigensolve, EigenSolvePolicy
 from ...typing import checked
 from ._hypersurface import ProjectiveHypersurface
 
 
+def _minimum_hermitian_eigenvalue(matrix: Array, /) -> Array:
+    """Smallest eigenvalue of each Hermitian matrix via native dense eigensolve."""
+    hermitian = 0.5 * (matrix + jnp.conj(jnp.swapaxes(matrix, -1, -2)))
+    finite = jnp.all(jnp.isfinite(hermitian), axis=(-2, -1))
+    identity = jnp.broadcast_to(
+        jnp.eye(hermitian.shape[-1], dtype=hermitian.dtype), hermitian.shape
+    )
+    safe = jnp.where(finite[..., None, None], hermitian, identity)
+    operator = DenseLinearOperator(
+        safe,
+        properties=OperatorProperties(
+            self_adjoint=True,
+            evidence={"self_adjoint": "construction"},
+        ),
+    )
+    result = eigensolve(
+        Eigenproblem(operator),
+        policy=EigenSolvePolicy(
+            DenseEigh(),
+            count=1,
+            which="smallest-algebraic",
+        ),
+    )
+    return jnp.where(
+        finite,
+        result.eigenvalues[..., 0],
+        jnp.asarray(jnp.nan, dtype=result.eigenvalues.dtype),
+    )
+
+
+@final
 class HypersurfacePatchEvaluation(StrictModule):
     affine_coordinates: Array
     tangent_basis: Array
@@ -49,6 +84,7 @@ class HypersurfacePatchEvaluation(StrictModule):
         self.pivot_index = int(pivot_index)
 
 
+@final
 class HypersurfacePatchGeometry(StrictModule):
     hypersurface: ProjectiveHypersurface
     tolerance: float
@@ -106,7 +142,7 @@ class HypersurfacePatchGeometry(StrictModule):
         residue = ((-1) ** pivot) / denominator
         polynomial_residual = jnp.abs(local_polynomial(affine))
         smoothness = jnp.min(singular_values)
-        minimum_metric = jnp.min(jnp.linalg.eigvalsh(induced))
+        minimum_metric = _minimum_hermitian_eigenvalue(induced)
         valid = (
             jnp.all(jnp.isfinite(point))
             & jnp.isfinite(polynomial_residual)
@@ -128,6 +164,7 @@ class HypersurfacePatchGeometry(StrictModule):
         )
 
 
+@final
 class ResidueCanonicalSection(StrictModule):
     geometry: HypersurfacePatchGeometry
 

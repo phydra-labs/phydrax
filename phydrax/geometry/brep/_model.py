@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from fractions import Fraction
 from numbers import Integral, Real
-from typing import Any, final, TYPE_CHECKING
+from typing import Any, final, Protocol, runtime_checkable, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -34,7 +35,13 @@ from ._assembly import (
     BRepAssemblyUse,
 )
 from ._intersection import ConicRootLineEndpointWitness, RootEndpoint
-from ._patches import AbstractSurfacePatch, BRepCurve, ExactLineCurve, PlanePatch
+from ._patches import (
+    AbstractCurve,
+    AbstractSurfacePatch,
+    BRepCurve,
+    ExactLineCurve,
+    PlanePatch,
+)
 from ._root_bindings import BRepVertexRoot
 
 
@@ -212,6 +219,7 @@ class BRepImportReport:
         )
 
 
+@final
 class BRepTessellation(StrictModule):
     """Derived triangles with source ancestry and continuous fidelity bounds.
 
@@ -454,6 +462,7 @@ def _occurrence_ids(values: ArrayLike | None, count: int, name: str, /) -> np.nd
     return identifiers.astype(np.int32, copy=False)
 
 
+@final
 class BRepTopology(StrictModule):
     """Immutable incidence relations with stable local entity ordering."""
 
@@ -519,13 +528,33 @@ class BRepTopology(StrictModule):
         return len(self.solid_faces)
 
 
+@runtime_checkable
+class _IdentityPayloadProvider(Protocol):
+    def identity_payload(self, /) -> dict[str, object]: ...
+
+
+@runtime_checkable
+class _ExactPointProvider(Protocol):
+    point_exact: tuple[ExactScalar, ...] | None
+
+
+_MAX_COEDGE_GAP_CACHE_SIZE = 2048
+_COEDGE_FACE_GAP_CACHE: OrderedDict[
+    tuple[str, str, str, tuple[float, float, float, float], float, float],
+    Fraction | None,
+] = OrderedDict()
+
+
 def _curve_identity(curve: BRepCurve, /) -> dict[str, object]:
-    source_identity = getattr(curve, "identity_payload", None)
     return {
         "type": f"{type(curve).__module__}.{type(curve).__qualname__}",
         "structure": str(jax.tree_util.tree_structure(curve)),
         "arrays": array_tree_fingerprint(curve),
-        "source": source_identity() if callable(source_identity) else None,
+        "source": (
+            curve.identity_payload()
+            if isinstance(curve, _IdentityPayloadProvider)
+            else None
+        ),
     }
 
 
@@ -1089,6 +1118,304 @@ def _brep_geometry_identity(
     )
 
 
+def _conic_endpoint_curve_point(
+    root: object,
+    curve: BRepCurve,
+    edge_parameter_exact: Fraction | None = None,
+    /,
+) -> tuple[ExactScalar, ExactScalar, ExactScalar] | None:
+    """Resolve the exact 3D point of a ConicParameterEndpoint on its source curve."""
+    from math import comb
+
+    from .._rational import rational_vector
+    from ._carrier_pieces import carrier_payload
+    from ._intersection import ConicParameterEndpoint
+    from ._intersection_curve import exact_curve_parameter_point
+    from ._patches import (
+        BSplineCurve,
+        CircleCurve,
+        ConicRootLinePCurve,
+        CylinderPatch,
+        ExactLineCurve,
+        ExtrusionSurface,
+        LineCurve,
+        OffsetSurface,
+        RevolutionSurface,
+        SurfaceIsoparametricCurve,
+        SurfaceMappedCurve,
+    )
+    from ._placed import PlacedCurve
+
+    if not isinstance(root, ConicParameterEndpoint):
+        return None
+    if isinstance(curve, PlacedCurve):
+        source_point = _conic_endpoint_curve_point(
+            root, curve.definition, edge_parameter_exact
+        )
+        return None if source_point is None else curve.affine.apply(source_point)
+
+    if (
+        isinstance(curve, SurfaceMappedCurve)
+        and isinstance(curve.surface, OffsetSurface)
+        and isinstance(curve.surface.base, RevolutionSurface)
+        and isinstance(curve.pcurve, LineCurve)
+        and root.parameter_exact is not None
+    ):
+        if curve.pcurve.origin_exact != (
+            Fraction(0),
+            Fraction(0),
+        ) or curve.pcurve.direction_exact != (Fraction(0), Fraction(1)):
+            return None
+        from ._root_bindings import revolution_offset_conic_frame
+
+        frame = revolution_offset_conic_frame(curve.surface, root.parameter_exact)
+        if frame is None:
+            return None
+        point, center, first_axis, second_axis, radius = frame
+        conic = root.root.conic
+        if (
+            not isinstance(conic, CircleCurve)
+            or conic.center_exact != center
+            or conic.first_axis_exact != first_axis
+            or conic.second_axis_exact != second_axis
+            or conic.radius_exact != radius
+            or root.root.cosine_exact != 1
+            or root.root.sine_exact != 0
+            or root.point_exact != point
+        ):
+            return None
+        return point
+    if (
+        isinstance(curve, SurfaceIsoparametricCurve)
+        and isinstance(curve.surface, OffsetSurface)
+        and curve.fixed_axis == 0
+    ):
+        surface = curve.surface
+        base = surface.base
+        if not isinstance(base, RevolutionSurface) or not isinstance(
+            base.curve, CircleCurve
+        ):
+            return None
+        profile = base.curve
+        witness = surface.exact_sphere_revolution_witness()
+        if witness is None:
+            return None
+        center, radius, axis, frame_sign = witness
+        period = surface.periods[0]
+        if (
+            len(center) != 3
+            or len(axis) != 3
+            or frame_sign not in (-1, 1)
+            or surface.native_period_symbols()[0] != "two_pi"
+            or period is None
+            or curve.fixed_value not in (0.0, float(period))
+            or profile.center_exact != center
+            or (
+                profile.second_axis_exact != axis
+                and tuple(-value for value in profile.second_axis_exact) != axis
+            )
+        ):
+            return None
+        offset_radius = radius + frame_sign * surface.distance_exact
+        conic = root.root.conic
+        if (
+            offset_radius <= 0
+            or not isinstance(conic, CircleCurve)
+            or conic.center_exact != center
+            or conic.first_axis_exact != profile.first_axis_exact
+            or conic.second_axis_exact != profile.second_axis_exact
+            or conic.radius_exact != offset_radius
+            or root.root.cosine_exact != 0
+            or root.root.sine_exact not in (-1, 1)
+            or root.root.exact_point() != root.point_exact
+        ):
+            return None
+        expected_point: tuple[ExactScalar, ExactScalar, ExactScalar] = (
+            center[0]
+            + offset_radius * root.root.sine_exact * profile.second_axis_exact[0],
+            center[1]
+            + offset_radius * root.root.sine_exact * profile.second_axis_exact[1],
+            center[2]
+            + offset_radius * root.root.sine_exact * profile.second_axis_exact[2],
+        )
+        return expected_point if expected_point == root.point_exact else None
+    if carrier_payload(root.root.conic) == carrier_payload(curve):
+        first, second, third = root.root.exact_point()
+        return first, second, third
+    if isinstance(curve, CircleCurve):
+        point = root.point_exact
+        if curve.radius_exact == 0:
+            return None
+        first = curve.first_axis_exact
+        second = curve.second_axis_exact
+        delta = tuple(point[axis] - curve.center_exact[axis] for axis in range(3))
+
+        def dot(
+            left: tuple[ExactScalar, ...],
+            right: tuple[ExactScalar, ...],
+            /,
+        ) -> ExactScalar:
+            return sum((a * b for a, b in zip(left, right, strict=True)), Fraction(0))
+
+        g00, g01, g11 = dot(first, first), dot(first, second), dot(second, second)
+        determinant = g00 * g11 - g01 * g01
+        if determinant <= 0:
+            return None
+        first_coordinate = dot(delta, first)
+        second_coordinate = dot(delta, second)
+        cosine = (first_coordinate * g11 - second_coordinate * g01) / (
+            determinant * curve.radius_exact
+        )
+        sine = (second_coordinate * g00 - first_coordinate * g01) / (
+            determinant * curve.radius_exact
+        )
+        reconstructed = tuple(
+            curve.radius_exact * (cosine * first[axis] + sine * second[axis])
+            for axis in range(3)
+        )
+        if cosine * cosine + sine * sine != 1 or reconstructed != delta:
+            return None
+        return point[0], point[1], point[2]
+    parameter_exact = (
+        root.parameter_exact if root.parameter_exact is not None else edge_parameter_exact
+    )
+    if parameter_exact is not None:
+        source_point = exact_curve_parameter_point(curve, parameter_exact)
+        if source_point is not None and tuple(source_point) == root.point_exact:
+            return source_point[0], source_point[1], source_point[2]
+    if not isinstance(curve, SurfaceMappedCurve):
+        return None
+    pcurve = curve.pcurve
+    if (
+        not isinstance(pcurve, ConicRootLinePCurve)
+        or pcurve.phase_shift_exact != 0
+        or pcurve.root.identity_payload() != root.root.identity_payload()
+        or root.parameter_exact is None
+    ):
+        return None
+    height = (
+        pcurve.height_origin_exact + pcurve.height_direction_exact * root.parameter_exact
+    )
+    conic = root.root.conic
+
+    def cylinder_lift(
+        patch: CylinderPatch, exact_radius: ExactScalar, /
+    ) -> tuple[ExactScalar, ExactScalar, ExactScalar] | None:
+        if not isinstance(conic, CircleCurve) or (
+            conic.center_exact != patch.origin_exact
+            or conic.first_axis_exact != patch.first_axis_exact
+            or conic.second_axis_exact != patch.second_axis_exact
+            or conic.radius_exact != exact_radius
+        ):
+            return None
+        first, second, third = (
+            value + height * axis
+            for value, axis in zip(root.root.exact_point(), patch.axis_exact, strict=True)
+        )
+        return first, second, third
+
+    if isinstance(curve.surface, CylinderPatch):
+        return cylinder_lift(curve.surface, curve.surface.radius_exact)
+    if isinstance(curve.surface, OffsetSurface) and isinstance(
+        curve.surface.base, CylinderPatch
+    ):
+        base = curve.surface.base
+        return cylinder_lift(
+            base,
+            base.radius_exact + curve.surface.frame_sign * curve.surface.distance_exact,
+        )
+    if isinstance(curve.surface, ExtrusionSurface):
+        if carrier_payload(conic) != carrier_payload(curve.surface.curve):
+            return None
+        direction = rational_vector(np.asarray(curve.surface.direction))
+        first, second, third = (
+            value + height * axis
+            for value, axis in zip(root.root.exact_point(), direction, strict=True)
+        )
+        return first, second, third
+    if not isinstance(curve.surface, RevolutionSurface):
+        return None
+
+    profile = curve.surface.curve
+    if isinstance(profile, ExactLineCurve):
+        profile_point = profile.evaluate_exact(height)
+    elif isinstance(profile, LineCurve):
+        origin = profile.origin_exact
+        direction = profile.direction_exact
+        profile_point = tuple(
+            first + height * delta for first, delta in zip(origin, direction, strict=True)
+        )
+    elif isinstance(profile, BSplineCurve):
+        try:
+            spans = profile.prepare_spans().spans
+        except (ValueError, ZeroDivisionError):
+            return None
+        selected = next(
+            (
+                span
+                for span in spans
+                if span.parameter_bounds[0] <= height < span.parameter_bounds[1]
+            ),
+            spans[-1] if spans and height == spans[-1].parameter_bounds[1] else None,
+        )
+        if selected is None:
+            return None
+        first, last = selected.parameter_bounds
+        relative = (height - first) / (last - first)
+        degree = selected.degree
+        coefficients = selected.homogeneous_bernstein_coefficients
+        homogeneous = tuple(
+            sum(
+                (
+                    row[axis]
+                    * comb(degree, index)
+                    * relative**index
+                    * (1 - relative) ** (degree - index)
+                    for index, row in enumerate(coefficients)
+                ),
+                Fraction(0),
+            )
+            for axis in range(len(coefficients[0]))
+        )
+        if homogeneous[-1] <= 0:
+            return None
+        profile_point = tuple(value / homogeneous[-1] for value in homogeneous[:-1])
+    else:
+        return None
+
+    axis_origin = rational_vector(np.asarray(curve.surface.axis_origin))
+    axis = rational_vector(np.asarray(curve.surface.axis_direction))
+    if sum((value * value for value in axis), Fraction(0)) != 1:
+        return None
+    relative = tuple(
+        point - origin for point, origin in zip(profile_point, axis_origin, strict=True)
+    )
+    axial = sum(
+        (value * direction for value, direction in zip(relative, axis, strict=True)),
+        Fraction(0),
+    )
+    center = tuple(
+        origin + axial * direction
+        for origin, direction in zip(axis_origin, axis, strict=True)
+    )
+    radial = tuple(
+        value - axial * direction for value, direction in zip(relative, axis, strict=True)
+    )
+    if not isinstance(conic, CircleCurve) or conic.center_exact != center:
+        return None
+    first_radial = tuple(conic.radius_exact * value for value in conic.first_axis_exact)
+    second_radial = tuple(conic.radius_exact * value for value in conic.second_axis_exact)
+    expected_second = (
+        axis[1] * radial[2] - axis[2] * radial[1],
+        axis[2] * radial[0] - axis[0] * radial[2],
+        axis[0] * radial[1] - axis[1] * radial[0],
+    )
+    if first_radial != radial or second_radial != expected_second:
+        return None
+    first, second, third = root.root.exact_point()
+    return first, second, third
+
+
 def _validate_root_bindings(
     points: np.ndarray,
     exact_points: tuple[tuple[Fraction, Fraction, Fraction] | None, ...],
@@ -1152,328 +1479,13 @@ def _validate_root_bindings(
             and root.primary.source_root is None
         )
 
-    def conic_endpoint_curve_point(
-        root: ConicParameterEndpoint,
-        curve: BRepCurve,
-        edge_parameter_exact: Fraction | None = None,
-        /,
-    ) -> tuple[ExactScalar, ExactScalar, ExactScalar] | None:
-        from math import comb
-
-        from ..._interpolation import rational_bspline_curve_spans
-        from .._rational import rational_vector
-        from ._intersection_curve import exact_curve_parameter_point
-        from ._patches import (
-            BSplineCurve,
-            CircleCurve,
-            ConicRootLinePCurve,
-            CylinderPatch,
-            ExactLineCurve,
-            ExtrusionSurface,
-            LineCurve,
-            OffsetSurface,
-            RevolutionSurface,
-            SurfaceIsoparametricCurve,
-            SurfaceMappedCurve,
-        )
-        from ._placed import PlacedCurve
-
-        if isinstance(curve, PlacedCurve):
-            source_point = conic_endpoint_curve_point(
-                root, curve.definition, edge_parameter_exact
-            )
-            return None if source_point is None else curve.affine.apply(source_point)
-
-        if (
-            isinstance(curve, SurfaceMappedCurve)
-            and isinstance(curve.surface, OffsetSurface)
-            and isinstance(curve.surface.base, RevolutionSurface)
-            and isinstance(curve.pcurve, LineCurve)
-            and root.parameter_exact is not None
-        ):
-            if curve.pcurve.origin_exact != (
-                Fraction(0),
-                Fraction(0),
-            ) or curve.pcurve.direction_exact != (Fraction(0), Fraction(1)):
-                return None
-            from ._root_bindings import revolution_offset_conic_frame
-
-            frame = revolution_offset_conic_frame(curve.surface, root.parameter_exact)
-            if frame is None:
-                return None
-            point, center, first_axis, second_axis, radius = frame
-            conic = root.root.conic
-            if (
-                not isinstance(conic, CircleCurve)
-                or conic.center_exact != center
-                or conic.first_axis_exact != first_axis
-                or conic.second_axis_exact != second_axis
-                or conic.radius_exact != radius
-                or root.root.cosine_exact != 1
-                or root.root.sine_exact != 0
-                or root.point_exact != point
-            ):
-                return None
-            return point
-        if (
-            isinstance(curve, SurfaceIsoparametricCurve)
-            and isinstance(curve.surface, OffsetSurface)
-            and isinstance(curve.surface.base, RevolutionSurface)
-            and isinstance(curve.surface.base.curve, CircleCurve)
-            and curve.fixed_axis == 0
-        ):
-            surface = curve.surface
-            if not isinstance(surface, OffsetSurface):
-                return None
-            base = surface.base
-            if not isinstance(base, RevolutionSurface) or not isinstance(
-                base.curve, CircleCurve
-            ):
-                return None
-            profile = base.curve
-            witness = surface.exact_sphere_revolution_witness()
-            if witness is None:
-                return None
-            center, radius, axis, frame_sign = witness
-            period = surface.periods[0]
-            if (
-                len(center) != 3
-                or len(axis) != 3
-                or frame_sign not in (-1, 1)
-                or surface.native_period_symbols()[0] != "two_pi"
-                or period is None
-                or curve.fixed_value not in (0.0, float(period))
-                or profile.center_exact != center
-                or profile.second_axis_exact != axis
-                and tuple(-value for value in profile.second_axis_exact) != axis
-            ):
-                return None
-            offset_radius = radius + frame_sign * surface.distance_exact
-            conic = root.root.conic
-            if (
-                offset_radius <= 0
-                or not isinstance(conic, CircleCurve)
-                or conic.center_exact != center
-                or conic.first_axis_exact != profile.first_axis_exact
-                or conic.second_axis_exact != profile.second_axis_exact
-                or conic.radius_exact != offset_radius
-                or root.root.cosine_exact != 0
-                or root.root.sine_exact not in (-1, 1)
-                or root.root.exact_point() != root.point_exact
-            ):
-                return None
-            expected_point: tuple[ExactScalar, ExactScalar, ExactScalar] = (
-                center[0]
-                + offset_radius * root.root.sine_exact * profile.second_axis_exact[0],
-                center[1]
-                + offset_radius * root.root.sine_exact * profile.second_axis_exact[1],
-                center[2]
-                + offset_radius * root.root.sine_exact * profile.second_axis_exact[2],
-            )
-            if expected_point != root.point_exact:
-                return None
-            return expected_point
-        if carrier_payload(root.root.conic) == carrier_payload(curve):
-            first, second, third = root.root.exact_point()
-            return first, second, third
-        if isinstance(curve, CircleCurve):
-            point = root.point_exact
-            if curve.radius_exact == 0:
-                return None
-            first = curve.first_axis_exact
-            second = curve.second_axis_exact
-            delta = tuple(point[axis] - curve.center_exact[axis] for axis in range(3))
-
-            def dot(
-                left: tuple[ExactScalar, ...],
-                right: tuple[ExactScalar, ...],
-                /,
-            ) -> ExactScalar:
-                return sum((a * b for a, b in zip(left, right, strict=True)), Fraction(0))
-
-            g00, g01, g11 = dot(first, first), dot(first, second), dot(second, second)
-            determinant = g00 * g11 - g01 * g01
-            if determinant <= 0:
-                return None
-            first_coordinate = dot(delta, first)
-            second_coordinate = dot(delta, second)
-            cosine = (first_coordinate * g11 - second_coordinate * g01) / (
-                determinant * curve.radius_exact
-            )
-            sine = (second_coordinate * g00 - first_coordinate * g01) / (
-                determinant * curve.radius_exact
-            )
-            reconstructed = tuple(
-                curve.radius_exact * (cosine * first[axis] + sine * second[axis])
-                for axis in range(3)
-            )
-            if cosine * cosine + sine * sine != 1 or reconstructed != delta:
-                return None
-            return point[0], point[1], point[2]
-        parameter_exact = (
-            root.parameter_exact
-            if root.parameter_exact is not None
-            else edge_parameter_exact
-        )
-        if parameter_exact is not None:
-            source_point = exact_curve_parameter_point(curve, parameter_exact)
-            if source_point is not None and tuple(source_point) == root.point_exact:
-                return source_point[0], source_point[1], source_point[2]
-        if not isinstance(curve, SurfaceMappedCurve):
-            return None
-        pcurve = curve.pcurve
-        if (
-            not isinstance(pcurve, ConicRootLinePCurve)
-            or pcurve.phase_shift_exact != 0
-            or pcurve.root.identity_payload() != root.root.identity_payload()
-            or root.parameter_exact is None
-        ):
-            return None
-        height = (
-            pcurve.height_origin_exact
-            + pcurve.height_direction_exact * root.parameter_exact
-        )
-        conic = root.root.conic
-
-        def cylinder_lift(
-            patch: CylinderPatch, exact_radius: ExactScalar, /
-        ) -> tuple[ExactScalar, ExactScalar, ExactScalar] | None:
-            if not isinstance(conic, CircleCurve) or (
-                conic.center_exact != patch.origin_exact
-                or conic.first_axis_exact != patch.first_axis_exact
-                or conic.second_axis_exact != patch.second_axis_exact
-                or conic.radius_exact != exact_radius
-            ):
-                return None
-            first, second, third = (
-                value + height * axis
-                for value, axis in zip(
-                    root.root.exact_point(), patch.axis_exact, strict=True
-                )
-            )
-            return first, second, third
-
-        if isinstance(curve.surface, CylinderPatch):
-            return cylinder_lift(curve.surface, curve.surface.radius_exact)
-        if isinstance(curve.surface, OffsetSurface) and isinstance(
-            curve.surface.base, CylinderPatch
-        ):
-            base = curve.surface.base
-            return cylinder_lift(
-                base,
-                base.radius_exact
-                + curve.surface.frame_sign * curve.surface.distance_exact,
-            )
-        if isinstance(curve.surface, ExtrusionSurface):
-            if carrier_payload(conic) != carrier_payload(curve.surface.curve):
-                return None
-            direction = rational_vector(np.asarray(curve.surface.direction))
-            first, second, third = (
-                value + height * axis
-                for value, axis in zip(root.root.exact_point(), direction, strict=True)
-            )
-            return first, second, third
-        if not isinstance(curve.surface, RevolutionSurface):
-            return None
-
-        profile = curve.surface.curve
-        if isinstance(profile, ExactLineCurve):
-            profile_point = profile.evaluate_exact(height)
-        elif isinstance(profile, LineCurve):
-            origin = profile.origin_exact
-            direction = profile.direction_exact
-            profile_point = tuple(
-                first + height * delta
-                for first, delta in zip(origin, direction, strict=True)
-            )
-        elif isinstance(profile, BSplineCurve):
-            try:
-                spans = rational_bspline_curve_spans(
-                    profile.exact_control_points,
-                    profile.exact_weights,
-                    profile.exact_knots,
-                    profile.degree,
-                )
-            except (TypeError, ValueError, ZeroDivisionError):
-                return None
-            selected = next(
-                (
-                    span
-                    for span in spans
-                    if span.parameter_bounds[0] <= height < span.parameter_bounds[1]
-                ),
-                spans[-1] if spans and height == spans[-1].parameter_bounds[1] else None,
-            )
-            if selected is None:
-                return None
-            first, last = selected.parameter_bounds
-            relative = (height - first) / (last - first)
-            degree = selected.degree
-            coefficients = selected.homogeneous_bernstein_coefficients
-            homogeneous = tuple(
-                sum(
-                    (
-                        row[axis]
-                        * comb(degree, index)
-                        * relative**index
-                        * (1 - relative) ** (degree - index)
-                        for index, row in enumerate(coefficients)
-                    ),
-                    Fraction(0),
-                )
-                for axis in range(len(coefficients[0]))
-            )
-            if homogeneous[-1] <= 0:
-                return None
-            profile_point = tuple(value / homogeneous[-1] for value in homogeneous[:-1])
-        else:
-            return None
-
-        axis_origin = rational_vector(np.asarray(curve.surface.axis_origin))
-        axis = rational_vector(np.asarray(curve.surface.axis_direction))
-        if sum((value * value for value in axis), Fraction(0)) != 1:
-            return None
-        relative = tuple(
-            point - origin
-            for point, origin in zip(profile_point, axis_origin, strict=True)
-        )
-        axial = sum(
-            (value * direction for value, direction in zip(relative, axis, strict=True)),
-            Fraction(0),
-        )
-        center = tuple(
-            origin + axial * direction
-            for origin, direction in zip(axis_origin, axis, strict=True)
-        )
-        radial = tuple(
-            value - axial * direction
-            for value, direction in zip(relative, axis, strict=True)
-        )
-        if not isinstance(conic, CircleCurve) or conic.center_exact != center:
-            return None
-        first_radial = tuple(
-            conic.radius_exact * value for value in conic.first_axis_exact
-        )
-        second_radial = tuple(
-            conic.radius_exact * value for value in conic.second_axis_exact
-        )
-        expected_second = (
-            axis[1] * radial[2] - axis[2] * radial[1],
-            axis[2] * radial[0] - axis[0] * radial[2],
-            axis[0] * radial[1] - axis[1] * radial[0],
-        )
-        if first_radial != radial or second_radial != expected_second:
-            return None
-        first, second, third = root.root.exact_point()
-        return first, second, third
-
     def full_period_pair(
         roots: tuple[object | None, object | None], carrier: BRepCurve, /
     ) -> bool:
-        if all(isinstance(root, NativePeriodEndpoint) for root in roots):
-            first, last = roots
-            assert isinstance(first, NativePeriodEndpoint)
-            assert isinstance(last, NativePeriodEndpoint)
+        first, last = roots
+        if isinstance(first, NativePeriodEndpoint) and isinstance(
+            last, NativePeriodEndpoint
+        ):
             same_patch = (first.patch is None and last.patch is None) or (
                 first.patch is not None
                 and last.patch is not None
@@ -1487,11 +1499,11 @@ def _validate_root_bindings(
                 and first.rational == last.rational
                 and last.turns - first.turns == 1
             )
-        if not all(isinstance(root, ConicParameterEndpoint) for root in roots):
+        if not (
+            isinstance(first, ConicParameterEndpoint)
+            and isinstance(last, ConicParameterEndpoint)
+        ):
             return False
-        first, last = roots
-        assert isinstance(first, ConicParameterEndpoint)
-        assert isinstance(last, ConicParameterEndpoint)
         first_root, last_root = first.root, last.root
         return bool(
             isinstance(carrier, (CircleCurve, EllipseCurve))
@@ -1578,7 +1590,6 @@ def _validate_root_bindings(
                     and root.parameter_exact is not None
                     and isinstance(carrier, (CircleCurve, EllipseCurve))
                 ):
-                    # A nonzero rational phase has a transcendental point.
                     from ._intersection_curve import exact_curve_parameter_point
 
                     if (
@@ -1590,7 +1601,7 @@ def _validate_root_bindings(
                         )
                 if (
                     coedge is None
-                    and conic_endpoint_curve_point(
+                    and _conic_endpoint_curve_point(
                         root,
                         carrier,
                         Fraction.from_float(float(ranges[edge, endpoint])),
@@ -2024,7 +2035,11 @@ def _certify_edge_vertex_gap_bounds(
                 and 0.0 <= lower <= representative <= upper <= curve.num_charts
                 and lower < upper
             ):
-                from .._interval_enclosure import interval_add, interval_multiply
+                from .._interval_enclosure import (
+                    interval_add,
+                    interval_multiply,
+                    IntervalExtensionError,
+                )
 
                 pcurve = curve.p_curve("first")
                 try:
@@ -2041,7 +2056,7 @@ def _certify_edge_vertex_gap_bounds(
                             (tangent[0][1], tangent[1][1]),
                         ),
                     )
-                except (NotImplementedError, ValueError):
+                except (NotImplementedError, IntervalExtensionError, ValueError):
                     pass
                 else:
                     if all(np.all(np.isfinite(bound)) for bound in derivative):
@@ -2257,6 +2272,106 @@ def _certify_edge_vertex_gap_bounds(
     return tuple(rows) if any(bound for row in rows for bound in row) else None
 
 
+def _try_native_coedge_gap_batch(
+    pending: list[
+        tuple[
+            int,
+            BRepCurve,
+            BRepCurve,
+            AbstractSurfacePatch,
+            float,
+            float,
+            float,
+        ]
+    ],
+    /,
+) -> dict[int, float]:
+    """Batch-certify binary64-exact coedge gaps via native meshcore when available."""
+    if not pending:
+        return {}
+    from ..._meshcore import (
+        cad_certify_coedge_gaps_batch,
+        CAD_COEDGE_GAP_CERTIFIED,
+        meshcore_available,
+    )
+
+    if not meshcore_available():
+        return {}
+    from ...meshing.providers._native_cad_bundle import (
+        cad_entity_model,
+        CadBundleSupportError,
+    )
+    from ._root_bindings import _source_coefficients_are_binary
+
+    eligible = [
+        item
+        for item in pending
+        if _source_coefficients_are_binary(item[1])
+        and _source_coefficients_are_binary(item[2])
+        and _source_coefficients_are_binary(item[3])
+    ]
+    if not eligible:
+        return {}
+    surfaces: list[AbstractSurfacePatch] = []
+    surface_idx: dict[int, int] = {}
+    curves: list[AbstractCurve] = []
+    curve_idx: dict[int, int] = {}
+    pcurves: list[tuple[AbstractCurve, float, float]] = []
+    s_slots: list[int] = []
+    c_slots: list[int] = []
+    p_slots: list[int] = []
+    t_lo: list[float] = []
+    t_hi: list[float] = []
+    tols: list[float] = []
+    for _coedge, curve, pcurve, patch, first, last, limit in eligible:
+        if not isinstance(curve, AbstractCurve) or not isinstance(pcurve, AbstractCurve):
+            return {}
+        sid = id(patch)
+        if sid not in surface_idx:
+            surface_idx[sid] = len(surfaces)
+            surfaces.append(patch)
+        cid = id(curve)
+        if cid not in curve_idx:
+            curve_idx[cid] = len(curves)
+            curves.append(curve)
+        p_slots.append(len(pcurves))
+        pcurves.append((pcurve, first, last))
+        s_slots.append(surface_idx[sid])
+        c_slots.append(curve_idx[cid])
+        t_lo.append(first)
+        t_hi.append(last)
+        tols.append(limit)
+    try:
+        cad_model = cad_entity_model(tuple(surfaces), tuple(curves), tuple(pcurves))
+    except (CadBundleSupportError, ValueError):
+        return {}
+    c_nodes = np.asarray(
+        [cad_model.curve_nodes[slot] for slot in c_slots], dtype=np.int32
+    )
+    p_nodes = np.asarray(
+        [cad_model.use_pcurve_nodes[slot] for slot in p_slots], dtype=np.int32
+    )
+    s_nodes = np.asarray(
+        [cad_model.surface_nodes[slot] for slot in s_slots], dtype=np.int32
+    )
+    result = cad_certify_coedge_gaps_batch(
+        cad_model,
+        c_nodes,
+        p_nodes,
+        s_nodes,
+        np.asarray(t_lo, dtype=np.float64),
+        np.asarray(t_hi, dtype=np.float64),
+        np.asarray(tols, dtype=np.float64),
+    )
+    certified: dict[int, float] = {}
+    for index, (coedge, _c, _p, _s, _f, _l, limit) in enumerate(eligible):
+        if int(result.status_flags[index]) == CAD_COEDGE_GAP_CERTIFIED:
+            gap_hi = float(result.gap_hi[index])
+            if np.isfinite(gap_hi) and gap_hi <= limit:
+                certified[coedge] = gap_hi
+    return certified
+
+
 def _certify_edge_face_gap_bounds(
     geometry: BRepGeometry,
     patches: tuple[AbstractSurfacePatch, ...],
@@ -2279,6 +2394,7 @@ def _certify_edge_face_gap_bounds(
         raise ValueError("parameter_bounds must contain one 2D box per source face.")
     if declared_bounds is not None and len(declared_bounds) != len(geometry.coedge_edges):
         raise ValueError("Declared face-gap bounds must align with every source coedge.")
+    from ._carrier_pieces import carrier_content_id
     from ._conic_gaps import native_face_gap_squared
     from ._correspondence import (
         _exact_spline_boundary_lift,
@@ -2297,71 +2413,34 @@ def _certify_edge_face_gap_bounds(
                         "Each source coedge must belong to exactly one face."
                     )
                 coedge_faces[coedge] = face
-    bounds: list[float] = []
+    coedge_count = len(geometry.coedge_edges)
+    bounds: list[float | None] = [None] * coedge_count
+    declared_limits: list[float | None] = [None] * coedge_count
     ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
     rectangle_bounds: dict[
         int, tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]] | None
     ] = {}
+    curve_cids: dict[int, str] = {}
+    pcurve_cids: dict[int, str] = {}
+    patch_cids: dict[int, str] = {}
+    pending: list[
+        tuple[
+            int,
+            BRepCurve,
+            BRepCurve,
+            AbstractSurfacePatch,
+            SurfaceRegion,
+            float,
+            float,
+            tuple[str, str, str, tuple[float, float, float, float], float, float],
+            float | None,
+        ]
+    ] = []
     for coedge, edge in enumerate(geometry.coedge_edges):
         face = coedge_faces[coedge]
         if face < 0:
             raise ValueError("Every source coedge must belong to a face.")
-        curve_index = geometry.edge_curves[edge]
-        if curve_index < 0:
-            if not certified_degenerate_coedges:
-                if exact_unsupported:
-                    raise ValueError(
-                        "A degenerate coedge has no supported exact face-gap proof."
-                    )
-                return None
-            squared = Fraction(0)
-        else:
-            curve, pcurve, patch = (
-                geometry.curves[curve_index],
-                geometry.pcurves[coedge],
-                patches[face],
-            )
-            region_box = (
-                patch.parameter_domain if bounds_array is None else bounds_array[face]
-            )
-            if region_box is None:
-                region_box = ((0.0, 0.0), (1.0, 1.0))
-            region = SurfaceRegion(patch, np.asarray(region_box, dtype=np.float64))
-            first, last = (float(value) for value in ranges[edge])
-            if exact_source_lift(curve, pcurve, region, first, last):
-                squared = Fraction(0)
-            else:
-                if face not in rectangle_bounds:
-                    loops = geometry.face_loops[face]
-                    boundary = (
-                        tuple(
-                            (
-                                geometry.pcurves[used],
-                                float(ranges[geometry.coedge_edges[used], 0]),
-                                float(ranges[geometry.coedge_edges[used], 1]),
-                            )
-                            for used in loops[0]
-                        )
-                        if len(loops) == 1
-                        else ()
-                    )
-                    rectangle_bounds[face] = _exact_spline_rectangle_bounds(
-                        region, boundary
-                    )
-                exact_box = rectangle_bounds[face]
-                if exact_box is not None and _exact_spline_boundary_lift(
-                    curve, pcurve, region, first, last, exact_region_bounds=exact_box
-                ):
-                    squared = Fraction(0)
-                else:
-                    squared = native_face_gap_squared(curve, pcurve, region, first, last)
-            if squared is None:
-                if exact_unsupported:
-                    raise ValueError(
-                        f"No exact source face-gap proof supports coedge {coedge}."
-                    )
-                return None
-        bound = square_root_interval(squared)[1]
+        declared_limit: float | None = None
         if declared_bounds is not None:
             limit = declared_bounds[coedge]
             if (
@@ -2373,14 +2452,339 @@ def _certify_edge_face_gap_bounds(
                 raise ValueError(
                     "Declared face-gap limits must be finite nonnegative real scalars."
                 )
-            if bound > float(limit):
-                raise ValueError(
-                    f"Declared face-gap limit for coedge {coedge} does not cover its recomputed source gap."
+            declared_limit = float(limit)
+            declared_limits[coedge] = declared_limit
+        curve_index = geometry.edge_curves[edge]
+        if curve_index < 0:
+            if not certified_degenerate_coedges:
+                if exact_unsupported:
+                    raise ValueError(
+                        "A degenerate coedge has no supported exact face-gap proof."
+                    )
+                return None
+            bounds[coedge] = 0.0
+            continue
+        curve, pcurve, patch = (
+            geometry.curves[curve_index],
+            geometry.pcurves[coedge],
+            patches[face],
+        )
+        region_box = (
+            patch.parameter_domain if bounds_array is None else bounds_array[face]
+        )
+        if region_box is None:
+            region_box = ((0.0, 0.0), (1.0, 1.0))
+        region_array = np.asarray(region_box, dtype=np.float64)
+        first, last = (float(value) for value in ranges[edge])
+        c_cid = curve_cids.get(curve_index)
+        if c_cid is None:
+            c_cid = carrier_content_id(curve)
+            curve_cids[curve_index] = c_cid
+        p_cid = pcurve_cids.get(coedge)
+        if p_cid is None:
+            p_cid = carrier_content_id(pcurve)
+            pcurve_cids[coedge] = p_cid
+        s_cid = patch_cids.get(face)
+        if s_cid is None:
+            s_cid = carrier_content_id(patch)
+            patch_cids[face] = s_cid
+        box_key = (
+            float(region_array[0, 0]),
+            float(region_array[0, 1]),
+            float(region_array[1, 0]),
+            float(region_array[1, 1]),
+        )
+        cache_key = (c_cid, p_cid, s_cid, box_key, first, last)
+        if cache_key in _COEDGE_FACE_GAP_CACHE:
+            _COEDGE_FACE_GAP_CACHE.move_to_end(cache_key)
+            squared = _COEDGE_FACE_GAP_CACHE[cache_key]
+            if squared is None:
+                if exact_unsupported:
+                    raise ValueError(
+                        f"No exact source face-gap proof supports coedge {coedge}."
+                    )
+                return None
+            bounds[coedge] = square_root_interval(squared)[1]
+            continue
+        region = SurfaceRegion(patch, region_array)
+        if exact_source_lift(curve, pcurve, region, first, last):
+            _COEDGE_FACE_GAP_CACHE[cache_key] = Fraction(0)
+            if len(_COEDGE_FACE_GAP_CACHE) > _MAX_COEDGE_GAP_CACHE_SIZE:
+                _COEDGE_FACE_GAP_CACHE.popitem(last=False)
+            bounds[coedge] = 0.0
+            continue
+        if face not in rectangle_bounds:
+            loops = geometry.face_loops[face]
+            boundary = (
+                tuple(
+                    (
+                        geometry.pcurves[used],
+                        float(ranges[geometry.coedge_edges[used], 0]),
+                        float(ranges[geometry.coedge_edges[used], 1]),
+                    )
+                    for used in loops[0]
                 )
-        bounds.append(bound)
-    return tuple(bounds)
+                if len(loops) == 1
+                else ()
+            )
+            rectangle_bounds[face] = _exact_spline_rectangle_bounds(region, boundary)
+        exact_box = rectangle_bounds[face]
+        if exact_box is not None and _exact_spline_boundary_lift(
+            curve, pcurve, region, first, last, exact_region_bounds=exact_box
+        ):
+            _COEDGE_FACE_GAP_CACHE[cache_key] = Fraction(0)
+            if len(_COEDGE_FACE_GAP_CACHE) > _MAX_COEDGE_GAP_CACHE_SIZE:
+                _COEDGE_FACE_GAP_CACHE.popitem(last=False)
+            bounds[coedge] = 0.0
+            continue
+        use_fast_tol = (
+            declared_limit
+            if declared_limit is not None and declared_limit > 0.0
+            else None
+        )
+        pending.append(
+            (
+                coedge,
+                curve,
+                pcurve,
+                patch,
+                region,
+                first,
+                last,
+                cache_key,
+                use_fast_tol,
+            )
+        )
+
+    native_certified = _try_native_coedge_gap_batch(
+        [
+            (coedge, curve, pcurve, patch, first, last, use_fast_tol)
+            for coedge, curve, pcurve, patch, _r, first, last, _k, use_fast_tol in pending
+            if use_fast_tol is not None
+        ]
+    )
+    for (
+        coedge,
+        curve,
+        pcurve,
+        _patch,
+        region,
+        first,
+        last,
+        cache_key,
+        use_fast_tol,
+    ) in pending:
+        if coedge in native_certified:
+            bounds[coedge] = native_certified[coedge]
+            continue
+        squared = native_face_gap_squared(
+            curve, pcurve, region, first, last, tolerance=use_fast_tol
+        )
+        if use_fast_tol is None:
+            _COEDGE_FACE_GAP_CACHE[cache_key] = squared
+            if len(_COEDGE_FACE_GAP_CACHE) > _MAX_COEDGE_GAP_CACHE_SIZE:
+                _COEDGE_FACE_GAP_CACHE.popitem(last=False)
+        if squared is None:
+            if exact_unsupported:
+                raise ValueError(
+                    f"No exact source face-gap proof supports coedge {coedge}."
+                )
+            return None
+        bounds[coedge] = square_root_interval(squared)[1]
+
+    resolved: list[float] = []
+    for coedge, bound in enumerate(bounds):
+        if bound is None:
+            raise RuntimeError(
+                f"Internal error: missing certified gap bound for coedge {coedge}."
+            )
+        declared_limit = declared_limits[coedge]
+        if declared_limit is not None and bound > declared_limit:
+            raise ValueError(
+                f"Declared face-gap limit for coedge {coedge} does not cover its recomputed source gap."
+            )
+        resolved.append(bound)
+    return tuple(resolved)
 
 
+def _validate_exact_vertex_points(
+    points_host: np.ndarray,
+    vertex_exact_points: tuple[tuple[Fraction, Fraction, Fraction] | None, ...] | None,
+    /,
+) -> tuple[tuple[Fraction, Fraction, Fraction] | None, ...]:
+    if vertex_exact_points is None:
+        return (None,) * points_host.shape[0]
+    exact_vertices = tuple(vertex_exact_points)
+    if len(exact_vertices) != points_host.shape[0]:
+        raise ValueError("vertex_exact_points must align with vertex_points.")
+    for index, exact in enumerate(exact_vertices):
+        if exact is None:
+            continue
+        if len(exact) != 3 or any(not isinstance(value, Fraction) for value in exact):
+            raise TypeError(
+                "Each exact vertex binding must be a 3D Fraction tuple or None."
+            )
+        rounded = np.asarray(tuple(float(value) for value in exact), dtype=np.float64)
+        if not np.all(np.isfinite(rounded)) or not np.array_equal(
+            rounded, points_host[index]
+        ):
+            raise ValueError(
+                "Rounded vertex coordinates must realize their exact source binding."
+            )
+    return exact_vertices
+
+
+def _validate_declared_gap_bounds(
+    edge_vertex_gap_bounds: tuple[tuple[float, float], ...] | None,
+    edge_face_gap_bounds: tuple[float, ...] | None,
+    edge_count: int,
+    coedge_count: int,
+    /,
+) -> tuple[tuple[tuple[float, float], ...] | None, tuple[float, ...] | None]:
+    if edge_vertex_gap_bounds is None:
+        edge_vertex_gap_bounds_ = None
+    else:
+        raw_vertex_gaps = tuple(tuple(row) for row in edge_vertex_gap_bounds)
+        if len(raw_vertex_gaps) != edge_count or any(
+            len(row) != 2
+            or any(
+                isinstance(value, (bool, np.bool_))
+                or not isinstance(value, Real)
+                or not np.isfinite(value)
+                or value < 0.0
+                for value in row
+            )
+            for row in raw_vertex_gaps
+        ):
+            raise ValueError(
+                "edge_vertex_gap_bounds must contain finite nonnegative endpoint pairs per edge."
+            )
+        edge_vertex_gap_bounds_ = tuple(
+            (float(row[0]), float(row[1])) for row in raw_vertex_gaps
+        )
+    if edge_face_gap_bounds is None:
+        edge_face_gap_bounds_ = None
+    else:
+        raw_face_gaps = tuple(edge_face_gap_bounds)
+        if len(raw_face_gaps) != coedge_count or any(
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, Real)
+            or not np.isfinite(value)
+            or value < 0.0
+            for value in raw_face_gaps
+        ):
+            raise ValueError(
+                "edge_face_gap_bounds must contain finite nonnegative bounds per coedge."
+            )
+        edge_face_gap_bounds_ = tuple(float(value) for value in raw_face_gaps)
+    return edge_vertex_gap_bounds_, edge_face_gap_bounds_
+
+
+def _validate_exact_line_bindings(
+    points_host: np.ndarray,
+    exact_vertices: tuple[tuple[Fraction, Fraction, Fraction] | None, ...],
+    vertex_roots: tuple[BRepVertexRoot | None, ...],
+    curves: tuple[BRepCurve, ...],
+    edge_curves: tuple[int, ...],
+    ranges_host: np.ndarray,
+    edge_vertices: tuple[tuple[int, int], ...],
+    /,
+) -> None:
+    from ._patches import LineCurve
+    from ._root_bindings import BRepConicVertex, BRepVertexRoot
+
+    def source_vertex(index: int, /) -> tuple[Fraction, Fraction, Fraction]:
+        exact = exact_vertices[index]
+        if exact is not None:
+            return exact
+        values = tuple(Fraction.from_float(float(value)) for value in points_host[index])
+        return values[0], values[1], values[2]
+
+    for edge, curve_index in enumerate(edge_curves):
+        if curve_index < 0:
+            continue
+        curve = curves[curve_index]
+        if isinstance(curve, ExactLineCurve):
+            first, last = ranges_host[edge]
+            if first < 0.0 or last > 1.0:
+                raise ValueError("ExactLineCurve edge ranges must lie in [0, 1].")
+            start, end = edge_vertices[edge]
+            if curve.evaluate_exact(Fraction.from_float(float(first))) != source_vertex(
+                start
+            ) or curve.evaluate_exact(Fraction.from_float(float(last))) != source_vertex(
+                end
+            ):
+                raise ValueError(
+                    "ExactLineCurve endpoints must match their exact vertex bindings."
+                )
+        elif isinstance(curve, LineCurve):
+            for endpoint, vertex in enumerate(edge_vertices[edge]):
+                exact_point = exact_vertices[vertex]
+                vertex_root = vertex_roots[vertex]
+                if exact_point is None and isinstance(vertex_root, BRepVertexRoot):
+                    if isinstance(vertex_root.primary, BRepConicVertex):
+                        exact_point = vertex_root.primary.point_exact
+                if exact_point is None:
+                    continue
+                parameter = Fraction.from_float(float(ranges_host[edge, endpoint]))
+                if curve.evaluate_exact(parameter) != exact_point:
+                    raise ValueError(
+                        "LineCurve endpoint must match its exact vertex source binding."
+                    )
+
+
+def _validate_face_shell_solid_incidence(
+    coedge_count: int,
+    coedge_edges: tuple[int, ...],
+    coedge_senses: tuple[int, ...],
+    edge_vertices: tuple[tuple[int, int], ...],
+    face_loops: tuple[tuple[tuple[int, ...], ...], ...],
+    shell_faces: tuple[tuple[int, ...], ...],
+    shell_orientations: tuple[tuple[int, ...], ...],
+    solid_shells: tuple[tuple[int, ...], ...],
+    /,
+) -> None:
+    if any(not loops or any(not loop for loop in loops) for loops in face_loops):
+        raise ValueError("Every face requires nonempty coedge loops.")
+    used_coedges = tuple(
+        coedge for loops in face_loops for loop in loops for coedge in loop
+    )
+    if sorted(used_coedges) != list(range(coedge_count)):
+        raise ValueError("Each coedge must belong to exactly one face loop.")
+    for loops in face_loops:
+        for loop in loops:
+            if any(coedge < 0 or coedge >= coedge_count for coedge in loop):
+                raise ValueError("A face loop references an absent coedge.")
+            ends = tuple(
+                BRepGeometry._oriented_edge_vertices(
+                    edge_vertices[coedge_edges[coedge]],
+                    coedge_senses[coedge],
+                )
+                for coedge in loop
+            )
+            if any(
+                ends[index][1] != ends[(index + 1) % len(ends)][0]
+                for index in range(len(ends))
+            ):
+                raise ValueError("Oriented coedges in each face loop must connect.")
+    if len(shell_faces) != len(shell_orientations):
+        raise ValueError("shell_faces and shell_orientations must align.")
+    for faces, signs in zip(shell_faces, shell_orientations, strict=True):
+        if len(faces) != len(signs):
+            raise ValueError("Each shell face needs one orientation sign.")
+        if any(face < 0 or face >= len(face_loops) for face in faces):
+            raise ValueError("A shell references an absent face.")
+        if any(sign not in (-1, 1) for sign in signs):
+            raise ValueError("Shell face orientations must be -1 or 1.")
+    if any(
+        shell < 0 or shell >= len(shell_faces)
+        for shells in solid_shells
+        for shell in shells
+    ):
+        raise ValueError("A solid references an absent shell.")
+
+
+@final
 class BRepGeometry(StrictModule):
     """Source curves, p-curves, oriented topology and shared assembly structure."""
 
@@ -2474,30 +2878,7 @@ class BRepGeometry(StrictModule):
         points_host = np.asarray(points, dtype=np.float64)
         if not np.all(np.isfinite(points_host)):
             raise ValueError("vertex_points must be finite.")
-        if vertex_exact_points is None:
-            exact_vertices = (None,) * points.shape[0]
-        else:
-            exact_vertices = tuple(vertex_exact_points)
-            if len(exact_vertices) != points.shape[0]:
-                raise ValueError("vertex_exact_points must align with vertex_points.")
-            for index, exact in enumerate(exact_vertices):
-                if exact is None:
-                    continue
-                if len(exact) != 3 or any(
-                    not isinstance(value, Fraction) for value in exact
-                ):
-                    raise TypeError(
-                        "Each exact vertex binding must be a 3D Fraction tuple or None."
-                    )
-                rounded = np.asarray(
-                    tuple(float(value) for value in exact), dtype=np.float64
-                )
-                if not np.all(np.isfinite(rounded)) or not np.array_equal(
-                    rounded, points_host[index]
-                ):
-                    raise ValueError(
-                        "Rounded vertex coordinates must realize their exact source binding."
-                    )
+        exact_vertices = _validate_exact_vertex_points(points_host, vertex_exact_points)
         vertex_roots_ = (
             (None,) * points.shape[0] if vertex_roots is None else tuple(vertex_roots)
         )
@@ -2528,42 +2909,12 @@ class BRepGeometry(StrictModule):
             edge_endpoint_roots_,
             coedge_endpoint_roots_,
         )
-        if edge_vertex_gap_bounds is None:
-            edge_vertex_gap_bounds_ = None
-        else:
-            raw_vertex_gaps = tuple(tuple(row) for row in edge_vertex_gap_bounds)
-            if len(raw_vertex_gaps) != len(edge_curves_) or any(
-                len(row) != 2
-                or any(
-                    isinstance(value, (bool, np.bool_))
-                    or not isinstance(value, Real)
-                    or not np.isfinite(value)
-                    or value < 0.0
-                    for value in row
-                )
-                for row in raw_vertex_gaps
-            ):
-                raise ValueError(
-                    "edge_vertex_gap_bounds must contain finite nonnegative endpoint pairs per edge."
-                )
-            edge_vertex_gap_bounds_ = tuple(
-                (float(row[0]), float(row[1])) for row in raw_vertex_gaps
-            )
-        if edge_face_gap_bounds is None:
-            edge_face_gap_bounds_ = None
-        else:
-            raw_face_gaps = tuple(edge_face_gap_bounds)
-            if len(raw_face_gaps) != len(coedge_edges_) or any(
-                isinstance(value, (bool, np.bool_))
-                or not isinstance(value, Real)
-                or not np.isfinite(value)
-                or value < 0.0
-                for value in raw_face_gaps
-            ):
-                raise ValueError(
-                    "edge_face_gap_bounds must contain finite nonnegative bounds per coedge."
-                )
-            edge_face_gap_bounds_ = tuple(float(value) for value in raw_face_gaps)
+        edge_vertex_gap_bounds_, edge_face_gap_bounds_ = _validate_declared_gap_bounds(
+            edge_vertex_gap_bounds,
+            edge_face_gap_bounds,
+            len(edge_curves_),
+            len(coedge_edges_),
+        )
         if ranges.shape != (len(edge_curves_), 2):
             raise ValueError("edge_ranges must contain one interval per edge.")
         ranges_host = np.asarray(ranges)
@@ -2589,56 +2940,15 @@ class BRepGeometry(StrictModule):
             for index in pair
         ):
             raise ValueError("edge_vertices references an absent vertex.")
-        for edge, curve_index in enumerate(edge_curves_):
-            if curve_index < 0:
-                continue
-            curve = curves[curve_index]
-            if not isinstance(curve, ExactLineCurve):
-                continue
-            first, last = ranges_host[edge]
-            if first < 0.0 or last > 1.0:
-                raise ValueError("ExactLineCurve edge ranges must lie in [0, 1].")
-            start, end = edge_vertices_[edge]
-
-            def source_vertex(index: int, /) -> tuple[Fraction, Fraction, Fraction]:
-                exact = exact_vertices[index]
-                if exact is not None:
-                    return exact
-                values = tuple(
-                    Fraction.from_float(float(value)) for value in points_host[index]
-                )
-                return values[0], values[1], values[2]
-
-            if curve.evaluate_exact(Fraction.from_float(float(first))) != source_vertex(
-                start
-            ) or curve.evaluate_exact(Fraction.from_float(float(last))) != source_vertex(
-                end
-            ):
-                raise ValueError(
-                    "ExactLineCurve endpoints must match their exact vertex bindings."
-                )
-        from ._patches import LineCurve
-        from ._root_bindings import BRepConicVertex, BRepVertexRoot
-
-        for edge, curve_index in enumerate(edge_curves_):
-            if curve_index < 0:
-                continue
-            curve = curves[curve_index]
-            if not isinstance(curve, LineCurve):
-                continue
-            for endpoint, vertex in enumerate(edge_vertices_[edge]):
-                exact_point = exact_vertices[vertex]
-                vertex_root = vertex_roots_[vertex]
-                if exact_point is None and isinstance(vertex_root, BRepVertexRoot):
-                    if isinstance(vertex_root.primary, BRepConicVertex):
-                        exact_point = vertex_root.primary.point_exact
-                if exact_point is None:
-                    continue
-                parameter = Fraction.from_float(float(ranges_host[edge, endpoint]))
-                if curve.evaluate_exact(parameter) != exact_point:
-                    raise ValueError(
-                        "LineCurve endpoint must match its exact vertex source binding."
-                    )
+        _validate_exact_line_bindings(
+            points_host,
+            exact_vertices,
+            vertex_roots_,
+            tuple(curves),
+            edge_curves_,
+            ranges_host,
+            edge_vertices_,
+        )
         for edge, curve_index in enumerate(edge_curves_):
             start, end = edge_vertices_[edge]
             if curve_index == -1 and start != end:
@@ -2703,47 +3013,16 @@ class BRepGeometry(StrictModule):
             edge_endpoint_roots_,
             declared_bounds=edge_vertex_gap_bounds_,
         )
-        # Free vertices and edges are source entities in their own right (wire
-        # and point roots), so a faceless geometry may carry them. Coedges, shells
-        # and solids still require faces through the incidence checks below.
-        if any(not loops or any(not loop for loop in loops) for loops in face_loops_):
-            raise ValueError("Every face requires nonempty coedge loops.")
-        used_coedges = tuple(
-            coedge for loops in face_loops_ for loop in loops for coedge in loop
+        _validate_face_shell_solid_incidence(
+            coedge_count,
+            coedge_edges_,
+            coedge_senses_,
+            edge_vertices_,
+            face_loops_,
+            shell_faces_,
+            shell_orientations_,
+            solid_shells_,
         )
-        if sorted(used_coedges) != list(range(coedge_count)):
-            raise ValueError("Each coedge must belong to exactly one face loop.")
-        for loops in face_loops_:
-            for loop in loops:
-                if any(coedge < 0 or coedge >= coedge_count for coedge in loop):
-                    raise ValueError("A face loop references an absent coedge.")
-                ends = tuple(
-                    self._oriented_edge_vertices(
-                        edge_vertices_[coedge_edges_[coedge]],
-                        coedge_senses_[coedge],
-                    )
-                    for coedge in loop
-                )
-                if any(
-                    ends[index][1] != ends[(index + 1) % len(ends)][0]
-                    for index in range(len(ends))
-                ):
-                    raise ValueError("Oriented coedges in each face loop must connect.")
-        if len(shell_faces_) != len(shell_orientations_):
-            raise ValueError("shell_faces and shell_orientations must align.")
-        for faces, signs in zip(shell_faces_, shell_orientations_, strict=True):
-            if len(faces) != len(signs):
-                raise ValueError("Each shell face needs one orientation sign.")
-            if any(face < 0 or face >= len(face_loops_) for face in faces):
-                raise ValueError("A shell references an absent face.")
-            if any(sign not in (-1, 1) for sign in signs):
-                raise ValueError("Shell face orientations must be -1 or 1.")
-        if any(
-            shell < 0 or shell >= len(shell_faces_)
-            for shells in solid_shells_
-            for shell in shells
-        ):
-            raise ValueError("A solid references an absent shell.")
         topology = self._topology(
             edge_curves_,
             coedge_edges_,
@@ -3013,8 +3292,10 @@ class BRepGeometry(StrictModule):
             return exact, exact
         root = self.vertex_roots[index]
         if root is not None:
-            primary = getattr(root, "primary", root)
-            exact_point = getattr(primary, "point_exact", None)
+            primary = root.primary
+            exact_point = (
+                primary.point_exact if isinstance(primary, _ExactPointProvider) else None
+            )
             if exact_point is not None:
                 from ...discretization._exact_algebraic_geometry import (
                     coefficient_interval,
@@ -3081,6 +3362,7 @@ class BRepGeometry(StrictModule):
         return box[0], box[1]
 
 
+@final
 class BRepBoundaryMap(AbstractBoundaryMap):
     """Dispatch heterogeneous JAX surface patches over normalized face charts."""
 
@@ -3176,9 +3458,8 @@ def _surface_patch_identity(patch: AbstractSurfacePatch, /) -> dict[str, object]
         "structure": str(jax.tree_util.tree_structure(patch)),
         "arrays": array_tree_fingerprint(patch),
     }
-    identity = getattr(patch, "identity_payload", None)
-    if callable(identity):
-        result["source"] = identity()
+    if isinstance(patch, _IdentityPayloadProvider):
+        result["source"] = patch.identity_payload()
     return result
 
 
@@ -3635,6 +3916,7 @@ def _tessellation_multiregion_surface(
     )
 
 
+@final
 class BRepModel(StrictModule):
     """Source-authoritative B-Rep with an optional derived triangle realization."""
 
@@ -3949,16 +4231,13 @@ class BRepModel(StrictModule):
             chart = parameters[rows]
             corners = expected_vertices[rows]
             placement = None if occurrence < 0 else placement_rows[occurrence]
-            evaluated = np.asarray(
-                patch.evaluate(jnp.asarray(chart.reshape((-1, 2)), dtype=jnp.float64)),
-                dtype=np.float64,
-            ).reshape((-1, 3))
-            differential = np.asarray(
-                jax.vmap(jax.jacfwd(patch.evaluate))(
-                    jnp.asarray(np.mean(chart, axis=1), dtype=jnp.float64)
-                ),
-                dtype=np.float64,
+            from ._bspline_ops import (
+                eval_surface_patch_host,
+                eval_surface_patch_jacobian_host,
             )
+
+            evaluated = eval_surface_patch_host(patch, chart.reshape((-1, 2)))
+            differential = eval_surface_patch_jacobian_host(patch, np.mean(chart, axis=1))
             face_sign = int(np.asarray(orientation)[face_index])
             if placement is not None:
                 matrix = np.asarray(

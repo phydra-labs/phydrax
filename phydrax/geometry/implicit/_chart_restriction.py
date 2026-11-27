@@ -49,7 +49,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import numpy as np
 
@@ -66,6 +66,7 @@ from ...discretization._cell_mesh import CellMesh
 from ...discretization._nested_reference_types import exact_reference_cell_vertices
 from ...discretization._reference_cell import reference_cell_topology
 from .._nested_restriction_embedding import _unit_simplex
+from .._rational import exact_det3
 from .._source_boundary_records import SourceBoundaryChartWitness, SourceBoundaryQuery
 
 
@@ -89,6 +90,7 @@ CHART_ROW_COLUMNS = (
 )
 
 
+@final
 class ImplicitChartRows(StrictModule):
     """Per-row certified chart evidence of one certificate, keyed by proof inputs.
 
@@ -194,6 +196,7 @@ class ValidatedImplicitChartParent:
         raise AttributeError("A validated chart parent is immutable.")
 
 
+@final
 class ImplicitChartPremise(StrictModule):
     """A parent fidelity certificate and, optionally, the exact transition to the target."""
 
@@ -287,11 +290,6 @@ class ImplicitChartRestriction:
     evidence: ImplicitChartRestrictionEvidence
     parent_rows: np.ndarray
     identity_rows: np.ndarray
-
-
-def _determinant3(rows: tuple[tuple[Fraction, ...], ...], /) -> Fraction:
-    (a, b, c), (d, e, f), (g, h, i) = rows
-    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
 
 
 def _barycentric_solver(
@@ -491,7 +489,7 @@ def certify_implicit_chart_restriction(
                 matrix = None
                 if solver is not None:
                     origin = child_corners[0]
-                    rows: list[tuple[Fraction, ...]] = []
+                    rows: list[tuple[Fraction, Fraction, Fraction]] = []
                     for point in _chart_points(reference_tokens):
                         mapped_point = tuple(
                             origin[axis]
@@ -510,10 +508,13 @@ def certify_implicit_chart_restriction(
                             break
                         rows.append(weights)
                     else:
-                        matrix_rows = tuple(rows)
-                        determinant = _determinant3(matrix_rows)
-                        if determinant > 0:
-                            matrix = (matrix_rows, determinant)
+                        if len(rows) == 3:
+                            matrix_rows = (rows[0], rows[1], rows[2])
+                            determinant = exact_det3(
+                                matrix_rows[0], matrix_rows[1], matrix_rows[2]
+                            )
+                            if determinant > 0:
+                                matrix = (matrix_rows, determinant)
                 matrices[key] = matrix
             found = matrices[key]
             if found is not None:

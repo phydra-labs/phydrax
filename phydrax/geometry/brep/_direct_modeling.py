@@ -72,6 +72,7 @@ from ._planar_arrangement import (
     Point as Point2F,
 )
 from ._planar_offset import _solve, planar_carrier
+from ._planar_ops import cayley_rational_rotation, point_in_polygon_f64
 
 
 DirectMoveConstraint: TypeAlias = Literal[
@@ -286,52 +287,6 @@ def _rational_cos_sin(angle: float, /) -> tuple[Fraction, Fraction]:
     return (_ONE_F - t * t) / denom, (2 * t) / denom
 
 
-def _cayley_so3(matrix: np.ndarray, /) -> _Mat3F:
-    """Project an SO(3) float64 matrix to an exact rational matrix in SO(3, Q)."""
-    flips = (
-        np.diag((1.0, 1.0, 1.0)),
-        np.diag((1.0, -1.0, -1.0)),
-        np.diag((-1.0, 1.0, -1.0)),
-        np.diag((-1.0, -1.0, 1.0)),
-    )
-    best = max(flips, key=lambda d: float(np.trace(d @ matrix)))
-    r_mat = best @ matrix
-    eye = np.eye(3, dtype=np.float64)
-    skew = np.linalg.solve(eye + r_mat, eye - r_mat)
-    skew = 0.5 * (skew - skew.T)
-    ax = Fraction.from_float(float(skew[2, 1])).limit_denominator(10**12)
-    ay = Fraction.from_float(float(skew[0, 2])).limit_denominator(10**12)
-    az = Fraction.from_float(float(skew[1, 0])).limit_denominator(10**12)
-    denom = _ONE_F + ax * ax + ay * ay + az * az
-    q_rows: _Mat3F = (
-        (
-            (_ONE_F + ax * ax - ay * ay - az * az) / denom,
-            (2 * (ax * ay + az)) / denom,
-            (2 * (ax * az - ay)) / denom,
-        ),
-        (
-            (2 * (ax * ay - az)) / denom,
-            (_ONE_F - ax * ax + ay * ay - az * az) / denom,
-            (2 * (ay * az + ax)) / denom,
-        ),
-        (
-            (2 * (ax * az + ay)) / denom,
-            (2 * (ay * az - ax)) / denom,
-            (_ONE_F - ax * ax - ay * ay + az * az) / denom,
-        ),
-    )
-    signs = (
-        Fraction(int(best[0, 0])),
-        Fraction(int(best[1, 1])),
-        Fraction(int(best[2, 2])),
-    )
-    return (
-        (signs[0] * q_rows[0][0], signs[0] * q_rows[0][1], signs[0] * q_rows[0][2]),
-        (signs[1] * q_rows[1][0], signs[1] * q_rows[1][1], signs[1] * q_rows[1][2]),
-        (signs[2] * q_rows[2][0], signs[2] * q_rows[2][1], signs[2] * q_rows[2][2]),
-    )
-
-
 def _mat3_to_f64(matrix: _Mat3F, /) -> np.ndarray:
     return np.asarray(
         [[float(entry) for entry in row] for row in matrix], dtype=np.float64
@@ -374,7 +329,7 @@ def _rodrigues_exact(axis: _Vec3F, angle: float, /) -> tuple[_Mat3F, np.ndarray]
             ),
         )
         return r_exact, _mat3_to_f64(r_exact)
-    r_cayley = _cayley_so3(r_f64)
+    r_cayley = cayley_rational_rotation(r_f64, max_denominator=10**12, as_columns=False)
     return r_cayley, _mat3_to_f64(r_cayley)
 
 
@@ -1995,32 +1950,6 @@ def _circle_plane_pcurve(
     return curve, uv_sign
 
 
-def _planar_outer_loop_2d(
-    model: BRepModel, plane_face: int, plane: PlanePatch, /
-) -> tuple[Point2F, ...] | None:
-    """Return 2D polygon vertices of loop 0 of ``plane_face`` if straight-edged."""
-    geometry = model.geometry
-    p_orig = _vec3_from_f64(np.asarray(plane.origin, dtype=np.float64))
-    p_u = _vec3_from_f64(np.asarray(plane.first_axis, dtype=np.float64))
-    p_v = _vec3_from_f64(np.asarray(plane.second_axis, dtype=np.float64))
-    loop0 = geometry.face_loops[plane_face][0]
-    if len(loop0) < 3:
-        return None
-    pts: list[Point2F] = []
-    for coedge in loop0:
-        edge = geometry.coedge_edges[coedge]
-        c_idx = geometry.edge_curves[edge]
-        if c_idx < 0 or not isinstance(
-            geometry.curves[c_idx], (LineCurve, ExactLineCurve)
-        ):
-            return None
-        v_idx = geometry.edge_vertices[edge][
-            0 if geometry.coedge_senses[coedge] == 1 else 1
-        ]
-        pts.append(_plane_uv_exact(p_orig, p_u, p_v, _exact_vertex(geometry, v_idx)))
-    return tuple(pts)
-
-
 def _point_to_segment_dist2_exact(pt: _Vec2F, a: _Vec2F, b: _Vec2F, /) -> Fraction | None:
     dx = b[0] - a[0]
     dy = b[1] - a[1]
@@ -2185,20 +2114,6 @@ def _extract_mixed_line_arc_loop_2d(
     return lines, arcs, tuple(sampled_poly)
 
 
-def _point_in_poly_f64(
-    point: tuple[float, float], poly: tuple[tuple[float, float], ...], /
-) -> bool:
-    px, py = point
-    inside = False
-    n = len(poly)
-    for i in range(n):
-        x0, y0 = poly[i]
-        x1, y1 = poly[(i + 1) % n]
-        if (y0 > py) != (y1 > py) and px < x0 + (py - y0) * (x1 - x0) / (y1 - y0):
-            inside = not inside
-    return inside
-
-
 def _circle_clear_of_mixed_loop(
     c2: _Vec2F,
     r_uv: Fraction,
@@ -2224,7 +2139,7 @@ def _circle_clear_of_mixed_loop(
             <= r_f + margin
         ):
             return False
-    is_in = _point_in_poly_f64(c2_f, sampled_poly)
+    is_in = point_in_polygon_f64(c2_f, np.asarray(sampled_poly, dtype=np.float64))
     if must_be_inside:
         return is_in
     if is_in:
@@ -2608,7 +2523,7 @@ def _check_cylinder_axial_clearance(
             )
             p_o_ex = _vec3_from_f64(np.asarray(other_plane.origin, dtype=np.float64))
             if not any(_cross3(p_n_ex, u_ax)):
-                # Plane perpendicular to cylinder axis (e.g. bottom face under a blind hole!).
+                # Plane perpendicular to cylinder axis (for example, bottom face under a blind hole).
                 z_other = _dot3(p_n_ex, _sub3(p_o_ex, orig)) / _dot3(p_n_ex, u_ax)
                 if z_lo <= z_other <= z_hi:
                     # Check whether the cylinder disk overlaps other_plane's face region.
@@ -2657,23 +2572,20 @@ def _check_cylinder_axial_clearance(
                     )
 
 
-def _edit_cylinder_cluster(
+type _CylinderParam = tuple[_Vec3F, _Vec3F, _Vec3F, _Vec3F, Fraction, Fraction, Fraction]
+type _CircleEdgeSpec = tuple[int, _Vec3F, _Vec3F, _Vec3F, Fraction, Fraction]
+
+
+def _compute_edited_cylinder_specs(
     model: BRepModel,
-    moved_indices: set[int],
     cyl_infos: dict[int, _AxisInfo],
     internal_planes: set[int],
     *,
     shift_vec: _Vec3F | None,
     offset_distance: Fraction | None,
-    tessellation: BRepTessellationPolicy | None,
-    source_id: str,
-    operation: str,
-) -> BRepDirectEditResult:
-    """Translate laterally or radially offset a cylindrical hole/boss cluster."""
+) -> tuple[dict[int, _CylinderParam], set[int]]:
     geometry = model.geometry
-    new_cyl_params: dict[
-        int, tuple[_Vec3F, _Vec3F, _Vec3F, _Vec3F, Fraction, Fraction, Fraction]
-    ] = {}
+    new_cyl_params: dict[int, _CylinderParam] = {}
     cyl_adjacent_hosts: set[int] = set()
     for face, info in cyl_infos.items():
         if info.kind != "cylinder":
@@ -2764,12 +2676,23 @@ def _edit_cylinder_cluster(
             min(new_h0, new_h1),
             max(new_h0, new_h1),
         )
+    return new_cyl_params, cyl_adjacent_hosts
 
-    cyl_face_set = set(cyl_infos)
-    moved_all = cyl_face_set | internal_planes
-    circle_edge_spec: dict[
-        int, tuple[int, _Vec3F, _Vec3F, _Vec3F, Fraction, Fraction]
-    ] = {}
+
+def _collect_cylinder_boundary_circles(
+    model: BRepModel,
+    new_cyl_params: dict[int, _CylinderParam],
+    internal_planes: set[int],
+    moved_all: set[int],
+    shift_vec: _Vec3F | None,
+) -> tuple[
+    dict[int, _CircleEdgeSpec],
+    dict[int, int],
+    dict[int, dict[int, tuple[_Vec3F, Fraction]]],
+    set[int],
+]:
+    geometry = model.geometry
+    circle_edge_spec: dict[int, _CircleEdgeSpec] = {}
     seam_edges: dict[int, int] = {}
     host_edited_circles: dict[int, dict[int, tuple[_Vec3F, Fraction]]] = {}
     revolved_host_faces: set[int] = set()
@@ -2823,37 +2746,30 @@ def _edit_cylinder_cluster(
                 f"cylinder face {face} requires two full circle caps and one seam edge; "
                 f"found {face_circle_count} circles and {face_seam_count} seams",
             )
+    return circle_edge_spec, seam_edges, host_edited_circles, revolved_host_faces
 
-    for host_face, edited_map in host_edited_circles.items():
-        host_plane = _face_planar_carrier(model, host_face)
-        if host_plane is None:
-            raise _DirectEditFailure(
-                "unsupported", f"host face {host_face} has no planar carrier"
-            )
-        _check_circle_host_clearance(model, host_face, host_plane, edited_map)
 
-    if not revolved_host_faces:
-        _check_cylinder_axial_clearance(
-            model, moved_all, cyl_adjacent_hosts, new_cyl_params
-        )
-
-    if revolved_host_faces:
-        return _rebuild_revolved_cylinder_edit(
-            model,
-            moved_indices,
-            new_cyl_params,
-            tessellation=tessellation,
-            source_id=source_id,
-            operation=operation,
-        )
-
+def _stage_cylinder_edit_vertices_and_edges(
+    model: BRepModel,
+    new_cyl_params: dict[int, _CylinderParam],
+    circle_edge_spec: dict[int, _CircleEdgeSpec],
+    seam_edges: dict[int, int],
+    internal_planes: set[int],
+    shift_vec: _Vec3F | None,
+) -> tuple[
+    Builder,
+    dict[int, int],
+    dict[int, _Vec3F],
+    dict[int, AbstractSurfacePatch],
+    dict[int, int],
+]:
+    geometry = model.geometry
     builder = Builder()
     vertex_map: dict[int, int] = {}
     new_vertex_exact: dict[int, _Vec3F] = {}
     for edge, (_, center, x_ax, _, new_r, _) in circle_edge_spec.items():
         v_src = geometry.edge_vertices[edge][0]
-        pt = _add3(center, _scale3(new_r, x_ax))
-        new_vertex_exact[v_src] = pt
+        new_vertex_exact[v_src] = _add3(center, _scale3(new_r, x_ax))
     for v_src in range(geometry.topology.num_vertices):
         pt = new_vertex_exact.get(v_src, _exact_vertex(geometry, v_src))
         vertex_map[v_src] = builder.vertex(_to_np3(pt), exact_point=pt)
@@ -2873,23 +2789,24 @@ def _edit_cylinder_cluster(
             radius_exact=new_r,
         )
     for face in range(len(model.patches)):
-        if face not in new_patches:
-            patch = model.patches[face]
-            if face in internal_planes and shift_vec is not None:
-                carrier = _face_planar_carrier(model, face)
-                if carrier is None:
-                    raise _DirectEditFailure("unsupported", "lost internal cap plane")
-                t_shift = _RigidTransform(
-                    rotation=_identity_mat3(),
-                    rotation_f64=np.eye(3, dtype=np.float64),
-                    rotation_origin=(_ZERO_F, _ZERO_F, _ZERO_F),
-                    translation=shift_vec,
-                    is_identity_rotation=True,
-                    is_identity=False,
-                )
-                new_patches[face] = _transform_patch(carrier, t_shift)
-            else:
-                new_patches[face] = patch
+        if face in new_patches:
+            continue
+        patch = model.patches[face]
+        if face in internal_planes and shift_vec is not None:
+            carrier = _face_planar_carrier(model, face)
+            if carrier is None:
+                raise _DirectEditFailure("unsupported", "lost internal cap plane")
+            t_shift = _RigidTransform(
+                rotation=_identity_mat3(),
+                rotation_f64=np.eye(3, dtype=np.float64),
+                rotation_origin=(_ZERO_F, _ZERO_F, _ZERO_F),
+                translation=shift_vec,
+                is_identity_rotation=True,
+                is_identity=False,
+            )
+            new_patches[face] = _transform_patch(carrier, t_shift)
+        else:
+            new_patches[face] = patch
 
     edge_map: dict[int, int] = {}
     for edge in range(len(geometry.edge_curves)):
@@ -2952,7 +2869,21 @@ def _edit_cylinder_cluster(
             vertex_map[end],
             endpoint_roots=geometry.edge_endpoint_roots[edge],
         )
+    return builder, vertex_map, new_vertex_exact, new_patches, edge_map
 
+
+def _emit_cylinder_edit_faces(
+    model: BRepModel,
+    builder: Builder,
+    cyl_infos: dict[int, _AxisInfo],
+    new_cyl_params: dict[int, _CylinderParam],
+    circle_edge_spec: dict[int, _CircleEdgeSpec],
+    seam_edges: dict[int, int],
+    new_vertex_exact: dict[int, _Vec3F],
+    new_patches: dict[int, AbstractSurfacePatch],
+    edge_map: dict[int, int],
+) -> None:
+    geometry = model.geometry
     for face in range(len(model.patches)):
         patch = new_patches[face]
         if face in new_cyl_params:
@@ -3048,6 +2979,73 @@ def _edit_cylinder_cluster(
             staged_loops,
         )
 
+
+def _edit_cylinder_cluster(
+    model: BRepModel,
+    moved_indices: set[int],
+    cyl_infos: dict[int, _AxisInfo],
+    internal_planes: set[int],
+    *,
+    shift_vec: _Vec3F | None,
+    offset_distance: Fraction | None,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+    operation: str,
+) -> BRepDirectEditResult:
+    """Translate laterally or radially offset a cylindrical hole/boss cluster."""
+    geometry = model.geometry
+    new_cyl_params, cyl_adjacent_hosts = _compute_edited_cylinder_specs(
+        model,
+        cyl_infos,
+        internal_planes,
+        shift_vec=shift_vec,
+        offset_distance=offset_distance,
+    )
+    moved_all = set(cyl_infos) | internal_planes
+    circle_edge_spec, seam_edges, host_edited_circles, revolved_host_faces = (
+        _collect_cylinder_boundary_circles(
+            model, new_cyl_params, internal_planes, moved_all, shift_vec
+        )
+    )
+    for host_face, edited_map in host_edited_circles.items():
+        host_plane = _face_planar_carrier(model, host_face)
+        if host_plane is None:
+            raise _DirectEditFailure(
+                "unsupported", f"host face {host_face} has no planar carrier"
+            )
+        _check_circle_host_clearance(model, host_face, host_plane, edited_map)
+
+    if revolved_host_faces:
+        return _rebuild_revolved_cylinder_edit(
+            model,
+            moved_indices,
+            new_cyl_params,
+            tessellation=tessellation,
+            source_id=source_id,
+            operation=operation,
+        )
+    _check_cylinder_axial_clearance(model, moved_all, cyl_adjacent_hosts, new_cyl_params)
+    builder, vertex_map, new_vertex_exact, new_patches, edge_map = (
+        _stage_cylinder_edit_vertices_and_edges(
+            model,
+            new_cyl_params,
+            circle_edge_spec,
+            seam_edges,
+            internal_planes,
+            shift_vec,
+        )
+    )
+    _emit_cylinder_edit_faces(
+        model,
+        builder,
+        cyl_infos,
+        new_cyl_params,
+        circle_edge_spec,
+        seam_edges,
+        new_vertex_exact,
+        new_patches,
+        edge_map,
+    )
     shells: _Shells = (
         geometry.shell_faces,
         geometry.shell_orientations,
@@ -3074,22 +3072,10 @@ def _edit_cylinder_cluster(
     )
 
 
-def _rebuild_revolved_cylinder_edit(
-    model: BRepModel,
-    moved_indices: set[int],
-    new_cyl_params: dict[
-        int, tuple[_Vec3F, _Vec3F, _Vec3F, _Vec3F, Fraction, Fraction, Fraction]
-    ],
-    *,
-    tessellation: BRepTessellationPolicy | None,
-    source_id: str,
-    operation: str,
-) -> BRepDirectEditResult:
-    """Rebuild a revolved stepped/hollow cylinder after radial offset or lateral move."""
-    geometry = model.geometry
-    cyl_faces_all: dict[
-        int, tuple[_Vec3F, _Vec3F, _Vec3F, _Vec3F, Fraction, Fraction, Fraction]
-    ] = dict(new_cyl_params)
+def _collect_revolved_cylinder_specs(
+    model: BRepModel, new_cyl_params: dict[int, _CylinderParam], /
+) -> tuple[dict[int, _CylinderParam], dict[int, _CircleEdgeSpec], dict[int, int]]:
+    cyl_faces_all: dict[int, _CylinderParam] = dict(new_cyl_params)
     for face in range(len(model.patches)):
         if face in cyl_faces_all:
             continue
@@ -3131,9 +3117,7 @@ def _rebuild_revolved_cylinder_edit(
                 f"revolved cylinder edit encountered unsupported face {face}",
             )
 
-    all_circle_specs: dict[
-        int, tuple[int, _Vec3F, _Vec3F, _Vec3F, Fraction, Fraction]
-    ] = {}
+    all_circle_specs: dict[int, _CircleEdgeSpec] = {}
     all_cyl_seams: dict[int, int] = {}
     for face, (orig, x_ax, y_ax, u_ax, radius, _, _) in cyl_faces_all.items():
         for edge in model.topology.face_edges[face]:
@@ -3153,7 +3137,16 @@ def _rebuild_revolved_cylinder_edit(
             z_val = _dot3(p_n, _sub3(p_o, orig)) / _dot3(p_n, u_ax)
             center = _add3(orig, _scale3(z_val, u_ax))
             all_circle_specs[edge] = (face, center, x_ax, y_ax, radius, z_val)
+    return cyl_faces_all, all_circle_specs, all_cyl_seams
 
+
+def _validate_revolved_annular_caps(
+    model: BRepModel,
+    cyl_faces_all: dict[int, _CylinderParam],
+    all_circle_specs: dict[int, _CircleEdgeSpec],
+    /,
+) -> None:
+    geometry = model.geometry
     for face in range(len(model.patches)):
         if face in cyl_faces_all:
             continue
@@ -3162,49 +3155,56 @@ def _rebuild_revolved_cylinder_edit(
             for e in model.topology.face_edges[face]
             if e in all_circle_specs
         ]
-        if len(cap_circles) == 2:
-            (e0, (_, c0, x0, y0, r0, _)), (e1, (_, c1, _, _, r1, _)) = cap_circles
-            # Check inner/outer ordering preserved relative to source radii.
-            curve0 = (
-                geometry.curves[geometry.edge_curves[e0]]
-                if geometry.edge_curves[e0] >= 0
-                else None
+        if len(cap_circles) != 2:
+            continue
+        (e0, (_, c0, x0, y0, r0, _)), (e1, (_, c1, _, _, r1, _)) = cap_circles
+        curve0 = (
+            geometry.curves[geometry.edge_curves[e0]]
+            if geometry.edge_curves[e0] >= 0
+            else None
+        )
+        curve1 = (
+            geometry.curves[geometry.edge_curves[e1]]
+            if geometry.edge_curves[e1] >= 0
+            else None
+        )
+        old_r0 = curve0.radius_exact if isinstance(curve0, CircleCurve) else None
+        old_r1 = curve1.radius_exact if isinstance(curve1, CircleCurve) else None
+        if (
+            isinstance(old_r0, Fraction)
+            and isinstance(old_r1, Fraction)
+            and old_r0 != old_r1
+            and (old_r0 < old_r1) != (r0 < r1)
+        ):
+            raise _DirectEditFailure(
+                "topology_flip",
+                f"offset inverts inner and outer radii on annular face {face}",
             )
-            curve1 = (
-                geometry.curves[geometry.edge_curves[e1]]
-                if geometry.edge_curves[e1] >= 0
-                else None
+        outer_c, outer_r, inner_c, inner_r = (
+            (c0, r0, c1, r1) if r0 >= r1 else (c1, r1, c0, r0)
+        )
+        plane = PlanePatch(_to_np3(outer_c), _to_np3(x0), _to_np3(y0))
+        p_o = _vec3_from_f64(np.asarray(plane.origin, dtype=np.float64))
+        p_u = _vec3_from_f64(np.asarray(plane.first_axis, dtype=np.float64))
+        p_v = _vec3_from_f64(np.asarray(plane.second_axis, dtype=np.float64))
+        if not _circle_inside_circle_strict(
+            _plane_uv_exact(p_o, p_u, p_v, inner_c),
+            inner_r,
+            _plane_uv_exact(p_o, p_u, p_v, outer_c),
+            outer_r,
+        ):
+            raise _DirectEditFailure(
+                "topology_flip",
+                f"edited cylinders intersect or invert annular cap face {face}",
             )
-            old_r0 = curve0.radius_exact if isinstance(curve0, CircleCurve) else None
-            old_r1 = curve1.radius_exact if isinstance(curve1, CircleCurve) else None
-            if (
-                isinstance(old_r0, Fraction)
-                and isinstance(old_r1, Fraction)
-                and old_r0 != old_r1
-                and (old_r0 < old_r1) != (r0 < r1)
-            ):
-                raise _DirectEditFailure(
-                    "topology_flip",
-                    f"offset inverts inner and outer radii on annular face {face}",
-                )
-            outer_c, outer_r, inner_c, inner_r = (
-                (c0, r0, c1, r1) if r0 >= r1 else (c1, r1, c0, r0)
-            )
-            plane = PlanePatch(_to_np3(outer_c), _to_np3(x0), _to_np3(y0))
-            p_o = _vec3_from_f64(np.asarray(plane.origin, dtype=np.float64))
-            p_u = _vec3_from_f64(np.asarray(plane.first_axis, dtype=np.float64))
-            p_v = _vec3_from_f64(np.asarray(plane.second_axis, dtype=np.float64))
-            if not _circle_inside_circle_strict(
-                _plane_uv_exact(p_o, p_u, p_v, inner_c),
-                inner_r,
-                _plane_uv_exact(p_o, p_u, p_v, outer_c),
-                outer_r,
-            ):
-                raise _DirectEditFailure(
-                    "topology_flip",
-                    f"edited cylinders intersect or invert annular cap face {face}",
-                )
 
+
+def _stage_revolved_vertices_and_edges(
+    geometry: BRepGeometry,
+    all_circle_specs: dict[int, _CircleEdgeSpec],
+    all_cyl_seams: dict[int, int],
+    /,
+) -> tuple[Builder, dict[int, int], dict[int, _Vec3F], dict[int, int]]:
     builder = Builder()
     vertex_map: dict[int, int] = {}
     new_v_exact: dict[int, _Vec3F] = {}
@@ -3249,7 +3249,19 @@ def _rebuild_revolved_cylinder_edit(
         edge_map[edge] = builder.edge(
             ExactLineCurve(p0, p1), 0.0, 1.0, vertex_map[start], vertex_map[end]
         )
+    return builder, vertex_map, new_v_exact, edge_map
 
+
+def _emit_revolved_cylinder_and_cap_faces(
+    model: BRepModel,
+    builder: Builder,
+    cyl_faces_all: dict[int, _CylinderParam],
+    all_circle_specs: dict[int, _CircleEdgeSpec],
+    all_cyl_seams: dict[int, int],
+    new_v_exact: dict[int, _Vec3F],
+    edge_map: dict[int, int],
+) -> None:
+    geometry = model.geometry
     for face in range(len(model.patches)):
         if face in cyl_faces_all:
             orig, x_ax, y_ax, u_ax, radius, z_lo, z_hi = cyl_faces_all[face]
@@ -3352,6 +3364,34 @@ def _rebuild_revolved_cylinder_edit(
             cap_loops,
         )
 
+
+def _rebuild_revolved_cylinder_edit(
+    model: BRepModel,
+    moved_indices: set[int],
+    new_cyl_params: dict[int, _CylinderParam],
+    *,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+    operation: str,
+) -> BRepDirectEditResult:
+    """Rebuild a revolved stepped/hollow cylinder after radial offset or lateral move."""
+    geometry = model.geometry
+    cyl_faces_all, all_circle_specs, all_cyl_seams = _collect_revolved_cylinder_specs(
+        model, new_cyl_params
+    )
+    _validate_revolved_annular_caps(model, cyl_faces_all, all_circle_specs)
+    builder, vertex_map, new_v_exact, edge_map = _stage_revolved_vertices_and_edges(
+        geometry, all_circle_specs, all_cyl_seams
+    )
+    _emit_revolved_cylinder_and_cap_faces(
+        model,
+        builder,
+        cyl_faces_all,
+        all_circle_specs,
+        all_cyl_seams,
+        new_v_exact,
+        edge_map,
+    )
     shells: _Shells = (
         geometry.shell_faces,
         geometry.shell_orientations,
@@ -3417,17 +3457,13 @@ def _revolved_cap_outward_normal_sign(
 # Engine 4: Extruded filleted prism direct move (e.g., preserve_tangent)
 
 
-def _try_edit_filleted_prism(
-    model: BRepModel,
-    moved_indices: set[int],
-    shift_vec: _Vec3F,
-    *,
-    tessellation: BRepTessellationPolicy | None,
-    source_id: str,
-) -> BRepDirectEditResult | None:
-    """Translate lateral planar + tangent fillet faces of an extruded prism."""
+type _PrismSegmentRecord = tuple[int, int, _Vec2F, _Vec2F, _Vec2F | None, bool]
+
+
+def _find_extruded_prism_caps(
+    model: BRepModel, moved_indices: set[int], shift_vec: _Vec3F, /
+) -> tuple[int, int, _Vec3F, PlanePatch, Fraction] | None:
     geometry = model.geometry
-    # Identify a pair of parallel planar caps perpendicular to all lateral walls/cylinders.
     caps: list[tuple[int, PlanePatch, _Vec3F]] = []
     for face, patch in enumerate(model.patches):
         plane = planar_carrier(patch)
@@ -3444,7 +3480,6 @@ def _try_edit_filleted_prism(
         for f1, _, n1 in caps[i + 1 :]:
             if any(_cross3(n0, n1)) or _dot3(n0, n1) >= 0:
                 continue
-            # Check all other faces are perpendicular to n0 (lateral walls or cylinders).
             ok = True
             for other in range(len(model.patches)):
                 if other in (f0, f1):
@@ -3473,12 +3508,12 @@ def _try_edit_filleted_prism(
     if cap_pair is None:
         return None
     cap_a, cap_b, axis_raw = cap_pair
-    if cap_a in moved_indices or cap_b in moved_indices:
+    if (
+        cap_a in moved_indices
+        or cap_b in moved_indices
+        or _dot3(shift_vec, axis_raw) != 0
+    ):
         return None
-    if _dot3(shift_vec, axis_raw) != 0:
-        return None
-
-    # Order cap_a as base (smaller along unit_z) and cap_b as top.
     axis_len = _exact_sqrt(_dot3(axis_raw, axis_raw))
     if axis_len is None or axis_len == 0:
         return None
@@ -3496,20 +3531,21 @@ def _try_edit_filleted_prism(
     extrude_height = zb - za
     if extrude_height <= 0:
         return None
+    return cap_a, cap_b, unit_z, plane_a, extrude_height
 
-    # Build exact orthonormal 2D profile frame on cap_a.
-    p_orig = _vec3_from_f64(np.asarray(plane_a.origin, dtype=np.float64))
-    p_u = _vec3_from_f64(np.asarray(plane_a.first_axis, dtype=np.float64))
-    u_len = _exact_sqrt(_dot3(p_u, p_u))
-    if u_len is None or u_len == 0:
-        return None
-    x_ax = _scale3(_ONE_F / u_len, p_u)
-    y_ax = _cross3(unit_z, x_ax)
-    shift_2d = (_dot3(shift_vec, x_ax), _dot3(shift_vec, y_ax))
 
-    # Extract ordered loop segments around cap_a, mapping each edge to its lateral face.
+def _extract_prism_profile_segments(
+    model: BRepModel,
+    cap_a: int,
+    p_orig: _Vec3F,
+    x_ax: _Vec3F,
+    y_ax: _Vec3F,
+    unit_z: _Vec3F,
+    /,
+) -> list[_PrismSegmentRecord] | None:
+    geometry = model.geometry
     loop_a = geometry.face_loops[cap_a][0]
-    seg_records: list[tuple[int, int, _Vec2F, _Vec2F, _Vec2F | None, bool]] = []
+    seg_records: list[_PrismSegmentRecord] = []
     for coedge in loop_a:
         edge = geometry.coedge_edges[coedge]
         sense = geometry.coedge_senses[coedge]
@@ -3520,41 +3556,41 @@ def _try_edit_filleted_prism(
         v0_idx, v1_idx = geometry.edge_vertices[edge]
         if sense < 0:
             v0_idx, v1_idx = v1_idx, v0_idx
-        p0_3 = _exact_vertex(geometry, v0_idx)
-        p1_3 = _exact_vertex(geometry, v1_idx)
-        p0_2 = _plane_uv_exact(p_orig, x_ax, y_ax, p0_3)
-        p1_2 = _plane_uv_exact(p_orig, x_ax, y_ax, p1_3)
+        p0_2 = _plane_uv_exact(p_orig, x_ax, y_ax, _exact_vertex(geometry, v0_idx))
+        p1_2 = _plane_uv_exact(p_orig, x_ax, y_ax, _exact_vertex(geometry, v1_idx))
         curve = geometry.curves[geometry.edge_curves[edge]]
         if isinstance(curve, CircleCurve):
             c3 = _fraction_vec3(curve.center_exact)
-            if c3 is None:
-                return None
-            c2 = _plane_uv_exact(p_orig, x_ax, y_ax, c3)
-            # Determine CCW orientation in (x_ax, y_ax).
             cx = _fraction_vec3(curve.first_axis_exact)
             cy = _fraction_vec3(curve.second_axis_exact)
-            if cx is None or cy is None:
+            if c3 is None or cx is None or cy is None:
                 return None
+            c2 = _plane_uv_exact(p_orig, x_ax, y_ax, c3)
             ccw = (_dot3(_cross3(cx, cy), unit_z) > 0) == (sense > 0)
             seg_records.append((lat_face, edge, p0_2, p1_2, c2, ccw))
         elif isinstance(curve, (LineCurve, ExactLineCurve)):
             seg_records.append((lat_face, edge, p0_2, p1_2, None, True))
         else:
             return None
-
-    # Ensure profile loop is oriented CCW in (x_ax, y_ax) by checking signed area.
-    approx_area = polygon_area(tuple(rec[2] for rec in seg_records))
-    if approx_area < 0:
+    if polygon_area(tuple(rec[2] for rec in seg_records)) < 0:
         seg_records = [
             (lf, ed, p1, p0, c2, not ccw)
             for lf, ed, p0, p1, c2, ccw in reversed(seg_records)
         ]
+    return seg_records
 
+
+def _shift_prism_profile_vertices(
+    seg_records: list[_PrismSegmentRecord],
+    moved_indices: set[int],
+    shift_2d: _Vec2F,
+    /,
+) -> tuple[list[_Vec2F], list[_Vec2F | None]] | None:
     # Compute shifted 2D vertices and arc centers:
     # - A vertex between two moved faces shifts by shift_2d.
     # - A vertex between two unchanged faces stays fixed.
     # - A vertex between a moved line/arc and an unchanged line moves along the
-    #   unchanged line to its exact new intersection/tangency point!
+    #   unchanged line to its exact new intersection/tangency point.
     n_seg = len(seg_records)
     new_verts: list[_Vec2F] = []
     new_centers: list[_Vec2F | None] = []
@@ -3569,20 +3605,19 @@ def _try_edit_filleted_prism(
         elif not prev_moved and not curr_moved:
             new_verts.append(v_old)
         else:
-            # One side moved, one side fixed: compute exact intersection on the fixed line!
+            # One side moved, one side fixed: compute exact intersection on the fixed line.
             moved_rec = prev_rec if prev_moved else curr_rec
             fixed_rec = curr_rec if prev_moved else prev_rec
             if fixed_rec[4] is not None:
                 return None
-            # Fixed line through fixed_rec[2] -> fixed_rec[3].
             fx0, fy0 = fixed_rec[2]
             fdx = fixed_rec[3][0] - fx0
             fdy = fixed_rec[3][1] - fy0
             if moved_rec[4] is not None:
-                # Tangent arc moved by shift_2d: project shifted arc center onto fixed line!
+                # Tangent arc moved by shift_2d: project shifted arc center onto fixed line.
                 mcx = moved_rec[4][0] + shift_2d[0]
                 mcy = moved_rec[4][1] + shift_2d[1]
-                # Require shift_2d parallel to fixed line so tangency radius is preserved!
+                # Require shift_2d parallel to fixed line so tangency radius is preserved.
                 if fdx * shift_2d[1] - fdy * shift_2d[0] != 0:
                     raise _DirectEditFailure(
                         "topology_flip",
@@ -3591,7 +3626,6 @@ def _try_edit_filleted_prism(
                 t_proj = ((mcx - fx0) * fdx + (mcy - fy0) * fdy) / (fdx * fdx + fdy * fdy)
                 new_verts.append((fx0 + t_proj * fdx, fy0 + t_proj * fdy))
             else:
-                # Line-line intersection between shifted moved line and fixed line.
                 mx0 = moved_rec[2][0] + shift_2d[0]
                 my0 = moved_rec[2][1] + shift_2d[1]
                 mdx = moved_rec[3][0] - moved_rec[2][0]
@@ -3599,21 +3633,18 @@ def _try_edit_filleted_prism(
                 det = fdx * mdy - fdy * mdx
                 if det == 0:
                     return None
-                rhs_x = mx0 - fx0
-                rhs_y = my0 - fy0
-                t_fixed = (rhs_x * mdy - rhs_y * mdx) / det
+                t_fixed = ((mx0 - fx0) * mdy - (my0 - fy0) * mdx) / det
                 new_verts.append((fx0 + t_fixed * fdx, fy0 + t_fixed * fdy))
         if curr_rec[4] is not None:
-            if curr_moved:
-                new_centers.append(
-                    (curr_rec[4][0] + shift_2d[0], curr_rec[4][1] + shift_2d[1])
-                )
-            else:
-                new_centers.append(curr_rec[4])
+            new_centers.append(
+                (curr_rec[4][0] + shift_2d[0], curr_rec[4][1] + shift_2d[1])
+                if curr_moved
+                else curr_rec[4]
+            )
         else:
             new_centers.append(None)
 
-    # Verify every straight segment keeps strictly positive forward direction!
+    # Verify every straight segment keeps strictly positive forward direction.
     for idx, rec in enumerate(seg_records):
         p0 = new_verts[idx]
         p1 = new_verts[(idx + 1) % n_seg]
@@ -3630,36 +3661,19 @@ def _try_edit_filleted_prism(
                 raise _DirectEditFailure(
                     "topology_flip", f"prism wall face {rec[0]} inverted or collapsed"
                 )
+    return new_verts, new_centers
 
-    segments: list[ProfileSegment] = []
-    for idx, rec in enumerate(seg_records):
-        center = new_centers[idx]
-        if center is None:
-            segments.append(ProfileLine())
-        else:
-            segments.append(ProfileArc(_to_f2(center), counterclockwise=rec[5]))
-    try:
-        profile = PlanarProfile(
-            ProfilePlane(_to_f3(p_orig), _to_f3(x_ax), _to_f3(y_ax)),
-            ProfileLoop(tuple(_to_f2(pt) for pt in new_verts), tuple(segments)),
-        )
-        rebuilt = brep_extrusion(
-            profile,
-            _to_f3(_scale3(extrude_height, unit_z)),
-            coordinate_contract=model.coordinate_contract,
-            tessellation=tessellation,
-            source_id=source_id,
-        )
-    except ValueError as error:
-        raise _DirectEditFailure("topology_flip", str(error)) from error
 
-    mass = brep_mass_properties(rebuilt, relative_tolerance=1.0e-6)
-    if not mass.status or mass.status[0] != "certified":
-        raise _DirectEditFailure(
-            "unresolved", "rebuilt filleted prism volume could not be certified"
-        )
-    # Match face, edge, and vertex lineage cleanly by incident face correspondence:
+def _match_prism_extrusion_lineage(
+    model: BRepModel,
+    rebuilt: BRepModel,
+    cap_a: int,
+    cap_b: int,
+    seg_records: list[_PrismSegmentRecord],
+    /,
+) -> dict[str, dict[int, int]]:
     # brep_extrusion creates base cap (0), top cap (1), then lateral faces (2 .. 2+n_seg-1).
+    geometry = model.geometry
     face_images: dict[int, int] = {cap_a: 0, cap_b: 1}
     for idx, rec in enumerate(seg_records):
         face_images[rec[0]] = 2 + idx
@@ -3695,12 +3709,75 @@ def _try_edit_filleted_prism(
             t_v = tgt_v_by_faces.get(frozenset(face_images[f] for f in s_fs))
             if t_v is not None:
                 vertex_images[s_v] = t_v
-    images: dict[str, dict[int, int]] = {
+    return {
         "solid": {0: 0},
         "face": face_images,
         "edge": edge_images,
         "vertex": vertex_images,
     }
+
+
+def _try_edit_filleted_prism(
+    model: BRepModel,
+    moved_indices: set[int],
+    shift_vec: _Vec3F,
+    *,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+) -> BRepDirectEditResult | None:
+    """Translate lateral planar + tangent fillet faces of an extruded prism."""
+    cap_data = _find_extruded_prism_caps(model, moved_indices, shift_vec)
+    if cap_data is None:
+        return None
+    cap_a, cap_b, unit_z, plane_a, extrude_height = cap_data
+
+    # Build exact orthonormal 2D profile frame on cap_a.
+    p_orig = _vec3_from_f64(np.asarray(plane_a.origin, dtype=np.float64))
+    p_u = _vec3_from_f64(np.asarray(plane_a.first_axis, dtype=np.float64))
+    u_len = _exact_sqrt(_dot3(p_u, p_u))
+    if u_len is None or u_len == 0:
+        return None
+    x_ax = _scale3(_ONE_F / u_len, p_u)
+    y_ax = _cross3(unit_z, x_ax)
+    shift_2d = (_dot3(shift_vec, x_ax), _dot3(shift_vec, y_ax))
+
+    seg_records = _extract_prism_profile_segments(
+        model, cap_a, p_orig, x_ax, y_ax, unit_z
+    )
+    if seg_records is None:
+        return None
+    shifted = _shift_prism_profile_vertices(seg_records, moved_indices, shift_2d)
+    if shifted is None:
+        return None
+    new_verts, new_centers = shifted
+
+    segments: list[ProfileSegment] = [
+        ProfileLine()
+        if center is None
+        else ProfileArc(_to_f2(center), counterclockwise=rec[5])
+        for rec, center in zip(seg_records, new_centers, strict=True)
+    ]
+    try:
+        profile = PlanarProfile(
+            ProfilePlane(_to_f3(p_orig), _to_f3(x_ax), _to_f3(y_ax)),
+            ProfileLoop(tuple(_to_f2(pt) for pt in new_verts), tuple(segments)),
+        )
+        rebuilt = brep_extrusion(
+            profile,
+            _to_f3(_scale3(extrude_height, unit_z)),
+            coordinate_contract=model.coordinate_contract,
+            tessellation=tessellation,
+            source_id=source_id,
+        )
+    except ValueError as error:
+        raise _DirectEditFailure("topology_flip", str(error)) from error
+
+    mass = brep_mass_properties(rebuilt, relative_tolerance=1.0e-6)
+    if not mass.status or mass.status[0] != "certified":
+        raise _DirectEditFailure(
+            "unresolved", "rebuilt filleted prism volume could not be certified"
+        )
+    images = _match_prism_extrusion_lineage(model, rebuilt, cap_a, cap_b, seg_records)
     return _build_direct_result(
         model,
         rebuilt,

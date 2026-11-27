@@ -8,7 +8,7 @@ from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from fractions import Fraction
 from math import lcm
-from typing import NamedTuple, Protocol, TYPE_CHECKING
+from typing import final, NamedTuple, Protocol, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -63,6 +63,7 @@ class AbstractBoundaryMap(StrictModule):
         raise NotImplementedError
 
 
+@final
 class TrimClassification(StrictModule):
     """Three-way host classification; unresolved is never treated as outside."""
 
@@ -787,6 +788,7 @@ def _curve_loops_avoid_box(
     return True
 
 
+@final
 class TrimDomain(StrictModule):
     """One source trim domain: an oriented polygon or exact source curve loops."""
 
@@ -971,7 +973,10 @@ class TrimDomain(StrictModule):
                     _curve_loops_point_state(loops, point)
                 )
         else:
-            assert self.outer is not None
+            if self.outer is None:
+                raise RuntimeError(
+                    "TrimDomain without curve_loops must retain an outer polygon."
+                )
             polygon_loops = (self.outer, *self.holes)
             rational_loops = tuple(
                 _prepare_polygon(
@@ -1041,7 +1046,10 @@ class TrimDomain(StrictModule):
             if self.curve_loops:
                 clear = _curve_loops_avoid_box(loops, box, disjoint)
             else:
-                assert self.outer is not None
+                if self.outer is None:
+                    raise RuntimeError(
+                        "TrimDomain without curve_loops must retain an outer polygon."
+                    )
                 clear = True
                 for loop in (self.outer, *self.holes):
                     vertices = np.asarray(loop, dtype=np.float64)
@@ -1075,6 +1083,7 @@ class TrimDomain(StrictModule):
         )
 
 
+@final
 class BoundaryFrame(StrictModule):
     """Physical chart frame evaluated at one or more reference points."""
 
@@ -1118,6 +1127,7 @@ class BoundaryFrame(StrictModule):
         )
 
 
+@final
 class BoundaryAtlas(StrictModule):
     """Representation-independent collection of oriented boundary charts."""
 
@@ -1413,6 +1423,7 @@ class BoundaryAtlas(StrictModule):
         )
 
 
+@final
 class _SelectedBoundaryMap(AbstractBoundaryMap):
     base: AbstractBoundaryMap
     chart_indices: Array
@@ -1440,6 +1451,7 @@ class _SelectedBoundaryMap(AbstractBoundaryMap):
         return self.base.jacobian(self.chart_indices[chart_indices], reference)
 
 
+@final
 class _TranslatedBoundaryMap(AbstractBoundaryMap):
     base: AbstractBoundaryMap
     offset: Array
@@ -1472,6 +1484,7 @@ class _TranslatedBoundaryMap(AbstractBoundaryMap):
         return self.base.jacobian(chart_indices, reference)
 
 
+@final
 class _CircleBoundaryMap(AbstractBoundaryMap):
     center: Array
     radius: Array
@@ -1502,6 +1515,7 @@ class _CircleBoundaryMap(AbstractBoundaryMap):
         return jnp.broadcast_to(0.5 * jnp.pi * self.radius, reference.shape[:-1])
 
 
+@final
 class _SphereBoundaryMap(AbstractBoundaryMap):
     center: Array
     radius: Array
@@ -1549,6 +1563,7 @@ class _SphereBoundaryMap(AbstractBoundaryMap):
         )
 
 
+@final
 class _BoxBoundaryMap(AbstractBoundaryMap):
     origins: Array
     first_axes: Array

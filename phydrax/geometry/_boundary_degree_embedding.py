@@ -12,13 +12,19 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, pairwise
 from math import lcm
-from typing import cast, Literal
+from typing import assert_never, cast, Literal
 
 import numpy as np
 
 from .._bvh import bvh_overlap_pairs_host, prepare_bvh
 from .._fingerprint import canonical_fingerprint
-from ..discretization._cell_mesh import CellMesh
+from ..discretization._cell_complex import (
+    IntervalConnectivity,
+    PolygonalConnectivity,
+    PolyhedralConnectivity,
+    TetrahedralConnectivity,
+)
+from ..discretization._cell_mesh import CellMesh, SimplicialConnectivity
 from ..discretization._coordinate_enclosure import (
     affine_map,
     bernstein_coefficients,
@@ -36,6 +42,7 @@ from ..discretization._exact_algebraic_geometry import (
     ExactScalar,
     RadicalElement,
 )
+from ..discretization._hexahedral import HexahedralConnectivity
 from ..discretization._reference_cell import reference_cell_topology
 from ._batch_boundary_traces import (
     batch_simplex_face_equal,
@@ -121,7 +128,7 @@ class OrientedBoundary:
     boundary_degree_one: bool
     findings: tuple[BoundaryFinding, ...]
     # One connected volume complex whose exterior facets form one closed
-    # manifold shell with cancelling, exactly equal interior traces; it states
+    # manifold shell with canceling, exactly equal interior traces; it states
     # nothing about whether the exterior images are embedded.
     single_shell_topology: bool = False
     # Rows of the cells that own an exterior facet.
@@ -220,9 +227,9 @@ def _canonical_face_triangles(
                 raise ValueError(
                     "A fan face requires nonnegative facet and vertex identifiers."
                 )
-            centre_id = -2 - facet_id
+            center_id = -2 - facet_id
             count = len(vertex_ids)
-            centre: Point3 = (
+            center: Point3 = (
                 sum((point[0] for point in points), Fraction(0)) / count,
                 sum((point[1] for point in points), Fraction(0)) / count,
                 sum((point[2] for point in points), Fraction(0)) / count,
@@ -231,8 +238,8 @@ def _canonical_face_triangles(
                 BoundaryTriangle(
                     -1,
                     facet_id,
-                    (centre_id, vertex_ids[index], vertex_ids[(index + 1) % count]),
-                    (centre, points[index], points[(index + 1) % count]),
+                    (center_id, vertex_ids[index], vertex_ids[(index + 1) % count]),
+                    (center, points[index], points[(index + 1) % count]),
                 )
                 for index in range(count)
             )
@@ -261,25 +268,32 @@ def _canonical_face_triangles(
 
 
 def _connectivity_face_rows(mesh: CellMesh) -> tuple[tuple[int, ...], ...]:
-    connectivity = mesh.connectivity
-    rows = getattr(connectivity, "faces", None)
-    if rows is not None:
-        return tuple(tuple(int(value) for value in row) for row in np.asarray(rows))
-    entity_rows = getattr(connectivity, "entities", None)
-    if entity_rows is not None and len(entity_rows) > 2:
-        return tuple(
-            tuple(int(value) for value in row) for row in np.asarray(entity_rows[2])
-        )
-    offsets = getattr(connectivity, "face_vertex_offsets", None)
-    values = getattr(connectivity, "face_vertex_values", None)
-    if offsets is None or values is None:
-        raise ValueError("Mesh connectivity does not retain canonical facet rows.")
-    offsets_ = np.asarray(offsets, dtype=np.int64)
-    values_ = np.asarray(values, dtype=np.int64)
-    return tuple(
-        tuple(int(value) for value in values_[start:stop])
-        for start, stop in pairwise(offsets_)
-    )
+    match mesh.connectivity:
+        case TetrahedralConnectivity() | HexahedralConnectivity() as connectivity:
+            return tuple(
+                tuple(int(value) for value in row)
+                for row in np.asarray(connectivity.faces)
+            )
+        case SimplicialConnectivity() as connectivity:
+            if len(connectivity.entities) <= 2:
+                raise ValueError(
+                    "Mesh connectivity does not retain canonical facet rows."
+                )
+            return tuple(
+                tuple(int(value) for value in row)
+                for row in np.asarray(connectivity.entities[2])
+            )
+        case PolyhedralConnectivity() as connectivity:
+            offsets_ = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+            values_ = np.asarray(connectivity.face_vertex_values, dtype=np.int64)
+            return tuple(
+                tuple(int(value) for value in values_[start:stop])
+                for start, stop in pairwise(offsets_)
+            )
+        case IntervalConnectivity() | PolygonalConnectivity():
+            raise ValueError("Mesh connectivity does not retain canonical facet rows.")
+        case unreachable:
+            assert_never(unreachable)
 
 
 def _facet_identity_map(mesh: CellMesh) -> dict[frozenset[int], int]:
@@ -1950,7 +1964,7 @@ def build_oriented_boundary(
         for triangle in face_tuple[face_index].triangles
     )
     if planar_embedded_exterior:
-        # Fan centres are vertices of their face's triangles only.
+        # Fan centers are vertices of their face's triangles only.
         contact_images = dict(vertex_images)
         for triangle in triangles:
             for identifier, point in zip(

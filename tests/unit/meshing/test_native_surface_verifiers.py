@@ -13,6 +13,7 @@ from fractions import Fraction
 from itertools import combinations
 
 import numpy as np
+import pytest
 from numpy.typing import NDArray
 
 from phydrax._meshcore import load_meshcore
@@ -94,23 +95,37 @@ def _signed_area(triangle: NDArray[np.float64]) -> Fraction:
     return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
 
-def test_chart_partition_differential() -> None:
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    (
+        ("valid", True),
+        ("missing-triangle", False),
+        ("perturbed-vertex", False),
+        ("folded-overlap", False),
+    ),
+    ids=("valid", "missing-triangle", "perturbed-vertex", "folded-overlap"),
+)
+def test_chart_partition_differential(case: str, expected: bool) -> None:
     good = np.asarray(
         (((0, 0), (1, 0), (1, 1)), ((0, 0), (1, 1), (0, 1))), dtype=np.float64
     )
-    missing = good[:1].copy()
-    perturbed = good.copy()
-    perturbed[1, 1, 0] = 0.75
-    folded = np.asarray((good[0], good[0, ::-1]), dtype=np.float64)
-    for candidate, expected in (
-        (good, True),
-        (missing, False),
-        (perturbed, False),
-        (folded, False),
-    ):
-        assert _python_chart_verdict(candidate, good) is expected
-        assert _chart_verdict(candidate) is expected
+    if case == "valid":
+        candidate = good
+    elif case == "missing-triangle":
+        candidate = good[:1].copy()
+    elif case == "perturbed-vertex":
+        candidate = good.copy()
+        candidate[1, 1, 0] = 0.75
+    else:
+        candidate = np.asarray((good[0], good[0, ::-1]), dtype=np.float64)
+    assert _python_chart_verdict(candidate, good) is expected
+    assert _chart_verdict(candidate) is expected
 
+
+def test_chart_partition_rejects_mixed_orientation_triangle() -> None:
+    good = np.asarray(
+        (((0, 0), (1, 0), (1, 1)), ((0, 0), (1, 1), (0, 1))), dtype=np.float64
+    )
     flipped = good.copy()
     flipped[1] = flipped[1, ::-1]
     assert _signed_area(flipped[0]) > 0 > _signed_area(flipped[1])
@@ -188,21 +203,35 @@ def _reference_surface(points: NDArray[np.float64], triangles: NDArray[np.int64]
     return True
 
 
-def test_surface_embedding_differential() -> None:
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    (
+        ("closed-tet", True),
+        ("open-shell", False),
+        ("flipped-face", False),
+        ("nonmanifold-duplicate", False),
+    ),
+    ids=("closed-tet", "open-shell", "flipped-face", "nonmanifold-duplicate"),
+)
+def test_surface_embedding_differential(case: str, expected: bool) -> None:
     points = np.asarray(((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)), dtype=np.float64)
     triangles = np.asarray(((0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)), dtype=np.int64)
-    flipped = triangles.copy()
-    flipped[0] = flipped[0, ::-1]
-    nonmanifold = np.concatenate((triangles, triangles[:1]))
-    for rows, expected in (
-        (triangles, True),
-        (triangles[:-1], False),
-        (flipped, False),
-        (nonmanifold, False),
-    ):
-        assert _reference_surface(points, rows) is expected
-        assert _surface_verdict(points, rows) is expected
+    if case == "closed-tet":
+        rows = triangles
+    elif case == "open-shell":
+        rows = triangles[:-1]
+    elif case == "flipped-face":
+        rows = triangles.copy()
+        rows[0] = rows[0, ::-1]
+    else:
+        rows = np.concatenate((triangles, triangles[:1]))
+    assert _reference_surface(points, rows) is expected
+    assert _surface_verdict(points, rows) is expected
 
+
+def test_surface_embedding_differential_rejects_crossing_shells() -> None:
+    points = np.asarray(((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)), dtype=np.float64)
+    triangles = np.asarray(((0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)), dtype=np.int64)
     crossing_points = np.concatenate((points, points + np.asarray((0.25, 0.25, 0.25))))
     crossing_triangles = np.concatenate((triangles, triangles + 4))
     assert not _reference_surface(crossing_points, crossing_triangles)

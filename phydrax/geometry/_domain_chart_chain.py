@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, groupby
-from typing import TYPE_CHECKING
+from typing import Protocol, runtime_checkable, TYPE_CHECKING
 
 import numpy as np
 
@@ -331,6 +331,26 @@ def _finding(
     return MeshCertificateFinding(check, status, kind, ids, detail=detail)
 
 
+@runtime_checkable
+class _ParentBoundSourceMap(Protocol):
+    @property
+    def source_mesh(self) -> object: ...
+    @property
+    def source_geometry(self) -> object: ...
+
+
+@runtime_checkable
+class _TargetMeshBoundSourceMap(Protocol):
+    @property
+    def target_mesh_id(self) -> object: ...
+
+
+@runtime_checkable
+class _TargetTopologyBoundSourceMap(Protocol):
+    @property
+    def target_topology_id(self) -> object: ...
+
+
 def _cell_measures(
     cells: Iterable[tuple[tuple[Expression, ...], str]], /
 ) -> Iterator[ExactScalar | Exception]:
@@ -345,12 +365,12 @@ def _cell_measures(
             while index < len(maps):
                 try:
                     measure = next(batch)
-                except Exception:
+                except (ArithmeticError, TypeError, ValueError):
                     # A failed batch can be caused by a later map. Recompute only
                     # this cell so its original exception and later cells survive.
                     try:
                         measure = affine_cell_measure(maps[index], kind)
-                    except Exception as error:
+                    except (ArithmeticError, TypeError, ValueError) as error:
                         measure = error
                     index += 1
                     yield measure
@@ -787,18 +807,32 @@ def _certify_intermediate_parent_chain(
     restriction = geometry.restriction_source
     source_map = geometry.source_map
     if chart_parent is None:
-        parent_mesh = getattr(source_map, "source_mesh", None)
-        parent_geometry = getattr(source_map, "source_geometry", None)
+        if isinstance(source_map, _ParentBoundSourceMap):
+            parent_mesh = source_map.source_mesh
+            parent_geometry = source_map.source_geometry
+        else:
+            parent_mesh = None
+            parent_geometry = None
     else:
         parent_mesh, parent_geometry = chart_parent
+    target_mesh_id = (
+        source_map.target_mesh_id
+        if isinstance(source_map, _TargetMeshBoundSourceMap)
+        else mesh.mesh_id
+    )
+    target_topology_id = (
+        source_map.target_topology_id
+        if isinstance(source_map, _TargetTopologyBoundSourceMap)
+        else mesh.topology_id
+    )
     if (
         restriction is None
         or not isinstance(parent_mesh, CellMesh)
         or not isinstance(parent_geometry, CellGeometrySpec)
         or restriction.source_geometry_id != cell_geometry_id(parent_geometry)
         or restriction.source_topology_id != parent_mesh.topology_id
-        or getattr(source_map, "target_mesh_id", mesh.mesh_id) != mesh.mesh_id
-        or getattr(source_map, "target_topology_id", mesh.topology_id) != mesh.topology_id
+        or target_mesh_id != mesh.mesh_id
+        or target_topology_id != mesh.topology_id
     ):
         return None
     if chart_parent is not None:
@@ -1117,11 +1151,9 @@ def certify_child_chart_partition(
             if two_level is not None:
                 return two_level
             if chart_parent is None and not (
-                isinstance(getattr(geometry.source_map, "source_mesh", None), CellMesh)
-                and isinstance(
-                    getattr(geometry.source_map, "source_geometry", None),
-                    CellGeometrySpec,
-                )
+                isinstance(geometry.source_map, _ParentBoundSourceMap)
+                and isinstance(geometry.source_map.source_mesh, CellMesh)
+                and isinstance(geometry.source_map.source_geometry, CellGeometrySpec)
             ):
                 findings.append(
                     _finding(

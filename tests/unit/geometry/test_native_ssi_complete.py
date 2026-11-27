@@ -662,7 +662,7 @@ def test_certified_spline_fitting_bounds_and_dense_residuals() -> None:
     )
     cad_policy = CadCurveFitPolicy(tolerance=1.0e-6)
     fitted = fit_intersection_branches(
-        torus_region, plane_region, fit_policy=cad_policy, step_size=0.25
+        torus_region, plane_region, approximation_policy=cad_policy, step_size=0.25
     )
     assert len(fitted) == 2
     ts = jnp.linspace(0.0, 1.0, 101, dtype=jnp.float64)
@@ -696,7 +696,7 @@ def test_certified_spline_fitting_bounds_and_dense_residuals() -> None:
     fitted_dome = fit_intersection_branches(
         SurfaceRegion(dome, box),
         SurfaceRegion(plane_z05, box),
-        fit_policy=approx_policy,
+        approximation_policy=approx_policy,
         step_size=0.25,
     )
     assert len(fitted_dome) == 1
@@ -719,7 +719,7 @@ def test_certified_spline_fitting_bounds_and_dense_residuals() -> None:
         fit_intersection_branches(
             torus_region,
             plane_region,
-            fit_policy=CertifiedApproximationPolicy(mode="exact_only"),
+            approximation_policy=CertifiedApproximationPolicy(mode="exact_only"),
         )
 
 

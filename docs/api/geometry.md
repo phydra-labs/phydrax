@@ -680,7 +680,11 @@ bounds. A positive `maximum_placement_deviation` admits a rounded STEP pose only
 when its per-occurrence rotation and translation errors, scaled by that local
 solid's extent, fit the requested target-length bound. The resulting
 `BRepAssemblyOccurrence.placement_evidence` retains the certificate. BRep-text
-input also requires its declared source length unit.
+input also requires its declared source length unit. Import is strict and
+zero-displacement by default (`healing_policy=None`); passing an explicit
+`BRepHealingPolicy` enables displacement-bounded healing and populates
+`CadImportResult.healing_evidence` (`BRepHealingEvidence`, with `displacements`
+and `counts`), while refusing unhealable inputs with `BRepHealingFailure`.
 The source identity is `step-`, `iges-`, or `brep-text-` followed by the
 first 16 hexadecimal digits of the SHA-256 digest of the source bytes.
 Location does not affect source, entity, or import identities; the import
@@ -857,11 +861,21 @@ fitted splines, triangle meshes, or an optional CAD engine.
 
 `OffsetSurface` represents an exact analytic normal-offset operation tree;
 `brep_offset` publishes supported source families without requiring a tessellation.
-The admitted offset, blend (`brep_fillet`/`brep_chamfer`), and defeature
-(`brep_defeature`) families are explicit and bounded by their native
-certificates. They do not claim general rolling-ball blends or arbitrary
-corner-network coverage. `sew_brep` consumes explicit source topology and
-oriented lineage rather than fuzzy coordinate-based healing.
+The admitted offset, blend (`brep_fillet`/`brep_chamfer`/`brep_rolling_ball_blend`),
+feature (`brep_loft`/`brep_sweep`/`brep_shell`/`brep_thicken`/`brep_draft`),
+direct-edit (`brep_move_faces`/`brep_offset_faces`), sheet-metal
+(`brep_sheet_flange`/`BRepSheetMetalFlangeResult`,
+`brep_unfold`/`BRepSheetMetalUnfoldResult`), and defeature (`brep_defeature`)
+families are explicit and bounded by their native certificates. Exact
+constructions remain the default; opt-in certified bounded-approximation routes
+require an explicit `approximation_policy=CertifiedApproximationPolicy(...)`
+(also on `intersect_surfaces_native` and `fit_intersection_branches`), report
+certified bounds on `BRepBlendResult.evidence` and the corresponding result
+records, and fail closed on unsupported or unresolved configurations.
+`sew_brep` consumes explicit source topology and oriented lineage; opt-in
+displacement-bounded healing uses `heal_brep_model` or
+`CadImportPolicy(healing_policy=BRepHealingPolicy(...))` with certified
+`BRepHealingEvidence`.
 
 Source fidelity retains exact affine OffsetCurve coefficients, including
 non-binary distances, and composes exact BRepAffinePlacement transforms for

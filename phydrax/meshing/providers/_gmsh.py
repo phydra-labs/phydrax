@@ -9,7 +9,8 @@ from __future__ import annotations
 import threading
 import time
 from importlib import import_module, util
-from typing import Any
+from types import TracebackType
+from typing import Any, final, Literal
 
 import equinox as eqx
 import numpy as np
@@ -19,7 +20,7 @@ from ..._physical import SpatialCoordinateContract
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._validation import finite_real_scalar
-from ...discretization import CellMesh
+from ...discretization import CellMesh, PolygonalConnectivity
 from ...geometry.brep import BRepModel
 from ...geometry.surface import SurfaceModel
 from ...interchange import AdapterLoss, AdapterReport, AdapterStatus
@@ -224,6 +225,7 @@ def _with_remesh_loss_report(
     )
 
 
+@final
 class GmshMeshingPlan(StrictModule, NonTrainableState):
     source: BRepModel
     specification: SurfaceMeshingSpec | VolumeMeshingSpec
@@ -239,7 +241,7 @@ class GmshMeshingPlan(StrictModule, NonTrainableState):
         source: _BRepMeshingSource,
         specification: SurfaceMeshingSpec | VolumeMeshingSpec,
         options: GmshOptions,
-        support: ProviderSupportReport,
+        support: ProviderSupportReport | None,
         /,
         *,
         background_metric: BackgroundMetricControl | None = None,
@@ -252,15 +254,16 @@ class GmshMeshingPlan(StrictModule, NonTrainableState):
             source, specification, background_metric=background
         )
         actual_support.require_supported()
-        if actual_support.report_id != support.report_id:
+        if support is not None and actual_support.report_id != support.report_id:
             raise ValueError(
                 "support report is not bound to this source, specification, options, and controls."
             )
+        resolved_support = actual_support if support is None else support
         planar_bands = source if isinstance(source, PlanarBandResult) else None
         self.source = model
         self.specification = specification
         self.options = options
-        self.support = support
+        self.support = resolved_support
         self.planar_bands = planar_bands
         self.background_metric = background
         self.plan_id = canonical_fingerprint(
@@ -269,7 +272,7 @@ class GmshMeshingPlan(StrictModule, NonTrainableState):
                 "source_revision": model.source_revision,
                 "specification": specification.specification_id,
                 "options": options.options_id,
-                "support": support.report_id,
+                "support": resolved_support.report_id,
                 "planar_bands": (
                     None if planar_bands is None else planar_bands.result_id
                 ),
@@ -283,6 +286,7 @@ class GmshMeshingPlan(StrictModule, NonTrainableState):
         return GmshProvider(self.options).execute(self)
 
 
+@final
 class GmshRemeshingPlan(StrictModule, NonTrainableState):
     """Classify, reparametrize, and remesh one discrete source surface."""
 
@@ -300,7 +304,7 @@ class GmshRemeshingPlan(StrictModule, NonTrainableState):
         source: SurfaceModel,
         specification: SurfaceRemeshingSpec,
         options: GmshOptions,
-        support: ProviderSupportReport,
+        support: ProviderSupportReport | None,
         reconstruction: SurfaceReconstructionControl | None,
         /,
         *,
@@ -316,14 +320,15 @@ class GmshRemeshingPlan(StrictModule, NonTrainableState):
             reconstruction=reconstruction,
         )
         actual_support.require_supported()
-        if actual_support.report_id != support.report_id:
+        if support is not None and actual_support.report_id != support.report_id:
             raise ValueError(
                 "support report is not bound to this source, specification, options, and controls."
             )
+        resolved_support = actual_support if support is None else support
         self.source = source
         self.specification = specification
         self.options = options
-        self.support = support
+        self.support = resolved_support
         self.reconstruction = reconstruction
         self.background_metric = background
         self.plan_id = canonical_fingerprint(
@@ -333,7 +338,7 @@ class GmshRemeshingPlan(StrictModule, NonTrainableState):
                 "source_metadata": source.metadata.metadata_id,
                 "specification": specification.specification_id,
                 "options": options.options_id,
-                "support": support.report_id,
+                "support": resolved_support.report_id,
                 "reconstruction": reconstruction.control_id,
                 "background_metric": None
                 if background is None
@@ -425,12 +430,11 @@ class GmshSession(AbstractMeshingSession):
         with self._session_lock:
             return self._imports.revisions
 
+    @checked
     def execute(self, plan: GmshMeshingPlan | GmshRemeshingPlan, /) -> CellMeshingResult:
         with self._session_lock:
             if self.closed:
                 raise RuntimeError("Cannot execute with a closed Gmsh session.")
-            if not isinstance(plan, (GmshMeshingPlan, GmshRemeshingPlan)):
-                raise TypeError("plan must be GmshMeshingPlan or GmshRemeshingPlan.")
             info = self._provider.info
             _reset_gmsh_options(self._gmsh)
             try:
@@ -522,6 +526,19 @@ class GmshSession(AbstractMeshingSession):
             finally:
                 _GMSH_LOCK.release()
 
+    def __enter__(self) -> GmshSession:
+        return self
+
+    def __exit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
+        del exception_type, exception, traceback
+        self.close()
+        return False
+
 
 class GmshProvider:
     def __init__(self, options: GmshOptions | None = None, /) -> None:
@@ -572,6 +589,11 @@ class GmshProvider:
     ) -> MeshingSourceDescriptor:
         if isinstance(source, (SurfaceModel, CellMesh)):
             mesh = source.mesh if isinstance(source, SurfaceModel) else source
+            connectivity = mesh.connectivity
+            if not isinstance(connectivity, PolygonalConnectivity):
+                raise TypeError(
+                    "Discrete Gmsh surface sources require PolygonalConnectivity."
+                )
             return MeshingSourceDescriptor(
                 mesh.mesh_id,
                 mesh.numeric_version,
@@ -580,8 +602,7 @@ class GmshProvider:
                 else MeshingSourceKind.CELL_MESH,
                 mesh.topological_dimension,
                 mesh.ambient_dimension,
-                # ty: ignore[unresolved-attribute]
-                closed=not bool(np.any(np.asarray(mesh.connectivity.boundary_edges))),
+                closed=not bool(np.any(np.asarray(connectivity.boundary_edges))),
             )
         model = _brep_model(source)
         closed = model.topology.num_solids > 0
@@ -618,7 +639,10 @@ class GmshProvider:
         weakened: list[str] = []
         match specification:
             case SurfaceRemeshingSpec():
-                # ty: ignore[invalid-argument-type]
+                if not isinstance(source, (SurfaceModel, CellMesh)):
+                    raise TypeError(
+                        "Remeshing sources must be SurfaceModel or CellMesh values."
+                    )
                 surface = _surface_source(source, coordinate_contract)
                 descriptor = self.inspect_source(source)
                 unsupported = _remeshing_support_issues(
@@ -648,7 +672,10 @@ class GmshProvider:
                     raise ValueError(
                         "BRep meshing sources own their coordinates and take no reconstruction control."
                     )
-                # ty: ignore[invalid-argument-type]
+                if isinstance(source, (SurfaceModel, CellMesh)):
+                    raise TypeError(
+                        "source must be a BRepModel, BRepSource, BRepPartitionResult, or PlanarBandResult."
+                    )
                 model = _brep_model(source)
                 descriptor = self.inspect_source(source)
                 missing_tessellation = model.tessellation is None
@@ -712,35 +739,32 @@ class GmshProvider:
             raise TypeError("specification must be a Gmsh meshing specification.")
         background = _resolve_background(specification, background_metric)
         if isinstance(specification, SurfaceRemeshingSpec):
-            # ty: ignore[invalid-argument-type]
+            if not isinstance(source, (SurfaceModel, CellMesh)):
+                raise TypeError(
+                    "Remeshing sources must be SurfaceModel or CellMesh values."
+                )
             surface = _surface_source(source, coordinate_contract)
-            support = self.validate(
-                surface,
-                specification,
-                background_metric=background,
-                reconstruction=reconstruction,
-            )
             return GmshRemeshingPlan(
                 surface,
                 specification,
                 self.options,
-                support,
+                None,
                 reconstruction,
                 background_metric=background,
             )
-        support = self.validate(
-            source,
-            specification,
-            background_metric=background,
-            reconstruction=reconstruction,
-            coordinate_contract=coordinate_contract,
-        )
+        if reconstruction is not None or coordinate_contract is not None:
+            raise ValueError(
+                "BRep meshing sources own their coordinates and take no reconstruction control."
+            )
+        if isinstance(source, (SurfaceModel, CellMesh)):
+            raise TypeError(
+                "source must be a BRepModel, BRepSource, BRepPartitionResult, or PlanarBandResult."
+            )
         return GmshMeshingPlan(
-            # ty: ignore[invalid-argument-type]
             source,
             specification,
             self.options,
-            support,
+            None,
             background_metric=background,
         )
 
@@ -752,6 +776,7 @@ class GmshProvider:
     ) -> GmshSession:
         return GmshSession(self, import_cache_capacity=import_cache_capacity)
 
+    @checked
     def fill_boundary_layer_core(
         self,
         layers: BoundaryLayerMesh,
@@ -759,7 +784,6 @@ class GmshProvider:
         /,
         *,
         maximum_size: float | None = None,
-        # ty: ignore[invalid-return-type]
     ) -> CellMeshingResult:
         """Fill the core between native boundary layers and a fixed outer boundary."""
         with self.open_session() as session:
@@ -767,6 +791,7 @@ class GmshProvider:
                 layers, boundary, maximum_size=maximum_size
             )
 
+    @checked
     def execute(self, plan: GmshMeshingPlan | GmshRemeshingPlan, /) -> CellMeshingResult:
         started = time.perf_counter()
         emit(

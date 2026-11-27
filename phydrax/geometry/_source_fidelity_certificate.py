@@ -717,7 +717,8 @@ class SourceFidelityCertificate(StrictModule, NonTrainableState):
                 "Recomputed source fidelity binds other exact content", bound="coverage"
             )
         if coverage is not None:
-            assert fresh.coverage is not None
+            if fresh.coverage is None:
+                raise RuntimeError("Recomputed coverage unexpectedly missing.")
             coverage.require_reproduced_by(fresh.coverage)
             coverage = _adopted_cover(coverage, fresh.coverage)
         if {

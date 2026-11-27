@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from enum import Enum
 from fractions import Fraction
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import numpy as np
@@ -188,6 +188,7 @@ def _require_coverage(
     return coverage
 
 
+@final
 class MaterialReferenceDeclaration(StrictModule, NonTrainableState):
     """An explicitly authored material-coordinate origin at an accepted state."""
 
@@ -369,6 +370,7 @@ def declare_material_reference(
     )
 
 
+@final
 class VolumeMaterialDeformation(StrictModule, NonTrainableState):
     """Endpoint-bound material deformation over one declared reference chart.
 

@@ -43,6 +43,7 @@ from phydrax.meshing._contracts import (
 )
 from phydrax.meshing._controls import PeriodicConstraint
 from phydrax.meshing._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -299,20 +300,6 @@ def polyhedral_support_issues(
         )
     issues.extend(_periodic_control_issues(source, specification))
     return tuple(issues)
-
-
-def _mesh_scope(
-    mesh: CellMesh, dimension: int, entity_ids: np.ndarray, /
-) -> MeshingScope:
-    entity_set = mesh.entity_set(dimension)
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        entity_set.entity_set_id,
-        entity_ids,
-    )
 
 
 def _association(

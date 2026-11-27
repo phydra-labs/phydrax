@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
-from typing import NamedTuple
+from typing import final, NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -20,6 +20,7 @@ from ...linalg._policies import RankPolicy
 from ...linalg._rank import host_numerical_rank_data
 
 
+@final
 class RootDOFEvidence(StrictModule):
     """Numerical root and local degree-of-freedom evidence for a design solve.
 

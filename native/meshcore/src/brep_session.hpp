@@ -446,6 +446,11 @@ class BrepSession final {
   std::vector<FaceSolidUse> face_solid_uses_;
 };
 
+// Exact watertight +X SoS ray-triangle winding contribution.
+// Returns +1 if ray exits (N_x > 0), -1 if ray enters (N_x < 0), 0 if miss.
+int32_t ray_plus_x_triangle_winding(const double q[3], const double a[3], const double b[3],
+                                    const double c[3]) noexcept;
+
 // Trimmed curved face signed volume contribution (1/3 * int_D (S - ref) . (eff_s * Su x Sv) du dv)
 // integrated over the UV trim polygon(s) defined by `face_id`'s loops.
 // Returns false if the face has no valid UV trim loops or if surface evaluation fails.

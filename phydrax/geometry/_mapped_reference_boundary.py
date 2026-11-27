@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from fractions import Fraction
-from typing import overload, Protocol, runtime_checkable, TYPE_CHECKING
+from typing import final, overload, Protocol, runtime_checkable, TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
@@ -300,6 +300,7 @@ def _mapped_boundary_query_identity(
     )
 
 
+@final
 class MappedReferenceBoundarySource(StrictModule, NonTrainableState):
     """Original mapped-root boundary query with explicit facet/edge ancestry."""
 

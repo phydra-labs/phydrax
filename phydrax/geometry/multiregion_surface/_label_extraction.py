@@ -767,15 +767,15 @@ def _label_components(corner_labels: np.ndarray, label: int, /) -> int:
         stack = [members.pop()]
         while stack:
             vertex = stack.pop()
-            neighbours = [
+            neighbors = [
                 second if first == vertex else first
                 for first, second in _CUBE_EDGES
                 if first == vertex or second == vertex
             ]
-            for neighbour in neighbours:
-                if neighbour in members:
-                    members.remove(neighbour)
-                    stack.append(neighbour)
+            for neighbor in neighbors:
+                if neighbor in members:
+                    members.remove(neighbor)
+                    stack.append(neighbor)
     return components
 
 

@@ -12,7 +12,7 @@ target (a power-of-two refinement), cut to the cells inside the surface and
 clear of it; one projection layer of hexahedra joins that core's staircase
 boundary to the closest-point images of its vertices, snapped to the feature
 curves (dihedral angle above 45 degrees or a facet change) and corners; the
-fine band, the 2:1 transitions and the wall are smoothed and then optimised for
+fine band, the 2:1 transitions and the wall are smoothed and then optimized for
 OpenFOAM's non-orthogonality and skewness. A PROVIDER boundary-layer control
 splits every projection column at its exact cumulative thicknesses from the
 wall into hexahedral layers. Every cell is published as a polyhedron with
@@ -61,6 +61,7 @@ from phydrax.meshing._contracts import (
 )
 from phydrax.meshing._controls import BoundaryLayerRoute
 from phydrax.meshing._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -68,17 +69,12 @@ from phydrax.meshing._native_construction import (
 from phydrax.meshing._organization import (
     MeshAttribute,
     MeshAttributeRole,
-    MeshPatch,
     MeshZone,
     MeshZoneRole,
 )
 from phydrax.meshing._result import MeshingComplianceReport
 from phydrax.meshing._scope import MeshingEntityKind, MeshingScope
-from phydrax.meshing._sizing import (
-    size_statistic,
-    SizeControlStrength,
-    UniformSizeControl,
-)
+from phydrax.meshing._sizing import UniformSizeControl
 from phydrax.meshing._trace import (
     MeshingStageKind,
     MeshingStageReport,
@@ -86,19 +82,16 @@ from phydrax.meshing._trace import (
 )
 from phydrax.meshing._volume_generation import declared_plc_domain
 from phydrax.meshing.providers._native_options import NativeMeshingOptions
-from phydrax.meshing.providers._native_polyhedral import (
-    _face_group_connected,
-    _mesh_scope,
-    _source_scope_rows,
-)
 from phydrax.meshing.providers._native_sources import NativePlcSource
 from phydrax.meshing.providers._native_voronoi import (
     _Ancestry,
+    _append_uniform_size_compliance,
     _association_from,
     _edge_ancestry,
     _face_ancestry,
     _FACET,
     _native_face_mesh,
+    _plc_patches,
     _plc_triangles,
     _REGION,
     _validate_plc_seeds,
@@ -108,8 +101,7 @@ from phydrax.meshing.providers._native_voronoi import (
 from phydrax.typing import checked
 
 
-# Normal angle above which a surface edge is a feature curve (cfMesh's
-# surfaceFeatureEdges -angle 45 on the reference rows).
+# Normal angle above which a surface edge is a feature curve.
 _FEATURE_ANGLE_DEGREES = 45.0
 
 # Cell roles of the kernel, as published in the "octree_cell_role" attribute.
@@ -465,47 +457,28 @@ def _organization(
             else None
         ),
     )
-    facets = published.face_facets
-    patches: list[MeshPatch] = []
-    for facet in np.unique(facets[facets >= 0]).tolist():
-        rows = np.flatnonzero(facets == facet)
-        patches.append(
-            MeshPatch(
-                f"facet:{complex_.facet_ids[facet]}",
-                _mesh_scope(mesh, 2, face_ids[rows]),
-                connected=_face_group_connected(connectivity, rows),
-                adjacent_zone_ids=(zone.zone_id,),
-            )
-        )
-    for patch in specification.patch_controls:
-        requested = np.asarray(patch.scope.entity_ids, dtype=np.int64)
-        rows = face_ids[np.isin(facets, _source_scope_rows(source, patch.scope, 2))]
-        if patch.required and not rows.size:
-            raise MeshingFailure(
-                MeshingFailureCategory.COMPLIANCE_FAILED,
-                f"Required patch {patch.name!r} has no hex-dominant wall faces.",
-                provider_code="native_octree_hex_organization",
-                stage="organization",
-                entity_ids=tuple(map(int, requested)),
-            )
-        if rows.size:
-            patches.append(
-                MeshPatch(
-                    patch.name,
-                    _mesh_scope(mesh, 2, rows),
-                    adjacent_zone_ids=(zone.zone_id,),
-                )
-            )
+    patches = _plc_patches(
+        source,
+        specification,
+        mesh,
+        connectivity,
+        face_ids,
+        published.face_facets,
+        {zone.name: zone.zone_id},
+        provider_code="native_octree_hex_organization",
+        empty_patch_faces="hex-dominant wall faces",
+        control_adjacent_zone_ids=(zone.zone_id,),
+    )
     # Meshing scopes store sorted entity IDs; attribute values follow that order.
     native = published.native
     order = published.cell_order[np.argsort(cell_ids, kind="stable")]
-    # Shape classes by face counts, as the ledger counts hexahedra: 0 six
-    # quadrilaterals, 1 two triangles and three quadrilaterals, 2 other.
+    # Shape classes by face counts: 0 six quadrilaterals, 1 two triangles
+    # and three quadrilaterals, 2 other.
     owner = np.asarray(native.face_owner, dtype=np.int64)
     neighbor = np.asarray(native.face_neighbor, dtype=np.int64)
     inner = neighbor >= 0
     sizes = np.diff(np.asarray(native.face_offsets, dtype=np.int64))
-    count = int(np.asarray(native.cell_kinds).size)
+    count = np.asarray(native.cell_kinds).size
 
     def per_cell(selected: np.ndarray) -> np.ndarray:
         return np.bincount(owner[selected], minlength=count) + np.bincount(
@@ -622,33 +595,9 @@ def _compliance(
     for control, sizes in ((volume_control, core_sizes), (boundary_control, wall_sizes)):
         if control is None or not sizes.size:
             continue
-        hard = control.strength is SizeControlStrength.HARD
-        requested.append((f"size:{control.control_id}:target", control.target_size))
-        tolerance = policy.absolute_tolerance + policy.relative_tolerance * abs(
-            control.target_size
+        _append_uniform_size_compliance(
+            control, sizes, policy, requested, achieved, issues
         )
-        for statistic in policy.target_statistics:
-            value = size_statistic(sizes, statistic)
-            achieved.append((f"size:{control.control_id}:{statistic}_cell_size", value))
-            if hard and abs(value - control.target_size) > tolerance:
-                issues.append(f"size:{control.control_id}:{statistic}")
-        for name, bound, value, below in (
-            ("minimum", control.minimum_size, float(np.min(sizes)), True),
-            ("maximum", control.maximum_size, float(np.max(sizes)), False),
-        ):
-            if bound is None:
-                continue
-            requested.append((f"size:{control.control_id}:{name}", bound))
-            achieved.append((f"size:{control.control_id}:{name}_cell_size", value))
-            bound_tolerance = policy.absolute_tolerance + policy.relative_tolerance * abs(
-                bound
-            )
-            if hard and (
-                value < bound - bound_tolerance
-                if below
-                else value > bound + bound_tolerance
-            ):
-                issues.append(f"{name}_size:{control.control_id}")
     stats = np.asarray(native.stats, dtype=np.float64)
     cell_offsets = np.asarray(native.cell_vertex_offsets, dtype=np.int64)
     cell_values = np.asarray(native.cell_vertices, dtype=np.int64)

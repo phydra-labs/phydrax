@@ -27,7 +27,10 @@
 #include "prefetch.hpp"
 #include "spatial_sort.hpp"
 #include "cavity.hpp"
+#include "flat_hash.hpp"
+#include <functional>
 #include <map>
+#include <queue>
 #include <set>
 #include <tuple>
 
@@ -2907,8 +2910,43 @@ struct QIncidence {
   int32_t side;
 };
 using QSides = std::vector<QIncidence>;
-using QBank = std::map<QEdge, QSides>;
+using QBank = FlatHashMap<QEdge, QSides>;
 using QMerit = std::tuple<int64_t, int64_t, double, int64_t, double>;
+
+template <class T>
+void sorted_vec_insert(std::vector<T>& vec, const T& value) {
+  const auto it = std::lower_bound(vec.begin(), vec.end(), value);
+  if (it == vec.end() || *it != value) vec.insert(it, value);
+}
+
+template <class T>
+void sorted_vec_erase(std::vector<T>& vec, const T& value) {
+  const auto it = std::lower_bound(vec.begin(), vec.end(), value);
+  if (it != vec.end() && *it == value) vec.erase(it);
+}
+
+template <class Map, class Key>
+const typename Map::mapped_type& map_at(const Map& map, const Key& key) {
+  const auto it = map.find(key);
+  if (it == map.end()) throw std::out_of_range("periodic quotient key missing");
+  return it->second;
+}
+
+struct QEdgeFrontier {
+  std::priority_queue<QEdge, std::vector<QEdge>, std::greater<QEdge>> heap;
+  FlatHashSet<QEdge> active;
+
+  bool empty() const noexcept { return heap.empty(); }
+  void insert(const QEdge& key) {
+    if (active.insert(key).second) heap.push(key);
+  }
+  QEdge pop_min() {
+    const QEdge key = heap.top();
+    heap.pop();
+    active.erase(key);
+    return key;
+  }
+};
 int32_t checked_shift(int64_t value) {
   if (value < INT32_MIN || value > INT32_MAX) throw PeriodicIndexRangeExceeded{};
   return static_cast<int32_t>(value);
@@ -3189,9 +3227,9 @@ struct QuotientCandidate {
   std::vector<int32_t> removed;
   std::vector<QTriangle> proposal;
   QBank edges;
-  std::map<int32_t,std::array<int32_t,2>> lifts;
-  std::map<QEdge,double> lengths;
-  std::map<int32_t,double> growth;
+  FlatHashMap<int32_t,std::array<int32_t,2>> lifts;
+  FlatHashMap<QEdge,double> lengths;
+  FlatHashMap<int32_t,double> growth;
   QMerit merit{};
   int32_t status=PHX_MC_OK;
 };
@@ -3242,6 +3280,7 @@ class PeriodicQuotientOwner final {
     lifts_.resize(input.point_count);
     ratios_.resize(input.point_count,1.0);
     cells_.reserve(static_cast<std::size_t>(input.cell_count));
+    edges_.reserve(static_cast<std::size_t>(input.cell_count) * 2);
     for (int64_t i=0;i<input.cell_count;++i) {
       QTriangle t;
       for (int j=0;j<3;++j) t.v[j]={input.vertices[3*i+j],
@@ -3253,13 +3292,15 @@ class PeriodicQuotientOwner final {
       windows_.push_back(window(t,nullptr));
       for (int j=0;j<3;++j) {
         edges_[triangle_edge(t,j)].push_back({static_cast<int32_t>(i),j});
-        vertex_cells_[t.v[j].representative].insert(static_cast<int32_t>(i));
+        sorted_vec_insert(vertex_cells_[t.v[j].representative],static_cast<int32_t>(i));
       }
     }
     for (const auto& [key,sides]:edges_) {
       if (sides.size() != 2) throw PeriodicRefinementInvalidInput{};
-      vertex_edges_[key[0]].insert(key); vertex_edges_[key[1]].insert(key);
+      sorted_vec_insert(vertex_edges_[key[0]],key);
+      sorted_vec_insert(vertex_edges_[key[1]],key);
     }
+    protected_edges_.reserve(static_cast<std::size_t>(input.protected_edge_count));
     for (int64_t i=0;i<input.protected_edge_count;++i) {
       const int32_t* row=input.protected_edges+4*i;
       const QEdge key={row[0],row[1],row[2],row[3]};
@@ -3268,6 +3309,7 @@ class PeriodicQuotientOwner final {
     }
     for (int32_t v=0;v<input.point_count;++v) lifts_[v]=reference(v,nullptr);
     ranks_.reserve(edges_.size());
+    lengths_.reserve(edges_.size());
     for (const auto& [key,sides]:edges_) {
       (void)sides;
       const double value=length(key,nullptr);
@@ -3353,7 +3395,8 @@ class PeriodicQuotientOwner final {
       current = best.merit;
     }
     for (const QEdge& key : protected_edges_) {
-      if (!edges_.contains(key) || edges_.at(key).size() != 2) return PHX_MC_INVALID_INPUT;
+      const auto it = edges_.find(key);
+      if (it == edges_.end() || it->second.size() != 2) return PHX_MC_INVALID_INPUT;
     }
     std::vector<int32_t> sorted;
     sorted.reserve(cells_.size());
@@ -3383,14 +3426,97 @@ class PeriodicQuotientOwner final {
   }
 
  private:
+  // Incremental clone for two-step lookahead: copies the already-validated
+  // owner state (omitting unused interval windows) and applies `candidate`
+  // directly rather than rebuilding predicates, lengths, and treaps over the
+  // entire mesh from scratch.
+  PeriodicQuotientOwner(const PeriodicQuotientOwner& base, const QuotientCandidate& candidate)
+      : input_(base.input_),
+        points_(base.points_),
+        cells_(base.cells_),
+        edges_(base.edges_),
+        protected_edges_(base.protected_edges_),
+        lengths_(base.lengths_),
+        vertex_cells_(base.vertex_cells_),
+        vertex_edges_(base.vertex_edges_),
+        lifts_(base.lifts_),
+        ratios_(base.ratios_),
+        ranks_(base.ranks_),
+        growth_ranks_(base.growth_ranks_),
+        exact_inverse_(base.exact_inverse_) {
+    const int32_t vertex = static_cast<int32_t>(points_.size() / 2);
+    points_.push_back(candidate.site[0]);
+    points_.push_back(candidate.site[1]);
+    vertex_cells_.emplace_back();
+    vertex_edges_.emplace_back();
+    lifts_.push_back({0, 0});
+    ratios_.push_back(1.0);
+    for (int32_t id : candidate.removed) {
+      cells_[id].live = false;
+      for (const QImage& v : cells_[id].v) {
+        sorted_vec_erase(vertex_cells_[v.representative], id);
+      }
+    }
+    std::vector<int32_t> created;
+    created.reserve(candidate.proposal.size());
+    cells_.reserve(cells_.size() + candidate.proposal.size());
+    for (const QTriangle& t : candidate.proposal) {
+      const int32_t id = static_cast<int32_t>(cells_.size());
+      cells_.push_back(t);
+      created.push_back(id);
+      for (const QImage& v : t.v) {
+        sorted_vec_insert(vertex_cells_[v.representative], id);
+      }
+    }
+    edges_.reserve(edges_.size() + candidate.edges.size());
+    lengths_.reserve(lengths_.size() + candidate.lengths.size());
+    ranks_.reserve(candidate.lengths.size());
+    growth_ranks_.reserve(candidate.growth.size());
+    for (const auto& [key, sides] : candidate.edges) {
+      const auto old_len = lengths_.find(key);
+      if (old_len != lengths_.end()) {
+        ranks_.erase({old_len->second, key});
+        lengths_.erase(key);
+      }
+      edges_.erase(key);
+      if (sides.empty()) {
+        sorted_vec_erase(vertex_edges_[key[0]], key);
+        sorted_vec_erase(vertex_edges_[key[1]], key);
+      } else {
+        QSides remapped = sides;
+        for (QIncidence& side : remapped) {
+          if (side.cell < 0) side.cell = created[static_cast<std::size_t>(-side.cell - 1)];
+        }
+        edges_.emplace(key, std::move(remapped));
+        sorted_vec_insert(vertex_edges_[key[0]], key);
+        sorted_vec_insert(vertex_edges_[key[1]], key);
+      }
+    }
+    for (const auto& [key, value] : candidate.lengths) {
+      const auto old_len = lengths_.find(key);
+      if (old_len != lengths_.end()) {
+        ranks_.erase({old_len->second, key});
+        lengths_.erase(key);
+      }
+      ranks_.insert({value, key});
+      lengths_.emplace(key, value);
+    }
+    for (const auto& [v, image] : candidate.lifts) lifts_[v] = image;
+    for (const auto& [v, ratio] : candidate.growth) {
+      if (v < vertex) growth_ranks_.erase({ratios_[v], {v, 0, 0, 0}});
+      ratios_[v] = ratio;
+      growth_ranks_.insert({ratio, {v, 0, 0, 0}});
+    }
+  }
+
   const phx_mc_periodic_refinement_input& input_;
   std::vector<double> points_;
   std::vector<QTriangle> cells_;
   QBank edges_;
-  std::set<QEdge> protected_edges_;
-  std::map<QEdge,double> lengths_;
-  std::vector<std::set<int32_t>> vertex_cells_;
-  std::vector<std::set<QEdge>> vertex_edges_;
+  FlatHashSet<QEdge> protected_edges_;
+  FlatHashMap<QEdge,double> lengths_;
+  std::vector<std::vector<int32_t>> vertex_cells_;
+  std::vector<std::vector<QEdge>> vertex_edges_;
   std::vector<std::array<int32_t,2>> lifts_;
   std::vector<double> ratios_;
   QuotientRanks ranks_,growth_ranks_;
@@ -3447,26 +3573,7 @@ class PeriodicQuotientOwner final {
     QMerit best_merit{};
     for (std::size_t index=0;index<beam.size();++index) {
       const auto& candidate=beam[index];
-      std::vector<double> points(points_);
-      points.insert(points.end(),candidate.site.begin(),candidate.site.end());
-      std::vector<int32_t> vertices,shifts;
-      const auto append=[&](const QTriangle& triangle) {
-        for (const auto& vertex:triangle.v) {
-          vertices.push_back(vertex.representative);
-          shifts.insert(shifts.end(),vertex.shift.begin(),vertex.shift.end());
-        }
-      };
-      for (std::size_t id=0;id<cells_.size();++id)
-        if (cells_[id].live &&
-            !std::binary_search(candidate.removed.begin(),candidate.removed.end(),static_cast<int32_t>(id)))
-          append(cells_[id]);
-      for (const auto& triangle:candidate.proposal) append(triangle);
-      auto input=input_;
-      input.point_count=static_cast<int64_t>(points.size()/2);
-      input.points=points.data();
-      input.cell_count=static_cast<int64_t>(vertices.size()/3);
-      input.vertices=vertices.data();input.shifts=shifts.data();
-      PeriodicQuotientOwner trial(input);
+      PeriodicQuotientOwner trial(*this, candidate);
       std::vector<QuotientCandidate> candidates;
       trial.generate(size,candidates,true);
       QuotientCandidate second;
@@ -3528,7 +3635,7 @@ class PeriodicQuotientOwner final {
     }
     return it->second;
   }
-  void remove(int32_t id,QuotientCandidate& candidate,std::set<QEdge>& frontier) const {
+  void remove(int32_t id,QuotientCandidate& candidate,QEdgeFrontier& frontier) const {
     const QTriangle t=triangle(id,candidate);
     for (int j=0;j<3;++j) {
       const QEdge key=triangle_edge(t,j);
@@ -3541,7 +3648,7 @@ class PeriodicQuotientOwner final {
       candidate.proposal[-id-1].live=false;
     }
   }
-  void add(QTriangle t,QuotientCandidate& candidate,std::set<QEdge>& frontier,
+  void add(QTriangle t,QuotientCandidate& candidate,QEdgeFrontier& frontier,
            QuotientPredicates& predicates) const {
     const int sign=predicates.orient(t.v);
     if (sign==0) return;
@@ -3587,7 +3694,7 @@ class PeriodicQuotientOwner final {
         checked_nearest_shift(f[0] - center[0]),
         checked_nearest_shift(f[1] - center[1])};
     located = translate(located, delta);
-    std::set<std::tuple<int32_t, int32_t, int32_t>> walked;
+    FlatHashSet<std::tuple<int32_t, int32_t, int32_t>> walked;
     for (;;) {
       if (!walked.insert({seed, located.v[0].shift[0], located.v[0].shift[1]}).second) {
         throw std::logic_error("periodic point-location cycle");
@@ -3600,12 +3707,12 @@ class PeriodicQuotientOwner final {
         }
       }
       if (crossing < 0) break;
-      const QSides& sides = edges_.at(triangle_edge(located, crossing));
+      const QSides& sides = map_at(edges_, triangle_edge(located, crossing));
       const QIncidence next = sides[0].cell == seed ? sides[1] : sides[0];
       located = align(located, crossing, cells_[next.cell], next.side);
       seed = next.cell;
     }
-    std::set<QEdge> frontier;
+    QEdgeFrontier frontier;
     std::vector<std::pair<int32_t, QTriangle>> initial;
     initial.push_back({seed, located});
     for (int j = 0; j < 3; ++j) {
@@ -3614,7 +3721,7 @@ class PeriodicQuotientOwner final {
         candidate.status = PHX_MC_INVALID_INPUT;
         return;
       }
-      const QSides& sides = edges_.at(triangle_edge(located, j));
+      const QSides& sides = map_at(edges_, triangle_edge(located, j));
       const QIncidence next = sides[0].cell == seed ? sides[1] : sides[0];
       initial.push_back({next.cell, align(located, j, cells_[next.cell], next.side)});
     }
@@ -3625,8 +3732,7 @@ class PeriodicQuotientOwner final {
         add({{triangle.v[j], triangle.v[(j + 1) % 3], q}}, candidate, frontier, predicates);
     }
     while (!frontier.empty()) {
-      const QEdge key = *frontier.begin();
-      frontier.erase(frontier.begin());
+      const QEdge key = frontier.pop_min();
       if (protected_edges_.contains(key)) continue;
       const QSides sides = mutable_edge(key, candidate);
       if (sides.empty()) continue;
@@ -3645,17 +3751,18 @@ class PeriodicQuotientOwner final {
       add(right, candidate, frontier, predicates);
     }
     std::vector<QTriangle> compact;
-    std::map<int32_t, int32_t> ids;
+    compact.reserve(candidate.proposal.size());
+    std::vector<int32_t> remapped_ids(candidate.proposal.size(), 0);
     for (std::size_t i = 0; i < candidate.proposal.size(); ++i) {
       if (candidate.proposal[i].live) {
-        ids[-static_cast<int32_t>(i) - 1] = -static_cast<int32_t>(compact.size()) - 1;
+        remapped_ids[i] = -static_cast<int32_t>(compact.size()) - 1;
         compact.push_back(candidate.proposal[i]);
       }
     }
     for (auto& [key, sides] : candidate.edges) {
       (void)key;
       for (QIncidence& side : sides) {
-        if (side.cell < 0) side.cell = ids.at(side.cell);
+        if (side.cell < 0) side.cell = remapped_ids[static_cast<std::size_t>(-side.cell - 1)];
       }
     }
     candidate.proposal = std::move(compact);
@@ -3718,8 +3825,12 @@ class PeriodicQuotientOwner final {
     const auto visit=[&](const QEdge& key) {
       if (!edge_present(key,candidate)) return;
       double value;
-      if (candidate && candidate->lengths.contains(key)) value=candidate->lengths.at(key);
-      else value=lengths_.at(key);
+      if (candidate) {
+        const auto it=candidate->lengths.find(key);
+        value=(it!=candidate->lengths.end()) ? it->second : map_at(lengths_,key);
+      } else {
+        value=map_at(lengths_,key);
+      }
       lo=std::min(lo,value); hi=std::max(hi,value);
     };
     if (vertex<static_cast<int32_t>(vertex_edges_.size()))
@@ -3780,9 +3891,12 @@ class PeriodicQuotientOwner final {
   void evaluate_local(QuotientCandidate& candidate) const {
     cavity(candidate);
     if (candidate.status!=PHX_MC_OK) return;
-    std::set<int32_t> touched;
-    for (int32_t id:candidate.removed) for (QImage v:cells_[id].v) touched.insert(v.representative);
-    for (const QTriangle& t:candidate.proposal) for (QImage v:t.v) touched.insert(v.representative);
+    std::vector<int32_t> touched;
+    touched.reserve(3*(candidate.removed.size()+candidate.proposal.size())+2*candidate.edges.size());
+    for (int32_t id:candidate.removed) for (QImage v:cells_[id].v) touched.push_back(v.representative);
+    for (const QTriangle& t:candidate.proposal) for (QImage v:t.v) touched.push_back(v.representative);
+    std::sort(touched.begin(),touched.end());
+    touched.erase(std::unique(touched.begin(),touched.end()),touched.end());
     for (const QTriangle& t:candidate.proposal) for (QImage image:t.v) {
       auto [it,fresh]=candidate.lifts.try_emplace(image.representative,image.shift);
       if (!fresh && it->second!=std::array<int32_t,2>{0,0}) {
@@ -3791,16 +3905,20 @@ class PeriodicQuotientOwner final {
       }
     }
     for (int32_t v:touched) candidate.lifts[v]=reference(v,&candidate);
-    std::set<QEdge> changed;
+    std::vector<QEdge> changed;
+    changed.reserve(candidate.edges.size());
     for (const auto& [key,sides]:candidate.edges) {
-      (void)sides; changed.insert(key);
+      (void)sides; changed.push_back(key);
     }
     for (const auto& [v,image]:candidate.lifts)
       if (v<static_cast<int32_t>(lifts_.size()) && image!=lifts_[v])
-        for (const QEdge& key:vertex_edges_[v]) changed.insert(key);
+        for (const QEdge& key:vertex_edges_[v]) changed.push_back(key);
+    std::sort(changed.begin(),changed.end());
+    changed.erase(std::unique(changed.begin(),changed.end()),changed.end());
     std::vector<QuotientRanks::Key> removed,added;
+    removed.reserve(changed.size());
+    added.reserve(changed.size());
     for (const QEdge& key:changed) {
-
       auto old=lengths_.find(key);
       if (old!=lengths_.end()) removed.push_back({old->second,key});
       if (edge_present(key,&candidate)) {
@@ -3810,17 +3928,24 @@ class PeriodicQuotientOwner final {
         }
         candidate.lengths[key]=value; added.push_back({value,key});
       }
-      touched.insert(key[0]); touched.insert(key[1]);
+      touched.push_back(key[0]); touched.push_back(key[1]);
     }
-    std::map<int32_t,std::vector<QEdge>> new_edges;
+    std::sort(touched.begin(),touched.end());
+    touched.erase(std::unique(touched.begin(),touched.end()),touched.end());
+    FlatHashMap<int32_t,std::vector<QEdge>> new_edges;
     for (const auto& [key,sides]:candidate.edges)
       if (!sides.empty() && !edges_.contains(key)) {
         new_edges[key[0]].push_back(key);
         if (key[0]!=key[1]) new_edges[key[1]].push_back(key);
       }
     std::vector<QuotientRanks::Key> growth_removed,growth_added;
+    growth_removed.reserve(touched.size());
+    growth_added.reserve(touched.size());
     for (int32_t v:touched) {
-      const double ratio=vertex_growth(v,&candidate,new_edges[v]);
+      const auto ne_it=new_edges.find(v);
+      const std::span<const QEdge> added_for_v =
+          ne_it!=new_edges.end() ? std::span<const QEdge>(ne_it->second) : std::span<const QEdge>{};
+      const double ratio=vertex_growth(v,&candidate,added_for_v);
       candidate.growth[v]=ratio;
       if (v<static_cast<int32_t>(ratios_.size()))
         growth_removed.push_back({ratios_[v],{v,0,0,0}});
@@ -3952,12 +4077,14 @@ class PeriodicQuotientOwner final {
     return count;
   }
   void generate(double size,std::vector<QuotientCandidate>& candidates,bool graded) {
-    std::set<QEdge> front;
+    std::vector<QEdge> front;
     for (const QTriangle& t:cells_) if (t.live) {
       bool open=false;
-      for (int j=0;j<3;++j) open=open || lengths_.at(triangle_edge(t,j))>size;
-      if (open) for (int j=0;j<3;++j) front.insert(triangle_edge(t,j));
+      for (int j=0;j<3;++j) open=open || map_at(lengths_,triangle_edge(t,j))>size;
+      if (open) for (int j=0;j<3;++j) front.push_back(triangle_edge(t,j));
     }
+    std::sort(front.begin(),front.end());
+    front.erase(std::unique(front.begin(),front.end()),front.end());
     for (const QEdge& key:front) {
       const auto first=position({key[0],{0,0}}),second=position({key[1],{key[2],key[3]}});
       const double dx=second[0]-first[0],dy=second[1]-first[1];
@@ -3984,7 +4111,7 @@ class PeriodicQuotientOwner final {
             }
             if (!separated) continue;
             QuotientCandidate candidate;
-            candidate.site=site; candidate.seed=edges_.at(key)[0].cell;
+            candidate.site=site; candidate.seed=map_at(edges_,key)[0].cell;
             candidates.push_back(std::move(candidate));
           }
         }
@@ -3994,7 +4121,7 @@ class PeriodicQuotientOwner final {
 
   bool boundary_matches(std::span<const int32_t> removed,
                         std::span<const QTriangle> proposal) const {
-    std::map<QEdge,int64_t> balance;
+    FlatHashMap<QEdge,int64_t> balance(3*(removed.size()+proposal.size()));
     const auto accumulate=[&](const QTriangle& t,int sign) {
       for (int j=0;j<3;++j) {
         const QImage a=t.v[j],b=t.v[(j+1)%3];
@@ -4010,11 +4137,13 @@ class PeriodicQuotientOwner final {
     if (points_.size() / 2 >= static_cast<std::size_t>(INT32_MAX))
       return PHX_MC_INDEX_RANGE_ERROR;
     const int32_t vertex = static_cast<int32_t>(points_.size() / 2);
-    // Allocate every secondary-index node before W01 enters its no-fail block.
+    // Reserve every secondary-index buffer before entering the no-fail commit block.
     reserve_for(points_,points_.size()+2);
     reserve_for(vertex_cells_,vertex_cells_.size()+1);
     reserve_for(vertex_edges_,vertex_edges_.size()+1);
     reserve_for(lifts_,lifts_.size()+1); reserve_for(ratios_,ratios_.size()+1);
+    edges_.reserve(edges_.size()+candidate.edges.size());
+    lengths_.reserve(lengths_.size()+candidate.lengths.size());
     ranks_.reserve(candidate.lengths.size()); growth_ranks_.reserve(candidate.growth.size());
     QuotientCavityEdit<QTriangle> transaction(cells_);
     const auto prepared = transaction.prepare(
@@ -4030,41 +4159,53 @@ class PeriodicQuotientOwner final {
     std::vector<QuotientWindow> window_nodes;
     window_nodes.reserve(candidate.proposal.size());
     for (const QTriangle& t:candidate.proposal) window_nodes.push_back(window(t,&candidate));
-    QBank edge_nodes;
-    for (const auto& [key,sides]:candidate.edges)
-      edge_nodes[key].assign(sides.begin(),sides.end());
-    for (auto& [key,sides]:edge_nodes) {
-      (void)key;
-      for (QIncidence& side:sides)
-        if (side.cell<0) side.cell=transaction.created()[-side.cell-1];
-    }
-    std::map<QEdge,double> length_nodes(candidate.lengths.begin(),candidate.lengths.end());
-    std::map<int32_t,std::set<int32_t>> cell_nodes;
-    std::map<int32_t,std::set<QEdge>> vertex_edge_nodes;
-    std::set<int32_t> affected;
-    for (int32_t id:candidate.removed)
-      for (QImage v:cells_[id].v) affected.insert(v.representative);
-    for (const QTriangle& t:candidate.proposal)
-      for (QImage v:t.v) affected.insert(v.representative);
+    std::vector<std::pair<QEdge, QSides>> edge_updates;
+    edge_updates.reserve(candidate.edges.size());
     for (const auto& [key,sides]:candidate.edges) {
-      (void)sides; affected.insert(key[0]);affected.insert(key[1]);
+      QSides remapped(sides.begin(),sides.end());
+      for (QIncidence& side:remapped)
+        if (side.cell<0) side.cell=transaction.created()[-side.cell-1];
+      edge_updates.emplace_back(key,std::move(remapped));
     }
-    for (int32_t v:affected) {
+    std::vector<int32_t> affected;
+    affected.reserve(3*(candidate.removed.size()+candidate.proposal.size())+2*candidate.edges.size());
+    for (int32_t id:candidate.removed)
+      for (QImage v:cells_[id].v) affected.push_back(v.representative);
+    for (const QTriangle& t:candidate.proposal)
+      for (QImage v:t.v) affected.push_back(v.representative);
+    for (const auto& [key,sides]:candidate.edges) {
+      (void)sides; affected.push_back(key[0]); affected.push_back(key[1]);
+    }
+    std::sort(affected.begin(),affected.end());
+    affected.erase(std::unique(affected.begin(),affected.end()),affected.end());
+    std::vector<std::pair<int32_t,std::vector<int32_t>>> cell_nodes;
+    std::vector<std::pair<int32_t,std::vector<QEdge>>> vertex_edge_nodes;
+    cell_nodes.reserve(affected.size());
+    vertex_edge_nodes.reserve(affected.size());
+    FlatHashMap<int32_t,std::size_t> affected_pos(affected.size());
+    for (std::size_t idx=0;idx<affected.size();++idx) {
+      const int32_t v=affected[idx];
+      affected_pos.emplace(v,idx);
       if (v<vertex) {
-        cell_nodes[v]=vertex_cells_[v]; vertex_edge_nodes[v]=vertex_edges_[v];
+        cell_nodes.emplace_back(v,vertex_cells_[v]);
+        vertex_edge_nodes.emplace_back(v,vertex_edges_[v]);
       } else {
-        cell_nodes[v];vertex_edge_nodes[v];
+        cell_nodes.emplace_back(v,std::vector<int32_t>{});
+        vertex_edge_nodes.emplace_back(v,std::vector<QEdge>{});
       }
     }
     for (int32_t id:candidate.removed)
-      for (QImage v:cells_[id].v) cell_nodes[v.representative].erase(id);
+      for (QImage v:cells_[id].v)
+        sorted_vec_erase(cell_nodes[map_at(affected_pos,v.representative)].second,id);
     for (std::size_t i=0;i<candidate.proposal.size();++i)
       for (QImage v:candidate.proposal[i].v)
-        cell_nodes[v.representative].insert(transaction.created()[i]);
+        sorted_vec_insert(cell_nodes[map_at(affected_pos,v.representative)].second,
+                          transaction.created()[i]);
     for (const auto& [key,sides]:candidate.edges)
       for (int32_t v:{key[0],key[1]}) {
-        if (sides.empty()) vertex_edge_nodes[v].erase(key);
-        else vertex_edge_nodes[v].insert(key);
+        auto& list=vertex_edge_nodes[map_at(affected_pos,v)].second;
+        if (sides.empty()) sorted_vec_erase(list,key);
+        else sorted_vec_insert(list,key);
       }
     const auto status=transaction.commit([&]() noexcept {
       points_.push_back(candidate.site[0]);points_.push_back(candidate.site[1]);
@@ -4073,17 +4214,17 @@ class PeriodicQuotientOwner final {
       windows_.resize(window_count);
       for (std::size_t i=0;i<window_nodes.size();++i)
         windows_[transaction.created()[i]]=window_nodes[i];
-      for (const auto& [key,sides]:candidate.edges) {
+      for (auto& [key,sides]:edge_updates) {
         auto old=lengths_.find(key);
-        if (old!=lengths_.end()) {ranks_.erase({old->second,key});lengths_.erase(old);}
+        if (old!=lengths_.end()) {ranks_.erase({old->second,key});lengths_.erase(key);}
         edges_.erase(key);
-        if (!sides.empty()) edges_.insert(edge_nodes.extract(key));
+        if (!sides.empty()) edges_.emplace(key,std::move(sides));
       }
       // Reference-lift changes can also remeasure surviving outside edges.
       for (const auto& [key,value]:candidate.lengths) {
         auto old=lengths_.find(key);
-        if (old!=lengths_.end()) {ranks_.erase({old->second,key});lengths_.erase(old);}
-        ranks_.insert({value,key});lengths_.insert(length_nodes.extract(key));
+        if (old!=lengths_.end()) {ranks_.erase({old->second,key});lengths_.erase(key);}
+        ranks_.insert({value,key});lengths_.emplace(key,value);
       }
       for (const auto& [v,image]:candidate.lifts) lifts_[v]=image;
       for (const auto& [v,ratio]:candidate.growth) {

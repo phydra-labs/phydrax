@@ -40,7 +40,7 @@ def scalar_interval(value: object, /) -> Interval:
         raise ValueError("An exact algebraic coefficient is required.")
     try:
         lo, hi = coefficient_interval(value, bits=128)
-    except (TypeError, ValueError, AttributeError) as error:
+    except ValueError as error:
         raise ValueError("An exact algebraic coefficient is required.") from error
     return Fraction(lo), Fraction(hi)
 

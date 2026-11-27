@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from math import pi
-from typing import assert_never, Literal
+from typing import assert_never, final, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -206,6 +206,7 @@ def _analytic_support(patch: AbstractSurfacePatch, /) -> _AnalyticSupport | None
             return None
 
 
+@final
 class CoincidentSurfaceCorrespondence(StrictModule):
     """Proof of ``first(q) == second(matrix q + offset)`` for every q.
 
@@ -405,6 +406,7 @@ def transport_coincident_pcurve(
     )
 
 
+@final
 class CoincidentFaceArc(StrictModule):
     """Retain an authored coedge in the proved common chart.
 
@@ -526,6 +528,7 @@ def _face_coorientations(
     return tuple(result)
 
 
+@final
 class CoincidentFaceOverlay(StrictModule):
     """Retain trim worksets and material-side facts on a proved common support.
 
@@ -945,6 +948,7 @@ def prove_source_ring_pair_coverage(
     )
 
 
+@final
 class CoincidentOpenCell(StrictModule):
     """Oriented retention from parent-certified open-cell trim membership."""
 
@@ -1130,6 +1134,7 @@ def cap_for_ring(model: BRepModel, lateral: int, edge: int, /) -> int | None:
 type _CylinderUV = tuple[Fraction | PeriodOffset, Fraction]
 
 
+@final
 class _CylinderCoedge(StrictModule):
     edge: int
     curve: BRepCurve
@@ -1199,6 +1204,7 @@ def _prepare_cylinder_coedge(
     )
 
 
+@final
 class _CylinderChart(StrictModule):
     lateral: int
     patch: CylinderPatch
@@ -1207,6 +1213,7 @@ class _CylinderChart(StrictModule):
     coedges: tuple[_CylinderCoedge, ...]
 
 
+@final
 class _CylinderBoundary(StrictModule):
     rings: tuple[int, int]
     seam_edge: int

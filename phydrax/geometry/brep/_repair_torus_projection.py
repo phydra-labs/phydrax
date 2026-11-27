@@ -304,14 +304,7 @@ def recognize_torus_strip(model: BRepModel, face: int, /) -> TorusStrip | None:
         ):
             return None
         return TorusStrip(model, face, patch, low, high, seam, (low_ring, high_ring))
-    except (
-        AttributeError,
-        IndexError,
-        TypeError,
-        ValueError,
-        OverflowError,
-        ZeroDivisionError,
-    ):
+    except (ValueError, OverflowError, ZeroDivisionError):
         return None
 
 
@@ -420,5 +413,5 @@ def torus_strip_distance_bounds(
             squared = (free[0], end_min[1])
         distance = _sqrt(squared)
         return fraction_down(distance[0]), fraction_up(distance[1])
-    except (AttributeError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+    except (ValueError, OverflowError, ZeroDivisionError):
         return None

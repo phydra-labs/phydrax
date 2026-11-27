@@ -34,6 +34,7 @@ from ...discretization._periodic_cell import PeriodicCell
 from ...discretization._periodic_exact import apply_periodic
 from ...discretization._periodic_topology import PeriodicMeshTopology
 from ...typing import checked
+from .._contracts import GeometryKernel
 from .._interval_enclosure import interval_add, interval_multiply, interval_subtract
 from .._rational import (
     binary64_difference_magnitude,
@@ -45,6 +46,7 @@ from ..analytic._trigonometric_level_set import (
     TrigonometricLevelSet,
     TrigonometricSheetBand,
 )
+from ..design._schema import DesignState
 from ._adaptive_discovery import (
     _cell_diagonal,
     _cover_identity,
@@ -785,6 +787,57 @@ def discover_periodic_trigonometric_surface(
 _NEWTON_STEPS = 3
 
 
+def _quotient_scalar_value(
+    kernel: GeometryKernel, state: DesignState, point: jax.Array, /
+) -> jax.Array:
+    return kernel.boundary_field(state, point[None, :])[0]
+
+
+@eqx.filter_jit
+def _quotient_values(
+    kernel: GeometryKernel, state: DesignState, points: jax.Array, /
+) -> jax.Array:
+    return jax.vmap(lambda point: _quotient_scalar_value(kernel, state, point))(points)
+
+
+@eqx.filter_jit
+def _quotient_gradients(
+    kernel: GeometryKernel, state: DesignState, points: jax.Array, /
+) -> jax.Array:
+    return jax.vmap(jax.grad(lambda point: _quotient_scalar_value(kernel, state, point)))(
+        points
+    )
+
+
+@eqx.filter_jit
+def _quotient_newton_project(
+    kernel: GeometryKernel,
+    state: DesignState,
+    origins: jax.Array,
+    mask: jax.Array,
+    /,
+) -> tuple[jax.Array, jax.Array]:
+    value_and_grad = jax.vmap(
+        jax.value_and_grad(lambda point: _quotient_scalar_value(kernel, state, point))
+    )
+
+    def body(_: jax.Array, points: jax.Array) -> jax.Array:
+        value, raw_gradient = value_and_grad(points)
+        # Preserve strict IEEE-754 separate multiply/add/subtract rounding
+        # without FMA contraction so Newton iterates match bit for bit.
+        gradient = jax.lax.optimization_barrier(raw_gradient * mask)
+        squared_terms = jax.lax.optimization_barrier(gradient * gradient)
+        squared = (squared_terms[:, 0] + squared_terms[:, 1]) + squared_terms[:, 2]
+        safe_squared = jnp.where(squared > 0.0, squared, 1.0)
+        step = jnp.where(squared > 0.0, value / safe_squared, 0.0)
+        delta = jax.lax.optimization_barrier(step[:, None] * gradient)
+        return points - delta
+
+    points = jax.lax.fori_loop(0, _NEWTON_STEPS, body, origins)
+    _, final_gradient = value_and_grad(points)
+    return points, final_gradient * mask
+
+
 class QuotientZeroSet:
     """Certified points of a resolved quotient discovery's zero set.
 
@@ -803,14 +856,9 @@ class QuotientZeroSet:
         if not surface.resolved:
             raise ValueError("Only a resolved quotient discovery has a zero set.")
         geometry = reduced_trigonometric_source(surface.source).compile()
-        kernel, state = geometry.kernel, geometry.state
-
-        def value(point: jax.Array) -> jax.Array:
-            return kernel.boundary_field(state, point[None, :])[0]
-
+        self._kernel = geometry.kernel
+        self._state = geometry.state
         self._bounds = _FieldEnclosures(geometry, "interval")
-        self._values = jax.jit(jax.vmap(value))
-        self._gradients = jax.jit(jax.vmap(jax.grad(value)))
         self.tolerance = float(surface.policy.root_tolerance)
 
     def values(self, points: np.ndarray, /) -> np.ndarray:
@@ -818,14 +866,20 @@ class QuotientZeroSet:
         rows = np.asarray(points, dtype=np.float64).reshape((-1, 3))
         if not rows.shape[0]:
             return np.empty(0, dtype=np.float64)
-        return np.asarray(self._values(jnp.asarray(rows)), dtype=np.float64)
+        return np.asarray(
+            _quotient_values(self._kernel, self._state, jnp.asarray(rows)),
+            dtype=np.float64,
+        )
 
     def gradients(self, points: np.ndarray, /) -> np.ndarray:
         """Float field gradients (search directions and orientation tests only)."""
         values = np.asarray(points, dtype=np.float64).reshape((-1, 3))
         if not values.shape[0]:
             return np.empty((0, 3), dtype=np.float64)
-        return np.asarray(self._gradients(jnp.asarray(values)), dtype=np.float64)
+        return np.asarray(
+            _quotient_gradients(self._kernel, self._state, jnp.asarray(values)),
+            dtype=np.float64,
+        )
 
     def signs(self, points: np.ndarray, /) -> np.ndarray:
         """Certified field signs at points; zero where the enclosure is undecided."""
@@ -847,18 +901,23 @@ class QuotientZeroSet:
         that were certified. A refused row is never widened past ``reach``.
         """
         origins = np.asarray(starts, dtype=np.float64).reshape((-1, 3))
-        points = np.array(origins, copy=True)
-        count = points.shape[0]
+        count = origins.shape[0]
+        if not count:
+            return (
+                np.empty((0, 3), dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                np.empty((0, 3), dtype=np.float64),
+                np.zeros(0, dtype=np.bool_),
+            )
         mask = np.ones((count, 3), dtype=np.float64)
-        fixed = np.flatnonzero(np.asarray(axes) >= 0)
-        mask[fixed, np.asarray(axes)[fixed]] = 0.0
-        for _ in range(_NEWTON_STEPS):
-            gradient = self.gradients(points) * mask
-            value = np.asarray(self._values(jnp.asarray(points)), dtype=np.float64)
-            squared = np.sum(gradient * gradient, axis=1)
-            step = np.divide(value, squared, out=np.zeros(count), where=squared > 0.0)
-            points = points - step[:, None] * gradient
-        gradient = self.gradients(points) * mask
+        axes_ = np.asarray(axes)
+        fixed = np.flatnonzero(axes_ >= 0)
+        mask[fixed, axes_[fixed]] = 0.0
+        newton_points, newton_gradient = _quotient_newton_project(
+            self._kernel, self._state, jnp.asarray(origins), jnp.asarray(mask)
+        )
+        points = np.asarray(newton_points, dtype=np.float64)
+        gradient = np.asarray(newton_gradient, dtype=np.float64)
         norms = np.linalg.norm(gradient, axis=1)
         usable = np.isfinite(points).all(axis=1) & (norms > 0.0)
         direction = np.divide(
@@ -926,7 +985,7 @@ class QuotientBoxContour:
     the lifted contour with ``vertex_orbits``/``vertex_windings``.
     ``root_error`` bounds every vertex's reduced distance from a root of the
     field, and ``interior`` is a point of the box certified inside the region
-    (the centre of the largest certified-inside cover leaf).
+    (the center of the largest certified-inside cover leaf).
     """
 
     domain: np.ndarray

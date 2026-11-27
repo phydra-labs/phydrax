@@ -1036,10 +1036,10 @@ void test_healing_worker_invariance() {
   }
 }
 
-// ------------------------------------------------------------ Test 8: Audit Regressions
+// ------------------------------------------------------------ Test 8: Edge-Case Regressions
 
-void test_healing_and_pcurve_audit_regressions() {
-  // 1. eval_bspline_2d rejects out-of-range parameter t (M10).
+void test_healing_and_pcurve_regressions() {
+  // 1. eval_bspline_2d rejects out-of-range parameter t.
   {
     const std::vector<double> knots = {0.0, 0.0, 1.0, 1.0};
     const std::vector<double> ctrl = {0.0, 0.0, 1.0, 1.0};
@@ -1050,7 +1050,7 @@ void test_healing_and_pcurve_audit_regressions() {
     PHX_CHECK(!eval_bspline_2d(1, knots, ctrl, std::numeric_limits<double>::quiet_NaN(), uv));
   }
 
-  // 2. Curved edge stitch refuses without cad_nodes (B 2.10) & refuses curved vs straight bow (H14).
+  // 2. Curved edge stitch refuses without cad_nodes and refuses curved vs straight bow.
   {
     BrepSession s;
     const double p0[3] = {1.0, 0.0, 0.0}, p1[3] = {-1.0, 0.0, 0.0};
@@ -1102,7 +1102,7 @@ void test_healing_and_pcurve_audit_regressions() {
     PHX_CHECK(rep2.edges_stitched == 0);
   }
 
-  // 3. Two curved edges separated by h_gap = 2e-4 report exact max_edge_displacement >= 2e-4 (H14).
+  // 3. Two curved edges separated by h_gap = 2e-4 report exact max_edge_displacement >= 2e-4.
   {
     ModelBuilder mb;
     const int32_t c0 = mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
@@ -1145,13 +1145,13 @@ void test_healing_and_pcurve_audit_regressions() {
     heal_brep_session(s, opts, out, rep);
     PHX_CHECK(rep.edges_stitched == 1);
     PHX_CHECK(rep.max_edge_displacement >= 2e-4 - 1e-12);
-    // Vertex provenance surviving compaction (B 2.14):
+    // Vertex provenance surviving compaction:
     PHX_CHECK(rep.input_to_output_vertex.size() == 6);
     PHX_CHECK(rep.output_vertex_source_ids.size() == static_cast<std::size_t>(out.vertex_count()));
     PHX_CHECK(out.vertex_source_ids() == rep.output_vertex_source_ids);
   }
 
-  // 4. 2-edge curved lens planar face is NOT deleted as a sliver (B 2.11) and keeps UV (B 2.3).
+  // 4. 2-edge curved lens planar face is NOT deleted as a sliver and keeps UV polylines.
   {
     ModelBuilder mb;
     const int32_t c_top = mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
@@ -1184,13 +1184,13 @@ void test_healing_and_pcurve_audit_regressions() {
     heal_brep_session(lens, opts, out, rep);
     PHX_CHECK(rep.sliver_faces_removed == 0);
     PHX_CHECK(out.face_count() == 1);
-    // Multi-point bowed UV polylines must survive untouched (B 2.3):
+    // Multi-point bowed UV polylines must survive untouched:
     PHX_CHECK(out.coedge_uv_count()[0] == 3);
     PHX_CHECK(out.coedge_uv_count()[1] == 3);
     PHX_CHECK_NEAR(out.coedge_uv_points()[3], 1.0, 1e-12);
   }
 
-  // 5. Periodic seam normalization preserves full-winding 2-point [0, 2*pi] coedge (B 2.6).
+  // 5. Periodic seam normalization preserves full-winding 2-point [0, 2*pi] coedge.
   {
     BrepSession s;
     const double p0[3] = {1.0, 0.0, 0.0}, p1[3] = {1.0, 0.0, 1.0};
@@ -1221,11 +1221,11 @@ void test_healing_and_pcurve_audit_regressions() {
     const double u_start = out.coedge_uv_points()[static_cast<std::size_t>(off0) * 2 + 0];
     const double u_end = out.coedge_uv_points()[static_cast<std::size_t>(off0 + 1) * 2 + 0];
     PHX_CHECK_NEAR(u_end - u_start, kTwoPi, 1e-12);
-    // Open-edge audit must still report non-degenerate closed edges e_bot and e_top (B 2.12):
+    // Open-edge audit must still report non-degenerate closed edges e_bot and e_top:
     PHX_CHECK(rep.unhealed_open_edges.size() == 2);
   }
 
-  // 6. Trimmed curved face signed volume uses trim loop, NOT untrimmed full UV box (B 2.7 / C7).
+  // 6. Trimmed curved face signed volume uses trim loop, not untrimmed full UV box.
   {
     ModelBuilder mb;
     // Watertight degree-(2,2) Bezier bubble z(u,v) = 1 + 24*u*v*(1 - u - v) on [0,1]^2:
@@ -1315,6 +1315,6 @@ int main() {
   test_periodic_seam_normalization();
   test_shell_and_cavity_orientation();
   test_healing_worker_invariance();
-  test_healing_and_pcurve_audit_regressions();
+  test_healing_and_pcurve_regressions();
   return phx::mc::test::finish("test_cad_pcurve_recover");
 }

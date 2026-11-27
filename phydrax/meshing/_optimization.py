@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -127,6 +127,7 @@ def _corner_matrices(points: Array, corners: Array, /) -> Array:
     return jnp.swapaxes(values[:, 1:] - values[:, :1], -1, -2)
 
 
+@final
 class _StarCentroids(StrictModule):
     """Appends polyhedral cell and face centroids after the mesh vertices.
 
@@ -144,6 +145,7 @@ def _augmented(centroids: _StarCentroids | None, coordinates: Array, /) -> Array
     return coordinates if centroids is None else centroids(coordinates)
 
 
+@final
 class _TargetMatrixEnergy(StrictModule):
     """Target-matrix energy with an inversion guard or Escobar regularization."""
 
@@ -246,6 +248,7 @@ class _TargetMatrixEnergy(StrictModule):
         return jnp.where(jnp.all(determinant > 0.0), quality + displacement, jnp.inf)
 
 
+@final
 class _FreeCoordinateArguments(StrictModule):
     energy: Callable[[Array], Array]
     base: Array
@@ -347,6 +350,7 @@ def _fixed_mask(fixed: ArrayLike | None, rows: int, name: str, /) -> np.ndarray:
     return mask
 
 
+@final
 class MeshUntanglingPolicy(StrictModule, NonTrainableState):
     """Explicit Escobar untangling stages run only when inversions are present.
 
@@ -383,6 +387,7 @@ class MeshUntanglingPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshUntanglingEvidence(StrictModule, NonTrainableState):
     """Native evidence of every untangling stage and the final-stage verdict.
 
@@ -437,6 +442,7 @@ class MeshUntanglingEvidence(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TargetMatrixOptimizationPlan(StrictModule, NonTrainableState):
     """Prepared corner routes, targets, fixed rows, bounds, and solver controls.
 
@@ -744,6 +750,7 @@ def _corner_targets(
     return np.concatenate(corners, axis=0), targets_, centroids
 
 
+@final
 class MeshOptimizationResult(StrictModule, NonTrainableState):
     """Certified optimized mesh or an explicit failure that leaves the mesh intact.
 
@@ -1034,6 +1041,7 @@ def optimize_cell_mesh(
     )
 
 
+@final
 class CellGeometryOptimizationResult(StrictModule):
     """Optimized geometry coordinates with native termination evidence.
 

@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
+from typing import final
 
 import equinox as eqx
 import numpy as np
@@ -128,6 +129,7 @@ class LayerCurvingStatus(StrEnum):
     UNRESOLVED_SOURCE_MAP = "unresolved_source_map"
 
 
+@final
 class LayerCurvingConstructionResult(StrictModule, NonTrainableState):
     """Source-aware high-order candidate and its all-or-nothing acceptance."""
 
@@ -561,7 +563,7 @@ def _source_faces(
         raise ValueError(
             "Layer construction and exact source charts bind different revisions."
         )
-    layer_count = int(layers.mesh.coordinates.shape[0])
+    layer_count = layers.mesh.coordinates.shape[0]
     if (
         construction.mesh.coordinates.shape[0] < layer_count
         or not np.array_equal(
@@ -754,9 +756,9 @@ def _source_faces(
 
 
 def _implicit_query_scope_id(source_query: AdaptiveImplicitSourceQuery, /) -> str:
-    scope_id = getattr(
-        source_query, "boundary_source_revision", source_query.source_revision
-    )
+    from ._layer_curving_records import _root_query_revision
+
+    scope_id = _root_query_revision(source_query)
     if not isinstance(scope_id, str) or not scope_id:
         raise ValueError(
             "Adaptive implicit source query has no stable source-scope identity."
@@ -817,7 +819,7 @@ def _implicit_source_faces(
         raise ValueError(
             "Adaptive implicit parameters must retain the canonical standard root triangle."
         )
-    layer_count = int(layers.mesh.coordinates.shape[0])
+    layer_count = layers.mesh.coordinates.shape[0]
     if (
         mesh.coordinates.shape[0] < layer_count
         or not np.array_equal(
@@ -2234,7 +2236,8 @@ def _curve_mapped_layer_core(
             chart_witness=witness if candidate is not None else None,
             source_fidelity=fidelity,
         )
-    assert candidate is not None and trace is not None
+    if candidate is None or trace is None:
+        raise RuntimeError("Layer curving failed to produce a candidate and trace.")
     if not trace.resolved:
         return _rollback(
             LayerCurvingStatus.ROLLED_BACK_SOURCE_FIDELITY,
@@ -3260,7 +3263,10 @@ def _transition_source_faces(
             implicit_root_edges: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
             implicit_vertices: tuple[int, ...] = ()
         else:
-            assert root_witness is not None and root_vertices is not None
+            if root_witness is None or root_vertices is None:
+                raise RuntimeError(
+                    "Implicit layer curving requires root chart witness and vertices."
+                )
             root_row = root_rows[chart_row]
             root_cell_id = source_cell_id
             implicit_cell_key = tuple(

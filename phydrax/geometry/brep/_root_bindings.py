@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from fractions import Fraction
 from functools import lru_cache
-from typing import cast, TYPE_CHECKING, TypeAlias, Union
+from typing import cast, final, Protocol, runtime_checkable, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -65,15 +65,15 @@ if TYPE_CHECKING:
     from ..._interpolation import PreparedSourceSpans, RationalBSplineSurfaceSpan
 
 
-BRepPrimaryVertexRoot: TypeAlias = Union[
-    "BRepRootSupport",
-    "BRepConicVertex",
-    CurveSurfaceIntersectionRoot,
-    TripleSurfaceIntersectionRoot,
-    IntersectionCurvePointRoot,
-    "BRepPlacedVertex",
-]
-_UVSourceRoot: TypeAlias = (
+type BRepPrimaryVertexRoot = (
+    BRepRootSupport
+    | BRepConicVertex
+    | CurveSurfaceIntersectionRoot
+    | TripleSurfaceIntersectionRoot
+    | IntersectionCurvePointRoot
+    | BRepPlacedVertex
+)
+type _UVSourceRoot = (
     TrimIntersectionRoot
     | CurveSurfaceIntersectionRoot
     | TripleSurfaceIntersectionRoot
@@ -81,11 +81,20 @@ _UVSourceRoot: TypeAlias = (
 )
 
 
+@runtime_checkable
+class _IdentityPayloadProvider(Protocol):
+    def identity_payload(self, /) -> dict[str, object]: ...
+
+
+@runtime_checkable
+class _RootOwnerEndpoint(Protocol):
+    root: object
+
+
 def _source_payload(source: object, /) -> dict[str, object]:
-    identity = getattr(source, "identity_payload", None)
     return (
-        identity()
-        if callable(identity)
+        source.identity_payload()
+        if isinstance(source, _IdentityPayloadProvider)
         else {
             "type": f"{type(source).__module__}.{type(source).__qualname__}",
             "arrays": array_tree_fingerprint(source),
@@ -160,65 +169,100 @@ def _source_coefficients_are_binary(source: object, /) -> bool:
     if isinstance(source, (PlacedCurve, PlacedSurface)):
         if not _binary_components(source.affine.matrix):
             return False
+        return _source_coefficients_are_binary(source.definition)
     if isinstance(source, AffinePCurve):
-        if not _binary_components((source.matrix, source.offset)):
-            return False
+        return _binary_components((source.matrix, source.offset)) and (
+            _source_coefficients_are_binary(source.curve)
+        )
     if isinstance(source, RuledSurface):
-        if not all(
+        return all(
             _source_coefficients_are_binary(rail)
             for rail in (source.first, source.second)
-        ):
-            return False
-    if isinstance(source, PeriodicPCurve):
-        if not _source_coefficients_are_binary(source.source_curve):
-            return False
-        if not _source_coefficients_are_binary(source.patch):
-            return False
-
-    for name in (
-        "origin_exact",
-        "direction_exact",
-        "fixed_value_exact",
-        "phase_shift_exact",
-        "height_origin_exact",
-        "height_direction_exact",
-        "offset_exact",
-        "linear_exact",
-        "cosine_exact",
-        "sine_exact",
-        "exact_source_control_points",
-        "exact_source_weights",
-        "exact_target_homogeneous",
-        "center_exact",
-        "first_axis_exact",
-        "second_axis_exact",
-        "axis_exact",
-        "radius_exact",
-        "major_radius_exact",
-        "minor_radius_exact",
-        "first_radius_exact",
-        "second_radius_exact",
-        "first_exact",
-        "last_exact",
-        "distance_exact",
-        "exact_control_points",
-        "exact_weights",
-        "exact_knots",
-        "exact_u_knots",
-        "exact_v_knots",
-    ):
-        if not _binary_components(getattr(source, name, None)):
-            return False
-    return all(
-        child is None or _source_coefficients_are_binary(child)
-        for child in (
-            getattr(source, "base", None),
-            getattr(source, "curve", None),
-            getattr(source, "pcurve", None),
-            getattr(source, "surface", None),
-            getattr(source, "definition", None),
         )
-    )
+    if isinstance(source, PeriodicPCurve):
+        return _source_coefficients_are_binary(source.source_curve) and (
+            _source_coefficients_are_binary(source.patch)
+        )
+    if isinstance(source, OffsetSurface):
+        return _binary_components(source.distance_exact) and (
+            _source_coefficients_are_binary(source.base)
+        )
+    if isinstance(source, OffsetCurve):
+        return _binary_components(source.distance_exact) and (
+            _source_coefficients_are_binary(source.base)
+        )
+    if isinstance(source, SurfaceMappedCurve):
+        return _source_coefficients_are_binary(source.surface) and (
+            _source_coefficients_are_binary(source.pcurve)
+        )
+    if isinstance(source, SurfaceIsoparametricCurve):
+        return _binary_components(source.fixed_value_exact) and (
+            _source_coefficients_are_binary(source.surface)
+        )
+    if isinstance(source, (ExtrusionSurface, RevolutionSurface)):
+        return _source_coefficients_are_binary(source.curve)
+    if isinstance(source, (CurveTrimSegment, IntersectionPCurve)):
+        return _source_coefficients_are_binary(source.curve)
+
+    exact_fields: tuple[object, ...]
+    if isinstance(source, LineCurve):
+        exact_fields = (source.origin_exact, source.direction_exact)
+    elif isinstance(source, ExactLineCurve):
+        exact_fields = (source.first_exact, source.last_exact)
+    elif isinstance(source, CircleCurve):
+        exact_fields = (
+            source.center_exact,
+            source.first_axis_exact,
+            source.second_axis_exact,
+            source.radius_exact,
+        )
+    elif isinstance(source, EllipseCurve):
+        exact_fields = (
+            source.center_exact,
+            source.first_axis_exact,
+            source.second_axis_exact,
+            source.first_radius_exact,
+            source.second_radius_exact,
+        )
+    elif isinstance(source, BSplineCurve):
+        exact_fields = (
+            source.exact_control_points,
+            source.exact_weights,
+            source.exact_knots,
+        )
+    elif isinstance(source, CylinderPatch):
+        exact_fields = (
+            source.origin_exact,
+            source.first_axis_exact,
+            source.second_axis_exact,
+            source.axis_exact,
+            source.radius_exact,
+        )
+    elif isinstance(source, TorusPatch):
+        exact_fields = (
+            source.center_exact,
+            source.first_axis_exact,
+            source.second_axis_exact,
+            source.axis_exact,
+            source.major_radius_exact,
+            source.minor_radius_exact,
+        )
+    elif isinstance(source, BSplineSurfacePatch):
+        exact_fields = (
+            source.exact_control_points,
+            source.exact_weights,
+            source.exact_u_knots,
+            source.exact_v_knots,
+        )
+    elif isinstance(source, TSplineSurfacePatch):
+        exact_fields = (
+            source.exact_source_control_points,
+            source.exact_source_weights,
+            source.exact_target_homogeneous,
+        )
+    else:
+        exact_fields = ()
+    return all(_binary_components(field) for field in exact_fields)
 
 
 def _binary_components(value: object, /) -> bool:
@@ -763,9 +807,8 @@ def _patch_boxes(
 def _curve_box(curve: AbstractCurve, lower: float, upper: float, /) -> np.ndarray:
     if isinstance(curve, (IntersectionPCurve, CurveTrimSegment)):
         return curve.bounding_box(lower, upper)
-    bounding_box = getattr(curve, "bounding_box", None)
-    if callable(bounding_box):
-        return np.asarray(bounding_box(lower, upper), dtype=np.float64)
+    if type(curve).bounding_box is not AbstractCurve.bounding_box:
+        return np.asarray(curve.bounding_box(lower, upper), dtype=np.float64)
     if not _source_coefficients_are_binary(curve):
         raise NotImplementedError(
             "Exact curve coefficients have no registered algebraic interval realization."
@@ -910,6 +953,7 @@ def _root_support_parameter_box(
         return np.asarray(patch.validate_parameter_box(expanded), dtype=np.float64)
 
 
+@final
 class BRepRootSupport(StrictModule):
     """Map one isolated planar trim root through an exact supporting surface."""
 
@@ -934,6 +978,7 @@ class BRepRootSupport(StrictModule):
         return _patch_box(self.patch, uv[0], uv[1])
 
 
+@final
 class BRepCurveSurfaceLift(StrictModule):
     """Whole-range exact correspondence between a 3D edge and its face p-curve."""
 
@@ -1458,6 +1503,7 @@ def _conic_support_shares_lifted_endpoint(
     return False
 
 
+@final
 class BRepPlacedVertex(StrictModule):
     """Apply an authored occurrence pose to a literal point or a rooted vertex."""
 
@@ -1546,6 +1592,7 @@ class BRepPlacedVertex(StrictModule):
         return patch.affine.matrix == self.affine.matrix
 
 
+@final
 class BRepConicVertex(StrictModule):
     """Exact 3D vertex selected by a conic root and optional source offset."""
 
@@ -1993,6 +2040,7 @@ def _curve_surface_root_shares_trim_support(
     return False
 
 
+@final
 class BRepBranchNodeRoots(StrictModule):
     """Source-edge roots each certified as one isolated intersection-branch node.
 
@@ -2083,6 +2131,7 @@ def _branch_node_binds_vertex(
     )
 
 
+@final
 class BRepVertexRoot(StrictModule):
     """One exact source-root vertex and its alternative face/edge witnesses."""
 
@@ -2266,8 +2315,18 @@ class BRepVertexRoot(StrictModule):
                 )
             ):
                 return True
-        endpoint_root = getattr(endpoint, "root", None)
-        if endpoint_root is None:
+        if not isinstance(endpoint, _RootOwnerEndpoint):
+            return False
+        endpoint_root = endpoint.root
+        if endpoint_root is None or not isinstance(
+            endpoint_root,
+            (
+                TrimIntersectionRoot,
+                CurveSurfaceIntersectionRoot,
+                TripleSurfaceIntersectionRoot,
+                IntersectionCurvePointRoot,
+            ),
+        ):
             return False
         for root in (self.primary, self.spatial_root, self.joint_root):
             if root is None:

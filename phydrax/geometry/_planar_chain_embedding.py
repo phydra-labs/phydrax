@@ -248,13 +248,13 @@ def polytope_face_routes(
     if planar:
         return triangulate_planar_polygon(points)
     count = len(points)
-    centre: Point3 = (
+    center: Point3 = (
         sum((point[0] for point in points), Fraction(0)) / count,
         sum((point[1] for point in points), Fraction(0)) / count,
         sum((point[2] for point in points), Fraction(0)) / count,
     )
     spokes = tuple(
-        tuple(point[axis] - centre[axis] for axis in range(3)) for point in points
+        tuple(point[axis] - center[axis] for axis in range(3)) for point in points
     )
 
     def turn(u: tuple[ExactScalar, ...], w: tuple[ExactScalar, ...]) -> int:
@@ -291,7 +291,7 @@ def polytope_face_routes(
     wraps = sum(not before(spokes[i], spokes[(i + 1) % count]) for i in range(count))
     if wraps != 1:
         raise ValueError(
-            "A non-planar polyhedron face loop winds more than once about its centre."
+            "A non-planar polyhedron face loop winds more than once about its center."
         )
     return None
 
@@ -306,12 +306,12 @@ def polytope_face_triangles(
     if routes is not None:
         return tuple((points[a], points[b], points[c]) for a, b, c in routes)
     count = len(points)
-    centre: Point3 = (
+    center: Point3 = (
         sum((point[0] for point in points), Fraction(0)) / count,
         sum((point[1] for point in points), Fraction(0)) / count,
         sum((point[2] for point in points), Fraction(0)) / count,
     )
-    return tuple((centre, points[i], points[(i + 1) % count]) for i in range(count))
+    return tuple((center, points[i], points[(i + 1) % count]) for i in range(count))
 
 
 __all__ = [

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 from uuid import uuid4
 
 import equinox as eqx
@@ -50,6 +50,7 @@ from ..design._schema import (
 )
 
 
+@final
 class Translation(GeometrySource):
     """Immutable translation expression preserving child geometry semantics."""
 
@@ -90,6 +91,7 @@ class Translation(GeometrySource):
         return _TranslationKernel(child, offset, source_id=self.feature_id)
 
 
+@final
 class _TranslationKernel(GeometryKernel):
     child: GeometryKernel
     offset: ParameterBinding = eqx.field(static=True)
@@ -250,6 +252,7 @@ class _TranslationKernel(GeometryKernel):
         return self.child.cubature_atlas(state, component).translated(self._offset(state))
 
 
+@final
 class Union(GeometrySource):
     """Sharp set-theoretic union of region sources."""
 
@@ -287,6 +290,7 @@ class Union(GeometrySource):
         return _UnionKernel(children)
 
 
+@final
 class _UnionKernel(GeometryKernel):
     children: tuple[GeometryKernel, ...]
 

@@ -36,7 +36,7 @@ failures, coverage gaps, and double coverage are reported through
 from __future__ import annotations
 
 from enum import IntEnum, StrEnum
-from typing import Any, NamedTuple, TYPE_CHECKING
+from typing import Any, final, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -99,6 +99,7 @@ class CommonRefinementCoverage(StrEnum):
     PARTIAL = "partial"
 
 
+@final
 class CommonRefinementPolicy(StrictModule):
     """Predicate and physical-coverage requirements of a common refinement.
 
@@ -158,6 +159,7 @@ class CommonRefinementPolicy(StrictModule):
         )
 
 
+@final
 class CommonRefinementEvidence(StrictModule, NonTrainableState):
     """Coverage defects, required tolerances, and unresolved geometry findings."""
 
@@ -249,6 +251,7 @@ def _relative_maximum(defects: np.ndarray, measures: np.ndarray, /) -> float:
     return float(np.max(np.abs(defects[measured]) / measures[measured]))
 
 
+@final
 class PreparedCommonRefinement(StrictModule, NonTrainableState):
     """CSR common refinement grouped by target cell.
 

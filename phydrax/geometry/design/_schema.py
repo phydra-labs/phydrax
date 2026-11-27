@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -119,6 +119,7 @@ class ParameterSchema:
         return tuple(spec.parameter_id for spec in self.specs)
 
 
+@final
 class DesignState(StrictModule):
     """Array-only geometry state ordered by a static parameter schema."""
 

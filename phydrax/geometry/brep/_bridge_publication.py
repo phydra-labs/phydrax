@@ -280,9 +280,9 @@ def _transverse_curve(patch: BSplineSurfacePatch, end: int) -> BSplineCurve:
     weights = tuple(patch.exact_weights[i])
     knots = tuple(patch.exact_v_knots)
     return BSplineCurve(
-        np.asarray(points, dtype=float),
-        np.asarray(weights, dtype=float),
-        np.asarray(knots, dtype=float),
+        np.asarray(points, dtype=np.float64),
+        np.asarray(weights, dtype=np.float64),
+        np.asarray(knots, dtype=np.float64),
         patch.v_degree,
         exact_control_points=points,
         exact_weights=weights,
@@ -498,5 +498,5 @@ def publish_bridge(
         )
     except _Unresolved as error:
         return BridgePublicationRefusal(str(error), "unresolved")
-    except (ArithmeticError, AttributeError, IndexError, TypeError, ValueError) as error:
+    except (ArithmeticError, ValueError) as error:
         return BridgePublicationRefusal(str(error), "unsupported")

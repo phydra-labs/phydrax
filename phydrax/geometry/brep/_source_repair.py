@@ -17,13 +17,9 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import inf, isfinite, nextafter
 from numbers import Real
-from typing import final, TYPE_CHECKING
-
-import equinox as eqx
 
 from ..._fingerprint import canonical_fingerprint
-from ..._strict import StrictModule
-from ..._trainable import NonTrainableState
+from ...interchange._healing import BRepHealingPolicy, heal_brep_model
 from ...linalg._hermitian_spectral import fraction_sqrt_interval
 from ._model import (
     _certify_edge_face_gap_bounds,
@@ -31,10 +27,6 @@ from ._model import (
     BRepEntityId,
     BRepModel,
 )
-
-
-if TYPE_CHECKING:
-    from ...interchange._step_repair import BRepHealingEvidence, StepHealingPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,114 +240,9 @@ def repair_brep_source(model: BRepModel, *, tolerance: float) -> BRepSourceRepai
     )
 
 
-@final
-class BRepRepairPolicy(StrictModule, NonTrainableState):
-    """Explicit opt-in policy for displacement-bounded B-Rep model healing.
-
-    All switches default to ``False`` and tolerances default to ``0.0`` so a
-    default policy performs zero geometry changes.
-    """
-
-    add_missing_seams: bool = eqx.field(static=True)
-    reverse_inverted_shells: bool = eqx.field(static=True)
-    orient_face_senses: bool = eqx.field(static=True)
-    recover_general_pcurves: bool = eqx.field(static=True)
-    stitch_gapped_topology: bool = eqx.field(static=True)
-    collapse_micro_edges: bool = eqx.field(static=True)
-    min_edge_length: float = eqx.field(static=True)
-    remove_sliver_faces: bool = eqx.field(static=True)
-    normalize_periodic_seams: bool = eqx.field(static=True)
-    orient_general_shells: bool = eqx.field(static=True)
-    cap_missing_faces: bool = eqx.field(static=True)
-    max_healing_tolerance: float = eqx.field(static=True)
-    policy_id: str = eqx.field(static=True)
-
-    def __init__(
-        self,
-        *,
-        add_missing_seams: bool = False,
-        reverse_inverted_shells: bool = False,
-        orient_face_senses: bool = False,
-        recover_general_pcurves: bool = False,
-        stitch_gapped_topology: bool = False,
-        collapse_micro_edges: bool = False,
-        min_edge_length: float = 0.0,
-        remove_sliver_faces: bool = False,
-        normalize_periodic_seams: bool = False,
-        orient_general_shells: bool = False,
-        cap_missing_faces: bool = False,
-        max_healing_tolerance: float = 0.0,
-    ) -> None:
-        from ...interchange._step_repair import StepHealingPolicy
-
-        validated = StepHealingPolicy(
-            add_missing_seams=add_missing_seams,
-            reverse_inverted_shells=reverse_inverted_shells,
-            orient_face_senses=orient_face_senses,
-            recover_general_pcurves=recover_general_pcurves,
-            stitch_gapped_topology=stitch_gapped_topology,
-            collapse_micro_edges=collapse_micro_edges,
-            min_edge_length=min_edge_length,
-            remove_sliver_faces=remove_sliver_faces,
-            normalize_periodic_seams=normalize_periodic_seams,
-            orient_general_shells=orient_general_shells,
-            cap_missing_faces=cap_missing_faces,
-            max_healing_tolerance=max_healing_tolerance,
-        )
-        self.add_missing_seams = validated.add_missing_seams
-        self.reverse_inverted_shells = validated.reverse_inverted_shells
-        self.orient_face_senses = validated.orient_face_senses
-        self.recover_general_pcurves = validated.recover_general_pcurves
-        self.stitch_gapped_topology = validated.stitch_gapped_topology
-        self.collapse_micro_edges = validated.collapse_micro_edges
-        self.min_edge_length = validated.min_edge_length
-        self.remove_sliver_faces = validated.remove_sliver_faces
-        self.normalize_periodic_seams = validated.normalize_periodic_seams
-        self.orient_general_shells = validated.orient_general_shells
-        self.cap_missing_faces = validated.cap_missing_faces
-        self.max_healing_tolerance = validated.max_healing_tolerance
-        self.policy_id = canonical_fingerprint(
-            {
-                "kind": "brep-repair-policy",
-                "healing_policy": validated.policy_id,
-            }
-        )
-
-    def to_step_healing_policy(self) -> StepHealingPolicy:
-        from ...interchange._step_repair import StepHealingPolicy
-
-        return StepHealingPolicy(
-            add_missing_seams=self.add_missing_seams,
-            reverse_inverted_shells=self.reverse_inverted_shells,
-            orient_face_senses=self.orient_face_senses,
-            recover_general_pcurves=self.recover_general_pcurves,
-            stitch_gapped_topology=self.stitch_gapped_topology,
-            collapse_micro_edges=self.collapse_micro_edges,
-            min_edge_length=self.min_edge_length,
-            remove_sliver_faces=self.remove_sliver_faces,
-            normalize_periodic_seams=self.normalize_periodic_seams,
-            orient_general_shells=self.orient_general_shells,
-            cap_missing_faces=self.cap_missing_faces,
-            max_healing_tolerance=self.max_healing_tolerance,
-        )
-
-
-def heal_brep_model(
-    model: BRepModel,
-    policy: StepHealingPolicy | BRepRepairPolicy,
-) -> tuple[BRepModel, BRepHealingEvidence]:
-    """Run explicit displacement-bounded healing on a ``BRepModel`` with audit evidence."""
-    from ...interchange._step_repair import (
-        heal_brep_model_impl,
-        StepHealingPolicy,
-    )
-
-    if isinstance(policy, BRepRepairPolicy):
-        healing_policy = policy.to_step_healing_policy()
-    elif isinstance(policy, StepHealingPolicy):
-        healing_policy = policy
-    else:
-        raise TypeError(
-            f"policy must be StepHealingPolicy or BRepRepairPolicy; got {type(policy).__name__}"
-        )
-    return heal_brep_model_impl(model, healing_policy)
+__all__ = [
+    "BRepHealingPolicy",
+    "BRepSourceRepairResult",
+    "heal_brep_model",
+    "repair_brep_source",
+]

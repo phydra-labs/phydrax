@@ -176,16 +176,16 @@ def _endpoint_interval(
 
 def _require_same_incidence(source: BRepModel, target: BRepModel, /) -> None:
     first, second = source.geometry, target.geometry
-    for name in (
-        "edge_vertices",
-        "coedge_edges",
-        "coedge_senses",
-        "face_loops",
-        "shell_faces",
-        "shell_orientations",
-        "solid_shells",
+    for name, first_val, second_val in (
+        ("edge_vertices", first.edge_vertices, second.edge_vertices),
+        ("coedge_edges", first.coedge_edges, second.coedge_edges),
+        ("coedge_senses", first.coedge_senses, second.coedge_senses),
+        ("face_loops", first.face_loops, second.face_loops),
+        ("shell_faces", first.shell_faces, second.shell_faces),
+        ("shell_orientations", first.shell_orientations, second.shell_orientations),
+        ("solid_shells", first.solid_shells, second.solid_shells),
     ):
-        if getattr(first, name) != getattr(second, name):
+        if first_val != second_val:
             raise ValueError(f"Repair changed the authored {name} incidence.")
     if (
         len(first.vertex_roots) != len(second.vertex_roots)

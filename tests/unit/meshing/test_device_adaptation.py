@@ -86,7 +86,7 @@ def _certified(mesh: CellMesh) -> Any:
     return phx.meshing.certify_cell_mesh(mesh, phx.SpatialCoordinateContract.si())
 
 
-def test_device_adaptation_scenario_1() -> None:
+def test_adaptive_simplex_mesh_typing_validation() -> None:
     prepared = prepare_adaptive_simplex(
         _certified(_triangle_grid(1, 1)),
         policy=_policy(MeshAdaptationRoute.DEVICE_BISECTION),
@@ -109,57 +109,80 @@ def test_device_adaptation_scenario_1() -> None:
     )
     with pytest.raises(TypeError, match="cells"):
         phx.typing.validate(wrong_dtype)
-    for mesh in [_triangle_grid(3, 3), _kuhn_grid(1)]:
-        source = _certified(mesh)
-        prepared = prepare_adaptive_simplex(
-            source, policy=_policy(MeshAdaptationRoute.DEVICE_BISECTION)
-        )
-        marks = prepared.cell_marks(np.sort(_cell_ids(source.mesh))[::2])
-        state = refine_adaptive_simplex(prepared.layout, prepared.state, marks).state
-        geometry = phx.discretization.evaluate_masked_fv_geometry(state.mesh)
-        flux = jax.random.normal(jax.random.key(3), (geometry.face_capacity,))
-        residual = phx.discretization.masked_fv_flux_divergence(geometry, flux)
-        volumes = np.asarray(geometry.cell_volumes)
-        active = np.asarray(state.mesh.cell_active)
-        boundary = np.asarray(geometry.boundary_faces)
-        content = np.sum(volumes * np.asarray(residual))
-        assert np.isclose(content, -np.sum(np.asarray(flux)[boundary]), atol=1e-12)
-        assert np.all(np.asarray(residual)[~active] == 0.0)
-        assert np.isclose(np.sum(volumes[active]), 1.0, atol=1e-12)
-        ledger = phx.discretization.evaluate_masked_fv_conservation(
-            geometry, flux, jnp.zeros((state.mesh.cell_capacity,))
-        )
-        assert np.all(np.abs(np.asarray(ledger.residual)) < 1e-12)
-    for mesh in [_triangle_grid(4, 4), _kuhn_grid(2)]:
-        host_route = MeshAdaptationRoute.NATIVE_BISECTION
-        device_route = MeshAdaptationRoute.DEVICE_BISECTION
-        source = _certified(mesh)
-        marks = np.sort(_cell_ids(mesh))[::3]
-        host = _adapt(host_route, source, marks)
-        device = _adapt(device_route, source, marks)
-        _assert_same_target(host, device)
-        assert host.lineage.lineage_id == device.lineage.lineage_id
 
-        identifiers = np.sort(_cell_ids(host.target.mesh))
-        refine, coarsen = _corner_cells(host.target.mesh), identifiers[-40:]
-        coarsen = np.setdiff1d(coarsen, refine)
-        host = _adapt(host_route, host.target, refine, coarsen, hierarchy=host.hierarchy)
-        device = _adapt(
-            device_route, device.target, refine, coarsen, hierarchy=device.hierarchy
-        )
-        _assert_same_target(host, device)
-        np.testing.assert_array_equal(
-            np.asarray(host.evidence.rejected_coarsening_ids),
-            np.asarray(device.evidence.rejected_coarsening_ids),
-        )
 
-        everything = np.sort(_cell_ids(host.target.mesh))
-        host = _adapt(host_route, host.target, (), everything, hierarchy=host.hierarchy)
-        device = _adapt(
-            device_route, device.target, (), everything, hierarchy=device.hierarchy
-        )
-        _assert_same_target(host, device)
-        assert device.evidence.coarsened_vertices == host.evidence.coarsened_vertices > 0
+@pytest.mark.parametrize(
+    "mesh_kind",
+    ("triangle", "kuhn"),
+    ids=("triangle-2d", "kuhn-3d"),
+)
+def test_masked_fv_geometry_conserves_flux_on_refined_device_mesh(
+    mesh_kind: str,
+) -> None:
+    mesh = _triangle_grid(3, 3) if mesh_kind == "triangle" else _kuhn_grid(1)
+    source = _certified(mesh)
+    prepared = prepare_adaptive_simplex(
+        source, policy=_policy(MeshAdaptationRoute.DEVICE_BISECTION)
+    )
+    marks = prepared.cell_marks(np.sort(_cell_ids(source.mesh))[::2])
+    state = refine_adaptive_simplex(prepared.layout, prepared.state, marks).state
+    geometry = phx.discretization.evaluate_masked_fv_geometry(state.mesh)
+    flux = jax.random.normal(jax.random.key(3), (geometry.face_capacity,))
+    residual = phx.discretization.masked_fv_flux_divergence(geometry, flux)
+    volumes = np.asarray(geometry.cell_volumes)
+    active = np.asarray(state.mesh.cell_active)
+    boundary = np.asarray(geometry.boundary_faces)
+    content = np.sum(volumes * np.asarray(residual))
+    assert np.isclose(content, -np.sum(np.asarray(flux)[boundary]), atol=1e-12)
+    assert np.all(np.asarray(residual)[~active] == 0.0)
+    assert np.isclose(np.sum(volumes[active]), 1.0, atol=1e-12)
+    ledger = phx.discretization.evaluate_masked_fv_conservation(
+        geometry, flux, jnp.zeros((state.mesh.cell_capacity,))
+    )
+    assert np.all(np.abs(np.asarray(ledger.residual)) < 1e-12)
+
+
+@pytest.mark.parametrize(
+    "mesh_kind",
+    ("triangle", "kuhn"),
+    ids=("triangle-2d", "kuhn-3d"),
+)
+def test_device_bisection_matches_host_across_refine_and_coarsen_epochs(
+    mesh_kind: str,
+) -> None:
+    mesh = _triangle_grid(4, 4) if mesh_kind == "triangle" else _kuhn_grid(2)
+    host_route = MeshAdaptationRoute.NATIVE_BISECTION
+    device_route = MeshAdaptationRoute.DEVICE_BISECTION
+    source = _certified(mesh)
+    marks = np.sort(_cell_ids(mesh))[::3]
+    host = _adapt(host_route, source, marks)
+    device = _adapt(device_route, source, marks)
+    _assert_same_target(host, device)
+    assert host.lineage.lineage_id == device.lineage.lineage_id
+
+    identifiers = np.sort(_cell_ids(host.target.mesh))
+    refine, coarsen = _corner_cells(host.target.mesh), identifiers[-40:]
+    coarsen = np.setdiff1d(coarsen, refine)
+    host = _adapt(host_route, host.target, refine, coarsen, hierarchy=host.hierarchy)
+    device = _adapt(
+        device_route, device.target, refine, coarsen, hierarchy=device.hierarchy
+    )
+    _assert_same_target(host, device)
+    np.testing.assert_array_equal(
+        np.asarray(host.evidence.rejected_coarsening_ids),
+        np.asarray(device.evidence.rejected_coarsening_ids),
+    )
+
+    everything = np.sort(_cell_ids(host.target.mesh))
+    host = _adapt(host_route, host.target, (), everything, hierarchy=host.hierarchy)
+    device = _adapt(
+        device_route, device.target, (), everything, hierarchy=device.hierarchy
+    )
+    _assert_same_target(host, device)
+    assert device.evidence.coarsened_vertices == host.evidence.coarsened_vertices > 0
+
+
+def test_protected_scope_partially_refines_unprotected_cells_matching_host() -> None:
     source = _certified(_triangle_grid(4, 4))
     scope, through = _guarded_diagonal(source)
     marks = np.union1d(through, np.setdiff1d(_cell_ids(source.mesh), through)[[0, -1]])
@@ -174,18 +197,32 @@ def test_device_adaptation_scenario_1() -> None:
         np.asarray(device.evidence.rejected_refinement_ids), through
     )
     _assert_same_target(host, device)
-    for route in (
+
+
+@pytest.mark.parametrize(
+    "route",
+    (
         MeshAdaptationRoute.NATIVE_BISECTION,
         MeshAdaptationRoute.DEVICE_BISECTION,
-    ):
-        rejected = _adapt(route, source, through, protected_scopes=(scope,))
-        assert rejected.status is MeshAdaptationStatus.PARTIAL
-        assert not rejected.status.converged
-        assert rejected.target.result_id == source.result_id
-        assert rejected.transition is rejected.lineage is rejected.transfer is None
-        np.testing.assert_array_equal(
-            np.asarray(rejected.evidence.rejected_refinement_ids), through
-        )
+    ),
+    ids=("native-bisection", "device-bisection"),
+)
+def test_all_protected_marks_return_unchanged_partial_result(
+    route: MeshAdaptationRoute,
+) -> None:
+    source = _certified(_triangle_grid(4, 4))
+    scope, through = _guarded_diagonal(source)
+    rejected = _adapt(route, source, through, protected_scopes=(scope,))
+    assert rejected.status is MeshAdaptationStatus.PARTIAL
+    assert not rejected.status.converged
+    assert rejected.target.result_id == source.result_id
+    assert rejected.transition is rejected.lineage is rejected.transfer is None
+    np.testing.assert_array_equal(
+        np.asarray(rejected.evidence.rejected_refinement_ids), through
+    )
+
+
+def test_partitioned_device_refinement_reports_protected_conflict_atomically() -> None:
     source = _certified(_triangle_grid(4, 4))
     scope, _ = _guarded_diagonal(source)
     partition = MeshPartitionPolicy(MeshPartitionKind.MORTON, 1)
@@ -414,7 +451,7 @@ def test_device_marked_tetrahedron_bisection_matches_the_host() -> None:
     assert device.target.mesh.topology_id == source.mesh.topology_id
 
 
-def test_device_adaptation_scenario_2() -> None:
+def test_device_uniform_refinement_compatibility_matches_host() -> None:
     points = np.asarray([(0.0, 0.0), (2.0, 0.0), (1.0, 0.5), (1.0, -3.0)])
     source = _certified(
         CellMesh.from_triangles(points, np.asarray([(0, 1, 2), (0, 3, 1)]))
@@ -425,8 +462,10 @@ def test_device_adaptation_scenario_2() -> None:
     assert device.evidence.uniform_refinement_applied
     _assert_same_target(host, device)
     _assert_conforming(device.target.mesh, 3.5)
-    """Refine, coarsen back, and refine again before one commit."""
 
+
+def test_device_refine_coarsen_refine_before_single_commit_matches_host() -> None:
+    """Refine, coarsen back, and refine again before one commit."""
     source = _certified(_triangle_grid(3, 3))
     marks = np.sort(_cell_ids(source.mesh))[::2]
     policy = _policy(MeshAdaptationRoute.DEVICE_BISECTION)
@@ -473,6 +512,9 @@ def test_device_adaptation_scenario_2() -> None:
         rtol=0.0,
         atol=1e-13,
     )
+
+
+def test_iterative_3d_corner_refinement_preserves_neighbors_and_boundaries() -> None:
     source = _certified(_kuhn_grid(1))
     prepared = prepare_adaptive_simplex(
         source, policy=_policy(MeshAdaptationRoute.DEVICE_BISECTION)

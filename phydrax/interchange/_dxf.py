@@ -64,7 +64,7 @@ from ..units import (
     MILLIMETER,
     UnitDefinition,
 )
-from ._cad_io import _mapped_resource
+from ._cad_io import _read_confined_resource
 from ._report import (
     _AdapterDirection,
     AdapterFormatProfile,
@@ -880,14 +880,14 @@ def _classify_entities(
     refused: list[str],
     ignored: list[str],
 ) -> tuple[tuple[str, _Groups, str], ...]:
-    labelled = tuple(
+    labeled = tuple(
         (name, groups, f"{name}:{handles[0] if handles else index}")
         for index, (name, groups) in enumerate(entities)
         for handles in (_values(groups, 5),)
     )
-    refused.extend(label for name, _, label in labelled if name not in _ANNOTATIONS)
-    ignored.extend(label for name, _, label in labelled if name in _ANNOTATIONS)
-    return labelled
+    refused.extend(label for name, _, label in labeled if name not in _ANNOTATIONS)
+    ignored.extend(label for name, _, label in labeled if name in _ANNOTATIONS)
+    return labeled
 
 
 def _reverse(edge: _Edge) -> _Edge:
@@ -988,12 +988,39 @@ def _join(
     return vertex if bound <= limit else None
 
 
+def _bucket_key(point: _Point, cell: float, /) -> tuple[int, int]:
+    return (math.floor(point[0] / cell), math.floor(point[1] / cell))
+
+
 def _continuations(
-    left: _Edge, remaining: list[_Edge], limit: float
+    left: _Edge,
+    edges: list[_Edge],
+    active: set[int],
+    buckets: dict[tuple[int, int], list[int]] | None,
+    exact_buckets: dict[_Point, list[int]] | None,
+    cell: float,
+    limit: float,
 ) -> tuple[list[tuple[int, _Edge, _Point]], list[tuple[float, float]]]:
     candidates: list[tuple[int, _Edge, _Point]] = []
     failed_bounds: list[tuple[float, float]] = []
-    for index, edge in enumerate(remaining):
+    endpoint = left[1]
+    if exact_buckets is not None:
+        probe_indices = sorted(
+            {idx for idx in exact_buckets.get(endpoint, ()) if idx in active}
+        )
+    elif buckets is not None:
+        bx, by = _bucket_key(endpoint, cell)
+        found_set: set[int] = set()
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for idx in buckets.get((bx + dx, by + dy), ()):
+                    if idx in active:
+                        found_set.add(idx)
+        probe_indices = sorted(found_set)
+    else:
+        probe_indices = sorted(active)
+    for index in probe_indices:
+        edge = edges[index]
         for oriented in (edge, _reverse(edge)):
             vertex = _join(left, oriented, limit, failed_bounds)
             if vertex is not None:
@@ -1008,13 +1035,40 @@ def _open_endpoint_context(edges: list[_Edge]) -> tuple[_Point, ...]:
 
 
 def _loops(edges: list[_Edge], policy: DxfImportPolicy) -> tuple[ProfileLoop, ...]:
-    remaining = list(edges)
+    limit = policy.maximum_junction_gap
+    has_source_end = any(
+        isinstance(edge[2], (ProfileCurveUse, BSplineCurve)) for edge in edges
+    )
+    use_exact = limit == 0.0 and not has_source_end
+    cell = max(2.0 * limit, 1.0e-9)
+    exact_buckets: dict[_Point, list[int]] | None = None
+    spatial_buckets: dict[tuple[int, int], list[int]] | None = None
+    if use_exact:
+        exact_buckets = {}
+        for idx, edge in enumerate(edges):
+            exact_buckets.setdefault(edge[0], []).append(idx)
+            if edge[1] != edge[0]:
+                exact_buckets.setdefault(edge[1], []).append(idx)
+    elif not has_source_end and math.isfinite(cell) and cell > 0.0:
+        spatial_buckets = {}
+        for idx, edge in enumerate(edges):
+            k0 = _bucket_key(edge[0], cell)
+            spatial_buckets.setdefault(k0, []).append(idx)
+            k1 = _bucket_key(edge[1], cell)
+            if k1 != k0:
+                spatial_buckets.setdefault(k1, []).append(idx)
+
+    active = set(range(len(edges)))
+    cursor = 0
     loops: list[ProfileLoop] = []
-    while remaining:
-        chain = [remaining.pop(0)]
+    while active:
+        while cursor not in active:
+            cursor += 1
+        active.remove(cursor)
+        chain = [edges[cursor]]
         joins: list[_Point] = []
         while True:
-            closing = _join(chain[-1], chain[0], policy.maximum_junction_gap)
+            closing = _join(chain[-1], chain[0], limit)
             if closing is not None:
                 vertices = (closing, *joins)
                 loops.append(
@@ -1022,17 +1076,24 @@ def _loops(edges: list[_Edge], policy: DxfImportPolicy) -> tuple[ProfileLoop, ..
                 )
                 break
             candidates, failed_bounds = _continuations(
-                chain[-1], remaining, policy.maximum_junction_gap
+                chain[-1],
+                edges,
+                active,
+                spatial_buckets,
+                exact_buckets,
+                cell,
+                limit,
             )
             if len(candidates) != 1:
-                endpoints = _open_endpoint_context(chain + remaining)
+                remaining_edges = [edges[idx] for idx in sorted(active)]
+                endpoints = _open_endpoint_context(chain + remaining_edges)
                 raise _SourceRefusal(
                     "DxfSource.junctions must satisfy declared loop closure; got open or ambiguous endpoints and refused source-coordinate or declared-gap joining.",
                     endpoints=endpoints,
                     gaps=tuple(failed_bounds),
                 )
             index, edge, vertex = candidates[0]
-            remaining.pop(index)
+            active.remove(index)
             joins.append(vertex)
             chain.append(edge)
     return tuple(loops)
@@ -1116,18 +1177,19 @@ def _decode_dxf_source(
     source_length_unit: UnitDefinition | None,
 ) -> DxfImportResult:
     consumed: list[str] = []
+    consumed_set: set[str] = set()
     refused: list[str] = []
     ignored: list[str] = []
     unit = source_length_unit
     try:
         header, entities, sections = _parse(data)
         ignored.extend(sections)
-        labelled = _classify_entities(entities, refused, ignored)
+        labeled = _classify_entities(entities, refused, ignored)
         unit = _unit(header, source_length_unit)
         edges: list[_Edge] = []
         closed: list[ProfileLoop] = []
         spaces: set[tuple[int, str]] = set()
-        for name, groups, label in labelled:
+        for name, groups, label in labeled:
             if name in _ANNOTATIONS:
                 continue
             space = _entity_space(groups)
@@ -1147,7 +1209,7 @@ def _decode_dxf_source(
                 edges.extend(decoded)
             else:
                 closed.append(closed_loop)
-            refused.remove(label)
+            consumed_set.add(label)
             consumed.append(label)
         if not edges and not closed:
             raise _SourceRefusal(
@@ -1157,10 +1219,11 @@ def _decode_dxf_source(
         profile = _profile(_loops(edges, policy), tuple(closed))
     except ValueError as error:
         endpoints = error.endpoints if isinstance(error, _SourceRefusal) else ()
+        remaining_refused = [label for label in refused if label not in consumed_set]
         report = _report(
             digest,
             consumed=consumed,
-            refused=refused if refused else ("source-contract",),
+            refused=remaining_refused if remaining_refused else ("source-contract",),
             ignored=ignored,
             unit=unit,
             failure=str(error),
@@ -1207,7 +1270,7 @@ def read_dxf(
 ) -> DxfImportResult:
     """Read a descriptor-owned DXF mapping beneath a trusted root."""
     try:
-        with _mapped_resource(path, trusted_root) as resource:
+        with _read_confined_resource(path, trusted_root) as resource:
             return _decode_dxf_source(
                 resource.data,
                 resource.digest,

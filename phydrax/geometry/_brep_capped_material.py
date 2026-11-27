@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import Any, TYPE_CHECKING
+from typing import Any, final, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -58,6 +58,7 @@ def _point(point: CapPoint, /) -> tuple[float, float, float]:
     return float(values[0]), float(values[1]), float(values[2])
 
 
+@final
 class _FanRows(StrictModule, NonTrainableState):
     indices: Array
     selectors: Array
@@ -70,18 +71,21 @@ class _FanRows(StrictModule, NonTrainableState):
     span: Array
 
 
+@final
 class _SideRows(StrictModule, NonTrainableState):
     patch: int = eqx.field(static=True)
     indices: Array
     corners: Array
 
 
+@final
 class _Block(StrictModule, NonTrainableState):
     corners: Array
     fans: _FanRows
     sides: tuple[_SideRows, ...]
 
 
+@final
 class BRepCappedMaterialMap(StrictModule, NonTrainableState):
     """Current-source cylindrical sides and circular-cap material triangles.
 
@@ -401,6 +405,7 @@ class BRepCappedMaterialMap(StrictModule, NonTrainableState):
         return physical, jacobian
 
 
+@final
 class CappedMaterialRows(StrictModule, NonTrainableState):
     """A fixed row restriction of a proved capped material map."""
 

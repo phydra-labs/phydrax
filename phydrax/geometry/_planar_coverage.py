@@ -36,7 +36,7 @@ from ._planar_primitives import (
     segment_overlap,
     triangle_pair_separation,
 )
-from ._rational import rational_vector
+from ._rational import rational_dot as _dot, rational_vector
 
 
 type OverlapSemantics = Literal["exact", "candidate"]
@@ -720,12 +720,6 @@ class PlcSourcePoints:
             )
         origin, normal = self.charts[charted[0]]
         return tuple(_project(point, origin, normal) for point in points)
-
-
-def _dot(first: ExactPoint, second: ExactPoint, /) -> Fraction:
-    return sum(
-        (left * right for left, right in zip(first, second, strict=True)), Fraction(0)
-    )
 
 
 def _project(point: ExactPoint, origin: ExactPoint, normal: ExactPoint, /) -> ExactPoint:

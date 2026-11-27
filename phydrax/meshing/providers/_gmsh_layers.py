@@ -22,7 +22,7 @@ from .._controls import (
     BoundaryLayerRoute,
 )
 from .._organization import MeshAttribute, MeshAttributeRole
-from .._planar_bands import PlanarBandResult
+from .._planar_bands import _PlanarBandLayer, PlanarBandResult
 from .._quality import evaluate_swept_layer_quality
 from .._scope import MeshingEntityKind, MeshingScope
 from .._trace import MeshingStageKind
@@ -34,13 +34,14 @@ from ._gmsh_import import (
     _resolve_entities,
     _scope_for_entity,
     _scope_indices,
+    _source_domain,
     _source_scale,
 )
 
 
 @dataclass(frozen=True, slots=True)
 class _PlanarBandFront:
-    layer: object
+    layer: _PlanarBandLayer
     curves: tuple[int, ...]
 
 
@@ -142,9 +143,8 @@ def _configure_full_quad_band_closure(
     neighbors: dict[int, set[int]] = {
         curve: set() for curves, _ in boundaries.values() for curve in curves
     }
-    # ty: ignore[invalid-assignment]
-    for pairs in parallel_pairs.values():
-        for first, second in pairs:
+    for surface_pairs in parallel_pairs.values():
+        for first, second in surface_pairs:
             neighbors[first].add(second)
             neighbors[second].add(first)
     unresolved = set(neighbors)
@@ -324,16 +324,12 @@ def _audit_planar_band_fronts(
                 stage=MeshingStageKind.SPECIFICATION_COMPLIANCE.value,
             )
         planar = generation.embedding.to_planar(points)
-        # ty: ignore[unresolved-attribute]
         origin = np.asarray(layer.source_origin, dtype=np.float64)
-        # ty: ignore[unresolved-attribute]
         inward = np.asarray(layer.inward_normal, dtype=np.float64)
         distances = (planar - origin) @ inward
         residual = float(
-            # ty: ignore[unresolved-attribute]
             np.max(np.abs(distances - layer.cumulative_distance), initial=0.0)
         )
-        # ty: ignore[unresolved-attribute]
         tangent = np.asarray(layer.tangent, dtype=np.float64)
         tangential_positions = np.unique((planar - origin) @ tangent)
         if tangential_positions.size < 2:
@@ -345,9 +341,7 @@ def _audit_planar_band_fronts(
         maximum_tangential_spacing = float(np.max(np.diff(tangential_positions)))
         scale = max(
             1.0,
-            # ty: ignore[unresolved-attribute]
             layer.source_length,
-            # ty: ignore[unresolved-attribute]
             layer.cumulative_distance,
             float(np.max(np.abs(planar), initial=0.0)),
         )
@@ -358,20 +352,16 @@ def _audit_planar_band_fronts(
                 "Generated planar band nodes do not lie on the exact requested front.",
                 stage=MeshingStageKind.SPECIFICATION_COMPLIANCE.value,
             )
-        # ty: ignore[unresolved-attribute]
         if maximum_tangential_spacing > layer.tangential_target + tolerance:
             raise MeshingFailure(
                 MeshingFailureCategory.COMPLIANCE_FAILED,
                 "Generated planar band tangential spacing exceeds its target.",
                 stage=MeshingStageKind.SPECIFICATION_COMPLIANCE.value,
             )
-        # ty: ignore[unresolved-attribute]
         key = f"planar_band:{layer.control_id}:{layer.region_name}:front:{layer.layer_index + 1}"
         requested.extend(
             (
-                # ty: ignore[unresolved-attribute]
                 (f"{key}:distance", layer.cumulative_distance),
-                # ty: ignore[unresolved-attribute]
                 (f"{key}:tangential_target", layer.tangential_target),
             )
         )
@@ -491,11 +481,12 @@ def _prepare_swept_geometry(gmsh: Any, plan: Any, cad_entities: Any, /) -> Any:
         )
     face_to_surface = cad_entities.face_to_surface
     solid_to_volume = cad_entities.solid_to_volume
+    domain = _source_domain(source)
     prepared = []
     for control_index, control in enumerate(controls):
-        solid_ids = _scope_indices(source, control.volume_scope, 3)
-        source_face_ids = _scope_indices(source, control.wall_scope, 2)
-        target_face_ids = _scope_indices(source, control.cap_scope, 2)
+        solid_ids = _scope_indices(source, control.volume_scope, 3, domain=domain)
+        source_face_ids = _scope_indices(source, control.wall_scope, 2, domain=domain)
+        target_face_ids = _scope_indices(source, control.cap_scope, 2, domain=domain)
         if solid_ids is None or source_face_ids is None or target_face_ids is None:
             raise MeshingFailure(
                 MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
@@ -1048,6 +1039,9 @@ def _audit_swept_interfaces(
     mesh_face_source: np.ndarray,
     sweep: _SweepGeneration | None,
     /,
+    *,
+    face_rows: tuple[np.ndarray, ...] | None = None,
+    incidents: tuple[tuple[int, ...], ...] | None = None,
 ) -> tuple[tuple[str, float], ...]:
     if sweep is None or {block.cell_kind for block in mesh.blocks} != {
         "prism",
@@ -1061,8 +1055,10 @@ def _audit_swept_interfaces(
             "Mixed swept output requires canonical PolyhedralConnectivity.",
             stage=MeshingStageKind.CANONICALIZATION.value,
         )
-    faces = _connectivity_face_rows(connectivity)
-    incidents = _connectivity_face_incidents(connectivity)
+    faces = _connectivity_face_rows(connectivity) if face_rows is None else face_rows
+    resolved_incidents = (
+        _connectivity_face_incidents(connectivity) if incidents is None else incidents
+    )
     cell_kinds = np.concatenate(
         tuple(
             np.full((block.cell_count,), block.cell_kind, dtype=object)
@@ -1077,7 +1073,7 @@ def _audit_swept_interfaces(
         if any(owner not in controlled for owner in source.topology.face_solids[face])
     }
     observed_caps = set()
-    for face_index, adjacent in enumerate(incidents):
+    for face_index, adjacent in enumerate(resolved_incidents):
         kinds = {str(cell_kinds[cell]) for cell in adjacent}
         source_face = int(mesh_face_source[face_index])
         if kinds == {"prism", "tetrahedron"}:

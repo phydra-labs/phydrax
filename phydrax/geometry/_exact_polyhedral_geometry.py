@@ -18,12 +18,21 @@ from numpy.typing import NDArray
 
 from ..discretization._exact_algebraic_geometry import ExactScalar, RadicalElement
 from ._planar_primitives import TriangleEnclosures
+from ._rational import (
+    exact_det2 as _cross2,
+    rational_cross as _cross3,
+    rational_dot as _dot3,
+    rational_sub,
+)
 
 
 type Point2 = tuple[ExactScalar, ExactScalar]
 type Point3 = tuple[ExactScalar, ExactScalar, ExactScalar]
 type Point = Point2 | Point3
 type _Interval = tuple[NDArray[np.float64], NDArray[np.float64]]
+
+_sub2 = rational_sub
+_sub3 = rational_sub
 
 
 def _sign(value: ExactScalar, /) -> int:
@@ -32,34 +41,8 @@ def _sign(value: ExactScalar, /) -> int:
     return (value > 0) - (value < 0)
 
 
-def _cross2(first: Point2, second: Point2, /) -> ExactScalar:
-    return first[0] * second[1] - first[1] * second[0]
-
-
-def _sub2(first: Point2, second: Point2, /) -> Point2:
-    return first[0] - second[0], first[1] - second[1]
-
-
 def _add_scaled2(origin: Point2, direction: Point2, scale: ExactScalar, /) -> Point2:
     return origin[0] + scale * direction[0], origin[1] + scale * direction[1]
-
-
-def _dot3(first: Point3, second: Point3, /) -> ExactScalar:
-    return sum(
-        (left * right for left, right in zip(first, second, strict=True)), Fraction(0)
-    )
-
-
-def _cross3(first: Point3, second: Point3, /) -> Point3:
-    return (
-        first[1] * second[2] - first[2] * second[1],
-        first[2] * second[0] - first[0] * second[2],
-        first[0] * second[1] - first[1] * second[0],
-    )
-
-
-def _sub3(first: Point3, second: Point3, /) -> Point3:
-    return first[0] - second[0], first[1] - second[1], first[2] - second[2]
 
 
 def _add_scaled3(origin: Point3, direction: Point3, scale: ExactScalar, /) -> Point3:
@@ -912,9 +895,7 @@ class TetrahedronEnclosures:
                 / np.linalg.norm(directions, axis=2, keepdims=True),
                 np.nan,
             )
-            offsets = np.einsum(
-                "tmk,tmk->tm", directions, centers[:, _FACE_CORNERS[:, 0]]
-            )
+            offsets = np.sum(directions * centers[:, _FACE_CORNERS[:, 0]], axis=-1)
         return cls(
             lower,
             upper,
@@ -996,9 +977,7 @@ class TetrahedronEnclosures:
             (second, first, np.swapaxes(equal, 1, 2)),
         ):
             clearance = (
-                np.einsum(
-                    "rmk,rvk->rmv", self.face_directions[plane], self.centers[other]
-                )
+                self.face_directions[plane] @ np.swapaxes(self.centers[other], 1, 2)
                 - self.face_offsets[plane][:, :, None]
             )
             clearance[np.any(on_plane[:, _FACE_CORNERS, :], axis=2)] = np.inf
@@ -1087,8 +1066,8 @@ class TetrahedronEnclosures:
         axes = np.cross(first_edges[:, :, None], second_edges[:, None, :]).reshape(
             (first.size, -1, 3)
         )
-        first_projection = np.einsum("rak,rvk->rav", axes, first_centers)
-        second_projection = np.einsum("rak,rvk->rav", axes, second_centers)
+        first_projection = axes @ np.swapaxes(first_centers, 1, 2)
+        second_projection = axes @ np.swapaxes(second_centers, 1, 2)
         with np.errstate(divide="ignore", invalid="ignore"):
             gap = np.maximum(
                 second_projection.min(axis=2) - first_projection.max(axis=2),

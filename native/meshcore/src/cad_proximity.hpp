@@ -4,7 +4,7 @@
 // A control scopes two disjoint face sets, source and target. Its size at a
 // point p of a scoped face is the local gap over elements_per_gap, clamped to
 // [minimum_size, maximum_size]; the local gap is the sum of p's distances to
-// the source and to the target faces (Gmsh's and the sampled route's
+// the source and to the target faces (matching the sampled proximity
 // definition), so it is the distance to the other scope's faces. Off the
 // scoped faces a control bounds nothing.
 //

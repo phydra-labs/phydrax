@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 from uuid import uuid4
 
 import equinox as eqx
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from ._bvh import TriangleBVH
 
 
+@final
 class MeshQueryResult(StrictModule):
     """Closest-feature result preserving every leading point dimension."""
 
@@ -54,6 +55,7 @@ class MeshQueryResult(StrictModule):
         self.normal = jnp.asarray(normal, dtype=jnp.float64)
 
 
+@final
 class TriangleMesh(StrictModule):
     """Immutable triangular surface embedding with validated connectivity."""
 
@@ -245,6 +247,7 @@ class _TriangleSurfaceMap(BoundaryMap):
         return doubled_area * (1.0 - reference[..., 0])
 
 
+@final
 class _TriangleCubatureMap(AbstractCubatureMap):
     vertices: Array
     faces: Array
@@ -386,6 +389,7 @@ def _closest_points_on_triangles(point: Array, triangles: Array) -> Array:
     return _closest_triangle_features(point, triangles)[0]
 
 
+@final
 class TriangleMeshQueryIndex(StrictModule):
     """Canonical exact BVH query preparation for one immutable triangle mesh."""
 

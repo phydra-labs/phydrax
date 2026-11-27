@@ -38,7 +38,7 @@ from __future__ import annotations
 from enum import IntEnum
 from fractions import Fraction
 from itertools import combinations
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
@@ -115,6 +115,7 @@ def _array(value: object, dtype: type[np.generic], /) -> np.ndarray:
     return array
 
 
+@final
 class NativeCadSurfaceWitness(StrictModule, NonTrainableState):
     """The boundary and per-face chart realization of one native CAD solid.
 
@@ -1096,6 +1097,7 @@ def _native_findings(
     return (), bounds, shell_id
 
 
+@final
 class NativeCadCertificate(StrictModule, NonTrainableState):
     """V4, V2, V3 and labeled volume verdicts for native CAD solids.
 

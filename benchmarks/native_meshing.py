@@ -5,10 +5,9 @@ host timing (the kernels return host arrays). The ceiling of a row is the best
 reference time measured on the development machine for the same input
 (`native_meshing_ceilings.json`, with its provenance); a row passes when the
 kernel's minimum time is at most its ceiling times the row's allowed ratio.
-Ratios above one are interim acceptance targets of the plan
-`docs/plans/native-meshing-kernels.md`; the final target of every row is 1.
+Ratios above one mark interim acceptance targets; the target of every row is 1.
 
-The 2D and 3D metric rows require the ledger's ordered mesh and raw target banks
+The 2D and 3D metric rows require the ordered reference mesh and raw target banks
 (``--metric-inputs``). Native out-of-band and unrepresentable edges are
 reported separately from the independent provider quality and cell ``unmet``
 counts. Certification and transfer are excluded from construction timing.
@@ -251,7 +250,7 @@ def _planar_rows(sizes: tuple[int, ...], /) -> tuple[_Row, ...]:
 
 
 def _regular_rows(sizes: tuple[int, ...], inputs: Path | None, /) -> tuple[_Row, ...]:
-    # The ledger's weighted points: uniform in the unit cube, weights uniform
+    # Reference weighted points: uniform in the unit cube, weights uniform
     # in [0, (0.5 n^(-1/3))^2), so some points are redundant.
     rows: list[_Row] = []
     for size in sizes:
@@ -373,7 +372,7 @@ def _rows(
         families += ((_F6_ROWS, lambda: _f6_rows(sizes, metric_inputs, names)),)
     elif names is not None and _F6_ROWS & names:
         raise ValueError(
-            "The metric rows read the ledger's F6b banks: pass --metric-inputs."
+            "The metric rows require reference metric banks: pass --metric-inputs."
         )
     queries = frozenset(
         {"query-closest", "query-signed", "query-winding", "query-locate"}
@@ -382,14 +381,14 @@ def _rows(
         families += ((queries, lambda: _query_rows(sizes, query_inputs)),)
     elif names is not None and queries & names:
         raise ValueError(
-            "The query rows read the ledger's F10 inputs: pass --query-inputs."
+            "The query rows require reference query inputs: pass --query-inputs."
         )
     layer_rows = frozenset(name for name, _ in _F9_MODELS)
     if layer_inputs is not None:
         families += ((layer_rows, lambda: _layer_rows(layer_inputs)),)
     elif names is not None and layer_rows & names:
         raise ValueError(
-            "The layer rows read the ledger's F9 surfaces: pass --layer-inputs."
+            "The layer rows require reference boundary-layer surfaces: pass --layer-inputs."
         )
     voronoi_rows = frozenset(
         f"voronoi-{shape}" for shape in ("sphere", "cube", "torus", "steinmetz")
@@ -398,14 +397,14 @@ def _rows(
         families += ((voronoi_rows, lambda: _voronoi_rows(voronoi_inputs)),)
     elif names is not None and voronoi_rows & names:
         raise ValueError(
-            "The voronoi rows read the ledger's F14 surfaces: pass --voronoi-inputs."
+            "The voronoi rows require reference Voronoi surfaces: pass --voronoi-inputs."
         )
     hexdom_rows = frozenset(f"hexdom-{model}-L{layers}" for model, layers, _ in _F8_CASES)
     if hexdom_inputs is not None:
         families += ((hexdom_rows, lambda: _hexdom_rows(hexdom_inputs)),)
     elif names is not None and hexdom_rows & names:
         raise ValueError(
-            "The hexdom rows read the ledger's F8 surfaces: pass --hexdom-inputs."
+            "The hexdom rows require reference hex-dominant surfaces: pass --hexdom-inputs."
         )
     rows: list[_Row] = []
     for family, build in families:
@@ -417,7 +416,7 @@ def _rows(
 def _uv_torus(
     around: int, major: float = 1.0, minor: float = 0.4, /
 ) -> tuple[np.ndarray, np.ndarray]:
-    # The ledger's grid torus (R = 1, r = 0.4 unless given) with an
+    # Reference grid torus (R = 1, r = 0.4 unless given) with an
     # (around x around / 2) grid.
     across = around // 2
     u = 2.0 * np.pi * np.arange(around) / around
@@ -635,7 +634,7 @@ def _volume_unmet(result: object, /) -> int:
 
 
 # Gmsh 4.15.2 HXT (2D=6, 3D=10) tetrahedra of the quadric at the same h, and
-# Netgen's optimized linear mesh under Curve(p), on the LIN machine.
+# Netgen's optimized linear mesh under Curve(p) on the reference machine.
 # Counts are reported, not enforced.
 _GMSH_QUADRIC_TETS = {0.2293: 1_054, 0.1061: 8_493, 0.04925: 75_913, 0.02286: 717_939}
 _NETGEN_QUADRIC_TETS = {0.22859: 544, 0.1061: 6_095, 0.04925: 67_533}
@@ -647,7 +646,7 @@ class _CadCurveTarget(NamedTuple):
     face_residual: float
 
 
-# F5 ledger, same h and independent degree-six sampling on both providers.
+# High-order CAD baseline: same h and independent degree-six sampling on both providers.
 # Use the stricter recorded value from Netgen Curve(p) and Gmsh setOrder
 # without optimization; keep their original construction clock.
 # Values round outward against the live reference thresholds (up for shape
@@ -723,7 +722,7 @@ def _cad_rows() -> tuple[_Row, ...]:
     curve_tolerances = np.full((curves,), np.inf, dtype=np.float64)
 
     def run(size: float, order: int) -> _meshcore.CadSolidResult:
-        # The F2 request bounds interpolation at size h by κmax h² / 4
+        # Surface approximation bounds interpolation at size h by κmax h² / 4
         # on each face. The kernel budgets shared chords from adjacent faces.
         curved = _CAD_CURVE_TARGETS.get(("quadric", order, round(size * 1e5)))
         return _meshcore.cad_mesh_solid(
@@ -1113,7 +1112,7 @@ def _cad_quality(
 def _curved_tet_samples(
     order: int, reference_nodes: np.ndarray, /
 ) -> tuple[np.ndarray, tuple[np.ndarray, ...]]:
-    """Independent nodal interpolant evaluated on the original F5 lattice."""
+    """Independent nodal interpolant evaluated on the reference sampling lattice."""
     exponents = np.asarray(
         [
             powers
@@ -1193,7 +1192,7 @@ def _sample_curved_cad(
             if shape == "sphere":
                 residual = np.linalg.norm(points, axis=-1) - 1.0
             else:
-                # Same max-of-cylinder residual as the external F5 oracle;
+                # Same max-of-cylinder residual as the external reference check;
                 # this is not the certified bidirectional CAD distance.
                 residual = np.maximum.reduce(
                     (
@@ -1472,7 +1471,7 @@ def _implicit_rows() -> tuple[_Row, ...]:
 
 
 def _remesh_rows() -> tuple[_Row, ...]:
-    # The ledger's surface remeshing rows: unit icospheres (20,480 to 1,310,720
+    # Surface remeshing rows: unit icospheres (20,480 to 1,310,720
     # triangles) and the R = 1, r = 0.4 grid torus (90,000) remeshed toward a
     # target triangle count N, i.e. the edge h of an equilateral triangle of
     # area A/N, within tolerance h^2/4 and a 30 degree minimum angle. The row
@@ -1591,12 +1590,12 @@ def _remesh_rows() -> tuple[_Row, ...]:
     return tuple(rows)
 
 
-# The ledger's F7 torus: R = 0.742, r = 0.371 on a 1000 x 500 grid
+# Dense mesh-remeshing torus: R = 0.742, r = 0.371 on a 1000 x 500 grid
 # (1,000,000 triangles), and the same with every vertex moved along the exact
-# normal by N(0, 0.001) (seed 2), as `f7_setup.py`.
+# normal by N(0, 0.001) (seed 2).
 _F7_MAJOR, _F7_MINOR, _F7_NOISE = 0.742, 0.371, 0.001
 # CGAL isotropic_remeshing's distances to the true torus on the noisy rows
-# (ledger M1, the smaller of its two directions), the reference those rows
+# (the smaller of its two directions), the reference those rows
 # may not exceed.
 _F7_NOISY_REFERENCE = {1e3: 0.0141, 1e4: 0.00248, 1e5: 0.00241}
 
@@ -1621,7 +1620,7 @@ def _f7_torus(noisy: bool, /) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _mesh_remesh_rows() -> tuple[_Row, ...]:
-    # The ledger's F7 rows: the dense and the noisy torus remeshed with the
+    # Mesh-only remeshing rows: the dense and the noisy torus remeshed with the
     # input mesh as the only source toward N = 1e3 / 1e4 / 1e5 triangles: edge
     # h of an equilateral triangle of area A/N and tolerance h^2 / (8 r), the
     # sagitta of h on the minor circle; the noisy 1e4 / 1e5 rows allow the
@@ -1905,7 +1904,7 @@ def _constructed_cells(result: object, /) -> int:
     return result.tetrahedra.shape[0]
 
 
-# The ledger's F6 / F6b metric rows: the Gmsh OpenCASCADE unit cube meshed with
+# Metric adaptation rows: the Gmsh OpenCASCADE unit cube meshed with
 # MeshSizeMin = MeshSizeMax = h (about 1e4 / 1e5 / 1e6 tetrahedra; the row
 # size is that nominal count), adapted toward targets sampled at its
 # vertices: (iso) h = min(0.01 + 0.3 d, 0.1), d the distance to the sphere of
@@ -2056,7 +2055,9 @@ class _F6Run(NamedTuple):
 
 def _f6_stage_seconds(result: object, /) -> float:
     if not isinstance(result, _F6Run):
-        raise TypeError("The F6 row returns construction and finalization evidence.")
+        raise TypeError(
+            "The metric adaptation row returns construction and finalization evidence."
+        )
     return result.construction_seconds
 
 
@@ -2332,12 +2333,12 @@ def _f6_2d_rows(
     return tuple(rows)
 
 
-# The ledger's F10 surface: parametric torus R = 0.742, r = 0.371 (99,856
+# Query benchmark surface: parametric torus R = 0.742, r = 0.371 (99,856
 # triangles); point location in a Gmsh tetrahedral unit sphere (930,942 cells).
 _F10_MAJOR = 0.742
 _F10_MINOR = 0.371
 # Signs and inside decisions are checked only farther than this from the
-# analytic surface (the ledger's band).
+# analytic surface (exclusion band).
 _F10_BAND = 0.002
 _F10_CHECKED_DISTANCES = 5_000
 
@@ -2509,11 +2510,11 @@ def _query_rows(sizes: tuple[int, ...], inputs: Path, /) -> tuple[_Row, ...]:
     return tuple(rows)
 
 
-# F13 (ledger providers.md): a background on [-3, 3]^3 and a shell r in
+# Overset connectivity benchmark: a background on [-3, 3]^3 and a shell r in
 # [0.5, 1.5] around a wall at r = 0.5 with its receptor boundary at r = 1.5.
-# Hexahedra: the ledger driver's N^3 grid and equi-angular cubed-sphere shell
-# (N, n, layers); tetrahedra: the ledger's Kuhn background and Gmsh shell,
-# cells sorted by centroid z (f13_tet_setup.py --sorted).
+# Hexahedra: N^3 grid and equi-angular cubed-sphere shell
+# (N, n, layers); tetrahedra: Kuhn background and Gmsh shell,
+# cells sorted by centroid z.
 _F13_HEX = {10_000: (17, 9, 9), 100_000: (37, 20, 20), 1_000_000: (79, 44, 44)}
 _F13_TET = {10_000: "tet1e4", 100_000: "tet1e5", 1_000_000: "tet1e6"}
 _HEX_FACES = (
@@ -2566,7 +2567,7 @@ def _f13_grid(count: int, /) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _f13_shell(count: int, layers: int, /) -> tuple[np.ndarray, np.ndarray]:
-    # The ledger driver's cubed-sphere shell: node keys rounded at 1e-9
+    # Cubed-sphere shell: node keys rounded at 1e-9
     # de-duplicate face seams, and each hexahedron is turned positive.
     angles = np.tan(np.pi / 4 * (-1 + 2.0 * np.arange(count + 1) / count))
     face, layer, j, i = np.meshgrid(
@@ -2762,7 +2763,7 @@ def _overset_api_case(
     elif isinstance(connectivity, SimplicialConnectivity):
         faces = np.asarray(connectivity.entities[2], dtype=np.int64)
     else:
-        raise TypeError("F13 shells are tetrahedral or hexahedral.")
+        raise TypeError("Overset shells must be tetrahedral or hexahedral.")
     radius = np.linalg.norm(
         np.asarray(shell_mesh.coordinates, dtype=np.float64)[faces], axis=2
     ).mean(axis=1)
@@ -2841,7 +2842,7 @@ def _trilinear_shapes(xi: np.ndarray, /) -> np.ndarray:
 
 def _independent_reference(corners: np.ndarray, points: np.ndarray, /) -> np.ndarray:
     # Barycentric weights of tetrahedra or Newton trilinear weights of
-    # hexahedra, as the ledger's f13_check.py computes them.
+    # hexahedra, computed independently from the published vertices.
     if corners.shape[1] == 4:
         matrix = np.transpose(corners[:, 1:] - corners[:, :1], (0, 2, 1))
         reference = np.linalg.solve(matrix, (points - corners[:, 0])[..., None])[..., 0]
@@ -2905,7 +2906,7 @@ def _overset_donor_check(
 def _overset_quality(
     api: _OversetApiCase, result: object, /
 ) -> tuple[int, dict[str, float]]:
-    # Independent of the implementation, as the ledger's f13_check.py: every
+    # Independent verification: every
     # donor of the public records recomputed in NumPy, mandatory receptors
     # left active, and background holes against the wall radius (inside
     # r < 0.45, none beyond r = 0.5: the walls are inscribed in the sphere).
@@ -3056,7 +3057,9 @@ def _adapted_arrays(result: _F6Run, /) -> tuple[np.ndarray, np.ndarray]:
 
 def _adapted_cells(result: object, /) -> int:
     if not isinstance(result, _F6Run):
-        raise TypeError("The F6 row returns construction and finalization evidence.")
+        raise TypeError(
+            "The metric adaptation row returns construction and finalization evidence."
+        )
     return sum(block.vertices.shape[0] for block in result.outcome.target.mesh.blocks)
 
 
@@ -3068,7 +3071,7 @@ def _f6_quality_values(
     cells: np.ndarray,
     /,
 ) -> dict[str, float]:
-    # Independent F6b measurement: original midpoint field and Euclidean
+    # Independent metric measurement: original midpoint field and Euclidean
     # shape, except for anisotropic shape in the centroid's target metric.
     edges = _tet_edges(cells)
     vector = points[edges[:, 1]] - points[edges[:, 0]]
@@ -3089,7 +3092,7 @@ def _f6_quality_values(
             from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
 
             if coarsen_sizes is None:
-                raise ValueError("F6 coarsening requires the original scalar bank.")
+                raise ValueError("Metric coarsening requires the original scalar bank.")
             size = LinearNDInterpolator(source_points, coarsen_sizes)(midpoint)
             outside = np.isnan(size)
             if np.any(outside):
@@ -3098,7 +3101,7 @@ def _f6_quality_values(
                 )
             length = np.linalg.norm(vector, axis=1) / size
         case _:
-            raise ValueError(f"Unknown F6 field {field!r}.")
+            raise ValueError(f"Unknown 3D metric field {field!r}.")
     corners = points[cells]
     if field == "aniso":
         centroid_z = corners.mean(axis=1)[:, 2]
@@ -3142,7 +3145,9 @@ def _f6_quality(
     from phydrax.meshing import MeshAdaptationStatus
 
     if not isinstance(result, _F6Run):
-        raise TypeError("The F6 row returns construction and finalization evidence.")
+        raise TypeError(
+            "The metric adaptation row returns construction and finalization evidence."
+        )
     quality = _f6_quality_values(
         field, source_points, coarsen_sizes, *_adapted_arrays(result)
     )
@@ -3167,7 +3172,7 @@ def _f6_quality(
 def _f6_2d_quality_values(
     field: str, points: np.ndarray, cells: np.ndarray, /
 ) -> dict[str, float]:
-    # Independent 2D F6b measurement matching MMG2D and Omega_h baselines:
+    # Independent 2D metric measurement matching MMG2D and Omega_h baselines:
     # midpoint analytic circle size field and Euclidean triangle mean-ratio shape.
     edges = _tri_edges(cells)
     vector = points[edges[:, 1]] - points[edges[:, 0]]
@@ -3178,7 +3183,7 @@ def _f6_2d_quality_values(
             size = np.minimum(0.0005 + 0.3 * np.abs(radius - 0.3), 0.02)
             length = np.linalg.norm(vector, axis=1) / size
         case _:
-            raise ValueError(f"Unknown 2D F6 field {field!r}.")
+            raise ValueError(f"Unknown 2D metric field {field!r}.")
     corners = points[cells]
     u = corners[:, 1] - corners[:, 0]
     v = corners[:, 2] - corners[:, 0]
@@ -3202,7 +3207,9 @@ def _f6_2d_quality(
     from phydrax.meshing import MeshAdaptationStatus
 
     if not isinstance(result, _F6Run):
-        raise TypeError("The F6 row returns construction and finalization evidence.")
+        raise TypeError(
+            "The metric adaptation row returns construction and finalization evidence."
+        )
     quality = _f6_2d_quality_values(field, *_adapted_arrays(result))
     missed = (
         int(quality["inverted"])
@@ -3222,9 +3229,9 @@ def _f6_2d_quality(
     }
 
 
-# Ledger F9: five prism layers, first height 0.01, growth 1.2 (total 0.074416),
+# Boundary-layer benchmark: five prism layers, first height 0.01, growth 1.2 (total 0.074416),
 # grown inward from the Gmsh surface meshes the reference tools layer (h 0.1
-# and 0.05; the ledger's gmsh-<model>-h<h>-t0.01-n5-sign-1-surf.stl).
+# and 0.05; gmsh-<model>-h<h>-t0.01-n5-sign-1-surf.stl).
 _F9_THICKNESSES = 0.01 * 1.2 ** np.arange(5, dtype=np.float64)
 _F9_HEIGHTS = np.cumsum(_F9_THICKNESSES)
 # The best reference depth band (Netgen on the sphere: 0.0740-0.0744 by true
@@ -3277,8 +3284,8 @@ def _read_ascii_stl(path: Path, /) -> tuple[np.ndarray, np.ndarray]:
 def _layered_mesh(case: _LayerCase, /) -> _LayerResult:
     # The whole task of Gmsh's timed call (classify, extrude, 3D): the public
     # prepare_boundary_layers on the wall surface (certified prism layers
-    # with their certificates and ancestry), then the core meshed by S3 with
-    # the layers' cap as fixed boundary; one conforming mixed mesh out.
+    # with their certificates and ancestry), then the core meshed by the native
+    # PLC volume kernel with the layers' cap as fixed boundary; one conforming mixed mesh out.
     start = time.perf_counter()
     layers = prepare_boundary_layers(case.wall, case.control)
     layered = time.perf_counter()
@@ -3356,11 +3363,11 @@ def _solid_depth(model: str, points: np.ndarray, /) -> np.ndarray:
                 0.6 - np.hypot(points[:, 1], points[:, 2]),
             )
         case _:
-            raise ValueError(f"Unknown F9 model {model!r}.")
+            raise ValueError(f"Unknown boundary-layer model {model!r}.")
 
 
 def _prism_corner_jacobians(points: np.ndarray, prisms: np.ndarray, /) -> np.ndarray:
-    # The ledger's six corner Jacobians per prism (meas_bl.py): at each bottom
+    # Six corner Jacobians per prism: at each bottom
     # and top corner, det[edge to the next corner, edge to the one after, the
     # corner's own column edge].
     corners = points[prisms]
@@ -3426,7 +3433,7 @@ def _layer_quality(case: _LayerCase, result: object, /) -> tuple[int, dict[str, 
     outside = int(np.count_nonzero(generated < -1e-9))
     ridge = kernel.vertex_kind != 0
     thinned = scale < 1.0
-    # Prisms whose wall triangle lies within 1.5 h of a sharp edge (meas_bl).
+    # Prisms whose wall triangle lies within 1.5 h of a sharp edge.
     bottom = layered.points[layered.prisms[:, :3]].mean(axis=1)
     edge = float(
         np.median(
@@ -3542,7 +3549,7 @@ def _layer_rows(inputs: Path, /) -> tuple[_Row, ...]:
     return tuple(rows)
 
 
-# Ledger F14: conforming Voronoi meshes of four closed surfaces against
+# Conforming Voronoi benchmark: four closed surfaces compared against
 # VoroCrust-Meshing (b5e0859, R_MAX calibrated to the cell target, LIP_CONST
 # 0.25, VC_ANGLE 60, one thread). Per row: the cell size requested from the
 # public route, and VoroCrust's measured quality every row must match or beat
@@ -3569,7 +3576,7 @@ _F14_CASES: dict[tuple[str, int], tuple[float, tuple[float, float, float, int]]]
 
 
 def _f14_distance(shape: str, points: np.ndarray, /) -> np.ndarray:
-    """Unsigned distance to the closed-form F14 surface (as the ledger's)."""
+    """Unsigned distance to the closed-form Voronoi benchmark surface."""
     if shape == "sphere":
         return np.abs(np.linalg.norm(points, axis=1) - 1.0)
     if shape == "torus":
@@ -3650,7 +3657,7 @@ def _voronoi_case(inputs: Path, shape: str, target: int, /) -> _VoronoiCase:
         segment_occurrence_paths=(),
         region_occurrence_paths=((),),
     )
-    source = NativePlcSource(complex_, f"f14-{shape}", "r1")
+    source = NativePlcSource(complex_, f"voronoi-{shape}", "r1")
     specification = VolumeMeshingSpec(
         CellMeshingTarget(3, 3, CellFamilyPolicy(required=("polyhedron",))),
         MeshingScope.whole(source, 2),
@@ -3729,7 +3736,7 @@ def _voronoi_quality(
     exact = _F14_EXACT_VOLUMES[case.shape]
     volume_error = float(volume.sum() / exact - 1.0)
     # Boundary faces (one incident cell): vertices, centroids and edge
-    # midpoints, as the ledger samples them.
+    # midpoints, sampled across boundary faces.
     boundary = np.bincount(cell_faces, minlength=faces) == 1
     boundary_entries = boundary[rows]
     samples = np.concatenate(
@@ -3867,7 +3874,7 @@ def _voronoi_quality(
 
 
 def _voronoi_rows(inputs: Path, /) -> tuple[_Row, ...]:
-    # Row sizes are the cell targets of the F14 table.
+    # Row sizes are the cell targets of the Voronoi benchmark table.
     rows: list[_Row] = []
     for shape in ("sphere", "cube", "torus", "steinmetz"):
         for target in (1_000, 10_000):
@@ -3884,7 +3891,7 @@ def _voronoi_rows(inputs: Path, /) -> tuple[_Row, ...]:
     return tuple(rows)
 
 
-# Ledger F8 (cad.md): cfMesh cartesianMesh (maxCellSize h, boundaryCellSize
+# Hex-dominant benchmark: cfMesh cartesianMesh (maxCellSize h, boundaryCellSize
 # h / 2, 45-degree feature edges on the quadric), the best measured reference
 # per row: hexahedron fraction (cells of six quadrilaterals), sampled Hausdorff
 # distance to the closed-form surface, checkMesh non-orthogonality maximum and
@@ -3920,8 +3927,8 @@ _F8_REFERENCE: dict[tuple[str, int], dict[str, float]] = {
     },
 }
 # Core size h per row (boundary size h / 2): the cfMesh reference's h on each
-# row (ledger F8, ~1e5-cell rung). Two layers grow at 1.2 from a first layer
-# of 0.325 boundary sizes, the median first-layer thickness of the ledger's
+# row (~1e5-cell target). Two layers grow at 1.2 from a first layer
+# of 0.325 boundary sizes, the median first-layer thickness of the reference
 # cfMesh sphere L2 mesh (cfMesh splits its boundary cells; second 0.39).
 _F8_CASES: tuple[tuple[str, int, float], ...] = (
     ("sphere", 0, 0.05464),
@@ -3977,7 +3984,7 @@ def _hexdom_case(
         segment_occurrence_paths=(),
         region_occurrence_paths=((),),
     )
-    source = NativePlcSource(complex_, f"f8-{model}", "r1")
+    source = NativePlcSource(complex_, f"hexdom-{model}", "r1")
     wall = MeshingScope.whole(source, 2)
     solid = MeshingScope.whole(source, 3)
     boundary_size = size / 2.0
@@ -4008,7 +4015,9 @@ def _hexdom_case(
         source, specification, coordinate_contract=SpatialCoordinateContract.si()
     )
     if plan.route != "plc_octree_hex_dominant":
-        raise RuntimeError("The F8 rows run the plc_octree_hex_dominant route.")
+        raise RuntimeError(
+            "The hex-dominant rows require the plc_octree_hex_dominant route."
+        )
     return _HexDominantCase(model, layers, plan)
 
 
@@ -4084,7 +4093,7 @@ def _f8_samples(model: str, count: int, /) -> np.ndarray:
 def _hexdom_quality(
     case: _HexDominantCase, result: object, /
 ) -> tuple[int, dict[str, float]]:
-    """OpenFOAM's checkMesh measures and the ledger's distances, from the
+    """OpenFOAM's checkMesh measures and sampled surface distances, from the
     published mesh alone."""
     from scipy.spatial import cKDTree
 
@@ -4104,7 +4113,7 @@ def _hexdom_quality(
     following = np.arange(1, values.size + 1, dtype=np.int64)
     following[offsets[1:] - 1] = offsets[:-1]
     first, second = points[values], points[values[following]]
-    # OpenFOAM face centres and area vectors: triangles about the vertex mean.
+    # OpenFOAM face centers and area vectors: triangles about the vertex mean.
     average = np.zeros((faces, 3))
     np.add.at(average, rows, first)
     average /= sizes[:, None]
@@ -4112,9 +4121,9 @@ def _hexdom_quality(
     magnitude = np.linalg.norm(triangle, axis=1)
     area = np.zeros((faces, 3))
     np.add.at(area, rows, triangle)
-    centre = np.zeros((faces, 3))
-    np.add.at(centre, rows, (first + second + average[rows]) / 3.0 * magnitude[:, None])
-    centre /= np.bincount(rows, magnitude, minlength=faces)[:, None]
+    center = np.zeros((faces, 3))
+    np.add.at(center, rows, (first + second + average[rows]) / 3.0 * magnitude[:, None])
+    center /= np.bincount(rows, magnitude, minlength=faces)[:, None]
     # Orient every area vector out of its owner: the cell-face signs, and the
     # overall convention from the enclosed volume (wall faces only).
     incidence = np.repeat(np.arange(cells, dtype=np.int64), np.diff(cell_offsets))
@@ -4122,7 +4131,7 @@ def _hexdom_quality(
     sign = np.zeros((faces,))
     sign[cell_faces[owner_entry]] = cell_signs[owner_entry]
     inner = neighbor >= 0
-    if np.sum((area * sign[:, None] * centre)[~inner]) < 0.0:
+    if np.sum((area * sign[:, None] * center)[~inner]) < 0.0:
         sign = -sign
     area *= sign[:, None]
     counts = np.bincount(owner, minlength=cells) + np.bincount(
@@ -4131,17 +4140,17 @@ def _hexdom_quality(
     estimate = (
         np.stack(
             [
-                np.bincount(owner, centre[:, k], cells)
-                + np.bincount(neighbor[inner], centre[inner, k], cells)
+                np.bincount(owner, center[:, k], cells)
+                + np.bincount(neighbor[inner], center[inner, k], cells)
                 for k in range(3)
             ],
             axis=1,
         )
         / counts[:, None]
     )
-    pyramid_owner = np.sum(area * (centre - estimate[owner]), axis=1) / 3.0
+    pyramid_owner = np.sum(area * (center - estimate[owner]), axis=1) / 3.0
     pyramid_neighbor = (
-        -np.sum(area[inner] * (centre[inner] - estimate[neighbor[inner]]), axis=1) / 3.0
+        -np.sum(area[inner] * (center[inner] - estimate[neighbor[inner]]), axis=1) / 3.0
     )
     volume = np.bincount(owner, pyramid_owner, cells) + np.bincount(
         neighbor[inner], pyramid_neighbor, cells
@@ -4151,13 +4160,13 @@ def _hexdom_quality(
             [
                 np.bincount(
                     owner,
-                    pyramid_owner * (0.75 * centre[:, k] + 0.25 * estimate[owner, k]),
+                    pyramid_owner * (0.75 * center[:, k] + 0.25 * estimate[owner, k]),
                     cells,
                 )
                 + np.bincount(
                     neighbor[inner],
                     pyramid_neighbor
-                    * (0.75 * centre[inner, k] + 0.25 * estimate[neighbor[inner], k]),
+                    * (0.75 * center[inner, k] + 0.25 * estimate[neighbor[inner], k]),
                     cells,
                 )
                 for k in range(3)
@@ -4169,7 +4178,7 @@ def _hexdom_quality(
     # Bad cells: a nonpositive decomposition tetrahedron (centroid, face
     # vertex mean, edge) seen from either side.
     spoke = np.cross(first - average[rows], second - average[rows]) * sign[rows, None]
-    bad = np.zeros((cells,), dtype=bool)
+    bad = np.zeros((cells,), dtype=np.bool_)
     from_owner = np.einsum("ij,ij->i", spoke, average[rows] - centroid[owner[rows]])
     bad[owner[rows][from_owner <= 0.0]] = True
     inner_rows = inner[rows]
@@ -4188,7 +4197,7 @@ def _hexdom_quality(
     angle = np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
 
     def skewness(selected: np.ndarray, toward: np.ndarray, /) -> np.ndarray:
-        offset = centre[selected] - centroid[owner[selected]]
+        offset = center[selected] - centroid[owner[selected]]
         sv = (
             offset
             - (
@@ -4204,7 +4213,7 @@ def _hexdom_quality(
         member = position[rows] >= 0
         spread = np.abs(
             np.sum(
-                unit[position[rows][member]] * (first[member] - centre[rows][member]),
+                unit[position[rows][member]] * (first[member] - center[rows][member]),
                 axis=1,
             )
         )
@@ -4219,7 +4228,7 @@ def _hexdom_quality(
             skewness(
                 wall,
                 normal
-                * np.sum(normal * (centre[wall] - centroid[owner[wall]]), axis=1)[
+                * np.sum(normal * (center[wall] - centroid[owner[wall]]), axis=1)[
                     :, None
                 ],
             ),
@@ -4230,7 +4239,7 @@ def _hexdom_quality(
         neighbor[inner], (sizes == 4)[inner], cells
     )
     hexahedra = int(np.count_nonzero((counts == 6) & (quads == 6)))
-    # Distances (the ledger's meas.py): wall faces fanned about their vertex
+    # Sampled surface distances: wall faces fanned about their vertex
     # mean; mesh -> surface at 28 lattice points per triangle, surface ->
     # mesh at 2e5 surface points, exact: the 16 nearest triangles bound the
     # distance, then every triangle whose centroid distance minus its largest
@@ -4323,7 +4332,7 @@ def _hexdom_quality(
 
 
 def _hexdom_rows(inputs: Path, /) -> tuple[_Row, ...]:
-    # Row size: the ledger's rung (~1e5 cells).
+    # Row size: nominal target (~1e5 cells).
     rows: list[_Row] = []
     for model, layers, size in _F8_CASES:
         case = _hexdom_case(inputs, model, layers, size)
@@ -4409,7 +4418,7 @@ def main(argv: list[str] | None = None) -> int:
         "--query-inputs",
         type=Path,
         default=None,
-        help="directory of the ledger's F10 inputs (torus-1e5.npz, tet1e6.npz, "
+        help="directory of query benchmark inputs (torus-1e5.npz, tet1e6.npz, "
         "q-1eN.npy, qloc-1eN.npy); the query rows run only with it",
     )
     parser.add_argument(
@@ -4423,35 +4432,35 @@ def main(argv: list[str] | None = None) -> int:
         "--overset-inputs",
         type=Path,
         default=None,
-        help="directory of the ledger's F13 tetrahedral inputs (f13-tet1eNs.npz); "
+        help="directory of overset tetrahedral inputs (f13-tet1eNs.npz); "
         "the overset-tet rows run only with it",
     )
     parser.add_argument(
         "--layer-inputs",
         type=Path,
         default=None,
-        help="directory of the ledger's F9 surfaces "
+        help="directory of boundary-layer input surfaces "
         "(gmsh-<model>-h<h>-t0.01-n5-sign-1-surf.stl); the layer rows run only with it",
     )
     parser.add_argument(
         "--voronoi-inputs",
         type=Path,
         default=None,
-        help="directory of the ledger's F14 surfaces (<shape>.npz with xyz and tri); "
+        help="directory of conforming Voronoi input surfaces (<shape>.npz with xyz and tri); "
         "the voronoi rows run only with it",
     )
     parser.add_argument(
         "--hexdom-inputs",
         type=Path,
         default=None,
-        help="directory of the ledger's F8 surfaces (<model>-stl.npz with X and F); "
+        help="directory of hex-dominant input surfaces (<model>-stl.npz with X and F); "
         "the hexdom rows run only with it",
     )
     parser.add_argument(
         "--metric-inputs",
         type=Path,
         default=None,
-        help="directory of the ledger's F6b cube1eN/square1e5 .npz and .FIELD.mbin "
+        help="directory of metric adaptation cube1eN/square1e5 .npz and .FIELD.mbin "
         "input banks; the 2D and 3D metric rows run only with it",
     )
     parser.add_argument(

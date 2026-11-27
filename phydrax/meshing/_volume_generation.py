@@ -2453,7 +2453,10 @@ def generate_plc_volume(
         historical_identity = None
         final_identity: TetMeshIdentity | None = quality.identity
         if exact_roots is not None:
-            assert root_vertex_stencils is not None
+            if root_vertex_stencils is None:
+                raise RuntimeError(
+                    "Root-normalized candidate requires exact root vertex stencils."
+                )
             candidate, root_rows, root_exact = _root_normalized_candidate(
                 arrays, tables, exact_roots, root_vertex_stencils
             )

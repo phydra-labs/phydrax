@@ -82,6 +82,7 @@ class BoundaryLayerCornerPolicy(StrEnum):
     REJECT = "reject"
 
 
+@final
 class ProtectedFeature(StrictModule, NonTrainableState):
     scope: MeshingScope
     feature_kind: FeatureKind = eqx.field(static=True)
@@ -149,6 +150,7 @@ class ProtectedFeature(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class RegionSeed(StrictModule, NonTrainableState):
     point: Array
     region_name: str = eqx.field(static=True)
@@ -208,6 +210,7 @@ class RegionSeed(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class HoleSeed(StrictModule, NonTrainableState):
     point: Array
     scope: MeshingScope
@@ -252,6 +255,7 @@ class HoleSeed(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class RegionControl(StrictModule, NonTrainableState):
     scope: MeshingScope
     region_name: str = eqx.field(static=True)
@@ -324,6 +328,7 @@ class RegionControl(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class PatchControl(StrictModule, NonTrainableState):
     """Explicit codimension-one boundary or interface request."""
 
@@ -398,6 +403,7 @@ class PatchControl(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class LayerSchedule(StrictModule, NonTrainableState):
     """Exact layer thicknesses, ordered from the wall outward."""
 
@@ -550,6 +556,7 @@ def _layer_scope_dimensions(
             raise ValueError("Wall and cap face scopes must be disjoint.")
 
 
+@final
 class BoundaryLayerControl(StrictModule, NonTrainableState):
     """One boundary-layer request grown from ``wall_scope`` by ``schedule``.
 
@@ -760,6 +767,7 @@ class BoundaryLayerControl(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class PeriodicConstraint(StrictModule, NonTrainableState):
     source_scope: MeshingScope
     target_scope: MeshingScope
@@ -865,6 +873,7 @@ class BackgroundMetricMode(StrEnum):
     ANISOTROPIC = "anisotropic"
 
 
+@final
 class BackgroundMetricControl(StrictModule, NonTrainableState):
     """Metric sizing sampled on one explicit affine simplex background mesh.
 
@@ -995,6 +1004,7 @@ class BackgroundMetricControl(StrictModule, NonTrainableState):
         return np.asarray(self.metric.values, dtype=np.float64)[order]
 
 
+@final
 class SurfaceReconstructionControl(StrictModule, NonTrainableState):
     """Feature classification and fidelity bound for remeshing a discrete surface.
 
@@ -1043,6 +1053,7 @@ class SurfaceReconstructionControl(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TransfiniteCurveControl(StrictModule, NonTrainableState):
     """Bind an oriented source-curve interval to a fixed interval count."""
 

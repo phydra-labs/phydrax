@@ -184,7 +184,7 @@ def test_two_section_ruled_loft_exact_frustum_volume() -> None:
             )
         ),
     )
-    # Tier-1 exact ruled loft works without CertifiedApproximationPolicy!
+    # Exact ruled loft works without CertifiedApproximationPolicy.
     result = brep_loft(
         (bottom, top),
         coordinate_contract=_si(),
@@ -222,7 +222,7 @@ def test_non_ruled_loft_requires_explicit_approximation_policy() -> None:
     refused_exact = brep_loft(
         sections,
         coordinate_contract=_si(),
-        spec=BRepLoftSpec(ruled=False, closed=True, approximation=exact_only),
+        spec=BRepLoftSpec(ruled=False, closed=True, approximation_policy=exact_only),
     )
     assert refused_exact.status == "unsupported"
     assert refused_exact.evidence is not None
@@ -243,7 +243,7 @@ def test_three_section_smooth_curved_loft_with_seam_alignment_and_volume() -> No
             ruled=False,
             closed=True,
             align_seams=True,
-            approximation=_policy(),
+            approximation_policy=_policy(),
         ),
     )
     assert result.status == "certified"
@@ -271,7 +271,7 @@ def test_three_section_square_to_circle_to_square_loft_regularity() -> None:
             parameterization="chord",
             closed=True,
             align_seams=True,
-            approximation=_policy(),
+            approximation_policy=_policy(),
         ),
     )
     assert result.status == "certified"
@@ -303,7 +303,7 @@ def test_g1_end_tangent_loft_matches_declared_boundary_directions() -> None:
             end_continuity="G1",
             start_tangent=start_tan,
             end_tangent=end_tan,
-            approximation=_policy(),
+            approximation_policy=_policy(),
         ),
     )
     assert result.status == "certified"
@@ -392,7 +392,7 @@ def test_two_guide_rail_gordon_loft_interpolates_both_sections_and_guides() -> N
         spec=BRepLoftSpec(
             parameterization="uniform",
             closed=False,
-            approximation=_policy(),
+            approximation_policy=_policy(),
         ),
         guide_rails=(guide_left, guide_right),
     )
@@ -438,7 +438,9 @@ def test_sweep_rotation_minimizing_along_3d_helix_watertight_volume() -> None:
         spec=BRepSweepSpec(
             frame="rotation_minimizing",
             capped=True,
-            approximation=_policy(position_tolerance=5.0e-3, angular_tolerance=5.0e-2),
+            approximation_policy=_policy(
+                position_tolerance=5.0e-3, angular_tolerance=5.0e-2
+            ),
         ),
     )
     assert result.status == "certified"
@@ -471,7 +473,9 @@ def test_sweep_frenet_along_helix_and_inflection_refusal() -> None:
         spec=BRepSweepSpec(
             frame="frenet",
             capped=True,
-            approximation=_policy(position_tolerance=5.0e-3, angular_tolerance=5.0e-2),
+            approximation_policy=_policy(
+                position_tolerance=5.0e-3, angular_tolerance=5.0e-2
+            ),
         ),
     )
     assert res_ok.status == "certified"
@@ -487,7 +491,7 @@ def test_sweep_frenet_along_helix_and_inflection_refusal() -> None:
         spec=BRepSweepSpec(
             frame="frenet",
             capped=True,
-            approximation=_policy(),
+            approximation_policy=_policy(),
         ),
     )
     assert res_bad.status != "certified"
@@ -512,7 +516,9 @@ def test_sweep_fixed_direction_and_parallel_tangent_refusal() -> None:
             frame="fixed_direction",
             fixed_direction=jnp.asarray((0.0, 0.0, 1.0), dtype=jnp.float64),
             capped=True,
-            approximation=_policy(position_tolerance=1.0e-3, angular_tolerance=2.0e-2),
+            approximation_policy=_policy(
+                position_tolerance=1.0e-3, angular_tolerance=2.0e-2
+            ),
         ),
     )
     assert res_ok.status == "certified"
@@ -535,7 +541,7 @@ def test_sweep_fixed_direction_and_parallel_tangent_refusal() -> None:
             frame="fixed_direction",
             fixed_direction=jnp.asarray((0.0, 0.0, 1.0), dtype=jnp.float64),
             capped=True,
-            approximation=_policy(),
+            approximation_policy=_policy(),
         ),
     )
     assert res_parallel.status != "certified"
@@ -557,7 +563,7 @@ def test_sweep_guide_normal_birail_and_missing_guide_refusal() -> None:
         spec=BRepSweepSpec(
             frame="guide_normal",
             capped=True,
-            approximation=_policy(),
+            approximation_policy=_policy(),
         ),
     )
     assert res_missing.status == "unsupported"
@@ -569,7 +575,9 @@ def test_sweep_guide_normal_birail_and_missing_guide_refusal() -> None:
         spec=BRepSweepSpec(
             frame="guide_normal",
             capped=True,
-            approximation=_policy(position_tolerance=2.0e-3, angular_tolerance=5.0e-2),
+            approximation_policy=_policy(
+                position_tolerance=2.0e-3, angular_tolerance=5.0e-2
+            ),
         ),
         guide_rail=guide,
     )
@@ -600,7 +608,9 @@ def test_sweep_twisted_and_tapered_laws() -> None:
             twist_radians=0.5 * math.pi,
             end_scale=0.5,
             capped=True,
-            approximation=_policy(position_tolerance=2.0e-3, angular_tolerance=5.0e-2),
+            approximation_policy=_policy(
+                position_tolerance=2.0e-3, angular_tolerance=5.0e-2
+            ),
         ),
     )
     assert result.status == "certified"
@@ -622,7 +632,7 @@ def test_sweep_piecewise_g0_l_spine_miter_and_round_corners() -> None:
         ExactLineCurve((5.0, 0.0, 0.0), (5.0, 5.0, 0.0)),
     )
 
-    # 1. Exact Tier-1 mitered sweep (no approximation policy required!).
+    # 1. Exact mitered sweep (no approximation policy required).
     miter = brep_sweep(
         profile,
         l_spine,
@@ -653,7 +663,9 @@ def test_sweep_piecewise_g0_l_spine_miter_and_round_corners() -> None:
             frame="rotation_minimizing",
             corner_mode="round",
             capped=True,
-            approximation=_policy(position_tolerance=2.0e-3, angular_tolerance=5.0e-2),
+            approximation_policy=_policy(
+                position_tolerance=2.0e-3, angular_tolerance=5.0e-2
+            ),
         ),
     )
     assert rounded.status == "certified"
@@ -687,7 +699,9 @@ def test_regularity_refusal_tight_radius_sweep_detects_cusp() -> None:
             frame="fixed_direction",
             fixed_direction=jnp.asarray((0.0, 0.0, 1.0), dtype=jnp.float64),
             capped=True,
-            approximation=_policy(position_tolerance=5.0e-3, angular_tolerance=0.1),
+            approximation_policy=_policy(
+                position_tolerance=5.0e-3, angular_tolerance=0.1
+            ),
         ),
     )
     assert result.status != "certified"
@@ -739,7 +753,7 @@ def test_fixed_topology_jax_jvp_differentiation_through_control_points() -> None
         spec=BRepLoftSpec(
             parameterization="uniform",
             closed=True,
-            approximation=_policy(),
+            approximation_policy=_policy(),
         ),
     )
     assert result.status == "certified"
@@ -804,7 +818,7 @@ def test_g2_continuity_loft_smooth_and_certified() -> None:
             end_continuity="G2",
             start_tangent=jnp.asarray((0.0, 0.0, 1.0), dtype=jnp.float64),
             end_tangent=jnp.asarray((0.0, 0.0, 1.0), dtype=jnp.float64),
-            approximation=_policy(max_degree=5),
+            approximation_policy=_policy(max_degree=5),
         ),
     )
     assert result.status == "certified"
@@ -835,7 +849,7 @@ def test_single_guide_rail_gordon_loft_and_open_shell_sweep() -> None:
     loft = brep_loft(
         (sec0, sec1),
         coordinate_contract=_si(),
-        spec=BRepLoftSpec(closed=False, approximation=_policy()),
+        spec=BRepLoftSpec(closed=False, approximation_policy=_policy()),
         guide_rails=(guide,),
     )
     assert loft.status == "certified"
@@ -870,7 +884,9 @@ def test_single_guide_rail_gordon_loft_and_open_shell_sweep() -> None:
         spec=BRepSweepSpec(
             frame="rotation_minimizing",
             capped=False,
-            approximation=_policy(position_tolerance=2.0e-3, angular_tolerance=5.0e-2),
+            approximation_policy=_policy(
+                position_tolerance=2.0e-3, angular_tolerance=5.0e-2
+            ),
         ),
     )
     assert open_res.status == "certified"

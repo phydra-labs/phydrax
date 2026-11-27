@@ -169,8 +169,8 @@ def target_topology(
         incident[a].append(edge)
         if b != a:
             incident[b].append(edge)
-    source_points = np.asarray(geometry.vertex_points, dtype=float)
-    source_ranges = np.asarray(geometry.edge_ranges, dtype=float)
+    source_points = np.asarray(geometry.vertex_points, dtype=np.float64)
+    source_ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
     exact_points, vertex_roots, points = [], [], []
     for vertex, edges in enumerate(incident):
         if not edges:
@@ -395,7 +395,7 @@ def target_topology(
                     if root is not None:
                         rlo, rhi = root.parameter_enclosure()
                         lo, hi = min(lo, rlo), max(hi, rhi)
-                box = np.asarray(pcurves[coedge].bounding_box(lo, hi), dtype=float)
+                box = np.asarray(pcurves[coedge].bounding_box(lo, hi), dtype=np.float64)
                 if box.shape != (2, 2) or not np.all(np.isfinite(box)):
                     raise ValueError("Target pcurve has no finite chart enclosure.")
                 boxes.append(box)
@@ -408,7 +408,7 @@ def target_topology(
             )
         )
     return TargetTopology(
-        np.asarray(points, dtype=float),
+        np.asarray(points, dtype=np.float64),
         tuple(exact_points),
         tuple(vertex_roots),
         tuple(edge_roots),

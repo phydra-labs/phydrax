@@ -326,5 +326,5 @@ def certify_bridge_embedding(
             tuple(principals),
             tuple(determinants),
         )
-    except (ArithmeticError, TypeError, ValueError, AttributeError, IndexError) as error:
+    except (ArithmeticError, ValueError) as error:
         return BridgeEmbeddingRefusal(f"exact proof unavailable: {error}")

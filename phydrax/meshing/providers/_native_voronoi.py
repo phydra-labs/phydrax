@@ -7,10 +7,10 @@
 The route places conforming seeds for the requested cell size
 (``phydrax._meshcore.conforming_voronoi``): interior seeds mirrored across
 the surface by exterior ghosts, sector seeds about sharp edges, corner seeds
-and a body-centred cubic lattice. Every cell is the exact Voronoi cell of its
+and a body-centered cubic lattice. Every cell is the exact Voronoi cell of its
 seed in the diagram of all seeds, hence closed and convex; the boundary is
 formed by the bisector faces towards the ghosts. The published geometry is
-the binary64 rounding of exact circumcentres; the combinatorics are decided
+the binary64 rounding of exact circumcenters; the combinatorics are decided
 by exact predicates.
 
 Certification contract. When every boundary vertex lies exactly on its
@@ -25,6 +25,7 @@ given. The volume error and its bound are reported in either case.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import final
@@ -33,6 +34,7 @@ import equinox as eqx
 import numpy as np
 
 import phydrax._meshcore as meshcore
+from phydrax._bvh import bvh_nearest_items, bvh_overlap_pair_blocks, prepare_bvh
 from phydrax._physical import SpatialCoordinateContract
 from phydrax._strict import StrictModule
 from phydrax._trainable import NonTrainableState
@@ -47,11 +49,18 @@ from phydrax.geometry._exact_polyhedral_geometry import (
     point_in_triangle3,
     point_on_segment3,
 )
+from phydrax.geometry._interval_enclosure import (
+    Interval,
+    interval_add,
+    interval_multiply,
+    interval_subtract,
+)
 from phydrax.geometry._piecewise_linear_boundary import (
     PiecewiseLinearBoundarySource,
     PiecewiseLinearDomainBoundaryOwner,
 )
 from phydrax.geometry._planar_chain_embedding import triangulate_planar_polygon
+from phydrax.geometry._rational import fraction_down, fraction_up
 from phydrax.geometry._source_boundary_records import SourceBoundaryDistanceWitness
 from phydrax.meshing._association import GeometryAssociation, GeometrySourceEntityRole
 from phydrax.meshing._certification_schedule import MeshCertificationSchedule
@@ -62,6 +71,7 @@ from phydrax.meshing._contracts import (
 )
 from phydrax.meshing._controls import RegionControl
 from phydrax.meshing._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -77,6 +87,7 @@ from phydrax.meshing._organization import (
 from phydrax.meshing._result import MeshingComplianceReport
 from phydrax.meshing._sizing import (
     size_statistic,
+    SizeCompliancePolicy,
     SizeControlStrength,
     UniformSizeControl,
 )
@@ -90,7 +101,6 @@ from phydrax.meshing.providers._native_options import NativeMeshingOptions
 from phydrax.meshing.providers._native_polyhedral import (
     _association,
     _face_group_connected,
-    _mesh_scope,
     _source_scope_rows,
     polyhedral_support_issues,
 )
@@ -140,6 +150,167 @@ def _dot3(
     return first[0] * second[0] + first[1] * second[1] + first[2] * second[2]
 
 
+type _ExactPoint3 = tuple[Fraction, Fraction, Fraction]
+type _ExactTriangle3 = tuple[_ExactPoint3, _ExactPoint3, _ExactPoint3]
+type _IntervalPair = tuple[np.ndarray, np.ndarray]
+
+
+def _interval_pair(value: Interval, /) -> _IntervalPair:
+    return (
+        np.asarray(value[0], dtype=np.float64),
+        np.asarray(value[1], dtype=np.float64),
+    )
+
+
+def _interval_cross3(first: _IntervalPair, second: _IntervalPair, /) -> _IntervalPair:
+    left = _interval_pair(
+        interval_multiply(
+            (first[0][..., (1, 2, 0)], first[1][..., (1, 2, 0)]),
+            (second[0][..., (2, 0, 1)], second[1][..., (2, 0, 1)]),
+        )
+    )
+    right = _interval_pair(
+        interval_multiply(
+            (first[0][..., (2, 0, 1)], first[1][..., (2, 0, 1)]),
+            (second[0][..., (1, 2, 0)], second[1][..., (1, 2, 0)]),
+        )
+    )
+    return _interval_pair(interval_subtract(left, right))
+
+
+def _interval_dot3(first: _IntervalPair, second: _IntervalPair, /) -> _IntervalPair:
+    prod = _interval_pair(interval_multiply(first, second))
+    xy = _interval_pair(
+        interval_add(
+            (prod[0][..., 0], prod[1][..., 0]),
+            (prod[0][..., 1], prod[1][..., 1]),
+        )
+    )
+    return _interval_pair(interval_add(xy, (prod[0][..., 2], prod[1][..., 2])))
+
+
+def _bvh_all_pairs(
+    first_min: np.ndarray,
+    first_max: np.ndarray,
+    second_min: np.ndarray,
+    second_max: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    first_bvh = prepare_bvh(first_min, first_max, dtype=np.float64)
+    second_bvh = prepare_bvh(second_min, second_max, dtype=np.float64)
+    first_parts: list[np.ndarray] = []
+    second_parts: list[np.ndarray] = []
+    for left, right in bvh_overlap_pair_blocks(
+        first_bvh, second_bvh, include_touching=True
+    ):
+        first_parts.append(left)
+        second_parts.append(right)
+    if not first_parts:
+        empty = np.empty((0,), dtype=np.int64)
+        return empty, empty
+    return np.concatenate(first_parts), np.concatenate(second_parts)
+
+
+def _ray_direction_signs(
+    exponent: int,
+    tri_normals_i: _IntervalPair,
+    exact_normal: dict[int, _ExactPoint3],
+    compute_exact_normal: Callable[[int], _ExactPoint3],
+    tri_count: int,
+    /,
+) -> tuple[_ExactPoint3, _IntervalPair, np.ndarray] | None:
+    direction: _ExactPoint3 = (
+        Fraction(1),
+        Fraction(exponent),
+        Fraction(exponent * exponent + 1),
+    )
+    d_lo = np.asarray(
+        (1.0, fraction_down(direction[1]), fraction_down(direction[2])),
+        dtype=np.float64,
+    )
+    d_hi = np.asarray(
+        (1.0, fraction_up(direction[1]), fraction_up(direction[2])),
+        dtype=np.float64,
+    )
+    signs = np.zeros((tri_count,), dtype=np.int8)
+    if np.all(np.isfinite(d_lo)) and np.all(np.isfinite(d_hi)):
+        denom_lo, denom_hi = _interval_dot3(tri_normals_i, (d_lo[None, :], d_hi[None, :]))
+        signs[denom_lo > 0.0] = 1
+        signs[denom_hi < 0.0] = -1
+        undecided = np.flatnonzero(signs == 0)
+    else:
+        undecided = np.arange(tri_count, dtype=np.int64)
+    for tri_idx in undecided.tolist():
+        normal = exact_normal.get(tri_idx)
+        if normal is None:
+            normal = compute_exact_normal(tri_idx)
+            exact_normal[tri_idx] = normal
+        exact_denom = _dot3(normal, direction)
+        if exact_denom == 0:
+            return None
+        signs[tri_idx] = 1 if exact_denom > 0 else -1
+    return direction, (d_lo, d_hi), signs
+
+
+def _projected_ray_candidates(
+    vertices_f64: np.ndarray,
+    tri_rows: np.ndarray,
+    tri_max_x: np.ndarray,
+    act_seeds: np.ndarray,
+    d_interval: _IntervalPair,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    dy_i = (d_interval[0][1], d_interval[1][1])
+    dz_i = (d_interval[0][2], d_interval[1][2])
+    vx, vy, vz = vertices_f64[:, 0], vertices_f64[:, 1], vertices_f64[:, 2]
+    u_lo, u_hi = _interval_pair(
+        interval_subtract((vy, vy), interval_multiply(dy_i, (vx, vx)))
+    )
+    v_lo, v_hi = _interval_pair(
+        interval_subtract((vz, vz), interval_multiply(dz_i, (vx, vx)))
+    )
+    sx, sy, sz = act_seeds[:, 0], act_seeds[:, 1], act_seeds[:, 2]
+    su_lo, su_hi = _interval_pair(
+        interval_subtract((sy, sy), interval_multiply(dy_i, (sx, sx)))
+    )
+    sv_lo, sv_hi = _interval_pair(
+        interval_subtract((sz, sz), interval_multiply(dz_i, (sx, sx)))
+    )
+    tri_uv_min = np.stack(
+        (np.min(u_lo[tri_rows], axis=1), np.min(v_lo[tri_rows], axis=1)), axis=1
+    )
+    tri_uv_max = np.stack(
+        (np.max(u_hi[tri_rows], axis=1), np.max(v_hi[tri_rows], axis=1)), axis=1
+    )
+    seed_uv_min = np.stack((su_lo, sv_lo), axis=1)
+    seed_uv_max = np.stack((su_hi, sv_hi), axis=1)
+    if (
+        np.all(np.isfinite(tri_uv_min))
+        and np.all(np.isfinite(tri_uv_max))
+        and np.all(np.isfinite(seed_uv_min))
+        and np.all(np.isfinite(seed_uv_max))
+    ):
+        local_seeds, tri_ids = _bvh_all_pairs(
+            seed_uv_min, seed_uv_max, tri_uv_min, tri_uv_max
+        )
+        if not local_seeds.size:
+            return local_seeds, tri_ids
+        keep = tri_max_x[tri_ids] > sx[local_seeds]
+        return local_seeds[keep], tri_ids[keep]
+    # Extreme overflow fallback: test every triangle with max_x > seed_x.
+    seed_parts: list[np.ndarray] = []
+    tri_parts: list[np.ndarray] = []
+    for local_idx in range(act_seeds.shape[0]):
+        hits = np.flatnonzero(tri_max_x > sx[local_idx])
+        if hits.size:
+            seed_parts.append(np.full((hits.size,), local_idx, dtype=np.int64))
+            tri_parts.append(hits)
+    if not seed_parts:
+        empty = np.empty((0,), dtype=np.int64)
+        return empty, empty
+    return np.concatenate(seed_parts), np.concatenate(tri_parts)
+
+
 def _classify_plc_seed_regions(
     source: NativePlcSource,
     triangles: np.ndarray,
@@ -149,62 +320,187 @@ def _classify_plc_seed_regions(
 ) -> np.ndarray:
     """Classify 3D seed points against exact PLC source regions (-1 outside).
 
-    Uses exact rational point-in-triangle checks and finite generic-direction
-    ray winding against every declared PLC region shell. Seeds lying on any
-    PLC boundary or interface triangle are refused.
+    Uses a triangle BVH and interval-certified float64 filters before exact
+    rational point-in-triangle and generic-direction ray winding checks against
+    every declared PLC region shell. Seeds lying on any PLC boundary or
+    interface triangle are refused.
     """
     complex_ = source.complex
-    vertices = tuple(
-        (
-            Fraction.from_float(float(row[0])),
-            Fraction.from_float(float(row[1])),
-            Fraction.from_float(float(row[2])),
-        )
-        for row in np.asarray(complex_.vertices, dtype=np.float64)
-    )
+    vertices_f64 = np.asarray(complex_.vertices, dtype=np.float64)
     tri_rows = np.asarray(triangles, dtype=np.int64)
+    seeds_f64 = np.asarray(seeds, dtype=np.float64)
+    region_count = len(complex_.region_ids)
+    seed_count = seeds_f64.shape[0]
+    tri_count = tri_rows.shape[0]
+    result = np.full((seed_count,), -1, dtype=np.int64)
+    if seed_count == 0 or tri_count == 0:
+        return result
+
     regions = np.asarray(complex_.facet_regions, dtype=np.int64)[
         np.asarray(triangle_facets, dtype=np.int64)
     ]
-    exact_tris = tuple(
-        (vertices[int(a)], vertices[int(b)], vertices[int(c)])
-        for a, b, c in tri_rows.tolist()
-    )
-    normals = tuple(
-        _cross3(_sub3(tri[1], tri[0]), _sub3(tri[2], tri[0])) for tri in exact_tris
-    )
-    region_count = len(complex_.region_ids)
-    result = np.full((seeds.shape[0],), -1, dtype=np.int64)
-    max_attempts = 8 * len(exact_tris) + 1
-    for seed_row, raw_seed in enumerate(seeds):
-        query = (
-            Fraction.from_float(float(raw_seed[0])),
-            Fraction.from_float(float(raw_seed[1])),
-            Fraction.from_float(float(raw_seed[2])),
+    exact_vertices: dict[int, _ExactPoint3] = {}
+    exact_tris: dict[int, _ExactTriangle3] = {}
+    exact_normals: dict[int, _ExactPoint3] = {}
+    exact_seeds: dict[int, _ExactPoint3] = {}
+
+    def get_exact_vertex(vertex_idx: int, /) -> _ExactPoint3:
+        point = exact_vertices.get(vertex_idx)
+        if point is None:
+            row = vertices_f64[vertex_idx]
+            point = (
+                Fraction.from_float(float(row[0])),
+                Fraction.from_float(float(row[1])),
+                Fraction.from_float(float(row[2])),
+            )
+            exact_vertices[vertex_idx] = point
+        return point
+
+    def get_exact_tri(tri_idx: int, /) -> _ExactTriangle3:
+        tri = exact_tris.get(tri_idx)
+        if tri is None:
+            a, b, c = tri_rows[tri_idx].tolist()
+            tri = (get_exact_vertex(a), get_exact_vertex(b), get_exact_vertex(c))
+            exact_tris[tri_idx] = tri
+        return tri
+
+    def get_exact_normal(tri_idx: int, /) -> _ExactPoint3:
+        normal = exact_normals.get(tri_idx)
+        if normal is None:
+            tri = get_exact_tri(tri_idx)
+            normal = _cross3(_sub3(tri[1], tri[0]), _sub3(tri[2], tri[0]))
+            exact_normals[tri_idx] = normal
+        return normal
+
+    def get_exact_seed(seed_row: int, /) -> _ExactPoint3:
+        query = exact_seeds.get(seed_row)
+        if query is None:
+            row = seeds_f64[seed_row]
+            query = (
+                Fraction.from_float(float(row[0])),
+                Fraction.from_float(float(row[1])),
+                Fraction.from_float(float(row[2])),
+            )
+            exact_seeds[seed_row] = query
+        return query
+
+    tri_pts = vertices_f64[tri_rows]
+    tri_min = np.min(tri_pts, axis=1)
+    tri_max = np.max(tri_pts, axis=1)
+    # 1. Point-on-triangle boundary rejection via 3D AABB BVH + exact orient3d filter.
+    box_seeds, box_tris = _bvh_all_pairs(seeds_f64, seeds_f64, tri_min, tri_max)
+    if box_seeds.size:
+        orient = meshcore.exact_orient3d(
+            tri_pts[box_tris, 0],
+            tri_pts[box_tris, 1],
+            tri_pts[box_tris, 2],
+            seeds_f64[box_seeds],
         )
-        if any(point_in_triangle3(query, tri) for tri in exact_tris):
-            raise MeshingFailure(
-                MeshingFailureCategory.REGION_RESOLUTION_FAILED,
-                f"PLC seed {raw_seed.tolist()!r} lies on a source boundary facet.",
-                provider_code="plc_source_invalid_seed",
-                stage="volume_meshing",
-            )
-        windings: list[int] | None = None
-        for exponent in range(max_attempts):
-            direction = (
-                Fraction(1),
-                Fraction(exponent),
-                Fraction(exponent * exponent + 1),
-            )
-            counts = [0] * region_count
-            generic = True
-            for tri_idx, (tri, normal) in enumerate(
-                zip(exact_tris, normals, strict=True)
+        coplanar = np.flatnonzero(orient == 0)
+        if coplanar.size:
+            cand_seeds = box_seeds[coplanar]
+            cand_tris = box_tris[coplanar]
+            order = np.argsort(cand_seeds, kind="stable")
+            for seed_row, tri_idx in zip(
+                cand_seeds[order].tolist(), cand_tris[order].tolist(), strict=True
             ):
+                if point_in_triangle3(get_exact_seed(seed_row), get_exact_tri(tri_idx)):
+                    raise MeshingFailure(
+                        MeshingFailureCategory.REGION_RESOLUTION_FAILED,
+                        f"PLC seed {seeds_f64[seed_row].tolist()!r} lies on a source boundary facet.",
+                        provider_code="plc_source_invalid_seed",
+                        stage="volume_meshing",
+                    )
+
+    # 2. Precompute directed-interval triangle edge vectors and normals once.
+    tri_e1 = _interval_pair(
+        interval_subtract((tri_pts[:, 1], tri_pts[:, 1]), (tri_pts[:, 0], tri_pts[:, 0]))
+    )
+    tri_e2 = _interval_pair(
+        interval_subtract((tri_pts[:, 2], tri_pts[:, 2]), (tri_pts[:, 0], tri_pts[:, 0]))
+    )
+    tri_normals_i = _interval_cross3(tri_e1, tri_e2)
+    tri_max_x = tri_max[:, 0]
+
+    # Detect degenerate zero-normal triangles once: no ray direction can be generic.
+    maybe_zero_normal = np.all(
+        (tri_normals_i[0] <= 0.0) & (tri_normals_i[1] >= 0.0), axis=1
+    )
+    has_zero_normal = any(
+        get_exact_normal(tri_idx) == (Fraction(0), Fraction(0), Fraction(0))
+        for tri_idx in np.flatnonzero(maybe_zero_normal).tolist()
+    )
+
+    windings_by_seed: list[list[int] | None] = [None] * seed_count
+    pending_seeds = list(range(seed_count))
+    max_attempts = 0 if has_zero_normal else 8 * tri_count + 1
+    for exponent in range(max_attempts):
+        if not pending_seeds:
+            break
+        direction_data = _ray_direction_signs(
+            exponent, tri_normals_i, exact_normals, get_exact_normal, tri_count
+        )
+        if direction_data is None:
+            continue
+        direction, d_interval, denom_signs = direction_data
+        d_lo, d_hi = d_interval
+        act_indices = np.asarray(pending_seeds, dtype=np.int64)
+        act_seeds = seeds_f64[act_indices]
+        local_seeds, tri_ids = _projected_ray_candidates(
+            vertices_f64, tri_rows, tri_max_x, act_seeds, d_interval
+        )
+        counts = [[0] * region_count for _ in pending_seeds]
+        seed_generic = [True] * len(pending_seeds)
+        if local_seeds.size:
+            a = tri_pts[tri_ids, 0]
+            q = act_seeds[local_seeds]
+            r0 = _interval_pair(interval_subtract((q, q), (a, a)))
+            a_minus_q = (-r0[1], -r0[0])
+            e1_c = (tri_e1[0][tri_ids], tri_e1[1][tri_ids])
+            e2_c = (tri_e2[0][tri_ids], tri_e2[1][tri_ids])
+            n_c = (tri_normals_i[0][tri_ids], tri_normals_i[1][tri_ids])
+            d_b = (d_lo[None, :], d_hi[None, :])
+            denom_c = _interval_dot3(n_c, d_b)
+            t_num_c = _interval_dot3(n_c, a_minus_q)
+            u_num_c = _interval_dot3(r0, _interval_cross3(d_b, e2_c))
+            v_num_c = _interval_dot3(d_b, _interval_cross3(r0, e1_c))
+            det_c = (-denom_c[1], -denom_c[0])
+            w_num_c = _interval_pair(
+                interval_subtract(
+                    _interval_pair(interval_subtract(det_c, u_num_c)), v_num_c
+                )
+            )
+            s_pos = denom_signs[tri_ids] > 0
+            t_pos = np.where(s_pos, t_num_c[0] > 0.0, t_num_c[1] < 0.0)
+            t_nonpos = np.where(s_pos, t_num_c[1] <= 0.0, t_num_c[0] >= 0.0)
+            u_pos = np.where(s_pos, u_num_c[1] < 0.0, u_num_c[0] > 0.0)
+            u_neg = np.where(s_pos, u_num_c[0] > 0.0, u_num_c[1] < 0.0)
+            v_pos = np.where(s_pos, v_num_c[1] < 0.0, v_num_c[0] > 0.0)
+            v_neg = np.where(s_pos, v_num_c[0] > 0.0, v_num_c[1] < 0.0)
+            w_pos = np.where(s_pos, w_num_c[1] < 0.0, w_num_c[0] > 0.0)
+            w_neg = np.where(s_pos, w_num_c[0] > 0.0, w_num_c[1] < 0.0)
+            definite_miss = t_nonpos | u_neg | v_neg | w_neg
+            definite_hit = t_pos & u_pos & v_pos & w_pos
+            undecided = ~(definite_miss | definite_hit)
+            for pair_idx in np.flatnonzero(definite_hit).tolist():
+                local_seed = int(local_seeds[pair_idx])
+                tri_idx = int(tri_ids[pair_idx])
+                step = int(denom_signs[tri_idx])
+                front, back = int(regions[tri_idx, 0]), int(regions[tri_idx, 1])
+                if back >= 0:
+                    counts[local_seed][back] += step
+                if front >= 0:
+                    counts[local_seed][front] -= step
+            for pair_idx in np.flatnonzero(undecided).tolist():
+                local_seed = int(local_seeds[pair_idx])
+                if not seed_generic[local_seed]:
+                    continue
+                seed_row = pending_seeds[local_seed]
+                tri_idx = int(tri_ids[pair_idx])
+                tri = get_exact_tri(tri_idx)
+                normal = get_exact_normal(tri_idx)
+                query = get_exact_seed(seed_row)
                 denom = _dot3(normal, direction)
-                if denom == 0:
-                    generic = False
-                    break
                 parameter = _dot3(normal, _sub3(tri[0], query)) / denom
                 if parameter <= 0:
                     continue
@@ -219,21 +515,27 @@ def _classify_plc_seed_regions(
                     point_on_segment3(hit, tri[left], tri[right])
                     for left, right in ((0, 1), (1, 2), (2, 0))
                 ):
-                    generic = False
-                    break
+                    seed_generic[local_seed] = False
+                    continue
                 step = 1 if denom > 0 else -1
                 front, back = int(regions[tri_idx, 0]), int(regions[tri_idx, 1])
                 if back >= 0:
-                    counts[back] += step
+                    counts[local_seed][back] += step
                 if front >= 0:
-                    counts[front] -= step
-            if generic:
-                windings = counts
-                break
+                    counts[local_seed][front] -= step
+        next_pending: list[int] = []
+        for local_seed, seed_row in enumerate(pending_seeds):
+            if seed_generic[local_seed]:
+                windings_by_seed[seed_row] = counts[local_seed]
+            else:
+                next_pending.append(seed_row)
+        pending_seeds = next_pending
+
+    for seed_row, windings in enumerate(windings_by_seed):
         if windings is None:
             raise MeshingFailure(
                 MeshingFailureCategory.REGION_RESOLUTION_FAILED,
-                f"Unable to classify PLC seed {raw_seed.tolist()!r} unambiguously.",
+                f"Unable to classify PLC seed {seeds_f64[seed_row].tolist()!r} unambiguously.",
                 provider_code="plc_source_invalid_seed",
                 stage="volume_meshing",
             )
@@ -241,7 +543,7 @@ def _classify_plc_seed_regions(
         if len(holders) > 1:
             raise MeshingFailure(
                 MeshingFailureCategory.REGION_RESOLUTION_FAILED,
-                f"PLC seed {raw_seed.tolist()!r} lies in overlapping source regions.",
+                f"PLC seed {seeds_f64[seed_row].tolist()!r} lies in overlapping source regions.",
                 provider_code="plc_source_inconsistent_regions",
                 stage="volume_meshing",
             )
@@ -649,24 +951,48 @@ def _vertex_ancestry(
         )
         # Classify exact PLC corner images and requested protected corner witnesses.
         boundary_points = points[on_face]
-        exact_corner_rows = set(range(plc_points.shape[0]))
-        for plc_vertex in sorted(exact_corner_rows):
-            distances = np.linalg.norm(boundary_points - plc_points[plc_vertex], axis=1)
-            exact_hits = np.flatnonzero(distances == 0.0)
-            if exact_hits.size:
-                for hit in exact_hits.tolist():
+        boundary_by_point: dict[tuple[float, float, float], list[int]] = {}
+        for local_idx, point in enumerate(boundary_points.tolist()):
+            boundary_by_point.setdefault((point[0], point[1], point[2]), []).append(
+                local_idx
+            )
+        unmatched_protected: list[int] = []
+        for plc_vertex, plc_point in enumerate(plc_points.tolist()):
+            exact_hits = boundary_by_point.get((plc_point[0], plc_point[1], plc_point[2]))
+            if exact_hits:
+                for hit in exact_hits:
                     vertex_idx = int(on_face[hit])
                     codes[vertex_idx] = _VERTEX
                     rows[vertex_idx] = plc_vertex
                     residuals[vertex_idx] = 0.0
                     sides[vertex_idx] = (-2, -2)
             elif protected_corners is not None and plc_vertex in protected_corners:
-                best = int(np.argmin(distances))
+                unmatched_protected.append(plc_vertex)
+        if unmatched_protected:
+            boundary_bvh = prepare_bvh(boundary_points, boundary_points, dtype=np.float64)
+            query_points = plc_points[np.asarray(unmatched_protected, dtype=np.int64)]
+            nearest_rows = np.asarray(
+                bvh_nearest_items(boundary_bvh, query_points, k=1).items[:, 0],
+                dtype=np.int64,
+            )
+            for plc_vertex, best in zip(
+                unmatched_protected, nearest_rows.tolist(), strict=True
+            ):
+                if best < 0:
+                    distances = np.linalg.norm(
+                        boundary_points - plc_points[plc_vertex], axis=1
+                    )
+                    best = int(np.argmin(distances))
+                    best_distance = float(distances[best])
+                else:
+                    best_distance = float(
+                        np.linalg.norm(boundary_points[best] - plc_points[plc_vertex])
+                    )
                 vertex_idx = int(on_face[best])
                 if codes[vertex_idx] != _VERTEX:
                     codes[vertex_idx] = _VERTEX
                     rows[vertex_idx] = plc_vertex
-                    residuals[vertex_idx] = float(distances[best])
+                    residuals[vertex_idx] = best_distance
                     sides[vertex_idx] = (-2, -2)
     return _Ancestry(codes, rows, sides, residuals)
 
@@ -1054,6 +1380,110 @@ def _require_protected_voronoi_witnesses(
     return tuple(requested), tuple(achieved)
 
 
+def _plc_patches(
+    source: NativePlcSource,
+    specification: VolumeMeshingSpec,
+    mesh: CellMesh,
+    connectivity: PolyhedralConnectivity,
+    face_ids: np.ndarray,
+    facets: np.ndarray,
+    zone_ids: dict[str, str],
+    /,
+    *,
+    provider_code: str,
+    empty_patch_faces: str,
+    control_adjacent_zone_ids: tuple[str, ...] | None = None,
+) -> list[MeshPatch]:
+    """Build PLC facet patches and requested patch-control groups in O(N log N)."""
+    complex_ = source.complex
+    facet_regions = np.asarray(complex_.facet_regions, dtype=np.int64)
+    patches: list[MeshPatch] = []
+    valid_rows = np.flatnonzero(facets >= 0)
+    if valid_rows.size:
+        valid_facets = facets[valid_rows]
+        order = np.argsort(valid_facets, kind="stable")
+        sorted_rows = valid_rows[order]
+        sorted_facets = valid_facets[order]
+        unique_facets, split_starts = np.unique(sorted_facets, return_index=True)
+        for facet, rows in zip(
+            unique_facets.tolist(), np.split(sorted_rows, split_starts[1:]), strict=True
+        ):
+            patches.append(
+                MeshPatch(
+                    f"facet:{complex_.facet_ids[facet]}",
+                    _mesh_scope(mesh, 2, face_ids[rows]),
+                    connected=_face_group_connected(connectivity, rows),
+                    adjacent_zone_ids=tuple(
+                        zone_ids[complex_.region_ids[region]]
+                        for region in facet_regions[facet].tolist()
+                        if region >= 0
+                    ),
+                )
+            )
+    for control in specification.patch_controls:
+        requested = np.asarray(control.scope.entity_ids, dtype=np.int64)
+        rows = face_ids[np.isin(facets, _source_scope_rows(source, control.scope, 2))]
+        if control.required and not rows.size:
+            raise MeshingFailure(
+                MeshingFailureCategory.COMPLIANCE_FAILED,
+                f"Required patch {control.name!r} has no {empty_patch_faces}.",
+                provider_code=provider_code,
+                stage="organization",
+                entity_ids=tuple(map(int, requested)),
+            )
+        if rows.size:
+            adjacent = (
+                tuple(zone_ids[name] for name in control.adjacent_region_names)
+                if control_adjacent_zone_ids is None
+                else control_adjacent_zone_ids
+            )
+            patches.append(
+                MeshPatch(
+                    control.name,
+                    _mesh_scope(mesh, 2, rows),
+                    adjacent_zone_ids=adjacent,
+                )
+            )
+    return patches
+
+
+def _append_uniform_size_compliance(
+    control: UniformSizeControl,
+    values: np.ndarray,
+    policy: SizeCompliancePolicy,
+    requested: list[tuple[str, float]],
+    achieved: list[tuple[str, float]],
+    issues: list[str],
+    /,
+) -> None:
+    """Append uniform size-control target statistics and min/max compliance rows."""
+    hard = control.strength is SizeControlStrength.HARD
+    requested.append((f"size:{control.control_id}:target", control.target_size))
+    target_tolerance = policy.absolute_tolerance + policy.relative_tolerance * abs(
+        control.target_size
+    )
+    for statistic in policy.target_statistics:
+        value = size_statistic(values, statistic)
+        achieved.append((f"size:{control.control_id}:{statistic}_cell_size", value))
+        if hard and abs(value - control.target_size) > target_tolerance:
+            issues.append(f"size:{control.control_id}:{statistic}")
+    for name, bound, value, below in (
+        ("minimum", control.minimum_size, float(np.min(values)), True),
+        ("maximum", control.maximum_size, float(np.max(values)), False),
+    ):
+        if bound is None:
+            continue
+        requested.append((f"size:{control.control_id}:{name}", bound))
+        achieved.append((f"size:{control.control_id}:{name}_cell_size", value))
+        bound_tolerance = policy.absolute_tolerance + policy.relative_tolerance * abs(
+            bound
+        )
+        if hard and (
+            value < bound - bound_tolerance if below else value > bound + bound_tolerance
+        ):
+            issues.append(f"{name}_size:{control.control_id}")
+
+
 def _organization(
     source: NativePlcSource,
     specification: VolumeMeshingSpec,
@@ -1121,48 +1551,22 @@ def _organization(
         )
     zone_ids = {zone.name: zone.zone_id for zone in zones}
     facets = published.face_facets
-    facet_regions = np.asarray(complex_.facet_regions, dtype=np.int64)
-    patches: list[MeshPatch] = []
-    for facet in np.unique(facets[facets >= 0]).tolist():
-        rows = np.flatnonzero(facets == facet)
-        patches.append(
-            MeshPatch(
-                f"facet:{complex_.facet_ids[facet]}",
-                _mesh_scope(mesh, 2, face_ids[rows]),
-                connected=_face_group_connected(connectivity, rows),
-                adjacent_zone_ids=tuple(
-                    zone_ids[complex_.region_ids[region]]
-                    for region in facet_regions[facet].tolist()
-                    if region >= 0
-                ),
-            )
-        )
+    patches = _plc_patches(
+        source,
+        specification,
+        mesh,
+        connectivity,
+        face_ids,
+        facets,
+        zone_ids,
+        provider_code="native_voronoi_organization",
+        empty_patch_faces="conforming Voronoi faces",
+    )
     labels: list[MeshLabel] = []
     neighbor = np.asarray(connectivity.face_neighbor, dtype=np.int64)
     interface = np.flatnonzero((facets >= 0) & (neighbor >= 0))
     if interface.size:
         labels.append(MeshLabel("interface", _mesh_scope(mesh, 2, face_ids[interface])))
-    for control in specification.patch_controls:
-        requested = np.asarray(control.scope.entity_ids, dtype=np.int64)
-        rows = face_ids[np.isin(facets, _source_scope_rows(source, control.scope, 2))]
-        if control.required and not rows.size:
-            raise MeshingFailure(
-                MeshingFailureCategory.COMPLIANCE_FAILED,
-                f"Required patch {control.name!r} has no conforming Voronoi faces.",
-                provider_code="native_voronoi_organization",
-                stage="organization",
-                entity_ids=tuple(map(int, requested)),
-            )
-        if rows.size:
-            patches.append(
-                MeshPatch(
-                    control.name,
-                    _mesh_scope(mesh, 2, rows),
-                    adjacent_zone_ids=tuple(
-                        zone_ids[name] for name in control.adjacent_region_names
-                    ),
-                )
-            )
     # Meshing scopes store sorted entity IDs; attribute values follow that order.
     sorted_rows = np.argsort(cell_ids, kind="stable")
     all_cells = _mesh_scope(mesh, 3, cell_ids)
@@ -1226,30 +1630,9 @@ def _compliance(
         if not rows.size:
             issues.append(f"empty_size_scope:{control.control_id}")
             continue
-        values = sizes[rows]
-        hard = control.strength is SizeControlStrength.HARD
-        requested.append((f"size:{control.control_id}:target", control.target_size))
-        for statistic in policy.target_statistics:
-            value = size_statistic(values, statistic)
-            achieved.append((f"size:{control.control_id}:{statistic}_cell_size", value))
-            tolerance = policy.absolute_tolerance + policy.relative_tolerance * abs(
-                control.target_size
-            )
-            if hard and abs(value - control.target_size) > tolerance:
-                issues.append(f"size:{control.control_id}:{statistic}")
-        for name, bound, value, below in (
-            ("minimum", control.minimum_size, float(np.min(values)), True),
-            ("maximum", control.maximum_size, float(np.max(values)), False),
-        ):
-            if bound is None:
-                continue
-            requested.append((f"size:{control.control_id}:{name}", bound))
-            achieved.append((f"size:{control.control_id}:{name}_cell_size", value))
-            tolerance = policy.absolute_tolerance + policy.relative_tolerance * abs(bound)
-            if hard and (
-                value < bound - tolerance if below else value > bound + tolerance
-            ):
-                issues.append(f"{name}_size:{control.control_id}")
+        _append_uniform_size_compliance(
+            control, sizes[rows], policy, requested, achieved, issues
+        )
     stats = np.asarray(published.cells.stats, dtype=np.float64)
     achieved.append(("voronoi:volume_error", float(stats[18])))
     achieved.append(("voronoi:volume_error_bound", float(stats[25])))

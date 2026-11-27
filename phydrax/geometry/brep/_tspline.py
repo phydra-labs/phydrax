@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 from math import inf, isfinite, nextafter
 from numbers import Integral, Real
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -123,6 +124,7 @@ def _numeric_bank_id(control_points: object, weights: object, /) -> str:
     )
 
 
+@final
 class TSplineSurfacePatch(AbstractSurfacePatch):
     """One source-parametric ASTS surface backed by the shared spline substrate."""
 

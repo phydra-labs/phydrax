@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from math import atan2, isfinite, pi
 from numbers import Integral, Real
-from typing import Any, overload, TYPE_CHECKING
+from typing import Any, final, overload, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -25,7 +25,7 @@ from ...discretization._exact_algebraic_geometry import (
     rational_coefficient,
 )
 from ...linalg._hermitian_spectral import fraction_sqrt_interval
-from ...typing import ConvertibleToArray
+from ...typing import checked, ConvertibleToArray
 from .._atlas import TrimDomain
 from .._rational import binary64_dot, binary64_norm, fraction_down, fraction_up
 from ._assembly import BRepAffinePlacement, BRepAssemblyGraph
@@ -57,6 +57,7 @@ from ._patches import (
     SurfaceIsoparametricCurve,
     SurfaceMappedCurve,
 )
+from ._planar_ops import point_in_polygon_exact, signed_area2_exact
 from ._profile_certificate import (
     arc_pieces,
     bspline_pieces,
@@ -77,6 +78,7 @@ _NATIVE_CONSTRUCTION_POLICY_ID = canonical_fingerprint(
 )
 
 
+@final
 class BRepTessellationPolicy(StrictModule):
     """Request physical chord and oriented-normal deviation bounds for triangles.
 
@@ -728,15 +730,8 @@ def _segments_intersect(
 
 
 def _polygon_area(loop: ProfileLoop, /) -> Fraction:
-    return sum(
-        (
-            _fraction(loop.vertices[index][0])
-            * _fraction(loop.vertices[(index + 1) % len(loop.vertices)][1])
-            - _fraction(loop.vertices[(index + 1) % len(loop.vertices)][0])
-            * _fraction(loop.vertices[index][1])
-            for index in range(len(loop.vertices))
-        ),
-        Fraction(0),
+    return signed_area2_exact(
+        tuple((_fraction(point[0]), _fraction(point[1])) for point in loop.vertices)
     )
 
 
@@ -1172,17 +1167,10 @@ def _validate_polygon_loops(loops: tuple[ProfileLoop, ...], /) -> None:
 def _inside_polygon(
     point: tuple[float, float], loop: tuple[tuple[float, float], ...], /
 ) -> bool:
-    px, py = _fraction(point[0]), _fraction(point[1])
-    inside = False
-    for index, start in enumerate(loop):
-        end = loop[(index + 1) % len(loop)]
-        x0, y0 = _fraction(start[0]), _fraction(start[1])
-        x1, y1 = _fraction(end[0]), _fraction(end[1])
-        if (y0 > py) != (y1 > py):
-            crossing_x = x0 + (py - y0) * (x1 - x0) / (y1 - y0)
-            if px < crossing_x:
-                inside = not inside
-    return inside
+    return point_in_polygon_exact(
+        (_fraction(point[0]), _fraction(point[1])),
+        tuple((_fraction(vertex[0]), _fraction(vertex[1])) for vertex in loop),
+    )
 
 
 def _arc_range(
@@ -2322,6 +2310,7 @@ def _check_solid_edge_balance(geometry: BRepGeometry, orientation: np.ndarray, /
                 )
 
 
+@checked
 def assemble_brep_model(
     geometry: BRepGeometry,
     patches: tuple[AbstractSurfacePatch, ...],
@@ -2342,14 +2331,8 @@ def assemble_brep_model(
     trim_domains: tuple[TrimDomain | None, ...] | None = None,
 ) -> BRepModel:
     """Publish native source carriers and realize triangles only when requested."""
-    if not isinstance(geometry, BRepGeometry):
-        raise TypeError("geometry must be a BRepGeometry.")
-    if not isinstance(coordinate_contract, SpatialCoordinateContract):
-        raise TypeError("coordinate_contract must be a SpatialCoordinateContract.")
     if not isinstance(source_id, str) or not source_id:
         raise ValueError("source_id must be nonempty.")
-    if tessellation is not None and not isinstance(tessellation, BRepTessellationPolicy):
-        raise TypeError("tessellation must be a BRepTessellationPolicy or None.")
     bounds = np.asarray(parameter_bounds, dtype=np.float64)
     signs = np.asarray(orientation, dtype=np.float64)
     if signs.shape != (len(patches),):
@@ -2420,6 +2403,7 @@ def assemble_brep_model(
     )
 
 
+@checked
 def brep_trim_domain(
     geometry: BRepGeometry,
     face: int,
@@ -2430,15 +2414,11 @@ def brep_trim_domain(
     parameter_bounds: ConvertibleToArray | None = None,
 ) -> TrimDomain:
     """Return an exact polygonal chart trim where every source coedge is linear."""
-    if not isinstance(geometry, BRepGeometry):
-        raise TypeError("geometry must be a BRepGeometry.")
     if isinstance(face, bool) or not isinstance(face, Integral):
         raise TypeError("face must be an integer.")
     face_ = int(face)
     if not 0 <= face_ < len(geometry.face_loops):
         raise ValueError("face references an absent B-Rep face.")
-    if not isinstance(patch, AbstractSurfacePatch):
-        raise TypeError("patch must be an AbstractSurfacePatch.")
     tolerance_ = positive_finite_float(tolerance, "tolerance")
     del tolerance_
     bounds = (
@@ -2567,6 +2547,7 @@ def _profile_bounds(profile: PlanarProfile, /) -> np.ndarray:
     return np.stack((lower, upper))
 
 
+@checked
 def brep_planar_face(
     profile: PlanarProfile,
     /,
@@ -2575,8 +2556,6 @@ def brep_planar_face(
     tessellation: BRepTessellationPolicy | None = None,
     source_id: str = "native-planar-face",
 ) -> BRepModel:
-    if not isinstance(profile, PlanarProfile):
-        raise TypeError("profile must be a PlanarProfile.")
     builder = _Builder()
     loop_edges = tuple(
         _loop_edges(builder, loop, profile.plane) for loop in profile.loops
@@ -2599,73 +2578,87 @@ def brep_planar_face(
     )
 
 
-def brep_extrusion(
-    profile: PlanarProfile,
-    vector: ConvertibleToArray,
+def _extrusion_generator_pcurve(
+    root: ConicParameterRoot | None, angle: float, /
+) -> AbstractCurve:
+    return (
+        ConicRootLinePCurve(root, 0, 1, angle_realization=angle)
+        if root is not None
+        else LineCurve((angle, 0.0), (0.0, 1.0))
+    )
+
+
+def _extrusion_endpoint_root(
+    root: ConicParameterRoot | None,
+    carrier: AbstractCurve,
+    exact_parameter: Fraction | None,
+    point: tuple[ExactScalar, ...] | None,
+    vertex_root: BRepVertexRoot | None,
     /,
-    *,
-    coordinate_contract: SpatialCoordinateContract,
-    tessellation: BRepTessellationPolicy | None = None,
-    source_id: str = "native-extrusion",
-) -> BRepModel:
-    """Construct an oriented solid by translating a line/conic planar profile."""
-    vector_ = _point3(vector, "vector")
-    normal_component = float(binary64_dot(vector_, profile.plane.normal))
-    if normal_component == 0.0:
-        raise ValueError("An extrusion vector must leave the source profile plane.")
-    from .._rational import rational_vector
+) -> ConicParameterEndpoint | None:
+    if root is None or point is None or vertex_root is None:
+        return None
+    if len(point) != 3:
+        raise ValueError("A spatial conic endpoint must have three exact coordinates.")
+    return ConicParameterEndpoint(
+        root, carrier, exact_parameter, (point[0], point[1], point[2])
+    )
+
+
+def _extrusion_vertex_binding(
+    candidates: list[ConicParameterRoot | None],
+    point_exact: tuple[ExactScalar, ExactScalar, ExactScalar],
+    /,
+) -> tuple[tuple[Fraction, Fraction, Fraction] | None, BRepVertexRoot | None]:
+    first, second, third = point_exact
+    exact_fraction = (
+        (first, second, third)
+        if isinstance(first, Fraction)
+        and isinstance(second, Fraction)
+        and isinstance(third, Fraction)
+        else None
+    )
+    if not candidates or any(root is None for root in candidates):
+        return exact_fraction, None
+    roots = tuple(root for root in candidates if root is not None)
+    if any(root.exact_point() != point_exact for root in roots):
+        return exact_fraction, None
+    return exact_fraction, BRepVertexRoot(BRepConicVertex(roots[0]))
+
+
+def _prepare_extrusion_edge_specs(
+    profile: PlanarProfile,
+    vector_: np.ndarray,
+    vector_exact: tuple[Fraction, ...],
+    base_points: tuple[tuple[tuple[float, ...], ...], ...],
+    base_points_exact: tuple[tuple[tuple[Fraction, Fraction, Fraction], ...], ...],
+    top_points_exact: tuple[tuple[tuple[Fraction, Fraction, Fraction], ...], ...],
+    base_patch: PlanePatch,
+    top_patch: PlanePatch,
+    profile_bounds: np.ndarray,
+    /,
+) -> tuple[
+    list[list[_ExtrusionEdgeSpec]],
+    list[list[list[ConicParameterRoot | None]]],
+    list[list[list[ConicParameterRoot | None]]],
+]:
     from ._correspondence import exact_source_lift
     from ._intersection_curve import exact_curve_parameter_point, SurfaceRegion
 
-    builder = _Builder()
-    loops = profile.loops
-    base_patch = PlanePatch(
-        profile.plane.origin, profile.plane.x_axis, profile.plane.y_axis
-    )
-    top_origin = np.asarray(profile.plane.origin) + vector_
-    top_patch = PlanePatch(top_origin, profile.plane.x_axis, profile.plane.y_axis)
-    profile_bounds = _profile_bounds(profile)
     base_region = SurfaceRegion(base_patch, profile_bounds)
     top_region = SurfaceRegion(top_patch, profile_bounds)
-    vector_exact = rational_vector(vector_)
-
     edge_specs: list[list[_ExtrusionEdgeSpec]] = []
     base_candidates: list[list[list[ConicParameterRoot | None]]] = []
     top_candidates: list[list[list[ConicParameterRoot | None]]] = []
-    base_points_exact = tuple(
-        tuple(_profile_vertex_exact(profile.plane, point) for point in loop.vertices)
-        for loop in loops
-    )
-    top_points_exact = tuple(
-        tuple(
-            (
-                point[0] + vector_exact[0],
-                point[1] + vector_exact[1],
-                point[2] + vector_exact[2],
-            )
-            for point in points
-        )
-        for points in base_points_exact
-    )
-    base_points = tuple(
-        tuple(tuple(float(value) for value in point) for point in points)
-        for points in base_points_exact
-    )
-    top_points = tuple(
-        tuple(tuple(float(value) for value in point) for point in points)
-        for points in top_points_exact
-    )
 
-    def generator_pcurve(
-        root: ConicParameterRoot | None, angle: float, /
-    ) -> AbstractCurve:
-        return (
-            ConicRootLinePCurve(root, 0, 1, angle_realization=angle)
-            if root is not None
-            else LineCurve((angle, 0.0), (0.0, 1.0))
-        )
+    def endpoint_matches(
+        root: ConicParameterRoot | None,
+        point: tuple[ExactScalar, ExactScalar, ExactScalar],
+        /,
+    ) -> bool:
+        return root is not None and root.exact_point() == point
 
-    for loop_index, loop in enumerate(loops):
+    for loop_index, loop in enumerate(profile.loops):
         specs: list[_ExtrusionEdgeSpec] = []
         base_loop_candidates: list[list[ConicParameterRoot | None]] = [
             [] for _ in loop.vertices
@@ -2710,8 +2703,8 @@ def brep_extrusion(
                 else (None, None)
             )
             patch = _extrusion_patch(curve3d, vector_)
-            start_pcurve = generator_pcurve(base_roots[0], first)
-            end_pcurve = generator_pcurve(base_roots[1], last)
+            start_pcurve = _extrusion_generator_pcurve(base_roots[0], first)
+            end_pcurve = _extrusion_generator_pcurve(base_roots[1], last)
             base_chart = LineCurve((0.0, 0.0), (1.0, 0.0))
             top_chart = LineCurve((0.0, 1.0), (1.0, 0.0))
             chart_first, chart_last = first, last
@@ -2723,14 +2716,6 @@ def brep_extrusion(
                 ((chart_first, 0.0), (chart_last, 1.0)), dtype=np.float64
             )
             wall_region = SurfaceRegion(patch, wall_box)
-
-            def endpoint_matches(
-                root: ConicParameterRoot | None,
-                point: tuple[ExactScalar, ExactScalar, ExactScalar],
-                /,
-            ) -> bool:
-                return root is not None and root.exact_point() == point
-
             exact_roots = all(root is not None for root in (*base_roots, *top_roots))
             if exact_roots:
                 base_exact = tuple(
@@ -2819,6 +2804,7 @@ def brep_extrusion(
         edge_specs.append(specs)
         base_candidates.append(base_loop_candidates)
         top_candidates.append(top_loop_candidates)
+
     # A conic endpoint can authorize an adjacent affine carrier only when
     # both the carrier point and every surface lift are exact.  Resolve these
     # witnesses before binding vertices, so a failed incident carrier still
@@ -2848,11 +2834,9 @@ def brep_extrusion(
                 )
             ):
                 continue
-            for endpoint, (vertex_index, parameter, pcurve) in enumerate(
-                (
-                    (edge_index, spec.first, spec.start_pcurve),
-                    (next_index, spec.last, spec.end_pcurve),
-                )
+            for vertex_index, parameter, pcurve in (
+                (edge_index, spec.first, spec.start_pcurve),
+                (next_index, spec.last, spec.end_pcurve),
             ):
                 base_point = base_points_exact[loop_index][vertex_index]
                 top_point = top_points_exact[loop_index][vertex_index]
@@ -2910,74 +2894,41 @@ def brep_extrusion(
                     admitted(top_candidates[loop_index][next_index]),
                 ),
             )
+    return edge_specs, base_candidates, top_candidates
 
-    def vertex_binding(
-        candidates: list[ConicParameterRoot | None],
-        point_exact: tuple[ExactScalar, ExactScalar, ExactScalar],
-        /,
-    ) -> tuple[tuple[Fraction, Fraction, Fraction] | None, BRepVertexRoot | None]:
-        first, second, third = point_exact
-        exact_fraction = (
-            (first, second, third)
-            if isinstance(first, Fraction)
-            and isinstance(second, Fraction)
-            and isinstance(third, Fraction)
-            else None
-        )
-        if not candidates or any(root is None for root in candidates):
-            return exact_fraction, None
-        roots = tuple(root for root in candidates if root is not None)
-        if any(root.exact_point() != point_exact for root in roots):
-            return exact_fraction, None
-        return exact_fraction, BRepVertexRoot(BRepConicVertex(roots[0]))
 
-    base_bindings = tuple(
-        tuple(
-            vertex_binding(candidates, point)
-            for candidates, point in zip(root_rows, points, strict=True)
-        )
-        for root_rows, points in zip(base_candidates, base_points_exact, strict=True)
-    )
-    top_bindings = tuple(
-        tuple(
-            vertex_binding(candidates, point)
-            for candidates, point in zip(root_rows, points, strict=True)
-        )
-        for root_rows, points in zip(top_candidates, top_points_exact, strict=True)
-    )
-    base_vertices = tuple(
-        tuple(
-            builder.vertex(point, exact_point=binding[0], root=binding[1])
-            for point, binding in zip(points, bindings, strict=True)
-        )
-        for points, bindings in zip(base_points, base_bindings, strict=True)
-    )
-    top_vertices = tuple(
-        tuple(
-            builder.vertex(point, exact_point=binding[0], root=binding[1])
-            for point, binding in zip(points, bindings, strict=True)
-        )
-        for points, bindings in zip(top_points, top_bindings, strict=True)
-    )
-
-    def endpoint_root(
-        root: ConicParameterRoot | None,
-        carrier: AbstractCurve,
-        exact_parameter: Fraction | None,
-        point: tuple[ExactScalar, ...] | None,
-        vertex_root: BRepVertexRoot | None,
-        /,
-    ) -> ConicParameterEndpoint | None:
-        if root is None or point is None or vertex_root is None:
-            return None
-        if len(point) != 3:
-            raise ValueError(
-                "A spatial conic endpoint must have three exact coordinates."
-            )
-        return ConicParameterEndpoint(
-            root, carrier, exact_parameter, (point[0], point[1], point[2])
-        )
-
+def _build_extrusion_edges_and_caps(
+    builder: _Builder,
+    loops: tuple[ProfileLoop, ...],
+    edge_specs: list[list[_ExtrusionEdgeSpec]],
+    base_points: tuple[tuple[tuple[float, ...], ...], ...],
+    base_points_exact: tuple[tuple[tuple[Fraction, Fraction, Fraction], ...], ...],
+    base_bindings: tuple[
+        tuple[
+            tuple[tuple[Fraction, Fraction, Fraction] | None, BRepVertexRoot | None], ...
+        ],
+        ...,
+    ],
+    top_bindings: tuple[
+        tuple[
+            tuple[tuple[Fraction, Fraction, Fraction] | None, BRepVertexRoot | None], ...
+        ],
+        ...,
+    ],
+    base_vertices: tuple[tuple[int, ...], ...],
+    top_vertices: tuple[tuple[int, ...], ...],
+    vector_: np.ndarray,
+    vector_exact: tuple[Fraction, ...],
+    base_patch: PlanePatch,
+    top_patch: PlanePatch,
+    profile_bounds: np.ndarray,
+    normal_sign: int,
+    /,
+) -> tuple[
+    list[list[tuple[int, _ExtrusionEdgeSpec]]],
+    list[list[tuple[int, _ExtrusionEdgeSpec]]],
+    list[tuple[int, ...]],
+]:
     base_edges: list[list[tuple[int, _ExtrusionEdgeSpec]]] = []
     top_edges: list[list[tuple[int, _ExtrusionEdgeSpec]]] = []
     vertical_edges: list[tuple[int, ...]] = []
@@ -2985,7 +2936,6 @@ def brep_extrusion(
         base_loop: list[tuple[int, _ExtrusionEdgeSpec]] = []
         top_loop: list[tuple[int, _ExtrusionEdgeSpec]] = []
         for edge_index, spec in enumerate(specs):
-            curve2d = spec.curve2d
             first, last = spec.first, spec.last
             curve3d, top_curve3d = spec.base_curve, spec.top_curve
             base_roots, top_roots = spec.base_roots, spec.top_roots
@@ -3005,7 +2955,7 @@ def brep_extrusion(
                 base_vertices[loop_index][edge_index],
                 base_vertices[loop_index][next_index],
                 endpoint_roots=(
-                    endpoint_root(
+                    _extrusion_endpoint_root(
                         base_roots[0],
                         curve3d,
                         Fraction.from_float(first)
@@ -3014,7 +2964,7 @@ def brep_extrusion(
                         base_start_exact,
                         base_bindings[loop_index][edge_index][1],
                     ),
-                    endpoint_root(
+                    _extrusion_endpoint_root(
                         base_roots[1],
                         curve3d,
                         Fraction.from_float(last)
@@ -3032,7 +2982,7 @@ def brep_extrusion(
                 top_vertices[loop_index][edge_index],
                 top_vertices[loop_index][next_index],
                 endpoint_roots=(
-                    endpoint_root(
+                    _extrusion_endpoint_root(
                         top_roots[0],
                         top_curve3d,
                         Fraction.from_float(first)
@@ -3041,7 +2991,7 @@ def brep_extrusion(
                         top_start_exact,
                         top_bindings[loop_index][edge_index][1],
                     ),
-                    endpoint_root(
+                    _extrusion_endpoint_root(
                         top_roots[1],
                         top_curve3d,
                         Fraction.from_float(last)
@@ -3057,7 +3007,7 @@ def brep_extrusion(
         base_edges.append(base_loop)
         top_edges.append(top_loop)
 
-        vertical_loop = []
+        vertical_loop: list[int] = []
         for vertex_index, point in enumerate(base_points[loop_index]):
             top_vertex = top_vertices[loop_index][vertex_index]
             base_vertex = base_vertices[loop_index][vertex_index]
@@ -3094,10 +3044,10 @@ def brep_extrusion(
                     base_vertex,
                     top_vertex,
                     endpoint_roots=(
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             root, line, Fraction(0), base_binding[0], base_binding[1]
                         ),
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             top_root,
                             line,
                             Fraction(1),
@@ -3109,15 +3059,13 @@ def brep_extrusion(
             )
         vertical_edges.append(tuple(vertical_loop))
 
-    normal_sign = 1 if normal_component > 0.0 else -1
-    bounds = profile_bounds
-    base_loops = []
-    top_loops = []
+    base_loops: list[list[int]] = []
+    top_loops: list[list[int]] = []
     for loop_index, (base_loop, top_loop) in enumerate(
         zip(base_edges, top_edges, strict=True)
     ):
-        base_coedges = []
-        top_coedges = []
+        base_coedges: list[int] = []
+        top_coedges: list[int] = []
         for edge_index, ((base_edge, base_spec), (top_edge, top_spec)) in enumerate(
             zip(base_loop, top_loop, strict=True)
         ):
@@ -3131,7 +3079,7 @@ def brep_extrusion(
                     1,
                     curve2d,
                     endpoint_roots=(
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             base_roots[0],
                             curve2d,
                             Fraction.from_float(base_spec.first)
@@ -3142,7 +3090,7 @@ def brep_extrusion(
                             else None,
                             base_bindings[loop_index][edge_index][1],
                         ),
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             base_roots[1],
                             curve2d,
                             Fraction.from_float(base_spec.last)
@@ -3162,7 +3110,7 @@ def brep_extrusion(
                     1,
                     curve2d,
                     endpoint_roots=(
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             top_roots[0],
                             curve2d,
                             Fraction.from_float(top_spec.first)
@@ -3173,7 +3121,7 @@ def brep_extrusion(
                             else None,
                             top_bindings[loop_index][edge_index][1],
                         ),
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             top_roots[1],
                             curve2d,
                             Fraction.from_float(top_spec.last)
@@ -3190,8 +3138,32 @@ def brep_extrusion(
         base_loops.append(base_coedges)
         top_loops.append(top_coedges)
 
-    builder.face(base_patch, bounds, -normal_sign, "cap:bottom", base_loops)
-    builder.face(top_patch, bounds, normal_sign, "cap:top", top_loops)
+    builder.face(base_patch, profile_bounds, -normal_sign, "cap:bottom", base_loops)
+    builder.face(top_patch, profile_bounds, normal_sign, "cap:top", top_loops)
+    return base_edges, top_edges, vertical_edges
+
+
+def _build_extrusion_wall_faces(
+    builder: _Builder,
+    loops: tuple[ProfileLoop, ...],
+    base_edges: list[list[tuple[int, _ExtrusionEdgeSpec]]],
+    top_edges: list[list[tuple[int, _ExtrusionEdgeSpec]]],
+    vertical_edges: list[tuple[int, ...]],
+    base_bindings: tuple[
+        tuple[
+            tuple[tuple[Fraction, Fraction, Fraction] | None, BRepVertexRoot | None], ...
+        ],
+        ...,
+    ],
+    top_bindings: tuple[
+        tuple[
+            tuple[tuple[Fraction, Fraction, Fraction] | None, BRepVertexRoot | None], ...
+        ],
+        ...,
+    ],
+    normal_sign: int,
+    /,
+) -> None:
     for loop_index, edges in enumerate(base_edges):
         loop = loops[loop_index]
         for edge_index, (base_edge, spec) in enumerate(edges):
@@ -3216,14 +3188,14 @@ def brep_extrusion(
             top_end_point = top_bindings[loop_index][next_index][0]
             top_start_point = top_bindings[loop_index][edge_index][0]
             end_roots = (
-                endpoint_root(
+                _extrusion_endpoint_root(
                     end_root,
                     end_pcurve,
                     Fraction(0),
                     end_point,
                     base_bindings[loop_index][next_index][1],
                 ),
-                endpoint_root(
+                _extrusion_endpoint_root(
                     end_root
                     if isinstance(end_pcurve, ConicRootLinePCurve)
                     else top_roots[1],
@@ -3234,14 +3206,14 @@ def brep_extrusion(
                 ),
             )
             start_roots = (
-                endpoint_root(
+                _extrusion_endpoint_root(
                     start_root,
                     start_pcurve,
                     Fraction(0),
                     start_point,
                     base_bindings[loop_index][edge_index][1],
                 ),
-                endpoint_root(
+                _extrusion_endpoint_root(
                     start_root
                     if isinstance(start_pcurve, ConicRootLinePCurve)
                     else top_roots[0],
@@ -3257,7 +3229,7 @@ def brep_extrusion(
                     1,
                     base_chart,
                     endpoint_roots=(
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             base_roots[0],
                             base_chart,
                             Fraction.from_float(first)
@@ -3268,7 +3240,7 @@ def brep_extrusion(
                             else None,
                             base_bindings[loop_index][edge_index][1],
                         ),
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             base_roots[1],
                             base_chart,
                             Fraction.from_float(last)
@@ -3287,7 +3259,7 @@ def brep_extrusion(
                     -1,
                     top_chart,
                     endpoint_roots=(
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             top_roots[0],
                             top_chart,
                             Fraction.from_float(first)
@@ -3298,7 +3270,7 @@ def brep_extrusion(
                             else None,
                             top_bindings[loop_index][edge_index][1],
                         ),
-                        endpoint_root(
+                        _extrusion_endpoint_root(
                             top_roots[1],
                             top_chart,
                             Fraction.from_float(last)
@@ -3332,6 +3304,124 @@ def brep_extrusion(
                         coedge=coedge,
                         rational=Fraction.from_float(first),
                     )
+
+
+@checked
+def brep_extrusion(
+    profile: PlanarProfile,
+    vector: ConvertibleToArray,
+    /,
+    *,
+    coordinate_contract: SpatialCoordinateContract,
+    tessellation: BRepTessellationPolicy | None = None,
+    source_id: str = "native-extrusion",
+) -> BRepModel:
+    """Construct an oriented solid by translating a line/conic planar profile."""
+    vector_ = _point3(vector, "vector")
+    normal_component = float(binary64_dot(vector_, profile.plane.normal))
+    if normal_component == 0.0:
+        raise ValueError("An extrusion vector must leave the source profile plane.")
+    from .._rational import rational_vector
+
+    builder = _Builder()
+    loops = profile.loops
+    base_patch = PlanePatch(
+        profile.plane.origin, profile.plane.x_axis, profile.plane.y_axis
+    )
+    top_origin = np.asarray(profile.plane.origin) + vector_
+    top_patch = PlanePatch(top_origin, profile.plane.x_axis, profile.plane.y_axis)
+    profile_bounds = _profile_bounds(profile)
+    vector_exact = rational_vector(vector_)
+    base_points_exact = tuple(
+        tuple(_profile_vertex_exact(profile.plane, point) for point in loop.vertices)
+        for loop in loops
+    )
+    top_points_exact = tuple(
+        tuple(
+            (
+                point[0] + vector_exact[0],
+                point[1] + vector_exact[1],
+                point[2] + vector_exact[2],
+            )
+            for point in points
+        )
+        for points in base_points_exact
+    )
+    base_points = tuple(
+        tuple(tuple(float(value) for value in point) for point in points)
+        for points in base_points_exact
+    )
+    top_points = tuple(
+        tuple(tuple(float(value) for value in point) for point in points)
+        for points in top_points_exact
+    )
+    edge_specs, base_candidates, top_candidates = _prepare_extrusion_edge_specs(
+        profile,
+        vector_,
+        vector_exact,
+        base_points,
+        base_points_exact,
+        top_points_exact,
+        base_patch,
+        top_patch,
+        profile_bounds,
+    )
+    base_bindings = tuple(
+        tuple(
+            _extrusion_vertex_binding(candidates, point)
+            for candidates, point in zip(root_rows, points, strict=True)
+        )
+        for root_rows, points in zip(base_candidates, base_points_exact, strict=True)
+    )
+    top_bindings = tuple(
+        tuple(
+            _extrusion_vertex_binding(candidates, point)
+            for candidates, point in zip(root_rows, points, strict=True)
+        )
+        for root_rows, points in zip(top_candidates, top_points_exact, strict=True)
+    )
+    base_vertices = tuple(
+        tuple(
+            builder.vertex(point, exact_point=binding[0], root=binding[1])
+            for point, binding in zip(points, bindings, strict=True)
+        )
+        for points, bindings in zip(base_points, base_bindings, strict=True)
+    )
+    top_vertices = tuple(
+        tuple(
+            builder.vertex(point, exact_point=binding[0], root=binding[1])
+            for point, binding in zip(points, bindings, strict=True)
+        )
+        for points, bindings in zip(top_points, top_bindings, strict=True)
+    )
+    normal_sign = 1 if normal_component > 0.0 else -1
+    base_edges, top_edges, vertical_edges = _build_extrusion_edges_and_caps(
+        builder,
+        loops,
+        edge_specs,
+        base_points,
+        base_points_exact,
+        base_bindings,
+        top_bindings,
+        base_vertices,
+        top_vertices,
+        vector_,
+        vector_exact,
+        base_patch,
+        top_patch,
+        profile_bounds,
+        normal_sign,
+    )
+    _build_extrusion_wall_faces(
+        builder,
+        loops,
+        base_edges,
+        top_edges,
+        vertical_edges,
+        base_bindings,
+        top_bindings,
+        normal_sign,
+    )
     geometry, patches, bounds, orientations, tags, trims = builder.geometry(solid=True)
     return assemble_brep_model(
         geometry,
@@ -3516,6 +3606,7 @@ def _revolution_orientation(
     return 1 if float(binary64_dot(candidate, outward)) > 0.0 else -1
 
 
+@checked
 def brep_revolution(
     profile: PlanarProfile,
     axis_origin: ConvertibleToArray,
@@ -3528,8 +3619,6 @@ def brep_revolution(
     source_id: str = "native-revolution",
 ) -> BRepModel:
     """Construct a full-turn solid from a profile in a plane containing its axis."""
-    if not isinstance(profile, PlanarProfile):
-        raise TypeError("profile must be a PlanarProfile.")
     if profile.holes:
         raise NotImplementedError(
             "Revolution profiles with holes require a certified shell arrangement."
@@ -3934,6 +4023,7 @@ def _axial_plane(center: ConvertibleToArray, axis: ConvertibleToArray, /) -> Pro
     return ProfilePlane(tuple(origin), tuple(first), tuple(direction))
 
 
+@checked
 def brep_box(
     lower: ConvertibleToArray,
     upper: ConvertibleToArray,
@@ -3962,6 +4052,7 @@ def brep_box(
     )
 
 
+@checked
 def brep_cylinder(
     radius: float,
     height: float,
@@ -3985,6 +4076,7 @@ def brep_cylinder(
     )
 
 
+@checked
 def brep_cone(
     bottom_radius: float,
     top_radius: float,
@@ -4016,6 +4108,7 @@ def brep_cone(
     )
 
 
+@checked
 def brep_sphere(
     radius: float,
     /,
@@ -4043,6 +4136,7 @@ def brep_sphere(
     )
 
 
+@checked
 def brep_torus(
     major_radius: float,
     minor_radius: float,
@@ -4509,19 +4603,72 @@ def _single_chart_torus_offset(
     )
 
 
-def _single_chart_sphere_offset(
-    model: BRepModel,
-    distance: float,
-    /,
-    *,
-    tessellation: BRepTessellationPolicy | None,
-    source_id: str,
-    include_parameter_range: bool,
-) -> BRepOffsetResult | None:
-    from ._boolean_core import AffinePCurve, PeriodicPCurve
+@dataclass(frozen=True, slots=True)
+class _SphereOffsetContext:
+    patch: SpherePatch | RevolutionSurface
+    has_source_pole_roots: bool
+    sphere_center_exact: tuple[ExactScalar, ...]
+    sphere_radius_exact: ExactScalar
+    sphere_axis_exact: tuple[Fraction, Fraction, Fraction]
+    frame_sign: int
+    offset_radius: ExactScalar
+    bounds: np.ndarray
+    period_exact: Fraction
+    profile_limits: tuple[Fraction, Fraction]
+    uses: list[list[int]]
+    degenerate_edges: tuple[int, ...]
+    profile_edge: int
+    profile_curve: CircleCurve | SurfaceIsoparametricCurve
+    source_pole_roots: dict[int, BRepConicVertex]
+
+
+def _sphere_offset_line_data(
+    pcurve: AbstractCurve, period_exact: Fraction, /
+) -> tuple[int, int, Fraction] | None:
+    from ._boolean_core import PeriodicPCurve
+
+    # A forward seam use lives on its closing native-period sheet.
+    shifts = (0, 0)
+    if isinstance(pcurve, PeriodicPCurve):
+        shifts, pcurve = pcurve.period_shifts, pcurve.source_curve
+    if not isinstance(pcurve, LineCurve):
+        return None
+    origin_exact, direction_exact = pcurve.origin_exact, pcurve.direction_exact
+    if len(origin_exact) != 2 or len(direction_exact) != 2:
+        return None
+    first, second = origin_exact
+    first_direction, second_direction = direction_exact
+    if (
+        not isinstance(first, Fraction)
+        or not isinstance(second, Fraction)
+        or not isinstance(first_direction, Fraction)
+        or not isinstance(second_direction, Fraction)
+    ):
+        return None
+    origin = (first, second)
+    direction = (first_direction, second_direction)
+    variable = tuple(
+        axis for axis in range(2) if direction[axis] == 1 and direction[1 - axis] == 0
+    )
+    if len(variable) != 1 or shifts[variable[0]]:
+        return None
+    variable_axis = variable[0]
+    fixed_axis = 1 - variable_axis
+    if shifts[fixed_axis] and fixed_axis != 0:
+        return None
+    return (
+        variable_axis,
+        fixed_axis,
+        origin[fixed_axis] + shifts[fixed_axis] * period_exact,
+    )
+
+
+def _validate_sphere_offset_context(
+    model: BRepModel, distance: float, /
+) -> _SphereOffsetContext | None:
+    from ._boolean_core import AffinePCurve
     from ._carrier_pieces import carrier_payload
     from ._intersection import NativePeriodEndpoint
-    from ._offset_result import exact_operation_offset_result
 
     geometry = model.geometry
     occurrences = tuple(geometry.assembly_graph.iter_occurrences())
@@ -4605,9 +4752,7 @@ def _single_chart_sphere_offset(
         int(np.asarray(model.orientation, dtype=np.float64)[0]) * shell_signs[0]
     )
     frame_sign = sphere_frame_orientation * material_sign
-    if frame_sign not in (-1, 1):
-        return None
-    if sphere_radius_exact <= 0:
+    if frame_sign not in (-1, 1) or sphere_radius_exact <= 0:
         return None
     offset_radius = sphere_radius_exact + frame_sign * Fraction.from_float(distance)
     if offset_radius <= 0:
@@ -4677,42 +4822,6 @@ def _single_chart_sphere_offset(
     if len(degenerate_edges) != 2 or len(profile_edges) != 1:
         return None
 
-    def line_data(pcurve: AbstractCurve, /) -> tuple[int, int, Fraction] | None:
-        # A forward seam use lives on its closing native-period sheet.
-        shifts = (0, 0)
-        if isinstance(pcurve, PeriodicPCurve):
-            shifts, pcurve = pcurve.period_shifts, pcurve.source_curve
-        if not isinstance(pcurve, LineCurve):
-            return None
-        origin_exact, direction_exact = pcurve.origin_exact, pcurve.direction_exact
-        if len(origin_exact) != 2 or len(direction_exact) != 2:
-            return None
-        first, second = origin_exact
-        first_direction, second_direction = direction_exact
-        if (
-            not isinstance(first, Fraction)
-            or not isinstance(second, Fraction)
-            or not isinstance(first_direction, Fraction)
-            or not isinstance(second_direction, Fraction)
-        ):
-            return None
-        origin = (first, second)
-        direction = (first_direction, second_direction)
-        variable = tuple(
-            axis for axis in range(2) if direction[axis] == 1 and direction[1 - axis] == 0
-        )
-        if len(variable) != 1 or shifts[variable[0]]:
-            return None
-        variable_axis = variable[0]
-        fixed_axis = 1 - variable_axis
-        if shifts[fixed_axis] and fixed_axis != 0:
-            return None
-        return (
-            variable_axis,
-            fixed_axis,
-            origin[fixed_axis] + shifts[fixed_axis] * period_exact,
-        )
-
     def rooted_pole(pcurve: AbstractCurve, vertex: int, /) -> bool:
         root = geometry.vertex_roots[vertex]
         if (
@@ -4757,11 +4866,10 @@ def _single_chart_sphere_offset(
             if not rooted_pole(pcurve, endpoints[0]):
                 return None
         else:
-            info = line_data(pcurve)
+            info = _sphere_offset_line_data(pcurve, period_exact)
             if info is None or info[0] != 0 or info[2] not in profile_limits:
                 return None
-        roots = geometry.edge_endpoint_roots[edge]
-        start_root, end_root = roots
+        start_root, end_root = geometry.edge_endpoint_roots[edge]
         if not isinstance(start_root, NativePeriodEndpoint) or not isinstance(
             end_root, NativePeriodEndpoint
         ):
@@ -4884,7 +4992,7 @@ def _single_chart_sphere_offset(
         return None
     fixed_longitudes: list[Fraction] = []
     for coedge in profile_uses:
-        info = line_data(geometry.pcurves[coedge])
+        info = _sphere_offset_line_data(geometry.pcurves[coedge], period_exact)
         if info is None or info[0] != 1:
             return None
         fixed_longitudes.append(info[2])
@@ -4917,11 +5025,48 @@ def _single_chart_sphere_offset(
         or len(degenerate_vertices) != 2
     ):
         return None
+    return _SphereOffsetContext(
+        patch=patch,
+        has_source_pole_roots=has_source_pole_roots,
+        sphere_center_exact=sphere_center_exact,
+        sphere_radius_exact=sphere_radius_exact,
+        sphere_axis_exact=sphere_axis_exact,
+        frame_sign=frame_sign,
+        offset_radius=offset_radius,
+        bounds=bounds,
+        period_exact=period_exact,
+        profile_limits=profile_limits,
+        uses=uses,
+        degenerate_edges=degenerate_edges,
+        profile_edge=profile_edge,
+        profile_curve=profile_curve,
+        source_pole_roots=source_pole_roots,
+    )
 
+
+def _single_chart_sphere_offset(
+    model: BRepModel,
+    distance: float,
+    /,
+    *,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+    include_parameter_range: bool,
+) -> BRepOffsetResult | None:
+    from ._boolean_core import PeriodicPCurve
+    from ._intersection import NativePeriodEndpoint
+    from ._offset_result import exact_operation_offset_result
+
+    ctx = _validate_sphere_offset_context(model, distance)
+    if ctx is None:
+        return None
+    geometry = model.geometry
+    patch = ctx.patch
+    has_source_pole_roots = ctx.has_source_pole_roots
     offset_patch = OffsetSurface(
         patch,
         Fraction.from_float(distance),
-        frame_sign=frame_sign,
+        frame_sign=ctx.frame_sign,
     )
     target_vertex_roots: list[BRepVertexRoot | None] = [
         None
@@ -4929,39 +5074,39 @@ def _single_chart_sphere_offset(
     target_conic_roots: dict[int, ConicParameterRoot] = {}
     if has_source_pole_roots:
         if not isinstance(patch, RevolutionSurface) or not isinstance(
-            profile_curve, CircleCurve
+            ctx.profile_curve, CircleCurve
         ):
             return None
         target_profile = CircleCurve(
-            tuple(float(value) for value in profile_curve.center_exact),
-            tuple(float(value) for value in profile_curve.first_axis_exact),
-            tuple(float(value) for value in profile_curve.second_axis_exact),
-            float(offset_radius),
-            center_exact=profile_curve.center_exact,
-            first_axis_exact=profile_curve.first_axis_exact,
-            second_axis_exact=profile_curve.second_axis_exact,
-            radius_exact=offset_radius,
+            tuple(float(value) for value in ctx.profile_curve.center_exact),
+            tuple(float(value) for value in ctx.profile_curve.first_axis_exact),
+            tuple(float(value) for value in ctx.profile_curve.second_axis_exact),
+            float(ctx.offset_radius),
+            center_exact=ctx.profile_curve.center_exact,
+            first_axis_exact=ctx.profile_curve.first_axis_exact,
+            second_axis_exact=ctx.profile_curve.second_axis_exact,
+            radius_exact=ctx.offset_radius,
         )
         distance_exact = Fraction.from_float(distance)
-        for vertex, source_primary in source_pole_roots.items():
+        for vertex, source_primary in ctx.source_pole_roots.items():
             source_direction = tuple(
-                (value - center) / sphere_radius_exact
+                (value - center) / ctx.sphere_radius_exact
                 for value, center in zip(
-                    source_primary.point_exact, sphere_center_exact, strict=True
+                    source_primary.point_exact, ctx.sphere_center_exact, strict=True
                 )
             )
             offset_exact: tuple[ExactScalar, ExactScalar, ExactScalar] = (
-                frame_sign * distance_exact * source_direction[0],
-                frame_sign * distance_exact * source_direction[1],
-                frame_sign * distance_exact * source_direction[2],
+                ctx.frame_sign * distance_exact * source_direction[0],
+                ctx.frame_sign * distance_exact * source_direction[1],
+                ctx.frame_sign * distance_exact * source_direction[2],
             )
             target_primary = BRepConicVertex(
                 source_primary.root, offset_exact=offset_exact
             )
             expected_point = tuple(
-                center + offset_radius * direction
+                center + ctx.offset_radius * direction
                 for center, direction in zip(
-                    sphere_center_exact, source_direction, strict=True
+                    ctx.sphere_center_exact, source_direction, strict=True
                 )
             )
             if target_primary.point_exact != expected_point:
@@ -4999,7 +5144,7 @@ def _single_chart_sphere_offset(
         )
 
     vertex_parameters: list[np.ndarray | None] = [None] * geometry.topology.num_vertices
-    for edge, coedges in enumerate(uses):
+    for edge, coedges in enumerate(ctx.uses):
         first, last = (float(value) for value in np.asarray(geometry.edge_ranges[edge]))
         for coedge in coedges:
             pcurve = geometry.pcurves[coedge]
@@ -5042,7 +5187,7 @@ def _single_chart_sphere_offset(
                     last,
                     endpoint_roots=_offset_period_roots(
                         geometry.edge_endpoint_roots[edge],
-                        geometry.pcurves[uses[edge][0]],
+                        geometry.pcurves[ctx.uses[edge][0]],
                         offset_patch,
                     ),
                 )
@@ -5050,10 +5195,10 @@ def _single_chart_sphere_offset(
         else:
             # The edge carrier follows its base-sheet use, not the closing sheet.
             pcurve = min(
-                (geometry.pcurves[coedge] for coedge in uses[edge]),
+                (geometry.pcurves[coedge] for coedge in ctx.uses[edge]),
                 key=lambda value: isinstance(value, PeriodicPCurve),
             )
-            info = line_data(pcurve)
+            info = _sphere_offset_line_data(pcurve, ctx.period_exact)
             if info is None:
                 raise ValueError(
                     "Every admitted sphere offset edge needs its line chart."
@@ -5064,8 +5209,8 @@ def _single_chart_sphere_offset(
                 info[1],
                 float(info[2]),
                 parameter_range=(
-                    float(min(first, bounds[0, info[0]])),
-                    float(max(last, bounds[1, info[0]])),
+                    float(min(first, ctx.bounds[0, info[0]])),
+                    float(max(last, ctx.bounds[1, info[0]])),
                 ),
             )
             start, end = geometry.edge_vertices[edge]
@@ -5073,7 +5218,7 @@ def _single_chart_sphere_offset(
                 None,
                 None,
             )
-            if edge == profile_edge and has_source_pole_roots:
+            if edge == ctx.profile_edge and has_source_pole_roots:
                 source_roots = geometry.edge_endpoint_roots[edge]
                 first_root = source_roots[0]
                 last_root = source_roots[1]
@@ -5115,7 +5260,7 @@ def _single_chart_sphere_offset(
                 )
             elif (
                 isinstance(root, ConicParameterEndpoint)
-                and edge == profile_edge
+                and edge == ctx.profile_edge
                 and has_source_pole_roots
             ):
                 vertex = geometry.edge_vertices[edge][endpoint]
@@ -5133,7 +5278,7 @@ def _single_chart_sphere_offset(
         )
     builder.face(
         offset_patch,
-        bounds,
+        ctx.bounds,
         int(np.asarray(model.orientation, dtype=np.float64)[0]),
         model.physical_tags[0],
         [list(loop) for loop in geometry.face_loops[0]],
@@ -5374,6 +5519,7 @@ def _single_chart_revolution_offset(
     )
 
 
+@checked
 def brep_offset(
     model: BRepModel,
     distance: float,
@@ -5385,8 +5531,6 @@ def brep_offset(
 ) -> "BRepOffsetResult":
     """Offset source-proven planar solids, regular analytic patches, and certified
     closed B-spline meridian revolutions."""
-    if not isinstance(model, BRepModel):
-        raise TypeError("brep_offset.model must be a BRepModel.")
     if isinstance(distance, bool) or not isinstance(distance, (Integral, Real)):
         raise TypeError("brep_offset.distance must be a finite nonzero real scalar.")
     distance_ = float(distance)

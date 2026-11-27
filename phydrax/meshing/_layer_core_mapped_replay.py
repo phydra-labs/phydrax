@@ -88,7 +88,10 @@ def replay_mapped_root_associations(
     )
     groups = []
     if direct_root:
-        assert restriction is not None
+        if restriction is None:
+            raise RuntimeError(
+                "Direct root replay requires a geometry restriction source."
+            )
         block_maps = restriction.block_parent_reference_maps
         if set(block_maps) != {block.name for block in mesh.blocks}:
             raise ValueError("Mapped root charts must cover every target block.")

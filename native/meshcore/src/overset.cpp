@@ -15,9 +15,15 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
+#include <thread>
 #include <vector>
 
+#include "brep_session.hpp"
 #include "directed_interval.hpp"
+#include "flat_hash.hpp"
+#include "floating_point_mode.hpp"
+#include "parallel.hpp"
 #include "predicates.hpp"
 
 namespace phx::mc::overset {
@@ -25,6 +31,20 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using remesh::Interval;
+using FaceKey = std::array<int32_t, 4>;
+
+constexpr std::size_t kHoleChunk = 256;
+constexpr std::size_t kCutCellChunk = 64;
+constexpr std::size_t kReceptorChunk = 64;
+
+uint32_t resolve_parallelism() noexcept {
+  const unsigned int hw = std::thread::hardware_concurrency();
+  return hw > 1u ? static_cast<uint32_t>(hw) : 1u;
+}
+
+void require_ok(int32_t status, const char* context) {
+  if (status != PHX_MC_OK) throw std::runtime_error(context);
+}
 
 constexpr int8_t kVertexActive = 0;
 constexpr int8_t kVertexReceptor = 1;
@@ -636,11 +656,16 @@ Verdict certify(const Mesh& mesh, int64_t cell, const double* p, const Location&
 }
 
 // The sorted global vertices of a hexahedron's face (axis, side).
-std::array<int32_t, 4> face_key(const Mesh& mesh, int64_t cell, int axis, int side) {
-  std::array<int32_t, 4> key{};
-  for (int k = 0; k < 4; ++k) key[k] = mesh.row(cell)[kBoundFaces[axis][side][k]];
-  std::sort(key.begin(), key.end());
-  return key;
+FaceKey face_key(const Mesh& mesh, int64_t cell, int axis, int side) {
+  const int32_t* r = mesh.row(cell);
+  const int* bf = kBoundFaces[axis][side];
+  int32_t a = r[bf[0]], b = r[bf[1]], c = r[bf[2]], d = r[bf[3]];
+  if (a > b) std::swap(a, b);
+  if (c > d) std::swap(c, d);
+  if (a > c) std::swap(a, c);
+  if (b > d) std::swap(b, d);
+  if (b > c) std::swap(b, c);
+  return {a, b, c, d};
 }
 
 double cell_measure(const Mesh& mesh, int64_t cell) {
@@ -815,6 +840,7 @@ class Assembly {
     std::vector<Box> boxes;
     Box box = empty_box();
     Bins rays;  // (y, z) bins of the wall faces
+    brep::FlatBvh3D bvh3d;
   };
 
   struct DonorIndex {
@@ -838,37 +864,63 @@ class Assembly {
       wall.boxes.push_back(mesh_.face_box(face));
       extend(wall.box, wall.boxes.back());
     }
-    if (!wall.faces.empty()) wall.rays.build(wall.boxes, false);
+    if (!wall.faces.empty()) {
+      wall.rays.build(wall.boxes, false);
+      const size_t n = wall.boxes.size();
+      std::vector<double> bmin(3 * n), bmax(3 * n);
+      for (size_t i = 0; i < n; ++i) {
+        for (int a = 0; a < 3; ++a) {
+          bmin[3 * i + a] = wall.boxes[i].lo[a];
+          bmax[3 * i + a] = wall.boxes[i].hi[a];
+        }
+      }
+      require_ok(wall.bvh3d.build(static_cast<int64_t>(n), bmin.data(), bmax.data()),
+                 "overset wall BVH build failed");
+    }
   }
 
   void hole_map(int32_t part) {
+    const int64_t v0 = in_.vertex_offsets[part];
+    const int64_t v1 = in_.vertex_offsets[part + 1];
+    const std::size_t count = static_cast<std::size_t>(v1 - v0);
     for (int32_t other = 0; other < in_.part_count; ++other) {
       const Wall& wall = walls_[other];
-      if (other == part || wall.faces.empty()) continue;
-      for (int64_t v = in_.vertex_offsets[part]; v < in_.vertex_offsets[part + 1]; ++v) {
-        const double* p = mesh_.x(v);
-        if (!contains(wall.box, p)) continue;
-        bool crossing = false, touching = false;
-        wall.rays.visit_point(p, [&](int32_t item) {
-          const Box& box = wall.boxes[item];
-          if (box.hi[0] < p[0] || p[1] < box.lo[1] || p[1] > box.hi[1] || p[2] < box.lo[2] ||
-              p[2] > box.hi[2]) {
-            return;
-          }
-          const int64_t face = wall.faces[item];
-          const int32_t* q = in_.faces + 4 * face;
-          const double *q0 = mesh_.x(q[0]), *q1 = mesh_.x(q[1]), *q2 = mesh_.x(q[2]);
-          ray_triangle(q0, q1, q2, p, crossing, touching);
-          if (q[3] < 0) return;
-          const double* q3 = mesh_.x(q[3]);
-          ray_triangle(q0, q2, q3, p, crossing, touching);
-          // The bilinear patch lies in its corner tetrahedron.
-          const int s = orient(q0, q1, q2, q3);
-          if (s != 0 && contains(box, p) && in_tetrahedron(q0, q1, q2, q3, s, p)) touching = true;
-        });
-        if (crossing || touching) hole_[v] = 1;
-        if (touching) out_.wall_contact[v] = 1;
-      }
+      if (other == part || wall.faces.empty() || count == 0) continue;
+      const int32_t status = parallel_for(
+          count, ParallelRequest{kHoleChunk, workers_},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            const GradualNearestScope fp_scope;
+            if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+            for (std::size_t offset = begin; offset < end; ++offset) {
+              const int64_t v = v0 + static_cast<int64_t>(offset);
+              const double* p = mesh_.x(v);
+              if (!contains(wall.box, p)) continue;
+              bool crossing = false, touching = false;
+              wall.rays.visit_point(p, [&](int32_t item) {
+                const Box& box = wall.boxes[item];
+                if (box.hi[0] < p[0] || p[1] < box.lo[1] || p[1] > box.hi[1] || p[2] < box.lo[2] ||
+                    p[2] > box.hi[2]) {
+                  return;
+                }
+                const int64_t face = wall.faces[item];
+                const int32_t* q = in_.faces + 4 * face;
+                const double *q0 = mesh_.x(q[0]), *q1 = mesh_.x(q[1]), *q2 = mesh_.x(q[2]);
+                ray_triangle(q0, q1, q2, p, crossing, touching);
+                if (q[3] < 0) return;
+                const double* q3 = mesh_.x(q[3]);
+                ray_triangle(q0, q2, q3, p, crossing, touching);
+                // The bilinear patch lies in its corner tetrahedron.
+                const int s = orient(q0, q1, q2, q3);
+                if (s != 0 && contains(box, p) && in_tetrahedron(q0, q1, q2, q3, s, p)) {
+                  touching = true;
+                }
+              });
+              if (crossing || touching) hole_[v] = 1;
+              if (touching) out_.wall_contact[v] = 1;
+            }
+            return PHX_MC_OK;
+          });
+      require_ok(status, "overset hole_map parallel_for failed");
     }
   }
 
@@ -895,21 +947,30 @@ class Assembly {
         }
       }
       if (cells.empty()) continue;
-      Bins bins;
-      bins.build(boxes, true);
-      std::vector<int64_t> seen(cells.size(), -1);
       std::vector<uint8_t> hit(cells.size(), 0);
-      for (size_t item = 0; item < wall.faces.size(); ++item) {
-        const int64_t face = wall.faces[item];
-        bins.visit_box(wall.boxes[item], [&](int32_t k) {
-          if (hit[k] || seen[k] == static_cast<int64_t>(item)) return;
-          seen[k] = static_cast<int64_t>(item);
-          const int64_t cell = cells[k];
-          if (!overlaps(boxes[k], wall.boxes[item]) || separated(mesh_, cell, face)) return;
-          hit[k] = 1;
-          cut_[cell] = 1;
-          cut_by_.emplace_back(cell, other);
-        });
+      const int32_t status = parallel_for(
+          cells.size(), ParallelRequest{kCutCellChunk, workers_},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            const GradualNearestScope fp_scope;
+            if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+            std::vector<int32_t> hits;
+            for (std::size_t k = begin; k < end; ++k) {
+              const int64_t cell = cells[k];
+              wall.bvh3d.query_box(boxes[k].lo.data(), boxes[k].hi.data(), 0.0, hits);
+              for (const int32_t item : hits) {
+                if (!separated(mesh_, cell, wall.faces[static_cast<size_t>(item)])) {
+                  hit[k] = 1;
+                  break;
+                }
+              }
+            }
+            return PHX_MC_OK;
+          });
+      require_ok(status, "overset cut_cells parallel_for failed");
+      for (size_t k = 0; k < cells.size(); ++k) {
+        if (!hit[k]) continue;
+        cut_[cells[k]] = 1;
+        cut_by_.emplace_back(cells[k], other);
       }
     }
   }
@@ -1026,30 +1087,40 @@ class Assembly {
     std::vector<Bins> outer(static_cast<size_t>(in_.part_count));
     std::vector<std::vector<Box>> outer_boxes(static_cast<size_t>(in_.part_count));
     std::vector<uint8_t> outer_built(static_cast<size_t>(in_.part_count), 0);
-    std::vector<uint8_t> unproved(static_cast<size_t>(cut_by_.size()), 0);
-    for (size_t k = 0; k < cut_by_.size(); ++k) {
-      const auto [cell, wall_part] = cut_by_[k];
-      if (!out_.ambiguous[cell]) continue;
-      if (!outer_built[wall_part]) {
-        for (int64_t face = in_.face_offsets[wall_part]; face < in_.face_offsets[wall_part + 1];
-             ++face) {
-          if (in_.face_roles[face] != kRoleWall) outer_boxes[wall_part].push_back(mesh_.face_box(face));
-        }
-        outer[wall_part].build(outer_boxes[wall_part], true);
-        outer_built[wall_part] = 1;
+    for (const auto& [cell, wall_part] : cut_by_) {
+      if (!out_.ambiguous[cell] || outer_built[wall_part]) continue;
+      for (int64_t face = in_.face_offsets[wall_part]; face < in_.face_offsets[wall_part + 1];
+           ++face) {
+        if (in_.face_roles[face] != kRoleWall) outer_boxes[wall_part].push_back(mesh_.face_box(face));
       }
-      const Box box = mesh_.cell_box(cell);
-      bool meets = false;
-      outer[wall_part].visit_box(box, [&](int32_t item) {
-        meets = meets || overlaps(outer_boxes[wall_part][item], box);
-      });
-      bool anchored = false;
-      const int32_t* r = mesh_.row(cell);
-      for (int c = 0, n = mesh_.corners(cell); c < n && !anchored && !meets; ++c) {
-        anchored = out_.vertex_status[r[c]] == kVertexReceptor && inside_part(wall_part, mesh_.x(r[c]));
-      }
-      unproved[k] = meets || !anchored;
+      outer[wall_part].build(outer_boxes[wall_part], true);
+      outer_built[wall_part] = 1;
     }
+    std::vector<uint8_t> unproved(static_cast<size_t>(cut_by_.size()), 0);
+    const int32_t status = parallel_for(
+        cut_by_.size(), ParallelRequest{kCutCellChunk, workers_},
+        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+          const GradualNearestScope fp_scope;
+          if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+          for (std::size_t k = begin; k < end; ++k) {
+            const auto [cell, wall_part] = cut_by_[k];
+            if (!out_.ambiguous[cell]) continue;
+            const Box box = mesh_.cell_box(cell);
+            bool meets = false;
+            outer[wall_part].visit_box(box, [&](int32_t item) {
+              meets = meets || overlaps(outer_boxes[wall_part][item], box);
+            });
+            bool anchored = false;
+            const int32_t* r = mesh_.row(cell);
+            for (int c = 0, n = mesh_.corners(cell); c < n && !anchored && !meets; ++c) {
+              anchored = out_.vertex_status[r[c]] == kVertexReceptor &&
+                         inside_part(wall_part, mesh_.x(r[c]));
+            }
+            unproved[k] = meets || !anchored;
+          }
+          return PHX_MC_OK;
+        });
+    require_ok(status, "overset coverage parallel_for failed");
     // A cell stays ambiguous when any wall that cuts it lacks the proof.
     std::vector<int64_t> still;
     for (size_t k = 0; k < cut_by_.size(); ++k) {
@@ -1076,59 +1147,96 @@ class Assembly {
     receptors_.clear();
     candidates_.clear();
     blocked_.clear();
-    std::vector<uint8_t> part_seen(static_cast<size_t>(in_.part_count));
-    double candidates = 0.0;
+
+    std::vector<int32_t> receptor_parts;
     for (int32_t part = 0; part < in_.part_count; ++part) {
       for (int64_t v = in_.vertex_offsets[part]; v < in_.vertex_offsets[part + 1]; ++v) {
         if (out_.vertex_status[v] != kVertexReceptor) continue;
-        const double* p = mesh_.x(v);
-        const size_t begin = candidates_.size();
-        bool blocked = false;
-        std::fill(part_seen.begin(), part_seen.end(), uint8_t{0});
-        for (int32_t donor = 0; donor < in_.part_count; ++donor) {
-          if (donor == part) continue;
-          const DonorIndex& index = indices_[donor];
-          index.bins.visit_point(p, [&](int32_t k) {
-            if (!contains(index.boxes[k], p)) return;
-            const int64_t cell = index.cells[k];
-            Location location;
-            locate(mesh_, cell, p, kCandidateBand, true, location);
-            if (!location.candidate) return;
-            candidates += 1.0;
-            const bool hole = out_.cell_status[cell] == kCellHole || out_.ambiguous[cell];
-            const bool fringe = out_.cell_status[cell] == kCellFringe;
-            if (hole || (fringe && !in_.fringe_donors)) {
-              blocked = blocked || location.converged;
-              return;
-            }
-            part_seen[donor] = 1;
-            const double measure = cell_measure(mesh_, cell);
-            const double priority = -static_cast<double>(in_.priorities[donor]);
-            Candidate candidate{};
-            candidate.tier = fringe ? 1 : 0;
-            candidate.first = in_.donor_priority == 0 ? measure : priority;
-            candidate.second = in_.donor_priority == 0 ? priority : measure;
-            candidate.name_rank = in_.name_ranks[donor];
-            candidate.cell_id = in_.cell_ids[cell];
-            candidate.cell = cell;
-            candidate.measure = measure;
-            candidate.part = donor;
-            candidate.location = location;
-            candidates_.push_back(candidate);
-          });
-        }
-        std::sort(candidates_.begin() + static_cast<std::ptrdiff_t>(begin), candidates_.end(),
-                  candidate_before);
-        int32_t seen = 0;
-        for (uint8_t flag : part_seen) seen += flag;
-        out_.candidate_parts[v] = seen;
         receptors_.push_back(v);
-        blocked_.push_back(blocked ? 1 : 0);
-        offsets_.push_back(static_cast<int64_t>(candidates_.size()));
+        receptor_parts.push_back(part);
       }
     }
-    out_.stats[9] = static_cast<double>(receptors_.size());
-    out_.stats[12] = candidates;
+    const std::size_t receptor_count = receptors_.size();
+    blocked_.assign(receptor_count, 0);
+    std::vector<int64_t> receptor_located(receptor_count, 0);
+    std::vector<int64_t> receptor_kept(receptor_count, 0);
+    const std::size_t num_chunks =
+        receptor_count / kReceptorChunk + (receptor_count % kReceptorChunk != 0);
+    std::vector<std::vector<Candidate>> chunk_candidates(num_chunks);
+
+    const int32_t status = parallel_for(
+        receptor_count, ParallelRequest{kReceptorChunk, workers_},
+        [&](std::size_t begin, std::size_t end, ChunkContext& ctx) -> int32_t {
+          const GradualNearestScope fp_scope;
+          if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+          auto& local_cands = chunk_candidates[ctx.chunk_index];
+          std::vector<uint8_t> part_seen(static_cast<size_t>(in_.part_count), 0);
+          for (std::size_t slot = begin; slot < end; ++slot) {
+            const int64_t v = receptors_[slot];
+            const int32_t part = receptor_parts[slot];
+            const double* p = mesh_.x(v);
+            const size_t local_begin = local_cands.size();
+            bool blocked = false;
+            int64_t located = 0;
+            std::fill(part_seen.begin(), part_seen.end(), uint8_t{0});
+            for (int32_t donor = 0; donor < in_.part_count; ++donor) {
+              if (donor == part) continue;
+              const DonorIndex& index = indices_[donor];
+              index.bins.visit_point(p, [&](int32_t k) {
+                if (!contains(index.boxes[k], p)) return;
+                const int64_t cell = index.cells[k];
+                Location location;
+                locate(mesh_, cell, p, kCandidateBand, true, location);
+                if (!location.candidate) return;
+                ++located;
+                const bool hole = out_.cell_status[cell] == kCellHole || out_.ambiguous[cell];
+                const bool fringe = out_.cell_status[cell] == kCellFringe;
+                if (hole || (fringe && !in_.fringe_donors)) {
+                  blocked = blocked || location.converged;
+                  return;
+                }
+                part_seen[donor] = 1;
+                const double measure = cell_measure(mesh_, cell);
+                const double priority = -static_cast<double>(in_.priorities[donor]);
+                Candidate candidate{};
+                candidate.tier = fringe ? 1 : 0;
+                candidate.first = in_.donor_priority == 0 ? measure : priority;
+                candidate.second = in_.donor_priority == 0 ? priority : measure;
+                candidate.name_rank = in_.name_ranks[donor];
+                candidate.cell_id = in_.cell_ids[cell];
+                candidate.cell = cell;
+                candidate.measure = measure;
+                candidate.part = donor;
+                candidate.location = location;
+                local_cands.push_back(candidate);
+              });
+            }
+            std::sort(local_cands.begin() + static_cast<std::ptrdiff_t>(local_begin),
+                      local_cands.end(), candidate_before);
+            int32_t seen = 0;
+            for (uint8_t flag : part_seen) seen += flag;
+            out_.candidate_parts[v] = seen;
+            blocked_[slot] = blocked ? 1 : 0;
+            receptor_located[slot] = located;
+            receptor_kept[slot] = static_cast<int64_t>(local_cands.size() - local_begin);
+          }
+          return PHX_MC_OK;
+        });
+    require_ok(status, "overset construct_donors parallel_for failed");
+
+    offsets_.reserve(receptor_count + 1);
+    int64_t total_located = 0;
+    for (std::size_t slot = 0; slot < receptor_count; ++slot) {
+      total_located += receptor_located[slot];
+      offsets_.push_back(offsets_.back() + receptor_kept[slot]);
+    }
+    candidates_.reserve(static_cast<size_t>(offsets_.back()));
+    for (std::size_t c = 0; c < num_chunks; ++c) {
+      const auto& local = chunk_candidates[c];
+      candidates_.insert(candidates_.end(), local.begin(), local.end());
+    }
+    out_.stats[9] = static_cast<double>(receptor_count);
+    out_.stats[12] = static_cast<double>(total_located);
   }
 
   // A candidate whose enclosure straddles faces: either some side stayed
@@ -1139,48 +1247,106 @@ class Assembly {
     bool open;
   };
 
+  struct StarScratch {
+    std::vector<std::array<FaceKey, 6>> faces;
+    std::vector<uint8_t> active;
+    FlatHashMap<FaceKey, int32_t> face_counts;
+  };
+
   // Finds the maximal subset of `star` in which every straddled face of every
   // active cell is shared with another active cell (fixed-point core pruning),
   // so bystander outside or unclosed cells from other parts or separate
   // boundary faces cannot poison a valid closed star. Returns the first
   // surviving open candidate in priority order, or -1 if none.
-  int64_t closed_star_candidate(const std::vector<StarCell>& star) const {
-    if (star.empty()) return -1;
-    std::vector<uint8_t> active(star.size(), 1);
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (size_t i = 0; i < star.size(); ++i) {
-        if (!active[i]) continue;
-        const StarCell& member = star[i];
-        const int64_t cell = candidates_[member.candidate].cell;
-        for (int bit = 0; bit < 6; ++bit) {
-          if (!(member.straddled & (1u << bit))) continue;
-          const auto key = face_key(mesh_, cell, bit / 2, bit % 2);
-          bool shared = false;
-          for (size_t j = 0; j < star.size(); ++j) {
-            if (j == i || !active[j]) continue;
-            const int64_t other_cell = candidates_[star[j].candidate].cell;
-            for (int b2 = 0; b2 < 6 && !shared; ++b2) {
-              shared = face_key(mesh_, other_cell, b2 / 2, b2 % 2) == key;
+  int64_t closed_star_candidate(const std::vector<StarCell>& star, StarScratch& scratch) const {
+    const size_t count = star.size();
+    if (count == 0) return -1;
+    scratch.faces.resize(count);
+    scratch.active.assign(count, 1);
+    for (size_t i = 0; i < count; ++i) {
+      const int64_t cell = candidates_[star[i].candidate].cell;
+      for (int bit = 0; bit < 6; ++bit) {
+        scratch.faces[i][static_cast<size_t>(bit)] = face_key(mesh_, cell, bit / 2, bit % 2);
+      }
+    }
+    if (count <= 16) {
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (size_t i = 0; i < count; ++i) {
+          if (!scratch.active[i]) continue;
+          const uint8_t straddled = star[i].straddled;
+          for (int bit = 0; bit < 6; ++bit) {
+            if (!(straddled & (1u << bit))) continue;
+            const FaceKey& key = scratch.faces[i][static_cast<size_t>(bit)];
+            bool shared = false;
+            for (size_t j = 0; j < count; ++j) {
+              if (j == i || !scratch.active[j]) continue;
+              const auto& other_faces = scratch.faces[j];
+              for (int b2 = 0; b2 < 6; ++b2) {
+                if (other_faces[static_cast<size_t>(b2)] == key) {
+                  shared = true;
+                  break;
+                }
+              }
+              if (shared) break;
             }
-            if (shared) break;
+            if (!shared) {
+              scratch.active[i] = 0;
+              changed = true;
+              break;
+            }
           }
-          if (!shared) {
-            active[i] = 0;
+        }
+      }
+    } else {
+      scratch.face_counts.clear();
+      scratch.face_counts.reserve(count * 6);
+      auto adjust_cell = [&](size_t i, int32_t delta) {
+        const auto& cell_faces = scratch.faces[i];
+        for (int bit = 0; bit < 6; ++bit) {
+          const FaceKey& key = cell_faces[static_cast<size_t>(bit)];
+          bool dup = false;
+          for (int prev = 0; prev < bit; ++prev) {
+            if (cell_faces[static_cast<size_t>(prev)] == key) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) scratch.face_counts[key] += delta;
+        }
+      };
+      for (size_t i = 0; i < count; ++i) adjust_cell(i, 1);
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (size_t i = 0; i < count; ++i) {
+          if (!scratch.active[i]) continue;
+          const uint8_t straddled = star[i].straddled;
+          bool unshared = false;
+          for (int bit = 0; bit < 6; ++bit) {
+            if (!(straddled & (1u << bit))) continue;
+            const auto it = scratch.face_counts.find(scratch.faces[i][static_cast<size_t>(bit)]);
+            if (it == scratch.face_counts.end() || it->second <= 1) {
+              unshared = true;
+              break;
+            }
+          }
+          if (unshared) {
+            scratch.active[i] = 0;
+            adjust_cell(i, -1);
             changed = true;
-            break;
           }
         }
       }
     }
-    for (size_t i = 0; i < star.size(); ++i) {
-      if (active[i] && star[i].open) return star[i].candidate;
+    for (size_t i = 0; i < count; ++i) {
+      if (scratch.active[i] && star[i].open) return star[i].candidate;
     }
     return -1;
   }
 
-  void accept(int64_t v, const Candidate& candidate, bool clamp) {
+  void accept(int64_t v, const Candidate& candidate, bool clamp) const {
     out_.donor_status[v] = kFound;
     out_.donor_cell[v] = candidate.cell;
     for (int a = 0; a < 3; ++a) {
@@ -1192,58 +1358,87 @@ class Assembly {
   }
 
   void certify_donors() {
-    double orphans = 0.0, repairs = 0.0, fringe_donors = 0.0, shared_faces = 0.0;
-    std::vector<StarCell> star;
-    for (size_t slot = 0; slot < receptors_.size(); ++slot) {
-      const int64_t v = receptors_[slot];
-      const double* p = mesh_.x(v);
-      int32_t status = blocked_[slot] ? kExcludedDonor : kOutside;
-      bool undecided = false;
-      star.clear();
-      int64_t chosen = -1;
-      for (int64_t k = offsets_[slot]; k < offsets_[slot + 1] && chosen < 0; ++k) {
-        const Candidate& candidate = candidates_[k];
-        bool accepted = false;
-        if (in_.prove) {
-          const Verdict verdict = certify(mesh_, candidate.cell, p, candidate.location);
-          undecided = undecided || verdict.value == 0;
-          accepted = verdict.value == 1;
-          if ((verdict.value == 0 && verdict.open != 0) ||
-              (verdict.value == -1 && verdict.straddled != 0)) {
-            star.push_back({k, verdict.straddled, verdict.value == 0});
+    struct CertifyCounts {
+      int64_t orphans = 0;
+      int64_t repairs = 0;
+      int64_t fringe_donors = 0;
+      int64_t shared_faces = 0;
+    };
+    const std::size_t receptor_count = receptors_.size();
+    const std::size_t num_chunks =
+        receptor_count / kReceptorChunk + (receptor_count % kReceptorChunk != 0);
+    std::vector<CertifyCounts> chunk_counts(num_chunks);
+
+    const int32_t status = parallel_for(
+        receptor_count, ParallelRequest{kReceptorChunk, workers_},
+        [&](std::size_t begin, std::size_t end, ChunkContext& ctx) -> int32_t {
+          const GradualNearestScope fp_scope;
+          if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+          CertifyCounts local{};
+          std::vector<StarCell> star;
+          StarScratch star_scratch;
+          for (std::size_t slot = begin; slot < end; ++slot) {
+            const int64_t v = receptors_[slot];
+            const double* p = mesh_.x(v);
+            int32_t donor_status = blocked_[slot] ? kExcludedDonor : kOutside;
+            bool undecided = false;
+            star.clear();
+            int64_t chosen = -1;
+            for (int64_t k = offsets_[slot]; k < offsets_[slot + 1] && chosen < 0; ++k) {
+              const Candidate& candidate = candidates_[k];
+              bool accepted = false;
+              if (in_.prove) {
+                const Verdict verdict = certify(mesh_, candidate.cell, p, candidate.location);
+                undecided = undecided || verdict.value == 0;
+                accepted = verdict.value == 1;
+                if ((verdict.value == 0 && verdict.open != 0) ||
+                    (verdict.value == -1 && verdict.straddled != 0)) {
+                  star.push_back({k, verdict.straddled, verdict.value == 0});
+                }
+              } else {
+                Location tight;
+                locate(mesh_, candidate.cell, p, kUnprovedBand, false, tight);
+                accepted = tight.candidate && tight.converged;
+              }
+              if (accepted) {
+                chosen = k;
+                accept(v, candidate, false);
+              } else {
+                ++local.repairs;
+              }
+            }
+            if (chosen < 0) {
+              chosen = closed_star_candidate(star, star_scratch);
+              if (chosen >= 0) {
+                // The first open cell in the surviving closed star, clamped onto the face.
+                accept(v, candidates_[chosen], true);
+                ++local.shared_faces;
+              }
+            }
+            if (chosen >= 0) {
+              local.fringe_donors += candidates_[chosen].tier;
+              continue;
+            }
+            if (undecided) donor_status = kUnresolved;
+            ++local.orphans;
+            out_.donor_status[v] = donor_status;
           }
-        } else {
-          Location tight;
-          locate(mesh_, candidate.cell, p, kUnprovedBand, false, tight);
-          accepted = tight.candidate && tight.converged;
-        }
-        if (accepted) {
-          chosen = k;
-          accept(v, candidate, false);
-        } else {
-          repairs += 1.0;
-        }
-      }
-      if (chosen < 0) {
-        chosen = closed_star_candidate(star);
-        if (chosen >= 0) {
-          // The first open cell in the surviving closed star, clamped onto the face.
-          accept(v, candidates_[chosen], true);
-          shared_faces += 1.0;
-        }
-      }
-      if (chosen >= 0) {
-        fringe_donors += candidates_[chosen].tier;
-        continue;
-      }
-      if (undecided) status = kUnresolved;
-      orphans += 1.0;
-      out_.donor_status[v] = status;
+          chunk_counts[ctx.chunk_index] = local;
+          return PHX_MC_OK;
+        });
+    require_ok(status, "overset certify_donors parallel_for failed");
+
+    CertifyCounts total{};
+    for (std::size_t c = 0; c < num_chunks; ++c) {
+      total.orphans += chunk_counts[c].orphans;
+      total.repairs += chunk_counts[c].repairs;
+      total.fringe_donors += chunk_counts[c].fringe_donors;
+      total.shared_faces += chunk_counts[c].shared_faces;
     }
-    out_.stats[10] = orphans;
-    out_.stats[11] = repairs;
-    out_.stats[14] = fringe_donors;
-    out_.stats[15] = shared_faces;
+    out_.stats[10] = static_cast<double>(total.orphans);
+    out_.stats[11] = static_cast<double>(total.repairs);
+    out_.stats[14] = static_cast<double>(total.fringe_donors);
+    out_.stats[15] = static_cast<double>(total.shared_faces);
     double holes = 0.0, ambiguous = 0.0;
     for (uint8_t value : hole_) holes += value;
     for (int64_t cell = 0; cell < in_.cell_offsets[in_.part_count]; ++cell) ambiguous += out_.ambiguous[cell];
@@ -1254,6 +1449,7 @@ class Assembly {
   const Input& in_;
   const Output& out_;
   Mesh mesh_;
+  uint32_t workers_ = resolve_parallelism();
   std::vector<uint8_t> hole_, cut_;
   std::vector<std::pair<int64_t, int32_t>> cut_by_;
   std::vector<Wall> walls_;

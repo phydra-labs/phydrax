@@ -102,6 +102,7 @@ from ...meshing._hex_generation import (
     realize_mapped_grid_hexes,
 )
 from ...meshing._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -118,7 +119,7 @@ from ...meshing._quad_generation import (
     prepare_surface_cross_field,
 )
 from ...meshing._result import MeshingComplianceReport
-from ...meshing._scope import MeshingEntityKind, MeshingScope
+from ...meshing._scope import MeshingEntityKind
 from ...meshing._sizing import SizeControlStrength, UniformSizeControl
 from ...meshing._volume_generation import _shape_targets_gated
 from ...meshing.providers._native_options import NativeMeshingOptions
@@ -465,20 +466,6 @@ def _entity_source_ids(
         association, row = record
         result.append(association.source_entity_ids[row])
     return tuple(result)
-
-
-def _mesh_scope(
-    mesh: CellMesh, dimension: int, identifiers: np.ndarray, /
-) -> MeshingScope:
-    entity_set = mesh.entity_set(dimension)
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        entity_set.entity_set_id,
-        identifiers,
-    )
 
 
 def _feature_scaffold_edges(

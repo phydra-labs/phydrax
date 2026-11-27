@@ -1244,6 +1244,8 @@ def native_face_gap_squared(
     first: float,
     last: float,
     /,
+    *,
+    tolerance: float | None = None,
 ) -> Fraction | None:
     """Recompute exact source gaps over the authoritative face region.
 
@@ -1286,14 +1288,24 @@ def native_face_gap_squared(
         # Whole native two-pi shifts on the owning patch leave every surface
         # point unchanged, so the unshifted chart has the identical gap.
         periodic_gap = native_face_gap_squared(
-            curve, periodic_source[0], source_region, first, last
+            curve,
+            periodic_source[0],
+            source_region,
+            first,
+            last,
+            tolerance=tolerance,
         )
         if periodic_gap is not None:
             return periodic_gap
     affine_pcurve = _affine_bspline_pcurve(pcurve, first, last)
     if affine_pcurve is not None:
         affine_gap = native_face_gap_squared(
-            curve, affine_pcurve, source_region, first, last
+            curve,
+            affine_pcurve,
+            source_region,
+            first,
+            last,
+            tolerance=tolerance,
         )
         if affine_gap is not None:
             return affine_gap
@@ -1308,7 +1320,7 @@ def native_face_gap_squared(
         # the endpoint-plus-interpolation line bound carries binary64 rounding
         # and only serves correspondences the exact enclosure does not support.
         composed_gap = rational_spline_face_gap_squared(
-            curve, pcurve, source_region, first, last
+            curve, pcurve, source_region, first, last, tolerance=tolerance
         )
         if composed_gap is not None:
             return composed_gap
@@ -1431,7 +1443,9 @@ def native_face_gap_squared(
     if isinstance(patch, PlanePatch):
         from ._spline_face_gap import rational_spline_face_gap_squared
 
-        return rational_spline_face_gap_squared(curve, pcurve, source_region, first, last)
+        return rational_spline_face_gap_squared(
+            curve, pcurve, source_region, first, last, tolerance=tolerance
+        )
     return None
 
 

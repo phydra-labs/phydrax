@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import final
+from typing import final, Protocol, runtime_checkable
 
 import equinox as eqx
 import numpy as np
@@ -766,89 +766,79 @@ def _cad_plc_data(
     )
 
 
+@runtime_checkable
+class _CurrentBoundQuery(Protocol):
+    def require_current(self, /) -> None: ...
+
+
 def _surface_source_authorities(
     surface: CellMeshingResult, domain: MeshingDomain, /
 ) -> tuple[SurfaceSourceCharts, SourceBoundaryQuery]:
-    surface_source = getattr(surface, "surface_source", None)
+    surface_source = surface.surface_source
     if not isinstance(surface_source, SurfaceSourceCharts):
         raise ValueError(
             "CAD volume source acceptance requires retained SurfaceSourceCharts ancestry."
         )
     surface_source.require_root(surface.mesh, surface.geometry)
     chart_query = surface_source.boundary_source
-    if surface_source is not None:
-        chart_domain = getattr(surface_source, "domain", None)
-        if (
-            chart_domain is None
-            or chart_domain.domain_id != domain.domain_id
-            or getattr(surface_source, "source_id", None) != domain.source_id
-            or getattr(surface_source, "source_revision", None) != domain.source_revision
-        ):
+    chart_domain = surface_source.domain
+    if (
+        chart_domain.domain_id != domain.domain_id
+        or surface_source.source_id != domain.source_id
+        or surface_source.source_revision != domain.source_revision
+    ):
+        raise ValueError(
+            "Accepted surface source charts must bind the exact CAD source domain."
+        )
+    chart_id = surface_source.source_chart_id
+    if not isinstance(chart_id, str) or not chart_id:
+        raise ValueError("Accepted CAD surface charts require a stable chart identity.")
+    cell_ids = np.asarray(surface_source.cell_global_ids, dtype=np.int64)
+    expected_cell_ids = np.concatenate(
+        [np.asarray(block.global_ids, dtype=np.int64) for block in surface.mesh.blocks]
+    )
+    root_parameters = np.asarray(surface_source.root_parameters, dtype=np.float64)
+    root_patches = np.asarray(surface_source.root_patches, dtype=np.int64)
+    if (
+        not np.array_equal(cell_ids, expected_cell_ids)
+        or root_parameters.shape != (cell_ids.size, 3, 2)
+        or not np.all(np.isfinite(root_parameters))
+        or root_patches.shape != cell_ids.shape
+        or not np.all((root_patches >= 0) & (root_patches < len(domain.patches)))
+        or set(root_patches.tolist()) != set(range(len(domain.patches)))
+    ):
+        raise ValueError(
+            "Accepted surface source chart cell IDs and patch parameters must cover its mesh."
+        )
+    face_association = _association_for(surface, 2, required=True)
+    if face_association is None:
+        raise ValueError("CAD surface requires a source-face association.")
+    association_rows = _association_row_map(face_association)
+    dimensions = np.asarray(face_association.source_dimensions, dtype=np.int64)
+    indices = np.asarray(face_association.source_indices, dtype=np.int64)
+    paths = face_association.source_occurrence_paths
+    resolve = _BRepRowResolver(domain)
+    for cell_id, patch in zip(cell_ids.tolist(), root_patches.tolist(), strict=True):
+        association_row = association_rows[int(cell_id)]
+        if int(dimensions[association_row]) != 2:
             raise ValueError(
-                "Accepted surface source charts must bind the exact CAD source domain."
+                "Surface chart cells must retain their B-Rep face association."
             )
-        chart_id = getattr(surface_source, "source_chart_id", None)
-        if not isinstance(chart_id, str) or not chart_id:
+        resolved_patch, _, _ = resolve(
+            2,
+            int(indices[association_row]),
+            tuple(paths[association_row]),
+        )
+        if resolved_patch != int(patch):
             raise ValueError(
-                "Accepted CAD surface charts require a stable chart identity."
+                "Surface chart patch rows disagree with B-Rep association ancestry."
             )
-        cell_ids = np.asarray(
-            getattr(surface_source, "cell_global_ids", ()), dtype=np.int64
+    if chart_query is not None and not isinstance(chart_query, SourceBoundaryQuery):
+        raise TypeError(
+            "Surface source boundary authority must implement SourceBoundaryQuery."
         )
-        expected_cell_ids = np.concatenate(
-            [
-                np.asarray(block.global_ids, dtype=np.int64)
-                for block in surface.mesh.blocks
-            ]
-        )
-        root_parameters = np.asarray(
-            getattr(surface_source, "root_parameters", ()), dtype=np.float64
-        )
-        root_patches = np.asarray(
-            getattr(surface_source, "root_patches", ()), dtype=np.int64
-        )
-        if (
-            not np.array_equal(cell_ids, expected_cell_ids)
-            or root_parameters.shape != (cell_ids.size, 3, 2)
-            or not np.all(np.isfinite(root_parameters))
-            or root_patches.shape != cell_ids.shape
-            or not np.all((root_patches >= 0) & (root_patches < len(domain.patches)))
-            or set(root_patches.tolist()) != set(range(len(domain.patches)))
-        ):
-            raise ValueError(
-                "Accepted surface source chart cell IDs and patch parameters must cover its mesh."
-            )
-        face_association = _association_for(surface, 2, required=True)
-        if face_association is None:
-            raise ValueError("CAD surface requires a source-face association.")
-        association_rows = _association_row_map(face_association)
-        dimensions = np.asarray(face_association.source_dimensions, dtype=np.int64)
-        indices = np.asarray(face_association.source_indices, dtype=np.int64)
-        paths = face_association.source_occurrence_paths
-        resolve = _BRepRowResolver(domain)
-        for cell_id, patch in zip(cell_ids.tolist(), root_patches.tolist(), strict=True):
-            association_row = association_rows[int(cell_id)]
-            if int(dimensions[association_row]) != 2:
-                raise ValueError(
-                    "Surface chart cells must retain their B-Rep face association."
-                )
-            resolved_patch, _, _ = resolve(
-                2,
-                int(indices[association_row]),
-                tuple(paths[association_row]),
-            )
-            if resolved_patch != int(patch):
-                raise ValueError(
-                    "Surface chart patch rows disagree with B-Rep association ancestry."
-                )
-        chart_query = getattr(surface_source, "boundary_source", None)
-        if chart_query is not None and not isinstance(chart_query, SourceBoundaryQuery):
-            raise TypeError(
-                "Surface source boundary authority must implement SourceBoundaryQuery."
-            )
-    certification = getattr(surface, "certification", None)
-    inputs = None if certification is None else getattr(certification, "inputs", None)
-    query = None if inputs is None else getattr(inputs, "source", None)
+    certification = surface.certification
+    query = None if certification is None else certification.inputs.source
     if query is not None and not isinstance(query, SourceBoundaryQuery):
         raise TypeError(
             "Accepted surface certification source must implement SourceBoundaryQuery."
@@ -3496,9 +3486,8 @@ class PreparedCadVolume(StrictModule, NonTrainableState):
         self.source.domain.require_current(
             self.source.source_id, self.source.source_revision
         )
-        require_current = getattr(self.source.fidelity_source, "require_current", None)
-        if require_current is not None:
-            require_current()
+        if isinstance(self.source.fidelity_source, _CurrentBoundQuery):
+            self.source.fidelity_source.require_current()
         translated = _translate_specification(self.source, self.specification)
         plc_complex = self.source.plc_source.complex
         plc_edge_row_by_key: dict[tuple[str, tuple[str, ...]], int] = {}

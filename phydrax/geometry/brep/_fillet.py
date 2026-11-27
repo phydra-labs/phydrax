@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._validation import positive_finite_float
 from ...discretization._exact_algebraic_geometry import ExactScalar
@@ -94,7 +95,8 @@ class BRepBlendResult(StrictModule):
     sensitivity_status: BRepBlendSensitivityStatus = eqx.field(static=True)
     sensitivity_reason: str = eqx.field(static=True)
     parameter_range: CertifiedParameterRange | None = eqx.field(static=True)
-    approximation_evidence: CertifiedApproximationEvidence | None = eqx.field(static=True)
+    evidence: CertifiedApproximationEvidence | None = eqx.field(static=True)
+    result_id: str = eqx.field(static=True)
 
     def __init__(
         self,
@@ -109,18 +111,18 @@ class BRepBlendResult(StrictModule):
         sensitivity_status: BRepBlendSensitivityStatus = "not_applicable",
         sensitivity_reason: str = "",
         parameter_range: CertifiedParameterRange | None = None,
-        approximation_evidence: CertifiedApproximationEvidence | None = None,
+        evidence: CertifiedApproximationEvidence | None = None,
     ) -> None:
         self.status = parse(status, BRepBlendStatus, "blend.status")
         if (self.status == "certified") != (model is not None):
             raise ValueError(
                 "BRepBlendResult.model must be present only for a certified result; got inconsistent status and model"
             )
-        if approximation_evidence is not None and not isinstance(
-            approximation_evidence, CertifiedApproximationEvidence
+        if evidence is not None and not isinstance(
+            evidence, CertifiedApproximationEvidence
         ):
             raise TypeError(
-                "BRepBlendResult.approximation_evidence must be a CertifiedApproximationEvidence or None."
+                "BRepBlendResult.evidence must be a CertifiedApproximationEvidence or None."
             )
         self.reason = reason
         self.source_model_id = source_model_id
@@ -139,7 +141,28 @@ class BRepBlendResult(StrictModule):
             )
         self.sensitivity_reason = sensitivity_reason
         self.parameter_range = parameter_range
-        self.approximation_evidence = approximation_evidence
+        self.evidence = evidence
+        self.result_id = canonical_fingerprint(
+            {
+                "kind": "brep-blend-result",
+                "status": self.status,
+                "reason": reason,
+                "source_model_id": source_model_id,
+                "source_edges": tuple(
+                    (
+                        edge.source_id,
+                        edge.source_revision,
+                        edge.kind,
+                        edge.index,
+                        edge.occurrence_path,
+                    )
+                    for edge in source_edges
+                ),
+                "target_model_id": None if model is None else model.model_id,
+                "sensitivity_status": self.sensitivity_status,
+                "evidence_id": None if evidence is None else evidence.evidence_id,
+            }
+        )
 
 
 def _refusal(
@@ -151,7 +174,7 @@ def _refusal(
     *,
     parameter: str,
     parameter_range: CertifiedParameterRange | None = None,
-    approximation_evidence: CertifiedApproximationEvidence | None = None,
+    evidence: CertifiedApproximationEvidence | None = None,
 ) -> BRepBlendResult:
     return BRepBlendResult(
         status=status,
@@ -161,7 +184,7 @@ def _refusal(
         model=None,
         g1_angle_bounds=jnp.empty((0, 2), dtype=jnp.float64),
         parameter_range=parameter_range or unknown_parameter_range(parameter, reason),
-        approximation_evidence=approximation_evidence,
+        evidence=evidence,
     )
 
 
@@ -190,10 +213,10 @@ def brep_fillet(
     propagate_tangent_chain: bool = False,
     corner_strategy: CornerBlendStrategy = "setback_biquintic_g1",
 ) -> BRepBlendResult:
-    """Blend selected edges with an exact analytic fillet or opt-in Tier-2 rolling-ball blend.
+    """Blend selected edges with an exact analytic fillet or opt-in certified rolling-ball blend.
 
     When ``approximation_policy`` is ``None`` and only a constant circular G1 radius is
-    requested, the exact Tier-1 analytic path runs unchanged and refuses corners or
+    requested, the exact analytic path runs unchanged and refuses corners or
     non-analytic adjacencies. Variable-radius laws, G2 quintic profiles, tangent chain
     propagation, freeform faces, and multi-edge corners require an explicit
     ``CertifiedApproximationPolicy``.
@@ -235,7 +258,7 @@ def brep_fillet(
                     )
                 seq_vals.append(positive_finite_float(float(item), "radius"))
             radius_normalized = tuple(seq_vals)
-        tier2_requested = (
+        rolling_ball_requested = (
             radius_law is not None
             or parsed_profile != "circular_g1"
             or parsed_corner != "setback_biquintic_g1"
@@ -243,7 +266,7 @@ def brep_fillet(
             or is_seq_radius
         )
         if approximation_policy is None:
-            if tier2_requested:
+            if rolling_ball_requested:
                 raise ValueError(
                     "Variable-radius laws, non-circular profiles, non-default corner "
                     "strategies, per-edge radii, and tangent-chain propagation require "
@@ -261,7 +284,7 @@ def brep_fillet(
                 include_parameter_range=include_parameter_range,
             )
         if approximation_policy.mode == "exact_only":
-            if tier2_requested:
+            if rolling_ball_requested:
                 refusal_ev = CertifiedApproximationEvidence(
                     status="refused",
                     operation="brep_fillet",
@@ -271,7 +294,7 @@ def brep_fillet(
                     position_bound=0.0,
                     angular_bound=0.0,
                     regularity_certified=False,
-                    reason="Policy mode 'exact_only' refuses Tier-2 rolling-ball fillet options.",
+                    reason="Policy mode 'exact_only' refuses certified rolling-ball fillet options.",
                 )
                 return _refusal(
                     model,
@@ -279,7 +302,7 @@ def brep_fillet(
                     "unsupported",
                     refusal_ev.reason,
                     parameter="radius",
-                    approximation_evidence=refusal_ev,
+                    evidence=refusal_ev,
                 )
             if not isinstance(radius_normalized, float):
                 raise ValueError("brep_fillet requires a positive scalar radius.")
@@ -326,10 +349,10 @@ def brep_chamfer(
     corner_strategy: CornerBlendStrategy = "setback_biquintic_g1",
     chamfer_angle: SupportsFloat | None = None,
 ) -> BRepBlendResult:
-    """Replace selected edges by analytic or opt-in Tier-2 curved chamfer faces.
+    """Replace selected edges by exact analytic or opt-in certified bounded-approximation curved chamfer faces.
 
     When ``approximation_policy`` is ``None`` and neither ``chamfer_angle`` nor
-    ``propagate_tangent_chain`` is set, the exact Tier-1 analytic path runs unchanged.
+    ``propagate_tangent_chain`` is set, the exact analytic path runs unchanged.
     """
     try:
         parsed_corner = parse(corner_strategy, CornerBlendStrategy, "corner_strategy")
@@ -377,13 +400,13 @@ def brep_chamfer(
             if len(parsed_setbacks) == 1
             else (parsed_setbacks[0], parsed_setbacks[1])
         )
-        tier2_requested = (
+        rolling_ball_requested = (
             chamfer_angle_ is not None
             or propagate_tangent_chain
             or parsed_corner != "setback_biquintic_g1"
         )
         if approximation_policy is None:
-            if tier2_requested:
+            if rolling_ball_requested:
                 raise ValueError(
                     "Distance-angle chamfers, non-default corner strategies, and "
                     "tangent-chain propagation require an explicit CertifiedApproximationPolicy."
@@ -398,7 +421,7 @@ def brep_chamfer(
                 include_parameter_range=include_parameter_range,
             )
         if approximation_policy.mode == "exact_only":
-            if tier2_requested:
+            if rolling_ball_requested:
                 refusal_ev = CertifiedApproximationEvidence(
                     status="refused",
                     operation="brep_chamfer",
@@ -408,7 +431,7 @@ def brep_chamfer(
                     position_bound=0.0,
                     angular_bound=0.0,
                     regularity_certified=False,
-                    reason="Policy mode 'exact_only' refuses Tier-2 chamfer options.",
+                    reason="Policy mode 'exact_only' refuses certified bounded-approximation chamfer options.",
                 )
                 return _refusal(
                     model,
@@ -416,7 +439,7 @@ def brep_chamfer(
                     "unsupported",
                     refusal_ev.reason,
                     parameter="setback_scale",
-                    approximation_evidence=refusal_ev,
+                    evidence=refusal_ev,
                 )
             return _blend(
                 model,

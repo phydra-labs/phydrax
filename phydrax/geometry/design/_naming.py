@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, TYPE_CHECKING, TypeAlias
+from typing import final, Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 
@@ -30,6 +30,7 @@ class RecipeNamingError(ValueError):
     """Recipe identity is unsupported, incomplete, split, merged, or ambiguous."""
 
 
+@final
 class RecipeEntityName(StrictModule):
     """Geometry-independent identity declared by a recipe, not an importer index."""
 
@@ -96,6 +97,7 @@ def _name_family(
     return names_
 
 
+@final
 class RecipeEntityNames(StrictModule):
     """Bind stable recipe values to one model's face and edge entities.
 

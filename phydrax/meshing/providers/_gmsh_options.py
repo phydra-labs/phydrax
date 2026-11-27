@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import final
 
 import equinox as eqx
 import numpy as np
@@ -93,6 +94,7 @@ class GmshHighOrderOptimization(StrEnum):
                 raise ValueError("Unsupported Gmsh high-order optimization.")
 
 
+@final
 class GmshOptions(StrictModule, NonTrainableState):
     """Provider execution options; scientific requests live in specifications.
 

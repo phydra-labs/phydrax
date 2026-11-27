@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from importlib import import_module, metadata
 
 import jax.numpy as jnp
@@ -76,44 +76,54 @@ class FTetWildOptions:
             raise ValueError("maximum_iterations and maximum_threads must be positive.")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class FTetWildMeshingPlan:
     source: SurfaceModel
     specification: VolumeMeshingSpec
     options: FTetWildOptions
     audit_policy: CellMeshAuditPolicy
     support: ProviderSupportReport
-    plan_id: str = field(init=False)
+    plan_id: str
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.options, FTetWildOptions):
+    def __init__(
+        self,
+        source: SurfaceModel,
+        specification: VolumeMeshingSpec,
+        options: FTetWildOptions,
+        audit_policy: CellMeshAuditPolicy,
+        support: ProviderSupportReport | None = None,
+    ) -> None:
+        if not isinstance(options, FTetWildOptions):
             raise TypeError("options must be FTetWildOptions.")
-        if not isinstance(self.audit_policy, CellMeshAuditPolicy):
+        if not isinstance(audit_policy, CellMeshAuditPolicy):
             raise TypeError("audit_policy must be CellMeshAuditPolicy.")
-        actual_support = FTetWildProvider(self.options).validate(
-            self.source, self.specification
-        )
+        actual_support = FTetWildProvider(options).validate(source, specification)
         actual_support.require_supported()
-        if actual_support.report_id != self.support.report_id:
+        if support is not None and actual_support.report_id != support.report_id:
             raise ValueError(
                 "support report is not bound to this source and specification."
             )
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "specification", specification)
+        object.__setattr__(self, "options", options)
+        object.__setattr__(self, "audit_policy", audit_policy)
+        object.__setattr__(self, "support", actual_support)
         object.__setattr__(
             self,
             "plan_id",
             canonical_fingerprint(
                 {
                     "kind": "ftetwild-meshing-plan",
-                    "source_mesh": self.source.mesh.mesh_id,
-                    "source_model": self.source.model_id,
-                    "specification": self.specification.specification_id,
-                    "envelope_distance": self.options.envelope_distance,
-                    "maximum_iterations": self.options.maximum_iterations,
-                    "stop_quality": self.options.stop_quality,
-                    "maximum_threads": self.options.maximum_threads,
-                    "skip_simplify": self.options.skip_simplify,
-                    "coarsen": self.options.coarsen,
-                    "audit_policy": self.audit_policy.policy_id,
+                    "source_mesh": source.mesh.mesh_id,
+                    "source_model": source.model_id,
+                    "specification": specification.specification_id,
+                    "envelope_distance": options.envelope_distance,
+                    "maximum_iterations": options.maximum_iterations,
+                    "stop_quality": options.stop_quality,
+                    "maximum_threads": options.maximum_threads,
+                    "skip_simplify": options.skip_simplify,
+                    "coarsen": options.coarsen,
+                    "audit_policy": audit_policy.policy_id,
                 }
             ),
         )
@@ -189,9 +199,8 @@ class FTetWildProvider:
         )
 
     @staticmethod
+    @checked
     def inspect_source(source: SurfaceModel, /) -> MeshingSourceDescriptor:
-        if not isinstance(source, SurfaceModel):
-            raise TypeError("source must be SurfaceModel.")
         connectivity = source.mesh.connectivity
         if not isinstance(connectivity, PolygonalConnectivity):
             raise TypeError("SurfaceModel source requires PolygonalConnectivity.")
@@ -283,6 +292,7 @@ class FTetWildProvider:
             weakened_guarantees=tuple(weakened),
         )
 
+    @checked
     def plan(
         self,
         source: SurfaceModel,
@@ -296,12 +306,11 @@ class FTetWildProvider:
             specification,
             self.options,
             CellMeshAuditPolicy() if audit_policy is None else audit_policy,
-            self.validate(source, specification),
         )
 
     @checked
     def execute(self, plan: FTetWildMeshingPlan, /) -> CellMeshingResult:
-        self.validate(plan.source, plan.specification).require_supported()
+        plan.support.require_supported()
         started = time.perf_counter()
         emit(
             "DEBUG",

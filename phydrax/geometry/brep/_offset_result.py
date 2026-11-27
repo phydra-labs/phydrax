@@ -113,6 +113,20 @@ def _entity_key(entity: BRepEntityId, /) -> tuple[str, int, tuple[str, ...]]:
     return entity.kind, entity.index, entity.occurrence_path
 
 
+def _model_entity_ids(model: BRepModel, kind: str, /) -> tuple[BRepEntityId, ...]:
+    match kind:
+        case "solid":
+            return model.solid_ids
+        case "face":
+            return model.face_ids
+        case "edge":
+            return model.edge_ids
+        case "vertex":
+            return model.vertex_ids
+        case _:
+            raise ValueError(f"Unsupported B-Rep entity kind {kind!r}.")
+
+
 def _entity_images(
     source: BRepModel,
     target: BRepModel,
@@ -120,8 +134,8 @@ def _entity_images(
     index_images: dict[int, int],
     /,
 ) -> tuple[tuple[BRepEntityId, BRepEntityId], ...]:
-    source_ids = getattr(source, f"{kind}_ids")
-    target_ids = getattr(target, f"{kind}_ids")
+    source_ids = _model_entity_ids(source, kind)
+    target_ids = _model_entity_ids(target, kind)
     images = []
     for source_id in source_ids:
         target_index = index_images.get(source_id.index)
@@ -136,8 +150,8 @@ def _entity_images(
 def _images(
     source: BRepModel, target: BRepModel, kind: str, /
 ) -> tuple[tuple[BRepEntityId, BRepEntityId], ...]:
-    source_ids = getattr(source, f"{kind}_ids")
-    target_ids = getattr(target, f"{kind}_ids")
+    source_ids = _model_entity_ids(source, kind)
+    target_ids = _model_entity_ids(target, kind)
     if len(source_ids) != len(target_ids):
         raise ValueError(
             f"BRepOffsetResult.{kind}_images requires topology-preserving source and target banks."

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from math import atan2, pi
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -89,6 +90,7 @@ from ._root_bindings import (
 )
 
 
+@final
 class _Side(StrictModule):
     face: int
     patch: CylinderPatch
@@ -107,6 +109,7 @@ class _Side(StrictModule):
     source_phase_shift: Fraction
 
 
+@final
 class _Junction(StrictModule):
     geometry: BRepGeometry
     sides: tuple[_Side, _Side]
@@ -126,6 +129,7 @@ class _Junction(StrictModule):
     height_exact: Fraction
 
 
+@final
 class _Blend(StrictModule):
     points: np.ndarray
     angles: tuple[float, float]
@@ -164,10 +168,6 @@ def _fraction_exact(value: ExactScalar, /) -> Fraction:
             "unsupported parallel-cylinder blend: this analytic branch requires rational frame coefficients"
         )
     return value
-
-
-def _rational_exact_vector(values: _ExactVector, /) -> _Vector:
-    return tuple(_fraction_exact(value) for value in values)
 
 
 def _rational_exact_vector3(values: _ExactVector, /) -> _Vector3:
@@ -1114,6 +1114,7 @@ def _cap_pcurve(
     )
 
 
+@final
 class _StagedEdges(StrictModule):
     builder: _Builder
     new_vertices: list[tuple[int, int]]
@@ -1156,6 +1157,7 @@ class _StagedEdges(StrictModule):
     ) = None
 
 
+@final
 class _StagedBlend(StrictModule):
     patch: CylinderPatch | PlanePatch | RuledSurface
     cap_edges: list[int]
@@ -2658,6 +2660,7 @@ def parallel_cylinder_g1_bounds(
     return np.stack((np.zeros(2, dtype=np.float64), angle_upper), axis=1)
 
 
+@final
 class ParallelCylinderRadiusMap(AbstractBRepParameterMap):
     """One radius parameter realizing correlated carriers, trims, and mesh UVs."""
 
@@ -2783,6 +2786,7 @@ class ParallelCylinderRadiusMap(AbstractBRepParameterMap):
         )
 
 
+@final
 class _BoundParallelCylinderRadiusMap(AbstractBoundBRepParameterMap):
     radius: ParameterBinding = eqx.field(static=True)
     reference: BRepModel

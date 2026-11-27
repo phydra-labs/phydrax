@@ -59,6 +59,39 @@ PCurveRecoverResult recover_certified_pcurve(
 bool eval_bspline_2d(int32_t degree, const std::vector<double>& knots,
                      const std::vector<double>& ctrl_uv, double t, double uv_out[2]) noexcept;
 
+// Whole-domain interval certification result for ||C_3d(t) - S(p(t))||.
+struct SpanCertResult {
+  double max_upper = std::numeric_limits<double>::infinity();
+  double max_lower = 0.0;
+  bool valid = false;
+};
+
+struct WholeDomainCert {
+  double max_upper = std::numeric_limits<double>::infinity();
+  double max_lower = 0.0;
+  bool valid = false;
+  std::vector<double> sub_a;
+  std::vector<double> sub_b;
+  std::vector<SpanCertResult> sub_res;
+};
+
+// Whole-domain parallel interval certification of a clamped 2D B-spline p-curve
+// (degree 1..3, knots, interleaved ctrl_uv) against curve_node on surface_node.
+WholeDomainCert certify_pcurve_whole_domain(
+    const CadGeometry& geom, int32_t curve_node, int32_t surface_node, int degree,
+    const std::vector<double>& knots, const std::vector<double>& ctrl_uv,
+    const std::vector<double>& curve_breaks, const double* coeff_lo, const double* coeff_hi,
+    int64_t coeff_count, double target_tol, int32_t max_depth, uint32_t parallelism);
+
+// Whole-domain interval certification of any 1D->2D CadGeometry pcurve_node against
+// curve_node on surface_node over [t_lo, t_hi]. Uses the Bernstein convex hull route
+// when pcurve_node is a polynomial B-spline of degree 1..3, and direct outward-rounded
+// Taylor/mean-value interval jets for general analytic, rational, or composite p-curves.
+WholeDomainCert certify_pcurve_node_whole_domain(
+    const CadGeometry& geom, int32_t curve_node, int32_t pcurve_node, int32_t surface_node,
+    double t_lo, double t_hi, const double* coeff_lo, const double* coeff_hi, int64_t coeff_count,
+    double target_tol, int32_t max_depth, uint32_t parallelism);
+
 // ------------------------------------ Displacement-Bounded Topology Healing
 
 struct HealingOptions {

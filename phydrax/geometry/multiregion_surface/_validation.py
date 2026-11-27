@@ -36,7 +36,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 
-from ..._bvh import bvh_overlap_pair_blocks, prepare_bvh
+from ..._bvh import bvh_overlap_pair_blocks, host_tree_arrays, PackedBVH, prepare_bvh
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._geometry_predicates import (
     orient2d,
@@ -44,7 +44,15 @@ from ..._geometry_predicates import (
     PredicateMode,
     resolve_host_predicate_mode,
 )
-from .._rational import rational_cross, rational_dot
+from .._rational import (
+    fraction_down,
+    fraction_up,
+    rational_cross,
+    rational_dot,
+    rational_point3,
+    rational_sub,
+    RationalPoint3,
+)
 from ._contracts import (
     DRY_FOAM_EDGE_VALENCE,
     DRY_FOAM_VERTEX_REGIONS,
@@ -57,6 +65,9 @@ from ._topology import MultiRegionSurfaceTopology
 
 
 _PROJECTION_AXES = np.asarray(((1, 2), (0, 2), (0, 1)))
+_FLOAT64_EPS = float(np.finfo(np.float64).eps)
+_FLOAT64_TINY = float(np.finfo(np.float64).tiny)
+_FLOAT64_ETA = float(np.nextafter(0.0, 1.0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,7 +507,7 @@ def _self_intersections(
     faces: np.ndarray,
     valid: np.ndarray,
     /,
-) -> _Intersections:
+) -> tuple[_Intersections, PackedBVH | None]:
     """Exhaustively scan BVH-overlap face pairs with exact narrow predicates."""
     # The exact welded triangle-pair classifier is owned by the meshing audit;
     # importing it lazily keeps geometry importable before meshing.
@@ -504,7 +515,7 @@ def _self_intersections(
 
     selected = np.flatnonzero(valid)
     if selected.size < 2:
-        return _Intersections(True, 0, 0, 0)
+        return _Intersections(True, 0, 0, 0), None
     triangles = points[faces[selected]]
     bvh = prepare_bvh(
         np.min(triangles, axis=1), np.max(triangles, axis=1), dtype=np.float64
@@ -521,7 +532,8 @@ def _self_intersections(
             hit, certain = _triangle_pairs_intersect(points, faces[first], faces[second])
             intersecting += int(np.count_nonzero(hit & certain))
             uncertain += int(np.count_nonzero(~certain))
-    return _Intersections(True, intersecting, uncertain, candidates)
+    shared_bvh = bvh if selected.size == faces.shape[0] else None
+    return _Intersections(True, intersecting, uncertain, candidates), shared_bvh
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,104 +546,305 @@ class _Connectivity:
     face_side_components: np.ndarray
 
 
-type _ExactVec3 = tuple[Fraction, Fraction, Fraction]
+def _exact_vertex(
+    points: np.ndarray, cache: dict[int, RationalPoint3], index: int, /
+) -> RationalPoint3:
+    cached = cache.get(index)
+    if cached is None:
+        cached = rational_point3(points[index])
+        cache[index] = cached
+    return cached
 
 
-def _exact_point(row: np.ndarray, /) -> _ExactVec3:
-    return (
-        Fraction(float(row[0])),
-        Fraction(float(row[1])),
-        Fraction(float(row[2])),
+def _rational_point_bounds(
+    point: RationalPoint3, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return binary64 approximation, directed bounds, and exact half-width error."""
+    approx = np.asarray(
+        (float(point[0]), float(point[1]), float(point[2])), dtype=np.float64
     )
+    lower = np.asarray(
+        (fraction_down(point[0]), fraction_down(point[1]), fraction_down(point[2])),
+        dtype=np.float64,
+    )
+    upper = np.asarray(
+        (fraction_up(point[0]), fraction_up(point[1]), fraction_up(point[2])),
+        dtype=np.float64,
+    )
+    return approx, lower, upper, upper - lower
 
 
-def _exact_sub(first: _ExactVec3, second: _ExactVec3, /) -> _ExactVec3:
-    return (first[0] - second[0], first[1] - second[1], first[2] - second[2])
-
-
-def _ray_candidate_faces(
-    origin: np.ndarray,
-    direction: np.ndarray,
-    face_min: np.ndarray,
-    face_max: np.ndarray,
-    pad: float,
+def _ray_hits_boxes(
+    origin_lo: np.ndarray,
+    origin_hi: np.ndarray,
+    direction_lo: np.ndarray,
+    direction_hi: np.ndarray,
+    box_min: np.ndarray,
+    box_max: np.ndarray,
     /,
 ) -> np.ndarray:
-    """Conservative AABB filter for triangles that may meet the open ray."""
-    count = face_min.shape[0]
+    """Conservative AABB filter for boxes that may meet the open ray ``t > 0``."""
+    count = box_min.shape[0]
     may_hit = np.ones((count,), dtype=np.bool_)
     t_low = np.zeros((count,), dtype=np.float64)
     t_high = np.full((count,), np.inf, dtype=np.float64)
-    for axis in range(3):
-        slope = float(direction[axis])
-        low = face_min[:, axis] - pad
-        high = face_max[:, axis] + pad
-        if slope == 0.0:
-            may_hit &= (low <= origin[axis]) & (origin[axis] <= high)
-        else:
-            t0 = (low - origin[axis]) / slope
-            t1 = (high - origin[axis]) / slope
-            t_low = np.maximum(t_low, np.minimum(t0, t1))
-            t_high = np.minimum(t_high, np.maximum(t0, t1))
-    slack = 1.0e-6 * (
-        1.0 + np.abs(t_low) + np.where(np.isfinite(t_high), np.abs(t_high), 0.0)
+    lower_scale = 1.0 - 8.0 * _FLOAT64_EPS
+    upper_scale = 1.0 + 8.0 * _FLOAT64_EPS
+    tiny_pad = 16.0 * _FLOAT64_TINY
+    with np.errstate(over="ignore", under="ignore"):
+        for axis in range(3):
+            d_lo_raw = float(direction_lo[axis])
+            d_hi_raw = float(direction_hi[axis])
+            if d_lo_raw == 0.0 and d_hi_raw == 0.0:
+                may_hit &= (box_min[:, axis] <= origin_hi[axis]) & (
+                    origin_lo[axis] <= box_max[:, axis]
+                )
+                continue
+            if d_lo_raw > 0.0:
+                d_lo, d_hi = d_lo_raw, d_hi_raw
+                o_lo, o_hi = float(origin_lo[axis]), float(origin_hi[axis])
+                lo, hi = box_min[:, axis], box_max[:, axis]
+            elif d_hi_raw < 0.0:
+                d_lo, d_hi = -d_hi_raw, -d_lo_raw
+                o_lo, o_hi = -float(origin_hi[axis]), -float(origin_lo[axis])
+                lo, hi = -box_max[:, axis], -box_min[:, axis]
+            else:
+                continue
+            may_hit &= hi >= o_lo
+            raw_t0 = np.where(lo > o_hi, lo - o_hi, 0.0) / d_hi
+            t0 = np.where(
+                np.isfinite(raw_t0),
+                np.maximum(0.0, raw_t0 * lower_scale - tiny_pad),
+                0.0,
+            )
+            raw_t1 = np.where(hi >= o_lo, hi - o_lo, 0.0) / d_lo
+            t1 = np.where(
+                np.isfinite(raw_t1),
+                raw_t1 * upper_scale + tiny_pad,
+                np.inf,
+            )
+            t_low = np.maximum(t_low, t0)
+            t_high = np.minimum(t_high, t1)
+    return may_hit & (t_low <= t_high)
+
+
+def _bvh_ray_candidate_faces(
+    origin_lo: np.ndarray,
+    origin_hi: np.ndarray,
+    direction_lo: np.ndarray,
+    direction_hi: np.ndarray,
+    tree: tuple[np.ndarray, ...],
+    /,
+) -> np.ndarray:
+    """Traverse a host packed BVH for faces whose AABBs may meet the open ray."""
+    node_min, node_max, left, right, leaf_id, leaf_items, item_min, item_max = tree
+    if node_min.shape[0] == 0:
+        return np.empty((0,), dtype=np.int64)
+    nodes = np.zeros((1,), dtype=np.int64)
+    leaf_chunks: list[np.ndarray] = []
+    while nodes.size:
+        hit = _ray_hits_boxes(
+            origin_lo,
+            origin_hi,
+            direction_lo,
+            direction_hi,
+            node_min[nodes],
+            node_max[nodes],
+        )
+        active = nodes[hit]
+        if not active.size:
+            break
+        is_leaf = leaf_id[active] >= 0
+        if np.any(is_leaf):
+            items = leaf_items[leaf_id[active[is_leaf]]].reshape(-1)
+            valid_items = items[items >= 0]
+            if valid_items.size:
+                leaf_chunks.append(valid_items)
+        internal = active[~is_leaf]
+        if not internal.size:
+            break
+        nodes = np.concatenate((left[internal], right[internal]))
+    if not leaf_chunks:
+        return np.empty((0,), dtype=np.int64)
+    candidates = np.concatenate(leaf_chunks)
+    item_hit = _ray_hits_boxes(
+        origin_lo,
+        origin_hi,
+        direction_lo,
+        direction_hi,
+        item_min[candidates],
+        item_max[candidates],
     )
-    return np.flatnonzero(may_hit & (t_high >= -slack) & (t_low <= t_high + slack))
+    return candidates[item_hit]
 
 
-def _exact_ray_windings(
-    origin: _ExactVec3,
-    direction: _ExactVec3,
+def _perm3(first: np.ndarray, second: np.ndarray, third: np.ndarray, /) -> np.ndarray:
+    return (
+        first[:, 0] * (second[:, 1] * third[:, 2] + second[:, 2] * third[:, 1])
+        + first[:, 1] * (second[:, 2] * third[:, 0] + second[:, 0] * third[:, 2])
+        + first[:, 2] * (second[:, 0] * third[:, 1] + second[:, 1] * third[:, 0])
+    )
+
+
+def _det3_with_bound(
+    u: np.ndarray,
+    v: np.ndarray,
+    w: np.ndarray,
+    eu: np.ndarray,
+    ev: np.ndarray,
+    ew: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized binary64 3x3 determinant and conservative total error bound."""
+    det = (
+        u[:, 0] * (v[:, 1] * w[:, 2] - v[:, 2] * w[:, 1])
+        + u[:, 1] * (v[:, 2] * w[:, 0] - v[:, 0] * w[:, 2])
+        + u[:, 2] * (v[:, 0] * w[:, 1] - v[:, 1] * w[:, 0])
+    )
+    ua, va, wa = np.abs(u), np.abs(v), np.abs(w)
+    u_hi = ua + eu
+    v_hi = va + ev
+    w_hi = wa + ew
+    perm = _perm3(ua, va, wa)
+    pert = _perm3(eu, v_hi, w_hi) + _perm3(u_hi, ev, w_hi) + _perm3(u_hi, v_hi, ew)
+    underflow = (
+        16.0
+        * _FLOAT64_ETA
+        * (np.sum(u_hi, axis=-1) + np.sum(v_hi, axis=-1) + np.sum(w_hi, axis=-1))
+    )
+    bound = 16.0 * _FLOAT64_EPS * perm + 2.0 * pert + underflow + 16.0 * _FLOAT64_TINY
+    return det, bound
+
+
+def _certified_signs(
+    values: np.ndarray, bounds: np.ndarray, /
+) -> tuple[np.ndarray, np.ndarray]:
+    finite = np.isfinite(values) & np.isfinite(bounds)
+    return finite & (values > bounds), finite & (values < -bounds)
+
+
+def _exact_face_ray_crossing(
+    origin: RationalPoint3,
+    direction: RationalPoint3,
+    p0: RationalPoint3,
+    p1: RationalPoint3,
+    p2: RationalPoint3,
+    /,
+) -> int | None:
+    """Exact crossing sign (+1/-1/0) of one triangle, or ``None`` on degeneracy."""
+    q0 = rational_sub(p0, origin)
+    q1 = rational_sub(p1, origin)
+    q2 = rational_sub(p2, origin)
+    normal = rational_cross(rational_sub(p1, p0), rational_sub(p2, p0))
+    denom = rational_dot(direction, normal)
+    numer = rational_dot(q0, normal)
+    if denom == 0:
+        return None if numer == 0 else 0
+    if denom > 0:
+        if numer <= 0:
+            return 0
+        w0 = rational_dot(direction, rational_cross(q1, q2))
+        if w0 < 0:
+            return 0
+        w1 = rational_dot(direction, rational_cross(q2, q0))
+        if w1 < 0:
+            return 0
+        w2 = denom - w0 - w1
+        if w2 < 0:
+            return 0
+        return None if (w0 == 0 or w1 == 0 or w2 == 0) else 1
+    if numer >= 0:
+        return 0
+    w0 = rational_dot(direction, rational_cross(q1, q2))
+    if w0 > 0:
+        return 0
+    w1 = rational_dot(direction, rational_cross(q2, q0))
+    if w1 > 0:
+        return 0
+    w2 = denom - w0 - w1
+    if w2 > 0:
+        return 0
+    return None if (w0 == 0 or w1 == 0 or w2 == 0) else -1
+
+
+def _ray_windings(
+    origin: RationalPoint3,
+    direction: RationalPoint3,
+    origin_float: np.ndarray,
+    origin_err: np.ndarray,
+    direction_float: np.ndarray,
+    direction_err: np.ndarray,
     face_index: int,
     candidates: np.ndarray,
-    exact_points: list[_ExactVec3],
+    points: np.ndarray,
+    exact_points: dict[int, RationalPoint3],
     faces: np.ndarray,
     labels: np.ndarray,
     region_count: int,
     /,
 ) -> list[int] | None:
-    """Exact signed region-cycle crossings along ``origin + t * direction`` (``t > 0``).
+    """Float-filtered exact signed region-cycle crossings along ``origin + t * direction``.
 
+    Uses vectorized binary64 Plucker determinants with conservative error bounds
+    and falls back to exact ``Fraction`` arithmetic only on ambiguous candidates.
     Returns ``None`` if the ray touches any triangle edge, vertex, or coplanar
     plane so the caller selects the next moment-curve direction.
     """
     windings = [0] * region_count
-    for other in candidates.tolist():
-        if other == face_index:
-            continue
+    others = candidates[candidates != face_index]
+    if not others.size:
+        return windings
+    tri = points[faces[others]]
+    p0, p1, p2 = tri[:, 0], tri[:, 1], tri[:, 2]
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        q0 = p0 - origin_float
+        q1 = p1 - origin_float
+        q2 = p2 - origin_float
+        eq0 = 2.0 * _FLOAT64_EPS * np.abs(q0) + origin_err
+        eq1 = 2.0 * _FLOAT64_EPS * np.abs(q1) + origin_err
+        eq2 = 2.0 * _FLOAT64_EPS * np.abs(q2) + origin_err
+        e01 = p1 - p0
+        e02 = p2 - p0
+        ee01 = 2.0 * _FLOAT64_EPS * np.abs(e01)
+        ee02 = 2.0 * _FLOAT64_EPS * np.abs(e02)
+        d_vec = np.broadcast_to(direction_float, p0.shape)
+        ed_vec = np.broadcast_to(direction_err, p0.shape)
+        denom, b_denom = _det3_with_bound(d_vec, e01, e02, ed_vec, ee01, ee02)
+        numer, b_numer = _det3_with_bound(q0, q1, q2, eq0, eq1, eq2)
+        w0, b_w0 = _det3_with_bound(d_vec, q1, q2, ed_vec, eq1, eq2)
+        w1, b_w1 = _det3_with_bound(d_vec, q2, q0, ed_vec, eq2, eq0)
+        w2, b_w2 = _det3_with_bound(d_vec, q0, q1, ed_vec, eq0, eq1)
+    d_pos, d_neg = _certified_signs(denom, b_denom)
+    n_pos, n_neg = _certified_signs(numer, b_numer)
+    w0_pos, w0_neg = _certified_signs(w0, b_w0)
+    w1_pos, w1_neg = _certified_signs(w1, b_w1)
+    w2_pos, w2_neg = _certified_signs(w2, b_w2)
+    miss = (d_pos & (n_neg | w0_neg | w1_neg | w2_neg)) | (
+        d_neg & (n_pos | w0_pos | w1_pos | w2_pos)
+    )
+    hit_pos = d_pos & n_pos & w0_pos & w1_pos & w2_pos
+    hit_neg = d_neg & n_neg & w0_neg & w1_neg & w2_neg
+    ambiguous = ~(miss | hit_pos | hit_neg)
+    for other in others[ambiguous].tolist():
         i0, i1, i2 = int(faces[other, 0]), int(faces[other, 1]), int(faces[other, 2])
-        p0, p1, p2 = exact_points[i0], exact_points[i1], exact_points[i2]
-        e01 = _exact_sub(p1, p0)
-        e02 = _exact_sub(p2, p0)
-        normal = rational_cross(e01, e02)
-        denom = rational_dot(direction, normal)
-        numer = rational_dot(_exact_sub(p0, origin), normal)
-        if denom == 0:
-            if numer == 0:
-                return None
-            continue
-        parameter = numer / denom
-        if parameter <= 0:
-            continue
-        hit: _ExactVec3 = (
-            origin[0] + parameter * direction[0],
-            origin[1] + parameter * direction[1],
-            origin[2] + parameter * direction[2],
+        crossing = _exact_face_ray_crossing(
+            origin,
+            direction,
+            _exact_vertex(points, exact_points, i0),
+            _exact_vertex(points, exact_points, i1),
+            _exact_vertex(points, exact_points, i2),
         )
-        s0 = rational_dot(rational_cross(e01, _exact_sub(hit, p0)), normal)
-        if s0 < 0:
-            continue
-        s1 = rational_dot(rational_cross(_exact_sub(p2, p1), _exact_sub(hit, p1)), normal)
-        if s1 < 0:
-            continue
-        s2 = rational_dot(rational_cross(_exact_sub(p0, p2), _exact_sub(hit, p2)), normal)
-        if s2 < 0:
-            continue
-        if s0 == 0 or s1 == 0 or s2 == 0:
+        if crossing is None:
             return None
-        crossing = 1 if denom > 0 else -1
-        windings[int(labels[other, 0])] += crossing
-        windings[int(labels[other, 1])] -= crossing
+        if crossing != 0:
+            windings[int(labels[other, 0])] += crossing
+            windings[int(labels[other, 1])] -= crossing
+    for other in others[hit_pos].tolist():
+        windings[int(labels[other, 0])] += 1
+        windings[int(labels[other, 1])] -= 1
+    for other in others[hit_neg].tolist():
+        windings[int(labels[other, 0])] -= 1
+        windings[int(labels[other, 1])] += 1
     return windings
 
 
@@ -641,6 +854,7 @@ def _shell_nesting_consistent(
     faces: np.ndarray,
     labels: np.ndarray,
     component: np.ndarray,
+    bvh: PackedBVH | None = None,
     /,
 ) -> bool:
     """Verify every face-side component's region label against exact 3D nesting.
@@ -657,12 +871,15 @@ def _shell_nesting_consistent(
     finite_indices = np.flatnonzero(finite_mask).tolist()
     if not finite_indices:
         return True
-    triangles = points[faces]
-    face_min = np.min(triangles, axis=1)
-    face_max = np.max(triangles, axis=1)
-    scale = max(1.0, float(np.max(np.abs(points))))
-    pad = 1.0e-6 * scale
-    exact_points = [_exact_point(points[row]) for row in range(points.shape[0])]
+    if bvh is None:
+        if faces.shape[0] == 0:
+            return True
+        triangles = points[faces]
+        bvh = prepare_bvh(
+            np.min(triangles, axis=1), np.max(triangles, axis=1), dtype=np.float64
+        )
+    tree = host_tree_arrays(bvh)
+    exact_points: dict[int, RationalPoint3] = {}
     component_count = int(np.max(component)) + 1
     first_side = np.full((component_count,), -1, dtype=np.int64)
     for side_index, comp_id in enumerate(component.tolist()):
@@ -681,17 +898,17 @@ def _shell_nesting_consistent(
             int(faces[face_index, 1]),
             int(faces[face_index, 2]),
         )
-        a, b, c = exact_points[i0], exact_points[i1], exact_points[i2]
-        origin: _ExactVec3 = (
+        a = _exact_vertex(points, exact_points, i0)
+        b = _exact_vertex(points, exact_points, i1)
+        c = _exact_vertex(points, exact_points, i2)
+        origin: RationalPoint3 = (
             (a[0] + b[0] + c[0]) / 3,
             (a[1] + b[1] + c[1]) / 3,
             (a[2] + b[2] + c[2]) / 3,
         )
-        origin_float = np.asarray(
-            (float(origin[0]), float(origin[1]), float(origin[2])), dtype=np.float64
-        )
-        face_normal = rational_cross(_exact_sub(b, a), _exact_sub(c, a))
-        side_normal: _ExactVec3 = (
+        origin_float, origin_lo, origin_hi, origin_err = _rational_point_bounds(origin)
+        face_normal = rational_cross(rational_sub(b, a), rational_sub(c, a))
+        side_normal: RationalPoint3 = (
             (-face_normal[0], -face_normal[1], -face_normal[2])
             if side == 0
             else face_normal
@@ -699,7 +916,7 @@ def _shell_nesting_consistent(
         resolved = False
         for step in range(max_directions):
             if step == 0:
-                raw: _ExactVec3 = (Fraction(1), Fraction(0), Fraction(0))
+                raw: RationalPoint3 = (Fraction(1), Fraction(0), Fraction(0))
             elif step == 1:
                 raw = (Fraction(0), Fraction(1), Fraction(0))
             elif step == 2:
@@ -710,19 +927,25 @@ def _shell_nesting_consistent(
             alignment = rational_dot(raw, side_normal)
             if alignment == 0:
                 continue
-            direction: _ExactVec3 = (-raw[0], -raw[1], -raw[2]) if alignment < 0 else raw
-            direction_float = np.asarray(
-                (float(direction[0]), float(direction[1]), float(direction[2])),
-                dtype=np.float64,
+            direction: RationalPoint3 = (
+                (-raw[0], -raw[1], -raw[2]) if alignment < 0 else raw
             )
-            candidates = _ray_candidate_faces(
-                origin_float, direction_float, face_min, face_max, pad
+            direction_float, direction_lo, direction_hi, direction_err = (
+                _rational_point_bounds(direction)
             )
-            windings = _exact_ray_windings(
+            candidates = _bvh_ray_candidate_faces(
+                origin_lo, origin_hi, direction_lo, direction_hi, tree
+            )
+            windings = _ray_windings(
                 origin,
                 direction,
+                origin_float,
+                origin_err,
+                direction_float,
+                direction_err,
                 face_index,
                 candidates,
+                points,
                 exact_points,
                 faces,
                 labels,
@@ -895,8 +1118,9 @@ def validate_multiregion_surface(
         degenerate_certain = np.ones((topology.face_count,), dtype=np.bool_)
         volumes = np.full((len(finite_indices),), np.nan)
     positive = bool(np.all(volumes > 0.0))
+    face_bvh: PackedBVH | None = None
     if finite and policy_.check_self_intersection:
-        intersections = _self_intersections(points, faces, ~degenerate)
+        intersections, face_bvh = _self_intersections(points, faces, ~degenerate)
     else:
         intersections = _Intersections(False, 0, 0, 0)
     uncertain = (
@@ -918,7 +1142,12 @@ def validate_multiregion_surface(
     nesting_consistent = True
     if status is MultiRegionSurfaceStatus.ACCEPTED:
         nesting_consistent = _shell_nesting_consistent(
-            topology, points, faces, labels, connectivity.face_side_components
+            topology,
+            points,
+            faces,
+            labels,
+            connectivity.face_side_components,
+            face_bvh,
         )
         if not nesting_consistent:
             status = MultiRegionSurfaceStatus.LABEL_ORIENTATION_INCONSISTENT

@@ -166,7 +166,7 @@ struct PlcSourceRefusal {
 // only for wedges no polynomial fill handles: how many wedges it searched
 // and filled, the states it expanded in total and at most per wedge, and
 // the largest searched wedge (cells around the suppressed point). Then the
-// merged cavities: wedges filled after merging with neighbouring cells and
+// merged cavities: wedges filled after merging with neighboring cells and
 // the most layers one needed, and wedges whose constraint-delimited region
 // was exhausted without a fill with the largest such region in cells (a
 // suppression refusal follows only such exhaustion, a growth stopped at a

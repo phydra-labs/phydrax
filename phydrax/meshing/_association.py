@@ -1157,6 +1157,7 @@ def _fraction_rows_fingerprint(rows: tuple[tuple[Fraction, ...] | None, ...], /)
     return rational_chart_bank_fingerprint(tuple(map(tokens.__getitem__, rows)))
 
 
+@final
 class GeometryAssociation(StrictModule, NonTrainableState):
     """Audited map from exact mesh entities to authoritative geometry entities.
 
@@ -2512,6 +2513,7 @@ def _source_entities(
 # -- policy and errors ---------------------------------------------------------
 
 
+@final
 class AssociationPropagationPolicy(StrictModule, NonTrainableState):
     """Tolerances of association propagation and re-derivation.
 

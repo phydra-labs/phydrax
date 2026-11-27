@@ -41,6 +41,7 @@ _CELL_CORNERS = ((0, 0), (1, 0), (1, 1), (0, 1))
 _CELL_EDGES = ((0, 1), (1, 2), (2, 3), (3, 0))
 
 
+@final
 class ImplicitCurveEvidence(StrictModule):
     projection: ImplicitPointProjectionEvidence
     minimum_edge_length: jax.Array
@@ -52,6 +53,7 @@ class ImplicitCurveEvidence(StrictModule):
     plan_id: str = eqx.field(static=True)
 
 
+@final
 class ImplicitCurveRealization(StrictModule):
     proposed_vertices: jax.Array
     vertices: jax.Array
@@ -95,6 +97,7 @@ def _segment_pair_intersects(
     return (a * b < -(tolerance**2)) & (c * d < -(tolerance**2))
 
 
+@final
 class ImplicitCurvePlan(StrictModule):
     """Fixed segment topology with differentiable normal-gauge vertex refresh."""
 
@@ -702,7 +705,7 @@ def _edges_by_curvature(
     ``s f`` convex, each piece is proved free of roots by its value enclosure
     or by the Taylor bound ``s f >= s f(c) - f'(c)^2 / (2 m)`` with
     ``m = min s f''``; other pieces are bisected until proved or until a piece
-    reaches ``tolerance`` or binary64 (the edge stays unproved). A piece centre
+    reaches ``tolerance`` or binary64 (the edge stays unproved). A piece center
     with certified ``s f(c) < 0`` decides the edge unproved at once: the edge
     then holds two roots, and bisecting the dip between them to ``tolerance``
     would double its pieces at every level.
@@ -1011,7 +1014,7 @@ def _locally_certified_cells(
     orthogonal coordinate whose two distinct endpoints are boundary roots.
     With the edge root counts proved, a cell with two crossed edges holds
     exactly one arc joining them and a cell without crossings holds none.
-    Candidates ``(d, s)`` are the normalized gradient at the cell centre
+    Candidates ``(d, s)`` are the normalized gradient at the cell center
     (``s = 1``), then both signs of the chart axes and diagonals; each is
     proved by subdivision of the cell alone (``_directional_arc_certificate``).
     """
@@ -1104,7 +1107,8 @@ def _discover_chart_face(
             2 * parents[:, None, :]
             + np.asarray(((0, 0), (1, 0), (0, 1), (1, 1)), dtype=np.int64)[None]
         ).reshape(-1, 2)
-    assert band_evidence is not None
+    if band_evidence is None:
+        raise RuntimeError("Chart face discovery did not reach target_level.")
     band_lower, band_upper, gradient_lower, gradient_upper = band_evidence
     leaf_levels.append(np.full(band.shape[0], target_level, np.int64))
     leaf_indices.append(band)

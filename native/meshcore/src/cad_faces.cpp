@@ -2057,8 +2057,8 @@ double maximum_metric_radius(FaceMetric& metric, const SurfaceTriangulation& sur
 //    angle: eight chart directions from a quarter of the shortest incident
 //    chart edge, halved four times, best strict improvement per step. This
 //    lifts the fans at fixed curve vertices, which hold the smallest angles
-//    after refinement (measured on the quadric: every triangle below Gmsh's
-//    minimum had its smallest angle at a curve vertex).
+//    after refinement (measured on the quadric: every narrow triangle had its
+//    smallest angle at a curve vertex).
 // 3. While the longest incident edge exceeds one in the face metric (the
 //    size h; its sag is the mesh-to-surface distance), a step of 1/4, 1/8 or
 //    1/16 toward its far end, the first that shortens it without the worst

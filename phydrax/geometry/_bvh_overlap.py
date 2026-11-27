@@ -18,7 +18,7 @@ import hashlib
 import json
 import math
 from enum import Enum
-from typing import Any, Iterable
+from typing import Any, Iterable, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -147,6 +147,28 @@ def _fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
+@runtime_checkable
+class _AbsoluteRelativeTolerance(Protocol):
+    absolute: float
+    relative: float
+
+
+@runtime_checkable
+class _NamedOverlapTolerance(Protocol):
+    absolute_tolerance: float
+    relative_tolerance: float
+
+
+@runtime_checkable
+class _AbsoluteOnlyTolerance(Protocol):
+    absolute: float
+
+
+@runtime_checkable
+class _NamedAbsoluteOnlyTolerance(Protocol):
+    absolute_tolerance: float
+
+
 def _resolve_tolerance(
     tolerance: Any,
     absolute_tolerance: Any,
@@ -167,13 +189,20 @@ def _resolve_tolerance(
             )
         elif isinstance(tolerance, (tuple, list)) and len(tolerance) == 2:
             absolute_tolerance, relative_tolerance = tolerance
-        elif hasattr(tolerance, "absolute") or hasattr(tolerance, "absolute_tolerance"):
-            absolute_tolerance = getattr(
-                tolerance, "absolute", getattr(tolerance, "absolute_tolerance", 0.0)
+        elif isinstance(tolerance, _AbsoluteRelativeTolerance):
+            absolute_tolerance, relative_tolerance = (
+                tolerance.absolute,
+                tolerance.relative,
             )
-            relative_tolerance = getattr(
-                tolerance, "relative", getattr(tolerance, "relative_tolerance", 0.0)
+        elif isinstance(tolerance, _NamedOverlapTolerance):
+            absolute_tolerance, relative_tolerance = (
+                tolerance.absolute_tolerance,
+                tolerance.relative_tolerance,
             )
+        elif isinstance(tolerance, _AbsoluteOnlyTolerance):
+            absolute_tolerance, relative_tolerance = tolerance.absolute, 0.0
+        elif isinstance(tolerance, _NamedAbsoluteOnlyTolerance):
+            absolute_tolerance, relative_tolerance = tolerance.absolute_tolerance, 0.0
         else:
             absolute_tolerance, relative_tolerance = tolerance, 0.0
     atol = float(absolute_tolerance)

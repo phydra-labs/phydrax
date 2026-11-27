@@ -13,7 +13,7 @@ entity counts, closure evidence, and embedding verification in
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import assert_never, Literal, TypeAlias
+from typing import assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
 import numpy as np
@@ -124,6 +124,7 @@ def _winding_code(rule: SolidWindingRule, /) -> SolidWindingCode:
             assert_never(rule)
 
 
+@final
 class SurfaceRepairPolicy(StrictModule, NonTrainableState):
     """Explicit opt-in policy for certified surface mesh repair.
 
@@ -343,6 +344,7 @@ class SurfaceRepairPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SurfaceRepairEvidence(StrictModule, NonTrainableState):
     """Exact counts, bounds, topology closure, and certification evidence for a repair."""
 
@@ -511,6 +513,7 @@ class SurfaceRepairEvidence(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SurfaceRepairArrays(StrictModule, NonTrainableState):
     """Repaired host triangle arrays and complete repair provenance."""
 
@@ -563,6 +566,7 @@ class SurfaceRepairArrays(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SurfaceRepairResult(StrictModule, NonTrainableState):
     """Repaired authoritative surface model and complete repair provenance."""
 
@@ -852,7 +856,7 @@ def _verify_repaired_surface(
     if not policy.verify_embedding:
         return closure, False
     embedding = verify_surface_embedding(pts, tris)
-    finding_count = int(embedding.findings.shape[0])
+    finding_count = embedding.findings.shape[0]
     kinds = (
         embedding.findings["kind"]
         if finding_count > 0
@@ -1001,41 +1005,33 @@ def _repair_surface_core(
             "empty_output", "Surface repair produced zero surviving triangles."
         )
 
-    # Stage 5b / 6a: prune debris before orienting shells so pruning an enclosing
-    # shell never leaves an inner cavity inverted.
-    if active_policy.prune_small_components:
-        pruned = surface_orient_and_prune(
+    # Stage 5b / 6a: prune debris and orient surviving shells/cavities in one
+    # native call so pruning an enclosing shell re-orients exposed cavities.
+    do_prune = active_policy.prune_small_components
+    do_orient = active_policy.orient_shells and (not extracted_solid or do_prune)
+    if do_prune or do_orient:
+        oriented_pruned = surface_orient_and_prune(
             pts,
             tris,
-            orient_shells=False,
-            prune_small=True,
-            min_component_faces=active_policy.min_component_faces,
-            min_component_area_fraction=active_policy.min_component_area_fraction,
-            min_component_volume_fraction=active_policy.min_component_volume_fraction,
+            orient_shells=do_orient,
+            prune_small=do_prune,
+            min_component_faces=(active_policy.min_component_faces if do_prune else 0),
+            min_component_area_fraction=(
+                active_policy.min_component_area_fraction if do_prune else 0.0
+            ),
+            min_component_volume_fraction=(
+                active_policy.min_component_volume_fraction if do_prune else 0.0
+            ),
         )
-        pts, tris = pruned.vertices, pruned.triangles
-        counters.pruned_component_count += pruned.pruned_component_count
-        counters.pruned_face_count += pruned.pruned_face_count
-        if tris.shape[0] == 0:
+        pts, tris = oriented_pruned.vertices, oriented_pruned.triangles
+        counters.pruned_component_count += oriented_pruned.pruned_component_count
+        counters.pruned_face_count += oriented_pruned.pruned_face_count
+        counters.flipped_face_count += oriented_pruned.flipped_face_count
+        counters.cavity_component_count += oriented_pruned.cavity_component_count
+        if do_prune and tris.shape[0] == 0:
             raise SurfaceRepairError(
                 "empty_output", "All surface components were pruned by size filters."
             )
-    need_orient = active_policy.orient_shells and (
-        not extracted_solid or counters.pruned_component_count > 0
-    )
-    if need_orient:
-        oriented = surface_orient_and_prune(
-            pts,
-            tris,
-            orient_shells=True,
-            prune_small=False,
-            min_component_faces=0,
-            min_component_area_fraction=0.0,
-            min_component_volume_fraction=0.0,
-        )
-        pts, tris = oriented.vertices, oriented.triangles
-        counters.flipped_face_count += oriented.flipped_face_count
-        counters.cavity_component_count += oriented.cavity_component_count
 
     # Stage 6b: optional certified surface remesh & Hausdorff bound.
     pts, tris = _run_polish_stage(pts, tris, active_policy, counters)

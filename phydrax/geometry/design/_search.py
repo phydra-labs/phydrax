@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import final
 
 import equinox as eqx
 import jax
@@ -28,6 +29,7 @@ SearchBounds = Mapping[ParameterId, tuple[ArrayLike, ArrayLike]]
 SketchSearchBounds = tuple[ArrayLike, ArrayLike]
 
 
+@final
 class _DesignObjective(StrictModule):
     system: DesignConstraintSystem
     base_state: DesignState
@@ -47,6 +49,7 @@ class _DesignObjective(StrictModule):
         return jnp.sum(residual * residual)
 
 
+@final
 class _DesignValidity(StrictModule):
     system: DesignConstraintSystem
     base_state: DesignState
@@ -57,6 +60,7 @@ class _DesignValidity(StrictModule):
         return evidence.resolved & evidence.accepted
 
 
+@final
 class DesignSearchResult(StrictModule):
     """Best design state and convergence evidence from a bounded global search."""
 
@@ -318,6 +322,7 @@ def search_design_constraints(
     )
 
 
+@final
 class _SketchObjective(StrictModule):
     sketch: Sketch
     point_size: int = eqx.field(static=True)
@@ -333,6 +338,7 @@ class _SketchObjective(StrictModule):
         return jnp.sum(residual * residual)
 
 
+@final
 class _SketchValidity(StrictModule):
     sketch: Sketch
     point_size: int = eqx.field(static=True)

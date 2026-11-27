@@ -14,9 +14,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 
 if TYPE_CHECKING:
-    import numpy as np
     from jax.typing import ArrayLike
 
     from .._physical import SpatialCoordinateContract
@@ -54,7 +55,7 @@ if TYPE_CHECKING:
         RegionBoundaryEvidence,
     )
     from ._result import MeshingComplianceReport
-    from ._scope import _SourceEntityScopes
+    from ._scope import _SourceEntityScopes, MeshingScope
     from ._trace import MeshingStageReport
     from .providers._native_octree_hex import _DeferredOctreeHexProof
 
@@ -156,4 +157,23 @@ class NativeMeshConstruction:
     )
     computed_layer_core_root: ComputedLayerCoreRoot | None = field(
         default=None, kw_only=True, repr=False, compare=False
+    )
+
+
+def mesh_scope(
+    mesh: CellMesh,
+    entity_dimension: int,
+    entity_ids: ArrayLike,
+    /,
+) -> MeshingScope:
+    """Bind mesh entity IDs of one topological degree to ``mesh``."""
+    from ._scope import MeshingEntityKind, MeshingScope
+
+    return MeshingScope(
+        mesh.mesh_id,
+        mesh.numeric_version,
+        MeshingEntityKind.MESH,
+        entity_dimension,
+        mesh.entity_set(entity_dimension).entity_set_id,
+        np.asarray(entity_ids, dtype=np.int64),
     )

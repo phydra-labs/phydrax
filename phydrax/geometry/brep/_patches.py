@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -425,6 +425,7 @@ def _host_parameter_box(
     return np.asarray(patch.validate_parameter_box(parameter_box), dtype=np.float64)
 
 
+@final
 class OffsetSurface(AbstractSurfacePatch):
     """Exact normal-offset operation tree over an unchanged smooth source patch."""
 
@@ -856,6 +857,7 @@ class AbstractCurve(StrictModule):
         raise NotImplementedError
 
 
+@final
 class LineCurve(AbstractCurve):
     """Affine line ``origin + t * direction`` with exact source coefficients."""
 
@@ -990,6 +992,7 @@ class LineCurve(AbstractCurve):
         }
 
 
+@final
 class ExactLineCurve(AbstractCurve):
     """Affine source segment with rational endpoints and float JAX realization."""
 
@@ -1226,6 +1229,7 @@ def _circle_derivative_program(dimension: int, /) -> PreparedIntervalFunction | 
         return None
 
 
+@final
 class CircleCurve(AbstractCurve):
     """Circle with exact source coefficients and a JAX numeric realization."""
 
@@ -1403,6 +1407,7 @@ class CircleCurve(AbstractCurve):
         return _conic_curve_bounds(self.center_exact, cosine, sine, first, last)
 
 
+@final
 class EllipseCurve(AbstractCurve):
     """Ellipse with exact source coefficients and a JAX numeric realization."""
 
@@ -1554,6 +1559,7 @@ class EllipseCurve(AbstractCurve):
         return bounds[0], bounds[1]
 
 
+@final
 class ParabolaCurve(AbstractCurve):
     """Vertex-frame parabola ``vertex + t²/(4f) x + t y``."""
 
@@ -1603,6 +1609,7 @@ class ParabolaCurve(AbstractCurve):
         )
 
 
+@final
 class HyperbolaCurve(AbstractCurve):
     """Positive hyperbola branch in an orthonormal conic frame."""
 
@@ -2234,14 +2241,24 @@ class RuledSurface(AbstractSurfacePatch):
         if analytic_rails:
             rail_first = self.first
             rail_second = self.second
-            assert isinstance(rail_first, SurfaceMappedCurve)
-            assert isinstance(rail_second, SurfaceMappedCurve)
+            if not (
+                isinstance(rail_first, SurfaceMappedCurve)
+                and isinstance(rail_second, SurfaceMappedCurve)
+            ):
+                raise TypeError(
+                    "Analytic ruled rails must be SurfaceMappedCurve instances."
+                )
             patch_first, source_first = rail_first.surface, rail_first.pcurve
             patch_second, source_second = rail_second.surface, rail_second.pcurve
-            assert isinstance(patch_first, CylinderPatch)
-            assert isinstance(patch_second, CylinderPatch)
-            assert isinstance(source_first, ConicRootLinePCurve)
-            assert isinstance(source_second, ConicRootLinePCurve)
+            if not (
+                isinstance(patch_first, CylinderPatch)
+                and isinstance(patch_second, CylinderPatch)
+                and isinstance(source_first, ConicRootLinePCurve)
+                and isinstance(source_second, ConicRootLinePCurve)
+            ):
+                raise TypeError(
+                    "Analytic ruled rails require CylinderPatch surfaces and ConicRootLinePCurve p-curves."
+                )
 
             def exact_interval(value: ExactScalar, /) -> Interval:
                 lower, upper = coefficient_interval(value, bits=128)
@@ -2393,6 +2410,7 @@ class RuledSurface(AbstractSurfacePatch):
         }
 
 
+@final
 class ExtrusionSurface(AbstractSurfacePatch):
     """Linear extrusion ``curve(u) + v * direction`` of a space curve."""
 
@@ -2462,6 +2480,7 @@ class ExtrusionSurface(AbstractSurfacePatch):
         )
 
 
+@final
 class RevolutionSurface(AbstractSurfacePatch):
     """Surface of revolution of a space curve around an authored axis."""
 
@@ -3617,6 +3636,7 @@ def _nondegenerate_surface_box(
     return result
 
 
+@final
 class SurfaceMappedCurve(AbstractCurve):
     """Exact parameterized curve obtained by evaluating a 2D source curve on a surface."""
 
@@ -3980,6 +4000,7 @@ class SurfaceMappedCurve(AbstractCurve):
         )
 
 
+@final
 class SurfaceIsoparametricCurve(AbstractCurve):
     """Source seam or isoline with one surface coordinate held fixed."""
 
@@ -4233,6 +4254,7 @@ def _conic_parameter_root_bounds(
     return fraction_down(lower_exact), fraction_up(upper_exact)
 
 
+@final
 class ConicParameterRoot(StrictModule):
     """Exact algebraic unit direction selecting one point on a conic carrier."""
 
@@ -4561,6 +4583,7 @@ def _surface_mapped_native_period(
     return period, "two_pi"
 
 
+@final
 class TorusRootedCirclePCurve(AbstractCurve):
     """Torus latitude ``(orientation*t + turns*2π, root)`` with exact phase."""
 
@@ -4642,6 +4665,7 @@ class TorusRootedCirclePCurve(AbstractCurve):
         }
 
 
+@final
 class ConicRootLinePCurve(AbstractCurve):
     """Exact conic-root chart line with an ordinary JAX numerical realization."""
 
@@ -4815,6 +4839,7 @@ class ConicRootLinePCurve(AbstractCurve):
         }
 
 
+@final
 class PlaneCylinderSectionPCurve(AbstractCurve):
     """Exact affine-harmonic UV lift of a plane/cylinder conic section."""
 
@@ -5045,6 +5070,7 @@ class PlaneCylinderSectionPCurve(AbstractCurve):
         }
 
 
+@final
 class PlanePatch(AbstractSurfacePatch):
     origin: Array
     first_axis: Array
@@ -5083,6 +5109,7 @@ class PlanePatch(AbstractSurfacePatch):
         return jacobian, jacobian
 
 
+@final
 class CylinderPatch(AbstractSurfacePatch):
     origin: Array
     first_axis: Array
@@ -5270,6 +5297,7 @@ class CylinderPatch(AbstractSurfacePatch):
         return "two_pi", None
 
 
+@final
 class ConePatch(AbstractSurfacePatch):
     origin: Array
     first_axis: Array
@@ -5386,6 +5414,7 @@ class ConePatch(AbstractSurfacePatch):
         return "two_pi", None
 
 
+@final
 class SpherePatch(AbstractSurfacePatch):
     center: Array
     first_axis: Array
@@ -5487,6 +5516,7 @@ class SpherePatch(AbstractSurfacePatch):
         return "two_pi", None
 
 
+@final
 class TorusPatch(AbstractSurfacePatch):
     center: Array
     first_axis: Array
@@ -5839,6 +5869,16 @@ def _empty_domain(degree: int, count: int, /) -> Callable[[Array], Array]:
     return lambda knots: knots[degree] >= knots[count]
 
 
+_MAX_PREPARED_SPAN_CACHE_SIZE = 256
+_SURFACE_SPAN_CACHE: OrderedDict[str, PreparedSourceSpans[RationalBSplineSurfaceSpan]] = (
+    OrderedDict()
+)
+_CURVE_SPAN_CACHE: OrderedDict[str, PreparedSourceSpans[RationalBSplineCurveSpan]] = (
+    OrderedDict()
+)
+
+
+@final
 class BSplineSurfacePatch(AbstractSurfacePatch):
     """Tensor-product rational B-spline surface with expanded knot vectors."""
 
@@ -6099,14 +6139,18 @@ class BSplineSurfacePatch(AbstractSurfacePatch):
     def prepare_spans(self, /) -> PreparedSourceSpans[RationalBSplineSurfaceSpan]:
         """Extract the exact rational Bernstein spans, with Hessian nets, of this content.
 
-        Pure: every call extracts again. Consumers of long computations prepare
-        once per carrier and pass the result to every routine that restricts
-        spans (`bspline_surface_derivative_bounds`, source box enclosures).
+        Results are memoized in a bounded cache keyed by immutable carrier content ID
+        (retaining no JAX arrays or patch references) so shared surfaces are extracted once.
         """
         from ._carrier_pieces import carrier_content_id
 
-        return PreparedSourceSpans(
-            carrier_content_id(self),
+        content_id = carrier_content_id(self)
+        cached = _SURFACE_SPAN_CACHE.get(content_id)
+        if cached is not None:
+            _SURFACE_SPAN_CACHE.move_to_end(content_id)
+            return cached
+        prepared = PreparedSourceSpans(
+            content_id,
             rational_bspline_surface_spans(
                 np.asarray(self.control_points, dtype=np.float64).tolist(),
                 np.asarray(self.weights, dtype=np.float64).tolist(),
@@ -6121,6 +6165,10 @@ class BSplineSurfacePatch(AbstractSurfacePatch):
                 include_hessian=True,
             ),
         )
+        _SURFACE_SPAN_CACHE[content_id] = prepared
+        if len(_SURFACE_SPAN_CACHE) > _MAX_PREPARED_SPAN_CACHE_SIZE:
+            _SURFACE_SPAN_CACHE.popitem(last=False)
+        return prepared
 
     def evaluate(self, parameters: Array, /) -> Array:
         values = jnp.asarray(parameters, dtype=self.control_points.dtype)
@@ -6288,6 +6336,7 @@ def _bspline_surface_rows(
     )(parameters)
 
 
+@final
 class BSplineCurve(AbstractCurve):
     """Rational B-spline curve used for exact parametric trim evaluation."""
 
@@ -6439,14 +6488,18 @@ class BSplineCurve(AbstractCurve):
     def prepare_spans(self, /) -> PreparedSourceSpans[RationalBSplineCurveSpan]:
         """Extract the exact rational Bernstein spans of this source content.
 
-        Pure: every call extracts again. Consumers of long computations prepare
-        once per carrier and pass the result to `bspline_curve_bounds` and
-        `bspline_curve_derivative_bounds`.
+        Results are memoized in a bounded cache keyed by immutable carrier content ID
+        (retaining no JAX arrays or curve references) so shared curves are extracted once.
         """
         from ._carrier_pieces import carrier_content_id
 
-        return PreparedSourceSpans(
-            carrier_content_id(self),
+        content_id = carrier_content_id(self)
+        cached = _CURVE_SPAN_CACHE.get(content_id)
+        if cached is not None:
+            _CURVE_SPAN_CACHE.move_to_end(content_id)
+            return cached
+        prepared = PreparedSourceSpans(
+            content_id,
             rational_bspline_curve_spans(
                 np.asarray(self.control_points).tolist(),
                 np.asarray(self.weights).tolist(),
@@ -6457,6 +6510,10 @@ class BSplineCurve(AbstractCurve):
                 exact_knots=self.exact_knots,
             ),
         )
+        _CURVE_SPAN_CACHE[content_id] = prepared
+        if len(_CURVE_SPAN_CACHE) > _MAX_PREPARED_SPAN_CACHE_SIZE:
+            _CURVE_SPAN_CACHE.popitem(last=False)
+        return prepared
 
     def is_c1_on(self, first: float, last: float, /) -> bool:
         if not super().is_c1_on(first, last):
@@ -6728,35 +6785,7 @@ def _validate_conic_parameter_root(
         )
 
 
-def _validate_source_shadows(
-    value: AbstractCurve | AbstractSurfacePatch,
-    visited: set[int],
-    /,
-) -> None:
-    from ._boolean_core import (
-        _pcurve_execution_shadows_match,
-        AffinePCurve,
-        PeriodicPCurve,
-    )
-    from ._intersection_curve import (
-        CurveTrimSegment,
-        IntersectionCurve,
-        IntersectionPCurve,
-    )
-    from ._placed import PlacedCurve, PlacedSurface
-    from ._tspline import TSplineSurfacePatch
-
-    identity = id(value)
-    if identity in visited:
-        return
-    visited.add(identity)
-    if isinstance(value, (AffinePCurve, PeriodicPCurve)) and not (
-        _pcurve_execution_shadows_match(value)
-    ):
-        raise ValueError(
-            "Boolean p-curve execution shadows do not match their exact source."
-        )
-
+def _validate_curve_shadow_fields(value: AbstractCurve, visited: set[int], /) -> None:
     if isinstance(value, ExactLineCurve):
         _require_exact_numeric_shadow(
             value.first, value.first_exact, "ExactLineCurve.first"
@@ -6770,18 +6799,13 @@ def _validate_source_shadows(
             value.direction, value.direction_exact, "LineCurve.direction"
         )
     elif isinstance(value, CircleCurve):
-        _require_exact_numeric_shadow(
-            value.center, value.center_exact, "CircleCurve.center"
-        )
-        _require_exact_numeric_shadow(
-            value.first_axis, value.first_axis_exact, "CircleCurve.first_axis"
-        )
-        _require_exact_numeric_shadow(
-            value.second_axis, value.second_axis_exact, "CircleCurve.second_axis"
-        )
-        _require_exact_numeric_shadow(
-            value.radius, value.radius_exact, "CircleCurve.radius"
-        )
+        for numeric, exact, role in (
+            (value.center, value.center_exact, "CircleCurve.center"),
+            (value.first_axis, value.first_axis_exact, "CircleCurve.first_axis"),
+            (value.second_axis, value.second_axis_exact, "CircleCurve.second_axis"),
+            (value.radius, value.radius_exact, "CircleCurve.radius"),
+        ):
+            _require_exact_numeric_shadow(numeric, exact, role)
     elif isinstance(value, EllipseCurve):
         for numeric, exact, role in (
             (value.center, value.center_exact, "EllipseCurve.center"),
@@ -6807,69 +6831,8 @@ def _validate_source_shadows(
         ):
             if exact is not None:
                 _require_exact_numeric_shadow(numeric, exact, role)
-    elif isinstance(value, CylinderPatch):
-        for numeric, exact, role in (
-            (value.origin, value.origin_exact, "CylinderPatch.origin"),
-            (value.first_axis, value.first_axis_exact, "CylinderPatch.first_axis"),
-            (value.second_axis, value.second_axis_exact, "CylinderPatch.second_axis"),
-            (value.axis, value.axis_exact, "CylinderPatch.axis"),
-            (value.radius, value.radius_exact, "CylinderPatch.radius"),
-        ):
-            _require_exact_numeric_shadow(numeric, exact, role)
-    elif isinstance(value, TorusPatch):
-        for numeric, exact, role in (
-            (value.center, value.center_exact, "TorusPatch.center"),
-            (value.first_axis, value.first_axis_exact, "TorusPatch.first_axis"),
-            (value.second_axis, value.second_axis_exact, "TorusPatch.second_axis"),
-            (value.axis, value.axis_exact, "TorusPatch.axis"),
-            (value.major_radius, value.major_radius_exact, "TorusPatch.major_radius"),
-            (value.minor_radius, value.minor_radius_exact, "TorusPatch.minor_radius"),
-        ):
-            _require_exact_numeric_shadow(numeric, exact, role)
-    elif isinstance(value, BSplineSurfacePatch):
-        for numeric, exact, role in (
-            (
-                value.control_points,
-                value.exact_control_point_bank,
-                "BSplineSurfacePatch.control_points",
-            ),
-            (value.weights, value.exact_weight_bank, "BSplineSurfacePatch.weights"),
-            (value.u_knots, value.exact_u_knot_bank, "BSplineSurfacePatch.u_knots"),
-            (value.v_knots, value.exact_v_knot_bank, "BSplineSurfacePatch.v_knots"),
-        ):
-            if exact is not None:
-                _require_exact_numeric_shadow(numeric, exact, role)
-    elif isinstance(value, TSplineSurfacePatch):
-        value.validate_source_bank()
-        value.validate_exact_transfer_chain()
     elif isinstance(value, OffsetCurve):
         value.validate_source_bank()
-    elif isinstance(value, OffsetSurface):
-        _require_exact_numeric_shadow(
-            value.distance, value.distance_exact, "OffsetSurface.distance"
-        )
-        if type(value.frame_sign) is not int or value.frame_sign not in (-1, 0, 1):
-            raise ValueError("OffsetSurface.frame_sign is not a valid exact sign.")
-        _validate_source_shadows(value.base, visited)
-        sphere_witness = (
-            _exact_spherical_revolution_witness(value.base)
-            if isinstance(value.base, RevolutionSurface)
-            else None
-        )
-        expected_witness = (
-            None
-            if sphere_witness is None
-            else (
-                sphere_witness[0],
-                sphere_witness[1],
-                sphere_witness[2],
-                value.frame_sign,
-            )
-        )
-        if value._sphere_revolution_witness != expected_witness:
-            raise ValueError(
-                "OffsetSurface spherical revolution witness does not match its exact source."
-            )
     elif isinstance(value, SurfaceIsoparametricCurve):
         if value.fixed_value_exact is not None:
             _require_exact_numeric_shadow(
@@ -6928,13 +6891,91 @@ def _validate_source_shadows(
             "PlaneCylinderSectionPCurve.angle_offset",
         )
 
+
+def _validate_surface_shadow_fields(
+    value: AbstractSurfacePatch, visited: set[int], /
+) -> None:
+    from ._tspline import TSplineSurfacePatch
+
+    if isinstance(value, CylinderPatch):
+        for numeric, exact, role in (
+            (value.origin, value.origin_exact, "CylinderPatch.origin"),
+            (value.first_axis, value.first_axis_exact, "CylinderPatch.first_axis"),
+            (value.second_axis, value.second_axis_exact, "CylinderPatch.second_axis"),
+            (value.axis, value.axis_exact, "CylinderPatch.axis"),
+            (value.radius, value.radius_exact, "CylinderPatch.radius"),
+        ):
+            _require_exact_numeric_shadow(numeric, exact, role)
+    elif isinstance(value, TorusPatch):
+        for numeric, exact, role in (
+            (value.center, value.center_exact, "TorusPatch.center"),
+            (value.first_axis, value.first_axis_exact, "TorusPatch.first_axis"),
+            (value.second_axis, value.second_axis_exact, "TorusPatch.second_axis"),
+            (value.axis, value.axis_exact, "TorusPatch.axis"),
+            (value.major_radius, value.major_radius_exact, "TorusPatch.major_radius"),
+            (value.minor_radius, value.minor_radius_exact, "TorusPatch.minor_radius"),
+        ):
+            _require_exact_numeric_shadow(numeric, exact, role)
+    elif isinstance(value, BSplineSurfacePatch):
+        for numeric, exact, role in (
+            (
+                value.control_points,
+                value.exact_control_point_bank,
+                "BSplineSurfacePatch.control_points",
+            ),
+            (value.weights, value.exact_weight_bank, "BSplineSurfacePatch.weights"),
+            (value.u_knots, value.exact_u_knot_bank, "BSplineSurfacePatch.u_knots"),
+            (value.v_knots, value.exact_v_knot_bank, "BSplineSurfacePatch.v_knots"),
+        ):
+            if exact is not None:
+                _require_exact_numeric_shadow(numeric, exact, role)
+    elif isinstance(value, TSplineSurfacePatch):
+        value.validate_source_bank()
+        value.validate_exact_transfer_chain()
+    elif isinstance(value, OffsetSurface):
+        _require_exact_numeric_shadow(
+            value.distance, value.distance_exact, "OffsetSurface.distance"
+        )
+        if type(value.frame_sign) is not int or value.frame_sign not in (-1, 0, 1):
+            raise ValueError("OffsetSurface.frame_sign is not a valid exact sign.")
+        _validate_source_shadows(value.base, visited)
+        sphere_witness = (
+            _exact_spherical_revolution_witness(value.base)
+            if isinstance(value.base, RevolutionSurface)
+            else None
+        )
+        expected_witness = (
+            None
+            if sphere_witness is None
+            else (
+                sphere_witness[0],
+                sphere_witness[1],
+                sphere_witness[2],
+                value.frame_sign,
+            )
+        )
+        if value._sphere_revolution_witness != expected_witness:
+            raise ValueError(
+                "OffsetSurface spherical revolution witness does not match its exact source."
+            )
+
+
+def _validate_child_source_shadows(
+    value: AbstractCurve | AbstractSurfacePatch, visited: set[int], /
+) -> None:
+    from ._boolean_core import AffinePCurve, PeriodicPCurve
+    from ._intersection_curve import (
+        CurveTrimSegment,
+        IntersectionCurve,
+        IntersectionPCurve,
+    )
+    from ._placed import PlacedCurve, PlacedSurface
+
     if isinstance(value, AffinePCurve):
         _validate_source_shadows(value.curve, visited)
     elif isinstance(value, PeriodicPCurve):
         _validate_source_shadows(value.source_curve, visited)
-    elif isinstance(value, OffsetCurve):
-        _validate_source_shadows(value.base, visited)
-    elif isinstance(value, OffsetSurface):
+    elif isinstance(value, (OffsetCurve, OffsetSurface)):
         _validate_source_shadows(value.base, visited)
     elif isinstance(value, SurfaceMappedCurve):
         _validate_source_shadows(value.surface, visited)
@@ -6946,26 +6987,47 @@ def _validate_source_shadows(
     elif isinstance(value, PlaneCylinderSectionPCurve):
         if value.angle_offset_root is not None:
             _validate_conic_parameter_root(value.angle_offset_root, visited)
-    elif isinstance(value, RevolutionSurface):
-        _validate_source_shadows(value.curve, visited)
-    elif isinstance(value, ExtrusionSurface):
+    elif isinstance(value, (RevolutionSurface, ExtrusionSurface)):
         _validate_source_shadows(value.curve, visited)
     elif isinstance(value, RuledSurface):
         _validate_source_shadows(value.first, visited)
         _validate_source_shadows(value.second, visited)
-    elif isinstance(value, CurveTrimSegment):
-        _validate_source_shadows(value.curve, visited)
-    elif isinstance(value, IntersectionPCurve):
+    elif isinstance(value, (CurveTrimSegment, IntersectionPCurve)):
         _validate_source_shadows(value.curve, visited)
     elif isinstance(value, IntersectionCurve):
         _validate_source_shadows(value.first.patch, visited)
         _validate_source_shadows(value.second.patch, visited)
-    elif isinstance(value, PlacedCurve):
+    elif isinstance(value, (PlacedCurve, PlacedSurface)):
         _validate_placed_source_shadows(value.rotation, value.translation, value.affine)
         _validate_source_shadows(value.definition, visited)
-    elif isinstance(value, PlacedSurface):
-        _validate_placed_source_shadows(value.rotation, value.translation, value.affine)
-        _validate_source_shadows(value.definition, visited)
+
+
+def _validate_source_shadows(
+    value: AbstractCurve | AbstractSurfacePatch,
+    visited: set[int],
+    /,
+) -> None:
+    from ._boolean_core import (
+        _pcurve_execution_shadows_match,
+        AffinePCurve,
+        PeriodicPCurve,
+    )
+
+    identity = id(value)
+    if identity in visited:
+        return
+    visited.add(identity)
+    if isinstance(value, (AffinePCurve, PeriodicPCurve)) and not (
+        _pcurve_execution_shadows_match(value)
+    ):
+        raise ValueError(
+            "Boolean p-curve execution shadows do not match their exact source."
+        )
+    if isinstance(value, AbstractCurve):
+        _validate_curve_shadow_fields(value, visited)
+    else:
+        _validate_surface_shadow_fields(value, visited)
+    _validate_child_source_shadows(value, visited)
 
 
 def _validate_curve_source_shadows(curve: AbstractCurve, /) -> None:

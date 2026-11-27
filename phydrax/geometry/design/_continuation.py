@@ -7,7 +7,7 @@ import inspect
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from math import isfinite
-from typing import Any, cast, NamedTuple
+from typing import Any, cast, final, NamedTuple
 
 import equinox as eqx
 import jax
@@ -35,6 +35,7 @@ from ._sketch_certificate import (
 from ._sketch_dimensions import SketchDimensionSensitivity
 
 
+@final
 class CSGContinuationPolicy(StrictModule):
     """Finite positive nonincreasing blend-width epochs and terminal tolerance."""
 
@@ -64,6 +65,7 @@ class CSGContinuationPolicy(StrictModule):
         )
 
 
+@final
 class PreparedCSGContinuation(StrictModule):
     """One fixed smooth topology, terminal sharp topology, and exact state maps."""
 
@@ -79,6 +81,7 @@ class PreparedCSGContinuation(StrictModule):
     preparation_id: str = eqx.field(static=True)
 
 
+@final
 class CSGContinuationResult(StrictModule):
     """Per-epoch optimization evidence and independent sharp acceptance."""
 
@@ -291,6 +294,7 @@ def solve_csg_continuation(
     )
 
 
+@final
 class SketchBranchWitness(StrictModule):
     """An ordered triple of point indices whose orientation is tracked."""
 
@@ -362,6 +366,7 @@ def _same_sketch_tree(first: Any, second: Any, /) -> bool:
     return True
 
 
+@final
 class _SketchSolveCheckpoint(StrictModule):
     """One authoritative solve input, independent of its accepted output."""
 
@@ -408,6 +413,7 @@ class _SketchSolveCheckpoint(StrictModule):
         self.damping = damping
 
 
+@final
 class SketchContinuationReference(StrictModule):
     """A solved reference layout and its explicitly declared orientation witnesses.
 
@@ -796,6 +802,7 @@ class SketchContinuationReferenceArchiveRecipe(NamedTuple):
         return reference
 
 
+@final
 class SketchContinuationResult(StrictModule):
     """Attempted root and accepted reference, kept separate for rollback."""
 

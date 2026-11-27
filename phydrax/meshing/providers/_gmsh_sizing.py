@@ -39,6 +39,7 @@ from ._gmsh_import import (
     _CadEntityMap,
     _resolve_entities,
     _scope_indices,
+    _source_domain,
     _source_scale,
 )
 
@@ -124,6 +125,7 @@ def _uniform_size_fields(
     semantic_volume = isinstance(specification, VolumeMeshingSpec) and bool(
         specification.region_controls
     )
+    grouped: list[tuple[float, tuple[int, ...], int]]
     if semantic_volume:
         if cad_entities is None:
             raise MeshingFailure(
@@ -141,7 +143,7 @@ def _uniform_size_fields(
             combination=specification.size_combination,
         )
         values = np.asarray(resolved.values, dtype=np.float64)
-        groups = tuple(
+        grouped = [
             (
                 float(value),
                 _resolve_entities(
@@ -151,10 +153,10 @@ def _uniform_size_fields(
                     ),
                     cad_entities=cad_entities,
                 ),
+                3,
             )
             for value in np.unique(values)
-        )
-        dimension = 3
+        ]
     else:
         top_scope = (
             specification.scope
@@ -162,7 +164,7 @@ def _uniform_size_fields(
             else specification.boundary_scope
         )
         if specification.size_combination is SizeCombinationPolicy.EXPLICIT_PRIORITY:
-            groups = [
+            grouped = [
                 (
                     outside_size,
                     _resolve_entities(source, top_scope, cad_entities=cad_entities),
@@ -170,7 +172,7 @@ def _uniform_size_fields(
                 )
             ]
         else:
-            groups = [
+            grouped = [
                 (
                     control.target_size,
                     _resolve_entities(source, control.scope, cad_entities=cad_entities),
@@ -179,12 +181,6 @@ def _uniform_size_fields(
                 for control in controls
             ]
     fields = []
-    if semantic_volume:
-        # ty: ignore[invalid-assignment]
-        grouped = tuple((value, tags, dimension) for value, tags in groups)
-    else:
-        grouped = tuple(groups)
-    # ty: ignore[invalid-assignment]
     for value, tags, entity_dimension in grouped:
         field = gmsh.model.mesh.field.add("Constant")
         gmsh.model.mesh.field.setNumber(field, "VIn", value)
@@ -240,7 +236,12 @@ def _proximity_gap(
                     target,
                     np.asarray(coordinates, dtype=np.float64).reshape((2, 3)),
                 )
-    # ty: ignore[not-iterable]
+    if best is None:
+        raise MeshingFailure(
+            MeshingFailureCategory.INVALID_SPECIFICATION,
+            "ProximitySizeControl scopes have no entity pairs to measure.",
+            stage=MeshingStageKind.SIZE_FIELD_RESOLUTION.value,
+        )
     gap, source, target, points = best
     if not np.isfinite(gap) or gap <= tolerance:
         raise MeshingFailure(
@@ -362,8 +363,11 @@ def _apply_size_fields(
     it only as the sole field, with every uniform target dominated by it.
     """
     view = None if background is None else _background_view(gmsh, background)
-    # ty: ignore[unresolved-attribute]
-    if view is not None and background.mode is BackgroundMetricMode.ANISOTROPIC:
+    if (
+        background is not None
+        and view is not None
+        and background.mode is BackgroundMetricMode.ANISOTROPIC
+    ):
         gmsh.model.mesh.field.setAsBackgroundMesh(view.field)
         return _SizeFields((view.field,), (), view)
     fields = _uniform_size_fields(gmsh, source, specification, cad_entities, outside_size)
@@ -464,6 +468,7 @@ def _semantic_size_compliance(
     /,
 ) -> tuple[list[str], tuple[tuple[str, float], ...], tuple[tuple[str, float], ...]]:
     points = np.asarray(mesh.coordinates, dtype=np.float64)
+    domain = _source_domain(source)
     issues = []
     requested = []
     achieved = []
@@ -472,7 +477,7 @@ def _semantic_size_compliance(
             continue
         selected_edges = []
         cursor = 0
-        solid_ids = _scope_indices(source, control.scope, 3)
+        solid_ids = _scope_indices(source, control.scope, 3, domain=domain)
         if solid_ids is None:
             raise MeshingFailure(
                 MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,

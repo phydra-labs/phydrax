@@ -343,10 +343,10 @@ class DeviceMetricState(StrictModule, NonTrainableState):
         if width > cells:
             raise ValueError("ball_width cannot exceed the cell capacity.")
         orbit_width = _count(
-            int(jnp.asarray(periodic_vertex_members).shape[1]),
+            jnp.asarray(periodic_vertex_members).shape[1],
             "periodic_orbit_width",
         )
-        rank = int(jnp.asarray(periodic_vertex_winding).shape[1])
+        rank = jnp.asarray(periodic_vertex_winding).shape[1]
         records = jnp.asarray(record_keys).shape[0]
         pairs = jnp.asarray(ancestry).shape[0]
         specification = {
@@ -3796,6 +3796,8 @@ def _periodic_round(
 
 
 _compiled_periodic_round = eqx.filter_jit(_periodic_round)
+_compiled_unit = eqx.filter_jit(_unit)
+_compiled_stall_potential = eqx.filter_jit(_stall_potential)
 
 
 def _adapt(layout: DeviceMetricLayout, state: DeviceMetricState, /) -> DeviceMetricUpdate:
@@ -4346,9 +4348,8 @@ def _periodic_device_adaptation(
     # Stall-escape attempts in order (``_periodic_round`` operations): optimal-
     # point collapses, then endpoint collapses up to ``_COLLAPSE_LIMIT``.
     escape_operations = (5, 4)
-    while True:
-        if bool(np.asarray(jax.device_get(_unit(_work(current_state))))):
-            break
+    converged = bool(np.asarray(jax.device_get(_compiled_unit(_work(current_state)))))
+    while not converged:
         work = _work(current_state)
         work = work._replace(counters=work.counters.at[_PASSES].add(jnp.int64(1)))
         current_state = _state(
@@ -4369,9 +4370,10 @@ def _periodic_device_adaptation(
             if failure:
                 return rollback(failure)
             pass_applied += applied
-        if bool(np.asarray(jax.device_get(_unit(_work(current_state))))):
-            break
         if pass_applied != 0:
+            converged = bool(
+                np.asarray(jax.device_get(_compiled_unit(_work(current_state))))
+            )
             continue
         stalled = True
         if not controls[_TOPOLOGY]:
@@ -4380,7 +4382,7 @@ def _periodic_device_adaptation(
         potential = tuple(
             int(value)
             for value in np.asarray(
-                jax.device_get(_stall_potential(_work(current_state)))
+                jax.device_get(_compiled_stall_potential(_work(current_state)))
             ).tolist()
         )
         first = 0
@@ -4403,7 +4405,7 @@ def _periodic_device_adaptation(
             break
         stalled = False
         escaped_from = (*stall, attempt)
-    converged = bool(np.asarray(jax.device_get(_unit(_work(current_state)))))
+        converged = bool(np.asarray(jax.device_get(_compiled_unit(_work(current_state)))))
     stalled = stalled and not converged
     result_work = _work(current_state)
     flags = (
@@ -4598,7 +4600,7 @@ def _periodic_device_tables(
         host_edge_orbits = np.arange(edge_keys.shape[0], dtype=np.int64)
         edge_start_ids, edge_end_ids = edge_keys[:, 0], edge_keys[:, 1]
         host_cell_orbits = np.arange(host.cells.shape[0], dtype=np.int64)
-        rank = int(device.periodic_vertex_winding.shape[1])
+        rank = device.periodic_vertex_winding.shape[1]
         host_vertex_windings = np.zeros((host_vertex_ids.size, rank), dtype=np.int64)
         host_edge_windings = np.zeros((edge_keys.shape[0], rank), dtype=np.int64)
     else:

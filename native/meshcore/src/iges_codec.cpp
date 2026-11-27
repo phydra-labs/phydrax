@@ -2,42 +2,20 @@
 #include "iges_codec.hpp"
 
 #include <algorithm>
-#include <cerrno>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <unordered_set>
 #include <utility>
-
-#if defined(__APPLE__)
-#include <xlocale.h>
-#else
-#include <locale.h>
-#endif
-
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && \
-    (!defined(__APPLE__) ||                                          \
-     (defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) &&      \
-      __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 260000))
-#define PHX_MC_IGES_HAS_DOUBLE_FROM_CHARS 1
-#else
-#define PHX_MC_IGES_HAS_DOUBLE_FROM_CHARS 0
-#endif
 
 namespace phx::mc::codec {
 namespace {
 
 inline constexpr uint32_t kIgesInvalidRow = std::numeric_limits<uint32_t>::max();
 
-constexpr bool is_ascii_space(unsigned char c) noexcept {
-  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
-}
-
-constexpr bool is_ascii_digit(unsigned char c) noexcept {
-  return c >= '0' && c <= '9';
-}
+using detail::is_ascii_digit;
+using detail::is_ascii_space;
+using detail::parse_int64_strict;
 
 std::string_view trim_spaces(std::string_view sv) noexcept {
   std::size_t b = 0;
@@ -49,27 +27,6 @@ std::string_view trim_spaces(std::string_view sv) noexcept {
     --e;
   }
   return sv.substr(b, e - b);
-}
-
-bool parse_int64_strict(std::string_view sv, int64_t& out) noexcept {
-  if (sv.empty()) {
-    return false;
-  }
-  const char* first = sv.data();
-  const char* last = first + sv.size();
-  if (*first == '+') {
-    ++first;
-    if (first >= last || *first == '-') {
-      return false;
-    }
-  }
-  int64_t val = 0;
-  const auto res = std::from_chars(first, last, val);
-  if (res.ec != std::errc() || res.ptr != last) {
-    return false;
-  }
-  out = val;
-  return true;
 }
 
 bool parse_int32_field(std::string_view field, int32_t& out, bool has_default,
@@ -113,149 +70,8 @@ bool parse_uint32_digits(std::string_view field, uint32_t& out) noexcept {
   return true;
 }
 
-bool parse_double_fallback(const char* first, const char* last, double& out) {
-  const std::size_t len = static_cast<std::size_t>(last - first);
-  if (len == 0) {
-    return false;
-  }
-  char stack_buf[128];
-  std::string heap_buf;
-  const char* cstr = nullptr;
-  if (len < sizeof(stack_buf)) {
-    std::memcpy(stack_buf, first, len);
-    stack_buf[len] = '\0';
-    cstr = stack_buf;
-  } else {
-    heap_buf.assign(first, len);
-    cstr = heap_buf.c_str();
-  }
-  char* end = nullptr;
-  errno = 0;
-#if defined(_WIN32)
-  static const _locale_t c_loc = _create_locale(LC_NUMERIC, "C");
-  const double value = (c_loc != nullptr) ? _strtod_l(cstr, &end, c_loc)
-                                          : std::strtod(cstr, &end);
-#elif defined(__APPLE__) || defined(__unix__) || defined(__linux__) || defined(_POSIX_VERSION)
-  static const locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(0));
-  const double value = (c_loc != nullptr) ? strtod_l(cstr, &end, c_loc)
-                                          : std::strtod(cstr, &end);
-#else
-  const double value = std::strtod(cstr, &end);
-#endif
-  if (end != cstr + len || !std::isfinite(value)) {
-    return false;
-  }
-  out = value;
-  return true;
-}
-
-bool try_parse_double_clinger(const char* first, const char* last, double& out) noexcept {
-  static constexpr double kPow10[23] = {
-      1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
-      1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-  const char* p = first;
-  bool neg = false;
-  if (p < last && *p == '-') {
-    neg = true;
-    ++p;
-  }
-  uint64_t mantissa = 0;
-  int sig_digits = 0;
-  int frac_digits = 0;
-  bool seen_dot = false;
-  while (p < last) {
-    const unsigned char c = static_cast<unsigned char>(*p);
-    if (is_ascii_digit(c)) {
-      const uint32_t d = static_cast<uint32_t>(c - '0');
-      if (mantissa != 0 || d != 0) {
-        if (sig_digits >= 15) {
-          return false;
-        }
-        mantissa = mantissa * 10ULL + d;
-        ++sig_digits;
-      }
-      if (seen_dot) {
-        if (frac_digits >= 1000) {
-          return false;
-        }
-        ++frac_digits;
-      }
-      ++p;
-    } else if (c == '.' && !seen_dot) {
-      seen_dot = true;
-      ++p;
-    } else {
-      break;
-    }
-  }
-  int exp10 = -frac_digits;
-  if (p < last && (*p == 'E' || *p == 'e')) {
-    ++p;
-    bool exp_neg = false;
-    if (p < last && (*p == '+' || *p == '-')) {
-      exp_neg = (*p == '-');
-      ++p;
-    }
-    int exp_val = 0;
-    while (p < last && is_ascii_digit(static_cast<unsigned char>(*p))) {
-      if (exp_val >= 1000) {
-        return false;
-      }
-      exp_val = exp_val * 10 + static_cast<int>(*p - '0');
-      ++p;
-    }
-    exp10 += exp_neg ? -exp_val : exp_val;
-  }
-  if (p != last) {
-    return false;
-  }
-  if (mantissa == 0) {
-    out = neg ? -0.0 : 0.0;
-    return true;
-  }
-  if (exp10 < -22 || exp10 > 22) {
-    return false;
-  }
-  double val = static_cast<double>(mantissa);
-  if (exp10 > 0) {
-    val *= kPow10[exp10];
-  } else if (exp10 < 0) {
-    val /= kPow10[-exp10];
-  }
-  out = neg ? -val : val;
-  return true;
-}
-
-bool parse_double_normalized(const char* first, const char* last, double& out) {
-  if (first >= last) {
-    return false;
-  }
-  if (*first == '+') {
-    ++first;
-    if (first >= last || *first == '-') {
-      return false;
-    }
-  }
-#if PHX_MC_IGES_HAS_DOUBLE_FROM_CHARS
-  double value = 0.0;
-  const auto res = std::from_chars(first, last, value);
-  if (res.ec == std::errc() && res.ptr == last) {
-    if (!std::isfinite(value)) {
-      return false;
-    }
-    out = value;
-    return true;
-  }
-  if (res.ec == std::errc::result_out_of_range && res.ptr == last) {
-    return parse_double_fallback(first, last, out);
-  }
-  return false;
-#else
-  if (try_parse_double_clinger(first, last, out)) {
-    return true;
-  }
-  return parse_double_fallback(first, last, out);
-#endif
+inline bool parse_double_normalized(const char* first, const char* last, double& out) {
+  return detail::parse_double_strict_ascii(first, last, out);
 }
 
 enum class NumericClassify : uint8_t {
@@ -1483,27 +1299,18 @@ std::vector<IgesTypeCount> count_entries_by_type(const IgesDocument& doc) {
 IgesCsrGraph extract_reference_graph(const IgesDocument& doc) {
   IgesCsrGraph graph;
   const uint32_t n = static_cast<uint32_t>(doc.entries.size());
-  if (doc.ref_offsets.size() == static_cast<std::size_t>(n) + 1U) {
-    graph.offsets = doc.ref_offsets;
-    graph.target_rows = doc.ref_target_rows;
-    graph.target_de_pointers.resize(doc.ref_target_rows.size());
-    for (std::size_t i = 0; i < doc.ref_target_rows.size(); ++i) {
-      const uint32_t row = doc.ref_target_rows[i];
-      graph.target_de_pointers[i] = (row < n) ? doc.entries[row].de_pointer : 0;
-    }
-    return graph;
-  }
-
-  graph.offsets.assign(static_cast<std::size_t>(n) + 1U, 0U);
-  std::vector<uint32_t> seen_gen(n, 0U);
+  std::vector<uint32_t> seen_gen;
   std::unordered_set<int32_t> dangling_seen;
   IgesParseError dummy_err{};
-  for (uint32_t row = 0; row < n; ++row) {
-    graph.offsets[row] = static_cast<uint32_t>(graph.target_de_pointers.size());
-    collect_entry_refs(doc, doc.entries[row], row + 1U, seen_gen, dangling_seen,
-                       graph.target_rows, graph.target_de_pointers, dummy_err);
-  }
-  graph.offsets[n] = static_cast<uint32_t>(graph.target_de_pointers.size());
+  detail::extract_reference_graph_csr(
+      n, doc.ref_offsets, doc.ref_target_rows, graph.offsets, graph.target_rows,
+      graph.target_de_pointers,
+      [&](uint32_t row) -> int32_t { return doc.entries[row].de_pointer; },
+      [&](uint32_t row) {
+        if (seen_gen.empty()) seen_gen.assign(n, 0U);
+        collect_entry_refs(doc, doc.entries[row], row + 1U, seen_gen, dangling_seen,
+                           graph.target_rows, graph.target_de_pointers, dummy_err);
+      });
   return graph;
 }
 

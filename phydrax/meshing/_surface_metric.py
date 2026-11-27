@@ -586,8 +586,17 @@ def _pullback_metrics(
 ) -> np.ndarray:
     """``J.T @ M @ J`` at binary64 chart points, with witnessed singular frames."""
     result = np.empty((chart_values.shape[0], 2, 2), dtype=np.float64)
-    for patch in np.unique(patches).tolist():
-        rows = np.flatnonzero(patches == patch)
+    if chart_values.shape[0] == 0:
+        return result
+    eps = np.finfo(np.float64).eps
+    order = np.argsort(patches, kind="stable")
+    sorted_patches = patches[order]
+    unique_patches, split_starts = np.unique(sorted_patches, return_index=True)
+    split_ends = np.append(split_starts[1:], order.size)
+    for patch, start, stop in zip(
+        unique_patches.tolist(), split_starts.tolist(), split_ends.tolist(), strict=True
+    ):
+        rows = order[start:stop]
         surface = domain.patches[int(patch)].surface
         if isinstance(surface, _ImplicitParameterSurface):
             jacobians = _implicit_chart_frames(surface, chart_values[rows])
@@ -598,63 +607,59 @@ def _pullback_metrics(
         jacobians = np.asarray(
             jax.vmap(differential)(jnp.asarray(chart_values[rows], dtype=jnp.float64)),
             dtype=np.float64,
-        )
+        ).copy()
         base_surface = surface
         chart_frame = np.eye(3, dtype=np.float64)
         while isinstance(base_surface, _PlacedSurfacePatch):
             chart_frame = chart_frame @ np.asarray(base_surface.linear, dtype=np.float64)
             base_surface = base_surface.source
-        for position, row in enumerate(rows.tolist()):
-            jacobian = jacobians[position]
-            if isinstance(base_surface, SpherePatch):
-                polar = chart_values[row, 1]
-                if abs(abs(polar) - np.pi / 2.0) <= 32.0 * np.finfo(np.float64).eps:
-                    frame = np.stack(
-                        (
-                            np.asarray(base_surface.first_axis),
-                            np.asarray(base_surface.second_axis),
-                        ),
-                        axis=1,
+        if isinstance(base_surface, SpherePatch):
+            singular = np.abs(np.abs(chart_values[rows, 1]) - np.pi / 2.0) <= 32.0 * eps
+            if np.any(singular):
+                frame = np.stack(
+                    (
+                        np.asarray(base_surface.first_axis, dtype=np.float64),
+                        np.asarray(base_surface.second_axis, dtype=np.float64),
+                    ),
+                    axis=1,
+                )
+                jacobians[singular] = chart_frame @ (
+                    2.0 * float(np.asarray(base_surface.radius)) * frame
+                )
+        elif isinstance(base_surface, RevolutionSurface):
+            scales = np.maximum(1.0, np.linalg.norm(jacobians, axis=(1, 2)))
+            col0_norms = np.linalg.norm(jacobians[:, :, 0], axis=1)
+            singular_positions = np.flatnonzero(col0_norms <= 32.0 * eps * scales)
+            if singular_positions.size:
+                axis = np.asarray(base_surface.axis_direction, dtype=np.float64)
+                singular_params = jnp.asarray(
+                    chart_values[rows[singular_positions], 1], dtype=jnp.float64
+                )
+                profile_tangents = np.asarray(
+                    jax.vmap(jax.jacfwd(base_surface.curve.evaluate))(singular_params),
+                    dtype=np.float64,
+                )
+                radial_tangents = (
+                    profile_tangents - (profile_tangents @ axis)[:, None] * axis[None, :]
+                )
+                radial_speeds = np.linalg.norm(radial_tangents, axis=1)
+                tangent_scales = np.maximum(1.0, np.linalg.norm(profile_tangents, axis=1))
+                if np.any(radial_speeds <= 32.0 * eps * tangent_scales):
+                    raise ValueError(
+                        "A singular revolution chart has no witnessed two-dimensional tangent frame."
                     )
-                    jacobian = chart_frame @ (
-                        2.0 * float(np.asarray(base_surface.radius)) * frame
-                    )
-            elif isinstance(base_surface, RevolutionSurface):
-                scale = max(1.0, float(np.linalg.norm(jacobian)))
-                if (
-                    np.linalg.norm(jacobian[:, 0])
-                    <= 32.0 * np.finfo(np.float64).eps * scale
-                ):
-                    axis = np.asarray(base_surface.axis_direction, dtype=np.float64)
-                    profile_tangent = np.asarray(
-                        jax.jacfwd(base_surface.curve.evaluate)(
-                            jnp.asarray(chart_values[row, 1], dtype=jnp.float64)
-                        ),
-                        dtype=np.float64,
-                    )
-                    radial_tangent = profile_tangent - axis * float(
-                        np.dot(axis, profile_tangent)
-                    )
-                    radial_speed = float(np.linalg.norm(radial_tangent))
-                    if radial_speed <= (
-                        32.0
-                        * np.finfo(np.float64).eps
-                        * max(1.0, float(np.linalg.norm(profile_tangent)))
-                    ):
-                        raise ValueError(
-                            "A singular revolution chart has no witnessed two-dimensional tangent frame."
-                        )
-                    reference = np.asarray((1.0, 0.0, 0.0), dtype=np.float64)
-                    if abs(float(np.dot(reference, axis))) > 0.8:
-                        reference = np.asarray((0.0, 1.0, 0.0), dtype=np.float64)
-                    first_axis = np.cross(axis, reference)
-                    first_axis /= np.linalg.norm(first_axis)
-                    second_axis = np.cross(axis, first_axis)
-                    jacobian = chart_frame @ (
-                        2.0 * radial_speed * np.stack((first_axis, second_axis), axis=1)
-                    )
-            value = jacobian.T @ physical[row] @ jacobian
-            result[row] = 0.5 * (value + value.T)
+                reference = np.asarray((1.0, 0.0, 0.0), dtype=np.float64)
+                if abs(float(np.dot(reference, axis))) > 0.8:
+                    reference = np.asarray((0.0, 1.0, 0.0), dtype=np.float64)
+                first_axis = np.cross(axis, reference)
+                first_axis /= np.linalg.norm(first_axis)
+                second_axis = np.cross(axis, first_axis)
+                base_frame = chart_frame @ np.stack((first_axis, second_axis), axis=1)
+                jacobians[singular_positions] = (
+                    2.0 * radial_speeds[:, None, None] * base_frame[None, :, :]
+                )
+        value = np.swapaxes(jacobians, 1, 2) @ physical[rows] @ jacobians
+        result[rows] = 0.5 * (value + np.swapaxes(value, 1, 2))
     return result
 
 
@@ -2545,12 +2550,12 @@ def _physical_edit(
     periodic_edge_orbits = 0
     if work_target.periodic_topology is not None:
         periodic_topology_id = work_target.periodic_topology.periodic_topology_id
-        periodic_vertex_orbits = int(
-            np.asarray(periodic_entity_orbit_map(work_target, 0).quotient_entity_ids).size
-        )
-        periodic_edge_orbits = int(
-            np.asarray(periodic_entity_orbit_map(work_target, 1).quotient_entity_ids).size
-        )
+        periodic_vertex_orbits = np.asarray(
+            periodic_entity_orbit_map(work_target, 0).quotient_entity_ids
+        ).size
+        periodic_edge_orbits = np.asarray(
+            periodic_entity_orbit_map(work_target, 1).quotient_entity_ids
+        ).size
     geometry = SurfaceMetricGeometryWitness(
         prepared.domain.source_id,
         prepared.domain.source_revision,

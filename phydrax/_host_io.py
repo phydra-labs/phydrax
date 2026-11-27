@@ -19,7 +19,7 @@ import io
 import os
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +33,37 @@ else:
         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     )
     _REGULAR_FILE_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+    def _bind_exclusive_rename() -> tuple[
+        Callable[[int, bytes, int, bytes, int], int] | None, int, str
+    ]:
+        library = ctypes.CDLL(None, use_errno=True)
+        try:
+            if sys.platform == "darwin":
+                operation = library.renameatx_np
+                flags = 0x00000004  # RENAME_EXCL
+            elif sys.platform.startswith("linux"):
+                operation = library.renameat2
+                flags = 0x00000001  # RENAME_NOREPLACE
+            else:
+                return None, 0, "Atomic exclusive rename is unsupported."
+        except AttributeError:
+            return None, 0, "Atomic exclusive rename is unavailable."
+        operation.argtypes = (
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        )
+        operation.restype = ctypes.c_int
+        return operation, flags, ""
+
+    (
+        _EXCLUSIVE_RENAME_OPERATION,
+        _EXCLUSIVE_RENAME_FLAGS,
+        _EXCLUSIVE_RENAME_ERROR,
+    ) = _bind_exclusive_rename()
 
 
 def _validate_component(name: str) -> None:
@@ -175,27 +206,15 @@ def rename_at(parent: int, source: str, destination: str, *, replace: bool) -> N
     if replace:
         os.replace(source, destination, src_dir_fd=parent, dst_dir_fd=parent)
         return
-    library = ctypes.CDLL(None, use_errno=True)
-    try:
-        if sys.platform == "darwin":
-            operation = library.renameatx_np
-            flags = 0x00000004  # RENAME_EXCL
-        elif sys.platform.startswith("linux"):
-            operation = library.renameat2
-            flags = 0x00000001  # RENAME_NOREPLACE
-        else:
-            raise OSError(errno.ENOTSUP, "Atomic exclusive rename is unsupported.")
-    except AttributeError as error:
-        raise OSError(errno.ENOTSUP, "Atomic exclusive rename is unavailable.") from error
-    operation.argtypes = (
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    )
-    operation.restype = ctypes.c_int
-    if operation(parent, os.fsencode(source), parent, os.fsencode(destination), flags):
+    if _EXCLUSIVE_RENAME_OPERATION is None:
+        raise OSError(errno.ENOTSUP, _EXCLUSIVE_RENAME_ERROR)
+    if _EXCLUSIVE_RENAME_OPERATION(
+        parent,
+        os.fsencode(source),
+        parent,
+        os.fsencode(destination),
+        _EXCLUSIVE_RENAME_FLAGS,
+    ):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), destination)
 
@@ -437,12 +456,12 @@ def stat_identity(status: os.stat_result, /) -> tuple[int, ...]:
     """Return the identity fields needed to detect file mutation."""
 
     return (
-        int(status.st_dev),
-        int(status.st_ino),
-        int(status.st_mode),
-        int(status.st_size),
-        int(status.st_mtime_ns),
-        int(status.st_ctime_ns),
+        status.st_dev,
+        status.st_ino,
+        status.st_mode,
+        status.st_size,
+        status.st_mtime_ns,
+        status.st_ctime_ns,
     )
 
 
@@ -453,7 +472,7 @@ def directory_identity(status: os.stat_result, /) -> tuple[int, ...]:
 
 
 def _held_directory_identity(status: os.stat_result, /) -> tuple[int, int, int]:
-    return (int(status.st_dev), int(status.st_ino), int(status.st_mode))
+    return (status.st_dev, status.st_ino, status.st_mode)
 
 
 def _verify_bound_entry(

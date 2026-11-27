@@ -1212,15 +1212,16 @@ class PreparedOcctProjection(AbstractBRepProjection):
             allowed_occurrence_paths,
         )
         if any(value is not None for value in filters):
-            if any(value is None for value in filters):
+            if (
+                groups is None
+                or allowed_groups is None
+                or allowed_dimensions is None
+                or allowed_indices is None
+                or allowed_occurrence_paths is None
+            ):
                 raise ValueError(
                     "Occurrence-restricted classification requires all aligned filters."
                 )
-            assert groups is not None
-            assert allowed_groups is not None
-            assert allowed_dimensions is not None
-            assert allowed_indices is not None
-            assert allowed_occurrence_paths is not None
             group_rows = np.asarray(groups)
             allowed_group_rows = np.asarray(allowed_groups)
             dimension_rows = np.asarray(allowed_dimensions)

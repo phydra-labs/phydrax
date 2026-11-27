@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 from math import comb, floor, inf, pi
-from typing import final, Literal, TypeAlias
+from typing import final, Literal, Protocol, runtime_checkable, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -1057,23 +1057,46 @@ class _SpanNormal:
         )
 
 
+@runtime_checkable
+class _RationalSurfaceSpanLike(Protocol):
+    parameter_bounds: tuple[
+        tuple[ExactScalar, ExactScalar], tuple[ExactScalar, ExactScalar]
+    ]
+    homogeneous_bernstein_coefficients: tuple[tuple[tuple[ExactScalar, ...], ...], ...]
+
+
 def _span_normal(span: object, /) -> _SpanNormal | None:
-    bounds = getattr(span, "parameter_bounds", None)
-    net = getattr(span, "homogeneous_bernstein_coefficients", None)
-    if bounds is None or net is None:
+    if not isinstance(span, _RationalSurfaceSpanLike):
         return None
+    bounds = span.parameter_bounds
+    net = span.homogeneous_bernstein_coefficients
     (u0, u1), (v0, v1) = bounds
-    if not all(isinstance(value, Fraction) for value in (u0, u1, v0, v1)):
+    if not (
+        isinstance(u0, Fraction)
+        and isinstance(u1, Fraction)
+        and isinstance(v0, Fraction)
+        and isinstance(v1, Fraction)
+    ):
         return None
     if not (u0 < u1 and v0 < v1) or len(net[0][0]) != 4:
         return None
-    if any(
-        not isinstance(value, Fraction) for row in net for point in row for value in point
-    ):
-        return None
+    fraction_net: list[list[list[Fraction]]] = []
+    for row in net:
+        frac_row: list[list[Fraction]] = []
+        for point in row:
+            frac_pt: list[Fraction] = []
+            for value in point:
+                if not isinstance(value, Fraction):
+                    return None
+                frac_pt.append(value)
+            frac_row.append(frac_pt)
+        fraction_net.append(frac_row)
     homogeneous: list[_Poly] = []
     for component in range(4):
-        rows = [_power_from_bernstein([point[component] for point in row]) for row in net]
+        rows = [
+            _power_from_bernstein([point[component] for point in row])
+            for row in fraction_net
+        ]
         poly: _Poly = {}
         for b in range(len(rows[0])):
             for a, value in enumerate(_power_from_bernstein([row[b] for row in rows])):
@@ -1422,10 +1445,12 @@ def _face_range(
         if spans is None:
             try:
                 spans = patch.prepare_spans().spans
-            except (TypeError, ValueError, RuntimeError):
+            except ValueError:
                 spans = ()
         for index, span in enumerate(spans):
-            (u0, u1), (v0, v1) = getattr(span, "parameter_bounds")
+            if not isinstance(span, _RationalSurfaceSpanLike):
+                continue
+            (u0, u1), (v0, v1) = span.parameter_bounds
             if (
                 u0 <= box[0][0]
                 and box[0][1] <= u1

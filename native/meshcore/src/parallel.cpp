@@ -2,9 +2,11 @@
 #include "parallel.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -22,9 +24,73 @@ namespace {
 
 thread_local std::size_t region_depth = 0;
 static_assert(std::atomic<int>::is_always_lock_free);
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
 std::atomic<int> pool_process{0};
 std::atomic<bool> shutting_down{false};
 std::atomic<std::size_t> active_calls{0};
+
+// Process-wide top-level region lease with an uncontended atomic fast path so
+// single-participant calls never acquire a mutex or initialize worker threads
+// while still serializing top-level regions against active multi-thread work.
+constexpr uint32_t kLeaseHeld = 1u;
+constexpr uint32_t kLeaseClosing = 2u;
+constexpr uint32_t kLeaseWaiters = 4u;
+std::atomic<uint32_t> global_lease_state{0};
+
+bool acquire_global_lease() noexcept {
+  uint32_t expected = 0;
+  if (global_lease_state.compare_exchange_strong(expected, kLeaseHeld, std::memory_order_acquire,
+                                                 std::memory_order_relaxed)) {
+    return true;
+  }
+  for (;;) {
+    if ((expected & kLeaseClosing) != 0) return false;
+    if ((expected & kLeaseHeld) == 0) {
+      if (global_lease_state.compare_exchange_weak(expected, expected | kLeaseHeld,
+                                                   std::memory_order_acquire,
+                                                   std::memory_order_relaxed)) {
+        return true;
+      }
+      continue;
+    }
+    if ((expected & kLeaseWaiters) == 0) {
+      if (!global_lease_state.compare_exchange_weak(expected, expected | kLeaseWaiters,
+                                                    std::memory_order_relaxed,
+                                                    std::memory_order_relaxed)) {
+        continue;
+      }
+      expected |= kLeaseWaiters;
+    }
+    global_lease_state.wait(expected, std::memory_order_acquire);
+    expected = global_lease_state.load(std::memory_order_acquire);
+  }
+}
+
+void release_global_lease() noexcept {
+  uint32_t expected = kLeaseHeld;
+  if (global_lease_state.compare_exchange_strong(expected, 0, std::memory_order_release,
+                                                 std::memory_order_relaxed)) {
+    return;
+  }
+  global_lease_state.fetch_and(~(kLeaseHeld | kLeaseWaiters), std::memory_order_release);
+  global_lease_state.notify_all();
+}
+
+void close_global_lease() noexcept {
+  uint32_t state = global_lease_state.fetch_or(kLeaseClosing | kLeaseWaiters,
+                                               std::memory_order_seq_cst) |
+                   kLeaseClosing | kLeaseWaiters;
+  global_lease_state.notify_all();
+  while ((state & kLeaseHeld) != 0) {
+    if ((state & kLeaseWaiters) == 0) {
+      state = global_lease_state.fetch_or(kLeaseWaiters, std::memory_order_acq_rel) | kLeaseWaiters;
+    }
+    if ((state & kLeaseHeld) != 0) {
+      global_lease_state.wait(state, std::memory_order_acquire);
+    }
+    state = global_lease_state.load(std::memory_order_acquire);
+  }
+}
 
 int process_id() noexcept {
 #if defined(_WIN32)
@@ -74,49 +140,124 @@ class RegionLifetime final {
   RegionLifetime& operator=(const RegionLifetime&) = delete;
 };
 
+class GlobalLease final {
+ public:
+  GlobalLease() : acquired_(acquire_global_lease()) {
+    if (!acquired_) {
+      throw std::logic_error("parallel_for worker pool is shutting down");
+    }
+  }
+  ~GlobalLease() {
+    if (acquired_) release_global_lease();
+  }
+  GlobalLease(const GlobalLease&) = delete;
+  GlobalLease& operator=(const GlobalLease&) = delete;
+
+ private:
+  bool acquired_;
+};
+
+int32_t run_inline(std::size_t count, ParallelRequest request, std::size_t chunks,
+                   const void* context, parallel_detail::BorrowedBody body) {
+  const RegionLifetime region;
+  int32_t first_status = PHX_MC_OK;
+  std::exception_ptr first_failure;
+  for (std::size_t index = 0; index < chunks; ++index) {
+    const std::size_t begin = index * request.chunk_size;
+    const std::size_t end = begin + std::min(request.chunk_size, count - begin);
+    ChunkContext chunk{index, 0};
+    try {
+      const int32_t status = body(context, begin, end, chunk);
+      if (first_status == PHX_MC_OK && status != PHX_MC_OK) first_status = status;
+    } catch (...) {
+      if (!first_failure) first_failure = std::current_exception();
+    }
+  }
+  if (first_failure) std::rethrow_exception(first_failure);
+  return first_status;
+}
+
+struct alignas(64) WorkerSlot {
+  std::size_t first_error_chunk = std::numeric_limits<std::size_t>::max();
+  int32_t first_error_status = PHX_MC_OK;
+  std::size_t first_failure_chunk = std::numeric_limits<std::size_t>::max();
+  std::exception_ptr first_failure;
+};
+
 struct Job final {
+  static constexpr std::size_t kInlineSlots = 64;
+
   Job(std::size_t count_, ParallelRequest request_, const void* context_,
-      parallel_detail::BorrowedBody body_, std::size_t chunk_count)
+      parallel_detail::BorrowedBody body_, std::size_t chunk_count_, std::size_t participants_)
       : count(count_),
         request(request_),
         context(context_),
         body(body_),
-        statuses(chunk_count, PHX_MC_OK),
-        failures(chunk_count) {}
+        chunk_count(chunk_count_),
+        participants(participants_),
+        overflow_slots(participants_ > kInlineSlots ? participants_ : 0) {}
 
-  void run() noexcept {
+  WorkerSlot& slot(std::size_t worker_index) noexcept {
+    return participants <= kInlineSlots ? inline_slots[worker_index] : overflow_slots[worker_index];
+  }
+
+  const WorkerSlot& slot(std::size_t worker_index) const noexcept {
+    return participants <= kInlineSlots ? inline_slots[worker_index] : overflow_slots[worker_index];
+  }
+
+  void run(std::size_t worker_index) noexcept {
     const RegionLifetime region;
+    WorkerSlot& local = slot(worker_index);
     for (;;) {
       const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
-      if (index >= statuses.size()) return;
+      if (index >= chunk_count) return;
       const std::size_t begin = index * request.chunk_size;
       const std::size_t end = begin + std::min(request.chunk_size, count - begin);
-      ChunkContext chunk{index};
+      ChunkContext chunk{index, worker_index};
       try {
-        statuses[index] = body(context, begin, end, chunk);
+        const int32_t status = body(context, begin, end, chunk);
+        if (status != PHX_MC_OK && index < local.first_error_chunk) {
+          local.first_error_chunk = index;
+          local.first_error_status = status;
+        }
       } catch (...) {
-        failures[index] = std::current_exception();
+        if (index < local.first_failure_chunk) {
+          local.first_failure_chunk = index;
+          local.first_failure = std::current_exception();
+        }
       }
     }
   }
 
   int32_t result() const {
-    for (const std::exception_ptr& failure : failures) {
-      if (failure) std::rethrow_exception(failure);
+    std::size_t min_failure_chunk = std::numeric_limits<std::size_t>::max();
+    std::exception_ptr min_failure;
+    std::size_t min_error_chunk = std::numeric_limits<std::size_t>::max();
+    int32_t min_error_status = PHX_MC_OK;
+    for (std::size_t w = 0; w < participants; ++w) {
+      const WorkerSlot& local = slot(w);
+      if (local.first_failure && local.first_failure_chunk < min_failure_chunk) {
+        min_failure_chunk = local.first_failure_chunk;
+        min_failure = local.first_failure;
+      }
+      if (local.first_error_status != PHX_MC_OK && local.first_error_chunk < min_error_chunk) {
+        min_error_chunk = local.first_error_chunk;
+        min_error_status = local.first_error_status;
+      }
     }
-    for (const int32_t status : statuses) {
-      if (status != PHX_MC_OK) return status;
-    }
-    return PHX_MC_OK;
+    if (min_failure) std::rethrow_exception(min_failure);
+    return min_error_status;
   }
 
   std::size_t count;
   ParallelRequest request;
   const void* context;
   parallel_detail::BorrowedBody body;
-  std::vector<int32_t> statuses;
-  std::vector<std::exception_ptr> failures;
-  std::atomic<std::size_t> next{0};
+  std::size_t chunk_count;
+  std::size_t participants;
+  alignas(64) std::atomic<std::size_t> next{0};
+  alignas(64) std::array<WorkerSlot, kInlineSlots> inline_slots{};
+  std::vector<WorkerSlot> overflow_slots;
 };
 
 class WorkerPool final {
@@ -126,25 +267,9 @@ class WorkerPool final {
   WorkerPool& operator=(const WorkerPool&) = delete;
   WorkerPool() = default;
 
-  bool acquire() {
-    std::unique_lock lock(lease_mutex_);
-    lease_changed_.wait(lock, [this] { return closing_ || !leased_; });
-    if (closing_) return false;
-    leased_ = true;
-    return true;
-  }
-
-  void release() noexcept {
-    {
-      const std::lock_guard lock(lease_mutex_);
-      leased_ = false;
-    }
-    lease_changed_.notify_all();
-  }
-
   void run(Job& job, std::size_t worker_count) {
     if (worker_count == 0) {
-      job.run();
+      job.run(0);
       return;
     }
     ensure_workers(worker_count);
@@ -156,25 +281,18 @@ class WorkerPool final {
       ++generation_;
     }
     work_changed_.notify_all();
-    job.run();
-    std::unique_lock lock(work_mutex_);
-    workers_joined_.wait(lock, [this] { return pending_workers_ == 0; });
-    job_ = nullptr;
-    active_workers_ = 0;
-    ++generation_;
-    lock.unlock();
-    work_changed_.notify_all();
+    job.run(0);
+    {
+      std::unique_lock lock(work_mutex_);
+      workers_joined_.wait(lock, [this] { return pending_workers_ == 0; });
+      job_ = nullptr;
+      active_workers_ = 0;
+    }
   }
 
   void shutdown() noexcept {
-    {
-      std::unique_lock lock(lease_mutex_);
-      if (closed_) return;
-      closing_ = true;
-      lease_changed_.notify_all();
-      lease_changed_.wait(lock, [this] { return !leased_; });
-      closed_ = true;
-    }
+    if (closed_.exchange(true, std::memory_order_acq_rel)) return;
+    close_global_lease();
     {
       const std::lock_guard lock(work_mutex_);
       stopping_ = true;
@@ -187,17 +305,19 @@ class WorkerPool final {
 
  private:
   void ensure_workers(std::size_t count) {
-    std::lock_guard lock(work_mutex_);
+    const std::lock_guard lock(work_mutex_);
     workers_.reserve(std::max(workers_.size(), count));
+    const std::size_t initial_generation = generation_;
     while (workers_.size() < count) {
       const std::size_t index = workers_.size();
-      workers_.emplace_back([this, index] { worker(index); });
+      workers_.emplace_back([this, index, initial_generation] {
+        worker(index, initial_generation);
+      });
     }
   }
 
-  void worker(std::size_t index) noexcept {
+  void worker(std::size_t index, std::size_t seen_generation) noexcept {
     std::unique_lock lock(work_mutex_);
-    std::size_t seen_generation = 0;
     for (;;) {
       work_changed_.wait(lock, [this, &seen_generation] {
         return stopping_ || generation_ != seen_generation;
@@ -207,18 +327,14 @@ class WorkerPool final {
       if (index >= active_workers_) continue;
       Job* const job = job_;
       lock.unlock();
-      job->run();
+      job->run(index + 1);
       lock.lock();
       --pending_workers_;
       if (pending_workers_ == 0) workers_joined_.notify_one();
     }
   }
 
-  std::mutex lease_mutex_;
-  std::condition_variable lease_changed_;
-  bool leased_ = false;
-  bool closing_ = false;
-  bool closed_ = false;
+  std::atomic<bool> closed_{false};
 
   std::mutex work_mutex_;
   std::condition_variable work_changed_;
@@ -260,23 +376,6 @@ WorkerPool& process_pool() {
   return *lifetime.pool;
 }
 
-class PoolLease final {
- public:
-  explicit PoolLease(WorkerPool& pool) : pool_(pool.acquire() ? &pool : nullptr) {
-    if (pool_ == nullptr) {
-      throw std::logic_error("parallel_for worker pool is shutting down");
-    }
-  }
-  ~PoolLease() {
-    if (pool_ != nullptr) pool_->release();
-  }
-  PoolLease(const PoolLease&) = delete;
-  PoolLease& operator=(const PoolLease&) = delete;
-
- private:
-  WorkerPool* pool_;
-};
-
 }  // namespace
 
 int32_t parallel_detail::parallel_for_erased(std::size_t count, ParallelRequest request,
@@ -288,16 +387,19 @@ int32_t parallel_detail::parallel_for_erased(std::size_t count, ParallelRequest 
   if (count == 0) return PHX_MC_OK;
 
   const std::size_t chunks = count / request.chunk_size + (count % request.chunk_size != 0);
-  Job job(count, request, context, body, chunks);
   if (region_depth != 0) {
-    job.run();
-    return job.result();
+    return run_inline(count, request, chunks, context, body);
+  }
+
+  const GlobalLease lease;
+  const std::size_t participants =
+      std::min(chunks, static_cast<std::size_t>(request.parallelism));
+  if (participants <= 1) {
+    return run_inline(count, request, chunks, context, body);
   }
 
   WorkerPool& pool = process_pool();
-  const PoolLease lease(pool);
-  const std::size_t participants =
-      std::min(chunks, static_cast<std::size_t>(request.parallelism));
+  Job job(count, request, context, body, chunks, participants);
   pool.run(job, participants - 1);
   return job.result();
 }

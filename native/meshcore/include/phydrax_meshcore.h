@@ -2263,7 +2263,7 @@ PHX_MC_API void phx_mc_hex_dominant_free(phx_mc_hex_dominant_mesh* result);
  * axis-aligned planes and approximates curved surfaces.
  *
  * face_cells holds the owner whose outward normal the loop orientation gives
- * (counterclockwise) and the neighbour (-1 on the exterior); face_facets is
+ * (counterclockwise) and the neighbor (-1 on the exterior); face_facets is
  * the facet of the triangle nearest the face's vertex centroid for a boundary
  * or interface face, -1 otherwise. vertex_triangles is the nearest triangle
  * of a vertex on a boundary or interface face, -1 otherwise. seeds holds
@@ -3349,7 +3349,7 @@ PHX_MC_API int32_t phx_mc_plc3d_failure(
     double* declared_bound);
 // Steiner-suppression search evidence: values[0..22] = wedges searched,
 // wedges filled, states expanded, most states in one wedge, largest searched
-// wedge (cells), wedges filled after merging with neighbouring cells, most
+// wedge (cells), wedges filled after merging with neighboring cells, most
 // merged layers, wedges whose region was exhausted unfilled, largest
 // exhausted region (cells), constrained Delaunay wraps run (relocation peels
 // included), cells they laid, most cells laid by one wrap; the declared
@@ -4350,9 +4350,9 @@ typedef struct phx_mc_cad_quadratic_request {
 PHX_MC_API int32_t phx_mc_cad_quadratic_nodes(const phx_mc_cad_quadratic_request* request);
 
 /* CAD solid: the curves and faces of phx_mc_cad_mesh_surface, then the volume
- * stage (S3 fixed-boundary recovery of the assembled surface, one facet per
+ * stage (fixed-boundary PLC recovery of the assembled surface, one facet per
  * triangle, curve segments as protected edges; refinement to the request h
- * (h passed unchanged as the circumradius target at every surface point, S3's graded field
+ * (h passed unchanged as the circumradius target at every surface point, graded field
  * inside); improvement to the quality targets) and, with geometry_order 2,
  * phx_mc_cad_quadratic_nodes on the final cells. A recovery refusing for a
  * boundary Steiner point (FIXED_SEGMENT/FIXED_FACET/STEINER_SUPPRESSION) has
@@ -4473,7 +4473,7 @@ PHX_MC_API int32_t phx_mc_cad_volume_bank_sizes(const phx_mc_cad_surface_result*
 PHX_MC_API int32_t phx_mc_cad_export_tetrahedron_banks(
     const phx_mc_cad_surface_result* result, const phx_mc_cad_volume_arrays* arrays);
 
-/* ------------------------------------------- Phase 1: Streaming STEP / IGES */
+/* ------------------------------------------------ Streaming STEP / IGES */
 
 typedef struct phx_mc_step_doc phx_mc_step_doc;
 typedef struct phx_mc_step_summary {
@@ -4604,7 +4604,7 @@ PHX_MC_API int32_t phx_mc_iges_export_ast(const phx_mc_iges_doc* doc,
                                           int64_t arena_capacity, char* arena);
 PHX_MC_API void phx_mc_iges_free(phx_mc_iges_doc* doc);
 
-/* ------------------------------------------- Phase 1: B-Rep Session & Solver */
+/* ------------------------------------------------ B-Rep Session & Solver */
 
 typedef struct phx_mc_brep_session phx_mc_brep_session;
 
@@ -4710,7 +4710,7 @@ PHX_MC_API int32_t phx_mc_cad_march_ssi_branch(
     int64_t chart_capacity, phx_mc_ssi_chart_row* charts, int64_t* chart_count,
     int32_t* closed, int32_t* complete);
 
-/* ------------------------------------------- Phase 2: Complete Native SSI */
+/* ------------------------------------------------ Native Surface-Surface Intersection */
 
 typedef struct phx_mc_cad_ssi_result phx_mc_cad_ssi_result;
 
@@ -4798,7 +4798,7 @@ PHX_MC_API int32_t phx_mc_cad_ssi_export(
     phx_mc_cad_ssi_unresolved_row* unresolved);
 PHX_MC_API void phx_mc_cad_ssi_free(phx_mc_cad_ssi_result* result);
 
-/* ------------------------------------------- Phase 3: Rolling-Ball Blends */
+/* ------------------------------------------------ Rolling-Ball Blends */
 
 typedef struct phx_mc_cad_blend_result phx_mc_cad_blend_result;
 
@@ -4927,7 +4927,7 @@ PHX_MC_API int32_t phx_mc_cad_blend_export(const phx_mc_cad_blend_result* result
                                            const phx_mc_cad_blend_export_arrays* arrays);
 PHX_MC_API void phx_mc_cad_blend_free(phx_mc_cad_blend_result* result);
 
-/* ------------------------------------------- Phase 5: P-Curve & B-Rep Healing */
+/* ------------------------------------------------ P-Curve & B-Rep Healing */
 
 typedef struct phx_mc_cad_pcurve_result phx_mc_cad_pcurve_result;
 
@@ -5054,6 +5054,128 @@ typedef struct phx_mc_brep_session_export_arrays {
 
 PHX_MC_API int32_t phx_mc_brep_session_export_topology(
     const phx_mc_brep_session* session, const phx_mc_brep_session_export_arrays* arrays);
+
+/* ------------------------------------------------ CAD Fast-Path Batch Kernels */
+
+/* Per-coedge gap certification statuses for phx_mc_cad_certify_coedge_gaps_batch. */
+#define PHX_MC_CAD_COEDGE_GAP_CERTIFIED 0
+#define PHX_MC_CAD_COEDGE_GAP_EXCEEDED 1
+#define PHX_MC_CAD_COEDGE_GAP_UNRESOLVED 2
+
+/* Batch whole-domain interval coedge gap certification over a bound phx_mc_cad_model.
+ * For each i in [0, count), certifies sup_{t in [t_lo[i], t_hi[i]]} ||C_i(t) - S_i(p_i(t))||
+ * using outward-rounded interval jets and Bernstein convex hulls.
+ * Outputs are bit-identical across parallelism = 1, 2, 4, 8, ... */
+typedef struct phx_mc_cad_coedge_gap_batch_request {
+  const phx_mc_cad_model* model;
+  const double* coeff_lo;        /* optional: NULL -> exact model->node_reals */
+  const double* coeff_hi;        /* optional: NULL -> exact model->node_reals */
+  int64_t coeff_count;           /* 0 when coeff_lo/coeff_hi are NULL */
+  int64_t count;                 /* number of coedges */
+  const int32_t* curve3d_nodes;  /* (count,) 1->3 curve node indices */
+  const int32_t* pcurve_nodes;   /* (count,) 1->2 p-curve node indices */
+  const int32_t* surface_nodes;  /* (count,) 2->3 surface node indices */
+  const double* t_lo;            /* (count,) parameter lower endpoints */
+  const double* t_hi;            /* (count,) parameter upper endpoints (>= t_lo) */
+  const double* tolerances;      /* (count,) non-negative target tolerances */
+  int32_t max_depth;             /* 0 -> default (10) */
+  int32_t parallelism;           /* 0 or 1 -> serial; >1 -> parallel */
+} phx_mc_cad_coedge_gap_batch_request;
+
+PHX_MC_API int32_t phx_mc_cad_certify_coedge_gaps_batch(
+    const phx_mc_cad_coedge_gap_batch_request* request, int32_t* status_flags, double* gap_lo,
+    double* gap_hi);
+
+/* Batch evaluation of a single polynomial (weights == NULL) or rational NURBS
+ * B-spline curve (parametric_dim == 1) or surface (parametric_dim == 2) of
+ * arbitrary ambient dimension >= 1, with analytic 1st and optional 2nd derivatives.
+ *
+ * Curve layout (parametric_dim == 1):
+ *   u_knots[num_u + u_degree + 1], control_points[num_u * ambient_dim],
+ *   weights[num_u] (optional), params[point_count].
+ *   Output rows are (point_count, ambient_dim); d1_v, d2_uv, d2_vv are unused.
+ *
+ * Surface layout (parametric_dim == 2):
+ *   u_knots[num_u + u_degree + 1], v_knots[num_v + v_degree + 1],
+ *   control_points[num_u * num_v * ambient_dim] (row-major: (i * num_v + j) * ambient_dim),
+ *   weights[num_u * num_v] (optional), params[point_count * 2] ([u0, v0, ...]). */
+typedef struct phx_mc_cad_bspline_eval_request {
+  int32_t parametric_dim;       /* 1 = curve, 2 = surface */
+  int32_t ambient_dim;          /* >= 1 */
+  int32_t u_degree;             /* 0..31 */
+  int32_t v_degree;             /* 0..31 (ignored when parametric_dim == 1) */
+  int64_t num_u;                /* > u_degree */
+  int64_t num_v;                /* > v_degree (ignored when parametric_dim == 1) */
+  const double* u_knots;        /* (num_u + u_degree + 1,) nondecreasing */
+  const double* v_knots;        /* (num_v + v_degree + 1,) when parametric_dim == 2 */
+  const double* control_points; /* (num_u * [num_v] * ambient_dim,) */
+  const double* weights;        /* optional: NULL -> polynomial */
+  int64_t point_count;          /* number of parameter samples */
+  const double* params;         /* (point_count * parametric_dim,) */
+  int32_t max_order;            /* 0 = positions, 1 = +1st ders, 2 = +2nd ders */
+  int32_t parallelism;          /* 0 or 1 -> serial; >1 -> parallel */
+} phx_mc_cad_bspline_eval_request;
+
+PHX_MC_API int32_t phx_mc_cad_eval_bspline_batch(
+    const phx_mc_cad_bspline_eval_request* request, double* positions, double* d1_u, double* d1_v,
+    double* d2_uu, double* d2_uv, double* d2_vv);
+
+/* Batch closest-point parameter inversion for a polynomial or rational B-spline curve
+ * over [t_lo, t_hi] using pre-evaluated multi-start sampling, damped analytic Newton
+ * polish, and outward-rounded interval residual and derivative certification. */
+typedef struct phx_mc_cad_bspline_invert_request {
+  int32_t ambient_dim;          /* >= 1 */
+  int32_t degree;               /* 0..31 */
+  int64_t num_ctrl;             /* > degree */
+  const double* knots;          /* (num_ctrl + degree + 1,) nondecreasing */
+  const double* control_points; /* (num_ctrl * ambient_dim,) */
+  const double* weights;        /* optional: NULL -> polynomial */
+  double t_lo;                  /* finite lower domain bound within knot range */
+  double t_hi;                  /* finite upper domain bound (>= t_lo) */
+  int32_t sample_count;         /* 0 -> default max(65, 8 * num_ctrl + 1) */
+  int32_t max_newton_iters;     /* 0 -> default 64 */
+  int64_t target_count;         /* number of query points */
+  const double* targets;        /* (target_count * ambient_dim,) */
+  int32_t parallelism;          /* 0 or 1 -> serial; >1 -> parallel */
+} phx_mc_cad_bspline_invert_request;
+
+PHX_MC_API int32_t phx_mc_cad_invert_bspline_curve_batch(
+    const phx_mc_cad_bspline_invert_request* request, double* out_params, double* out_distances,
+    double* out_gap_upper, int32_t* out_certified);
+
+/* Outward-rounded 2D Bernstein interval polynomial multiplication along axes (0, 1).
+ * Inputs have shapes (pu1+1, pv1+1, a_channels) and (pu2+1, pv2+1, b_channels), with
+ * channel broadcasting supported when a_channels == 1 or b_channels == 1.
+ * Outputs have shape (pu1+pu2+1, pv1+pv2+1, max(a_channels, b_channels)). */
+PHX_MC_API int32_t phx_mc_cad_iv_bernstein_mul_2d(
+    int32_t pu1, int32_t pv1, int32_t a_channels, const double* a_lo, const double* a_hi,
+    int32_t pu2, int32_t pv2, int32_t b_channels, const double* b_lo, const double* b_hi,
+    double* out_lo, double* out_hi);
+
+/* Whole-domain (or restricted subpatch) outward-rounded Bernstein lower bound on
+ * inf_{(u,v)} ||S_u x S_v||_2 for a 3D polynomial or rational B-spline surface patch,
+ * with optional outward-rounded 3D position AABB enclosure. */
+typedef struct phx_mc_cad_bernstein_jacobian_request {
+  int32_t u_degree;             /* 1..31 */
+  int32_t v_degree;             /* 1..31 */
+  int64_t num_u;                /* > u_degree */
+  int64_t num_v;                /* > v_degree */
+  const double* u_knots;        /* (num_u + u_degree + 1,) nondecreasing */
+  const double* v_knots;        /* (num_v + v_degree + 1,) nondecreasing */
+  const double* control_points; /* (num_u * num_v * 3,) row-major */
+  const double* weights;        /* optional: NULL -> polynomial */
+  int32_t restrict_domain;      /* 0 -> full knot domain, 1 -> [u_lo, u_hi] x [v_lo, v_hi] */
+  double u_lo;
+  double u_hi;
+  double v_lo;
+  double v_hi;
+  int32_t max_splits_per_span;  /* 0 -> default 16 */
+  int32_t parallelism;          /* 0 or 1 -> serial; >1 -> parallel */
+} phx_mc_cad_bernstein_jacobian_request;
+
+PHX_MC_API int32_t phx_mc_cad_certify_bernstein_jacobian_lb(
+    const phx_mc_cad_bernstein_jacobian_request* request, double* out_jacobian_lb,
+    double* out_aabb_lo, double* out_aabb_hi);
 
 #ifdef __cplusplus
 }

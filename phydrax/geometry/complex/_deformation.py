@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -22,6 +23,7 @@ from ...typing import checked
 from ._moduli import TrainableHomogeneousHypersurface
 
 
+@final
 class ComplexStructureFamilyPlan(StrictModule):
     """Transverse coefficient directions in one normalized hypersurface family."""
 
@@ -106,6 +108,7 @@ class ComplexStructureFamilyPlan(StrictModule):
         return ein.contract("...c,mc->...m", monomials, self.deformation_directions)
 
 
+@final
 class ComplexStructureFamilyEvidence(StrictModule):
     direction_gram: Array
     minimum_singular_value: Array

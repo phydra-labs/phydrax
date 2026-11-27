@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -17,6 +19,7 @@ from .._strict import StrictModule
 from .._trainable import NonTrainableState
 
 
+@final
 class PlanarWallCoordinates(StrictModule):
     normal_coordinate: Array
     tangential_coordinates: Array
@@ -24,6 +27,7 @@ class PlanarWallCoordinates(StrictModule):
     frame_id: str = eqx.field(static=True)
 
 
+@final
 class PlanarWallFramePlan(StrictModule, NonTrainableState):
     """Static parallel-wall frame with exact normal and tangential coordinates."""
 

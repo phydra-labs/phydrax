@@ -655,7 +655,9 @@ def test_brep_thicken_curved_bspline_sheet_certified_and_policy_gated() -> None:
     assert no_pol.model is None
 
     exact_only = brep_thicken(
-        sheet, 0.1, approximation=CertifiedApproximationPolicy(mode="exact_only")
+        sheet,
+        0.1,
+        approximation_policy=CertifiedApproximationPolicy(mode="exact_only"),
     )
     assert exact_only.status == "unsupported"
     assert exact_only.evidence is not None
@@ -664,7 +666,7 @@ def test_brep_thicken_curved_bspline_sheet_certified_and_policy_gated() -> None:
     # 2. Certified-bounded thickening certifies regularity + position/angular bounds + exact volume!
     policy = _policy(position_tolerance=1.0e-3, angular_tolerance=2.0e-2)
     t = 0.12
-    res = brep_thicken(sheet, t, direction="outward", approximation=policy)
+    res = brep_thicken(sheet, t, direction="outward", approximation_policy=policy)
     assert res.status == "certified", res.reason
     assert res.model is not None
     assert res.evidence is not None
@@ -684,7 +686,7 @@ def test_brep_thicken_curved_bspline_sheet_certified_and_policy_gated() -> None:
     # 3. Excessive thickness crossing focal surface (|d| * kappa_max >= 1) fails closed!
     # For z = 0.08 * (u(1-u) + v(1-v)), apex curvature is kappa_max = 0.16 (focal radius 6.25).
     # Thickness 8.0 strictly violates |d| * kappa_max < 1!
-    cusp = brep_thicken(sheet, 8.0, direction="outward", approximation=policy)
+    cusp = brep_thicken(sheet, 8.0, direction="outward", approximation_policy=policy)
     assert cusp.status == "unresolved"
     assert cusp.model is None
     assert cusp.evidence is not None

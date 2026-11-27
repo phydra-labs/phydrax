@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol, runtime_checkable, TYPE_CHECKING
+from typing import final, Protocol, runtime_checkable, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -502,6 +502,7 @@ def _cad_face_sides(
     return tuple(result)
 
 
+@final
 class MeshingScope(StrictModule, NonTrainableState):
     """Exact entity scope bound to one immutable source revision."""
 
@@ -1059,6 +1060,7 @@ def resolve_mesh_scope_rows(
     return tuple(resolved)
 
 
+@final
 class ScopeResolutionReport(StrictModule, NonTrainableState):
     query: str = eqx.field(static=True)
     matched_names: tuple[str, ...] = eqx.field(static=True)

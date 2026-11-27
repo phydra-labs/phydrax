@@ -1178,7 +1178,10 @@ def _close_templates(
             for left, left_facet, right, right_facet, vertex_map in interfaces:
                 left_value = identity_choice[left]
                 right_value = identity_choice[right]
-                assert left_value is not None and right_value is not None
+                if left_value is None or right_value is None:
+                    raise RuntimeError(
+                        "Shared mixed-adaptation face lacks resolved cell identity choices."
+                    )
                 left_trace = _face_signature(
                     cells[left], left_value, left_facet, cache, left
                 )

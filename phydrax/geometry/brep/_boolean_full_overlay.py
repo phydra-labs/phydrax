@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from itertools import combinations
 from types import MappingProxyType
-from typing import assert_never, cast, Literal
+from typing import assert_never, cast, final, Literal
 
 import equinox as eqx
 import numpy as np
@@ -120,6 +120,7 @@ from ._source_correspondence import _affine_curve_coefficients
 type JointOwners = tuple[FaceOwner, FaceOwner, FaceOwner]
 
 
+@final
 class _Discovery(StrictModule):
     surface_results: Mapping[FacePair, SurfaceIntersectionResult]
     coincident_overlays: Mapping[FacePair, CoincidentFaceOverlay]
@@ -250,6 +251,7 @@ class _RootClosure:
         state.vertex_lifts[record.vertex] = tuple(lifts_by_id.values())
 
 
+@final
 class _SelectedCells(StrictModule):
     cells: tuple[FaceArrangementCell, ...]
     fragments: tuple[FaceFragment, ...]
@@ -257,6 +259,7 @@ class _SelectedCells(StrictModule):
     face_parents: tuple[tuple[FaceOwner, ...], ...] = eqx.field(static=True)
 
 
+@final
 class _BoundaryFacts(StrictModule):
     sources: Mapping[str, CoincidentFaceArc]
     vertex_aliases: Mapping[str, str] = eqx.field(static=True)
@@ -389,6 +392,7 @@ def _register_branches(
                 )
 
 
+@final
 class _EdgeLift(StrictModule):
     edge: tuple[int, int] = eqx.field(static=True)
     first_pcurve: AbstractCurve

@@ -59,6 +59,7 @@ from ._contracts import (
     VolumeMeshingSpec,
 )
 from ._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -492,7 +493,7 @@ def _organization(
     deviation: float,
     /,
 ) -> NativeMeshOrganization:
-    from .providers._native_volume import _faces_connected, _mesh_scope
+    from .providers._native_volume import _faces_connected
 
     region_name = profile.region_ids[0]
     all_vertices = np.asarray(mesh.entity_set(0).entity_ids, dtype=np.int64)

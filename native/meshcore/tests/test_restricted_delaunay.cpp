@@ -125,10 +125,10 @@ struct Volume {
   bool operator==(const Volume&) const = default;
 };
 
-// The ledger criteria at tolerance `tolerance` of a solid of reach 0.371:
+// The reference criteria at tolerance `tolerance` of a solid of reach 0.371:
 // the facet edge of a certified deviation 0.95 * tolerance, Boissonnat and
 // Oudot's 30 degrees, no cell size, radius-edge 1.98, 15.5 degrees.
-std::array<double, PHX_MC_RESTRICTED_CRITERIA_SIZE> ledger_criteria(double tolerance) {
+std::array<double, PHX_MC_RESTRICTED_CRITERIA_SIZE> reference_criteria(double tolerance) {
   const double aim = 0.95 * tolerance;
   const double edge = std::sqrt(9.0 * aim * aim + 6.0 * aim * 0.371) - 3.0 * aim;
   return {edge, tolerance, 30.0, std::numeric_limits<double>::infinity(), 1.98, 15.5, 0x1p-21, 0.8};
@@ -326,7 +326,7 @@ double triangle_distance(const double* p, const double* a, const double* b, cons
   return std::sqrt(dot(gap, gap));
 }
 
-// The ledger sphere (r = 0.371, tolerance 0.01) and ring torus (0.742 and
+// The reference sphere (r = 0.371, tolerance 0.01) and ring torus (0.742 and
 // 0.371, tolerance 0.02): closed manifold boundaries of the right topology
 // within the tolerance of the analytic surface both ways, cells of at least
 // 15 degrees, a clean report, and bitwise equal meshes from two runs.
@@ -337,7 +337,7 @@ void restricted_meshing() {
                     torus_distance};
   for (const auto& [solid, tolerance, is_torus] :
        {std::tuple{&sphere, 0.01, false}, std::tuple{&torus, 0.02, true}}) {
-    const auto criteria = ledger_criteria(tolerance);
+    const auto criteria = reference_criteria(tolerance);
     const Volume volume = restricted_volume(*solid, criteria);
     PHX_CHECK(volume.status == PHX_MC_OK);
     if (volume.status != PHX_MC_OK) continue;
@@ -356,12 +356,12 @@ void restricted_meshing() {
 void restricted_meshing_arguments() {
   const Solid sphere{sphere_program(0.371), {-0.371, -0.371, -0.371}, {0.371, 0.371, 0.371}, 1, 2,
                      sphere_distance};
-  auto criteria = ledger_criteria(0.01);
+  auto criteria = reference_criteria(0.01);
   criteria[2] = 31.0;
   PHX_CHECK(restricted_volume(sphere, criteria).status == PHX_MC_INVALID_ARGUMENT);
   const int64_t topology[2] = {1, 2};
   const int64_t no_index = 0;
-  const auto valid = ledger_criteria(0.01);
+  const auto valid = reference_criteria(0.01);
   PHX_CHECK(phx_mc_implicit_restricted_delaunay(
                 sphere.program.rows.data(), 4, &no_index, 0, sphere.program.parameters.data(), 1,
                 sphere.program.seeds.data(), sphere.program.seeds.data(), 10, 9, nullptr, 0,
@@ -403,7 +403,7 @@ void guarded_real_power_seeds_both_spheres() {
                       const double r = std::hypot(p[0], p[1], p[2]);
                       return std::max(std::sqrt(0.05) - r, r - std::sqrt(0.17));
                     }};
-  const Volume volume = restricted_volume(shell, ledger_criteria(0.01));
+  const Volume volume = restricted_volume(shell, reference_criteria(0.01));
   PHX_CHECK(volume.status == PHX_MC_OK);
   if (volume.status != PHX_MC_OK) return;
   PHX_CHECK(volume.report[2] == 1);  // topology matched
@@ -413,7 +413,7 @@ void guarded_real_power_seeds_both_spheres() {
   // sphere and its topology does not match.
   Solid unguarded = shell;
   unguarded.program.guards.clear();
-  const Volume dropped = restricted_volume(unguarded, ledger_criteria(0.01));
+  const Volume dropped = restricted_volume(unguarded, reference_criteria(0.01));
   PHX_CHECK(dropped.status != PHX_MC_OK || dropped.report[2] != 1);
 }
 }  // namespace

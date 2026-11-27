@@ -77,19 +77,19 @@ def _frame(
 ) -> tuple[Fraction, Fraction]:
     if type(source) is not type(target):
         raise ValueError("Source and target support charts are not comparable.")
-    if isinstance(source, PlanePatch):
+    if isinstance(source, PlanePatch) and isinstance(target, PlanePatch):
         # The source-to-target chart correspondence is the identity, not a
         # nearest-plane projection or an implicit chart transform.
-        for name in ("origin", "first_axis", "second_axis"):
-            if not np.array_equal(
-                np.asarray(getattr(source, name)), np.asarray(getattr(target, name))
-            ):
+        for source_vec, target_vec in (
+            (source.origin, target.origin),
+            (source.first_axis, target.first_axis),
+            (source.second_axis, target.second_axis),
+        ):
+            if not np.array_equal(np.asarray(source_vec), np.asarray(target_vec)):
                 raise ValueError("Plane completion changed its source chart.")
         axes = tuple(
-            tuple(
-                Fraction.from_float(float(v)) for v in np.asarray(getattr(source, name))
-            )
-            for name in ("first_axis", "second_axis")
+            tuple(Fraction.from_float(float(v)) for v in np.asarray(vec))
+            for vec in (source.first_axis, source.second_axis)
         )
         return (
             sum((abs(v) for v in axes[0]), _ZERO),

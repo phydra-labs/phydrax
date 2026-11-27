@@ -46,6 +46,7 @@ from ...linalg import (
     DenseLU,
     FactorizationPolicy,
     factorize,
+    LinearDerivativeSolvePolicy,
     LinearSolvePolicy,
     LinearSolveStatus,
     LinearSubspace,
@@ -58,6 +59,17 @@ from ...linalg import (
 )
 from ...sparse import EdgeRelation, SparseLinearMap
 from ...typing import checked, parse
+from .._bernstein_interval import (
+    iv_bernstein_cross_1d as _iv_bernstein_cross_1d,
+    iv_bernstein_cross_2d as _iv_bernstein_cross_2d,
+    iv_bernstein_dot_1d as _iv_bernstein_dot_1d,
+    iv_elevate_1d as _iv_elevate_1d,
+    iv_mul as _iv_mul,
+    iv_split_half_axis0 as _iv_split_half_axis0,
+    iv_sub as _iv_sub,
+    iv_sum as _iv_sum,
+    iv_vector_norm_upper as _iv_vector_norm_upper,
+)
 from ..brep._certified_approximation import (
     CertifiedApproximationEvidence,
     CertifiedApproximationPolicy,
@@ -77,7 +89,6 @@ _EXACT_UNIT_WEIGHTS: tuple[tuple[Fraction, ...], ...] = tuple(
     tuple(Fraction(1) for _ in range(_CONTROL_COUNT)) for _ in range(_CONTROL_COUNT)
 )
 _FLOAT64_EPS = float(np.finfo(np.float64).eps)
-_FLOAT64_TINY = float(np.finfo(np.float64).smallest_subnormal)
 _SMALL_PLAN_2 = SmallLinearSolvePlan(2)
 
 type ExtraordinaryCornerContinuity = Literal["G1", "G2"]
@@ -177,6 +188,7 @@ def _patch_status(
     return G1PatchStatus.SUPPORTED
 
 
+@final
 class PreparedHalfEdgePatchTopology(StrictModule, NonTrainableState):
     """Canonical immutable half-edge topology for oriented quadrilateral patches.
 
@@ -524,6 +536,7 @@ def _coefficient_value(
     return value
 
 
+@final
 class BiquinticGluingConstraints(StrictModule, NonTrainableState):
     """Canonical sparse G0 or parametric-C1/G1 coefficient constraints."""
 
@@ -604,6 +617,7 @@ class BiquinticGluingConstraints(StrictModule, NonTrainableState):
         return _seam_evidence(self, coefficients, parameters, tolerance=tolerance)
 
 
+@final
 class ProjectedBiquinticCoefficients(StrictModule):
     """Orthogonal coefficient projection with explicit algebraic residuals."""
 
@@ -615,6 +629,7 @@ class ProjectedBiquinticCoefficients(StrictModule):
     basis_id: str = eqx.field(static=True)
 
 
+@final
 class BiquinticGluingBasis(StrictModule, NonTrainableState):
     """Phydrax-linalg right-nullspace basis of one supported gluing operator."""
 
@@ -730,6 +745,7 @@ class BiquinticGluingBasis(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SeamContinuityEvidence(StrictModule, NonTrainableState):
     """Sampled seam evidence; it is numerical evidence, not certification.
 
@@ -1197,7 +1213,7 @@ class ExtraordinaryCornerSeamEvidence(StrictModule, NonTrainableState):
     boundary_g1_angle_bounds: tuple[float, ...] = eqx.field(static=True)
     sector_jacobian_lower_bounds: tuple[float, ...] = eqx.field(static=True)
     central_g2_curvature_mismatch: float = eqx.field(static=True)
-    spoke_g2_curvature_mismatch: float = eqx.field(static=True)
+    spoke_g2_curvature_mismatch: float | None = eqx.field(static=True)
     position_gap_bound: float = eqx.field(static=True)
     g1_angle_bound: float = eqx.field(static=True)
     minimum_jacobian_lower_bound: float = eqx.field(static=True)
@@ -2003,7 +2019,10 @@ def _solve_cap_free_variables(
         u1_idx, u2_idx = 1, 2
 
     sub_size = m_sub.shape[0]
-    policy = LinearSolvePolicy(DenseLU())
+    policy = LinearSolvePolicy(
+        DenseLU(),
+        derivative_solve=LinearDerivativeSolvePolicy(route="primal-factors"),
+    )
     operator = DenseLinearOperator(m_sub)
     system = LinearSystem(operator)
 
@@ -2058,242 +2077,8 @@ def _solve_cap_free_variables(
 
 
 # --- Outward-rounded binary64 interval & exact Bernstein certification ---
-
-
-def _iv_sub(
-    a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray, /
-) -> tuple[np.ndarray, np.ndarray]:
-    return np.nextafter(a_lo - b_hi, -np.inf), np.nextafter(a_hi - b_lo, np.inf)
-
-
-def _iv_mul(
-    a_lo: np.ndarray | float,
-    a_hi: np.ndarray | float,
-    b_lo: np.ndarray | float,
-    b_hi: np.ndarray | float,
-    /,
-) -> tuple[np.ndarray, np.ndarray]:
-    p1 = np.asarray(a_lo, dtype=np.float64) * np.asarray(b_lo, dtype=np.float64)
-    p2 = np.asarray(a_lo, dtype=np.float64) * np.asarray(b_hi, dtype=np.float64)
-    p3 = np.asarray(a_hi, dtype=np.float64) * np.asarray(b_lo, dtype=np.float64)
-    p4 = np.asarray(a_hi, dtype=np.float64) * np.asarray(b_hi, dtype=np.float64)
-    lo = np.minimum(np.minimum(p1, p2), np.minimum(p3, p4))
-    hi = np.maximum(np.maximum(p1, p2), np.maximum(p3, p4))
-    return np.nextafter(lo, -np.inf), np.nextafter(hi, np.inf)
-
-
-def _iv_sum(
-    lo_arr: np.ndarray, hi_arr: np.ndarray, axis: int, /
-) -> tuple[np.ndarray, np.ndarray]:
-    count = lo_arr.shape[axis]
-    sum_lo = np.sum(lo_arr, axis=axis)
-    sum_hi = np.sum(hi_arr, axis=axis)
-    if count <= 1:
-        return np.asarray(sum_lo, dtype=np.float64), np.asarray(sum_hi, dtype=np.float64)
-    mag = np.sum(np.maximum(np.abs(lo_arr), np.abs(hi_arr)), axis=axis)
-    error = (2.0 * count * _FLOAT64_EPS) * mag + count * _FLOAT64_TINY
-    return (
-        np.nextafter(sum_lo - error, -np.inf),
-        np.nextafter(sum_hi + error, np.inf),
-    )
-
-
-def _iv_vector_norm_upper(lo: np.ndarray, hi: np.ndarray, /) -> np.ndarray:
-    mag = np.maximum(np.abs(lo), np.abs(hi))
-    sq0 = np.nextafter(mag[..., 0] * mag[..., 0], np.inf)
-    sq1 = np.nextafter(mag[..., 1] * mag[..., 1], np.inf)
-    sq2 = np.nextafter(mag[..., 2] * mag[..., 2], np.inf)
-    sum_sq = np.nextafter(np.nextafter(sq0 + sq1, np.inf) + sq2, np.inf)
-    return np.nextafter(np.sqrt(sum_sq), np.inf)
-
-
-@lru_cache(maxsize=64)
-def _binomial_weight_bounds(
-    left_degree: int, right_degree: int, /
-) -> tuple[np.ndarray, np.ndarray]:
-    total = left_degree + right_degree
-    w_lo = np.zeros((total + 1, left_degree + 1, right_degree + 1), dtype=np.float64)
-    w_hi = np.zeros((total + 1, left_degree + 1, right_degree + 1), dtype=np.float64)
-    for i in range(left_degree + 1):
-        for j in range(right_degree + 1):
-            num = math.comb(left_degree, i) * math.comb(right_degree, j)
-            den = math.comb(total, i + j)
-            val = num / den
-            exact_ratio = Fraction(num, den)
-            rep = Fraction.from_float(val)
-            w_lo[i + j, i, j] = (
-                math.nextafter(val, -math.inf) if rep > exact_ratio else val
-            )
-            w_hi[i + j, i, j] = (
-                math.nextafter(val, math.inf) if rep < exact_ratio else val
-            )
-    return w_lo, w_hi
-
-
-def _iv_split_half_axis0(
-    lo: np.ndarray, hi: np.ndarray, /
-) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
-    degree = lo.shape[0] - 1
-    left_lo, left_hi = [lo[0]], [hi[0]]
-    right_lo, right_hi = [lo[-1]], [hi[-1]]
-    cur_lo, cur_hi = lo, hi
-    for _ in range(degree):
-        cur_lo = np.nextafter(0.5 * (cur_lo[:-1] + cur_lo[1:]), -np.inf)
-        cur_hi = np.nextafter(0.5 * (cur_hi[:-1] + cur_hi[1:]), np.inf)
-        left_lo.append(cur_lo[0])
-        left_hi.append(cur_hi[0])
-        right_lo.append(cur_lo[-1])
-        right_hi.append(cur_hi[-1])
-    return (
-        (np.stack(left_lo, axis=0), np.stack(left_hi, axis=0)),
-        (np.stack(right_lo[::-1], axis=0), np.stack(right_hi[::-1], axis=0)),
-    )
-
-
-def _iv_elevate_1d(
-    lo: np.ndarray, hi: np.ndarray, to_degree: int, /
-) -> tuple[np.ndarray, np.ndarray]:
-    from_degree = lo.shape[0] - 1
-    if from_degree == to_degree:
-        return lo, hi
-    delta = to_degree - from_degree
-    out_lo = np.empty((to_degree + 1, *lo.shape[1:]), dtype=np.float64)
-    out_hi = np.empty((to_degree + 1, *lo.shape[1:]), dtype=np.float64)
-    for row in range(to_degree + 1):
-        start = max(0, row - delta)
-        stop = min(from_degree, row)
-        denom = math.comb(to_degree, row)
-        terms_lo: list[np.ndarray] = []
-        terms_hi: list[np.ndarray] = []
-        for col in range(start, stop + 1):
-            num = math.comb(from_degree, col) * math.comb(delta, row - col)
-            val = num / denom
-            ratio = Fraction(num, denom)
-            rep = Fraction.from_float(val)
-            w_l = math.nextafter(val, -math.inf) if rep > ratio else val
-            w_h = math.nextafter(val, math.inf) if rep < ratio else val
-            tl, th = _iv_mul(w_l, w_h, lo[col], hi[col])
-            terms_lo.append(tl)
-            terms_hi.append(th)
-        out_lo[row], out_hi[row] = _iv_sum(
-            np.stack(terms_lo, axis=0), np.stack(terms_hi, axis=0), 0
-        )
-    return out_lo, out_hi
-
-
-def _iv_bernstein_product_1d(
-    a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray, /
-) -> tuple[np.ndarray, np.ndarray]:
-    d1 = a_lo.shape[0] - 1
-    d2 = b_lo.shape[0] - 1
-    total = d1 + d2
-    w_lo, w_hi = _binomial_weight_bounds(d1, d2)
-    out_lo = np.empty((total + 1, *a_lo.shape[1:]), dtype=np.float64)
-    out_hi = np.empty((total + 1, *a_lo.shape[1:]), dtype=np.float64)
-    for k in range(total + 1):
-        i_start = max(0, k - d2)
-        i_stop = min(d1, k)
-        terms_lo: list[np.ndarray] = []
-        terms_hi: list[np.ndarray] = []
-        for i in range(i_start, i_stop + 1):
-            j = k - i
-            pl, ph = _iv_mul(a_lo[i], a_hi[i], b_lo[j], b_hi[j])
-            wl, wh = _iv_mul(float(w_lo[k, i, j]), float(w_hi[k, i, j]), pl, ph)
-            terms_lo.append(wl)
-            terms_hi.append(wh)
-        out_lo[k], out_hi[k] = _iv_sum(
-            np.stack(terms_lo, axis=0), np.stack(terms_hi, axis=0), 0
-        )
-    return out_lo, out_hi
-
-
-def _iv_bernstein_cross_1d(
-    a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray, /
-) -> tuple[np.ndarray, np.ndarray]:
-    comps_lo: list[np.ndarray] = []
-    comps_hi: list[np.ndarray] = []
-    for c1, c2 in ((1, 2), (2, 0), (0, 1)):
-        p1_lo, p1_hi = _iv_bernstein_product_1d(
-            a_lo[..., c1], a_hi[..., c1], b_lo[..., c2], b_hi[..., c2]
-        )
-        p2_lo, p2_hi = _iv_bernstein_product_1d(
-            a_lo[..., c2], a_hi[..., c2], b_lo[..., c1], b_hi[..., c1]
-        )
-        dl, dh = _iv_sub(p1_lo, p1_hi, p2_lo, p2_hi)
-        comps_lo.append(dl)
-        comps_hi.append(dh)
-    return np.stack(comps_lo, axis=-1), np.stack(comps_hi, axis=-1)
-
-
-def _iv_bernstein_dot_1d(
-    a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray, /
-) -> tuple[np.ndarray, np.ndarray]:
-    terms_lo: list[np.ndarray] = []
-    terms_hi: list[np.ndarray] = []
-    for comp in range(3):
-        pl, ph = _iv_bernstein_product_1d(
-            a_lo[..., comp], a_hi[..., comp], b_lo[..., comp], b_hi[..., comp]
-        )
-        terms_lo.append(pl)
-        terms_hi.append(ph)
-    return _iv_sum(np.stack(terms_lo, axis=0), np.stack(terms_hi, axis=0), 0)
-
-
-def _iv_bernstein_cross_2d(
-    u_lo: np.ndarray, u_hi: np.ndarray, v_lo: np.ndarray, v_hi: np.ndarray, /
-) -> tuple[np.ndarray, np.ndarray]:
-    du1, dv1 = u_lo.shape[0] - 1, u_lo.shape[1] - 1
-    du2, dv2 = v_lo.shape[0] - 1, v_lo.shape[1] - 1
-    du, dv = du1 + du2, dv1 + dv2
-    wu_lo, wu_hi = _binomial_weight_bounds(du1, du2)
-    wv_lo, wv_hi = _binomial_weight_bounds(dv1, dv2)
-
-    def scalar_prod(
-        a_lo: np.ndarray, a_hi: np.ndarray, b_lo: np.ndarray, b_hi: np.ndarray, /
-    ) -> tuple[np.ndarray, np.ndarray]:
-        pl, ph = _iv_mul(
-            a_lo[:, :, None, None],
-            a_hi[:, :, None, None],
-            b_lo[None, None, :, :],
-            b_hi[None, None, :, :],
-        )
-        out_lo = np.empty((du + 1, dv + 1), dtype=np.float64)
-        out_hi = np.empty((du + 1, dv + 1), dtype=np.float64)
-        for ku in range(du + 1):
-            i1s = np.arange(max(0, ku - du2), min(du1, ku) + 1)
-            i2s = ku - i1s
-            ml, mh = _iv_mul(
-                wu_lo[ku, i1s, i2s][:, None, None],
-                wu_hi[ku, i1s, i2s][:, None, None],
-                pl[i1s, :, i2s, :],
-                ph[i1s, :, i2s, :],
-            )
-            sl, sh = _iv_sum(ml, mh, 0)
-            for kv in range(dv + 1):
-                j1s = np.arange(max(0, kv - dv2), min(dv1, kv) + 1)
-                j2s = kv - j1s
-                ml2, mh2 = _iv_mul(
-                    wv_lo[kv, j1s, j2s],
-                    wv_hi[kv, j1s, j2s],
-                    sl[j1s, j2s],
-                    sh[j1s, j2s],
-                )
-                out_lo[ku, kv], out_hi[ku, kv] = _iv_sum(ml2, mh2, 0)
-        return out_lo, out_hi
-
-    comps_lo: list[np.ndarray] = []
-    comps_hi: list[np.ndarray] = []
-    for c1, c2 in ((1, 2), (2, 0), (0, 1)):
-        p1_lo, p1_hi = scalar_prod(
-            u_lo[..., c1], u_hi[..., c1], v_lo[..., c2], v_hi[..., c2]
-        )
-        p2_lo, p2_hi = scalar_prod(
-            u_lo[..., c2], u_hi[..., c2], v_lo[..., c1], v_hi[..., c1]
-        )
-        dl, dh = _iv_sub(p1_lo, p1_hi, p2_lo, p2_hi)
-        comps_lo.append(dl)
-        comps_hi.append(dh)
-    return np.stack(comps_lo, axis=-1), np.stack(comps_hi, axis=-1)
+# Core interval arithmetic and 1D/2D Bernstein operations are imported from
+# ``phydrax.geometry._bernstein_interval``.
 
 
 def _exact_surface_jacobian_net(patch: np.ndarray, /) -> tuple[np.ndarray, np.ndarray]:
@@ -3405,7 +3190,12 @@ def _certify_extraordinary_cap(
             )
         )
 
-    central_g2, spoke_g2 = _central_and_spoke_g2_mismatch(coefficients)
+    if continuity == "G2":
+        central_g2, spoke_g2_val = _central_and_spoke_g2_mismatch(coefficients)
+        spoke_g2: float | None = spoke_g2_val
+    else:
+        central_g2 = _central_g2_mismatch_certified(coefficients)
+        spoke_g2 = None
     outer_g2: float | None = (
         _certify_outer_boundary_g2_mismatch(
             coefficients, boundary_curves, cross_derivatives, second_cross_derivatives
@@ -3473,7 +3263,7 @@ def _build_cap_approximation_evidence(
     minimum_jac_lb: float,
     regularity_certified: bool,
     central_g2: float,
-    spoke_g2: float,
+    spoke_g2: float | None,
     outer_g2: float | None = None,
 ) -> CertifiedApproximationEvidence:
     curvature_bound: float | None
@@ -3481,18 +3271,21 @@ def _build_cap_approximation_evidence(
         case "G1":
             curvature_bound = None
         case "G2":
-            all_g2 = (
-                (central_g2, spoke_g2)
-                if outer_g2 is None
-                else (
-                    central_g2,
-                    spoke_g2,
-                    outer_g2,
+            if spoke_g2 is None:
+                curvature_bound = None
+            else:
+                all_g2 = (
+                    (central_g2, spoke_g2)
+                    if outer_g2 is None
+                    else (
+                        central_g2,
+                        spoke_g2,
+                        outer_g2,
+                    )
                 )
-            )
-            curvature_bound = (
-                max(all_g2) if all(math.isfinite(val) for val in all_g2) else None
-            )
+                curvature_bound = (
+                    max(all_g2) if all(math.isfinite(val) for val in all_g2) else None
+                )
         case unreachable:
             assert_never(unreachable)
 
@@ -3601,7 +3394,7 @@ def _traced_corner_cap_result(
         boundary_g1_angle_bounds=zeros_2n,
         sector_jacobian_lower_bounds=zeros_n,
         central_g2_curvature_mismatch=0.0,
-        spoke_g2_curvature_mismatch=0.0,
+        spoke_g2_curvature_mismatch=None if continuity == "G1" else 0.0,
         position_gap_bound=0.0,
         g1_angle_bound=0.0,
         minimum_jacobian_lower_bound=0.0,
@@ -3852,7 +3645,8 @@ def _synthesize_spherical_octant_cap(
         central_point=center_opt,
         central_normal=normal_opt,
     )
-    # Fit unconstrained G1 interior DOFs to the exact sphere via Gauss-Newton!
+    # Fit unconstrained G1 interior DOFs to the exact sphere via Gauss-Newton,
+    # factoring the constant constrained normal-equation matrix once outside the loop.
     gl_nodes, gl_weights = np.polynomial.legendre.leggauss(7)
     ts_gl = 0.5 * (gl_nodes + 1.0)
     ws_gl = 0.5 * gl_weights
@@ -3869,7 +3663,37 @@ def _synthesize_spherical_octant_cap(
     e_flat = e_eval.reshape((-1, n_free))
     p0_flat_eval = p0_eval.reshape((-1, 3))
     fair_scale = 1.0e-7
-    h_fit = (e_flat.T * w_all[None, :]) @ e_flat + fair_scale * system_matrix
+    e_flat_w_t = e_flat.T * w_all[None, :]
+    h_fit = e_flat_w_t @ e_flat + fair_scale * system_matrix
+
+    m_sub = jnp.asarray(h_fit[1:, 1:], dtype=jnp.float64)
+    sub_size = m_sub.shape[0]
+    factorized = factorize(
+        DenseLinearOperator(m_sub),
+        FactorizationPolicy(
+            "lu",
+            derivative_solve=LinearDerivativeSolvePolicy(route="primal-factors"),
+        ),
+    )
+    n_hat, _ = _safe_unit_vectors(normal_opt)
+    e_u = jnp.zeros((sub_size, 2), dtype=jnp.float64)
+    e_u = e_u.at[0, 0].set(1.0).at[1, 1].set(1.0)
+    res_g = factorized.solve(e_u, rhs_layout=RHSLayout((2,)))
+    g_cols = _require_linear_solve_success(
+        res_g.value, res_g.status, "Extraordinary cap constrained fairing"
+    )
+    schur = jnp.stack(
+        (
+            jnp.stack((g_cols[0, 0], g_cols[0, 1])),
+            jnp.stack((g_cols[1, 0], g_cols[1, 1])),
+        )
+    )
+    p0_flat = p0.reshape((-1, 3))
+    rhs_base_sub = (
+        jnp.asarray(fair_scale * rhs_operator[1:, :], dtype=jnp.float64) @ p0_flat
+        - jnp.asarray(h_fit[1:, 0:1], dtype=jnp.float64) @ center_opt[None, :]
+    )
+
     x_cur = np.asarray(x_free, dtype=np.float64)
     for _ in range(8):
         pts_cur = p0_flat_eval + e_flat @ x_cur
@@ -3877,15 +3701,19 @@ def _synthesize_spherical_octant_cap(
         norms = np.linalg.norm(rel, axis=-1, keepdims=True)
         norms = np.where(norms > 1.0e-15, norms, 1.0)
         targets = c_sph[None, :] + float(sphere_radius) * (rel / norms)
-        rhs_fit = (e_flat.T * w_all[None, :]) @ (targets - p0_flat_eval)
-        x_next_j, computed_center, computed_normal, _ = _solve_cap_free_variables(
-            h_fit,
-            fair_scale * rhs_operator,
-            p0,
-            central_point=center_opt,
-            central_normal=normal_opt,
-            extra_rhs=jnp.asarray(rhs_fit, dtype=jnp.float64),
+        rhs_fit = e_flat_w_t @ (targets - p0_flat_eval)
+        rhs_sub = rhs_base_sub + jnp.asarray(rhs_fit[1:, :], dtype=jnp.float64)
+        res_unc = factorized.solve(rhs_sub, rhs_layout=RHSLayout((3,)))
+        x_unc = _require_linear_solve_success(
+            res_unc.value, res_unc.status, "Extraordinary cap constrained fairing"
         )
+        violation = jnp.stack((jnp.dot(x_unc[0], n_hat), jnp.dot(x_unc[1], n_hat)))
+        res_mult = solve_small_linear(_SMALL_PLAN_2, schur, violation)
+        multipliers = _require_small_solve_success(
+            res_mult.value, res_mult.successful, "Extraordinary cap normal multiplier"
+        )
+        solved = x_unc - (g_cols @ multipliers)[:, None] * n_hat[None, :]
+        x_next_j = jnp.concatenate((center_opt[None, :], solved), axis=0)
         x_next = np.asarray(x_next_j, dtype=np.float64)
         if float(np.max(np.abs(x_next - x_cur))) <= 1.0e-13:
             x_cur = x_next
@@ -3893,6 +3721,8 @@ def _synthesize_spherical_octant_cap(
         x_cur = x_next
 
     x_final = jnp.asarray(x_cur, dtype=jnp.float64)
+    computed_center = x_final[0]
+    computed_normal, _ = _safe_unit_vectors(jnp.cross(x_final[1], x_final[2]))
     coefficients = p0 + contract(
         "nijf,fc->nijc", jnp.asarray(basis, dtype=jnp.float64), x_final, backend="jax"
     )

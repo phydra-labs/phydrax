@@ -102,7 +102,7 @@ int main() {
         ranges, 1, 3, chord_uses, loops, chords, ranges, 16, failures, &n) == PHX_MC_OK);
     CHECK(n == 0);
   }
-  // Overlap (MAC review): two CCW squares [0,1]^2 and [.5,1.5]x[0,1] in one patch pass the
+  // Overlap regression: two CCW squares [0,1]^2 and [.5,1.5]x[0,1] in one patch pass the
   // orientation and boundary-chain checks, yet [.5,1]x[0,1] is covered twice.
   {
     const int32_t patches[] = {0,0,0,0};

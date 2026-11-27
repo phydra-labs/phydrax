@@ -531,10 +531,13 @@ class NativeLayerCoreAssociationTransfer(StrictModule, NonTrainableState):
                 scoped_witness = _require_layer_fidelity_token(
                     mesh, geometry, token, self.source
                 )
-                assert isinstance(
+                if not isinstance(
                     scoped_witness,
                     (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness),
-                )
+                ):
+                    raise TypeError(
+                        "Layer fidelity token requires a chart or face-image witness."
+                    )
                 contexts.append((token, scoped_witness))
         if root is not None and computed_root is None:
             computed_root = ComputedLayerCoreRoot.reprove(
@@ -785,7 +788,10 @@ class NativeLayerCoreAssociationTransfer(StrictModule, NonTrainableState):
                     "Curved layer wall replay requires its independently validated source chart."
                 )
             wall_witness = wall_tokens[0].witness
-            assert isinstance(wall_witness, SourceBoundaryChartWitness)
+            if not isinstance(wall_witness, SourceBoundaryChartWitness):
+                raise TypeError(
+                    "Wall fidelity token requires a SourceBoundaryChartWitness."
+                )
             records.extend(
                 replay_layer_wall_associations(
                     self.source,
@@ -931,7 +937,10 @@ class NativeLayerCoreAssociationTransfer(StrictModule, NonTrainableState):
         regions, _, validated_source = replay_composite_regions(
             self.source, source, source.mesh, _identity_lineage(source.mesh, source.mesh)
         )
-        assert source.certification is not None
+        if source.certification is None:
+            raise RuntimeError(
+                "Source boundary association replay requires certification."
+            )
         expected = list(
             self._endpoint(
                 source.mesh,

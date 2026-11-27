@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal, TypeAlias
+from typing import Any, final, Literal, TypeAlias
 
 import equinox as eqx
 import numpy as np
@@ -216,6 +216,7 @@ class MeshingFailureCategory(StrEnum):
     TRANSFER_FAILED = "transfer_failed"
 
 
+@final
 class CellFamilyPolicy(StrictModule, NonTrainableState):
     required: tuple[str, ...] = eqx.field(static=True)
     preferred: tuple[str, ...] = eqx.field(static=True)
@@ -300,6 +301,7 @@ class CellFamilyPolicy(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class CellMeshingTarget(StrictModule, NonTrainableState):
     topological_dimension: int = eqx.field(static=True)
     ambient_dimension: int = eqx.field(static=True)
@@ -517,6 +519,7 @@ def _source_deviation(value: float | None, /) -> float | None:
     return deviation
 
 
+@final
 class MeshQualityTarget(StrictModule, NonTrainableState):
     """Requested minimum physical corner angle in radians.
 
@@ -610,6 +613,7 @@ def _restore_planar_embedding(value: PlanarEmbedding | None, /) -> PlanarEmbeddi
     return rebuilt
 
 
+@final
 class SurfaceMeshingSpec(StrictModule, NonTrainableState):
     target: CellMeshingTarget
     planar_embedding: PlanarEmbedding | None = eqx.field(static=True)
@@ -916,6 +920,7 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class SurfaceRemeshingSpec(StrictModule, NonTrainableState):
     """Surface remeshing bound to one existing source mesh identity."""
 
@@ -1007,6 +1012,7 @@ def _require_source_layer_scopes(
             )
 
 
+@final
 class VolumeMeshingSpec(StrictModule, NonTrainableState):
     target: CellMeshingTarget
     boundary_scope: MeshingScope
@@ -1237,6 +1243,7 @@ class VolumeMeshingSpec(StrictModule, NonTrainableState):
 CurveEnd: TypeAlias = Literal["start", "end"]
 
 
+@final
 class CurveJunction(StrictModule, NonTrainableState):
     """Declared source endpoints sharing one vertex, never a proximity weld."""
 
@@ -1264,6 +1271,7 @@ class CurveJunction(StrictModule, NonTrainableState):
         )
 
 
+@final
 class CurveMeshingSpec(StrictModule, NonTrainableState):
     """Physical interval sizing and source accuracy for an explicit curve network."""
 
@@ -1360,6 +1368,7 @@ MeshingSpecification = (
 )
 
 
+@final
 class MeshingProviderInfo(StrictModule, NonTrainableState):
     name: str = eqx.field(static=True)
     version: str = eqx.field(static=True)
@@ -1423,6 +1432,7 @@ class MeshingProviderInfo(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshingSourceDescriptor(StrictModule, NonTrainableState):
     source_id: str = eqx.field(static=True)
     source_revision: str = eqx.field(static=True)
@@ -1471,6 +1481,7 @@ class MeshingSourceDescriptor(StrictModule, NonTrainableState):
         )
 
 
+@final
 class ProviderSupportReport(StrictModule, NonTrainableState):
     provider_id: str = eqx.field(static=True)
     source_descriptor_id: str = eqx.field(static=True)

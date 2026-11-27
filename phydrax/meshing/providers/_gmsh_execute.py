@@ -21,7 +21,7 @@ from ...discretization._cell_complex import (
 )
 from ...discretization._hexahedral import HexahedralConnectivity
 from ...geometry.brep import BRepModel
-from ...geometry.simplicial import TriangleMesh
+from ...geometry.simplicial import TriangleMesh, TriangleMeshQueryIndex
 from ...geometry.surface import SurfaceMetadata, SurfaceModel
 from .._association import GeometryAssociation, GeometryAssociationKind
 from .._audit import audit_cell_mesh
@@ -38,14 +38,11 @@ from .._contracts import (
 from .._controls import BackgroundMetricControl, BackgroundMetricMode
 from .._organization import (
     MeshAttribute,
-    MeshAttributeRole,
     MeshPatch,
     MeshZone,
-    MeshZoneRole,
 )
 from .._quality import evaluate_cell_quality
 from .._result import CellMeshingResult, MeshingComplianceReport, MeshingRuntimeInfo
-from .._scope import MeshingEntityKind, MeshingScope
 from .._sizing import ProximitySizeControl, SizeControlStrength, UniformSizeControl
 from .._trace import (
     MeshingStageKind,
@@ -68,6 +65,7 @@ from ._gmsh_elements import (
     _NativeQuality,
 )
 from ._gmsh_evidence import (
+    _boundary_association,
     _canonical_cell_solid_ids,
     _EvidenceSection,
     _planar_surface_evidence,
@@ -75,9 +73,11 @@ from ._gmsh_evidence import (
     _semantic_surface_evidence,
 )
 from ._gmsh_import import (
+    _CadEntityMap,
     _CadImportCache,
     _resolve_cad_entity_map,
     _resolve_planar_cad_entity_map,
+    _source_domain,
     _source_entity_bindings,
     _source_scale,
 )
@@ -88,9 +88,13 @@ from ._gmsh_layers import (
     _audit_layers,
     _audit_planar_band_fronts,
     _audit_swept_interfaces,
+    _BoundaryLayerField,
     _install_swept_cells,
     _layer_attributes,
+    _LayerAudit,
+    _PlanarBandGeneration,
     _prepare_swept_geometry,
+    _SweepGeneration,
 )
 from ._gmsh_options import GmshHighOrderOptimization
 from ._gmsh_sizing import (
@@ -114,11 +118,11 @@ class _Generation:
     semantic_surface: bool
     requested_kinds: set[str]
     target: float | None
-    cad_entities: object
+    cad_entities: _CadEntityMap | None
     size_fields: _SizeFields
-    sweep: object
-    band_generation: object
-    layer_field: object
+    sweep: _SweepGeneration | None
+    band_generation: _PlanarBandGeneration | None
+    layer_field: _BoundaryLayerField | None
     periodic_records: tuple
     protected: tuple
 
@@ -309,7 +313,6 @@ def _generate(gmsh: Any, plan: Any, generation: _Generation, /) -> None:
         gmsh.model.mesh.generate(generation.dimension)
     else:
         gmsh.model.mesh.generate(2)
-        # ty: ignore[invalid-argument-type]
         _install_swept_cells(gmsh, generation.sweep)
         gmsh.option.setNumber("Mesh.MeshOnlyEmpty", 1)
         gmsh.model.mesh.generate(3)
@@ -324,7 +327,7 @@ class _Extraction:
     cell_count: int
     native: _NativeQuality
     periodic: _EvidenceSection
-    layer_audit: object
+    layer_audit: _LayerAudit
     bands: _EvidenceSection
     layer_field: _EvidenceSection
 
@@ -342,12 +345,10 @@ def _extract(gmsh: Any, plan: Any, generation: _Generation, /) -> _Extraction:
     layer_audit = _audit_layers(generation.sweep, top, node_tags, points)
     band_requested, band_achieved = _audit_planar_band_fronts(
         gmsh,
-        # ty: ignore[invalid-argument-type]
         generation.band_generation,
     )
     field_requested, field_achieved, field_issues = _audit_boundary_layer_field(
         gmsh,
-        # ty: ignore[invalid-argument-type]
         generation.layer_field,
         top,
         node_tags,
@@ -557,11 +558,14 @@ def _organize(
     extraction: _Extraction,
     canonical: _CanonicalMesh,
     /,
+    *,
+    tessellation_query: TriangleMeshQueryIndex | None = None,
 ) -> _Organization:
     source = plan.source
     specification = plan.specification
     report = source.report
     dimension = generation.dimension
+    domain = _source_domain(source)
     mesh = canonical.mesh
     boundary = None
     if not generation.semantic_volume and specification.target.ambient_dimension == 3:
@@ -577,7 +581,6 @@ def _organize(
         mesh,
         extraction.top,
         canonical.row_orders,
-        # ty: ignore[invalid-argument-type]
         extraction.layer_audit,
     )
     if generation.semantic_volume:
@@ -592,7 +595,6 @@ def _organize(
             mesh,
             extraction.top,
             canonical.row_orders,
-            # ty: ignore[invalid-argument-type]
             cad_entities,
         )
         surface_evidence = _semantic_surface_evidence(
@@ -603,17 +605,18 @@ def _organize(
             extraction.node_tags,
             canonical.source_to_corner,
             cell_solid_ids,
-            # ty: ignore[invalid-argument-type]
             cad_entities,
             plan.plan_id,
+            domain=domain,
         )
         layer_interface_achieved = _audit_swept_interfaces(
             mesh,
             source,
             cell_solid_ids,
             surface_evidence.mesh_face_source,
-            # ty: ignore[invalid-argument-type]
             generation.sweep,
+            face_rows=surface_evidence.face_rows,
+            incidents=surface_evidence.face_incidents,
         )
         region_zones, patches = _region_evidence(
             source,
@@ -621,10 +624,13 @@ def _organize(
             specification,
             cell_solid_ids,
             surface_evidence.mesh_face_source,
+            domain=domain,
+            face_rows=surface_evidence.face_rows,
+            incidents=surface_evidence.face_incidents,
         )
         cell_entity_set = mesh.entity_set(3)
         cell_source_ids, cell_occurrence_paths = _source_entity_bindings(
-            plan.source, 3, cell_solid_ids
+            plan.source, 3, cell_solid_ids, domain=domain
         )
         cell_association = GeometryAssociation(
             GeometryAssociationKind.BREP,
@@ -667,9 +673,9 @@ def _organize(
             canonical.row_orders,
             extraction.node_tags,
             canonical.source_to_corner,
-            # ty: ignore[invalid-argument-type]
             cad_entities,
             generation.geometry_order,
+            domain=domain,
         )
         return _Organization(
             mesh,
@@ -682,17 +688,22 @@ def _organize(
             None,
             _EvidenceSection(),
         )
-    if dimension == 3 and boundary is None:
-        raise MeshingFailure(
-            MeshingFailureCategory.CONVERSION_FAILED,
-            "Volume execution lost its generated boundary mesh.",
-            stage=MeshingStageKind.CANONICALIZATION.value,
-        )
-    association, boundary_zones, provider_attribute = _brep_boundary_association(
+    if dimension == 2:
+        boundary_mesh = mesh
+    else:
+        if boundary is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.CONVERSION_FAILED,
+                "Volume execution lost its generated boundary mesh.",
+                stage=MeshingStageKind.CANONICALIZATION.value,
+            )
+        boundary_mesh = boundary.mesh
+    association, boundary_zones, provider_attribute = _boundary_association(
         source,
-        # ty: ignore[unresolved-attribute]
-        mesh if dimension == 2 else boundary.mesh,
+        boundary_mesh,
         plan.options.association_tolerance_factor,
+        domain=domain,
+        query_index=tessellation_query,
     )
     return _Organization(
         mesh,
@@ -705,94 +716,6 @@ def _organize(
         None,
         _EvidenceSection(),
     )
-
-
-def _brep_boundary_association(
-    source: BRepModel,
-    boundary: CellMesh,
-    tolerance_factor: float,
-    /,
-) -> tuple[GeometryAssociation, tuple[MeshZone, ...], MeshAttribute]:
-    """Associate boundary faces to B-Rep definitions while carrying occurrence paths."""
-    points = np.asarray(boundary.coordinates, dtype=np.float64)
-    centroids = np.concatenate(
-        [
-            np.mean(points[np.asarray(block.vertices, dtype=np.int32)], axis=1)
-            for block in boundary.blocks
-        ]
-    )
-    if source.tessellation is None:
-        raise MeshingFailure(
-            MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
-            "Gmsh B-Rep boundary association requires a tessellated BRepModel.",
-            stage=MeshingStageKind.GEOMETRY_ASSOCIATION.value,
-        )
-    tessellation = source.tessellation
-    query_mesh = TriangleMesh(
-        tessellation.vertices,
-        tessellation.triangles,
-        source_id=f"{source.report.source_id}:association-query",
-    )
-    query = query_mesh.query_index().query(jnp.asarray(centroids))
-    triangle_ids = np.asarray(query.face_index, dtype=np.int32)
-    source_faces = np.asarray(tessellation.face_ids, dtype=np.int32)[triangle_ids]
-    residuals = np.asarray(query.distance, dtype=np.float64)
-    tolerance = max(
-        tessellation.linear_deflection * float(tolerance_factor),
-        256.0 * np.finfo(np.float64).eps,
-    )
-    resolved = residuals <= tolerance
-    target_set = boundary.entity_set(2)
-    source_ids, occurrence_paths = _source_entity_bindings(source, 2, source_faces)
-    association = GeometryAssociation(
-        GeometryAssociationKind.BREP,
-        source.report.source_id,
-        source.source_revision,
-        target_set.entity_set_id,
-        target_set.entity_ids,
-        source_ids,
-        residuals,
-        resolved=resolved,
-        exact=False,
-        source_dimensions=np.full(source_faces.shape, 2, dtype=np.int8),
-        source_indices=source_faces,
-        source_occurrence_paths=occurrence_paths,
-    )
-    if not association.complete:
-        failed = tuple(np.asarray(target_set.entity_ids)[~resolved])
-        raise MeshingFailure(
-            MeshingFailureCategory.ASSOCIATION_FAILED,
-            "Generated boundary faces could not be uniquely matched within tolerance.",
-            stage=MeshingStageKind.GEOMETRY_ASSOCIATION.value,
-            entity_ids=failed,
-        )
-    zones = []
-    for face_id in np.unique(source_faces):
-        selected = np.flatnonzero(source_faces == face_id)
-        scope = MeshingScope(
-            boundary.mesh_id,
-            boundary.numeric_version,
-            MeshingEntityKind.MESH,
-            2,
-            target_set.entity_set_id,
-            np.asarray(target_set.entity_ids)[selected],
-        )
-        zones.append(MeshZone(f"brep-face-{int(face_id)}", MeshZoneRole.BOUNDARY, scope))
-    all_scope = MeshingScope(
-        boundary.mesh_id,
-        boundary.numeric_version,
-        MeshingEntityKind.MESH,
-        2,
-        target_set.entity_set_id,
-        target_set.entity_ids,
-    )
-    attribute = MeshAttribute(
-        "brep_face_index",
-        MeshAttributeRole.GEOMETRY_CLASSIFICATION,
-        all_scope,
-        source_faces,
-    )
-    return association, tuple(zones), attribute
 
 
 def _mesh_edges(mesh: CellMesh, /) -> np.ndarray:
@@ -856,11 +779,17 @@ def _size_compliance(
             )
         )
     if semantic_volume:
+        cell_solid_ids = organization.cell_solid_ids
+        if cell_solid_ids is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.CONVERSION_FAILED,
+                "Semantic volume compliance lost its cell solid ownership.",
+                stage=MeshingStageKind.SPECIFICATION_COMPLIANCE.value,
+            )
         size_issues, local_requested, local_achieved = _semantic_size_compliance(
             mesh,
             specification,
-            # ty: ignore[invalid-argument-type]
-            organization.cell_solid_ids,
+            cell_solid_ids,
             source,
         )
         issues.extend(size_issues)
@@ -937,7 +866,13 @@ def _size_compliance(
     return _EvidenceSection(tuple(requested), tuple(achieved), tuple(issues))
 
 
-def _surface_normal_deviation(mesh: CellMesh, source: Any, /) -> float | None:
+def _surface_normal_deviation(
+    mesh: CellMesh,
+    source: Any,
+    /,
+    *,
+    query_index: TriangleMeshQueryIndex | None = None,
+) -> float | None:
     """Maximum face-normal angle deviation in radians against the reference surface."""
     if mesh.topological_dimension != 2 or mesh.ambient_dimension != 3:
         return None
@@ -977,11 +912,15 @@ def _surface_normal_deviation(mesh: CellMesh, source: Any, /) -> float | None:
         signed = False
     else:
         return None
-    query_mesh = TriangleMesh(
-        ref_points, ref_faces, source_id="gmsh-normal-deviation-reference"
+    index = (
+        TriangleMesh(
+            ref_points, ref_faces, source_id="gmsh-normal-deviation-reference"
+        ).query_index()
+        if query_index is None
+        else query_index
     )
     nearest = np.asarray(
-        query_mesh.query_index().query(jnp.asarray(centroids)).face_index,
+        index.query(jnp.asarray(centroids)).face_index,
         dtype=np.int64,
     )
     ref_corners = ref_points[ref_faces[nearest]]
@@ -1006,6 +945,8 @@ def _accuracy_and_quality_compliance(
     audit: Any,
     sections: tuple[_EvidenceSection, ...],
     /,
+    *,
+    reference_query: TriangleMeshQueryIndex | None = None,
 ) -> _EvidenceSection:
     """Gate quality_target, maximum_deviation, and maximum_normal_deviation."""
     requested: list[tuple[str, float]] = []
@@ -1061,7 +1002,9 @@ def _accuracy_and_quality_compliance(
     ):
         bound = specification.maximum_normal_deviation
         requested.append(("maximum_normal_deviation", bound))
-        measured = _surface_normal_deviation(organization.mesh, source)
+        measured = _surface_normal_deviation(
+            organization.mesh, source, query_index=reference_query
+        )
         if measured is None:
             issues.append("maximum_normal_deviation")
         else:
@@ -1084,6 +1027,8 @@ def _audit_gmsh_mesh(
     size_field_count: int,
     sections: tuple[_EvidenceSection, ...],
     /,
+    *,
+    reference_query: TriangleMeshQueryIndex | None = None,
 ) -> Any:
     mesh = organization.mesh
     quality_evaluation = evaluate_cell_quality(mesh, mesh.coordinates)
@@ -1144,7 +1089,12 @@ def _audit_gmsh_mesh(
         size_field_count,
     )
     accuracy = _accuracy_and_quality_compliance(
-        specification, source, organization, audit, sections
+        specification,
+        source,
+        organization,
+        audit,
+        sections,
+        reference_query=reference_query,
     )
     compliance_issues.extend(size.issues)
     compliance_issues.extend(accuracy.issues)
@@ -1350,7 +1300,37 @@ def _execute_brep(
     _generate(gmsh, plan, generation)
     extraction = _extract(gmsh, plan, generation)
     canonical = _canonical_mesh(gmsh, plan, generation, extraction)
-    organization = _organize(gmsh, plan, generation, extraction, canonical)
+    if source.tessellation is None:
+        raise MeshingFailure(
+            MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
+            "Gmsh B-Rep execution requires a tessellated BRepModel; request "
+            "native tessellation explicitly.",
+            stage=MeshingStageKind.SOURCE_INSPECTION.value,
+        )
+    tessellation = source.tessellation
+    needs_tessellation_query = (
+        not generation.semantic_volume and not generation.semantic_surface
+    ) or (
+        isinstance(specification, SurfaceMeshingSpec)
+        and specification.maximum_normal_deviation is not None
+    )
+    tessellation_query = (
+        TriangleMesh(
+            tessellation.vertices,
+            tessellation.triangles,
+            source_id=f"{source.report.source_id}:association-query",
+        ).query_index()
+        if needs_tessellation_query
+        else None
+    )
+    organization = _organize(
+        gmsh,
+        plan,
+        generation,
+        extraction,
+        canonical,
+        tessellation_query=tessellation_query,
+    )
     mesh = organization.mesh
     embedding = (
         specification.planar_embedding
@@ -1379,23 +1359,13 @@ def _execute_brep(
         if size_fields.proximity or size_fields.background is not None
         else np.empty((0, 2), dtype=np.int32)
     )
-    if source.tessellation is None:
-        raise MeshingFailure(
-            MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
-            "Gmsh B-Rep execution requires a tessellated BRepModel; request "
-            "native tessellation explicitly.",
-            stage=MeshingStageKind.SOURCE_INSPECTION.value,
-        )
-    tessellation = source.tessellation
     metric_tolerance = (
         tessellation.linear_deflection * plan.options.association_tolerance_factor
     )
     sections = (
         extraction.periodic,
         _EvidenceSection(
-            # ty: ignore[unresolved-attribute]
             extraction.layer_audit.requested,
-            # ty: ignore[unresolved-attribute]
             extraction.layer_audit.achieved,
         ),
         extraction.bands,
@@ -1440,6 +1410,7 @@ def _execute_brep(
         generation.semantic_volume,
         len(generation.size_fields.field_ids),
         sections,
+        reference_query=tessellation_query,
     )
     if not compliance.passed:
         raise MeshingFailure(

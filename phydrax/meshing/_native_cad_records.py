@@ -10,7 +10,7 @@ from independent operands instead of certifying the tables it restores.
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import NamedTuple, TYPE_CHECKING
+from typing import final, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
@@ -138,6 +138,7 @@ def _sorted_rows(entities: np.ndarray, /) -> dict[tuple[int, ...], int]:
     }
 
 
+@final
 class NativeCadRecords(StrictModule, NonTrainableState):
     """Complete native source association authority for a CAD volume mesh.
 

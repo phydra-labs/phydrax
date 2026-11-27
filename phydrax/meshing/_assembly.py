@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from math import prod
-from typing import TYPE_CHECKING, TypeAlias
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -37,7 +37,7 @@ class MeshCarrierKind(StrEnum):
     SPLINE = "spline"
 
 
-MeshCarrier: TypeAlias = (
+type MeshCarrier = (
     CellMeshingResult
     | OwnerLocalCellGeometry
     | PreparedTensorGrid
@@ -46,6 +46,7 @@ MeshCarrier: TypeAlias = (
 )
 
 
+@final
 class MeshPart(StrictModule, NonTrainableState):
     """Named immutable carrier; assembly never tessellates compact representations.
 
@@ -111,7 +112,7 @@ class MeshPart(StrictModule, NonTrainableState):
             kind = MeshCarrierKind.CELL
             intrinsic, ambient = (
                 carrier.topological_dimension,
-                int(np.asarray(carrier.coordinates).shape[1]),
+                np.asarray(carrier.coordinates).shape[1],
             )
             identity, values = carrier.part_id, carrier.local_view_id
             global_part_id = carrier.part_id
@@ -267,6 +268,7 @@ class MeshPart(StrictModule, NonTrainableState):
         raise ValueError("Spline spans do not expose point coordinates.")
 
 
+@final
 class MeshPartManifest(StrictModule, NonTrainableState):
     """Scientific global part identity; local publication data stays in each rank view.
 
@@ -376,6 +378,7 @@ class MeshPartManifest(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshAssembly(StrictModule, NonTrainableState):
     """Global part identity plus either complete serial parts or one local view."""
 
@@ -540,8 +543,10 @@ class MeshAssembly(StrictModule, NonTrainableState):
             if overlay.field_query is not None:
                 used = set(np.asarray(overlay.source_scope.entity_ids).tolist())
             else:
-                assert overlay.donor_ids is not None
-                assert overlay.donor_weights is not None
+                if overlay.donor_ids is None or overlay.donor_weights is None:
+                    raise RuntimeError(
+                        "Overset coupling without a field query requires donor IDs and weights."
+                    )
                 used = set(
                     np.asarray(overlay.donor_ids)[
                         np.asarray(overlay.donor_weights) > 0

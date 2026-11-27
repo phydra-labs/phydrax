@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, product
 from math import isfinite
+from typing import final
 
 import equinox as eqx
 import jax
@@ -33,6 +34,7 @@ from ._sketch import _finite_norm, FixedPoint, PointDistance, Sketch
 from ._sketch_certificate import RootDOFEvidence
 
 
+@final
 class DesignParameterization(StrictModule):
     """Scaled reduced coordinates over selected leaves of a geometry design state.
 
@@ -162,6 +164,7 @@ class DesignParameterization(StrictModule):
             raise ValueError("Design state and parameterization schemas do not match.")
 
 
+@final
 class DesignBindingGraph(StrictModule):
     """Stable named reads from a design state into an analysis model."""
 
@@ -213,6 +216,7 @@ class DesignBindingGraph(StrictModule):
         )
 
 
+@final
 class DesignEvaluation(StrictModule):
     """One reduced-design evaluation with explicit validity evidence."""
 
@@ -252,6 +256,7 @@ class DesignEvaluation(StrictModule):
         self.valid = valid_
 
 
+@final
 class ReducedDesignProblem(StrictModule):
     """Reduced coordinates and named bindings for an existing objective engine."""
 
@@ -610,7 +615,8 @@ def _prepare_sketch_rigid_clusters(
         pose_origin = reference[0]
         if rigid and len(fixed) == 1 and (len(indices) == 2 or witness is not None):
             anchor = sketch.constraints[fixed[0]]
-            assert isinstance(anchor, FixedPoint)
+            if not isinstance(anchor, FixedPoint):
+                raise TypeError("Fixed-point anchor index must refer to a FixedPoint.")
             displacement = anchor.target - points[anchor.point]
             translated = reference + displacement
             if np.all(np.isfinite(np.asarray(translated))):
@@ -687,7 +693,8 @@ def _prepare_grounded_rigid_parameterizations(
         if witness is None or len(cluster.fixed_point_constraint_indices) != 1:
             continue
         anchor = sketch.constraints[cluster.fixed_point_constraint_indices[0]]
-        assert isinstance(anchor, FixedPoint)
+        if not isinstance(anchor, FixedPoint):
+            raise TypeError("Fixed-point anchor index must refer to a FixedPoint.")
         points = set(cluster.point_indices)
         if points & constructed or any(
             2 * point + axis in pinned

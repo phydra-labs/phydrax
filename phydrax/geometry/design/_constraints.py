@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+import math
 from abc import abstractmethod
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -58,6 +59,7 @@ class AbstractDesignConstraint(StrictModule):
         return jnp.sqrt(self.weight) * jnp.atleast_1d(value)
 
 
+@final
 class ParameterTarget(AbstractDesignConstraint):
     parameter_id: ParameterId = eqx.field(static=True)
     target: Array
@@ -91,6 +93,7 @@ class ParameterTarget(AbstractDesignConstraint):
         return self._weighted((value - self.target) / self.scale).reshape((-1,))
 
 
+@final
 class ParameterEquality(AbstractDesignConstraint):
     first: ParameterId = eqx.field(static=True)
     second: ParameterId = eqx.field(static=True)
@@ -126,6 +129,7 @@ class ParameterEquality(AbstractDesignConstraint):
         return self._weighted((first - second) / self.scale).reshape((-1,))
 
 
+@final
 class MeasureTarget(AbstractDesignConstraint):
     target: Array
     scale: Array
@@ -160,6 +164,7 @@ class MeasureTarget(AbstractDesignConstraint):
         return self._weighted((mass - self.target) / self.scale)
 
 
+@final
 class BoundaryMeasureTarget(AbstractDesignConstraint):
     target: Array
     scale: Array
@@ -194,6 +199,7 @@ class BoundaryMeasureTarget(AbstractDesignConstraint):
         return self._weighted((mass - self.target) / self.scale)
 
 
+@final
 class BoundaryPoints(AbstractDesignConstraint):
     points: Array
     scale: Array
@@ -225,6 +231,7 @@ class BoundaryPoints(AbstractDesignConstraint):
         return self._weighted(kernel.boundary_field(state, self.points) / self.scale)
 
 
+@final
 class InteriorClearance(AbstractDesignConstraint):
     points: Array
     clearance: Array
@@ -262,6 +269,7 @@ class InteriorClearance(AbstractDesignConstraint):
         return self._weighted(jax.nn.relu(field + self.clearance) / self.scale)
 
 
+@final
 class ExteriorClearance(AbstractDesignConstraint):
     points: Array
     clearance: Array
@@ -299,6 +307,7 @@ class ExteriorClearance(AbstractDesignConstraint):
         return self._weighted(jax.nn.relu(self.clearance - field) / self.scale)
 
 
+@final
 class BRepSeamCompatibility(AbstractDesignConstraint):
     tolerance: Array
 
@@ -323,6 +332,7 @@ class BRepSeamCompatibility(AbstractDesignConstraint):
         return self._weighted(kernel.seam_residual(state) / self.tolerance)
 
 
+@final
 class ConstraintSolveResult(StrictModule):
     state: DesignState
     residual: Array
@@ -354,6 +364,7 @@ class ConstraintSolveResult(StrictModule):
         self.status = jnp.asarray(status, dtype=jnp.int32).reshape(())
 
 
+@final
 class DesignConstraintSystem(StrictModule):
     """Bound JAX residual system over trainable compiled-geometry parameters."""
 
@@ -387,7 +398,7 @@ class DesignConstraintSystem(StrictModule):
         offset = 0
         for index in indices:
             spec = geometry.schema.specs[index]
-            size = int(np.prod(spec.shape, dtype=np.int64))
+            size = math.prod(spec.shape)
             slices.append((offset, offset + size, spec.shape))
             low = -np.inf if spec.bounds[0] is None else spec.bounds[0]
             high = np.inf if spec.bounds[1] is None else spec.bounds[1]

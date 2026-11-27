@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax
@@ -173,6 +173,7 @@ def _triangles_intersect(first: Array, second: Array, tolerance: float) -> Array
     return jnp.where(coplanar, coplanar_hit, edge_hits)
 
 
+@final
 class ImplicitSurfaceEvidence(StrictModule):
     """JAX-safe evidence for one fixed-topology surface realization."""
 
@@ -234,6 +235,7 @@ class ImplicitSurfaceEvidence(StrictModule):
         return ((self.status & refresh_bits) != 0) | self.projection.refresh_required
 
 
+@final
 class ImplicitSurfaceRealization(StrictModule):
     """Proposed and safe vertices sharing one immutable triangle topology."""
 
@@ -284,6 +286,7 @@ class ImplicitSurfaceRealization(StrictModule):
         )
 
 
+@final
 class ImplicitSurfacePlan(StrictModule):
     """Fixed-topology dual surface with differentiable coordinate realization."""
 

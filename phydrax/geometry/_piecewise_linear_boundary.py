@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import final, Protocol
+from typing import final, Protocol, runtime_checkable
 
 import equinox as eqx
 import numpy as np
@@ -27,6 +27,29 @@ from ._source_boundary_records import (
     SourceBoundaryChartWitness,
     SourceBoundaryDistance,
 )
+
+
+@runtime_checkable
+class _HasDomain(Protocol):
+    @property
+    def domain(self) -> object: ...
+
+
+@runtime_checkable
+class _HasEnvelopeId(Protocol):
+    @property
+    def envelope_id(self) -> str: ...
+
+
+@runtime_checkable
+class _HasRequireCurrent(Protocol):
+    def require_current(self, /) -> None: ...
+
+
+@runtime_checkable
+class _HasScopeEntityRows(Protocol):
+    @property
+    def scope_entity_ids_by_mesh_row(self) -> object: ...
 
 
 class _PiecewiseLinearBoundaryOwner(Protocol):
@@ -180,7 +203,7 @@ class PiecewiseLinearBoundarySource(StrictModule, NonTrainableState):
             raise TypeError(
                 "owner must implement the canonical source-entity scope authority."
             )
-        domain_value: object = getattr(owner, "domain", None)
+        domain_value: object = owner.domain if isinstance(owner, _HasDomain) else None
         if not isinstance(domain_value, (PiecewiseLinearDomain, AffinePlcDomain)):
             raise TypeError("owner must retain a PLC domain.")
         domain = domain_value
@@ -197,13 +220,18 @@ class PiecewiseLinearBoundarySource(StrictModule, NonTrainableState):
                 "PWL boundary queries require triangular surfaces in three-space."
             )
         owner_id = canonical_identifier(
-            getattr(owner, "envelope_id", ""), "piecewise_linear_owner_id"
+            owner.envelope_id if isinstance(owner, _HasEnvelopeId) else "",
+            "piecewise_linear_owner_id",
         )
-        if not callable(getattr(owner, "require_current", None)):
+        if not isinstance(owner, _HasRequireCurrent):
             raise TypeError(
                 "owner must provide cold mathematical revalidation through require_current()."
             )
-        row_banks_value: object = getattr(owner, "scope_entity_ids_by_mesh_row", None)
+        row_banks_value: object = (
+            owner.scope_entity_ids_by_mesh_row
+            if isinstance(owner, _HasScopeEntityRows)
+            else None
+        )
         if not isinstance(row_banks_value, tuple) or len(row_banks_value) <= dimension:
             raise ValueError("owner must retain source entity IDs in mesh-row order.")
         row_banks = row_banks_value
@@ -334,7 +362,7 @@ class PiecewiseLinearBoundarySource(StrictModule, NonTrainableState):
 
     @property
     def ambient_dimension(self) -> int:
-        return int(self.domain.vertices.shape[1])
+        return self.domain.vertices.shape[1]
 
     @property
     def is_full_scope(self) -> bool:
@@ -347,7 +375,7 @@ class PiecewiseLinearBoundarySource(StrictModule, NonTrainableState):
     def require_current(self, /) -> None:
         owner = self.owner
         owner.require_current()
-        domain_value: object = getattr(owner, "domain", None)
+        domain_value: object = owner.domain if isinstance(owner, _HasDomain) else None
         if (
             not isinstance(domain_value, (PiecewiseLinearDomain, AffinePlcDomain))
             or domain_value.domain_id != self.domain.domain_id
@@ -357,7 +385,11 @@ class PiecewiseLinearBoundarySource(StrictModule, NonTrainableState):
             raise ValueError(
                 "The retained PWL source owner no longer reproduces this boundary query."
             )
-        row_banks_value: object = getattr(owner, "scope_entity_ids_by_mesh_row", None)
+        row_banks_value: object = (
+            owner.scope_entity_ids_by_mesh_row
+            if isinstance(owner, _HasScopeEntityRows)
+            else None
+        )
         if (
             not isinstance(row_banks_value, tuple)
             or len(row_banks_value) <= self.entity_dimension

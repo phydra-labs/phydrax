@@ -47,10 +47,27 @@ def bridge_ancestry(
             occurrence.occurrence_id for occurrence in source_revision.occurrences
         }
         pairs = []
-        for attribute, indices in maps:
-            source_entities = getattr(model, attribute)
-            target_entities = getattr(target, attribute)
-            mapping = indices[source_index]
+        entity_maps = (
+            (
+                "vertex_ids",
+                model.vertex_ids,
+                target.vertex_ids,
+                publication.source_vertex_indices[source_index],
+            ),
+            (
+                "edge_ids",
+                model.edge_ids,
+                target.edge_ids,
+                publication.source_edge_indices[source_index],
+            ),
+            (
+                "face_ids",
+                model.face_ids,
+                target.face_ids,
+                publication.source_face_indices[source_index],
+            ),
+        )
+        for attribute, source_entities, target_entities, mapping in entity_maps:
             if len(mapping) != len(source_entities):
                 raise ValueError(
                     f"Bridge publication {attribute} map has the wrong length."

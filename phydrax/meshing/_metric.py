@@ -348,6 +348,7 @@ def _bound_violations(
     )
 
 
+@final
 class MeshMetricField(StrictModule, NonTrainableState):
     """Vertex-associated SPD Riemannian metric within its declared hard bounds.
 
@@ -447,6 +448,7 @@ class MeshMetricField(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class MeshMetricSamples(StrictModule, NonTrainableState):
     """Untrusted square tensors bound to one scope.
 
@@ -494,6 +496,7 @@ class MetricGradationStatus(StrEnum):
     NUMERICAL_STOP = "numerical_stop"
 
 
+@final
 class MetricGradationPolicy(StrictModule, NonTrainableState):
     """Scalar or anisotropic metric gradation to convergence or a true stop.
 
@@ -544,6 +547,7 @@ class MetricGradationPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MetricGradationEvidence(StrictModule, NonTrainableState):
     """Termination and a-posteriori edge certification of one gradation.
 
@@ -620,6 +624,7 @@ class MetricComplexityStatus(StrEnum):
     ROOT_FAILED = "root_failed"
 
 
+@final
 class MetricNormalizationPolicy(StrictModule, NonTrainableState):
     """Explicit size, anisotropy, complexity, repair, and gradation controls.
 
@@ -692,6 +697,7 @@ class MetricNormalizationPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MetricNormalizationEvidence(StrictModule, NonTrainableState):
     """Every repair, clamp, complexity, and gradation decision of one normalization."""
 
@@ -813,6 +819,7 @@ class _ComplexityArguments(NamedTuple):
     log_target: Array
 
 
+@final
 class _ComplexityResidual(StrictModule):
     lower: float = eqx.field(static=True)
     upper: float = eqx.field(static=True)
@@ -1757,6 +1764,7 @@ def normalize_mesh_metric(
     return field, evidence
 
 
+@final
 class MetricCombinationEvidence(StrictModule, NonTrainableState):
     """Conflicts between one metric intersection and the combined hard bounds.
 
@@ -2066,6 +2074,7 @@ def metric_edge_lengths(
     return _edge_lengths(tensors, points, _pad_rows(pairs, _row_bucket(count)))[:count]
 
 
+@final
 class HessianMetricEvidence(StrictModule, NonTrainableState):
     """Spectral handling of one Hessian field before Lp normalization.
 

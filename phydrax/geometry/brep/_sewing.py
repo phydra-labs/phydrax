@@ -17,7 +17,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cmp_to_key
-from typing import final, Literal, TypeAlias
+from typing import final, Literal, Protocol, runtime_checkable, TypeAlias
 
 import equinox as eqx
 import jax
@@ -62,6 +62,7 @@ BRepSewingContactRelation: TypeAlias = Literal[
 _OPEN_SHELL = "open, nonmanifold, or inconsistently oriented shell"
 
 
+@final
 class BRepSewingPolicy(StrictModule):
     """Exact sewing and source-intersection diagnostic numerical schedule."""
 
@@ -210,6 +211,7 @@ class BRepSewingLineage(StrictModule):
         return tuple(image for image in self.edge_images if image.target_edge == edge)
 
 
+@final
 class BRepSewingResult(StrictModule):
     geometry: BRepGeometry
     certificate_id: str = eqx.field(static=True)
@@ -232,12 +234,29 @@ class _Parameter:
     turns: Fraction = Fraction(0)
 
 
+@runtime_checkable
+class _PeriodicParameterLike(Protocol):
+    rational: Fraction
+    turns: Fraction
+
+
+@runtime_checkable
+class _IdentityPayloadCurve(Protocol):
+    def identity_payload(self, /) -> dict[str, object]: ...
+
+
+@runtime_checkable
+class _RootIdProvider(Protocol):
+    root_id: str
+
+
 def _parameter(value: object, /) -> _Parameter:
     if isinstance(value, Fraction):
         return _Parameter(value)
-    rational, turns = getattr(value, "rational", None), getattr(value, "turns", None)
-    if isinstance(rational, Fraction) and isinstance(turns, Fraction):
-        return _Parameter(rational, turns)
+    if isinstance(value, _PeriodicParameterLike) and (
+        isinstance(value.rational, Fraction) and isinstance(value.turns, Fraction)
+    ):
+        return _Parameter(value.rational, value.turns)
     raise TypeError(f"Unsupported exact sewing parameter {value!r}.")
 
 
@@ -365,14 +384,17 @@ def _circle_frame(
 
 
 def _curve_payload(curve: AbstractCurve, /) -> str:
-    identity = getattr(curve, "identity_payload", None)
     return canonical_fingerprint(
         {
             "type": f"{type(curve).__module__}.{type(curve).__qualname__}",
             "structure": str(jax.tree_util.tree_structure(curve)),
             "arrays": array_tree_fingerprint(curve),
-            "source": identity() if callable(identity) else None,
-            "degree": getattr(curve, "degree", None),
+            "source": (
+                curve.identity_payload()
+                if isinstance(curve, _IdentityPayloadCurve)
+                else None
+            ),
+            "degree": curve.degree if isinstance(curve, BSplineCurve) else None,
         }
     )
 
@@ -722,16 +744,14 @@ class _Staging:
 
 
 def _periodic(curve: AbstractCurve, /) -> bool:
-    symbol = getattr(curve, "native_period_symbol", None)
-    return symbol() == "two_pi" if callable(symbol) else isinstance(curve, CircleCurve)
+    return curve.native_period_symbol() == "two_pi"
 
 
 def _root_identity(root: object | None, /) -> str | None:
     if root is None:
         return None
-    root_id = getattr(root, "root_id", None)
-    if isinstance(root_id, str):
-        return root_id
+    if isinstance(root, _RootIdProvider) and isinstance(root.root_id, str):
+        return root.root_id
     if isinstance(root, RootEndpoint):
         return canonical_fingerprint(endpoint_root_payload(root))
     raise TypeError(f"Unsupported B-Rep sewing root identity: {type(root)!r}.")
@@ -989,7 +1009,8 @@ def _transport_coedge_roots(
             if any(image is None for image in images):
                 return None
             first = images[0]
-            assert first is not None
+            if first is None:
+                raise RuntimeError("Validated sewing endpoint image must not be None.")
             if any(
                 image is None
                 or image[1].point_exact != first[1].point_exact

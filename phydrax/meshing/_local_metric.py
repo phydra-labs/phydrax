@@ -1058,29 +1058,41 @@ def _validate_mesh(mesh: CellMesh, metric: Any, /) -> np.ndarray:
             for row, identifier in enumerate(mesh.vertex_global_ids.tolist())
         }
         epsilon = np.finfo(np.float64).eps
-        for row, identifier in enumerate(lifted_ids.tolist()):
-            quotient_row = int(quotient_rows[row])
-            representative_id = int(lifted_ids[representative_rows[quotient_row]])
-            representative = values[metric_row_by_id[representative_id]]
-            metric_value = values[metric_row_by_id[int(identifier)]]
-            transform = np.asarray(
-                exact_periodic_element(periodic.cell, windings[row]),
-                dtype=np.float64,
+        if lifted_ids.size:
+            unique_windings, inverse_windings = np.unique(
+                windings, axis=0, return_inverse=True
             )
-            linear = transform[:2, :2]
-            try:
-                inverse = np.linalg.inv(linear)
-            except np.linalg.LinAlgError as error:
-                raise ValueError("Periodic metric isometry is singular.") from error
-            expected = inverse.T @ representative @ inverse
-            scale = max(
-                float(np.linalg.norm(expected, ord=np.inf)),
-                float(np.linalg.norm(metric_value, ord=np.inf)),
+            zero_rhs = np.zeros((2,), dtype=np.float64)
+            unique_linears = np.empty((unique_windings.shape[0], 2, 2), dtype=np.float64)
+            for index, winding in enumerate(unique_windings):
+                linear = np.asarray(
+                    exact_periodic_element(periodic.cell, winding),
+                    dtype=np.float64,
+                )[:2, :2]
+                try:
+                    np.linalg.solve(linear, zero_rhs)
+                except np.linalg.LinAlgError as error:
+                    raise ValueError("Periodic metric isometry is singular.") from error
+                unique_linears[index] = linear
+            lifted_metric_rows = np.asarray(
+                [metric_row_by_id[int(identifier)] for identifier in lifted_ids.tolist()],
+                dtype=np.intp,
+            )
+            representative_metric_rows = lifted_metric_rows[
+                representative_rows[quotient_rows]
+            ]
+            representatives = values[representative_metric_rows]
+            metric_values = values[lifted_metric_rows]
+            row_linears = unique_linears[inverse_windings]
+            pulled = np.swapaxes(row_linears, 1, 2) @ metric_values @ row_linears
+            diff_norm = np.max(np.sum(np.abs(pulled - representatives), axis=2), axis=1)
+            pulled_norm = np.max(np.sum(np.abs(pulled), axis=2), axis=1)
+            rep_norm = np.max(np.sum(np.abs(representatives), axis=2), axis=1)
+            scale = np.maximum(
+                np.maximum(pulled_norm, rep_norm),
                 np.finfo(np.float64).tiny,
             )
-            if float(np.linalg.norm(metric_value - expected, ord=np.inf)) > (
-                256.0 * epsilon * scale
-            ):
+            if np.any(diff_norm > 256.0 * epsilon * scale):
                 raise ValueError(
                     "SPD metric values must transform equivariantly across periodic vertex orbits."
                 )
@@ -4821,7 +4833,7 @@ def _periodic_orbit_pull(
             context.vertex_exact_isometries[int(members[row])], dtype=np.float64
         )[:dimension, :dimension]
         total += linear.T @ vector
-    return total / max(int(owner.size), 1)
+    return total / max(owner.size, 1)
 
 
 def _relocation_deviation_gains(
@@ -5064,7 +5076,10 @@ def _backtracked_relocations(
             accepted &= has_support
             chosen = np.flatnonzero(accepted)
             if chosen.size:
-                assert source_stencils is not None
+                if source_stencils is None:
+                    raise RuntimeError(
+                        "Accepted relocation candidates lack source stencils."
+                    )
                 stencil_rows = source_stencil_rows[lane_rows[chosen]]
                 stencil_sources_best[chosen] = source_stencils[0][stencil_rows]
                 stencil_weights_best[chosen] = source_stencils[1][stencil_rows]
@@ -5940,7 +5955,7 @@ def _periodic_image_exponents(cell_value: Any, /) -> tuple[np.ndarray, ...]:
     """Nearest nonzero deck exponents, ordered by length then lexicographically."""
     from itertools import product
 
-    rank = int(identification_orders(cell_value).size)
+    rank = identification_orders(cell_value).size
     candidates = [
         np.asarray(values, dtype=np.int64)
         for values in product((-1, 0, 1), repeat=rank)

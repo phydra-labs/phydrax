@@ -1000,7 +1000,10 @@ def _accept_native_construction(
         validated_witnesses=validated,
     )
     if computed_surface_out is not None:
-        assert computed_surface is not None
+        if computed_surface is None:
+            raise RuntimeError(
+                "Canonical surface output requested without computed surface."
+            )
         computed_surface_out.append(computed_surface)
     return result
 

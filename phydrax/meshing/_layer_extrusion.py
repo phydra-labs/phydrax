@@ -15,6 +15,7 @@ and lateral faces on the original source boundary.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -218,6 +219,7 @@ def _scope(
     )
 
 
+@final
 class BoundaryLayerExtrusion(StrictModule, NonTrainableState):
     """In-memory slab partition and the EXACT_SWEEP control that meshes it."""
 

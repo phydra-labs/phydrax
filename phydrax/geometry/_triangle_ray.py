@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from enum import IntEnum
-from typing import Any, Literal, TypeAlias
+from typing import Any, final, Literal
 
 import equinox as eqx
 import jax
@@ -59,6 +59,7 @@ class TriangleRayIntersectionStatus(IntEnum):
     INVALID_GEOMETRY = 6
 
 
+@final
 class TriangleRayQueryPlan(StrictModule, NonTrainableState):
     """Immutable oriented triangle query definition.
 
@@ -183,6 +184,7 @@ class TriangleRayQueryPlan(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TriangleRayGeometryState(StrictModule):
     """Differentiable triangle geometry and conservatively refitted bounds."""
 
@@ -201,6 +203,7 @@ class TriangleRayGeometryState(StrictModule):
         return self.finite & self.nondegenerate
 
 
+@final
 class PreparedTriangleRayQuery(StrictModule, NonTrainableState):
     """Fixed triangle topology, entity labels, and conservative BVH routes."""
 
@@ -225,6 +228,7 @@ class PreparedTriangleRayQuery(StrictModule, NonTrainableState):
     prepared_id: str = eqx.field(static=True)
 
 
+@final
 class TriangleRayIntersectionResult(StrictModule, NonTrainableState):
     """Nearest triangle hit plus exactness, tie, and traversal evidence."""
 
@@ -574,11 +578,9 @@ def _query_exhaustive_one(
 
 
 # (stack, stack size, candidate, steps, tests, exhausted)
-_RayTraversalState: TypeAlias = tuple[
-    Array, Array, tuple[Array, ...], Array, Array, Array
-]
+type _RayTraversalState = tuple[Array, Array, tuple[Array, ...], Array, Array, Array]
 # (stack, stack size, candidate, tests, exhausted)
-_RayNodeState: TypeAlias = tuple[Array, Array, tuple[Array, ...], Array, Array]
+type _RayNodeState = tuple[Array, Array, tuple[Array, ...], Array, Array]
 
 
 def _query_bvh_one(

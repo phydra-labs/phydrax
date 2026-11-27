@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import assert_never, final, Literal, TypeAlias, TypeVar
+from typing import assert_never, final, Literal, TypeVar
 
 import jax.numpy as jnp
 import numpy as np
@@ -105,7 +105,7 @@ from ._transfers import (
 from ._validation import _component_volumes, _geometry_id, validate_multiregion_surface
 
 
-SurfaceEventProposal: TypeAlias = (
+type SurfaceEventProposal = (
     EdgeSplitProposal
     | EdgeCollapseProposal
     | EdgeFlipProposal
@@ -165,7 +165,7 @@ def _expect(proposal: object, kind: type[_Proposal], /) -> _Proposal:
     return proposal
 
 
-_EdgeProposal: TypeAlias = EdgeSplitProposal | EdgeCollapseProposal | EdgeFlipProposal
+type _EdgeProposal = EdgeSplitProposal | EdgeCollapseProposal | EdgeFlipProposal
 
 
 def _expect_edge(proposal: object, /) -> _EdgeProposal:

@@ -144,21 +144,31 @@ def _edge_metric_lengths(mesh: Any, tensor: Any, /) -> Any:
     return np.sqrt(np.sum((delta @ tensor) * delta, axis=1))
 
 
-def test_local_metric_scenario_1() -> None:
-    for tensor in [np.eye(2) / 0.2**2, np.diag((1.0 / 0.5**2, 1.0 / 0.1**2))]:
-        source = _source()
-        result = _adapt(source, MetricMeshAdaptation(_metric(source, tensor)))
+@pytest.mark.parametrize(
+    "tensor",
+    (
+        np.eye(2, dtype=np.float64) / 0.2**2,
+        np.diag((1.0 / 0.5**2, 1.0 / 0.1**2)),
+    ),
+    ids=("isotropic", "anisotropic"),
+)
+def test_local_metric_adapts_edges_to_unit_length_band(tensor: np.ndarray) -> None:
+    source = _source()
+    result = _adapt(source, MetricMeshAdaptation(_metric(source, tensor)))
 
-        assert result.status is MeshAdaptationStatus.COMPLETE
-        assert result.evidence.converged
-        assert result.evidence.unit_fraction == 1.0
-        lengths = _edge_metric_lengths(result.target.mesh, tensor)
-        assert np.all((lengths >= _LOWER - 1.0e-12) & (lengths <= _UPPER + 1.0e-12))
-        areas = _signed_areas(result.target.mesh)
-        assert np.all(areas > 0.0)
-        assert np.isclose(np.sum(areas), 1.0, rtol=0.0, atol=1.0e-14)
+    assert result.status is MeshAdaptationStatus.COMPLETE
+    assert result.evidence.converged
+    assert result.evidence.unit_fraction == 1.0
+    lengths = _edge_metric_lengths(result.target.mesh, tensor)
+    assert np.all((lengths >= _LOWER - 1.0e-12) & (lengths <= _UPPER + 1.0e-12))
+    areas = _signed_areas(result.target.mesh)
+    assert np.all(areas > 0.0)
+    assert np.isclose(np.sum(areas), 1.0, rtol=0.0, atol=1.0e-14)
+
+
+def test_local_metric_coarsens_via_edge_collapses_without_relocation() -> None:
     source = _source(8)
-    tensor = np.eye(2) / 0.45**2
+    tensor = np.eye(2, dtype=np.float64) / 0.45**2
     result = _adapt(
         source, MetricMeshAdaptation(_metric(source, tensor)), relocation=False
     )
@@ -168,8 +178,11 @@ def test_local_metric_scenario_1() -> None:
     assert result.evidence.retriangulations == 0
     assert result.target.mesh.coordinates.shape[0] < source.mesh.coordinates.shape[0]
     assert np.all(_signed_areas(result.target.mesh) > 0.0)
+
+
+def test_local_metric_preserves_zones_patches_and_internal_interface() -> None:
     source = _source(organized=True)
-    tensor = np.eye(2) / 0.12**2
+    tensor = np.eye(2, dtype=np.float64) / 0.12**2
     result = _adapt(source, MetricMeshAdaptation(_metric(source, tensor)))
     target = result.target
     mesh = target.mesh
@@ -202,6 +215,9 @@ def test_local_metric_scenario_1() -> None:
         np.abs(np.diff(points[edges[on_interface]][:, :, 1], axis=1))
     )
     assert interface_length == pytest.approx(1.0, abs=1.0e-14)
+
+
+def test_local_metric_adaptation_is_deterministic() -> None:
     source = _source(perturbation=0.3)
     metric = _metric(source, np.diag((1.0 / 0.3**2, 1.0 / 0.12**2)))
 
@@ -210,6 +226,9 @@ def test_local_metric_scenario_1() -> None:
 
     assert first.result_id == second.result_id
     assert first.target.mesh.mesh_id == second.target.mesh.mesh_id
+
+
+def test_local_metric_relocation_preserves_topology_and_positive_areas() -> None:
     source = _source(6, perturbation=0.35)
     result = _adapt(
         source, RelocationMeshAdaptation(_metric(source, np.eye(2) / 0.17**2))

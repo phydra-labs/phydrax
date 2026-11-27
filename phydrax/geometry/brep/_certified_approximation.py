@@ -1,7 +1,7 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
-"""Two-tier certified-bounded approximation policy and evidence contracts."""
+"""Certified-bounded approximation policy and evidence contracts."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import equinox as eqx
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...typing import parse
+from ...typing import checked, parse
 
 
 CertifiedApproximationMode: TypeAlias = Literal["exact_only", "certified_bounded"]
@@ -141,7 +141,7 @@ class CertifiedApproximationPolicy(StrictModule, NonTrainableState):
 
 @final
 class CertifiedApproximationEvidence(StrictModule, NonTrainableState):
-    """Continuous whole-domain certification bounds for a Tier-2 CAD artifact."""
+    """Continuous whole-domain certification bounds for a certified bounded-approximation CAD artifact."""
 
     status: CertifiedApproximationStatus = eqx.field(static=True)
     operation: str = eqx.field(static=True)
@@ -252,6 +252,7 @@ class CertifiedApproximationEvidence(StrictModule, NonTrainableState):
             }
         )
 
+    @checked
     def within_policy(self, policy: CertifiedApproximationPolicy, /) -> bool:
         """Return whether certified bounds satisfy every requirement of policy."""
         if self.status != "certified":
@@ -292,3 +293,12 @@ class CertifiedApproximationEvidence(StrictModule, NonTrainableState):
         ):
             return False
         return True
+
+
+__all__ = [
+    "CertifiedApproximationContinuity",
+    "CertifiedApproximationEvidence",
+    "CertifiedApproximationMode",
+    "CertifiedApproximationPolicy",
+    "CertifiedApproximationStatus",
+]

@@ -7,7 +7,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from collections.abc import Iterable, Sequence
 from fractions import Fraction
-from typing import Generic, TYPE_CHECKING, TypeVar
+from typing import final, Generic, TYPE_CHECKING, TypeVar
 
 import equinox as eqx
 import jax
@@ -69,6 +69,7 @@ type _SurfaceDomain = tuple[tuple[float, float], tuple[float, float]] | None
 _BoundValue = TypeVar("_BoundValue")
 
 
+@final
 class _PatchBinding(StrictModule, Generic[_BoundValue]):
     bindings: tuple[ParameterBinding | None, ...] = eqx.field(static=True)
     tree_definition: PyTreeDef = eqx.field(static=True)
@@ -121,6 +122,7 @@ def _require_curve_realization(
     return value
 
 
+@final
 class _RealizedTrimEdge(AbstractCurve):
     """Dynamic 3D edge realization from one surface and its native p-curve."""
 
@@ -146,6 +148,7 @@ class _RealizedTrimEdge(AbstractCurve):
         return self.patch.evaluate(self.pcurve.evaluate(parameters))
 
 
+@final
 class _RealizedIsoparametricCurve(AbstractCurve):
     """Numeric-only fixed-coordinate curve on a realized source patch."""
 
@@ -185,6 +188,7 @@ class _RealizedIsoparametricCurve(AbstractCurve):
         return self.surface.evaluate(coordinates)
 
 
+@final
 class _RealizedNormalizedCurve(AbstractCurve):
     """Chart-normalized numeric p-curve with no exact source identity."""
 
@@ -234,6 +238,7 @@ class _RealizedNormalizedCurve(AbstractCurve):
         return np.stack(normalized)
 
 
+@final
 class _RealizedPlacedSurface(AbstractSurfacePatch):
     """Numeric affine image without the source placement's exact identity payload."""
 
@@ -257,6 +262,7 @@ class _RealizedPlacedSurface(AbstractSurfacePatch):
         return self.definition.evaluate(parameters) @ self.linear.T + self.translation
 
 
+@final
 class _RealizedPlacedCurve(AbstractCurve):
     """Numeric affine image of an edge without exact occurrence payload."""
 
@@ -283,11 +289,13 @@ class _RealizedPlacedCurve(AbstractCurve):
         return self.definition.evaluate(parameters) @ self.linear.T + self.translation
 
 
+@final
 class _RealizedSurfaceRegion(StrictModule):
     patch: AbstractSurfacePatch
     parameter_box: Array
 
 
+@final
 class _RealizedIntersectionCurve(AbstractCurve):
     """JAX branch realization separated from its exact source-root snapshot."""
 
@@ -361,6 +369,7 @@ class _RealizedIntersectionCurve(AbstractCurve):
         return self.evaluate_coupled(parameters).point
 
 
+@final
 class _RealizedIntersectionPCurve(AbstractCurve):
     curve: _RealizedIntersectionCurve
     side: str = eqx.field(static=True)
@@ -393,6 +402,7 @@ class _RealizedIntersectionPCurve(AbstractCurve):
         )
 
 
+@final
 class _RealizedLineCurve(AbstractCurve):
     """Numeric-only affine curve carrier for traced fixed-topology realizations."""
 
@@ -484,6 +494,7 @@ class _RealizedLineCurve(AbstractCurve):
         )
 
 
+@final
 class _RealizedConicCurve(AbstractCurve):
     """Numeric-only circle, ellipse, parabola, or hyperbola realization."""
 
@@ -705,6 +716,7 @@ class _RealizedConicCurve(AbstractCurve):
         )
 
 
+@final
 class _RealizedPlanePatch(AbstractSurfacePatch):
     origin: Array
     first_axis: Array
@@ -751,6 +763,7 @@ class _RealizedPlanePatch(AbstractSurfacePatch):
         )
 
 
+@final
 class _RealizedCylinderPatch(AbstractSurfacePatch):
     origin: Array
     first_axis: Array
@@ -853,6 +866,7 @@ class _RealizedCylinderPatch(AbstractSurfacePatch):
         return True
 
 
+@final
 class _RealizedTorusPatch(AbstractSurfacePatch):
     center: Array
     first_axis: Array
@@ -959,6 +973,7 @@ class _RealizedTorusPatch(AbstractSurfacePatch):
         )
 
 
+@final
 class _RealizedConePatch(AbstractSurfacePatch):
     origin: Array
     first_axis: Array
@@ -1008,6 +1023,7 @@ class _RealizedConePatch(AbstractSurfacePatch):
         return self.origin + axial[..., None] * self.axis + radius[..., None] * radial
 
 
+@final
 class _RealizedSpherePatch(AbstractSurfacePatch):
     center: Array
     first_axis: Array
@@ -1081,6 +1097,7 @@ def _realized_bspline_basis(
     return basis
 
 
+@final
 class _RealizedBSplineSurfacePatch(AbstractSurfacePatch):
     """Rational B-spline numeric realization without exact source banks."""
 
@@ -1189,6 +1206,7 @@ class _RealizedBSplineSurfacePatch(AbstractSurfacePatch):
         )
 
 
+@final
 class _RealizedOperationSurface(AbstractSurfacePatch):
     """Numeric-only offset, extrusion, or revolution surface realization."""
 
@@ -1265,14 +1283,18 @@ class _RealizedOperationSurface(AbstractSurfacePatch):
 
     def _evaluate_one(self, uv: Array, /) -> Array:
         if self.kind == "extrusion":
-            assert self.curve is not None and self.direction is not None
+            if self.curve is None or self.direction is None:
+                raise RuntimeError("Extrusion surface requires curve and direction.")
             return self.curve.evaluate(uv[0]) + uv[1] * self.direction
         if self.kind == "revolution":
-            assert (
-                self.curve is not None
-                and self.axis_origin is not None
-                and self.axis_direction is not None
-            )
+            if (
+                self.curve is None
+                or self.axis_origin is None
+                or self.axis_direction is None
+            ):
+                raise RuntimeError(
+                    "Revolution surface requires curve, axis_origin, and axis_direction."
+                )
             angle = uv[0]
             relative = self.curve.evaluate(uv[1]) - self.axis_origin
             axial = jnp.sum(relative * self.axis_direction)
@@ -1282,7 +1304,8 @@ class _RealizedOperationSurface(AbstractSurfacePatch):
                 + self.axis_direction * axial * (1.0 - jnp.cos(angle))
             )
             return self.axis_origin + rotated
-        assert self.base is not None and self.distance is not None
+        if self.base is None or self.distance is None:
+            raise RuntimeError("Offset surface requires base surface and distance.")
         if self.frame_sign != 0 and isinstance(self.base, _RealizedSpherePatch):
             longitude, latitude = uv[0], uv[1]
             equatorial = (
@@ -1345,6 +1368,7 @@ class _RealizedOperationSurface(AbstractSurfacePatch):
         )
 
 
+@final
 class _RealizedBSplineCurve(AbstractCurve):
     control_points: Array
     weights: Array
@@ -1453,6 +1477,7 @@ class _RealizedBSplineCurve(AbstractCurve):
         return np.stack((np.min(controls, axis=0), np.max(controls, axis=0)))
 
 
+@final
 class _RealizedTrimSegment(AbstractCurve):
     """Numeric-only normalized interval over one realized planar curve."""
 
@@ -1508,6 +1533,7 @@ class _RealizedTrimSegment(AbstractCurve):
         )
 
 
+@final
 class _RealizedTSplineSurfacePatch(AbstractSurfacePatch):
     """T-spline evaluation over a dynamic control bank, without exact bank fields."""
 
@@ -2002,6 +2028,7 @@ def _realize_trim_domains(
     return tuple(realized_domains)
 
 
+@final
 class BRepParameterGeometry(StrictModule):
     """Numeric CAD realization paired with an immutable exact source snapshot.
 
@@ -2322,6 +2349,7 @@ def _bind_numeric_tree(
     return _PatchBinding(value, bindings, tree_definition, defaults)
 
 
+@final
 class _PatchCoefficientMap(AbstractBRepParameterMap):
     """Declare patch and incidence arrays for one fixed-topology source."""
 
@@ -2419,6 +2447,7 @@ class _PatchCoefficientMap(AbstractBRepParameterMap):
         )
 
 
+@final
 class _BoundPatchCoefficientMap(AbstractBoundBRepParameterMap):
     model: BRepModel
     patch_bindings: tuple[_PatchBinding[AbstractSurfacePatch], ...]
@@ -2469,6 +2498,7 @@ class _BoundPatchCoefficientMap(AbstractBoundBRepParameterMap):
         )
 
 
+@final
 class FixedTopologyBRepRealization(StrictModule):
     """Differentiable face and welded-mesh realization at one design state."""
 

@@ -385,7 +385,7 @@ def test_curved_neutral_curve_requires_approximation_policy_and_certifies() -> N
         alpha,
         DraftNeutralPlane((0.0, 0.0, 0.8), _PULL_Z),
         neutral_curve=curve,
-        approximation=policy,
+        approximation_policy=policy,
     )
     result = brep_draft(box, front_faces, spec_approx)
     assert result.status == "certified"

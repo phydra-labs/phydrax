@@ -163,6 +163,7 @@ set(PHX_MC_SOURCES
   src/cad_blend.cpp
   src/cad_pcurve_recover.cpp
   src/cad_advanced_capi.cpp
+  src/cad_fast_kernels.cpp
 )
 set(PHX_MC_HEADERS
   include/phydrax_meshcore.h
@@ -265,6 +266,12 @@ set(PHX_MC_HEADERS
   src/cad_ssi.hpp
   src/cad_blend.hpp
   src/cad_pcurve_recover.hpp
+  src/cad_math.hpp
+  src/cad_bspline_eval.hpp
+  src/cad_ssi_common.hpp
+  src/cad_codec_parse.hpp
+  src/flat_hash.hpp
+  src/link_condition.hpp
 )
 
 # Content identity of the library sources; CMake re-configures when any listed
@@ -433,4 +440,5 @@ if(PHX_MC_BUILD_TESTS)
   phx_mc_add_test(test_cad_ssi)
   phx_mc_add_test(test_cad_blend)
   phx_mc_add_test(test_cad_pcurve_recover)
+  phx_mc_add_test(test_cad_fast_kernels)
 endif()

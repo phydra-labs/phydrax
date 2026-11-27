@@ -504,6 +504,10 @@ def _volume_jacobian(
     return jacobian.reshape((regions.size, 3 * free.size))
 
 
+_MAX_VOLUME_RESTORE_ITERATIONS = 64
+_MAX_VOLUME_LINE_SEARCH_STEPS = 64
+
+
 def _restore_volumes(
     mesh: _WorkingMesh, edit: _Edit, policy: SurfaceEventPolicy, /
 ) -> tuple[_Edit, float, bool]:
@@ -544,13 +548,10 @@ def _restore_volumes(
         )
         return np.where(mesh.region_finite, change - base, 0.0)
 
-    def residual_size(values: np.ndarray, /) -> float:
-        current = defect(values)
-        if not np.all(np.isfinite(current)):
-            return math.inf
-        return float(np.max(np.abs(current)))
-
-    initial_size = residual_size(points)
+    initial_defect = defect(points)
+    if not np.all(np.isfinite(initial_defect)):
+        return edit, maximum_residual, False
+    initial_size = float(np.max(np.abs(initial_defect)))
     if not math.isfinite(initial_size):
         return edit, maximum_residual, False
     if not policy.restore_region_volumes or initial_size <= tolerance:
@@ -578,25 +579,22 @@ def _restore_volumes(
         dtype=np.int64,
     )
     best_values = points.copy()
+    best_defect = initial_defect
     best_size = initial_size
     for free in (core, ring):
         if free.size == 0:
             continue
         values = best_values.copy()
-        while True:
-            current_size = residual_size(values)
-            if current_size <= tolerance:
-                moved = {slot: position for slot, position in edit.moved}
-                for slot in free.tolist():
-                    if slot < mesh.vertex_count:
-                        moved[slot] = values[slot]
-                restored = _with_positions(edit, values[mesh.vertex_count :], moved)
-                return restored, relative_residual(current_size), True
+        current_defect = best_defect
+        current_size = best_size
+        for _ in range(_MAX_VOLUME_RESTORE_ITERATIONS):
             jacobian = _volume_jacobian(
                 values, patch.new_faces, patch.new_labels, reference, regions, free
             )
+            if not np.all(np.isfinite(jacobian)):
+                break
             step, _, rank, _ = np.linalg.lstsq(
-                jacobian, -defect(values)[regions], rcond=None
+                jacobian, -current_defect[regions], rcond=None
             )
             if rank < regions.size or not np.all(np.isfinite(step)):
                 break
@@ -605,21 +603,35 @@ def _restore_volumes(
                 break
             fraction = 1.0
             improved = False
-            while True:
+            trial = values.copy()
+            for _ in range(_MAX_VOLUME_LINE_SEARCH_STEPS):
                 moved_values = values[free] + fraction * delta
                 if np.array_equal(moved_values, values[free]):
                     break
                 if np.all(np.isfinite(moved_values)):
-                    trial = values.copy()
                     trial[free] = moved_values
-                    trial_size = residual_size(trial)
-                    if trial_size < current_size:
-                        values = trial
-                        improved = True
-                        if trial_size < best_size:
-                            best_values = trial.copy()
-                            best_size = trial_size
-                        break
+                    trial_defect = defect(trial)
+                    if np.all(np.isfinite(trial_defect)):
+                        trial_size = float(np.max(np.abs(trial_defect)))
+                        if trial_size < current_size:
+                            values = trial
+                            current_defect = trial_defect
+                            current_size = trial_size
+                            improved = True
+                            if trial_size <= tolerance:
+                                moved = {slot: position for slot, position in edit.moved}
+                                for slot in free.tolist():
+                                    if slot < mesh.vertex_count:
+                                        moved[slot] = values[slot]
+                                restored = _with_positions(
+                                    edit, values[mesh.vertex_count :], moved
+                                )
+                                return restored, relative_residual(trial_size), True
+                            if trial_size < best_size:
+                                best_values = trial.copy()
+                                best_defect = trial_defect
+                                best_size = trial_size
+                            break
                 fraction *= 0.5
                 if fraction == 0.0:
                     break

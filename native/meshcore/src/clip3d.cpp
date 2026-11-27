@@ -663,7 +663,7 @@ class PolytopeClipper {
   }
 
   // Emit the rounded fan and integrate those same carriers with exact dyadic
-  // determinants. Thin fans can have strongly cancelling determinant terms.
+  // determinants. Thin fans can have strongly canceling determinant terms.
   int32_t cone_simplices(clip::SimplexOutput& out, double& volume, double* first_moment) const {
     int64_t needed = 0;
     for (const Face& face : faces) {

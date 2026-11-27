@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from math import factorial
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -18,6 +19,7 @@ from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 
 
+@final
 class AffineSimplexEvidence(StrictModule):
     """Condition, measure, and degeneracy evidence for affine simplices."""
 
@@ -31,6 +33,7 @@ class AffineSimplexEvidence(StrictModule):
     successful: Array
 
 
+@final
 class AffineSimplexMap(StrictModule, NonTrainableState):
     """Prepared full-dimensional or embedded affine simplex maps."""
 

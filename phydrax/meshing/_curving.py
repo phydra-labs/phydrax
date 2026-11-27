@@ -1182,6 +1182,7 @@ def _control_lattice(kind: str, degree: int, embedded: bool, /) -> np.ndarray:
     return grid
 
 
+@final
 class _BlockDistortion(StrictModule):
     """Sampled Jacobians of one block relative to its straight-sided element."""
 
@@ -1222,6 +1223,7 @@ class _BlockDistortion(StrictModule):
         return frobenius / (dimension * regularized ** (2.0 / dimension)) - 1.0
 
 
+@final
 class _CurvingEnergy(StrictModule):
     """Distortion, tangent-space residual, and displacement of one relaxation."""
 

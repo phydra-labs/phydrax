@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "bvh_query.hpp"
+#include "cad_bspline_eval.hpp"
 #include "cad_geometry.hpp"
 #include "expansion.hpp"
 #include "floating_point_mode.hpp"
@@ -59,6 +60,8 @@ inline int edge_side_sos_2d(const double u[2], const double v[2], const double q
   if (v[0] < u[0]) return -1;
   return 0;
 }
+
+}  // namespace
 
 // Exact watertight +X SoS ray-triangle winding contribution.
 // Returns +1 if ray exits (N_x > 0), -1 if ray enters (N_x < 0), 0 if miss.
@@ -113,6 +116,8 @@ int32_t ray_plus_x_triangle_winding(const double q[3], const double a[3], const 
   if (nz_sign < 0) return (tri_yz > 0) ? 1 : -1;
   return 0;
 }
+
+namespace {
 
 inline bool same_point_2d(const std::array<double, 2>& a,
                           const std::array<double, 2>& b) noexcept {
@@ -1403,24 +1408,6 @@ bool BrepSession::face_supporting_plane_frame(int32_t face_id, PlaneFrame& out) 
 
 namespace {
 
-bool bind_session_cad_geometry(const BrepSession& session, ExportedCadModel& model_storage,
-                               cad::CadGeometry& out_geom) {
-  const OwnedCadNodes& bank = session.cad_nodes();
-  if (bank.node_count() <= 0) return false;
-  // Bind the node graph directly without exporting face_surface_node/edge_curve_node
-  // sentinel (-1) entries so mixed planar+curved sessions bind cleanly.
-  model_storage = ExportedCadModel{};
-  model_storage.node_kinds = bank.node_kinds;
-  model_storage.node_integer_offsets = bank.node_integer_offsets;
-  model_storage.node_integers = bank.node_integers;
-  model_storage.node_real_offsets = bank.node_real_offsets;
-  model_storage.node_reals = bank.node_reals;
-  model_storage.loop_use_offsets.assign(1, 0);
-  model_storage.region_surface_offsets.assign(1, 0);
-  const phx_mc_cad_model view = model_storage.view();
-  return out_geom.bind(view) == PHX_MC_OK;
-}
-
 bool extract_face_uv_trim_polygon(const BrepSession& session, int32_t face_id,
                                   std::vector<std::array<double, 2>>& uv_pts,
                                   std::vector<int32_t>& outer_local,
@@ -1501,32 +1488,6 @@ bool extract_face_uv_trim_polygon(const BrepSession& session, int32_t face_id,
   return outer_local.size() >= 3;
 }
 
-bool eval_surface_jet_periodic(const cad::CadGeometry& geom, int32_t surface_node,
-                               const double periods[2], const double uv_domain[4],
-                               const double uv_in[2], int order, double* jet,
-                               cad::EvaluationWorkspace& ws) {
-  if (geom.jets(surface_node, uv_in, order, jet, ws)) return true;
-  double folded[2] = {uv_in[0], uv_in[1]};
-  bool changed = false;
-  for (int a = 0; a < 2; ++a) {
-    if (periods[a] > 0.0) {
-      const double lo = uv_domain[a * 2];
-      const double hi = uv_domain[a * 2 + 1];
-      if (std::isfinite(lo) && std::isfinite(hi) && hi > lo) {
-        double v = folded[a];
-        while (v < lo) v += periods[a];
-        while (v > hi) v -= periods[a];
-        if (v != folded[a]) {
-          folded[a] = v;
-          changed = true;
-        }
-      }
-    }
-  }
-  if (!changed) return false;
-  return geom.jets(surface_node, folded, order, jet, ws);
-}
-
 bool planar_uv_matches_frame(const BrepSession& session, int32_t face_id, const PlaneFrame& frame) {
   const std::size_t fu = static_cast<std::size_t>(face_id);
   const int64_t l_begin = session.face_loop_offset()[fu];
@@ -1576,9 +1537,8 @@ void BrepSession::rebuild_face_triangulations() {
   face_sample_points_.assign(static_cast<std::size_t>(fcount) * 3, 0.0);
   face_has_sample_.assign(static_cast<std::size_t>(fcount), 0u);
 
-  ExportedCadModel cad_storage;
   cad::CadGeometry cad_geom;
-  const bool has_cad = bind_session_cad_geometry(*this, cad_storage, cad_geom);
+  const bool has_cad = cad::bind_cad_geometry(cad_nodes_, cad_geom);
   cad::EvaluationWorkspace cad_ws;
 
   std::vector<std::array<double, 2>> uv_pts;
@@ -1679,9 +1639,9 @@ void BrepSession::rebuild_face_triangulations() {
                 p2 = unproject_from_plane(frame, u2[0], u2[1]);
               } else {
                 double j0[3], j1[3], j2[3];
-                if (!eval_surface_jet_periodic(cad_geom, snode, per, dom, u0.data(), 0, j0, cad_ws) ||
-                    !eval_surface_jet_periodic(cad_geom, snode, per, dom, u1.data(), 0, j1, cad_ws) ||
-                    !eval_surface_jet_periodic(cad_geom, snode, per, dom, u2.data(), 0, j2, cad_ws)) {
+                if (!cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, u0.data(), 0, j0, cad_ws) ||
+                    !cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, u1.data(), 0, j1, cad_ws) ||
+                    !cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, u2.data(), 0, j2, cad_ws)) {
                   all_ok = false;
                   break;
                 }
@@ -1702,7 +1662,7 @@ void BrepSession::rebuild_face_triangulations() {
             if (all_ok) {
               if (lift_via_cad) {
                 double jmid[3];
-                if (eval_surface_jet_periodic(cad_geom, snode, per, dom, best_uv_mid.data(), 0,
+                if (cad::eval_surface_jet_periodic(cad_geom, snode, per, dom, best_uv_mid.data(), 0,
                                               jmid, cad_ws)) {
                   face_sample_points_[fu * 3 + 0] = clean_zero(jmid[0]);
                   face_sample_points_[fu * 3 + 1] = clean_zero(jmid[1]);
@@ -2347,7 +2307,7 @@ bool curved_face_trimmed_signed_volume(const BrepSession& session, int32_t face_
         const double r = xi;
         const double s = one_m_xi * eta;
         const double uv[2] = {q0[0] + r * du1 + s * du2, q0[1] + r * dv1 + s * dv2};
-        if (!eval_surface_jet_periodic(geom, snode, per, dom, uv, 1, jet, ws)) return false;
+        if (!cad::eval_surface_jet_periodic(geom, snode, per, dom, uv, 1, jet, ws)) return false;
         const double px = jet[0] - ref[0];
         const double py = jet[1] - ref[1];
         const double pz = jet[2] - ref[2];
@@ -2364,35 +2324,29 @@ bool curved_face_trimmed_signed_volume(const BrepSession& session, int32_t face_
   return true;
 }
 
-ReconstructedShells reconstruct_shells_from_oriented_faces(
-    const BrepSession& session, const uint8_t* double_sided_faces, int32_t /*parallelism*/) {
-  GradualNearestScope fp_scope;
-  ReconstructedShells out;
+namespace {
+
+struct ShellHalfFace {
+  int32_t face_id = -1;
+  int8_t orientation = 1;
+};
+
+struct RawShell {
+  std::vector<int32_t> faces;
+  std::vector<int8_t> orientations;
+  bool is_closed = false;
+  int8_t vol_sign = 0;
+  double volume = 0.0;
+  double bbox_min[3] = {0.0, 0.0, 0.0};
+  double bbox_max[3] = {0.0, 0.0, 0.0};
+  double sample_point[3] = {0.0, 0.0, 0.0};
+  bool has_sample = false;
+};
+
+std::vector<std::array<double, 3>> compute_shell_face_normals(const BrepSession& session) {
   const int32_t fcount = session.face_count();
-  if (fcount == 0) return out;
-
-  ExportedCadModel cad_storage;
-  cad::CadGeometry cad_geom;
-  const bool has_cad = bind_session_cad_geometry(session, cad_storage, cad_geom);
-  cad::EvaluationWorkspace cad_ws;
-
-  // Build half-face bank: each face emits (+1), plus (-1) if marked double-sided.
-  struct HalfFace {
-    int32_t face_id = -1;
-    int8_t orientation = 1;
-  };
-  std::vector<HalfFace> half_faces;
-  half_faces.reserve(static_cast<std::size_t>(fcount) * 2);
-  for (int32_t f = 0; f < fcount; ++f) {
-    half_faces.push_back({f, 1});
-    if (double_sided_faces != nullptr && double_sided_faces[f] != 0) {
-      half_faces.push_back({f, -1});
-    }
-  }
-  const int32_t hf_count = static_cast<int32_t>(half_faces.size());
-
-  // Compute outward normal per face (planar exact, fallback triangle normal).
-  std::vector<std::array<double, 3>> face_normals(static_cast<std::size_t>(fcount), {0.0, 0.0, 1.0});
+  std::vector<std::array<double, 3>> face_normals(static_cast<std::size_t>(fcount),
+                                                  {0.0, 0.0, 1.0});
   for (int32_t f = 0; f < fcount; ++f) {
     double n[3];
     if (session.face_outward_normal(f, n)) {
@@ -2418,16 +2372,27 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
       }
     }
   }
+  return face_normals;
+}
 
-  // Collect every coedge use across all half-faces keyed by canonical undirected vertex pair
-  // (or dedicated closed-edge key for non-degenerate closed curves where v0 == v1).
+void pair_radial_half_faces(const BrepSession& session,
+                            const std::vector<ShellHalfFace>& half_faces,
+                            const std::vector<std::array<double, 3>>& face_normals,
+                            const cad::CadGeometry* cad_geom,
+                            std::vector<std::vector<int32_t>>& adj,
+                            std::vector<int32_t>& hf_use_counts,
+                            std::vector<int32_t>& hf_paired_counts) {
+  const int32_t hf_count = static_cast<int32_t>(half_faces.size());
+  const bool has_cad = (cad_geom != nullptr);
+  cad::EvaluationWorkspace cad_ws;
+
   struct EdgeUse {
     uint64_t edge_key = 0;
     int32_t u = -1;
     int32_t v = -1;
     int32_t hf_id = -1;
     int32_t use_id = -1;
-    int8_t sense = 1;  // +1 along canonical edge orientation, -1 opposite
+    int8_t sense = 1;
     bool is_closed_curve = false;
     bool has_inward = false;
     std::array<double, 3> edge_dir = {0.0, 0.0, 0.0};
@@ -2436,7 +2401,7 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
 
   std::vector<EdgeUse> uses;
   uses.reserve(static_cast<std::size_t>(session.coedge_count()) * 2);
-  std::vector<int32_t> hf_use_counts(static_cast<std::size_t>(hf_count), 0);
+  hf_use_counts.assign(static_cast<std::size_t>(hf_count), 0);
 
   for (int32_t hf = 0; hf < hf_count; ++hf) {
     const int32_t f = half_faces[static_cast<std::size_t>(hf)].face_id;
@@ -2462,8 +2427,6 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
         const int8_t cs = session.coedge_sense()[c_idx];
 
         if (ev0 == ev1) {
-          // Non-degenerate closed curve (e.g. circle/ellipse rim): pair by topological edge ID
-          // and effective traversal sense instead of skipping.
           const uint64_t closed_key =
               (uint64_t{1} << 63) | static_cast<uint64_t>(static_cast<uint32_t>(e));
           const int8_t eff_sense =
@@ -2473,10 +2436,10 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
           bool has_inward = false;
           const int32_t cnode = session.edge_curve_node()[eu];
           if (has_cad && cnode >= 0 && cnode < session.cad_nodes().node_count() &&
-              cad_geom.node(cnode).inputs == 1 && cad_geom.node(cnode).outputs == 3) {
+              cad_geom->node(cnode).inputs == 1 && cad_geom->node(cnode).outputs == 3) {
             const double t_mid = 0.5 * (session.edge_t0()[eu] + session.edge_t1()[eu]);
             double cjet[6];
-            if (cad_geom.jets(cnode, &t_mid, 1, cjet, cad_ws)) {
+            if (cad_geom->jets(cnode, &t_mid, 1, cjet, cad_ws)) {
               const double t_len = geometry::length(cjet + 3);
               if (t_len > 0.0 && std::isfinite(t_len)) {
                 edge_dir[0] = cjet[3] / t_len;
@@ -2510,7 +2473,6 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
 
         const int32_t start_v = (cs > 0) ? ev0 : ev1;
         const int32_t end_v = (cs > 0) ? ev1 : ev0;
-        // Effective directed traversal after applying half-face orientation.
         const int32_t dir_v0 = (h_orient > 0) ? start_v : end_v;
         const int32_t dir_v1 = (h_orient > 0) ? end_v : start_v;
 
@@ -2535,8 +2497,6 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
               edge_dir[1] * static_cast<double>(eff_sense),
               edge_dir[2] * static_cast<double>(eff_sense),
           };
-          // Face interior lies to the left of directed edge tangent when viewed from eff_n:
-          // inward = eff_n x dir_t.
           geometry::cross(eff_n, dir_t, inward);
           const double b_len = geometry::length(inward);
           if (b_len > 1e-12 && std::isfinite(b_len)) {
@@ -2558,16 +2518,14 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
     }
   }
 
-  // Group edge uses by canonical edge key.
   std::sort(uses.begin(), uses.end(), [](const EdgeUse& a, const EdgeUse& b) {
     if (a.edge_key != b.edge_key) return a.edge_key < b.edge_key;
     if (a.hf_id != b.hf_id) return a.hf_id < b.hf_id;
     return a.use_id < b.use_id;
   });
 
-  // Radial half-face pairing around every shared edge.
-  std::vector<std::vector<int32_t>> adj(static_cast<std::size_t>(hf_count));
-  std::vector<int32_t> hf_paired_counts(static_cast<std::size_t>(hf_count), 0);
+  adj.assign(static_cast<std::size_t>(hf_count), {});
+  hf_paired_counts.assign(static_cast<std::size_t>(hf_count), 0);
 
   std::size_t idx = 0;
   while (idx < uses.size()) {
@@ -2583,8 +2541,6 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
       ++hf_paired_counts[static_cast<std::size_t>(a_hf)];
       ++hf_paired_counts[static_cast<std::size_t>(b_hf)];
     } else if (m >= 2) {
-      // Partition valid-tangent uses before degenerate zero-tangent uses so the radial
-      // comparator always defines a strict weak ordering (no UB in std::sort).
       std::size_t ref_idx = end;
       for (std::size_t k = idx; k < end; ++k) {
         if (uses[k].has_inward) {
@@ -2606,15 +2562,13 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
         const auto edge_dir = uses[ref_idx].edge_dir;
         const auto b0 = uses[ref_idx].inward_tangent;
 
-        // Exact radial order CCW around canonical edge_dir using shifted orient3d_filtered
-        // (immune to |pu| >= 1e16 cancellation and guaranteed strict weak ordering).
         auto radial_half = [&](const EdgeUse& eu) -> int {
           const int o = orient3d_filtered(origin, edge_dir.data(), b0.data(),
                                           eu.inward_tangent.data());
-          if (o > 0) return 0;  // (0, pi)
-          if (o < 0) return 1;  // (pi, 2pi)
+          if (o > 0) return 0;
+          if (o < 0) return 1;
           const double d = geometry::dot(b0.data(), eu.inward_tangent.data());
-          return (d >= 0.0) ? 0 : 1;  // 0 deg -> 0, 180 deg -> 1
+          return (d >= 0.0) ? 0 : 1;
         };
 
         std::sort(uses.begin() + static_cast<std::ptrdiff_t>(idx),
@@ -2633,7 +2587,6 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
                                                     a.inward_tangent.data(),
                                                     b.inward_tangent.data());
                     if (o != 0) return o > 0;
-                    // Equal tangent angle: sense +1 (CW side) precedes sense -1 (CCW side).
                     if (a.sense != b.sense) return a.sense > b.sense;
                     if (a.hf_id != b.hf_id) return a.hf_id < b.hf_id;
                     return a.use_id < b.use_id;
@@ -2641,8 +2594,6 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
 
         std::size_t valid_count = 0;
         while (valid_count < m && uses[idx + valid_count].has_inward) ++valid_count;
-        // Pair each sense = -1 half-face (material CCW) with immediately next sense = +1
-        // half-face (material CW) in cyclic radial order among valid-tangent uses.
         if (valid_count >= 2) {
           for (std::size_t k = 0; k < valid_count; ++k) {
             const EdgeUse& cur = uses[idx + k];
@@ -2659,20 +2610,297 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
     }
     idx = end;
   }
+}
 
-  // Extract connected shells via BFS over paired half-faces.
-  struct RawShell {
-    std::vector<int32_t> faces;
-    std::vector<int8_t> orientations;
-    bool is_closed = false;
-    int8_t vol_sign = 0;
-    double volume = 0.0;
-    double bbox_min[3] = {0.0, 0.0, 0.0};
-    double bbox_max[3] = {0.0, 0.0, 0.0};
-    double sample_point[3] = {0.0, 0.0, 0.0};
-    bool has_sample = false;
+void compute_raw_shell_signed_volume(const BrepSession& session, const cad::CadGeometry* cad_geom,
+                                     uint32_t workers, RawShell& sh) {
+  if (!sh.is_closed) return;
+  const bool has_cad = (cad_geom != nullptr);
+  double ref[3] = {sh.bbox_min[0], sh.bbox_min[1], sh.bbox_min[2]};
+  if (!std::isfinite(ref[0]) || !std::isfinite(ref[1]) || !std::isfinite(ref[2])) {
+    ref[0] = ref[1] = ref[2] = 0.0;
+  }
+
+  bool has_curved_cad_face = false;
+  for (int32_t f : sh.faces) {
+    const std::size_t fu = static_cast<std::size_t>(f);
+    if (session.face_is_planar()[fu] == 0 && has_cad && session.face_surface_node()[fu] >= 0 &&
+        session.face_surface_node()[fu] < session.cad_nodes().node_count()) {
+      has_curved_cad_face = true;
+      break;
+    }
+  }
+
+  if (has_curved_cad_face) {
+    const std::size_t nf = sh.faces.size();
+    std::vector<double> face_vols(nf, 0.0);
+    std::vector<uint8_t> face_ok(nf, 0u);
+
+    auto eval_face_vol = [&](std::size_t i) {
+      const int32_t f = sh.faces[i];
+      const std::size_t fu = static_cast<std::size_t>(f);
+      const int8_t h_orient = sh.orientations[i];
+      if (session.face_is_planar()[fu] == 0 && session.face_surface_node()[fu] >= 0 &&
+          session.face_surface_node()[fu] < session.cad_nodes().node_count()) {
+        double fvol = 0.0;
+        if (curved_face_trimmed_signed_volume(session, f, h_orient, ref, *cad_geom, fvol)) {
+          face_vols[i] = fvol;
+          face_ok[i] = 1u;
+        }
+      } else {
+        const int64_t t_begin = session.face_tri_coord_offsets()[fu];
+        const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
+        double fvol6 = 0.0;
+        for (int64_t t = t_begin; t < t_end; ++t) {
+          const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
+          const double* p0 = &tri[0];
+          const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
+          const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
+          double a[3], b[3], c[3], cr[3];
+          geometry::difference(p0, ref, a);
+          geometry::difference(p1, ref, b);
+          geometry::difference(p2, ref, c);
+          geometry::cross(b, c, cr);
+          fvol6 += geometry::dot(a, cr);
+        }
+        face_vols[i] = fvol6 / 6.0;
+        face_ok[i] = 1u;
+      }
+    };
+
+    bool parallel_ok = true;
+    if (workers > 1u && nf >= 4) {
+      const std::size_t chunk_sz = std::max<std::size_t>(1, nf / (workers * 4u + 1u));
+      const int32_t pst = parallel_for(
+          nf, ParallelRequest{chunk_sz, workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            const GradualNearestScope wscope;
+            if (!wscope.established()) return PHX_MC_INTERNAL_ERROR;
+            for (std::size_t i = begin; i < end; ++i) eval_face_vol(i);
+            return PHX_MC_OK;
+          });
+      if (pst != PHX_MC_OK) parallel_ok = false;
+    } else {
+      for (std::size_t i = 0; i < nf; ++i) eval_face_vol(i);
+    }
+
+    // Deterministic ascending accumulation preserves bit-identity across parallelism levels.
+    double total_vol = 0.0;
+    double abs_vol_sum = 0.0;
+    bool all_resolved = parallel_ok;
+    for (std::size_t i = 0; i < nf && all_resolved; ++i) {
+      if (face_ok[i] == 0) {
+        all_resolved = false;
+        break;
+      }
+      total_vol += face_vols[i];
+      abs_vol_sum += std::fabs(face_vols[i]);
+    }
+    if (all_resolved && std::isfinite(total_vol)) {
+      sh.volume = clean_zero(total_vol);
+      const double tol = 1e-12 * std::max(abs_vol_sum, 0.0);
+      if (sh.volume > tol) {
+        sh.vol_sign = 1;
+      } else if (sh.volume < -tol) {
+        sh.vol_sign = -1;
+      } else {
+        sh.vol_sign = 0;
+      }
+    } else {
+      sh.volume = 0.0;
+      sh.vol_sign = 0;
+    }
+    return;
+  }
+
+  double vol6 = 0.0;
+  double abs_det_sum = 0.0;
+  int64_t tri_count = 0;
+  bool all_in_domain = coordinate_in_domain(ref[0]) && coordinate_in_domain(ref[1]) &&
+                       coordinate_in_domain(ref[2]);
+
+  for (std::size_t i = 0; i < sh.faces.size(); ++i) {
+    const int32_t f = sh.faces[i];
+    const std::size_t fu = static_cast<std::size_t>(f);
+    const int8_t h_orient = sh.orientations[i];
+    const int64_t t_begin = session.face_tri_coord_offsets()[fu];
+    const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
+    for (int64_t t = t_begin; t < t_end; ++t) {
+      const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
+      const double* p0 = &tri[0];
+      const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
+      const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
+      if (all_in_domain &&
+          (!geometry::point_in_domain(p0) || !geometry::point_in_domain(p1) ||
+           !geometry::point_in_domain(p2))) {
+        all_in_domain = false;
+      }
+      double a[3], b[3], c[3], cr[3];
+      geometry::difference(p0, ref, a);
+      geometry::difference(p1, ref, b);
+      geometry::difference(p2, ref, c);
+      geometry::cross(b, c, cr);
+      vol6 += geometry::dot(a, cr);
+      abs_det_sum +=
+          std::fabs(a[0]) * (std::fabs(b[1] * c[2]) + std::fabs(b[2] * c[1])) +
+          std::fabs(a[1]) * (std::fabs(b[2] * c[0]) + std::fabs(b[0] * c[2])) +
+          std::fabs(a[2]) * (std::fabs(b[0] * c[1]) + std::fabs(b[1] * c[0]));
+      ++tri_count;
+    }
+  }
+  sh.volume = clean_zero(vol6 / 6.0);
+  constexpr double kEps = std::numeric_limits<double>::epsilon();
+  const double err_bound =
+      32.0 * kEps * abs_det_sum * (1.0 + 4.0 * static_cast<double>(tri_count) * kEps);
+
+  if (tri_count == 0) {
+    sh.vol_sign = 0;
+  } else if (vol6 > err_bound) {
+    sh.vol_sign = 1;
+  } else if (vol6 < -err_bound) {
+    sh.vol_sign = -1;
+  } else if (all_in_domain) {
+    Expansion exact_vol6;
+    for (std::size_t i = 0; i < sh.faces.size(); ++i) {
+      const int32_t f = sh.faces[i];
+      const std::size_t fu = static_cast<std::size_t>(f);
+      const int8_t h_orient = sh.orientations[i];
+      const int64_t t_begin = session.face_tri_coord_offsets()[fu];
+      const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
+      for (int64_t t = t_begin; t < t_end; ++t) {
+        const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
+        const double* p0 = &tri[0];
+        const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
+        const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
+        const Expansion ax = Expansion::difference(p0[0], ref[0]);
+        const Expansion ay = Expansion::difference(p0[1], ref[1]);
+        const Expansion az = Expansion::difference(p0[2], ref[2]);
+        const Expansion bx = Expansion::difference(p1[0], ref[0]);
+        const Expansion by = Expansion::difference(p1[1], ref[1]);
+        const Expansion bz = Expansion::difference(p1[2], ref[2]);
+        const Expansion cx = Expansion::difference(p2[0], ref[0]);
+        const Expansion cy = Expansion::difference(p2[1], ref[1]);
+        const Expansion cz = Expansion::difference(p2[2], ref[2]);
+        const Expansion det =
+            ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        exact_vol6 = exact_vol6 + det;
+      }
+    }
+    sh.vol_sign = static_cast<int8_t>(exact_vol6.sign());
+    sh.volume = clean_zero(exact_vol6.estimate() / 6.0);
+  } else {
+    sh.vol_sign = 0;
+  }
+}
+
+void nest_cavities_into_solids(const BrepSession& session, const std::vector<RawShell>& raw_shells,
+                               const std::vector<int32_t>& pos_shells,
+                               const std::vector<int32_t>& neg_shells, uint32_t workers,
+                               std::vector<std::vector<int32_t>>& solid_shell_lists) {
+  if (neg_shells.empty() || pos_shells.empty()) return;
+  const int32_t fcount = session.face_count();
+  std::vector<std::vector<std::pair<int32_t, int8_t>>> face_pos_shells(
+      static_cast<std::size_t>(fcount));
+  for (std::size_t pi = 0; pi < pos_shells.size(); ++pi) {
+    const RawShell& sh = raw_shells[static_cast<std::size_t>(pos_shells[pi])];
+    for (std::size_t fi = 0; fi < sh.faces.size(); ++fi) {
+      face_pos_shells[static_cast<std::size_t>(sh.faces[fi])].emplace_back(
+          static_cast<int32_t>(pi), sh.orientations[fi]);
+    }
+  }
+
+  std::vector<int32_t> best_solid_for_neg(neg_shells.size(), -1);
+  auto classify_range = [&](std::size_t begin, std::size_t end) {
+    std::vector<int32_t> hit_faces;
+    std::vector<int32_t> windings(pos_shells.size(), 0);
+    for (std::size_t ci = begin; ci < end; ++ci) {
+      const int32_t cs = neg_shells[ci];
+      const RawShell& cav = raw_shells[static_cast<std::size_t>(cs)];
+      if (!cav.has_sample) continue;
+      session.face_bvh().query_ray_plus_x(cav.sample_point, 0.0, hit_faces);
+      std::fill(windings.begin(), windings.end(), 0);
+      for (int32_t f : hit_faces) {
+        const auto& owners = face_pos_shells[static_cast<std::size_t>(f)];
+        if (owners.empty()) continue;
+        const std::size_t fu = static_cast<std::size_t>(f);
+        const int64_t t_begin = session.face_tri_coord_offsets()[fu];
+        const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
+        int32_t fw = 0;
+        for (int64_t t = t_begin; t < t_end; ++t) {
+          const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
+          fw += ray_plus_x_triangle_winding(cav.sample_point, &tri[0], &tri[3], &tri[6]);
+        }
+        if (fw == 0) continue;
+        for (const auto& [pi, orient] : owners) {
+          windings[static_cast<std::size_t>(pi)] += fw * static_cast<int32_t>(orient);
+        }
+      }
+      int32_t best_solid = -1;
+      double best_vol = std::numeric_limits<double>::infinity();
+      for (std::size_t pi = 0; pi < pos_shells.size(); ++pi) {
+        if (windings[pi] <= 0) continue;
+        const RawShell& outer = raw_shells[static_cast<std::size_t>(pos_shells[pi])];
+        if (outer.volume > -cav.volume && outer.volume < best_vol) {
+          best_vol = outer.volume;
+          best_solid = static_cast<int32_t>(pi);
+        }
+      }
+      best_solid_for_neg[ci] = best_solid;
+    }
   };
 
+  if (workers > 1u && neg_shells.size() >= 2) {
+    const std::size_t chunk_sz = std::max<std::size_t>(1, neg_shells.size() / (workers * 4u + 1u));
+    (void)parallel_for(neg_shells.size(), ParallelRequest{chunk_sz, workers},
+                       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                         const GradualNearestScope wscope;
+                         if (!wscope.established()) return PHX_MC_INTERNAL_ERROR;
+                         classify_range(begin, end);
+                         return PHX_MC_OK;
+                       });
+  } else {
+    classify_range(0, neg_shells.size());
+  }
+
+  for (std::size_t ci = 0; ci < neg_shells.size(); ++ci) {
+    if (best_solid_for_neg[ci] >= 0) {
+      solid_shell_lists[static_cast<std::size_t>(best_solid_for_neg[ci])].push_back(neg_shells[ci]);
+    }
+  }
+}
+
+}  // namespace
+
+ReconstructedShells reconstruct_shells_from_oriented_faces(
+    const BrepSession& session, const uint8_t* double_sided_faces, int32_t parallelism) {
+  const GradualNearestScope fp_scope;
+  ReconstructedShells out;
+  if (!fp_scope.established()) return out;
+  const int32_t fcount = session.face_count();
+  if (fcount == 0) return out;
+  const uint32_t workers = static_cast<uint32_t>(std::max<int32_t>(1, parallelism));
+
+  cad::CadGeometry cad_geom;
+  const bool has_cad = cad::bind_cad_geometry(session.cad_nodes(), cad_geom);
+
+  std::vector<ShellHalfFace> half_faces;
+  half_faces.reserve(static_cast<std::size_t>(fcount) * 2);
+  for (int32_t f = 0; f < fcount; ++f) {
+    half_faces.push_back({f, 1});
+    if (double_sided_faces != nullptr && double_sided_faces[f] != 0) {
+      half_faces.push_back({f, -1});
+    }
+  }
+  const int32_t hf_count = static_cast<int32_t>(half_faces.size());
+
+  const std::vector<std::array<double, 3>> face_normals = compute_shell_face_normals(session);
+  std::vector<std::vector<int32_t>> adj;
+  std::vector<int32_t> hf_use_counts;
+  std::vector<int32_t> hf_paired_counts;
+  pair_radial_half_faces(session, half_faces, face_normals, has_cad ? &cad_geom : nullptr, adj,
+                         hf_use_counts, hf_paired_counts);
+
+  // Extract connected shells via BFS over paired half-faces.
   std::vector<uint8_t> visited(static_cast<std::size_t>(hf_count), 0);
   std::vector<RawShell> raw_shells;
   std::queue<int32_t> q;
@@ -2694,10 +2922,9 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
       }
     }
 
-    // Sort half-faces in the shell canonically by (face_id, orientation).
     std::sort(comp.begin(), comp.end(), [&](int32_t a, int32_t b) {
-      const HalfFace& ha = half_faces[static_cast<std::size_t>(a)];
-      const HalfFace& hb = half_faces[static_cast<std::size_t>(b)];
+      const ShellHalfFace& ha = half_faces[static_cast<std::size_t>(a)];
+      const ShellHalfFace& hb = half_faces[static_cast<std::size_t>(b)];
       if (ha.face_id != hb.face_id) return ha.face_id < hb.face_id;
       return ha.orientation < hb.orientation;
     });
@@ -2711,7 +2938,7 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
     sh.bbox_max[0] = sh.bbox_max[1] = sh.bbox_max[2] = -kInf;
 
     for (int32_t hf : comp) {
-      const HalfFace& h = half_faces[static_cast<std::size_t>(hf)];
+      const ShellHalfFace& h = half_faces[static_cast<std::size_t>(hf)];
       sh.faces.push_back(h.face_id);
       sh.orientations.push_back(h.orientation);
       if (hf_use_counts[static_cast<std::size_t>(hf)] == 0 ||
@@ -2721,171 +2948,38 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
       }
       const std::size_t fu = static_cast<std::size_t>(h.face_id);
       for (int a = 0; a < 3; ++a) {
-        sh.bbox_min[a] = std::min(sh.bbox_min[a], session.face_bbox_min()[fu * 3 + static_cast<std::size_t>(a)]);
-        sh.bbox_max[a] = std::max(sh.bbox_max[a], session.face_bbox_max()[fu * 3 + static_cast<std::size_t>(a)]);
+        sh.bbox_min[a] =
+            std::min(sh.bbox_min[a], session.face_bbox_min()[fu * 3 + static_cast<std::size_t>(a)]);
+        sh.bbox_max[a] =
+            std::max(sh.bbox_max[a], session.face_bbox_max()[fu * 3 + static_cast<std::size_t>(a)]);
       }
       if (!sh.has_sample) {
         sh.has_sample = session.face_interior_sample(h.face_id, sh.sample_point);
       }
     }
     sh.is_closed = closed;
-
-    if (closed) {
-      // Divergence theorem signed volume with origin shift to avoid cancellation.
-      double ref[3] = {sh.bbox_min[0], sh.bbox_min[1], sh.bbox_min[2]};
-      if (!std::isfinite(ref[0]) || !std::isfinite(ref[1]) || !std::isfinite(ref[2])) {
-        ref[0] = ref[1] = ref[2] = 0.0;
-      }
-
-      bool has_curved_cad_face = false;
-      for (int32_t f : sh.faces) {
-        const std::size_t fu = static_cast<std::size_t>(f);
-        if (session.face_is_planar()[fu] == 0 && has_cad && session.face_surface_node()[fu] >= 0 &&
-            session.face_surface_node()[fu] < session.cad_nodes().node_count()) {
-          has_curved_cad_face = true;
-          break;
-        }
-      }
-
-      if (has_curved_cad_face) {
-        double total_vol = 0.0;
-        double abs_vol_sum = 0.0;
-        bool all_resolved = true;
-        for (std::size_t i = 0; i < sh.faces.size(); ++i) {
-          const int32_t f = sh.faces[i];
-          const std::size_t fu = static_cast<std::size_t>(f);
-          const int8_t h_orient = sh.orientations[i];
-          if (session.face_is_planar()[fu] == 0 && session.face_surface_node()[fu] >= 0 &&
-              session.face_surface_node()[fu] < session.cad_nodes().node_count()) {
-            double fvol = 0.0;
-            if (!curved_face_trimmed_signed_volume(session, f, h_orient, ref, cad_geom, fvol)) {
-              all_resolved = false;
-              break;
-            }
-            total_vol += fvol;
-            abs_vol_sum += std::fabs(fvol);
-          } else {
-            const int64_t t_begin = session.face_tri_coord_offsets()[fu];
-            const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
-            double fvol6 = 0.0;
-            for (int64_t t = t_begin; t < t_end; ++t) {
-              const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
-              const double* p0 = &tri[0];
-              const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
-              const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
-              double a[3], b[3], c[3], cr[3];
-              geometry::difference(p0, ref, a);
-              geometry::difference(p1, ref, b);
-              geometry::difference(p2, ref, c);
-              geometry::cross(b, c, cr);
-              fvol6 += geometry::dot(a, cr);
-            }
-            const double fvol = fvol6 / 6.0;
-            total_vol += fvol;
-            abs_vol_sum += std::fabs(fvol);
-          }
-        }
-        if (all_resolved && std::isfinite(total_vol)) {
-          sh.volume = clean_zero(total_vol);
-          const double tol = 1e-12 * std::max(abs_vol_sum, 0.0);
-          if (sh.volume > tol) {
-            sh.vol_sign = 1;
-          } else if (sh.volume < -tol) {
-            sh.vol_sign = -1;
-          } else {
-            sh.vol_sign = 0;
-          }
-        } else {
-          sh.volume = 0.0;
-          sh.vol_sign = 0;
-        }
-      } else {
-        double vol6 = 0.0;
-        double abs_det_sum = 0.0;
-        int64_t tri_count = 0;
-        bool all_in_domain = coordinate_in_domain(ref[0]) && coordinate_in_domain(ref[1]) &&
-                             coordinate_in_domain(ref[2]);
-
-        for (std::size_t i = 0; i < sh.faces.size(); ++i) {
-          const int32_t f = sh.faces[i];
-          const std::size_t fu = static_cast<std::size_t>(f);
-          const int8_t h_orient = sh.orientations[i];
-          const int64_t t_begin = session.face_tri_coord_offsets()[fu];
-          const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
-          for (int64_t t = t_begin; t < t_end; ++t) {
-            const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
-            const double* p0 = &tri[0];
-            const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
-            const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
-            if (all_in_domain &&
-                (!geometry::point_in_domain(p0) || !geometry::point_in_domain(p1) ||
-                 !geometry::point_in_domain(p2))) {
-              all_in_domain = false;
-            }
-            double a[3], b[3], c[3], cr[3];
-            geometry::difference(p0, ref, a);
-            geometry::difference(p1, ref, b);
-            geometry::difference(p2, ref, c);
-            geometry::cross(b, c, cr);
-            vol6 += geometry::dot(a, cr);
-            abs_det_sum +=
-                std::fabs(a[0]) * (std::fabs(b[1] * c[2]) + std::fabs(b[2] * c[1])) +
-                std::fabs(a[1]) * (std::fabs(b[2] * c[0]) + std::fabs(b[0] * c[2])) +
-                std::fabs(a[2]) * (std::fabs(b[0] * c[1]) + std::fabs(b[1] * c[0]));
-            ++tri_count;
-          }
-        }
-        sh.volume = clean_zero(vol6 / 6.0);
-        constexpr double kEps = std::numeric_limits<double>::epsilon();
-        const double err_bound =
-            32.0 * kEps * abs_det_sum * (1.0 + 4.0 * static_cast<double>(tri_count) * kEps);
-
-        if (tri_count == 0) {
-          sh.vol_sign = 0;
-        } else if (vol6 > err_bound) {
-          sh.vol_sign = 1;
-        } else if (vol6 < -err_bound) {
-          sh.vol_sign = -1;
-        } else if (all_in_domain) {
-          // Exact Shewchuk expansion fallback: certifies positive-volume thin solids
-          // even under extreme aspect ratios or heavy cancellation.
-          Expansion exact_vol6;
-          for (std::size_t i = 0; i < sh.faces.size(); ++i) {
-            const int32_t f = sh.faces[i];
-            const std::size_t fu = static_cast<std::size_t>(f);
-            const int8_t h_orient = sh.orientations[i];
-            const int64_t t_begin = session.face_tri_coord_offsets()[fu];
-            const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
-            for (int64_t t = t_begin; t < t_end; ++t) {
-              const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
-              const double* p0 = &tri[0];
-              const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
-              const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
-              const Expansion ax = Expansion::difference(p0[0], ref[0]);
-              const Expansion ay = Expansion::difference(p0[1], ref[1]);
-              const Expansion az = Expansion::difference(p0[2], ref[2]);
-              const Expansion bx = Expansion::difference(p1[0], ref[0]);
-              const Expansion by = Expansion::difference(p1[1], ref[1]);
-              const Expansion bz = Expansion::difference(p1[2], ref[2]);
-              const Expansion cx = Expansion::difference(p2[0], ref[0]);
-              const Expansion cy = Expansion::difference(p2[1], ref[1]);
-              const Expansion cz = Expansion::difference(p2[2], ref[2]);
-              const Expansion det =
-                  ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
-              exact_vol6 = exact_vol6 + det;
-            }
-          }
-          sh.vol_sign = static_cast<int8_t>(exact_vol6.sign());
-          sh.volume = clean_zero(exact_vol6.estimate() / 6.0);
-        } else {
-          sh.vol_sign = 0;
-        }
-      }
-    }
     raw_shells.push_back(std::move(sh));
   }
 
-  // Canonical sort of shells: closed first, positive before negative, then lexicographic face list.
+  // Compute signed volumes across shells (parallel across shells or across faces of curved shells).
+  const cad::CadGeometry* cad_ptr = has_cad ? &cad_geom : nullptr;
+  if (workers > 1u && raw_shells.size() >= 2) {
+    const std::size_t chunk_sz = std::max<std::size_t>(1, raw_shells.size() / (workers * 2u + 1u));
+    (void)parallel_for(raw_shells.size(), ParallelRequest{chunk_sz, workers},
+                       [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                         const GradualNearestScope wscope;
+                         if (!wscope.established()) return PHX_MC_INTERNAL_ERROR;
+                         for (std::size_t s = begin; s < end; ++s) {
+                           compute_raw_shell_signed_volume(session, cad_ptr, 1u, raw_shells[s]);
+                         }
+                         return PHX_MC_OK;
+                       });
+  } else {
+    for (RawShell& sh : raw_shells) {
+      compute_raw_shell_signed_volume(session, cad_ptr, workers, sh);
+    }
+  }
+
   std::sort(raw_shells.begin(), raw_shells.end(), [](const RawShell& a, const RawShell& b) {
     if (a.is_closed != b.is_closed) return a.is_closed > b.is_closed;
     if (a.vol_sign != b.vol_sign) return a.vol_sign > b.vol_sign;
@@ -2893,7 +2987,6 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
     return a.orientations < b.orientations;
   });
 
-  // Emit shells into output structure.
   const int32_t scount = static_cast<int32_t>(raw_shells.size());
   for (int32_t s = 0; s < scount; ++s) {
     const RawShell& sh = raw_shells[static_cast<std::size_t>(s)];
@@ -2907,8 +3000,7 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
     out.shell_signed_volume.push_back(sh.volume);
   }
 
-  // Solid / cavity nesting via BVH-accelerated exact SoS +X ray parity!
-  // Map every face to the positive shells that contain it.
+  // Solid / cavity nesting via BVH-accelerated exact SoS +X ray parity.
   std::vector<int32_t> pos_shells;
   std::vector<int32_t> neg_shells;
   for (int32_t s = 0; s < scount; ++s) {
@@ -2921,64 +3013,11 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
     }
   }
 
-  // Build solid list: one solid per positive shell; attach cavities to innermost containing outer shell.
   std::vector<std::vector<int32_t>> solid_shell_lists(pos_shells.size());
   for (std::size_t i = 0; i < pos_shells.size(); ++i) {
     solid_shell_lists[i].push_back(pos_shells[i]);
   }
-
-  if (!neg_shells.empty() && !pos_shells.empty()) {
-    // Map face -> list of (pos_solid_idx, orientation) for fast ray-parity query.
-    std::vector<std::vector<std::pair<int32_t, int8_t>>> face_pos_shells(
-        static_cast<std::size_t>(fcount));
-    for (std::size_t pi = 0; pi < pos_shells.size(); ++pi) {
-      const RawShell& sh = raw_shells[static_cast<std::size_t>(pos_shells[pi])];
-      for (std::size_t fi = 0; fi < sh.faces.size(); ++fi) {
-        face_pos_shells[static_cast<std::size_t>(sh.faces[fi])].emplace_back(
-            static_cast<int32_t>(pi), sh.orientations[fi]);
-      }
-    }
-
-    std::vector<int32_t> hit_faces;
-    for (int32_t cs : neg_shells) {
-      const RawShell& cav = raw_shells[static_cast<std::size_t>(cs)];
-      if (!cav.has_sample) continue;
-      session.face_bvh().query_ray_plus_x(cav.sample_point, 0.0, hit_faces);
-      std::vector<int32_t> windings(pos_shells.size(), 0);
-      for (int32_t f : hit_faces) {
-        const auto& owners = face_pos_shells[static_cast<std::size_t>(f)];
-        if (owners.empty()) continue;
-        const std::size_t fu = static_cast<std::size_t>(f);
-        const int64_t t_begin = session.face_tri_coord_offsets()[fu];
-        const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
-        int32_t fw = 0;
-        for (int64_t t = t_begin; t < t_end; ++t) {
-          const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
-          fw += ray_plus_x_triangle_winding(cav.sample_point, &tri[0], &tri[3], &tri[6]);
-        }
-        if (fw == 0) continue;
-        for (const auto& [pi, orient] : owners) {
-          windings[static_cast<std::size_t>(pi)] += fw * static_cast<int32_t>(orient);
-        }
-      }
-
-      // Select innermost enclosing positive shell (smallest positive volume).
-      int32_t best_solid = -1;
-      double best_vol = std::numeric_limits<double>::infinity();
-      for (std::size_t pi = 0; pi < pos_shells.size(); ++pi) {
-        if (windings[pi] <= 0) continue;
-        const RawShell& outer = raw_shells[static_cast<std::size_t>(pos_shells[pi])];
-        // Ensure cavity bbox is within outer bbox (small tolerance) and volume is strictly larger.
-        if (outer.volume > -cav.volume && outer.volume < best_vol) {
-          best_vol = outer.volume;
-          best_solid = static_cast<int32_t>(pi);
-        }
-      }
-      if (best_solid >= 0) {
-        solid_shell_lists[static_cast<std::size_t>(best_solid)].push_back(cs);
-      }
-    }
-  }
+  nest_cavities_into_solids(session, raw_shells, pos_shells, neg_shells, workers, solid_shell_lists);
 
   for (auto& slist : solid_shell_lists) {
     if (slist.size() > 1) {
@@ -3144,7 +3183,7 @@ BrepSession make_extruded_prism_session(
       const double* p0 = s.vertex_point(bot[i]);
       const double* p1 = s.vertex_point(bot[j]);
       // Side quad (bot[i], bot[j], top[j], top[i]) has outward normal (p1 - p0) x (0, 0, 1)
-      // = (dy, -dx, 0), pointing outward for CCW outer ring and inward into hole for CW hole ring!
+      // = (dy, -dx, 0), pointing outward for CCW outer ring and inward into hole for CW hole ring.
       const double dx = p1[0] - p0[0];
       const double dy = p1[1] - p0[1];
       const double n_side[3] = {dy, -dx, 0.0};

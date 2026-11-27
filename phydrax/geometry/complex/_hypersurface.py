@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import final
 
 import equinox as eqx
 import jax
@@ -16,6 +17,7 @@ from ..._strict import StrictModule
 from ._projective import ComplexProjectiveAtlas
 
 
+@final
 class ProjectiveHypersurface(StrictModule):
     """One homogeneous polynomial hypersurface in complex projective space."""
 

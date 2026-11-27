@@ -3359,7 +3359,7 @@ void test_perturbed_sliver_split_is_searched_and_peeled_within_its_budget() {
 // edge of the sheet triangle (6, 7, 9), at a point s whose star was one
 // wedge meeting the new subface (6, 7, 9) of the contraction onto 6 from
 // both sides; cones from vertex 7, all positive, ran across that subface
-// (wave 8 lost it and the chain interval (6, 9)). Flips now recover the
+// (previously losing it and the chain interval (6, 9)). Flips now recover the
 // segment without a split, so with the default budget and with fewer bytes
 // than one chunk of states no search runs and the recovery publishes the
 // input points, deterministically.
@@ -3421,7 +3421,7 @@ void test_sheet_segment_through_a_cone_apex_recovers_without_a_split() {
 // merged cavity each time, for hours. Its open sides around the point stayed
 // the same set while the region kept growing far from it, and region
 // exhaustion was the only stop. This reduced patch of such an input
-// (plc3d_recurring_obstruction_fixture.hpp) showed that growth: wave 8.1
+// (plc3d_recurring_obstruction_fixture.hpp) showed that growth: previously it
 // grew six wedges to their regions' ends (3,240 cells), about 30 s here,
 // and later growth stopped at the first repeated obstruction and a pinched
 // pass peeled the point. The flips of edge recovery now recover the

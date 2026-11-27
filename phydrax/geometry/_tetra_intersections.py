@@ -46,7 +46,7 @@ from ._rational import (
     fraction_up,
     rational_cross,
     rational_dot,
-    rational_vector,
+    rational_point3 as _exact_point,
 )
 
 
@@ -369,10 +369,6 @@ _UNIT_ROUNDOFF = float(np.finfo(np.float64).eps) / 2.0
 _UNDERFLOW_SLACK = 2.0**-1070
 # Rationals at or beyond this magnitude round to an infinite binary64.
 _BINARY64_OVERFLOW = Fraction(2**1024 - 2**970)
-
-
-def _exact_point(point: np.ndarray, /) -> _ExactPoint:
-    return rational_vector((float(point[0]), float(point[1]), float(point[2])))
 
 
 def _residuals_exceed(

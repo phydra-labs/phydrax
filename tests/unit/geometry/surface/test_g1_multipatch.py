@@ -453,11 +453,11 @@ def test_extraordinary_corner_cap_n4_nonplanar_asymmetric_g1_and_g2() -> None:
         assert res.evidence.status == "certified"
 
     assert g1_res.curvature_bound is None
+    assert g1_res.seam_evidence.spoke_g2_curvature_mismatch is None
     assert g2_res.curvature_bound is not None
-    assert (
-        g2_res.seam_evidence.spoke_g2_curvature_mismatch
-        < g1_res.seam_evidence.spoke_g2_curvature_mismatch
-    )
+    assert g2_res.seam_evidence.spoke_g2_curvature_mismatch is not None
+    assert math.isfinite(g2_res.seam_evidence.spoke_g2_curvature_mismatch)
+    assert g2_res.seam_evidence.spoke_g2_curvature_mismatch <= g2_res.curvature_bound
     _assert_patches_match_coefficients_and_seams(
         g2_res.patches,
         np.asarray(g2_res.coefficients, dtype=np.float64),

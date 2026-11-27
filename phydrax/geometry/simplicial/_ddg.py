@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
@@ -15,6 +17,7 @@ from ...typing import checked
 from ._mesh import TriangleMesh
 
 
+@final
 class DDGOperators(StrictModule):
     """Matrix-free cotangent and finite-element operators on one triangle mesh."""
 

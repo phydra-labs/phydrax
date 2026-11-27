@@ -8,7 +8,7 @@ from __future__ import annotations
 from fractions import Fraction
 from itertools import count
 from math import gcd, isqrt
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -31,7 +31,14 @@ from ._interval_enclosure import (
     interval_square,
     interval_subtract,
 )
-from ._rational import fraction_down, fraction_up, rational_vector
+from ._rational import (
+    fraction_down,
+    fraction_up,
+    rational_cross as _cross,
+    rational_dot as _dot,
+    rational_sub as _sub,
+    rational_vector,
+)
 from ._volume_material_map import require_polyhedral_carrier_geometry
 from .brep._patches import (
     _validate_surface_source_shadows,
@@ -49,22 +56,6 @@ if TYPE_CHECKING:
 
 type _Vector = tuple[Fraction, Fraction, Fraction]
 type _Triangle = tuple[_Vector, _Vector, _Vector]
-
-
-def _dot(a: _Vector, b: _Vector, /) -> Fraction:
-    return sum((x * y for x, y in zip(a, b, strict=True)), Fraction(0))
-
-
-def _cross(a: _Vector, b: _Vector, /) -> _Vector:
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
-
-
-def _sub(a: _Vector, b: _Vector, /) -> _Vector:
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
 
 def _fraction_interval(lo: Fraction, hi: Fraction, /) -> tuple[np.ndarray, np.ndarray]:
@@ -391,6 +382,7 @@ def _require_degree_one(
                     return
 
 
+@final
 class BRepTorusMaterialMap(StrictModule, NonTrainableState):
     """Source torus normal projection of a proved embedded triangular carrier."""
 

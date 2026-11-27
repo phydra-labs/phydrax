@@ -15,6 +15,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +23,7 @@
 #include <vector>
 #include <span>
 #include <map>
+#include "flat_hash.hpp"
 #include "geometry3.hpp"
 #include "predicates.hpp"
 #include "facet_coverage.hpp"
@@ -1536,32 +1538,32 @@ struct PlcEdgePoint {
 // built at their first query and kept current from then on). `unverified`
 // holds every key not known to be a face of the current complex: each added
 // key, plus the keys the owner marks when an edit removes a cell through
-// them. Iteration is in key order; lookups go through an open-addressing
-// index of the map's nodes (linear probing, backward-shift erase), whose
-// iterators stay valid while their entries live.
+// them. Storage uses open-addressed flat hash tables; every bulk query that
+// exposes multiple keys sorts them explicitly into canonical key order.
 class SourceFaceTable {
  public:
-  using Map = std::map<Triple, PlcSourceFace>;
-
   SourceFaceTable() = default;
   SourceFaceTable(const SourceFaceTable&) = delete;
   SourceFaceTable& operator=(const SourceFaceTable&) = delete;
 
-  Map::const_iterator begin() const { return faces_.begin(); }
-  Map::const_iterator end() const { return faces_.end(); }
-  bool contains(const Triple& key) const { return find(key) != faces_.end(); }
-  Map::const_iterator find(const Triple& key) const {
-    if (index_.empty()) return faces_.end();
-    const std::size_t mask = index_.size() - 1;
-    for (std::size_t at = hash(key) & mask;; at = (at + 1) & mask) {
-      const Entry& entry = index_[at];
-      if (entry.key[0] < 0) return faces_.end();
-      if (entry.key == key) return entry.face;
-    }
+  bool contains(const Triple& key) const { return faces_.contains(key); }
+  const PlcSourceFace* find_ptr(const Triple& key) const {
+    const auto found = faces_.find(key);
+    return found == faces_.end() ? nullptr : &found->second;
   }
   const PlcSourceFace& at(const Triple& key) const {
-    const auto found = find(key);
-    return found != faces_.end() ? found->second : faces_.at(key);
+    const auto found = faces_.find(key);
+    if (found == faces_.end()) throw std::out_of_range("SourceFaceTable::at");
+    return found->second;
+  }
+
+  std::vector<std::pair<Triple, PlcSourceFace>> sorted_entries() const {
+    std::vector<std::pair<Triple, PlcSourceFace>> entries;
+    entries.reserve(faces_.size());
+    for (const auto& [key, face] : faces_) entries.emplace_back(key, face);
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    return entries;
   }
 
   bool emplace(const Triple& key, const PlcSourceFace& face) {
@@ -1573,28 +1575,23 @@ class SourceFaceTable {
   // emplace for the initial faces, before any complex: track_complex marks
   // every face unverified when it starts tracking one.
   bool load(const Triple& key, const PlcSourceFace& face) { return add(key, face); }
-  // Room for `count` faces in the key index.
-  void reserve(std::size_t count) {
-    std::size_t size = 16;
-    while (size < 2 * count) size *= 2;
-    if (size > index_.size()) rehash(size);
-  }
+  // Room for `count` faces in the flat hash table.
+  void reserve(std::size_t count) { faces_.reserve(count); }
   bool erase(const Triple& key) {
-    const auto found = find(key);
+    const auto found = faces_.find(key);
     if (found == faces_.end()) return false;
-    unplace(key);
+    const int32_t source_triangle = found->second.source_triangle;
     if (indexed_) {
       for (int32_t vertex : key) drop(by_vertex_, vertex, key);
-      drop(by_triangle_, found->second.source_triangle, key);
+      drop(by_triangle_, source_triangle, key);
     }
     unverified_.erase(key);
     fresh_.erase(key);
-    faces_.erase(found);
+    faces_.erase(key);
     return true;
   }
   void clear() {
     faces_.clear();
-    index_.clear();
     by_vertex_.clear();
     by_triangle_.clear();
     indexed_ = false;
@@ -1616,11 +1613,20 @@ class SourceFaceTable {
     if (contains(key)) unverified_.insert(key);
   }
   void mark_all_unverified() {
+    unverified_.reserve(faces_.size());
     for (const auto& [key, face] : faces_) {
       (void)face;
       unverified_.insert(key);
     }
   }
+  std::vector<Triple> unverified_keys() const {
+    std::vector<Triple> keys;
+    keys.reserve(unverified_.size());
+    for (const Triple& key : unverified_) keys.push_back(key);
+    std::sort(keys.begin(), keys.end());
+    return keys;
+  }
+  void mark_verified(const Triple& key) { unverified_.erase(key); }
   // Faces added (or put back) since their source triangle was last
   // legalized (legalize_source_children), whose edges it rechecks.
   bool fresh(const Triple& key) const { return fresh_.contains(key); }
@@ -1628,59 +1634,15 @@ class SourceFaceTable {
     if (contains(key)) fresh_.insert(key);
   }
   void settle(const Triple& key) { fresh_.erase(key); }
-  std::set<Triple>& unverified() { return unverified_; }
   std::size_t size() const { return faces_.size(); }
 
  private:
-  struct Entry {
-    Triple key{-1, -1, -1};  // key[0] < 0: empty
-    Map::const_iterator face;
-  };
-  static std::size_t hash(const Triple& key) {
-    std::uint64_t value = static_cast<std::uint32_t>(key[0]);
-    value = value * 0x9E3779B97F4A7C15ULL + static_cast<std::uint32_t>(key[1]);
-    value = value * 0x9E3779B97F4A7C15ULL + static_cast<std::uint32_t>(key[2]);
-    value ^= value >> 29;
-    return static_cast<std::size_t>((value * 0xBF58476D1CE4E5B9ULL) >> 16);
-  }
   bool add(const Triple& key, const PlcSourceFace& face) {
     const auto [inserted, fresh] = faces_.emplace(key, face);
+    (void)inserted;
     if (!fresh) return false;
-    if (2 * faces_.size() > index_.size()) {
-      rehash(std::max<std::size_t>(16, 2 * index_.size()));
-    }
-    place({key, inserted});
     if (indexed_) add_to_indices(key, face.source_triangle);
     return true;
-  }
-  void rehash(std::size_t size) {
-    std::vector<Entry> previous(size);
-    previous.swap(index_);
-    for (const Entry& entry : previous) {
-      if (entry.key[0] >= 0) place(entry);
-    }
-  }
-  void place(const Entry& entry) {
-    const std::size_t mask = index_.size() - 1;
-    std::size_t at = hash(entry.key) & mask;
-    while (index_[at].key[0] >= 0) at = (at + 1) & mask;
-    index_[at] = entry;
-  }
-  // Removes the present `key`, shifting back the later entries of its run
-  // whose home slot does not lie cyclically after the hole.
-  void unplace(const Triple& key) {
-    const std::size_t mask = index_.size() - 1;
-    std::size_t hole = hash(key) & mask;
-    while (index_[hole].key != key) hole = (hole + 1) & mask;
-    for (std::size_t next = (hole + 1) & mask; index_[next].key[0] >= 0;
-         next = (next + 1) & mask) {
-      const std::size_t home = hash(index_[next].key) & mask;
-      if (((next - home) & mask) >= ((next - hole) & mask)) {
-        index_[hole] = index_[next];
-        hole = next;
-      }
-    }
-    index_[hole] = Entry{};
   }
   // Keys by vertex or by source triangle (both nonnegative indices).
   using Index = std::vector<std::vector<Triple>>;
@@ -1711,26 +1673,31 @@ class SourceFaceTable {
     return keys;
   }
 
-  Map faces_;
-  std::vector<Entry> index_;  // a power of two entries, at most half full
+  FlatHashMap<Triple, PlcSourceFace> faces_;
   mutable Index by_vertex_;
   mutable Index by_triangle_;
   mutable bool indexed_ = false;
-  std::set<Triple> unverified_;
-  std::set<Triple> fresh_;
+  FlatHashSet<Triple> unverified_;
+  FlatHashSet<Triple> fresh_;
 };
 
 // Uniform hash grid of items with axis-aligned boxes (points or segments).
 // A box query visits a superset of the items whose boxes meet it, so the
 // exact decisions stay with the caller. Items spanning many cells are kept
-// aside and visited by every query.
+// aside and visited by every query. Per-cell item lists live in a flat arena
+// preserving exact insertion order.
 class BoxGrid {
  public:
   // Cells of edge (volume / count)^(1/3) over the box [lower, upper], or the
   // largest extent over count^(1/3) when the box is flat.
   void reset(const double* lower, const double* upper, std::size_t count) {
     cells_.clear();
+    entries_.clear();
     spanning_.clear();
+    if (count > 0) {
+      cells_.reserve(count);
+      entries_.reserve(count);
+    }
     double volume = 1.0, extent = 0.0;
     for (int axis = 0; axis < 3; ++axis) {
       origin_[axis] = lower[axis];
@@ -1751,7 +1718,15 @@ class BoxGrid {
     }
     for (int64_t i = first[0]; i <= last[0]; ++i) {
       for (int64_t j = first[1]; j <= last[1]; ++j) {
-        for (int64_t k = first[2]; k <= last[2]; ++k) cells_[key(i, j, k)].push_back(item);
+        for (int64_t k = first[2]; k <= last[2]; ++k) {
+          const uint32_t node = static_cast<uint32_t>(entries_.size());
+          entries_.push_back({item, kEmpty});
+          auto [it, inserted] = cells_.try_emplace(key(i, j, k), Bucket{node, node});
+          if (!inserted) {
+            entries_[it->second.tail].next = node;
+            it->second.tail = node;
+          }
+        }
       }
     }
   }
@@ -1773,8 +1748,8 @@ class BoxGrid {
         for (int64_t k = first[2]; k <= last[2]; ++k) {
           const auto found = cells_.find(key(i, j, k));
           if (found == cells_.end()) continue;
-          for (int32_t item : found->second) {
-            if (visit(item)) return true;
+          for (uint32_t node = found->second.head; node != kEmpty; node = entries_[node].next) {
+            if (visit(entries_[node].item)) return true;
           }
         }
       }
@@ -1785,6 +1760,15 @@ class BoxGrid {
  private:
   static constexpr int64_t kReach = int64_t{1} << 20;
   static constexpr int64_t kMaxItemCells = 64;
+  static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
+  struct Bucket {
+    uint32_t head = kEmpty;
+    uint32_t tail = kEmpty;
+  };
+  struct Entry {
+    int32_t item;
+    uint32_t next;
+  };
 
   // Cell coordinate, clamped monotonically so far boxes share boundary cells.
   int64_t cell(double value, int axis) const {
@@ -1810,7 +1794,8 @@ class BoxGrid {
 
   double origin_[3] = {0.0, 0.0, 0.0};
   double inverse_ = 1.0;
-  std::unordered_map<uint64_t, std::vector<int32_t>> cells_;
+  FlatHashMap<uint64_t, Bucket> cells_;
+  std::vector<Entry> entries_;
   std::vector<int32_t> spanning_;
 };
 
@@ -6070,7 +6055,7 @@ class PlcRecoveryBuilder {
     // Constrains each subface on the lower-numbered finite cell through it.
     const auto mark_source_faces = [&]() -> int32_t {
       sync_complex();
-      for (const auto& [key, source] : source_faces_) {
+      for (const auto& [key, source] : source_faces_.sorted_entries()) {
         int32_t cell = -1;
         int slot = -1;
         if (!face_cell(key, cell, slot)) {
@@ -6115,15 +6100,13 @@ class PlcRecoveryBuilder {
       // a refused incremental insertion ends the pass.
       sync_complex();
       std::vector<std::pair<Triple, PlcSourceFace>> missing;
-      std::set<Triple>& unverified = source_faces_.unverified();
-      for (auto key = unverified.begin(); key != unverified.end();) {
+      for (const Triple& key : source_faces_.unverified_keys()) {
         int32_t cell = -1;
         int slot = -1;
-        if (face_cell(*key, cell, slot)) {
-          key = unverified.erase(key);
+        if (face_cell(key, cell, slot)) {
+          source_faces_.mark_verified(key);
         } else {
-          missing.push_back({*key, source_faces_.at(*key)});
-          ++key;
+          missing.push_back({key, source_faces_.at(key)});
         }
       }
       if (missing.empty()) return mark_source_faces();
@@ -6187,7 +6170,7 @@ class PlcRecoveryBuilder {
   // position is not a binary64 point, so published boundary vertices lie
   // exactly on their sources. The recovered subfaces through such a point s
   // are retriangulated without s within their own planar polygons (as the
-  // fans from a neighbour t when s contracts onto t, else by exact ear
+  // fans from a neighbor t when s contracts onto t, else by exact ear
   // clipping), so the two chain intervals at a segment point merge into one,
   // and every wedge of the star of s is refilled by remove_witnessed_vertex.
   // Each suppression removes one boundary vertex and adds at most one volume
@@ -6305,7 +6288,7 @@ class PlcRecoveryBuilder {
   }
 
   // Half-fans of the recovered subfaces through s, split at the chain
-  // neighbours p and q, each retriangulated without s.
+  // neighbors p and q, each retriangulated without s.
   bool suppression_fans(int32_t s, int32_t p, int32_t q, std::vector<SuppressionFan>& fans) const {
     struct Use {
       Triple oriented;
@@ -6338,7 +6321,7 @@ class PlcRecoveryBuilder {
         if (!targets.contains(vertex)) starts.push_back(vertex);
       }
       // A full disk of one facet around s is cut into its two half-fans at
-      // the chain neighbours p and q of a segment point; around a facet
+      // the chain neighbors p and q of a segment point; around a facet
       // point (p < 0) it is one closed loop.
       const bool disk = starts.empty();
       if (disk) starts = p >= 0 ? std::vector<int32_t>{p, q} : std::vector<int32_t>{rotated[0][1]};
@@ -6386,13 +6369,13 @@ class PlcRecoveryBuilder {
 
   // Makes the star of s star-shaped from t where 2-3 flips allow: a cell
   // (s, a, b, c) whose link face abc does not strictly face t, with abc
-  // unconstrained and a finite neighbour (a, b, c, d), is replaced by the
+  // unconstrained and a finite neighbor (a, b, c, d), is replaced by the
   // three cells around the new edge sd when all three are exactly positive
   // (sd crosses the open triangle abc) and each of them either contains t
   // or has a link face strictly facing t. Termination: let N be the number
   // of finite cells around s, without t, whose link face does not strictly
   // face t. A flip removes one such cell, adds three that are not counted,
-  // and leaves every other cell around s unchanged (the neighbour does not
+  // and leaves every other cell around s unchanged (the neighbor does not
   // contain s), so N drops by one per flip and the pass ends, when no flip
   // applies, after at most N flips.
   int32_t flip_star_toward(int32_t s, int32_t t) {
@@ -6418,7 +6401,7 @@ class PlcRecoveryBuilder {
         if (back < 0) continue;
         const int32_t d = neighbor.v[back];
         // Three cells: `tet` with one link vertex replaced by d each; the
-        // face opposite d is tet's, the face opposite s the neighbour's.
+        // face opposite d is tet's, the face opposite s the neighbor's.
         std::array<SuppressionCell, 3> created{};
         int count = 0;
         bool valid = true;
@@ -6582,168 +6565,230 @@ class PlcRecoveryBuilder {
   // it the search fails with `account->exceeded` set. `nodes` receives the
   // number of states expanded. `center` selects the relocation peel (see
   // below).
-  bool wrap_cavity(const std::vector<SuppressionCell>& boundary, int32_t placeholder,
-                   const std::vector<int32_t>& interior, bool exhaustive,
-                   std::vector<SuppressionCell>& filled, std::size_t& nodes,
-                   std::vector<SuppressionCell>* remainder = nullptr,
-                   SuppressionMemo::Lineage* lineage = nullptr,
-                   SearchAccount* account = nullptr,
-                   const ExactPointRef* center = nullptr) const {
-    struct Open {
-      std::array<int32_t, 4> cell;
-      int slot;
-      int32_t constraint;
-    };
-    const auto side_of = [](const std::array<int32_t, 4>& cell, int slot) {
-      int32_t face[3];
-      oriented_facet(cell.data(), slot, face);
-      return FacetKey::of(face);
-    };
-    const auto with = [](std::array<int32_t, 4> cell, int slot, int32_t vertex) {
-      cell[static_cast<std::size_t>(slot)] = vertex;
-      return cell;
-    };
-    const auto positive = [&](const std::array<int32_t, 4>& v) {
-      return orient(v[0], v[1], v[2], v[3]) > 0;
-    };
-    std::map<FacetKey, Open> front;
-    std::set<FacetKey> outside;
-    std::set<int32_t> vertices;
-    std::vector<Triple> walls;
-    for (const SuppressionCell& cell : boundary) {
-      const auto found = std::find(cell.v.begin(), cell.v.end(), placeholder);
-      if (found == cell.v.end()) return false;
-      const int slot = static_cast<int>(found - cell.v.begin());
-      const FacetKey side = side_of(cell.v, slot);
-      if (!front.emplace(side, Open{cell.v, slot, cell.constraints[static_cast<std::size_t>(slot)]})
-               .second) {
-        return false;
-      }
-      outside.insert(side.reversed());
-      walls.push_back({side.a, side.b, side.c});
-      for (int k = 0; k < 4; ++k) {
-        if (k != slot) vertices.insert(cell.v[static_cast<std::size_t>(k)]);
+  struct WrapOpen {
+    std::array<int32_t, 4> cell;
+    int slot;
+    int32_t constraint;
+  };
+
+  struct WrapBox {
+    std::array<double, 3> lo;
+    std::array<double, 3> hi;
+  };
+
+  struct WrapStep {
+    SuppressionCell cell;
+    std::vector<std::pair<FacetKey, WrapOpen>> matched;
+    std::vector<FacetKey> sealed;
+    std::vector<std::pair<FacetKey, WrapOpen>> opened;
+  };
+
+  static FacetKey wrap_side_of(const std::array<int32_t, 4>& cell, int slot) {
+    int32_t face[3];
+    oriented_facet(cell.data(), slot, face);
+    return FacetKey::of(face);
+  }
+
+  static std::array<int32_t, 4> wrap_with(std::array<int32_t, 4> cell, int slot, int32_t vertex) {
+    cell[static_cast<std::size_t>(slot)] = vertex;
+    return cell;
+  }
+
+  static bool wrap_boxes_disjoint(const WrapBox& first, const WrapBox& second) {
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+      if (first.hi[axis] < second.lo[axis] || second.hi[axis] < first.lo[axis]) return true;
+    }
+    return false;
+  }
+
+  static void emit_wrap_remainder(const std::map<FacetKey, WrapOpen>& front,
+                                  std::vector<SuppressionCell>& remainder) {
+    remainder.clear();
+    for (const auto& [side, open] : front) {
+      (void)side;
+      SuppressionCell wall{open.cell, {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
+      wall.constraints[static_cast<std::size_t>(open.slot)] = open.constraint;
+      remainder.push_back(wall);
+    }
+  }
+
+  // Closed box around the exact positions of `ids` (carriers widened by their
+  // rigorous deviation bounds, rounded outward).
+  WrapBox exact_vertex_box(const int32_t* ids, int count) const {
+    WrapBox box{};
+    box.lo.fill(std::numeric_limits<double>::infinity());
+    box.hi.fill(-std::numeric_limits<double>::infinity());
+    for (int k = 0; k < count; ++k) {
+      const ExactPointRef at = ref(ids[k]);
+      for (int axis = 0; axis < 3; ++axis) {
+        const double deviation = at.deviation == nullptr ? 0.0 : at.deviation[axis];
+        const double lo = std::nextafter(at.carrier[axis] - deviation,
+                                         -std::numeric_limits<double>::infinity());
+        const double hi = std::nextafter(at.carrier[axis] + deviation,
+                                         std::numeric_limits<double>::infinity());
+        box.lo[static_cast<std::size_t>(axis)] =
+            std::min(box.lo[static_cast<std::size_t>(axis)], lo);
+        box.hi[static_cast<std::size_t>(axis)] =
+            std::max(box.hi[static_cast<std::size_t>(axis)], hi);
       }
     }
-    // Interior candidates: volume points that may become apices.
-    vertices.insert(interior.begin(), interior.end());
-    // Closed boxes around the exact positions (carriers widened by their
-    // rigorous deviation bounds, rounded outward): a wall whose box misses
-    // the box of a cell is separated from it, so the exact test below runs
-    // only for walls near the cell. This changes no verdict.
-    struct Box {
-      std::array<double, 3> lo;
-      std::array<double, 3> hi;
-    };
-    const auto box_of = [&](const int32_t* ids, int count) {
-      Box box{};
-      box.lo.fill(std::numeric_limits<double>::infinity());
-      box.hi.fill(-std::numeric_limits<double>::infinity());
-      for (int k = 0; k < count; ++k) {
-        const ExactPointRef at = ref(ids[k]);
+    return box;
+  }
+
+  // The interior of the positive cell `tet` misses the closed wall exactly
+  // when a plane separates them; the facets of the Minkowski difference of
+  // two polytopes are parallel to a face of either or to an edge of each, so
+  // these planes are the cell's face planes, the wall's plane, and the planes
+  // through a cell edge parallel to a wall edge.
+  bool cell_separated_from_wall(const std::array<int32_t, 4>& tet, const Triple& wall) const {
+    for (int slot = 0; slot < 4; ++slot) {
+      if (std::none_of(wall.begin(), wall.end(), [&](int32_t x) {
+            const std::array<int32_t, 4> sub = wrap_with(tet, slot, x);
+            return orient(sub[0], sub[1], sub[2], sub[3]) > 0;
+          })) {
+        return true;
+      }
+    }
+    bool above = false;
+    bool below = false;
+    for (int32_t x : tet) {
+      const int side = orient(wall[0], wall[1], wall[2], x);
+      above = above || side > 0;
+      below = below || side < 0;
+    }
+    if (!(above && below)) return true;
+    constexpr int kEdges[6][4] = {{0, 1, 2, 3}, {0, 2, 1, 3}, {0, 3, 1, 2},
+                                  {1, 2, 0, 3}, {1, 3, 0, 2}, {2, 3, 0, 1}};
+    for (const auto& edge : kEdges) {
+      const ExactPointRef p = ref(tet[static_cast<std::size_t>(edge[0])]);
+      const ExactPointRef q = ref(tet[static_cast<std::size_t>(edge[1])]);
+      const ExactPointRef o1 = ref(tet[static_cast<std::size_t>(edge[2])]);
+      const ExactPointRef o2 = ref(tet[static_cast<std::size_t>(edge[3])]);
+      for (int k = 0; k < 3; ++k) {
+        const int32_t r = wall[static_cast<std::size_t>(k)];
+        const int32_t s = wall[static_cast<std::size_t>((k + 1) % 3)];
+        const int32_t m = wall[static_cast<std::size_t>((k + 2) % 3)];
+        // e = p + (s - r): the plane through p, q, e contains pq and is
+        // parallel to rs.
+        Expansion e[3];
+        double carrier[3];
         for (int axis = 0; axis < 3; ++axis) {
-          const double deviation = at.deviation == nullptr ? 0.0 : at.deviation[axis];
-          const double lo = std::nextafter(at.carrier[axis] - deviation,
-                                           -std::numeric_limits<double>::infinity());
-          const double hi = std::nextafter(at.carrier[axis] + deviation,
-                                           std::numeric_limits<double>::infinity());
-          box.lo[static_cast<std::size_t>(axis)] = std::min(box.lo[static_cast<std::size_t>(axis)], lo);
-          box.hi[static_cast<std::size_t>(axis)] = std::max(box.hi[static_cast<std::size_t>(axis)], hi);
+          e[axis] = coordinate(p, axis) + coordinate(ref(s), axis) - coordinate(ref(r), axis);
+          carrier[axis] = e[axis].estimate();
         }
-      }
-      return box;
-    };
-    const auto disjoint = [](const Box& first, const Box& second) {
-      for (std::size_t axis = 0; axis < 3; ++axis) {
-        if (first.hi[axis] < second.lo[axis] || second.hi[axis] < first.lo[axis]) return true;
-      }
-      return false;
-    };
-    std::vector<std::pair<std::size_t, Box>> wall_boxes;
-    wall_boxes.reserve(walls.size());
-    for (std::size_t row = 0; row < walls.size(); ++row) {
-      wall_boxes.push_back({row, box_of(walls[row].data(), 3)});
-    }
-    // The distinct closed walls (a slit is one wall seen from both sides),
-    // registered as the lineage's next generation, newest first.
-    std::vector<std::pair<uint32_t, std::size_t>> recent;
-    if (lineage != nullptr) {
-      const uint32_t generation = ++lineage->generation;
-      std::unordered_map<Triple, uint32_t, IdTupleHash<3>> since;
-      since.reserve(walls.size());
-      for (std::size_t row = 0; row < walls.size(); ++row) {
-        const Triple key = sorted_triple(walls[row].data());
-        const auto known = lineage->since.find(key);
-        const uint32_t first = known == lineage->since.end() ? generation : known->second;
-        if (since.emplace(key, first).second) recent.push_back({first, row});
-      }
-      lineage->since = std::move(since);
-      std::stable_sort(recent.begin(), recent.end(),
-                       [](const auto& a, const auto& b) { return a.first > b.first; });
-    }
-    // The interior of the positive cell `tet` misses the closed wall exactly
-    // when a plane separates them; the facets of the Minkowski difference
-    // of two polytopes are parallel to a face of either or to an edge of
-    // each, so these planes are the cell's face planes, the wall's plane,
-    // and the planes through a cell edge parallel to a wall edge.
-    const auto separated = [&](const std::array<int32_t, 4>& tet, const Triple& wall) {
-      for (int slot = 0; slot < 4; ++slot) {
-        if (std::none_of(wall.begin(), wall.end(), [&](int32_t x) {
-              return positive(with(tet, slot, x));
-            })) {
+        const ExactPointRef through{carrier, e};
+        if (collinear(p, q, through)) continue;
+        const int a1 = orient3d(p, q, through, o1);
+        const int a2 = orient3d(p, q, through, o2);
+        const int b1 = orient3d(p, q, through, ref(r));
+        const int b2 = orient3d(p, q, through, ref(m));
+        if ((a1 <= 0 && a2 <= 0 && b1 >= 0 && b2 >= 0) ||
+            (a1 >= 0 && a2 >= 0 && b1 <= 0 && b2 <= 0)) {
           return true;
         }
       }
-      bool above = false;
-      bool below = false;
-      for (int32_t x : tet) {
-        const int side = orient(wall[0], wall[1], wall[2], x);
-        above = above || side > 0;
-        below = below || side < 0;
-      }
-      if (!(above && below)) return true;
-      constexpr int kEdges[6][4] = {{0, 1, 2, 3}, {0, 2, 1, 3}, {0, 3, 1, 2},
-                                    {1, 2, 0, 3}, {1, 3, 0, 2}, {2, 3, 0, 1}};
-      for (const auto& edge : kEdges) {
-        const ExactPointRef p = ref(tet[static_cast<std::size_t>(edge[0])]);
-        const ExactPointRef q = ref(tet[static_cast<std::size_t>(edge[1])]);
-        const ExactPointRef o1 = ref(tet[static_cast<std::size_t>(edge[2])]);
-        const ExactPointRef o2 = ref(tet[static_cast<std::size_t>(edge[3])]);
-        for (int k = 0; k < 3; ++k) {
-          const int32_t r = wall[static_cast<std::size_t>(k)];
-          const int32_t s = wall[static_cast<std::size_t>((k + 1) % 3)];
-          const int32_t m = wall[static_cast<std::size_t>((k + 2) % 3)];
-          // e = p + (s - r): the plane through p, q, e contains pq and is
-          // parallel to rs.
-          Expansion e[3];
-          double carrier[3];
-          for (int axis = 0; axis < 3; ++axis) {
-            e[axis] = coordinate(p, axis) + coordinate(ref(s), axis) - coordinate(ref(r), axis);
-            carrier[axis] = e[axis].estimate();
-          }
-          const ExactPointRef through{carrier, e};
-          if (collinear(p, q, through)) continue;
-          const int a1 = orient3d(p, q, through, o1);
-          const int a2 = orient3d(p, q, through, o2);
-          const int b1 = orient3d(p, q, through, ref(r));
-          const int b2 = orient3d(p, q, through, ref(m));
-          if ((a1 <= 0 && a2 <= 0 && b1 >= 0 && b2 >= 0) ||
-              (a1 >= 0 && a2 >= 0 && b1 <= 0 && b2 <= 0)) {
-            return true;
-          }
+    }
+    return false;
+  }
+
+  // Whether `rival` lies inside the sphere through `open`'s side and `apex`.
+  bool wrap_insphere_holds(const WrapOpen& open, int32_t apex, int32_t rival) const {
+    const std::array<int32_t, 4> tet = wrap_with(open.cell, open.slot, apex);
+    // The standalone suppression-cavity fixture has no triangulation;
+    // it uses the original Euclidean predicate on its exact witnesses.
+    if (triangulation_ == nullptr) {
+      return insphere_sos(ref(tet[0]), ref(tet[1]), ref(tet[2]), ref(tet[3]), ref(rival),
+                          tet[0], tet[1], tet[2], tet[3], rival) > 0;
+    }
+    return triangulation_->delaunay_insphere(
+        ref(tet[0]), ref(tet[1]), ref(tet[2]), ref(tet[3]), ref(rival),
+        tet[0], tet[1], tet[2], tet[3], rival) > 0;
+  }
+
+  struct WrapContext {
+    const PlcRecoveryBuilder& owner;
+    int32_t placeholder;
+    bool exhaustive;
+    const ExactPointRef* center;
+    SuppressionMemo::Lineage* lineage;
+    std::map<FacetKey, WrapOpen> front;
+    std::set<FacetKey> outside;
+    std::set<int32_t> vertices;
+    std::vector<Triple> walls;
+    std::vector<std::pair<std::size_t, WrapBox>> wall_boxes;
+    std::vector<std::pair<uint32_t, std::size_t>> recent;
+    std::map<FacetKey, std::vector<int32_t>> apices;
+    int64_t apex_bytes = 0;
+    std::set<FacetKey> closed;
+
+    WrapContext(const PlcRecoveryBuilder& owner_in, int32_t placeholder_in, bool exhaustive_in,
+                const ExactPointRef* center_in, SuppressionMemo::Lineage* lineage_in)
+        : owner(owner_in),
+          placeholder(placeholder_in),
+          exhaustive(exhaustive_in),
+          center(center_in),
+          lineage(lineage_in) {}
+
+    bool positive(const std::array<int32_t, 4>& v) const {
+      return owner.orient(v[0], v[1], v[2], v[3]) > 0;
+    }
+
+    bool init(std::span<const SuppressionCell> boundary, const std::vector<int32_t>& interior) {
+      for (const SuppressionCell& cell : boundary) {
+        const auto found = std::find(cell.v.begin(), cell.v.end(), placeholder);
+        if (found == cell.v.end()) return false;
+        const int slot = static_cast<int>(found - cell.v.begin());
+        const FacetKey side = wrap_side_of(cell.v, slot);
+        if (!front
+                 .emplace(side, WrapOpen{cell.v, slot,
+                                         cell.constraints[static_cast<std::size_t>(slot)]})
+                 .second) {
+          return false;
+        }
+        outside.insert(side.reversed());
+        walls.push_back({side.a, side.b, side.c});
+        for (int k = 0; k < 4; ++k) {
+          if (k != slot) vertices.insert(cell.v[static_cast<std::size_t>(k)]);
         }
       }
-      return false;
-    };
+      // Interior candidates: volume points that may become apices.
+      vertices.insert(interior.begin(), interior.end());
+      // Closed boxes around the exact positions: a wall whose box misses the
+      // box of a cell is separated from it, so the exact test runs only for
+      // walls near the cell. This changes no verdict.
+      wall_boxes.reserve(walls.size());
+      for (std::size_t row = 0; row < walls.size(); ++row) {
+        wall_boxes.push_back({row, owner.exact_vertex_box(walls[row].data(), 3)});
+      }
+      // The distinct closed walls (a slit is one wall seen from both sides),
+      // registered as the lineage's next generation, newest first.
+      if (lineage != nullptr) {
+        const uint32_t generation = ++lineage->generation;
+        std::unordered_map<Triple, uint32_t, IdTupleHash<3>> since;
+        since.reserve(walls.size());
+        for (std::size_t row = 0; row < walls.size(); ++row) {
+          const Triple key = sorted_triple(walls[row].data());
+          const auto known = lineage->since.find(key);
+          const uint32_t first = known == lineage->since.end() ? generation : known->second;
+          if (since.emplace(key, first).second) recent.push_back({first, row});
+        }
+        lineage->since = std::move(since);
+        std::stable_sort(recent.begin(), recent.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+      }
+      return true;
+    }
+
     // Whether the interior of the positive cell `tet` misses every wall.
     // With a lineage, a cell blocked by a current wall is rejected without a
     // test and a cell visible at generation g is tested only against the
     // walls present since after g (SuppressionMemo); the verdict is that of
     // the full scan, which runs without one.
-    const auto clear = [&](const std::array<int32_t, 4>& tet) {
-      const Box box = box_of(tet.data(), 4);
+    bool is_clear(const std::array<int32_t, 4>& tet) const {
+      const WrapBox box = owner.exact_vertex_box(tet.data(), 4);
       const auto meets = [&](std::size_t row) {
-        return !disjoint(box, wall_boxes[row].second) && !separated(tet, walls[row]);
+        return !wrap_boxes_disjoint(box, wall_boxes[row].second) &&
+               !owner.cell_separated_from_wall(tet, walls[row]);
       };
       if (lineage == nullptr) {
         return std::none_of(wall_boxes.begin(), wall_boxes.end(),
@@ -6766,58 +6811,35 @@ class PlcRecoveryBuilder {
       }
       lineage->visible[key] = lineage->generation;
       return true;
-    };
+    }
+
     // Apices of an open side: the vertices on its inner side whose cell is
     // visible, in pencil order (number of rivals inside the sphere through
-    // the side). The perturbed insphere test is antisymmetric and orders
-    // the inner vertices totally, so the first apex is the only visible
-    // vertex whose sphere holds no visible rival. Without `exhaustive` only
-    // that one is kept: the pencil minimum of the inner vertices is taken
-    // by a linear scan and dropped while its cell is not visible, and the
-    // apex found is confirmed against every vertex not dropped (a superset
-    // of the visible ones), O(inner vertices) insphere tests per vertex
-    // dropped plus one visibility test each, instead of a visibility test
-    // for every inner vertex and O(candidates^2) insphere tests. Both depend
-    // only on the oriented side and are kept per fill.
-    std::map<FacetKey, std::vector<int32_t>> apices;
-    // Counted bytes of the ranked apex lists (see the exhaustive search).
-    int64_t apex_bytes = 0;
-    const auto apices_of = [&](const FacetKey& side, const Open& open) -> const std::vector<int32_t>& {
+    // the side). Without `exhaustive` and `center`, only the pencil minimum
+    // is kept via a linear scan plus one confirmation pass.
+    const std::vector<int32_t>& apices_of(const FacetKey& side, const WrapOpen& open) {
       const auto known = apices.find(side);
       if (known != apices.end()) return known->second;
       std::vector<int32_t> inner;
       for (int32_t vertex : vertices) {
         if (vertex == side.a || vertex == side.b || vertex == side.c) continue;
-        if (positive(with(open.cell, open.slot, vertex))) inner.push_back(vertex);
+        if (positive(wrap_with(open.cell, open.slot, vertex))) inner.push_back(vertex);
       }
-      // Whether `rival` lies inside the sphere through the side and `apex`.
-      const auto holds = [&](int32_t apex, int32_t rival) {
-        const std::array<int32_t, 4> tet = with(open.cell, open.slot, apex);
-        // The standalone suppression-cavity fixture has no triangulation;
-        // it uses the original Euclidean predicate on its exact witnesses.
-        if (triangulation_ == nullptr) {
-          return insphere_sos(ref(tet[0]), ref(tet[1]), ref(tet[2]), ref(tet[3]), ref(rival),
-                              tet[0], tet[1], tet[2], tet[3], rival) > 0;
-        }
-        return triangulation_->delaunay_insphere(
-            ref(tet[0]), ref(tet[1]), ref(tet[2]), ref(tet[3]), ref(rival),
-            tet[0], tet[1], tet[2], tet[3], rival) > 0;
-      };
       if (!exhaustive && center == nullptr) {
         std::vector<int32_t> remaining = inner;
         while (!remaining.empty()) {
           std::size_t best = 0;
           for (std::size_t row = 1; row < remaining.size(); ++row) {
-            if (holds(remaining[best], remaining[row])) best = row;
+            if (owner.wrap_insphere_holds(open, remaining[best], remaining[row])) best = row;
           }
           const int32_t first = remaining[best];
-          if (!clear(with(open.cell, open.slot, first))) {
+          if (!is_clear(wrap_with(open.cell, open.slot, first))) {
             remaining[best] = remaining.back();
             remaining.pop_back();
             continue;
           }
           if (std::none_of(remaining.begin(), remaining.end(), [&](int32_t rival) {
-                return rival != first && holds(first, rival);
+                return rival != first && owner.wrap_insphere_holds(open, first, rival);
               })) {
             return apices.emplace(side, std::vector<int32_t>{first}).first->second;
           }
@@ -6827,14 +6849,14 @@ class PlcRecoveryBuilder {
       }
       std::vector<int32_t> candidates;
       for (int32_t vertex : inner) {
-        if (clear(with(open.cell, open.slot, vertex))) candidates.push_back(vertex);
+        if (is_clear(wrap_with(open.cell, open.slot, vertex))) candidates.push_back(vertex);
       }
       std::vector<std::pair<int, int32_t>> ranked;
       ranked.reserve(candidates.size());
       for (int32_t vertex : candidates) {
         int inside = 0;
         for (int32_t rival : candidates) {
-          if (rival != vertex && holds(vertex, rival)) ++inside;
+          if (rival != vertex && owner.wrap_insphere_holds(open, vertex, rival)) ++inside;
         }
         ranked.push_back({inside, vertex});
       }
@@ -6844,25 +6866,19 @@ class PlcRecoveryBuilder {
       for (const auto& entry : ranked) order.push_back(entry.second);
       apex_bytes += 64 + 4 * static_cast<int64_t>(order.size());
       return apices.emplace(side, std::move(order)).first->second;
-    };
-    // Closing side `key` by `apex`: the new cell, the open sides its other
+    }
+
+    // Closing side `open` by `apex`: the new cell, the open sides its other
     // faces close, the sides they seal, and the far sides they open; false
     // when a face repeats a closed side or lies outside a wall.
-    struct Step {
-      SuppressionCell cell;
-      std::vector<std::pair<FacetKey, Open>> matched;
-      std::vector<FacetKey> sealed;
-      std::vector<std::pair<FacetKey, Open>> opened;
-    };
-    std::set<FacetKey> closed;
-    const auto plan = [&](const Open& open, int32_t apex, Step& step) {
-      step = Step{};
-      const std::array<int32_t, 4> tet = with(open.cell, open.slot, apex);
+    bool plan_step(const WrapOpen& open, int32_t apex, WrapStep& step) const {
+      step = WrapStep{};
+      const std::array<int32_t, 4> tet = wrap_with(open.cell, open.slot, apex);
       step.cell = {tet, {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
       step.cell.constraints[static_cast<std::size_t>(open.slot)] = open.constraint;
       for (int slot = 0; slot < 4; ++slot) {
         if (slot == open.slot) continue;
-        const FacetKey side = side_of(tet, slot);
+        const FacetKey side = wrap_side_of(tet, slot);
         const auto other = front.find(side);
         if (other != front.end()) {
           step.cell.constraints[static_cast<std::size_t>(slot)] = other->second.constraint;
@@ -6874,14 +6890,16 @@ class PlcRecoveryBuilder {
         const FacetKey far = side.reversed();
         if (closed.contains(far) || front.contains(far)) continue;
         // The cell across this face lies on its other side.
-        std::array<int32_t, 4> flipped = with(tet, slot, placeholder);
+        std::array<int32_t, 4> flipped = wrap_with(tet, slot, placeholder);
         std::swap(flipped[static_cast<std::size_t>((slot + 1) % 4)],
                   flipped[static_cast<std::size_t>((slot + 2) % 4)]);
-        step.opened.push_back({far, Open{flipped, slot, kNoConstraint}});
+        step.opened.push_back({far, WrapOpen{flipped, slot, kNoConstraint}});
       }
       return true;
-    };
-    const auto apply = [&](const FacetKey& key, const Step& step) {
+    }
+
+    void apply_step(const FacetKey& key, const WrapStep& step,
+                    std::vector<SuppressionCell>& filled) {
       front.erase(key);
       closed.insert(key);
       for (const auto& [side, entry] : step.matched) {
@@ -6892,119 +6910,10 @@ class PlcRecoveryBuilder {
       for (const FacetKey& side : step.sealed) closed.insert(side);
       for (const auto& [side, entry] : step.opened) front.emplace(side, entry);
       filled.push_back(step.cell);
-    };
-    filled.clear();
-    nodes = 0;
-    if (!exhaustive) {
-      // With `remainder`, a side without an applicable apex stays open and
-      // the wrap goes on with the others. The verdict is unchanged (false
-      // once a side was stuck); `filled` then holds the partial fill and
-      // `remainder` the open sides left (oriented walls with the
-      // placeholder bounding the unfilled part, empty when the stuck sides
-      // were closed from their other cells). Past a stuck side the
-      // tetrahedralization the steps follow does not exist, so a cell is
-      // also refused (its side stuck) when its interior meets a face the
-      // wrap opened: the partial fill bounds the cells placed so far by the
-      // walls and those faces, so its cells stay interior-disjoint inside
-      // the cavity, as the cells of any fill completing it must be (positive
-      // cells pairing every face cover each point once). Each step closes a
-      // side for good or marks one stuck, so this ends after at most two
-      // steps per oriented triangle of cavity vertices.
-      std::set<FacetKey> stuck;
-      std::set<FacetKey> walls_of_front;
-      if (remainder != nullptr) {
-        for (const auto& [side, open] : front) {
-          (void)open;
-          walls_of_front.insert(side);
-        }
-      }
-      const auto overlaps = [&](const std::array<int32_t, 4>& tet) {
-        const Box box = box_of(tet.data(), 4);
-        for (const auto& [side, open] : front) {
-          (void)open;
-          if (walls_of_front.contains(side)) continue;
-          const Triple face{side.a, side.b, side.c};
-          if (!disjoint(box, box_of(face.data(), 3)) && !separated(tet, face)) return true;
-        }
-        return false;
-      };
-      // With `center` (and `remainder`), the peel of a relocation: only the
-      // sides that the point `center` does not see (the cone from it over
-      // the side is not exactly positive) are closed, the least such side
-      // first, each by the first apex in pencil order whose cell is
-      // visible, plans (repeats no closed side, lies inside every wall) and
-      // meets no face the peel opened, preferring the first that opens only
-      // sides `center` sees. The verdict is whether every side left open is
-      // seen from `center`; `filled` holds the peeled cells and `remainder`
-      // the open sides, whose cones from `center` complete the fill. Each
-      // step closes its side for good, so the peel takes at most one step
-      // per oriented triangle of cavity vertices.
-      if (center != nullptr) {
-        const auto sees = [&](const Open& open) {
-          ExactPointRef corners[4];
-          for (int k = 0; k < 4; ++k) {
-            corners[k] = k == open.slot ? *center : ref(open.cell[static_cast<std::size_t>(k)]);
-          }
-          return orient3d(corners[0], corners[1], corners[2], corners[3]) > 0;
-        };
-        for (;;) {
-          auto next = front.begin();
-          while (next != front.end() && sees(next->second)) ++next;
-          if (next == front.end()) break;
-          const FacetKey key = next->first;
-          const Open open = next->second;
-          Step chosen;
-          bool found = false;
-          for (int32_t apex : apices_of(key, open)) {
-            Step step;
-            if (!plan(open, apex, step) || overlaps(step.cell.v)) continue;
-            const bool seen = std::all_of(step.opened.begin(), step.opened.end(),
-                                          [&](const auto& entry) { return sees(entry.second); });
-            if (!found || seen) chosen = std::move(step);
-            found = true;
-            if (seen) break;
-          }
-          if (!found) return false;
-          apply(key, chosen);
-          ++nodes;
-        }
-        remainder->clear();
-        for (const auto& [side, open] : front) {
-          (void)side;
-          SuppressionCell wall{open.cell, {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
-          wall.constraints[static_cast<std::size_t>(open.slot)] = open.constraint;
-          remainder->push_back(wall);
-        }
-        return true;
-      }
-      for (;;) {
-        auto next = front.begin();
-        while (next != front.end() && stuck.contains(next->first)) ++next;
-        if (next == front.end()) break;
-        const FacetKey key = next->first;
-        const Open open = next->second;
-        const std::vector<int32_t>& order = apices_of(key, open);
-        Step step;
-        if (order.empty() || !plan(open, order.front(), step) ||
-            (remainder != nullptr && overlaps(step.cell.v))) {
-          if (remainder == nullptr) return false;
-          stuck.insert(key);
-          continue;
-        }
-        apply(key, step);
-        ++nodes;
-      }
-      if (stuck.empty()) return true;
-      remainder->clear();
-      for (const auto& [side, open] : front) {
-        (void)side;
-        SuppressionCell wall{open.cell, {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
-        wall.constraints[static_cast<std::size_t>(open.slot)] = open.constraint;
-        remainder->push_back(wall);
-      }
-      return false;
     }
-    const auto undo = [&](const FacetKey& key, const Open& open, const Step& step) {
+
+    void undo_step(const FacetKey& key, const WrapOpen& open, const WrapStep& step,
+                   std::vector<SuppressionCell>& filled) {
       filled.pop_back();
       for (const auto& [side, entry] : step.opened) {
         (void)entry;
@@ -7017,30 +6926,111 @@ class PlcRecoveryBuilder {
       }
       closed.erase(key);
       front.emplace(key, open);
-    };
-    if (account == nullptr) return false;
-    // Failed states, kept compactly and exactly. Each step closes the four
-    // faces of its cell (as the cell sees them), none closed before, so a
-    // state's closed sides are the faces of the cells placed on the way to
-    // it, four per cell. An expanded state is stored as a node: the cell
-    // its step placed and its parent node, so the faces of the cells on its
-    // chain to the root are its closed set. Its fingerprint is the sum, in
-    // two 64-bit lanes, of a mix of each closed side, updated with each
-    // step. Failed nodes are indexed by fingerprint in an open-addressing
-    // table, and a match is confirmed exactly: the node's chain has as many
-    // cells as the current state and every face of them is closed now
-    // (both sets have four sides per cell, so containment is equality). So
-    // the memo answers as a set of full copies of the closed sets would,
-    // and the search expands the same states in the same order, in 40
-    // bytes per expanded state and 4 per table slot instead of 12 per
-    // closed side and a set node per state.
-    //
-    // Counted bytes (fixed-width, the same on every platform): the node
-    // chunks allocated, the table slots, and 64 per ranked side plus 4 per
-    // apex of the apex lists. A state is expanded only while the recovery
-    // may still expand one (`nodes_left`) and the count, with the chunk or
-    // table it would allocate, stays within `byte_limit`; otherwise the
-    // search stops with `exceeded`.
+    }
+
+    bool overlaps_opened_front(const std::array<int32_t, 4>& tet,
+                               const std::set<FacetKey>& walls_of_front) const {
+      const WrapBox box = owner.exact_vertex_box(tet.data(), 4);
+      for (const auto& [side, open] : front) {
+        (void)open;
+        if (walls_of_front.contains(side)) continue;
+        const Triple face{side.a, side.b, side.c};
+        if (!wrap_boxes_disjoint(box, owner.exact_vertex_box(face.data(), 3)) &&
+            !owner.cell_separated_from_wall(tet, face)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // With `center` (and `remainder`), the peel of a relocation: only the
+    // sides that the point `center` does not see (the cone from it over the
+    // side is not exactly positive) are closed, the least such side first,
+    // preferring the first apex in pencil order that opens only sides
+    // `center` sees.
+    bool run_relocation_peel(const std::set<FacetKey>& walls_of_front,
+                             std::vector<SuppressionCell>& filled, std::size_t& nodes,
+                             std::vector<SuppressionCell>& remainder) {
+      const auto sees = [&](const WrapOpen& open) {
+        ExactPointRef corners[4];
+        for (int k = 0; k < 4; ++k) {
+          corners[k] = k == open.slot ? *center : owner.ref(open.cell[static_cast<std::size_t>(k)]);
+        }
+        return orient3d(corners[0], corners[1], corners[2], corners[3]) > 0;
+      };
+      for (;;) {
+        auto next = front.begin();
+        while (next != front.end() && sees(next->second)) ++next;
+        if (next == front.end()) break;
+        const FacetKey key = next->first;
+        const WrapOpen open = next->second;
+        WrapStep chosen;
+        bool found = false;
+        for (int32_t apex : apices_of(key, open)) {
+          WrapStep step;
+          if (!plan_step(open, apex, step) || overlaps_opened_front(step.cell.v, walls_of_front)) {
+            continue;
+          }
+          const bool seen = std::all_of(step.opened.begin(), step.opened.end(),
+                                        [&](const auto& entry) { return sees(entry.second); });
+          if (!found || seen) chosen = std::move(step);
+          found = true;
+          if (seen) break;
+        }
+        if (!found) return false;
+        apply_step(key, chosen, filled);
+        ++nodes;
+      }
+      emit_wrap_remainder(front, remainder);
+      return true;
+    }
+
+    // Non-exhaustive gift-wrapping (or relocation peel when `center` is set).
+    // With `remainder`, a stuck side stays open and the wrap goes on with the
+    // others while keeping cells interior-disjoint from opened front faces.
+    bool run_non_exhaustive(std::vector<SuppressionCell>& filled, std::size_t& nodes,
+                            std::vector<SuppressionCell>* remainder) {
+      std::set<FacetKey> walls_of_front;
+      if (remainder != nullptr) {
+        for (const auto& [side, open] : front) {
+          (void)open;
+          walls_of_front.insert(side);
+        }
+      }
+      if (center != nullptr) {
+        return run_relocation_peel(walls_of_front, filled, nodes, *remainder);
+      }
+      std::set<FacetKey> stuck;
+      for (;;) {
+        auto next = front.begin();
+        while (next != front.end() && stuck.contains(next->first)) ++next;
+        if (next == front.end()) break;
+        const FacetKey key = next->first;
+        const WrapOpen open = next->second;
+        const std::vector<int32_t>& order = apices_of(key, open);
+        WrapStep step;
+        if (order.empty() || !plan_step(open, order.front(), step) ||
+            (remainder != nullptr && overlaps_opened_front(step.cell.v, walls_of_front))) {
+          if (remainder == nullptr) return false;
+          stuck.insert(key);
+          continue;
+        }
+        apply_step(key, step, filled);
+        ++nodes;
+      }
+      if (stuck.empty()) return true;
+      emit_wrap_remainder(front, *remainder);
+      return false;
+    }
+  };
+
+  // Exhaustive Steiner-free search with compact failed-state memoization.
+  // Each expanded state is stored as a 40-byte node pointing to its parent;
+  // its fingerprint is the two-lane 64-bit sum of mixed closed sides,
+  // confirmed exactly against the current closed set on lookup. Counted
+  // bytes are fixed-width across platforms: allocated node chunks, table
+  // slots, and apex list accounting from `WrapContext`.
+  struct WrapExhaustiveSearch {
     struct Node {
       std::array<std::uint64_t, 2> print;
       std::array<int32_t, 4> cell;
@@ -7048,29 +7038,43 @@ class PlcRecoveryBuilder {
       uint32_t unused;
     };
     static_assert(sizeof(Node) == 40);
-    constexpr uint32_t kRoot = std::numeric_limits<uint32_t>::max();
-    constexpr std::size_t kChunk = 4096;
-    constexpr int64_t kChunkBytes = static_cast<int64_t>(kChunk * sizeof(Node));
+    static constexpr uint32_t kRoot = std::numeric_limits<uint32_t>::max();
+    static constexpr std::size_t kChunk = 4096;
+    static constexpr int64_t kChunkBytes = static_cast<int64_t>(kChunk * sizeof(Node));
+
+    WrapContext& ctx;
+    std::vector<SuppressionCell>& filled;
+    std::size_t& nodes;
+    SearchAccount& account;
     std::vector<std::unique_ptr<Node[]>> chunks;
     std::size_t node_count = 0;
     std::vector<uint32_t> table;  // node id + 1, 0 when empty
     std::size_t stored = 0;
-    const auto node_at = [&](uint32_t id) -> Node& { return chunks[id / kChunk][id % kChunk]; };
-    const auto counted = [&]() {
+    std::array<std::uint64_t, 2> print{0, 0};
+
+    WrapExhaustiveSearch(WrapContext& ctx_in, std::vector<SuppressionCell>& filled_in,
+                         std::size_t& nodes_in, SearchAccount& account_in)
+        : ctx(ctx_in), filled(filled_in), nodes(nodes_in), account(account_in) {}
+
+    Node& node_at(uint32_t id) { return chunks[id / kChunk][id % kChunk]; }
+    const Node& node_at(uint32_t id) const { return chunks[id / kChunk][id % kChunk]; }
+
+    int64_t counted() const {
       return kChunkBytes * static_cast<int64_t>(chunks.size()) +
-             4 * static_cast<int64_t>(table.size()) + apex_bytes;
-    };
-    const auto mix = [](std::uint64_t x) {
+             4 * static_cast<int64_t>(table.size()) + ctx.apex_bytes;
+    }
+
+    static std::uint64_t mix(std::uint64_t x) {
       x += 0x9E3779B97F4A7C15ULL;
       x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
       x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
       return x ^ (x >> 31);
-    };
-    std::array<std::uint64_t, 2> print{0, 0};
-    const auto stamp = [&](const std::array<int32_t, 4>& cell, bool add) {
+    }
+
+    void stamp(const std::array<int32_t, 4>& cell, bool add) {
       constexpr std::uint64_t kSeeds[2] = {0x243F6A8885A308D3ULL, 0x13198A2E03707344ULL};
       for (int slot = 0; slot < 4; ++slot) {
-        const FacetKey side = side_of(cell, slot);
+        const FacetKey side = wrap_side_of(cell, slot);
         for (std::size_t lane = 0; lane < 2; ++lane) {
           std::uint64_t h = mix(kSeeds[lane] ^ static_cast<uint32_t>(side.a));
           h = mix(h ^ static_cast<uint32_t>(side.b));
@@ -7078,19 +7082,21 @@ class PlcRecoveryBuilder {
           print[lane] = add ? print[lane] + h : print[lane] - h;
         }
       }
-    };
-    const auto same_state = [&](uint32_t id) {
+    }
+
+    bool same_state(uint32_t id) const {
       std::size_t cells = 0;
       for (uint32_t at = id; node_at(at).parent != kRoot; at = node_at(at).parent) {
         if (++cells > filled.size()) return false;
         const Node& node = node_at(at);
         for (int slot = 0; slot < 4; ++slot) {
-          if (!closed.contains(side_of(node.cell, slot))) return false;
+          if (!ctx.closed.contains(wrap_side_of(node.cell, slot))) return false;
         }
       }
       return cells == filled.size();
-    };
-    const auto known_failed = [&]() {
+    }
+
+    bool known_failed() const {
       if (table.empty()) return false;
       const std::size_t mask = table.size() - 1;
       for (std::size_t at = static_cast<std::size_t>(print[0]) & mask;; at = (at + 1) & mask) {
@@ -7098,21 +7104,24 @@ class PlcRecoveryBuilder {
         if (entry == 0) return false;
         if (node_at(entry - 1).print == print && same_state(entry - 1)) return true;
       }
-    };
-    const auto place = [&](std::vector<uint32_t>& slots, uint32_t id) {
+    }
+
+    void place(std::vector<uint32_t>& slots, uint32_t id) const {
       const std::size_t mask = slots.size() - 1;
       std::size_t at = static_cast<std::size_t>(node_at(id).print[0]) & mask;
       while (slots[at] != 0) at = (at + 1) & mask;
       slots[at] = id + 1;
-    };
-    const auto over = [&]() {
-      account->exceeded = true;
+    }
+
+    bool over() {
+      account.exceeded = true;
       return false;
-    };
-    const auto remember_failed = [&](uint32_t id) {
+    }
+
+    bool remember_failed(uint32_t id) {
       if (2 * (stored + 1) > table.size()) {
         const std::size_t size = table.empty() ? 64 : 2 * table.size();
-        if (counted() + 4 * static_cast<int64_t>(size - table.size()) > account->byte_limit) {
+        if (counted() + 4 * static_cast<int64_t>(size - table.size()) > account.byte_limit) {
           return over();
         }
         std::vector<uint32_t> grown(size, 0U);
@@ -7124,13 +7133,14 @@ class PlcRecoveryBuilder {
       place(table, id);
       ++stored;
       return false;
-    };
-    std::function<bool(uint32_t)> search = [&](uint32_t parent) -> bool {
-      if (front.empty()) return true;
+    }
+
+    bool search(uint32_t parent) {
+      if (ctx.front.empty()) return true;
       if (known_failed()) return false;
-      if (account->nodes_left <= 0 || counted() > account->byte_limit) return over();
+      if (account.nodes_left <= 0 || counted() > account.byte_limit) return over();
       if (node_count % kChunk == 0) {
-        if (counted() + kChunkBytes > account->byte_limit ||
+        if (counted() + kChunkBytes > account.byte_limit ||
             node_count >= static_cast<std::size_t>(kRoot)) {
           return over();
         }
@@ -7141,13 +7151,13 @@ class PlcRecoveryBuilder {
                          parent == kRoot ? std::array<int32_t, 4>{} : filled.back().v,
                          parent, 0U};
       ++nodes;
-      --account->nodes_left;
-      account->depth = std::max(account->depth, static_cast<int64_t>(filled.size()));
+      --account.nodes_left;
+      account.depth = std::max(account.depth, static_cast<int64_t>(filled.size()));
       FacetKey key{};
-      Open open{};
+      WrapOpen open{};
       const std::vector<int32_t>* order = nullptr;
-      for (const auto& [side, entry] : front) {
-        const std::vector<int32_t>& candidates = apices_of(side, entry);
+      for (const auto& [side, entry] : ctx.front) {
+        const std::vector<int32_t>& candidates = ctx.apices_of(side, entry);
         if (order == nullptr || candidates.size() < order->size()) {
           key = side;
           open = entry;
@@ -7156,22 +7166,42 @@ class PlcRecoveryBuilder {
         if (candidates.empty()) break;
       }
       for (int32_t apex : *order) {
-        Step step;
-        if (!plan(open, apex, step)) continue;
-        apply(key, step);
+        WrapStep step;
+        if (!ctx.plan_step(open, apex, step)) continue;
+        ctx.apply_step(key, step, filled);
         stamp(step.cell.v, true);
         if (search(id)) return true;
         stamp(step.cell.v, false);
-        undo(key, open, step);
-        if (account->exceeded) return false;
+        ctx.undo_step(key, open, step, filled);
+        if (account.exceeded) return false;
       }
       return remember_failed(id);
-    };
-    account->exceeded = false;
-    account->depth = 0;
-    const bool found = search(kRoot);
-    account->bytes = counted();
-    return found;
+    }
+
+    bool run() {
+      account.exceeded = false;
+      account.depth = 0;
+      const bool found = search(kRoot);
+      account.bytes = counted();
+      return found;
+    }
+  };
+
+  bool wrap_cavity(std::span<const SuppressionCell> boundary, int32_t placeholder,
+                   const std::vector<int32_t>& interior, bool exhaustive,
+                   std::vector<SuppressionCell>& filled, std::size_t& nodes,
+                   std::vector<SuppressionCell>* remainder = nullptr,
+                   SuppressionMemo::Lineage* lineage = nullptr,
+                   SearchAccount* account = nullptr,
+                   const ExactPointRef* center = nullptr) const {
+    filled.clear();
+    nodes = 0;
+    WrapContext ctx(*this, placeholder, exhaustive, center, lineage);
+    if (!ctx.init(boundary, interior)) return false;
+    if (!exhaustive) return ctx.run_non_exhaustive(filled, nodes, remainder);
+    if (account == nullptr) return false;
+    WrapExhaustiveSearch searcher(ctx, filled, nodes, *account);
+    return searcher.run();
   }
 
   // A cell equal to `cell` except that the face opposite `slot` is `face`,
@@ -7213,16 +7243,16 @@ class PlcRecoveryBuilder {
   // (s, a, b, v) over a subface (s, a, b), with v almost in the facet plane
   // (such as a volume Steiner point that recovery placed by halving toward
   // that plane), has a link face abv whose plane passes closer to s than
-  // the spacing of binary64 points near s (in LIN's torus-1 input, 6e-18
-  // from s, a tenth of an ulp of its coordinates): the kernel is pinched
-  // into the thin wedge between that plane and the facet plane, and the
-  // new subface under it admits no apex but v, so neither option 4 nor a
-  // Steiner-free fill need exist. When every cell over a half-fan has the
-  // apex v, their union is the cone from v over the new subfaces (s lies
-  // on the segment), and peeling closes the sliver's link face by a cavity
-  // vertex (that union), leaving beyond it the star of s whose subface
-  // plane is turned by the sliver's tiny angle: its kernel near s is again
-  // the dihedral wedge of the facets, which holds binary64 points.
+  // the spacing of binary64 points near s (in degenerate near-coplanar
+  // configurations, as close as a fraction of a binary64 ulp from s): the
+  // kernel is pinched into the thin wedge between that plane and the facet
+  // plane, and the new subface under it admits no apex but v, so neither
+  // option 4 nor a Steiner-free fill need exist. When every cell over a
+  // half-fan has the apex v, their union is the cone from v over the new
+  // subfaces (s lies on the segment), and peeling closes the sliver's link
+  // face by a cavity vertex (that union), leaving beyond it the star of s
+  // whose subface plane is turned by the sliver's tiny angle: its kernel near
+  // s is again the dihedral wedge of the facets, which holds binary64 points.
   //
   // Correctness. Every cell is exactly positive (peeled cells by
   // wrap_cavity, cones because y sees their sides exactly), and the cells
@@ -7240,14 +7270,20 @@ class PlcRecoveryBuilder {
   // On success `filled` holds the peeled cells followed by the cones with
   // `apex` in place of the placeholder, `location` is y and `centered`
   // whether any cone uses it (none when the peel closed every side).
-  bool relocate_by_peeling(const std::vector<SuppressionCell>& cavity, int32_t placeholder,
+  void record_wrap_evidence(std::size_t nodes) {
+    PlcSuppressionSearch& evidence = candidate_.suppression_search;
+    ++evidence.wraps;
+    evidence.wrap_cells += static_cast<int64_t>(nodes);
+    evidence.max_wrap_cells = std::max(evidence.max_wrap_cells, static_cast<int64_t>(nodes));
+  }
+
+  bool relocate_by_peeling(std::span<const SuppressionCell> cavity, int32_t placeholder,
                            int32_t apex, const double* origin,
                            const std::array<double, 3>& direction, double norm, double reach,
                            SuppressionMemo::Lineage* lineage, std::vector<SuppressionCell>& filled,
                            std::array<double, 3>& location, bool& centered) {
     centered = false;
     if (!(norm > 0.0) || !std::isfinite(reach) || !(reach > 0.0)) return false;
-    PlcSuppressionSearch& evidence = candidate_.suppression_search;
     for (double step = 0.25 * reach; step > 0x1p-40 * reach; step *= 0.5) {
       for (int axis = 0; axis < 3; ++axis) {
         location[static_cast<std::size_t>(axis)] =
@@ -7259,9 +7295,7 @@ class PlcRecoveryBuilder {
       std::size_t nodes = 0;
       const bool peeled = wrap_cavity(cavity, placeholder, {}, false, filled, nodes, &rest,
                                       lineage, nullptr, &center);
-      ++evidence.wraps;
-      evidence.wrap_cells += static_cast<int64_t>(nodes);
-      evidence.max_wrap_cells = std::max(evidence.max_wrap_cells, static_cast<int64_t>(nodes));
+      record_wrap_evidence(nodes);
       if (!peeled) continue;
       for (SuppressionCell& cone : rest) {
         std::replace(cone.v.begin(), cone.v.end(), placeholder, apex);
@@ -7273,900 +7307,985 @@ class PlcRecoveryBuilder {
     return false;
   }
 
-  // Removes the witnessed vertex s from the complex. With t >= 0 every
-  // recovered subface (s, a, b) becomes (t, a, b) (an edge contraction;
-  // subfaces through t vanish), otherwise each half-fan through s is ear
-  // clipped without s (suppression_fans with chain neighbours p, q, or the
-  // full disk of a facet point when p < 0). The star of s splits into wedges
-  // (cells joined across faces through s that are not subfaces). A wedge is
-  // replaced by its contraction onto t when every finite cell stays
-  // positive; a hull wedge of ghost cells over subfaces by ghost cells over
-  // the new subfaces; any other finite wedge by the first of, in order: the
-  // constrained Delaunay fill of its cavity (wrap_cavity; walls are the link
-  // faces and the new subfaces), the cones from one cavity vertex that sees
-  // every wall not through it and carries every wall through it as a cone
-  // face, the constrained Delaunay fill with centroid
-  // points of the blocking cells, the cones from one binary64 point
-  // y = s + l d (d the sum of the inner unit normals of its subface planes,
-  // l halving) over the walls, and the exhaustive Steiner-free search of
-  // wrap_cavity; the search (counted in PlcRecovery::suppression_search)
-  // runs only when the polynomial options fail. The star alone can have no
-  // such fill: on nearly flat offset faces a sliver cell (four nearly
-  // coplanar vertices, s on one diagonal) lies over a subface, some open
-  // side (a new subface or a link face) is seen by no cavity vertex, so no
-  // Steiner-free fill exists, and the kernel of the cavity is pinched to
-  // the plane of the sliver, so no binary64 cone point exists.
-  //
-  // With `layers` > 0 (passes after one that removed no point), a finite
-  // wedge that none of these fill is merged with `layers` layers of the
-  // cells around it (grow_wedge: only across unconstrained faces, never
-  // enclosing a source or boundary vertex; volume Steiner points it
-  // encloses leave with s) and the merged cavity is filled by the same
-  // options, the exhaustive search only for the first layer (fill
-  // existence is NP-complete; a larger cavity only gives the polynomial
-  // options more room). Then the wedge and the merged cavity get the
-  // partial constrained Delaunay wrap (every side it can close) with cones
-  // from one binary64 point over the sides it leaves open. `growth` reports
-  // a failed attempt whose region can still grow, with its progress measure
-  // (SuppressionGrowth). `memo` holds the
-  // visibility facts of the point's earlier fills (SuppressionMemo), one
-  // lineage per target, wedge and kind of cavity. Merging removes no
-  // boundary vertex but s (only volume Steiner points besides, which no
-  // witness or constraint involves) and moves no subface, so the
-  // termination argument of the pass is unchanged; ordinary passes are as
-  // without merging. With `pinched` (passes after a grown pass that
-  // removed no point; layers 0) the exhaustive search is skipped and a
-  // finite wedge none of the polynomial options fill is relocated with
-  // peeling (option 8 of fill_wedge). With `pockets` (passes after a
-  // pinched pass that removed no point; layers > 0) the exhaustive search
-  // is skipped and option 6 goes on to cone the pockets it left open
-  // apart (option 9). Every finite proposed cell is exactly
-  // positive on exact positions and the cavity edit checks that the
-  // proposal's boundary is the link of the removed cells with its marks, so
-  // the proposal tiles them; the removal commits only when the proposal also
-  // carries the chain interval (p, q) of a segment point and every new
-  // subface with its mark. Otherwise nothing changes.
-  int32_t remove_witnessed_vertex(int32_t s, int32_t t, int32_t p, int32_t q, int layers,
-                                  bool pinched, bool pockets, SuppressionMemo& memo,
-                                  bool& removed, SuppressionGrowth& growth) {
-    removed = false;
-    growth = SuppressionGrowth{};
+  static constexpr int32_t kSuppressionPlaceholder = std::numeric_limits<int32_t>::min() / 2;
+
+  struct SuppressionNewFace {
+    Triple oriented;
+    int32_t facet;
+    int32_t source_triangle;
+    bool planar;
+  };
+
+  struct SuppressionOldFace {
+    Triple oriented;
+    std::size_t group;
+  };
+
+  struct SuppressionContact {
+    std::size_t row;
+    int slot;
+    const SuppressionOldFace* face;
+  };
+
+  struct WedgeGeometry {
+    std::vector<SuppressionCell> cavity;
+    std::vector<std::array<double, 3>> normals;
+    double reach = std::numeric_limits<double>::infinity();
+  };
+
+  struct SuppressionState {
+    int32_t s;
+    int32_t t;
+    int32_t p;
+    int32_t q;
+    int layers;
+    bool pinched;
+    bool pockets;
+    int64_t stratum;
+    int64_t entity;
+    std::vector<int32_t> cells;
+    std::map<Triple, SuppressionOldFace> old_faces;
+    std::vector<std::vector<SuppressionNewFace>> groups;
+    std::unordered_map<int32_t, std::size_t> row_of;
+    std::vector<std::size_t> parent;
+    std::vector<SuppressionContact> contacts;
+    std::map<std::size_t, std::vector<std::size_t>> wedges;
+    std::vector<SuppressionCell> proposals;
+    std::vector<std::array<double, 3>> centers;
+    std::vector<int32_t> added;
+    std::vector<PlcSuppressionRoute> routes;
+    std::vector<SuppressionCell> open_sides;
+    std::vector<int32_t> absorbed;
+    std::unordered_set<int32_t> absorbed_set;
+    std::unordered_map<int32_t, std::vector<int32_t>> around;
+
+    SuppressionState(int32_t s_in, int32_t t_in, int32_t p_in, int32_t q_in, int layers_in,
+                     bool pinched_in, bool pockets_in, int64_t stratum_in, int64_t entity_in)
+        : s(s_in),
+          t(t_in),
+          p(p_in),
+          q(q_in),
+          layers(layers_in),
+          pinched(pinched_in),
+          pockets(pockets_in),
+          stratum(stratum_in),
+          entity(entity_in) {}
+
+    std::size_t find_root(std::size_t row) {
+      while (parent[row] != row) row = parent[row] = parent[parent[row]];
+      return row;
+    }
+
+    void record_route(int64_t kind, int64_t states, int64_t bytes, int64_t depth) {
+      routes.push_back({s, stratum, entity, kind, states, bytes, depth});
+    }
+  };
+
+  static int suppression_slot_of(const std::array<int32_t, 4>& v, int32_t vertex) {
+    return static_cast<int>(std::find(v.begin(), v.end(), vertex) - v.begin());
+  }
+
+  // Volume points appended for a replacement that is not committed die.
+  int32_t abandon_suppression(const SuppressionState& st) {
+    for (int32_t vertex : st.added) alive_[static_cast<std::size_t>(vertex)] = 0;
+    return PHX_MC_OK;
+  }
+
+  bool suppression_cell_positive(const std::array<int32_t, 4>& v,
+                                 const ExactPointRef* center) const {
+    if (std::find(v.begin(), v.end(), kGhostVertex) != v.end()) return true;
+    ExactPointRef corners[4];
+    for (int slot = 0; slot < 4; ++slot) {
+      corners[slot] = v[static_cast<std::size_t>(slot)] == kSuppressionPlaceholder
+                          ? *center
+                          : ref(v[static_cast<std::size_t>(slot)]);
+    }
+    return orient3d(corners[0], corners[1], corners[2], corners[3]) > 0;
+  }
+
+  SuppressionCell suppression_wall_of(int32_t cell, int slot) const {
+    const TetrahedralComplex& complex = triangulation_->complex();
+    const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
+    SuppressionCell wall{{tet.v[0], tet.v[1], tet.v[2], tet.v[3]},
+                         {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
+    wall.v[static_cast<std::size_t>(slot)] = kSuppressionPlaceholder;
+    wall.constraints[static_cast<std::size_t>(slot)] = complex.constraint(cell, slot);
+    return wall;
+  }
+
+  // Collects the star of s, its replaced/replacement subface groups, and the
+  // partition of the star into wedges separated by those subfaces.
+  int32_t collect_suppression_faces_and_wedges(SuppressionState& st, bool& ready) {
+    ready = false;
     TetrahedralComplex& complex = triangulation_->complex();
-    if (t >= 0) {
-      const int32_t flip_status = flip_star_toward(s, t);
+    if (st.t >= 0) {
+      const int32_t flip_status = flip_star_toward(st.s, st.t);
       if (flip_status != PHX_MC_OK) return flip_status;
     }
-    std::vector<int32_t> cells;
-    const int32_t cells_status = vertex_cells(s, cells);
+    const int32_t cells_status = vertex_cells(st.s, st.cells);
     if (cells_status != PHX_MC_OK) return cells_status;
-    struct NewFace {
-      Triple oriented;
-      int32_t facet;
-      int32_t source_triangle;
-      bool planar;
-    };
-    struct OldFace {
-      Triple oriented;
-      std::size_t group;
-    };
-    std::map<Triple, OldFace> old_faces;
-    std::vector<std::vector<NewFace>> groups;
-    if (t >= 0) {
+    if (st.t >= 0) {
       for (const auto* faces : {&source_faces_, &planar_source_faces_}) {
         const bool planar = faces == &planar_source_faces_;
-        for (const Triple& key : faces->keys_through(s)) {
+        for (const Triple& key : faces->keys_through(st.s)) {
           const PlcSourceFace& face = faces->at(key);
-          old_faces.emplace(key, OldFace{face.oriented, groups.size()});
-          groups.emplace_back();
-          if (std::find(key.begin(), key.end(), t) != key.end()) continue;
+          st.old_faces.emplace(key, SuppressionOldFace{face.oriented, st.groups.size()});
+          st.groups.emplace_back();
+          if (std::find(key.begin(), key.end(), st.t) != key.end()) continue;
           Triple mapped = face.oriented;
-          std::replace(mapped.begin(), mapped.end(), s, t);
-          groups.back().push_back({mapped, face.facet, face.source_triangle, planar});
+          std::replace(mapped.begin(), mapped.end(), st.s, st.t);
+          st.groups.back().push_back({mapped, face.facet, face.source_triangle, planar});
         }
       }
     } else {
       std::vector<SuppressionFan> fans;
-      if (!suppression_fans(s, p, q, fans)) return PHX_MC_OK;
+      if (!suppression_fans(st.s, st.p, st.q, fans)) return PHX_MC_OK;
       for (const SuppressionFan& fan : fans) {
         for (const Triple& face : fan.old_faces) {
-          old_faces.emplace(sorted_triple(face.data()), OldFace{face, groups.size()});
+          st.old_faces.emplace(sorted_triple(face.data()),
+                               SuppressionOldFace{face, st.groups.size()});
         }
-        groups.emplace_back();
+        st.groups.emplace_back();
         for (const Triple& face : fan.new_faces) {
-          groups.back().push_back({face, fan.facet, fan.source_triangle, fan.planar});
+          st.groups.back().push_back({face, fan.facet, fan.source_triangle, fan.planar});
         }
       }
     }
-
-    std::unordered_map<int32_t, std::size_t> row_of;
-    for (std::size_t row = 0; row < cells.size(); ++row) row_of.emplace(cells[row], row);
-    std::vector<std::size_t> parent(cells.size());
-    std::iota(parent.begin(), parent.end(), 0);
-    const auto root = [&](std::size_t row) {
-      while (parent[row] != row) row = parent[row] = parent[parent[row]];
-      return row;
-    };
-    struct Contact {
-      std::size_t row;
-      int slot;
-      const OldFace* face;
-    };
-    std::vector<Contact> contacts;
-    for (std::size_t row = 0; row < cells.size(); ++row) {
-      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cells[row])];
-      const int own = vertex_slot(tet, s);
+    for (std::size_t row = 0; row < st.cells.size(); ++row) st.row_of.emplace(st.cells[row], row);
+    st.parent.resize(st.cells.size());
+    std::iota(st.parent.begin(), st.parent.end(), std::size_t{0});
+    for (std::size_t row = 0; row < st.cells.size(); ++row) {
+      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(st.cells[row])];
+      const int own = vertex_slot(tet, st.s);
       for (int slot = 0; slot < 4; ++slot) {
         if (slot == own) continue;
         Triple face{};
         oriented_facet(tet.v, slot, face.data());
-        const auto old = old_faces.find(sorted_triple(face.data()));
-        if (old != old_faces.end()) {
-          contacts.push_back({row, slot, &old->second});
+        const auto old = st.old_faces.find(sorted_triple(face.data()));
+        if (old != st.old_faces.end()) {
+          st.contacts.push_back({row, slot, &old->second});
           continue;
         }
-        const auto neighbor = row_of.find(tet.n[slot]);
-        if (neighbor == row_of.end()) {
-          return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, s);
+        const auto neighbor = st.row_of.find(tet.n[slot]);
+        if (neighbor == st.row_of.end()) {
+          return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, st.s);
         }
-        parent[root(row)] = root(neighbor->second);
+        st.parent[st.find_root(row)] = st.find_root(neighbor->second);
       }
     }
-    std::map<std::size_t, std::vector<std::size_t>> wedges;
-    for (std::size_t row = 0; row < cells.size(); ++row) wedges[root(row)].push_back(row);
+    for (std::size_t row = 0; row < st.cells.size(); ++row) {
+      st.wedges[st.find_root(row)].push_back(row);
+    }
+    ready = true;
+    return PHX_MC_OK;
+  }
 
-    using Proposal = SuppressionCell;
-    constexpr int32_t kPlaceholder = std::numeric_limits<int32_t>::min() / 2;
-    const auto positive = [&](const std::array<int32_t, 4>& v, const ExactPointRef* center) {
-      if (std::find(v.begin(), v.end(), kGhostVertex) != v.end()) return true;
-      ExactPointRef corners[4];
-      for (int slot = 0; slot < 4; ++slot) {
-        corners[slot] = v[static_cast<std::size_t>(slot)] == kPlaceholder
-            ? *center : ref(v[static_cast<std::size_t>(slot)]);
+  // Cells over the new subfaces of the groups met by a wedge, once per group,
+  // oriented like the wedge cell that meets the group.
+  std::vector<SuppressionCell> suppression_subface_cells(
+      SuppressionState& st, const std::vector<std::size_t>& rows) const {
+    const TetrahedralComplex& complex = triangulation_->complex();
+    std::vector<SuppressionCell> result;
+    std::set<std::pair<std::size_t, bool>> emitted;
+    const std::size_t wedge_root = st.find_root(rows.front());
+    for (const SuppressionContact& contact : st.contacts) {
+      if (st.find_root(contact.row) != wedge_root) continue;
+      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(st.cells[contact.row])];
+      Triple seen{};
+      oriented_facet(tet.v, contact.slot, seen.data());
+      const bool same = FacetKey::of(seen.data()) == FacetKey::of(contact.face->oriented.data());
+      // A wedge meets a group from both sides along an open sheet.
+      if (!emitted.insert({contact.face->group, same}).second) continue;
+      for (const SuppressionNewFace& face : st.groups[contact.face->group]) {
+        SuppressionCell cell{transplant(tet.v, contact.slot, face.oriented, same),
+                             {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
+        if (tet.v[contact.slot] != kGhostVertex) {
+          cell.v[static_cast<std::size_t>(contact.slot)] = kSuppressionPlaceholder;
+        }
+        cell.constraints[static_cast<std::size_t>(contact.slot)] = face.facet;
+        result.push_back(cell);
       }
-      return orient3d(corners[0], corners[1], corners[2], corners[3]) > 0;
-    };
-    // Cells over the new subfaces of the groups met by a wedge, once per
-    // group, oriented like the wedge cell that meets the group.
-    const auto subface_cells = [&](const std::vector<std::size_t>& rows) {
-      std::vector<Proposal> result;
-      std::set<std::pair<std::size_t, bool>> emitted;
-      for (const Contact& contact : contacts) {
-        if (root(contact.row) != root(rows.front())) continue;
-        const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cells[contact.row])];
-        Triple seen{};
-        oriented_facet(tet.v, contact.slot, seen.data());
-        const bool same = FacetKey::of(seen.data()) == FacetKey::of(contact.face->oriented.data());
-        // A wedge meets a group from both sides along an open sheet.
-        if (!emitted.insert({contact.face->group, same}).second) continue;
-        for (const NewFace& face : groups[contact.face->group]) {
-          Proposal cell{transplant(tet.v, contact.slot, face.oriented, same),
-                        {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
-          if (tet.v[contact.slot] != kGhostVertex) cell.v[static_cast<std::size_t>(contact.slot)] = kPlaceholder;
-          cell.constraints[static_cast<std::size_t>(contact.slot)] = face.facet;
-          result.push_back(cell);
-        }
+    }
+    return result;
+  }
+
+  // Inner ray direction of a wedge (sum of unique inner unit subface normals,
+  // mapped back through the affine metric when present).
+  int32_t suppression_wedge_direction(const std::vector<std::array<double, 3>>& normals,
+                                      std::array<double, 3>& index_direction, double& norm) const {
+    double direction[3] = {0.0, 0.0, 0.0};
+    for (const auto& unit : normals) {
+      for (int axis = 0; axis < 3; ++axis) {
+        direction[axis] += unit[static_cast<std::size_t>(axis)];
       }
-      return result;
-    };
-    std::vector<Proposal> proposals;
-    std::vector<std::array<double, 3>> centers;
-    std::vector<int32_t> added;
-    // The search and peeling routes of the wedges filled so far, recorded
-    // when the removal commits.
-    std::vector<PlcSuppressionRoute> routes;
-    const auto stratum = static_cast<int64_t>(candidate_.witnesses[static_cast<std::size_t>(s)].stratum);
-    const int64_t entity = candidate_.witnesses[static_cast<std::size_t>(s)].entity;
-    const auto route = [&](int64_t kind, int64_t states, int64_t bytes, int64_t depth) {
-      routes.push_back({s, stratum, entity, kind, states, bytes, depth});
-    };
-    // Volume points appended for a replacement that is not committed die.
-    const auto abandon = [&]() {
-      for (int32_t vertex : added) alive_[static_cast<std::size_t>(vertex)] = 0;
-      return PHX_MC_OK;
-    };
-    // Fills one finite cavity (walls with the placeholder) by the first
-    // option that applies; appends the fill to the proposals and sets
-    // `done`, else leaves them unchanged. `blocked` are the star rows whose
-    // centroids may serve as Steiner apices; `search` admits the exhaustive
-    // Steiner-free search; `size` is the cell count reported as its
-    // evidence. With `partial`, only options 1 and 6 run (the fallback after
-    // every cavity of an attempt failed options 1 to 5) and `open_sides`
-    // receives the sides its partial wrap left open. `lineage` carries
-    // the visibility facts of earlier fills of this cavity's lineage.
-    std::vector<Proposal> open_sides;
-    const auto fill_wedge = [&](std::vector<Proposal> cavity,
-                                const std::vector<std::size_t>& blocked,
-                                const std::vector<std::array<double, 3>>& normals, double reach,
-                                bool search, bool partial_only, std::size_t size,
-                                SuppressionMemo::Lineage* lineage, bool& done) -> int32_t {
-      done = false;
-      // 1. The constrained Delaunay fill. Only for 6 (`partial_only`) does a
-      // stuck wrap go on past its stuck sides, keeping the partial fill and
-      // the open remainder; elsewhere it stops at its first stuck side.
-      std::vector<Proposal> wrapped;
-      std::vector<Proposal> remainder;
-      std::size_t nodes = 0;
-      const auto count_wrap = [&]() {
-        PlcSuppressionSearch& evidence = candidate_.suppression_search;
-        ++evidence.wraps;
-        evidence.wrap_cells += static_cast<int64_t>(nodes);
-        evidence.max_wrap_cells = std::max(evidence.max_wrap_cells, static_cast<int64_t>(nodes));
-      };
-      const bool wrap_ok = wrap_cavity(cavity, kPlaceholder, {}, false, wrapped, nodes,
-                                       partial_only ? &remainder : nullptr, lineage);
-      count_wrap();
-      if (wrap_ok) {
-        proposals.insert(proposals.end(), wrapped.begin(), wrapped.end());
-        done = true;
-        return PHX_MC_OK;
+    }
+    norm = std::sqrt(geometry::dot(direction, direction));
+    index_direction = {direction[0], direction[1], direction[2]};
+    if (input_.affine_metric != nullptr) {
+      TetMesh metric;
+      if (metric.set_affine_metric({input_.affine_metric, 9}) != PHX_MC_OK) {
+        return PHX_MC_INVALID_ARGUMENT;
       }
-      const std::vector<Proposal> partial = wrapped;
-      // A binary64 point y = s + l d (l halving) with every cone over
-      // `walls` exactly positive, and the cones, if one exists.
-      double direction[3] = {0.0, 0.0, 0.0};
-      for (const auto& unit : normals) {
-        for (int axis = 0; axis < 3; ++axis) direction[axis] += unit[static_cast<std::size_t>(axis)];
-      }
-      const double norm = std::sqrt(geometry::dot(direction, direction));
-      std::array<double, 3> index_direction{direction[0], direction[1], direction[2]};
-      if (input_.affine_metric != nullptr) {
-        TetMesh metric;
-        if (metric.set_affine_metric({input_.affine_metric, 9}) != PHX_MC_OK) {
-          return PHX_MC_INVALID_ARGUMENT;
+      index_direction = metric.metric_inverse_transform(index_direction);
+    }
+    return PHX_MC_OK;
+  }
+
+  // A binary64 point y = s + l d (l halving) with every cone over `walls`
+  // exactly positive, appending the cones to `st.proposals` if one exists.
+  bool suppression_cone_from_point(SuppressionState& st, std::span<const SuppressionCell> walls,
+                                   const std::vector<std::array<double, 3>>& normals,
+                                   const std::array<double, 3>& index_direction, double norm,
+                                   double reach) const {
+    bool found = false;
+    double location[3] = {0.0, 0.0, 0.0};
+    if (!normals.empty() && norm > 0.0 && std::isfinite(reach) && reach > 0.0) {
+      for (double step = 0.25 * reach; step > 0x1p-40 * reach && !found; step *= 0.5) {
+        for (int axis = 0; axis < 3; ++axis) {
+          location[axis] =
+              point(st.s)[axis] + step * index_direction[static_cast<std::size_t>(axis)] / norm;
         }
-        index_direction = metric.metric_inverse_transform(index_direction);
-      }
-      const auto cone_from_point = [&](std::vector<Proposal> walls) {
-        bool found = false;
-        double location[3];
-        if (!normals.empty() && norm > 0.0 && std::isfinite(reach) && reach > 0.0) {
-          for (double step = 0.25 * reach; step > 0x1p-40 * reach && !found; step *= 0.5) {
-            for (int axis = 0; axis < 3; ++axis) {
-              location[axis] = point(s)[axis] + step * index_direction[axis] / norm;
-            }
-            if (!geometry::point_in_domain(location)) continue;
-            const ExactPointRef center{location, nullptr};
-            found = std::all_of(walls.begin(), walls.end(), [&](const Proposal& cone) {
-              return positive(cone.v, &center);
-            });
-          }
-        }
-        if (!found) return false;
-        // Placeholder ids of later centers stay distinct until appended.
-        for (Proposal& cone : walls) {
-          std::replace(cone.v.begin(), cone.v.end(), kPlaceholder,
-                       kPlaceholder + 1 + static_cast<int32_t>(centers.size()));
-        }
-        centers.push_back({location[0], location[1], location[2]});
-        proposals.insert(proposals.end(), walls.begin(), walls.end());
-        return true;
-      };
-      const auto slot_of = [](const std::array<int32_t, 4>& v, int32_t vertex) {
-        return static_cast<int>(std::find(v.begin(), v.end(), vertex) - v.begin());
-      };
-      // Cones from the cavity vertex `apex` over every wall of `walls` not
-      // through it (option 2), into `cones`, when every cone is positive and
-      // every wall through apex is a face of a cone with its orientation. A
-      // cone face through apex that is a wall carries that wall's mark.
-      const auto cones_from_vertex = [&](const std::vector<Proposal>& walls, int32_t apex,
-                                         std::vector<Proposal>& cones) {
-        cones.clear();
-        std::map<Triple, int32_t> through;
-        std::vector<FacetKey> sides;
-        std::vector<FacetKey> faces;
-        for (const Proposal& wall : walls) {
-          if (std::find(wall.v.begin(), wall.v.end(), apex) == wall.v.end()) continue;
-          const int slot = slot_of(wall.v, kPlaceholder);
-          Triple face{};
-          oriented_facet(wall.v.data(), slot, face.data());
-          through.emplace(sorted_triple(face.data()),
-                          wall.constraints[static_cast<std::size_t>(slot)]);
-          sides.push_back(FacetKey::of(face.data()));
-        }
-        for (const Proposal& wall : walls) {
-          if (std::find(wall.v.begin(), wall.v.end(), apex) != wall.v.end()) continue;
-          Proposal cone = wall;
-          std::replace(cone.v.begin(), cone.v.end(), kPlaceholder, apex);
-          if (!positive(cone.v, nullptr)) return false;
-          const int own = slot_of(cone.v, apex);
-          for (int slot = 0; slot < 4; ++slot) {
-            if (slot == own) continue;
-            Triple face{};
-            oriented_facet(cone.v.data(), slot, face.data());
-            faces.push_back(FacetKey::of(face.data()));
-            const auto known = through.find(sorted_triple(face.data()));
-            if (known != through.end()) cone.constraints[static_cast<std::size_t>(slot)] = known->second;
-          }
-          cones.push_back(cone);
-        }
-        std::sort(faces.begin(), faces.end());
-        return std::all_of(sides.begin(), sides.end(), [&](const FacetKey& side) {
-          return std::binary_search(faces.begin(), faces.end(), side);
+        if (!geometry::point_in_domain(location)) continue;
+        const ExactPointRef center{location, nullptr};
+        found = std::all_of(walls.begin(), walls.end(), [&](const SuppressionCell& cone) {
+          return suppression_cell_positive(cone.v, &center);
         });
-      };
-      // 9. (`pockets`: passes after a pinched pass that removed no point)
-      // The sides 6 left open, split into pockets (sides joined across
-      // shared edges), each filled on its own: cones from one of its
-      // vertices (cones_from_vertex), else cones from the point y of 4,
-      // else the peel of wrap_cavity from the binary64 centroid of its
-      // vertices (the sides the centroid does not see closed by pocket
-      // vertices, the rest coned from it, as in relocate_by_peeling). A
-      // pocket's sides bound it as a closed surface, so positive cells
-      // pairing every face tile it, and the partial fill with the pockets'
-      // fills tiles the cavity. A grown cavity's partial wrap can close
-      // every side around s and still leave pockets far from it, which y
-      // does not see.
-      const auto cone_pockets = [&](const std::vector<Proposal>& open) {
-        std::vector<std::size_t> parent(open.size());
-        std::iota(parent.begin(), parent.end(), 0);
-        const auto find = [&](std::size_t row) {
-          while (parent[row] != row) row = parent[row] = parent[parent[row]];
-          return row;
-        };
-        std::map<std::pair<int32_t, int32_t>, std::size_t> edges;
-        for (std::size_t row = 0; row < open.size(); ++row) {
-          Triple face{};
-          oriented_facet(open[row].v.data(), slot_of(open[row].v, kPlaceholder), face.data());
-          for (int k = 0; k < 3; ++k) {
-            const int32_t a = face[static_cast<std::size_t>(k)];
-            const int32_t b = face[static_cast<std::size_t>((k + 1) % 3)];
-            const auto [known, fresh] = edges.emplace(std::minmax(a, b), row);
-            if (!fresh) parent[find(row)] = find(known->second);
-          }
-        }
-        std::map<std::size_t, std::vector<Proposal>> pockets;
-        for (std::size_t row = 0; row < open.size(); ++row) pockets[find(row)].push_back(open[row]);
-        for (const auto& [unused, walls] : pockets) {
-          (void)unused;
-          std::set<int32_t> vertices;
-          for (const Proposal& wall : walls) {
-            for (int32_t vertex : wall.v) {
-              if (vertex != kPlaceholder) vertices.insert(vertex);
-            }
-          }
-          bool coned = false;
-          for (int32_t apex : vertices) {
-            std::vector<Proposal> cones;
-            if (cones_from_vertex(walls, apex, cones)) {
-              proposals.insert(proposals.end(), cones.begin(), cones.end());
-              coned = true;
-              break;
-            }
-          }
-          if (!coned) coned = cone_from_point(walls);
-          if (!coned) {
-            double location[3] = {0.0, 0.0, 0.0};
-            for (int32_t vertex : vertices) {
-              for (int axis = 0; axis < 3; ++axis) location[axis] += point(vertex)[axis];
-            }
-            for (double& coordinate : location) coordinate /= static_cast<double>(vertices.size());
-            if (geometry::point_in_domain(location)) {
-              // The peel of wrap_cavity (relocate_by_peeling) from the
-              // centroid: the sides it does not see are closed by pocket
-              // vertices first, the rest are coned from it.
-              const ExactPointRef center{location, nullptr};
-              std::vector<Proposal> peeled;
-              std::vector<Proposal> rest;
-              std::size_t peel_nodes = 0;
-              coned = wrap_cavity(walls, kPlaceholder, {}, false, peeled, peel_nodes, &rest,
-                                  nullptr, nullptr, &center);
-              PlcSuppressionSearch& evidence = candidate_.suppression_search;
-              ++evidence.wraps;
-              evidence.wrap_cells += static_cast<int64_t>(peel_nodes);
-              evidence.max_wrap_cells =
-                  std::max(evidence.max_wrap_cells, static_cast<int64_t>(peel_nodes));
-              if (coned) {
-                if (!rest.empty()) {
-                  for (Proposal& cone : rest) {
-                    std::replace(cone.v.begin(), cone.v.end(), kPlaceholder,
-                                 kPlaceholder + 1 + static_cast<int32_t>(centers.size()));
-                  }
-                  centers.push_back({location[0], location[1], location[2]});
-                }
-                proposals.insert(proposals.end(), peeled.begin(), peeled.end());
-                proposals.insert(proposals.end(), rest.begin(), rest.end());
-              }
-            }
-          }
-          if (!coned) return false;
-        }
-        return true;
-      };
-      // 6. (`partial_only`) The partial constrained Delaunay wrap of 1
-      // (every side it could close) and cones from one binary64 point over
-      // the sides it left open: positive cells pairing every face, with the
-      // cavity walls as boundary, tile the cavity, so the remainder need
-      // not be star-shaped as a whole, only seen from y side by side; with
-      // `pockets`, then 9.
-      if (partial_only) {
-        open_sides = remainder;
-        if (remainder.empty()) {
-          if (partial.empty()) return PHX_MC_OK;
-          proposals.insert(proposals.end(), partial.begin(), partial.end());
-          done = true;
-          return PHX_MC_OK;
-        }
-        const std::size_t before = proposals.size();
-        const std::size_t placed = centers.size();
-        proposals.insert(proposals.end(), partial.begin(), partial.end());
-        done = cone_from_point(remainder);
-        if (!done && pockets) done = cone_pockets(remainder);
-        if (!done) {
-          proposals.resize(before);
-          centers.resize(placed);
-        }
-        return PHX_MC_OK;
-      }
-      // 2. Cones from one cavity vertex v over every wall not through v: a
-      // tiling when the cavity is strictly star-shaped from v. As chains,
-      // the cones' boundary is the sum of the walls, in which the two sides
-      // of a sheet inside the cavity (a new subface the wedge meets from
-      // both sides) cancel; so every wall through v must also be a face of
-      // a cone, with its orientation, or the cones run across that subface
-      // and it and its segment intervals are lost. On a cavity whose walls
-      // bound it as a closed surface this holds whenever every cone is
-      // positive (cones_from_vertex).
-      std::set<int32_t> on_walls;
-      for (const Proposal& wall : cavity) {
-        for (int32_t vertex : wall.v) {
-          if (vertex != kPlaceholder) on_walls.insert(vertex);
-        }
-      }
-      for (int32_t apex : on_walls) {
-        std::vector<Proposal> cones;
-        if (!cones_from_vertex(cavity, apex, cones)) continue;
-        proposals.insert(proposals.end(), cones.begin(), cones.end());
-        done = true;
-        return PHX_MC_OK;
-      }
-      // 3. Steiner-assisted fill: interior points of the cells that block
-      // the contraction (every cell without a target) join the apices.
-      std::vector<int32_t> extra;
-      for (std::size_t row : blocked) {
-        if (extra.size() == 8) break;
-        const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cells[row])];
-        double centroid[3] = {0.0, 0.0, 0.0};
-        for (int32_t vertex : tet.v) {
-          for (int axis = 0; axis < 3; ++axis) centroid[axis] += 0.25 * point(vertex)[axis];
-        }
-        if (!geometry::point_in_domain(centroid)) continue;
-        int32_t vertex = -1;
-        const int32_t status = add_volume_point(centroid, vertex);
-        if (status != PHX_MC_OK) return status;
-        added.push_back(vertex);
-        extra.push_back(vertex);
-      }
-      nodes = 0;
-      const bool extra_ok =
-          !extra.empty() &&
-          wrap_cavity(cavity, kPlaceholder, extra, false, wrapped, nodes, nullptr, lineage);
-      if (!extra.empty()) count_wrap();
-      if (extra_ok) {
-        proposals.insert(proposals.end(), wrapped.begin(), wrapped.end());
-        done = true;
-        return PHX_MC_OK;
-      }
-      // 4. Cones from one binary64 point over the walls.
-      if (cone_from_point(cavity)) {
-        done = true;
-        return PHX_MC_OK;
-      }
-      // 5. The exact exhaustive Steiner-free search (wrap_cavity), reached
-      // only after every polynomial option has failed, and only for the
-      // wedge itself and its first merged layer: Steiner-free fill existence
-      // is NP-complete, while a larger merged cavity gives the polynomial
-      // fills more room. A search over the declared budget is inconclusive:
-      // the wedge stays unfilled here and the point's first such search is
-      // kept as the evidence of a later peeling (or of its refusal).
-      if (search) {
-        nodes = 0;
-        PlcSuppressionSearch& evidence = candidate_.suppression_search;
-        SearchAccount account{evidence.node_budget - evidence.nodes, evidence.byte_budget};
-        const bool searched = wrap_cavity(cavity, kPlaceholder, {}, true, wrapped, nodes,
-                                          nullptr, lineage, &account);
-        ++evidence.searches;
-        evidence.nodes += static_cast<int64_t>(nodes);
-        evidence.max_nodes = std::max(evidence.max_nodes, static_cast<int64_t>(nodes));
-        evidence.max_wedge_cells = std::max(evidence.max_wedge_cells, static_cast<int64_t>(size));
-        evidence.max_bytes = std::max(evidence.max_bytes, account.bytes);
-        evidence.max_depth = std::max(evidence.max_depth, account.depth);
-        if (account.exceeded) {
-          ++evidence.inconclusive;
-          if (evidence.exceeded == 0) {
-            evidence.exceeded = 1;
-            evidence.exceeded_nodes = static_cast<int64_t>(nodes);
-            evidence.exceeded_bytes = account.bytes;
-            evidence.exceeded_depth = account.depth;
-          }
-          inconclusive_.emplace(s, std::array<int64_t, 3>{static_cast<int64_t>(nodes),
-                                                          account.bytes, account.depth});
-        } else if (searched) {
-          ++evidence.fills;
-          route(kPlcRouteSearch, static_cast<int64_t>(nodes), account.bytes, account.depth);
-          proposals.insert(proposals.end(), wrapped.begin(), wrapped.end());
-          done = true;
-          return PHX_MC_OK;
-        }
-      }
-      // 8. (`pinched` passes, after every option above has failed in the
-      // passes before) Relocation of s with peeling (relocate_by_peeling)
-      // along the ray of 4, then along the rays from s toward the centroids
-      // of the blocked star cells (the cells of 3), in their order. In a
-      // thin wedge (a crease of a few degrees between its subface planes)
-      // the points of the ray of 4 within reach can all leave a side that
-      // neither they see nor a cavity vertex closes, while a point toward
-      // the inside of one of its cells peels (R002: lobed-sphere-1 with 64
-      // ulps, a 9.5 degree crease). Each ray has at most 40 points and
-      // there are at most as many rays as star cells, so this ends; every
-      // relocation is checked exactly as before.
-      if (pinched && !normals.empty()) {
-        const int32_t apex = kPlaceholder + 1 + static_cast<int32_t>(centers.size());
-        std::array<double, 3> location{};
-        bool centered = false;
-        bool relocated = relocate_by_peeling(cavity, kPlaceholder, apex, point(s),
-                                             index_direction, norm, reach, lineage, wrapped,
-                                             location, centered);
-        if (!relocated) {
-          for (std::size_t row : blocked) {
-            const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cells[row])];
-            std::array<double, 3> toward{0.0, 0.0, 0.0};
-            for (int32_t vertex : tet.v) {
-              for (int axis = 0; axis < 3; ++axis) {
-                toward[static_cast<std::size_t>(axis)] +=
-                    0.25 * (point(vertex)[axis] - point(s)[axis]);
-              }
-            }
-            const double length = std::sqrt(geometry::dot(toward.data(), toward.data()));
-            if (!(length > 0.0)) continue;
-            relocated = relocate_by_peeling(cavity, kPlaceholder, apex, point(s), toward,
-                                            length, reach, lineage, wrapped, location, centered);
-            if (relocated) break;
-          }
-        }
-        if (relocated) {
-          if (centered) centers.push_back(location);
-          proposals.insert(proposals.end(), wrapped.begin(), wrapped.end());
-          const auto first = inconclusive_.find(s);
-          if (first == inconclusive_.end()) {
-            route(kPlcRoutePeel, 0, 0, 0);
-          } else {
-            route(kPlcRoutePeelAfterInconclusive, first->second[0], first->second[1],
-                  first->second[2]);
-          }
-          done = true;
-        }
-      }
-      return PHX_MC_OK;
-    };
-    // Cells outside the star absorbed into a wedge's grown cavity.
-    std::vector<int32_t> absorbed;
-    std::unordered_set<int32_t> absorbed_set;
-    const auto wall_of = [&](int32_t cell, int slot) {
-      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
-      Proposal wall{{tet.v[0], tet.v[1], tet.v[2], tet.v[3]},
-                    {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
-      wall.v[static_cast<std::size_t>(slot)] = kPlaceholder;
-      wall.constraints[static_cast<std::size_t>(slot)] = complex.constraint(cell, slot);
-      return wall;
-    };
-    // Cells around a vertex, for the enclosure test of merging.
-    std::unordered_map<int32_t, std::vector<int32_t>> around;
-    // The cavity of a wedge merged with `layers` layers of finite cells, each
-    // layer the admissible cells across unconstrained faces of the previous
-    // one (never across a subface, so the cavity stays on the same side of
-    // every constraint), excluding the star and the cells merged by other
-    // wedges. A cell is admissible unless it shares a subface with the
-    // cavity or every cell around one of its source or boundary vertices
-    // would be removed: that vertex would be enclosed, and the fill keeps
-    // every such vertex but s. A volume Steiner point (placed by a planar
-    // fan flip of recovery or by an earlier suppression; no witness or
-    // constraint involves it) may be enclosed: the fill, built from the
-    // walls, leaves it out and it is removed with s. Such points sit as
-    // close as the halvings that placed them allowed to the subfaces and
-    // segments of their own fans, which s may share, and a point that
-    // stays a wall vertex of every merged cavity can pin a wedge with no
-    // fill at any layer.
-    // Admission only shrinks as the cavity grows, so a rejected cell stays
-    // rejected. The walls are the new subfaces and the faces of the cavity
-    // not shared by two of its cells. `extended` tells whether layer
-    // `layers` admitted a cell; when it did not, the constraint-delimited
-    // region reachable from the wedge is exhausted.
-    const auto grow_wedge = [&](const std::vector<std::size_t>& rows, int layers,
-                                std::vector<int32_t>& grown, std::vector<Proposal>& walls,
-                                bool& extended) -> int32_t {
-      grown.clear();
-      walls.clear();
-      extended = false;
-      const std::size_t wedge = root(rows.front());
-      std::unordered_set<int32_t> inside;
-      const auto in_cavity = [&](int32_t cell) {
-        if (inside.contains(cell)) return true;
-        const auto row = row_of.find(cell);
-        return row != row_of.end() && root(row->second) == wedge;
-      };
-      const auto removed_cell = [&](int32_t cell) {
-        return row_of.contains(cell) || absorbed_set.contains(cell) || inside.contains(cell);
-      };
-      std::vector<int32_t> frontier;
-      for (std::size_t row : rows) frontier.push_back(cells[row]);
-      for (int layer = 0; layer < layers && !frontier.empty(); ++layer) {
-        std::vector<int32_t> next;
-        for (int32_t cell : frontier) {
-          const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
-          const bool star = row_of.contains(cell);
-          for (int slot = 0; slot < 4; ++slot) {
-            if (star && tet.v[slot] != s) continue;
-            const int32_t neighbor = tet.n[slot];
-            if (neighbor < 0 || complex.constraint(cell, slot) != kNoConstraint) continue;
-            const Tetrahedron& candidate = complex.tets[static_cast<std::size_t>(neighbor)];
-            if (removed_cell(neighbor) || is_ghost(candidate)) continue;
-            bool admissible = true;
-            for (int k = 0; k < 4 && admissible; ++k) {
-              admissible = !in_cavity(candidate.n[k]) ||
-                  complex.constraint(neighbor, k) == kNoConstraint;
-            }
-            for (int k = 0; k < 4 && admissible; ++k) {
-              const int32_t vertex = candidate.v[k];
-              if (volume_vertex(vertex)) continue;
-              auto found = around.find(vertex);
-              if (found == around.end()) {
-                std::vector<int32_t> incident;
-                const int32_t status = vertex_cells(vertex, incident);
-                if (status != PHX_MC_OK) return status;
-                found = around.emplace(vertex, std::move(incident)).first;
-              }
-              admissible = std::any_of(found->second.begin(), found->second.end(),
-                                       [&](int32_t other) {
-                                         return other != neighbor && !removed_cell(other);
-                                       });
-            }
-            if (!admissible) continue;
-            inside.insert(neighbor);
-            grown.push_back(neighbor);
-            next.push_back(neighbor);
-          }
-        }
-        extended = layer + 1 == layers && !next.empty();
-        frontier = std::move(next);
-      }
-      if (grown.empty()) return PHX_MC_OK;
-      walls = subface_cells(rows);
-      for (std::size_t row : rows) {
-        const int32_t cell = cells[row];
-        const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
-        const int own = vertex_slot(tet, s);
-        if (!inside.contains(tet.n[own])) walls.push_back(wall_of(cell, own));
-      }
-      for (int32_t cell : grown) {
-        const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
-        for (int slot = 0; slot < 4; ++slot) {
-          if (!in_cavity(tet.n[slot])) walls.push_back(wall_of(cell, slot));
-        }
-      }
-      return PHX_MC_OK;
-    };
-    int64_t ordinal = -1;
-    for (const auto& [unused, rows] : wedges) {
-      (void)unused;
-      ++ordinal;
-      bool ghost = false;
-      std::vector<std::size_t> blocked;
-      for (std::size_t row : rows) {
-        ghost = ghost || is_ghost(complex.tets[static_cast<std::size_t>(cells[row])]);
-        if (t < 0) blocked.push_back(row);
-      }
-      if (t >= 0) {
-        std::vector<Proposal> collapse;
-        bool star_shaped = true;
-        for (std::size_t row : rows) {
-          const int32_t cell = cells[row];
-          const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
-          if (vertex_slot(tet, t) >= 0) continue;
-          Proposal proposal{};
-          for (int slot = 0; slot < 4; ++slot) {
-            proposal.v[static_cast<std::size_t>(slot)] = tet.v[slot] == s ? t : tet.v[slot];
-            proposal.constraints[static_cast<std::size_t>(slot)] = complex.constraint(cell, slot);
-          }
-          if (!positive(proposal.v, nullptr)) {
-            star_shaped = false;
-            blocked.push_back(row);
-          }
-          collapse.push_back(proposal);
-        }
-        if (star_shaped) {
-          proposals.insert(proposals.end(), collapse.begin(), collapse.end());
-          continue;
-        }
-      }
-      if (ghost) {
-        // A hull wedge: ghost cells, each over one subface through s.
-        std::size_t covered = 0;
-        for (const Contact& contact : contacts) {
-          const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cells[contact.row])];
-          if (root(contact.row) == root(rows.front()) && tet.v[contact.slot] == kGhostVertex) {
-            ++covered;
-          }
-        }
-        if (covered != rows.size()) return abandon();
-        const std::vector<Proposal> hull = subface_cells(rows);
-        proposals.insert(proposals.end(), hull.begin(), hull.end());
-        continue;
-      }
-      // The cavity walls: the new subfaces and the link faces (s replaced
-      // by the placeholder) with their marks.
-      std::vector<Proposal> cavity = subface_cells(rows);
-      std::vector<std::array<double, 3>> normals;
-      double reach = std::numeric_limits<double>::infinity();
-      for (std::size_t row : rows) {
-        const int32_t cell = cells[row];
-        const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
-        const int own = vertex_slot(tet, s);
-        Proposal link{{tet.v[0], tet.v[1], tet.v[2], tet.v[3]},
-                      {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
-        link.v[static_cast<std::size_t>(own)] = kPlaceholder;
-        link.constraints[static_cast<std::size_t>(own)] = complex.constraint(cell, own);
-        cavity.push_back(link);
-        for (int32_t vertex : tet.v) {
-          if (vertex != s) {
-            double distance = geometry::squared_distance(point(s), point(vertex));
-            if (input_.affine_metric != nullptr) {
-              distance = 0.0;
-              for (int axis = 0; axis < 3; ++axis) {
-                double component = 0.0;
-                for (int col = 0; col < 3; ++col) {
-                  component += input_.affine_metric[3 * axis + col] *
-                      (point(vertex)[col] - point(s)[col]);
-                }
-                distance += component * component;
-              }
-            }
-            reach = std::min(reach, std::sqrt(distance));
-          }
-        }
-      }
-      for (const Contact& contact : contacts) {
-        if (root(contact.row) != root(rows.front())) continue;
-        const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cells[contact.row])];
-        Triple face{};
-        oriented_facet(tet.v, contact.slot, face.data());
-        double u[3], w[3], normal[3], offset[3];
-        geometry::difference(point(face[1]), point(face[0]), u);
-        geometry::difference(point(face[2]), point(face[0]), w);
-        geometry::cross(u, w, normal);
-        geometry::difference(point(tet.v[contact.slot]), point(s), offset);
-        if (input_.affine_metric != nullptr) {
-          double world_u[3] = {}, world_w[3] = {}, world_offset[3] = {};
-          for (int row = 0; row < 3; ++row) {
-            for (int col = 0; col < 3; ++col) {
-              world_u[row] += input_.affine_metric[3 * row + col] * u[col];
-              world_w[row] += input_.affine_metric[3 * row + col] * w[col];
-              world_offset[row] += input_.affine_metric[3 * row + col] * offset[col];
-            }
-          }
-          geometry::cross(world_u, world_w, normal);
-          std::copy_n(world_offset, 3, offset);
-        }
-        const double length = std::sqrt(geometry::dot(normal, normal));
-        if (!(length > 0.0)) continue;
-        const double sign = geometry::dot(normal, offset) < 0.0 ? -1.0 : 1.0;
-        const std::array<double, 3> unit{sign * normal[0] / length, sign * normal[1] / length,
-                                         sign * normal[2] / length};
-        if (std::none_of(normals.begin(), normals.end(), [&](const auto& known) {
-              return known[0] * unit[0] + known[1] * unit[1] + known[2] * unit[2] > 1.0 - 0x1p-30;
-            })) {
-          normals.push_back(unit);
-        }
-      }
-      bool done = false;
-      SuppressionMemo::Lineage* own = memo.lineage(t, ordinal, 0);
-      int32_t status = fill_wedge(cavity, blocked, normals, reach,
-                                  layers <= 1 && !pinched && !pockets, false, rows.size(), own,
-                                  done);
-      if (status != PHX_MC_OK) return status;
-      // 7. With layers > 0, the wedge merged with that many layers of cells
-      // around it (grow_wedge), filled by options 1 to 5 (the exhaustive
-      // search only for the first layer); then option 6 on the wedge and on
-      // the merged cavity. Option 6 runs only in these passes, so the fills
-      // of the ordinary passes are unchanged.
-      std::vector<int32_t> grown;
-      bool merged = false;
-      if (!done && layers > 0) {
-        std::vector<Proposal> walls;
-        bool reached = false;
-        status = grow_wedge(rows, layers, grown, walls, reached);
-        if (status != PHX_MC_OK) return status;
-        const std::size_t size = rows.size() + grown.size();
-        SuppressionMemo::Lineage* wider = memo.lineage(t, ordinal, 1);
-        if (!grown.empty()) {
-          status = fill_wedge(walls, blocked, normals, reach, layers == 1 && !pockets, false, size,
-                              wider, merged);
-          if (status != PHX_MC_OK) return status;
-        }
-        if (!merged) {
-          status = fill_wedge(cavity, blocked, normals, reach, false, true, rows.size(), own, done);
-          if (status != PHX_MC_OK) return status;
-        }
-        if (!done && !merged && !grown.empty()) {
-          status = fill_wedge(walls, blocked, normals, reach, false, true, size, wider, merged);
-          if (status != PHX_MC_OK) return status;
-        }
-        done = done || merged;
-        PlcSuppressionSearch& evidence = candidate_.suppression_search;
-        if (merged) {
-          ++evidence.merges;
-          evidence.max_merge_layers = std::max(evidence.max_merge_layers,
-                                               static_cast<int64_t>(layers));
-        } else if (!done && !reached) {
-          ++evidence.exhausted;
-          evidence.max_exhausted_cells =
-              std::max(evidence.max_exhausted_cells, static_cast<int64_t>(size));
-        }
-        // Unfilled with its region still growing: the merged cavity's
-        // partial wrap was the last fill tried, so `open_sides` are its;
-        // the obstruction is those with a vertex among the wedge's own
-        // cavity vertices.
-        if (!done && reached) {
-          std::unordered_set<int32_t> own_vertices;
-          for (const Proposal& wall : cavity) {
-            for (int32_t vertex : wall.v) {
-              if (vertex != kPlaceholder) own_vertices.insert(vertex);
-            }
-          }
-          growth.extended = true;
-          growth.wedge = static_cast<std::size_t>(ordinal);
-          for (const Proposal& side : open_sides) {
-            const int slot = static_cast<int>(
-                std::find(side.v.begin(), side.v.end(), kPlaceholder) - side.v.begin());
-            Triple face{};
-            oriented_facet(side.v.data(), slot, face.data());
-            if (std::any_of(face.begin(), face.end(),
-                            [&](int32_t vertex) { return own_vertices.contains(vertex); })) {
-              growth.obstruction.push_back(FacetKey::of(face.data()));
-            }
-          }
-          std::sort(growth.obstruction.begin(), growth.obstruction.end());
-        }
-      }
-      if (!done) return abandon();
-      if (merged) {
-        for (int32_t cell : grown) {
-          absorbed.push_back(cell);
-          absorbed_set.insert(cell);
-        }
       }
     }
+    if (!found) return false;
+    // Placeholder ids of later centers stay distinct until appended.
+    const int32_t placeholder_id =
+        kSuppressionPlaceholder + 1 + static_cast<int32_t>(st.centers.size());
+    st.proposals.reserve(st.proposals.size() + walls.size());
+    for (const SuppressionCell& wall : walls) {
+      SuppressionCell cone = wall;
+      std::replace(cone.v.begin(), cone.v.end(), kSuppressionPlaceholder, placeholder_id);
+      st.proposals.push_back(cone);
+    }
+    st.centers.push_back({location[0], location[1], location[2]});
+    return true;
+  }
 
-    for (std::size_t row = 0; row < centers.size(); ++row) {
-      int32_t vertex = -1;
-      const int32_t status = add_volume_point(centers[row].data(), vertex);
-      if (status != PHX_MC_OK) return status;
-      added.push_back(vertex);
-      for (Proposal& proposal : proposals) {
-        std::replace(proposal.v.begin(), proposal.v.end(),
-                     kPlaceholder + 1 + static_cast<int32_t>(row), vertex);
+  // Cones from the cavity vertex `apex` over every wall of `walls` not
+  // through it (option 2), into `cones`, when every cone is positive and
+  // every wall through apex is a face of a cone with its orientation. A cone
+  // face through apex that is a wall carries that wall's mark.
+  bool suppression_cones_from_vertex(std::span<const SuppressionCell> walls, int32_t apex,
+                                     std::vector<SuppressionCell>& cones) const {
+    cones.clear();
+    std::map<Triple, int32_t> through;
+    std::vector<FacetKey> sides;
+    std::vector<FacetKey> faces;
+    for (const SuppressionCell& wall : walls) {
+      if (std::find(wall.v.begin(), wall.v.end(), apex) == wall.v.end()) continue;
+      const int slot = suppression_slot_of(wall.v, kSuppressionPlaceholder);
+      Triple face{};
+      oriented_facet(wall.v.data(), slot, face.data());
+      through.emplace(sorted_triple(face.data()),
+                      wall.constraints[static_cast<std::size_t>(slot)]);
+      sides.push_back(FacetKey::of(face.data()));
+    }
+    for (const SuppressionCell& wall : walls) {
+      if (std::find(wall.v.begin(), wall.v.end(), apex) != wall.v.end()) continue;
+      SuppressionCell cone = wall;
+      std::replace(cone.v.begin(), cone.v.end(), kSuppressionPlaceholder, apex);
+      if (!suppression_cell_positive(cone.v, nullptr)) return false;
+      const int own = suppression_slot_of(cone.v, apex);
+      for (int slot = 0; slot < 4; ++slot) {
+        if (slot == own) continue;
+        Triple face{};
+        oriented_facet(cone.v.data(), slot, face.data());
+        faces.push_back(FacetKey::of(face.data()));
+        const auto known = through.find(sorted_triple(face.data()));
+        if (known != through.end()) {
+          cone.constraints[static_cast<std::size_t>(slot)] = known->second;
+        }
+      }
+      cones.push_back(cone);
+    }
+    std::sort(faces.begin(), faces.end());
+    return std::all_of(sides.begin(), sides.end(), [&](const FacetKey& side) {
+      return std::binary_search(faces.begin(), faces.end(), side);
+    });
+  }
+
+  // Option 9 (`pockets`): splits the sides left open by a partial wrap into
+  // edge-connected pockets and fills each pocket independently (vertex cones,
+  // ray cone point, or centroid peel).
+  bool suppression_cone_pockets(SuppressionState& st, std::span<const SuppressionCell> open,
+                                const std::vector<std::array<double, 3>>& normals,
+                                const std::array<double, 3>& index_direction, double norm,
+                                double reach) {
+    std::vector<std::size_t> parent(open.size());
+    std::iota(parent.begin(), parent.end(), std::size_t{0});
+    const auto find = [&](std::size_t row) {
+      while (parent[row] != row) row = parent[row] = parent[parent[row]];
+      return row;
+    };
+    std::map<std::pair<int32_t, int32_t>, std::size_t> edges;
+    for (std::size_t row = 0; row < open.size(); ++row) {
+      Triple face{};
+      oriented_facet(open[row].v.data(), suppression_slot_of(open[row].v, kSuppressionPlaceholder),
+                     face.data());
+      for (int k = 0; k < 3; ++k) {
+        const int32_t a = face[static_cast<std::size_t>(k)];
+        const int32_t b = face[static_cast<std::size_t>((k + 1) % 3)];
+        const auto [known, fresh] = edges.emplace(std::minmax(a, b), row);
+        if (!fresh) parent[find(row)] = find(known->second);
       }
     }
-    // The cavity edit checks the proposal against the link of the removed
-    // cells, around which the subfaces and segment interval through s are
-    // interior. So the removal also requires, whatever filled each wedge,
-    // the chain interval (p, q) that replaces the two through a segment
-    // point as an edge of the proposal (the segment passes through s, inside
-    // the removed cells) and every new subface as a face with its mark
-    // (CavityEdit::preserve). A proposal without them is not committed.
-    if (p >= 0 && q >= 0 &&
-        std::none_of(proposals.begin(), proposals.end(), [&](const Proposal& cell) {
-          return std::find(cell.v.begin(), cell.v.end(), p) != cell.v.end() &&
-                 std::find(cell.v.begin(), cell.v.end(), q) != cell.v.end();
+    std::map<std::size_t, std::vector<SuppressionCell>> pockets;
+    for (std::size_t row = 0; row < open.size(); ++row) pockets[find(row)].push_back(open[row]);
+    for (const auto& [unused, walls] : pockets) {
+      (void)unused;
+      std::set<int32_t> vertices;
+      for (const SuppressionCell& wall : walls) {
+        for (int32_t vertex : wall.v) {
+          if (vertex != kSuppressionPlaceholder) vertices.insert(vertex);
+        }
+      }
+      bool coned = false;
+      for (int32_t apex : vertices) {
+        std::vector<SuppressionCell> cones;
+        if (suppression_cones_from_vertex(walls, apex, cones)) {
+          st.proposals.insert(st.proposals.end(), cones.begin(), cones.end());
+          coned = true;
+          break;
+        }
+      }
+      if (!coned) {
+        coned = suppression_cone_from_point(st, walls, normals, index_direction, norm, reach);
+      }
+      if (!coned) {
+        double location[3] = {0.0, 0.0, 0.0};
+        for (int32_t vertex : vertices) {
+          for (int axis = 0; axis < 3; ++axis) location[axis] += point(vertex)[axis];
+        }
+        for (double& coordinate : location) coordinate /= static_cast<double>(vertices.size());
+        if (geometry::point_in_domain(location)) {
+          const ExactPointRef center{location, nullptr};
+          std::vector<SuppressionCell> peeled;
+          std::vector<SuppressionCell> rest;
+          std::size_t peel_nodes = 0;
+          coned = wrap_cavity(walls, kSuppressionPlaceholder, {}, false, peeled, peel_nodes, &rest,
+                              nullptr, nullptr, &center);
+          record_wrap_evidence(peel_nodes);
+          if (coned) {
+            if (!rest.empty()) {
+              const int32_t placeholder_id =
+                  kSuppressionPlaceholder + 1 + static_cast<int32_t>(st.centers.size());
+              for (SuppressionCell& cone : rest) {
+                std::replace(cone.v.begin(), cone.v.end(), kSuppressionPlaceholder, placeholder_id);
+              }
+              st.centers.push_back({location[0], location[1], location[2]});
+            }
+            st.proposals.insert(st.proposals.end(), peeled.begin(), peeled.end());
+            st.proposals.insert(st.proposals.end(), rest.begin(), rest.end());
+          }
+        }
+      }
+      if (!coned) return false;
+    }
+    return true;
+  }
+
+  // Option 6 (partial wrap + cone over remainder, with option 9 pockets when enabled).
+  bool suppression_fill_partial(SuppressionState& st, const std::vector<SuppressionCell>& partial,
+                                const std::vector<SuppressionCell>& remainder,
+                                const std::vector<std::array<double, 3>>& normals,
+                                const std::array<double, 3>& index_direction, double norm,
+                                double reach) {
+    st.open_sides = remainder;
+    if (remainder.empty()) {
+      if (partial.empty()) return false;
+      st.proposals.insert(st.proposals.end(), partial.begin(), partial.end());
+      return true;
+    }
+    const std::size_t before = st.proposals.size();
+    const std::size_t placed = st.centers.size();
+    st.proposals.insert(st.proposals.end(), partial.begin(), partial.end());
+    bool done = suppression_cone_from_point(st, remainder, normals, index_direction, norm, reach);
+    if (!done && st.pockets) {
+      done = suppression_cone_pockets(st, remainder, normals, index_direction, norm, reach);
+    }
+    if (!done) {
+      st.proposals.resize(before);
+      st.centers.resize(placed);
+    }
+    return done;
+  }
+
+  // Option 2: cones from one cavity vertex over every wall not through it.
+  bool suppression_try_vertex_cones(SuppressionState& st,
+                                    std::span<const SuppressionCell> cavity) const {
+    std::set<int32_t> on_walls;
+    for (const SuppressionCell& wall : cavity) {
+      for (int32_t vertex : wall.v) {
+        if (vertex != kSuppressionPlaceholder) on_walls.insert(vertex);
+      }
+    }
+    for (int32_t apex : on_walls) {
+      std::vector<SuppressionCell> cones;
+      if (!suppression_cones_from_vertex(cavity, apex, cones)) continue;
+      st.proposals.insert(st.proposals.end(), cones.begin(), cones.end());
+      return true;
+    }
+    return false;
+  }
+
+  // Option 3: Steiner-assisted constrained Delaunay fill using centroids of
+  // blocking star cells as extra interior apices.
+  int32_t suppression_try_steiner_wrap(SuppressionState& st,
+                                       std::span<const SuppressionCell> cavity,
+                                       const std::vector<std::size_t>& blocked,
+                                       SuppressionMemo::Lineage* lineage, bool& done) {
+    done = false;
+    const TetrahedralComplex& complex = triangulation_->complex();
+    std::vector<int32_t> extra;
+    for (std::size_t row : blocked) {
+      if (extra.size() == 8) break;
+      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(st.cells[row])];
+      double centroid[3] = {0.0, 0.0, 0.0};
+      for (int32_t vertex : tet.v) {
+        for (int axis = 0; axis < 3; ++axis) centroid[axis] += 0.25 * point(vertex)[axis];
+      }
+      if (!geometry::point_in_domain(centroid)) continue;
+      int32_t vertex = -1;
+      const int32_t status = add_volume_point(centroid, vertex);
+      if (status != PHX_MC_OK) return status;
+      st.added.push_back(vertex);
+      extra.push_back(vertex);
+    }
+    std::size_t nodes = 0;
+    std::vector<SuppressionCell> wrapped;
+    const bool extra_ok =
+        !extra.empty() &&
+        wrap_cavity(cavity, kSuppressionPlaceholder, extra, false, wrapped, nodes, nullptr,
+                    lineage);
+    if (!extra.empty()) record_wrap_evidence(nodes);
+    if (extra_ok) {
+      st.proposals.insert(st.proposals.end(), wrapped.begin(), wrapped.end());
+      done = true;
+    }
+    return PHX_MC_OK;
+  }
+
+  // Option 5: exact exhaustive Steiner-free search within declared budgets.
+  bool suppression_try_exhaustive_search(SuppressionState& st,
+                                         std::span<const SuppressionCell> cavity, std::size_t size,
+                                         SuppressionMemo::Lineage* lineage) {
+    std::size_t nodes = 0;
+    std::vector<SuppressionCell> wrapped;
+    PlcSuppressionSearch& evidence = candidate_.suppression_search;
+    SearchAccount account{evidence.node_budget - evidence.nodes, evidence.byte_budget};
+    const bool searched = wrap_cavity(cavity, kSuppressionPlaceholder, {}, true, wrapped, nodes,
+                                      nullptr, lineage, &account);
+    ++evidence.searches;
+    evidence.nodes += static_cast<int64_t>(nodes);
+    evidence.max_nodes = std::max(evidence.max_nodes, static_cast<int64_t>(nodes));
+    evidence.max_wedge_cells = std::max(evidence.max_wedge_cells, static_cast<int64_t>(size));
+    evidence.max_bytes = std::max(evidence.max_bytes, account.bytes);
+    evidence.max_depth = std::max(evidence.max_depth, account.depth);
+    if (account.exceeded) {
+      ++evidence.inconclusive;
+      if (evidence.exceeded == 0) {
+        evidence.exceeded = 1;
+        evidence.exceeded_nodes = static_cast<int64_t>(nodes);
+        evidence.exceeded_bytes = account.bytes;
+        evidence.exceeded_depth = account.depth;
+      }
+      inconclusive_.emplace(st.s, std::array<int64_t, 3>{static_cast<int64_t>(nodes), account.bytes,
+                                                         account.depth});
+      return false;
+    }
+    if (!searched) return false;
+    ++evidence.fills;
+    st.record_route(kPlcRouteSearch, static_cast<int64_t>(nodes), account.bytes, account.depth);
+    st.proposals.insert(st.proposals.end(), wrapped.begin(), wrapped.end());
+    return true;
+  }
+
+  // Option 8 (`pinched` passes): relocation of s with peeling along the wedge
+  // ray, then along the rays from s toward the centroids of blocked star
+  // cells. In a thin wedge (such as a sharp crease of a few degrees with
+  // sub-ulp clearance), points along the wedge ray can leave an unpeelable
+  // side while a point toward the inside of one of its cells peels.
+  bool suppression_try_relocate_peel(SuppressionState& st, std::span<const SuppressionCell> cavity,
+                                     const std::vector<std::size_t>& blocked,
+                                     const std::array<double, 3>& index_direction, double norm,
+                                     double reach, SuppressionMemo::Lineage* lineage) {
+    const TetrahedralComplex& complex = triangulation_->complex();
+    const int32_t apex = kSuppressionPlaceholder + 1 + static_cast<int32_t>(st.centers.size());
+    std::array<double, 3> location{};
+    std::vector<SuppressionCell> wrapped;
+    bool centered = false;
+    bool relocated =
+        relocate_by_peeling(cavity, kSuppressionPlaceholder, apex, point(st.s), index_direction,
+                            norm, reach, lineage, wrapped, location, centered);
+    if (!relocated) {
+      for (std::size_t row : blocked) {
+        const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(st.cells[row])];
+        std::array<double, 3> toward{0.0, 0.0, 0.0};
+        for (int32_t vertex : tet.v) {
+          for (int axis = 0; axis < 3; ++axis) {
+            toward[static_cast<std::size_t>(axis)] +=
+                0.25 * (point(vertex)[axis] - point(st.s)[axis]);
+          }
+        }
+        const double length = std::sqrt(geometry::dot(toward.data(), toward.data()));
+        if (!(length > 0.0)) continue;
+        relocated = relocate_by_peeling(cavity, kSuppressionPlaceholder, apex, point(st.s), toward,
+                                        length, reach, lineage, wrapped, location, centered);
+        if (relocated) break;
+      }
+    }
+    if (!relocated) return false;
+    if (centered) st.centers.push_back(location);
+    st.proposals.insert(st.proposals.end(), wrapped.begin(), wrapped.end());
+    const auto first = inconclusive_.find(st.s);
+    if (first == inconclusive_.end()) {
+      st.record_route(kPlcRoutePeel, 0, 0, 0);
+    } else {
+      st.record_route(kPlcRoutePeelAfterInconclusive, first->second[0], first->second[1],
+                      first->second[2]);
+    }
+    return true;
+  }
+
+  // Fills one finite cavity (walls with the placeholder) by the first option
+  // that applies; appends the fill to `st.proposals` and sets `done`, else
+  // leaves them unchanged.
+  int32_t suppression_fill_wedge(SuppressionState& st, std::span<const SuppressionCell> cavity,
+                                 const std::vector<std::size_t>& blocked,
+                                 const std::vector<std::array<double, 3>>& normals, double reach,
+                                 bool search, bool partial_only, std::size_t size,
+                                 SuppressionMemo::Lineage* lineage, bool& done) {
+    done = false;
+    // 1. Constrained Delaunay fill.
+    std::vector<SuppressionCell> wrapped;
+    std::vector<SuppressionCell> remainder;
+    std::size_t nodes = 0;
+    const bool wrap_ok =
+        wrap_cavity(cavity, kSuppressionPlaceholder, {}, false, wrapped, nodes,
+                    partial_only ? &remainder : nullptr, lineage);
+    record_wrap_evidence(nodes);
+    if (wrap_ok) {
+      st.proposals.insert(st.proposals.end(), wrapped.begin(), wrapped.end());
+      done = true;
+      return PHX_MC_OK;
+    }
+    std::array<double, 3> index_direction{};
+    double norm = 0.0;
+    const int32_t dir_status = suppression_wedge_direction(normals, index_direction, norm);
+    if (dir_status != PHX_MC_OK) return dir_status;
+    // 6. (`partial_only`) Partial wrap + cone over remainder (+ option 9 pockets).
+    if (partial_only) {
+      done = suppression_fill_partial(st, wrapped, remainder, normals, index_direction, norm,
+                                      reach);
+      return PHX_MC_OK;
+    }
+    // 2. Cones from one cavity vertex over every wall not through it.
+    if (suppression_try_vertex_cones(st, cavity)) {
+      done = true;
+      return PHX_MC_OK;
+    }
+    // 3. Steiner-assisted fill using centroids of blocking star cells.
+    const int32_t steiner_status =
+        suppression_try_steiner_wrap(st, cavity, blocked, lineage, done);
+    if (steiner_status != PHX_MC_OK || done) return steiner_status;
+    // 4. Cones from one binary64 point over the walls.
+    if (suppression_cone_from_point(st, cavity, normals, index_direction, norm, reach)) {
+      done = true;
+      return PHX_MC_OK;
+    }
+    // 5. Exact exhaustive Steiner-free search within declared budgets.
+    if (search && suppression_try_exhaustive_search(st, cavity, size, lineage)) {
+      done = true;
+      return PHX_MC_OK;
+    }
+    // 8. (`pinched`) Relocation of s with peeling.
+    if (st.pinched && !normals.empty() &&
+        suppression_try_relocate_peel(st, cavity, blocked, index_direction, norm, reach, lineage)) {
+      done = true;
+    }
+    return PHX_MC_OK;
+  }
+
+  // The cavity of a wedge merged with `st.layers` layers of finite cells
+  // across unconstrained faces, never enclosing a source or boundary vertex.
+  int32_t suppression_grow_wedge(SuppressionState& st, const std::vector<std::size_t>& rows,
+                                 std::vector<int32_t>& grown, std::vector<SuppressionCell>& walls,
+                                 bool& extended) {
+    const TetrahedralComplex& complex = triangulation_->complex();
+    grown.clear();
+    walls.clear();
+    extended = false;
+    const std::size_t wedge = st.find_root(rows.front());
+    std::unordered_set<int32_t> inside;
+    const auto in_cavity = [&](int32_t cell) {
+      if (inside.contains(cell)) return true;
+      const auto row = st.row_of.find(cell);
+      return row != st.row_of.end() && st.find_root(row->second) == wedge;
+    };
+    const auto removed_cell = [&](int32_t cell) {
+      return st.row_of.contains(cell) || st.absorbed_set.contains(cell) || inside.contains(cell);
+    };
+    std::vector<int32_t> frontier;
+    for (std::size_t row : rows) frontier.push_back(st.cells[row]);
+    for (int layer = 0; layer < st.layers && !frontier.empty(); ++layer) {
+      std::vector<int32_t> next;
+      for (int32_t cell : frontier) {
+        const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
+        const bool star = st.row_of.contains(cell);
+        for (int slot = 0; slot < 4; ++slot) {
+          if (star && tet.v[slot] != st.s) continue;
+          const int32_t neighbor = tet.n[slot];
+          if (neighbor < 0 || complex.constraint(cell, slot) != kNoConstraint) continue;
+          const Tetrahedron& candidate = complex.tets[static_cast<std::size_t>(neighbor)];
+          if (removed_cell(neighbor) || is_ghost(candidate)) continue;
+          bool admissible = true;
+          for (int k = 0; k < 4 && admissible; ++k) {
+            admissible =
+                !in_cavity(candidate.n[k]) || complex.constraint(neighbor, k) == kNoConstraint;
+          }
+          for (int k = 0; k < 4 && admissible; ++k) {
+            const int32_t vertex = candidate.v[k];
+            if (volume_vertex(vertex)) continue;
+            auto found = st.around.find(vertex);
+            if (found == st.around.end()) {
+              std::vector<int32_t> incident;
+              const int32_t status = vertex_cells(vertex, incident);
+              if (status != PHX_MC_OK) return status;
+              found = st.around.emplace(vertex, std::move(incident)).first;
+            }
+            admissible = std::any_of(found->second.begin(), found->second.end(),
+                                     [&](int32_t other) {
+                                       return other != neighbor && !removed_cell(other);
+                                     });
+          }
+          if (!admissible) continue;
+          inside.insert(neighbor);
+          grown.push_back(neighbor);
+          next.push_back(neighbor);
+        }
+      }
+      extended = layer + 1 == st.layers && !next.empty();
+      frontier = std::move(next);
+    }
+    if (grown.empty()) return PHX_MC_OK;
+    walls = suppression_subface_cells(st, rows);
+    for (std::size_t row : rows) {
+      const int32_t cell = st.cells[row];
+      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
+      const int own = vertex_slot(tet, st.s);
+      if (!inside.contains(tet.n[own])) walls.push_back(suppression_wall_of(cell, own));
+    }
+    for (int32_t cell : grown) {
+      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
+      for (int slot = 0; slot < 4; ++slot) {
+        if (!in_cavity(tet.n[slot])) walls.push_back(suppression_wall_of(cell, slot));
+      }
+    }
+    return PHX_MC_OK;
+  }
+
+  // Attempts direct edge contraction of a wedge onto `st.t`. Records failing
+  // rows in `blocked` when contraction is not star-shaped.
+  bool suppression_try_star_collapse(SuppressionState& st, const std::vector<std::size_t>& rows,
+                                     std::vector<std::size_t>& blocked) const {
+    const TetrahedralComplex& complex = triangulation_->complex();
+    std::vector<SuppressionCell> collapse;
+    bool star_shaped = true;
+    for (std::size_t row : rows) {
+      const int32_t cell = st.cells[row];
+      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
+      if (vertex_slot(tet, st.t) >= 0) continue;
+      SuppressionCell proposal{};
+      for (int slot = 0; slot < 4; ++slot) {
+        proposal.v[static_cast<std::size_t>(slot)] = tet.v[slot] == st.s ? st.t : tet.v[slot];
+        proposal.constraints[static_cast<std::size_t>(slot)] = complex.constraint(cell, slot);
+      }
+      if (!suppression_cell_positive(proposal.v, nullptr)) {
+        star_shaped = false;
+        blocked.push_back(row);
+      }
+      collapse.push_back(proposal);
+    }
+    if (!star_shaped) return false;
+    st.proposals.insert(st.proposals.end(), collapse.begin(), collapse.end());
+    return true;
+  }
+
+  // Builds the finite cavity walls (new subfaces + link faces), shortest link
+  // distance `reach`, and deduplicated inward unit subface normals.
+  WedgeGeometry build_suppression_wedge_geometry(SuppressionState& st,
+                                                 const std::vector<std::size_t>& rows) const {
+    const TetrahedralComplex& complex = triangulation_->complex();
+    WedgeGeometry geom;
+    geom.cavity = suppression_subface_cells(st, rows);
+    for (std::size_t row : rows) {
+      const int32_t cell = st.cells[row];
+      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
+      const int own = vertex_slot(tet, st.s);
+      SuppressionCell link{{tet.v[0], tet.v[1], tet.v[2], tet.v[3]},
+                           {kNoConstraint, kNoConstraint, kNoConstraint, kNoConstraint}};
+      link.v[static_cast<std::size_t>(own)] = kSuppressionPlaceholder;
+      link.constraints[static_cast<std::size_t>(own)] = complex.constraint(cell, own);
+      geom.cavity.push_back(link);
+      for (int32_t vertex : tet.v) {
+        if (vertex == st.s) continue;
+        double distance = geometry::squared_distance(point(st.s), point(vertex));
+        if (input_.affine_metric != nullptr) {
+          distance = 0.0;
+          for (int axis = 0; axis < 3; ++axis) {
+            double component = 0.0;
+            for (int col = 0; col < 3; ++col) {
+              component +=
+                  input_.affine_metric[3 * axis + col] * (point(vertex)[col] - point(st.s)[col]);
+            }
+            distance += component * component;
+          }
+        }
+        geom.reach = std::min(geom.reach, std::sqrt(distance));
+      }
+    }
+    const std::size_t wedge_root = st.find_root(rows.front());
+    for (const SuppressionContact& contact : st.contacts) {
+      if (st.find_root(contact.row) != wedge_root) continue;
+      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(st.cells[contact.row])];
+      Triple face{};
+      oriented_facet(tet.v, contact.slot, face.data());
+      double u[3], w[3], normal[3], offset[3];
+      geometry::difference(point(face[1]), point(face[0]), u);
+      geometry::difference(point(face[2]), point(face[0]), w);
+      geometry::cross(u, w, normal);
+      geometry::difference(point(tet.v[contact.slot]), point(st.s), offset);
+      if (input_.affine_metric != nullptr) {
+        double world_u[3] = {}, world_w[3] = {}, world_offset[3] = {};
+        for (int axis = 0; axis < 3; ++axis) {
+          for (int col = 0; col < 3; ++col) {
+            world_u[axis] += input_.affine_metric[3 * axis + col] * u[col];
+            world_w[axis] += input_.affine_metric[3 * axis + col] * w[col];
+            world_offset[axis] += input_.affine_metric[3 * axis + col] * offset[col];
+          }
+        }
+        geometry::cross(world_u, world_w, normal);
+        std::copy_n(world_offset, 3, offset);
+      }
+      const double length = std::sqrt(geometry::dot(normal, normal));
+      if (!(length > 0.0)) continue;
+      const double sign = geometry::dot(normal, offset) < 0.0 ? -1.0 : 1.0;
+      const std::array<double, 3> unit{sign * normal[0] / length, sign * normal[1] / length,
+                                       sign * normal[2] / length};
+      if (std::none_of(geom.normals.begin(), geom.normals.end(), [&](const auto& known) {
+            return known[0] * unit[0] + known[1] * unit[1] + known[2] * unit[2] > 1.0 - 0x1p-30;
+          })) {
+        geom.normals.push_back(unit);
+      }
+    }
+    return geom;
+  }
+
+  // Records the obstruction of an unfilled growing wedge (open sides touching
+  // at least one vertex of the wedge's own cavity, sorted).
+  static void record_suppression_growth(std::span<const SuppressionCell> cavity,
+                                        std::span<const SuppressionCell> open_sides,
+                                        int64_t ordinal, SuppressionGrowth& growth) {
+    std::unordered_set<int32_t> own_vertices;
+    for (const SuppressionCell& wall : cavity) {
+      for (int32_t vertex : wall.v) {
+        if (vertex != kSuppressionPlaceholder) own_vertices.insert(vertex);
+      }
+    }
+    growth.extended = true;
+    growth.wedge = static_cast<std::size_t>(ordinal);
+    for (const SuppressionCell& side : open_sides) {
+      const int slot = suppression_slot_of(side.v, kSuppressionPlaceholder);
+      Triple face{};
+      oriented_facet(side.v.data(), slot, face.data());
+      if (std::any_of(face.begin(), face.end(),
+                      [&](int32_t vertex) { return own_vertices.contains(vertex); })) {
+        growth.obstruction.push_back(FacetKey::of(face.data()));
+      }
+    }
+    std::sort(growth.obstruction.begin(), growth.obstruction.end());
+  }
+
+  // Fills a single wedge of `st.s` (direct collapse, ghost hull, polynomial/
+  // search/peel fill, and optional layered merge fallback).
+  int32_t suppression_process_wedge(SuppressionState& st, int64_t ordinal,
+                                    const std::vector<std::size_t>& rows, SuppressionMemo& memo,
+                                    bool& filled_wedge, SuppressionGrowth& growth) {
+    filled_wedge = false;
+    const TetrahedralComplex& complex = triangulation_->complex();
+    bool ghost = false;
+    std::vector<std::size_t> blocked;
+    for (std::size_t row : rows) {
+      ghost = ghost || is_ghost(complex.tets[static_cast<std::size_t>(st.cells[row])]);
+      if (st.t < 0) blocked.push_back(row);
+    }
+    if (st.t >= 0 && suppression_try_star_collapse(st, rows, blocked)) {
+      filled_wedge = true;
+      return PHX_MC_OK;
+    }
+    if (ghost) {
+      // A hull wedge: ghost cells, each over one subface through s.
+      std::size_t covered = 0;
+      const std::size_t wedge_root = st.find_root(rows.front());
+      for (const SuppressionContact& contact : st.contacts) {
+        const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(st.cells[contact.row])];
+        if (st.find_root(contact.row) == wedge_root && tet.v[contact.slot] == kGhostVertex) {
+          ++covered;
+        }
+      }
+      if (covered != rows.size()) return PHX_MC_OK;
+      const std::vector<SuppressionCell> hull = suppression_subface_cells(st, rows);
+      st.proposals.insert(st.proposals.end(), hull.begin(), hull.end());
+      filled_wedge = true;
+      return PHX_MC_OK;
+    }
+    const WedgeGeometry geom = build_suppression_wedge_geometry(st, rows);
+    bool done = false;
+    SuppressionMemo::Lineage* own = memo.lineage(st.t, ordinal, 0);
+    int32_t status = suppression_fill_wedge(st, geom.cavity, blocked, geom.normals, geom.reach,
+                                            st.layers <= 1 && !st.pinched && !st.pockets, false,
+                                            rows.size(), own, done);
+    if (status != PHX_MC_OK) return status;
+    // 7. Layered merge + option 6 partial fallback when layers > 0.
+    std::vector<int32_t> grown;
+    bool merged = false;
+    if (!done && st.layers > 0) {
+      std::vector<SuppressionCell> walls;
+      bool reached = false;
+      status = suppression_grow_wedge(st, rows, grown, walls, reached);
+      if (status != PHX_MC_OK) return status;
+      const std::size_t size = rows.size() + grown.size();
+      SuppressionMemo::Lineage* wider = memo.lineage(st.t, ordinal, 1);
+      if (!grown.empty()) {
+        status = suppression_fill_wedge(st, walls, blocked, geom.normals, geom.reach,
+                                        st.layers == 1 && !st.pockets, false, size, wider, merged);
+        if (status != PHX_MC_OK) return status;
+      }
+      if (!merged) {
+        status = suppression_fill_wedge(st, geom.cavity, blocked, geom.normals, geom.reach, false,
+                                        true, rows.size(), own, done);
+        if (status != PHX_MC_OK) return status;
+      }
+      if (!done && !merged && !grown.empty()) {
+        status = suppression_fill_wedge(st, walls, blocked, geom.normals, geom.reach, false, true,
+                                        size, wider, merged);
+        if (status != PHX_MC_OK) return status;
+      }
+      done = done || merged;
+      PlcSuppressionSearch& evidence = candidate_.suppression_search;
+      if (merged) {
+        ++evidence.merges;
+        evidence.max_merge_layers =
+            std::max(evidence.max_merge_layers, static_cast<int64_t>(st.layers));
+      } else if (!done && !reached) {
+        ++evidence.exhausted;
+        evidence.max_exhausted_cells =
+            std::max(evidence.max_exhausted_cells, static_cast<int64_t>(size));
+      }
+      if (!done && reached) {
+        record_suppression_growth(geom.cavity, st.open_sides, ordinal, growth);
+      }
+    }
+    if (!done) return PHX_MC_OK;
+    if (merged) {
+      for (int32_t cell : grown) {
+        st.absorbed.push_back(cell);
+        st.absorbed_set.insert(cell);
+      }
+    }
+    filled_wedge = true;
+    return PHX_MC_OK;
+  }
+
+  // Updates hints, source face tables, liveness flags, and suppression
+  // evidence after a cavity edit commits.
+  int32_t finalize_suppression_state(const SuppressionState& st,
+                                     std::span<const int32_t> created,
+                                     const std::vector<int32_t>& enclosed) {
+    const TetrahedralComplex& complex = triangulation_->complex();
+    local_edits_ = true;
+    star_marks_.resize(complex.tets.size(), 0U);
+    int32_t hint = -1;
+    for (int32_t id : created) {
+      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(id)];
+      if (is_ghost(tet)) continue;
+      if (hint < 0) hint = id;
+      for (int32_t vertex : tet.v) set_vertex_hint(vertex, id);
+    }
+    if (hint < 0 || !triangulation_->set_hint(hint)) {
+      return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, st.s);
+    }
+    for (const auto& [key, unused] : st.old_faces) {
+      (void)unused;
+      source_faces_.erase(key);
+      planar_source_faces_.erase(key);
+    }
+    for (const std::vector<SuppressionNewFace>& group : st.groups) {
+      for (const SuppressionNewFace& face : group) {
+        auto& faces = face.planar ? planar_source_faces_ : source_faces_;
+        faces.emplace(sorted_triple(face.oriented.data()),
+                      PlcSourceFace{face.oriented, face.facet, face.source_triangle});
+      }
+    }
+    alive_[static_cast<std::size_t>(st.s)] = 0;
+    set_vertex_hint(st.s, -1);
+    suppressed_[static_cast<std::size_t>(st.s)] = 1;
+    for (int32_t vertex : enclosed) {
+      alive_[static_cast<std::size_t>(vertex)] = 0;
+      set_vertex_hint(vertex, -1);
+    }
+    for (int32_t vertex : st.added) {
+      const bool used =
+          std::any_of(st.proposals.begin(), st.proposals.end(), [&](const SuppressionCell& cell) {
+            return std::find(cell.v.begin(), cell.v.end(), vertex) != cell.v.end();
+          });
+      if (!used) alive_[static_cast<std::size_t>(vertex)] = 0;
+    }
+    PlcSuppressionSearch& evidence = candidate_.suppression_search;
+    const auto took = [&](int64_t kind) {
+      return std::any_of(st.routes.begin(), st.routes.end(),
+                         [&](const PlcSuppressionRoute& entry) { return entry.route == kind; });
+    };
+    if (took(kPlcRoutePeel) || took(kPlcRoutePeelAfterInconclusive)) ++evidence.peeled;
+    if (took(kPlcRoutePeelAfterInconclusive)) ++evidence.peeled_after_inconclusive;
+    candidate_.suppression_routes.insert(candidate_.suppression_routes.end(), st.routes.begin(),
+                                         st.routes.end());
+    return PHX_MC_OK;
+  }
+
+  // Materializes deferred center vertices, validates the chain interval and
+  // cavity edit, and commits or rolls back atomically.
+  int32_t commit_suppression_removal(SuppressionState& st, bool& removed) {
+    TetrahedralComplex& complex = triangulation_->complex();
+    for (std::size_t row = 0; row < st.centers.size(); ++row) {
+      int32_t vertex = -1;
+      const int32_t status = add_volume_point(st.centers[row].data(), vertex);
+      if (status != PHX_MC_OK) return status;
+      st.added.push_back(vertex);
+      for (SuppressionCell& proposal : st.proposals) {
+        std::replace(proposal.v.begin(), proposal.v.end(),
+                     kSuppressionPlaceholder + 1 + static_cast<int32_t>(row), vertex);
+      }
+    }
+    if (st.p >= 0 && st.q >= 0 &&
+        std::none_of(st.proposals.begin(), st.proposals.end(), [&](const SuppressionCell& cell) {
+          return std::find(cell.v.begin(), cell.v.end(), st.p) != cell.v.end() &&
+                 std::find(cell.v.begin(), cell.v.end(), st.q) != cell.v.end();
         })) {
-      return abandon();
+      return abandon_suppression(st);
     }
     // Subfaces through s are interior to the removed star; their marks move
     // to the proposal, which carries them on the new subfaces.
     std::vector<std::array<int32_t, 3>> released;
-    for (int32_t cell : cells) {
+    for (int32_t cell : st.cells) {
       const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(cell)];
       for (int slot = 0; slot < 4; ++slot) {
-        if (tet.v[slot] == s) continue;
+        if (tet.v[slot] == st.s) continue;
         const int32_t constraint = complex.constraint(cell, slot);
         if (constraint == kNoConstraint) continue;
         released.push_back({cell, slot, constraint});
@@ -8174,14 +8293,14 @@ class PlcRecoveryBuilder {
       }
     }
     // Volume points of merged cells that no proposed cell uses are enclosed
-    // (grow_wedge); they leave the complex with s. Every wall vertex is a
-    // vertex of the proposal, which tiles the cavity with the walls as its
-    // boundary, so these are exactly the interior vertices of the cavity.
+    // (suppression_grow_wedge); they leave the complex with s.
     std::vector<int32_t> enclosed;
-    if (!absorbed.empty()) {
+    if (!st.absorbed.empty()) {
       std::unordered_set<int32_t> seen;
-      for (const Proposal& proposal : proposals) seen.insert(proposal.v.begin(), proposal.v.end());
-      for (int32_t cell : absorbed) {
+      for (const SuppressionCell& proposal : st.proposals) {
+        seen.insert(proposal.v.begin(), proposal.v.end());
+      }
+      for (int32_t cell : st.absorbed) {
         for (int32_t vertex : complex.tets[static_cast<std::size_t>(cell)].v) {
           if (volume_vertex(vertex) && seen.insert(vertex).second) enclosed.push_back(vertex);
         }
@@ -8189,21 +8308,21 @@ class PlcRecoveryBuilder {
     }
     CavityEdit edit(complex);
     edit.begin();
-    std::vector<int32_t> removed_cells = cells;
-    removed_cells.insert(removed_cells.end(), absorbed.begin(), absorbed.end());
+    std::vector<int32_t> removed_cells = st.cells;
+    removed_cells.insert(removed_cells.end(), st.absorbed.begin(), st.absorbed.end());
     for (int32_t cell : removed_cells) {
       if (edit.remove(cell) != EditStatus::kOk) {
         for (const auto& [mark_cell, slot, constraint] : released) {
           complex.set_facet_constraint(mark_cell, slot, constraint);
         }
-        return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, s);
+        return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, st.s);
       }
     }
-    for (const Proposal& proposal : proposals) {
+    for (const SuppressionCell& proposal : st.proposals) {
       edit.add(proposal.v.data(), proposal.constraints.data(), kNoRegion);
     }
-    for (const std::vector<NewFace>& group : groups) {
-      for (const NewFace& face : group) {
+    for (const std::vector<SuppressionNewFace>& group : st.groups) {
+      for (const SuppressionNewFace& face : group) {
         edit.preserve(face.oriented[0], face.oriented[1], face.oriented[2], face.facet);
       }
     }
@@ -8216,59 +8335,58 @@ class PlcRecoveryBuilder {
       for (const auto& [mark_cell, slot, constraint] : released) {
         complex.set_facet_constraint(mark_cell, slot, constraint);
       }
-      for (int32_t vertex : added) alive_[static_cast<std::size_t>(vertex)] = 0;
+      for (int32_t vertex : st.added) alive_[static_cast<std::size_t>(vertex)] = 0;
       return edit_status == EditStatus::kSlotLimit
-          ? fail(PHX_MC_INDEX_RANGE_ERROR, kPlcNonrepresentable, kPlcPoint, s)
-          : PHX_MC_OK;
+                 ? fail(PHX_MC_INDEX_RANGE_ERROR, kPlcNonrepresentable, kPlcPoint, st.s)
+                 : PHX_MC_OK;
     }
-    local_edits_ = true;
-    star_marks_.resize(complex.tets.size(), 0U);
-    int32_t hint = -1;
-    for (int32_t id : edit.created()) {
-      const Tetrahedron& tet = complex.tets[static_cast<std::size_t>(id)];
-      if (is_ghost(tet)) continue;
-      if (hint < 0) hint = id;
-      for (int32_t vertex : tet.v) set_vertex_hint(vertex, id);
-    }
-    if (hint < 0 || !triangulation_->set_hint(hint)) {
-      return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcPoint, s);
-    }
-    for (const auto& [key, unused] : old_faces) {
-      (void)unused;
-      source_faces_.erase(key);
-      planar_source_faces_.erase(key);
-    }
-    for (const std::vector<NewFace>& group : groups) {
-      for (const NewFace& face : group) {
-        auto& faces = face.planar ? planar_source_faces_ : source_faces_;
-        faces.emplace(sorted_triple(face.oriented.data()),
-                      PlcSourceFace{face.oriented, face.facet, face.source_triangle});
-      }
-    }
-    alive_[static_cast<std::size_t>(s)] = 0;
-    set_vertex_hint(s, -1);
-    suppressed_[static_cast<std::size_t>(s)] = 1;
-    for (int32_t vertex : enclosed) {
-      alive_[static_cast<std::size_t>(vertex)] = 0;
-      set_vertex_hint(vertex, -1);
-    }
-    for (int32_t vertex : added) {
-      const bool used = std::any_of(proposals.begin(), proposals.end(), [&](const Proposal& cell) {
-        return std::find(cell.v.begin(), cell.v.end(), vertex) != cell.v.end();
-      });
-      if (!used) alive_[static_cast<std::size_t>(vertex)] = 0;
-    }
-    PlcSuppressionSearch& evidence = candidate_.suppression_search;
-    const auto took = [&](int64_t kind) {
-      return std::any_of(routes.begin(), routes.end(),
-                         [&](const PlcSuppressionRoute& entry) { return entry.route == kind; });
-    };
-    if (took(kPlcRoutePeel) || took(kPlcRoutePeelAfterInconclusive)) ++evidence.peeled;
-    if (took(kPlcRoutePeelAfterInconclusive)) ++evidence.peeled_after_inconclusive;
-    candidate_.suppression_routes.insert(candidate_.suppression_routes.end(), routes.begin(),
-                                         routes.end());
+    const int32_t final_status = finalize_suppression_state(st, edit.created(), enclosed);
+    if (final_status != PHX_MC_OK) return final_status;
     removed = true;
     return PHX_MC_OK;
+  }
+
+  // Removes the witnessed vertex s from the complex. With t >= 0 every
+  // recovered subface (s, a, b) becomes (t, a, b) (an edge contraction;
+  // subfaces through t vanish), otherwise each half-fan through s is ear
+  // clipped without s (suppression_fans with chain neighbors p, q, or the
+  // full disk of a facet point when p < 0). The star of s splits into wedges
+  // (cells joined across faces through s that are not subfaces). A wedge is
+  // replaced by its contraction onto t when every finite cell stays
+  // positive; a hull wedge of ghost cells over subfaces by ghost cells over
+  // the new subfaces; any other finite wedge by the first of, in order: the
+  // constrained Delaunay fill of its cavity (wrap_cavity; walls are the link
+  // faces and the new subfaces), the cones from one cavity vertex that sees
+  // every wall not through it and carries every wall through it as a cone
+  // face, the constrained Delaunay fill with centroid points of the blocking
+  // cells, the cones from one binary64 point y = s + l d over the walls, and
+  // the exhaustive Steiner-free search of wrap_cavity. With `layers` > 0, an
+  // unfilled finite wedge is merged with layers of neighboring unconstrained
+  // cells (`suppression_grow_wedge`) and retried, then partial wraps with
+  // cones (`pockets` adds independent pocket fills); with `pinched`, option 8
+  // relocates s with peeling. The removal commits atomically only when the
+  // cavity edit validates and preserves (p, q) and every new subface.
+  int32_t remove_witnessed_vertex(int32_t s, int32_t t, int32_t p, int32_t q, int layers,
+                                  bool pinched, bool pockets, SuppressionMemo& memo,
+                                  bool& removed, SuppressionGrowth& growth) {
+    removed = false;
+    growth = SuppressionGrowth{};
+    const PlcRecoveryWitness& witness = candidate_.witnesses[static_cast<std::size_t>(s)];
+    SuppressionState st(s, t, p, q, layers, pinched, pockets,
+                        static_cast<int64_t>(witness.stratum), witness.entity);
+    bool ready = false;
+    int32_t status = collect_suppression_faces_and_wedges(st, ready);
+    if (status != PHX_MC_OK || !ready) return status;
+    int64_t ordinal = -1;
+    for (const auto& [unused, rows] : st.wedges) {
+      (void)unused;
+      ++ordinal;
+      bool filled_wedge = false;
+      status = suppression_process_wedge(st, ordinal, rows, memo, filled_wedge, growth);
+      if (status != PHX_MC_OK) return status;
+      if (!filled_wedge) return abandon_suppression(st);
+    }
+    return commit_suppression_removal(st, removed);
   }
 
   // A point that cannot be removed is a STEINER_SUPPRESSION refusal naming
@@ -8299,7 +8417,7 @@ class PlcRecoveryBuilder {
   }
 
   // Suppresses one witnessed vertex if it can: contraction onto a chain
-  // neighbour (a segment point) or a disk neighbour (a facet point), else
+  // neighbor (a segment point) or a disk neighbor (a facet point), else
   // the ear-clipped half-fans. In a kGrown pass (and a kPockets pass, with
   // option 9 and without the exhaustive search), the targets are retried
   // with wedge cavities merged with 1, 2, ... layers of cells. A target
@@ -8312,11 +8430,11 @@ class PlcRecoveryBuilder {
   // first such state the target has already met. Growth serves only to
   // let that wrap close the sides around s; an obstruction around s that
   // recurs is one growth has stopped changing, and the later passes take
-  // over. (R002: torus-2 with one ulp grew one wedge for hours to tens of
-  // thousands of cells, its open sides around s the same 13 from the
-  // fourteenth layer on, the fill failing on sides far from s; the merges
-  // that succeed, after up to seven layers, never met a state twice.) The
-  // states are pairs of a wedge and a set of oriented triangles of the
+  // over. (Without this guard, a wedge with a persistent local obstruction
+  // near s can grow indefinitely across tens of thousands of cells while
+  // its open sides around s remain unchanged across layers; productive
+  // merges resolve within a few layers without repeating an obstruction
+  // state.) The states are pairs of a wedge and a set of oriented triangles of the
   // complex's finitely many vertices, so they are finitely many and a
   // target meets each at most once: the guard is exact and needs no cap.
   // A kPinched pass tries the targets once more on the wedges themselves
@@ -8499,14 +8617,8 @@ class PlcRecoveryBuilder {
           int32_t face[3];
           oriented_facet(tet.v, slot, face);
           const Triple key = sorted_triple(face);
-          const PlcSourceFace* source = nullptr;
-          const auto original_source = source_faces_.find(key);
-          if (original_source != source_faces_.end()) {
-            source = &original_source->second;
-          } else {
-            const auto planar_source = planar_source_faces_.find(key);
-            if (planar_source != planar_source_faces_.end()) source = &planar_source->second;
-          }
+          const PlcSourceFace* source = source_faces_.find_ptr(key);
+          if (source == nullptr) source = planar_source_faces_.find_ptr(key);
           if (source == nullptr) {
             return fail(PHX_MC_INTERNAL_ERROR, kPlcNonrepresentable, kPlcFacet, facet);
           }
@@ -8919,11 +9031,11 @@ class PlcRecoveryBuilder {
       candidate_.face_sources.push_back(source.facet);
       candidate_.face_orientations.push_back(1);
     };
-    for (const auto& [key, source] : source_faces_) {
+    for (const auto& [key, source] : source_faces_.sorted_entries()) {
       (void)key;
       publish_face(source);
     }
-    for (const auto& [key, source] : planar_source_faces_) {
+    for (const auto& [key, source] : planar_source_faces_.sorted_entries()) {
       (void)key;
       publish_face(source);
     }

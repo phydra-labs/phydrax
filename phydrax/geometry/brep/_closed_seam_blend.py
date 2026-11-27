@@ -1439,13 +1439,21 @@ def _require_clearance(model: BRepModel, seam: _Seam, meridian: _Meridian) -> No
                 )
 
 
-def _stage_boundaries(
+def _stage_plane_rail(
     builder: _Builder,
     geometry: BRepGeometry,
     seam: _Seam,
     meridian: _Meridian,
     /,
-) -> tuple[int, int]:
+) -> tuple[
+    CircleCurve,
+    int,
+    tuple[ExactScalar, ExactScalar, ExactScalar],
+    ConicParameterRoot,
+    ExactScalar | None,
+    TrimIntersectionRoot | None,
+    BRepCurveSurfaceLift | None,
+]:
     if isinstance(meridian.patch, RuledSurface):
         plane_curve = meridian.patch.first
         if not isinstance(plane_curve, CircleCurve):
@@ -1534,10 +1542,6 @@ def _stage_boundaries(
     )
     builder.edge_endpoint_roots[seam.edge] = plane_roots
     builder.coedge_endpoint_roots[seam.plane_coedge] = plane_coedge_roots
-    ruled_plane_root: TrimIntersectionRoot | None = None
-    ruled_plane_ring_pcurve: LineCurve | None = None
-    ruled_sphere_ring_pcurve: LineCurve | None = None
-    ruled_generator_pcurve: LineCurve | None = None
     ruled_sphere_root: TrimIntersectionRoot | None = None
     ruled_sphere_lift: BRepCurveSurfaceLift | None = None
     if isinstance(meridian.patch, RuledSurface):
@@ -1606,181 +1610,216 @@ def _stage_boundaries(
             aliases=(BRepRootSupport(meridian.patch, ruled_plane_root),),
             source_edge_lifts=(plane_source_lift, plane_lift),
         )
-    if isinstance(seam.plane_source, RevolutionSurface):
-        if seam.plane_profile_affine is None or plane_profile_parameter_exact is None:
+    return (
+        plane_curve,
+        vertex,
+        plane_point_exact,
+        plane_vertex_conic,
+        plane_profile_parameter_exact,
+        ruled_sphere_root,
+        ruled_sphere_lift,
+    )
+
+
+def _remap_revolution_cap_radial_trim(
+    builder: _Builder,
+    geometry: BRepGeometry,
+    seam: _Seam,
+    plane_curve: CircleCurve,
+    vertex: int,
+    plane_point_exact: tuple[ExactScalar, ExactScalar, ExactScalar],
+    plane_vertex_conic: ConicParameterRoot,
+    plane_profile_parameter_exact: ExactScalar | None,
+    /,
+) -> None:
+    if not isinstance(seam.plane_source, RevolutionSurface):
+        return
+    if seam.plane_profile_affine is None or plane_profile_parameter_exact is None:
+        raise BRepBlendUnsupported(
+            "closed seam blend: Revolution cap has no exact radial trim map"
+        )
+    plane_counts: dict[int, int] = {}
+    for loop in geometry.face_loops[seam.plane_face]:
+        for coedge in loop:
+            edge = geometry.coedge_edges[coedge]
+            plane_counts[edge] = plane_counts.get(edge, 0) + 1
+    radial_edges = [edge for edge, count in plane_counts.items() if count == 2]
+    if not radial_edges:
+        return
+    if len(radial_edges) != 1 or len(geometry.face_loops[seam.plane_face]) != 1:
+        raise BRepBlendUnsupported(
+            "closed seam blend: Revolution cap radial trim is ambiguous"
+        )
+    radial_edge = radial_edges[0]
+    radial_curve_index = builder.edge_curves[radial_edge]
+    radial_curve = None if radial_curve_index < 0 else builder.curves[radial_curve_index]
+    radial_start, radial_end = builder.edge_vertices[radial_edge]
+    if not isinstance(radial_curve, LineCurve) or vertex not in (
+        radial_start,
+        radial_end,
+    ):
+        raise BRepBlendUnsupported(
+            "closed seam blend: Revolution cap radial edge is not an exact line"
+        )
+    center_vertex = radial_end if radial_start == vertex else radial_start
+    center_exact = plane_curve.center_exact
+    source_center_exact = geometry.vertex_exact_points[center_vertex]
+    if source_center_exact is not None and source_center_exact != center_exact:
+        raise BRepBlendUnsupported(
+            "closed seam blend: Revolution cap axis point changed source identity"
+        )
+    radial_origin_exact = plane_point_exact if radial_start == vertex else center_exact
+    radial_direction_exact = tuple(
+        (center_exact[index] - plane_point_exact[index])
+        if radial_start == vertex
+        else (plane_point_exact[index] - center_exact[index])
+        for index in range(3)
+    )
+    radial_curve = LineCurve(
+        np.asarray(tuple(float(value) for value in radial_origin_exact)),
+        np.asarray(tuple(float(value) for value in radial_direction_exact)),
+        origin_exact=radial_origin_exact,
+        direction_exact=radial_direction_exact,
+    )
+    builder.curves[radial_curve_index] = radial_curve
+    radial_roots = list(builder.edge_endpoint_roots[radial_edge])
+    for endpoint, endpoint_vertex in enumerate((radial_start, radial_end)):
+        if endpoint_vertex == vertex:
+            radial_parameter = Fraction.from_float(
+                float(builder.edge_ranges[radial_edge][endpoint])
+            )
+            radial_roots[endpoint] = ConicParameterEndpoint(
+                plane_vertex_conic,
+                radial_curve,
+                radial_parameter,
+                plane_point_exact,
+            )
+    builder.edge_endpoint_roots[radial_edge] = (radial_roots[0], radial_roots[1])
+    center_profile_parameter = seam.plane_profile_affine[1]
+    old_outer_parameter = (
+        seam.plane_profile_affine[0] * seam.seam_radius_exact + center_profile_parameter
+    )
+    for coedge in geometry.face_loops[seam.plane_face][0]:
+        if geometry.coedge_edges[coedge] != radial_edge:
+            continue
+        original_pcurve = builder.pcurves[coedge]
+        # The forward seam use lives on the closing native-period sheet; the
+        # radial remap acts on its source line and keeps the period gauge.
+        original_line = (
+            original_pcurve.source_curve
+            if isinstance(original_pcurve, PeriodicPCurve)
+            else original_pcurve
+        )
+        if not isinstance(original_line, LineCurve):
             raise BRepBlendUnsupported(
-                "closed seam blend: Revolution cap has no exact radial trim map"
+                "closed seam blend: Revolution cap seam p-curve is not linear"
             )
-        plane_counts: dict[int, int] = {}
-        for loop in geometry.face_loops[seam.plane_face]:
-            for coedge in loop:
-                edge = geometry.coedge_edges[coedge]
-                plane_counts[edge] = plane_counts.get(edge, 0) + 1
-        radial_edges = [edge for edge, count in plane_counts.items() if count == 2]
-        if radial_edges:
-            if len(radial_edges) != 1 or len(geometry.face_loops[seam.plane_face]) != 1:
-                raise BRepBlendUnsupported(
-                    "closed seam blend: Revolution cap radial trim is ambiguous"
+        pcurve_origin_exact = original_line.origin_exact
+        pcurve_direction_exact = original_line.direction_exact
+        pcurve_end_exact = tuple(
+            first + delta
+            for first, delta in zip(
+                pcurve_origin_exact, pcurve_direction_exact, strict=True
+            )
+        )
+        if (
+            pcurve_origin_exact[1] == center_profile_parameter
+            and pcurve_end_exact[1] == old_outer_parameter
+        ):
+            new_pcurve_origin = (
+                pcurve_origin_exact[0],
+                center_profile_parameter,
+            )
+            new_pcurve_direction = (
+                pcurve_direction_exact[0],
+                plane_profile_parameter_exact - center_profile_parameter,
+            )
+        elif (
+            pcurve_origin_exact[1] == old_outer_parameter
+            and pcurve_end_exact[1] == center_profile_parameter
+        ):
+            new_pcurve_origin = (
+                pcurve_origin_exact[0],
+                plane_profile_parameter_exact,
+            )
+            new_pcurve_direction = (
+                pcurve_direction_exact[0],
+                center_profile_parameter - plane_profile_parameter_exact,
+            )
+        else:
+            raise BRepBlendUnsupported(
+                "closed seam blend: Revolution cap seam p-curve has an unknown radial map"
+            )
+        new_line = LineCurve(
+            np.asarray(tuple(float(value) for value in new_pcurve_origin)),
+            np.asarray(tuple(float(value) for value in new_pcurve_direction)),
+            origin_exact=new_pcurve_origin,
+            direction_exact=new_pcurve_direction,
+        )
+        new_pcurve = (
+            PeriodicPCurve(new_line, original_pcurve.patch, original_pcurve.period_shifts)
+            if isinstance(original_pcurve, PeriodicPCurve)
+            else new_line
+        )
+        builder.pcurves[coedge] = new_pcurve
+        coedge_roots = list(builder.coedge_endpoint_roots[coedge])
+        for endpoint in range(2):
+            parameter_exact = Fraction.from_float(
+                float(builder.edge_ranges[radial_edge][endpoint])
+            )
+            chart_point = tuple(
+                origin + parameter_exact * direction
+                for origin, direction in zip(
+                    new_pcurve_origin,
+                    new_pcurve_direction,
+                    strict=True,
                 )
-            radial_edge = radial_edges[0]
-            radial_curve_index = builder.edge_curves[radial_edge]
-            radial_curve = (
-                None if radial_curve_index < 0 else builder.curves[radial_curve_index]
             )
-            radial_start, radial_end = builder.edge_vertices[radial_edge]
-            if not isinstance(radial_curve, LineCurve) or vertex not in (
-                radial_start,
-                radial_end,
+            if chart_point == (
+                Fraction(0),
+                plane_profile_parameter_exact,
             ):
-                raise BRepBlendUnsupported(
-                    "closed seam blend: Revolution cap radial edge is not an exact line"
+                coedge_roots[endpoint] = ConicParameterEndpoint(
+                    plane_vertex_conic,
+                    new_pcurve,
+                    parameter_exact,
+                    plane_point_exact,
                 )
-            center_vertex = radial_end if radial_start == vertex else radial_start
-            center_exact = plane_curve.center_exact
-            source_center_exact = geometry.vertex_exact_points[center_vertex]
-            if source_center_exact is not None and source_center_exact != center_exact:
-                raise BRepBlendUnsupported(
-                    "closed seam blend: Revolution cap axis point changed source identity"
-                )
-            radial_origin_exact = (
-                plane_point_exact if radial_start == vertex else center_exact
-            )
-            radial_direction_exact = tuple(
-                (center_exact[index] - plane_point_exact[index])
-                if radial_start == vertex
-                else (plane_point_exact[index] - center_exact[index])
-                for index in range(3)
-            )
-            radial_curve = LineCurve(
-                np.asarray(tuple(float(value) for value in radial_origin_exact)),
-                np.asarray(tuple(float(value) for value in radial_direction_exact)),
-                origin_exact=radial_origin_exact,
-                direction_exact=radial_direction_exact,
-            )
-            builder.curves[radial_curve_index] = radial_curve
-            radial_roots = list(builder.edge_endpoint_roots[radial_edge])
-            for endpoint, endpoint_vertex in enumerate((radial_start, radial_end)):
-                if endpoint_vertex == vertex:
-                    radial_parameter = Fraction.from_float(
-                        float(builder.edge_ranges[radial_edge][endpoint])
-                    )
-                    radial_roots[endpoint] = ConicParameterEndpoint(
-                        plane_vertex_conic,
-                        radial_curve,
-                        radial_parameter,
-                        plane_point_exact,
-                    )
-            builder.edge_endpoint_roots[radial_edge] = (radial_roots[0], radial_roots[1])
-            center_profile_parameter = seam.plane_profile_affine[1]
-            old_outer_parameter = (
-                seam.plane_profile_affine[0] * seam.seam_radius_exact
-                + center_profile_parameter
-            )
-            for coedge in geometry.face_loops[seam.plane_face][0]:
-                if geometry.coedge_edges[coedge] != radial_edge:
-                    continue
-                original_pcurve = builder.pcurves[coedge]
-                # The forward seam use lives on the closing native-period sheet; the
-                # radial remap acts on its source line and keeps the period gauge.
-                original_line = (
-                    original_pcurve.source_curve
-                    if isinstance(original_pcurve, PeriodicPCurve)
-                    else original_pcurve
-                )
-                if not isinstance(original_line, LineCurve):
-                    raise BRepBlendUnsupported(
-                        "closed seam blend: Revolution cap seam p-curve is not linear"
-                    )
-                pcurve_origin_exact = original_line.origin_exact
-                pcurve_direction_exact = original_line.direction_exact
-                pcurve_end_exact = tuple(
-                    first + delta
-                    for first, delta in zip(
-                        pcurve_origin_exact, pcurve_direction_exact, strict=True
-                    )
-                )
-                if (
-                    pcurve_origin_exact[1] == center_profile_parameter
-                    and pcurve_end_exact[1] == old_outer_parameter
-                ):
-                    new_pcurve_origin = (
-                        pcurve_origin_exact[0],
-                        center_profile_parameter,
-                    )
-                    new_pcurve_direction = (
-                        pcurve_direction_exact[0],
-                        plane_profile_parameter_exact - center_profile_parameter,
-                    )
-                elif (
-                    pcurve_origin_exact[1] == old_outer_parameter
-                    and pcurve_end_exact[1] == center_profile_parameter
-                ):
-                    new_pcurve_origin = (
-                        pcurve_origin_exact[0],
-                        plane_profile_parameter_exact,
-                    )
-                    new_pcurve_direction = (
-                        pcurve_direction_exact[0],
-                        center_profile_parameter - plane_profile_parameter_exact,
-                    )
-                else:
-                    raise BRepBlendUnsupported(
-                        "closed seam blend: Revolution cap seam p-curve has an unknown radial map"
-                    )
-                new_line = LineCurve(
-                    np.asarray(tuple(float(value) for value in new_pcurve_origin)),
-                    np.asarray(tuple(float(value) for value in new_pcurve_direction)),
-                    origin_exact=new_pcurve_origin,
-                    direction_exact=new_pcurve_direction,
-                )
-                new_pcurve = (
-                    PeriodicPCurve(
-                        new_line, original_pcurve.patch, original_pcurve.period_shifts
-                    )
-                    if isinstance(original_pcurve, PeriodicPCurve)
-                    else new_line
-                )
-                builder.pcurves[coedge] = new_pcurve
-                coedge_roots = list(builder.coedge_endpoint_roots[coedge])
-                for endpoint in range(2):
-                    parameter_exact = Fraction.from_float(
-                        float(builder.edge_ranges[radial_edge][endpoint])
-                    )
-                    chart_point = tuple(
-                        origin + parameter_exact * direction
-                        for origin, direction in zip(
-                            new_pcurve_origin,
-                            new_pcurve_direction,
-                            strict=True,
-                        )
-                    )
-                    if chart_point == (
-                        Fraction(0),
-                        plane_profile_parameter_exact,
-                    ):
-                        coedge_roots[endpoint] = ConicParameterEndpoint(
-                            plane_vertex_conic,
-                            new_pcurve,
-                            parameter_exact,
-                            plane_point_exact,
-                        )
-                builder.coedge_endpoint_roots[coedge] = (
-                    coedge_roots[0],
-                    coedge_roots[1],
-                )
-            plane_face = builder.faces[seam.plane_face]
-            plane_bounds = plane_face.bounds.copy()
-            center_profile_low, center_profile_high = _exact_scalar_bounds(
-                center_profile_parameter
-            )
-            plane_profile_low, plane_profile_high = _exact_scalar_bounds(
-                plane_profile_parameter_exact
-            )
-            plane_bounds[:, 1] = (
-                min(center_profile_low, plane_profile_low),
-                max(center_profile_high, plane_profile_high),
-            )
-            plane_face.bounds = plane_bounds
+        builder.coedge_endpoint_roots[coedge] = (
+            coedge_roots[0],
+            coedge_roots[1],
+        )
+    plane_face = builder.faces[seam.plane_face]
+    plane_bounds = plane_face.bounds.copy()
+    center_profile_low, center_profile_high = _exact_scalar_bounds(
+        center_profile_parameter
+    )
+    plane_profile_low, plane_profile_high = _exact_scalar_bounds(
+        plane_profile_parameter_exact
+    )
+    plane_bounds[:, 1] = (
+        min(center_profile_low, plane_profile_low),
+        max(center_profile_high, plane_profile_high),
+    )
+    plane_face.bounds = plane_bounds
+
+
+def _stage_curved_rail(
+    builder: _Builder,
+    geometry: BRepGeometry,
+    seam: _Seam,
+    meridian: _Meridian,
+    ruled_sphere_root: TrimIntersectionRoot | None,
+    ruled_sphere_lift: BRepCurveSurfaceLift | None,
+    /,
+) -> tuple[
+    int,
+    ConicParameterRoot | None,
+    TrimIntersectionRoot | None,
+    tuple[ExactScalar, ExactScalar, ExactScalar] | None,
+    ExactScalar | None,
+    np.ndarray,
+]:
     if seam.curved_profile_affine is None:
         curved_profile_parameter_exact = None
     elif meridian.curved_z_exact is None or isinstance(seam.curved, SpherePatch):
@@ -1803,6 +1842,7 @@ def _stage_boundaries(
     )
     contact_profile_root: ConicParameterRoot | None = None
     contact_chart_root: TrimIntersectionRoot | None = None
+    contact_point_exact: tuple[ExactScalar, ExactScalar, ExactScalar] | None = None
     if meridian.curved_radius_exact is not None and meridian.curved_z_exact is not None:
         curved_circle = _circle(
             seam,
@@ -1811,7 +1851,7 @@ def _stage_boundaries(
             axial_exact=meridian.curved_z_exact,
         )
         curved_curve: BRepCurve = curved_circle
-        contact_point_exact: tuple[ExactScalar, ExactScalar, ExactScalar] = (
+        contact_point_exact = (
             curved_circle.center_exact[0]
             + curved_circle.radius_exact * curved_circle.first_axis_exact[0],
             curved_circle.center_exact[1]
@@ -1857,7 +1897,7 @@ def _stage_boundaries(
             else Fraction.from_float(curved_profile_parameter)
         )
         if seam.curved_profile_circle is not None:
-            curved_pcurve = AffinePCurve(
+            curved_pcurve: BRepCurve = AffinePCurve(
                 ConicRootLinePCurve(
                     contact_profile_root,
                     Fraction(0),
@@ -1998,6 +2038,28 @@ def _stage_boundaries(
     face.bounds = box
     start, end = builder.edge_vertices[seam.seam_edge]
     builder.edge_vertices[seam.seam_edge] = (cv, end) if endpoint == 0 else (start, cv)
+    return (
+        ce,
+        contact_profile_root,
+        contact_chart_root,
+        contact_point_exact,
+        curved_profile_parameter_exact,
+        box,
+    )
+
+
+def _update_curved_seam_edge(
+    builder: _Builder,
+    geometry: BRepGeometry,
+    seam: _Seam,
+    contact_profile_root: ConicParameterRoot | None,
+    contact_chart_root: TrimIntersectionRoot | None,
+    contact_point_exact: tuple[ExactScalar, ExactScalar, ExactScalar] | None,
+    curved_profile_parameter_exact: ExactScalar | None,
+    box: np.ndarray,
+    /,
+) -> None:
+    endpoint = seam.curved_endpoint
     if isinstance(seam.curved_source, RevolutionSurface):
         profile_curve = seam.curved_source.curve
         original_edge_roots = geometry.edge_endpoint_roots[seam.seam_edge]
@@ -2044,7 +2106,7 @@ def _stage_boundaries(
                 if index == endpoint:
                     edge_roots.append(
                         None
-                        if contact_profile_root is None
+                        if contact_profile_root is None or contact_point_exact is None
                         else ConicParameterEndpoint(
                             contact_profile_root,
                             seam_curve,
@@ -2086,7 +2148,7 @@ def _stage_boundaries(
                     if index == endpoint:
                         coedge_roots.append(
                             None
-                            if contact_profile_root is None
+                            if contact_profile_root is None or contact_point_exact is None
                             else ConicParameterEndpoint(
                                 contact_profile_root,
                                 pcurve,
@@ -2106,7 +2168,11 @@ def _stage_boundaries(
                     else:
                         coedge_roots.append(root)
                 builder.coedge_endpoint_roots[coedge] = (coedge_roots[0], coedge_roots[1])
-        elif isinstance(profile_curve, CircleCurve) and contact_profile_root is not None:
+        elif (
+            isinstance(profile_curve, CircleCurve)
+            and contact_profile_root is not None
+            and contact_point_exact is not None
+        ):
             seam_curve = profile_curve
             builder.curves[builder.edge_curves[seam.seam_edge]] = seam_curve
             builder.edge_ranges[seam.seam_edge] = (
@@ -2266,6 +2332,54 @@ def _stage_boundaries(
                     LineCurve((0.0, 0.0), (0.0, 1.0)), seam.curved_source, shifts
                 )
                 builder.coedge_endpoint_roots[coedge] = (None, None)
+
+
+def _stage_boundaries(
+    builder: _Builder,
+    geometry: BRepGeometry,
+    seam: _Seam,
+    meridian: _Meridian,
+    /,
+) -> tuple[int, int]:
+    (
+        plane_curve,
+        vertex,
+        plane_point_exact,
+        plane_vertex_conic,
+        plane_profile_parameter_exact,
+        ruled_sphere_root,
+        ruled_sphere_lift,
+    ) = _stage_plane_rail(builder, geometry, seam, meridian)
+    _remap_revolution_cap_radial_trim(
+        builder,
+        geometry,
+        seam,
+        plane_curve,
+        vertex,
+        plane_point_exact,
+        plane_vertex_conic,
+        plane_profile_parameter_exact,
+    )
+    (
+        ce,
+        contact_profile_root,
+        contact_chart_root,
+        contact_point_exact,
+        curved_profile_parameter_exact,
+        box,
+    ) = _stage_curved_rail(
+        builder, geometry, seam, meridian, ruled_sphere_root, ruled_sphere_lift
+    )
+    _update_curved_seam_edge(
+        builder,
+        geometry,
+        seam,
+        contact_profile_root,
+        contact_chart_root,
+        contact_point_exact,
+        curved_profile_parameter_exact,
+        box,
+    )
     return seam.edge, ce
 
 

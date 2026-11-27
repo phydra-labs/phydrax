@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import fields
 from fractions import Fraction
 from math import atan2, isqrt, tau
-from typing import Literal, TYPE_CHECKING, TypeAlias
+from typing import final, Literal, TYPE_CHECKING
 from uuid import uuid4
 
 import equinox as eqx
@@ -117,6 +117,7 @@ class AbstractSketchConstraint(StrictModule):
         return jnp.sqrt(self.weight) * jnp.atleast_1d(residual)
 
 
+@final
 class Coincident(AbstractSketchConstraint):
     first_point: int = eqx.field(static=True)
     second_point: int = eqx.field(static=True)
@@ -140,6 +141,7 @@ class Coincident(AbstractSketchConstraint):
         return self._weighted(points[self.first_point] - points[self.second_point])
 
 
+@final
 class FixedPoint(AbstractSketchConstraint):
     point: int = eqx.field(static=True)
     target: Array
@@ -164,6 +166,7 @@ class FixedPoint(AbstractSketchConstraint):
         return self._weighted(points[self.point] - self.target)
 
 
+@final
 class PointDistance(AbstractSketchConstraint):
     first_point: int = eqx.field(static=True)
     second_point: int = eqx.field(static=True)
@@ -202,6 +205,7 @@ class PointDistance(AbstractSketchConstraint):
         return self._weighted(value - self.distance)
 
 
+@final
 class Horizontal(AbstractSketchConstraint):
     line: int = eqx.field(static=True)
 
@@ -221,6 +225,7 @@ class Horizontal(AbstractSketchConstraint):
         return self._weighted(_line_direction(points, lines, self.line)[1])
 
 
+@final
 class Vertical(AbstractSketchConstraint):
     line: int = eqx.field(static=True)
 
@@ -240,6 +245,7 @@ class Vertical(AbstractSketchConstraint):
         return self._weighted(_line_direction(points, lines, self.line)[0])
 
 
+@final
 class Parallel(AbstractSketchConstraint):
     first_line: int = eqx.field(static=True)
     second_line: int = eqx.field(static=True)
@@ -263,6 +269,7 @@ class Parallel(AbstractSketchConstraint):
         return self._weighted(_cross_2d(first, second))
 
 
+@final
 class Perpendicular(AbstractSketchConstraint):
     first_line: int = eqx.field(static=True)
     second_line: int = eqx.field(static=True)
@@ -286,6 +293,7 @@ class Perpendicular(AbstractSketchConstraint):
         return self._weighted(jnp.dot(first, second))
 
 
+@final
 class EqualLength(AbstractSketchConstraint):
     first_line: int = eqx.field(static=True)
     second_line: int = eqx.field(static=True)
@@ -309,6 +317,7 @@ class EqualLength(AbstractSketchConstraint):
         return self._weighted(first - second)
 
 
+@final
 class LineAngle(AbstractSketchConstraint):
     first_line: int = eqx.field(static=True)
     second_line: int = eqx.field(static=True)
@@ -350,6 +359,7 @@ class LineAngle(AbstractSketchConstraint):
         return self._weighted(jnp.arctan2(jnp.sin(difference), jnp.cos(difference)))
 
 
+@final
 class Midpoint(AbstractSketchConstraint):
     point: int = eqx.field(static=True)
     line: int = eqx.field(static=True)
@@ -372,6 +382,7 @@ class Midpoint(AbstractSketchConstraint):
         return self._weighted(points[self.point] - 0.5 * jnp.sum(endpoints, axis=0))
 
 
+@final
 class PointOnLine(AbstractSketchConstraint):
     point: int = eqx.field(static=True)
     line: int = eqx.field(static=True)
@@ -396,6 +407,7 @@ class PointOnLine(AbstractSketchConstraint):
         return self._weighted(residual / jnp.maximum(_finite_norm(direction), 1e-15))
 
 
+@final
 class Radius(AbstractSketchConstraint):
     circle: int = eqx.field(static=True)
     radius: Array
@@ -430,6 +442,7 @@ class Radius(AbstractSketchConstraint):
         return self._weighted(circle_radii[self.circle] - self.radius)
 
 
+@final
 class TangentLineCircle(AbstractSketchConstraint):
     line: int = eqx.field(static=True)
     circle: int = eqx.field(static=True)
@@ -467,6 +480,7 @@ class TangentLineCircle(AbstractSketchConstraint):
         return self._weighted(signed_distance - self.side * circle_radii[self.circle])
 
 
+@final
 class TangentCircles(AbstractSketchConstraint):
     first_circle: int = eqx.field(static=True)
     second_circle: int = eqx.field(static=True)
@@ -506,7 +520,7 @@ class TangentCircles(AbstractSketchConstraint):
         return self._weighted(center_distance - target)
 
 
-SketchConstraint: TypeAlias = (
+type SketchConstraint = (
     Coincident
     | FixedPoint
     | PointDistance
@@ -524,6 +538,7 @@ SketchConstraint: TypeAlias = (
 )
 
 
+@final
 class SketchPreparationEvidence(StrictModule):
     """Inputs and algebraic witnesses of one prepared root attempt.
 
@@ -657,6 +672,7 @@ class SketchPreparationEvidence(StrictModule):
             raise ValueError("Preparation witnesses do not match the supplied sketch.")
 
 
+@final
 class SketchSolution(StrictModule):
     points: Array
     circle_radii: Array
@@ -705,6 +721,7 @@ class SketchSolution(StrictModule):
         self.dimensions = dimensions
 
 
+@final
 class SketchProfileResult(StrictModule):
     """Exact native planar profile plus the sketch root and source-lineage scope."""
 
@@ -751,6 +768,7 @@ class SketchProfileResult(StrictModule):
         )
 
 
+@final
 class SketchModelResult(StrictModule):
     """Native B-Rep face model kept distinct from its source-profile result."""
 
@@ -786,6 +804,7 @@ class SketchModelResult(StrictModule):
         )
 
 
+@final
 class Sketch(StrictModule):
     """A pure-JAX 2D line, circle and directed-arc sketch.
 

@@ -1,7 +1,7 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
-"""Phase 4 Exit Gate: multi-stage industrial MCAD recipes -> native P1/P2 meshing + 3D FEA."""
+"""Multi-stage industrial MCAD recipes -> native P1/P2 meshing + 3D FEA."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from phydrax.geometry.brep import (
     BlendRadiusLaw,
     boolean_brep,
     brep_box,
-    brep_corner_blend,
     brep_cylinder,
     brep_defeature_faces,
     brep_draft,
@@ -30,6 +29,7 @@ from phydrax.geometry.brep import (
     brep_move_faces,
     brep_normal_ranges,
     brep_offset_faces,
+    brep_rolling_ball_blend,
     brep_sheet_flange,
     brep_shell,
     brep_sweep,
@@ -179,7 +179,7 @@ def test_industrial_bracket_boolean_step_corner_blend_mesh_and_3d_fea(
     # 4. 3-edge unequal-radius setback corner blend + JAX differentiability
     box = brep_box((0.0, 0.0, 0.0), (2.0, 2.0, 2.0), coordinate_contract=contract)
     corner_ids = _corner_edges_at_origin(box)
-    blended = brep_corner_blend(
+    blended = brep_rolling_ball_blend(
         box,
         corner_ids,
         (0.12, 0.16, 0.20),
@@ -187,8 +187,8 @@ def test_industrial_bracket_boolean_step_corner_blend_mesh_and_3d_fea(
         approximation_policy=_APPROX_POLICY,
     )
     assert blended.status == "certified" and blended.model is not None
-    assert blended.approximation_evidence is not None
-    assert blended.approximation_evidence.within_policy(_APPROX_POLICY)
+    assert blended.evidence is not None
+    assert blended.evidence.within_policy(_APPROX_POLICY)
     mp_blend = brep_mass_properties(blended.model, relative_tolerance=1.0e-3)
     assert mp_blend.status == ("certified",)
     blend_vol = float(np.asarray(mp_blend.volume, dtype=np.float64)[0])
@@ -307,7 +307,7 @@ def test_industrial_housing_loft_sweep_shell_draft_direct_and_sheet_metal() -> N
             _rect_profile(1.2, 0.7, 0.5),
         ),
         coordinate_contract=contract,
-        spec=BRepLoftSpec(closed=True, ruled=False, approximation=_APPROX_POLICY),
+        spec=BRepLoftSpec(closed=True, ruled=False, approximation_policy=_APPROX_POLICY),
     )
     assert loft_res.status == "certified" and loft_res.model is not None
     assert loft_res.evidence is not None and loft_res.evidence.within_policy(
@@ -335,7 +335,7 @@ def test_industrial_housing_loft_sweep_shell_draft_direct_and_sheet_metal() -> N
         spec=BRepSweepSpec(
             frame="rotation_minimizing",
             capped=True,
-            approximation=_APPROX_POLICY,
+            approximation_policy=_APPROX_POLICY,
         ),
     )
     assert sweep_res.status == "certified" and sweep_res.model is not None
@@ -348,13 +348,12 @@ def test_industrial_housing_loft_sweep_shell_draft_direct_and_sheet_metal() -> N
     var_fillet = brep_fillet(
         block,
         (block.edge_ids[0],),
-        0.15,
         radius_law=BlendRadiusLaw.linear(0.10, 0.22),
         approximation_policy=_APPROX_POLICY,
     )
     assert var_fillet.status == "certified" and var_fillet.model is not None
-    assert var_fillet.approximation_evidence is not None
-    assert var_fillet.approximation_evidence.within_policy(_APPROX_POLICY)
+    assert var_fillet.evidence is not None
+    assert var_fillet.evidence.within_policy(_APPROX_POLICY)
 
     # 4. 3D open-top thin-walled shelling
     top_face = max(range(len(block.patches)), key=lambda f: _face_z_range(block, f)[1])

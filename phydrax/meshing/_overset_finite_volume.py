@@ -24,7 +24,10 @@ from ..discretization._cell_complex import (
 from ..discretization._cell_geometry_source_validity import _sign
 from ..discretization._cell_locator import CellInverseRefusal, CellLocationRefusalError
 from ..discretization._cell_mesh import CellBlock, CellMesh
-from ..discretization._mapped_locator import prepare_owner_local_mapped_cell_locator
+from ..discretization._mapped_locator import (
+    prepare_owner_local_mapped_cell_locator,
+    PreparedMappedCellLocator,
+)
 from ..discretization._periodic_cell import PeriodicCell
 from ..discretization._view_support import (
     owner_local_union_mesh,
@@ -582,32 +585,145 @@ def _serve_requests(
     offsets = np.asarray(donor_view.cell_neighbor_offsets, dtype=np.int64)
     neighbor_ids = np.asarray(donor_view.cell_neighbor_ids, dtype=np.int64)
     neighbor_owners = np.asarray(donor_view.cell_neighbor_owner_ranks, dtype=np.int32)
-    replies: list[dict[str, Any]] = []
+    cell_block_info: dict[int, tuple[str, Any, list[int]]] = {}
+    block_cell_counts: dict[str, int] = {}
+    for block in donor_view.blocks:
+        block_ids = np.asarray(block.cell_ids, dtype=np.int64)
+        block_cell_counts[block.name] = block_ids.size
+        for local_row, identifier in enumerate(block_ids.tolist()):
+            key = int(identifier)
+            existing = cell_block_info.get(key)
+            if existing is None:
+                cell_block_info[key] = (block.name, block, [local_row])
+            elif existing[0] == block.name:
+                existing[2].append(local_row)
+
+    frame_cache: dict[
+        tuple[str, int], tuple[PeriodicCell, np.ndarray, np.ndarray, float] | None
+    ] = {}
+    prepared_requests: list[
+        tuple[
+            int,
+            int,
+            str,
+            np.ndarray,
+            str,
+            tuple[int, ...],
+            tuple[PeriodicCell, np.ndarray, np.ndarray, float] | None,
+            np.ndarray | None,
+            np.ndarray | None,
+            int,
+            int,
+        ]
+    ] = []
+    block_masks: dict[str, np.ndarray] = {}
+    block_image_chunks: dict[str, list[np.ndarray]] = {}
+    block_image_totals: dict[str, int] = {}
+    first_validation_error: ValueError | None = None
+
     for request_row, request in enumerate(requests):
         cell_id = int(request["cell"])
         if cell_id not in owned or cell_id not in corners:
-            raise ValueError("A donor-cell request reached a rank that does not own it.")
+            first_validation_error = ValueError(
+                "A donor-cell request reached a rank that does not own it."
+            )
+            break
+        block_entry = cell_block_info.get(cell_id)
+        if block_entry is None:
+            first_validation_error = ValueError(
+                "A donor-cell request reached a rank that does not own it."
+            )
+            break
         kind, cell_corners = corners[cell_id]
-        block_name = next(
-            block.name
-            for block in donor_view.blocks
-            if cell_id in set(np.asarray(block.cell_ids, dtype=np.int64).tolist())
-        )
-        block = next(item for item in donor_view.blocks if item.name == block_name)
-        block_ids = np.asarray(block.cell_ids, dtype=np.int64)
-        mask = block_ids == cell_id
-        frame = _periodic_donor_image_frame(donor_view, block, mask)
+        block_name, block, local_rows = block_entry
+        frame_key = (block_name, cell_id)
+        if frame_key not in frame_cache:
+            mask = np.zeros((block_cell_counts[block_name],), dtype=np.bool_)
+            mask[local_rows] = True
+            frame_cache[frame_key] = _periodic_donor_image_frame(donor_view, block, mask)
+        frame = frame_cache[frame_key]
         if request["point"] is None:
+            point: np.ndarray | None = None
+            images: np.ndarray | None = None
+            start, stop = 0, 0
+        else:
+            point = _from_bits(request["point"])[None, :]
+            images = _periodic_donor_images(frame, point)
+            union_mask = block_masks.get(block_name)
+            if union_mask is None:
+                union_mask = np.zeros((block_cell_counts[block_name],), dtype=np.bool_)
+                block_masks[block_name] = union_mask
+                block_image_chunks[block_name] = []
+                block_image_totals[block_name] = 0
+            union_mask[local_rows] = True
+            start = block_image_totals[block_name]
+            stop = start + images.shape[0]
+            block_image_chunks[block_name].append(images)
+            block_image_totals[block_name] = stop
+        prepared_requests.append(
+            (
+                request_row,
+                cell_id,
+                kind,
+                cell_corners,
+                block_name,
+                tuple(local_rows),
+                frame,
+                point,
+                images,
+                start,
+                stop,
+            )
+        )
+
+    locators: dict[str, PreparedMappedCellLocator] = {}
+    block_locations: dict[
+        str, tuple[np.ndarray, dict[int, list[CellInverseRefusal]]]
+    ] = {}
+    for block_name, chunks in block_image_chunks.items():
+        locator = locators.get(block_name)
+        if locator is None:
+            locator = prepare_owner_local_mapped_cell_locator(donor_view, block_name)
+            locators[block_name] = locator
+        location = locator.locate(
+            np.concatenate(chunks, axis=0), cell_mask=block_masks[block_name]
+        )
+        refusals_by_point: dict[int, list[CellInverseRefusal]] = {}
+        for refusal in location.inverse_refusals:
+            refusals_by_point.setdefault(refusal.point, []).append(refusal)
+        block_locations[block_name] = (
+            np.asarray(location.candidate_cells, dtype=np.int32),
+            refusals_by_point,
+        )
+
+    replies: list[dict[str, Any]] = []
+    for (
+        request_row,
+        cell_id,
+        kind,
+        cell_corners,
+        block_name,
+        local_rows_tuple,
+        frame,
+        point,
+        images,
+        start,
+        stop,
+    ) in prepared_requests:
+        if point is None or images is None:
             # Frontier requests carry no requester point; overlap is evaluated
             # over every lattice image, so the owner's own lift suffices.
             translation = np.zeros((cell_corners.shape[1],), dtype=np.float64)
         else:
-            point = _from_bits(request["point"])[None, :]
-            images = _periodic_donor_images(frame, point)
-            location = prepare_owner_local_mapped_cell_locator(
-                donor_view, block_name
-            ).locate(images, cell_mask=mask)
-            if not bool(np.all(np.asarray(location.candidates_complete))):
+            candidate_cells, refusals_by_point = block_locations[block_name]
+            local_row_set = set(local_rows_tuple)
+            request_refusals = [
+                refusal
+                for image_row in range(start, stop)
+                for refusal in refusals_by_point.get(image_row, ())
+                if refusal.cell in local_row_set
+            ]
+            if request_refusals or not bool(np.all(np.isfinite(images))):
                 # Every lattice image is one query of this request row.
                 raise CellLocationRefusalError(
                     f"Donor cell {cell_id} of block {block_name!r} has an undecided "
@@ -625,15 +741,21 @@ def _serve_requests(
                                     refusal.upper,
                                     refusal.witness,
                                 )
-                                for refusal in location.inverse_refusals
+                                for refusal in request_refusals
                             ),
                             key=lambda refusal: (refusal.point, refusal.cell),
                         )
                     ),
                 )
-            found = np.flatnonzero(
-                np.any(np.asarray(location.candidate_cells) >= 0, axis=1)
-            )
+            request_candidates = candidate_cells[start:stop]
+            if len(local_rows_tuple) == 1:
+                found = np.flatnonzero(
+                    np.any(request_candidates == local_rows_tuple[0], axis=1)
+                )
+            else:
+                found = np.flatnonzero(
+                    np.any(np.isin(request_candidates, local_rows_tuple), axis=1)
+                )
             if found.size == 0:
                 raise ValueError(
                     "A requested donor cell does not contain its requester's point in "
@@ -684,6 +806,8 @@ def _serve_requests(
                 "neighbors": neighbors,
             }
         )
+    if first_validation_error is not None:
+        raise first_validation_error
     return replies
 
 

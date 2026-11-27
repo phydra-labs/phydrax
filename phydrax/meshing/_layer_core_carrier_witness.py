@@ -192,9 +192,12 @@ def _conforming_recovered_source_rows(
         if not keys & cap_keys:
             continue
         witness = _require_layer_fidelity_token(mesh, geometry, token, source)
-        assert isinstance(
+        if not isinstance(
             witness, (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness)
-        )
+        ):
+            raise TypeError(
+                "Layer fidelity token requires a chart or face-image witness."
+            )
         cap_faces = frozenset(
             int(face)
             for face, identity, path in zip(

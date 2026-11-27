@@ -76,7 +76,8 @@ class EnvelopeAncestry:
         if row < 0 or row >= len(self._points) or self._points[row] is None:
             raise ValueError("Target vertex has no exact envelope source point.")
         point = self._points[row]
-        assert point is not None
+        if point is None:
+            raise RuntimeError("Resolved envelope vertex row has no exact point.")
         return point
 
     def facet_parameters(

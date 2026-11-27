@@ -12,7 +12,7 @@ underlying CAD curves, faces, or feature history.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal, TypeAlias
+from typing import final, Literal, TypeAlias
 
 import equinox as eqx
 import numpy as np
@@ -75,6 +75,7 @@ class SurfaceBooleanError(ValueError):
         super().__init__(f"{message} (status {status})")
 
 
+@final
 class SurfaceClosureEvidence(StrictModule, NonTrainableState):
     """Directed-edge closure, edge/vertex manifoldness, and oriented volume."""
 
@@ -134,6 +135,7 @@ class SurfaceClosureEvidence(StrictModule, NonTrainableState):
         return self.nonmanifold_vertices == 0
 
 
+@final
 class _RegionExpression(StrictModule, NonTrainableState):
     """Original source-operand CSG tree, independent of rounded output."""
 
@@ -247,9 +249,7 @@ def _component_volumes(
         reference = np.mean(vertices[np.unique(triangles[rows])], axis=0)
         relative = corners - reference
         face_volumes = (
-            np.einsum(
-                "ij,ij->i", relative[:, 0], np.cross(relative[:, 1], relative[:, 2])
-            )
+            np.sum(relative[:, 0] * np.cross(relative[:, 1], relative[:, 2]), axis=-1)
             / 6.0
         )
         volumes[component] = np.sum(face_volumes)
@@ -432,7 +432,7 @@ def _classify(
             "classified source winding counts are not in {0, 1}",
             operand=first_operand,
         )
-    return windings == 1, int(classification.component_windings.shape[0])
+    return windings == 1, classification.component_windings.shape[0]
 
 
 def _boundary_sources(
@@ -543,6 +543,7 @@ def _barycentric(points: np.ndarray, triangles: np.ndarray, /) -> np.ndarray:
     return weights
 
 
+@final
 class SurfaceBooleanResult(StrictModule, NonTrainableState):
     """Boolean triangle output with source model, face, and corner ancestry."""
 

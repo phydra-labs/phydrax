@@ -197,7 +197,7 @@ def _implicit_volume_source() -> tuple[Any, Any, Any]:
     return profile, result, surface_result
 
 
-def test_proposals_scenario_1() -> None:
+def test_marking_proposal_respects_protected_cell_and_supports_rollback() -> None:
     source = _source()
     proposal = MeshMarkingProposal(
         source, mesh_proposal_scope(source, 2), np.ones(4), proposer_id="estimator"
@@ -229,6 +229,9 @@ def test_proposals_scenario_1() -> None:
     np.testing.assert_allclose(interpolated, result.mesh.coordinates[:, 0])
     assert transaction.commit(source, accept=False) is source
     assert source.mesh.blocks[0].global_ids.size == 4
+
+
+def test_proposal_projection_and_commit_reject_stale_source_revision() -> None:
     source = _source()
     proposal = MeshMarkingProposal(
         source,
@@ -261,7 +264,7 @@ def test_proposals_scenario_1() -> None:
         transaction.commit(refreshed)
 
 
-def test_proposals_scenario_2() -> None:
+def test_size_proposal_clamps_grades_and_commits_without_mutating_input() -> None:
     source = _source()
     scope = mesh_proposal_scope(source, 0)
     proposal = MeshSizeProposal(
@@ -290,6 +293,9 @@ def test_proposals_scenario_2() -> None:
     _assert_graded(sizes, np.asarray(field.sample_points), edges, 1.1)
     assert transaction.commit(source).mesh.topology_id != source.mesh.topology_id
     np.testing.assert_array_equal(proposal.values, (-5.0, 2.0, 0.2, 50.0, 1.0))
+
+
+def test_metric_proposal_symmetrizes_clamps_caps_anisotropy_and_grades() -> None:
     source = _source()
     raw = np.asarray((((-3.0, 4.0), (0.0, 2.0)),) * 5)
     raw[0] = ((1.0e4, 0.0), (0.0, 4.0))
@@ -316,6 +322,9 @@ def test_proposals_scenario_2() -> None:
     # ty: ignore[unresolved-attribute]
     assert evidence.passed
     assert transaction.commit(source).mesh.topology_id != source.mesh.topology_id
+
+
+def test_anisotropic_metric_proposal_adapts_via_native_metric_2d() -> None:
     source = _source()
     anisotropic = np.broadcast_to(np.diag((1.0 / 0.15**2, 1.0 / 0.6**2)), (5, 2, 2))
     proposal = MeshMetricProposal(
@@ -368,6 +377,11 @@ def test_proposals_scenario_2() -> None:
         points,
         atol=1e-12,
     )
+
+
+def test_coordinate_proposal_relocates_unprotected_vertex_within_bounds_and_displacement_cap() -> (
+    None
+):
     source = _source()
     scope = mesh_proposal_scope(source, 0, np.asarray((5, 7)))
     proposal = MeshCoordinateProposal(
@@ -401,7 +415,7 @@ def test_proposals_scenario_2() -> None:
     )
 
 
-def test_proposals_scenario_3() -> None:
+def test_inadmissible_proposal_refuses_commit_and_allows_rejection() -> None:
     source = _source()
     proposal = MeshMarkingProposal(
         source,
@@ -420,6 +434,9 @@ def test_proposals_scenario_3() -> None:
     with pytest.raises(ValueError, match="admissible"):
         transaction.commit(source)
     assert transaction.commit(source, accept=False) is source
+
+
+def test_size_proposal_rejects_nonfinite_values() -> None:
     source = _source()
     with pytest.raises(ValueError, match="finite"):
         MeshSizeProposal(
@@ -429,8 +446,16 @@ def test_proposals_scenario_3() -> None:
             (1, 1, np.nan, 1, 1),
             proposer_id="model",
         )
+
+
+def test_mesh_proposal_scope_rejects_unknown_entity_id() -> None:
+    source = _source()
     with pytest.raises(ValueError, match="unknown"):
         mesh_proposal_scope(source, 0, np.asarray((1234,)))
+
+
+def test_coordinate_proposal_rejects_mismatched_coordinate_contract() -> None:
+    source = _source()
     other_frame = phx.SpatialCoordinateContract(
         source.coordinate_contract.length_unit, reference_frame="other"
     )
@@ -445,7 +470,7 @@ def test_proposals_scenario_3() -> None:
         )
 
 
-def test_proposals_scenario_4() -> None:
+def test_size_proposal_unit_gradation_propagates_minimum_size_across_mesh() -> None:
     points = np.asarray(
         [(float(column), float(row)) for column in range(72) for row in range(2)]
     )
@@ -475,6 +500,11 @@ def test_proposals_scenario_4() -> None:
 
     # ty: ignore[unresolved-attribute]
     np.testing.assert_allclose(projection.size_field.values, 0.1, atol=1e-12)
+
+
+def test_learned_marking_proposer_tracks_evaluation_identity_and_enforces_safety() -> (
+    None
+):
     source = _source()
     # One-hot cell features in sorted global-ID order; the model scores the
     # protected cell 10 highest.
@@ -542,6 +572,9 @@ def test_proposals_scenario_4() -> None:
     )
     with pytest.raises(ValueError, match="finite"):
         nonfinite.propose(source, features)
+
+
+def test_learned_size_proposer_projects_sizes_within_safety_bounds() -> None:
     source = _source()
     features = _features(
         source,
@@ -564,9 +597,15 @@ def test_proposals_scenario_4() -> None:
     # ty: ignore[unresolved-attribute]
     sizes = np.asarray(transaction.projection.size_field.values)
     assert np.all(sizes >= 0.1 - 1e-12) and np.all(sizes <= 2.0 + 1e-12)
+
+
+def test_learned_metric_proposer_requires_spatial_dimension() -> None:
     with pytest.raises(ValueError, match="spatial_dimension"):
         # ty: ignore[invalid-argument-type, missing-argument]
         LearnedMeshProposer(_Score((1.0,)), kind="metric", proposer_id="metric")
+
+
+def test_learned_proposer_validates_and_binds_model_ports() -> None:
     source = _source()
     owner = phx.ModelPorts(
         inputs=(full_port("cell.indicators", (4,)),),

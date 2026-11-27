@@ -285,7 +285,7 @@ void sphere_cases() {
   PHX_CHECK(!admission.admits(a, c, b, evidence_of(admission, a, c, b)));
   const Point la{a[0], a[1], a[2] + 0.3}, lb{b[0], b[1], b[2] + 0.3}, lc{c[0], c[1], c[2] + 0.3};
   PHX_CHECK(!admission.admits(la, lb, lc, evidence_of(admission, la, lb, lc)));
-  // A triangle through the centre has no certified gradient lower bound.
+  // A triangle through the center has no certified gradient lower bound.
   const Point o1{-0.1, -0.1, 0.0}, o2{0.1, -0.1, 0.0}, o3{0.0, 0.1, 0.0};
   PHX_CHECK(admission.distance_bound(o1, o2, o3, evidence_of(admission, o1, o2, o3)) ==
             std::numeric_limits<double>::infinity());
@@ -669,8 +669,7 @@ void remesh_sphere_carrier() {
   PHX_CHECK(certify(wide.vertices, wide.triangles, two_value, two_gradient, tolerance, -1,
                     distance, failures) == PHX_MC_UNRESOLVED);
   PHX_CHECK(failures[1] == 0 && failures[6] == 0 && failures[7] > 0 && failures[8] == 0);
-  // A domain that does not hold the surface (review F4: it gave proof 1 with
-  // reverse 0) is refused: -3, no proof.
+  // A domain that does not hold the surface must be refused (-3, no proof).
   const std::array<double, 6> elsewhere{5.0, 5.0, 5.0, 6.0, 6.0, 6.0};
   PHX_CHECK(certify(wide.vertices, wide.triangles, value, gradient, tolerance, 1, distance,
                     failures, nullptr, 0, nullptr, nullptr, nullptr, 0.3, kCoverBudget,
@@ -971,7 +970,7 @@ Program guarded_root() {
   return root;
 }
 
-// MAC's counterexample to a cover without guards (review of 1e334aaf0, F1):
+// Counterexample to a cover without guards:
 // ignoring the guard dropped every box straddling a coordinate plane, down to
 // the whole domain. The zeros of guarded_root include the sphere of radius 2,
 // about 1 from an octasphere on the unit sphere: the certificate refuses from
@@ -1501,8 +1500,8 @@ void branch_evidence_gates_admission() {
   }
 }
 
-// MAC's counterexample to tube proofs without branch evidence (review of
-// 1e334aaf0, F2): f = s - 1 for s < 1.05 and s - 1.1 for s >= 1.05 (s =
+// Counterexample to tube proofs without branch evidence:
+// f = s - 1 for s < 1.05 and s - 1.1 for s >= 1.05 (s =
 // |x|^2) with gradient 2x and its honest jump event. Its zeros are the unit
 // sphere and the sphere of radius sqrt(1.1) ~ 1.0488, at least 0.0488 from an
 // octasphere on the unit sphere; prisms of length 0.3 cross the jump. The
@@ -1554,7 +1553,7 @@ void box_reach_bounds_distance() {
   // A degenerate box is refused (+inf), never accepted.
   PHX_CHECK(box_reach(mesh, {0.3, 0.2, 0.1}, {0.2, 0.3, 0.2}) == kInfinity);
   // At a mesh vertex (barycentric weights such as (0, 1, 0)) the bound is
-  // finite and tiny, not refused (review F3: 1 - s rounded below 0 at s = 1).
+  // finite and tiny, not refused when 1 - s rounds below 0 at s = 1.
   for (const Point& v : mesh.points()) {
     const double at_vertex = box_reach(mesh, v, v);
     std::printf("box_reach at vertex: %.3g\n", at_vertex);

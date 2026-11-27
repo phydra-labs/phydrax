@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -48,6 +49,7 @@ class SizeCombinationPolicy(StrEnum):
     EXPLICIT_PRIORITY = "explicit_priority"
 
 
+@final
 class SizeCompliancePolicy(StrictModule, NonTrainableState):
     absolute_tolerance: float = eqx.field(static=True)
     relative_tolerance: float = eqx.field(static=True)
@@ -659,6 +661,7 @@ def _size(value: float, name: str, /) -> float:
     return result
 
 
+@final
 class UniformSizeControl(StrictModule, NonTrainableState):
     scope: MeshingScope
     target_size: float = eqx.field(static=True)
@@ -760,6 +763,7 @@ class UniformSizeControl(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class CurvatureSizeControl(StrictModule, NonTrainableState):
     scope: MeshingScope
     normal_angle: float = eqx.field(static=True)
@@ -855,6 +859,7 @@ class CurvatureSizeControl(StrictModule, NonTrainableState):
         return rebuilt
 
 
+@final
 class ProximitySizeControl(StrictModule, NonTrainableState):
     source_scope: MeshingScope
     target_scope: MeshingScope
@@ -981,6 +986,7 @@ class ProximitySizeControl(StrictModule, NonTrainableState):
 SizeControl = UniformSizeControl | CurvatureSizeControl | ProximitySizeControl
 
 
+@final
 class ResolvedSizeField(StrictModule, NonTrainableState):
     """Isotropic target sizes at explicitly identified sample entities."""
 
@@ -1041,6 +1047,7 @@ class ResolvedSizeField(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SizeResolutionReport(StrictModule, NonTrainableState):
     """Resolution decisions, including exact edge-length-aware growth evidence.
 

@@ -26,6 +26,7 @@ struct ParallelRequest {
 
 struct ChunkContext {
   std::size_t chunk_index;
+  std::size_t worker_index = 0;
 };
 
 namespace parallel_detail {

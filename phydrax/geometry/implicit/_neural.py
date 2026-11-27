@@ -17,7 +17,6 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from jax import Array
-from jaxtyping import PyTree
 
 from ..._differentiation import CapabilityEvidenceKind, DerivativeRegularity
 from ..._fingerprint import canonical_fingerprint
@@ -275,7 +274,7 @@ def _field_regularity(regularity: DerivativeRegularity | None, /) -> FieldRegula
 
 def _network_parts(
     network: AbstractArrayModel, /
-) -> tuple[tuple[str, ...], tuple[Array, ...], jax.tree_util.PyTreeDef, PyTree, PyTree]:
+) -> tuple[tuple[str, ...], tuple[Array, ...], jax.tree_util.PyTreeDef, Any, Any]:
     """Split `network` by array role into design parameters and fixed data.
 
     Returns the PARAMETER lane as `(names, leaves, treedef)`, the FIXED lane's
@@ -842,7 +841,7 @@ def _lattice_nodes(bounds: np.ndarray, resolution: tuple[int, ...], /) -> np.nda
 def _bounds_nodes(nodes: np.ndarray, /) -> np.ndarray:
     shape = nodes.shape[:-1]
     indices = np.indices(shape)
-    on_bounds = np.zeros(shape, dtype=bool)
+    on_bounds = np.zeros(shape, dtype=np.bool_)
     for axis, count in enumerate(shape):
         on_bounds |= (indices[axis] == 0) | (indices[axis] == count - 1)
     return nodes[on_bounds]

@@ -141,6 +141,7 @@ def _factor_kind(value: object, /) -> TrigonometricFactor:
     return parse(value, TrigonometricFactor, "factor")
 
 
+@final
 class TrigonometricTerm(StrictModule):
     """One coefficient times a product of per-axis harmonics ``sin/cos(2 pi n u_i)``.
 
@@ -261,6 +262,7 @@ def _quarter_shift(
             assert_never(kind)
 
 
+@final
 class TrigonometricTable(StrictModule):
     """Canonical finite trigonometric polynomial in reduced lattice coordinates.
 
@@ -903,6 +905,7 @@ def _require_certified_critical_levels(
         )
 
 
+@final
 class TrigonometricCriticalLevels(StrictModule, NonTrainableState):
     """Certified enclosure of every critical value of a table on the quotient cell.
 
@@ -1013,6 +1016,7 @@ TrigonometricLevelOutcome: TypeAlias = Literal[
 ]
 
 
+@final
 class TrigonometricLevelSeparation(StrictModule, NonTrainableState):
     """Decided outcome of resolving one level against the critical values.
 
@@ -1482,6 +1486,7 @@ def _require_cell(cell: PeriodicCell, /) -> np.ndarray:
     return np.asarray(cell.inverse_vectors, dtype=np.float64)
 
 
+@final
 class TrigonometricSheetThickness(StrictModule, NonTrainableState):
     """Certified minimum wall thickness of level bands ``{|F - c| <= tau}``.
 
@@ -1798,7 +1803,7 @@ class TrigonometricThicknessDistribution(StrictModule, NonTrainableState):
 
     @property
     def sample_count(self) -> int:
-        return int(self.thicknesses.size)
+        return self.thicknesses.size
 
 
 def _mid_surface_points(
@@ -1958,6 +1963,7 @@ def _measure_sheet_thickness(
     )
 
 
+@final
 class TrigonometricSheetBand(StrictModule):
     """Sheet semantics: the level band ``{|F - c| <= half_width}`` as requested."""
 
@@ -1970,6 +1976,7 @@ class TrigonometricSheetBand(StrictModule):
         self.half_width = value
 
 
+@final
 class TrigonometricWallThickness(StrictModule):
     """Sheet semantics: the thinnest band whose certified wall meets ``minimum_thickness``."""
 
@@ -2003,6 +2010,7 @@ def _boundary_levels(
             assert_never(region)
 
 
+@final
 class TrigonometricLevelSet(GeometrySource):
     """Region of a trigonometric nodal level set on a periodic affine lattice.
 
@@ -2188,6 +2196,7 @@ def _sheet_half_width(
             assert_never(region)
 
 
+@final
 class _TrigonometricLevelSetKernel(GeometryKernel):
     table: TrigonometricTable
     cell: PeriodicCell

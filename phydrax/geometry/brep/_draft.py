@@ -46,11 +46,10 @@ from .._rational import (
     binary64_norm,
     fraction_down,
     fraction_up,
-    rational_cross,
-    rational_vector,
 )
 from ._assembly import BRepAffinePlacement
 from ._boolean_core import PeriodicPCurve
+from ._bspline_ops import bspline_basis_matrix, clamped_uniform_knots
 from ._certified_approximation import (
     CertifiedApproximationEvidence,
     CertifiedApproximationPolicy,
@@ -85,6 +84,16 @@ from ._patches import (
 )
 from ._planar_arrangement import inside_loop, on_segment
 from ._planar_offset import planar_carrier
+from ._planar_ops import (
+    signed_area2_exact as _signed_area2,
+    vec3_add as _add3,
+    vec3_cross as _cross3,
+    vec3_dot as _dot3,
+    vec3_from_f64 as _vec3_from_f64,
+    vec3_scale as _scale3,
+    vec3_sub as _sub3,
+    vec3_to_f64 as _vec3_to_f64,
+)
 from ._source_correspondence import _affine_curve_coefficients
 
 
@@ -162,38 +171,6 @@ def _normalize_unit_vec3(
 
 def _fraction_payload(values: tuple[Fraction, ...], /) -> tuple[tuple[int, int], ...]:
     return tuple((item.numerator, item.denominator) for item in values)
-
-
-def _dot3(first: _Vec3, second: _Vec3, /) -> Fraction:
-    return first[0] * second[0] + first[1] * second[1] + first[2] * second[2]
-
-
-def _sub3(first: _Vec3, second: _Vec3, /) -> _Vec3:
-    return first[0] - second[0], first[1] - second[1], first[2] - second[2]
-
-
-def _add3(first: _Vec3, second: _Vec3, /) -> _Vec3:
-    return first[0] + second[0], first[1] + second[1], first[2] + second[2]
-
-
-def _scale3(scalar: Fraction, vector: _Vec3, /) -> _Vec3:
-    return scalar * vector[0], scalar * vector[1], scalar * vector[2]
-
-
-def _cross3(first: _Vec3, second: _Vec3, /) -> _Vec3:
-    result = rational_cross(first, second)
-    return result[0], result[1], result[2]
-
-
-def _vec3_from_f64(values: np.ndarray, /) -> _Vec3:
-    exact = rational_vector(np.asarray(values, dtype=np.float64).reshape((3,)))
-    return exact[0], exact[1], exact[2]
-
-
-def _vec3_to_f64(values: _Vec3, /) -> np.ndarray:
-    return np.asarray(
-        (float(values[0]), float(values[1]), float(values[2])), dtype=np.float64
-    )
 
 
 def _solve3_exact(
@@ -358,7 +335,7 @@ class BRepDraftSpec(StrictModule, NonTrainableState):
     neutral_curve: AbstractCurve | None
     neutral_kind: DraftNeutralKind = eqx.field(static=True)
     angular_tolerance: float = eqx.field(static=True)
-    approximation: CertifiedApproximationPolicy | None = eqx.field(static=True)
+    approximation_policy: CertifiedApproximationPolicy | None = eqx.field(static=True)
     spec_id: str = eqx.field(static=True)
 
     def __init__(
@@ -369,7 +346,7 @@ class BRepDraftSpec(StrictModule, NonTrainableState):
         *,
         neutral_curve: AbstractCurve | None = None,
         angular_tolerance: float = 1.0e-4,
-        approximation: CertifiedApproximationPolicy | None = None,
+        approximation_policy: CertifiedApproximationPolicy | None = None,
     ) -> None:
         pull_np, pull_ex = _normalize_unit_vec3(
             pull_direction, None, "draft.pull_direction"
@@ -397,11 +374,11 @@ class BRepDraftSpec(StrictModule, NonTrainableState):
         ang_tol = positive_finite_float(angular_tolerance, "draft.angular_tolerance")
         if ang_tol >= _HALF_PI:
             raise ValueError("draft.angular_tolerance must be strictly below pi/2.")
-        if approximation is not None and not isinstance(
-            approximation, CertifiedApproximationPolicy
+        if approximation_policy is not None and not isinstance(
+            approximation_policy, CertifiedApproximationPolicy
         ):
             raise TypeError(
-                "draft.approximation must be a CertifiedApproximationPolicy or None."
+                "draft.approximation_policy must be a CertifiedApproximationPolicy or None."
             )
         raw_kind: str = (
             "curve"
@@ -428,7 +405,7 @@ class BRepDraftSpec(StrictModule, NonTrainableState):
         self.neutral_curve = neutral_curve
         self.neutral_kind = parsed_kind
         self.angular_tolerance = ang_tol
-        self.approximation = approximation
+        self.approximation_policy = approximation_policy
         self.spec_id = canonical_fingerprint(
             {
                 "kind": "brep-draft-spec",
@@ -438,9 +415,9 @@ class BRepDraftSpec(StrictModule, NonTrainableState):
                 "neutral": neutral.identity_payload(),
                 "neutral_curve": curve_payload,
                 "angular_tolerance": ang_tol,
-                "approximation": None
-                if approximation is None
-                else approximation.policy_id,
+                "approximation_policy": None
+                if approximation_policy is None
+                else approximation_policy.policy_id,
             }
         )
 
@@ -679,16 +656,6 @@ def _certify_draft_model(
 
 # ---------------------------------------------------------------------------
 # Exact 2D loop simplicity and 3D clearance predicates
-
-
-def _signed_area2(loop: tuple[_Vec2, ...], /) -> Fraction:
-    count = len(loop)
-    total = Fraction(0)
-    for idx in range(count):
-        a = loop[idx]
-        b = loop[(idx + 1) % count]
-        total += a[0] * b[1] - b[0] * a[1]
-    return total
 
 
 def _orient2(a: _Vec2, b: _Vec2, c: _Vec2, /) -> Fraction:
@@ -2287,52 +2254,7 @@ def _draft_cylindrical_solid(
 
 
 # ---------------------------------------------------------------------------
-# Curved neutral-curve ruled B-spline drafting (Tier-2 certified bounded)
-
-
-def _clamped_uniform_knots(
-    degree: int, num_spans: int, u0: float, u1: float, /
-) -> np.ndarray:
-    interior = np.linspace(u0, u1, num_spans + 1, dtype=np.float64)[1:-1]
-    return np.concatenate(
-        (
-            np.full((degree + 1,), u0, dtype=np.float64),
-            interior,
-            np.full((degree + 1,), u1, dtype=np.float64),
-        )
-    )
-
-
-def _bspline_basis_row(knots: np.ndarray, degree: int, u: float, /) -> np.ndarray:
-    n_ctrl = knots.shape[0] - degree - 1
-    u0, u1 = float(knots[degree]), float(knots[n_ctrl])
-    if u <= u0:
-        row = np.zeros((n_ctrl,), dtype=np.float64)
-        row[0] = 1.0
-        return row
-    if u >= u1:
-        row = np.zeros((n_ctrl,), dtype=np.float64)
-        row[-1] = 1.0
-        return row
-    span = int(np.searchsorted(knots, u, side="right")) - 1
-    span = max(degree, min(span, n_ctrl - 1))
-    basis = np.zeros((degree + 1,), dtype=np.float64)
-    left = np.zeros((degree + 1,), dtype=np.float64)
-    right = np.zeros((degree + 1,), dtype=np.float64)
-    basis[0] = 1.0
-    for j in range(1, degree + 1):
-        left[j] = u - knots[span + 1 - j]
-        right[j] = knots[span + j] - u
-        saved = 0.0
-        for r in range(j):
-            denom = right[r + 1] + left[j - r]
-            temp = basis[r] / denom
-            basis[r] = saved + right[r + 1] * temp
-            saved = left[j - r] * temp
-        basis[j] = saved
-    row = np.zeros((n_ctrl,), dtype=np.float64)
-    row[span - degree : span + 1] = basis
-    return row
+# Curved neutral-curve ruled B-spline drafting (certified bounded-approximation)
 
 
 def _fit_bspline_curve(
@@ -2342,9 +2264,8 @@ def _fit_bspline_curve(
     knots: np.ndarray,
     /,
 ) -> np.ndarray | None:
-    collocation = np.stack(
-        [_bspline_basis_row(knots, degree, float(u)) for u in samples_u], axis=0
-    )
+    n_ctrl = knots.shape[0] - degree - 1
+    collocation = bspline_basis_matrix(knots, degree, n_ctrl, samples_u)
     try:
         ctrl = np.linalg.solve(collocation, samples_p)
     except np.linalg.LinAlgError:
@@ -2941,111 +2862,410 @@ def _certify_exact_bspline_ruled_draft(
     )
 
 
-def _bezier_eval_interval_1d(
-    spans: list[np.ndarray],
+def _restrict_bezier_interval_batch(
+    c_lo: np.ndarray,
+    c_hi: np.ndarray,
+    s0: np.ndarray,
+    s1: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Outward-rounded vectorized blossom restriction of ``(K, deg+1, 3)`` Bézier spans."""
+    deg = c_lo.shape[1] - 1
+    if deg <= 0:
+        return c_lo[:, 0, :].copy(), c_hi[:, 0, :].copy()
+    lo_w = c_lo.copy()
+    hi_w = c_hi.copy()
+    mask_s0 = s0 > 0.0
+    if np.any(mask_s0):
+        s_col = s0[:, None, None]
+        s_iv = (s_col, s_col)
+        om_iv = interval_subtract((np.float64(1.0), np.float64(1.0)), s_iv)
+        lo_tmp = lo_w.copy()
+        hi_tmp = hi_w.copy()
+        right_lo = [lo_tmp[:, deg, :].copy()]
+        right_hi = [hi_tmp[:, deg, :].copy()]
+        for _ in range(deg):
+            t_a = interval_multiply(om_iv, (lo_tmp[:, :-1, :], hi_tmp[:, :-1, :]))
+            t_b = interval_multiply(s_iv, (lo_tmp[:, 1:, :], hi_tmp[:, 1:, :]))
+            nxt = interval_add(t_a, t_b)
+            lo_tmp = np.asarray(nxt[0], dtype=np.float64)
+            hi_tmp = np.asarray(nxt[1], dtype=np.float64)
+            right_lo.append(lo_tmp[:, -1, :].copy())
+            right_hi.append(hi_tmp[:, -1, :].copy())
+        right_lo.reverse()
+        right_hi.reverse()
+        lo_w = np.where(mask_s0[:, None, None], np.stack(right_lo, axis=1), lo_w)
+        hi_w = np.where(mask_s0[:, None, None], np.stack(right_hi, axis=1), hi_w)
+    rem = 1.0 - s0
+    mask_s1 = (s1 < 1.0) & (rem > 0.0)
+    if np.any(mask_s1):
+        safe_s0 = np.where(mask_s1, s0, 0.0)
+        safe_s1 = np.where(mask_s1, s1, 0.5)
+        r_raw = interval_divide(
+            interval_subtract((safe_s1, safe_s1), (safe_s0, safe_s0)),
+            interval_subtract((np.float64(1.0), np.float64(1.0)), (safe_s0, safe_s0)),
+        )
+        r_lo = np.maximum(0.0, np.asarray(r_raw[0], dtype=np.float64))[:, None, None]
+        r_hi = np.minimum(1.0, np.asarray(r_raw[1], dtype=np.float64))[:, None, None]
+        r_iv = (r_lo, r_hi)
+        om_iv = interval_subtract((np.float64(1.0), np.float64(1.0)), r_iv)
+        lo_tmp = lo_w.copy()
+        hi_tmp = hi_w.copy()
+        left_lo = [lo_tmp[:, 0, :].copy()]
+        left_hi = [hi_tmp[:, 0, :].copy()]
+        for _ in range(deg):
+            t_a = interval_multiply(om_iv, (lo_tmp[:, :-1, :], hi_tmp[:, :-1, :]))
+            t_b = interval_multiply(r_iv, (lo_tmp[:, 1:, :], hi_tmp[:, 1:, :]))
+            nxt = interval_add(t_a, t_b)
+            lo_tmp = np.asarray(nxt[0], dtype=np.float64)
+            hi_tmp = np.asarray(nxt[1], dtype=np.float64)
+            left_lo.append(lo_tmp[:, 0, :].copy())
+            left_hi.append(hi_tmp[:, 0, :].copy())
+        lo_w = np.where(mask_s1[:, None, None], np.stack(left_lo, axis=1), lo_w)
+        hi_w = np.where(mask_s1[:, None, None], np.stack(left_hi, axis=1), hi_w)
+    return np.min(lo_w, axis=1), np.max(hi_w, axis=1)
+
+
+def _bezier_eval_interval_1d_batch(
+    spans_arr: np.ndarray,
     unique_knots: np.ndarray,
-    a_u: float,
-    b_u: float,
+    a_vec: np.ndarray,
+    b_vec: np.ndarray,
     /,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Rigorous outward-rounded enclosures of B(u), B'(u), B''(u) over [a_u, b_u] inside one span."""
-    span_idx = int(np.searchsorted(unique_knots, a_u, side="right")) - 1
-    span_idx = max(0, min(span_idx, len(spans) - 1))
-    u0 = float(unique_knots[span_idx])
-    u1 = float(unique_knots[span_idx + 1])
+    """Vectorized outward-rounded enclosures of B(u), B'(u), B''(u) over a batch of intervals."""
+    n_spans = spans_arr.shape[0]
+    p = spans_arr.shape[1] - 1
+    dim = spans_arr.shape[2]
+    k_count = a_vec.shape[0]
+    span_idx = np.clip(
+        np.searchsorted(unique_knots, a_vec, side="right") - 1, 0, n_spans - 1
+    )
+    u0 = unique_knots[span_idx]
+    u1 = unique_knots[span_idx + 1]
     du = u1 - u0
-    ctrl = spans[span_idx]
-    p = ctrl.shape[0] - 1
+    ctrl = spans_arr[span_idx]
+    t0 = np.clip((a_vec - u0) / du, 0.0, 1.0)
+    t1 = np.clip((b_vec - u0) / du, 0.0, 1.0)
 
-    # Restrict Bézier span to [t0, t1] via blossom/de Casteljau with outward rounding.
-    t0 = max(0.0, min(1.0, (a_u - u0) / du))
-    t1 = max(0.0, min(1.0, (b_u - u0) / du))
-
-    def restrict_interval(
-        c_lo: np.ndarray, c_hi: np.ndarray, s0: float, s1: float
-    ) -> tuple[np.ndarray, np.ndarray]:
-        deg = c_lo.shape[0] - 1
-        if deg <= 0:
-            return c_lo, c_hi
-        # Right split at s0, then left split at (s1 - s0)/(1 - s0).
-        lo_w, hi_w = c_lo.copy(), c_hi.copy()
-        if s0 > 0.0:
-            s_iv = (np.float64(s0), np.float64(s0))
-            om_iv = interval_subtract((np.float64(1.0), np.float64(1.0)), s_iv)
-            right_lo = [lo_w[deg].copy()]
-            right_hi = [hi_w[deg].copy()]
-            for _ in range(deg):
-                t_a = interval_multiply(om_iv, (lo_w[:-1], hi_w[:-1]))
-                t_b = interval_multiply(s_iv, (lo_w[1:], hi_w[1:]))
-                nxt = interval_add(t_a, t_b)
-                lo_w = np.asarray(nxt[0], dtype=np.float64)
-                hi_w = np.asarray(nxt[1], dtype=np.float64)
-                right_lo.append(lo_w[-1].copy())
-                right_hi.append(hi_w[-1].copy())
-            right_lo.reverse()
-            right_hi.reverse()
-            lo_w = np.stack(right_lo, axis=0)
-            hi_w = np.stack(right_hi, axis=0)
-        rem = 1.0 - s0
-        if s1 < 1.0 and rem > 0.0:
-            r_iv = interval_divide(
-                interval_subtract(
-                    (np.float64(s1), np.float64(s1)), (np.float64(s0), np.float64(s0))
-                ),
-                interval_subtract(
-                    (np.float64(1.0), np.float64(1.0)), (np.float64(s0), np.float64(s0))
-                ),
-            )
-            r_iv = (
-                np.float64(max(0.0, float(r_iv[0]))),
-                np.float64(min(1.0, float(r_iv[1]))),
-            )
-            om_iv = interval_subtract((np.float64(1.0), np.float64(1.0)), r_iv)
-            left_lo = [lo_w[0].copy()]
-            left_hi = [hi_w[0].copy()]
-            for _ in range(deg):
-                t_a = interval_multiply(om_iv, (lo_w[:-1], hi_w[:-1]))
-                t_b = interval_multiply(r_iv, (lo_w[1:], hi_w[1:]))
-                nxt = interval_add(t_a, t_b)
-                lo_w = np.asarray(nxt[0], dtype=np.float64)
-                hi_w = np.asarray(nxt[1], dtype=np.float64)
-                left_lo.append(lo_w[0].copy())
-                left_hi.append(hi_w[0].copy())
-            lo_w = np.stack(left_lo, axis=0)
-            hi_w = np.stack(left_hi, axis=0)
-        return np.min(lo_w, axis=0), np.max(hi_w, axis=0)
-
-    val_lo, val_hi = restrict_interval(ctrl, ctrl, t0, t1)
-    du_iv = interval_subtract(
-        (np.float64(u1), np.float64(u1)), (np.float64(u0), np.float64(u0))
+    val_lo, val_hi = _restrict_bezier_interval_batch(ctrl, ctrl, t0, t1)
+    du_iv = interval_subtract((u1, u1), (u0, u0))
+    du_iv_3d = (
+        np.asarray(du_iv[0], dtype=np.float64)[:, None, None],
+        np.asarray(du_iv[1], dtype=np.float64)[:, None, None],
     )
     if p >= 1:
-        scale1 = interval_divide((np.float64(p), np.float64(p)), du_iv)
-        diff1 = interval_subtract((ctrl[1:], ctrl[1:]), (ctrl[:-1], ctrl[:-1]))
+        scale1 = interval_divide((np.float64(p), np.float64(p)), du_iv_3d)
+        diff1 = interval_subtract(
+            (ctrl[:, 1:, :], ctrl[:, 1:, :]), (ctrl[:, :-1, :], ctrl[:, :-1, :])
+        )
         d1_ctrl = interval_multiply(scale1, diff1)
         d1_lo_c = np.asarray(d1_ctrl[0], dtype=np.float64)
         d1_hi_c = np.asarray(d1_ctrl[1], dtype=np.float64)
-        d1_lo, d1_hi = restrict_interval(d1_lo_c, d1_hi_c, t0, t1)
+        d1_lo, d1_hi = _restrict_bezier_interval_batch(d1_lo_c, d1_hi_c, t0, t1)
     else:
-        d1_lo = np.zeros((ctrl.shape[1],), dtype=np.float64)
-        d1_hi = np.zeros((ctrl.shape[1],), dtype=np.float64)
-        d1_lo_c, d1_hi_c = d1_lo[None, :], d1_hi[None, :]
+        d1_lo = np.zeros((k_count, dim), dtype=np.float64)
+        d1_hi = np.zeros((k_count, dim), dtype=np.float64)
+        d1_lo_c = d1_lo[:, None, :]
+        d1_hi_c = d1_hi[:, None, :]
     if p >= 2:
-        scale2 = interval_divide((np.float64(p - 1), np.float64(p - 1)), du_iv)
+        scale2 = interval_divide((np.float64(p - 1), np.float64(p - 1)), du_iv_3d)
         diff2 = interval_subtract(
-            (d1_lo_c[1:], d1_hi_c[1:]), (d1_lo_c[:-1], d1_hi_c[:-1])
+            (d1_lo_c[:, 1:, :], d1_hi_c[:, 1:, :]),
+            (d1_lo_c[:, :-1, :], d1_hi_c[:, :-1, :]),
         )
         d2_ctrl = interval_multiply(scale2, diff2)
-        d2_lo, d2_hi = restrict_interval(
+        d2_lo, d2_hi = _restrict_bezier_interval_batch(
             np.asarray(d2_ctrl[0], dtype=np.float64),
             np.asarray(d2_ctrl[1], dtype=np.float64),
             t0,
             t1,
         )
     else:
-        d2_lo = np.zeros((ctrl.shape[1],), dtype=np.float64)
-        d2_hi = np.zeros((ctrl.shape[1],), dtype=np.float64)
+        d2_lo = np.zeros((k_count, dim), dtype=np.float64)
+        d2_hi = np.zeros((k_count, dim), dtype=np.float64)
     return val_lo, val_hi, d1_lo, d1_hi, d2_lo, d2_hi
+
+
+def _cross_iv_batch(
+    u_lo: np.ndarray, u_hi: np.ndarray, v_lo: np.ndarray, v_hi: np.ndarray, /
+) -> tuple[np.ndarray, np.ndarray]:
+    """Outward-rounded cross product for ``(K, 3)`` interval batches."""
+    c_lo = np.empty_like(u_lo)
+    c_hi = np.empty_like(u_hi)
+    for ax in range(3):
+        nx, lx = (ax + 1) % 3, (ax + 2) % 3
+        t1 = interval_multiply((u_lo[:, nx], u_hi[:, nx]), (v_lo[:, lx], v_hi[:, lx]))
+        t2 = interval_multiply((u_lo[:, lx], u_hi[:, lx]), (v_lo[:, nx], v_hi[:, nx]))
+        comp = interval_subtract(t1, t2)
+        c_lo[:, ax] = np.asarray(comp[0], dtype=np.float64)
+        c_hi[:, ax] = np.asarray(comp[1], dtype=np.float64)
+    return c_lo, c_hi
+
+
+def _prepare_ruled_ref_programs(
+    eval_rails: Callable[[Array], tuple[Array, Array]],
+    batch_cap: int,
+    /,
+) -> (
+    tuple[
+        PreparedIntervalFunction,
+        PreparedIntervalFunction,
+        PreparedIntervalFunction | None,
+    ]
+    | str
+):
+    def eval_ref_stacked(u_arr: Array, /) -> Array:
+        pb, pt = eval_rails(u_arr[0])
+        return jnp.concatenate((pb, pt), axis=0)
+
+    try:
+        p_ref0 = prepare_interval_function(eval_ref_stacked, 1, batch_capacity=batch_cap)
+        p_ref1 = prepare_interval_function(
+            jax.jacfwd(eval_ref_stacked), 1, batch_capacity=batch_cap
+        )
+    except (IntervalExtensionError, NotImplementedError, ValueError) as error:
+        return (
+            f"certified interval enclosure unavailable for curved neutral_curve: {error}"
+        )
+    try:
+        p_ref2: PreparedIntervalFunction | None = prepare_interval_function(
+            jax.jacfwd(jax.jacfwd(eval_ref_stacked)), 1, batch_capacity=batch_cap
+        )
+    except (IntervalExtensionError, NotImplementedError, ValueError):
+        p_ref2 = None
+    return p_ref0, p_ref1, p_ref2
+
+
+def _evaluate_ruled_interval_chunk(
+    bot_spans_arr: np.ndarray,
+    top_spans_arr: np.ndarray,
+    unique_knots: np.ndarray,
+    a_c: np.ndarray,
+    b_c: np.ndarray,
+    m_c: np.ndarray,
+    h_c: np.ndarray,
+    jac_c: np.ndarray,
+    ref_programs: tuple[
+        PreparedIntervalFunction,
+        PreparedIntervalFunction,
+        PreparedIntervalFunction | None,
+    ],
+    /,
+) -> tuple[np.ndarray, np.ndarray] | str:
+    """Vectorized position and normal-angle error bounds over one active interval chunk."""
+    p_ref0, p_ref1, p_ref2 = ref_programs
+    r0_m_lo_raw, r0_m_hi_raw = p_ref0.evaluate(m_c, m_c)
+    r1_m_lo_raw, r1_m_hi_raw = p_ref1.evaluate(m_c, m_c)
+    r0_m_lo = np.asarray(r0_m_lo_raw, dtype=np.float64).reshape((-1, 6))
+    r0_m_hi = np.asarray(r0_m_hi_raw, dtype=np.float64).reshape((-1, 6))
+    r1_m_lo = np.asarray(r1_m_lo_raw, dtype=np.float64).reshape((-1, 6))
+    r1_m_hi = np.asarray(r1_m_hi_raw, dtype=np.float64).reshape((-1, 6))
+    r1_i_lo_raw, r1_i_hi_raw = p_ref1.evaluate(a_c, b_c)
+    r1_i_lo = np.asarray(r1_i_lo_raw, dtype=np.float64).reshape((-1, 6))
+    r1_i_hi = np.asarray(r1_i_hi_raw, dtype=np.float64).reshape((-1, 6))
+    r0_i_lo_raw, r0_i_hi_raw = p_ref0.evaluate(a_c, b_c)
+    r0_i_lo = np.asarray(r0_i_lo_raw, dtype=np.float64).reshape((-1, 6))
+    r0_i_hi = np.asarray(r0_i_hi_raw, dtype=np.float64).reshape((-1, 6))
+    if p_ref2 is not None:
+        r2_i_lo_raw, r2_i_hi_raw = p_ref2.evaluate(a_c, b_c)
+        r2_i_lo: np.ndarray | None = np.asarray(r2_i_lo_raw, dtype=np.float64).reshape(
+            (-1, 6)
+        )
+        r2_i_hi: np.ndarray | None = np.asarray(r2_i_hi_raw, dtype=np.float64).reshape(
+            (-1, 6)
+        )
+    else:
+        r2_i_lo = r2_i_hi = None
+
+    cb_m0_l, cb_m0_h, cb_m1_l, cb_m1_h, _, _ = _bezier_eval_interval_1d_batch(
+        bot_spans_arr, unique_knots, m_c[:, 0], m_c[:, 0]
+    )
+    ct_m0_l, ct_m0_h, ct_m1_l, ct_m1_h, _, _ = _bezier_eval_interval_1d_batch(
+        top_spans_arr, unique_knots, m_c[:, 0], m_c[:, 0]
+    )
+    cb_i0_l, cb_i0_h, cb_i1_l, cb_i1_h, cb_i2_l, cb_i2_h = _bezier_eval_interval_1d_batch(
+        bot_spans_arr, unique_knots, a_c[:, 0], b_c[:, 0]
+    )
+    ct_i0_l, ct_i0_h, ct_i1_l, ct_i1_h, ct_i2_l, ct_i2_h = _bezier_eval_interval_1d_batch(
+        top_spans_arr, unique_knots, a_c[:, 0], b_c[:, 0]
+    )
+
+    h_col = h_c[:, None]
+    db0_iv = interval_subtract((cb_m0_l, cb_m0_h), (r0_m_lo[:, :3], r0_m_hi[:, :3]))
+    dt0_iv = interval_subtract((ct_m0_l, ct_m0_h), (r0_m_lo[:, 3:], r0_m_hi[:, 3:]))
+    b0_abs = _interval_abs_upper(
+        np.asarray(db0_iv[0], dtype=np.float64), np.asarray(db0_iv[1], dtype=np.float64)
+    )
+    t0_abs = _interval_abs_upper(
+        np.asarray(dt0_iv[0], dtype=np.float64), np.asarray(dt0_iv[1], dtype=np.float64)
+    )
+    if r2_i_lo is not None and r2_i_hi is not None:
+        db1_m = interval_subtract((cb_m1_l, cb_m1_h), (r1_m_lo[:, :3], r1_m_hi[:, :3]))
+        dt1_m = interval_subtract((ct_m1_l, ct_m1_h), (r1_m_lo[:, 3:], r1_m_hi[:, 3:]))
+        db2_i = interval_subtract((cb_i2_l, cb_i2_h), (r2_i_lo[:, :3], r2_i_hi[:, :3]))
+        dt2_i = interval_subtract((ct_i2_l, ct_i2_h), (r2_i_lo[:, 3:], r2_i_hi[:, 3:]))
+        b_tot = _taylor2_abs_bound(
+            b0_abs,
+            _interval_abs_upper(
+                np.asarray(db1_m[0], dtype=np.float64),
+                np.asarray(db1_m[1], dtype=np.float64),
+            ),
+            _interval_abs_upper(
+                np.asarray(db2_i[0], dtype=np.float64),
+                np.asarray(db2_i[1], dtype=np.float64),
+            ),
+            h_col,
+        )
+        t_tot = _taylor2_abs_bound(
+            t0_abs,
+            _interval_abs_upper(
+                np.asarray(dt1_m[0], dtype=np.float64),
+                np.asarray(dt1_m[1], dtype=np.float64),
+            ),
+            _interval_abs_upper(
+                np.asarray(dt2_i[0], dtype=np.float64),
+                np.asarray(dt2_i[1], dtype=np.float64),
+            ),
+            h_col,
+        )
+    else:
+        db1_i = interval_subtract((cb_i1_l, cb_i1_h), (r1_i_lo[:, :3], r1_i_hi[:, :3]))
+        dt1_i = interval_subtract((ct_i1_l, ct_i1_h), (r1_i_lo[:, 3:], r1_i_hi[:, 3:]))
+        b_tot = _taylor1_abs_bound(
+            b0_abs,
+            _interval_abs_upper(
+                np.asarray(db1_i[0], dtype=np.float64),
+                np.asarray(db1_i[1], dtype=np.float64),
+            ),
+            h_col,
+        )
+        t_tot = _taylor1_abs_bound(
+            t0_abs,
+            _interval_abs_upper(
+                np.asarray(dt1_i[0], dtype=np.float64),
+                np.asarray(dt1_i[1], dtype=np.float64),
+            ),
+            h_col,
+        )
+    pos_chunk = np.maximum(
+        _vec3_norm_upper_from_abs(b_tot), _vec3_norm_upper_from_abs(t_tot)
+    )
+    if not np.all(np.isfinite(pos_chunk)):
+        return "non-finite interval position error bound on curved neutral_curve"
+
+    # Normal error via 1st-order Taylor bound on N_act - N_ref at v=0 and v=1.
+    cr_m = interval_subtract((ct_m0_l, ct_m0_h), (cb_m0_l, cb_m0_h))
+    rr_m = interval_subtract(
+        (r0_m_lo[:, 3:], r0_m_hi[:, 3:]), (r0_m_lo[:, :3], r0_m_hi[:, :3])
+    )
+    cr_m_l, cr_m_h = (
+        np.asarray(cr_m[0], dtype=np.float64),
+        np.asarray(cr_m[1], dtype=np.float64),
+    )
+    rr_m_l, rr_m_h = (
+        np.asarray(rr_m[0], dtype=np.float64),
+        np.asarray(rr_m[1], dtype=np.float64),
+    )
+    dn0_m = interval_subtract(
+        _cross_iv_batch(cb_m1_l, cb_m1_h, cr_m_l, cr_m_h),
+        _cross_iv_batch(r1_m_lo[:, :3], r1_m_hi[:, :3], rr_m_l, rr_m_h),
+    )
+    dn1_m = interval_subtract(
+        _cross_iv_batch(ct_m1_l, ct_m1_h, cr_m_l, cr_m_h),
+        _cross_iv_batch(r1_m_lo[:, 3:], r1_m_hi[:, 3:], rr_m_l, rr_m_h),
+    )
+    dn0_m_abs = _interval_abs_upper(
+        np.asarray(dn0_m[0], dtype=np.float64), np.asarray(dn0_m[1], dtype=np.float64)
+    )
+    dn1_m_abs = _interval_abs_upper(
+        np.asarray(dn1_m[0], dtype=np.float64), np.asarray(dn1_m[1], dtype=np.float64)
+    )
+    cr_i = interval_subtract((ct_i0_l, ct_i0_h), (cb_i0_l, cb_i0_h))
+    rr_i = interval_subtract(
+        (r0_i_lo[:, 3:], r0_i_hi[:, 3:]), (r0_i_lo[:, :3], r0_i_hi[:, :3])
+    )
+    cr_i_l, cr_i_h = (
+        np.asarray(cr_i[0], dtype=np.float64),
+        np.asarray(cr_i[1], dtype=np.float64),
+    )
+    rr_i_l, rr_i_h = (
+        np.asarray(rr_i[0], dtype=np.float64),
+        np.asarray(rr_i[1], dtype=np.float64),
+    )
+    if r2_i_lo is not None and r2_i_hi is not None:
+        cr_i1 = interval_subtract((ct_i1_l, ct_i1_h), (cb_i1_l, cb_i1_h))
+        rr_i1 = interval_subtract(
+            (r1_i_lo[:, 3:], r1_i_hi[:, 3:]), (r1_i_lo[:, :3], r1_i_hi[:, :3])
+        )
+        cr_i1_l, cr_i1_h = (
+            np.asarray(cr_i1[0], dtype=np.float64),
+            np.asarray(cr_i1[1], dtype=np.float64),
+        )
+        rr_i1_l, rr_i1_h = (
+            np.asarray(rr_i1[0], dtype=np.float64),
+            np.asarray(rr_i1[1], dtype=np.float64),
+        )
+        dn0_act_d1 = interval_add(
+            _cross_iv_batch(cb_i2_l, cb_i2_h, cr_i_l, cr_i_h),
+            _cross_iv_batch(cb_i1_l, cb_i1_h, cr_i1_l, cr_i1_h),
+        )
+        dn0_ref_d1 = interval_add(
+            _cross_iv_batch(r2_i_lo[:, :3], r2_i_hi[:, :3], rr_i_l, rr_i_h),
+            _cross_iv_batch(r1_i_lo[:, :3], r1_i_hi[:, :3], rr_i1_l, rr_i1_h),
+        )
+        dn1_act_d1 = interval_add(
+            _cross_iv_batch(ct_i2_l, ct_i2_h, cr_i_l, cr_i_h),
+            _cross_iv_batch(ct_i1_l, ct_i1_h, cr_i1_l, cr_i1_h),
+        )
+        dn1_ref_d1 = interval_add(
+            _cross_iv_batch(r2_i_lo[:, 3:], r2_i_hi[:, 3:], rr_i_l, rr_i_h),
+            _cross_iv_batch(r1_i_lo[:, 3:], r1_i_hi[:, 3:], rr_i1_l, rr_i1_h),
+        )
+        dn0_d1 = interval_subtract(dn0_act_d1, dn0_ref_d1)
+        dn1_d1 = interval_subtract(dn1_act_d1, dn1_ref_d1)
+        n0_tot = _taylor1_abs_bound(
+            dn0_m_abs,
+            _interval_abs_upper(
+                np.asarray(dn0_d1[0], dtype=np.float64),
+                np.asarray(dn0_d1[1], dtype=np.float64),
+            ),
+            h_col,
+        )
+        n1_tot = _taylor1_abs_bound(
+            dn1_m_abs,
+            _interval_abs_upper(
+                np.asarray(dn1_d1[0], dtype=np.float64),
+                np.asarray(dn1_d1[1], dtype=np.float64),
+            ),
+            h_col,
+        )
+    else:
+        dn0_i = interval_subtract(
+            _cross_iv_batch(cb_i1_l, cb_i1_h, cr_i_l, cr_i_h),
+            _cross_iv_batch(r1_i_lo[:, :3], r1_i_hi[:, :3], rr_i_l, rr_i_h),
+        )
+        dn1_i = interval_subtract(
+            _cross_iv_batch(ct_i1_l, ct_i1_h, cr_i_l, cr_i_h),
+            _cross_iv_batch(r1_i_lo[:, 3:], r1_i_hi[:, 3:], rr_i_l, rr_i_h),
+        )
+        n0_tot = _interval_abs_upper(
+            np.asarray(dn0_i[0], dtype=np.float64), np.asarray(dn0_i[1], dtype=np.float64)
+        )
+        n1_tot = _interval_abs_upper(
+            np.asarray(dn1_i[0], dtype=np.float64), np.asarray(dn1_i[1], dtype=np.float64)
+        )
+    ndiff = np.maximum(
+        _vec3_norm_upper_from_abs(n0_tot), _vec3_norm_upper_from_abs(n1_tot)
+    )
+    ang_chunk = np.asarray(
+        [
+            _normal_angle_upper_bound(float(jac_c[k]), float(ndiff[k]))
+            for k in range(a_c.shape[0])
+        ],
+        dtype=np.float64,
+    )
+    return pos_chunk, ang_chunk
 
 
 def _certify_ruled_fit_bounds(
@@ -3066,36 +3286,22 @@ def _certify_ruled_fit_bounds(
 ) -> tuple[float, float, float] | str:
     """Compute rigorous continuous interval bounds on position, normal angle, and Jacobian."""
     batch_cap = 256
-    if ref_programs is not None:
-        p_ref0, p_ref1, p_ref2 = ref_programs
+    if ref_programs is None:
+        prepared_programs = _prepare_ruled_ref_programs(eval_rails, batch_cap)
+        if isinstance(prepared_programs, str):
+            return prepared_programs
+        programs = prepared_programs
     else:
-
-        def eval_ref_stacked(u_arr: Array, /) -> Array:
-            pb, pt = eval_rails(u_arr[0])
-            return jnp.concatenate((pb, pt), axis=0)
-
-        try:
-            p_ref0 = prepare_interval_function(
-                eval_ref_stacked, 1, batch_capacity=batch_cap
-            )
-            p_ref1 = prepare_interval_function(
-                jax.jacfwd(eval_ref_stacked), 1, batch_capacity=batch_cap
-            )
-        except (IntervalExtensionError, NotImplementedError, ValueError) as error:
-            return f"certified interval enclosure unavailable for curved neutral_curve: {error}"
-        try:
-            p_ref2 = prepare_interval_function(
-                jax.jacfwd(jax.jacfwd(eval_ref_stacked)), 1, batch_capacity=batch_cap
-            )
-        except (IntervalExtensionError, NotImplementedError, ValueError):
-            p_ref2 = None
+        programs = ref_programs
 
     bot_spans = _extract_bezier_spans(c_bot)
     top_spans = _extract_bezier_spans(c_top)
     if len(bot_spans) != unique_knots.shape[0] - 1 or len(top_spans) != len(bot_spans):
         return "curved neutral_curve Bézier span extraction failed"
+    bot_spans_arr = np.stack(bot_spans, axis=0)
+    top_spans_arr = np.stack(top_spans, axis=0)
 
-    intervals: list[tuple[float, float]] = []
+    active_intervals: list[tuple[float, float]] = []
     for span_i in range(unique_knots.shape[0] - 1):
         pts_u = np.linspace(
             float(unique_knots[span_i]),
@@ -3104,33 +3310,19 @@ def _certify_ruled_fit_bounds(
             dtype=np.float64,
         )
         for k in range(8):
-            intervals.append((float(pts_u[k]), float(pts_u[k + 1])))
-
-    def cross_iv(
-        u_lo: np.ndarray, u_hi: np.ndarray, v_lo: np.ndarray, v_hi: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        c_lo = np.empty((3,), dtype=np.float64)
-        c_hi = np.empty((3,), dtype=np.float64)
-        for ax in range(3):
-            nx, lx = (ax + 1) % 3, (ax + 2) % 3
-            t1 = interval_multiply(
-                (np.float64(u_lo[nx]), np.float64(u_hi[nx])),
-                (np.float64(v_lo[lx]), np.float64(v_hi[lx])),
-            )
-            t2 = interval_multiply(
-                (np.float64(u_lo[lx]), np.float64(u_hi[lx])),
-                (np.float64(v_lo[nx]), np.float64(v_hi[nx])),
-            )
-            comp = interval_subtract(t1, t2)
-            c_lo[ax], c_hi[ax] = float(comp[0]), float(comp[1])
-        return c_lo, c_hi
+            active_intervals.append((float(pts_u[k]), float(pts_u[k + 1])))
 
     max_intervals = 512
+    certified_pos = 0.0
+    certified_ang = 0.0
+    certified_jac = math.inf
+    certified_count = 0
     pos_err, ang_err, jac_lb = math.inf, math.inf, 0.0
+
     for _ in range(7):
-        n_iv = len(intervals)
-        a_arr = np.asarray([[lo] for lo, _ in intervals], dtype=np.float64)
-        b_arr = np.asarray([[hi] for _, hi in intervals], dtype=np.float64)
+        n_active = len(active_intervals)
+        a_arr = np.asarray([[lo] for lo, _ in active_intervals], dtype=np.float64)
+        b_arr = np.asarray([[hi] for _, hi in active_intervals], dtype=np.float64)
         m_arr = 0.5 * (a_arr + b_arr)
         h_lo = np.asarray(
             interval_subtract((m_arr[:, 0], m_arr[:, 0]), (a_arr[:, 0], a_arr[:, 0]))[1],
@@ -3142,348 +3334,72 @@ def _certify_ruled_fit_bounds(
         )
         h_rad = np.maximum(h_lo, h_hi)
         jac_b = np.asarray(
-            [_span_jacobian_lower_bound(patch, lo, hi) for lo, hi in intervals],
+            [_span_jacobian_lower_bound(patch, lo, hi) for lo, hi in active_intervals],
             dtype=np.float64,
         )
-        pos_b = np.empty((n_iv,), dtype=np.float64)
-        ang_b = np.empty((n_iv,), dtype=np.float64)
+        pos_b = np.empty((n_active,), dtype=np.float64)
+        ang_b = np.empty((n_active,), dtype=np.float64)
 
-        for start in range(0, n_iv, batch_cap):
-            end = min(n_iv, start + batch_cap)
-            a_c, b_c, m_c = a_arr[start:end], b_arr[start:end], m_arr[start:end]
-            r0_m_lo, r0_m_hi = p_ref0.evaluate(m_c, m_c)
-            r1_m_lo, r1_m_hi = p_ref1.evaluate(m_c, m_c)
-            r0_m_lo = np.asarray(r0_m_lo, dtype=np.float64).reshape((-1, 6))
-            r0_m_hi = np.asarray(r0_m_hi, dtype=np.float64).reshape((-1, 6))
-            r1_m_lo = np.asarray(r1_m_lo, dtype=np.float64).reshape((-1, 6))
-            r1_m_hi = np.asarray(r1_m_hi, dtype=np.float64).reshape((-1, 6))
-            if p_ref2 is not None:
-                r2_i_lo, r2_i_hi = p_ref2.evaluate(a_c, b_c)
-                r2_i_lo = np.asarray(r2_i_lo, dtype=np.float64).reshape((-1, 6))
-                r2_i_hi = np.asarray(r2_i_hi, dtype=np.float64).reshape((-1, 6))
-                r1_i_lo, r1_i_hi = p_ref1.evaluate(a_c, b_c)
-                r1_i_lo = np.asarray(r1_i_lo, dtype=np.float64).reshape((-1, 6))
-                r1_i_hi = np.asarray(r1_i_hi, dtype=np.float64).reshape((-1, 6))
-                r0_i_lo, r0_i_hi = p_ref0.evaluate(a_c, b_c)
-                r0_i_lo = np.asarray(r0_i_lo, dtype=np.float64).reshape((-1, 6))
-                r0_i_hi = np.asarray(r0_i_hi, dtype=np.float64).reshape((-1, 6))
-            else:
-                r1_i_lo, r1_i_hi = p_ref1.evaluate(a_c, b_c)
-                r1_i_lo = np.asarray(r1_i_lo, dtype=np.float64).reshape((-1, 6))
-                r1_i_hi = np.asarray(r1_i_hi, dtype=np.float64).reshape((-1, 6))
-                r0_i_lo, r0_i_hi = p_ref0.evaluate(a_c, b_c)
-                r0_i_lo = np.asarray(r0_i_lo, dtype=np.float64).reshape((-1, 6))
-                r0_i_hi = np.asarray(r0_i_hi, dtype=np.float64).reshape((-1, 6))
-                r2_i_lo = r2_i_hi = None
-
-            for idx_k in range(end - start):
-                g_idx = start + idx_k
-                lo_k, hi_k = intervals[g_idx]
-                mid_k = float(m_arr[g_idx, 0])
-                h_k = np.asarray([[float(h_rad[g_idx])]], dtype=np.float64)
-
-                # Exact Bézier enclosures at midpoint and over [lo_k, hi_k].
-                cb_m0_l, cb_m0_h, cb_m1_l, cb_m1_h, _, _ = _bezier_eval_interval_1d(
-                    bot_spans, unique_knots, mid_k, mid_k
-                )
-                ct_m0_l, ct_m0_h, ct_m1_l, ct_m1_h, _, _ = _bezier_eval_interval_1d(
-                    top_spans, unique_knots, mid_k, mid_k
-                )
-                cb_i0_l, cb_i0_h, cb_i1_l, cb_i1_h, cb_i2_l, cb_i2_h = (
-                    _bezier_eval_interval_1d(bot_spans, unique_knots, lo_k, hi_k)
-                )
-                ct_i0_l, ct_i0_h, ct_i1_l, ct_i1_h, ct_i2_l, ct_i2_h = (
-                    _bezier_eval_interval_1d(top_spans, unique_knots, lo_k, hi_k)
-                )
-
-                # Position error via midpoint Taylor theorem.
-                db0_iv = interval_subtract(
-                    (cb_m0_l, cb_m0_h), (r0_m_lo[idx_k, :3], r0_m_hi[idx_k, :3])
-                )
-                dt0_iv = interval_subtract(
-                    (ct_m0_l, ct_m0_h), (r0_m_lo[idx_k, 3:], r0_m_hi[idx_k, 3:])
-                )
-                b0_abs = _interval_abs_upper(
-                    np.asarray(db0_iv[0], dtype=np.float64),
-                    np.asarray(db0_iv[1], dtype=np.float64),
-                )[None, :]
-                t0_abs = _interval_abs_upper(
-                    np.asarray(dt0_iv[0], dtype=np.float64),
-                    np.asarray(dt0_iv[1], dtype=np.float64),
-                )[None, :]
-                if r2_i_lo is not None and r2_i_hi is not None:
-                    db1_m = interval_subtract(
-                        (cb_m1_l, cb_m1_h), (r1_m_lo[idx_k, :3], r1_m_hi[idx_k, :3])
-                    )
-                    dt1_m = interval_subtract(
-                        (ct_m1_l, ct_m1_h), (r1_m_lo[idx_k, 3:], r1_m_hi[idx_k, 3:])
-                    )
-                    db2_i = interval_subtract(
-                        (cb_i2_l, cb_i2_h), (r2_i_lo[idx_k, :3], r2_i_hi[idx_k, :3])
-                    )
-                    dt2_i = interval_subtract(
-                        (ct_i2_l, ct_i2_h), (r2_i_lo[idx_k, 3:], r2_i_hi[idx_k, 3:])
-                    )
-                    b_tot = _taylor2_abs_bound(
-                        b0_abs,
-                        _interval_abs_upper(
-                            np.asarray(db1_m[0], dtype=np.float64),
-                            np.asarray(db1_m[1], dtype=np.float64),
-                        )[None, :],
-                        _interval_abs_upper(
-                            np.asarray(db2_i[0], dtype=np.float64),
-                            np.asarray(db2_i[1], dtype=np.float64),
-                        )[None, :],
-                        h_k,
-                    )
-                    t_tot = _taylor2_abs_bound(
-                        t0_abs,
-                        _interval_abs_upper(
-                            np.asarray(dt1_m[0], dtype=np.float64),
-                            np.asarray(dt1_m[1], dtype=np.float64),
-                        )[None, :],
-                        _interval_abs_upper(
-                            np.asarray(dt2_i[0], dtype=np.float64),
-                            np.asarray(dt2_i[1], dtype=np.float64),
-                        )[None, :],
-                        h_k,
-                    )
-                else:
-                    db1_i = interval_subtract(
-                        (cb_i1_l, cb_i1_h), (r1_i_lo[idx_k, :3], r1_i_hi[idx_k, :3])
-                    )
-                    dt1_i = interval_subtract(
-                        (ct_i1_l, ct_i1_h), (r1_i_lo[idx_k, 3:], r1_i_hi[idx_k, 3:])
-                    )
-                    b_tot = _taylor1_abs_bound(
-                        b0_abs,
-                        _interval_abs_upper(
-                            np.asarray(db1_i[0], dtype=np.float64),
-                            np.asarray(db1_i[1], dtype=np.float64),
-                        )[None, :],
-                        h_k,
-                    )
-                    t_tot = _taylor1_abs_bound(
-                        t0_abs,
-                        _interval_abs_upper(
-                            np.asarray(dt1_i[0], dtype=np.float64),
-                            np.asarray(dt1_i[1], dtype=np.float64),
-                        )[None, :],
-                        h_k,
-                    )
-                pos_k = max(
-                    float(_vec3_norm_upper_from_abs(b_tot)[0]),
-                    float(_vec3_norm_upper_from_abs(t_tot)[0]),
-                )
-                if not math.isfinite(pos_k):
-                    return (
-                        "non-finite interval position error bound on curved neutral_curve"
-                    )
-                pos_b[g_idx] = pos_k
-
-                # Normal error via 1st-order Taylor bound on N_act - N_ref at v=0 and v=1.
-                cr_m = interval_subtract((ct_m0_l, ct_m0_h), (cb_m0_l, cb_m0_h))
-                rr_m = interval_subtract(
-                    (r0_m_lo[idx_k, 3:], r0_m_hi[idx_k, 3:]),
-                    (r0_m_lo[idx_k, :3], r0_m_hi[idx_k, :3]),
-                )
-                n0_act_m = cross_iv(
-                    cb_m1_l,
-                    cb_m1_h,
-                    np.asarray(cr_m[0], dtype=np.float64),
-                    np.asarray(cr_m[1], dtype=np.float64),
-                )
-                n0_ref_m = cross_iv(
-                    r1_m_lo[idx_k, :3],
-                    r1_m_hi[idx_k, :3],
-                    np.asarray(rr_m[0], dtype=np.float64),
-                    np.asarray(rr_m[1], dtype=np.float64),
-                )
-                n1_act_m = cross_iv(
-                    ct_m1_l,
-                    ct_m1_h,
-                    np.asarray(cr_m[0], dtype=np.float64),
-                    np.asarray(cr_m[1], dtype=np.float64),
-                )
-                n1_ref_m = cross_iv(
-                    r1_m_lo[idx_k, 3:],
-                    r1_m_hi[idx_k, 3:],
-                    np.asarray(rr_m[0], dtype=np.float64),
-                    np.asarray(rr_m[1], dtype=np.float64),
-                )
-                dn0_m = interval_subtract(n0_act_m, n0_ref_m)
-                dn1_m = interval_subtract(n1_act_m, n1_ref_m)
-                dn0_m_abs = _interval_abs_upper(
-                    np.asarray(dn0_m[0], dtype=np.float64),
-                    np.asarray(dn0_m[1], dtype=np.float64),
-                )[None, :]
-                dn1_m_abs = _interval_abs_upper(
-                    np.asarray(dn1_m[0], dtype=np.float64),
-                    np.asarray(dn1_m[1], dtype=np.float64),
-                )[None, :]
-                if r2_i_lo is not None and r2_i_hi is not None:
-                    cr_i = interval_subtract((ct_i0_l, ct_i0_h), (cb_i0_l, cb_i0_h))
-                    cr_i1 = interval_subtract((ct_i1_l, ct_i1_h), (cb_i1_l, cb_i1_h))
-                    rr_i = interval_subtract(
-                        (r0_i_lo[idx_k, 3:], r0_i_hi[idx_k, 3:]),
-                        (r0_i_lo[idx_k, :3], r0_i_hi[idx_k, :3]),
-                    )
-                    rr_i1 = interval_subtract(
-                        (r1_i_lo[idx_k, 3:], r1_i_hi[idx_k, 3:]),
-                        (r1_i_lo[idx_k, :3], r1_i_hi[idx_k, :3]),
-                    )
-                    dn0_act_d1 = interval_add(
-                        cross_iv(
-                            cb_i2_l,
-                            cb_i2_h,
-                            np.asarray(cr_i[0], dtype=np.float64),
-                            np.asarray(cr_i[1], dtype=np.float64),
-                        ),
-                        cross_iv(
-                            cb_i1_l,
-                            cb_i1_h,
-                            np.asarray(cr_i1[0], dtype=np.float64),
-                            np.asarray(cr_i1[1], dtype=np.float64),
-                        ),
-                    )
-                    dn0_ref_d1 = interval_add(
-                        cross_iv(
-                            r2_i_lo[idx_k, :3],
-                            r2_i_hi[idx_k, :3],
-                            np.asarray(rr_i[0], dtype=np.float64),
-                            np.asarray(rr_i[1], dtype=np.float64),
-                        ),
-                        cross_iv(
-                            r1_i_lo[idx_k, :3],
-                            r1_i_hi[idx_k, :3],
-                            np.asarray(rr_i1[0], dtype=np.float64),
-                            np.asarray(rr_i1[1], dtype=np.float64),
-                        ),
-                    )
-                    dn1_act_d1 = interval_add(
-                        cross_iv(
-                            ct_i2_l,
-                            ct_i2_h,
-                            np.asarray(cr_i[0], dtype=np.float64),
-                            np.asarray(cr_i[1], dtype=np.float64),
-                        ),
-                        cross_iv(
-                            ct_i1_l,
-                            ct_i1_h,
-                            np.asarray(cr_i1[0], dtype=np.float64),
-                            np.asarray(cr_i1[1], dtype=np.float64),
-                        ),
-                    )
-                    dn1_ref_d1 = interval_add(
-                        cross_iv(
-                            r2_i_lo[idx_k, 3:],
-                            r2_i_hi[idx_k, 3:],
-                            np.asarray(rr_i[0], dtype=np.float64),
-                            np.asarray(rr_i[1], dtype=np.float64),
-                        ),
-                        cross_iv(
-                            r1_i_lo[idx_k, 3:],
-                            r1_i_hi[idx_k, 3:],
-                            np.asarray(rr_i1[0], dtype=np.float64),
-                            np.asarray(rr_i1[1], dtype=np.float64),
-                        ),
-                    )
-                    dn0_d1 = interval_subtract(dn0_act_d1, dn0_ref_d1)
-                    dn1_d1 = interval_subtract(dn1_act_d1, dn1_ref_d1)
-                    n0_tot = _taylor1_abs_bound(
-                        dn0_m_abs,
-                        _interval_abs_upper(
-                            np.asarray(dn0_d1[0], dtype=np.float64),
-                            np.asarray(dn0_d1[1], dtype=np.float64),
-                        )[None, :],
-                        h_k,
-                    )
-                    n1_tot = _taylor1_abs_bound(
-                        dn1_m_abs,
-                        _interval_abs_upper(
-                            np.asarray(dn1_d1[0], dtype=np.float64),
-                            np.asarray(dn1_d1[1], dtype=np.float64),
-                        )[None, :],
-                        h_k,
-                    )
-                else:
-                    cr_i = interval_subtract((ct_i0_l, ct_i0_h), (cb_i0_l, cb_i0_h))
-                    rr_i = interval_subtract(
-                        (r0_i_lo[idx_k, 3:], r0_i_hi[idx_k, 3:]),
-                        (r0_i_lo[idx_k, :3], r0_i_hi[idx_k, :3]),
-                    )
-                    dn0_i = interval_subtract(
-                        cross_iv(
-                            cb_i1_l,
-                            cb_i1_h,
-                            np.asarray(cr_i[0], dtype=np.float64),
-                            np.asarray(cr_i[1], dtype=np.float64),
-                        ),
-                        cross_iv(
-                            r1_i_lo[idx_k, :3],
-                            r1_i_hi[idx_k, :3],
-                            np.asarray(rr_i[0], dtype=np.float64),
-                            np.asarray(rr_i[1], dtype=np.float64),
-                        ),
-                    )
-                    dn1_i = interval_subtract(
-                        cross_iv(
-                            ct_i1_l,
-                            ct_i1_h,
-                            np.asarray(cr_i[0], dtype=np.float64),
-                            np.asarray(cr_i[1], dtype=np.float64),
-                        ),
-                        cross_iv(
-                            r1_i_lo[idx_k, 3:],
-                            r1_i_hi[idx_k, 3:],
-                            np.asarray(rr_i[0], dtype=np.float64),
-                            np.asarray(rr_i[1], dtype=np.float64),
-                        ),
-                    )
-                    n0_tot = _interval_abs_upper(
-                        np.asarray(dn0_i[0], dtype=np.float64),
-                        np.asarray(dn0_i[1], dtype=np.float64),
-                    )[None, :]
-                    n1_tot = _interval_abs_upper(
-                        np.asarray(dn1_i[0], dtype=np.float64),
-                        np.asarray(dn1_i[1], dtype=np.float64),
-                    )[None, :]
-                ndiff_k = max(
-                    float(_vec3_norm_upper_from_abs(n0_tot)[0]),
-                    float(_vec3_norm_upper_from_abs(n1_tot)[0]),
-                )
-                ang_b[g_idx] = _normal_angle_upper_bound(float(jac_b[g_idx]), ndiff_k)
-
-        pos_err = float(np.max(pos_b))
-        ang_err = float(np.max(ang_b))
-        jac_lb = float(np.min(jac_b))
-        if (
-            pos_err <= policy.position_tolerance
-            and ang_err <= policy.angular_tolerance
-            and (not policy.require_regularity_proof or jac_lb > 0.0)
-        ):
-            break
-        if len(intervals) >= max_intervals:
-            break
-        next_intervals: list[tuple[float, float]] = []
-        for idx, (lo, hi) in enumerate(intervals):
-            needs_split = (
-                float(pos_b[idx]) > policy.position_tolerance
-                or float(ang_b[idx]) > policy.angular_tolerance
-                or (policy.require_regularity_proof and float(jac_b[idx]) <= 0.0)
+        for start in range(0, n_active, batch_cap):
+            end = min(n_active, start + batch_cap)
+            chunk = _evaluate_ruled_interval_chunk(
+                bot_spans_arr,
+                top_spans_arr,
+                unique_knots,
+                a_arr[start:end],
+                b_arr[start:end],
+                m_arr[start:end],
+                h_rad[start:end],
+                jac_b[start:end],
+                programs,
             )
+            if isinstance(chunk, str):
+                return chunk
+            pos_b[start:end], ang_b[start:end] = chunk
+
+        uncertified: list[tuple[float, float]] = []
+        uncert_pos = 0.0
+        uncert_ang = 0.0
+        uncert_jac = math.inf
+        for idx, (lo, hi) in enumerate(active_intervals):
+            pos_k = float(pos_b[idx])
+            ang_k = float(ang_b[idx])
+            jac_k = float(jac_b[idx])
+            needs_split = (
+                pos_k > policy.position_tolerance
+                or ang_k > policy.angular_tolerance
+                or (policy.require_regularity_proof and jac_k <= 0.0)
+            )
+            if not needs_split:
+                certified_pos = max(certified_pos, pos_k)
+                certified_ang = max(certified_ang, ang_k)
+                certified_jac = min(certified_jac, jac_k)
+                certified_count += 1
+            else:
+                uncertified.append((lo, hi))
+                uncert_pos = max(uncert_pos, pos_k)
+                uncert_ang = max(uncert_ang, ang_k)
+                uncert_jac = min(uncert_jac, jac_k)
+
+        pos_err = max(certified_pos, uncert_pos)
+        ang_err = max(certified_ang, uncert_ang)
+        jac_lb = min(certified_jac, uncert_jac)
+        if not uncertified or certified_count + len(uncertified) >= max_intervals:
+            break
+        next_active: list[tuple[float, float]] = []
+        for idx, (lo, hi) in enumerate(uncertified):
             if (
-                needs_split
-                and len(next_intervals) + (len(intervals) - idx) < max_intervals
+                certified_count + len(next_active) + (len(uncertified) - idx)
+                < max_intervals
             ):
                 mid = 0.5 * (lo + hi)
                 if lo < mid < hi:
-                    next_intervals.extend(((lo, mid), (mid, hi)))
+                    next_active.extend(((lo, mid), (mid, hi)))
                     continue
-            next_intervals.append((lo, hi))
-        if len(next_intervals) == len(intervals):
+            next_active.append((lo, hi))
+        if len(next_active) == len(uncertified):
             break
-        intervals = next_intervals
+        active_intervals = next_active
     return pos_err, ang_err, jac_lb
 
 
@@ -3618,7 +3534,7 @@ def _fit_ruled_draft_surface(
     best: _RuledDraftFit | None = None
 
     while n_spans <= policy.max_spans:
-        knots = _clamped_uniform_knots(degree, n_spans, ctx.u0, ctx.u1)
+        knots = clamped_uniform_knots(n_spans + degree, degree, ctx.u0, ctx.u1)
         n_ctrl = knots.shape[0] - degree - 1
         greville = np.asarray(
             [float(np.mean(knots[i + 1 : i + 1 + degree])) for i in range(n_ctrl)],
@@ -3974,39 +3890,83 @@ def _certify_ruled_patch_clearance_3d(
     return None
 
 
-def _assemble_curved_neutral_brep(
+def _validate_curved_neutral_cap_trim(
+    model: BRepModel,
+    f_i: int,
+    patch: PlanePatch,
+    loops: tuple[tuple[int, ...], ...],
+    rail_edge: int,
+    rail_3d: BSplineCurve,
+    src_vertices: tuple[_Vec3, ...],
+    new_verts_tuple: tuple[_Vec3, ...],
+    /,
+) -> str | None:
+    geometry = model.geometry
+    o_ex = _vec3_from_f64(np.asarray(patch.origin, dtype=np.float64))
+    e1_ex = _vec3_from_f64(np.asarray(patch.first_axis, dtype=np.float64))
+    e2_ex = _vec3_from_f64(np.asarray(patch.second_axis, dtype=np.float64))
+    rail_2d = _project_bspline_to_plane(patch, rail_3d)
+    if rail_2d is None:
+        return f"failed to project rail edge {rail_edge} to cap face {f_i}"
+    rail_v0, rail_v1 = geometry.edge_vertices[rail_edge]
+    src_outer_uv: list[_Vec2] = []
+    for ce in loops[0]:
+        e_i = geometry.coedge_edges[ce]
+        s_i = geometry.coedge_senses[ce]
+        v_i = geometry.edge_vertices[e_i][0 if s_i == 1 else 1]
+        uv_o = _project_uv_exact(o_ex, e1_ex, e2_ex, src_vertices[v_i])
+        if uv_o is None:
+            return f"failed to verify source cap orientation on face {f_i}"
+        src_outer_uv.append(uv_o)
+    expected_cap_sign = 1 if _signed_area2(tuple(src_outer_uv)) > 0 else -1
+    rail_sense = 0
+    other_segments: list[tuple[np.ndarray, np.ndarray, bool, bool]] = []
+    for loop_idx, loop in enumerate(loops):
+        for ce in loop:
+            e_i = geometry.coedge_edges[ce]
+            s_i = geometry.coedge_senses[ce]
+            if e_i == rail_edge:
+                rail_sense = s_i
+                continue
+            va, vb = geometry.edge_vertices[e_i]
+            v_s, v_e = (va, vb) if s_i == 1 else (vb, va)
+            uv_a = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[v_s])
+            uv_b = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[v_e])
+            if uv_a is None or uv_b is None:
+                return f"failed to project cap edge {e_i} on face {f_i}"
+            pa = np.asarray((float(uv_a[0]), float(uv_a[1])), dtype=np.float64)
+            pb = np.asarray((float(uv_b[0]), float(uv_b[1])), dtype=np.float64)
+            if loop_idx == 0:
+                touches_s = (v_s == rail_v0) or (v_e == rail_v0)
+                touches_e = (v_s == rail_v1) or (v_e == rail_v1)
+                other_segments.append((pa, pb, touches_s, touches_e))
+            else:
+                for span in _extract_bezier_spans(rail_2d):
+                    if not _bezier2_disjoint_from_segment(span, pa, pb):
+                        return (
+                            f"curved neutral_curve collapse: rail on cap face {f_i} "
+                            "collides with inner hole loop"
+                        )
+    if rail_sense == 0:
+        return f"rail edge {rail_edge} missing from cap face {f_i}"
+    return _certify_curved_cap_trim_2d(
+        rail_2d, rail_sense, other_segments, expected_cap_sign, f_i
+    )
+
+
+def _validate_curved_neutral_trims_and_clearance(
     model: BRepModel,
     carriers: tuple[PlanePatch, ...],
     src_vertices: tuple[_Vec3, ...],
     src_planes: tuple[_Plane, ...],
+    new_verts_tuple: tuple[_Vec3, ...],
     ctx: _CurvedFaceContext,
     fit: _RuledDraftFit,
+    c_bot_edge: BSplineCurve,
+    c_top_edge: BSplineCurve,
     /,
-    *,
-    tessellation: BRepTessellationPolicy | None,
-    source_id: str,
-) -> BRepModel | str:
+) -> str | None:
     geometry = model.geometry
-    v_sb = _vec3_from_f64(np.asarray(fit.c_bot.control_points[0], dtype=np.float64))
-    v_eb = _vec3_from_f64(np.asarray(fit.c_bot.control_points[-1], dtype=np.float64))
-    v_st = _vec3_from_f64(np.asarray(fit.c_top.control_points[0], dtype=np.float64))
-    v_et = _vec3_from_f64(np.asarray(fit.c_top.control_points[-1], dtype=np.float64))
-
-    bot_verts = set(geometry.edge_vertices[ctx.edge_bot_src])
-    top_verts = set(geometry.edge_vertices[ctx.edge_top_src])
-    start_verts = set(geometry.edge_vertices[ctx.edge_start_src])
-    end_verts = set(geometry.edge_vertices[ctx.edge_end_src])
-    v_sb_idx = next(iter(bot_verts & start_verts))
-    v_eb_idx = next(iter(bot_verts & end_verts))
-    v_st_idx = next(iter(top_verts & start_verts))
-    v_et_idx = next(iter(top_verts & end_verts))
-
-    new_verts = list(src_vertices)
-    new_verts[v_sb_idx], new_verts[v_eb_idx] = v_sb, v_eb
-    new_verts[v_st_idx], new_verts[v_et_idx] = v_st, v_et
-    new_verts_tuple = tuple(new_verts)
-
-    # 1. Verify non-collapse & non-reversal of all linear edges.
     for e_i, (a, b) in enumerate(geometry.edge_vertices):
         if e_i in (ctx.edge_bot_src, ctx.edge_top_src):
             continue
@@ -4018,14 +3978,6 @@ def _assemble_curved_neutral_brep(
             if _dot3(old_d, new_d) <= 0:
                 return f"curved neutral_curve collapse: adjacent edge {e_i} reversed direction"
 
-    bot_forward = geometry.edge_vertices[ctx.edge_bot_src] == (v_sb_idx, v_eb_idx)
-    top_forward = geometry.edge_vertices[ctx.edge_top_src] == (v_st_idx, v_et_idx)
-    c_bot_edge = _orient_bspline_edge(fit.c_bot, bot_forward, ctx.u0, ctx.u1)
-    c_top_edge = _orient_bspline_edge(fit.c_top, top_forward, ctx.u0, ctx.u1)
-
-    # 2. Validate 2D trims on all planar faces (both purely-linear and curved-rail caps)
-    #    and 3D global clearance of linear faces and the ruled B-spline patch.
-    mat_orients = _material_orientations(model)
     adjacent_faces = {
         ctx.face_idx,
         ctx.cap_bot_f,
@@ -4047,98 +3999,58 @@ def _assemble_curved_neutral_brep(
         if f_i == ctx.face_idx:
             continue
         patch = carriers[f_i]
-        o_ex = _vec3_from_f64(np.asarray(patch.origin, dtype=np.float64))
-        e1_ex = _vec3_from_f64(np.asarray(patch.first_axis, dtype=np.float64))
-        e2_ex = _vec3_from_f64(np.asarray(patch.second_axis, dtype=np.float64))
-        has_curved_rail = f_i in (ctx.cap_bot_f, ctx.cap_top_f)
-        if not has_curved_rail:
-            v_loops: list[tuple[int, ...]] = []
-            uv_loops: list[tuple[_Vec2, ...]] = []
-            expected_signs: list[int] = []
-            for loop in loops:
-                v_ring: list[int] = []
-                uv_new_ring: list[_Vec2] = []
-                uv_old_ring: list[_Vec2] = []
-                for ce in loop:
-                    e_i = geometry.coedge_edges[ce]
-                    s_i = geometry.coedge_senses[ce]
-                    v_i = geometry.edge_vertices[e_i][0 if s_i == 1 else 1]
-                    uv_n = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[v_i])
-                    uv_o = _project_uv_exact(o_ex, e1_ex, e2_ex, src_vertices[v_i])
-                    if uv_n is None or uv_o is None:
-                        return f"failed to project face {f_i} during curved draft clearance check"
-                    v_ring.append(v_i)
-                    uv_new_ring.append(uv_n)
-                    uv_old_ring.append(uv_o)
-                v_loops.append(tuple(v_ring))
-                uv_loops.append(tuple(uv_new_ring))
-                expected_signs.append(1 if _signed_area2(tuple(uv_old_ring)) > 0 else -1)
-            if not _loops_valid2(tuple(uv_loops), tuple(expected_signs)):
-                return f"curved neutral_curve collapse: face {f_i} trim loop inverted or self-intersects"
-            v_loops_t = tuple(v_loops)
-            linear_face_vloops.append(v_loops_t)
-            linear_face_planes.append(src_planes[f_i])
-            if f_i not in adjacent_faces:
-                loops3 = tuple(
-                    tuple(new_verts_tuple[v] for v in v_loop) for v_loop in v_loops_t
-                )
-                non_adjacent_faces.append(
-                    (f_i, src_planes[f_i][0], src_planes[f_i][1], loops3)
-                )
-        else:
+        if f_i in (ctx.cap_bot_f, ctx.cap_top_f):
             rail_edge = ctx.edge_bot_src if f_i == ctx.cap_bot_f else ctx.edge_top_src
             rail_3d = c_bot_edge if f_i == ctx.cap_bot_f else c_top_edge
-            rail_2d = _project_bspline_to_plane(patch, rail_3d)
-            if rail_2d is None:
-                return f"failed to project rail edge {rail_edge} to cap face {f_i}"
-            rail_v0, rail_v1 = geometry.edge_vertices[rail_edge]
-            # Source outer loop sign.
-            src_outer_uv: list[_Vec2] = []
-            for ce in loops[0]:
-                e_i = geometry.coedge_edges[ce]
-                s_i = geometry.coedge_senses[ce]
-                v_i = geometry.edge_vertices[e_i][0 if s_i == 1 else 1]
-                uv_o = _project_uv_exact(o_ex, e1_ex, e2_ex, src_vertices[v_i])
-                if uv_o is None:
-                    return f"failed to verify source cap orientation on face {f_i}"
-                src_outer_uv.append(uv_o)
-            expected_cap_sign = 1 if _signed_area2(tuple(src_outer_uv)) > 0 else -1
-            rail_sense = 0
-            other_segments: list[tuple[np.ndarray, np.ndarray, bool, bool]] = []
-            for loop_idx, loop in enumerate(loops):
-                for ce in loop:
-                    e_i = geometry.coedge_edges[ce]
-                    s_i = geometry.coedge_senses[ce]
-                    if e_i == rail_edge:
-                        rail_sense = s_i
-                        continue
-                    va, vb = geometry.edge_vertices[e_i]
-                    v_s, v_e = (va, vb) if s_i == 1 else (vb, va)
-                    uv_a = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[v_s])
-                    uv_b = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[v_e])
-                    if uv_a is None or uv_b is None:
-                        return f"failed to project cap edge {e_i} on face {f_i}"
-                    pa = np.asarray((float(uv_a[0]), float(uv_a[1])), dtype=np.float64)
-                    pb = np.asarray((float(uv_b[0]), float(uv_b[1])), dtype=np.float64)
-                    if loop_idx == 0:
-                        touches_s = (v_s == rail_v0) or (v_e == rail_v0)
-                        touches_e = (v_s == rail_v1) or (v_e == rail_v1)
-                        other_segments.append((pa, pb, touches_s, touches_e))
-                    else:
-                        # Inner loop edges must be strictly disjoint from the curved rail.
-                        for span in _extract_bezier_spans(rail_2d):
-                            if not _bezier2_disjoint_from_segment(span, pa, pb):
-                                return (
-                                    f"curved neutral_curve collapse: rail on cap face {f_i} "
-                                    "collides with inner hole loop"
-                                )
-            if rail_sense == 0:
-                return f"rail edge {rail_edge} missing from cap face {f_i}"
-            cap_err = _certify_curved_cap_trim_2d(
-                rail_2d, rail_sense, other_segments, expected_cap_sign, f_i
+            cap_err = _validate_curved_neutral_cap_trim(
+                model,
+                f_i,
+                patch,
+                loops,
+                rail_edge,
+                rail_3d,
+                src_vertices,
+                new_verts_tuple,
             )
             if cap_err is not None:
                 return cap_err
+            continue
+        o_ex = _vec3_from_f64(np.asarray(patch.origin, dtype=np.float64))
+        e1_ex = _vec3_from_f64(np.asarray(patch.first_axis, dtype=np.float64))
+        e2_ex = _vec3_from_f64(np.asarray(patch.second_axis, dtype=np.float64))
+        v_loops: list[tuple[int, ...]] = []
+        uv_loops: list[tuple[_Vec2, ...]] = []
+        expected_signs: list[int] = []
+        for loop in loops:
+            v_ring: list[int] = []
+            uv_new_ring: list[_Vec2] = []
+            uv_old_ring: list[_Vec2] = []
+            for ce in loop:
+                e_i = geometry.coedge_edges[ce]
+                s_i = geometry.coedge_senses[ce]
+                v_i = geometry.edge_vertices[e_i][0 if s_i == 1 else 1]
+                uv_n = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[v_i])
+                uv_o = _project_uv_exact(o_ex, e1_ex, e2_ex, src_vertices[v_i])
+                if uv_n is None or uv_o is None:
+                    return f"failed to project face {f_i} during curved draft clearance check"
+                v_ring.append(v_i)
+                uv_new_ring.append(uv_n)
+                uv_old_ring.append(uv_o)
+            v_loops.append(tuple(v_ring))
+            uv_loops.append(tuple(uv_new_ring))
+            expected_signs.append(1 if _signed_area2(tuple(uv_old_ring)) > 0 else -1)
+        if not _loops_valid2(tuple(uv_loops), tuple(expected_signs)):
+            return f"curved neutral_curve collapse: face {f_i} trim loop inverted or self-intersects"
+        v_loops_t = tuple(v_loops)
+        linear_face_vloops.append(v_loops_t)
+        linear_face_planes.append(src_planes[f_i])
+        if f_i not in adjacent_faces:
+            loops3 = tuple(
+                tuple(new_verts_tuple[v] for v in v_loop) for v_loop in v_loops_t
+            )
+            non_adjacent_faces.append(
+                (f_i, src_planes[f_i][0], src_planes[f_i][1], loops3)
+            )
 
     linear_edges = tuple(
         pair
@@ -4153,159 +4065,174 @@ def _assemble_curved_neutral_brep(
     )
     if linear_clearance is not None:
         return linear_clearance
+    return _certify_ruled_patch_clearance_3d(fit.c_bot, fit.c_top, non_adjacent_faces)
 
-    ruled_clearance = _certify_ruled_patch_clearance_3d(
-        fit.c_bot, fit.c_top, non_adjacent_faces
+
+def _emit_curved_neutral_wall_face(
+    model: BRepModel,
+    builder: _Builder,
+    ctx: _CurvedFaceContext,
+    fit: _RuledDraftFit,
+    mat_orients: np.ndarray,
+    *,
+    bot_forward: bool,
+    top_forward: bool,
+    v_sb_idx: int,
+    v_eb_idx: int,
+    v_st_idx: int,
+    v_et_idx: int,
+) -> None:
+    geometry = model.geometry
+    start_v0, start_v1 = geometry.edge_vertices[ctx.edge_start_src]
+    end_v0, end_v1 = geometry.edge_vertices[ctx.edge_end_src]
+    pc_bot = (
+        LineCurve((0.0, 0.0), (1.0, 0.0))
+        if bot_forward
+        else LineCurve((ctx.u0 + ctx.u1, 0.0), (-1.0, 0.0))
     )
-    if ruled_clearance is not None:
-        return ruled_clearance
+    pc_top = (
+        LineCurve((0.0, 1.0), (1.0, 0.0))
+        if top_forward
+        else LineCurve((ctx.u0 + ctx.u1, 1.0), (-1.0, 0.0))
+    )
+    end_up = (end_v0, end_v1) == (v_eb_idx, v_et_idx)
+    pc_end = (
+        LineCurve((ctx.u1, 0.0), (0.0, 1.0))
+        if end_up
+        else LineCurve((ctx.u1, 1.0), (0.0, -1.0))
+    )
+    start_down = (start_v0, start_v1) == (v_st_idx, v_sb_idx)
+    pc_start = (
+        LineCurve((ctx.u0, 1.0), (0.0, -1.0))
+        if start_down
+        else LineCurve((ctx.u0, 0.0), (0.0, 1.0))
+    )
+    s_bot = 1 if bot_forward else -1
+    s_end = 1 if end_up else -1
+    s_top = -1 if top_forward else 1
+    s_start = 1 if start_down else -1
+    cap_bot_edge_sense = next(
+        geometry.coedge_senses[ce]
+        for loop in geometry.face_loops[ctx.cap_bot_f]
+        for ce in loop
+        if geometry.coedge_edges[ce] == ctx.edge_bot_src
+    )
+    expected_bot_wall_sense = (
+        -cap_bot_edge_sense * int(mat_orients[ctx.cap_bot_f]) * fit.patch_orient
+    )
+    if s_bot == expected_bot_wall_sense:
+        wall_loop = [
+            builder.coedge(ctx.edge_bot_src, s_bot, pc_bot),
+            builder.coedge(ctx.edge_end_src, s_end, pc_end),
+            builder.coedge(ctx.edge_top_src, s_top, pc_top),
+            builder.coedge(ctx.edge_start_src, s_start, pc_start),
+        ]
+    else:
+        wall_loop = [
+            builder.coedge(ctx.edge_bot_src, -s_bot, pc_bot),
+            builder.coedge(ctx.edge_start_src, -s_start, pc_start),
+            builder.coedge(ctx.edge_top_src, -s_top, pc_top),
+            builder.coedge(ctx.edge_end_src, -s_end, pc_end),
+        ]
+    builder.face(
+        fit.patch,
+        np.asarray(((ctx.u0, 0.0), (ctx.u1, 1.0)), dtype=np.float64),
+        fit.patch_orient,
+        model.physical_tags[ctx.face_idx],
+        [wall_loop],
+    )
 
-    builder = _Builder()
-    for pt in new_verts_tuple:
-        builder.vertex(_vec3_to_f64(pt), exact_point=pt)
-    for e_i, (a, b) in enumerate(geometry.edge_vertices):
-        if e_i == ctx.edge_bot_src:
-            builder.edge(c_bot_edge, ctx.u0, ctx.u1, a, b)
-        elif e_i == ctx.edge_top_src:
-            builder.edge(c_top_edge, ctx.u0, ctx.u1, a, b)
-        else:
-            builder.edge(
-                ExactLineCurve(new_verts_tuple[a], new_verts_tuple[b]), 0.0, 1.0, a, b
-            )
 
-    for f_i, loops in enumerate(geometry.face_loops):
-        if f_i == ctx.face_idx:
-            start_v0, start_v1 = geometry.edge_vertices[ctx.edge_start_src]
-            end_v0, end_v1 = geometry.edge_vertices[ctx.edge_end_src]
-            pc_bot = (
-                LineCurve((0.0, 0.0), (1.0, 0.0))
-                if bot_forward
-                else LineCurve((ctx.u0 + ctx.u1, 0.0), (-1.0, 0.0))
-            )
-            pc_top = (
-                LineCurve((0.0, 1.0), (1.0, 0.0))
-                if top_forward
-                else LineCurve((ctx.u0 + ctx.u1, 1.0), (-1.0, 0.0))
-            )
-            end_up = (end_v0, end_v1) == (v_eb_idx, v_et_idx)
-            pc_end = (
-                LineCurve((ctx.u1, 0.0), (0.0, 1.0))
-                if end_up
-                else LineCurve((ctx.u1, 1.0), (0.0, -1.0))
-            )
-            start_down = (start_v0, start_v1) == (v_st_idx, v_sb_idx)
-            pc_start = (
-                LineCurve((ctx.u0, 1.0), (0.0, -1.0))
-                if start_down
-                else LineCurve((ctx.u0, 0.0), (0.0, 1.0))
-            )
-            s_bot = 1 if bot_forward else -1
-            s_end = 1 if end_up else -1
-            s_top = -1 if top_forward else 1
-            s_start = 1 if start_down else -1
-            cap_bot_edge_sense = next(
-                geometry.coedge_senses[ce]
-                for loop in geometry.face_loops[ctx.cap_bot_f]
-                for ce in loop
-                if geometry.coedge_edges[ce] == ctx.edge_bot_src
-            )
-            expected_bot_wall_sense = (
-                -cap_bot_edge_sense * int(mat_orients[ctx.cap_bot_f]) * fit.patch_orient
-            )
-            if s_bot == expected_bot_wall_sense:
-                wall_loop = [
-                    builder.coedge(ctx.edge_bot_src, s_bot, pc_bot),
-                    builder.coedge(ctx.edge_end_src, s_end, pc_end),
-                    builder.coedge(ctx.edge_top_src, s_top, pc_top),
-                    builder.coedge(ctx.edge_start_src, s_start, pc_start),
-                ]
-            else:
-                wall_loop = [
-                    builder.coedge(ctx.edge_bot_src, -s_bot, pc_bot),
-                    builder.coedge(ctx.edge_start_src, -s_start, pc_start),
-                    builder.coedge(ctx.edge_top_src, -s_top, pc_top),
-                    builder.coedge(ctx.edge_end_src, -s_end, pc_end),
-                ]
-            builder.face(
-                fit.patch,
-                np.asarray(((ctx.u0, 0.0), (ctx.u1, 1.0)), dtype=np.float64),
-                fit.patch_orient,
-                model.physical_tags[f_i],
-                [wall_loop],
-            )
-            continue
-
-        patch = carriers[f_i]
-        o_ex = _vec3_from_f64(np.asarray(patch.origin, dtype=np.float64))
-        e1_ex = _vec3_from_f64(np.asarray(patch.first_axis, dtype=np.float64))
-        e2_ex = _vec3_from_f64(np.asarray(patch.second_axis, dtype=np.float64))
-        uv_lo_u: list[float] = []
-        uv_hi_u: list[float] = []
-        uv_lo_v: list[float] = []
-        uv_hi_v: list[float] = []
-        ce_loops: list[list[int]] = []
-        for loop in loops:
-            ce_loop: list[int] = []
-            for ce in loop:
-                e_i = geometry.coedge_edges[ce]
-                s_i = geometry.coedge_senses[ce]
-                if e_i in (ctx.edge_bot_src, ctx.edge_top_src):
-                    rail = c_bot_edge if e_i == ctx.edge_bot_src else c_top_edge
-                    pcurve_2d = _project_bspline_to_plane(patch, rail)
-                    if pcurve_2d is None:
-                        return f"failed to project rail edge {e_i} to face {f_i}"
-                    ce_loop.append(builder.coedge(e_i, s_i, pcurve_2d))
-                    for row in pcurve_2d.exact_control_points:
-                        u_ex = (
-                            Fraction(float(row[0]))
-                            if not isinstance(row[0], Fraction)
-                            else row[0]
-                        )
-                        v_ex = (
-                            Fraction(float(row[1]))
-                            if not isinstance(row[1], Fraction)
-                            else row[1]
-                        )
-                        uv_lo_u.append(fraction_down(u_ex))
-                        uv_hi_u.append(fraction_up(u_ex))
-                        uv_lo_v.append(fraction_down(v_ex))
-                        uv_hi_v.append(fraction_up(v_ex))
-                else:
-                    a, b = geometry.edge_vertices[e_i]
-                    uv0 = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[a])
-                    uv1 = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[b])
-                    if uv0 is None or uv1 is None:
-                        return f"failed to project edge {e_i} on face {f_i}"
-                    du_ex = (uv1[0] - uv0[0], uv1[1] - uv0[1])
-                    u0_p, v0_p = float(uv0[0]), float(uv0[1])
-                    du_p, dv_p = float(du_ex[0]), float(du_ex[1])
-                    ce_loop.append(
-                        builder.coedge(
-                            e_i,
-                            s_i,
-                            LineCurve(
-                                (u0_p, v0_p),
-                                (du_p, dv_p),
-                                origin_exact=uv0,
-                                direction_exact=du_ex,
-                            ),
-                        )
+def _emit_curved_neutral_planar_face(
+    model: BRepModel,
+    builder: _Builder,
+    f_i: int,
+    patch: PlanePatch,
+    loops: tuple[tuple[int, ...], ...],
+    ctx: _CurvedFaceContext,
+    c_bot_edge: BSplineCurve,
+    c_top_edge: BSplineCurve,
+    new_verts_tuple: tuple[_Vec3, ...],
+    mat_orient: int,
+    /,
+) -> str | None:
+    geometry = model.geometry
+    o_ex = _vec3_from_f64(np.asarray(patch.origin, dtype=np.float64))
+    e1_ex = _vec3_from_f64(np.asarray(patch.first_axis, dtype=np.float64))
+    e2_ex = _vec3_from_f64(np.asarray(patch.second_axis, dtype=np.float64))
+    uv_lo_u: list[float] = []
+    uv_hi_u: list[float] = []
+    uv_lo_v: list[float] = []
+    uv_hi_v: list[float] = []
+    ce_loops: list[list[int]] = []
+    for loop in loops:
+        ce_loop: list[int] = []
+        for ce in loop:
+            e_i = geometry.coedge_edges[ce]
+            s_i = geometry.coedge_senses[ce]
+            if e_i in (ctx.edge_bot_src, ctx.edge_top_src):
+                rail = c_bot_edge if e_i == ctx.edge_bot_src else c_top_edge
+                pcurve_2d = _project_bspline_to_plane(patch, rail)
+                if pcurve_2d is None:
+                    return f"failed to project rail edge {e_i} to face {f_i}"
+                ce_loop.append(builder.coedge(e_i, s_i, pcurve_2d))
+                for row in pcurve_2d.exact_control_points:
+                    u_ex = (
+                        Fraction(float(row[0]))
+                        if not isinstance(row[0], Fraction)
+                        else row[0]
                     )
-                    for uv_pt in (uv0, uv1):
-                        uv_lo_u.append(fraction_down(uv_pt[0]))
-                        uv_hi_u.append(fraction_up(uv_pt[0]))
-                        uv_lo_v.append(fraction_down(uv_pt[1]))
-                        uv_hi_v.append(fraction_up(uv_pt[1]))
-            ce_loops.append(ce_loop)
-        bounds = np.asarray(
-            ((min(uv_lo_u), min(uv_lo_v)), (max(uv_hi_u), max(uv_hi_v))),
-            dtype=np.float64,
-        )
-        builder.face(
-            patch, bounds, int(mat_orients[f_i]), model.physical_tags[f_i], ce_loops
-        )
+                    v_ex = (
+                        Fraction(float(row[1]))
+                        if not isinstance(row[1], Fraction)
+                        else row[1]
+                    )
+                    uv_lo_u.append(fraction_down(u_ex))
+                    uv_hi_u.append(fraction_up(u_ex))
+                    uv_lo_v.append(fraction_down(v_ex))
+                    uv_hi_v.append(fraction_up(v_ex))
+            else:
+                a, b = geometry.edge_vertices[e_i]
+                uv0 = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[a])
+                uv1 = _project_uv_exact(o_ex, e1_ex, e2_ex, new_verts_tuple[b])
+                if uv0 is None or uv1 is None:
+                    return f"failed to project edge {e_i} on face {f_i}"
+                du_ex = (uv1[0] - uv0[0], uv1[1] - uv0[1])
+                ce_loop.append(
+                    builder.coedge(
+                        e_i,
+                        s_i,
+                        LineCurve(
+                            (float(uv0[0]), float(uv0[1])),
+                            (float(du_ex[0]), float(du_ex[1])),
+                            origin_exact=uv0,
+                            direction_exact=du_ex,
+                        ),
+                    )
+                )
+                for uv_pt in (uv0, uv1):
+                    uv_lo_u.append(fraction_down(uv_pt[0]))
+                    uv_hi_u.append(fraction_up(uv_pt[0]))
+                    uv_lo_v.append(fraction_down(uv_pt[1]))
+                    uv_hi_v.append(fraction_up(uv_pt[1]))
+        ce_loops.append(ce_loop)
+    bounds = np.asarray(
+        ((min(uv_lo_u), min(uv_lo_v)), (max(uv_hi_u), max(uv_hi_v))),
+        dtype=np.float64,
+    )
+    builder.face(patch, bounds, mat_orient, model.physical_tags[f_i], ce_loops)
+    return None
 
-    # Compute endpoint-to-vertex gap bounds across both exact line and clamped B-spline edges.
+
+def _certify_curved_neutral_gaps_and_assemble(
+    model: BRepModel,
+    builder: _Builder,
+    /,
+    *,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+) -> BRepModel | str:
+    geometry = model.geometry
     gap_rows: list[tuple[float, float]] = []
     for e_idx, (va, vb) in enumerate(builder.edge_vertices):
         c_idx = builder.edge_curves[e_idx]
@@ -4367,6 +4294,107 @@ def _assemble_curved_neutral_brep(
     )
 
 
+def _assemble_curved_neutral_brep(
+    model: BRepModel,
+    carriers: tuple[PlanePatch, ...],
+    src_vertices: tuple[_Vec3, ...],
+    src_planes: tuple[_Plane, ...],
+    ctx: _CurvedFaceContext,
+    fit: _RuledDraftFit,
+    /,
+    *,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+) -> BRepModel | str:
+    geometry = model.geometry
+    v_sb = _vec3_from_f64(np.asarray(fit.c_bot.control_points[0], dtype=np.float64))
+    v_eb = _vec3_from_f64(np.asarray(fit.c_bot.control_points[-1], dtype=np.float64))
+    v_st = _vec3_from_f64(np.asarray(fit.c_top.control_points[0], dtype=np.float64))
+    v_et = _vec3_from_f64(np.asarray(fit.c_top.control_points[-1], dtype=np.float64))
+
+    bot_verts = set(geometry.edge_vertices[ctx.edge_bot_src])
+    top_verts = set(geometry.edge_vertices[ctx.edge_top_src])
+    start_verts = set(geometry.edge_vertices[ctx.edge_start_src])
+    end_verts = set(geometry.edge_vertices[ctx.edge_end_src])
+    v_sb_idx = next(iter(bot_verts & start_verts))
+    v_eb_idx = next(iter(bot_verts & end_verts))
+    v_st_idx = next(iter(top_verts & start_verts))
+    v_et_idx = next(iter(top_verts & end_verts))
+
+    new_verts = list(src_vertices)
+    new_verts[v_sb_idx], new_verts[v_eb_idx] = v_sb, v_eb
+    new_verts[v_st_idx], new_verts[v_et_idx] = v_st, v_et
+    new_verts_tuple = tuple(new_verts)
+
+    bot_forward = geometry.edge_vertices[ctx.edge_bot_src] == (v_sb_idx, v_eb_idx)
+    top_forward = geometry.edge_vertices[ctx.edge_top_src] == (v_st_idx, v_et_idx)
+    c_bot_edge = _orient_bspline_edge(fit.c_bot, bot_forward, ctx.u0, ctx.u1)
+    c_top_edge = _orient_bspline_edge(fit.c_top, top_forward, ctx.u0, ctx.u1)
+
+    err = _validate_curved_neutral_trims_and_clearance(
+        model,
+        carriers,
+        src_vertices,
+        src_planes,
+        new_verts_tuple,
+        ctx,
+        fit,
+        c_bot_edge,
+        c_top_edge,
+    )
+    if err is not None:
+        return err
+
+    mat_orients = _material_orientations(model)
+    builder = _Builder()
+    for pt in new_verts_tuple:
+        builder.vertex(_vec3_to_f64(pt), exact_point=pt)
+    for e_i, (a, b) in enumerate(geometry.edge_vertices):
+        if e_i == ctx.edge_bot_src:
+            builder.edge(c_bot_edge, ctx.u0, ctx.u1, a, b)
+        elif e_i == ctx.edge_top_src:
+            builder.edge(c_top_edge, ctx.u0, ctx.u1, a, b)
+        else:
+            builder.edge(
+                ExactLineCurve(new_verts_tuple[a], new_verts_tuple[b]), 0.0, 1.0, a, b
+            )
+
+    for f_i, loops in enumerate(geometry.face_loops):
+        if f_i == ctx.face_idx:
+            _emit_curved_neutral_wall_face(
+                model,
+                builder,
+                ctx,
+                fit,
+                mat_orients,
+                bot_forward=bot_forward,
+                top_forward=top_forward,
+                v_sb_idx=v_sb_idx,
+                v_eb_idx=v_eb_idx,
+                v_st_idx=v_st_idx,
+                v_et_idx=v_et_idx,
+            )
+            continue
+        face_err = _emit_curved_neutral_planar_face(
+            model,
+            builder,
+            f_i,
+            carriers[f_i],
+            loops,
+            ctx,
+            c_bot_edge,
+            c_top_edge,
+            new_verts_tuple,
+            int(mat_orients[f_i]),
+        )
+        if face_err is not None:
+            return face_err
+
+    return _certify_curved_neutral_gaps_and_assemble(
+        model, builder, tessellation=tessellation, source_id=source_id
+    )
+
+
 def _draft_curved_neutral_solid(
     model: BRepModel,
     requested_faces: tuple[BRepEntityId, ...],
@@ -4379,7 +4407,7 @@ def _draft_curved_neutral_solid(
 ) -> BRepDraftResult:
     """Draft one planar side face along a curved 3D neutral curve via certified-bounded
     ruled B-spline surface S(u, v) = (1 - v) C_bot(u) + v C_top(u)."""
-    policy = spec.approximation
+    policy = spec.approximation_policy
     if policy is None or policy.mode != "certified_bounded":
         return _refusal(
             "unsupported",
@@ -4592,7 +4620,7 @@ def brep_draft(
     Supports exact analytic planar side-wall drafting (uniform neutral plane,
     stepped parting planes with automatic step-transition faces, and linear
     neutral curves), exact analytic cylindrical/conical wall drafting into a
-    conical frustum, and Tier-2 certified-bounded curved neutral-curve drafting.
+    conical frustum, and certified bounded-approximation curved neutral-curve drafting.
     Every certified output is independently verified by ``brep_normal_ranges``
     and ``brep_mass_properties`` and carries an exact ``AssociationGraph``.
     """

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from typing import final
 
 import numpy as np
 from jax.typing import ArrayLike
@@ -354,6 +355,7 @@ def _validate_scoped_fidelity(
     )
 
 
+@final
 class MeshCertificationInputs(StrictModule, NonTrainableState):
     """Retain actual immutable mesh, coordinate, source, and coverage inputs."""
 

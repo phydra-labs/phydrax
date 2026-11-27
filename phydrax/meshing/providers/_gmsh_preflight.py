@@ -77,11 +77,17 @@ def _sweep_preflight_issues(
     controlled: dict[int, tuple[int, BoundaryLayerControl]] = {}
     face_roles: dict[tuple[int, int], str] = {}
     for control_index, control in enumerate(controls):
-        # ty: ignore[invalid-argument-type]
-        volume_ids = _scope_indices(source, control.volume_scope, 3, domain=domain)
+        volume_ids = (
+            None
+            if control.volume_scope is None
+            else _scope_indices(source, control.volume_scope, 3, domain=domain)
+        )
         source_faces = _scope_indices(source, control.wall_scope, 2, domain=domain)
-        # ty: ignore[invalid-argument-type]
-        target_faces = _scope_indices(source, control.cap_scope, 2, domain=domain)
+        target_faces = (
+            None
+            if control.cap_scope is None
+            else _scope_indices(source, control.cap_scope, 2, domain=domain)
+        )
         if volume_ids is None or not volume_ids.size:
             issues.append("EXACT_SWEEP volume scope is not a nonempty solid scope")
             continue

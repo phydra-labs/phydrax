@@ -8,6 +8,8 @@
 #include <limits>
 #include <vector>
 
+#include "cad_math.hpp"
+#include "cad_ssi_common.hpp"
 #include "elementary.hpp"
 #include "floating_point_mode.hpp"
 #include "parallel.hpp"
@@ -25,30 +27,6 @@ using remesh::point;
 
 // Strict lower bound on pi / 2 (elementary::constants::kHalfPi.high has positive low word).
 constexpr double kHalfPiLower = elementary::constants::kHalfPi.high;
-
-double dot3(const double a[3], const double b[3]) noexcept {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-void cross3(const double a[3], const double b[3], double out[3]) noexcept {
-  out[0] = a[1] * b[2] - a[2] * b[1];
-  out[1] = a[2] * b[0] - a[0] * b[2];
-  out[2] = a[0] * b[1] - a[1] * b[0];
-}
-
-double dist3(const double a[3], const double b[3]) noexcept {
-  const double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
-  return std::sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-bool normalize3(const double v[3], double out[3]) noexcept {
-  const double len = std::sqrt(dot3(v, v));
-  if (!(len > 0.0) || !std::isfinite(len)) return false;
-  out[0] = v[0] / len;
-  out[1] = v[1] / len;
-  out[2] = v[2] / len;
-  return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
-}
 
 bool aabb_disjoint(const double lo1[3], const double hi1[3], const double lo2[3],
                    const double hi2[3]) noexcept {
@@ -175,97 +153,105 @@ int32_t isolate_roots_nd(int32_t dim, const double* domain_lo, const double* dom
 
   for (int32_t depth = 0; depth <= opts.max_depth && !active.empty(); ++depth) {
     std::vector<EvalSlot> slots(active.size());
-    const std::size_t chunk_size = std::max<std::size_t>(1, active.size() / (workers * 4u + 1u));
-    const int32_t status = parallel_for(
-        active.size(), ParallelRequest{chunk_size, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope mode;
-          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-          IntervalEvaluationWorkspace ws;
-          bind_interval_workspace(ws, coeff_lo, coeff_hi, coeff_count);
-          for (std::size_t idx = begin; idx < end; ++idx) {
-            const ActiveBox& box = active[idx];
-            EvalSlot& slot = slots[idx];
-            // Up to 4 contraction steps capture rapid basin shrinkage without splitting.
-            const KrawczykStatus ks =
-                iterate_krawczyk(dim, box.lo, box.hi, 4, step_fn, ws, slot.kbox);
-            if (ks == KrawczykStatus::kEmpty) continue;
-            if (ks == KrawczykStatus::kUnique) {
-              iterate_krawczyk(dim, slot.kbox.lower, slot.kbox.upper, 8, step_fn, ws, slot.kbox);
+    auto eval_range = [&](std::size_t begin, std::size_t end) -> int32_t {
+      const GradualNearestScope mode;
+      if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+      IntervalEvaluationWorkspace ws;
+      bind_interval_workspace(ws, coeff_lo, coeff_hi, coeff_count);
+      for (std::size_t idx = begin; idx < end; ++idx) {
+        const ActiveBox& box = active[idx];
+        EvalSlot& slot = slots[idx];
+        // Up to 4 contraction steps capture rapid basin shrinkage without splitting.
+        const KrawczykStatus ks =
+            iterate_krawczyk(dim, box.lo, box.hi, 4, step_fn, ws, slot.kbox);
+        if (ks == KrawczykStatus::kEmpty) continue;
+        if (ks == KrawczykStatus::kUnique) {
+          iterate_krawczyk(dim, slot.kbox.lower, slot.kbox.upper, 8, step_fn, ws, slot.kbox);
+          slot.certified = true;
+          continue;
+        }
+        // Superset epsilon-inflation (Kearfott): when rho < 0.75, a coordinate already
+        // collapsed to rounding precision or sitting on an internal bisection face blocks
+        // strict interior containment. Inflating a superset probe >= kbox certifies uniqueness.
+        if (slot.kbox.contraction < 0.75) {
+          double plo[kMaxKrawczykDim], phi[kMaxKrawczykDim];
+          for (int32_t d = 0; d < dim; ++d) {
+            const double m = interval_midpoint({slot.kbox.lower[d], slot.kbox.upper[d]});
+            const double half = 0.5 * (slot.kbox.upper[d] - slot.kbox.lower[d]);
+            const double pad = std::max(0.25 * half, 1e-10 * std::max(1.0, std::fabs(m)));
+            plo[d] = geometry::next_down(slot.kbox.lower[d] - pad);
+            phi[d] = geometry::next_up(slot.kbox.upper[d] + pad);
+          }
+          KrawczykBox pbox;
+          if (step_fn(plo, phi, ws, pbox) == KrawczykStatus::kUnique) {
+            iterate_krawczyk(dim, pbox.lower, pbox.upper, 8, step_fn, ws, pbox);
+            if (!boxes_overlap(dim, pbox.lower, pbox.upper, slot.kbox.lower, slot.kbox.upper)) {
+              continue;
+            }
+            bool inside_domain = true;
+            for (int32_t d = 0; d < dim; ++d) {
+              if (pbox.lower[d] < domain_lo[d] || pbox.upper[d] > domain_hi[d]) {
+                inside_domain = false;
+              }
+            }
+            if (inside_domain) {
+              slot.kbox = pbox;
               slot.certified = true;
               continue;
             }
-            // Superset epsilon-inflation (Kearfott): when rho < 0.75, a coordinate already
-            // collapsed to rounding precision (e.g. a linear plane constraint) or sitting on
-            // an internal bisection face blocks strict interior containment. Inflating a
-            // superset probe >= kbox certifies uniqueness over all of kbox without missing roots.
-            if (slot.kbox.contraction < 0.75) {
-              double plo[kMaxKrawczykDim], phi[kMaxKrawczykDim];
-              for (int32_t d = 0; d < dim; ++d) {
-                const double m = interval_midpoint({slot.kbox.lower[d], slot.kbox.upper[d]});
-                const double half = 0.5 * (slot.kbox.upper[d] - slot.kbox.lower[d]);
-                const double pad = std::max(0.25 * half, 1e-10 * std::max(1.0, std::fabs(m)));
-                plo[d] = geometry::next_down(slot.kbox.lower[d] - pad);
-                phi[d] = geometry::next_up(slot.kbox.upper[d] + pad);
-              }
-              KrawczykBox pbox;
-              if (step_fn(plo, phi, ws, pbox) == KrawczykStatus::kUnique) {
-                iterate_krawczyk(dim, pbox.lower, pbox.upper, 8, step_fn, ws, pbox);
-                if (!boxes_overlap(dim, pbox.lower, pbox.upper, slot.kbox.lower, slot.kbox.upper)) {
-                  continue;  // Unique root of superset lies outside kbox -> kbox is empty.
-                }
-                bool inside_domain = true;
-                for (int32_t d = 0; d < dim; ++d) {
-                  if (pbox.lower[d] < domain_lo[d] || pbox.upper[d] > domain_hi[d]) {
-                    inside_domain = false;
-                  }
-                }
-                if (inside_domain) {
-                  slot.kbox = pbox;
-                  slot.certified = true;
-                  continue;
-                }
-              }
-            }
-            double old_max_w = 0.0, new_max_w = 0.0, widest_span = -1.0;
-            int32_t widest_axis = 0;
-            for (int32_t d = 0; d < dim; ++d) {
-              old_max_w = std::max(old_max_w, box.hi[d] - box.lo[d]);
-              const double span = slot.kbox.upper[d] - slot.kbox.lower[d];
-              new_max_w = std::max(new_max_w, span);
-              if (span > widest_span) {
-                widest_span = span;
-                widest_axis = d;
-              }
-            }
-            if (new_max_w <= opts.min_width || depth == opts.max_depth) {
-              slot.unresolved = true;
-              continue;
-            }
-            if (ks == KrawczykStatus::kContracted && new_max_w <= 0.5 * old_max_w) {
-              slot.emit_count = 1;
-              for (int32_t d = 0; d < dim; ++d) {
-                slot.children[0].lo[d] = slot.kbox.lower[d];
-                slot.children[0].hi[d] = slot.kbox.upper[d];
-              }
-              continue;
-            }
-            const double lo_a = slot.kbox.lower[widest_axis], hi_a = slot.kbox.upper[widest_axis];
-            const double mid = interval_midpoint({lo_a, hi_a});
-            if (!(mid > lo_a && mid < hi_a)) {
-              slot.unresolved = true;
-              continue;
-            }
-            slot.emit_count = 2;
-            for (int32_t d = 0; d < dim; ++d) {
-              slot.children[0].lo[d] = slot.children[1].lo[d] = slot.kbox.lower[d];
-              slot.children[0].hi[d] = slot.children[1].hi[d] = slot.kbox.upper[d];
-            }
-            slot.children[0].hi[widest_axis] = mid;
-            slot.children[1].lo[widest_axis] = mid;
           }
-          return PHX_MC_OK;
-        });
+        }
+        double old_max_w = 0.0, new_max_w = 0.0, widest_span = -1.0;
+        int32_t widest_axis = 0;
+        for (int32_t d = 0; d < dim; ++d) {
+          old_max_w = std::max(old_max_w, box.hi[d] - box.lo[d]);
+          const double span = slot.kbox.upper[d] - slot.kbox.lower[d];
+          new_max_w = std::max(new_max_w, span);
+          if (span > widest_span) {
+            widest_span = span;
+            widest_axis = d;
+          }
+        }
+        if (new_max_w <= opts.min_width || depth == opts.max_depth) {
+          slot.unresolved = true;
+          continue;
+        }
+        if (ks == KrawczykStatus::kContracted && new_max_w <= 0.5 * old_max_w) {
+          slot.emit_count = 1;
+          for (int32_t d = 0; d < dim; ++d) {
+            slot.children[0].lo[d] = slot.kbox.lower[d];
+            slot.children[0].hi[d] = slot.kbox.upper[d];
+          }
+          continue;
+        }
+        const double lo_a = slot.kbox.lower[widest_axis], hi_a = slot.kbox.upper[widest_axis];
+        const double mid = interval_midpoint({lo_a, hi_a});
+        if (!(mid > lo_a && mid < hi_a)) {
+          slot.unresolved = true;
+          continue;
+        }
+        slot.emit_count = 2;
+        for (int32_t d = 0; d < dim; ++d) {
+          slot.children[0].lo[d] = slot.children[1].lo[d] = slot.kbox.lower[d];
+          slot.children[0].hi[d] = slot.children[1].hi[d] = slot.kbox.upper[d];
+        }
+        slot.children[0].hi[widest_axis] = mid;
+        slot.children[1].lo[widest_axis] = mid;
+      }
+      return PHX_MC_OK;
+    };
+
+    int32_t status = PHX_MC_OK;
+    if (active.size() < 16 || workers == 1u) {
+      status = eval_range(0, active.size());
+    } else {
+      const std::size_t chunk_size = std::max<std::size_t>(1, active.size() / (workers * 4u + 1u));
+      status = parallel_for(
+          active.size(), ParallelRequest{chunk_size, workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            return eval_range(begin, end);
+          });
+    }
     if (status != PHX_MC_OK) return status;
 
     std::vector<ActiveBox> next_active;
@@ -333,9 +319,16 @@ int32_t isolate_roots_nd(int32_t dim, const double* domain_lo, const double* dom
     return box_less(dim, a.lower, a.upper, b.lower, b.upper);
   };
   std::sort(raw_roots.begin(), raw_roots.end(), kb_less);
+  // Sweep-line active-set dedup along sorted lower[0]: prune inactive roots whose upper[0] < cand.lower[0].
+  std::vector<std::size_t> active_kept;
   for (const KrawczykBox& cand : raw_roots) {
+    active_kept.erase(
+        std::remove_if(active_kept.begin(), active_kept.end(),
+                       [&](std::size_t ki) { return roots[ki].upper[0] < cand.lower[0]; }),
+        active_kept.end());
     bool merged = false;
-    for (KrawczykBox& kept : roots) {
+    for (std::size_t ki : active_kept) {
+      KrawczykBox& kept = roots[ki];
       if (!boxes_overlap(dim, kept.lower, kept.upper, cand.lower, cand.upper)) continue;
       double hlo[kMaxKrawczykDim], hhi[kMaxKrawczykDim];
       for (int32_t d = 0; d < dim; ++d) {
@@ -348,8 +341,6 @@ int32_t isolate_roots_nd(int32_t dim, const double* domain_lo, const double* dom
       }
       KrawczykBox hbox;
       const KrawczykStatus hs = step_fn(hlo, hhi, seq_ws, hbox);
-      // ||I - Y J(H)||_inf < 1 on convex H >= kept U cand proves F is injective on H,
-      // so the unique roots in kept and cand must coincide.
       if (hs != KrawczykStatus::kEmpty && hbox.contraction < 1.0) {
         for (int32_t d = 0; d < dim; ++d) {
           kept.lower[d] = std::max(kept.lower[d], cand.lower[d]);
@@ -361,102 +352,16 @@ int32_t isolate_roots_nd(int32_t dim, const double* domain_lo, const double* dom
         break;
       }
     }
-    if (!merged) roots.push_back(cand);
+    if (!merged) {
+      active_kept.push_back(roots.size());
+      roots.push_back(cand);
+    }
   }
   std::sort(roots.begin(), roots.end(), kb_less);
   std::sort(final_unresolved.begin(), final_unresolved.end(), kb_less);
   const bool all_resolved = final_unresolved.empty();
   if (unresolved != nullptr) *unresolved = std::move(final_unresolved);
   return all_resolved ? PHX_MC_OK : PHX_MC_UNRESOLVED;
-}
-
-bool compute_ssi_tangent(const CadGeometry& geom, int32_t s1, int32_t s2, const double q[4],
-                         int32_t tangent_sign, EvaluationWorkspace& ws, double point_out[3],
-                         double t3_out[3], double dq_out[4]) {
-  double j1[9], j2[9];
-  if (!geom.jets(s1, q, 1, j1, ws) || !geom.jets(s2, q + 2, 1, j2, ws)) return false;
-  for (int c = 0; c < 3; ++c) point_out[c] = 0.5 * (j1[c] + j2[c]);
-  double m1[3], m2[3], n1[3], n2[3], tc[3];
-  cross3(j1 + 3, j1 + 6, m1);
-  cross3(j2 + 3, j2 + 6, m2);
-  if (!normalize3(m1, n1) || !normalize3(m2, n2)) return false;
-  cross3(n1, n2, tc);
-  const double tc_len = std::sqrt(dot3(tc, tc));
-  if (!(tc_len > 1e-14) || !std::isfinite(tc_len)) return false;
-  const double sgn = tangent_sign >= 0 ? 1.0 : -1.0;
-  for (int c = 0; c < 3; ++c) t3_out[c] = sgn * tc[c] / tc_len;
-
-  const auto project_uv = [&](const double* jet, double uv[2]) -> bool {
-    const double *su = jet + 3, *sv = jet + 6;
-    const double a[4] = {dot3(su, su), dot3(su, sv), dot3(su, sv), dot3(sv, sv)};
-    const double b[2] = {dot3(t3_out, su), dot3(t3_out, sv)};
-    return solve_dense_linear(2, a, b, uv);
-  };
-  double uv1[2], uv2[2];
-  if (!project_uv(j1, uv1) || !project_uv(j2, uv2)) return false;
-  dq_out[0] = uv1[0], dq_out[1] = uv1[1], dq_out[2] = uv2[0], dq_out[3] = uv2[1];
-  return true;
-}
-
-bool newton_polish_ssi_slice(const CadGeometry& geom, int32_t s1, int32_t s2, int32_t fixed_axis,
-                             double fixed_val, double q[4], EvaluationWorkspace& ws) {
-  int32_t free_axes[3];
-  for (int32_t k = 0, f = 0; k < 4; ++k) {
-    if (k != fixed_axis) free_axes[f++] = k;
-  }
-  q[fixed_axis] = fixed_val;
-  for (int iter = 0; iter < 12; ++iter) {
-    double j1[9], j2[9];
-    if (!geom.jets(s1, q, 1, j1, ws) || !geom.jets(s2, q + 2, 1, j2, ws)) return false;
-    double res[3], jac[9], dx[3];
-    for (int c = 0; c < 3; ++c) {
-      res[c] = j1[c] - j2[c];
-      for (int f = 0; f < 3; ++f) {
-        const int32_t k = free_axes[f];
-        jac[3 * c + f] = (k < 2) ? j1[3 * (1 + k) + c] : -j2[3 * (1 + k - 2) + c];
-      }
-    }
-    const double scale = std::max({1.0, std::sqrt(dot3(j1, j1)), std::sqrt(dot3(j2, j2))});
-    const double r_norm = std::sqrt(dot3(res, res));
-    if (!solve_dense_linear(3, jac, res, dx)) return r_norm <= 1e-11 * scale;
-    bool settled = true;
-    for (int f = 0; f < 3; ++f) {
-      const int32_t k = free_axes[f];
-      q[k] -= dx[f];
-      if (!std::isfinite(q[k])) return false;
-      if (std::fabs(dx[f]) >
-          32.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::fabs(q[k]))) {
-        settled = false;
-      }
-    }
-    if (settled && r_norm <= 1e-10 * scale) break;
-  }
-  double j1[3], j2[3];
-  if (!geom.jets(s1, q, 0, j1, ws) || !geom.jets(s2, q + 2, 0, j2, ws)) return false;
-  return dist3(j1, j2) <= 1e-10 * std::max({1.0, std::sqrt(dot3(j1, j1)), std::sqrt(dot3(j2, j2))});
-}
-
-bool solve_surface_point_uv(const CadGeometry& geom, int32_t surf, const double target[3],
-                            const double uv_init[2], double uv_out[2], EvaluationWorkspace& ws) {
-  uv_out[0] = uv_init[0], uv_out[1] = uv_init[1];
-  for (int iter = 0; iter < 16; ++iter) {
-    double jet[9];
-    if (!geom.jets(surf, uv_out, 1, jet, ws)) return false;
-    const double diff[3] = {target[0] - jet[0], target[1] - jet[1], target[2] - jet[2]};
-    const double *su = jet + 3, *sv = jet + 6;
-    const double a[4] = {dot3(su, su), dot3(su, sv), dot3(su, sv), dot3(sv, sv)};
-    const double b[2] = {dot3(diff, su), dot3(diff, sv)};
-    double duv[2];
-    if (!solve_dense_linear(2, a, b, duv)) return false;
-    uv_out[0] += duv[0], uv_out[1] += duv[1];
-    if (std::fabs(duv[0]) <= 1e-13 * std::max(1.0, std::fabs(uv_out[0])) &&
-        std::fabs(duv[1]) <= 1e-13 * std::max(1.0, std::fabs(uv_out[1]))) {
-      break;
-    }
-  }
-  double p[3];
-  if (!geom.jets(surf, uv_out, 0, p, ws)) return false;
-  return dist3(p, target) <= 1e-10 * std::max(1.0, std::sqrt(dot3(target, target)));
 }
 
 bool certify_ssi_chart_tube(const CadGeometry& geom, int32_t s1, int32_t s2, int32_t axis,
@@ -673,59 +578,103 @@ int32_t subdivide_ssi_boxes(const CadGeometry& geom, int32_t s1, const double b1
     bool pruned = false, loop_free = false, leaf_candidate = false;
   };
 
+  // Single order-1 interval jet evaluation returns both 3D AABB and normal cone.
+  auto surface_aabb_and_cone = [&](int32_t surf_node, const double uv_lo[2], const double uv_hi[2],
+                                   IntervalEvaluationWorkspace& ws, bool& has_aabb,
+                                   double aabb_lo[3], double aabb_hi[3], NormalCone& cone) {
+    has_aabb = false;
+    cone = NormalCone{};
+    double lo[9], hi[9];
+    if (eval_interval_jets_tight(geom, surf_node, uv_lo, uv_hi, 1, lo, hi, ws)) {
+      bool fin = true;
+      for (int c = 0; c < 3; ++c) {
+        if (!finite(Interval{lo[c], hi[c]})) fin = false;
+        aabb_lo[c] = lo[c];
+        aabb_hi[c] = hi[c];
+      }
+      has_aabb = fin;
+      const IntervalVector su = {Interval{lo[3], hi[3]}, Interval{lo[4], hi[4]},
+                                 Interval{lo[5], hi[5]}};
+      const IntervalVector sv = {Interval{lo[6], hi[6]}, Interval{lo[7], hi[7]},
+                                 Interval{lo[8], hi[8]}};
+      const IntervalVector n = cross(su, sv);
+      if (finite(n[0]) && finite(n[1]) && finite(n[2]) && norm_lower(n) > 0.0) {
+        const double mid[3] = {interval_midpoint(n[0]), interval_midpoint(n[1]),
+                               interval_midpoint(n[2])};
+        if (normalize3(mid, cone.axis)) {
+          const IntervalVector axis_iv = {point(cone.axis[0]), point(cone.axis[1]),
+                                          point(cone.axis[2])};
+          cone.half_angle_upper = remesh::angle_upper(axis_iv, n);
+          cone.degenerate = !(cone.half_angle_upper < remesh::kPiUpper);
+        }
+      }
+    } else {
+      has_aabb = surface_box_aabb(geom, surf_node, uv_lo, uv_hi, ws, aabb_lo, aabb_hi);
+    }
+  };
+
   for (int32_t depth = 0; depth <= opts.max_depth && !active.empty(); ++depth) {
     std::vector<SsiSlot> slots(active.size());
-    const std::size_t chunk_size = std::max<std::size_t>(1, active.size() / (workers * 4u + 1u));
-    const int32_t status = parallel_for(
-        active.size(), ParallelRequest{chunk_size, workers},
-        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-          const GradualNearestScope mode;
-          if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-          IntervalEvaluationWorkspace ws;
-          bind_interval_workspace(ws, coeff_lo, coeff_hi, coeff_count);
-          for (std::size_t idx = begin; idx < end; ++idx) {
-            const SsiBoxPair& pair = active[idx];
-            SsiSlot& slot = slots[idx];
-            double a1_lo[3], a1_hi[3], a2_lo[3], a2_hi[3];
-            if (surface_box_aabb(geom, s1, pair.lo, pair.hi, ws, a1_lo, a1_hi) &&
-                surface_box_aabb(geom, s2, pair.lo + 2, pair.hi + 2, ws, a2_lo, a2_hi) &&
-                aabb_disjoint(a1_lo, a1_hi, a2_lo, a2_hi)) {
-              slot.pruned = true;
-              continue;
-            }
-            const NormalCone c1 = surface_normal_cone(geom, s1, pair.lo, pair.hi, ws);
-            const NormalCone c2 = surface_normal_cone(geom, s2, pair.lo + 2, pair.hi + 2, ws);
-            if (normal_cones_exclude_closed_loop(c1, c2)) {
-              slot.loop_free = true;
-              continue;
-            }
-            const double w0 = pair.hi[0] - pair.lo[0], w1 = pair.hi[1] - pair.lo[1];
-            const double w2 = pair.hi[2] - pair.lo[2], w3 = pair.hi[3] - pair.lo[3];
-            const double s1_max = std::max(w0, w1), s2_max = std::max(w2, w3);
-            if (std::max(s1_max, s2_max) <= opts.min_width || depth == opts.max_depth) {
-              slot.leaf_candidate = true;
-              continue;
-            }
-            bool split_s1 = (c1.degenerate != c2.degenerate)
-                                ? c1.degenerate
-                                : (c1.half_angle_upper != c2.half_angle_upper
-                                       ? c1.half_angle_upper > c2.half_angle_upper
-                                       : s1_max >= s2_max);
-            if (split_s1 && !(s1_max > opts.min_width)) split_s1 = false;
-            if (!split_s1 && !(s2_max > opts.min_width)) split_s1 = true;
-            const int32_t axis = split_s1 ? (w0 >= w1 ? 0 : 1) : (w2 >= w3 ? 2 : 3);
-            const double mid = interval_midpoint({pair.lo[axis], pair.hi[axis]});
-            if (!(mid > pair.lo[axis] && mid < pair.hi[axis])) {
-              slot.leaf_candidate = true;
-              continue;
-            }
-            slot.child_count = 2;
-            slot.children[0] = slot.children[1] = pair;
-            slot.children[0].hi[axis] = slot.children[1].lo[axis] = mid;
-            slot.children[0].depth = slot.children[1].depth = depth + 1;
-          }
-          return PHX_MC_OK;
-        });
+    auto eval_range = [&](std::size_t begin, std::size_t end) -> int32_t {
+      const GradualNearestScope mode;
+      if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+      IntervalEvaluationWorkspace ws;
+      bind_interval_workspace(ws, coeff_lo, coeff_hi, coeff_count);
+      for (std::size_t idx = begin; idx < end; ++idx) {
+        const SsiBoxPair& pair = active[idx];
+        SsiSlot& slot = slots[idx];
+        bool ok1 = false, ok2 = false;
+        double a1_lo[3]{}, a1_hi[3]{}, a2_lo[3]{}, a2_hi[3]{};
+        NormalCone c1, c2;
+        surface_aabb_and_cone(s1, pair.lo, pair.hi, ws, ok1, a1_lo, a1_hi, c1);
+        surface_aabb_and_cone(s2, pair.lo + 2, pair.hi + 2, ws, ok2, a2_lo, a2_hi, c2);
+        if (ok1 && ok2 && aabb_disjoint(a1_lo, a1_hi, a2_lo, a2_hi)) {
+          slot.pruned = true;
+          continue;
+        }
+        if (normal_cones_exclude_closed_loop(c1, c2)) {
+          slot.loop_free = true;
+          continue;
+        }
+        const double w0 = pair.hi[0] - pair.lo[0], w1 = pair.hi[1] - pair.lo[1];
+        const double w2 = pair.hi[2] - pair.lo[2], w3 = pair.hi[3] - pair.lo[3];
+        const double s1_max = std::max(w0, w1), s2_max = std::max(w2, w3);
+        if (std::max(s1_max, s2_max) <= opts.min_width || depth == opts.max_depth) {
+          slot.leaf_candidate = true;
+          continue;
+        }
+        bool split_s1 = (c1.degenerate != c2.degenerate)
+                            ? c1.degenerate
+                            : (c1.half_angle_upper != c2.half_angle_upper
+                                   ? c1.half_angle_upper > c2.half_angle_upper
+                                   : s1_max >= s2_max);
+        if (split_s1 && !(s1_max > opts.min_width)) split_s1 = false;
+        if (!split_s1 && !(s2_max > opts.min_width)) split_s1 = true;
+        const int32_t axis = split_s1 ? (w0 >= w1 ? 0 : 1) : (w2 >= w3 ? 2 : 3);
+        const double mid = interval_midpoint({pair.lo[axis], pair.hi[axis]});
+        if (!(mid > pair.lo[axis] && mid < pair.hi[axis])) {
+          slot.leaf_candidate = true;
+          continue;
+        }
+        slot.child_count = 2;
+        slot.children[0] = slot.children[1] = pair;
+        slot.children[0].hi[axis] = slot.children[1].lo[axis] = mid;
+        slot.children[0].depth = slot.children[1].depth = depth + 1;
+      }
+      return PHX_MC_OK;
+    };
+
+    int32_t status = PHX_MC_OK;
+    if (active.size() < 16 || workers == 1u) {
+      status = eval_range(0, active.size());
+    } else {
+      const std::size_t chunk_size = std::max<std::size_t>(1, active.size() / (workers * 4u + 1u));
+      status = parallel_for(
+          active.size(), ParallelRequest{chunk_size, workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            return eval_range(begin, end);
+          });
+    }
     if (status != PHX_MC_OK) return status;
 
     std::vector<SsiBoxPair> next_active;

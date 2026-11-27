@@ -8,7 +8,8 @@ from __future__ import annotations
 import os
 import shutil
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
@@ -149,23 +150,38 @@ class ProviderWorker:
                 raise _failure(self.provider, "startup", error) from error
             return self._worker
 
+    @contextmanager
+    def session_lock(self) -> Iterator[None]:
+        """Serialize compound operations against the active worker session."""
+        with self._lock:
+            yield
+
+    def active_identity(self) -> NativeWorkerIdentity | None:
+        """Return the identity of a live session without launching a new worker."""
+        with self._lock:
+            worker = self._worker
+            if worker is None or worker.closed or worker.exhausted:
+                return None
+            return worker.identity
+
     @property
     def identity(self) -> NativeWorkerIdentity:
         return self.session().identity
 
-    def call(
+    def call_with_identity(
         self,
         operation: str,
         parameters: Mapping[str, Any],
         arrays: Mapping[str, np.ndarray],
         /,
-    ) -> NativeWorkerCall:
+    ) -> tuple[NativeWorkerCall, NativeWorkerIdentity]:
+        """Invoke one operation and return its result with the owning session identity."""
         # Holding the provider lock across the call keeps a concurrent caller from
         # replacing or closing this session between its selection and its use.
         with self._lock:
             worker = self.session()
             try:
-                return worker.call(
+                call = worker.call(
                     operation,
                     parameters,
                     arrays,
@@ -175,6 +191,16 @@ class ProviderWorker:
                 )
             except NativeWorkerError as error:
                 raise _failure(self.provider, operation, error) from error
+            return call, worker.identity
+
+    def call(
+        self,
+        operation: str,
+        parameters: Mapping[str, Any],
+        arrays: Mapping[str, np.ndarray],
+        /,
+    ) -> NativeWorkerCall:
+        return self.call_with_identity(operation, parameters, arrays)[0]
 
     def close(self) -> None:
         with self._lock:

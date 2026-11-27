@@ -6,55 +6,51 @@
 
 Compares three pipelines on the exact same >= 200-part dirty STEP corpus:
 1. Phydrax strict default (`healing_policy=None`) — verifies fail-closed discipline;
-2. Phydrax opt-in `StepHealingPolicy.industrial_solid(...)` — measures watertight
-   solid ingestion rate, wall-clock time, and 100% certified displacement bounds;
-3. Gmsh OCCT reference (`gmsh.model.occ.importShapes` + `healShapes`) executed in
-   an isolated subprocess (`/tmp/takeover/gmsh-venv/bin/python`) — NEVER imported
-   in `phydrax/`.
+2. Phydrax opt-in `BRepHealingPolicy.industrial_solid(...)` — measures watertight
+   solid ingestion rate, phase-separated wall-clock time, and 100% certified
+   displacement bounds;
+3. Optional Gmsh OCCT reference (`gmsh.model.occ.importShapes` + `healShapes`)
+   executed in an isolated subprocess configured via `--gmsh-python` or
+   `PHYDRAX_GMSH_PYTHON` — NEVER imported in `phydrax/`.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+import jax.numpy as jnp
 import numpy as np
 
-from phydrax._physical import SpatialCoordinateContract
-from phydrax.geometry.brep._measure import brep_shell_volume_sign, BRepMeasureRefusal
-from phydrax.geometry.surface._repair import repair_surface_mesh
-from phydrax.interchange._cad import CadImportPolicy, CadInterchangeError
-from phydrax.interchange._step import read_step
-from phydrax.interchange._step_repair import (
-    _shell_signed_volume_quadrature,
+from phydrax import SpatialCoordinateContract
+from phydrax.geometry.brep import (
+    brep_mass_properties,
+    BRepMeasureRefusal,
+    BRepModel,
+    surface_differential,
+)
+from phydrax.geometry.surface import repair_surface_mesh
+from phydrax.interchange import (
     BRepHealingFailure,
+    BRepHealingPolicy,
+    CadImportPolicy,
+    CadInterchangeError,
     handoff_unhealed_brep_to_surface_mesh,
-    StepHealingPolicy,
+    read_step,
 )
 
 
-_GMSH_PYTHON = Path("/tmp/takeover/gmsh-venv/bin/python")
-# Deduplicated real industrial STEP files (t20_data.step is byte-identical to component8.step).
-_REAL_STEP_FILES: tuple[tuple[str, Path], ...] = (
-    ("real_nist_ftc11", Path("/tmp/ledger/cad/nist_ftc_11_asme1_rb.stp")),
-    (
-        "real_boundary_colors",
-        Path(
-            "/tmp/takeover/gmsh-venv/share/doc/gmsh/examples/api/step_boundary_colors.stp"
-        ),
-    ),
-    (
-        "real_component8",
-        Path("/tmp/takeover/gmsh-venv/share/doc/gmsh/examples/boolean/component8.step"),
-    ),
-)
+_GMSH_PYTHON_ENV = "PHYDRAX_GMSH_PYTHON"
+_REAL_CORPUS_DIR_ENV = "PHYDRAX_STEP_CORPUS_DIR"
 
 # Categories where both Phydrax and Gmsh OCCT provide the exact same healing operator
 # (sewing, micro-edge/sliver repair, periodic seam normalization, shell orientation).
@@ -79,13 +75,18 @@ files = manifest["files"]
 
 gmsh.initialize()
 gmsh.option.setNumber("General.Terminal", 0)
-# Match Phydrax SI-metre contract so both engines heal at identical physical tolerance.
+# Match Phydrax SI-meter contract so both engines heal at identical physical tolerance.
 gmsh.option.setString("Geometry.OCCTargetUnit", "M")
-# Symmetric warmup so OCCT cold initialization is excluded from timed measurements.
-if files:
+# Symmetric warmup across every category so OCCT cold initialization is excluded.
+warmed = set()
+for item in files:
+    cat = item["category"]
+    if cat in warmed:
+        continue
+    warmed.add(cat)
     try:
-        gmsh.model.add("_warmup")
-        gmsh.model.occ.importShapes(files[0]["path"])
+        gmsh.model.add(f"_warmup_{cat}")
+        gmsh.model.occ.importShapes(item["path"])
         gmsh.model.occ.synchronize()
     except Exception:
         pass
@@ -145,6 +146,13 @@ gmsh.finalize()
 """
 
 
+def _resolve_optional_path(cli_value: Path | None, env_name: str, /) -> Path | None:
+    if cli_value is not None:
+        return cli_value
+    raw = os.environ.get(env_name, "").strip()
+    return Path(raw) if raw else None
+
+
 @dataclass(frozen=True, slots=True)
 class CorpusCase:
     name: str
@@ -153,12 +161,51 @@ class CorpusCase:
     expect_healable: bool
 
 
+@dataclass(frozen=True, slots=True)
+class PhaseTimingStats:
+    total_median_ms: float
+    total_p95_ms: float
+    part_median_ms: float
+    part_p95_ms: float
+
+    def to_json_dict(self) -> dict[str, float]:
+        return {
+            "total_median_ms": self.total_median_ms,
+            "total_p95_ms": self.total_p95_ms,
+            "part_median_ms": self.part_median_ms,
+            "part_p95_ms": self.part_p95_ms,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ColdWarmupSummary:
+    warmed_categories: tuple[str, ...]
+    strict_decode_ms: float
+    strict_verify_ms: float
+    heal_ms: float
+    heal_verify_ms: float
+
+    def to_json_dict(self) -> dict[str, object]:
+        return {
+            "warmed_categories": list(self.warmed_categories),
+            "strict_decode_ms": self.strict_decode_ms,
+            "strict_verify_ms": self.strict_verify_ms,
+            "heal_ms": self.heal_ms,
+            "heal_verify_ms": self.heal_verify_ms,
+        }
+
+
 @dataclass(slots=True)
 class CategoryStats:
     count: int = 0
     strict_ok: int = 0
+    strict_errors: int = 0
+    strict_decode_ms: float = 0.0
+    strict_verify_ms: float = 0.0
     phydrax_ok: int = 0
-    phydrax_ms: float = 0.0
+    phydrax_errors: int = 0
+    phydrax_heal_ms: float = 0.0
+    phydrax_verify_ms: float = 0.0
     gmsh_ok: int = 0
     gmsh_ms: float = 0.0
 
@@ -167,46 +214,62 @@ class CategoryStats:
 class BenchmarkSummary:
     total_healable_parts: int
     tolerance: float
+    iterations: int
+    cold_warmup: ColdWarmupSummary
     strict_ok: int
-    strict_ms: float
+    strict_decode: PhaseTimingStats
+    strict_verify: PhaseTimingStats
+    strict_errors: dict[str, str]
     phydrax_ok: int
     phydrax_certified_ok: int
-    phydrax_total_ms: float
-    phydrax_median_ms: float
-    phydrax_p95_ms: float
+    phydrax_heal: PhaseTimingStats
+    phydrax_verify: PhaseTimingStats
+    phydrax_errors: dict[str, str]
     healing_totals: dict[str, int | float]
+    real_corpus_status: str
+    gmsh_status: str
     gmsh_ok: int | None
     gmsh_crashes: int | None
     gmsh_total_ms: float | None
     shattered_total: int
     shattered_refused: int
     shattered_handoff_watertight: int
-    by_category: dict[str, CategoryStats]
+    by_category: dict[str, CategoryStats] = field(default_factory=dict)
 
     def to_json_dict(self) -> dict[str, object]:
         return {
             "total_healable_parts": self.total_healable_parts,
             "tolerance": self.tolerance,
+            "iterations": self.iterations,
+            "external_fixtures": {
+                "real_corpus_status": self.real_corpus_status,
+                "gmsh_status": self.gmsh_status,
+            },
+            "cold_warmup": self.cold_warmup.to_json_dict(),
             "phydrax_strict": {
                 "watertight_solids": self.strict_ok,
-                "watertight_rate": self.strict_ok / self.total_healable_parts,
-                "total_ms": self.strict_ms,
+                "watertight_rate": self.strict_ok / max(1, self.total_healable_parts),
+                "decode": self.strict_decode.to_json_dict(),
+                "verify": self.strict_verify.to_json_dict(),
+                "error_count": len(self.strict_errors),
+                "errors": dict(self.strict_errors),
             },
             "phydrax_healed": {
                 "watertight_solids": self.phydrax_ok,
-                "watertight_rate": self.phydrax_ok / self.total_healable_parts,
+                "watertight_rate": self.phydrax_ok / max(1, self.total_healable_parts),
                 "certified_bound_rate": self.phydrax_certified_ok
                 / max(1, self.phydrax_ok),
-                "total_ms": self.phydrax_total_ms,
-                "median_ms": self.phydrax_median_ms,
-                "p95_ms": self.phydrax_p95_ms,
+                "decode_and_heal": self.phydrax_heal.to_json_dict(),
+                "verify": self.phydrax_verify.to_json_dict(),
+                "error_count": len(self.phydrax_errors),
+                "errors": dict(self.phydrax_errors),
                 "healing_totals": self.healing_totals,
             },
             "gmsh_occt": None
             if self.gmsh_ok is None or self.gmsh_total_ms is None
             else {
                 "watertight_solids": self.gmsh_ok,
-                "watertight_rate": self.gmsh_ok / self.total_healable_parts,
+                "watertight_rate": self.gmsh_ok / max(1, self.total_healable_parts),
                 "crashes": self.gmsh_crashes or 0,
                 "certified_displacement_bound": False,
                 "total_ms": self.gmsh_total_ms,
@@ -220,8 +283,13 @@ class BenchmarkSummary:
                 cat: {
                     "count": st.count,
                     "strict_ok": st.strict_ok,
+                    "strict_errors": st.strict_errors,
+                    "strict_decode_ms": st.strict_decode_ms,
+                    "strict_verify_ms": st.strict_verify_ms,
                     "phydrax_ok": st.phydrax_ok,
-                    "phydrax_ms": st.phydrax_ms,
+                    "phydrax_errors": st.phydrax_errors,
+                    "phydrax_heal_ms": st.phydrax_heal_ms,
+                    "phydrax_verify_ms": st.phydrax_verify_ms,
                     "gmsh_ok": st.gmsh_ok,
                     "gmsh_ms": st.gmsh_ms,
                 }
@@ -535,9 +603,12 @@ END-ISO-10303-21;
 
 
 def build_dirty_step_corpus(
-    root: Path, *, per_category: int = 30
-) -> tuple[list[CorpusCase], list[CorpusCase]]:
-    """Generate >= 200 deterministic dirty STEP files + real industrial STEP files."""
+    root: Path,
+    *,
+    per_category: int = 30,
+    real_corpus_dir: Path | None = None,
+) -> tuple[list[CorpusCase], list[CorpusCase], str]:
+    """Generate >= 200 deterministic dirty STEP files plus optional real STEP files."""
     root.mkdir(parents=True, exist_ok=True)
     healable: list[CorpusCase] = []
     shattered: list[CorpusCase] = []
@@ -693,10 +764,33 @@ def build_dirty_step_corpus(
             expect_healable=True,
         )
 
-    # 8. Real industrial STEP files on disk.
-    for name, src_path in _REAL_STEP_FILES:
-        if src_path.exists():
-            healable.append(CorpusCase(name, "real_industrial_step", src_path, True))
+    # 8. Optional external industrial STEP corpus directory.
+    if real_corpus_dir is None:
+        real_corpus_status = f"skipped (not configured; pass --real-corpus-dir or set {_REAL_CORPUS_DIR_ENV})"
+    elif not real_corpus_dir.is_dir():
+        real_corpus_status = f"skipped (directory not found: {real_corpus_dir})"
+    else:
+        seen_digests: set[str] = set()
+        loaded = 0
+        for src_path in sorted(real_corpus_dir.iterdir()):
+            if not src_path.is_file() or src_path.suffix.lower() not in {".step", ".stp"}:
+                continue
+            digest = hashlib.sha256(src_path.read_bytes()).hexdigest()
+            if digest in seen_digests:
+                continue
+            seen_digests.add(digest)
+            healable.append(
+                CorpusCase(
+                    f"real_{src_path.stem}", "real_industrial_step", src_path, True
+                )
+            )
+            loaded += 1
+        if loaded == 0:
+            real_corpus_status = (
+                f"skipped (no .step/.stp files found in {real_corpus_dir})"
+            )
+        else:
+            real_corpus_status = f"loaded {loaded} unique files from {real_corpus_dir}"
 
     # 9. Irreparably shattered rejection + mesh-fallback verification subset.
     for idx in range(10):
@@ -709,14 +803,22 @@ def build_dirty_step_corpus(
             expect_healable=False,
         )
 
-    return healable, shattered
+    return healable, shattered, real_corpus_status
 
 
 def _run_gmsh_occt(
-    cases: Sequence[CorpusCase], tolerance: float
-) -> list[dict[str, object]] | None:
-    if not _GMSH_PYTHON.exists():
-        return None
+    cases: Sequence[CorpusCase],
+    tolerance: float,
+    *,
+    gmsh_python: Path | None,
+) -> tuple[list[dict[str, object]] | None, str]:
+    if gmsh_python is None:
+        return (
+            None,
+            f"skipped (not configured; pass --gmsh-python or set {_GMSH_PYTHON_ENV})",
+        )
+    if not gmsh_python.is_file():
+        return None, f"skipped (executable not found: {gmsh_python})"
     collected: list[dict[str, object]] = []
     idx = 0
     total = len(cases)
@@ -730,7 +832,7 @@ def _run_gmsh_occt(
             ],
         }
         proc = subprocess.run(
-            [str(_GMSH_PYTHON), "-c", _GMSH_SUBPROCESS_SCRIPT],
+            [str(gmsh_python), "-c", _GMSH_SUBPROCESS_SCRIPT],
             input=json.dumps(manifest),
             text=True,
             capture_output=True,
@@ -762,60 +864,216 @@ def _run_gmsh_occt(
             idx += 1
         elif parsed_here == 0 and idx < total:
             break
-    return collected
+    return collected, f"executed via {gmsh_python}"
 
 
-def _verify_oriented_watertight_solid(model: object, /) -> bool:
-    """Verify solids have positive outer-shell volumes and negative cavity volumes."""
-    from phydrax.geometry.brep._model import BRepModel
-
-    if not isinstance(model, BRepModel):
-        return False
+def _shell_is_closed_manifold(model: BRepModel, shell_idx: int, /) -> bool:
+    """Verify every non-seam edge in a shell has balanced opposite-sense incidence."""
     geom = model.geometry
-    if geom.topology.num_solids < 1:
+    faces = geom.shell_faces[shell_idx]
+    orientations = geom.shell_orientations[shell_idx]
+    if not faces:
         return False
-    for shells in geom.solid_shells:
+    face_orient = np.asarray(model.orientation, dtype=np.float64)
+    counts: dict[int, int] = {}
+    balance: dict[int, int] = {}
+    for face, shell_orient in zip(faces, orientations, strict=True):
+        effective = 1 if float(face_orient[face]) * float(shell_orient) > 0.0 else -1
+        for loop in geom.face_loops[face]:
+            for coedge in loop:
+                edge = geom.coedge_edges[coedge]
+                if geom.edge_curves[edge] < 0:
+                    continue
+                sense = 1 if geom.coedge_senses[coedge] > 0 else -1
+                counts[edge] = counts.get(edge, 0) + 1
+                balance[edge] = balance.get(edge, 0) + effective * sense
+    return bool(counts) and all(
+        counts[edge] == 2 and balance[edge] == 0 for edge in counts
+    )
+
+
+def _shell_signed_volume_public(model: BRepModel, shell_idx: int, /) -> float:
+    """Compute signed shell volume via divergence theorem using public B-Rep APIs."""
+    geom = model.geometry
+    faces = geom.shell_faces[shell_idx]
+    orientations = geom.shell_orientations[shell_idx]
+    face_orient = np.asarray(model.orientation, dtype=np.float64)
+    nodes, weights = np.polynomial.legendre.leggauss(16)
+    total = 0.0
+    for face, shell_orient in zip(faces, orientations, strict=True):
+        bounds = np.asarray(model.parameter_bounds[face], dtype=np.float64)
+        u0, v0 = float(bounds[0, 0]), float(bounds[0, 1])
+        u1, v1 = float(bounds[1, 0]), float(bounds[1, 1])
+        if not (u1 > u0 and v1 > v0):
+            continue
+        u_pts = 0.5 * (u1 - u0) * nodes + 0.5 * (u1 + u0)
+        v_pts = 0.5 * (v1 - v0) * nodes + 0.5 * (v1 + v0)
+        uu, vv = np.meshgrid(u_pts, v_pts, indexing="ij")
+        ww = np.outer(0.5 * (u1 - u0) * weights, 0.5 * (v1 - v0) * weights).reshape(-1)
+        uv = np.stack((uu.reshape(-1), vv.reshape(-1)), axis=-1)
+        uv_jnp = jnp.asarray(uv, dtype=jnp.float64)
+        trim = model.trim_domains[face]
+        if trim is not None:
+            mask = np.asarray(trim.classify(uv).inside, dtype=np.bool_)
+            if not np.any(mask):
+                continue
+            uv_jnp = jnp.asarray(uv[mask], dtype=jnp.float64)
+            ww = ww[mask]
+        patch = model.patches[face]
+        pts = np.asarray(patch.evaluate(uv_jnp), dtype=np.float64)
+        diff = np.asarray(surface_differential(patch, uv_jnp), dtype=np.float64)
+        normal = np.cross(diff[:, :, 0], diff[:, :, 1])
+        flux = np.sum(pts * normal, axis=1) / 3.0
+        sign = 1.0 if float(face_orient[face]) * float(shell_orient) > 0.0 else -1.0
+        total += sign * float(np.sum(ww * flux))
+    return total
+
+
+def _verify_oriented_watertight_solid(model: object, /) -> tuple[bool, str | None]:
+    """Verify closed solids with positive outer shells and negative cavity shells."""
+    if not isinstance(model, BRepModel):
+        return False, f"expected BRepModel, got {type(model).__name__}"
+    if model.topology.num_solids < 1:
+        return False, "model has no closed solids"
+    try:
+        mass = brep_mass_properties(model, relative_tolerance=1.0e-2)
+    except (BRepMeasureRefusal, NotImplementedError, ValueError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    if not mass.status:
+        return False, "mass properties returned no solid occurrences"
+    needs_quadrature_fallback = False
+    for status, reason, (lower, _upper) in zip(
+        mass.status, mass.reasons, mass.volume_enclosures, strict=True
+    ):
+        if status == "certified":
+            if not math.isfinite(lower) or lower <= 0.0:
+                return False, f"non-positive solid volume lower bound: {lower!r}"
+        elif status == "unsupported":
+            needs_quadrature_fallback = True
+        else:
+            return False, f"mass measure status={status!r}: {reason}"
+    if not needs_quadrature_fallback:
+        return True, None
+    for shells in model.geometry.solid_shells:
         for pos, sh_idx in enumerate(shells):
+            if not _shell_is_closed_manifold(model, sh_idx):
+                return False, f"shell {sh_idx} is not a closed manifold"
+            vol = _shell_signed_volume_public(model, sh_idx)
             expected = 1 if pos == 0 else -1
-            sign: int | None = None
-            try:
-                sign = brep_shell_volume_sign(model, sh_idx)
-            except (BRepMeasureRefusal, NotImplementedError, ValueError):
-                vol = _shell_signed_volume_quadrature(
-                    model, sh_idx, geom.shell_orientations[sh_idx]
-                )
-                if abs(vol) > 1.0e-12:
-                    sign = 1 if vol > 0.0 else -1
+            if not math.isfinite(vol) or abs(vol) <= 1.0e-12:
+                return False, f"shell {sh_idx} volume magnitude is degenerate: {vol!r}"
+            sign = 1 if vol > 0.0 else -1
             if sign != expected:
-                return False
-    return True
+                return (
+                    False,
+                    f"shell {sh_idx} orientation sign {sign} != expected {expected}",
+                )
+    return True, None
+
+
+def _summarize_phase(
+    iteration_totals: Sequence[float], part_samples: Sequence[float]
+) -> PhaseTimingStats:
+    totals = np.asarray(iteration_totals, dtype=np.float64)
+    parts = np.asarray(part_samples, dtype=np.float64)
+    return PhaseTimingStats(
+        total_median_ms=float(np.median(totals)) if totals.size else 0.0,
+        total_p95_ms=float(np.percentile(totals, 95)) if totals.size else 0.0,
+        part_median_ms=float(np.median(parts)) if parts.size else 0.0,
+        part_p95_ms=float(np.percentile(parts, 95)) if parts.size else 0.0,
+    )
 
 
 def run_benchmark(
-    *, per_category: int = 30, tolerance: float = 1.0e-3
+    *,
+    per_category: int = 30,
+    tolerance: float = 1.0e-3,
+    iterations: int = 3,
+    gmsh_python: Path | None = None,
+    real_corpus_dir: Path | None = None,
 ) -> BenchmarkSummary:
-    """Run Phydrax strict, Phydrax healed, and Gmsh OCCT on the dirty STEP corpus."""
+    """Run Phydrax strict, Phydrax healed, and optional Gmsh OCCT on the STEP corpus."""
+    if iterations < 1:
+        raise ValueError("iterations must be at least 1.")
     cc = SpatialCoordinateContract.si()
     strict_policy = CadImportPolicy(cc)
-    healing = StepHealingPolicy.industrial_solid(
+    healing = BRepHealingPolicy.industrial_solid(
         max_healing_tolerance=tolerance, min_edge_length=1.0e-4
     )
     heal_policy = CadImportPolicy(cc, healing_policy=healing)
 
     with tempfile.TemporaryDirectory(prefix="phydrax_step_heal_bench_") as tmpdir:
         root = Path(tmpdir)
-        healable, shattered = build_dirty_step_corpus(root, per_category=per_category)
+        healable, shattered, real_corpus_status = build_dirty_step_corpus(
+            root, per_category=per_category, real_corpus_dir=real_corpus_dir
+        )
         total_parts = len(healable)
 
-        # Warm up JAX/JIT once on a tiny box so benchmark timings exclude cold-start compile.
-        _ = read_step(healable[0].path, heal_policy, trusted_root=healable[0].path.parent)
+        # Warm up every distinct category (planar, curved, cavity, cap, real) across
+        # strict decode, healing, and verification before starting warm iterations.
+        warmed_categories: list[str] = []
+        seen_categories: set[str] = set()
+        cold_strict_decode_ms = 0.0
+        cold_strict_verify_ms = 0.0
+        cold_heal_ms = 0.0
+        cold_heal_verify_ms = 0.0
+        for case in healable:
+            if case.category in seen_categories:
+                continue
+            seen_categories.add(case.category)
+            warmed_categories.append(case.category)
+            t0 = time.perf_counter()
+            s_warm = None
+            try:
+                s_warm = read_step(
+                    case.path, strict_policy, trusted_root=case.path.parent
+                )
+            except (CadInterchangeError, ValueError):
+                pass
+            cold_strict_decode_ms += (time.perf_counter() - t0) * 1000.0
+            t1 = time.perf_counter()
+            if s_warm is not None:
+                _verify_oriented_watertight_solid(s_warm.model)
+            cold_strict_verify_ms += (time.perf_counter() - t1) * 1000.0
+
+            t2 = time.perf_counter()
+            h_warm = None
+            try:
+                h_warm = read_step(case.path, heal_policy, trusted_root=case.path.parent)
+            except (CadInterchangeError, ValueError):
+                pass
+            cold_heal_ms += (time.perf_counter() - t2) * 1000.0
+            t3 = time.perf_counter()
+            if h_warm is not None:
+                _verify_oriented_watertight_solid(h_warm.model)
+            cold_heal_verify_ms += (time.perf_counter() - t3) * 1000.0
+
+        cold_warmup = ColdWarmupSummary(
+            warmed_categories=tuple(warmed_categories),
+            strict_decode_ms=cold_strict_decode_ms,
+            strict_verify_ms=cold_strict_verify_ms,
+            heal_ms=cold_heal_ms,
+            heal_verify_ms=cold_heal_verify_ms,
+        )
 
         strict_ok = 0
-        strict_ms = 0.0
         heal_ok = 0
         heal_certified_ok = 0
-        heal_ms_list: list[float] = []
+        strict_errors: dict[str, str] = {}
+        heal_errors: dict[str, str] = {}
+        strict_decode_totals: list[float] = []
+        strict_verify_totals: list[float] = []
+        heal_totals: list[float] = []
+        heal_verify_totals: list[float] = []
+        strict_decode_samples: list[float] = []
+        strict_verify_samples: list[float] = []
+        heal_samples: list[float] = []
+        heal_verify_samples: list[float] = []
         cat_stats: dict[str, CategoryStats] = {}
+        cat_strict_decode_iters: dict[str, list[float]] = {}
+        cat_strict_verify_iters: dict[str, list[float]] = {}
+        cat_heal_iters: dict[str, list[float]] = {}
+        cat_heal_verify_iters: dict[str, list[float]] = {}
         totals: dict[str, int | float] = {
             "recovered_pcurves": 0,
             "stitched_edges": 0,
@@ -828,61 +1086,164 @@ def run_benchmark(
             "max_displacement_observed": 0.0,
         }
 
-        for case in healable:
-            entry = cat_stats.setdefault(case.category, CategoryStats())
-            entry.count += 1
+        for iteration in range(iterations):
+            iter_strict_decode = 0.0
+            iter_strict_verify = 0.0
+            iter_heal = 0.0
+            iter_heal_verify = 0.0
+            iter_cat_strict_decode: dict[str, float] = {}
+            iter_cat_strict_verify: dict[str, float] = {}
+            iter_cat_heal: dict[str, float] = {}
+            iter_cat_heal_verify: dict[str, float] = {}
 
-            t0 = time.perf_counter()
-            try:
-                s_res = read_step(case.path, strict_policy, trusted_root=case.path.parent)
-                if _verify_oriented_watertight_solid(s_res.model):
-                    strict_ok += 1
-                    entry.strict_ok += 1
-            except (CadInterchangeError, ValueError):
-                pass
-            strict_ms += (time.perf_counter() - t0) * 1000.0
+            for case in healable:
+                entry = cat_stats.setdefault(case.category, CategoryStats())
+                if iteration == 0:
+                    entry.count += 1
 
-            t1 = time.perf_counter()
-            try:
-                h_res = read_step(case.path, heal_policy, trusted_root=case.path.parent)
-                dt = (time.perf_counter() - t1) * 1000.0
-                heal_ms_list.append(dt)
-                entry.phydrax_ms += dt
-                ev = h_res.healing_evidence
-                if _verify_oriented_watertight_solid(h_res.model) and ev is not None:
-                    heal_ok += 1
-                    entry.phydrax_ok += 1
-                    if ev.max_displacement <= tolerance:
-                        heal_certified_ok += 1
-                    totals["recovered_pcurves"] = (
-                        int(totals["recovered_pcurves"]) + ev.recovered_pcurves
+                t0 = time.perf_counter()
+                s_res = None
+                s_err: str | None = None
+                try:
+                    s_res = read_step(
+                        case.path, strict_policy, trusted_root=case.path.parent
                     )
-                    totals["stitched_edges"] = (
-                        int(totals["stitched_edges"]) + ev.stitched_edges
+                except (CadInterchangeError, ValueError) as exc:
+                    s_err = f"{type(exc).__name__}: {exc}"
+                dt_strict_decode = (time.perf_counter() - t0) * 1000.0
+                iter_strict_decode += dt_strict_decode
+                strict_decode_samples.append(dt_strict_decode)
+                iter_cat_strict_decode[case.category] = (
+                    iter_cat_strict_decode.get(case.category, 0.0) + dt_strict_decode
+                )
+
+                t1 = time.perf_counter()
+                s_valid = False
+                s_verify_err: str | None = None
+                if s_res is not None:
+                    s_valid, s_verify_err = _verify_oriented_watertight_solid(s_res.model)
+                dt_strict_verify = (time.perf_counter() - t1) * 1000.0
+                iter_strict_verify += dt_strict_verify
+                strict_verify_samples.append(dt_strict_verify)
+                iter_cat_strict_verify[case.category] = (
+                    iter_cat_strict_verify.get(case.category, 0.0) + dt_strict_verify
+                )
+
+                if iteration == 0:
+                    if s_valid:
+                        strict_ok += 1
+                        entry.strict_ok += 1
+                    elif s_err is not None:
+                        strict_errors[case.name] = s_err
+                        entry.strict_errors += 1
+                    elif s_verify_err is not None:
+                        strict_errors[case.name] = f"verify: {s_verify_err}"
+                        entry.strict_errors += 1
+
+                t2 = time.perf_counter()
+                h_res = None
+                h_err: str | None = None
+                try:
+                    h_res = read_step(
+                        case.path, heal_policy, trusted_root=case.path.parent
                     )
-                    totals["merged_vertices"] = (
-                        int(totals["merged_vertices"]) + ev.merged_vertices
-                    )
-                    totals["collapsed_micro_edges"] = (
-                        int(totals["collapsed_micro_edges"]) + ev.collapsed_micro_edges
-                    )
-                    totals["removed_sliver_faces"] = (
-                        int(totals["removed_sliver_faces"]) + ev.removed_sliver_faces
-                    )
-                    totals["normalized_seams"] = (
-                        int(totals["normalized_seams"]) + ev.normalized_seams
-                    )
-                    totals["flipped_shells"] = (
-                        int(totals["flipped_shells"]) + ev.flipped_shells
-                    )
-                    totals["capped_faces"] = int(totals["capped_faces"]) + ev.capped_faces
-                    totals["max_displacement_observed"] = max(
-                        float(totals["max_displacement_observed"]), ev.max_displacement
-                    )
-            except (CadInterchangeError, ValueError):
-                dt = (time.perf_counter() - t1) * 1000.0
-                heal_ms_list.append(dt)
-                entry.phydrax_ms += dt
+                except (CadInterchangeError, ValueError) as exc:
+                    h_err = f"{type(exc).__name__}: {exc}"
+                dt_heal = (time.perf_counter() - t2) * 1000.0
+                iter_heal += dt_heal
+                heal_samples.append(dt_heal)
+                iter_cat_heal[case.category] = (
+                    iter_cat_heal.get(case.category, 0.0) + dt_heal
+                )
+
+                t3 = time.perf_counter()
+                h_valid = False
+                h_verify_err: str | None = None
+                if h_res is not None:
+                    h_valid, h_verify_err = _verify_oriented_watertight_solid(h_res.model)
+                dt_heal_verify = (time.perf_counter() - t3) * 1000.0
+                iter_heal_verify += dt_heal_verify
+                heal_verify_samples.append(dt_heal_verify)
+                iter_cat_heal_verify[case.category] = (
+                    iter_cat_heal_verify.get(case.category, 0.0) + dt_heal_verify
+                )
+
+                if iteration == 0:
+                    ev = None if h_res is None else h_res.healing_evidence
+                    if h_valid and ev is not None:
+                        heal_ok += 1
+                        entry.phydrax_ok += 1
+                        if ev.displacements.maximum <= tolerance:
+                            heal_certified_ok += 1
+                        totals["recovered_pcurves"] = (
+                            int(totals["recovered_pcurves"]) + ev.counts.recovered_pcurves
+                        )
+                        totals["stitched_edges"] = (
+                            int(totals["stitched_edges"]) + ev.counts.stitched_edges
+                        )
+                        totals["merged_vertices"] = (
+                            int(totals["merged_vertices"]) + ev.counts.merged_vertices
+                        )
+                        totals["collapsed_micro_edges"] = (
+                            int(totals["collapsed_micro_edges"])
+                            + ev.counts.collapsed_micro_edges
+                        )
+                        totals["removed_sliver_faces"] = (
+                            int(totals["removed_sliver_faces"])
+                            + ev.counts.removed_sliver_faces
+                        )
+                        totals["normalized_seams"] = (
+                            int(totals["normalized_seams"]) + ev.counts.normalized_seams
+                        )
+                        totals["flipped_shells"] = (
+                            int(totals["flipped_shells"]) + ev.counts.flipped_shells
+                        )
+                        totals["capped_faces"] = (
+                            int(totals["capped_faces"]) + ev.counts.capped_faces
+                        )
+                        totals["max_displacement_observed"] = max(
+                            float(totals["max_displacement_observed"]),
+                            ev.displacements.maximum,
+                        )
+                    elif h_err is not None:
+                        heal_errors[case.name] = h_err
+                        entry.phydrax_errors += 1
+                    elif h_verify_err is not None:
+                        heal_errors[case.name] = f"verify: {h_verify_err}"
+                        entry.phydrax_errors += 1
+                    else:
+                        heal_errors[case.name] = "missing healing evidence"
+                        entry.phydrax_errors += 1
+
+            strict_decode_totals.append(iter_strict_decode)
+            strict_verify_totals.append(iter_strict_verify)
+            heal_totals.append(iter_heal)
+            heal_verify_totals.append(iter_heal_verify)
+            for cat in cat_stats:
+                cat_strict_decode_iters.setdefault(cat, []).append(
+                    iter_cat_strict_decode.get(cat, 0.0)
+                )
+                cat_strict_verify_iters.setdefault(cat, []).append(
+                    iter_cat_strict_verify.get(cat, 0.0)
+                )
+                cat_heal_iters.setdefault(cat, []).append(iter_cat_heal.get(cat, 0.0))
+                cat_heal_verify_iters.setdefault(cat, []).append(
+                    iter_cat_heal_verify.get(cat, 0.0)
+                )
+
+        for cat, entry in cat_stats.items():
+            entry.strict_decode_ms = float(
+                np.median(np.asarray(cat_strict_decode_iters[cat], dtype=np.float64))
+            )
+            entry.strict_verify_ms = float(
+                np.median(np.asarray(cat_strict_verify_iters[cat], dtype=np.float64))
+            )
+            entry.phydrax_heal_ms = float(
+                np.median(np.asarray(cat_heal_iters[cat], dtype=np.float64))
+            )
+            entry.phydrax_verify_ms = float(
+                np.median(np.asarray(cat_heal_verify_iters[cat], dtype=np.float64))
+            )
 
         # Shattered rejection & surface-mesh fallback subset (proportional weld tolerance).
         shattered_refused = 0
@@ -905,8 +1266,10 @@ def run_benchmark(
                     if repaired.evidence.closure.boundary_edges == 0:
                         shattered_handoff_watertight += 1
 
-        # Gmsh OCCT subprocess benchmark on the exact same healable corpus.
-        gmsh_rows = _run_gmsh_occt(healable, tolerance)
+        # Optional Gmsh OCCT subprocess benchmark on the exact same healable corpus.
+        gmsh_rows, gmsh_status = _run_gmsh_occt(
+            healable, tolerance, gmsh_python=gmsh_python
+        )
         gmsh_ok: int | None = None
         gmsh_crashes: int | None = None
         gmsh_total_ms: float | None = None
@@ -926,21 +1289,23 @@ def run_benchmark(
                     gmsh_ok += 1
                     cat_stats[cat].gmsh_ok += 1
 
-        phydrax_total_ms = float(sum(heal_ms_list))
-        median_ms = float(np.median(np.asarray(heal_ms_list, dtype=np.float64)))
-        p95_ms = float(np.percentile(np.asarray(heal_ms_list, dtype=np.float64), 95))
-
         return BenchmarkSummary(
             total_healable_parts=total_parts,
             tolerance=tolerance,
+            iterations=iterations,
+            cold_warmup=cold_warmup,
             strict_ok=strict_ok,
-            strict_ms=strict_ms,
+            strict_decode=_summarize_phase(strict_decode_totals, strict_decode_samples),
+            strict_verify=_summarize_phase(strict_verify_totals, strict_verify_samples),
+            strict_errors=strict_errors,
             phydrax_ok=heal_ok,
             phydrax_certified_ok=heal_certified_ok,
-            phydrax_total_ms=phydrax_total_ms,
-            phydrax_median_ms=median_ms,
-            phydrax_p95_ms=p95_ms,
+            phydrax_heal=_summarize_phase(heal_totals, heal_samples),
+            phydrax_verify=_summarize_phase(heal_verify_totals, heal_verify_samples),
+            phydrax_errors=heal_errors,
             healing_totals=totals,
+            real_corpus_status=real_corpus_status,
+            gmsh_status=gmsh_status,
             gmsh_ok=gmsh_ok,
             gmsh_crashes=gmsh_crashes,
             gmsh_total_ms=gmsh_total_ms,
@@ -954,20 +1319,22 @@ def run_benchmark(
 def _format_markdown(summary: BenchmarkSummary) -> str:
     total = summary.total_healable_parts
     lines = [
-        f"## Phase 5B Dirty Industrial STEP Healing Corpus ({total} parts, tol={summary.tolerance})",
+        f"## Dirty Industrial STEP Healing Corpus ({total} parts, tol={summary.tolerance}, warm iterations={summary.iterations})",
         "",
-        "| Category | Parts | Strict OK | Phydrax Healed | Phydrax (ms) | Gmsh OCCT OK | Gmsh OCCT (ms) |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Category | Parts | Strict OK | Strict Decode (ms) | Phydrax Healed | Phydrax Heal (ms) | Phydrax Verify (ms) | Gmsh OCCT OK | Gmsh OCCT (ms) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for cat, stats in summary.by_category.items():
         cnt = stats.count
+        gmsh_cell = f"{stats.gmsh_ok}/{cnt}" if summary.gmsh_ok is not None else "N/A"
+        gmsh_ms_cell = f"{stats.gmsh_ms:.1f}" if summary.gmsh_ok is not None else "N/A"
         lines.append(
-            f"| {cat} | {cnt} | {stats.strict_ok}/{cnt} | "
-            f"{stats.phydrax_ok}/{cnt} | {stats.phydrax_ms:.1f} | "
-            f"{stats.gmsh_ok}/{cnt} | {stats.gmsh_ms:.1f} |"
+            f"| {cat} | {cnt} | {stats.strict_ok}/{cnt} | {stats.strict_decode_ms:.1f} | "
+            f"{stats.phydrax_ok}/{cnt} | {stats.phydrax_heal_ms:.1f} | {stats.phydrax_verify_ms:.1f} | "
+            f"{gmsh_cell} | {gmsh_ms_cell} |"
         )
     gmsh_ok_str = (
-        f"{summary.gmsh_ok}/{total} ({100.0 * summary.gmsh_ok / total:.1f}%)"
+        f"{summary.gmsh_ok}/{total} ({100.0 * summary.gmsh_ok / max(1, total):.1f}%)"
         if summary.gmsh_ok is not None
         else "N/A"
     )
@@ -998,24 +1365,47 @@ def _format_markdown(summary: BenchmarkSummary) -> str:
     )
     lines.extend(
         [
-            f"| **SEWING-PARITY SUBTOTAL** | **{parity_count}** | — | "
-            f"**{parity_phydrax}/{parity_count} ({100.0 * parity_phydrax / max(1, parity_count):.1f}%)** | — | "
+            f"| **SEWING-PARITY SUBTOTAL** | **{parity_count}** | — | — | "
+            f"**{parity_phydrax}/{parity_count} ({100.0 * parity_phydrax / max(1, parity_count):.1f}%)** | — | — | "
             f"**{parity_gmsh_str}** | — |",
             f"| **TOTAL (incl. hole-capping & T-junctions)** | **{total}** | **{summary.strict_ok}/{total}** | "
-            f"**{summary.phydrax_ok}/{total} ({100.0 * summary.phydrax_ok / total:.1f}%)** | "
-            f"**{summary.phydrax_total_ms:.1f}** | **{gmsh_ok_str}** | **{gmsh_ms_str}** |",
+            f"**{summary.strict_decode.total_median_ms:.1f}** | "
+            f"**{summary.phydrax_ok}/{total} ({100.0 * summary.phydrax_ok / max(1, total):.1f}%)** | "
+            f"**{summary.phydrax_heal.total_median_ms:.1f}** | **{summary.phydrax_verify.total_median_ms:.1f}** | "
+            f"**{gmsh_ok_str}** | **{gmsh_ms_str}** |",
             "",
-            "- Both Phydrax and Gmsh OCCT import into metres (`Geometry.OCCTargetUnit = 'M'`) "
+            f"- External real STEP corpus: `{summary.real_corpus_status}`.",
+            f"- Optional Gmsh OCCT subprocess: `{summary.gmsh_status}`.",
+            "- Both Phydrax and Gmsh OCCT import into meters (`Geometry.OCCTargetUnit = 'M'`) "
             f"and heal at identical physical tolerance `{summary.tolerance}` m.",
             "- `missing_cap_faces` exercises hole-capping (outside OCCT `healShapes` scope); "
             "compare `SEWING-PARITY SUBTOTAL` for apples-to-apples sewing/healing parity.",
-            f"- Certified displacement bound `max_displacement <= {summary.tolerance}`: "
+            f"- Cold warmup ({len(summary.cold_warmup.warmed_categories)} categories): "
+            f"strict decode `{summary.cold_warmup.strict_decode_ms:.1f} ms`, "
+            f"strict verify `{summary.cold_warmup.strict_verify_ms:.1f} ms`, "
+            f"heal `{summary.cold_warmup.heal_ms:.1f} ms`, "
+            f"heal verify `{summary.cold_warmup.heal_verify_ms:.1f} ms`.",
+            f"- Warm strict decode: total median `{summary.strict_decode.total_median_ms:.1f} ms` "
+            f"(p95 `{summary.strict_decode.total_p95_ms:.1f} ms`), "
+            f"per-part median `{summary.strict_decode.part_median_ms:.2f} ms` "
+            f"(p95 `{summary.strict_decode.part_p95_ms:.2f} ms`).",
+            f"- Warm strict verify: total median `{summary.strict_verify.total_median_ms:.1f} ms` "
+            f"(p95 `{summary.strict_verify.total_p95_ms:.1f} ms`).",
+            f"- Warm Phydrax heal: total median `{summary.phydrax_heal.total_median_ms:.1f} ms` "
+            f"(p95 `{summary.phydrax_heal.total_p95_ms:.1f} ms`), "
+            f"per-part median `{summary.phydrax_heal.part_median_ms:.2f} ms` "
+            f"(p95 `{summary.phydrax_heal.part_p95_ms:.2f} ms`).",
+            f"- Warm Phydrax verify: total median `{summary.phydrax_verify.total_median_ms:.1f} ms` "
+            f"(p95 `{summary.phydrax_verify.total_p95_ms:.1f} ms`), "
+            f"per-part median `{summary.phydrax_verify.part_median_ms:.2f} ms` "
+            f"(p95 `{summary.phydrax_verify.part_p95_ms:.2f} ms`).",
+            f"- Certified displacement bound `displacements.maximum <= {summary.tolerance}`: "
             f"**{cert_rate:.1f}%** (observed max = `{max_obs:.3e}`; "
             "Gmsh OCCT provides no certified displacement bound).",
+            f"- Recorded failures: strict `{len(summary.strict_errors)}`, "
+            f"healed `{len(summary.phydrax_errors)}`.",
             f"- Gmsh OCCT subprocess crashes (SIGSEGV/abort): **{summary.gmsh_crashes or 0}** "
             "(Phydrax: **0** crashes).",
-            f"- Phydrax per-part latency: median `{summary.phydrax_median_ms:.2f} ms`, "
-            f"p95 `{summary.phydrax_p95_ms:.2f} ms`.",
             f"- Healing totals: `{summary.healing_totals}`.",
             f"- Shattered rejection & mesh fallback handoff: "
             f"**{summary.shattered_refused}/{summary.shattered_total}** fail-closed refused, "
@@ -1029,9 +1419,36 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--per-category", type=int, default=30)
     parser.add_argument("--tolerance", type=float, default=1.0e-3)
+    parser.add_argument("--iterations", type=int, default=3)
+    parser.add_argument(
+        "--gmsh-python",
+        type=Path,
+        default=None,
+        help=(
+            "Optional Python executable with gmsh installed for OCCT comparison "
+            f"(falls back to {_GMSH_PYTHON_ENV})."
+        ),
+    )
+    parser.add_argument(
+        "--real-corpus-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional directory of external .step/.stp industrial fixtures "
+            f"(falls back to {_REAL_CORPUS_DIR_ENV})."
+        ),
+    )
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(argv)
-    summary = run_benchmark(per_category=args.per_category, tolerance=args.tolerance)
+    summary = run_benchmark(
+        per_category=args.per_category,
+        tolerance=args.tolerance,
+        iterations=args.iterations,
+        gmsh_python=_resolve_optional_path(args.gmsh_python, _GMSH_PYTHON_ENV),
+        real_corpus_dir=_resolve_optional_path(
+            args.real_corpus_dir, _REAL_CORPUS_DIR_ENV
+        ),
+    )
     print(_format_markdown(summary))
     if args.json_out is not None:
         args.json_out.write_text(

@@ -857,11 +857,16 @@ class LayerRecordArchiveRecipe(NamedTuple):
         owner = _record_types().get(self.record_type)
         if owner is None:
             raise TypeError("Unknown layer archive record type.")
-        names = (
-            tuple(field.name for field in dataclasses.fields(owner))
-            if dataclasses.is_dataclass(owner)
-            else getattr(owner, "_fields")
-        )
+        if dataclasses.is_dataclass(owner):
+            names: tuple[str, ...] = tuple(
+                field.name for field in dataclasses.fields(owner)
+            )
+        elif issubclass(owner, tuple) and "_fields" in owner.__dict__:
+            names = owner.__dict__["_fields"]
+        else:
+            raise TypeError(
+                "Layer archive record owner must be a dataclass or NamedTuple."
+            )
         if type(self.fields) is not dict or set(self.fields) != set(names):
             raise ValueError("Layer archive record must retain its exact field set.")
         columns = _COLUMNS[self.record_type]

@@ -38,7 +38,7 @@ def _grid(count: Any) -> Any:
     return points, np.concatenate((np.stack((a, b, c), 1), np.stack((a, c, d), 1)))
 
 
-def test_mesh_motion_monitor_scenario_1() -> None:
+def test_motion_monitor_classifies_accept_relocate_remesh_and_folded_meshes() -> None:
     source = _certified(_POINTS, _CELLS)
     monitor = meshing.MeshMotionMonitor(source.mesh)
 
@@ -65,6 +65,11 @@ def test_mesh_motion_monitor_scenario_1() -> None:
     assert folded.decision is Decision.RELOCATE
     assert "uncertified-cells" in folded.reasons
     assert folded.minimum_jacobian_ratio < 0.0
+
+
+def test_motion_monitor_rejects_excess_boundary_residual_and_nonfinite_coordinates() -> (
+    None
+):
     source = _certified(_POINTS, _CELLS)
     monitor = meshing.MeshMotionMonitor(source.mesh)
     coordinates = np.asarray(source.mesh.coordinates)
@@ -78,6 +83,9 @@ def test_mesh_motion_monitor_scenario_1() -> None:
     rejected = monitor.assess(nonfinite, boundary_residual=0.0)
     assert rejected.decision is Decision.REJECT
     assert rejected.certificate is None
+
+
+def test_advance_mesh_motion_untangles_folded_mesh_with_fixed_boundary() -> None:
     source = _certified(_POINTS, _CELLS)
     monitor = meshing.MeshMotionMonitor(source.mesh)
     folded, center = _shifted_center(source, 0.6)
@@ -100,6 +108,9 @@ def test_mesh_motion_monitor_scenario_1() -> None:
     # ty: ignore[unresolved-attribute]
     assert advance.result.audit.passed
     assert advance.transition is None
+
+
+def test_advance_mesh_motion_requests_isotropic_remesh_metric_when_squeezed() -> None:
     points, cells = _grid(4)
     source = _certified(points, cells)
     monitor = meshing.MeshMotionMonitor(source.mesh)

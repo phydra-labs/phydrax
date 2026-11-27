@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 
+#include "cad_math.hpp"
 #include "dyadic.hpp"
 #include "floating_point_mode.hpp"
 
@@ -24,58 +25,13 @@ using remesh::multiply;
 using remesh::point;
 using remesh::subtract;
 
-double dot3(const double a[3], const double b[3]) noexcept {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-void cross3(const double a[3], const double b[3], double out[3]) noexcept {
-  out[0] = a[1] * b[2] - a[2] * b[1];
-  out[1] = a[2] * b[0] - a[0] * b[2];
-  out[2] = a[0] * b[1] - a[1] * b[0];
-}
-
-bool normalize3(const double v[3], double out[3]) noexcept {
-  const double len = std::sqrt(dot3(v, v));
-  if (!(len > 0.0) || !std::isfinite(len)) return false;
-  out[0] = v[0] / len;
-  out[1] = v[1] / len;
-  out[2] = v[2] / len;
-  return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
-}
-
-void build_tangent_frame(const double normal[3], double ea[3], double eb[3]) noexcept {
-  const double ax = std::fabs(normal[0]);
-  const double ay = std::fabs(normal[1]);
-  const double az = std::fabs(normal[2]);
-  double ref[3] = {0.0, 0.0, 0.0};
-  if (ax <= ay && ax <= az) {
-    ref[0] = 1.0;
-  } else if (ay <= az) {
-    ref[1] = 1.0;
-  } else {
-    ref[2] = 1.0;
-  }
-  double proj[3];
-  const double d = dot3(ref, normal);
-  for (int c = 0; c < 3; ++c) proj[c] = ref[c] - d * normal[c];
-  normalize3(proj, ea);
-  cross3(normal, ea, eb);
-  normalize3(eb, eb);
-}
-
-IntervalVector jet_vec(const double* lo, const double* hi, int term) noexcept {
-  return {Interval{lo[3 * term + 0], hi[3 * term + 0]},
-          Interval{lo[3 * term + 1], hi[3 * term + 1]},
-          Interval{lo[3 * term + 2], hi[3 * term + 2]}};
-}
-
 bool unit_normal_and_partials(const double* lo, const double* hi, IntervalVector& unit_n,
                               IntervalVector& dn_du, IntervalVector& dn_dv) noexcept {
-  const IntervalVector su = jet_vec(lo, hi, 1);
-  const IntervalVector sv = jet_vec(lo, hi, 2);
-  const IntervalVector suu = jet_vec(lo, hi, 3);
-  const IntervalVector suv = jet_vec(lo, hi, 4);
-  const IntervalVector svv = jet_vec(lo, hi, 5);
+  const IntervalVector su = jet_iv(lo, hi, 1);
+  const IntervalVector sv = jet_iv(lo, hi, 2);
+  const IntervalVector suu = jet_iv(lo, hi, 3);
+  const IntervalVector suv = jet_iv(lo, hi, 4);
+  const IntervalVector svv = jet_iv(lo, hi, 5);
   const IntervalVector m = cross(su, sv);
   const Interval m2 = add(add(interval_sq(m[0]), interval_sq(m[1])), interval_sq(m[2]));
   if (!(m2.lower > 0.0)) return false;
@@ -101,15 +57,6 @@ bool unit_normal_and_partials(const double* lo, const double* hi, IntervalVector
     if (!interval_div(pu, len, dn_du[c]) || !interval_div(pv, len, dn_dv[c])) return false;
   }
   return true;
-}
-
-bool solve_2x2(double a00, double a01, double a10, double a11, double b0, double b1, double& x0,
-               double& x1) noexcept {
-  const double det = a00 * a11 - a01 * a10;
-  if (!(std::fabs(det) > 0.0) || !std::isfinite(det)) return false;
-  x0 = (a11 * b0 - a01 * b1) / det;
-  x1 = (a00 * b1 - a10 * b0) / det;
-  return std::isfinite(x0) && std::isfinite(x1);
 }
 
 bool map_tangent_to_uv(const double* jet, const double w[3], double uv[2]) noexcept {
@@ -154,20 +101,10 @@ bool relative_second_form_point(const double* jet1, const double* jet2, const do
   return std::isfinite(dmat[0]) && std::isfinite(dmat[1]) && std::isfinite(dmat[2]);
 }
 
-bool interval_solve_2x2(const Interval& e, const Interval& f, const Interval& g,
-                        const Interval& b0, const Interval& b1, Interval& x0,
-                        Interval& x1) noexcept {
-  const Interval det = subtract(multiply(e, g), interval_sq(f));
-  if (!(det.lower > 0.0)) return false;
-  const Interval num0 = subtract(multiply(g, b0), multiply(f, b1));
-  const Interval num1 = subtract(multiply(e, b1), multiply(f, b0));
-  return interval_div(num0, det, x0) && interval_div(num1, det, x1);
-}
-
 bool relative_second_form_det_interval(const double* lo1, const double* hi1, const double* lo2,
                                        const double* hi2, const double n_ref[3], const double ea[3],
                                        const double eb[3], Interval& det_out) noexcept {
-  const IntervalVector su1 = jet_vec(lo1, hi1, 1), sv1 = jet_vec(lo1, hi1, 2);
+  const IntervalVector su1 = jet_iv(lo1, hi1, 1), sv1 = jet_iv(lo1, hi1, 2);
   const IntervalVector m1 = cross(su1, sv1);
   const Interval m1_sq = add(add(interval_sq(m1[0]), interval_sq(m1[1])), interval_sq(m1[2]));
   Interval m1_len;
@@ -182,7 +119,7 @@ bool relative_second_form_det_interval(const double* lo1, const double* hi1, con
   if (!(dot(n_iv, nref_iv).lower > 0.0)) return false;
 
   const auto form_entries = [&](const double* lo, const double* hi, Interval b[3]) -> bool {
-    const IntervalVector su = jet_vec(lo, hi, 1), sv = jet_vec(lo, hi, 2);
+    const IntervalVector su = jet_iv(lo, hi, 1), sv = jet_iv(lo, hi, 2);
     const Interval e = add(add(interval_sq(su[0]), interval_sq(su[1])), interval_sq(su[2]));
     const Interval f = dot(su, sv);
     const Interval g = add(add(interval_sq(sv[0]), interval_sq(sv[1])), interval_sq(sv[2]));
@@ -191,9 +128,9 @@ bool relative_second_form_det_interval(const double* lo1, const double* hi1, con
         !interval_solve_2x2(e, f, g, dot(eb_iv, su), dot(eb_iv, sv), pb[0], pb[1])) {
       return false;
     }
-    const Interval l = dot(jet_vec(lo, hi, 3), n_iv);
-    const Interval m = dot(jet_vec(lo, hi, 4), n_iv);
-    const Interval k = dot(jet_vec(lo, hi, 5), n_iv);
+    const Interval l = dot(jet_iv(lo, hi, 3), n_iv);
+    const Interval m = dot(jet_iv(lo, hi, 4), n_iv);
+    const Interval k = dot(jet_iv(lo, hi, 5), n_iv);
     const auto qform = [&](const Interval u[2], const Interval v[2]) {
       const Interval t1 = multiply(l, multiply(u[0], v[0]));
       const Interval t2 = multiply(m, add(multiply(u[0], v[1]), multiply(u[1], v[0])));
@@ -301,9 +238,9 @@ bool eval_tangency_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2, 
       !eval_interval_jets_tight(geom, s2, lo + 2, hi + 2, order, lo2, hi2, ws)) {
     return false;
   }
-  const IntervalVector s1p = jet_vec(lo1, hi1, 0), s2p = jet_vec(lo2, hi2, 0);
-  const IntervalVector s1u = jet_vec(lo1, hi1, 1), s1v = jet_vec(lo1, hi1, 2);
-  const IntervalVector s2u = jet_vec(lo2, hi2, 1), s2v = jet_vec(lo2, hi2, 2);
+  const IntervalVector s1p = jet_iv(lo1, hi1, 0), s2p = jet_iv(lo2, hi2, 0);
+  const IntervalVector s1u = jet_iv(lo1, hi1, 1), s1v = jet_iv(lo1, hi1, 2);
+  const IntervalVector s2u = jet_iv(lo2, hi2, 1), s2v = jet_iv(lo2, hi2, 2);
   const IntervalVector m1 = cross(s1u, s1v), m2 = cross(s2u, s2v), mc = cross(m1, m2);
   const IntervalVector ea_iv = {point(ea[0]), point(ea[1]), point(ea[2])};
   const IntervalVector eb_iv = {point(eb[0]), point(eb[1]), point(eb[2])};
@@ -333,10 +270,10 @@ bool eval_tangency_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2, 
   const auto add_vec = [](const IntervalVector& u, const IntervalVector& v) -> IntervalVector {
     return {add(u[0], v[0]), add(u[1], v[1]), add(u[2], v[2])};
   };
-  const IntervalVector dm1u = add_vec(cross(jet_vec(lo1, hi1, 3), s1v), cross(s1u, jet_vec(lo1, hi1, 4)));
-  const IntervalVector dm1v = add_vec(cross(jet_vec(lo1, hi1, 4), s1v), cross(s1u, jet_vec(lo1, hi1, 5)));
-  const IntervalVector dm2u = add_vec(cross(jet_vec(lo2, hi2, 3), s2v), cross(s2u, jet_vec(lo2, hi2, 4)));
-  const IntervalVector dm2v = add_vec(cross(jet_vec(lo2, hi2, 4), s2v), cross(s2u, jet_vec(lo2, hi2, 5)));
+  const IntervalVector dm1u = add_vec(cross(jet_iv(lo1, hi1, 3), s1v), cross(s1u, jet_iv(lo1, hi1, 4)));
+  const IntervalVector dm1v = add_vec(cross(jet_iv(lo1, hi1, 4), s1v), cross(s1u, jet_iv(lo1, hi1, 5)));
+  const IntervalVector dm2u = add_vec(cross(jet_iv(lo2, hi2, 3), s2v), cross(s2u, jet_iv(lo2, hi2, 4)));
+  const IntervalVector dm2v = add_vec(cross(jet_iv(lo2, hi2, 4), s2v), cross(s2u, jet_iv(lo2, hi2, 5)));
   const IntervalVector dmc[4] = {cross(dm1u, m2), cross(dm1v, m2), cross(m1, dm2u), cross(m1, dm2v)};
   if (pin_axis < 0) {
     for (int k = 0; k < 4; ++k) {
@@ -941,9 +878,9 @@ KrawczykStatus krawczyk_point_projection_2d(const CadGeometry& geom, int32_t sur
     const int order = need_jac ? 2 : 1;
     double slo[18], shi[18];
     if (!eval_interval_jets_tight(geom, surf_node, lo, hi, order, slo, shi, ws)) return false;
-    const IntervalVector sp = jet_vec(slo, shi, 0);
-    const IntervalVector su = jet_vec(slo, shi, 1);
-    const IntervalVector sv = jet_vec(slo, shi, 2);
+    const IntervalVector sp = jet_iv(slo, shi, 0);
+    const IntervalVector su = jet_iv(slo, shi, 1);
+    const IntervalVector sv = jet_iv(slo, shi, 2);
     IntervalVector d;
     for (int c = 0; c < 3; ++c) d[c] = subtract(sp[c], point(target[c]));
     if (f_out != nullptr) {
@@ -951,9 +888,9 @@ KrawczykStatus krawczyk_point_projection_2d(const CadGeometry& geom, int32_t sur
       f_out[1] = dot(d, sv);
     }
     if (need_jac && j_out != nullptr) {
-      const IntervalVector suu = jet_vec(slo, shi, 3);
-      const IntervalVector suv = jet_vec(slo, shi, 4);
-      const IntervalVector svv = jet_vec(slo, shi, 5);
+      const IntervalVector suu = jet_iv(slo, shi, 3);
+      const IntervalVector suv = jet_iv(slo, shi, 4);
+      const IntervalVector svv = jet_iv(slo, shi, 5);
       const Interval uu = add(add(interval_sq(su[0]), interval_sq(su[1])), interval_sq(su[2]));
       const Interval vv = add(add(interval_sq(sv[0]), interval_sq(sv[1])), interval_sq(sv[2]));
       const Interval uv = dot(su, sv);
@@ -1064,9 +1001,9 @@ KrawczykStatus krawczyk_rolling_ball_5d(const CadGeometry& geom, const RollingBa
       return false;
     }
     const Interval r1 = point(config.radius1), r2 = point(config.radius2);
-    const IntervalVector s1p = jet_vec(lo1, hi1, 0), s2p = jet_vec(lo2, hi2, 0);
-    const IntervalVector s1u = jet_vec(lo1, hi1, 1), s1v = jet_vec(lo1, hi1, 2);
-    const IntervalVector s2u = jet_vec(lo2, hi2, 1), s2v = jet_vec(lo2, hi2, 2);
+    const IntervalVector s1p = jet_iv(lo1, hi1, 0), s2p = jet_iv(lo2, hi2, 0);
+    const IntervalVector s1u = jet_iv(lo1, hi1, 1), s1v = jet_iv(lo1, hi1, 2);
+    const IntervalVector s2u = jet_iv(lo2, hi2, 1), s2v = jet_iv(lo2, hi2, 2);
     IntervalVector c1, c2, c1u, c1v, c2u, c2v;
     for (int c = 0; c < 3; ++c) {
       c1[c] = add(s1p[c], multiply(r1, n1[c]));
@@ -1084,9 +1021,9 @@ KrawczykStatus krawczyk_rolling_ball_5d(const CadGeometry& geom, const RollingBa
                                     ghi, ws)) {
         return false;
       }
-      gamma = jet_vec(glo, ghi, 0);
-      gamma_d1 = jet_vec(glo, ghi, 1);
-      if (need_jac) gamma_d2 = jet_vec(glo, ghi, 2);
+      gamma = jet_iv(glo, ghi, 0);
+      gamma_d1 = jet_iv(glo, ghi, 1);
+      if (need_jac) gamma_d2 = jet_iv(glo, ghi, 2);
     } else {
       for (int c = 0; c < 3; ++c) {
         gamma[c] = add(point(config.p_ref[c]), multiply(s_iv, point(config.t_ref[c])));
@@ -1174,7 +1111,9 @@ KrawczykStatus krawczyk_triple_surface_6d(const CadGeometry& geom, int32_t surf1
 int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
                                 const double q_init[4], const double box_lo[4],
                                 const double box_hi[4], const double* coeff_lo,
-                                const double* coeff_hi, int64_t coeff_count, SsiSingularity& out) {
+                                const double* coeff_hi, int64_t coeff_count,
+                                EvaluationWorkspace& pt_ws, IntervalEvaluationWorkspace& iv_ws,
+                                SsiSingularity& out) {
   out = SsiSingularity{};
   const GradualNearestScope mode;
   if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
@@ -1187,7 +1126,6 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
     }
     q[k] = std::clamp(q_init[k], box_lo[k], box_hi[k]);
   }
-  EvaluationWorkspace pt_ws;
   double j1[18], j2[18];
   double n_ref[3]{}, ea[3]{}, eb[3]{};
 
@@ -1374,7 +1312,6 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
     return PHX_MC_OK;
   }
 
-  IntervalEvaluationWorkspace iv_ws;
   bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
 
   const IntervalVector n1_iv = {point(n1[0]), point(n1[1]), point(n1[2])};
@@ -1427,8 +1364,8 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
           !eval_interval_jets_tight(geom, s2, kmid + 2, kmid + 2, 1, mlo2, mhi2, iv_ws)) {
         continue;
       }
-      const IntervalVector s1u = jet_vec(lo1, hi1, 1), s1v = jet_vec(lo1, hi1, 2);
-      const IntervalVector s2u = jet_vec(lo2, hi2, 1), s2v = jet_vec(lo2, hi2, 2);
+      const IntervalVector s1u = jet_iv(lo1, hi1, 1), s1v = jet_iv(lo1, hi1, 2);
+      const IntervalVector s2u = jet_iv(lo2, hi2, 1), s2v = jet_iv(lo2, hi2, 2);
       const IntervalVector m1_iv = cross(s1u, s1v), m2_iv = cross(s2u, s2v);
       const double m1_lo = remesh::norm_lower(m1_iv);
       const double m2_lo = remesh::norm_lower(m2_iv);
@@ -1464,17 +1401,17 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
 
       if (use_pin_axis >= 0) {
         const IntervalVector& drop_e = (use_drop_row == 0) ? ea_iv : eb_iv;
-        const IntervalVector m1_m = cross(jet_vec(mlo1, mhi1, 1), jet_vec(mlo1, mhi1, 2));
-        const IntervalVector m2_m = cross(jet_vec(mlo2, mhi2, 1), jet_vec(mlo2, mhi2, 2));
+        const IntervalVector m1_m = cross(jet_iv(mlo1, mhi1, 1), jet_iv(mlo1, mhi1, 2));
+        const IntervalVector m2_m = cross(jet_iv(mlo2, mhi2, 1), jet_iv(mlo2, mhi2, 2));
         const Interval dt_direct = dot(cross(m1_iv, m2_iv), drop_e);
         const IntervalVector dm1u =
-            add_vec_iv(cross(jet_vec(lo1, hi1, 3), s1v), cross(s1u, jet_vec(lo1, hi1, 4)));
+            add_vec_iv(cross(jet_iv(lo1, hi1, 3), s1v), cross(s1u, jet_iv(lo1, hi1, 4)));
         const IntervalVector dm1v =
-            add_vec_iv(cross(jet_vec(lo1, hi1, 4), s1v), cross(s1u, jet_vec(lo1, hi1, 5)));
+            add_vec_iv(cross(jet_iv(lo1, hi1, 4), s1v), cross(s1u, jet_iv(lo1, hi1, 5)));
         const IntervalVector dm2u =
-            add_vec_iv(cross(jet_vec(lo2, hi2, 3), s2v), cross(s2u, jet_vec(lo2, hi2, 4)));
+            add_vec_iv(cross(jet_iv(lo2, hi2, 3), s2v), cross(s2u, jet_iv(lo2, hi2, 4)));
         const IntervalVector dm2v =
-            add_vec_iv(cross(jet_vec(lo2, hi2, 4), s2v), cross(s2u, jet_vec(lo2, hi2, 5)));
+            add_vec_iv(cross(jet_iv(lo2, hi2, 4), s2v), cross(s2u, jet_iv(lo2, hi2, 5)));
         const IntervalVector dmc[4] = {cross(dm1u, m2_iv), cross(dm1v, m2_iv), cross(m1_iv, dm2u),
                                        cross(m1_iv, dm2v)};
         Interval dt_cf = dot(cross(m1_m, m2_m), drop_e);
@@ -1547,6 +1484,16 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
     (void)try_certify(pin_axis, drop_tangent_row, refuted);
   }
   return PHX_MC_OK;
+}
+
+int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
+                                const double q_init[4], const double box_lo[4],
+                                const double box_hi[4], const double* coeff_lo,
+                                const double* coeff_hi, int64_t coeff_count, SsiSingularity& out) {
+  EvaluationWorkspace pt_ws;
+  IntervalEvaluationWorkspace iv_ws;
+  return deflate_ssi_singularity(geom, s1, s2, q_init, box_lo, box_hi, coeff_lo, coeff_hi,
+                                 coeff_count, pt_ws, iv_ws, out);
 }
 
 }  // namespace phx::mc::cad

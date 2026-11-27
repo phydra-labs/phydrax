@@ -1340,7 +1340,7 @@ def _coefficient_sources(
         # realization, in the bundle's piece order, padded with exact zeros;
         # then the exact current (post-transfer) controls and weights.
         realization = entity.realization
-        width = int(np.asarray(realization.piece_coefficient_rows).shape[1])
+        width = np.asarray(realization.piece_coefficient_rows).shape[1]
         zero_row = (Fraction(0),) * 16
         homogeneous = entity.exact_target_homogeneous
         return (

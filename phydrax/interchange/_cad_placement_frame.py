@@ -29,6 +29,18 @@ def _product_interval(
     return min(products), max(products)
 
 
+def _canonical_unit_axis(vector: np.ndarray, /) -> tuple[int, float] | None:
+    """Return ``(axis_index, sign)`` when ``vector`` is an exact signed basis axis."""
+    v0, v1, v2 = float(vector[0]), float(vector[1]), float(vector[2])
+    if v1 == 0.0 and v2 == 0.0 and (v0 == 1.0 or v0 == -1.0):
+        return 0, v0
+    if v0 == 0.0 and v2 == 0.0 and (v1 == 1.0 or v1 == -1.0):
+        return 1, v1
+    if v0 == 0.0 and v1 == 0.0 and (v2 == 1.0 or v2 == -1.0):
+        return 2, v2
+    return None
+
+
 def _normalized(
     vector: RationalVector, label: str, /
 ) -> tuple[tuple[Fraction, Fraction], ...]:
@@ -41,7 +53,10 @@ def _normalized(
             "Placement directions must be nonzero; got a degenerate frame.",
         )
     scaled = tuple(value / scale for value in vector)
-    lo, hi = square_root_interval(rational_dot(scaled, scaled))
+    dot_sq = rational_dot(scaled, scaled)
+    if dot_sq == 1:
+        return tuple((value, value) for value in scaled)
+    lo, hi = square_root_interval(dot_sq)
     if lo <= 0.0 or not np.isfinite(hi):
         raise refuse(
             "unsupported-entity",
@@ -56,6 +71,37 @@ def _normalized(
         )
         for value in scaled
     )
+
+
+def _fill_translation(
+    matrix: np.ndarray,
+    envelope: np.ndarray,
+    translation: np.ndarray,
+    translation_scale: Fraction | None,
+    label: str,
+    /,
+) -> None:
+    if translation_scale is None or translation_scale == 1:
+        for row in range(3):
+            val = float(translation[row])
+            matrix[row, 3] = val
+            envelope[0, row, 3] = val
+            envelope[1, row, 3] = val
+        return
+    for row in range(3):
+        exact_translation = Fraction(float(translation[row])) * translation_scale
+        lo = fraction_down(exact_translation)
+        hi = fraction_up(exact_translation)
+        represented = float(exact_translation)
+        if not (np.isfinite(lo) and np.isfinite(hi) and np.isfinite(represented)):
+            raise refuse(
+                "malformed",
+                label,
+                "Scaled placement origin must remain finite in binary64.",
+            )
+        matrix[row, 3] = represented
+        envelope[0, row, 3] = lo
+        envelope[1, row, 3] = hi
 
 
 def source_frame(
@@ -82,15 +128,36 @@ def source_frame(
             label,
             "Placement translation scale must be strictly positive.",
         )
+    if second_axis is not None and (
+        second_axis.shape != (3,) or not np.all(np.isfinite(second_axis))
+    ):
+        raise refuse(
+            "malformed",
+            label,
+            "Placement second direction must be a finite three-vector; got invalid values.",
+        )
+
+    # Fast exact path for canonical signed coordinate-axis orthogonal frames.
+    c_first = _canonical_unit_axis(first_axis)
+    c_third = _canonical_unit_axis(third_axis)
+    if c_first is not None and c_third is not None and c_first[0] != c_third[0]:
+        i_x, s_x = c_first
+        i_z, s_z = c_third
+        y_vec = np.cross(third_axis, first_axis)
+        if second_axis is None or float(second_axis @ y_vec) > 0.0:
+            matrix = np.zeros((3, 4), dtype=np.float64)
+            matrix[i_x, 0] = s_x
+            matrix[:, 1] = y_vec
+            matrix[i_z, 2] = s_z
+            envelope = np.empty((2, 3, 4), dtype=np.float64)
+            envelope[0, :, :3] = matrix[:, :3]
+            envelope[1, :, :3] = matrix[:, :3]
+            _fill_translation(matrix, envelope, translation, translation_scale, label)
+            return matrix, envelope
+
     first, third = rational_vector(first_axis), rational_vector(third_axis)
     transverse = rational_cross(third, first)
     if second_axis is not None:
-        if second_axis.shape != (3,) or not np.all(np.isfinite(second_axis)):
-            raise refuse(
-                "malformed",
-                label,
-                "Placement second direction must be a finite three-vector; got invalid values.",
-            )
         if rational_dot(rational_vector(second_axis), transverse) <= 0:
             raise refuse(
                 "unsupported-entity",
@@ -107,25 +174,12 @@ def source_frame(
         y.append((positive[0] - negative[1], positive[1] - negative[0]))
     envelope = np.empty((2, 3, 4), dtype=np.float64)
     matrix = np.empty((3, 4), dtype=np.float64)
-    scale = Fraction(1) if translation_scale is None else translation_scale
     for row in range(3):
         for column, interval in enumerate((x[row], y[row], z[row])):
             envelope[0, row, column] = fraction_down(interval[0])
             envelope[1, row, column] = fraction_up(interval[1])
             matrix[row, column] = float(sum(interval, Fraction(0)) / 2)
-        exact_translation = Fraction(float(translation[row])) * scale
-        lo = fraction_down(exact_translation)
-        hi = fraction_up(exact_translation)
-        represented = float(exact_translation)
-        if not (np.isfinite(lo) and np.isfinite(hi) and np.isfinite(represented)):
-            raise refuse(
-                "malformed",
-                label,
-                "Scaled placement origin must remain finite in binary64.",
-            )
-        matrix[row, 3] = represented
-        envelope[0, row, 3] = lo
-        envelope[1, row, 3] = hi
+    _fill_translation(matrix, envelope, translation, translation_scale, label)
     return matrix, envelope
 
 

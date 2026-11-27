@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeAlias
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -51,6 +51,7 @@ class AtlasSamplingPlan:
             raise ValueError("Atlas sampling candidate counts must be positive.")
 
 
+@final
 class SamplingReport(StrictModule):
     """JAX-compatible diagnostics for one bounded sampling attempt."""
 
@@ -84,6 +85,7 @@ class SamplingReport(StrictModule):
         )
 
 
+@final
 class SamplingResult(StrictModule):
     """Fixed-shape samples, validity mask, and completion diagnostics."""
 
@@ -159,7 +161,7 @@ def complete_sampling_result(
 
 
 # (key, points, accepted count, proposed count, rounds)
-_RejectionState: TypeAlias = tuple[PRNGKey, Array, Array, Array, Array]
+type _RejectionState = tuple[PRNGKey, Array, Array, Array, Array]
 
 
 def bounded_rejection_sample(

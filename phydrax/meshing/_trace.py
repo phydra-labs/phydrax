@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import final
 
 import equinox as eqx
 
@@ -47,6 +48,7 @@ class MeshingDiagnosticSeverity(StrEnum):
     ERROR = "error"
 
 
+@final
 class MeshingDiagnostic(StrictModule, NonTrainableState):
     severity: MeshingDiagnosticSeverity = eqx.field(static=True)
     message: str = eqx.field(static=True)
@@ -145,6 +147,7 @@ class MeshingDiagnostic(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshingStageReport(StrictModule, NonTrainableState):
     stage: MeshingStageKind = eqx.field(static=True)
     status: MeshingStageStatus = eqx.field(static=True)
@@ -201,6 +204,7 @@ class MeshingStageReport(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshingTrace(StrictModule, NonTrainableState):
     stages: tuple[MeshingStageReport, ...]
     successful: bool = eqx.field(static=True)

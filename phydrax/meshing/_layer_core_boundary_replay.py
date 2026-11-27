@@ -743,7 +743,8 @@ def replay_core_interface_faces(
         if any(value is None for value in weights):
             raise ValueError("A cap face does not lie in its exact authored face.")
         first, second, third = weights
-        assert first is not None and second is not None and third is not None
+        if first is None or second is None or third is None:
+            raise RuntimeError("Cap face barycentric weights must all be resolved.")
         determinant = (second[1] - first[1]) * (third[2] - first[2]) - (
             second[2] - first[2]
         ) * (third[1] - first[1])
@@ -1226,9 +1227,12 @@ def require_scoped_cap_coverage(
         if not candidates & required:
             continue
         witness = _require_layer_fidelity_token(mesh, geometry, token, source)
-        assert isinstance(
+        if not isinstance(
             witness, (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness)
-        )
+        ):
+            raise TypeError(
+                "Layer fidelity token requires a chart or face-image witness."
+            )
         if source.mapped_domain is not None:
             from ..geometry._mapped_reference_boundary import (
                 MappedReferenceBoundarySource,
@@ -1755,9 +1759,12 @@ def _validate_partial_edge_association_rows(
         if other.source is not source.fidelity_source and not keys & source_keys:
             continue
         chart = _require_layer_fidelity_token(mesh, geometry, other, source)
-        assert isinstance(
+        if not isinstance(
             chart, (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness)
-        )
+        ):
+            raise TypeError(
+                "Layer fidelity token requires a chart or face-image witness."
+            )
         other_eligible = frozenset(
             int(face_id)
             for cell_id, face_id, identity, occurrence in zip(
@@ -1949,9 +1956,12 @@ def _validate_source_edge_face_overlays(
     ] = {}
     for candidate in contexts:
         chart = candidate.witness
-        assert isinstance(
+        if not isinstance(
             chart, (SourceBoundaryChartWitness, SourceBoundaryFaceImageWitness)
-        )
+        ):
+            raise TypeError(
+                "Layer fidelity token requires a chart or face-image witness."
+            )
         primary = candidate.source is source.fidelity_source
         eligible = frozenset(
             int(face)

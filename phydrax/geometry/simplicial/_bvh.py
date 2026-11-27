@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, assert_never, Literal, TYPE_CHECKING
+from typing import Any, assert_never, final, Literal, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -107,6 +107,7 @@ def _segment_ray_parity(points: Array, vertices: Array, edges: Array) -> Array:
     return jax.lax.map(query, flat, batch_size=64).reshape(leading)
 
 
+@final
 class SegmentBVH(StrictModule):
     """Exact planar segment hierarchy with fixed topology and refittable vertices.
 
@@ -309,6 +310,7 @@ class WindingNumberRoute(StrEnum):
     FAST_DIPOLE = "fast_dipole"
 
 
+@final
 class WindingNumberResult(StrictModule):
     """Generalized winding numbers together with their evaluation route.
 
@@ -552,6 +554,7 @@ def _dipoles(vertices: Array, faces: Array, bvh: PackedBVH, /) -> Array:
     return jnp.concatenate((moments[:, :3], node_center, norm3(reach)[:, None]), axis=1)
 
 
+@final
 class TriangleBVH(StrictModule):
     """Exact stack-traversed AABB hierarchy over one fixed triangle topology.
 

@@ -559,6 +559,7 @@ def _source_solid_membership(
     return np.asarray(classified.inside), touching
 
 
+@final
 class OversetPartSpec(StrictModule, NonTrainableState):
     """Declare one part's overset role and any rank-local source scopes.
 
@@ -700,6 +701,7 @@ class OversetPartSpec(StrictModule, NonTrainableState):
         )
 
 
+@final
 class OversetPolicy(StrictModule, NonTrainableState):
     """Scientific donor selection and fringe-depth controls; no work quotas.
 
@@ -759,6 +761,7 @@ def _place_overset_fields(arrays: tuple[np.ndarray, ...], /) -> tuple[Array, ...
     return jax.device_put(arrays)
 
 
+@final
 class OversetPartBlanking(StrictModule, NonTrainableState):
     vertex_ids: Array
     vertex_status: Array
@@ -858,6 +861,7 @@ class OversetDonorRefusal(StrictModule):
         self.refusal = refusal
 
 
+@final
 class OversetReceptorEvidence(StrictModule, NonTrainableState):
     """Donor-search outcome per receptor, with the donor inverse-map refusals behind
     unresolved receptors ordered by receptor slot, donor part, and block."""
@@ -956,6 +960,7 @@ class OversetReceptorEvidence(StrictModule, NonTrainableState):
         ]
 
 
+@final
 class OversetDonorPacket(StrictModule, NonTrainableState):
     receptor_ids: Array
     receptor_slots: Array
@@ -1081,6 +1086,7 @@ class OversetConnectivityError(ValueError):
         self.connectivity = connectivity
 
 
+@final
 class _PartGeometry(StrictModule, NonTrainableState):
     part_id: str = eqx.field(static=True)
     cell_vertices: Array
@@ -2195,6 +2201,23 @@ def _owner_local_cut_cells(
     local_error = None
     try:
         record_cut = np.zeros((len(cell_queries),), dtype=np.bool_)
+        records_by_target_lists: dict[str, list[int]] = {}
+        boxes_by_target_lists: dict[str, list[np.ndarray]] = {}
+        for index, (_, target_name, _, box) in enumerate(cell_queries):
+            records_by_target_lists.setdefault(target_name, []).append(index)
+            boxes_by_target_lists.setdefault(target_name, []).append(box)
+        corner_bits = np.asarray(list(np.ndindex(*(2,) * dimension)), dtype=np.intp)
+        corner_count = corner_bits.shape[0]
+        axis_indices = np.arange(dimension, dtype=np.intp)
+        records_by_target: dict[str, np.ndarray] = {}
+        flat_corners_by_target: dict[str, np.ndarray] = {}
+        for target_name, indices in records_by_target_lists.items():
+            records_by_target[target_name] = np.asarray(indices, dtype=np.int64)
+            target_box_stack = np.stack(boxes_by_target_lists[target_name], axis=0)
+            flat_corners_by_target[target_name] = target_box_stack[
+                :, corner_bits, axis_indices
+            ].reshape((-1, dimension))
+        cell_bvh_cache: dict[tuple[str, bytes, bytes], Any] = {}
         for source_spec in wall_sources:
             if local_rank not in wall_owner_ranks.get(source_spec.part_name, ()):
                 continue
@@ -2215,37 +2238,30 @@ def _owner_local_cut_cells(
             for target_spec in specs:
                 if target_spec.part_name == source_spec.part_name:
                     continue
-                selected_records = np.asarray(
-                    [
-                        index
-                        for index, (_, target_name, _, _) in enumerate(cell_queries)
-                        if target_name == target_spec.part_name
-                    ],
-                    dtype=np.int64,
-                )
-                if not selected_records.size:
+                selected_records = records_by_target.get(target_spec.part_name)
+                if selected_records is None or not selected_records.size:
                     continue
-                target_boxes = np.empty(
-                    (selected_records.size, 2, dimension), dtype=np.float64
+                rotation, translation = _relative_image(
+                    source_spec, target_spec, dimension
                 )
-                for slot, query_index in enumerate(selected_records):
-                    box = cell_queries[int(query_index)][3]
-                    corners = np.asarray(
-                        [
-                            [
-                                box[0, axis] if bit == 0 else box[1, axis]
-                                for axis, bit in enumerate(bits)
-                            ]
-                            for bits in np.ndindex(*(2,) * dimension)
-                        ],
-                        dtype=np.float64,
+                bvh_key = (
+                    target_spec.part_name,
+                    rotation.tobytes(),
+                    translation.tobytes(),
+                )
+                cell_bvh = cell_bvh_cache.get(bvh_key)
+                if cell_bvh is None:
+                    source_corners = _to_source(
+                        flat_corners_by_target[target_spec.part_name],
+                        source_spec,
+                        target_spec,
+                    ).reshape((selected_records.size, corner_count, dimension))
+                    cell_bvh = prepare_bvh(
+                        np.min(source_corners, axis=1),
+                        np.max(source_corners, axis=1),
+                        dtype=jnp.float64,
                     )
-                    source_corners = _to_source(corners, source_spec, target_spec)
-                    target_boxes[slot, 0] = np.min(source_corners, axis=0)
-                    target_boxes[slot, 1] = np.max(source_corners, axis=0)
-                cell_bvh = prepare_bvh(
-                    target_boxes[:, 0], target_boxes[:, 1], dtype=jnp.float64
-                )
+                    cell_bvh_cache[bvh_key] = cell_bvh
                 selected_cells = np.zeros((selected_records.size,), dtype=np.bool_)
                 for cell_rows, _ in bvh_overlap_pair_blocks(
                     cell_bvh, wall_bvh, include_touching=True
@@ -3210,6 +3226,7 @@ def _blank_part(
     )
 
 
+@final
 class _DonorChoice(StrictModule, NonTrainableState):
     parts: np.ndarray
     cells: np.ndarray
@@ -3289,6 +3306,11 @@ def _resolve_donors(
                 -1,
             ),
         )
+        geometry_cell_ids = np.asarray(geometry.cell_ids, dtype=np.int64)
+        geometry_cell_vertices = np.asarray(geometry.cell_vertices)
+        geometry_cell_vertex_valid = np.asarray(
+            geometry.cell_vertex_valid, dtype=np.bool_
+        )
         for block, locator in enumerate(geometry.cell_locators):
             start, _ = geometry.block_offsets[block : block + 2]
             location = locator.locate(donor_points)
@@ -3313,6 +3335,11 @@ def _resolve_donors(
             candidate_references = np.asarray(
                 location.candidate_reference, dtype=np.float64
             )
+            has_stencil = explicit_blocks[donor][block]
+            is_mapped = (not has_stencil) and isinstance(
+                locator, PreparedMappedCellLocator
+            )
+            mapped_candidates: list[tuple[int, int, int, float, np.ndarray]] = []
             for receptor in range(count):
                 for slot, local_cell in enumerate(candidate_cells[receptor]):
                     if local_cell < 0:
@@ -3322,15 +3349,19 @@ def _resolve_donors(
                         blocked[receptor] = True
                         continue
                     candidate_parts[receptor].add(donor)
-                    identifier = int(np.asarray(geometry.cell_ids)[cell])
+                    identifier = int(geometry_cell_ids[cell])
                     measure = float(donor_measures[cell])
                     reference = candidate_references[receptor, slot]
-                    has_stencil = explicit_blocks[donor][block]
+                    if is_mapped:
+                        mapped_candidates.append(
+                            (receptor, cell, identifier, measure, reference)
+                        )
+                        continue
                     ids = np.full((dimension + 1,), -1, dtype=np.int64)
                     weights = np.zeros((dimension + 1,), dtype=np.float64)
                     if has_stencil:
-                        vertices = np.asarray(geometry.cell_vertices[cell])[
-                            np.asarray(geometry.cell_vertex_valid[cell], dtype=np.bool_)
+                        vertices = geometry_cell_vertices[cell][
+                            geometry_cell_vertex_valid[cell]
                         ]
                         weights[1:] = reference
                         weights[0] = 1.0 - float(np.sum(reference))
@@ -3346,16 +3377,6 @@ def _resolve_donors(
                                 weights @ source_vertices[donor][vertices]
                                 - donor_points[receptor]
                             )
-                        )
-                    elif isinstance(locator, PreparedMappedCellLocator):
-                        source_result = _cell_result(parts[donor])
-                        physical = source_result.geometry.evaluate(
-                            source_result.mesh,
-                            np.asarray((identifier,), dtype=np.int64),
-                            reference[None, :],
-                        )[0, 0]
-                        residual = float(
-                            np.linalg.norm(physical - donor_points[receptor])
                         )
                     else:
                         residual = 0.0
@@ -3389,6 +3410,66 @@ def _resolve_donors(
                             measure,
                             residual,
                             has_stencil,
+                        )
+                    )
+            if mapped_candidates:
+                source_result = _cell_result(parts[donor])
+                eval_identifiers = np.asarray(
+                    [item[2] for item in mapped_candidates], dtype=np.int64
+                )
+                eval_references = np.stack(
+                    [item[4] for item in mapped_candidates], axis=0
+                )
+                eval_receptors = np.asarray(
+                    [item[0] for item in mapped_candidates], dtype=np.intp
+                )
+                physical_all = source_result.geometry.evaluate(
+                    source_result.mesh,
+                    eval_identifiers,
+                    eval_references,
+                )[:, 0, :]
+                residuals = np.linalg.norm(
+                    physical_all - donor_points[eval_receptors], axis=1
+                )
+                empty_ids = np.full((dimension + 1,), -1, dtype=np.int64)
+                empty_weights = np.zeros((dimension + 1,), dtype=np.float64)
+                for (
+                    receptor,
+                    cell,
+                    identifier,
+                    measure,
+                    reference,
+                ), residual_value in zip(
+                    mapped_candidates, residuals.tolist(), strict=True
+                ):
+                    match policy.donor_priority:
+                        case "finest-donor":
+                            part_priority = measure
+                            size_priority = -spec.priority
+                        case "part-priority":
+                            part_priority = -float(spec.priority)
+                            size_priority = measure
+                        case other:
+                            assert_never(other)
+                    key = (
+                        int(tiers[cell]),
+                        part_priority,
+                        size_priority,
+                        spec.part_name,
+                        identifier,
+                    )
+                    choices[receptor].append(
+                        (
+                            key,
+                            donor,
+                            cell,
+                            block,
+                            empty_ids.copy(),
+                            empty_weights.copy(),
+                            reference,
+                            measure,
+                            float(residual_value),
+                            False,
                         )
                     )
     chosen_part = np.full((count,), -1, dtype=np.int32)
@@ -3780,6 +3861,7 @@ def _bound_partition_inputs(
     return tuple(triangles), tuple(cavities), binding
 
 
+@final
 class OversetConnectivity(StrictModule, NonTrainableState):
     assembly: MeshAssembly
     specs: tuple[OversetPartSpec, ...]
@@ -5537,12 +5619,14 @@ def _slice_donor_packet(
     )
 
 
+@final
 class _PacketRoute(StrictModule, NonTrainableState):
     packet: OversetDonorPacket
     query: PreparedFieldQuery
     coupling: OversetCoupling
 
 
+@final
 class PreparedOversetFieldTransfer(StrictModule, NonTrainableState):
     connectivity: OversetConnectivity
     assembly: MeshAssembly
@@ -6254,6 +6338,7 @@ def prepare_overset_conservative_remap(
     )
 
 
+@final
 class PreparedOversetMotion(StrictModule, NonTrainableState):
     previous: OversetConnectivity
     candidate: OversetConnectivity
@@ -6318,6 +6403,7 @@ def prepare_overset_motion_rebind(
     )
 
 
+@final
 class OversetRegistration(StrictModule, NonTrainableState):
     assembly: MeshAssembly
     specs: tuple[OversetPartSpec, ...]

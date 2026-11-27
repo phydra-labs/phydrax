@@ -23,7 +23,7 @@ Each policy states what the imperfect input means and reports what it did:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, TypeAlias
+from typing import final, Literal, TypeAlias
 
 import equinox as eqx
 import numpy as np
@@ -43,6 +43,7 @@ _THIN_PROBE_FACTOR = 4
 _THIN_SUPPORT = 3
 
 
+@final
 class ReconstructionRobustness(StrictModule):
     """Declared imperfect-input policies of point-cloud surface reconstruction.
 

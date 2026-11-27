@@ -150,6 +150,7 @@ def inward_source_frames(charts: SurfaceSourceCharts, /) -> np.ndarray:
     """
     import jax
     import jax.numpy as jnp
+    from jax import Array
 
     from ..linalg import SmallLinearSolvePlan, solve_small_linear
 
@@ -161,26 +162,47 @@ def inward_source_frames(charts: SurfaceSourceCharts, /) -> np.ndarray:
     corner_patches = np.repeat(patches, 3)
     corner_parameters = parameters.reshape((-1, 2))
     outward, regular = charts.domain.oriented_normals(corner_patches, corner_parameters)
-    plan = SmallLinearSolvePlan(2)
-    for patch_index in np.unique(corner_patches[regular]).tolist():
-        rows = np.flatnonzero(regular & (corner_patches == patch_index))
-        surface = charts.domain.patches[patch_index].surface
-        points = jnp.asarray(corner_parameters[rows])
-        jacobian = np.asarray(jax.vmap(jax.jacfwd(surface.evaluate))(points))
-        hessian = np.asarray(jax.vmap(jax.hessian(surface.evaluate))(points))
-        normal = -outward[rows]
-        second = np.sum(hessian * normal[:, :, None, None], axis=1)
-        first = np.swapaxes(jacobian, -1, -2) @ jacobian
-        # X = I^-1 J^T, so S = X^T II X.
-        solved = solve_small_linear(
-            plan, jnp.asarray(first), jnp.asarray(np.swapaxes(jacobian, -1, -2))
-        )
-        solvable = np.asarray(solved.successful, dtype=np.bool_)
-        tangent = np.asarray(solved.value, dtype=np.float64)[solvable]
-        shape = np.swapaxes(tangent, -1, -2) @ second[solvable] @ tangent
-        framed = rows[solvable]
-        frames[framed, :3] = normal[solvable]
-        frames[framed, 3:] = shape[:, (0, 0, 0, 1, 1, 2), (0, 1, 2, 1, 2, 2)]
+    regular_rows = np.flatnonzero(regular)
+    if regular_rows.size:
+        plan = SmallLinearSolvePlan(2)
+        regular_patches = corner_patches[regular_rows]
+        order_by_patch = np.argsort(regular_patches, kind="stable")
+        sorted_rows = regular_rows[order_by_patch]
+        sorted_patches = regular_patches[order_by_patch]
+        unique_patches, starts = np.unique(sorted_patches, return_index=True)
+        stops = np.append(starts[1:], sorted_rows.size)
+        for patch_index, start, stop in zip(
+            unique_patches.tolist(), starts.tolist(), stops.tolist(), strict=True
+        ):
+            rows = sorted_rows[start:stop]
+            surface = charts.domain.patches[patch_index].surface
+            jac_fn = jax.jacfwd(surface.evaluate)
+
+            def _jac_and_hess(point: Array, /) -> tuple[Array, Array]:
+                def _jac_with_aux(p: Array, /) -> tuple[Array, Array]:
+                    jac = jac_fn(p)
+                    return jac, jac
+
+                hess, jac = jax.jacfwd(_jac_with_aux, has_aux=True)(point)
+                return jac, hess
+
+            points = jnp.asarray(corner_parameters[rows], dtype=jnp.float64)
+            normal_host = -outward[rows]
+            normal = jnp.asarray(normal_host, dtype=jnp.float64)
+            jacobian, hessian = jax.vmap(_jac_and_hess)(points)
+            second = jnp.sum(hessian * normal[:, :, None, None], axis=1)
+            jacobian_t = jnp.swapaxes(jacobian, -1, -2)
+            first = jacobian_t @ jacobian
+            # X = I^-1 J^T, so S = X^T II X.
+            solved = solve_small_linear(plan, first, jacobian_t)
+            safe_tangent = jnp.where(solved.successful[:, None, None], solved.value, 0.0)
+            shape_device = jnp.swapaxes(safe_tangent, -1, -2) @ second @ safe_tangent
+            solvable_raw, shape_raw = jax.device_get((solved.successful, shape_device))
+            solvable = np.asarray(solvable_raw, dtype=np.bool_)
+            shape = np.asarray(shape_raw, dtype=np.float64)[solvable]
+            framed = rows[solvable]
+            frames[framed, :3] = normal_host[solvable]
+            frames[framed, 3:] = shape[:, (0, 0, 0, 1, 1, 2), (0, 1, 2, 1, 2, 2)]
     order = np.argsort(np.asarray(charts.cell_global_ids, dtype=np.int64), kind="stable")
     return frames.reshape((patches.size, 3, 9))[order]
 

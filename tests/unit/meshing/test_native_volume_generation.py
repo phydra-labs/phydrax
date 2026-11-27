@@ -6,7 +6,7 @@ from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, cast, Literal
 
 import numpy as np
 import pytest
@@ -731,11 +731,29 @@ def test_volume_route_carries_the_plc_search_budget_to_a_fixed_recovery() -> Non
     np.testing.assert_array_equal(again.mesh.coordinates, peeled.mesh.coordinates)
 
 
-def test_soft_shape_strength_is_refused_where_shape_rows_are_not_published() -> None:
-    from phydrax.meshing._polyhedral_generation import (
-        generate_polyhedral_volume,
-        NativePolyhedralSchedule,
-    )
+@pytest.mark.parametrize(
+    "route",
+    (
+        "plc_dual_hex",
+        "plc_hex_dominant",
+        "plc_balanced_grid_hex",
+        "plc_frame_grid_hex",
+    ),
+    ids=(
+        "plc_dual_hex",
+        "plc_hex_dominant",
+        "plc_balanced_grid_hex",
+        "plc_frame_grid_hex",
+    ),
+)
+def test_soft_shape_strength_is_refused_where_shape_rows_are_not_published(
+    route: Literal[
+        "plc_dual_hex",
+        "plc_hex_dominant",
+        "plc_balanced_grid_hex",
+        "plc_frame_grid_hex",
+    ],
+) -> None:
     from phydrax.meshing.providers._native_dual import (
         balanced_hex_support_issues,
         dual_hex_support_issues,
@@ -743,20 +761,32 @@ def test_soft_shape_strength_is_refused_where_shape_rows_are_not_published() -> 
         hex_dominant_support_issues,
     )
 
+    support_by_route = {
+        "plc_dual_hex": dual_hex_support_issues,
+        "plc_hex_dominant": hex_dominant_support_issues,
+        "plc_balanced_grid_hex": balanced_hex_support_issues,
+        "plc_frame_grid_hex": frame_hex_support_issues,
+    }
     source = _source()
     specification = _request(source)
     soft = NativeVolumeSchedule(shape_strength=SizeControlStrength.SOFT)
-    for route, support_issues in (
-        ("plc_dual_hex", dual_hex_support_issues),
-        ("plc_hex_dominant", hex_dominant_support_issues),
-        ("plc_balanced_grid_hex", balanced_hex_support_issues),
-        ("plc_frame_grid_hex", frame_hex_support_issues),
-    ):
-        issue = "a hard-strength native tetrahedral scaffold schedule"
-        options = NativeMeshingOptions(route, volume_schedule=soft)
-        assert issue in support_issues(source, specification, options)
-        hard_options = NativeMeshingOptions(route, volume_schedule=NativeVolumeSchedule())
-        assert issue not in support_issues(source, specification, hard_options)
+    issue = "a hard-strength native tetrahedral scaffold schedule"
+    support_issues = support_by_route[route]
+    options = NativeMeshingOptions(route, volume_schedule=soft)
+    assert issue in support_issues(source, specification, options)
+    hard_options = NativeMeshingOptions(route, volume_schedule=NativeVolumeSchedule())
+    assert issue not in support_issues(source, specification, hard_options)
+
+
+def test_polyhedral_volume_generation_refuses_soft_shape_strength_schedule() -> None:
+    from phydrax.meshing._polyhedral_generation import (
+        generate_polyhedral_volume,
+        NativePolyhedralSchedule,
+    )
+
+    source = _source()
+    specification = _request(source)
+    soft = NativeVolumeSchedule(shape_strength=SizeControlStrength.SOFT)
     with pytest.raises(ValueError, match="hard-strength volume schedule"):
         generate_polyhedral_volume(
             source,

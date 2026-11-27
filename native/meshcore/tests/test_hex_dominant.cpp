@@ -501,7 +501,7 @@ int64_t midpoint_cells(const Result& r) {
   return count;
 }
 
-// An oblique top cap (elliptic rim, like the F8 quadric's curves): curve
+// An oblique top cap (elliptic rim, like a skewed quadric's curves): curve
 // segments whose chord deviates from the rim more than any patch wall edge
 // from its patch gain a midpoint; every cell is valid and every curve
 // vertex, midpoints included, lies on the rim polyline.

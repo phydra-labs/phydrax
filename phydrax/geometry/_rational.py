@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from fractions import Fraction
-from typing import overload
+from typing import overload, Protocol, Self
 
 import numpy as np
 from jax.typing import ArrayLike
@@ -16,6 +16,20 @@ from ..linalg._exact import ExactField, solve_exact
 
 
 type RationalVector = tuple[Fraction, ...]
+type RationalPoint2 = tuple[Fraction, Fraction]
+type RationalPoint3 = tuple[Fraction, Fraction, Fraction]
+
+
+class _ExactRing(Protocol):
+    """Exact scalar supporting ring subtraction, negation, addition, and product."""
+
+    def __add__(self, other: Self, /) -> Self: ...
+
+    def __sub__(self, other: Self, /) -> Self: ...
+
+    def __mul__(self, other: Self, /) -> Self: ...
+
+    def __neg__(self) -> Self: ...
 
 
 @overload
@@ -40,15 +54,99 @@ def rational_vector(values: Iterable[float], /) -> RationalVector:
     return tuple(Fraction(value) for value in represented)
 
 
-def rational_dot(first: RationalVector, second: RationalVector, /) -> Fraction:
-    """Return the Fraction dot product, requiring equal component counts."""
-    return sum((a * b for a, b in zip(first, second, strict=True)), Fraction(0))
+def rational_point3(
+    values: Sequence[Fraction] | ArrayLike, /
+) -> tuple[Fraction, Fraction, Fraction]:
+    """Lift three finite binary64 or exact rational components to a 3D point."""
+    if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+        if len(values) != 3:
+            raise ValueError("rational_point3 requires three coordinates.")
+        first, second, third = values
+        if (
+            isinstance(first, Fraction)
+            and isinstance(second, Fraction)
+            and isinstance(third, Fraction)
+        ):
+            return (first, second, third)
+    array = np.asarray(values, dtype=np.float64)
+    if array.ndim != 1 or array.shape[0] != 3 or not np.all(np.isfinite(array)):
+        raise ValueError("rational_point3 requires three finite binary64 coordinates.")
+    return (
+        Fraction(float(array[0])),
+        Fraction(float(array[1])),
+        Fraction(float(array[2])),
+    )
 
 
+@overload
+def rational_sub[T: _ExactRing](
+    first: tuple[T, T], second: tuple[T, T], /
+) -> tuple[T, T]: ...
+
+
+@overload
+def rational_sub[T: _ExactRing](
+    first: tuple[T, T, T], second: tuple[T, T, T], /
+) -> tuple[T, T, T]: ...
+
+
+@overload
+def rational_sub[T: _ExactRing](
+    first: tuple[T, ...], second: tuple[T, ...], /
+) -> tuple[T, ...]: ...
+
+
+def rational_sub[T: _ExactRing](
+    first: tuple[T, ...], second: tuple[T, ...], /
+) -> tuple[T, ...]:
+    """Return the exact componentwise difference of two equal-length vectors."""
+    if len(first) != len(second):
+        raise ValueError("rational_sub requires equal-length vectors.")
+    return tuple(a - b for a, b in zip(first, second, strict=True))
+
+
+@overload
+def rational_dot(first: RationalVector, second: RationalVector, /) -> Fraction: ...
+
+
+@overload
+def rational_dot(first: tuple[int, ...], second: tuple[int, ...], /) -> int: ...
+
+
+@overload
+def rational_dot[T: _ExactRing](first: tuple[T, ...], second: tuple[T, ...], /) -> T: ...
+
+
+def rational_dot[T: _ExactRing](
+    first: tuple[T, ...], second: tuple[T, ...], /
+) -> T | Fraction:
+    """Return the exact dot product, requiring equal component counts."""
+    if len(first) != len(second):
+        raise ValueError("rational_dot requires equal-length vectors.")
+    if not first:
+        return Fraction(0)
+    total = first[0] * second[0]
+    for a, b in zip(first[1:], second[1:], strict=True):
+        total = total + a * b
+    return total
+
+
+@overload
+def rational_cross(
+    first: tuple[int, int, int], second: tuple[int, int, int], /
+) -> tuple[int, int, int]: ...
+
+
+@overload
 def rational_cross[T: ExactField](
     first: tuple[T, ...], second: tuple[T, ...], /
+) -> tuple[T, T, T]: ...
+
+
+def rational_cross[T: _ExactRing](
+    first: tuple[T, ...], second: tuple[T, ...], /
 ) -> tuple[T, T, T]:
-    """Return the three-dimensional cross product over the coefficient field."""
+    """Return the three-dimensional cross product over an exact ring or field."""
     if len(first) != 3 or len(second) != 3:
         raise ValueError("rational_cross requires two three-dimensional vectors.")
     return (
@@ -61,6 +159,35 @@ def rational_cross[T: ExactField](
 def rational_cross_2d[T: ExactField](first: tuple[T, T], second: tuple[T, T], /) -> T:
     """Return the signed planar cross product over coefficient-field values."""
     return first[0] * second[1] - first[1] * second[0]
+
+
+def rational_signed_area2(points: Sequence[RationalPoint2], /) -> Fraction:
+    """Return twice the exact signed area of a planar polygon via shoelace sum."""
+    count = len(points)
+    if count < 3:
+        return Fraction(0)
+    total = Fraction(0)
+    for index in range(count):
+        first = points[index]
+        second = points[(index + 1) % count]
+        total += first[0] * second[1] - first[1] * second[0]
+    return total
+
+
+def exact_det2[T: _ExactRing](first: tuple[T, T], second: tuple[T, T], /) -> T:
+    """Return the exact 2x2 determinant of two row or column vectors."""
+    return first[0] * second[1] - first[1] * second[0]
+
+
+def exact_det3[T: _ExactRing](
+    first: tuple[T, T, T], second: tuple[T, T, T], third: tuple[T, T, T], /
+) -> T:
+    """Return the exact 3x3 determinant of three row or column vectors."""
+    return (
+        first[0] * (second[1] * third[2] - second[2] * third[1])
+        - first[1] * (second[0] * third[2] - second[2] * third[0])
+        + first[2] * (second[0] * third[1] - second[1] * third[0])
+    )
 
 
 _BINARY64_MAXIMUM = float(np.finfo(np.float64).max)
@@ -745,6 +872,8 @@ def binary64_least_squares(matrix: ArrayLike, right: ArrayLike, /) -> NDArray[np
 
 
 __all__ = [
+    "RationalPoint2",
+    "RationalPoint3",
     "RationalVector",
     "binary64_difference_magnitude",
     "binary64_dyadic_entries",
@@ -758,6 +887,8 @@ __all__ = [
     "binary64_sum",
     "dyadic_entry",
     "dyadic_integers",
+    "exact_det2",
+    "exact_det3",
     "exact_float",
     "fraction_down",
     "fraction_endpoint",
@@ -765,6 +896,9 @@ __all__ = [
     "rational_cross",
     "rational_cross_2d",
     "rational_dot",
+    "rational_point3",
+    "rational_signed_area2",
+    "rational_sub",
     "rational_vector",
     "translation_ranges",
     "upper_float",

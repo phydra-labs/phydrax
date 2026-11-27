@@ -47,7 +47,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import numpy as np
 
@@ -66,6 +66,7 @@ from ..discretization._cell_geometry_validity import (
 from ..discretization._cell_mesh import CellMesh
 from ..discretization._nested_reference_types import exact_reference_cell_vertices
 from ..discretization._reference_cell import reference_cell_topology
+from ._rational import exact_det2, exact_det3
 
 
 if TYPE_CHECKING:
@@ -78,6 +79,7 @@ _ZERO = Fraction(0)
 _ONE = Fraction(1)
 
 
+@final
 class NestedRestrictionPremise(StrictModule):
     """A certified source embedding and the exact transition to the target."""
 
@@ -136,11 +138,11 @@ def _determinant(rows: list[list[Fraction]], /) -> Fraction:
     if len(rows) == 1:
         return rows[0][0]
     if len(rows) == 2:
-        return rows[0][0] * rows[1][1] - rows[0][1] * rows[1][0]
-    return (
-        rows[0][0] * (rows[1][1] * rows[2][2] - rows[1][2] * rows[2][1])
-        - rows[0][1] * (rows[1][0] * rows[2][2] - rows[1][2] * rows[2][0])
-        + rows[0][2] * (rows[1][0] * rows[2][1] - rows[1][1] * rows[2][0])
+        return exact_det2((rows[0][0], rows[0][1]), (rows[1][0], rows[1][1]))
+    return exact_det3(
+        (rows[0][0], rows[0][1], rows[0][2]),
+        (rows[1][0], rows[1][1], rows[1][2]),
+        (rows[2][0], rows[2][1], rows[2][2]),
     )
 
 

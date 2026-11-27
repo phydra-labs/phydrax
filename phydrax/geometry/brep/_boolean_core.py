@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
-from typing import Literal, TypeAlias, TypedDict
+from typing import final, Literal, TypeAlias, TypedDict
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -56,7 +56,7 @@ from ._sewing import BRepSewingPolicy, sew_brep, shells
 from ._trim_helpers import period_scalar_bounds, PeriodOffset
 
 
-_BooleanRootEndpoint: TypeAlias = (
+type _BooleanRootEndpoint = (
     TrimRootEndpoint | BranchRootEndpoint | NativePeriodEndpoint | ConicParameterEndpoint
 )
 
@@ -212,6 +212,7 @@ def _affine_execution_matrix_is_nonsingular(value: object, /) -> bool:
     return a * d - b * c != 0
 
 
+@final
 class AffinePCurve(AbstractCurve):
     """Exact rational chart transport of an unchanged source p-curve."""
 
@@ -376,6 +377,7 @@ def affine_transport_source(curve: AbstractCurve, /) -> AbstractCurve:
     return curve
 
 
+@final
 class PeriodicPCurve(AbstractCurve):
     """Retain an exact integer native-period gauge on a source p-curve."""
 
@@ -805,6 +807,7 @@ def merge_node_aliases(aliases: dict[str, str], first: str, second: str, /) -> N
         aliases[max(first, second)] = min(first, second)
 
 
+@final
 class BRepBooleanPolicy(StrictModule):
     """Scientific Boolean controls; tessellation is an explicit optional realization."""
 
@@ -852,6 +855,7 @@ class BRepBooleanFailure(RuntimeError):
         )
 
 
+@final
 class BRepBooleanResult(StrictModule):
     """Return the Boolean model and its exhaustive ancestry, including empty sets."""
 
@@ -1197,6 +1201,7 @@ def boolean_face_chart_box(
     return box
 
 
+@final
 class _Rectangle(StrictModule):
     model: int = eqx.field(static=True)
     solid: int = eqx.field(static=True)

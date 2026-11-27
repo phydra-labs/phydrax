@@ -342,7 +342,10 @@ class _PreparedProjection:
         self, root_index: int, seam_index: int
     ) -> tuple[int, Fraction, Fraction, Fraction, Fraction]:
         """Order two isolated algebraic roots, proving equality by their gcd."""
-        assert self.seam_polynomial is not None and self.seam_isolator is not None
+        if self.seam_polynomial is None or self.seam_isolator is None:
+            raise RuntimeError(
+                "Seam root ordering requires a prepared seam polynomial and isolator."
+            )
         width = self.tolerance
         while True:
             rl, rh, _ = self.root_isolator.isolate(tolerance=width)[root_index]
@@ -458,7 +461,10 @@ class _PreparedProjection:
                     + turn * 2 * local.pi
                 )
                 if seam_interval is None:
-                    assert target is not None
+                    if target is None:
+                        raise RuntimeError(
+                            "Finite adjacent candidate requires a rational target angle when seam_interval is None."
+                        )
                     node_angle = _scalar(local, target)
                 else:
                     node_angle = (

@@ -422,7 +422,7 @@ def prepare_adaptive_simplex(
 
     ``policy.route`` must be DEVICE_BISECTION; ``policy.device_policy`` fixes the
     capacity bucket. Labels are the host longest-edge Maubach labels (or the
-    supplied hierarchy's); incompatible labellings are rejected unless the
+    supplied hierarchy's); incompatible labelings are rejected unless the
     policy requests the explicit uniform barycentric refinement. Protection and
     organization classes are resolved exactly as for the host route.
     """
@@ -5427,16 +5427,13 @@ def _owner_local_periodic_values_equal(first: Any, second: Any, /) -> bool:
     try:
         first_leaves, first_structure = jax.tree_util.tree_flatten(first)
         second_leaves, second_structure = jax.tree_util.tree_flatten(second)
-    except Exception:
+    except (TypeError, ValueError):
         return False
     if first_structure != second_structure or len(first_leaves) != len(second_leaves):
         return False
     for left, right in zip(first_leaves, second_leaves, strict=True):
-        if (
-            hasattr(left, "shape")
-            and hasattr(left, "dtype")
-            and hasattr(right, "shape")
-            and hasattr(right, "dtype")
+        if isinstance(left, (np.ndarray, Array, np.generic)) and isinstance(
+            right, (np.ndarray, Array, np.generic)
         ):
             first_array = np.asarray(left)
             second_array = np.asarray(right)
@@ -5449,9 +5446,9 @@ def _owner_local_periodic_values_equal(first: Any, second: Any, /) -> bool:
             continue
         try:
             equal = left == right
-        except Exception:
+        except (TypeError, ValueError):
             return False
-        if isinstance(equal, np.ndarray):
+        if isinstance(equal, (np.ndarray, Array)):
             if not bool(np.all(equal)):
                 return False
         elif not bool(equal):

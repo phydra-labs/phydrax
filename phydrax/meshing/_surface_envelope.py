@@ -55,6 +55,7 @@ from ._contracts import (
 )
 from ._controls import ProtectedFeature
 from ._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -62,7 +63,7 @@ from ._native_construction import (
 from ._organization import MeshLabel
 from ._plc_source import _numeric_entity_ids, PiecewiseLinearComplex
 from ._result import MeshingComplianceReport
-from ._scope import MeshingEntityKind, MeshingScope
+from ._scope import MeshingEntityKind
 from ._sizing import UniformSizeControl
 from ._volume_generation import _shape_targets_gated, NativeVolumeSchedule
 from .providers._native_options import NativeMeshingOptions
@@ -589,8 +590,8 @@ class SurfaceEnvelopeSource(StrictModule, NonTrainableState):
             controls,
             mode,
             coordinate_contract,
-            int(result.surface_vertices.shape[0]),
-            int(result.surface_triangles.shape[0]),
+            result.surface_vertices.shape[0],
+            result.surface_triangles.shape[0],
         )
         domain, domain_vertex_ids, domain_facet_ids = _envelope_domain(
             source_id_,
@@ -794,20 +795,6 @@ class SurfaceEnvelopeSource(StrictModule, NonTrainableState):
             raise ValueError(
                 "The derived envelope source identity, domain, or scopes no longer reproduce."
             )
-
-
-def _mesh_scope(
-    mesh: CellMesh, dimension: int, identifiers: np.ndarray, /
-) -> MeshingScope:
-    entity_set = mesh.entity_set(dimension)
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        entity_set.entity_set_id,
-        np.asarray(identifiers, dtype=np.int64),
-    )
 
 
 def _association_target_groups(

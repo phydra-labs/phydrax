@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Any, NamedTuple
+from typing import Any, final, NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -85,6 +85,17 @@ from ._result import CellMeshingResult
 from ._scope import MeshingEntityKind, MeshingScope
 
 
+_EXPECTED_MOTION_ERRORS = (
+    ValueError,
+    TypeError,
+    RuntimeError,
+    LookupError,
+    ArithmeticError,
+    MeshingFailure,
+)
+_COLLECTIVE_FAILURE_ERRORS = (ValueError, RuntimeError)
+
+
 class MeshMotionDecision(StrEnum):
     """Outcome of one moving-mesh assessment or advance."""
 
@@ -110,6 +121,7 @@ def _optional_fraction(value: float | None, name: str, /) -> float | None:
     return number
 
 
+@final
 class MeshMotionMonitorPolicy(StrictModule, NonTrainableState):
     """Relocation and remesh thresholds of a moving mesh.
 
@@ -233,6 +245,7 @@ class MeshMotionMonitorPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshMotionAssessment(StrictModule, NonTrainableState):
     """Host evidence and the threshold decision for one coordinate proposal.
 
@@ -298,6 +311,7 @@ class MeshMotionAssessment(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshMotionMonitor(StrictModule, NonTrainableState):
     """Reference certificate, quality, and size scale of one moving mesh."""
 
@@ -447,6 +461,7 @@ class MeshMotionMonitor(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MeshMotionAdvance(StrictModule, NonTrainableState):
     """Executed escalation of one proposal and the result the solver commits.
 
@@ -558,7 +573,7 @@ class MeshMotionAdvance(StrictModule, NonTrainableState):
                     "Owner-local motion requires exact source/target views and no global remesh result."
                 )
             local_target_view_id = local_result.local_view_id
-            local_empty = int(np.asarray(local_result.cell_ids).size) == 0
+            local_empty = np.asarray(local_result.cell_ids).size == 0
             if local_fixed_vertex_ids_ is None or not set(
                 local_fixed_vertex_ids_
             ).issubset(set(int(value) for value in np.asarray(local_result.vertex_ids))):
@@ -1619,7 +1634,7 @@ def _owner_local_sync_coordinates(
             or np.any(coordinate_owners >= parts)
         ):
             raise ValueError("Owner-local motion coordinate ownership is malformed.")
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         local_error = f"{type(error).__name__}: {error}"
     _owner_group_fail_if_any(
         local_error, execution_group, axis_name, "local motion proposal admission"
@@ -1735,13 +1750,15 @@ def _owner_local_motion_mesh(
     periodic_rank = (
         0
         if view.periodic_lift_matrix is None
-        else int(np.asarray(view.periodic_lift_matrix).shape[0])
+        else np.asarray(view.periodic_lift_matrix).shape[0]
     )
     lattice = (
         None
         if view.periodic_lift_matrix is None
         else np.asarray(view.periodic_lift_matrix, dtype=np.float64)
     )
+    view_coordinates = np.asarray(view.coordinates, dtype=np.float64)
+    view_vertex_coordinates = np.asarray(view.vertex_coordinates, dtype=np.float64)
     for block in view.blocks:
         vertices = np.asarray(block.vertices, dtype=np.int32)
         valid = np.asarray(block.vertex_valid, dtype=np.bool_)
@@ -1783,22 +1800,23 @@ def _owner_local_motion_mesh(
         local_rows = np.full(vertices.shape, -1, dtype=np.int32)
         faces_by_cell: list[tuple[np.ndarray, ...]] = []
         for cell in range(cell_ids.size):
-            cell_vertices = vertices[cell, valid[cell]]
-            cell_routes = routes[cell, valid[cell]]
+            valid_cols = np.flatnonzero(valid[cell])
+            cell_vertices = vertices[cell, valid_cols]
+            cell_routes = routes[cell, valid_cols]
             cell_coordinates = np.asarray(
                 coordinate_bank[cell_routes], dtype=np.float64
             ).copy()
             cell_shifts = (
                 np.zeros((cell_routes.size, coordinate_bank.shape[1]), dtype=np.float64)
                 if not use_cell_shifts
-                else shifts[cell, valid[cell]] @ lattice
+                else shifts[cell, valid_cols] @ lattice
             )
             cell_coordinates += cell_shifts
             # Vertex alignment is a property of the accepted source view; the
             # proposed bank moves those same coordinate rows.
             if not np.array_equal(
-                np.asarray(view.coordinates, dtype=np.float64)[cell_routes],
-                np.asarray(view.vertex_coordinates, dtype=np.float64)[cell_vertices],
+                view_coordinates[cell_routes],
+                view_vertex_coordinates[cell_vertices],
             ):
                 raise ValueError(
                     "Owner-local motion requires exact vertex-aligned affine geometry."
@@ -1819,7 +1837,7 @@ def _owner_local_motion_mesh(
                     point_shifts.append(shift)
                     source_id = int(coordinate_source_ids[int(route)])
                     point_fixed.append(fixed_by_source.get(source_id, False))
-                local_rows[cell, np.flatnonzero(valid[cell])[local]] = point
+                local_rows[cell, valid_cols[local]] = point
                 cell_points.append(point)
             if block.cell_kind == "polyhedron":
                 local_vertex_to_point = {
@@ -2043,7 +2061,7 @@ def _prepare_owner_local_periodic_motion_target(
                 site_weights=weights,
             )
         # The native power refresh below creates a fresh concrete target map.
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         source_error = error
         source_error_text = f"{type(error).__name__}: {error}"
     try:
@@ -2053,7 +2071,7 @@ def _prepare_owner_local_periodic_motion_target(
             f"{axis_name}_source_preflight",
             "periodic motion source rows",
         )
-    except Exception:
+    except _COLLECTIVE_FAILURE_ERRORS:
         if source_error is not None:
             raise ValueError(
                 "Owner-local periodic motion source refresh failed: " + str(source_error)
@@ -2341,7 +2359,7 @@ def _owner_local_periodic_motion_view(
             raise ValueError(
                 "Periodic motion specification differs from its source view."
             )
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         specification_error = f"{type(error).__name__}: {error}"
     _owner_group_fail_if_any(
         specification_error,
@@ -2370,7 +2388,7 @@ def _owner_local_periodic_motion_view(
             cell_measures,
             block_records,
         ) = _periodic_motion_block_records(source, materialization)
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         block_error = f"{type(error).__name__}: {error}"
     # Local refusals join the group before its next collective.
     _owner_group_fail_if_any(
@@ -2399,7 +2417,7 @@ def _owner_local_periodic_motion_view(
             raise ValueError(
                 "Periodic motion coordinates lack an authored site or exact ancestry."
             )
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         coordinate_error = f"{type(error).__name__}: {error}"
     _owner_group_fail_if_any(
         coordinate_error,
@@ -2685,7 +2703,7 @@ def _owner_local_motion_view(
             "source_topology": source.source_topology_id,
             "coordinate_contract": source.coordinate_contract_id,
             "geometry_layout": source.geometry_layout_id,
-            "ambient_dimension": int(target_coordinate_bank.shape[1]),
+            "ambient_dimension": target_coordinate_bank.shape[1],
         },
         local_records,
         source.source_id,
@@ -2724,7 +2742,7 @@ def _owner_local_motion_view(
         target_part_id,
         source.coordinate_contract,
         source.topological_dimension,
-        int(target_coordinate_bank.shape[1]),
+        target_coordinate_bank.shape[1],
         source_topology_id=source.source_topology_id,
         source_geometry_id=target_geometry_id,
     )
@@ -3021,7 +3039,7 @@ def _owner_local_owned_star_scope(
         owned_vertex_ids = vertex_ids[vertex_owners == local_rank]
         if owned_vertex_ids.size and not resident:
             raise ValueError("An owner without resident cells cannot certify its stars.")
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         local_error = f"{type(error).__name__}: {error}"
     _owner_group_fail_if_any(
         local_error, execution_group, axis_name, "owned-star scope admission"
@@ -3205,7 +3223,7 @@ def advance_owner_local_mesh_motion(
             raise ValueError(
                 "Owner-local motion does not bind the accepted source view and coordinate request."
             )
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         local_error = f"{type(error).__name__}: {error}"
     try:
         _owner_group_fail_if_any(
@@ -3214,7 +3232,7 @@ def advance_owner_local_mesh_motion(
             f"{axis}_admission",
             "owner-local motion admission",
         )
-    except Exception as error:
+    except _COLLECTIVE_FAILURE_ERRORS as error:
         return _owner_local_rejected(source, proposed, boundary_residual, str(error))
     try:
         synced_coordinates, coordinate_ids, coordinate_owners = (
@@ -3222,7 +3240,7 @@ def advance_owner_local_mesh_motion(
                 source, proposed, execution_group, local_rank, axis
             )
         )
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         return _owner_local_rejected(source, proposed, boundary_residual, str(error))
 
     motion: MeshMotionAdvance | None = None
@@ -3378,7 +3396,7 @@ def advance_owner_local_mesh_motion(
             )[0].shape
         ):
             raise ValueError("Empty owner-local motion coordinate bank changed shape.")
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         local_error = str(error)
     try:
         _owner_group_fail_if_any(
@@ -3387,7 +3405,7 @@ def advance_owner_local_mesh_motion(
             f"{axis}_geometry",
             "owner-local motion geometry",
         )
-    except Exception as error:
+    except _COLLECTIVE_FAILURE_ERRORS as error:
         return _owner_local_rejected(source, proposed, boundary_residual, str(error))
 
     if periodic_target is None:
@@ -3399,7 +3417,7 @@ def advance_owner_local_mesh_motion(
                 local_rank,
                 f"{axis}_accepted",
             )
-        except Exception as error:
+        except _EXPECTED_MOTION_ERRORS as error:
             return _owner_local_rejected(
                 source, target_coordinates, boundary_residual, str(error)
             )
@@ -3420,7 +3438,7 @@ def advance_owner_local_mesh_motion(
                     raise ValueError(
                         "Owner-authored motion coordinates differ from the accepted transition."
                     )
-        except Exception as error:
+        except _EXPECTED_MOTION_ERRORS as error:
             post_sync_error = str(error)
         try:
             _owner_group_fail_if_any(
@@ -3429,7 +3447,7 @@ def advance_owner_local_mesh_motion(
                 f"{axis}_accepted_check",
                 "owner-local motion geometry",
             )
-        except Exception as error:
+        except _COLLECTIVE_FAILURE_ERRORS as error:
             return _owner_local_rejected(
                 source, target_coordinates, boundary_residual, str(error)
             )
@@ -3526,24 +3544,51 @@ def advance_owner_local_mesh_motion(
                     target_mesh.entity_set(target_mesh.topological_dimension).entity_ids,
                     dtype=np.int64,
                 )
-                quality_coordinates = np.asarray(target_mesh.coordinates)
+                quality_coordinates = np.asarray(
+                    target_mesh.coordinates, dtype=np.float64
+                )
+                block_cells_valid = [
+                    (
+                        np.asarray(block.vertices, dtype=np.int64),
+                        np.asarray(block.vertex_valid, dtype=np.bool_),
+                    )
+                    for block in target_mesh.blocks
+                ]
+                used_vertices = np.unique(
+                    np.concatenate(
+                        [cells[valid] for cells, valid in block_cells_valid]
+                        or [np.empty((0,), dtype=np.int64)]
+                    )
+                )
+                lift_t = np.asarray(source.periodic_lift_matrix, dtype=np.float64).T
+                fractional_all = np.empty(
+                    (quality_coordinates.shape[0], lift_t.shape[1]), dtype=np.float64
+                )
+                if used_vertices.size:
+                    fractional_all[used_vertices] = np.linalg.lstsq(
+                        lift_t,
+                        quality_coordinates[used_vertices].T,
+                        rcond=None,
+                    )[0].T
                 cell_index = 0
-                for block in target_mesh.blocks:
-                    cells = np.asarray(block.vertices, dtype=np.int64)
-                    valid = np.asarray(block.vertex_valid, dtype=np.bool_)
-                    for row_index in range(cells.shape[0]):
-                        cell_id = int(cell_ids[cell_index])
-                        cell_vertices = quality_coordinates[
-                            cells[row_index, valid[row_index]]
-                        ]
-                        fractional = np.linalg.lstsq(
-                            np.asarray(source.periodic_lift_matrix, dtype=np.float64).T,
-                            cell_vertices.T,
-                            rcond=None,
-                        )[0].T
-                        lower_by_id[cell_id] = np.min(fractional, axis=0)
-                        upper_by_id[cell_id] = np.max(fractional, axis=0)
-                        cell_index += 1
+                for cells, valid in block_cells_valid:
+                    block_count = cells.shape[0]
+                    block_ids = cell_ids[cell_index : cell_index + block_count].tolist()
+                    if block_count and bool(np.all(valid)):
+                        block_fractional = fractional_all[cells]
+                        block_lower = np.min(block_fractional, axis=1)
+                        block_upper = np.max(block_fractional, axis=1)
+                        for row_index, cell_id in enumerate(block_ids):
+                            lower_by_id[int(cell_id)] = block_lower[row_index]
+                            upper_by_id[int(cell_id)] = block_upper[row_index]
+                    else:
+                        for row_index, cell_id in enumerate(block_ids):
+                            fractional = fractional_all[
+                                cells[row_index, valid[row_index]]
+                            ]
+                            lower_by_id[int(cell_id)] = np.min(fractional, axis=0)
+                            upper_by_id[int(cell_id)] = np.max(fractional, axis=0)
+                    cell_index += block_count
                 if cell_index != cell_ids.size:
                     raise ValueError("Periodic motion support bounds omit target cells.")
                 support_lower = np.asarray(
@@ -3560,7 +3605,7 @@ def advance_owner_local_mesh_motion(
                     ],
                     dtype=np.float64,
                 )
-        except Exception as error:
+        except _EXPECTED_MOTION_ERRORS as error:
             local_error = str(error)
         try:
             _owner_group_fail_if_any(
@@ -3569,7 +3614,7 @@ def advance_owner_local_mesh_motion(
                 f"{axis}_periodic_admission",
                 "owner-local periodic motion",
             )
-        except Exception as error:
+        except _COLLECTIVE_FAILURE_ERRORS as error:
             return _owner_local_rejected(
                 source, target_coordinates, boundary_residual, str(error)
             )
@@ -3617,7 +3662,7 @@ def advance_owner_local_mesh_motion(
             f"{axis}_target_admission",
             "owner-local motion target admission",
         )
-    except Exception as error:
+    except _COLLECTIVE_FAILURE_ERRORS as error:
         return _owner_local_rejected(
             source, target_coordinates, boundary_residual, str(error)
         )
@@ -3650,7 +3695,7 @@ def advance_owner_local_mesh_motion(
             execution_group,
             axis_name=f"{axis}_target_directory",
         )
-    except Exception as error:
+    except _EXPECTED_MOTION_ERRORS as error:
         local_error = str(error)
     try:
         _owner_group_fail_if_any(
@@ -3659,7 +3704,7 @@ def advance_owner_local_mesh_motion(
             f"{axis}_target_view",
             "owner-local motion target view",
         )
-    except Exception as error:
+    except _COLLECTIVE_FAILURE_ERRORS as error:
         return _owner_local_rejected(
             source, target_coordinates, boundary_residual, str(error)
         )
@@ -3696,7 +3741,7 @@ def advance_owner_local_mesh_motion(
                 )
                 local_target_mesh_id = target_local_mesh.mesh_id
                 advance_source_mesh_id = source_local_mesh.mesh_id
-        except Exception as error:
+        except _EXPECTED_MOTION_ERRORS as error:
             local_error = str(error)
         try:
             _owner_group_fail_if_any(
@@ -3705,7 +3750,7 @@ def advance_owner_local_mesh_motion(
                 f"{axis}_canonical_transition",
                 "owner-local motion canonical transition",
             )
-        except Exception as error:
+        except _COLLECTIVE_FAILURE_ERRORS as error:
             return _owner_local_rejected(
                 source, target_coordinates, boundary_residual, str(error)
             )

@@ -10,6 +10,7 @@ import itertools
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
+from typing import final
 
 import equinox as eqx
 import jax
@@ -244,6 +245,7 @@ def overlap(first: np.ndarray, second: np.ndarray) -> bool:
     return bool(np.all(first[0] <= second[1]) and np.all(second[0] <= first[1]))
 
 
+@final
 class ArcPairIntersection(StrictModule):
     result: CurveIntersectionResult | None
 
@@ -261,7 +263,8 @@ def _shared_conic_endpoint_root(
 
     def endpoint_vertices(arc: Arc, /) -> tuple[tuple[TrimRootEndpoint, str], ...]:
         trim = arc.trim
-        assert isinstance(trim, CurveTrimSegment)
+        if not isinstance(trim, CurveTrimSegment):
+            raise TypeError("Arrangement arc trim must be a CurveTrimSegment.")
         first_vertex, last_vertex = (
             (arc.last_vertex, arc.first_vertex)
             if trim.reversed
@@ -312,7 +315,8 @@ def _shared_conic_endpoint_root(
                     first_root.first if endpoint.operand == "first" else first_root.second
                 )
                 trim = arc.trim
-                assert isinstance(trim, CurveTrimSegment)
+                if not isinstance(trim, CurveTrimSegment):
+                    raise TypeError("Arrangement arc trim must be a CurveTrimSegment.")
                 endpoint_region_box = (
                     None
                     if endpoint.source_surface is None
@@ -872,27 +876,6 @@ def _edge_spatial_roots(
     return roots
 
 
-def _normalize_periodic_box(
-    lower: np.ndarray,
-    upper: np.ndarray,
-    reference: np.ndarray,
-    region: SurfaceRegion,
-) -> tuple[np.ndarray, np.ndarray]:
-    lower_, upper_ = lower.copy(), upper.copy()
-    for axis, period in enumerate(region.patch.periods):
-        if period is None or region.patch.native_period_symbols()[axis] != "two_pi":
-            continue
-        shift = round(
-            float((0.5 * (lower[axis] + upper[axis]) - reference[axis]) / float(period))
-        )
-        offset = np.asarray(shift * float(period), np.float64)
-        lower_[axis], upper_[axis] = interval_subtract(
-            (np.asarray(lower_[axis]), np.asarray(upper_[axis])),
-            (offset, offset),
-        )
-    return lower_, upper_
-
-
 def source_pcurve_image(curve: AbstractCurve, first: float, last: float, /) -> np.ndarray:
     return np.asarray(curve.bounding_box(first, last), dtype=np.float64)
 
@@ -1273,6 +1256,7 @@ class FaceFragment:
     orientation: int
 
 
+@final
 class BuiltBoundary(StrictModule):
     geometry: BRepGeometry
     patches: tuple[AbstractSurfacePatch, ...]
@@ -1422,6 +1406,7 @@ def _endpoint_on_carrier(
     )
 
 
+@final
 class _BoundVertex(StrictModule):
     point: np.ndarray
     binding: BRepVertexRoot | None
@@ -1483,6 +1468,7 @@ def _certify_boundary_vertex(
     return _BoundVertex(point, binding, exact_point)
 
 
+@final
 class _BoundaryTopology(StrictModule):
     vertices: list[np.ndarray] = eqx.field(default_factory=list)
     vertex_roots: list[BRepVertexRoot | None] = eqx.field(default_factory=list)
@@ -2277,21 +2263,25 @@ def _triple_vertex_certificate(
     return joint, tuple(lifts)
 
 
+@final
 class _SpatialSourceArc(StrictModule):
     arc: Arc
     edge: int = eqx.field(static=True)
 
 
+@final
 class _SpatialBranchArc(StrictModule):
     arc: Arc
     branch: IntersectionCurve
 
 
+@final
 class _FixedBranchCut(StrictModule):
     cut: Cut
     root: IntersectionCurvePointRoot
 
 
+@final
 class _SpatialArcPair(StrictModule):
     branch: IntersectionCurve
     side: IntersectionSide = eqx.field(static=True)
@@ -2410,7 +2400,8 @@ def _append_spatial_root_cuts(
     source_parameter = source_lower + 0.5 * (source_upper - source_lower)
     first_owner, second_owner = state.branch_owners[branch_arc.token]
     opposite = second_owner if owner == first_owner else first_owner
-    assert source_arc.source_edge is not None
+    if source_arc.source_edge is None:
+        raise RuntimeError("Spatial source arc must bind an authored source edge.")
     vertex = _spatial_root_vertex(owner, source_arc.source_edge, opposite, spatial)
     binding = BRepVertexRoot(spatial)
     root_box = binding.point_enclosure()
@@ -2622,6 +2613,7 @@ def boundary_spatial_events(
                 state.spatial_pairs.add((first_token, last_token))
 
 
+@final
 class _SourceNodeGauge(StrictModule):
     shifts: np.ndarray
     closing: bool

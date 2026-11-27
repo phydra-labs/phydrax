@@ -11,6 +11,7 @@ separately on the current source before composing the chart into a mesh.
 from __future__ import annotations
 
 from fractions import Fraction
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -31,25 +32,16 @@ from ._interval_enclosure import (
     interval_multiply,
     interval_sin,
 )
-from ._rational import fraction_down, fraction_up
+from ._rational import (
+    fraction_down,
+    fraction_up,
+    rational_cross as _cross,
+    rational_dot as _dot,
+)
 from .brep._boolean_core import chart_add, chart_scale, ChartScalar
 from .brep._patches import _validate_source_shadows, CircleCurve
 from .brep._source_embedding import _sheet_sign
 from .brep._trim_helpers import period_scalar_bounds, PeriodOffset
-
-
-def _cross(
-    a: tuple[ExactScalar, ...], b: tuple[ExactScalar, ...], /
-) -> tuple[ExactScalar, ...]:
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
-
-
-def _dot(a: tuple[ExactScalar, ...], b: tuple[ExactScalar, ...], /) -> ExactScalar:
-    return sum((x * y for x, y in zip(a, b, strict=True)), Fraction(0))
 
 
 def _coefficient(value: ExactScalar, /) -> tuple[np.ndarray, np.ndarray]:
@@ -123,6 +115,7 @@ def _star_bound(
     return next(iter(signs)) * orientation, minimum
 
 
+@final
 class CircleFanMaterialMap(StrictModule, NonTrainableState):
     """Map a reference triangle to an exact circle arc and its planar fan.
 

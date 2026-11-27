@@ -14,7 +14,7 @@
 //   (barycentric candidates in Morton order).
 // - Smooth sample p on triangle t: a seed p + c_t n - d n on every solid side
 //   of t, where the curvature shift c_t (0.15 times the mean offset of the
-//   same-patch neighbours from the tangent plane, exactly 0 on a plane) moves
+//   same-patch neighbors from the tangent plane, exactly 0 on a plane) moves
 //   the mirror plane inside convex surfaces so that the bisector surface
 //   straddles the input.
 // - Feature edge sample: around the edge the incident triangles bound angular
@@ -38,7 +38,7 @@
 // Cells. The exact Delaunay triangulation (delaunay3d, symbolic perturbation)
 // of all seeds plus eight far box seeds gives the diagram. Adjacent tets with
 // exactly cospherical vertices (exact insphere = 0) share one Voronoi vertex;
-// the face of cell i towards seed j is the ring of Voronoi vertices around
+// the face of cell i toward seed j is the ring of Voronoi vertices around
 // Delaunay edge (i, j) with repeats removed, dropped when fewer than three
 // remain. Vertices are exact circumcenters (expansions); the published
 // coordinates are their nearest binary64 values. The boundary is exact when
@@ -61,7 +61,7 @@
 // exact reflections (axis-aligned planes) make it exactly cospherical and it
 // merges, but snapped reflections across oblique planes split it into a
 // snap-level cluster that rigid moves keep, and curved surfaces do the same
-// across neighbouring planes. A pair that persists after its rigid moves is
+// across neighboring planes. A pair that persists after its rigid moves is
 // resolved by a lone move of one apex seed (a ghost when there is one), which
 // then leaves its mirror pairs and tilts their facets by up to 2^-10 h. Every
 // pair passes each stage at most once, so the rebuilds terminate.
@@ -89,12 +89,12 @@
 #include <map>
 #include <memory>
 #include <numeric>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "capi_guard.hpp"
 #include "expansion.hpp"
+#include "flat_hash.hpp"
 #include "floating_point_mode.hpp"
 #include "geometry3.hpp"
 #include "mesh.hpp"
@@ -644,21 +644,30 @@ uint64_t morton(const double* p, const double* lower, double scale) {
 
 // Points in a hash grid of cell `cell` anchored at a local origin.
 struct PointGrid {
+  static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
   struct CellKey {
     int64_t i, j, k;
     bool operator==(const CellKey&) const = default;
   };
   struct CellKeyHash {
     std::size_t operator()(const CellKey& c) const noexcept {
-      uint64_t h = static_cast<uint64_t>(c.i) * 0x9e3779b97f4a7c15ULL;
-      h ^= static_cast<uint64_t>(c.j) * 0xbf58476d1ce4e5b9ULL + (h << 6) + (h >> 2);
-      h ^= static_cast<uint64_t>(c.k) * 0x94d049bb133111ebULL + (h << 6) + (h >> 2);
-      return static_cast<std::size_t>(h);
+      std::size_t h = phx::mc::flat_hash_mix64(static_cast<uint64_t>(c.i));
+      h = phx::mc::flat_hash_combine(h, phx::mc::flat_hash_mix64(static_cast<uint64_t>(c.j)));
+      return phx::mc::flat_hash_combine(h, phx::mc::flat_hash_mix64(static_cast<uint64_t>(c.k)));
     }
+  };
+  struct Bucket {
+    uint32_t head = kEmpty;
+    uint32_t tail = kEmpty;
+  };
+  struct Entry {
+    int32_t id;
+    uint32_t next;
   };
   double origin[3]{0.0, 0.0, 0.0};
   double cell;
-  std::unordered_map<CellKey, std::vector<int32_t>, CellKeyHash> bins;
+  phx::mc::FlatHashMap<CellKey, Bucket, CellKeyHash> bins;
+  std::vector<Entry> entries;
   explicit PointGrid(double c, const double* o = nullptr) : cell(c) {
     if (o != nullptr) {
       origin[0] = o[0];
@@ -666,7 +675,10 @@ struct PointGrid {
       origin[2] = o[2];
     }
   }
-  void clear() { bins.clear(); }
+  void clear() {
+    bins.clear();
+    entries.clear();
+  }
   int64_t index(double x, int axis) const {
     if (!(cell > 0.0) || !std::isfinite(cell)) return 0;
     const double q = std::floor((x - origin[axis]) / cell);
@@ -677,9 +689,17 @@ struct PointGrid {
     return static_cast<int64_t>(q);
   }
   void add(const double* p, int32_t id) {
-    bins[{index(p[0], 0), index(p[1], 1), index(p[2], 2)}].push_back(id);
+    const uint32_t node = static_cast<uint32_t>(entries.size());
+    entries.push_back({id, kEmpty});
+    auto [it, inserted] = bins.try_emplace(
+        CellKey{index(p[0], 0), index(p[1], 1), index(p[2], 2)}, Bucket{node, node});
+    if (!inserted) {
+      entries[it->second.tail].next = node;
+      it->second.tail = node;
+    }
   }
-  // Calls f(id) for the points of the 27 cells about p.
+  // Calls f(id) for the points of the 27 cells about p in deterministic
+  // cell and insertion order.
   template <class F>
   void visit(const double* p, F&& f) const {
     const int64_t i = index(p[0], 0), j = index(p[1], 1), k = index(p[2], 2);
@@ -688,7 +708,9 @@ struct PointGrid {
         for (int64_t di = -1; di <= 1; ++di) {
           const auto found = bins.find({i + di, j + dj, k + dk});
           if (found == bins.end()) continue;
-          for (const int32_t id : found->second) f(id);
+          for (uint32_t node = found->second.head; node != kEmpty; node = entries[node].next) {
+            f(entries[node].id);
+          }
         }
   }
 };
@@ -1040,22 +1062,22 @@ class Seeder {
       const bool closed = chain.front() == chain.back() && degree[chain.front()] == 2;
       const int64_t pieces = std::max<int64_t>(1, safe_round_count(length / r_, int64_t{1} << 22));
       const double step = length / static_cast<double>(pieces);
-      double travelled = 0.0;
+      double traveled = 0.0;
       std::size_t segment = 1;
       for (int64_t q = closed ? 0 : 1; q < pieces; ++q) {
         const double target = step * static_cast<double>(q);
         while (segment < chain.size()) {
           const double piece = std::sqrt(
               geometry::squared_distance(s_.point(chain[segment - 1]), s_.point(chain[segment])));
-          if (travelled + piece >= target) break;
-          travelled += piece;
+          if (traveled + piece >= target) break;
+          traveled += piece;
           ++segment;
         }
         if (segment >= chain.size()) break;
         const double* a = s_.point(chain[segment - 1]);
         const double* b = s_.point(chain[segment]);
         const double piece = std::sqrt(geometry::squared_distance(a, b));
-        const double u = piece > 0.0 ? std::clamp((target - travelled) / piece, 0.0, 1.0) : 0.0;
+        const double u = piece > 0.0 ? std::clamp((target - traveled) / piece, 0.0, 1.0) : 0.0;
         double p[3];
         for (int k = 0; k < 3; ++k) p[k] = a[k] + u * (b[k] - a[k]);
         if (!near(p, 0.5 * r_)) push(p, kEdge, chain_edges[segment - 1]);
@@ -1567,8 +1589,8 @@ class Builder {
   // Published cells and faces (loops over tet-class vertices).
   std::vector<int32_t> loops_;
   std::vector<int64_t> loop_offsets_{0};
-  std::vector<int32_t> loop_cells_;   // owner cell, neighbour cell (-1 exterior)
-  std::vector<int32_t> loop_seeds_;   // owner seed, neighbour seed
+  std::vector<int32_t> loop_cells_;   // owner cell, neighbor cell (-1 exterior)
+  std::vector<int32_t> loop_seeds_;   // owner seed, neighbor seed
   std::vector<int32_t> cell_seed_list_;
 
   int32_t vertex_of(int32_t t) {
@@ -1669,7 +1691,7 @@ class Builder {
     std::vector<int32_t> ring_tets, loop;
     std::vector<int32_t> neighbor_tet;
     for (const int32_t i : cell_seed_list_) {
-      // Delaunay neighbours of i with a representative tet each.
+      // Delaunay neighbors of i with a representative tet each.
       std::vector<std::pair<int32_t, int32_t>> around;
       bool leak = false;
       for (int64_t k = star_offsets_[i]; k < star_offsets_[i + 1]; ++k) {
@@ -1783,7 +1805,7 @@ void Builder::publish(phx_mc_voronoi_cells& out) {
   out.face_vertices = loops_;
   out.face_cells = loop_cells_;
   out.face_facets.assign(faces, -1);
-  // Boundary vertices: nearest triangle; faces between regions or towards a
+  // Boundary vertices: nearest triangle; faces between regions or toward a
   // ghost take the facet of the triangle nearest their vertex centroid.
   const TriangleGrid& grid = seeder_.triangles();
   const double reach = seeder_.reach();

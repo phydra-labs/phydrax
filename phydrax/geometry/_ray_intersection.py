@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from enum import IntEnum
+from typing import final
 
 import jax.numpy as jnp
 from jax import Array
@@ -27,6 +28,7 @@ class RayIntersectionStatus(IntEnum):
     BEHIND_RAY = 6
 
 
+@final
 class RayIntersectionResult(StrictModule, NonTrainableState):
     """Fixed-shape ray-plane hit facts.
 

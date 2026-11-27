@@ -34,6 +34,7 @@ from ._planar_primitives import (
     triangle_pair_separation,
     TriangleEnclosures,
 )
+from ._rational import rational_cross, rational_dot, rational_sub
 from ._source_boundary_records import SourceBoundaryChartWitness, SourceBoundaryQuery
 from ._source_fidelity_certificate import SourceFidelityCertificate
 from .implicit._adaptive_discovery import (
@@ -784,20 +785,16 @@ def _volume_face_owners(
                             "Target reference face has fewer than three vertices.",
                             status="unresolved",
                         )
-                    normal = _cross3((points[0], points[1], points[2]))
+                    normal = rational_cross(
+                        rational_sub(points[1], points[0]),
+                        rational_sub(points[2], points[0]),
+                    )
                     center = (
                         sum((point[0] for point in points), Fraction(0)) / len(points),
                         sum((point[1] for point in points), Fraction(0)) / len(points),
                         sum((point[2] for point in points), Fraction(0)) / len(points),
                     )
-                    outward = _dot3(
-                        normal,
-                        (
-                            center[0] - cell_center[0],
-                            center[1] - cell_center[1],
-                            center[2] - cell_center[2],
-                        ),
-                    )
+                    outward = rational_dot(normal, rational_sub(center, cell_center))
                     if outward == 0:
                         raise SourceCoverageUnavailable(
                             "Target reference face has no oriented outward normal.",
@@ -1664,7 +1661,8 @@ def _cad_target_root_partition(
                     "CAD target curve changes root ancestry.", status="violated"
                 )
             root_interval = original.source_parameter_intervals[old]
-            assert root_interval is not None
+            if root_interval is None:
+                raise RuntimeError("Validated root curve interval unexpectedly missing.")
             if not root_interval[0] <= interval[0] < interval[1] <= root_interval[1]:
                 raise SourceCoverageUnavailable(
                     "CAD target curve interval leaves its root.", status="violated"
@@ -2031,7 +2029,7 @@ def _cad_chart_topology_degree(
         row_targets.append((ids[0], ids[1], ids[2]))
         row_uv.append(uv)
         row_chart_signs.append(chart_sign)
-        # Plane-chart rows are labelled below, once every curve label is known.
+        # Plane-chart rows are labeled below, once every curve label is known.
         if patch in plane_patches:
             row_labels.append(((), (), ()))
         else:
@@ -3397,32 +3395,6 @@ def _single_sheet_preimages(
             )
         )
     return tuple(preimages)
-
-
-def _cross3(points: _Triangle3, /) -> _Point3:
-    first = (
-        points[1][0] - points[0][0],
-        points[1][1] - points[0][1],
-        points[1][2] - points[0][2],
-    )
-    second = (
-        points[2][0] - points[0][0],
-        points[2][1] - points[0][1],
-        points[2][2] - points[0][2],
-    )
-    return (
-        first[1] * second[2] - first[2] * second[1],
-        first[2] * second[0] - first[0] * second[2],
-        first[0] * second[1] - first[1] * second[0],
-    )
-
-
-def _dot3(
-    first: tuple[Fraction, Fraction, Fraction],
-    second: tuple[Fraction, Fraction, Fraction],
-    /,
-) -> Fraction:
-    return sum((a * b for a, b in zip(first, second, strict=True)), Fraction(0))
 
 
 def _target_face_chart_keys(

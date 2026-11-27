@@ -279,4 +279,12 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
                                 const double* coeff_hi, int64_t coeff_count,
                                 SsiSingularity& out);
 
+// Workspace-reusing overload for callers running many deflations in a loop.
+int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
+                                const double q_init[4], const double box_lo[4],
+                                const double box_hi[4], const double* coeff_lo,
+                                const double* coeff_hi, int64_t coeff_count,
+                                EvaluationWorkspace& pt_ws, IntervalEvaluationWorkspace& iv_ws,
+                                SsiSingularity& out);
+
 }  // namespace phx::mc::cad

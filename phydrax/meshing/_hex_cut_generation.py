@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, product
-from typing import Any, cast, final, TypeAlias
+from typing import Any, cast, final
 
 import equinox as eqx
 import numpy as np
@@ -75,9 +75,9 @@ from ._hex_schedule import NativeHexGridSchedule
 from ._plc_source import PiecewiseLinearComplex
 
 
-Point3: TypeAlias = tuple[Fraction, Fraction, Fraction]
-ExactPoint3: TypeAlias = tuple[ExactScalar, ExactScalar, ExactScalar]
-Weights: TypeAlias = tuple[tuple[int, Fraction], ...]
+type Point3 = tuple[Fraction, Fraction, Fraction]
+type ExactPoint3 = tuple[ExactScalar, ExactScalar, ExactScalar]
+type Weights = tuple[tuple[int, Fraction], ...]
 
 
 def _fraction_point3(values: np.ndarray, /) -> Point3:

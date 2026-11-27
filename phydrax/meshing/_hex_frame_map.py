@@ -8,14 +8,6 @@ import math
 from collections import defaultdict, deque
 from fractions import Fraction
 from itertools import permutations, product
-from typing import TypeAlias
-
-
-_ExactAxis3: TypeAlias = tuple[Fraction, Fraction, Fraction]
-_ExactFrame3: TypeAlias = tuple[_ExactAxis3, _ExactAxis3, _ExactAxis3]
-_ExactKnotAxis: TypeAlias = tuple[Fraction, ...]
-_ExactKnots3: TypeAlias = tuple[_ExactKnotAxis, _ExactKnotAxis, _ExactKnotAxis]
-
 
 import jax.numpy as jnp
 import numpy as np
@@ -64,6 +56,9 @@ from ._hex_cut_generation import BalancedCutHexConstruction, generate_balanced_c
 from ._hex_cut_preparation import _generic_axis_knots, prepare_balanced_cut_grid
 from ._hex_frame_records import (
     _exact_frame_transition,
+    _ExactAxis3,
+    _ExactFrame3,
+    _ExactKnots3,
     FrameFieldObstructionRecord,
     FrameFieldRefusal,
     HexFrameFieldSolution,

@@ -27,10 +27,11 @@ V3's, in the certificate.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from functools import lru_cache
 
 import numpy as np
 
+from ..._bvh import bvh_overlap_pair_blocks, prepare_bvh
 from ..._meshcore import (
     cad_geometry_evaluate,
     cad_mesh,
@@ -53,6 +54,7 @@ from ...discretization.fem._reference import (
     FiniteElementSpec,
     lagrange_element,
 )
+from ...typing import checked
 from .._association import GeometryAssociation
 from .._certification_schedule import MeshCertificationSchedule
 from .._contracts import MeshingFailure, MeshingFailureCategory, MeshingFailureEvidence
@@ -78,6 +80,7 @@ from .._sizing import (
     UniformSizeControl,
 )
 from .._volume_generation import _shape_targets_gated, PLC_SEARCH_BUDGET
+from ._native import _PreparedDirectBRepCadVolume
 from ._native_cad_bundle import cad_bundle_support_issues, cad_geometry_bundle
 from ._native_cad_volume import (
     _domain_scope_rows,
@@ -89,15 +92,12 @@ from ._native_cad_volume import (
 from ._native_volume import source_organization, SourceOrganizationLayout
 
 
-if TYPE_CHECKING:
-    from ._native import _PreparedDirectBRepCadVolume
-
-
 # Native cell edge order (phx_mc_cad_quadratic_nodes): 01 02 03 12 13 23.
 _NATIVE_EDGES = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
 _BLOCK = "native-cad-tetrahedra"
 
 
+@checked
 def cad_solid_support_issues(
     prepared: _PreparedDirectBRepCadVolume, /
 ) -> tuple[str, ...]:
@@ -713,18 +713,28 @@ def _has_zero_proximity_gap(
             vertex_dist, vertex_near = _triangle_distances(
                 points[own_vertices], points[triangles[theirs]]
             )
-            if np.any(vertex_dist - deviations[theirs[vertex_near]] <= 0.0):
+            zero_rows = np.flatnonzero(
+                vertex_dist - deviations[theirs[vertex_near]] <= 0.0
+            )
+            if zero_rows.size:
                 if not control.opposite_normals_only:
                     return True
-                for v_idx, t_row in zip(
-                    own_vertices.tolist(), theirs[vertex_near].tolist(), strict=True
+                incident_by_vertex: dict[int, list[int]] = {}
+                for tri_row, corners in zip(
+                    mine.tolist(), triangles[mine].tolist(), strict=True
                 ):
-                    incident = mine[np.any(triangles[mine] == v_idx, axis=1)]
+                    for corner in corners:
+                        incident_by_vertex.setdefault(corner, []).append(tri_row)
+                for row in zero_rows.tolist():
+                    v_idx = int(own_vertices[row])
+                    t_row = int(theirs[vertex_near[row]])
+                    incident = incident_by_vertex[v_idx]
                     if np.any(np.sum(normals[incident] * normals[t_row], axis=1) < 0.0):
                         return True
     return False
 
 
+@checked
 def construct_cad_solid(prepared: _PreparedDirectBRepCadVolume, /) -> CadSolidResult:
     """One native ``cad_mesh_solid`` call for the prepared CAD volume.
 
@@ -780,10 +790,14 @@ def construct_cad_solid(prepared: _PreparedDirectBRepCadVolume, /) -> CadSolidRe
         ) from error
 
 
-def _lagrange_to_bernstein_matrix(
-    degree: int, reference_nodes: np.ndarray, /
-) -> np.ndarray:
-    """Convert tetrahedron nodal coordinates to Bernstein-Bezier control points."""
+@lru_cache(maxsize=16)
+def _bernstein_tet_basis_table(
+    degree: int, ref_nodes_bytes: bytes, node_count: int, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cached tetrahedron Bernstein Vandermonde, multi-indices, and multinomial coeffs."""
+    reference_nodes = np.frombuffer(ref_nodes_bytes, dtype=np.float64).reshape(
+        (node_count, 3)
+    )
     bary = np.column_stack(
         (
             1.0 - np.sum(reference_nodes, axis=1),
@@ -792,29 +806,99 @@ def _lagrange_to_bernstein_matrix(
             reference_nodes[:, 2],
         )
     )
-    multi_indices = [
+    multi_indices_list = [
         (a0, a1, a2, degree - a0 - a1 - a2)
         for a0 in range(degree + 1)
         for a1 in range(degree + 1 - a0)
         for a2 in range(degree + 1 - a0 - a1)
     ]
+    multi_indices = np.asarray(multi_indices_list, dtype=np.int64)
     fact_p = math.factorial(degree)
-    vandermonde = np.empty((bary.shape[0], len(multi_indices)), dtype=np.float64)
-    for col, (a0, a1, a2, a3) in enumerate(multi_indices):
-        coeff = fact_p / (
-            math.factorial(a0)
-            * math.factorial(a1)
-            * math.factorial(a2)
-            * math.factorial(a3)
-        )
+    coeffs = np.asarray(
+        [
+            fact_p
+            / (
+                math.factorial(a0)
+                * math.factorial(a1)
+                * math.factorial(a2)
+                * math.factorial(a3)
+            )
+            for a0, a1, a2, a3 in multi_indices_list
+        ],
+        dtype=np.float64,
+    )
+    vandermonde = np.empty((node_count, multi_indices.shape[0]), dtype=np.float64)
+    for col, (a0, a1, a2, a3) in enumerate(multi_indices_list):
         vandermonde[:, col] = (
-            coeff
+            coeffs[col]
             * (bary[:, 0] ** a0)
             * (bary[:, 1] ** a1)
             * (bary[:, 2] ** a2)
             * (bary[:, 3] ** a3)
         )
-    return np.linalg.inv(vandermonde)
+    vandermonde.setflags(write=False)
+    multi_indices.setflags(write=False)
+    coeffs.setflags(write=False)
+    return vandermonde, multi_indices, coeffs
+
+
+def _bernstein_tet_eval(
+    degree: int,
+    multi_indices: np.ndarray,
+    coeffs: np.ndarray,
+    xi: np.ndarray,
+    /,
+    *,
+    need_grads: bool,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Vectorized pure-NumPy Bernstein basis values and optional gradients on tetrahedra."""
+    count = xi.shape[0]
+    bary = np.column_stack((1.0 - np.sum(xi, axis=1), xi[:, 0], xi[:, 1], xi[:, 2]))
+    powers = np.empty((count, 4, degree + 1), dtype=np.float64)
+    powers[:, :, 0] = 1.0
+    for power in range(1, degree + 1):
+        powers[:, :, power] = powers[:, :, power - 1] * bary
+    a0 = multi_indices[:, 0]
+    a1 = multi_indices[:, 1]
+    a2 = multi_indices[:, 2]
+    a3 = multi_indices[:, 3]
+    p0 = powers[:, 0, a0]
+    p1 = powers[:, 1, a1]
+    p2 = powers[:, 2, a2]
+    p3 = powers[:, 3, a3]
+    values = coeffs[None, :] * p0 * p1 * p2 * p3
+    if not need_grads:
+        return values, None
+    d0 = (
+        np.where(a0 > 0, coeffs * a0, 0.0)[None, :]
+        * powers[:, 0, np.maximum(a0 - 1, 0)]
+        * p1
+        * p2
+        * p3
+    )
+    d1 = (
+        np.where(a1 > 0, coeffs * a1, 0.0)[None, :]
+        * p0
+        * powers[:, 1, np.maximum(a1 - 1, 0)]
+        * p2
+        * p3
+    )
+    d2 = (
+        np.where(a2 > 0, coeffs * a2, 0.0)[None, :]
+        * p0
+        * p1
+        * powers[:, 2, np.maximum(a2 - 1, 0)]
+        * p3
+    )
+    d3 = (
+        np.where(a3 > 0, coeffs * a3, 0.0)[None, :]
+        * p0
+        * p1
+        * p2
+        * powers[:, 3, np.maximum(a3 - 1, 0)]
+    )
+    grads = np.stack((d1 - d0, d2 - d0, d3 - d0), axis=2)
+    return values, grads
 
 
 def _reference_simplex_lattice(divisions: int, /) -> np.ndarray:
@@ -827,70 +911,230 @@ def _reference_simplex_lattice(divisions: int, /) -> np.ndarray:
     return np.asarray(points, dtype=np.float64)
 
 
-def _invert_curved_tetrahedron(
-    element: FiniteElementSpec,
-    cell_nodes: np.ndarray,
-    seed: np.ndarray,
-    lattice_ref: np.ndarray,
-    lattice_basis: np.ndarray,
-    /,
-) -> np.ndarray | None:
-    """Return reference coordinates xi where F(xi) == seed, or None if not solved."""
-    corners = cell_nodes[:4]
-    scale = float(np.max(np.linalg.norm(cell_nodes - corners[0], axis=1)))
-    if not math.isfinite(scale) or scale <= 0.0:
-        return None
-    starts: list[np.ndarray] = []
-    # 1. Affine inverse clamped into the reference tetrahedron.
-    affine_edges = (corners[1:] - corners[0]).T
+def _solve_3x3_batch(
+    matrices: np.ndarray, rhs: np.ndarray, /
+) -> tuple[np.ndarray, np.ndarray]:
+    """Solve batched 3x3 linear systems, marking singular or non-finite rows false."""
+    count = matrices.shape[0]
+    solutions = np.zeros((count, 3), dtype=np.float64)
+    det = np.linalg.det(matrices)
+    solvable = np.isfinite(det) & (np.abs(det) > 0.0)
+    ok = np.zeros((count,), dtype=np.bool_)
+    if not np.any(solvable):
+        return solutions, ok
     try:
-        affine_xi = np.linalg.solve(affine_edges, seed - corners[0])
-        if np.all(np.isfinite(affine_xi)):
-            starts.append(np.clip(affine_xi, 0.0, 1.0))
+        solved = np.linalg.solve(matrices[solvable], rhs[solvable, :, None])[..., 0]
+        solutions[solvable] = solved
+        ok[solvable] = np.all(np.isfinite(solved), axis=1)
     except np.linalg.LinAlgError:
-        pass
-    # 2. Closest point on a dense reference simplex lattice.
-    sampled = lattice_basis @ cell_nodes
-    closest = int(np.argmin(np.sum((sampled - seed) ** 2, axis=1)))
-    starts.append(lattice_ref[closest].copy())
-    residual_tol = 1e-11 * scale
-    for initial in starts:
-        xi = initial.copy()
-        for _ in range(25):
-            values, grads = element.tabulate(xi[None, :])
-            pos = np.asarray(values, dtype=np.float64)[0] @ cell_nodes
-            diff = seed - pos
-            err = float(np.linalg.norm(diff))
-            if err <= residual_tol:
-                return xi
-            jac = cell_nodes.T @ np.asarray(grads, dtype=np.float64)[0]
+        for row in np.flatnonzero(solvable).tolist():
             try:
-                step = np.linalg.solve(jac, diff)
+                solved_row = np.linalg.solve(matrices[row], rhs[row])
             except np.linalg.LinAlgError:
-                break
-            if not np.all(np.isfinite(step)):
-                break
-            alpha = 1.0
-            improved = False
-            while alpha >= 1.0 / 64.0:
-                trial = xi + alpha * step
-                if float(np.max(np.abs(trial))) > 8.0:
-                    alpha *= 0.5
-                    continue
-                t_val, _ = element.tabulate(trial[None, :])
-                t_pos = np.asarray(t_val, dtype=np.float64)[0] @ cell_nodes
-                if float(np.linalg.norm(seed - t_pos)) < err:
-                    xi = trial
-                    improved = True
+                continue
+            if np.all(np.isfinite(solved_row)):
+                solutions[row] = solved_row
+                ok[row] = True
+    return solutions, ok
+
+
+def _bvh_overlap_pairs_all(
+    first_min: np.ndarray,
+    first_max: np.ndarray,
+    second_min: np.ndarray,
+    second_max: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    first_bvh = prepare_bvh(first_min, first_max, dtype=np.float64)
+    second_bvh = prepare_bvh(second_min, second_max, dtype=np.float64)
+    first_parts: list[np.ndarray] = []
+    second_parts: list[np.ndarray] = []
+    for left, right in bvh_overlap_pair_blocks(
+        first_bvh, second_bvh, include_touching=True
+    ):
+        first_parts.append(left)
+        second_parts.append(right)
+    if not first_parts:
+        empty = np.empty((0,), dtype=np.int64)
+        return empty, empty
+    return np.concatenate(first_parts), np.concatenate(second_parts)
+
+
+def _invert_curved_tetrahedra_batch(
+    degree: int,
+    multi_indices: np.ndarray,
+    coeffs: np.ndarray,
+    cand_bezier: np.ndarray,
+    cand_nodes: np.ndarray,
+    cand_seeds: np.ndarray,
+    lattice_ref: np.ndarray,
+    lattice_bernstein: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batch-invert curved tetrahedron maps F(xi) == seed in vectorized NumPy."""
+    count = cand_seeds.shape[0]
+    solved_mask = np.zeros((count,), dtype=np.bool_)
+    solved_xi = np.zeros((count, 3), dtype=np.float64)
+    if count == 0:
+        return solved_mask, solved_xi
+    corners = cand_nodes[:, :4, :]
+    scale = np.max(np.linalg.norm(cand_nodes - corners[:, :1, :], axis=2), axis=1)
+    valid_scale = np.isfinite(scale) & (scale > 0.0)
+    if not np.any(valid_scale):
+        return solved_mask, solved_xi
+    residual_tol = 1e-11 * scale
+
+    # 1. Affine inverse clamped into the reference tetrahedron.
+    affine_edges = np.transpose(corners[:, 1:, :] - corners[:, :1, :], (0, 2, 1))
+    affine_xi, affine_ok = _solve_3x3_batch(affine_edges, cand_seeds - corners[:, 0, :])
+    start1 = np.clip(affine_xi, 0.0, 1.0)
+
+    # 2. Closest point on a dense reference simplex lattice.
+    sampled = lattice_bernstein[None, :, :] @ cand_bezier
+    closest = np.argmin(np.sum((sampled - cand_seeds[:, None, :]) ** 2, axis=2), axis=1)
+    start2 = lattice_ref[closest]
+
+    def run_newton(initial_xi: np.ndarray, run_mask: np.ndarray) -> None:
+        active = np.flatnonzero(run_mask)
+        if not active.size:
+            return
+        xi = initial_xi[active].copy()
+        for _ in range(25):
+            vals, grads = _bernstein_tet_eval(
+                degree, multi_indices, coeffs, xi, need_grads=True
+            )
+            if grads is None:
+                raise RuntimeError("Curved Newton step requires Bernstein gradients.")
+            bez = cand_bezier[active]
+            pos = (vals[:, None, :] @ bez)[:, 0, :]
+            diff = cand_seeds[active] - pos
+            err = np.linalg.norm(diff, axis=1)
+            done = err <= residual_tol[active]
+            if np.any(done):
+                done_rows = active[done]
+                solved_mask[done_rows] = True
+                solved_xi[done_rows] = xi[done]
+            rem = ~done
+            if not np.any(rem):
+                return
+            active = active[rem]
+            xi = xi[rem]
+            bez = bez[rem]
+            grads = grads[rem]
+            diff = diff[rem]
+            err = err[rem]
+            jac = np.transpose(bez, (0, 2, 1)) @ grads
+            step, step_ok = _solve_3x3_batch(jac, diff)
+            if not np.any(step_ok):
+                return
+            active = active[step_ok]
+            xi = xi[step_ok]
+            bez = bez[step_ok]
+            err = err[step_ok]
+            step = step[step_ok]
+            searching = np.ones((active.size,), dtype=np.bool_)
+            improved = np.zeros((active.size,), dtype=np.bool_)
+            next_xi = xi.copy()
+            for alpha in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625):
+                cand_pos = np.flatnonzero(searching)
+                if not cand_pos.size:
                     break
-                alpha *= 0.5
-            if not improved:
-                break
-        values, _ = element.tabulate(xi[None, :])
-        pos = np.asarray(values, dtype=np.float64)[0] @ cell_nodes
-        if float(np.linalg.norm(seed - pos)) <= residual_tol:
-            return xi
-    return None
+                trial = xi[cand_pos] + alpha * step[cand_pos]
+                in_range = np.max(np.abs(trial), axis=1) <= 8.0
+                if not np.any(in_range):
+                    continue
+                eval_pos = cand_pos[in_range]
+                trial_in = trial[in_range]
+                t_vals, _ = _bernstein_tet_eval(
+                    degree, multi_indices, coeffs, trial_in, need_grads=False
+                )
+                t_pos = (t_vals[:, None, :] @ bez[eval_pos])[:, 0, :]
+                t_err = np.linalg.norm(cand_seeds[active[eval_pos]] - t_pos, axis=1)
+                better = t_err < err[eval_pos]
+                if np.any(better):
+                    good = eval_pos[better]
+                    next_xi[good] = trial_in[better]
+                    improved[good] = True
+                    searching[good] = False
+            if not np.any(improved):
+                return
+            active = active[improved]
+            xi = next_xi[improved]
+        if active.size:
+            vals, _ = _bernstein_tet_eval(
+                degree, multi_indices, coeffs, xi, need_grads=False
+            )
+            pos = (vals[:, None, :] @ cand_bezier[active])[:, 0, :]
+            done = (
+                np.linalg.norm(cand_seeds[active] - pos, axis=1) <= residual_tol[active]
+            )
+            if np.any(done):
+                done_rows = active[done]
+                solved_mask[done_rows] = True
+                solved_xi[done_rows] = xi[done]
+
+    run_newton(start1, valid_scale & affine_ok)
+    run_newton(start2, valid_scale & ~solved_mask)
+    return solved_mask, solved_xi
+
+
+def _affine_tet_seed_holders(
+    points: np.ndarray,
+    cells: np.ndarray,
+    cell_global_rows: np.ndarray,
+    seeds: np.ndarray,
+    surface: set[tuple[int, ...]],
+    /,
+) -> tuple[list[list[int]], list[bool]]:
+    """Classify seeds against affine tetrahedra via AABB BVH + exact orient3d."""
+    seed_count = seeds.shape[0]
+    holders: list[list[int]] = [[] for _ in range(seed_count)]
+    on_surface = [False] * seed_count
+    if seed_count == 0 or cells.shape[0] == 0:
+        return holders, on_surface
+    tet_verts = points[cells]
+    tet_min = np.min(tet_verts, axis=1)
+    tet_max = np.max(tet_verts, axis=1)
+    cand_seeds, cand_locals = _bvh_overlap_pairs_all(seeds, seeds, tet_min, tet_max)
+    if not cand_seeds.size:
+        return holders, on_surface
+    faces = ((1, 2, 3), (0, 2, 3), (0, 1, 3), (0, 1, 2))
+    unique_locals, inverse_locals = np.unique(cand_locals, return_inverse=True)
+    sub_cells = cells[unique_locals]
+    expected = [
+        exact_orient3d(
+            points[sub_cells[:, face[0]]],
+            points[sub_cells[:, face[1]]],
+            points[sub_cells[:, face[2]]],
+            points[sub_cells[:, slot]],
+        ).astype(np.int64)
+        for slot, face in enumerate(faces)
+    ]
+    pair_cells = cells[cand_locals]
+    pair_points = seeds[cand_seeds]
+    signs = np.stack(
+        [
+            exact_orient3d(
+                points[pair_cells[:, face[0]]],
+                points[pair_cells[:, face[1]]],
+                points[pair_cells[:, face[2]]],
+                pair_points,
+            ).astype(np.int64)
+            * expected[slot][inverse_locals]
+            for slot, face in enumerate(faces)
+        ],
+        axis=1,
+    )
+    inside = np.flatnonzero(np.all(signs >= 0, axis=1))
+    for hit in inside.tolist():
+        seed_row = int(cand_seeds[hit])
+        local = int(cand_locals[hit])
+        cell_idx = int(cell_global_rows[local])
+        holders[seed_row].append(cell_idx)
+        for slot in np.flatnonzero(signs[hit] == 0).tolist():
+            if tuple(sorted(cells[local, list(faces[slot])].tolist())) in surface:
+                on_surface[seed_row] = True
+    return holders, on_surface
 
 
 def _curved_seed_regions(
@@ -916,7 +1160,7 @@ def _curved_seed_regions(
     }
     faces = ((1, 2, 3), (0, 2, 3), (0, 1, 3), (0, 1, 2))
     cell_nodes = coords[route]
-    ref_nodes = np.asarray(element.reference_nodes, dtype=np.float64)
+    ref_nodes = np.ascontiguousarray(element.reference_nodes, dtype=np.float64)
     bary_ref = np.column_stack(
         (
             1.0 - np.sum(ref_nodes, axis=1),
@@ -932,87 +1176,72 @@ def _curved_seed_regions(
     affine_rows = np.flatnonzero(~is_curved)
     curved_rows = np.flatnonzero(is_curved)
     affine_points = np.asarray(volume.points, dtype=np.float64)
-    affine_cells = cells[affine_rows]
-    affine_corners = [affine_points[affine_cells[:, list(face)]] for face in faces]
-    affine_expected = [
-        exact_orient3d(
-            corner[:, 0], corner[:, 1], corner[:, 2], affine_points[affine_cells[:, slot]]
-        ).astype(np.int64)
-        for slot, corner in enumerate(affine_corners)
-    ]
-    transform = _lagrange_to_bernstein_matrix(element.degree, ref_nodes)
-    curved_nodes = cell_nodes[curved_rows]
-    bezier = np.transpose(np.transpose(curved_nodes, (0, 2, 1)) @ transform.T, (0, 2, 1))
-    box_min = np.min(bezier, axis=1) if curved_rows.size else np.zeros((0, 3))
-    box_max = np.max(bezier, axis=1) if curved_rows.size else np.zeros((0, 3))
-    margin = (
-        1e-9 * np.maximum(1.0, np.max(box_max - box_min, axis=1, keepdims=True))
-        if curved_rows.size
-        else np.zeros((0, 1))
+    seeds_f64 = np.asarray(seeds, dtype=np.float64)
+    holders, on_surface = _affine_tet_seed_holders(
+        affine_points, cells[affine_rows], affine_rows, seeds_f64, surface
     )
-    lattice_ref = _reference_simplex_lattice(4)
-    lattice_basis = np.asarray(element.tabulate(lattice_ref)[0], dtype=np.float64)
-    bary_tol = 1e-9
-    result = np.full((seeds.shape[0],), -1, dtype=np.int64)
-    for row, seed in enumerate(seeds):
-        holders: list[int] = []
-        on_surface = False
-        if affine_rows.size:
-            point = np.broadcast_to(seed, (affine_cells.shape[0], 3))
-            signs = np.stack(
-                [
-                    exact_orient3d(
-                        corner[:, 0], corner[:, 1], corner[:, 2], point
-                    ).astype(np.int64)
-                    * sign
-                    for corner, sign in zip(affine_corners, affine_expected, strict=True)
-                ],
-                axis=1,
+    if curved_rows.size and seeds_f64.shape[0]:
+        vandermonde, multi_indices, coeffs = _bernstein_tet_basis_table(
+            element.degree, ref_nodes.tobytes(), ref_nodes.shape[0]
+        )
+        curved_nodes = cell_nodes[curved_rows]
+        node_count = ref_nodes.shape[0]
+        rhs = np.transpose(curved_nodes, (1, 0, 2)).reshape((node_count, -1))
+        bezier = np.transpose(
+            np.linalg.solve(vandermonde, rhs).reshape((node_count, curved_rows.size, 3)),
+            (1, 0, 2),
+        )
+        box_min = np.min(bezier, axis=1)
+        box_max = np.max(bezier, axis=1)
+        margin = 1e-9 * np.maximum(1.0, np.max(box_max - box_min, axis=1, keepdims=True))
+        cand_seeds, cand_locals = _bvh_overlap_pairs_all(
+            seeds_f64, seeds_f64, box_min - margin, box_max + margin
+        )
+        if cand_seeds.size:
+            lattice_ref = _reference_simplex_lattice(4)
+            lattice_bernstein, _ = _bernstein_tet_eval(
+                element.degree, multi_indices, coeffs, lattice_ref, need_grads=False
             )
-            local_holders = np.flatnonzero(np.all(signs >= 0, axis=1))
-            for local in local_holders.tolist():
-                cell_idx = int(affine_rows[local])
-                holders.append(cell_idx)
-                for slot in np.flatnonzero(signs[local] == 0).tolist():
-                    if (
-                        tuple(sorted(cells[cell_idx, list(faces[slot])].tolist()))
-                        in surface
-                    ):
-                        on_surface = True
-        if curved_rows.size:
-            in_box = np.all(
-                (seed >= box_min - margin) & (seed <= box_max + margin), axis=1
+            solved_mask, solved_xi = _invert_curved_tetrahedra_batch(
+                element.degree,
+                multi_indices,
+                coeffs,
+                bezier[cand_locals],
+                curved_nodes[cand_locals],
+                seeds_f64[cand_seeds],
+                lattice_ref,
+                lattice_bernstein,
             )
-            for local in np.flatnonzero(in_box).tolist():
-                xi = _invert_curved_tetrahedron(
-                    element, curved_nodes[local], seed, lattice_ref, lattice_basis
-                )
-                if xi is None:
-                    continue
+            bary_tol = 1e-9
+            for pair_idx in np.flatnonzero(solved_mask).tolist():
+                xi = solved_xi[pair_idx]
                 bary = np.asarray(
                     (1.0 - xi[0] - xi[1] - xi[2], xi[0], xi[1], xi[2]),
                     dtype=np.float64,
                 )
                 if not np.all(bary >= -bary_tol):
                     continue
-                cell_idx = int(curved_rows[local])
-                holders.append(cell_idx)
+                seed_row = int(cand_seeds[pair_idx])
+                cell_idx = int(curved_rows[cand_locals[pair_idx]])
+                holders[seed_row].append(cell_idx)
                 for slot in np.flatnonzero(bary <= bary_tol).tolist():
                     if (
                         tuple(sorted(cells[cell_idx, list(faces[slot])].tolist()))
                         in surface
                     ):
-                        on_surface = True
-        if not holders:
+                        on_surface[seed_row] = True
+    result = np.full((seeds_f64.shape[0],), -1, dtype=np.int64)
+    for row, seed in enumerate(seeds_f64):
+        if not holders[row]:
             continue
-        if on_surface or np.unique(regions[holders]).size != 1:
+        if on_surface[row] or np.unique(regions[holders[row]]).size != 1:
             raise MeshingFailure(
                 MeshingFailureCategory.REGION_RESOLUTION_FAILED,
                 f"Native CAD seed {seed.tolist()!r} lies on the certified surface.",
                 provider_code="plc_source_invalid_seed",
                 stage="volume_meshing",
             )
-        result[row] = int(regions[holders[0]])
+        result[row] = int(regions[holders[row][0]])
     return result
 
 
@@ -1048,38 +1277,19 @@ def _seed_regions(
         tuple(sorted(triangle))
         for triangle in np.asarray(solid.surface.triangles, dtype=np.int64).tolist()
     }
-    faces = ((1, 2, 3), (0, 2, 3), (0, 1, 3), (0, 1, 2))
-    corners = [coordinates[cells[:, list(face)]] for face in faces]
-    # Sign of each cell's opposite corner: a seed is in a closed cell when no
-    # face sign disagrees with it.
-    expected = [
-        exact_orient3d(
-            corner[:, 0], corner[:, 1], corner[:, 2], coordinates[cells[:, slot]]
-        ).astype(np.int64)
-        for slot, corner in enumerate(corners)
-    ]
-    result = np.full((seeds.shape[0],), -1, dtype=np.int64)
-    for row, seed in enumerate(seeds):
-        point = np.broadcast_to(seed, (cells.shape[0], 3))
-        signs = np.stack(
-            [
-                exact_orient3d(corner[:, 0], corner[:, 1], corner[:, 2], point).astype(
-                    np.int64
-                )
-                * sign
-                for corner, sign in zip(corners, expected, strict=True)
-            ],
-            axis=1,
-        )
-        holders = np.flatnonzero(np.all(signs >= 0, axis=1))
-        if holders.size == 0:
+    seeds_f64 = np.asarray(seeds, dtype=np.float64)
+    holders, on_surface = _affine_tet_seed_holders(
+        coordinates,
+        cells,
+        np.arange(cells.shape[0], dtype=np.int64),
+        seeds_f64,
+        surface,
+    )
+    result = np.full((seeds_f64.shape[0],), -1, dtype=np.int64)
+    for row, seed in enumerate(seeds_f64):
+        if not holders[row]:
             continue
-        on_surface = any(
-            tuple(sorted(cells[cell, list(faces[slot])].tolist())) in surface
-            for cell in holders.tolist()
-            for slot in np.flatnonzero(signs[cell] == 0).tolist()
-        )
-        if on_surface or np.unique(regions[holders]).size != 1:
+        if on_surface[row] or np.unique(regions[holders[row]]).size != 1:
             raise MeshingFailure(
                 MeshingFailureCategory.REGION_RESOLUTION_FAILED,
                 f"Native CAD seed {seed.tolist()!r} lies on the certified surface.",
@@ -1087,7 +1297,7 @@ def _seed_regions(
                 provider_code="plc_source_invalid_seed",
                 stage="volume_meshing",
             )
-        result[row] = int(regions[holders[0]])
+        result[row] = int(regions[holders[row][0]])
     return result
 
 
@@ -1265,6 +1475,7 @@ def _cad_surface_failure(solid: CadSolidResult, deviation: float, /) -> MeshingF
     )
 
 
+@checked
 def execute_cad_solid(
     prepared: _PreparedDirectBRepCadVolume, /
 ) -> NativeMeshConstruction:

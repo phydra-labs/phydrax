@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -310,10 +311,72 @@ void test_step_refusals() {
 }
 
 void test_step_nist_file_if_present() {
-  const char* path = "/tmp/ledger/cad/nist_ftc_11_asme1_rb.stp";
+  // Always validate a portable self-contained AP242 B-Rep solid fixture.
+  {
+    const std::string inline_ap242 =
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "FILE_DESCRIPTION(('Portable inline manifold solid fixture'),'2;1');\n"
+        "FILE_NAME('inline_solid.stp','2026-01-01T00:00:00',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        "#1=CARTESIAN_POINT('p0',(0.0,0.0,0.0));\n"
+        "#2=CARTESIAN_POINT('p1',(1.0,0.0,0.0));\n"
+        "#3=CARTESIAN_POINT('p2',(0.0,1.0,0.0));\n"
+        "#4=CARTESIAN_POINT('p3',(0.0,0.0,1.0));\n"
+        "#5=DIRECTION('dx',(1.0,0.0,0.0));\n"
+        "#6=DIRECTION('dy',(0.0,1.0,0.0));\n"
+        "#7=DIRECTION('dz',(0.0,0.0,1.0));\n"
+        "#8=VECTOR('vx',#5,1.0);\n"
+        "#9=VERTEX_POINT('v0',#1);\n"
+        "#10=VERTEX_POINT('v1',#2);\n"
+        "#11=VERTEX_POINT('v2',#3);\n"
+        "#12=VERTEX_POINT('v3',#4);\n"
+        "#13=LINE('l0',#1,#8);\n"
+        "#14=EDGE_CURVE('e0',#9,#10,#13,.T.);\n"
+        "#15=EDGE_CURVE('e1',#10,#11,#13,.T.);\n"
+        "#16=EDGE_CURVE('e2',#11,#9,#13,.T.);\n"
+        "#17=ORIENTED_EDGE('',*,*,#14,.T.);\n"
+        "#18=ORIENTED_EDGE('',*,*,#15,.T.);\n"
+        "#19=ORIENTED_EDGE('',*,*,#16,.T.);\n"
+        "#20=EDGE_LOOP('loop0',(#17,#18,#19));\n"
+        "#21=FACE_OUTER_BOUND('fb0',#20,.T.);\n"
+        "#22=AXIS2_PLACEMENT_3D('ax0',#1,#7,#5);\n"
+        "#23=PLANE('pl0',#22);\n"
+        "#24=ADVANCED_FACE('f0',(#21),#23,.T.);\n"
+        "#25=CLOSED_SHELL('sh0',(#24));\n"
+        "#26=MANIFOLD_SOLID_BREP('solid0',#25);\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n";
+    StepDocument doc;
+    StepParseError err;
+    PHX_CHECK(parse_step(inline_ap242.data(), static_cast<int64_t>(inline_ap242.size()), doc, err));
+    PHX_CHECK(err.kind == StepErrorKind::kNone);
+    PHX_CHECK(doc.header.schema == StepSchemaKind::kAp242);
+    PHX_CHECK(doc.header.file_name == "inline_solid.stp");
+    PHX_CHECK(count_entities_of_type(doc, "ADVANCED_FACE") == 1U);
+    PHX_CHECK(count_entities_of_type(doc, "CLOSED_SHELL") == 1U);
+    PHX_CHECK(count_entities_of_type(doc, "MANIFOLD_SOLID_BREP") == 1U);
+    StepPackedTopology packed;
+    PHX_CHECK(extract_packed_topology(doc, packed, &err));
+    PHX_CHECK(packed.advanced_faces.entity_ids.size() == 1U);
+    PHX_CHECK(packed.closed_shells.entity_ids.size() == 1U);
+    PHX_CHECK(packed.manifold_solid_breps.entity_ids.size() == 1U);
+    PHX_CHECK(packed.edge_curves.entity_ids.size() == 3U);
+    PHX_CHECK(packed.vertex_points.entity_ids.size() == 4U);
+    PHX_CHECK(packed.cartesian_points.entity_ids.size() == 4U);
+    PHX_CHECK(packed.directions.entity_ids.size() == 3U);
+  }
+
+  // Optional external STEP corpus check when PHYDRAX_STEP_CORPUS_DIR is set.
+  const char* corpus_dir = std::getenv("PHYDRAX_STEP_CORPUS_DIR");
+  if (corpus_dir == nullptr || corpus_dir[0] == '\0') {
+    return;
+  }
+  const std::string path = std::string(corpus_dir) + "/nist_ftc_11_asme1_rb.stp";
   std::ifstream in(path, std::ios::binary);
   if (!in.is_open()) {
-    std::printf("  [skip] %s not present on disk\n", path);
     return;
   }
   std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -861,8 +924,8 @@ void test_iges_refusals() {
   }
 }
 
-void test_codec_audit_regressions() {
-  // 1. STEP ISO-8859-2..9 codepages (B 8.16) & UTF-16 surrogate / control-char refusal (M4).
+void test_codec_edge_case_regressions() {
+  // 1. STEP ISO-8859-2..9 codepages and UTF-16 surrogate / control-char refusal.
   {
     std::string dec;
     std::string derr;
@@ -911,7 +974,7 @@ void test_codec_audit_regressions() {
     }
   }
 
-  // 2. IGES negative DE color ref (Type 314) in reference graph (B 8.20).
+  // 2. IGES negative DE color ref (Type 314) in reference graph.
   {
     IgesBuilder b;
     IgesBuilder::DeRecord color_def{};
@@ -949,7 +1012,7 @@ void test_codec_audit_regressions() {
     PHX_CHECK(bad_err.de_pointer == 99);
   }
 
-  // 3. IGES Form-0 analytic surfaces (190-198) ignore trailing NA backpointer count (H13).
+  // 3. IGES Form-0 analytic surfaces (190-198) ignore trailing NA backpointer count.
   {
     IgesBuilder b;
     const int32_t pt = b.add({116, 0, 0, 0, 0, "P", 0, "116,0.0,0.0,0.0,0;"});
@@ -1036,7 +1099,7 @@ int main() {
   test_iges_valid_geometry_and_brep();
   test_iges_custom_delimiters();
   test_iges_refusals();
-  test_codec_audit_regressions();
+  test_codec_edge_case_regressions();
 
   return phx::mc::test::finish("test_cad_codecs");
 }

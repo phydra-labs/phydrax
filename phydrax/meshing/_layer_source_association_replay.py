@@ -536,7 +536,10 @@ def _conforming_layer_replay(
         if cell_geometry_id(geometry) != cell_geometry_id(root.geometry):
             raise ValueError("Conforming root mesh carries a different coordinate map.")
         for reference in root_rows.values():
-            assert reference.arguments is not None
+            if reference.arguments is None:
+                raise RuntimeError(
+                    "Mapped root association replay requires coordinate map arguments."
+                )
             candidates.append(
                 _witness(
                     reference.target_cell_id,

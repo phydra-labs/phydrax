@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -16,6 +18,7 @@ from ._sketch import Sketch, SketchSolution
 from ._sketch_certificate import RootDOFEvidence
 
 
+@final
 class SketchPrioritySolution(StrictModule):
     """Priority-tier attempts with explicit rejected constraints and local rank scope."""
 

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -472,6 +472,7 @@ def _surface_audit(
     )
 
 
+@final
 class _CellMeshTriangleMap(AbstractBoundaryMap):
     """Concrete affine triangle provider backed directly by one CellMesh."""
 
@@ -516,6 +517,7 @@ class _CellMeshTriangleMap(AbstractBoundaryMap):
         return doubled_area * (1.0 - reference[..., 0])
 
 
+@final
 class SurfaceModel(StrictModule, NonTrainableState):
     """Authoritative triangular surface definition over canonical CellMesh topology."""
 
@@ -705,6 +707,7 @@ class SurfaceModel(StrictModule, NonTrainableState):
         return SurfaceRealization._prepare(self, self.mesh, policy_)
 
 
+@final
 class SurfaceRealization(StrictModule, NonTrainableState):
     """Audited fixed-topology execution realization with no coordinate copy."""
 

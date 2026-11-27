@@ -10,7 +10,6 @@ from itertools import combinations
 from typing import final
 
 import numpy as np
-from jax.typing import ArrayLike
 
 from ..._fingerprint import canonical_fingerprint
 from ..._physical import SpatialCoordinateContract
@@ -64,6 +63,7 @@ from .._multiblock import (
     MultiblockConstruction,
 )
 from .._native_construction import (
+    mesh_scope as _mesh_scope,
     NativeCertificationRequest,
     NativeMeshConstruction,
     NativeMeshOrganization,
@@ -746,22 +746,6 @@ def sweep_support_issues(
     if has_profile_order_mismatch:
         issues.append("profile geometry order equal to the declared target order")
     return list(dict.fromkeys(issues))
-
-
-def _mesh_scope(
-    mesh: CellMesh,
-    dimension: int,
-    entity_ids: ArrayLike,
-    /,
-) -> MeshingScope:
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        mesh.entity_set(dimension).entity_set_id,
-        np.asarray(entity_ids, dtype=np.int64),
-    )
 
 
 def _entity_vertex_rows(mesh: CellMesh, dimension: int, /) -> tuple[np.ndarray, ...]:

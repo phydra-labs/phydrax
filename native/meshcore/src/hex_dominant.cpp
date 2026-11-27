@@ -50,7 +50,7 @@
 //     keeps every staircase vertex); a curve segment whose chord deviates
 //     from the curve more than any patch wall edge from its patch gains a
 //     midpoint on the curve; patch columns next to the slid points smooth
-//     to their wall-edge neighbours weighted by squared length, and the
+//     to their wall-edge neighbors weighted by squared length, and the
 //     repair slides them on their patch without raising the local
 //     skewness or their wall faces' deviation from the surface. A skewed
 //     face between layer cells of a smooth unsplit patch column tilts that
@@ -1006,7 +1006,7 @@ struct Builder {
   // its wall vertex lies on a feature curve (two patch normals).
   std::vector<Vec> layer_direction;
   std::vector<uint8_t> curve_column;
-  // Convex feature-curve columns split per side (cfMesh's extrusion edge):
+  // Convex feature-curve columns split per side along the corner extrusion edge:
   // the grid g(i, j) = grid[i (L + 1) + j] of L = levels - 1 layers, g(0, 0)
   // the curve vertex, g(i, 0) on the first patch of the pair and g(0, j) on
   // the second at the cumulative thicknesses from the curve, g(i, j) =
@@ -2910,7 +2910,7 @@ void Builder::place_mids() {
 // g(i, 0) = p - h_i w1 projected onto the first patch, w1 the second
 // patch's normal without its first-normal part (unit), g(0, j) likewise,
 // with h scaled to at most 0.9 of the least extent of the adjacent wall
-// pieces away from the curve (cfMesh's limit).
+// pieces away from the curve so adjacent boundary faces do not fold.
 int32_t Builder::place_layers() {
   if (levels == 1) return PHX_MC_OK;
   const int64_t columns = static_cast<int64_t>(stair_vertices.size());
@@ -3148,459 +3148,544 @@ struct alignas(128) RepairScratch {
   uint32_t trial_epoch = 0;
 };
 
-int32_t Builder::smooth() {
-  Topology t = topology(mesh);
-  const int64_t points = static_cast<int64_t>(mesh.points.size() / 3);
-  const int64_t cells = static_cast<int64_t>(mesh.cell_kinds.size());
-  const int64_t faces = static_cast<int64_t>(mesh.face_owner.size());
-  // Active interior vertices: those of polyhedra, of finest core cells and
-  // the staircase.
-  std::vector<uint8_t> role(points, 0);  // 1 interior active, 2 surface
-  for (int64_t c = 0; c < core_cells; ++c) {
-    bool active = mesh.cell_kinds[c] == kPolyhedron;
-    if (!active) {
-      const int32_t* h = mesh.cell_vertices.data() + mesh.cell_vertex_offsets[c];
-      const Vec p = point(h[0]), q = point(h[6]);
-      active = std::fabs(q[0] - p[0]) < 1.5 * b;
-    }
-    if (!active) continue;
-    for (int64_t slot = t.cell_face_offsets[c]; slot < t.cell_face_offsets[c + 1]; ++slot) {
-      const int64_t f = std::abs(t.cell_faces[slot]) - 1;
-      for (int64_t q = mesh.face_offsets[f]; q < mesh.face_offsets[f + 1]; ++q) role[mesh.face_vertices[q]] = 1;
-    }
-  }
-  const int64_t columns = static_cast<int64_t>(stair_vertices.size());
-  std::vector<int32_t> column_of(points, -1);
-  for (int64_t row = 0; row < columns; ++row) {
-    role[stair_vertices[row]] = 1;
-    if (surface_kind[row] != kCorner) role[surface_vertex[row]] = 2;
-    column_of[surface_vertex[row]] = static_cast<int32_t>(row);
-  }
-  // Layer points (role 3) are placed from the wall, never moved on their own.
-  const int64_t layer_first = core_points + columns;
-  for (int64_t v = layer_first; v < points; ++v) role[v] = 3;
+// Twelve relaxed centroidal sweeps at relaxation 0.6: a full step oscillates
+// at the staircase boundary.
+constexpr int kSmoothSweeps = 12;
+constexpr double kSmoothRelax = 0.6;
+// Descent: 20 steps of 0.1 b^2 times the gradient, each vertex capped by a
+// trust radius of at most 0.05 b (halved when undone, regrown by 1.25 when
+// kept). The wall stays where the centroidal sweeps put it: moving it in
+// the descent trades surface distance for interior angles.
+constexpr int kSmoothDescentIterations = 20;
+constexpr double kSmoothDescentStep = 0.1;
+constexpr double kSmoothDescentTrust = 0.05;
+// Skewness weight against the non-orthogonality term and the quartic
+// emphasis that concentrates the descent on the few most skewed faces
+// (the transition faces between octree levels and the projection layer).
+constexpr double kSmoothSkewWeight = 0.1;
+constexpr double kSmoothSkewEmphasis = 20.0;
+// Target thresholds: face skewness 0.46 and non-orthogonality 17.5 degrees,
+// applied over three local repair rounds.
+constexpr double kSmoothSkewGoal = 0.46;
+constexpr double kSmoothAngleGoal = 17.5;
+constexpr int kSmoothRepairRounds = 3;
+
+struct SmoothState {
+  Builder& builder;
+  Topology t;
+  int64_t points = 0;
+  int64_t cells = 0;
+  int64_t faces = 0;
+  int64_t columns = 0;
+  int64_t layer_first = 0;
+
+  std::vector<uint8_t> role;  // 1 interior active, 2 surface, 3 layer
+  std::vector<int32_t> column_of;
   std::vector<int32_t> interior_vertices;
-  interior_vertices.reserve(static_cast<std::size_t>(points / 2));
-  for (int64_t v = 0; v < points; ++v) {
-    if (role[v] == 1) interior_vertices.push_back(static_cast<int32_t>(v));
+  std::vector<std::vector<int32_t>> wall_faces;
+  std::vector<uint8_t> near_split;
+  std::vector<int64_t> cell_vertex_offsets;
+  std::vector<int32_t> cell_vertex_list;
+  std::vector<int32_t> active_cells;
+  std::vector<int32_t> active_faces;
+
+  std::vector<Vec> centroid;
+  std::vector<Vec> face_center;
+  std::vector<Vec> face_area;
+  std::vector<Vec> face_average;
+  std::vector<uint8_t> face_unfolded;
+
+  std::vector<double> previous;
+  std::vector<uint8_t> moved;
+  std::vector<uint8_t> valid;
+  std::vector<int32_t> column_row;
+  std::vector<int32_t> stamp;
+  std::vector<int32_t> face_stamp;
+  int32_t epoch = 0;
+  int32_t face_epoch = 0;
+  std::vector<int32_t> check;
+  std::vector<int32_t> next;
+  std::vector<int32_t> recheck_faces;
+  std::vector<int32_t> s1_default_check;
+  std::vector<int32_t> s2_default_check;
+  std::vector<uint8_t> cached_screens;
+  int64_t reverted = 0;
+  int64_t repaired = 0;
+
+  explicit SmoothState(Builder& b)
+      : builder(b),
+        t(topology(b.mesh)),
+        points(static_cast<int64_t>(b.mesh.points.size() / 3)),
+        cells(static_cast<int64_t>(b.mesh.cell_kinds.size())),
+        faces(static_cast<int64_t>(b.mesh.face_owner.size())),
+        columns(static_cast<int64_t>(b.stair_vertices.size())),
+        layer_first(b.core_points + columns) {}
+};
+
+// All workers see the same coordinates. Complete the face bank before
+// updating cell centroids, with the original reduction order inside a row.
+template <class Row>
+int32_t smooth_visit(const Builder& builder, std::size_t count, std::size_t chunk, const Row& row) {
+  if (builder.in.parallelism == 1 || count <= chunk) {
+    for (std::size_t i = 0; i < count; ++i) row(i);
+    return PHX_MC_OK;
   }
-  // Boundary faces incident to every surface vertex.
-  std::vector<std::vector<int32_t>> wall_faces(columns);
-  for (int64_t f = core_faces; f < faces; ++f) {
-    if (mesh.face_neighbor[f] >= 0) continue;
-    for (int64_t q = mesh.face_offsets[f]; q < mesh.face_offsets[f + 1]; ++q) {
-      // Split columns' slid wall points carry no column of their own.
-      const int32_t row = column_of[mesh.face_vertices[q]];
-      if (row >= 0) wall_faces[row].push_back(static_cast<int32_t>(f));
+  return parallel_for(count, ParallelRequest{chunk, builder.in.parallelism},
+                      [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+                        const GradualNearestScope mode;
+                        if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+                        for (std::size_t i = begin; i < end; ++i) row(i);
+                        return PHX_MC_OK;
+                      });
+}
+
+void smooth_face_update(SmoothState& st, int64_t f) {
+  face_geometry_and_unfolded(st.builder.mesh, f, st.face_center[f], st.face_area[f],
+                             st.face_average[f], st.face_unfolded[f]);
+}
+
+void smooth_cell_geometry(SmoothState& st, int64_t c) {
+  const int64_t first = st.t.cell_face_offsets[c], last = st.t.cell_face_offsets[c + 1];
+  Vec estimate{0, 0, 0};
+  for (int64_t slot = first; slot < last; ++slot) {
+    estimate = add(estimate, st.face_center[std::abs(st.t.cell_faces[slot]) - 1]);
+  }
+  estimate = mul(estimate, 1.0 / static_cast<double>(last - first));
+  double volume = 0.0;
+  Vec moment{0, 0, 0};
+  for (int64_t slot = first; slot < last; ++slot) {
+    const int32_t signed_face = st.t.cell_faces[slot];
+    const int64_t f = std::abs(signed_face) - 1;
+    const double v = (signed_face > 0 ? 1.0 : -1.0) *
+                     dot(st.face_area[f], sub(st.face_center[f], estimate)) / 3.0;
+    volume += v;
+    moment = add(moment, mul(add(mul(st.face_center[f], 0.75), mul(estimate, 0.25)), v));
+  }
+  st.centroid[c] = volume > 0.0 ? mul(moment, 1.0 / volume) : estimate;
+}
+
+int32_t smooth_refresh_geometry(SmoothState& st, const std::vector<int32_t>& geom_faces,
+                                const std::vector<int32_t>& geom_cells) {
+  const int32_t faces_status = smooth_visit(st.builder, geom_faces.size(), 1024,
+                                            [&](std::size_t i) { smooth_face_update(st, geom_faces[i]); });
+  if (faces_status != PHX_MC_OK) return faces_status;
+  return smooth_visit(st.builder, geom_cells.size(), 1024,
+                      [&](std::size_t i) { smooth_cell_geometry(st, geom_cells[i]); });
+}
+
+// The vertex average of a cell's distinct vertices (the certified
+// decomposition's center) at the current positions.
+Vec smooth_vertex_average(const SmoothState& st, int64_t c) {
+  Vec average{0, 0, 0};
+  for (int64_t slot = st.cell_vertex_offsets[c]; slot < st.cell_vertex_offsets[c + 1]; ++slot) {
+    average = add(average, st.builder.point(st.cell_vertex_list[slot]));
+  }
+  return mul(average,
+             1.0 / static_cast<double>(st.cell_vertex_offsets[c + 1] - st.cell_vertex_offsets[c]));
+}
+
+// The validity screen on the current face data.
+bool smooth_cell_valid_cached(const SmoothState& st, int64_t c) {
+  return cell_screen(st.builder.mesh, st.t, c, st.centroid[c], smooth_vertex_average(st, c),
+                     [&](int64_t f, bool& unfolded) {
+                       unfolded = st.face_unfolded[f] != 0;
+                       return st.face_average[f];
+                     });
+}
+
+// Fresh validity screen reusing cell_vertex_list and computing each incident
+// face's geometry and unfolded flag once per cell.
+bool smooth_cell_valid_fresh(const SmoothState& st, int64_t c) {
+  const Mesh& mesh = st.builder.mesh;
+  const int64_t first = st.t.cell_face_offsets[c], last = st.t.cell_face_offsets[c + 1];
+  if (last - first > 64) return cell_valid_float(mesh, st.t, c);
+  if (mesh.cell_kinds[c] == kHexahedron && !hexahedron_corners_positive(mesh, c)) return false;
+  const int64_t count = last - first;
+  Vec centers[64], areas[64], averages[64];
+  uint8_t unfolded[64];
+  Vec estimate{0, 0, 0};
+  for (int64_t slot = 0; slot < count; ++slot) {
+    const int32_t signed_face = st.t.cell_faces[first + slot];
+    face_geometry_and_unfolded(mesh, std::abs(signed_face) - 1, centers[slot], areas[slot],
+                               averages[slot], unfolded[slot]);
+    if (signed_face < 0) areas[slot] = mul(areas[slot], -1.0);
+    estimate = add(estimate, centers[slot]);
+  }
+  estimate = mul(estimate, 1.0 / static_cast<double>(count));
+  double volume = 0.0;
+  Vec moment{0, 0, 0};
+  for (int64_t slot = 0; slot < count; ++slot) {
+    const double v = dot(areas[slot], sub(centers[slot], estimate)) / 3.0;
+    volume += v;
+    moment = add(moment, mul(add(mul(centers[slot], 0.75), mul(estimate, 0.25)), v));
+  }
+  const Vec fresh_centroid = volume > 0.0 ? mul(moment, 1.0 / volume) : estimate;
+  const Vec vavg = smooth_vertex_average(st, c);
+  const double* x = mesh.points.data();
+  for (int64_t slot = 0; slot < count; ++slot) {
+    if (!unfolded[slot]) return false;
+    const int32_t signed_face = st.t.cell_faces[first + slot];
+    const int64_t f = std::abs(signed_face) - 1;
+    const Vec& average = averages[slot];
+    const Vec dc = sub(average, fresh_centroid);
+    const double rc = norm(dc);
+    const double tc = 1e-9 * rc * rc * rc;
+    const Vec dv = sub(average, vavg);
+    const double rv = norm(dv);
+    const double tv = 1e-9 * rv * rv * rv;
+    const int64_t ffirst = mesh.face_offsets[f], flast = mesh.face_offsets[f + 1];
+    const int32_t* fv = mesh.face_vertices.data() + ffirst;
+    const int64_t nverts = flast - ffirst;
+    Vec p = load(x + 3 * fv[0]);
+    const Vec p0 = p;
+    for (int64_t i = 0; i < nverts; ++i) {
+      const Vec n = i + 1 < nverts ? load(x + 3 * fv[i + 1]) : p0;
+      const Vec cr = cross(sub(p, average), sub(n, average));
+      double vc = dot(cr, dc);
+      double vv = dot(cr, dv);
+      if (signed_face < 0) {
+        vc = -vc;
+        vv = -vv;
+      }
+      if (!(vc > tc) || !(vv > tv)) return false;
+      p = n;
     }
   }
-  // Patch vertices sharing a wall face with a split column's slid points.
-  std::vector<uint8_t> near_split(columns, 0);
-  for (int64_t row = 0; row < columns; ++row) {
-    for (const int32_t f : wall_faces[row]) {
-      for (int64_t q = mesh.face_offsets[f]; q < mesh.face_offsets[f + 1]; ++q) {
-        near_split[row] = near_split[row] || column_of[mesh.face_vertices[q]] < 0;
+  return true;
+}
+
+// Surface vertex move: onto its patch or curve by a local walk.
+void smooth_place_surface(SmoothState& st, int64_t row, const Vec& target) {
+  Builder& b = st.builder;
+  const int32_t v = b.surface_vertex[row];
+  const Hit hit = b.surface_kind[row] == kFeature ? walk_edge(b.s, target, b.surface_item[row])
+                                                  : walk_triangle(b.s, target, b.surface_item[row]);
+  b.surface_item[row] = hit.item;
+  b.set_point(v, hit.point);
+}
+
+void smooth_revert_vertex(SmoothState& st, int32_t v) {
+  Builder& b = st.builder;
+  const int32_t row = st.column_row[v];
+  const auto [stack, size] = row >= 0 ? b.carried(row) : std::pair<const int32_t*, int32_t>{&v, 1};
+  for (int32_t k = 0; k < size; ++k) {
+    const int32_t u = stack[k];
+    if (!st.moved[u]) continue;
+    st.moved[u] = 0;
+    ++st.reverted;
+    for (int a = 0; a < 3; ++a) b.mesh.points[3 * u + a] = st.previous[3 * u + a];
+    for (int64_t r = st.t.vertex_cell_offsets[u]; r < st.t.vertex_cell_offsets[u + 1]; ++r) {
+      const int32_t c = st.t.vertex_cells[r];
+      if (st.stamp[c] != st.epoch) {
+        st.stamp[c] = st.epoch;
+        st.next.push_back(c);
       }
     }
   }
-  // Patch columns the repair may slide: the ring around split columns.
-  const std::vector<uint8_t>& slide_row = near_split;
-  // Distinct vertices of every cell (strictly ascending vertex order).
-  std::vector<int64_t> cell_vertex_offsets(cells + 1, 0);
-  for (int64_t v = 0; v < points; ++v) {
-    for (int64_t slot = t.vertex_cell_offsets[v]; slot < t.vertex_cell_offsets[v + 1]; ++slot) {
-      ++cell_vertex_offsets[t.vertex_cells[slot] + 1];
+}
+
+// Columns keep room for the layer stack; cells keep positive float volumes:
+// undo the moves around any that does not. A wall vertex and its layer points
+// move and revert together.
+int32_t smooth_settle(SmoothState& st, const std::vector<int32_t>& geom_faces,
+                      const std::vector<int32_t>& geom_cells,
+                      const std::vector<int32_t>& default_check) {
+  Builder& b = st.builder;
+  st.check.clear();
+  st.next.clear();
+  ++st.epoch;
+  for (int64_t row = 0; row < st.columns; ++row) {
+    const double length = norm(sub(b.point(b.stair_vertices[row]), b.point(b.surface_vertex[row])));
+    if (length < b.room(row)) {
+      smooth_revert_vertex(st, b.stair_vertices[row]);
+      smooth_revert_vertex(st, b.surface_vertex[row]);
     }
   }
-  for (int64_t c = 0; c < cells; ++c) cell_vertex_offsets[c + 1] += cell_vertex_offsets[c];
-  std::vector<int32_t> cell_vertex_list(cell_vertex_offsets[cells]);
+  if (st.next.empty()) {
+    st.next = default_check;
+  } else {
+    for (int64_t v = 0; v < st.points; ++v) {
+      if (!st.moved[v]) continue;
+      for (int64_t r = st.t.vertex_cell_offsets[v]; r < st.t.vertex_cell_offsets[v + 1]; ++r) {
+        const int32_t c = st.t.vertex_cells[r];
+        if (st.stamp[c] != st.epoch) {
+          st.stamp[c] = st.epoch;
+          st.next.push_back(c);
+        }
+      }
+    }
+  }
+  // The first pass reads the geometry of the moved positions; a later pass
+  // refreshes the cells it checks (those around reverted vertices). Within
+  // a pass a cell around a vertex reverted earlier in it is read afresh.
+  const int32_t geometry_status = smooth_refresh_geometry(st, geom_faces, geom_cells);
+  if (geometry_status != PHX_MC_OK) return geometry_status;
+  for (bool first = true; !st.next.empty(); first = false) {
+    st.check.swap(st.next);
+    st.next.clear();
+    ++st.epoch;
+    if (!first) {
+      st.recheck_faces.clear();
+      ++st.face_epoch;
+      for (const int32_t c : st.check) {
+        for (int64_t slot = st.t.cell_face_offsets[c]; slot < st.t.cell_face_offsets[c + 1];
+             ++slot) {
+          const int32_t f = std::abs(st.t.cell_faces[slot]) - 1;
+          if (st.face_stamp[f] != st.face_epoch) {
+            st.face_stamp[f] = st.face_epoch;
+            st.recheck_faces.push_back(f);
+          }
+        }
+      }
+      const int32_t rf_status = smooth_visit(
+          b, st.recheck_faces.size(), 256,
+          [&](std::size_t i) { smooth_face_update(st, st.recheck_faces[i]); });
+      if (rf_status != PHX_MC_OK) return rf_status;
+      const int32_t rc_status = smooth_visit(
+          b, st.check.size(), 256,
+          [&](std::size_t i) { smooth_cell_geometry(st, st.check[i]); });
+      if (rc_status != PHX_MC_OK) return rc_status;
+    }
+    // Screen the immutable pass geometry before any rollback. If an earlier
+    // rollback touches a cell, its epoch forces a fresh read at the exact same
+    // point in the ordered replay as before.
+    const bool parallel_screen = b.in.parallelism != 1 && st.check.size() > 256;
+    if (parallel_screen) {
+      st.cached_screens.resize(st.check.size());
+      const int32_t screened = smooth_visit(b, st.check.size(), 256, [&](std::size_t i) {
+        st.cached_screens[i] = smooth_cell_valid_cached(st, st.check[i]);
+      });
+      if (screened != PHX_MC_OK) return screened;
+    }
+    for (std::size_t i = 0; i < st.check.size(); ++i) {
+      const int32_t c = st.check[i];
+      bool acceptable;
+      if (st.stamp[c] == st.epoch) {
+        acceptable = smooth_cell_valid_fresh(st, c);
+      } else if (parallel_screen) {
+        acceptable = st.cached_screens[i] != 0;
+      } else {
+        acceptable = smooth_cell_valid_cached(st, c);
+      }
+      if (acceptable) {
+        st.valid[c] = 1;
+        continue;
+      }
+      // A cell invalid before smoothing may stay so while moves repair it.
+      if (!st.valid[c]) continue;
+      for (int64_t slot = st.cell_vertex_offsets[c]; slot < st.cell_vertex_offsets[c + 1]; ++slot) {
+        const int32_t v = st.cell_vertex_list[slot];
+        if (st.moved[v]) smooth_revert_vertex(st, v);
+      }
+    }
+  }
+  return PHX_MC_OK;
+}
+
+void init_smooth_roles_and_topology(SmoothState& st) {
+  Builder& b = st.builder;
+  const Mesh& mesh = b.mesh;
+  // Active interior vertices: those of polyhedra, of finest core cells and
+  // the staircase.
+  st.role.assign(st.points, 0);
+  for (int64_t c = 0; c < b.core_cells; ++c) {
+    bool active = mesh.cell_kinds[c] == kPolyhedron;
+    if (!active) {
+      const int32_t* h = mesh.cell_vertices.data() + mesh.cell_vertex_offsets[c];
+      const Vec p = b.point(h[0]), q = b.point(h[6]);
+      active = std::fabs(q[0] - p[0]) < 1.5 * b.b;
+    }
+    if (!active) continue;
+    for (int64_t slot = st.t.cell_face_offsets[c]; slot < st.t.cell_face_offsets[c + 1]; ++slot) {
+      const int64_t f = std::abs(st.t.cell_faces[slot]) - 1;
+      for (int64_t q = mesh.face_offsets[f]; q < mesh.face_offsets[f + 1]; ++q) {
+        st.role[mesh.face_vertices[q]] = 1;
+      }
+    }
+  }
+  st.column_of.assign(st.points, -1);
+  for (int64_t row = 0; row < st.columns; ++row) {
+    st.role[b.stair_vertices[row]] = 1;
+    if (b.surface_kind[row] != kCorner) st.role[b.surface_vertex[row]] = 2;
+    st.column_of[b.surface_vertex[row]] = static_cast<int32_t>(row);
+  }
+  // Layer points (role 3) are placed from the wall, never moved on their own.
+  for (int64_t v = st.layer_first; v < st.points; ++v) st.role[v] = 3;
+  st.interior_vertices.reserve(static_cast<std::size_t>(st.points / 2));
+  for (int64_t v = 0; v < st.points; ++v) {
+    if (st.role[v] == 1) st.interior_vertices.push_back(static_cast<int32_t>(v));
+  }
+  // Boundary faces incident to every surface vertex.
+  st.wall_faces.resize(st.columns);
+  for (int64_t f = b.core_faces; f < st.faces; ++f) {
+    if (mesh.face_neighbor[f] >= 0) continue;
+    for (int64_t q = mesh.face_offsets[f]; q < mesh.face_offsets[f + 1]; ++q) {
+      // Split columns' slid wall points carry no column of their own.
+      const int32_t row = st.column_of[mesh.face_vertices[q]];
+      if (row >= 0) st.wall_faces[row].push_back(static_cast<int32_t>(f));
+    }
+  }
+  // Patch vertices sharing a wall face with a split column's slid points.
+  st.near_split.assign(st.columns, 0);
+  for (int64_t row = 0; row < st.columns; ++row) {
+    for (const int32_t f : st.wall_faces[row]) {
+      for (int64_t q = mesh.face_offsets[f]; q < mesh.face_offsets[f + 1]; ++q) {
+        st.near_split[row] = st.near_split[row] || st.column_of[mesh.face_vertices[q]] < 0;
+      }
+    }
+  }
+  // Distinct vertices of every cell (strictly ascending vertex order).
+  st.cell_vertex_offsets.assign(st.cells + 1, 0);
+  for (int64_t v = 0; v < st.points; ++v) {
+    for (int64_t slot = st.t.vertex_cell_offsets[v]; slot < st.t.vertex_cell_offsets[v + 1];
+         ++slot) {
+      ++st.cell_vertex_offsets[st.t.vertex_cells[slot] + 1];
+    }
+  }
+  for (int64_t c = 0; c < st.cells; ++c) st.cell_vertex_offsets[c + 1] += st.cell_vertex_offsets[c];
+  st.cell_vertex_list.resize(st.cell_vertex_offsets[st.cells]);
   {
-    std::vector<int64_t> fill(cell_vertex_offsets.begin(), cell_vertex_offsets.end() - 1);
-    for (int64_t v = 0; v < points; ++v) {
-      for (int64_t slot = t.vertex_cell_offsets[v]; slot < t.vertex_cell_offsets[v + 1]; ++slot) {
-        cell_vertex_list[fill[t.vertex_cells[slot]]++] = static_cast<int32_t>(v);
+    std::vector<int64_t> fill(st.cell_vertex_offsets.begin(), st.cell_vertex_offsets.end() - 1);
+    for (int64_t v = 0; v < st.points; ++v) {
+      for (int64_t slot = st.t.vertex_cell_offsets[v]; slot < st.t.vertex_cell_offsets[v + 1];
+           ++slot) {
+        st.cell_vertex_list[fill[st.t.vertex_cells[slot]]++] = static_cast<int32_t>(v);
       }
     }
   }
   // Only cells with a movable vertex change shape: their faces and centroids
   // are recomputed each pass, the rest once.
-  std::vector<int32_t> active_cells, active_faces;
-  {
-    std::vector<uint8_t> face_seen(faces, 0);
-    for (int64_t c = 0; c < cells; ++c) {
-      bool active = false;
-      for (int64_t slot = cell_vertex_offsets[c]; slot < cell_vertex_offsets[c + 1] && !active; ++slot) {
-        active = role[cell_vertex_list[slot]] != 0;
-      }
-      if (!active) continue;
-      active_cells.push_back(static_cast<int32_t>(c));
-      for (int64_t slot = t.cell_face_offsets[c]; slot < t.cell_face_offsets[c + 1]; ++slot) {
-        const int32_t f = std::abs(t.cell_faces[slot]) - 1;
-        if (!face_seen[f]) {
-          face_seen[f] = 1;
-          active_faces.push_back(f);
-        }
+  std::vector<uint8_t> face_seen(st.faces, 0);
+  for (int64_t c = 0; c < st.cells; ++c) {
+    bool active = false;
+    for (int64_t slot = st.cell_vertex_offsets[c];
+         slot < st.cell_vertex_offsets[c + 1] && !active; ++slot) {
+      active = st.role[st.cell_vertex_list[slot]] != 0;
+    }
+    if (!active) continue;
+    st.active_cells.push_back(static_cast<int32_t>(c));
+    for (int64_t slot = st.t.cell_face_offsets[c]; slot < st.t.cell_face_offsets[c + 1]; ++slot) {
+      const int32_t f = std::abs(st.t.cell_faces[slot]) - 1;
+      if (!face_seen[f]) {
+        face_seen[f] = 1;
+        st.active_faces.push_back(f);
       }
     }
-    std::sort(active_faces.begin(), active_faces.end());
   }
-  // Face centers, area vectors, vertex averages and unfolded fans, and cell
-  // centroids: refreshed for the active faces and cells by geometry() and by
-  // settle(), which leaves them current for the next pass.
-  std::vector<Vec> centroid(cells), face_center(faces), face_area(faces), face_average(faces);
-  std::vector<uint8_t> face_unfolded(faces, 0);
-  auto face_update = [&](int64_t f) {
-    face_geometry_and_unfolded(mesh, f, face_center[f], face_area[f], face_average[f], face_unfolded[f]);
-  };
-  auto cell_geometry = [&](int64_t c) {
-    const int64_t first = t.cell_face_offsets[c], last = t.cell_face_offsets[c + 1];
-    Vec estimate{0, 0, 0};
-    for (int64_t slot = first; slot < last; ++slot) estimate = add(estimate, face_center[std::abs(t.cell_faces[slot]) - 1]);
-    estimate = mul(estimate, 1.0 / static_cast<double>(last - first));
-    double volume = 0.0;
-    Vec moment{0, 0, 0};
-    for (int64_t slot = first; slot < last; ++slot) {
-      const int32_t signed_face = t.cell_faces[slot];
-      const int64_t f = std::abs(signed_face) - 1;
-      const double v = (signed_face > 0 ? 1.0 : -1.0) * dot(face_area[f], sub(face_center[f], estimate)) / 3.0;
-      volume += v;
-      moment = add(moment, mul(add(mul(face_center[f], 0.75), mul(estimate, 0.25)), v));
-    }
-    centroid[c] = volume > 0.0 ? mul(moment, 1.0 / volume) : estimate;
-  };
-  // All workers see the same coordinates. Complete the face bank before
-  // updating cell centroids, with the original reduction order inside a row.
-  const auto visit = [&](std::size_t count, std::size_t chunk, const auto& row) -> int32_t {
-    if (in.parallelism == 1 || count <= chunk) {
-      for (std::size_t i = 0; i < count; ++i) row(i);
-      return PHX_MC_OK;
-    }
-    return parallel_for(count, ParallelRequest{chunk, in.parallelism},
-                        [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
-      const GradualNearestScope mode;
-      if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-      for (std::size_t i = begin; i < end; ++i) row(i);
-      return PHX_MC_OK;
-    });
-  };
-  int32_t status = visit(static_cast<std::size_t>(faces), 1024, face_update);
+  std::sort(st.active_faces.begin(), st.active_faces.end());
+  st.column_row.assign(st.points, -1);
+  for (int64_t row = 0; row < st.columns; ++row) {
+    const auto [stack, size] = b.carried(row);
+    for (int32_t k = 0; k < size; ++k) st.column_row[stack[k]] = static_cast<int32_t>(row);
+  }
+}
+
+int32_t init_smooth_geometry_and_checks(SmoothState& st) {
+  Builder& b = st.builder;
+  st.centroid.resize(st.cells);
+  st.face_center.resize(st.faces);
+  st.face_area.resize(st.faces);
+  st.face_average.resize(st.faces);
+  st.face_unfolded.assign(st.faces, 0);
+  int32_t status = smooth_visit(b, static_cast<std::size_t>(st.faces), 1024,
+                                [&](std::size_t f) { smooth_face_update(st, static_cast<int64_t>(f)); });
   if (status != PHX_MC_OK) return status;
-  status = visit(static_cast<std::size_t>(cells), 1024, cell_geometry);
+  status = smooth_visit(b, static_cast<std::size_t>(st.cells), 1024,
+                        [&](std::size_t c) { smooth_cell_geometry(st, static_cast<int64_t>(c)); });
   if (status != PHX_MC_OK) return status;
-  const auto refresh_geometry = [&](const std::vector<int32_t>& geom_faces,
-                                    const std::vector<int32_t>& geom_cells) -> int32_t {
-    const int32_t faces_status =
-        visit(geom_faces.size(), 1024, [&](std::size_t i) { face_update(geom_faces[i]); });
-    if (faces_status != PHX_MC_OK) return faces_status;
-    return visit(geom_cells.size(), 1024, [&](std::size_t i) { cell_geometry(geom_cells[i]); });
-  };
-  // The vertex average of a cell's distinct vertices (the certified
-  // decomposition's center) at the current positions.
-  auto vertex_average = [&](int64_t c) {
-    Vec average{0, 0, 0};
-    for (int64_t slot = cell_vertex_offsets[c]; slot < cell_vertex_offsets[c + 1]; ++slot) {
-      average = add(average, point(cell_vertex_list[slot]));
-    }
-    return mul(average, 1.0 / static_cast<double>(cell_vertex_offsets[c + 1] - cell_vertex_offsets[c]));
-  };
-  // The validity screen on the current face data.
-  auto cell_valid_cached = [&](int64_t c) {
-    return cell_screen(mesh, t, c, centroid[c], vertex_average(c), [&](int64_t f, bool& unfolded) {
-      unfolded = face_unfolded[f] != 0;
-      return face_average[f];
-    });
-  };
-  // Fresh validity screen reusing cell_vertex_list and computing each incident
-  // face's geometry and unfolded flag once per cell.
-  auto cell_valid_fresh = [&](int64_t c) -> bool {
-    const int64_t first = t.cell_face_offsets[c], last = t.cell_face_offsets[c + 1];
-    if (last - first > 64) return cell_valid_float(mesh, t, c);
-    if (mesh.cell_kinds[c] == kHexahedron && !hexahedron_corners_positive(mesh, c)) return false;
-    const int64_t count = last - first;
-    Vec centers[64], areas[64], averages[64];
-    uint8_t unfolded[64];
-    Vec estimate{0, 0, 0};
-    for (int64_t slot = 0; slot < count; ++slot) {
-      const int32_t signed_face = t.cell_faces[first + slot];
-      face_geometry_and_unfolded(mesh, std::abs(signed_face) - 1, centers[slot], areas[slot],
-                                 averages[slot], unfolded[slot]);
-      if (signed_face < 0) areas[slot] = mul(areas[slot], -1.0);
-      estimate = add(estimate, centers[slot]);
-    }
-    estimate = mul(estimate, 1.0 / static_cast<double>(count));
-    double volume = 0.0;
-    Vec moment{0, 0, 0};
-    for (int64_t slot = 0; slot < count; ++slot) {
-      const double v = dot(areas[slot], sub(centers[slot], estimate)) / 3.0;
-      volume += v;
-      moment = add(moment, mul(add(mul(centers[slot], 0.75), mul(estimate, 0.25)), v));
-    }
-    const Vec fresh_centroid = volume > 0.0 ? mul(moment, 1.0 / volume) : estimate;
-    const Vec vavg = vertex_average(c);
-    const double* x = mesh.points.data();
-    for (int64_t slot = 0; slot < count; ++slot) {
-      if (!unfolded[slot]) return false;
-      const int32_t signed_face = t.cell_faces[first + slot];
-      const int64_t f = std::abs(signed_face) - 1;
-      const Vec& average = averages[slot];
-      const Vec dc = sub(average, fresh_centroid);
-      const double rc = norm(dc);
-      const double tc = 1e-9 * rc * rc * rc;
-      const Vec dv = sub(average, vavg);
-      const double rv = norm(dv);
-      const double tv = 1e-9 * rv * rv * rv;
-      const int64_t ffirst = mesh.face_offsets[f], flast = mesh.face_offsets[f + 1];
-      const int32_t* fv = mesh.face_vertices.data() + ffirst;
-      const int64_t nverts = flast - ffirst;
-      Vec p = load(x + 3 * fv[0]);
-      const Vec p0 = p;
-      for (int64_t i = 0; i < nverts; ++i) {
-        const Vec n = i + 1 < nverts ? load(x + 3 * fv[i + 1]) : p0;
-        const Vec cr = cross(sub(p, average), sub(n, average));
-        double vc = dot(cr, dc);
-        double vv = dot(cr, dv);
-        if (signed_face < 0) {
-          vc = -vc;
-          vv = -vv;
-        }
-        if (!(vc > tc) || !(vv > tv)) return false;
-        p = n;
-      }
-    }
-    return true;
-  };
-  std::vector<double> previous(mesh.points);
-  std::vector<uint8_t> moved(points, 0);
-  int64_t reverted = 0;
+  st.previous = b.mesh.points;
+  st.moved.assign(st.points, 0);
   // Cells valid so far: smoothing never makes one of them invalid (only the
   // active cells change shape). The face bank and centroids were just computed
   // on the initial coordinates, so cached screening matches cell_valid_float.
-  std::vector<uint8_t> valid(cells, 1);
-  status = visit(active_cells.size(), 256, [&](std::size_t i) {
-    const int32_t c = active_cells[i];
-    valid[c] = (t.cell_face_offsets[c + 1] - t.cell_face_offsets[c] <= 64)
-                   ? cell_valid_cached(c)
-                   : cell_valid_float(mesh, t, c);
+  st.valid.assign(st.cells, 1);
+  status = smooth_visit(b, st.active_cells.size(), 256, [&](std::size_t i) {
+    const int32_t c = st.active_cells[i];
+    st.valid[c] = (st.t.cell_face_offsets[c + 1] - st.t.cell_face_offsets[c] <= 64)
+                      ? smooth_cell_valid_cached(st, c)
+                      : cell_valid_float(b.mesh, st.t, c);
   });
   if (status != PHX_MC_OK) return status;
-  // Surface vertex move: onto its patch or curve by a local walk.
-  auto place_surface = [&](int64_t row, const Vec& target) {
-    const int32_t v = surface_vertex[row];
-    const Hit hit = surface_kind[row] == kFeature ? walk_edge(s, target, surface_item[row])
-                                                  : walk_triangle(s, target, surface_item[row]);
-    surface_item[row] = hit.item;
-    set_point(v, hit.point);
-  };
-  // Columns keep room for the layer stack; cells keep positive float
-  // volumes: undo the moves around any that does not. A wall vertex and its
-  // layer points move and revert together.
-  std::vector<int32_t> column_row(points, -1);
-  for (int64_t row = 0; row < columns; ++row) {
-    const auto [stack, size] = carried(row);
-    for (int32_t k = 0; k < size; ++k) column_row[stack[k]] = static_cast<int32_t>(row);
-  }
-  std::vector<int32_t> stamp(cells, -1);
-  int32_t epoch = 0;
-  std::vector<int32_t> face_stamp(faces, -1);
-  int32_t face_epoch = 0;
-  std::vector<int32_t> check, next, recheck_faces;
+  st.stamp.assign(st.cells, -1);
+  st.face_stamp.assign(st.faces, -1);
   // Precomputed initial check-cell lists when no column reverts during the
   // room check, preserving exact vertex-scan insertion order.
-  std::vector<int32_t> s1_default_check, s2_default_check;
-  {
-    std::vector<uint8_t> s1_moves(points, 0);
-    for (const int32_t v : interior_vertices) s1_moves[v] = 1;
-    for (int64_t row = 0; row < columns; ++row) {
-      const int32_t v = surface_vertex[row];
-      if (role[v] != 2) continue;
-      if (surface_kind[row] == kFeature && chain_neighbors[row][0] < 0) continue;
-      s1_moves[v] = 1;
-    }
-    for (int64_t v = layer_first; v < points; ++v) s1_moves[v] = 1;
-    ++epoch;
-    for (int64_t v = 0; v < points; ++v) {
-      if (!s1_moves[v]) continue;
-      for (int64_t r = t.vertex_cell_offsets[v]; r < t.vertex_cell_offsets[v + 1]; ++r) {
-        const int32_t c = t.vertex_cells[r];
-        if (stamp[c] != epoch) {
-          stamp[c] = epoch;
-          s1_default_check.push_back(c);
-        }
-      }
-    }
-    ++epoch;
-    for (const int32_t v : interior_vertices) {
-      for (int64_t r = t.vertex_cell_offsets[v]; r < t.vertex_cell_offsets[v + 1]; ++r) {
-        const int32_t c = t.vertex_cells[r];
-        if (stamp[c] != epoch) {
-          stamp[c] = epoch;
-          s2_default_check.push_back(c);
-        }
+  std::vector<uint8_t> s1_moves(st.points, 0);
+  for (const int32_t v : st.interior_vertices) s1_moves[v] = 1;
+  for (int64_t row = 0; row < st.columns; ++row) {
+    const int32_t v = b.surface_vertex[row];
+    if (st.role[v] != 2) continue;
+    if (b.surface_kind[row] == kFeature && b.chain_neighbors[row][0] < 0) continue;
+    s1_moves[v] = 1;
+  }
+  for (int64_t v = st.layer_first; v < st.points; ++v) s1_moves[v] = 1;
+  ++st.epoch;
+  for (int64_t v = 0; v < st.points; ++v) {
+    if (!s1_moves[v]) continue;
+    for (int64_t r = st.t.vertex_cell_offsets[v]; r < st.t.vertex_cell_offsets[v + 1]; ++r) {
+      const int32_t c = st.t.vertex_cells[r];
+      if (st.stamp[c] != st.epoch) {
+        st.stamp[c] = st.epoch;
+        st.s1_default_check.push_back(c);
       }
     }
   }
-  auto revert = [&](int32_t v) {
-    const int32_t row = column_row[v];
-    const auto [stack, size] = row >= 0 ? carried(row) : std::pair<const int32_t*, int32_t>{&v, 1};
-    for (int32_t k = 0; k < size; ++k) {
-      const int32_t u = stack[k];
-      if (!moved[u]) continue;
-      moved[u] = 0;
-      ++reverted;
-      for (int a = 0; a < 3; ++a) mesh.points[3 * u + a] = previous[3 * u + a];
-      for (int64_t r = t.vertex_cell_offsets[u]; r < t.vertex_cell_offsets[u + 1]; ++r) {
-        const int32_t c = t.vertex_cells[r];
-        if (stamp[c] != epoch) {
-          stamp[c] = epoch;
-          next.push_back(c);
-        }
+  ++st.epoch;
+  for (const int32_t v : st.interior_vertices) {
+    for (int64_t r = st.t.vertex_cell_offsets[v]; r < st.t.vertex_cell_offsets[v + 1]; ++r) {
+      const int32_t c = st.t.vertex_cells[r];
+      if (st.stamp[c] != st.epoch) {
+        st.stamp[c] = st.epoch;
+        st.s2_default_check.push_back(c);
       }
     }
-  };
-  std::vector<uint8_t> cached_screens;
-  const auto settle = [&](const std::vector<int32_t>& geom_faces,
-                          const std::vector<int32_t>& geom_cells,
-                          const std::vector<int32_t>& default_check) -> int32_t {
-    check.clear();
-    next.clear();
-    ++epoch;
-    for (int64_t row = 0; row < columns; ++row) {
-      const double length = norm(sub(point(stair_vertices[row]), point(surface_vertex[row])));
-      if (length < room(row)) {
-        revert(stair_vertices[row]);
-        revert(surface_vertex[row]);
-      }
-    }
-    if (next.empty()) {
-      next = default_check;
-    } else {
-      for (int64_t v = 0; v < points; ++v) {
-        if (!moved[v]) continue;
-        for (int64_t r = t.vertex_cell_offsets[v]; r < t.vertex_cell_offsets[v + 1]; ++r) {
-          const int32_t c = t.vertex_cells[r];
-          if (stamp[c] != epoch) {
-            stamp[c] = epoch;
-            next.push_back(c);
-          }
-        }
-      }
-    }
-    // The first pass reads the geometry of the moved positions; a later pass
-    // refreshes the cells it checks (those around reverted vertices). Within
-    // a pass a cell around a vertex reverted earlier in it is read afresh.
-    const int32_t geometry_status = refresh_geometry(geom_faces, geom_cells);
-    if (geometry_status != PHX_MC_OK) return geometry_status;
-    for (bool first = true; !next.empty(); first = false) {
-      check.swap(next);
-      next.clear();
-      ++epoch;
-      if (!first) {
-        recheck_faces.clear();
-        ++face_epoch;
-        for (const int32_t c : check) {
-          for (int64_t slot = t.cell_face_offsets[c]; slot < t.cell_face_offsets[c + 1]; ++slot) {
-            const int32_t f = std::abs(t.cell_faces[slot]) - 1;
-            if (face_stamp[f] != face_epoch) {
-              face_stamp[f] = face_epoch;
-              recheck_faces.push_back(f);
-            }
-          }
-        }
-        const int32_t rf_status =
-            visit(recheck_faces.size(), 256, [&](std::size_t i) { face_update(recheck_faces[i]); });
-        if (rf_status != PHX_MC_OK) return rf_status;
-        const int32_t rc_status =
-            visit(check.size(), 256, [&](std::size_t i) { cell_geometry(check[i]); });
-        if (rc_status != PHX_MC_OK) return rc_status;
-      }
-      // Screen the immutable pass geometry before any rollback. If an
-      // earlier rollback touches a cell, its epoch forces a fresh read
-      // at exactly the same point in the ordered replay as before.
-      const bool parallel_screen = in.parallelism != 1 && check.size() > 256;
-      if (parallel_screen) {
-        cached_screens.resize(check.size());
-        const int32_t screened = visit(check.size(), 256, [&](std::size_t i) {
-          cached_screens[i] = cell_valid_cached(check[i]);
-        });
-        if (screened != PHX_MC_OK) return screened;
-      }
-      for (std::size_t i = 0; i < check.size(); ++i) {
-        const int32_t c = check[i];
-        bool acceptable;
-        if (stamp[c] == epoch) {
-          acceptable = cell_valid_fresh(c);
-        } else if (parallel_screen) {
-          acceptable = cached_screens[i] != 0;
-        } else {
-          acceptable = cell_valid_cached(c);
-        }
-        if (acceptable) {
-          valid[c] = 1;
-          continue;
-        }
-        // A cell invalid before smoothing may stay so while moves repair it.
-        if (!valid[c]) continue;
-        for (int64_t slot = cell_vertex_offsets[c]; slot < cell_vertex_offsets[c + 1]; ++slot) {
-          const int32_t v = cell_vertex_list[slot];
-          if (moved[v]) revert(v);
-        }
-      }
-    }
-    return PHX_MC_OK;
-  };
-  // Smoothing constants, tuned on the F8 sphere and checked on the quadric
-  // (ledger cad.md F8). Twelve centroidal sweeps at relaxation 0.6: a full
-  // step oscillates at the staircase.
-  constexpr int kSweeps = 12;
-  constexpr double kRelax = 0.6;
-  // Descent: 20 steps of 0.1 b^2 times the gradient, each vertex capped by a
-  // trust radius of at most 0.05 b (halved when undone, regrown by 1.25 when
-  // kept). The wall stays where the centroidal sweeps put it: moving it in
-  // the descent trades surface distance for interior angles.
-  constexpr int kIterations = 20;
-  constexpr double kStep = 0.1;
-  constexpr double kTrust = 0.05;
-  // Skewness weight against the non-orthogonality term and the quartic
-  // emphasis that concentrates the descent on the few most skewed faces
-  // (the transition faces between octree levels and the projection layer).
-  constexpr double kSkewWeight = 0.1;
-  constexpr double kSkewEmphasis = 20.0;
-  // 1. Centroidal smoothing.
-  for (int sweep = 0; sweep < kSweeps; ++sweep) {
-    // The geometry is current: computed above, then by every settle().
-    previous = mesh.points;
-    std::fill(moved.begin(), moved.end(), 0);
-    status = visit(interior_vertices.size(), 1024, [&](std::size_t idx) {
-      const int32_t v = interior_vertices[idx];
+  }
+  return PHX_MC_OK;
+}
+
+// 1. Centroidal smoothing.
+int32_t run_centroidal_smoothing(SmoothState& st) {
+  Builder& b = st.builder;
+  const Mesh& mesh = b.mesh;
+  for (int sweep = 0; sweep < kSmoothSweeps; ++sweep) {
+    // The geometry is current: computed above, then by every smooth_settle().
+    st.previous = mesh.points;
+    std::fill(st.moved.begin(), st.moved.end(), 0);
+    int32_t status = smooth_visit(b, st.interior_vertices.size(), 1024, [&](std::size_t idx) {
+      const int32_t v = st.interior_vertices[idx];
       Vec target{0, 0, 0};
-      const int64_t first = t.vertex_cell_offsets[v], last = t.vertex_cell_offsets[v + 1];
-      for (int64_t slot = first; slot < last; ++slot) target = add(target, centroid[t.vertex_cells[slot]]);
+      const int64_t first = st.t.vertex_cell_offsets[v], last = st.t.vertex_cell_offsets[v + 1];
+      for (int64_t slot = first; slot < last; ++slot) {
+        target = add(target, st.centroid[st.t.vertex_cells[slot]]);
+      }
       target = mul(target, 1.0 / static_cast<double>(last - first));
-      const Vec p = load(previous.data() + 3 * v);
-      set_point(v, add(p, mul(sub(target, p), kRelax)));
-      moved[v] = 1;
+      const Vec p = load(st.previous.data() + 3 * v);
+      b.set_point(v, add(p, mul(sub(target, p), kSmoothRelax)));
+      st.moved[v] = 1;
     });
     if (status != PHX_MC_OK) return status;
-    status = visit(static_cast<std::size_t>(columns), 256, [&](std::size_t r) {
+    status = smooth_visit(b, static_cast<std::size_t>(st.columns), 256, [&](std::size_t r) {
       const int64_t row = static_cast<int64_t>(r);
-      const int32_t v = surface_vertex[row];
-      if (role[v] != 2) return;
-      const Vec p = load(previous.data() + 3 * v);
+      const int32_t v = b.surface_vertex[row];
+      if (st.role[v] != 2) return;
+      const Vec p = load(st.previous.data() + 3 * v);
       Vec target{0, 0, 0};
-      if (surface_kind[row] == kFeature) {
-        if (chain_neighbors[row][0] < 0) return;
-        for (const int32_t other : chain_neighbors[row]) target = add(target, load(previous.data() + 3 * surface_vertex[other]));
+      if (b.surface_kind[row] == kFeature) {
+        if (b.chain_neighbors[row][0] < 0) return;
+        for (const int32_t other : b.chain_neighbors[row]) {
+          target = add(target, load(st.previous.data() + 3 * b.surface_vertex[other]));
+        }
         target = mul(target, 0.5);
-      } else if (near_split[row]) {
-        // Next to slid points: the wall-edge neighbours weighted by squared
+      } else if (st.near_split[row]) {
+        // Next to slid points: the wall-edge neighbors weighted by squared
         // edge length, pulling the vertex toward its long edges.
         double weight = 0.0;
-        for (const int32_t f : wall_faces[row]) {
+        for (const int32_t f : st.wall_faces[row]) {
           const int64_t first = mesh.face_offsets[f], last = mesh.face_offsets[f + 1];
           for (int64_t q = first; q < last; ++q) {
             if (mesh.face_vertices[q] != v) continue;
             for (const int64_t rr : {q > first ? q - 1 : last - 1, q + 1 < last ? q + 1 : first}) {
-              const Vec u = load(previous.data() + 3 * mesh.face_vertices[rr]);
+              const Vec u = load(st.previous.data() + 3 * mesh.face_vertices[rr]);
               const Vec e = sub(u, p);
               const double w = dot(e, e);
               target = add(target, mul(u, w));
@@ -3612,265 +3697,801 @@ int32_t Builder::smooth() {
         target = mul(target, 1.0 / weight);
       } else {
         double weight = 0.0;
-        for (const int32_t f : wall_faces[row]) {
-          const double area = norm(face_area[f]);
-          target = add(target, mul(face_center[f], area));
+        for (const int32_t f : st.wall_faces[row]) {
+          const double area = norm(st.face_area[f]);
+          target = add(target, mul(st.face_center[f], area));
           weight += area;
         }
         if (!(weight > 0.0) || !std::isfinite(weight)) return;
         target = mul(target, 1.0 / weight);
       }
-      place_surface(row, add(p, mul(sub(target, p), kRelax)));
-      moved[v] = 1;
+      smooth_place_surface(st, row, add(p, mul(sub(target, p), kSmoothRelax)));
+      st.moved[v] = 1;
     });
     if (status != PHX_MC_OK) return status;
     // The layer stack follows the wall: its points move with their columns'
     // offset directions, and a revert restores them with the wall.
-    status = place_layers();
+    status = b.place_layers();
     if (status != PHX_MC_OK) return status;
-    for (int64_t v = layer_first; v < points; ++v) moved[v] = 1;
-    status = settle(active_faces, active_cells, s1_default_check);
+    for (int64_t v = st.layer_first; v < st.points; ++v) st.moved[v] = 1;
+    status = smooth_settle(st, st.active_faces, st.active_cells, st.s1_default_check);
     if (status != PHX_MC_OK) return status;
   }
-  // 2. Descent on E = sum over interior faces of (1 - cos) of the angle
-  // between the centroid join and the area vector, plus the skewness term;
-  // cell centroids move with the mean of their vertices.
-  // Only interior vertices move during descent. A face with no free vertex
-  // in either incident cell cannot contribute to a used derivative, through
-  // its own vertices or through those cells' centroids.
-  std::vector<uint8_t> has_free_vertex(cells, 0);
+  return PHX_MC_OK;
+}
+
+// CSR mapping each interior vertex to its incident descent_eval_faces in
+// strictly increasing face order, enabling parallel bit-identical gathers.
+struct VertexFaceEntry {
+  int32_t df_idx;
+  int32_t before_v;
+  int32_t after_v;
+};
+
+struct FaceGrad {
+  Vec gd;
+  Vec gs;
+  Vec skew_n;
+  Vec skew_o;
+  Vec face_share;
+  uint8_t valid;
+  uint8_t has_skew;
+};
+
+struct DescentContext {
+  std::vector<uint8_t> has_free_vertex;
   std::vector<int32_t> descent_cells;
-  descent_cells.reserve(active_cells.size());
-  for (const int32_t c : active_cells) {
-    const auto first = cell_vertex_list.begin() + cell_vertex_offsets[c];
-    const auto last = cell_vertex_list.begin() + cell_vertex_offsets[c + 1];
-    if (std::any_of(first, last, [&](int32_t v) { return role[v] == 1; })) {
-      has_free_vertex[c] = 1;
-      descent_cells.push_back(c);
+  std::vector<int32_t> descent_moving_faces;
+  std::vector<int32_t> descent_eval_faces;
+  std::vector<int32_t> descent_face_slot;
+  std::vector<int64_t> vdf_offsets;
+  std::vector<VertexFaceEntry> vdf_entries;
+  std::vector<FaceGrad> face_grads;
+  std::vector<Vec> cell_share;
+  std::vector<double> trust;
+};
+
+DescentContext build_descent_context(const SmoothState& st) {
+  const Mesh& mesh = st.builder.mesh;
+  DescentContext dc;
+  dc.has_free_vertex.assign(st.cells, 0);
+  dc.descent_cells.reserve(st.active_cells.size());
+  for (const int32_t c : st.active_cells) {
+    const auto first = st.cell_vertex_list.begin() + st.cell_vertex_offsets[c];
+    const auto last = st.cell_vertex_list.begin() + st.cell_vertex_offsets[c + 1];
+    if (std::any_of(first, last, [&](int32_t v) { return st.role[v] == 1; })) {
+      dc.has_free_vertex[c] = 1;
+      dc.descent_cells.push_back(c);
     }
   }
-  std::vector<int32_t> descent_moving_faces, descent_eval_faces;
-  descent_moving_faces.reserve(active_faces.size());
-  descent_eval_faces.reserve(active_faces.size());
-  std::vector<int32_t> descent_face_slot(faces, -1);
-  for (const int32_t f : active_faces) {
+  dc.descent_moving_faces.reserve(st.active_faces.size());
+  dc.descent_eval_faces.reserve(st.active_faces.size());
+  dc.descent_face_slot.assign(st.faces, -1);
+  for (const int32_t f : st.active_faces) {
     const int64_t first = mesh.face_offsets[f], last = mesh.face_offsets[f + 1];
     bool has_role1 = false;
-    for (int64_t q = first; q < last && !has_role1; ++q) has_role1 = role[mesh.face_vertices[q]] == 1;
-    if (has_role1) descent_moving_faces.push_back(f);
+    for (int64_t q = first; q < last && !has_role1; ++q) {
+      has_role1 = st.role[mesh.face_vertices[q]] == 1;
+    }
+    if (has_role1) dc.descent_moving_faces.push_back(f);
     const int32_t o = mesh.face_owner[f], n = mesh.face_neighbor[f];
-    if (n >= 0 && (has_free_vertex[o] || has_free_vertex[n])) {
-      descent_face_slot[f] = static_cast<int32_t>(descent_eval_faces.size());
-      descent_eval_faces.push_back(f);
+    if (n >= 0 && (dc.has_free_vertex[o] || dc.has_free_vertex[n])) {
+      dc.descent_face_slot[f] = static_cast<int32_t>(dc.descent_eval_faces.size());
+      dc.descent_eval_faces.push_back(f);
     }
   }
-  // CSR mapping each interior vertex to its incident descent_eval_faces in
-  // strictly increasing face order, enabling parallel bit-identical gathers.
-  struct VertexFaceEntry {
-    int32_t df_idx;
-    int32_t before_v;
-    int32_t after_v;
-  };
-  std::vector<int32_t> interior_index(points, -1);
-  for (std::size_t idx = 0; idx < interior_vertices.size(); ++idx) {
-    interior_index[interior_vertices[idx]] = static_cast<int32_t>(idx);
+  std::vector<int32_t> interior_index(st.points, -1);
+  for (std::size_t idx = 0; idx < st.interior_vertices.size(); ++idx) {
+    interior_index[st.interior_vertices[idx]] = static_cast<int32_t>(idx);
   }
-  std::vector<int64_t> vdf_offsets(interior_vertices.size() + 1, 0);
-  for (const int32_t f : descent_eval_faces) {
+  dc.vdf_offsets.assign(st.interior_vertices.size() + 1, 0);
+  for (const int32_t f : dc.descent_eval_faces) {
     for (int64_t q = mesh.face_offsets[f]; q < mesh.face_offsets[f + 1]; ++q) {
       const int32_t idx = interior_index[mesh.face_vertices[q]];
-      if (idx >= 0) ++vdf_offsets[idx + 1];
+      if (idx >= 0) ++dc.vdf_offsets[idx + 1];
     }
   }
-  for (std::size_t i = 0; i < interior_vertices.size(); ++i) vdf_offsets[i + 1] += vdf_offsets[i];
-  std::vector<VertexFaceEntry> vdf_entries(vdf_offsets.back());
-  {
-    std::vector<int64_t> fill(vdf_offsets.begin(), vdf_offsets.end() - 1);
-    for (std::size_t df = 0; df < descent_eval_faces.size(); ++df) {
-      const int32_t f = descent_eval_faces[df];
-      const int64_t first = mesh.face_offsets[f], last = mesh.face_offsets[f + 1];
-      for (int64_t q = first; q < last; ++q) {
-        const int32_t idx = interior_index[mesh.face_vertices[q]];
-        if (idx < 0) continue;
-        const int64_t before = q > first ? q - 1 : last - 1;
-        const int64_t after = q + 1 < last ? q + 1 : first;
-        vdf_entries[fill[idx]++] = {static_cast<int32_t>(df), mesh.face_vertices[before],
-                                    mesh.face_vertices[after]};
-      }
+  for (std::size_t i = 0; i < st.interior_vertices.size(); ++i) {
+    dc.vdf_offsets[i + 1] += dc.vdf_offsets[i];
+  }
+  dc.vdf_entries.resize(dc.vdf_offsets.back());
+  std::vector<int64_t> fill(dc.vdf_offsets.begin(), dc.vdf_offsets.end() - 1);
+  for (std::size_t df = 0; df < dc.descent_eval_faces.size(); ++df) {
+    const int32_t f = dc.descent_eval_faces[df];
+    const int64_t first = mesh.face_offsets[f], last = mesh.face_offsets[f + 1];
+    for (int64_t q = first; q < last; ++q) {
+      const int32_t idx = interior_index[mesh.face_vertices[q]];
+      if (idx < 0) continue;
+      const int64_t before = q > first ? q - 1 : last - 1;
+      const int64_t after = q + 1 < last ? q + 1 : first;
+      dc.vdf_entries[fill[idx]++] = {static_cast<int32_t>(df), mesh.face_vertices[before],
+                                     mesh.face_vertices[after]};
     }
   }
-  struct FaceGrad {
-    Vec gd;
-    Vec gs;
-    Vec skew_n;
-    Vec skew_o;
-    Vec face_share;
-    uint8_t valid;
-    uint8_t has_skew;
-  };
-  std::vector<FaceGrad> face_grads(descent_eval_faces.size());
-  std::vector<Vec> cell_share(cells);
-  std::vector<double> trust(points, kTrust * b);
-  previous = mesh.points;
-  for (int iteration = 0; iteration < kIterations; ++iteration) {
-    // The geometry is current (settle()).
-    // 2A. Per-face gradient contributions in parallel.
-    status = visit(descent_eval_faces.size(), 512, [&](std::size_t df) {
-      FaceGrad& fg = face_grads[df];
-      const int64_t f = descent_eval_faces[df];
-      const int32_t o = mesh.face_owner[f], n = mesh.face_neighbor[f];
-      const Vec d = sub(centroid[n], centroid[o]);
-      const Vec& area = face_area[f];
-      const double ld = norm(d), ls = norm(area);
-      if (!(ld > 0.0) || !(ls > 0.0)) {
-        fg.valid = 0;
-        fg.has_skew = 0;
-        return;
-      }
-      const Vec dh = mul(d, 1.0 / ld), sh = mul(area, 1.0 / ls);
-      const double c = dot(dh, sh);
-      const double weight = -1.0;  // dE/dc
-      fg.gd = mul(sub(sh, mul(dh, c)), weight / ld);
-      fg.gs = mul(sub(dh, mul(sh, c)), weight / ls);
-      fg.valid = 1;
-      // Skewness s = |sv| / fd, sv = Cf - (Co + alpha d) the offset of the
-      // face center from where the centroid join meets the face plane
-      // (OpenFOAM's measure); E += w (s^2 + mu s^4) with the face normal
-      // and fd frozen, the face center moving with its vertex mean.
-      const Vec cpf = sub(face_center[f], centroid[o]);
-      const double nd = dot(sh, d);
-      if (!(std::fabs(nd) > 0.0)) {
-        fg.has_skew = 0;
-        return;
-      }
-      const int64_t first = mesh.face_offsets[f], last = mesh.face_offsets[f + 1];
-      const double alpha = dot(sh, cpf) / nd;
-      const Vec sv = sub(cpf, mul(d, alpha));
-      const double length = norm(sv);
-      double fd = 0.2 * ld;
-      if (length > 0.0) {
-        const Vec unit = mul(sv, 1.0 / length);
-        for (int64_t q = first; q < last; ++q) {
-          fd = std::max(fd, std::fabs(dot(unit, sub(point(mesh.face_vertices[q]), face_center[f]))));
-        }
-      }
-      const double skew = length / fd;
-      const double scale = kSkewWeight * (1.0 + 2.0 * kSkewEmphasis * skew * skew) * 2.0 / (fd * fd);
-      const Vec w = mul(sub(sv, mul(sh, dot(sv, d) / nd)), scale);
-      fg.face_share = mul(w, 1.0 / static_cast<double>(last - first));
-      fg.skew_n = mul(w, alpha);
-      fg.skew_o = mul(w, 1.0 - alpha);
-      fg.has_skew = 1;
-    });
-    if (status != PHX_MC_OK) return status;
-    // 2B. Gather cell gradients in exact ascending face order (t.cell_faces).
-    status = visit(descent_cells.size(), 512, [&](std::size_t idx) {
-      const int32_t c = descent_cells[idx];
-      Vec cg{0, 0, 0};
-      for (int64_t slot = t.cell_face_offsets[c]; slot < t.cell_face_offsets[c + 1]; ++slot) {
-        const int32_t signed_face = t.cell_faces[slot];
-        const int32_t df = descent_face_slot[std::abs(signed_face) - 1];
-        if (df < 0) continue;
-        const FaceGrad& fg = face_grads[df];
-        if (!fg.valid) continue;
-        if (signed_face > 0) {
-          cg = sub(cg, fg.gd);
-          if (fg.has_skew) cg = sub(cg, fg.skew_o);
-        } else {
-          cg = add(cg, fg.gd);
-          if (fg.has_skew) cg = sub(cg, fg.skew_n);
-        }
-      }
-      const int64_t count = cell_vertex_offsets[c + 1] - cell_vertex_offsets[c];
-      cell_share[c] = mul(cg, 1.0 / static_cast<double>(count));
-    });
-    if (status != PHX_MC_OK) return status;
-    // 2C. Gather vertex gradients in exact ascending face then cell order and
-    // apply the trust-capped descent step in parallel.
-    if (iteration > 0) {
-      status = visit(interior_vertices.size(), 1024, [&](std::size_t idx) {
-        const int32_t v = interior_vertices[idx];
-        for (int a = 0; a < 3; ++a) previous[3 * v + a] = mesh.points[3 * v + a];
-      });
-      if (status != PHX_MC_OK) return status;
+  dc.face_grads.resize(dc.descent_eval_faces.size());
+  dc.cell_share.resize(st.cells);
+  dc.trust.assign(st.points, kSmoothDescentTrust * st.builder.b);
+  return dc;
+}
+
+// 2A. Per-face gradient contributions in parallel.
+int32_t compute_descent_face_grads(const SmoothState& st, DescentContext& dc) {
+  const Builder& b = st.builder;
+  const Mesh& mesh = b.mesh;
+  return smooth_visit(b, dc.descent_eval_faces.size(), 512, [&](std::size_t df) {
+    FaceGrad& fg = dc.face_grads[df];
+    const int64_t f = dc.descent_eval_faces[df];
+    const int32_t o = mesh.face_owner[f], n = mesh.face_neighbor[f];
+    const Vec d = sub(st.centroid[n], st.centroid[o]);
+    const Vec& area = st.face_area[f];
+    const double ld = norm(d), ls = norm(area);
+    if (!(ld > 0.0) || !(ls > 0.0)) {
+      fg.valid = 0;
+      fg.has_skew = 0;
+      return;
     }
-    std::fill(moved.begin(), moved.end(), 0);
-    status = visit(interior_vertices.size(), 512, [&](std::size_t idx) {
-      const int32_t v = interior_vertices[idx];
-      Vec g{0, 0, 0};
-      for (int64_t slot = vdf_offsets[idx]; slot < vdf_offsets[idx + 1]; ++slot) {
-        const VertexFaceEntry& e = vdf_entries[slot];
-        const FaceGrad& fg = face_grads[e.df_idx];
-        if (!fg.valid) continue;
-        const Vec diff = sub(load(previous.data() + 3 * e.before_v),
-                             load(previous.data() + 3 * e.after_v));
-        g = add(g, mul(cross(fg.gs, diff), 0.5));
-        if (fg.has_skew) g = add(g, fg.face_share);
-      }
-      for (int64_t slot = t.vertex_cell_offsets[v]; slot < t.vertex_cell_offsets[v + 1]; ++slot) {
-        const int32_t c = t.vertex_cells[slot];
-        if (has_free_vertex[c]) g = add(g, cell_share[c]);
-      }
-      Vec delta = mul(g, -kStep * b * b);
-      const double length = norm(delta);
-      if (length > trust[v]) delta = mul(delta, trust[v] / length);
-      set_point(v, add(load(previous.data() + 3 * v), delta));
-      moved[v] = 1;
-    });
-    if (status != PHX_MC_OK) return status;
-    status = settle(descent_moving_faces, descent_cells, s2_default_check);
-    if (status != PHX_MC_OK) return status;
-    for (const int32_t v : interior_vertices) {
-      trust[v] = moved[v] ? std::min(kTrust * b, 1.25 * trust[v]) : 0.5 * trust[v];
+    const Vec dh = mul(d, 1.0 / ld), sh = mul(area, 1.0 / ls);
+    const double c = dot(dh, sh);
+    const double weight = -1.0;  // dE/dc
+    fg.gd = mul(sub(sh, mul(dh, c)), weight / ld);
+    fg.gs = mul(sub(dh, mul(sh, c)), weight / ls);
+    fg.valid = 1;
+    // Skewness s = |sv| / fd, sv = Cf - (Co + alpha d) the offset of the
+    // face center from where the centroid join meets the face plane
+    // (OpenFOAM's measure); E += w (s^2 + mu s^4) with the face normal
+    // and fd frozen, the face center moving with its vertex mean.
+    const Vec cpf = sub(st.face_center[f], st.centroid[o]);
+    const double nd = dot(sh, d);
+    if (!(std::fabs(nd) > 0.0)) {
+      fg.has_skew = 0;
+      return;
     }
-  }
-  // 3. Local repair: a pattern search per vertex of the faces still above
-  // the goals, on the largest normalised badness max(skew / s0, angle / a0)
-  // over the faces of its cells (OpenFOAM's measures, recomputed exactly;
-  // a boundary face measures its skewness against the owner centroid's
-  // projection along the face normal, as checkMesh does).
-  // Goals: checkMesh skewness 0.46 and non-orthogonality 17.5 degrees, the
-  // levels the F8 sphere reaches below cfMesh's (0.486, 18.7); three rounds.
-  constexpr double kSkewGoal = 0.46;
-  constexpr double kAngleGoal = 17.5;
-  constexpr int kRepairRounds = 3;
-  // Badness of face f; a non-orthogonality term at most `floor` (its cosine
-  // at least floor_cosine = cos(floor a0)) is not evaluated, as callers only
-  // compare the result with values of at least floor.
-  auto face_badness = [&](int64_t f, const Vec& center, const Vec& area, const Vec& co, const Vec* cn,
-                          double floor_cosine, double* scaled_skewness = nullptr) {
-    const double ls = norm(area);
-    if (!(ls > 0.0)) return std::numeric_limits<double>::infinity();
-    const Vec cpf = sub(center, co);
-    const Vec d = cn != nullptr ? sub(*cn, co) : mul(area, dot(area, cpf) / (ls * ls));
-    const double ld = norm(d);
-    if (!(ld > 0.0)) return std::numeric_limits<double>::infinity();
-    const double cosine = std::clamp(dot(d, area) / (ld * ls), -1.0, 1.0);
-    const double angle = cn != nullptr && cosine < floor_cosine
-                             ? std::acos(cosine) * (180.0 / 3.14159265358979323846)
-                             : 0.0;
-    const double nd = dot(area, d);
-    if (!(std::fabs(nd) > 0.0)) return std::numeric_limits<double>::infinity();
-    const Vec sv = sub(cpf, mul(d, dot(area, cpf) / nd));
+    const int64_t first = mesh.face_offsets[f], last = mesh.face_offsets[f + 1];
+    const double alpha = dot(sh, cpf) / nd;
+    const Vec sv = sub(cpf, mul(d, alpha));
     const double length = norm(sv);
     double fd = 0.2 * ld;
     if (length > 0.0) {
       const Vec unit = mul(sv, 1.0 / length);
-      for (int64_t q = mesh.face_offsets[f]; q < mesh.face_offsets[f + 1]; ++q) {
-        fd = std::max(fd, std::fabs(dot(unit, sub(point(mesh.face_vertices[q]), center))));
+      for (int64_t q = first; q < last; ++q) {
+        fd = std::max(fd, std::fabs(dot(unit, sub(b.point(mesh.face_vertices[q]), st.face_center[f]))));
       }
     }
-    const double skewness = length / fd / kSkewGoal;
-    if (scaled_skewness != nullptr) *scaled_skewness = skewness;
-    return std::max(skewness, angle / kAngleGoal);
+    const double skew = length / fd;
+    const double scale =
+        kSmoothSkewWeight * (1.0 + 2.0 * kSmoothSkewEmphasis * skew * skew) * 2.0 / (fd * fd);
+    const Vec w = mul(sub(sv, mul(sh, dot(sv, d) / nd)), scale);
+    fg.face_share = mul(w, 1.0 / static_cast<double>(last - first));
+    fg.skew_n = mul(w, alpha);
+    fg.skew_o = mul(w, 1.0 - alpha);
+    fg.has_skew = 1;
+  });
+}
+
+// 2B & 2C. Gather cell gradients in exact ascending face order, then gather
+// vertex gradients and apply the trust-capped descent step in parallel.
+int32_t apply_descent_step(SmoothState& st, DescentContext& dc, int iteration) {
+  Builder& b = st.builder;
+  int32_t status = smooth_visit(b, dc.descent_cells.size(), 512, [&](std::size_t idx) {
+    const int32_t c = dc.descent_cells[idx];
+    Vec cg{0, 0, 0};
+    for (int64_t slot = st.t.cell_face_offsets[c]; slot < st.t.cell_face_offsets[c + 1]; ++slot) {
+      const int32_t signed_face = st.t.cell_faces[slot];
+      const int32_t df = dc.descent_face_slot[std::abs(signed_face) - 1];
+      if (df < 0) continue;
+      const FaceGrad& fg = dc.face_grads[df];
+      if (!fg.valid) continue;
+      if (signed_face > 0) {
+        cg = sub(cg, fg.gd);
+        if (fg.has_skew) cg = sub(cg, fg.skew_o);
+      } else {
+        cg = add(cg, fg.gd);
+        if (fg.has_skew) cg = sub(cg, fg.skew_n);
+      }
+    }
+    const int64_t count = st.cell_vertex_offsets[c + 1] - st.cell_vertex_offsets[c];
+    dc.cell_share[c] = mul(cg, 1.0 / static_cast<double>(count));
+  });
+  if (status != PHX_MC_OK) return status;
+  if (iteration > 0) {
+    status = smooth_visit(b, st.interior_vertices.size(), 1024, [&](std::size_t idx) {
+      const int32_t v = st.interior_vertices[idx];
+      for (int a = 0; a < 3; ++a) st.previous[3 * v + a] = b.mesh.points[3 * v + a];
+    });
+    if (status != PHX_MC_OK) return status;
+  }
+  std::fill(st.moved.begin(), st.moved.end(), 0);
+  return smooth_visit(b, st.interior_vertices.size(), 512, [&](std::size_t idx) {
+    const int32_t v = st.interior_vertices[idx];
+    Vec g{0, 0, 0};
+    for (int64_t slot = dc.vdf_offsets[idx]; slot < dc.vdf_offsets[idx + 1]; ++slot) {
+      const VertexFaceEntry& e = dc.vdf_entries[slot];
+      const FaceGrad& fg = dc.face_grads[e.df_idx];
+      if (!fg.valid) continue;
+      const Vec diff = sub(load(st.previous.data() + 3 * e.before_v),
+                           load(st.previous.data() + 3 * e.after_v));
+      g = add(g, mul(cross(fg.gs, diff), 0.5));
+      if (fg.has_skew) g = add(g, fg.face_share);
+    }
+    for (int64_t slot = st.t.vertex_cell_offsets[v]; slot < st.t.vertex_cell_offsets[v + 1];
+         ++slot) {
+      const int32_t c = st.t.vertex_cells[slot];
+      if (dc.has_free_vertex[c]) g = add(g, dc.cell_share[c]);
+    }
+    Vec delta = mul(g, -kSmoothDescentStep * b.b * b.b);
+    const double length = norm(delta);
+    if (length > dc.trust[v]) delta = mul(delta, dc.trust[v] / length);
+    b.set_point(v, add(load(st.previous.data() + 3 * v), delta));
+    st.moved[v] = 1;
+  });
+}
+
+// 2. Descent on E = sum over interior faces of (1 - cos) of the angle between
+// the centroid join and the area vector, plus the skewness term; cell
+// centroids move with the mean of their vertices. Only interior vertices move.
+int32_t run_energy_descent(SmoothState& st) {
+  DescentContext dc = build_descent_context(st);
+  st.previous = st.builder.mesh.points;
+  for (int iteration = 0; iteration < kSmoothDescentIterations; ++iteration) {
+    int32_t status = compute_descent_face_grads(st, dc);
+    if (status != PHX_MC_OK) return status;
+    status = apply_descent_step(st, dc, iteration);
+    if (status != PHX_MC_OK) return status;
+    status = smooth_settle(st, dc.descent_moving_faces, dc.descent_cells, st.s2_default_check);
+    if (status != PHX_MC_OK) return status;
+    for (const int32_t v : st.interior_vertices) {
+      dc.trust[v] =
+          st.moved[v] ? std::min(kSmoothDescentTrust * st.builder.b, 1.25 * dc.trust[v])
+                      : 0.5 * dc.trust[v];
+    }
+  }
+  return PHX_MC_OK;
+}
+
+// Badness of face f; a non-orthogonality term at most `floor` (its cosine
+// at least floor_cosine = cos(floor a0)) is not evaluated, as callers only
+// compare the result with values of at least floor.
+double smooth_face_badness(const Builder& b, int64_t f, const Vec& center, const Vec& area,
+                           const Vec& co, const Vec* cn, double floor_cosine,
+                           double* scaled_skewness = nullptr) {
+  const double ls = norm(area);
+  if (!(ls > 0.0)) return std::numeric_limits<double>::infinity();
+  const Vec cpf = sub(center, co);
+  const Vec d = cn != nullptr ? sub(*cn, co) : mul(area, dot(area, cpf) / (ls * ls));
+  const double ld = norm(d);
+  if (!(ld > 0.0)) return std::numeric_limits<double>::infinity();
+  const double cosine = std::clamp(dot(d, area) / (ld * ls), -1.0, 1.0);
+  const double angle = cn != nullptr && cosine < floor_cosine
+                           ? std::acos(cosine) * (180.0 / 3.14159265358979323846)
+                           : 0.0;
+  const double nd = dot(area, d);
+  if (!(std::fabs(nd) > 0.0)) return std::numeric_limits<double>::infinity();
+  const Vec sv = sub(cpf, mul(d, dot(area, cpf) / nd));
+  const double length = norm(sv);
+  double fd = 0.2 * ld;
+  if (length > 0.0) {
+    const Vec unit = mul(sv, 1.0 / length);
+    for (int64_t q = b.mesh.face_offsets[f]; q < b.mesh.face_offsets[f + 1]; ++q) {
+      fd = std::max(fd, std::fabs(dot(unit, sub(b.point(b.mesh.face_vertices[q]), center))));
+    }
+  }
+  const double skewness = length / fd / kSmoothSkewGoal;
+  if (scaled_skewness != nullptr) *scaled_skewness = skewness;
+  return std::max(skewness, angle / kSmoothAngleGoal);
+}
+
+// Largest distance from the patch of the sliding vertex's wall faces, sampled
+// at their edge midpoints and vertex averages (the fan triangles' far points);
+// each sample's walk starts from its last foot in `sc.sample_items`.
+double repair_wall_deviation(const SmoothState& st, int32_t wall_row, RepairScratch& sc) {
+  const Builder& b = st.builder;
+  const Mesh& mesh = b.mesh;
+  double deviation = 0.0;
+  std::size_t next_s = 0;
+  auto sample = [&](const Vec& x) {
+    if (next_s == sc.sample_items.size()) sc.sample_items.push_back(b.surface_item[wall_row]);
+    const Hit hit = walk_triangle(b.s, x, sc.sample_items[next_s]);
+    sc.sample_items[next_s++] = hit.item;
+    deviation = std::max(deviation, hit.d2);
   };
-  int64_t repaired = 0;
-  std::vector<double> bad_values(active_faces.size());
-  std::vector<uint8_t> bad_skewed(active_faces.size());
-  std::vector<RepairTask> tasks;
-  std::vector<int32_t> task_movers;
-  std::vector<int64_t> task_repaired;
-  // Exact order-preserving wave-scheduler tables (reused across rounds via wave_base).
+  for (const int32_t g : st.wall_faces[wall_row]) {
+    const int64_t first = mesh.face_offsets[g], last = mesh.face_offsets[g + 1];
+    Vec average{0, 0, 0};
+    for (int64_t q = first; q < last; ++q) average = add(average, b.point(mesh.face_vertices[q]));
+    average = mul(average, 1.0 / static_cast<double>(last - first));
+    sample(average);
+    for (int64_t q = first; q < last; ++q) {
+      const Vec a = b.point(mesh.face_vertices[q]);
+      const Vec c = b.point(mesh.face_vertices[q + 1 < last ? q + 1 : first]);
+      sample(mul(add(a, c), 0.5));
+    }
+  }
+  return deviation;
+}
+
+void build_repair_local_neighborhood(const SmoothState& st, const int32_t* movers_ptr,
+                                     std::size_t movers_count, RepairScratch& sc) {
+  const Mesh& mesh = st.builder.mesh;
+  sc.cell_map.clear();
+  sc.face_map.clear();
+  sc.local_cells.clear();
+  for (std::size_t m = 0; m < movers_count; ++m) {
+    const int32_t u = movers_ptr[m];
+    for (int64_t r = st.t.vertex_cell_offsets[u]; r < st.t.vertex_cell_offsets[u + 1]; ++r) {
+      const int32_t k = st.t.vertex_cells[r];
+      if (sc.cell_map.find(k) >= 0) continue;
+      sc.cell_map.insert(k, static_cast<int32_t>(sc.local_cells.size()));
+      sc.local_cells.push_back(k);
+    }
+  }
+  sc.local_faces.clear();
+  sc.local_cell_faces.clear();
+  sc.local_cell_offsets.assign(1, 0);
+  for (const int32_t k : sc.local_cells) {
+    for (int64_t s2 = st.t.cell_face_offsets[k]; s2 < st.t.cell_face_offsets[k + 1]; ++s2) {
+      const int32_t signed_face = st.t.cell_faces[s2];
+      const int32_t g = std::abs(signed_face) - 1;
+      int32_t fslot = sc.face_map.find(g);
+      if (fslot < 0) {
+        fslot = static_cast<int32_t>(sc.local_faces.size());
+        sc.face_map.insert(g, fslot);
+        sc.local_faces.push_back(g);
+      }
+      const int32_t local = fslot + 1;
+      sc.local_cell_faces.push_back(signed_face > 0 ? local : -local);
+    }
+    sc.local_cell_offsets.push_back(sc.local_cell_faces.size());
+  }
+  const std::size_t nf = sc.local_faces.size(), nc = sc.local_cells.size();
+  sc.local_center.resize(nf);
+  sc.local_area.resize(nf);
+  sc.local_average.resize(nf);
+  sc.local_moving.assign(nf, 0);
+  sc.local_unfolded.assign(nf, 2);
+  sc.local_face_done.resize(nf);
+  sc.local_cell_done.resize(nc);
+  sc.local_centroid.resize(nc);
+  if (sc.moving_unfolded_trial.size() < nf) {
+    sc.moving_unfolded_trial.assign(nf, 0);
+    sc.moving_unfolded_val.assign(nf, 0);
+  }
+  for (std::size_t q = 0; q < nf; ++q) {
+    const int32_t g = sc.local_faces[q];
+    for (int64_t e = mesh.face_offsets[g]; e < mesh.face_offsets[g + 1] && !sc.local_moving[q];
+         ++e) {
+      const int32_t fv = mesh.face_vertices[e];
+      for (std::size_t m = 0; m < movers_count; ++m) {
+        if (movers_ptr[m] == fv) {
+          sc.local_moving[q] = 1;
+          break;
+        }
+      }
+    }
+    if (!sc.local_moving[q]) {
+      sc.local_center[q] = st.face_center[g];
+      sc.local_area[q] = st.face_area[g];
+      sc.local_average[q] = st.face_average[g];
+    }
+  }
+}
+
+void repair_ensure_face(const SmoothState& st, RepairScratch& sc, std::size_t q) {
+  if (sc.local_moving[q] && !sc.local_face_done[q]) {
+    face_geometry(st.builder.mesh, sc.local_faces[q], sc.local_center[q], sc.local_area[q],
+                  sc.local_average[q]);
+    sc.local_face_done[q] = 1;
+  }
+}
+
+void repair_ensure_cell(const SmoothState& st, RepairScratch& sc, std::size_t slot_c) {
+  if (sc.local_cell_done[slot_c]) return;
+  const std::size_t first = sc.local_cell_offsets[slot_c], last = sc.local_cell_offsets[slot_c + 1];
+  Vec estimate{0, 0, 0};
+  for (std::size_t s2 = first; s2 < last; ++s2) {
+    const std::size_t fq = static_cast<std::size_t>(std::abs(sc.local_cell_faces[s2]) - 1);
+    repair_ensure_face(st, sc, fq);
+    estimate = add(estimate, sc.local_center[fq]);
+  }
+  estimate = mul(estimate, 1.0 / static_cast<double>(last - first));
+  double volume = 0.0;
+  Vec moment{0, 0, 0};
+  for (std::size_t s2 = first; s2 < last; ++s2) {
+    const int32_t signed_face = sc.local_cell_faces[s2];
+    const std::size_t fq = static_cast<std::size_t>(std::abs(signed_face) - 1);
+    const double w = (signed_face > 0 ? 1.0 : -1.0) *
+                     dot(sc.local_area[fq], sub(sc.local_center[fq], estimate)) / 3.0;
+    volume += w;
+    moment = add(moment, mul(add(mul(sc.local_center[fq], 0.75), mul(estimate, 0.25)), w));
+  }
+  sc.local_centroid[slot_c] = volume > 0.0 ? mul(moment, 1.0 / volume) : estimate;
+  sc.local_cell_done[slot_c] = 1;
+}
+
+void repair_ensure_all(const SmoothState& st, RepairScratch& sc) {
+  for (std::size_t q = 0; q < sc.local_faces.size(); ++q) repair_ensure_face(st, sc, q);
+  for (std::size_t q = 0; q < sc.local_cells.size(); ++q) repair_ensure_cell(st, sc, q);
+}
+
+const Vec& repair_centroid_of(const SmoothState& st, const RepairScratch& sc, int32_t k) {
+  const int32_t slot_q = sc.cell_map.find(k);
+  return slot_q >= 0 ? sc.local_centroid[slot_q] : st.centroid[k];
+}
+
+// The largest badness of the local faces, from the hardest face of the last
+// full evaluation on; it stops once it reaches `bound`. Local face geometries
+// and centroids are computed lazily on demand and skipped on early exit.
+double repair_evaluate_badness(const SmoothState& st, RepairScratch& sc, double bound,
+                               std::size_t& hardest) {
+  const Mesh& mesh = st.builder.mesh;
+  const std::size_t nf = sc.local_faces.size();
+  std::fill(sc.local_face_done.begin(), sc.local_face_done.end(), 0);
+  std::fill(sc.local_cell_done.begin(), sc.local_cell_done.end(), 0);
+  const std::size_t start = hardest;
+  double worst = 0.0, worst_cosine = 1.0;
+  for (std::size_t r = 0; r < nf && worst < bound; ++r) {
+    const std::size_t q = r == 0 ? start : r == start ? 0 : r;
+    const int32_t g = sc.local_faces[q];
+    repair_ensure_face(st, sc, q);
+    const int32_t ow = mesh.face_owner[g];
+    const int32_t ow_slot = sc.cell_map.find(ow);
+    if (ow_slot >= 0) repair_ensure_cell(st, sc, static_cast<std::size_t>(ow_slot));
+    const Vec& co = ow_slot >= 0 ? sc.local_centroid[ow_slot] : st.centroid[ow];
+    const int32_t nb = mesh.face_neighbor[g];
+    const Vec* cn = nullptr;
+    if (nb >= 0) {
+      const int32_t nb_slot = sc.cell_map.find(nb);
+      if (nb_slot >= 0) repair_ensure_cell(st, sc, static_cast<std::size_t>(nb_slot));
+      cn = nb_slot >= 0 ? &sc.local_centroid[nb_slot] : &st.centroid[nb];
+    }
+    const double value =
+        smooth_face_badness(st.builder, g, sc.local_center[q], sc.local_area[q], co, cn,
+                            worst_cosine);
+    if (value > worst) {
+      worst = value;
+      worst_cosine =
+          std::cos(std::min(worst * kSmoothAngleGoal, 180.0) * (3.14159265358979323846 / 180.0));
+      hardest = q;
+    }
+  }
+  return worst;
+}
+
+// Largest skewness among the local faces on the geometry repair_evaluate_badness left.
+double repair_local_skew(const SmoothState& st, const RepairScratch& sc) {
+  const Mesh& mesh = st.builder.mesh;
+  double worst = 0.0;
+  for (std::size_t q = 0; q < sc.local_faces.size(); ++q) {
+    const int32_t g = sc.local_faces[q];
+    const int32_t n = mesh.face_neighbor[g];
+    worst = std::max(worst, smooth_face_badness(st.builder, g, sc.local_center[q], sc.local_area[q],
+                                                repair_centroid_of(st, sc, mesh.face_owner[g]),
+                                                n >= 0 ? &repair_centroid_of(st, sc, n) : nullptr,
+                                                -1.0));
+  }
+  return worst;
+}
+
+void compute_repair_directions(const SmoothState& st, const RepairTask& task,
+                               const RepairScratch& sc, Vec& axis, Vec& wall, double& below,
+                               std::array<Vec, 2>& tilt_directions) {
+  const Builder& b = st.builder;
+  const Mesh& mesh = b.mesh;
+  if (task.layer != 0) {
+    const Vec& m = b.layer_direction[task.layer_row];
+    axis = mul(m, 1.0 / norm(m));
+    wall = b.point(b.surface_vertex[task.layer_row]);
+    below = dot(sub(wall, b.point(b.column[task.layer_row * (b.levels + 1) + task.level - 1])), m) /
+            dot(m, m);
+  }
+  if (task.tilt != 0) {
+    wall = b.point(b.surface_vertex[task.layer_row]);
+    const Vec column_axis = sub(b.point(task.v), wall);
+    const double depth = norm(column_axis);
+    const auto q = static_cast<std::size_t>(sc.face_map.find(task.f));
+    const Vec& co = repair_centroid_of(st, sc, mesh.face_owner[task.f]);
+    const Vec join = sub(repair_centroid_of(st, sc, mesh.face_neighbor[task.f]), co);
+    const Vec offset = sub(sc.local_center[q], co);
+    const Vec& area = sc.local_area[q];
+    const double normal_join = dot(area, join);
+    if (depth > 0.0 && normal_join != 0.0) {
+      const Vec unit_axis = mul(column_axis, 1.0 / depth);
+      const Vec skew = sub(offset, mul(join, dot(area, offset) / normal_join));
+      const Vec tangent = sub(skew, mul(unit_axis, dot(skew, unit_axis)));
+      if (const double size = norm(tangent); size > 0.0) {
+        tilt_directions[0] = mul(tangent, 1.0 / size);
+        tilt_directions[1] = cross(unit_axis, tilt_directions[0]);
+      }
+    }
+  }
+}
+
+bool apply_repair_trial_move(Builder& b, const RepairTask& task, const int32_t* movers_ptr,
+                             std::size_t movers_count, const Vec& delta, const Vec& wall,
+                             RepairScratch& sc, Hit& slid) {
+  sc.starts.clear();
+  if (task.tilt != 0) {
+    const Vec column_axis = sub(b.point(task.v), wall);
+    const double depth = norm(column_axis);
+    if (!(depth > 0.0)) return false;
+    const Vec longitudinal = mul(column_axis, 1.0 / depth);
+    const Vec lateral = sub(delta, mul(longitudinal, dot(delta, longitudinal)));
+    const double lateral_size = norm(lateral);
+    if (!(lateral_size > 0.0)) return false;
+    const Vec tangent = mul(lateral, 1.0 / lateral_size);
+    const double slope = lateral_size / norm(sub(b.point(movers_ptr[movers_count - 1]), wall));
+    const double cosine = 1.0 / std::sqrt(1.0 + slope * slope);
+    const double sine = slope * cosine;
+    for (std::size_t m = 0; m < movers_count; ++m) {
+      const int32_t u = movers_ptr[m];
+      sc.starts.push_back(b.point(u));
+      const Vec from_wall = sub(sc.starts.back(), wall);
+      const double x = dot(from_wall, longitudinal);
+      const double y = dot(from_wall, tangent);
+      // Apply one proper rotation to the entire stack.
+      const Vec change = add(mul(longitudinal, (cosine - 1.0) * x - sine * y),
+                             mul(tangent, sine * x + (cosine - 1.0) * y));
+      b.set_point(u, add(sc.starts.back(), change));
+    }
+  } else {
+    for (std::size_t m = 0; m < movers_count; ++m) {
+      const int32_t u = movers_ptr[m];
+      sc.starts.push_back(b.point(u));
+      b.set_point(u, add(b.point(u), delta));
+    }
+  }
+  if (task.slide != 0) {
+    const Vec w = b.point(b.surface_vertex[task.wall_row]);
+    slid = walk_triangle(b.s, w, b.surface_item[task.wall_row]);
+    const Vec back = sub(slid.point, w);
+    for (std::size_t m = 0; m < movers_count; ++m) {
+      const int32_t u = movers_ptr[m];
+      b.set_point(u, add(b.point(u), back));
+    }
+  }
+  return true;
+}
+
+bool repair_trial_acceptable(const SmoothState& st, const RepairTask& task, RepairScratch& sc,
+                             int32_t stair, const Vec& wall, double below, double skew_bound,
+                             double deviation_bound, double& trial_skew) {
+  const Builder& b = st.builder;
+  const bool layer = task.layer != 0;
+  const bool tilt = task.tilt != 0;
+  const bool slide = task.slide != 0;
+  const std::size_t nc = sc.local_cells.size();
+  bool accept = true;
+  if (slide) {
+    accept = norm(sub(b.point(b.stair_vertices[task.wall_row]),
+                      b.point(b.surface_vertex[task.wall_row]))) >= b.room(task.wall_row);
+    if (accept) {
+      trial_skew = repair_local_skew(st, sc);
+      accept = trial_skew <= skew_bound;
+    }
+  }
+  if (accept && tilt) {
+    trial_skew = repair_local_skew(st, sc);
+    accept = trial_skew <= skew_bound;
+    // A tilted stack keeps every layer cell above its floor.
+    for (std::size_t q = 0; q < nc && accept; ++q) accept = b.keeps_layer_floor(sc.local_cells[q]);
+  }
+  // The layer keeps its thickness.
+  if (accept && layer) {
+    const Vec& m = b.layer_direction[task.layer_row];
+    accept = dot(sub(wall, b.point(task.v)), m) / dot(m, m) - below >=
+             b.in.layer_thicknesses[task.level - 1];
+  }
+  // The staircase vertex keeps room for the layer stack.
+  if (accept && stair >= 0) {
+    accept = norm(sub(b.point(task.v), b.point(b.surface_vertex[stair]))) >= b.room(stair);
+  }
+  // The validity screen on the geometry repair_evaluate_badness() left: the
+  // trial's faces and centroids.
+  if (accept) {
+    ++sc.trial_epoch;
+    if (sc.trial_epoch == 0) {
+      std::fill(sc.moving_unfolded_trial.begin(), sc.moving_unfolded_trial.end(), 0);
+      sc.trial_epoch = 1;
+    }
+    for (std::size_t q = 0; q < nc && accept; ++q) {
+      if (!st.valid[sc.local_cells[q]]) continue;
+      accept = cell_screen(
+          b.mesh, st.t, sc.local_cells[q], sc.local_centroid[q],
+          smooth_vertex_average(st, sc.local_cells[q]), [&](int64_t g, bool& unfolded) {
+            const int32_t slot_q = sc.face_map.find(static_cast<int32_t>(g));
+            if (sc.local_moving[slot_q]) {
+              if (sc.moving_unfolded_trial[slot_q] != sc.trial_epoch) {
+                sc.moving_unfolded_trial[slot_q] = sc.trial_epoch;
+                sc.moving_unfolded_val[slot_q] = fan_unfolded(b.mesh, g);
+              }
+              unfolded = sc.moving_unfolded_val[slot_q] != 0;
+            } else {
+              if (sc.local_unfolded[slot_q] == 2) sc.local_unfolded[slot_q] = fan_unfolded(b.mesh, g);
+              unfolded = sc.local_unfolded[slot_q] != 0;
+            }
+            return sc.local_average[slot_q];
+          });
+    }
+  }
+  if (accept && slide) accept = repair_wall_deviation(st, task.wall_row, sc) <= deviation_bound;
+  return accept;
+}
+
+int64_t run_repair_task(SmoothState& st, const RepairTask& task,
+                        const std::vector<int32_t>& task_movers, RepairScratch& sc) {
+  Builder& b = st.builder;
+  const bool layer = task.layer != 0;
+  const bool tilt = task.tilt != 0;
+  const bool slide = task.slide != 0;
+  const int32_t* movers_ptr = task_movers.data() + task.movers_offset;
+  const std::size_t movers_count = static_cast<std::size_t>(task.movers_count);
+  sc.sample_items.clear();
+  const double deviation_bound = slide ? repair_wall_deviation(st, task.wall_row, sc) : 0.0;
+  build_repair_local_neighborhood(st, movers_ptr, movers_count, sc);
+  std::size_t hardest = 0;
+  double current = repair_evaluate_badness(st, sc, std::numeric_limits<double>::infinity(), hardest);
+  repair_ensure_all(st, sc);
+  bool geom_valid = true;
+  double skew_bound = slide || tilt ? repair_local_skew(st, sc) : 0.0;
+  double trial_skew = 0.0;
+  const int32_t stair = task.v < b.core_points ? b.stair_vertex[task.v] : -1;
+  Vec axis{0, 0, 0}, wall{0, 0, 0};
+  double below = 0.0;
+  std::array<Vec, 2> tilt_directions{};
+  compute_repair_directions(st, task, sc, axis, wall, below, tilt_directions);
+  int64_t local_repaired = 0;
+  for (const double scale : {0.08, 0.03, 0.01}) {
+    for (bool improved = true; improved && (!tilt || current > 1.0);) {
+      improved = false;
+      const int directions = layer ? 2 : tilt ? 4 : 6;
+      for (int direction = 0; direction < directions && (!tilt || current > 1.0); ++direction) {
+        Vec delta{0, 0, 0};
+        if (layer) {
+          delta = mul(axis, (direction & 1 ? -1.0 : 1.0) * scale * b.b);
+        } else if (tilt) {
+          delta = mul(tilt_directions[direction / 2], (direction & 1 ? -1.0 : 1.0) * scale * b.b);
+        } else {
+          delta[direction / 2] = (direction & 1 ? -1.0 : 1.0) * scale * b.b;
+        }
+        Hit slid{};
+        if (!apply_repair_trial_move(b, task, movers_ptr, movers_count, delta, wall, sc, slid)) {
+          continue;
+        }
+        const double value = repair_evaluate_badness(st, sc, current, hardest);
+        const bool accept =
+            value < current &&
+            repair_trial_acceptable(st, task, sc, stair, wall, below, skew_bound, deviation_bound,
+                                    trial_skew);
+        if (accept) {
+          current = value;
+          improved = true;
+          ++local_repaired;
+          geom_valid = true;
+          if (tilt) skew_bound = trial_skew;
+          if (slide) {
+            b.surface_item[task.wall_row] = slid.item;
+            skew_bound = trial_skew;
+          }
+        } else {
+          for (std::size_t q = 0; q < movers_count; ++q) b.set_point(movers_ptr[q], sc.starts[q]);
+          geom_valid = false;
+        }
+      }
+    }
+  }
+  if (!geom_valid) {
+    std::fill(sc.local_face_done.begin(), sc.local_face_done.end(), 0);
+    std::fill(sc.local_cell_done.begin(), sc.local_cell_done.end(), 0);
+    repair_ensure_all(st, sc);
+  }
+  for (std::size_t q = 0; q < sc.local_cells.size(); ++q) {
+    st.centroid[sc.local_cells[q]] = sc.local_centroid[q];
+  }
+  // Publish only the restored or accepted coordinates' face data.
+  for (std::size_t q = 0; q < sc.local_faces.size(); ++q) {
+    if (sc.local_moving[q]) {
+      const int32_t g = sc.local_faces[q];
+      st.face_center[g] = sc.local_center[q];
+      st.face_area[g] = sc.local_area[q];
+      st.face_average[g] = sc.local_average[q];
+    }
+  }
+  return local_repaired;
+}
+
+int32_t collect_repair_tasks(const SmoothState& st, std::vector<double>& bad_values,
+                             std::vector<uint8_t>& bad_skewed, std::vector<RepairTask>& tasks,
+                             std::vector<int32_t>& task_movers, bool& any_bad) {
+  const Builder& b = st.builder;
+  const Mesh& mesh = b.mesh;
+  const std::vector<uint8_t>& slide_row = st.near_split;
+  std::vector<std::tuple<double, int32_t, bool>> bad;
+  const double goal_cosine = std::cos(kSmoothAngleGoal * (3.14159265358979323846 / 180.0));
+  const int32_t status = smooth_visit(b, st.active_faces.size(), 512, [&](std::size_t i) {
+    const int64_t f = st.active_faces[i];
+    const int32_t o = mesh.face_owner[f], n = mesh.face_neighbor[f];
+    double skewness = 0.0;
+    bad_values[i] = smooth_face_badness(b, f, st.face_center[f], st.face_area[f], st.centroid[o],
+                                        n >= 0 ? &st.centroid[n] : nullptr, goal_cosine, &skewness);
+    bad_skewed[i] = skewness > 1.0 ? 1 : 0;
+  });
+  if (status != PHX_MC_OK) return status;
+  for (std::size_t i = 0; i < st.active_faces.size(); ++i) {
+    if (bad_values[i] > 1.0) bad.emplace_back(-bad_values[i], st.active_faces[i], bad_skewed[i] != 0);
+  }
+  any_bad = !bad.empty();
+  if (!any_bad) return PHX_MC_OK;
+  std::sort(bad.begin(), bad.end());
+  std::vector<uint8_t> done(st.points, 0);
+  tasks.clear();
+  task_movers.clear();
+  for (const auto& [value, f, skewed] : bad) {
+    (void)value;
+    const auto face_begin = mesh.face_vertices.begin() + mesh.face_offsets[f];
+    const auto face_end = mesh.face_vertices.begin() + mesh.face_offsets[f + 1];
+    const bool feature_wall = b.in.layer_count == 0 && skewed && mesh.face_neighbor[f] < 0 &&
+                              std::any_of(face_begin, face_end, [&](int32_t vertex) {
+                                const int32_t row = st.column_of[vertex];
+                                return row >= 0 && b.surface_kind[row] != kPatch;
+                              });
+    const int32_t neighbor = mesh.face_neighbor[f];
+    const bool skewed_layer_side = skewed && neighbor >= 0 &&
+                                   mesh.cell_roles[mesh.face_owner[f]] == kLayer &&
+                                   mesh.cell_roles[neighbor] == kLayer;
+    for (const int32_t c : {mesh.face_owner[f], mesh.face_neighbor[f]}) {
+      if (c < 0) continue;
+      for (int64_t slot = st.cell_vertex_offsets[c]; slot < st.cell_vertex_offsets[c + 1]; ++slot) {
+        const int32_t v = st.cell_vertex_list[slot];
+        const int32_t layer_row = st.role[v] == 3 ? st.column_row[v] : -1;
+        const bool layer = layer_row >= 0 && b.curve_column[layer_row];
+        const bool tilt = skewed_layer_side && layer_row >= 0 && !layer &&
+                          b.surface_kind[layer_row] == kPatch && b.split_of[layer_row] < 0 &&
+                          !slide_row[layer_row] && b.column[layer_row * (b.levels + 1) + 1] == v &&
+                          std::find(face_begin, face_end, v) != face_end &&
+                          std::find(face_begin, face_end, b.surface_vertex[layer_row]) != face_end;
+        const int32_t wall_row = st.role[v] >= 2 ? st.column_row[v] : -1;
+        const bool slide = wall_row >= 0 && b.surface_kind[wall_row] == kPatch &&
+                           (slide_row[wall_row] ||
+                            (feature_wall && st.role[v] == 2 &&
+                             std::find(face_begin, face_end, v) != face_end));
+        if ((st.role[v] != 1 && !layer && !slide && !tilt) || done[v]) continue;
+        done[v] = 1;
+        int32_t level = 0;
+        if (layer) {
+          const int32_t* stack = b.column.data() + layer_row * (b.levels + 1);
+          while (stack[level] != v) ++level;
+        }
+        const int32_t movers_offset = static_cast<int32_t>(task_movers.size());
+        if (slide) {
+          if (tilt) {
+            const auto [tstack, tsize] = b.carried(layer_row);
+            for (int32_t u = 1; u < tsize; ++u) done[tstack[u]] = 1;
+          }
+          const auto [stack, size] = b.carried(wall_row);
+          task_movers.insert(task_movers.end(), stack, stack + size);
+          for (int32_t u = 0; u < size; ++u) done[stack[u]] = 1;
+        } else if (tilt) {
+          const auto [stack, size] = b.carried(layer_row);
+          task_movers.insert(task_movers.end(), stack + 1, stack + size);
+          for (int32_t u = 1; u < size; ++u) done[stack[u]] = 1;
+        } else if (layer) {
+          task_movers.push_back(v);
+          const int32_t* stack = b.column.data() + layer_row * (b.levels + 1);
+          for (int32_t k = level + 1; k < b.levels; ++k) task_movers.push_back(stack[k]);
+        } else {
+          task_movers.push_back(v);
+        }
+        const int32_t movers_count = static_cast<int32_t>(task_movers.size()) - movers_offset;
+        tasks.push_back({v, f, layer_row, wall_row, level, movers_offset, movers_count,
+                         static_cast<uint8_t>(layer), static_cast<uint8_t>(tilt),
+                         static_cast<uint8_t>(slide)});
+      }
+    }
+  }
+  return PHX_MC_OK;
+}
+
+// Exact order-preserving wave-scheduler tables (reused across rounds via wave_base).
+struct WaveScheduler {
   std::vector<int32_t> last_w_pt, last_r_pt, last_w_cell, last_r_cell, last_w_face, last_r_face;
   std::vector<int32_t> sched_cell_stamp, sched_face_stamp, sched_pt_stamp;
   int32_t wave_base = 0;
@@ -3878,7 +4499,8 @@ int32_t Builder::smooth() {
   std::vector<int32_t> sched_w_cells, sched_r_cells, sched_r_faces, sched_w_faces, sched_r_pts;
   std::vector<int32_t> task_waves;
   std::vector<std::vector<int32_t>> wave_buckets;
-  if (in.parallelism > 1) {
+
+  void initialize(int64_t points, int64_t cells, int64_t faces) {
     last_w_pt.assign(points, -1);
     last_r_pt.assign(points, -1);
     last_w_cell.assign(cells, -1);
@@ -3889,619 +4511,221 @@ int32_t Builder::smooth() {
     sched_face_stamp.assign(faces, 0);
     sched_pt_stamp.assign(points, 0);
   }
-  const auto run_repair_task = [&](const RepairTask& task, RepairScratch& sc) -> int64_t {
-    const int32_t v = task.v;
-    const int32_t f = task.f;
-    const int32_t layer_row = task.layer_row;
-    const int32_t wall_row = task.wall_row;
-    const int32_t level = task.level;
-    const bool layer = task.layer != 0;
-    const bool tilt = task.tilt != 0;
-    const bool slide = task.slide != 0;
+};
+
+// Build an exact dependency-preserving wave schedule over tasks: every read
+// observes the exact write produced by sequential execution order.
+int32_t build_repair_wave_schedule(const SmoothState& st, const std::vector<RepairTask>& tasks,
+                                   const std::vector<int32_t>& task_movers, WaveScheduler& sched) {
+  const Builder& b = st.builder;
+  const Mesh& mesh = b.mesh;
+  sched.task_waves.resize(tasks.size());
+  int32_t max_wave = 0;
+  for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
+    const RepairTask& task = tasks[ti];
     const int32_t* movers_ptr = task_movers.data() + task.movers_offset;
-    const std::size_t movers_count = static_cast<std::size_t>(task.movers_count);
-    const int32_t neighbor = mesh.face_neighbor[f];
-    // Largest distance from the patch of the sliding vertex's wall
-    // faces, sampled at their edge midpoints and vertex averages (the
-    // fan triangles' far points); each sample's walk starts from its
-    // last foot.
-    sc.sample_items.clear();
-    auto wall_deviation = [&]() {
-      double deviation = 0.0;
-      std::size_t next_s = 0;
-      auto sample = [&](const Vec& x) {
-        if (next_s == sc.sample_items.size()) sc.sample_items.push_back(surface_item[wall_row]);
-        const Hit hit = walk_triangle(s, x, sc.sample_items[next_s]);
-        sc.sample_items[next_s++] = hit.item;
-        deviation = std::max(deviation, hit.d2);
-      };
-      for (const int32_t g : wall_faces[wall_row]) {
-        const int64_t first = mesh.face_offsets[g], last = mesh.face_offsets[g + 1];
-        Vec average{0, 0, 0};
-        for (int64_t q = first; q < last; ++q) average = add(average, point(mesh.face_vertices[q]));
-        average = mul(average, 1.0 / static_cast<double>(last - first));
-        sample(average);
-        for (int64_t q = first; q < last; ++q) {
-          const Vec a = point(mesh.face_vertices[q]), c = point(mesh.face_vertices[q + 1 < last ? q + 1 : first]);
-          sample(mul(add(a, c), 0.5));
-        }
+    const int32_t movers_count = task.movers_count;
+    ++sched.sched_epoch;
+    const int32_t ep = sched.sched_epoch;
+    sched.sched_w_cells.clear();
+    sched.sched_r_cells.clear();
+    sched.sched_r_faces.clear();
+    sched.sched_w_faces.clear();
+    sched.sched_r_pts.clear();
+    auto add_r_pt = [&](int32_t u) {
+      if (sched.sched_pt_stamp[u] != ep) {
+        sched.sched_pt_stamp[u] = ep;
+        sched.sched_r_pts.push_back(u);
       }
-      return deviation;
     };
-    const double deviation_bound = slide ? wall_deviation() : 0.0;
-    sc.cell_map.clear();
-    sc.face_map.clear();
-    sc.local_cells.clear();
-    for (std::size_t m = 0; m < movers_count; ++m) {
+    for (int32_t m = 0; m < movers_count; ++m) {
       const int32_t u = movers_ptr[m];
-      for (int64_t r = t.vertex_cell_offsets[u]; r < t.vertex_cell_offsets[u + 1]; ++r) {
-        const int32_t k = t.vertex_cells[r];
-        if (sc.cell_map.find(k) >= 0) continue;
-        sc.cell_map.insert(k, static_cast<int32_t>(sc.local_cells.size()));
-        sc.local_cells.push_back(k);
-      }
-    }
-    sc.local_faces.clear();
-    sc.local_cell_faces.clear();
-    sc.local_cell_offsets.assign(1, 0);
-    for (const int32_t k : sc.local_cells) {
-      for (int64_t s2 = t.cell_face_offsets[k]; s2 < t.cell_face_offsets[k + 1]; ++s2) {
-        const int32_t signed_face = t.cell_faces[s2];
-        const int32_t g = std::abs(signed_face) - 1;
-        int32_t fslot = sc.face_map.find(g);
-        if (fslot < 0) {
-          fslot = static_cast<int32_t>(sc.local_faces.size());
-          sc.face_map.insert(g, fslot);
-          sc.local_faces.push_back(g);
-        }
-        const int32_t local = fslot + 1;
-        sc.local_cell_faces.push_back(signed_face > 0 ? local : -local);
-      }
-      sc.local_cell_offsets.push_back(sc.local_cell_faces.size());
-    }
-    const std::size_t nf = sc.local_faces.size(), nc = sc.local_cells.size();
-    sc.local_center.resize(nf);
-    sc.local_area.resize(nf);
-    sc.local_average.resize(nf);
-    sc.local_moving.assign(nf, 0);
-    sc.local_unfolded.assign(nf, 2);
-    sc.local_face_done.resize(nf);
-    sc.local_cell_done.resize(nc);
-    sc.local_centroid.resize(nc);
-    if (sc.moving_unfolded_trial.size() < nf) {
-      sc.moving_unfolded_trial.assign(nf, 0);
-      sc.moving_unfolded_val.assign(nf, 0);
-    }
-    for (std::size_t q = 0; q < nf; ++q) {
-      const int32_t g = sc.local_faces[q];
-      for (int64_t e = mesh.face_offsets[g]; e < mesh.face_offsets[g + 1] && !sc.local_moving[q]; ++e) {
-        const int32_t fv = mesh.face_vertices[e];
-        for (std::size_t m = 0; m < movers_count; ++m) {
-          if (movers_ptr[m] == fv) {
-            sc.local_moving[q] = 1;
-            break;
-          }
-        }
-      }
-      if (!sc.local_moving[q]) {
-        sc.local_center[q] = face_center[g];
-        sc.local_area[q] = face_area[g];
-        sc.local_average[q] = face_average[g];
-      }
-    }
-    auto ensure_face = [&](std::size_t q) {
-      if (sc.local_moving[q] && !sc.local_face_done[q]) {
-        face_geometry(mesh, sc.local_faces[q], sc.local_center[q], sc.local_area[q], sc.local_average[q]);
-        sc.local_face_done[q] = 1;
-      }
-    };
-    auto ensure_cell = [&](std::size_t slot_c) {
-      if (sc.local_cell_done[slot_c]) return;
-      const std::size_t first = sc.local_cell_offsets[slot_c], last = sc.local_cell_offsets[slot_c + 1];
-      Vec estimate{0, 0, 0};
-      for (std::size_t s2 = first; s2 < last; ++s2) {
-        const std::size_t fq = static_cast<std::size_t>(std::abs(sc.local_cell_faces[s2]) - 1);
-        ensure_face(fq);
-        estimate = add(estimate, sc.local_center[fq]);
-      }
-      estimate = mul(estimate, 1.0 / static_cast<double>(last - first));
-      double volume = 0.0;
-      Vec moment{0, 0, 0};
-      for (std::size_t s2 = first; s2 < last; ++s2) {
-        const int32_t signed_face = sc.local_cell_faces[s2];
-        const std::size_t fq = static_cast<std::size_t>(std::abs(signed_face) - 1);
-        const double w = (signed_face > 0 ? 1.0 : -1.0) *
-                         dot(sc.local_area[fq], sub(sc.local_center[fq], estimate)) / 3.0;
-        volume += w;
-        moment = add(moment, mul(add(mul(sc.local_center[fq], 0.75), mul(estimate, 0.25)), w));
-      }
-      sc.local_centroid[slot_c] = volume > 0.0 ? mul(moment, 1.0 / volume) : estimate;
-      sc.local_cell_done[slot_c] = 1;
-    };
-    auto ensure_all = [&]() {
-      for (std::size_t q = 0; q < nf; ++q) ensure_face(q);
-      for (std::size_t q = 0; q < nc; ++q) ensure_cell(q);
-    };
-    auto centroid_of = [&](int32_t k) -> const Vec& {
-      const int32_t slot_q = sc.cell_map.find(k);
-      return slot_q >= 0 ? sc.local_centroid[slot_q] : centroid[k];
-    };
-    // The largest badness of the local faces, from the hardest face of
-    // the last full evaluation on; it stops once it reaches bound (a
-    // trial no better than the current position). Local face geometries and
-    // centroids are computed lazily on demand and skipped on early exit.
-    std::size_t hardest = 0;
-    auto evaluate = [&](double bound) {
-      std::fill(sc.local_face_done.begin(), sc.local_face_done.end(), 0);
-      std::fill(sc.local_cell_done.begin(), sc.local_cell_done.end(), 0);
-      const std::size_t start = hardest;
-      double worst = 0.0, worst_cosine = 1.0;
-      for (std::size_t r = 0; r < nf && worst < bound; ++r) {
-        const std::size_t q = r == 0 ? start : r == start ? 0 : r;
-        const int32_t g = sc.local_faces[q];
-        ensure_face(q);
-        const int32_t ow = mesh.face_owner[g];
-        const int32_t ow_slot = sc.cell_map.find(ow);
-        if (ow_slot >= 0) ensure_cell(static_cast<std::size_t>(ow_slot));
-        const Vec& co = ow_slot >= 0 ? sc.local_centroid[ow_slot] : centroid[ow];
-        const int32_t nb = mesh.face_neighbor[g];
-        const Vec* cn = nullptr;
-        if (nb >= 0) {
-          const int32_t nb_slot = sc.cell_map.find(nb);
-          if (nb_slot >= 0) ensure_cell(static_cast<std::size_t>(nb_slot));
-          cn = nb_slot >= 0 ? &sc.local_centroid[nb_slot] : &centroid[nb];
-        }
-        const double value = face_badness(g, sc.local_center[q], sc.local_area[q], co, cn, worst_cosine);
-        if (value > worst) {
-          worst = value;
-          worst_cosine = std::cos(std::min(worst * kAngleGoal, 180.0) * (3.14159265358979323846 / 180.0));
-          hardest = q;
-        }
-      }
-      return worst;
-    };
-    double current = evaluate(std::numeric_limits<double>::infinity());
-    ensure_all();
-    bool geom_valid = true;
-    // A slide never raises the largest skewness among its local faces
-    // (the skewness part of the badness, on the geometry evaluate()
-    // left): it trades only non-orthogonality.
-    auto local_skew = [&]() {
-      double worst = 0.0;
-      for (std::size_t q = 0; q < nf; ++q) {
-        const int32_t g = sc.local_faces[q];
-        const int32_t n = mesh.face_neighbor[g];
-        worst = std::max(worst, face_badness(g, sc.local_center[q], sc.local_area[q],
-                                             centroid_of(mesh.face_owner[g]),
-                                             n >= 0 ? &centroid_of(n) : nullptr, -1.0));
-      }
-      return worst;
-    };
-    double skew_bound = slide || tilt ? local_skew() : 0.0, trial_skew = 0.0;
-    const int32_t stair = v < core_points ? stair_vertex[v] : -1;
-    Vec axis{0, 0, 0}, wall{0, 0, 0};
-    double below = 0.0;  // height of the layer point below v
-    if (layer) {
-      const Vec& m = layer_direction[layer_row];
-      axis = mul(m, 1.0 / norm(m));
-      wall = point(surface_vertex[layer_row]);
-      below = dot(sub(wall, point(column[layer_row * (levels + 1) + level - 1])), m) / dot(m, m);
-    }
-    std::array<Vec, 2> tilt_directions{};
-    if (tilt) {
-      wall = point(surface_vertex[layer_row]);
-      const Vec column_axis = sub(point(v), wall);
-      const double depth = norm(column_axis);
-      const auto q = static_cast<std::size_t>(sc.face_map.find(f));
-      const Vec& co = centroid_of(mesh.face_owner[f]);
-      const Vec join = sub(centroid_of(neighbor), co);
-      const Vec offset = sub(sc.local_center[q], co);
-      const Vec& area = sc.local_area[q];
-      const double normal_join = dot(area, join);
-      if (depth > 0.0 && normal_join != 0.0) {
-        const Vec unit_axis = mul(column_axis, 1.0 / depth);
-        const Vec skew = sub(offset, mul(join, dot(area, offset) / normal_join));
-        const Vec tangent = sub(skew, mul(unit_axis, dot(skew, unit_axis)));
-        if (const double size = norm(tangent); size > 0.0) {
-          tilt_directions[0] = mul(tangent, 1.0 / size);
-          tilt_directions[1] = cross(unit_axis, tilt_directions[0]);
+      add_r_pt(u);
+      for (int64_t r = st.t.vertex_cell_offsets[u]; r < st.t.vertex_cell_offsets[u + 1]; ++r) {
+        const int32_t k = st.t.vertex_cells[r];
+        if (sched.sched_cell_stamp[k] != ep) {
+          sched.sched_cell_stamp[k] = ep;
+          sched.sched_w_cells.push_back(k);
+          sched.sched_r_cells.push_back(k);
         }
       }
     }
-    int64_t local_repaired = 0;
-    for (const double scale : {0.08, 0.03, 0.01}) {
-      for (bool improved = true; improved && (!tilt || current > 1.0);) {
-        improved = false;
-        const int directions = layer ? 2 : tilt ? 4 : 6;
-        for (int direction = 0; direction < directions && (!tilt || current > 1.0); ++direction) {
-          Vec delta{0, 0, 0};
-          if (layer) {
-            delta = mul(axis, (direction & 1 ? -1.0 : 1.0) * scale * b);
-          } else if (tilt) {
-            delta = mul(tilt_directions[direction / 2], (direction & 1 ? -1.0 : 1.0) * scale * b);
-          } else {
-            delta[direction / 2] = (direction & 1 ? -1.0 : 1.0) * scale * b;
-          }
-          sc.starts.clear();
-          if (tilt) {
-            const Vec column_axis = sub(point(v), wall);
-            const double depth = norm(column_axis);
-            if (!(depth > 0.0)) continue;
-            const Vec longitudinal = mul(column_axis, 1.0 / depth);
-            const Vec lateral = sub(delta, mul(longitudinal, dot(delta, longitudinal)));
-            const double lateral_size = norm(lateral);
-            if (!(lateral_size > 0.0)) continue;
-            const Vec tangent = mul(lateral, 1.0 / lateral_size);
-            const double slope = lateral_size / norm(sub(point(movers_ptr[movers_count - 1]), wall));
-            const double cosine = 1.0 / std::sqrt(1.0 + slope * slope);
-            const double sine = slope * cosine;
-            for (std::size_t m = 0; m < movers_count; ++m) {
-              const int32_t u = movers_ptr[m];
-              sc.starts.push_back(point(u));
-              const Vec from_wall = sub(sc.starts.back(), wall);
-              const double x = dot(from_wall, longitudinal);
-              const double y = dot(from_wall, tangent);
-              // Apply one proper rotation to the entire stack.
-              const Vec change = add(mul(longitudinal, (cosine - 1.0) * x - sine * y),
-                                     mul(tangent, sine * x + (cosine - 1.0) * y));
-              set_point(u, add(sc.starts.back(), change));
-            }
-          } else {
-            for (std::size_t m = 0; m < movers_count; ++m) {
-              const int32_t u = movers_ptr[m];
-              sc.starts.push_back(point(u));
-              set_point(u, add(point(u), delta));
+    for (const int32_t k : sched.sched_w_cells) {
+      for (int64_t slot = st.cell_vertex_offsets[k]; slot < st.cell_vertex_offsets[k + 1]; ++slot) {
+        add_r_pt(st.cell_vertex_list[slot]);
+      }
+      for (int64_t s2 = st.t.cell_face_offsets[k]; s2 < st.t.cell_face_offsets[k + 1]; ++s2) {
+        const int32_t g = std::abs(st.t.cell_faces[s2]) - 1;
+        if (sched.sched_face_stamp[g] == ep) continue;
+        sched.sched_face_stamp[g] = ep;
+        sched.sched_r_faces.push_back(g);
+        const int32_t ow = mesh.face_owner[g], nb = mesh.face_neighbor[g];
+        if (sched.sched_cell_stamp[ow] != ep) {
+          sched.sched_cell_stamp[ow] = ep;
+          sched.sched_r_cells.push_back(ow);
+        }
+        if (nb >= 0 && sched.sched_cell_stamp[nb] != ep) {
+          sched.sched_cell_stamp[nb] = ep;
+          sched.sched_r_cells.push_back(nb);
+        }
+        bool moving = false;
+        for (int64_t e = mesh.face_offsets[g]; e < mesh.face_offsets[g + 1] && !moving; ++e) {
+          const int32_t fv = mesh.face_vertices[e];
+          for (int32_t m = 0; m < movers_count; ++m) {
+            if (movers_ptr[m] == fv) {
+              moving = true;
+              break;
             }
           }
-          Hit slid;
-          if (slide) {
-            const Vec w = point(surface_vertex[wall_row]);
-            slid = walk_triangle(s, w, surface_item[wall_row]);
-            const Vec back = sub(slid.point, w);
-            for (std::size_t m = 0; m < movers_count; ++m) {
-              const int32_t u = movers_ptr[m];
-              set_point(u, add(point(u), back));
-            }
-          }
-          const double value = evaluate(current);
-          bool accept = value < current;
-          if (accept && slide) {
-            accept = norm(sub(point(stair_vertices[wall_row]), point(surface_vertex[wall_row]))) >= room(wall_row);
-            if (accept) {
-              trial_skew = local_skew();
-              accept = trial_skew <= skew_bound;
-            }
-          }
-          if (accept && tilt) {
-            trial_skew = local_skew();
-            accept = trial_skew <= skew_bound;
-            // A tilted stack keeps every layer cell above its floor.
-            for (std::size_t q = 0; q < nc && accept; ++q) accept = keeps_layer_floor(sc.local_cells[q]);
-          }
-          // The layer keeps its thickness.
-          if (accept && layer) {
-            const Vec& m = layer_direction[layer_row];
-            accept = dot(sub(wall, point(v)), m) / dot(m, m) - below >= in.layer_thicknesses[level - 1];
-          }
-          // The staircase vertex keeps room for the layer stack.
-          if (accept && stair >= 0) {
-            accept = norm(sub(point(v), point(surface_vertex[stair]))) >= room(stair);
-          }
-          // The validity screen on the geometry evaluate() left: the
-          // trial's faces and centroids.
-          if (accept) {
-            ++sc.trial_epoch;
-            if (sc.trial_epoch == 0) {
-              std::fill(sc.moving_unfolded_trial.begin(), sc.moving_unfolded_trial.end(), 0);
-              sc.trial_epoch = 1;
-            }
-            for (std::size_t q = 0; q < nc && accept; ++q) {
-              if (!valid[sc.local_cells[q]]) continue;
-              accept = cell_screen(mesh, t, sc.local_cells[q], sc.local_centroid[q],
-                                   vertex_average(sc.local_cells[q]),
-                                   [&](int64_t g, bool& unfolded) {
-                const int32_t slot_q = sc.face_map.find(static_cast<int32_t>(g));
-                if (sc.local_moving[slot_q]) {
-                  if (sc.moving_unfolded_trial[slot_q] != sc.trial_epoch) {
-                    sc.moving_unfolded_trial[slot_q] = sc.trial_epoch;
-                    sc.moving_unfolded_val[slot_q] = fan_unfolded(mesh, g);
-                  }
-                  unfolded = sc.moving_unfolded_val[slot_q] != 0;
-                } else {
-                  if (sc.local_unfolded[slot_q] == 2) sc.local_unfolded[slot_q] = fan_unfolded(mesh, g);
-                  unfolded = sc.local_unfolded[slot_q] != 0;
-                }
-                return sc.local_average[slot_q];
-              });
-            }
-          }
-          if (accept && slide) accept = wall_deviation() <= deviation_bound;
-          if (accept) {
-            current = value;
-            improved = true;
-            ++local_repaired;
-            geom_valid = true;
-            if (tilt) skew_bound = trial_skew;
-            if (slide) {
-              surface_item[wall_row] = slid.item;
-              skew_bound = trial_skew;
-            }
-          } else {
-            for (std::size_t q = 0; q < movers_count; ++q) set_point(movers_ptr[q], sc.starts[q]);
-            geom_valid = false;
-          }
+        }
+        if (moving) sched.sched_w_faces.push_back(g);
+      }
+    }
+    if (task.slide) {
+      add_r_pt(b.stair_vertices[task.wall_row]);
+      add_r_pt(b.surface_vertex[task.wall_row]);
+      if (b.split_of[task.wall_row] >= 0) {
+        const auto& grid = b.splits[b.split_of[task.wall_row]].grid;
+        add_r_pt(grid.front());
+        add_r_pt(grid.back());
+      }
+      for (const int32_t g : st.wall_faces[task.wall_row]) {
+        for (int64_t q = mesh.face_offsets[g]; q < mesh.face_offsets[g + 1]; ++q) {
+          add_r_pt(mesh.face_vertices[q]);
         }
       }
     }
-    if (!geom_valid) {
-      std::fill(sc.local_face_done.begin(), sc.local_face_done.end(), 0);
-      std::fill(sc.local_cell_done.begin(), sc.local_cell_done.end(), 0);
-      ensure_all();
+    if (task.layer) {
+      add_r_pt(b.surface_vertex[task.layer_row]);
+      add_r_pt(b.column[task.layer_row * (b.levels + 1) + task.level - 1]);
     }
-    for (std::size_t q = 0; q < nc; ++q) {
-      centroid[sc.local_cells[q]] = sc.local_centroid[q];
-    }
-    // Publish only the restored or accepted coordinates' face data.
-    for (std::size_t q = 0; q < nf; ++q) {
-      if (sc.local_moving[q]) {
-        const int32_t g = sc.local_faces[q];
-        face_center[g] = sc.local_center[q];
-        face_area[g] = sc.local_area[q];
-        face_average[g] = sc.local_average[q];
+    if (task.tilt) add_r_pt(b.surface_vertex[task.layer_row]);
+    if (task.v < b.core_points && b.stair_vertex[task.v] >= 0) {
+      const int32_t st_row = b.stair_vertex[task.v];
+      add_r_pt(b.surface_vertex[st_row]);
+      if (b.split_of[st_row] >= 0) {
+        const auto& grid = b.splits[b.split_of[st_row]].grid;
+        add_r_pt(grid.front());
+        add_r_pt(grid.back());
       }
     }
-    return local_repaired;
-  };
+    int32_t dep = sched.wave_base - 1;
+    for (const int32_t u : sched.sched_r_pts) dep = std::max(dep, sched.last_w_pt[u]);
+    for (const int32_t k : sched.sched_r_cells) dep = std::max(dep, sched.last_w_cell[k]);
+    for (const int32_t g : sched.sched_r_faces) dep = std::max(dep, sched.last_w_face[g]);
+    for (int32_t m = 0; m < movers_count; ++m) {
+      const int32_t u = movers_ptr[m];
+      dep = std::max(dep, std::max(sched.last_r_pt[u], sched.last_w_pt[u]));
+    }
+    for (const int32_t k : sched.sched_w_cells) {
+      dep = std::max(dep, std::max(sched.last_r_cell[k], sched.last_w_cell[k]));
+    }
+    for (const int32_t g : sched.sched_w_faces) {
+      dep = std::max(dep, std::max(sched.last_r_face[g], sched.last_w_face[g]));
+    }
+    const int32_t w = dep + 1;
+    for (const int32_t u : sched.sched_r_pts) sched.last_r_pt[u] = std::max(sched.last_r_pt[u], w);
+    for (const int32_t k : sched.sched_r_cells) {
+      sched.last_r_cell[k] = std::max(sched.last_r_cell[k], w);
+    }
+    for (const int32_t g : sched.sched_r_faces) {
+      sched.last_r_face[g] = std::max(sched.last_r_face[g], w);
+    }
+    for (int32_t m = 0; m < movers_count; ++m) sched.last_w_pt[movers_ptr[m]] = w;
+    for (const int32_t k : sched.sched_w_cells) sched.last_w_cell[k] = w;
+    for (const int32_t g : sched.sched_w_faces) sched.last_w_face[g] = w;
+    const int32_t rel = w - sched.wave_base;
+    sched.task_waves[ti] = rel;
+    if (rel > max_wave) max_wave = rel;
+  }
+  const int32_t num_waves = max_wave + 1;
+  sched.wave_base += num_waves;
+  sched.wave_buckets.resize(static_cast<std::size_t>(num_waves));
+  for (int32_t w = 0; w < num_waves; ++w) sched.wave_buckets[w].clear();
+  for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
+    sched.wave_buckets[sched.task_waves[ti]].push_back(static_cast<int32_t>(ti));
+  }
+  return num_waves;
+}
+
+// 3. Local repair: a pattern search per vertex of the faces still above the
+// goals, on the largest normalized badness max(skew / s0, angle / a0) over
+// the faces of its cells (OpenFOAM's measures, recomputed exactly; a boundary
+// face measures its skewness against the owner centroid's projection along
+// the face normal).
+int32_t run_local_repair(SmoothState& st) {
+  Builder& b = st.builder;
+  std::vector<double> bad_values(st.active_faces.size());
+  std::vector<uint8_t> bad_skewed(st.active_faces.size());
+  std::vector<RepairTask> tasks;
+  std::vector<int32_t> task_movers;
+  std::vector<int64_t> task_repaired;
+  WaveScheduler sched;
+  if (b.in.parallelism > 1) sched.initialize(st.points, st.cells, st.faces);
   RepairScratch single_scratch;
-  const std::size_t max_wave_chunks = 4 * static_cast<std::size_t>(in.parallelism);
-  std::vector<RepairScratch> wave_scratches(in.parallelism > 1 ? max_wave_chunks : 0);
-  for (int round = 0; round < kRepairRounds; ++round) {
-    status = refresh_geometry(active_faces, active_cells);
+  const std::size_t max_wave_chunks = 4 * static_cast<std::size_t>(b.in.parallelism);
+  std::vector<RepairScratch> wave_scratches(
+      b.in.parallelism > 1 ? static_cast<std::size_t>(b.in.parallelism) : 0);
+  const std::size_t min_parallel_wave =
+      std::max<std::size_t>(8, 2 * static_cast<std::size_t>(b.in.parallelism));
+
+  for (int round = 0; round < kSmoothRepairRounds; ++round) {
+    int32_t status = smooth_refresh_geometry(st, st.active_faces, st.active_cells);
     if (status != PHX_MC_OK) return status;
-    std::vector<std::tuple<double, int32_t, bool>> bad;
-    const double goal_cosine = std::cos(kAngleGoal * (3.14159265358979323846 / 180.0));
-    status = visit(active_faces.size(), 512, [&](std::size_t i) {
-      const int64_t f = active_faces[i];
-      const int32_t o = mesh.face_owner[f], n = mesh.face_neighbor[f];
-      double skewness = 0.0;
-      bad_values[i] = face_badness(f, face_center[f], face_area[f], centroid[o],
-                                   n >= 0 ? &centroid[n] : nullptr, goal_cosine, &skewness);
-      bad_skewed[i] = skewness > 1.0 ? 1 : 0;
-    });
+    bool any_bad = false;
+    status = collect_repair_tasks(st, bad_values, bad_skewed, tasks, task_movers, any_bad);
     if (status != PHX_MC_OK) return status;
-    for (std::size_t i = 0; i < active_faces.size(); ++i) {
-      if (bad_values[i] > 1.0) bad.emplace_back(-bad_values[i], active_faces[i], bad_skewed[i] != 0);
-    }
-    if (bad.empty()) break;
-    std::sort(bad.begin(), bad.end());
-    std::vector<uint8_t> done(points, 0);
-    tasks.clear();
-    task_movers.clear();
-    for (const auto& [value, f, skewed] : bad) {
-      (void)value;
-      const auto face_begin = mesh.face_vertices.begin() + mesh.face_offsets[f];
-      const auto face_end = mesh.face_vertices.begin() + mesh.face_offsets[f + 1];
-      const bool feature_wall = in.layer_count == 0 && skewed && mesh.face_neighbor[f] < 0 &&
-                                std::any_of(face_begin, face_end, [&](int32_t vertex) {
-        const int32_t row = column_of[vertex];
-        return row >= 0 && surface_kind[row] != kPatch;
-      });
-      const int32_t neighbor = mesh.face_neighbor[f];
-      const bool skewed_layer_side = skewed && neighbor >= 0 &&
-          mesh.cell_roles[mesh.face_owner[f]] == kLayer && mesh.cell_roles[neighbor] == kLayer;
-      for (const int32_t c : {mesh.face_owner[f], mesh.face_neighbor[f]}) {
-        if (c < 0) continue;
-        for (int64_t slot = cell_vertex_offsets[c]; slot < cell_vertex_offsets[c + 1]; ++slot) {
-          const int32_t v = cell_vertex_list[slot];
-          // A layer point of a curve column moves along its column's offset
-          // direction with the layer points above it, its layer never
-          // thinner than requested: at a convex curve the parallel offset
-          // leaves the face between the two layer cells across the curve
-          // short against the distance of their centroids from the curve.
-          const int32_t layer_row = role[v] == 3 ? column_row[v] : -1;
-          const bool layer = layer_row >= 0 && curve_column[layer_row];
-          const bool tilt = skewed_layer_side && layer_row >= 0 && !layer &&
-              surface_kind[layer_row] == kPatch && split_of[layer_row] < 0 &&
-              !slide_row[layer_row] &&
-              column[layer_row * (levels + 1) + 1] == v &&
-              std::find(face_begin, face_end, v) != face_end &&
-              std::find(face_begin, face_end, surface_vertex[layer_row]) != face_end;
-          // A patch vertex slides with its stack near a split column.
-          // On an unlayered wall it can also repair a skewed face next
-          // to a fixed feature without moving the feature itself.
-          const int32_t wall_row = role[v] >= 2 ? column_row[v] : -1;
-          const bool slide = wall_row >= 0 && surface_kind[wall_row] == kPatch &&
-                             (slide_row[wall_row] ||
-                              (feature_wall && role[v] == 2 &&
-                               std::find(face_begin, face_end, v) != face_end));
-          if ((role[v] != 1 && !layer && !slide && !tilt) || done[v]) continue;
-          done[v] = 1;
-          int32_t level = 0;
-          if (layer) {
-            const int32_t* stack = column.data() + layer_row * (levels + 1);
-            while (stack[level] != v) ++level;
-          }
-          const int32_t movers_offset = static_cast<int32_t>(task_movers.size());
-          if (slide) {
-            if (tilt) {
-              const auto [tstack, tsize] = carried(layer_row);
-              for (int32_t u = 1; u < tsize; ++u) done[tstack[u]] = 1;
-            }
-            const auto [stack, size] = carried(wall_row);
-            task_movers.insert(task_movers.end(), stack, stack + size);
-            for (int32_t u = 0; u < size; ++u) done[stack[u]] = 1;
-          } else if (tilt) {
-            const auto [stack, size] = carried(layer_row);
-            task_movers.insert(task_movers.end(), stack + 1, stack + size);
-            for (int32_t u = 1; u < size; ++u) done[stack[u]] = 1;
-          } else if (layer) {
-            task_movers.push_back(v);
-            const int32_t* stack = column.data() + layer_row * (levels + 1);
-            for (int32_t k = level + 1; k < levels; ++k) task_movers.push_back(stack[k]);
-          } else {
-            task_movers.push_back(v);
-          }
-          const int32_t movers_count = static_cast<int32_t>(task_movers.size()) - movers_offset;
-          tasks.push_back({v, f, layer_row, wall_row, level, movers_offset, movers_count,
-                           static_cast<uint8_t>(layer), static_cast<uint8_t>(tilt),
-                           static_cast<uint8_t>(slide)});
-        }
+    if (!any_bad) break;
+    if (b.in.parallelism == 1 || tasks.size() <= 1) {
+      for (const RepairTask& task : tasks) {
+        st.repaired += run_repair_task(st, task, task_movers, single_scratch);
       }
-    }
-    if (in.parallelism == 1 || tasks.size() <= 1) {
-      for (const RepairTask& task : tasks) repaired += run_repair_task(task, single_scratch);
       continue;
     }
-    // Build an exact dependency-preserving wave schedule over tasks: every read
-    // observes the exact write produced by sequential execution order.
-    task_waves.resize(tasks.size());
-    int32_t max_wave = 0;
-    for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
-      const RepairTask& task = tasks[ti];
-      const int32_t* movers_ptr = task_movers.data() + task.movers_offset;
-      const int32_t movers_count = task.movers_count;
-      ++sched_epoch;
-      const int32_t ep = sched_epoch;
-      sched_w_cells.clear();
-      sched_r_cells.clear();
-      sched_r_faces.clear();
-      sched_w_faces.clear();
-      sched_r_pts.clear();
-      auto add_r_pt = [&](int32_t u) {
-        if (sched_pt_stamp[u] != ep) {
-          sched_pt_stamp[u] = ep;
-          sched_r_pts.push_back(u);
-        }
-      };
-      for (int32_t m = 0; m < movers_count; ++m) {
-        const int32_t u = movers_ptr[m];
-        add_r_pt(u);
-        for (int64_t r = t.vertex_cell_offsets[u]; r < t.vertex_cell_offsets[u + 1]; ++r) {
-          const int32_t k = t.vertex_cells[r];
-          if (sched_cell_stamp[k] != ep) {
-            sched_cell_stamp[k] = ep;
-            sched_w_cells.push_back(k);
-            sched_r_cells.push_back(k);
-          }
-        }
-      }
-      for (const int32_t k : sched_w_cells) {
-        for (int64_t slot = cell_vertex_offsets[k]; slot < cell_vertex_offsets[k + 1]; ++slot) {
-          add_r_pt(cell_vertex_list[slot]);
-        }
-        for (int64_t s2 = t.cell_face_offsets[k]; s2 < t.cell_face_offsets[k + 1]; ++s2) {
-          const int32_t g = std::abs(t.cell_faces[s2]) - 1;
-          if (sched_face_stamp[g] == ep) continue;
-          sched_face_stamp[g] = ep;
-          sched_r_faces.push_back(g);
-          const int32_t ow = mesh.face_owner[g], nb = mesh.face_neighbor[g];
-          if (sched_cell_stamp[ow] != ep) {
-            sched_cell_stamp[ow] = ep;
-            sched_r_cells.push_back(ow);
-          }
-          if (nb >= 0 && sched_cell_stamp[nb] != ep) {
-            sched_cell_stamp[nb] = ep;
-            sched_r_cells.push_back(nb);
-          }
-          bool moving = false;
-          for (int64_t e = mesh.face_offsets[g]; e < mesh.face_offsets[g + 1] && !moving; ++e) {
-            const int32_t fv = mesh.face_vertices[e];
-            for (int32_t m = 0; m < movers_count; ++m) {
-              if (movers_ptr[m] == fv) {
-                moving = true;
-                break;
-              }
-            }
-          }
-          if (moving) sched_w_faces.push_back(g);
-        }
-      }
-      if (task.slide) {
-        add_r_pt(stair_vertices[task.wall_row]);
-        add_r_pt(surface_vertex[task.wall_row]);
-        if (split_of[task.wall_row] >= 0) {
-          const auto& grid = splits[split_of[task.wall_row]].grid;
-          add_r_pt(grid.front());
-          add_r_pt(grid.back());
-        }
-        for (const int32_t g : wall_faces[task.wall_row]) {
-          for (int64_t q = mesh.face_offsets[g]; q < mesh.face_offsets[g + 1]; ++q) {
-            add_r_pt(mesh.face_vertices[q]);
-          }
-        }
-      }
-      if (task.layer) {
-        add_r_pt(surface_vertex[task.layer_row]);
-        add_r_pt(column[task.layer_row * (levels + 1) + task.level - 1]);
-      }
-      if (task.tilt) {
-        add_r_pt(surface_vertex[task.layer_row]);
-      }
-      if (task.v < core_points && stair_vertex[task.v] >= 0) {
-        const int32_t st_row = stair_vertex[task.v];
-        add_r_pt(surface_vertex[st_row]);
-        if (split_of[st_row] >= 0) {
-          const auto& grid = splits[split_of[st_row]].grid;
-          add_r_pt(grid.front());
-          add_r_pt(grid.back());
-        }
-      }
-      int32_t dep = wave_base - 1;
-      for (const int32_t u : sched_r_pts) dep = std::max(dep, last_w_pt[u]);
-      for (const int32_t k : sched_r_cells) dep = std::max(dep, last_w_cell[k]);
-      for (const int32_t g : sched_r_faces) dep = std::max(dep, last_w_face[g]);
-      for (int32_t m = 0; m < movers_count; ++m) {
-        const int32_t u = movers_ptr[m];
-        dep = std::max(dep, std::max(last_r_pt[u], last_w_pt[u]));
-      }
-      for (const int32_t k : sched_w_cells) dep = std::max(dep, std::max(last_r_cell[k], last_w_cell[k]));
-      for (const int32_t g : sched_w_faces) dep = std::max(dep, std::max(last_r_face[g], last_w_face[g]));
-      const int32_t w = dep + 1;
-      for (const int32_t u : sched_r_pts) last_r_pt[u] = std::max(last_r_pt[u], w);
-      for (const int32_t k : sched_r_cells) last_r_cell[k] = std::max(last_r_cell[k], w);
-      for (const int32_t g : sched_r_faces) last_r_face[g] = std::max(last_r_face[g], w);
-      for (int32_t m = 0; m < movers_count; ++m) last_w_pt[movers_ptr[m]] = w;
-      for (const int32_t k : sched_w_cells) last_w_cell[k] = w;
-      for (const int32_t g : sched_w_faces) last_w_face[g] = w;
-      const int32_t rel = w - wave_base;
-      task_waves[ti] = rel;
-      if (rel > max_wave) max_wave = rel;
-    }
-    const int32_t num_waves = max_wave + 1;
-    wave_base += num_waves;
-    wave_buckets.resize(static_cast<std::size_t>(num_waves));
-    for (int32_t w = 0; w < num_waves; ++w) wave_buckets[w].clear();
-    for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
-      wave_buckets[task_waves[ti]].push_back(static_cast<int32_t>(ti));
-    }
+    const int32_t num_waves = build_repair_wave_schedule(st, tasks, task_movers, sched);
     task_repaired.assign(tasks.size(), 0);
-    const std::size_t min_parallel_wave = std::max<std::size_t>(8, 2 * static_cast<std::size_t>(in.parallelism));
     for (int32_t w = 0; w < num_waves; ++w) {
-      const auto& bucket = wave_buckets[w];
+      const auto& bucket = sched.wave_buckets[w];
       if (bucket.empty()) continue;
       if (bucket.size() < min_parallel_wave) {
-        for (const int32_t ti : bucket) task_repaired[ti] = run_repair_task(tasks[ti], single_scratch);
+        for (const int32_t ti : bucket) {
+          task_repaired[ti] = run_repair_task(st, tasks[ti], task_movers, single_scratch);
+        }
         continue;
       }
       const std::size_t chunk = (bucket.size() + max_wave_chunks - 1) / max_wave_chunks;
       status = parallel_for(
-          bucket.size(), ParallelRequest{chunk, in.parallelism},
+          bucket.size(), ParallelRequest{chunk, b.in.parallelism},
           [&](std::size_t begin, std::size_t end, ChunkContext& ctx) -> int32_t {
             const GradualNearestScope mode;
             if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-            RepairScratch& sc = wave_scratches[ctx.chunk_index];
+            RepairScratch& sc = wave_scratches[ctx.worker_index];
             for (std::size_t j = begin; j < end; ++j) {
               const int32_t ti = bucket[j];
-              task_repaired[ti] = run_repair_task(tasks[ti], sc);
+              task_repaired[ti] = run_repair_task(st, tasks[ti], task_movers, sc);
             }
             return PHX_MC_OK;
           });
       if (status != PHX_MC_OK) return status;
     }
-    for (const int64_t r : task_repaired) repaired += r;
+    for (const int64_t r : task_repaired) st.repaired += r;
   }
-  stats[26] = static_cast<double>(repaired);
-  stats[21] = static_cast<double>(reverted);
+  return PHX_MC_OK;
+}
+
+int32_t Builder::smooth() {
+  SmoothState st(*this);
+  init_smooth_roles_and_topology(st);
+  int32_t status = init_smooth_geometry_and_checks(st);
+  if (status != PHX_MC_OK) return status;
+  status = run_centroidal_smoothing(st);
+  if (status != PHX_MC_OK) return status;
+  status = run_energy_descent(st);
+  if (status != PHX_MC_OK) return status;
+  status = run_local_repair(st);
+  if (status != PHX_MC_OK) return status;
+  stats[26] = static_cast<double>(st.repaired);
+  stats[21] = static_cast<double>(st.reverted);
   return PHX_MC_OK;
 }
 

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax
@@ -98,6 +98,7 @@ def _attach_normal_gauge_jvp(
     return moving, tangent
 
 
+@final
 class ImplicitPointProjectionEvidence(StrictModule):
     """Runtime evidence for a fixed-anchor implicit projection."""
 
@@ -146,6 +147,7 @@ class ImplicitPointProjectionEvidence(StrictModule):
         return (self.status & refresh_bits) != 0
 
 
+@final
 class ImplicitPointProjectionResult(StrictModule):
     """Proposed and safe coordinates from fixed-anchor implicit projection."""
 
@@ -187,6 +189,7 @@ class ImplicitPointProjectionResult(StrictModule):
         return self.evidence.status
 
 
+@final
 class ImplicitPointProjectionPlan(StrictModule):
     """Fixed-anchor, fixed-shape normal-gauge implicit projection plan."""
 

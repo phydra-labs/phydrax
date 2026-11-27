@@ -191,7 +191,7 @@ double sampled_interpolation_error(const double* uv, const double* points, Surfa
   return worst;
 }
 
-// F1 (leaf), MAC's demo_ab B: the extrusion along z of the line where the
+// Intersection seam (leaf): the extrusion along z of the line where the
 // planes z = 0 and y = 0 meet, charted by x in [0, 1] on carrier [0, 1] and
 // by x in [1, 1.01] on carrier [1, 2]: S(u, v) = (x(u), 0, v) has a speed
 // jump at the seam u = 1. The chart triangle (0.5, 0), (1.5, 0), (0.5, 1)
@@ -227,16 +227,16 @@ void intersection_seam_leaf() {
   });
   PHX_CHECK(truth >= 0.2474);
   const auto strict = fidelity_triangle(geometry, 0, points, uv, 1e-9, 8, workspace);
-  std::printf("F1 leaf (tolerance 1e-9): status %d upper %.6e sampled %.6e\n", strict.status,
+  std::printf("seam leaf (tolerance 1e-9): status %d upper %.6e sampled %.6e\n", strict.status,
               strict.upper, truth);
   PHX_CHECK(strict.status != PHX_MC_OK || strict.upper >= truth);
   // The seam is an exact C0 line, so the clipped pieces certify a tight bound.
   const auto result = fidelity_triangle(geometry, 0, points, uv, 1.0, 8, workspace);
-  std::printf("F1 leaf (tolerance 1): status %d upper %.6e\n", result.status, result.upper);
+  std::printf("seam leaf (tolerance 1): status %d upper %.6e\n", result.status, result.upper);
   PHX_CHECK(result.status == PHX_MC_OK && result.upper >= truth && result.upper <= 0.25);
 }
 
-// F1 (lens): the plane z = 0 capped by the extrusion along z of the C1
+// Intersection seam (lens): the plane z = 0 capped by the extrusion along z of the C1
 // quadratic B-spline (w, w^2 / 2, 0), w in [0, 2]; the p-curve (w, w^2 / 2)
 // is charted by w in [0.49994, 0.99994] (carrier [0, 1]) and [0.99994,
 // 1.015625] (carrier [1, 2]). The chord over [0.875, 2] crosses the seam,
@@ -292,7 +292,7 @@ void intersection_seam_lens() {
   double cap = 0.0, padded[4];
   const int32_t status = fidelity_trim_lens(geometry, 0, 0, chord, parameters, workspace, &cap,
                                             padded);
-  std::printf("F1 lens: status %d cap %.6e sampled %.6e\n", status, cap, truth);
+  std::printf("seam lens: status %d cap %.6e sampled %.6e\n", status, cap, truth);
   PHX_CHECK(status != PHX_MC_OK || cap >= truth);
 }
 
@@ -303,7 +303,7 @@ double segment_distance(const double* p, const double* a, const double* b) {
   return std::hypot(ap[0] - s * ab[0], ap[1] - s * ab[1]);
 }
 
-// F1 (lens), MAC's demo_c: the plane (u, v, 0) trimmed by its intersection
+// Intersection seam (lens, trimmed plane): the plane (u, v, 0) trimmed by its intersection
 // with the extrusion along z of the C1 quadratic B-spline whose curve is
 // (w - 1.5, 0) for w <= 1 and (w - 1.5, -32 (w - 1)^2) after; charts w in
 // [0.49994, 0.99994] and [0.99994, 1.015625], use range [0.875, 2], one
@@ -368,13 +368,13 @@ void intersection_seam_lens_demo() {
   mesh.chord_uv = {a[0], a[1], b[0], b[1], b[0], b[1], cc[0], cc[1], cc[0], cc[1], a[0], a[1]};
   mesh.chord_range = m.use_ranges;
   const Verdict verdict = verify(m, mesh, 1e-2, 8);
-  std::printf("F1 lens (demo_c): status %d row %d upper %.6e; source boundary %.6e away\n",
+  std::printf("seam lens (trimmed): status %d row %d upper %.6e; source boundary %.6e away\n",
               verdict.status, verdict.item_status[0], verdict.upper[0], worst);
   PHX_CHECK(worst > 6.29e-3 && verdict.findings.empty());
   PHX_CHECK(verdict.item_status[0] != PHX_MC_OK || verdict.upper[0] >= worst);
 }
 
-// F2: the bilinear B-spline (u, v, 0) on [0, 1]^2 is clamped outside, so
+// Clamped B-spline end: the bilinear B-spline (u, v, 0) on [0, 1]^2 is clamped outside, so
 // u = 1 is a C0 line. The chart triangle (0.5, 0), (1.5, 0), (0.5, 1) has
 // sampled |S - I_T| = 0.25 at (1, 0). Fault caught: the clamped domain end
 // left out of the knot scan.
@@ -396,11 +396,11 @@ void clamped_domain_end() {
   });
   PHX_CHECK(truth >= 0.2499);
   const auto result = fidelity_triangle(geometry, 0, points, uv, 1.0, 8, workspace);
-  std::printf("F2 clamp: status %d upper %.6e sampled %.6e\n", result.status, result.upper, truth);
+  std::printf("clamped domain end: status %d upper %.6e sampled %.6e\n", result.status, result.upper, truth);
   PHX_CHECK(result.status == PHX_MC_OK && result.upper >= truth);
 }
 
-// MAC's demo_d: the plane z = 0 trimmed by the arc of radius 2.125 about
+// Plane trimmed by a bulging circular arc: the plane z = 0 trimmed by the arc of radius 2.125 about
 // (0, -1.875) from A = (-1, 0) to B = (1, 0), which bulges 0.25 above the
 // chord AB into the polygon A B D (D = (0, 2)), then the lines B D and D A.
 // Rows: the owner sliver A B C of height 0.05 (C = (0, 0.05)), then A C D
@@ -449,7 +449,7 @@ ArcFixture arc_fixture() {
   return f;
 }
 
-// F4 (demo_d): the neighbor row A C D contains (-0.3, 0.15), inside the
+// Neighbor lens charge: the neighbor row A C D contains (-0.3, 0.15), inside the
 // arc's circle, so 2.125 - |(-0.3, 0.15) - (0, -1.875)| = 0.0779 from the
 // trimmed face; only the owner row has the chord (neighbor 2.4e-15
 // before). Fault caught: a lens charged to its owner row only.
@@ -457,13 +457,13 @@ void lens_charged_to_neighbors() {
   const ArcFixture f = arc_fixture();
   const Verdict verdict = verify(f.model, f.mesh, 0.5, 8);
   const double truth = 2.125 - std::hypot(-0.3, 0.15 + 1.875);
-  std::printf("F4 lens: status %d neighbor %.6e (status %d) owner %.6e true %.6e\n",
+  std::printf("neighbor lens: status %d neighbor %.6e (status %d) owner %.6e true %.6e\n",
               verdict.status, verdict.upper[1], verdict.item_status[1], verdict.upper[0], truth);
   PHX_CHECK(verdict.findings.empty());
   PHX_CHECK(verdict.item_status[1] != PHX_MC_OK || verdict.upper[1] >= truth);
 }
 
-// F5: use coverage, loop closure and the use/loop binding are checked, and
+// Use/loop preconditions: use coverage, loop closure and the use/loop binding are checked, and
 // a refusal leaves every output unchanged. Faults caught: an empty mesh
 // certified with maximum 0; caller loop or use rows not bound to the model.
 void use_and_loop_preconditions() {
@@ -482,7 +482,7 @@ void use_and_loop_preconditions() {
   empty.chord_use.clear(), empty.chord_loop.clear(), empty.chord_uv.clear();
   empty.chord_range.clear();
   const Verdict before = verify(f.model, empty, 0.5, 8);
-  std::printf("F5 empty: status %d maximum %.6e\n", before.status, before.maximum);
+  std::printf("empty mesh precondition: status %d maximum %.6e\n", before.status, before.maximum);
   PHX_CHECK(before.status == PHX_MC_INVALID_INPUT);
   Mesh loops = f.mesh;
   loops.loop_count = 2;
@@ -517,7 +517,7 @@ void use_and_loop_preconditions() {
   PHX_CHECK(images.status == PHX_MC_UNRESOLVED && link && missing);
 }
 
-// F3 and the sphere pole sliver: unit sphere, chart corners c0 = (0, pi/2 -
+// Sphere pole sliver: unit sphere, chart corners c0 = (0, pi/2 -
 // 1/8), c1 = (1, pi/2 - 1/8), pole c2 = (1, pi/2), c3 = (0, pi/2). The sliver
 // (Q, P, P) stands for the mesh edge P-Q. Fault caught: only the pole vertex
 // checked, so a sliver whose Q no mesh triangle uses is certified.
@@ -571,12 +571,12 @@ void sliver_edge_in_mesh() {
     mesh.chord_range.insert(mesh.chord_range.end(), {0.0, 1.0});
   }
   const Verdict good = verify(m, mesh, 0.1, 8);
-  std::printf("F3 sliver (edge in mesh): status %d sliver %.6e\n", good.status, good.upper[1]);
+  std::printf("pole sliver (edge in mesh): status %d sliver %.6e\n", good.status, good.upper[1]);
   PHX_CHECK(good.status == PHX_MC_OK && good.findings.empty());
   // Q = point 3 (the coordinates of point 0, used by no mesh triangle).
   mesh.triangles[3] = 3;
   const Verdict bad = verify(m, mesh, 0.1, 8);
-  std::printf("F3 sliver (edge not in mesh): status %d sliver %.6e findings %zu\n", bad.status,
+  std::printf("pole sliver (edge not in mesh): status %d sliver %.6e findings %zu\n", bad.status,
               bad.upper[1], bad.findings.size());
   bool link = false;
   for (const auto& finding : bad.findings)
@@ -585,7 +585,7 @@ void sliver_edge_in_mesh() {
             bad.reasons[1] == PHX_MC_FIDELITY_EDGE_ASSOCIATION);
 }
 
-// F3, MAC's demo_e: unit sphere with the pole P = (0, 0, 1); the sliver
+// Pole sliver edge witness: unit sphere with the pole P = (0, 0, 1); the sliver
 // (P, P, Q) has the chart corners F = (0, pi/2), G = (0.5, pi/2), apex
 // (0.25, pi/2 - 0.3), and its third vertex Q = S(apex) is used by no mesh
 // triangle (the only one, on a second plane face, is P, (0,0,2), (-1,0,1)).
@@ -643,7 +643,7 @@ void sliver_segment_in_mesh_demo() {
       mesh.chord_range.insert(mesh.chord_range.end(), {0.0, 1.0});
     }
   const Verdict verdict = verify(m, mesh, 0.1, 8);
-  std::printf("F3 sliver (demo_e): status %d row 0 status %d upper %.6e; S(apex) x = %.6f\n",
+  std::printf("pole sliver (missing edge): status %d row 0 status %d upper %.6e; S(apex) x = %.6f\n",
               verdict.status, verdict.item_status[0], verdict.upper[0], apex[0]);
   bool link = false;
   for (const auto& finding : verdict.findings)
@@ -651,7 +651,7 @@ void sliver_segment_in_mesh_demo() {
   PHX_CHECK(apex[0] >= 0.286 && verdict.status == PHX_MC_UNRESOLVED && link);
 }
 
-// F5, MAC's demo_f: a unit-square plane face with one loop of four line
+// Empty mesh witness: a unit-square plane face with one loop of four line
 // uses; no chart triangles and no chords. V3 alone returned OK with maximum
 // 0 before. Fault caught: use coverage assumed, not checked.
 void empty_mesh_demo() {
@@ -673,11 +673,11 @@ void empty_mesh_demo() {
   mesh.use_range = m.use_ranges;
   mesh.loop_count = 1;
   const Verdict verdict = verify(m, mesh, 1e-6, 8);
-  std::printf("F5 empty (demo_f): status %d maximum %g\n", verdict.status, verdict.maximum);
+  std::printf("empty mesh: status %d maximum %g\n", verdict.status, verdict.maximum);
   PHX_CHECK(verdict.status == PHX_MC_INVALID_INPUT && verdict.maximum == kSentinel);
 }
 
-// F6: the lens mean-value bound needs S Lipschitz on the padded box. The
+// Lipschitz requirement: the lens mean-value bound needs S Lipschitz on the padded box. The
 // degree-1 surface with the double knot u = 0.5 jumps in z there; a chord
 // across it is refused. Fault caught: |DS| over a box with a discontinuity.
 void lens_requires_lipschitz_surface() {
@@ -703,12 +703,12 @@ void lens_requires_lipschitz_surface() {
   double cap = 0.0, padded[4];
   const int32_t status = fidelity_trim_lens(geometry, 0, 0, chord, parameters, workspace, &cap,
                                             padded);
-  std::printf("F6 lens over a jump: status %d cap %.6e\n", status, cap);
+  std::printf("lens over jump: status %d cap %.6e\n", status, cap);
   PHX_CHECK(status == PHX_MC_UNRESOLVED);
 }
 
 // The plane z = 0.5 and the clamped B-spline S2(u, v) = (u, u^2, v) on [0,
-// 1]^2, one chart u in [ua, ub] (MAC's re-read demo_h / demo_h2): the
+// 1]^2, one chart u in [ua, ub]: the
 // intersection stays strictly inside S2's domain.
 int32_t parabola_carrier(Model& m, int32_t& plane, double ua, double ub, int64_t output) {
   plane = m.add_template("plane", {0, 0, 0.5, 1, 0, 0, 0, 1, 0});
@@ -723,7 +723,7 @@ int32_t parabola_carrier(Model& m, int32_t& plane, double ua, double ub, int64_t
                 1, 0, 0, 0, 1, 0, 0, 0, -1});
 }
 
-// A (demo_h): the trim chord over u in [1/4, 1/4 + 1/32]; the arc is 2.16e-4
+// Interior carrier lens: the trim chord over u in [1/4, 1/4 + 1/32]; the arc is 2.16e-4
 // from it. Refused before (the clamped ends of S2 counted over (-inf, inf));
 // certified at 4.06e-4 originally. Fault caught: a carrier asked over the
 // whole parameter plane.
@@ -776,17 +776,17 @@ void carrier_inside_domain_lens() {
   mesh.chord_uv = {a[0], a[1], b[0], b[1], b[0], b[1], c[0], c[1], c[0], c[1], a[0], a[1]};
   mesh.chord_range = m.use_ranges;
   const Verdict verdict = verify(m, mesh, 1e-3, 8);
-  std::printf("A lens (demo_h): status %d row %d reason %d upper %.6e; true %.6e\n",
+  std::printf("interior carrier lens: status %d row %d reason %d upper %.6e; true %.6e\n",
               verdict.status, verdict.item_status[0], verdict.reasons[0], verdict.upper[0], worst);
   PHX_CHECK(verdict.status == PHX_MC_OK && verdict.upper[0] >= worst && verdict.upper[0] < 1e-3);
 }
 
-// A (demo_h2 and its family): the extrusion along z of a curve on S2 that
+// Interior carrier leaf family: the extrusion along z of a curve on S2 that
 // stays strictly inside S2's domain, reached through an intersection node
-// (MAC's demo_h2: x = 1/4 + t/2), an isoparametric node (v = 1/2) and a
+// (x = 1/4 + t/2), an isoparametric node (v = 1/2) and a
 // surface-mapped node (p-curve (t, 1/2)); chart triangle (0.25, 0),
 // (0.5, 0), (0.25, 0.25). Each certifies at tolerance 1e-2 in at most a few
-// splits (demo_h2: 1,302 splits before). Fault caught: as above, on a leaf.
+// splits. Fault caught: as above, on a leaf.
 void carrier_inside_domain_leaf() {
   for (int kind = 0; kind < 3; ++kind) {
     Model m;
@@ -831,13 +831,12 @@ void carrier_inside_domain_leaf() {
   }
 }
 
-// A (demo_h family, trims): the faces of carrier_inside_domain_leaf trimmed
+// Interior carrier trim family: the faces of carrier_inside_domain_leaf trimmed
 // by the arc of the circle about (0.375, 0.025) of radius 1/8 from
 // A = (0.45, 0.125) to B = (0.3, 0.125) (chart sagitta 0.025, strictly
 // inside S2's domain), one chart triangle A B C with C = (0.375, 0). Each
 // certifies through the whole entry, the lens included, at tolerance 1/8 in
-// the splits of the first V3 (0186b551c and dd7715b2c: 0 per kind; c7a0e82fc:
-// 5, 14, 14, bounds 0.092 / 0.125 against 0.058 / 0.084). Fault caught: a
+// at most a few splits. Fault caught: a
 // trim on an intersection, isoparametric or surface-mapped carrier asked
 // over the whole parameter plane.
 void carrier_inside_domain_trim() {
@@ -922,7 +921,7 @@ void carrier_inside_domain_trim() {
   }
 }
 
-// C (demo_g): the square [0, 4]^2 with the clockwise hole H; (a) the hole
+// Hole orientation check: the square [0, 4]^2 with the clockwise hole H; (a) the hole
 // filled by a clockwise triangle, (b) the hole loop's uses given reversed and
 // the hole covered by a counter-clockwise triangle. V3 certified both
 // (maximum 9.7e-15) while the hole triangle's centroid is 0.586 from the
@@ -981,18 +980,18 @@ void hole_orientation_demo() {
   reversed.mesh_triangles = reversed.triangles;
   reversed.edge_chord = {0, 1, -1, -1, 2, 3, 6, 5, 4};
   const Verdict b = verify(m, reversed, 1e-6, 8);
-  std::printf("C hole (demo_g): filled status %d maximum %g; reversed status %d maximum %g\n",
+  std::printf("hole orientation: filled status %d maximum %g; reversed status %d maximum %g\n",
               a.status, a.maximum, b.status, b.maximum);
   PHX_CHECK(a.status == PHX_MC_INVALID_INPUT && a.maximum == kSentinel);
   PHX_CHECK(b.status == PHX_MC_INVALID_INPUT && b.maximum == kSentinel);
 }
 
-// D (demo_i): a model surface on no loop and no rows; certified empty before.
+// Surface without loop: a model surface on no loop and no rows; must be refused.
 void surface_without_loop_demo() {
   Model m;
   m.surface(m.add_template("sphere", {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1}));
   const Verdict verdict = verify(m, Mesh{}, 1e-6, 8);
-  std::printf("D surface on no loop (demo_i): status %d maximum %g\n", verdict.status,
+  std::printf("surface on no loop: status %d maximum %g\n", verdict.status,
               verdict.maximum);
   PHX_CHECK(verdict.status == PHX_MC_INVALID_INPUT && verdict.maximum == kSentinel);
 }
@@ -1140,7 +1139,7 @@ void pole_chart_rows() {
   PHX_CHECK(beyond.status == PHX_MC_UNRESOLVED);
 }
 
-// Seam lens (MAC bc1b665 (i)) of a pole-region boundary edge on the unit
+// Seam lens of a pole-region boundary edge on the unit
 // sphere: the lens between the uv-straight edge's pole-chart image and the
 // pole-chart-straight edge, sampled densely in (t, s), against the cap: cap
 // >= sup |S(H(t, s)) - L(t)| and >= the exact distance of every sampled lens
@@ -1428,10 +1427,10 @@ SphereGrid sphere_grid(double span, int columns, int rows, double low = 0.0,
   return g;
 }
 
-// MAC 69172b0 P2: a sphere face spanning less than a full turn of u (octant,
+// Partial turn and seam charge checks: a sphere face spanning less than a full turn of u (octant,
 // half turn, 6.2 rad) keeps the uv chart and certifies as before. Fault
 // caught: an angular charge r rho (2 pi - span) refusing every region row.
-// P3: on a full hemisphere, every boundary edge of the pole region carries
+// On a full hemisphere, every boundary edge of the pole region carries
 // the seam lens cap, and both adjacent rows' bounds are at least it. Fault
 // caught: either charge call dropped (or overwritten by a later region).
 void full_turn_charges(int columns, int rows_count, double tolerance, double low = 0.0);
@@ -1454,7 +1453,7 @@ void pole_region_turns_and_charges() {
   // Interface ring at latitude 0.25 (rho 1.32, pole-chart sag factor 1.52 vs
   // the uv chart's 1.03): the neighbor charge decides.
   full_turn_charges(4, 3, 1.0, -0.409);
-  // MAC 69172b0's witness: the octant, 4 x 4 grid, tol 7.711e-2 certified
+  // Octant witness: the octant, 4 x 4 grid, tol 7.711e-2 certified
   // with max 7.468e-2 before the angular charge refused 24 of its 32 rows.
   {
     SphereGrid octant = sphere_grid(0x1.921fb54442d18p+0, 4, 4);
@@ -1553,8 +1552,8 @@ void full_turn_charges(int columns, int rows_count, double tolerance, double low
 // region's seam charge falls on the other region's rows; the north caps
 // (pole-chart edge at colatitude 1.77) exceed the south ones (1.37). Every
 // row's bound is at least every adjacent cap of both regions, and just below
-// the largest cap both rows of its edge refuse. Fault caught (MAC 69172b0
-// P3): the south region, bounded after the north one charged its rows,
+// the largest cap both rows of its edge refuse. Fault caught:
+// the south region, bounded after the north one charged its rows,
 // overwrites the larger north charge.
 void two_pole_regions() {
   const double top = 0x1.921fb54442d18p+0, cap_latitude = 0x1.3f004dc9db074p-1;
@@ -2038,10 +2037,10 @@ RingCheck check_bumped_ring(const Revolved& g, double pole_v, double bump_v, dou
   return result;
 }
 
-// MAC 0ca3a9a finding 1: a pole region's ring chord with bitwise-equal end
+// Pole-region bumped ring chord: a pole region's ring chord with bitwise-equal end
 // v whose p-curve is not a latitude circle. The face points on the arc
 // beyond the chord are seam cap + lens cap from the mesh; the region used
-// max(seam cap, own + lens) before. Witnesses (MAC): a disk with 16 fan rows
+// max(seam cap, own + lens) before. Witnesses: a disk with 16 fan rows
 // and parabola2 rim arcs bulging 0.01 (tol 0.05: certified 1.930878e-2,
 // true 2.921472e-2), a unit-sphere cap at colatitude 0.05 bulging 5e-4
 // (9.652698e-4 vs 1.459921e-3); then 200 seeded bumped rings (disk or
@@ -2121,7 +2120,7 @@ double fan_bound(const Revolved& g, const Verdict& verdict, int64_t pole) {
   return worst;
 }
 
-// MAC 0ca3a9a finding 3: one test per region/frame check, each failing with
+// Pole region frame checks: one test per region/frame check, each failing with
 // that check removed (deliberate-fault runs in the commit message). The disk
 // of disk_center_rows (16 columns, rings 1/3, 2/3, rim 1; tol 0.05) has fan
 // rows bounded 6.44e-3 in the disk-center chart and >= 4.5e-2 in the uv
@@ -2254,7 +2253,7 @@ void pole_region_checks() {
   }
 }
 
-// MAC 35a31ae P3: the strip's trim-lens charge (pole_region_bounds' `fixed`).
+// Strip trim-lens charge (pole_region_bounds' `fixed`).
 // A unit-sphere cap above latitude 1.0, 16 columns, rings at 1.2 and 1.4
 // (every row is in the north pole's region), each rim arc bumped inward
 // (toward the pole) by 0.35 to latitude 1.35: the arc crosses the middle

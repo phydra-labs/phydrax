@@ -8,6 +8,7 @@
 #include <numeric>
 #include <numbers>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "cad_quadratic_shape.hpp"
 #include "floating_point_mode.hpp"
 #include "geometry3.hpp"
+#include "parallel.hpp"
 #include "quadratic_validity_screen.hpp"
 #include "spatial_sort.hpp"
 
@@ -225,10 +227,24 @@ class CurvingSource {
     }
   }
 
+  static uint32_t curving_workers(std::size_t work_items, std::size_t min_items) noexcept {
+    if (work_items < min_items) return 1u;
+    const unsigned hw = std::thread::hardware_concurrency();
+    return std::clamp<uint32_t>(hw == 0u ? 1u : hw, 1u, 8u);
+  }
+
   template <int Order, class Claim>
   int32_t lift_edges(const std::vector<Edge>& edges, std::vector<Point>& nodes, Claim claim) const {
     constexpr int stride = Order - 1;
-    cad::EvaluationWorkspace workspace;
+    struct CurveLiftJob {
+      int64_t edge;
+      int32_t carrier;
+      bool reverse;
+      double ta;
+      double tb;
+    };
+    std::vector<CurveLiftJob> curve_jobs;
+    curve_jobs.reserve(static_cast<std::size_t>(input_.curve_edge_count));
     for (int64_t row = 0; row < input_.curve_edge_count; ++row) {
       const int32_t a = input_.curve_edges[2 * row], b = input_.curve_edges[2 * row + 1];
       const int64_t edge = find_edge(edges, a, b);
@@ -238,16 +254,58 @@ class CurvingSource {
       if (choice == EdgeClaim::conflict) return PHX_MC_INVALID_INPUT;
       if (choice == EdgeClaim::skip) continue;
       const auto [ta, tb] = lifted_curve_parameters(row, curve);
-      const int32_t status = lift_edge<Order>(geometry_.curve_node(curve), std::array{ta},
-                                             std::array{tb}, a > b, nodes.data() + stride * edge,
-                                             workspace);
-      if (status != PHX_MC_OK) return status;
+      curve_jobs.push_back({edge, geometry_.curve_node(curve), a > b, ta, tb});
     }
+    const uint32_t curve_workers = curving_workers(curve_jobs.size(), 64);
+    if (curve_workers > 1u) {
+      std::vector<int32_t> statuses(curve_jobs.size(), PHX_MC_OK);
+      const std::size_t chunk_sz =
+          std::max<std::size_t>(16, curve_jobs.size() / (curve_workers * 4u + 1u));
+      const int32_t pst = parallel_for(
+          curve_jobs.size(), ParallelRequest{chunk_sz, curve_workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            const GradualNearestScope mode;
+            if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+            cad::EvaluationWorkspace workspace;
+            for (std::size_t idx = begin; idx < end; ++idx) {
+              const CurveLiftJob& job = curve_jobs[idx];
+              statuses[idx] = lift_edge<Order>(job.carrier, std::array{job.ta}, std::array{job.tb},
+                                               job.reverse, nodes.data() + stride * job.edge,
+                                               workspace);
+            }
+            return PHX_MC_OK;
+          });
+      if (pst != PHX_MC_OK) return pst;
+      for (const int32_t st : statuses) {
+        if (st != PHX_MC_OK) return st;
+      }
+    } else {
+      cad::EvaluationWorkspace workspace;
+      for (const CurveLiftJob& job : curve_jobs) {
+        const int32_t status =
+            lift_edge<Order>(job.carrier, std::array{job.ta}, std::array{job.tb}, job.reverse,
+                             nodes.data() + stride * job.edge, workspace);
+        if (status != PHX_MC_OK) return status;
+      }
+    }
+
     std::vector<PoleAxis> poles;
     const int32_t status = pole_axes<Order>(poles);
     if (status != PHX_MC_OK) return status;
+
+    struct SurfLiftJob {
+      int64_t edge;
+      int32_t face;
+      int32_t carrier;
+      bool reverse;
+      std::array<double, 2> p;
+      std::array<double, 2> q;
+    };
+    std::vector<SurfLiftJob> surf_jobs;
+    surf_jobs.reserve(static_cast<std::size_t>(input_.triangle_count) * 3 / 2);
     for (int64_t row = 0; row < input_.triangle_count; ++row) {
       const int32_t face = input_.triangle_patches[row];
+      const int32_t carrier = geometry_.surface_node(face);
       const int32_t* triangle = input_.triangles + 3 * row;
       const double* uv = input_.triangle_uv + 6 * row;
       for (int i = 0; i < 3; ++i) {
@@ -262,8 +320,38 @@ class CurvingSource {
         const int pa = pole_axis(poles, face, a), pb = pole_axis(poles, face, b);
         if (pa >= 0 && pb < 0) p[pa] = q[pa];
         if (pb >= 0 && pa < 0) q[pb] = p[pb];
-        const int32_t placed = lift_edge<Order>(geometry_.surface_node(face), p, q, a > b,
-                                               nodes.data() + stride * edge, workspace, face);
+        surf_jobs.push_back({edge, face, carrier, a > b, p, q});
+      }
+    }
+    const uint32_t surf_workers = curving_workers(surf_jobs.size(), 64);
+    if (surf_workers > 1u) {
+      std::vector<int32_t> statuses(surf_jobs.size(), PHX_MC_OK);
+      const std::size_t chunk_sz =
+          std::max<std::size_t>(16, surf_jobs.size() / (surf_workers * 4u + 1u));
+      const int32_t pst = parallel_for(
+          surf_jobs.size(), ParallelRequest{chunk_sz, surf_workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            const GradualNearestScope mode;
+            if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+            cad::EvaluationWorkspace workspace;
+            for (std::size_t idx = begin; idx < end; ++idx) {
+              const SurfLiftJob& job = surf_jobs[idx];
+              statuses[idx] =
+                  lift_edge<Order>(job.carrier, job.p, job.q, job.reverse,
+                                   nodes.data() + stride * job.edge, workspace, job.face);
+            }
+            return PHX_MC_OK;
+          });
+      if (pst != PHX_MC_OK) return pst;
+      for (const int32_t st : statuses) {
+        if (st != PHX_MC_OK) return st;
+      }
+    } else {
+      cad::EvaluationWorkspace workspace;
+      for (const SurfLiftJob& job : surf_jobs) {
+        const int32_t placed =
+            lift_edge<Order>(job.carrier, job.p, job.q, job.reverse,
+                             nodes.data() + stride * job.edge, workspace, job.face);
         if (placed != PHX_MC_OK) return placed;
       }
     }
@@ -524,12 +612,37 @@ class QuadraticCurving {
     static const DerivativeWeights weights;
     static const QuadraticDerivativeStencil stencil(weights.values.data());
     std::vector<int64_t> unresolved;
-    std::array<double, 30> packed;
-    for (std::size_t row = 0; row < count; ++row) {
-      pack_cell(row, packed.data());
-      if (!quadratic_affine_neighborhood_screen(packed.data(), input_.relative_floor) &&
-          !quadratic_validity_screen(packed.data(), stencil, input_.relative_floor))
-        unresolved.push_back(static_cast<int64_t>(row));
+    const uint32_t workers = CurvingSource::curving_workers(count, 256);
+    if (workers > 1u) {
+      std::vector<uint8_t> needs_full(count, 0u);
+      const std::size_t chunk_sz = std::max<std::size_t>(64, count / (workers * 4u + 1u));
+      const int32_t pst = parallel_for(
+          count, ParallelRequest{chunk_sz, workers},
+          [&](std::size_t begin, std::size_t end, ChunkContext&) -> int32_t {
+            const GradualNearestScope wmode;
+            if (!wmode.established()) return PHX_MC_INTERNAL_ERROR;
+            std::array<double, 30> packed;
+            for (std::size_t row = begin; row < end; ++row) {
+              pack_cell(row, packed.data());
+              if (!quadratic_affine_neighborhood_screen(packed.data(), input_.relative_floor) &&
+                  !quadratic_validity_screen(packed.data(), stencil, input_.relative_floor)) {
+                needs_full[row] = 1u;
+              }
+            }
+            return PHX_MC_OK;
+          });
+      if (pst != PHX_MC_OK) return pst;
+      for (std::size_t row = 0; row < count; ++row) {
+        if (needs_full[row] != 0u) unresolved.push_back(static_cast<int64_t>(row));
+      }
+    } else {
+      std::array<double, 30> packed;
+      for (std::size_t row = 0; row < count; ++row) {
+        pack_cell(row, packed.data());
+        if (!quadratic_affine_neighborhood_screen(packed.data(), input_.relative_floor) &&
+            !quadratic_validity_screen(packed.data(), stencil, input_.relative_floor))
+          unresolved.push_back(static_cast<int64_t>(row));
+      }
     }
     return decide(unresolved);
   }
