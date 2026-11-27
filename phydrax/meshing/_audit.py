@@ -1997,8 +1997,100 @@ def _manifold_scope_rows(
     return scope_rows, tuple(supplement)
 
 
+def _physical_corner_coordinates(
+    mesh: CellMesh, geometry: CellGeometrySpec, /
+) -> tuple[np.ndarray, bool]:
+    """Return routed physical corner images aligned to carrier vertices.
+
+    Returns ``(coordinates, valid)``. ``valid`` is ``True`` only when every
+    cell corner across all blocks resolves to a single finite binary64 physical
+    image per shared carrier vertex. When corner maps are discontinuous across
+    a carrier vertex or unresolvable, returns ``(carrier, False)`` so direct
+    self-intersection verdicts fail closed as unresolved rather than trusting
+    carrier coordinates.
+    """
+    carrier = np.asarray(mesh.coordinates, dtype=np.float64)
+    elements, routes, coordinates = geometry.resolve(mesh)
+    points = np.asarray(coordinates, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != mesh.ambient_dimension:
+        return carrier, False
+    physical = np.array(carrier, dtype=np.float64, copy=True)
+    assigned = np.zeros(carrier.shape[0], dtype=np.bool_)
+    for block, element, route_raw in zip(mesh.blocks, elements, routes, strict=True):
+        vertices = np.asarray(block.vertices, dtype=np.int64)
+        route = np.asarray(route_raw, dtype=np.int64)
+        if vertices.size == 0:
+            continue
+        dofs: tuple[int, ...] | None = None
+        if isinstance(element, CellVertexGeometryElement):
+            dofs = tuple(range(route.shape[-1])) if route.ndim == 2 else None
+        elif isinstance(element, FiniteElementSpec):
+            dofs = _vertex_dofs(element, vertices.shape[1])
+        if dofs is not None:
+            if route.ndim != 2 or max(dofs) >= route.shape[1]:
+                return carrier, False
+            rows = route[:, np.asarray(dofs, dtype=np.int64)]
+            if (
+                rows.shape != vertices.shape
+                or np.any(rows < 0)
+                or np.any(rows >= points.shape[0])
+            ):
+                return carrier, False
+            corner_coords = points[rows]
+        elif isinstance(element, ScalarCoordinateElement):
+            reference = tuple(
+                tuple(Fraction(float(value)) for value in point)
+                for point in np.asarray(
+                    reference_cell_topology(block.cell_kind).vertices,
+                    dtype=np.float64,
+                )
+            )
+            identifiers = np.asarray(block.global_ids, dtype=np.int64)
+            try:
+                images = geometry.evaluate_exact(
+                    mesh,
+                    identifiers,
+                    tuple(reference for _ in range(identifiers.size)),
+                )
+            except (TypeError, ValueError):
+                return carrier, False
+            corner_coords = np.asarray(
+                [[[float(v) for v in corner] for corner in cell] for cell in images],
+                dtype=np.float64,
+            )
+            if corner_coords.shape != (*vertices.shape, mesh.ambient_dimension):
+                return carrier, False
+        else:
+            return carrier, False
+        if not np.all(np.isfinite(corner_coords)):
+            return carrier, False
+        flat_v = vertices.reshape(-1)
+        flat_c = corner_coords.reshape((-1, mesh.ambient_dimension))
+        order = np.argsort(flat_v, kind="stable")
+        sv = flat_v[order]
+        sc = flat_c[order]
+        first_mask = np.ones(sv.size, dtype=np.bool_)
+        first_mask[1:] = sv[1:] != sv[:-1]
+        first_indices = np.flatnonzero(first_mask)
+        unique_v = sv[first_indices]
+        first_c = sc[first_indices]
+        group_ids = np.repeat(
+            np.arange(first_indices.size, dtype=np.int64),
+            np.diff(np.append(first_indices, sv.size)),
+        )
+        if not np.array_equal(sc, first_c[group_ids]):
+            return carrier, False
+        prev = assigned[unique_v]
+        if np.any(prev) and not np.array_equal(physical[unique_v[prev]], first_c[prev]):
+            return carrier, False
+        physical[unique_v] = first_c
+        assigned[unique_v] = True
+    return physical, True
+
+
 def _topology_findings(
     mesh: CellMesh,
+    geometry: CellGeometrySpec,
     policy: CellMeshAuditPolicy,
     /,
     *,
@@ -2014,9 +2106,16 @@ def _topology_findings(
         if manifold_scope is None
         else _manifold_scope_rows(mesh, manifold_scope)
     )
+    check_contact = policy.self_intersection != skip and not periodic_embedding
+    physical_points, physical_corners_valid = _physical_corner_coordinates(mesh, geometry)
+    audit_points = (
+        physical_points
+        if physical_corners_valid
+        else np.asarray(mesh.coordinates, dtype=np.float64)
+    )
     evidence = audit_welded_topology(
         mesh,
-        np.asarray(mesh.coordinates, dtype=np.float64),
+        audit_points,
         coincident_tolerance=(
             None
             if policy.coincident_vertices == skip
@@ -2024,15 +2123,15 @@ def _topology_findings(
         ),
         check_manifold=policy.nonmanifold != skip,
         check_watertight=policy.watertight_boundary != skip,
-        check_self_intersection=(
-            policy.self_intersection != skip and not periodic_embedding
-        ),
+        check_self_intersection=check_contact and physical_corners_valid,
         manifold_vertices=scope_rows,
         star_supplement=star_supplement,
         degree_certified=degree_certified,
     )
     self_intersections = evidence.self_intersections
     unresolved = list(evidence.unresolved)
+    if check_contact and not physical_corners_valid:
+        unresolved.append("self_intersection")
     if policy.self_intersection != skip and periodic_mesh:
         if periodic_embedding:
             if global_embedding is None:
@@ -2398,6 +2497,7 @@ def audit_cell_mesh(
     )
     topology_findings, unresolved_checks = _topology_findings(
         mesh,
+        geometry,
         audit_policy,
         global_embedding=global_embedding,
         manifold_scope=manifold_scope,

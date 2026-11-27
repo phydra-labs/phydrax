@@ -879,9 +879,15 @@ def _complexity_scale(
     # Beyond these endpoints every eigenvalue saturates at one size bound.
     low = math.log(lower / float(np.max(positive))) - 1.0
     high = math.log(upper / float(np.min(positive))) + 1.0
-    if float(residual(jnp.asarray(low), arguments)) >= 0.0:
+    low_residual = float(residual(jnp.asarray(low), arguments))
+    if abs(low_residual) <= _COMPLEXITY_TERMINATION.absolute_residual:
+        return low, MetricComplexityStatus.MET
+    if low_residual > 0.0:
         return low, MetricComplexityStatus.TARGET_BELOW_MINIMUM
-    if float(residual(jnp.asarray(high), arguments)) <= 0.0:
+    high_residual = float(residual(jnp.asarray(high), arguments))
+    if abs(high_residual) <= _COMPLEXITY_TERMINATION.absolute_residual:
+        return high, MetricComplexityStatus.MET
+    if high_residual < 0.0:
         return high, MetricComplexityStatus.TARGET_ABOVE_MAXIMUM
     result = scalar_root(
         ScalarRootProblem(
@@ -926,7 +932,8 @@ def _bound_spectrum(
     if target_complexity is None:
         scale_log, status = 0.0, MetricComplexityStatus.NOT_REQUESTED
     else:
-        assert volumes is not None
+        if volumes is None:
+            raise ValueError("Metric complexity requires vertex_volumes.")
         scale_log, status = _complexity_scale(
             raw, volumes, target_complexity, lower, upper, anisotropy
         )

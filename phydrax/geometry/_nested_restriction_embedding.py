@@ -21,7 +21,10 @@ cell) with ``F_T|_t = F_S|_{p(t)} o A_t``. Suppose:
 4. every other child facet lies in exactly one parent facet ``f``; it occurs
    once for each target-bearing source cell incident to ``f``, once per such
    cell;
-5. each target vertex has one exact source position, its nonzero barycentric
+5. in three dimensions, every source edge shared by multiple target-bearing
+   parents carries the identical induced set of target edges from each
+   incident parent (including parents sharing no facet);
+6. each target vertex has one exact source position, its nonzero barycentric
    weights on source vertex IDs, the same from every parent of every incident
    child, and distinct target vertices have distinct positions.
 
@@ -30,9 +33,9 @@ an oriented chain whose boundary lies in the parent's boundary, so their
 affine images have one degree on the open parent cell and degree zero
 outside; positive determinants (1) and the volume identity (2) make that
 degree one, hence the children tile the parent with disjoint interiors and,
-again by (3), meet facet to facet. Conditions (4) and (5) make the induced
-subdivisions of every shared source entity identical, so target cells in
-different parents meet exactly in shared target entities inside the shared
+again by (3), meet facet to facet. Conditions (4), (5), and (6) make the
+induced subdivisions of every shared source entity identical, so target cells
+in different parents meet exactly in shared target entities inside the shared
 source entity, on which ``F_S`` is injective. Each ``F_T|_t`` is injective as
 the composition of an injective affine map and the injective ``F_S|_p``.
 
@@ -247,7 +250,7 @@ def certify_nested_restriction_embedding(
     if mapped.keys() != children.keys():
         return None
 
-    # (5) One exact source position per target vertex, injective on vertices.
+    # (6) One exact source position per target vertex, injective on vertices.
     position_by_vertex: dict[int, tuple[tuple[int, Fraction], ...]] = {}
     vertex_by_position: dict[tuple[tuple[int, Fraction], ...], int] = {}
     seen_corners: dict[tuple[int, int], tuple[Fraction, ...]] = {}
@@ -256,6 +259,8 @@ def certify_nested_restriction_embedding(
     facets: dict[tuple[int, ...], list[tuple[int, int]]] = {}
     # Parent facet (sorted source vertex IDs) carrying each boundary facet.
     boundary_carrier: dict[tuple[int, ...], tuple[int, ...]] = {}
+    # In 3D, induced child target edges lying on each (source edge, parent).
+    parent_edge_subdivisions: dict[tuple[tuple[int, int], int], set[tuple[int, int]]] = {}
     for target_id, vertices in children.items():
         parent_id, corners = mapped[target_id]
         parent_vertices = parents.get(parent_id)
@@ -263,9 +268,11 @@ def certify_nested_restriction_embedding(
             return None
         zero_slots: list[frozenset[int]] = []
         for vertex_id, corner in zip(vertices, corners, strict=True):
+            weights = (_ONE - sum(corner, _ZERO), *corner)
+            if any(weight < _ZERO for weight in weights):
+                return None
             known = seen_corners.get((parent_id, vertex_id))
             if known is None:
-                weights = (_ONE - sum(corner, _ZERO), *corner)
                 position = tuple(
                     sorted(
                         (source_vertex, weight)
@@ -286,11 +293,7 @@ def certify_nested_restriction_embedding(
             elif known != corner:
                 return None
             zero_slots.append(
-                frozenset(
-                    slot
-                    for slot, weight in enumerate((_ONE - sum(corner, _ZERO), *corner))
-                    if not weight
-                )
+                frozenset(slot for slot, weight in enumerate(weights) if not weight)
             )
         # (1) Positive orientation and (2) the per-parent volume sum.
         origin = corners[0]
@@ -324,11 +327,41 @@ def certify_nested_restriction_embedding(
                 )
                 if boundary_carrier.setdefault(key, carrier) != carrier:
                     return None
+        # (5) In 3D, record child edges lying on parent edges so parents
+        # sharing only an edge (no facet) still prove matching subdivisions.
+        if dimension == 3:
+            for first_local in range(corner_count):
+                for second_local in range(first_local + 1, corner_count):
+                    shared_zero = zero_slots[first_local] & zero_slots[second_local]
+                    if len(shared_zero) > 2:
+                        return None
+                    if len(shared_zero) == 2:
+                        edge_vertices = tuple(
+                            sorted(
+                                vertex
+                                for position, vertex in enumerate(parent_vertices)
+                                if position not in shared_zero
+                            )
+                        )
+                        if len(edge_vertices) != 2:
+                            return None
+                        edge_carrier = (edge_vertices[0], edge_vertices[1])
+                        first_vertex = vertices[first_local]
+                        second_vertex = vertices[second_local]
+                        child_edge = (
+                            (first_vertex, second_vertex)
+                            if first_vertex <= second_vertex
+                            else (second_vertex, first_vertex)
+                        )
+                        parent_edge_subdivisions.setdefault(
+                            (edge_carrier, parent_id), set()
+                        ).add(child_edge)
     if any(volume != _ONE for volume in volume_by_parent.values()):
         return None
 
     # Source facet incidence among the parents bearing target cells.
     incident: dict[tuple[int, ...], set[int]] = {}
+    edge_incident: dict[tuple[int, int], set[int]] = {}
     for parent_id in volume_by_parent:
         parent_vertices = parents[parent_id]
         for omitted in range(corner_count):
@@ -342,6 +375,28 @@ def certify_nested_restriction_embedding(
                 ),
                 set(),
             ).add(parent_id)
+        if dimension == 3:
+            for first_local in range(corner_count):
+                for second_local in range(first_local + 1, corner_count):
+                    first_source = parent_vertices[first_local]
+                    second_source = parent_vertices[second_local]
+                    source_edge = (
+                        (first_source, second_source)
+                        if first_source <= second_source
+                        else (second_source, first_source)
+                    )
+                    edge_incident.setdefault(source_edge, set()).add(parent_id)
+    if dimension == 3:
+        for source_edge, edge_owners in edge_incident.items():
+            expected_subdivision: set[tuple[int, int]] | None = None
+            for owner_id in edge_owners:
+                subdivision = parent_edge_subdivisions.get((source_edge, owner_id))
+                if not subdivision:
+                    return None
+                if expected_subdivision is None:
+                    expected_subdivision = subdivision
+                elif subdivision != expected_subdivision:
+                    return None
     interior_count = shared_count = boundary_count = 0
     for key, occurrences in facets.items():
         carrier = boundary_carrier.get(key)

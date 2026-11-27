@@ -796,7 +796,8 @@ class MeshCertificationReport(StrictModule, NonTrainableState):
             validity, validated_validity = _acceptance_validity(
                 inputs, policy, validity, validity_parent, computed_validity
             )
-        assert validity is not None
+        if validity is None:
+            raise RuntimeError("Cell validity certificate was not produced.")
         reuse_surface = (
             type(computed_surface) is _ComputedSurfaceAcceptance
             and computed_surface.matches(inputs)
@@ -807,7 +808,8 @@ class MeshCertificationReport(StrictModule, NonTrainableState):
             and _same_tree_content(validity, computed_surface.report.embedding.validity)
         )
         if reuse_surface:
-            assert computed_surface is not None
+            if computed_surface is None:
+                raise RuntimeError("Surface acceptance reuse requires computed_surface.")
             embedding = computed_surface.report.embedding
         cad_degree = 1
         cad_embedding = None
@@ -889,9 +891,12 @@ class MeshCertificationReport(StrictModule, NonTrainableState):
         native_cad = None
         if inputs.native_cad_surface is not None:
             # The native verifiers own source fidelity and material coverage.
-            assert isinstance(inputs.domain, MeshingDomain)
-            assert inputs.fidelity_tolerance is not None
-            assert inputs.native_cad_records is not None
+            if not isinstance(inputs.domain, MeshingDomain):
+                raise TypeError("Native CAD certification requires a MeshingDomain.")
+            if inputs.fidelity_tolerance is None:
+                raise ValueError("Native CAD certification requires fidelity_tolerance.")
+            if inputs.native_cad_records is None:
+                raise ValueError("Native CAD certification requires native_cad_records.")
             if inputs.cell_regions is None:
                 raise ValueError("Native CAD proof requires its cell regions.")
             native_cad = NativeCadCertificate(
@@ -912,9 +917,15 @@ class MeshCertificationReport(StrictModule, NonTrainableState):
             if inputs.fidelity_tolerance is None:
                 raise ValueError("Fidelity source requires its physical tolerance.")
             if reuse_surface:
-                assert computed_surface is not None
+                if computed_surface is None:
+                    raise RuntimeError(
+                        "Surface acceptance reuse requires computed_surface."
+                    )
                 fidelity = computed_surface.report.fidelity
-                assert fidelity is not None
+                if fidelity is None:
+                    raise RuntimeError(
+                        "Reused surface acceptance lacks a source fidelity certificate."
+                    )
                 fidelity.require_inputs(
                     inputs.mesh,
                     inputs.geometry,

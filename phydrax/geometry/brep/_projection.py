@@ -108,6 +108,7 @@ class _Occurrence:
     solid: int
     rotation: tuple[tuple[float, ...], ...]
     translation: tuple[float, ...]
+    exact_matrix: tuple[tuple[Fraction, ...], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -5347,30 +5348,53 @@ class NativeBRepProjection(AbstractBRepProjection):
         occurrences: list[_Occurrence] = []
         if topology.num_solids:
             for item in model.geometry.assembly_graph.iter_occurrences():
+                raw_matrix = item.placement.matrix
+                linear_exact = tuple(row[:3] for row in raw_matrix[:3])
+                translation_exact = tuple(row[3] for row in raw_matrix[:3])
+                bottom_exact = raw_matrix[3]
+                is_exact_isometry = (
+                    len(raw_matrix) == 4
+                    and all(len(row) == 4 for row in raw_matrix)
+                    and bottom_exact
+                    == (Fraction(0), Fraction(0), Fraction(0), Fraction(1))
+                    and all(
+                        sum(
+                            (linear_exact[k][i] * linear_exact[k][j] for k in range(3)),
+                            Fraction(0),
+                        )
+                        == (Fraction(1) if i == j else Fraction(0))
+                        for i in range(3)
+                        for j in range(3)
+                    )
+                    and (
+                        linear_exact[0][0]
+                        * (
+                            linear_exact[1][1] * linear_exact[2][2]
+                            - linear_exact[1][2] * linear_exact[2][1]
+                        )
+                        - linear_exact[0][1]
+                        * (
+                            linear_exact[1][0] * linear_exact[2][2]
+                            - linear_exact[1][2] * linear_exact[2][0]
+                        )
+                        + linear_exact[0][2]
+                        * (
+                            linear_exact[1][0] * linear_exact[2][1]
+                            - linear_exact[1][1] * linear_exact[2][0]
+                        )
+                        == Fraction(1)
+                    )
+                )
                 matrix = np.asarray(
-                    [[float(value) for value in row] for row in item.placement.matrix],
+                    [[float(value) for value in row] for row in raw_matrix],
                     dtype=np.float64,
                 )
                 rotation_matrix = matrix[:3, :3]
                 translation_vector = matrix[:3, 3]
-                scale = max(1.0, float(np.max(np.abs(rotation_matrix))))
-                tolerance = 256.0 * np.finfo(np.float64).eps * scale
-                if (
-                    matrix.shape != (4, 4)
-                    or not np.all(np.isfinite(matrix))
-                    or not np.allclose(
-                        binary64_matmul(rotation_matrix.T, rotation_matrix),
-                        np.eye(3),
-                        rtol=0.0,
-                        atol=tolerance,
-                    )
-                    or not np.isclose(
-                        np.linalg.det(rotation_matrix), 1.0, rtol=0.0, atol=tolerance
-                    )
-                    or not np.array_equal(matrix[3], np.asarray((0.0, 0.0, 0.0, 1.0)))
-                ):
+                if not is_exact_isometry or not np.all(np.isfinite(matrix)):
                     rotation_values = ((np.nan, np.nan, np.nan),) * 3
                     translation_values = (np.nan, np.nan, np.nan)
+                    exact_matrix: tuple[tuple[Fraction, ...], ...] | None = raw_matrix
                 else:
                     rotation_values = tuple(
                         tuple(float(value) for value in row) for row in rotation_matrix
@@ -5378,12 +5402,20 @@ class NativeBRepProjection(AbstractBRepProjection):
                     translation_values = tuple(
                         float(value) for value in translation_vector
                     )
+                    exact_matrix = (
+                        None
+                        if rotation_values == _IDENTITY_ROTATION
+                        and translation_values == _ZERO_TRANSLATION
+                        and all(value == 0 for value in translation_exact)
+                        else raw_matrix
+                    )
                 occurrences.append(
                     _Occurrence(
                         item.path,
                         item.solid_index,
                         rotation_values,
                         translation_values,
+                        exact_matrix,
                     )
                 )
         occurrence_rows = tuple(sorted(occurrences, key=lambda value: value.path))
@@ -5492,6 +5524,27 @@ class NativeBRepProjection(AbstractBRepProjection):
                         )
                     )
         self.boundary_entities = tuple(boundary_entities)
+        occurrence_fingerprints: list[object] = []
+        for value in occurrence_rows:
+            finite_pose = all(
+                bool(np.isfinite(entry)) for row in value.rotation for entry in row
+            ) and all(bool(np.isfinite(entry)) for entry in value.translation)
+            if finite_pose:
+                occurrence_fingerprints.append(
+                    (value.path, value.solid, value.rotation, value.translation)
+                )
+            else:
+                exact_payload = (
+                    None
+                    if value.exact_matrix is None
+                    else tuple(
+                        tuple((entry.numerator, entry.denominator) for entry in row)
+                        for row in value.exact_matrix
+                    )
+                )
+                occurrence_fingerprints.append(
+                    (value.path, value.solid, "non-isometry", exact_payload)
+                )
         self.projection_id = canonical_fingerprint(
             {
                 "kind": "native-brep-projection",
@@ -5502,10 +5555,7 @@ class NativeBRepProjection(AbstractBRepProjection):
                 "policy_id": policy.policy_id,
                 "embedding": None if embedding is None else embedding.embedding_id,
                 "frame_id": self.frame_id,
-                "occurrences": tuple(
-                    (value.path, value.solid, value.rotation, value.translation)
-                    for value in occurrence_rows
-                ),
+                "occurrences": tuple(occurrence_fingerprints),
             }
         )
 
@@ -5730,7 +5780,7 @@ class NativeBRepProjection(AbstractBRepProjection):
         if containers.shape != children.shape:
             raise ValueError("Container and child entity rows must be aligned.")
         if not len(containers):
-            return np.empty(0, dtype=bool)
+            return np.empty(0, dtype=np.bool_)
         total = sum(self.entity_counts)
         encoded = containers * total + children
         return np.isin(encoded, np.asarray(self.closure_codes, dtype=np.int64))
@@ -5793,6 +5843,31 @@ class NativeBRepProjection(AbstractBRepProjection):
             if not np.all(np.isfinite(local)):
                 hits.append(_unresolved(dimension, index, occurrence.path))
                 continue
+            local_error = 0.0
+            if occurrence.exact_matrix is not None:
+                raw_m = occurrence.exact_matrix
+                q_exact = tuple(Fraction.from_float(float(v)) for v in query)
+                shifted_exact = tuple(q_exact[i] - raw_m[i][3] for i in range(3))
+                local_exact = tuple(
+                    sum(
+                        (raw_m[k][i] * shifted_exact[k] for k in range(3)),
+                        Fraction(0),
+                    )
+                    for i in range(3)
+                )
+                diff_sq = sum(
+                    (
+                        (local_exact[i] - Fraction.from_float(float(local[i]))) ** 2
+                        for i in range(3)
+                    ),
+                    Fraction(0),
+                )
+                if diff_sq > 0:
+                    local_error = fraction_endpoint(
+                        fraction_sqrt_interval(diff_sq)[1],
+                        upper=True,
+                        saturate=True,
+                    )
             if dimension == BRepEntityDimension.VERTEX:
                 point = np.asarray(
                     self.model.geometry.vertex_points[index], dtype=np.float64
@@ -5896,13 +5971,23 @@ class NativeBRepProjection(AbstractBRepProjection):
                     else hit.normal
                 )
                 tangents = _map_frame(hit.tangents, rotation.T)
+                hit_lower = (
+                    max(0.0, float(np.nextafter(hit.lower - local_error, -np.inf)))
+                    if local_error > 0.0
+                    else hit.lower
+                )
+                hit_upper = (
+                    float(np.nextafter(hit.upper + local_error, np.inf))
+                    if local_error > 0.0
+                    else hit.upper
+                )
                 hit = _Hit(
                     hit.dimension,
                     hit.index,
                     point,
                     hit.parameters,
-                    hit.lower,
-                    hit.upper,
+                    hit_lower,
+                    hit_upper,
                     hit.status,
                     normal,
                     tangents,
@@ -5923,7 +6008,8 @@ class NativeBRepProjection(AbstractBRepProjection):
         tied = [
             hit
             for hit in hits
-            if hit.upper <= best.lower + self.policy.ambiguity_tolerance
+            if hit is not best
+            and hit.lower <= best.upper + self.policy.ambiguity_tolerance
             and (
                 hit.path != best.path
                 or (
@@ -6417,7 +6503,8 @@ class NativeBRepProjection(AbstractBRepProjection):
         ties = [
             hit
             for hit in candidates
-            if hit.upper <= best.lower + ambiguity_tolerance
+            if hit is not best
+            and hit.lower <= best.upper + ambiguity_tolerance
             and (
                 hit.index != best.index
                 or hit.path != best.path
@@ -6500,11 +6587,16 @@ class NativeBRepProjection(AbstractBRepProjection):
             None
         )
         if restricted:
-            assert groups is not None
-            assert allowed_groups is not None
-            assert allowed_dimensions is not None
-            assert allowed_indices is not None
-            assert allowed_occurrence_paths is not None
+            if (
+                groups is None
+                or allowed_groups is None
+                or allowed_dimensions is None
+                or allowed_indices is None
+                or allowed_occurrence_paths is None
+            ):
+                raise ValueError(
+                    "Occurrence-restricted classification requires groups, allowed groups, dimensions, indices, and paths."
+                )
             raw_groups = np.asarray(groups)
             raw_allowed_groups = np.asarray(allowed_groups)
             raw_dimensions = np.asarray(allowed_dimensions)
@@ -6687,14 +6779,13 @@ class NativeBRepProjection(AbstractBRepProjection):
                     trim_cache.retain_coarse()
             candidates: list[_Hit] = []
             unresolved: list[_Hit] = []
-            if group_values is None:
+            if group_values is None or allowed_values is None:
                 entity_requests = (
                     (dimension, index, None)
                     for dimension in range(maximum_dimension + 1)
                     for index in range(self.entity_counts[dimension])
                 )
             else:
-                assert allowed_values is not None
                 entity_requests = (
                     (dimension, index, path)
                     for dimension, index, path in allowed_values.get(

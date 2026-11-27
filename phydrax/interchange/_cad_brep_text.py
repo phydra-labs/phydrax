@@ -132,6 +132,7 @@ from ._cad import (
     StagedCoedge,
     transform_pcurve,
     unrepresentable_cad_tolerance_loss,
+    validate_cad_export_exact_splines,
 )
 from ._cad_carriers import (
     orthonormal_frame,
@@ -141,7 +142,14 @@ from ._cad_carriers import (
     surface_tag,
 )
 from ._cad_io import CadResource, decode_cad_bytes, read_cad_file
-from ._report import AdapterFormatProfile, AdapterLoss, AdapterReport, AdapterStatus
+from ._report import (
+    AdapterFormatProfile,
+    AdapterLoss,
+    AdapterReport,
+    AdapterStatus,
+    AdapterWaiver,
+)
+from ._step_repair import BRepHealingEvidence, heal_cad_stage, StepHealingPolicy
 
 
 BRepTextVersion: TypeAlias = Literal["V1", "V2", "V3"]
@@ -1199,7 +1207,14 @@ def _sign(orientation: str, label: str, /) -> int:
 class _Resolver:
     """Lower the located TShape graph to a native carrier/topology stage."""
 
-    def __init__(self, decoded: _Decoded, policy: CadImportPolicy, factor: float) -> None:
+    def __init__(
+        self,
+        decoded: _Decoded,
+        policy: CadImportPolicy,
+        factor: float,
+        *,
+        healing_policy: StepHealingPolicy | None = None,
+    ) -> None:
         self.decoded = decoded
         self.policy = policy
         points = [s.point for s in decoded.shapes.values() if s.point is not None]
@@ -1208,6 +1223,11 @@ class _Resolver:
             scale,
             policy.pcurve_fit,
             relative_geometric_tolerance=policy.relative_geometric_tolerance,
+            healing_tolerance=(
+                healing_policy.max_healing_tolerance
+                if healing_policy is not None
+                else 0.0
+            ),
         )
         self.vertices: dict[tuple[int, bytes], int] = {}
         self.edges: dict[tuple[int, bytes], int] = {}
@@ -1812,23 +1832,148 @@ class _Resolver:
                     f"{shape.label}.shells must be nonempty; got count={len(shells)}",
                     chain,
                 )
-            shells.sort(key=lambda shell: -self._shell_extent(shell))
+            if len(shells) > 1:
+                shells = self._order_solid_shells(shells, shape.label, chain)
             self.stage.solids.append(shells)
             self.solids[reference.number] = len(self.stage.solids) - 1
             self.stage.provenance.append(
                 (f"solid:{self.solids[reference.number]}", shape.label)
             )
 
-    def _shell_extent(self, shell: int) -> float:
-        points = [
-            self.stage.vertices[vertex]
-            for face in self.stage.shells[shell][0]
-            for loop in self.stage.faces[face].loops
-            for coedge in loop
-            for vertex in self.stage.edge_vertices[coedge.edge]
+    def _face_bbox(self, face_index: int) -> tuple[np.ndarray, np.ndarray]:
+        staged_face = self.stage.faces[face_index]
+        lows: list[np.ndarray] = []
+        highs: list[np.ndarray] = []
+        uv_lows: list[np.ndarray] = []
+        uv_highs: list[np.ndarray] = []
+        for loop in staged_face.loops:
+            for coedge in loop:
+                for vertex in self.stage.edge_vertices[coedge.edge]:
+                    point = np.asarray(self.stage.vertices[vertex], dtype=np.float64)
+                    lows.append(point)
+                    highs.append(point)
+                first, last = self.stage.edge_ranges[coedge.edge]
+                curve_index = self.stage.edge_curves[coedge.edge]
+                if curve_index >= 0:
+                    curve = self.stage.curves[curve_index]
+                    try:
+                        cbox = np.asarray(
+                            curve.bounding_box(first, last), dtype=np.float64
+                        )
+                        if cbox.shape == (2, 3) and np.all(np.isfinite(cbox)):
+                            lows.append(cbox[0])
+                            highs.append(cbox[1])
+                    except (ValueError, NotImplementedError):
+                        ts = jnp.asarray(np.linspace(first, last, 17), dtype=np.float64)
+                        pts = np.asarray(curve.evaluate(ts), dtype=np.float64)
+                        lows.append(np.min(pts, axis=0))
+                        highs.append(np.max(pts, axis=0))
+                pcurve = coedge.pcurve
+                if pcurve is None and curve_index >= 0:
+                    try:
+                        pcurve = recover_pcurve(
+                            staged_face.patch, self.stage.curves[curve_index], None
+                        )
+                    except ValueError:
+                        pcurve = None
+                if pcurve is not None:
+                    try:
+                        pbox = np.asarray(
+                            pcurve.bounding_box(first, last), dtype=np.float64
+                        )
+                        if pbox.shape == (2, 2) and np.all(np.isfinite(pbox)):
+                            uv_lows.append(pbox[0])
+                            uv_highs.append(pbox[1])
+                    except (ValueError, NotImplementedError):
+                        ts = jnp.asarray(np.linspace(first, last, 17), dtype=np.float64)
+                        uvs = np.asarray(pcurve.evaluate(ts), dtype=np.float64)
+                        uv_lows.append(np.min(uvs, axis=0))
+                        uv_highs.append(np.max(uvs, axis=0))
+        if uv_lows and uv_highs:
+            uv_lo = np.min(np.stack(uv_lows, axis=0), axis=0)
+            uv_hi = np.max(np.stack(uv_highs, axis=0), axis=0)
+            uv_box = np.stack((uv_lo, uv_hi), axis=0)
+            try:
+                sbox = np.asarray(
+                    staged_face.patch.bounding_box(uv_box), dtype=np.float64
+                )
+                if sbox.shape == (2, 3) and np.all(np.isfinite(sbox)):
+                    lows.append(sbox[0])
+                    highs.append(sbox[1])
+            except (ValueError, NotImplementedError):
+                us = np.linspace(float(uv_lo[0]), float(uv_hi[0]), 17)
+                vs = np.linspace(float(uv_lo[1]), float(uv_hi[1]), 17)
+                uu, vv = np.meshgrid(us, vs, indexing="ij")
+                grid = jnp.asarray(
+                    np.stack((uu.reshape(-1), vv.reshape(-1)), axis=-1),
+                    dtype=np.float64,
+                )
+                pts = np.asarray(staged_face.patch.evaluate(grid), dtype=np.float64)
+                lows.append(np.min(pts, axis=0))
+                highs.append(np.max(pts, axis=0))
+        return np.min(np.stack(lows, axis=0), axis=0), np.max(
+            np.stack(highs, axis=0), axis=0
+        )
+
+    def _shell_bbox(self, shell: int) -> tuple[np.ndarray, np.ndarray]:
+        boxes = [self._face_bbox(face) for face in self.stage.shells[shell][0]]
+        low = np.min(np.stack([box[0] for box in boxes], axis=0), axis=0)
+        high = np.max(np.stack([box[1] for box in boxes], axis=0), axis=0)
+        return low, high
+
+    def _order_solid_shells(
+        self, shells: list[int], label: str, chain: tuple[str, ...]
+    ) -> list[int]:
+        bboxes = {shell: self._shell_bbox(shell) for shell in shells}
+        extents = {
+            shell: float(np.linalg.norm(high - low))
+            for shell, (low, high) in bboxes.items()
+        }
+        volumes = {
+            shell: float(np.prod(np.maximum(high - low, 0.0)))
+            for shell, (low, high) in bboxes.items()
+        }
+        max_extent = max(extents.values(), default=1.0)
+        tol = 1.0e-9 * max(1.0, max_extent)
+        enclosing = [
+            shell
+            for shell in shells
+            if all(
+                bool(
+                    np.all(bboxes[shell][0] <= bboxes[other][0] + tol)
+                    and np.all(bboxes[shell][1] >= bboxes[other][1] - tol)
+                )
+                for other in shells
+                if other != shell
+            )
         ]
-        values = np.asarray(points)
-        return float(np.linalg.norm(np.max(values, 0) - np.min(values, 0)))
+        if len(enclosing) == 1:
+            outer = enclosing[0]
+            voids = [shell for shell in shells if shell != outer]
+            voids.sort(key=lambda shell: (-extents[shell], -volumes[shell], shell))
+            return [outer, *voids]
+        if len(enclosing) > 1:
+            strict_outer = [
+                shell
+                for shell in enclosing
+                if all(
+                    volumes[shell] > volumes[other] + tol
+                    or extents[shell] > extents[other] + tol
+                    for other in enclosing
+                    if other != shell
+                )
+            ]
+            if len(strict_outer) == 1:
+                outer = strict_outer[0]
+                voids = [shell for shell in shells if shell != outer]
+                voids.sort(key=lambda shell: (-extents[shell], -volumes[shell], shell))
+                return [outer, *voids]
+        raise refuse(
+            "inconsistent-geometry",
+            label,
+            f"{label}.shells must have a unique enclosing exterior shell; got unresolved shell nesting.",
+            chain,
+        )
 
     def stage_solid_definitions(self) -> None:
         pending = [self.decoded.root]
@@ -2252,16 +2397,20 @@ def _import(
     source_format: str = _FORMAT,
     source_digest: str | None = None,
     source_id: str | None = None,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
+    active_healing = (
+        healing_policy if healing_policy is not None else policy.healing_policy
+    )
     unit_meters = Fraction(unit.scale_to_reference)
     factor = length_factor(unit_meters, policy.coordinate_contract)
     decoded = _decode(resource.data, factor)
     # Stage vertices and edges in file (TShape) order, not traversal order, so
     # exported native models retain their source entity numbering.
-    survey = _Resolver(decoded, policy, factor)
+    survey = _Resolver(decoded, policy, factor, healing_policy=active_healing)
     survey.stage_solid_definitions()
     survey.walk(decoded.root, RigidPlacement.identity(), ())
-    resolver = _Resolver(decoded, policy, factor)
+    resolver = _Resolver(decoded, policy, factor, healing_policy=active_healing)
     for kind, _, reference, placement, chain, location_path in sorted(
         survey.created, key=lambda item: (item[0] != "Ve", -item[1])
     ):
@@ -2276,14 +2425,31 @@ def _import(
     identity = (
         resource.source_identity("brep-text", digest) if source_id is None else source_id
     )
-    model = resolver.stage.publish(
-        coordinate_contract=policy.coordinate_contract,
-        source_id=identity,
-        source_format=source_format,
-        source_digest=digest,
-        import_policy_id=policy.policy_id,
-        tessellation=policy.tessellation,
-    )
+    healing_evidence: BRepHealingEvidence | None = None
+    healing_losses: tuple[AdapterLoss, ...] = ()
+    if active_healing is not None:
+        model, healing_evidence, healing_losses = heal_cad_stage(
+            resolver.stage,
+            active_healing,
+            coordinate_contract=policy.coordinate_contract,
+            source_id=identity,
+            source_format=source_format,
+            source_digest=digest,
+            import_policy_id=policy.policy_id,
+            tessellation=policy.tessellation,
+            shell_labels=tuple(
+                f"shell:{idx}" for idx in range(len(resolver.stage.shells))
+            ),
+        )
+    else:
+        model = resolver.stage.publish(
+            coordinate_contract=policy.coordinate_contract,
+            source_id=identity,
+            source_format=source_format,
+            source_digest=digest,
+            import_policy_id=policy.policy_id,
+            tessellation=policy.tessellation,
+        )
     geometry = model.geometry
     if geometry is None:
         raise RuntimeError("CadStage.publish.geometry must be present; got None")
@@ -2302,7 +2468,17 @@ def _import(
         decoded, model, resolver.stage.provenance, factor, unit
     )
     losses.extend(tolerances.evidence.losses)
+    losses.extend(healing_losses)
     losses.extend(cad_import_stage_losses(resolver.stage))
+    waivers = tuple(
+        AdapterWaiver(
+            loss,
+            f"Explicit BRep text import under StepHealingPolicy {active_healing.policy_id} "
+            "accepts this audited geometry-healing transformation.",
+        )
+        for loss in losses
+        if loss.changes_interpretation and active_healing is not None
+    )
     report = AdapterReport(
         AdapterStatus.DECLARED_LOSS if losses else AdapterStatus.LOSSLESS,
         _FORMAT,
@@ -2322,6 +2498,7 @@ def _import(
             "assembly-membership",
         ),
         losses=losses,
+        waivers=waivers,
     )
     counts = {
         "Curve2ds": len(decoded.curves2d),
@@ -2364,6 +2541,7 @@ def _import(
             if resource.source_path is None
             else (("source-path", resource.source_path),)
         ),
+        healing_evidence=healing_evidence,
     )
 
 
@@ -2377,6 +2555,7 @@ def decode_brep_text_resource(
     source_format: str = _FORMAT,
     source_digest: str | None = None,
     source_id: str | None = None,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
     """Decode one mapped or caller-owned BRep text resource.
 
@@ -2392,6 +2571,7 @@ def decode_brep_text_resource(
             source_format=source_format,
             source_digest=source_digest,
             source_id=source_id,
+            healing_policy=healing_policy,
         )
     except CadInterchangeError:
         raise
@@ -2414,6 +2594,7 @@ def decode_brep_text_bytes(
     *,
     source_length_unit: UnitDefinition,
     source_path: str | None = None,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
     """Decode caller-owned BRep text bytes."""
     return decode_cad_bytes(
@@ -2422,6 +2603,7 @@ def decode_brep_text_bytes(
         decoder=partial(
             decode_brep_text_resource,
             source_length_unit=source_length_unit,
+            healing_policy=healing_policy,
         ),
         source_path=source_path,
     )
@@ -2434,6 +2616,7 @@ def read_brep_text(
     *,
     trusted_root: str | os.PathLike[str],
     source_length_unit: UnitDefinition,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
     """Decode one descriptor-owned local BRep text file."""
     return read_cad_file(
@@ -2442,6 +2625,7 @@ def read_brep_text(
         decoder=partial(
             decode_brep_text_resource,
             source_length_unit=source_length_unit,
+            healing_policy=healing_policy,
         ),
         trusted_root=trusted_root,
     )
@@ -2766,7 +2950,8 @@ class _Writer:
     records: list[tuple[str, str, list[tuple[str, int, int]]]] = field(
         default_factory=list
     )
-    path_normalizations: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = field(
+    record_flags: dict[int, str] = field(default_factory=dict)
+    path_normalizations: list[tuple[str, tuple[str, ...], int | tuple[str, ...]]] = field(
         default_factory=list
     )
     entity_records: list[tuple[str, int]] = field(default_factory=list)
@@ -2775,6 +2960,19 @@ class _Writer:
     surface_carriers: tuple[AbstractSurfacePatch, ...] = ()
     approximation_losses: tuple[AdapterLoss, ...] = ()
     tolerances: CadExportTolerances | None = None
+
+    def resolved_path_normalizations(
+        self,
+    ) -> tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...]:
+        """Resolve deferred TShape record indices after the record table is complete."""
+        count = len(self.records)
+        resolved: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+        for kind, source, target in self.path_normalizations:
+            if isinstance(target, int):
+                resolved.append((kind, source, (f"TShapes#{count - target}",)))
+            else:
+                resolved.append((kind, source, target))
+        return tuple(resolved)
 
     def provenance(self) -> tuple[tuple[str, str], ...]:
         """Return native inventory mappings to emitted declarations and references."""
@@ -2909,7 +3107,7 @@ class _Writer:
                         (
                             "container",
                             (definition_id,),
-                            (f"TShapes#{len(self.records) - record}",),
+                            record,
                         )
                     )
                     state[definition_id] = 2
@@ -2959,9 +3157,7 @@ class _Writer:
             owner, use, parent_path = pending_paths.pop()
             path = (*parent_path, use.use_id)
             target = use_targets[(owner, use.use_id)]
-            self.path_normalizations.append(
-                ("occurrence", path, (f"TShapes#{len(self.records) - target}",))
-            )
+            self.path_normalizations.append(("occurrence", path, target))
             if use.definition_id is not None:
                 pending_paths.extend(
                     (use.definition_id, child, path)
@@ -3014,6 +3210,9 @@ class _Writer:
             self.curves.append(_curve_record(curve, "curve"))
         self.surface_carriers, self.surface_losses = prepare_cad_export_surfaces(
             self.model.patches, "OCCT BRep text"
+        )
+        validate_cad_export_exact_splines(
+            self.model, self.surface_carriers, "OCCT BRep text"
         )
         surface_factors = []
         for face, patch in enumerate(self.surface_carriers):
@@ -3166,16 +3365,30 @@ class _Writer:
             geometry.shell_faces, geometry.shell_orientations, strict=True
         ):
             in_shell.update(members)
-            shells.append(
-                self.record(
-                    "Sh",
-                    "",
-                    [
-                        ("+" if sign * orientation[face] > 0 else "-", faces[face], 0)
-                        for face, sign in zip(members, signs, strict=True)
-                    ],
-                )
+            edge_uses: dict[int, list[int]] = {}
+            for face, sign in zip(members, signs, strict=True):
+                face_sign = int(sign) * int(orientation[face])
+                for loop in geometry.face_loops[face]:
+                    for coedge in loop:
+                        edge = geometry.coedge_edges[coedge]
+                        if geometry.edge_curves[edge] < 0:
+                            continue
+                        edge_uses.setdefault(edge, []).append(
+                            face_sign * int(geometry.coedge_senses[coedge])
+                        )
+            is_closed = bool(edge_uses) and all(
+                sorted(senses) == [-1, 1] for senses in edge_uses.values()
             )
+            shell_record = self.record(
+                "Sh",
+                "",
+                [
+                    ("+" if sign * orientation[face] > 0 else "-", faces[face], 0)
+                    for face, sign in zip(members, signs, strict=True)
+                ],
+            )
+            self.record_flags[shell_record] = "0101100" if is_closed else "0101000"
+            shells.append(shell_record)
         solids = [
             self.record("So", "", [("+", shells[shell], 0) for shell in group])
             for group in geometry.solid_shells
@@ -3248,12 +3461,20 @@ class _Writer:
         parts.append(f"Surfaces {len(self.surfaces)}")
         parts.extend(self.surfaces)
         parts.extend(("Triangulations 0", "", f"TShapes {count}"))
-        for kind, geometry, children in self.records:
+        for record_index, (kind, geometry, children) in enumerate(self.records):
             references = " ".join(
                 f"{orientation}{count - index} {location}"
                 for orientation, index, location in children
             )
-            parts.extend((kind, geometry, "", flags[kind], f"{references} *".lstrip()))
+            parts.extend(
+                (
+                    kind,
+                    geometry,
+                    "",
+                    self.record_flags.get(record_index, flags[kind]),
+                    f"{references} *".lstrip(),
+                )
+            )
         parts.extend(("", f"{orientation}{count - root} {location}", ""))
         return "\n".join(parts).encode("ascii")
 
@@ -3428,7 +3649,7 @@ def write_brep_text(
             f"BRep text stores topology, not source identifiers: {source!r} -> {target!r}.",
             changes_interpretation=True,
         )
-        for kind, source, target in writer.path_normalizations
+        for kind, source, target in writer.resolved_path_normalizations()
     )
     report = build_cad_export_report(
         model,

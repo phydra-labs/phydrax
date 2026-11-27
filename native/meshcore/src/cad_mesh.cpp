@@ -636,6 +636,56 @@ int32_t cad_split_surface_edge(const cad::CadGeometry& geometry, cad::CurveDiscr
     if (!geometry.jets(geometry.surface_node(carrier), parameters.data(), 0, xyz.data(), workspace))
       return PHX_MC_INVALID_INPUT;
   }
+  // Stage all fallible p-curve evaluations and periodic-aligned orientations
+  // before mutating mesh, chart, or curves so mid-split failures leave state intact.
+  struct SplitSidePlan {
+    std::array<double, 2> um{};
+    std::array<double, 2> um_chord{};
+    double p = 0.0;
+    bool forward = true;
+  };
+  std::array<SplitSidePlan, 2> side_plans{};
+  for (int i = 0; i < 2; ++i) {
+    const Incident& use = incident[i];
+    const std::size_t row = use.row;
+    const int k = use.k;
+    const auto record_uv = mesh.triangle_uv[row];
+    const auto ux = corner_uv(record_uv, k), uy = corner_uv(record_uv, k + 1);
+    const int32_t face = mesh.triangle_patches[row];
+    const std::array<double, 2> near = record_midpoint(use);
+    side_plans[i].um = near;
+    side_plans[i].um_chord = near;
+    if (curve_edge >= 0) {
+      const int64_t chord = chart.edge_chord[chart_rows[i]][k];
+      const auto range = chart.chord_range[chord];
+      const auto chord_uv = chart.chord_uv[chord];
+      const double p = 0.5 * range[0] + 0.5 * range[1];
+      std::array<double, 2> eval_uv{};
+      if (!geometry.jets(geometry.pcurve_node(chart.chord_use[chord]), &p, 0, eval_uv.data(),
+                         workspace)) {
+        return PHX_MC_INVALID_INPUT;
+      }
+      std::array<double, 2> um = eval_uv;
+      nearest_period(model, face, near, um);
+      const std::array<double, 2> c_start{chord_uv[0], chord_uv[1]};
+      const std::array<double, 2> c_end{chord_uv[2], chord_uv[3]};
+      const std::array<double, 2> c_mid{0.5 * c_start[0] + 0.5 * c_end[0],
+                                        0.5 * c_start[1] + 0.5 * c_end[1]};
+      std::array<double, 2> um_chord = eval_uv;
+      nearest_period(model, face, c_mid, um_chord);
+      auto aligned_dist2 = [&](std::array<double, 2> uv, const std::array<double, 2>& ref) {
+        nearest_period(model, face, ref, uv);
+        const double du = uv[0] - ref[0], dv = uv[1] - ref[1];
+        return du * du + dv * dv;
+      };
+      const double d_fwd = aligned_dist2(c_start, ux) + aligned_dist2(c_end, uy);
+      const double d_rev = aligned_dist2(c_start, uy) + aligned_dist2(c_end, ux);
+      side_plans[i].um = um;
+      side_plans[i].um_chord = um_chord;
+      side_plans[i].p = p;
+      side_plans[i].forward = (d_fwd <= d_rev);
+    }
+  }
   const int32_t m = add_vertex(mesh, xyz, dimension, carrier, parameters);
   if (m < 0) return PHX_MC_INDEX_RANGE_ERROR;
   for (int i = 0; i < 2; ++i) {
@@ -644,12 +694,11 @@ int32_t cad_split_surface_edge(const cad::CadGeometry& geometry, cad::CurveDiscr
     const int k = use.k;
     const auto triangle = mesh.triangles[row];
     const int32_t x = triangle[k], y = triangle[(k + 1) % 3], opposite = triangle[(k + 2) % 3];
-    const auto record = mesh.triangle_uv[row];
-    const auto ux = corner_uv(record, k), uy = corner_uv(record, k + 1),
-               uc = corner_uv(record, k + 2);
+    const auto record_uv = mesh.triangle_uv[row];
+    const auto ux = corner_uv(record_uv, k), uy = corner_uv(record_uv, k + 1),
+               uc = corner_uv(record_uv, k + 2);
     const int32_t face = mesh.triangle_patches[row];
-    const std::array<double, 2> near = record_midpoint(use);
-    std::array<double, 2> um = near;
+    const std::array<double, 2>& um = side_plans[i].um;
     const std::size_t chart_row = chart_rows[i];
     const auto chords = chart.edge_chord[chart_row];
     int64_t chord_xm = -1, chord_my = -1;
@@ -657,17 +706,15 @@ int32_t cad_split_surface_edge(const cad::CadGeometry& geometry, cad::CurveDiscr
       const int64_t chord = chords[k];
       const auto range = chart.chord_range[chord];
       const auto chord_uv = chart.chord_uv[chord];
-      const double p = 0.5 * range[0] + 0.5 * range[1];
-      if (!geometry.jets(geometry.pcurve_node(chart.chord_use[chord]), &p, 0, um.data(), workspace))
-        return PHX_MC_INVALID_INPUT;
-      nearest_period(model, face, near, um);
-      const bool forward = chord_uv[0] == ux[0] && chord_uv[1] == ux[1];
-      chart.chord_uv[chord] = {chord_uv[0], chord_uv[1], um[0], um[1]};
+      const double p = side_plans[i].p;
+      const std::array<double, 2>& um_chord = side_plans[i].um_chord;
+      const bool forward = side_plans[i].forward;
+      chart.chord_uv[chord] = {chord_uv[0], chord_uv[1], um_chord[0], um_chord[1]};
       chart.chord_range[chord] = {range[0], p};
       const auto added = static_cast<int64_t>(chart.chord_use.size());
       chart.chord_use.push_back(chart.chord_use[chord]);
       chart.chord_loop.push_back(chart.chord_loop[chord]);
-      chart.chord_uv.push_back({um[0], um[1], chord_uv[2], chord_uv[3]});
+      chart.chord_uv.push_back({um_chord[0], um_chord[1], chord_uv[2], chord_uv[3]});
       chart.chord_range.push_back({p, range[1]});
       chord_xm = forward ? chord : added;
       chord_my = forward ? added : chord;

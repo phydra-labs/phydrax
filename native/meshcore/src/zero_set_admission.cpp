@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -246,12 +247,12 @@ double ZeroSetBandAdmission::extrusion_distance(const Point& a, const Point& b,
   if (!(radius > 0) || !std::isfinite(radius)) return kInfinity;
   Point lower{}, upper{}, center{}, direction{}, displacement{};
   bounding_box(a, b, c, lower, upper);
-  for (int d = 0; d < 3; ++d) center[d] = 0.5 * lower[d] + 0.5 * upper[d];
+  for (int d = 0; d < 3; ++d) center[d] = std::midpoint(lower[d], upper[d]);
   std::array<Interval, 3> gradient{};
   if (!gradient_over(gradient_, center, center, gradient)) return kInfinity;
   double scale = 0;
   for (int d = 0; d < 3; ++d) {
-    direction[d] = 0.5 * gradient[d].lower + 0.5 * gradient[d].upper;
+    direction[d] = std::midpoint(gradient[d].lower, gradient[d].upper);
     scale = std::max(scale, std::fabs(direction[d]));
   }
   if (!(scale > 0) || !std::isfinite(scale)) return kInfinity;
@@ -421,7 +422,7 @@ std::optional<Point> ZeroSetBandAdmission::uncertifiable_point(
     return 0.0;
   };
   const auto middle = [](const Point& p, const Point& q) {
-    return Point{0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), 0.5 * (p[2] + q[2])};
+    return Point{std::midpoint(p[0], q[0]), std::midpoint(p[1], q[1]), std::midpoint(p[2], q[2])};
   };
   std::array<Corner, 3> piece{{{a, evidence[0], {1, 0, 0}, residual(evidence[0])},
                                {b, evidence[1], {0, 1, 0}, residual(evidence[1])},
@@ -477,7 +478,7 @@ double ZeroSetBandAdmission::split_distance(const Point& a, const Point& b, cons
     std::array<Point, 3> barycentric;
   };
   const auto middle = [](const Point& p, const Point& q) {
-    return Point{0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), 0.5 * (p[2] + q[2])};
+    return Point{std::midpoint(p[0], q[0]), std::midpoint(p[1], q[1]), std::midpoint(p[2], q[2])};
   };
   constexpr std::array<Point, 3> reference{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
   const auto record_sample = [&](const Piece& piece) {
@@ -644,7 +645,7 @@ class ImplicitOracle final : public SurfaceOracle {
     seeds_.resize(static_cast<size_t>(value.workspace_size));
     for (size_t e = 0; e < seeds_.size(); ++e) {
       const double lower = value.workspace_lower[e], upper = value.workspace_upper[e];
-      seeds_[e] = std::isfinite(lower) && std::isfinite(upper) ? lower + (upper - lower) / 2
+      seeds_[e] = std::isfinite(lower) && std::isfinite(upper) ? std::midpoint(lower, upper)
                   : std::isfinite(lower)                       ? lower
                   : std::isfinite(upper)                       ? upper
                                                                : 0.0;

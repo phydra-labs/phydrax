@@ -1159,14 +1159,23 @@ bool clearly_meets_targets(const std::array<const double*, 4>& p,
         return false;
       }
       if (upper_cosine > -1.0) {
+        if (!(normal_product > 0.0) || !std::isfinite(normal_product)) return false;
         // Cyclic face normals have alternate orientation. For outward normals,
-        // a positive dot denotes an obtuse interior angle.
+        // dot / sqrt(normal_product) = -cos(theta), so cos(theta) >= upper_cosine
+        // with a conservative additive cosine margin of 1e-6 (including at 90 deg
+        // and for acute upper bounds).
         const auto* a = normals[others[0]];
         const auto* b = normals[others[1]];
         const double dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) *
                            ((others[0] + others[1]) % 2 ? -1.0 : 1.0);
-        if (dot > 0.0 && !(dot * dot < upper_cosine * upper_cosine * normal_product * kMargin))
-          return false;
+        if (!std::isfinite(dot)) return false;
+        const double target = upper_cosine + 1e-6;
+        if (target >= 1.0) return false;
+        if (target >= 0.0) {
+          if (!(dot < 0.0 && dot * dot > target * target * normal_product)) return false;
+        } else {
+          if (dot > 0.0 && !(dot * dot < target * target * normal_product)) return false;
+        }
       }
     }
   }
@@ -2248,7 +2257,10 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
       requested.minimum_dihedral_degrees >= 70.5 ||
       !std::isfinite(requested.minimum_relative_determinant) ||
       requested.minimum_relative_determinant < 0.0 ||
-      requested.minimum_relative_determinant >= 1.0) {
+      requested.minimum_relative_determinant >= 1.0 ||
+      !std::isfinite(requested.upper_angle_cosine) ||
+      requested.upper_angle_cosine < -1.0 ||
+      requested.upper_angle_cosine >= 1.0) {
     return PHX_MC_INVALID_ARGUMENT;
   }
 
@@ -2327,7 +2339,7 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
       sizes[3] = center_size;
       CellMeasure measure;
       if (!measure_cell(mesh, points, cell_size_target(sizes), measure,
-                        request.upper_angle_cosine)) return PHX_MC_INVALID_INPUT;
+                        request.upper_angle_cosine)) return PHX_MC_OK;
       after_cavity_quality.push_back(quality_from_measure(measure, request));
     }
     sort_quality_vector(after_cavity_quality);
@@ -2424,15 +2436,17 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
   // while no vertex it read has been touched since, and is not recomputed.
   struct EdgeRefusal {
     std::uint64_t clock = 0;
+    double minimum_score = 1.0;
     TetEditStatus status = TetEditStatus::kRejectedTopology;
     std::vector<std::int32_t> vertices;
   };
   std::unordered_map<LogicalEdgeKey, EdgeRefusal, LogicalEdgeHash> edge_refusals;
   const auto refusal_stands = [&](const EdgeRefusal& refusal) {
-    return std::all_of(refusal.vertices.begin(), refusal.vertices.end(), [&](std::int32_t slot) {
-      return static_cast<std::size_t>(slot) >= vertex_clock.size() ||
-             vertex_clock[static_cast<std::size_t>(slot)] <= refusal.clock;
-    });
+    return refusal.minimum_score == request.minimum_score &&
+           std::all_of(refusal.vertices.begin(), refusal.vertices.end(), [&](std::int32_t slot) {
+             return static_cast<std::size_t>(slot) >= vertex_clock.size() ||
+                    vertex_clock[static_cast<std::size_t>(slot)] <= refusal.clock;
+           });
   };
   // Cells found below the determinant floor. Every cell an accepted edit
   // creates or moves is admissible, so the below-floor cells left when the
@@ -2485,6 +2499,7 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
     const auto refuse = [&](TetEditStatus status) {
       EdgeRefusal& refusal = edge_refusals[key];
       refusal.clock = edit_clock;
+      refusal.minimum_score = request.minimum_score;
       refusal.status = status;
       refusal.vertices.assign({first, second});
       refusal.vertices.insert(refusal.vertices.end(), edge_scratch.ring.begin(),
@@ -3500,7 +3515,11 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
       }
     }
     double step = 0.25 * std::sqrt(longest_squared);
-    while (!quality_vector_meets_target(shape_current)) {
+    if (!(step > 0.0) || !std::isfinite(step)) return PHX_MC_OK;
+    constexpr int kMaxCompassIterations = 256;
+    for (int iteration = 0;
+         iteration < kMaxCompassIterations && !quality_vector_meets_target(shape_current);
+         ++iteration) {
       bool distinct = false;
       bool moved = false;
       for (int direction = 0; direction < 27 && !moved; ++direction) {
@@ -3534,7 +3553,9 @@ std::int32_t improve_mesh(TetMesh& mesh, const TetQualityRequest& requested,
       if (moved) continue;
       if (!distinct) return PHX_MC_OK;
       step *= 0.5;
+      if (!(step > 0.0) || !std::isfinite(step)) return PHX_MC_OK;
     }
+    if (!quality_vector_meets_target(shape_current)) return PHX_MC_OK;
     for (std::int32_t cell : star) {
       std::array<const double*, 4> points{};
       for (int corner = 0; corner < 4; ++corner) {
@@ -4114,7 +4135,10 @@ std::int32_t evaluate_mesh_quality(const TetMesh& mesh, const TetQualityRequest&
       request.minimum_dihedral_degrees < 0.0 || request.minimum_dihedral_degrees >= 70.5 ||
       !std::isfinite(request.minimum_relative_determinant) ||
       request.minimum_relative_determinant < 0.0 ||
-      request.minimum_relative_determinant >= 1.0) {
+      request.minimum_relative_determinant >= 1.0 ||
+      !std::isfinite(request.upper_angle_cosine) ||
+      request.upper_angle_cosine < -1.0 ||
+      request.upper_angle_cosine >= 1.0) {
     return PHX_MC_INVALID_ARGUMENT;
   }
   TetMeshSnapshot snapshot;
@@ -4190,13 +4214,20 @@ std::int32_t evaluate_mesh_quality(const TetMesh& mesh, const TetQualityRequest&
         }
       }
     }
-    const double angle = geometry::minimum_dihedral_degrees(points.data());
+    double minimum_cosine = 1.0;
+    const double angle = geometry::minimum_dihedral_degrees(
+        points.data(), request.upper_angle_cosine > -1.0 ? &minimum_cosine : nullptr);
     if (!std::isfinite(angle)) {
       records.push_back({cell.id, PHX_MC_TET_UNMET_CONSTRUCTION,
                          PHX_MC_TET_UNMET_NONREPRESENTABLE, angle});
     } else if (angle < request.minimum_dihedral_degrees) {
       records.push_back({cell.id, PHX_MC_TET_UNMET_DIHEDRAL,
                          PHX_MC_TET_UNMET_NO_IMPROVEMENT, angle});
+    }
+    if (std::isfinite(angle) && minimum_cosine < request.upper_angle_cosine) {
+      const double upper_angle = angle::arccosine(minimum_cosine) * (180.0 / angle::kPi);
+      records.push_back({cell.id, PHX_MC_TET_UNMET_UPPER_DIHEDRAL,
+                         PHX_MC_TET_UNMET_NO_IMPROVEMENT, upper_angle});
     }
     const double determinant = geometry::relative_determinant(points.data());
     if (!std::isfinite(determinant)) {

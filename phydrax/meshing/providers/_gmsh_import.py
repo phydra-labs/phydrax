@@ -186,16 +186,24 @@ def _source_mapping_issue(
     return _source_occurrence_issue(source, domain)
 
 
-def _source_entity_ids(
+def _source_entity_bindings(
     source: BRepModel, dimension: int, source_rows: Any, /
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]:
+    """Resolve source definition rows to aligned canonical keys and occurrence paths."""
     identifiers = np.asarray(source_rows)
     if identifiers.ndim != 1 or not np.issubdtype(identifiers.dtype, np.integer):
         raise TypeError("Source entity rows must be a one-dimensional integer array.")
     bank = _source_entity_key_banks(source)[dimension]
     if identifiers.size and (np.any(identifiers < 0) or np.any(identifiers >= len(bank))):
         raise ValueError("A source entity row lies outside its BRep definition bank.")
-    return tuple(bank[int(row)][0] for row in identifiers)
+    rows = tuple(bank[int(row)] for row in identifiers)
+    return tuple(key for key, _ in rows), tuple(path for _, path in rows)
+
+
+def _source_entity_ids(
+    source: BRepModel, dimension: int, source_rows: Any, /
+) -> tuple[str, ...]:
+    return _source_entity_bindings(source, dimension, source_rows)[0]
 
 
 def _entity_scope(
@@ -231,7 +239,14 @@ def _scope_for_entity(source: BRepModel, dimension: int, entity: Any, /) -> Mesh
 
 
 def _source_scale(source: BRepModel, /) -> float:
-    return max(float(np.ptp(np.asarray(source.mesh_vertices), axis=0).max()), 1.0)
+    points = (
+        np.asarray(source.tessellation.vertices, dtype=np.float64)
+        if source.tessellation is not None
+        else np.asarray(source.geometry.vertex_points, dtype=np.float64)
+    )
+    if points.size == 0:
+        return 1.0
+    return max(float(np.ptp(points, axis=0).max()), 1.0)
 
 
 def _source_entity_reference_banks(

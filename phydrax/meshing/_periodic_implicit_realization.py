@@ -48,6 +48,7 @@ from enum import IntFlag
 from typing import final, NoReturn
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -108,7 +109,8 @@ def _boundary_levels(
     region: TrigonometricRegion, level: Array, half_width: Array | None, /
 ) -> Array:
     if region == "sheet":
-        assert half_width is not None
+        if half_width is None:
+            raise ValueError("A sheet realization requires a half_width parameter.")
         return jnp.stack((level - half_width, level + half_width))
     return level[None]
 
@@ -214,7 +216,10 @@ class _DesignLevelKernel(GeometryKernel):
             case "complement":
                 return level - value
             case "sheet":
-                assert width is not None
+                if width is None:
+                    raise ValueError(
+                        "A sheet realization requires a half_width parameter."
+                    )
                 offset = value - level
                 return (jnp.square(offset) - jnp.square(width)) / (2.0 * width)
 
@@ -396,7 +401,10 @@ class PeriodicImplicitRealizationPlan(StrictModule, NonTrainableState):
         if not isinstance(state, DesignState) or state.schema != self.schema:
             raise ValueError("Realization state must use the plan's parameter schema.")
         kernel = self.projection.kernel
-        assert isinstance(kernel, _DesignLevelKernel)
+        if not isinstance(kernel, _DesignLevelKernel):
+            raise TypeError(
+                "Periodic implicit realization requires a _DesignLevelKernel projection."
+            )
         projected = self.projection.realize(state)
         reduced = self.base_reduced.at[self.interface_dofs].set(projected.points)
         scale = state.values[self.scale_index]
@@ -446,7 +454,10 @@ class PeriodicImplicitRealizationPlan(StrictModule, NonTrainableState):
             raise ValueError("The realization belongs to a different plan.")
         mesh = self.space.mesh
         topology = mesh.periodic_topology
-        assert topology is not None
+        if topology is None:
+            raise ValueError(
+                "Periodic implicit realization assessment requires a periodic topology."
+            )
         reduced = np.asarray(realization.reduced_coordinates, dtype=np.float64)
         representatives = np.asarray(topology.vertex_representatives, dtype=np.int64)
         rows = np.asarray(self.space.representative_rows, dtype=np.int64)
@@ -466,15 +477,18 @@ class PeriodicImplicitRealizationPlan(StrictModule, NonTrainableState):
 
 def _interface_faces(
     space: PeriodicSimplexSpace, region_cells: np.ndarray, /
-) -> np.ndarray:
-    """Orbits of quotient faces bounded by exactly one region cell."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Orbits, owning cell rows, and local faces of quotient faces bounded by one region cell."""
     dofs = np.asarray(space.cell_dofs, dtype=np.int64)
     shifts = np.asarray(space.cell_shifts, dtype=np.int64)
+    cell_count = dofs.shape[0]
     if np.any(np.sort(dofs, axis=1)[:, 1:] == np.sort(dofs, axis=1)[:, :-1]):
         raise ValueError("A realization cell may not repeat one vertex orbit.")
     keys = []
     owners = []
-    for face in _FACES:
+    cell_rows = []
+    local_faces = []
+    for local_index, face in enumerate(_FACES):
         corner_dofs = dofs[:, face]
         order = np.argsort(corner_dofs, axis=1)
         sorted_dofs = np.take_along_axis(corner_dofs, order, axis=1)
@@ -482,15 +496,19 @@ def _interface_faces(
         relative = sorted_shifts[:, 1:] - sorted_shifts[:, :1]
         keys.append(np.concatenate((sorted_dofs, relative.reshape((-1, 6))), axis=1))
         owners.append(sorted_dofs)
+        cell_rows.append(np.arange(cell_count, dtype=np.int64))
+        local_faces.append(np.full(cell_count, local_index, dtype=np.int64))
     key = np.concatenate(keys)
     face_dofs = np.concatenate(owners)
+    all_cells = np.concatenate(cell_rows)
+    all_local = np.concatenate(local_faces)
     in_region = np.tile(region_cells, len(_FACES))
     unique, inverse = np.unique(key, axis=0, return_inverse=True)
     counts = np.bincount(
         inverse.reshape(-1), weights=in_region, minlength=unique.shape[0]
     )
-    interface = counts[inverse.reshape(-1)] == 1
-    return face_dofs[interface & in_region]
+    selected = (counts[inverse.reshape(-1)] == 1) & in_region
+    return face_dofs[selected], all_cells[selected], all_local[selected]
 
 
 def _same_source(
@@ -521,7 +539,8 @@ def _recorded_projection_policy(
     default = ImplicitProjectionPolicy()
     bound = float(np.nextafter(source.table.gradient_bound * volume.root_error, np.inf))
     if source.region == "sheet":
-        assert source.half_width is not None
+        if source.half_width is None:
+            raise ValueError("A sheet region requires a half_width.")
         bound = float(
             np.nextafter(bound * (1.0 + bound / (2.0 * source.half_width)), np.inf)
         )
@@ -626,7 +645,7 @@ def prepare_periodic_implicit_realization(
     reduced = np.asarray(
         space.cell.fractional(space.representative_coordinates), dtype=np.float64
     )
-    face_dofs = _interface_faces(space, region_cells)
+    face_dofs, face_cells, face_local = _interface_faces(space, region_cells)
     interface = np.unique(face_dofs)
     if not interface.size:
         raise ValueError("The region mesh has no interface faces to realize.")
@@ -665,6 +684,46 @@ def prepare_periodic_implicit_realization(
             "A non-interface vertex orbit lies on a boundary level; the frozen sign "
             "pattern would be ambiguous."
         )
+    touches_region = np.zeros((space.dof_count,), dtype=np.bool_)
+    touches_outside = np.zeros((space.dof_count,), dtype=np.bool_)
+    touches_region[dofs[region_cells].ravel()] = True
+    touches_outside[dofs[~region_cells].ravel()] = True
+    if np.any(touches_region[interior] & touches_outside[interior]):
+        raise ValueError(
+            "A non-interface vertex orbit is incident to both selected and unselected cells."
+        )
+    expected_inside = touches_region[interior]
+    observed_inside = field < 0.0
+    if np.any(observed_inside != expected_inside):
+        raise ValueError(
+            "Selected region_blocks disagree with the signed side of the trigonometric source."
+        )
+
+    def _scalar_field(point: Array, /) -> Array:
+        return kernel.boundary_field(state, point[None, :])[0]
+
+    interface_gradients = np.asarray(
+        jax.vmap(jax.grad(_scalar_field))(jnp.asarray(reduced[interface])),
+        dtype=np.float64,
+    )
+    grad_by_dof = np.zeros((space.dof_count, 3), dtype=np.float64)
+    grad_by_dof[interface] = interface_gradients
+    face_indices = np.asarray(_FACES, dtype=np.int64)[face_local]
+    face_corners = np.take_along_axis(
+        corners[face_cells], face_indices[:, :, None], axis=1
+    )
+    opposite_corners = corners[face_cells, face_local]
+    outward = np.cross(
+        face_corners[:, 1] - face_corners[:, 0], face_corners[:, 2] - face_corners[:, 0]
+    )
+    flip = np.sum(outward * (opposite_corners - face_corners[:, 0]), axis=1) > 0.0
+    outward = np.where(flip[:, None], -outward, outward)
+    face_gradient = np.mean(grad_by_dof[face_dofs], axis=1)
+    if np.any(np.sum(outward * face_gradient, axis=1) <= 0.0):
+        raise ValueError(
+            "Oriented interface faces of selected region_blocks do not face outward "
+            "from the trigonometric source."
+        )
     monitor = MeshMotionMonitor(space.mesh, policy=monitor_policy)
     return PeriodicImplicitRealizationPlan(
         space=space,
@@ -673,7 +732,7 @@ def prepare_periodic_implicit_realization(
         base_state=state,
         base_reduced=reduced,
         interface_dofs=interface,
-        interior_inside=field < 0.0,
+        interior_inside=observed_inside,
         region_cells=region_cells,
         scale_index=scale_index,
         feature_id=feature,

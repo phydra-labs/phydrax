@@ -554,6 +554,122 @@ class ContactCoupling(_PointPairCoupling):
         return -self.transpose(target_force), target_force
 
 
+def _require_field_query_binding(
+    source: MeshPart,
+    target: MeshPart,
+    source_scope: MeshingScope,
+    target_scope: MeshingScope,
+    field_query: PreparedFieldQuery,
+    rotation: np.ndarray,
+    translation: np.ndarray,
+    tolerance: float,
+    /,
+) -> None:
+    """Bind a prepared query's admitted coordinates and donor support to the endpoints."""
+    target_points = np.asarray(target.point_coordinates(target_scope), dtype=np.float64)
+    query_points = np.asarray(field_query.admitted_points, dtype=np.float64)
+    if query_points.shape != target_points.shape or not np.allclose(
+        query_points @ rotation.T + translation,
+        target_points,
+        rtol=0.0,
+        atol=tolerance,
+    ):
+        raise ValueError(
+            "Field-query points must match transformed target receptor coordinates "
+            "in canonical receptor order."
+        )
+    if not isinstance(source.carrier, CellMeshingResult):
+        return
+    from ..discretization._mapped_locator import PreparedMappedCellMap
+    from ..discretization._polyhedral_locator import PreparedPolyhedralCellMap
+    from ..discretization._view_support import MappedFieldSupport
+
+    result = source.carrier
+    reconstruction = field_query.reconstruction
+    kernel = reconstruction.kernel
+    locator = getattr(kernel, "locator", None)
+    cell_map = None if locator is None else getattr(locator, "cell_map", None)
+    if locator is None or cell_map is None:
+        support_geometry = reconstruction.support_geometry
+        if not (
+            isinstance(support_geometry, MappedFieldSupport)
+            and support_geometry.mesh.topology_id == result.mesh.topology_id
+            and support_geometry.geometry.geometry_layout_id
+            == result.geometry.geometry_layout_id
+        ):
+            raise ValueError(
+                "Field-query reconstruction does not bind the declared donor part."
+            )
+        return
+    if isinstance(cell_map, PreparedPolyhedralCellMap):
+        matches = cell_map.mesh.mesh_id == result.mesh.mesh_id
+        locator_cell_ids = np.asarray(cell_map.cell_global_ids, dtype=np.int64)
+    elif isinstance(cell_map, PreparedMappedCellMap):
+        matches = (
+            cell_map.topology_id == result.mesh.topology_id
+            and cell_map.geometry_layout_id == result.geometry.geometry_layout_id
+            and np.array_equal(
+                np.asarray(locator.coordinates),
+                np.asarray(result.geometry.coordinates),
+            )
+        )
+        locator_cell_ids = np.asarray(
+            result.mesh.blocks[cell_map.block_index].global_ids, dtype=np.int64
+        )
+    elif isinstance(cell_map, PreparedFiniteElementCellMap):
+        matches = (
+            cell_map.topology_id == result.mesh.topology_id
+            and cell_map.geometry_layout_id == result.geometry.geometry_layout_id
+            and np.array_equal(
+                np.asarray(locator.coordinates),
+                np.asarray(result.geometry.coordinates),
+            )
+        )
+        if cell_map.block_index is None:
+            locator_cell_ids = np.concatenate(
+                tuple(
+                    np.asarray(block.global_ids, dtype=np.int64)
+                    for block in result.mesh.blocks
+                )
+            )
+        else:
+            locator_cell_ids = np.asarray(
+                result.mesh.blocks[cell_map.block_index].global_ids, dtype=np.int64
+            )
+    else:
+        raise TypeError("Field-query reconstruction has no canonical CellMesh locator.")
+    if not matches:
+        raise ValueError(
+            "Field-query reconstruction does not bind the declared donor mesh and geometry."
+        )
+    declared_source_ids = set(
+        np.asarray(source_scope.entity_ids, dtype=np.int64).tolist()
+    )
+    if field_query.side is not None and np.all(
+        np.asarray(field_query.side.site_cells, dtype=np.int64) >= 0
+    ):
+        selected_rows = np.asarray(field_query.side.site_cells, dtype=np.int64)
+        if any(
+            int(locator_cell_ids[int(row)]) not in declared_source_ids
+            for row in selected_rows.tolist()
+        ):
+            raise ValueError(
+                "Field-query selected donor cells fall outside the declared donor support scope."
+            )
+        return
+    located = locator.locate(field_query.admitted_points)
+    candidates = np.asarray(located.candidate_cells, dtype=np.int64)
+    for row in range(candidates.shape[0]):
+        valid_cells = candidates[row][candidates[row] >= 0]
+        if valid_cells.size == 0 or not any(
+            int(locator_cell_ids[int(cell)]) in declared_source_ids
+            for cell in valid_cells.tolist()
+        ):
+            raise ValueError(
+                "Field-query points are not supported by the declared donor scope."
+            )
+
+
 type OversetValueAction = Literal["invariant", "polar-vector"]
 
 
@@ -664,6 +780,16 @@ class OversetCoupling(MeshCoupling):
                         )
                 case other:
                     assert_never(other)
+            _require_field_query_binding(
+                source,
+                target,
+                source_scope,
+                target_scope,
+                field_query,
+                matrix,
+                offset,
+                tol,
+            )
             if hole_scope is not None:
                 target.require_scope(hole_scope)
                 if (

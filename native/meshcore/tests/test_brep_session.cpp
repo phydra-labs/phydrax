@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 #include "angle.hpp"
@@ -14,7 +15,9 @@
 #include "brep_session.hpp"
 #include "brep_trim_arrange.hpp"
 #include "bvh_query.hpp"
+#include "cad_geometry.hpp"
 #include "check.hpp"
+#include "phydrax_meshcore.h"
 
 namespace {
 
@@ -792,6 +795,263 @@ void test_industrial_1000_face_boolean_benchmark() {
   }
 }
 
+void test_brep_session_audit_regressions() {
+  static_assert(sizeof(phx_mc_brep_session_create_request) == 240);
+  static_assert(offsetof(phx_mc_brep_session_create_request, coedge_uv_point_count) == 104);
+  static_assert(offsetof(phx_mc_brep_session_create_request, cad_model) == 232);
+
+  // 1. C-ABI preflight bounds & CSR checks (C1 / B 10.3) and CAD model cloning (B 2.10).
+  {
+    const double vp[9] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+    const int32_t bad_ev[2] = {0, 99};  // OOB vertex
+    const int32_t ok_ev[6] = {0, 1, 1, 2, 2, 0};
+    const int32_t ok_ce[3] = {0, 1, 2};
+    const int8_t ok_cs[3] = {1, 1, 1};
+    const int32_t ok_lf[1] = {0};
+    const int64_t ok_lco[2] = {0, 3};
+    const uint8_t ok_lio[1] = {1};
+    const int8_t ok_fo[1] = {1};
+    const int64_t ok_flo[2] = {0, 1};
+
+    phx_mc_brep_session_create_request req{};
+    req.vertex_count = 3;
+    req.vertex_points = vp;
+    req.edge_count = 1;
+    req.edge_vertices = bad_ev;
+    phx_mc_brep_session* h = nullptr;
+    PHX_CHECK(phx_mc_brep_session_create(&req, &h) == PHX_MC_INVALID_INPUT);
+    PHX_CHECK(h == nullptr);
+
+    // OOB coedge_uv_offsets exceeding coedge_uv_point_count must fail closed.
+    const int64_t bad_cuo[4] = {0, 2, 4, 10};
+    const double uv_pts[8] = {0, 0, 1, 0, 1, 0, 0, 1};
+    req = phx_mc_brep_session_create_request{};
+    req.vertex_count = 3;
+    req.vertex_points = vp;
+    req.edge_count = 3;
+    req.edge_vertices = ok_ev;
+    req.coedge_count = 3;
+    req.coedge_edges = ok_ce;
+    req.coedge_senses = ok_cs;
+    req.coedge_uv_offsets = bad_cuo;
+    req.coedge_uv_points = uv_pts;
+    req.coedge_uv_point_count = 4;
+    req.loop_count = 1;
+    req.loop_faces = ok_lf;
+    req.loop_coedge_offsets = ok_lco;
+    req.loop_is_outer = ok_lio;
+    req.face_count = 1;
+    req.face_orientations = ok_fo;
+    req.face_loop_offsets = ok_flo;
+    PHX_CHECK(phx_mc_brep_session_create(&req, &h) == PHX_MC_INVALID_INPUT);
+    PHX_CHECK(h == nullptr);
+
+    // Planar face with missing plane normal must fail closed.
+    const uint8_t planar_one[1] = {1};
+    req.coedge_uv_offsets = nullptr;
+    req.coedge_uv_points = nullptr;
+    req.coedge_uv_point_count = 0;
+    req.face_is_planar = planar_one;
+    PHX_CHECK(phx_mc_brep_session_create(&req, &h) == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(h == nullptr);
+
+    // Valid session + cloned cad_model lifetime independence + export error atomicity (H4).
+    const double nrm[3] = {0.0, 0.0, 1.0};
+    const double off[1] = {0.0};
+    req.face_plane_normals = nrm;
+    req.face_plane_offsets = off;
+    {
+      const int32_t plane_tid = phx::mc::cad::template_index("plane");
+      std::vector<int32_t> nk{PHX_MC_CAD_NODE_TEMPLATE};
+      std::vector<int64_t> nio{0, 1}, ni{plane_tid}, nro{0, 9};
+      std::vector<double> nr{0, 0, 0, 1, 0, 0, 0, 1, 0};
+      std::vector<int64_t> luo{0}, rso{0};
+      phx_mc_cad_model cm{};
+      cm.node_count = 1;
+      cm.node_kinds = nk.data();
+      cm.node_integer_offsets = nio.data();
+      cm.node_integers = ni.data();
+      cm.node_real_offsets = nro.data();
+      cm.node_reals = nr.data();
+      cm.loop_use_offsets = luo.data();
+      cm.region_surface_offsets = rso.data();
+      req.cad_model = &cm;
+      PHX_CHECK(phx_mc_brep_session_create(&req, &h) == PHX_MC_OK);
+      PHX_CHECK(h != nullptr);
+    }  // Local phx_mc_cad_model backing buffers destroyed here.
+
+    // Export with valid vertex_points but null coedge_uv_offsets must NOT overwrite sentinel!
+    double sentinel[9];
+    for (int i = 0; i < 9; ++i) sentinel[i] = -777.0;
+    phx_mc_brep_session_export_arrays earr{};
+    earr.vertex_capacity = 3;
+    earr.vertex_points = sentinel;
+    earr.edge_capacity = 3;
+    earr.coedge_capacity = 3;
+    earr.loop_capacity = 1;
+    earr.face_capacity = 1;
+    PHX_CHECK(phx_mc_brep_session_export_topology(h, &earr) == PHX_MC_INVALID_ARGUMENT);
+    for (int i = 0; i < 9; ++i) PHX_CHECK(sentinel[i] == -777.0);
+
+    // Broad-phase NaN and negative tolerances must be rejected.
+    int64_t pair_count = -1;
+    PHX_CHECK(phx_mc_brep_session_broad_phase_pairs(
+                  h, nullptr, std::numeric_limits<double>::quiet_NaN(), 1, 0, nullptr,
+                  &pair_count) == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(pair_count == 0);
+    PHX_CHECK(phx_mc_brep_session_broad_phase_pairs(h, nullptr, -1e-6, 1, 0, nullptr,
+                                                    &pair_count) == PHX_MC_INVALID_ARGUMENT);
+    phx_mc_brep_session_free(h);
+  }
+
+  // 2. Thin positive-volume solid 1 x 2^-26 x 2^-26 (vol = 2^-52 < 1e-15*diag^3) (B 10.2).
+  {
+    const double eps = std::ldexp(1.0, -26);
+    const double lo[3] = {0.0, 0.0, 0.0};
+    const double hi[3] = {1.0, eps, eps};
+    const BrepSession thin = make_box_session(lo, hi);
+    PHX_CHECK(thin.shell_count() == 1);
+    PHX_CHECK(thin.shell_is_closed()[0] == 1u);
+    PHX_CHECK(thin.shell_signed_volume_sign()[0] == 1);
+    PHX_CHECK(thin.solid_count() == 1);
+    const double mid[3] = {0.5, 0.5 * eps, 0.5 * eps};
+    const PointLocationResult loc = thin.locate_single_point(mid, 1e-15);
+    PHX_CHECK(loc.status == PointSolidStatus::kInside);
+    PHX_CHECK(loc.solid_id == 0);
+  }
+
+  // 3. Closed non-degenerate curve (v0 == v1) edge pairing across faces (B 2.12).
+  {
+    // Two planar circular disks at z=0 and z=1 joined by a closed-loop seam:
+    // Use 2 vertices (seam bottom/top) + 2 closed circle edges (v0==v1) + 1 vertical seam edge.
+    BrepSession cyl;
+    const double v0[3] = {1.0, 0.0, 0.0};
+    const double v1[3] = {1.0, 0.0, 1.0};
+    cyl.add_vertex(v0);
+    cyl.add_vertex(v1);
+    const int32_t e_bot = cyl.add_edge(0, 0, -1, 0.0, 2.0 * phx::mc::angle::kPi, false);
+    const int32_t e_top = cyl.add_edge(1, 1, -1, 0.0, 2.0 * phx::mc::angle::kPi, false);
+    const int32_t e_seam = cyl.add_edge(0, 1, -1, 0.0, 1.0, false);
+
+    // 16-segment UV circles projected into each planar cap's PlaneFrame (1 coedge per loop -> B 2.2 + B 2.12).
+    const double nz_m[3] = {0.0, 0.0, -1.0};
+    const double nz_p[3] = {0.0, 0.0, 1.0};
+    PlaneFrame f_bot{}, f_top{};
+    PHX_CHECK(make_plane_frame(nz_m, 0.0, f_bot));
+    PHX_CHECK(make_plane_frame(nz_p, 1.0, f_top));
+    constexpr int kN = 16;
+    std::vector<double> uv_ccw, uv_cw;
+    for (int i = 0; i <= kN; ++i) {
+      const double a = 2.0 * phx::mc::angle::kPi * static_cast<double>(i) / static_cast<double>(kN);
+      const double pt_top[3] = {std::cos(a), std::sin(a), 1.0};
+      const double pt_bot[3] = {std::cos(-a), std::sin(-a), 0.0};
+      const auto uv_t = project_to_plane(f_top, pt_top);
+      const auto uv_b = project_to_plane(f_bot, pt_bot);
+      uv_ccw.push_back(uv_t[0]);
+      uv_ccw.push_back(uv_t[1]);
+      uv_cw.push_back(uv_b[0]);
+      uv_cw.push_back(uv_b[1]);
+    }
+    const int32_t c_bot_cap = cyl.add_coedge(e_bot, -1, uv_cw.data(), kN + 1);
+    const int32_t c_top_cap = cyl.add_coedge(e_top, +1, uv_ccw.data(), kN + 1);
+    const double uv_b0[4] = {0.0, 0.0, 2.0 * phx::mc::angle::kPi, 0.0};
+    const double uv_b1[4] = {2.0 * phx::mc::angle::kPi, 0.0, 2.0 * phx::mc::angle::kPi, 1.0};
+    const double uv_b2[4] = {2.0 * phx::mc::angle::kPi, 1.0, 0.0, 1.0};
+    const double uv_b3[4] = {0.0, 1.0, 0.0, 0.0};
+    const int32_t c_b0 = cyl.add_coedge(e_bot, +1, uv_b0, 2);
+    const int32_t c_b1 = cyl.add_coedge(e_seam, +1, uv_b1, 2);
+    const int32_t c_b2 = cyl.add_coedge(e_top, -1, uv_b2, 2);
+    const int32_t c_b3 = cyl.add_coedge(e_seam, -1, uv_b3, 2);
+    (void)c_b1;
+    (void)c_b2;
+    (void)c_b3;
+
+    const int32_t l_bot = cyl.add_loop(0, c_bot_cap, 1, true);
+    const int32_t l_top = cyl.add_loop(1, c_top_cap, 1, true);
+    const int32_t l_bar = cyl.add_loop(2, c_b0, 4, true);
+
+    const double per0[2] = {0.0, 0.0};
+    const double dom_cap[4] = {-1.0, 1.0, -1.0, 1.0};
+    const double bb_bot[6] = {-1.0, -1.0, 0.0, 1.0, 1.0, 0.0};
+    const double bb_top[6] = {-1.0, -1.0, 1.0, 1.0, 1.0, 1.0};
+    const double bb_bar[6] = {-1.0, -1.0, 0.0, 1.0, 1.0, 1.0};
+    cyl.add_face(-1, +1, per0, dom_cap, l_bot, 1, true, nz_m, 0.0, bb_bot, bb_bot + 3);
+    cyl.add_face(-1, +1, per0, dom_cap, l_top, 1, true, nz_p, 1.0, bb_top, bb_top + 3);
+    const double per_bar[2] = {2.0 * phx::mc::angle::kPi, 0.0};
+    const double dom_bar[4] = {0.0, 2.0 * phx::mc::angle::kPi, 0.0, 1.0};
+    cyl.add_face(-1, +1, per_bar, dom_bar, l_bar, 1, false, nullptr, 0.0, bb_bar, bb_bar + 3);
+    PHX_CHECK(cyl.reconstruct_shells() == PHX_MC_OK);
+    PHX_CHECK(cyl.shell_count() == 1);
+    PHX_CHECK(cyl.shell_is_closed()[0] == 1u);
+    PHX_CHECK(cyl.face_tri_coord_offsets()[1] > cyl.face_tri_coord_offsets()[0]);
+    PHX_CHECK(cyl.face_tri_coord_offsets()[2] > cyl.face_tri_coord_offsets()[1]);
+  }
+
+  // 4. Infinite bbox preservation in BrepSession::commit() + radial-sort degenerate tangent safety (H2).
+  {
+    BrepSession inf_s;
+    const double per0[2] = {0.0, 0.0};
+    const double dom0[4] = {0.0, 1.0, 0.0, 1.0};
+    const double inf_bb[6] = {-std::numeric_limits<double>::infinity(), -1.0, -1.0,
+                              std::numeric_limits<double>::infinity(), 1.0, 1.0};
+    inf_s.add_face(-1, 1, per0, dom0, 0, 0, false, nullptr, 0.0, inf_bb, inf_bb + 3);
+    PHX_CHECK(inf_s.commit() == PHX_MC_OK);
+    PHX_CHECK(std::isinf(inf_s.face_bbox_min()[0]) && inf_s.face_bbox_min()[0] < 0.0);
+    PHX_CHECK(std::isinf(inf_s.face_bbox_max()[0]) && inf_s.face_bbox_max()[0] > 0.0);
+  }
+
+  // 5. Periodic junction +P shift (B 2.13) and NaN / tiny-period refusal (M3) in TrimArrangement2D.
+  {
+    const double two_pi = 2.0 * phx::mc::angle::kPi;
+    TrimArrangeInput in = make_rect_input(0.0, 0.0, two_pi, 1.0);
+    in.periods[0] = two_pi;
+    // Shift arc 2 and arc 3 by +2*pi so junction from arc 1 -> arc 2 jumps by +2*pi.
+    for (int i = 2; i < 4; ++i) {
+      for (auto& pt : in.boundary_arcs[static_cast<std::size_t>(i)].uv_points) {
+        pt[0] += two_pi;
+      }
+    }
+    const TrimArrangeResult res = TrimArrangement2D::arrange(in);
+    PHX_CHECK(res.status == TrimArrangeStatus::kOk);
+    PHX_CHECK(res.cells.size() == 1);
+    PHX_CHECK_NEAR(res.cells[0].signed_area, two_pi, 1e-11);
+
+    // NaN coordinate must fail closed with kInvalidInput.
+    TrimArrangeInput bad_nan = make_rect_input(0.0, 0.0, 1.0, 1.0);
+    bad_nan.boundary_arcs[0].uv_points[0][0] = std::numeric_limits<double>::quiet_NaN();
+    PHX_CHECK(TrimArrangement2D::arrange(bad_nan).status == TrimArrangeStatus::kInvalidInput);
+
+    // Tiny period over unit domain must fail closed without OOM/UB.
+    TrimArrangeInput tiny_p = make_rect_input(0.0, 0.0, 1.0, 1.0);
+    tiny_p.periods[0] = 1e-12;
+    PHX_CHECK(TrimArrangement2D::arrange(tiny_p).status == TrimArrangeStatus::kUnresolved);
+  }
+
+  // 6. Open-shell operand must return BooleanStatus::kNonClosedOperand (H10).
+  {
+    BrepSession open_sheet;
+    const double p[4][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+    for (int i = 0; i < 4; ++i) open_sheet.add_vertex(p[i]);
+    const int32_t e0 = open_sheet.add_edge(0, 1);
+    const int32_t e1 = open_sheet.add_edge(1, 2);
+    const int32_t e2 = open_sheet.add_edge(2, 3);
+    const int32_t e3 = open_sheet.add_edge(3, 0);
+    open_sheet.add_coedge(e0, 1, nullptr, 0);
+    open_sheet.add_coedge(e1, 1, nullptr, 0);
+    open_sheet.add_coedge(e2, 1, nullptr, 0);
+    open_sheet.add_coedge(e3, 1, nullptr, 0);
+    open_sheet.add_loop(0, 0, 4, true);
+    const double per[2] = {0, 0}, dom[4] = {0, 1, 0, 1}, nrm[3] = {0, 0, 1};
+    open_sheet.add_face(-1, 1, per, dom, 0, 1, true, nrm, 0.0);
+    open_sheet.reconstruct_shells();
+    const double blo[3] = {0.0, 0.0, -1.0};
+    const double bhi[3] = {1.0, 1.0, 1.0};
+    const BrepSession box = make_box_session(blo, bhi);
+    const BooleanResult br = boolean_brep_sessions(open_sheet, box, BooleanOp::kUnion, {1, 1e-9});
+    PHX_CHECK(br.status == BooleanStatus::kNonClosedOperand);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -800,5 +1060,6 @@ int main() {
   test_box_booleans_and_cavity();
   test_curved_ssi_hook();
   test_industrial_1000_face_boolean_benchmark();
+  test_brep_session_audit_regressions();
   return phx::mc::test::finish("test_brep_session");
 }

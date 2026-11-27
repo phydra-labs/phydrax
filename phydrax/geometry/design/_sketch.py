@@ -81,6 +81,17 @@ def _line_direction(points: Array, lines: Array, index: int) -> Array:
     return endpoints[1] - endpoints[0]
 
 
+def _unit_direction(vector: Array, /) -> Array:
+    """Normalize a nonzero 2D direction scale-invariantly; NaN when collapsed."""
+    max_abs = jnp.max(jnp.abs(vector))
+    nonzero = max_abs > 0.0
+    safe_scale = jax.lax.stop_gradient(jnp.where(nonzero, max_abs, 1.0))
+    scaled = vector / safe_scale
+    norm = _finite_norm(scaled)
+    safe_norm = jnp.where(nonzero, norm, 1.0)
+    return jnp.where(nonzero, scaled / safe_norm, jnp.nan)
+
+
 class AbstractSketchConstraint(StrictModule):
     """A dimensionless or physically scaled residual over sketch variables."""
 
@@ -247,10 +258,9 @@ class Parallel(AbstractSketchConstraint):
         /,
     ) -> Array:
         del circle_centers, circle_radii
-        first = _line_direction(points, lines, self.first_line)
-        second = _line_direction(points, lines, self.second_line)
-        scale = _finite_norm(first) * _finite_norm(second)
-        return self._weighted(_cross_2d(first, second) / jnp.maximum(scale, 1e-15))
+        first = _unit_direction(_line_direction(points, lines, self.first_line))
+        second = _unit_direction(_line_direction(points, lines, self.second_line))
+        return self._weighted(_cross_2d(first, second))
 
 
 class Perpendicular(AbstractSketchConstraint):
@@ -271,10 +281,9 @@ class Perpendicular(AbstractSketchConstraint):
         /,
     ) -> Array:
         del circle_centers, circle_radii
-        first = _line_direction(points, lines, self.first_line)
-        second = _line_direction(points, lines, self.second_line)
-        scale = _finite_norm(first) * _finite_norm(second)
-        return self._weighted(jnp.dot(first, second) / jnp.maximum(scale, 1e-15))
+        first = _unit_direction(_line_direction(points, lines, self.first_line))
+        second = _unit_direction(_line_direction(points, lines, self.second_line))
+        return self._weighted(jnp.dot(first, second))
 
 
 class EqualLength(AbstractSketchConstraint):

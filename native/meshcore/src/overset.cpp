@@ -1139,31 +1139,45 @@ class Assembly {
     bool open;
   };
 
-  // Whether every straddled face of every star cell is a face of another star
-  // cell. The star then surrounds the receptor: each non-straddled bound of
-  // each cell holds, and crossing any straddled face leads into another star
-  // cell, so the receptor lies in their closed union and, the outside ones
-  // excluded, in an open one.
-  bool star_closed(const std::vector<StarCell>& star) const {
-    bool any_open = false;
-    for (const StarCell& member : star) {
-      any_open = any_open || member.open;
-      const int64_t cell = candidates_[member.candidate].cell;
-      for (int bit = 0; bit < 6; ++bit) {
-        if (!(member.straddled & (1u << bit))) continue;
-        const auto key = face_key(mesh_, cell, bit / 2, bit % 2);
-        bool shared = false;
-        for (const StarCell& other : star) {
-          if (other.candidate == member.candidate) continue;
-          for (int b2 = 0; b2 < 6 && !shared; ++b2) {
-            shared = face_key(mesh_, candidates_[other.candidate].cell, b2 / 2, b2 % 2) == key;
+  // Finds the maximal subset of `star` in which every straddled face of every
+  // active cell is shared with another active cell (fixed-point core pruning),
+  // so bystander outside or unclosed cells from other parts or separate
+  // boundary faces cannot poison a valid closed star. Returns the first
+  // surviving open candidate in priority order, or -1 if none.
+  int64_t closed_star_candidate(const std::vector<StarCell>& star) const {
+    if (star.empty()) return -1;
+    std::vector<uint8_t> active(star.size(), 1);
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (size_t i = 0; i < star.size(); ++i) {
+        if (!active[i]) continue;
+        const StarCell& member = star[i];
+        const int64_t cell = candidates_[member.candidate].cell;
+        for (int bit = 0; bit < 6; ++bit) {
+          if (!(member.straddled & (1u << bit))) continue;
+          const auto key = face_key(mesh_, cell, bit / 2, bit % 2);
+          bool shared = false;
+          for (size_t j = 0; j < star.size(); ++j) {
+            if (j == i || !active[j]) continue;
+            const int64_t other_cell = candidates_[star[j].candidate].cell;
+            for (int b2 = 0; b2 < 6 && !shared; ++b2) {
+              shared = face_key(mesh_, other_cell, b2 / 2, b2 % 2) == key;
+            }
+            if (shared) break;
           }
-          if (shared) break;
+          if (!shared) {
+            active[i] = 0;
+            changed = true;
+            break;
+          }
         }
-        if (!shared) return false;
       }
     }
-    return any_open;
+    for (size_t i = 0; i < star.size(); ++i) {
+      if (active[i] && star[i].open) return star[i].candidate;
+    }
+    return -1;
   }
 
   void accept(int64_t v, const Candidate& candidate, bool clamp) {
@@ -1210,15 +1224,13 @@ class Assembly {
           repairs += 1.0;
         }
       }
-      if (chosen < 0 && star_closed(star)) {
-        // The first open star cell in order, its root clamped onto the face.
-        for (const StarCell& member : star) {
-          if (!member.open) continue;
-          chosen = member.candidate;
-          break;
+      if (chosen < 0) {
+        chosen = closed_star_candidate(star);
+        if (chosen >= 0) {
+          // The first open cell in the surviving closed star, clamped onto the face.
+          accept(v, candidates_[chosen], true);
+          shared_faces += 1.0;
         }
-        accept(v, candidates_[chosen], true);
-        shared_faces += 1.0;
       }
       if (chosen >= 0) {
         fringe_donors += candidates_[chosen].tier;

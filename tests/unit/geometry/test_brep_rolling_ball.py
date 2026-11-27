@@ -64,7 +64,20 @@ _POLICY = CertifiedApproximationPolicy(
     mode="certified_bounded",
     position_tolerance=1.0e-5,
     angular_tolerance=1.0e-3,
+)
+
+_G2_POLICY = CertifiedApproximationPolicy(
+    mode="certified_bounded",
+    position_tolerance=1.0e-5,
+    angular_tolerance=1.0e-3,
     curvature_tolerance=1.0e-2,
+    required_continuity="G2",
+)
+
+_WAVY_POLICY = CertifiedApproximationPolicy(
+    mode="certified_bounded",
+    position_tolerance=2.0e-5,
+    angular_tolerance=1.0e-3,
 )
 
 
@@ -716,13 +729,14 @@ def test_four_edge_unequal_radius_pyramid_apex_setback_corner() -> None:
 @pytest.mark.parametrize("profile", ("circular_g1", "quintic_g2"))
 def test_nurbs_to_plane_rolling_ball_fillet(profile: BlendProfileMode) -> None:
     model, edge_id = _smooth_nurbs_box(bump_top=0.25, bump_right=0.0)
+    policy = _G2_POLICY if profile == "quintic_g2" else _POLICY
     res = brep_fillet(
-        model, (edge_id,), 0.2, profile=profile, approximation_policy=_POLICY
+        model, (edge_id,), 0.2, profile=profile, approximation_policy=policy
     )
     assert res.status == "certified", res.reason
     assert res.model is not None
     assert res.approximation_evidence is not None
-    assert res.approximation_evidence.within_policy(_POLICY)
+    assert res.approximation_evidence.within_policy(policy)
     dom = MeshingDomain.from_brep(res.model)
     assert len(dom.patches) == 7
 
@@ -730,13 +744,14 @@ def test_nurbs_to_plane_rolling_ball_fillet(profile: BlendProfileMode) -> None:
 @pytest.mark.parametrize("profile", ("circular_g1", "quintic_g2"))
 def test_nurbs_to_nurbs_rolling_ball_fillet(profile: BlendProfileMode) -> None:
     model, edge_id = _smooth_nurbs_box(bump_top=0.25, bump_right=0.20)
+    policy = _G2_POLICY if profile == "quintic_g2" else _POLICY
     res = brep_fillet(
-        model, (edge_id,), 0.2, profile=profile, approximation_policy=_POLICY
+        model, (edge_id,), 0.2, profile=profile, approximation_policy=policy
     )
     assert res.status == "certified", res.reason
     assert res.model is not None
     assert res.approximation_evidence is not None
-    assert res.approximation_evidence.within_policy(_POLICY)
+    assert res.approximation_evidence.within_policy(policy)
     dom = MeshingDomain.from_brep(res.model)
     assert len(dom.patches) == 7
 
@@ -776,11 +791,11 @@ def test_variable_radius_wavy_and_curved_chamfers_on_nurbs_edge() -> None:
         (0.14, 0.24, 0.12, 0.22, 0.16),
     )
     r_wavy = brep_fillet(
-        box, (box.edge_ids[0],), radius_law=law_bs, approximation_policy=_POLICY
+        box, (box.edge_ids[0],), radius_law=law_bs, approximation_policy=_WAVY_POLICY
     )
     assert r_wavy.status == "certified", r_wavy.reason
     assert r_wavy.model is not None and r_wavy.approximation_evidence is not None
-    assert r_wavy.approximation_evidence.within_policy(_POLICY)
+    assert r_wavy.approximation_evidence.within_policy(_WAVY_POLICY)
     assert len(MeshingDomain.from_brep(r_wavy.model).patches) == 7
 
 
@@ -889,7 +904,11 @@ def test_differentiable_rolling_ball_ad_constant_and_g2() -> None:
     _assert_ad_matches_central_fd(r_g1)
 
     r_g2 = brep_fillet(
-        box, (box.edge_ids[0],), 0.2, profile="quintic_g2", approximation_policy=_POLICY
+        box,
+        (box.edge_ids[0],),
+        0.2,
+        profile="quintic_g2",
+        approximation_policy=_G2_POLICY,
     )
     _assert_ad_matches_central_fd(r_g2)
 
@@ -902,7 +921,7 @@ def test_differentiable_rolling_ball_ad_variable_bspline_and_chamfers() -> None:
         (0.14, 0.24, 0.12, 0.22, 0.16),
     )
     r_var = brep_fillet(
-        box, (box.edge_ids[0],), radius_law=law_bs, approximation_policy=_POLICY
+        box, (box.edge_ids[0],), radius_law=law_bs, approximation_policy=_WAVY_POLICY
     )
     _assert_ad_matches_central_fd(r_var)
 

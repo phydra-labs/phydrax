@@ -3509,9 +3509,89 @@ void implicit_boundary_fan_rejects_remote_contact_atomically() {
   PHX_CHECK(incidence_matches_mesh(mesh, incidence));
 }
 
+void upper_angle_cosine_evaluated_validated_and_screened() {
+  // 1) Slightly obtuse tetrahedron (~90.5 deg dihedral on edge (0, 3)):
+  // vertex 0 = (0,0,0), 1 = (1,0,0), 2 = (-0.01,1,0), 3 = (0,0,1).
+  // Faces (0,1,3) [normal -y] and (0,2,3) [normal -(1, 0.01, 0)] have interior
+  // angle atan2(1, -0.01) ~ 90.57 deg (cos ~ -0.01 < 0.0).
+  const ImprovementFixture obtuse_fix = make_improvement_fixture(
+      {0.0, 0.0, 0.0,  1.0, 0.0, 0.0,  -0.01, 1.0, 0.0,  0.0, 0.0, 1.0}, {{0, 1, 2, 3}});
+  const std::vector<std::int32_t> regions{0};
+  const std::vector<std::int8_t> prot(4, 0);
+  TetMesh obtuse_mesh(BoundaryPolicy::kFixed);
+  PHX_CHECK(build_improvement_mesh(obtuse_mesh, obtuse_fix, regions, sequential_ids(4),
+                                   sequential_ids(1), sequential_ids(4), prot) == PHX_MC_OK);
+
+  // Invalid upper_angle_cosine values must be refused by both evaluate_mesh_quality and improve_mesh.
+  std::vector<TetUnmetRecord> records;
+  for (const double bad_cos : {-1.5, 1.0, 2.0, std::numeric_limits<double>::quiet_NaN()}) {
+    TetQualityRequest bad{4.0, 0.0, 0.0};
+    bad.upper_angle_cosine = bad_cos;
+    PHX_CHECK(evaluate_mesh_quality(obtuse_mesh, bad, records) == PHX_MC_INVALID_ARGUMENT);
+    std::int64_t ins = 0, col = 0, rel = 0, unmet = 0;
+    PHX_CHECK(improve_mesh(obtuse_mesh, bad, {}, ins, col, rel, unmet) == PHX_MC_INVALID_ARGUMENT);
+  }
+
+  // evaluate_mesh_quality must report PHX_MC_TET_UNMET_UPPER_DIHEDRAL at upper_angle_cosine = 0.0.
+  TetQualityRequest right_angle_req{4.0, 0.0, 0.0};
+  right_angle_req.upper_angle_cosine = 0.0;
+  PHX_CHECK(evaluate_mesh_quality(obtuse_mesh, right_angle_req, records) == PHX_MC_OK);
+  bool found_upper = false;
+  for (const auto& rec : records) {
+    if (rec.criterion == PHX_MC_TET_UNMET_UPPER_DIHEDRAL) {
+      found_upper = true;
+      PHX_CHECK(rec.value > 90.0);
+    }
+  }
+  PHX_CHECK(found_upper);
+
+  // improve_mesh must NOT falsely clear a slightly obtuse cell via clearly_meets_targets at 90 deg.
+  {
+    std::int64_t ins = 0, col = 0, rel = 0, unmet = 0;
+    const std::int32_t st = improve_mesh(obtuse_mesh, right_angle_req, {}, ins, col, rel, unmet);
+    PHX_CHECK(st == PHX_MC_UNRESOLVED && unmet == 1);
+    bool reported = false;
+    for (const auto& rec : obtuse_mesh.unmet_records()) {
+      if (rec.criterion == PHX_MC_TET_UNMET_UPPER_DIHEDRAL) reported = true;
+    }
+    PHX_CHECK(reported);
+  }
+
+  // 2) Acute upper dihedral bound (upper_angle_cosine = 0.4 -> ~66.4 deg) on a regular
+  // tetrahedron (all dihedrals arccos(1/3) ~ 70.53 deg, cos = 1/3 < 0.4):
+  // both evaluate_mesh_quality and improve_mesh (including clearly_meets_targets) must catch it.
+  const ImprovementFixture reg_fix = make_improvement_fixture(
+      {1.0, 1.0, 1.0,  1.0, -1.0, -1.0,  -1.0, 1.0, -1.0,  -1.0, -1.0, 1.0}, {{0, 1, 2, 3}});
+  TetMesh reg_mesh(BoundaryPolicy::kFixed);
+  PHX_CHECK(build_improvement_mesh(reg_mesh, reg_fix, regions, sequential_ids(4),
+                                   sequential_ids(1), sequential_ids(4), prot) == PHX_MC_OK);
+  TetQualityRequest acute_req{4.0, 0.0, 0.0};
+  acute_req.upper_angle_cosine = 0.4;
+  PHX_CHECK(evaluate_mesh_quality(reg_mesh, acute_req, records) == PHX_MC_OK);
+  found_upper = false;
+  for (const auto& rec : records) {
+    if (rec.criterion == PHX_MC_TET_UNMET_UPPER_DIHEDRAL) {
+      found_upper = true;
+      PHX_CHECK(rec.value > 70.0 && rec.value < 71.0);
+    }
+  }
+  PHX_CHECK(found_upper);
+  {
+    std::int64_t ins = 0, col = 0, rel = 0, unmet = 0;
+    const std::int32_t st = improve_mesh(reg_mesh, acute_req, {}, ins, col, rel, unmet);
+    PHX_CHECK(st == PHX_MC_UNRESOLVED && unmet == 1);
+    bool reported = false;
+    for (const auto& rec : reg_mesh.unmet_records()) {
+      if (rec.criterion == PHX_MC_TET_UNMET_UPPER_DIHEDRAL) reported = true;
+    }
+    PHX_CHECK(reported);
+  }
+}
+
 }  // namespace
 
 int main() {
+  upper_angle_cosine_evaluated_validated_and_screened();
   implicit_boundary_fan_rejects_remote_contact_atomically();
   convex_bipyramid_reports_unresolved_radius_edge();
   fixed_needle_face_reports_fixed_boundary_radius_edge();

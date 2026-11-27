@@ -85,6 +85,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <unordered_map>
@@ -216,7 +218,6 @@ struct Failure : std::exception {
 // ------------------------------------------------------------------ surface
 struct Surface {
   const Input* in = nullptr;
-  int32_t region_count = 0;
   std::vector<int32_t> edges;           // two vertices per undirected edge
   std::vector<int64_t> edge_offsets;    // incident triangles per edge (CSR)
   std::vector<int32_t> edge_items;
@@ -266,7 +267,6 @@ void build_surface(const Input& in, Surface& s) {
   s.normals.resize(3 * m);
   s.areas.resize(m);
   for (int64_t t = 0; t < m; ++t) {
-    s.region_count = std::max({s.region_count, in.regions[2 * t] + 1, in.regions[2 * t + 1] + 1});
     double ab[3], ac[3], n[3];
     geometry::difference(s.corner(t, 1), s.corner(t, 0), ab);
     geometry::difference(s.corner(t, 2), s.corner(t, 0), ac);
@@ -377,7 +377,8 @@ struct TriangleGrid {
   int64_t clamp_index(double x, int axis) const {
     const double q = std::floor((x - origin[axis]) / cell);
     if (!(q > 0.0)) return 0;
-    return std::min<int64_t>(dims[axis] - 1, static_cast<int64_t>(q));
+    if (q >= static_cast<double>(dims[axis] - 1)) return dims[axis] - 1;
+    return static_cast<int64_t>(q);
   }
   int64_t flat(int64_t i, int64_t j, int64_t k) const { return (k * dims[1] + j) * dims[0] + i; }
 
@@ -385,10 +386,14 @@ struct TriangleGrid {
     s = &surface;
     double extent = 0.0;
     for (int k = 0; k < 3; ++k) extent = std::max(extent, s->upper[k] - s->lower[k]);
-    cell = std::max(requested, extent / 256.0);
+    cell = std::max({requested, extent / 256.0, 1e-300});
     for (int k = 0; k < 3; ++k) {
       origin[k] = s->lower[k];
-      dims[k] = std::max<int64_t>(1, static_cast<int64_t>((s->upper[k] - s->lower[k]) / cell) + 1);
+      const double span = (s->upper[k] - s->lower[k]) / cell;
+      const int64_t count = (std::isfinite(span) && span > 0.0)
+                                ? std::min<int64_t>(256, static_cast<int64_t>(span)) + 1
+                                : 1;
+      dims[k] = std::max<int64_t>(1, count);
     }
     const int64_t total = dims[0] * dims[1] * dims[2];
     std::vector<int64_t> counts(total + 1, 0);
@@ -470,7 +475,8 @@ struct TriangleGrid {
   // Nearest triangle to p (and its closest point), searching outwards from
   // `radius`; -1 only for an empty surface.
   int32_t nearest(const double* p, double radius, double* q, double* distance) const {
-    double limit = radius;
+    double limit = std::max(radius, 1e-300);
+    const double max_limit = std::max(4.0 * s->diameter, 1e-300);
     while (true) {
       int32_t best = -1;
       double best_distance = HUGE_VAL;
@@ -488,11 +494,11 @@ struct TriangleGrid {
         *distance = best_distance;
         return best;
       }
-      if (limit > 4.0 * s->diameter + 1.0 && best >= 0) {
+      if (limit > max_limit && best >= 0) {
         *distance = best_distance;
         return best;
       }
-      if (limit > 4.0 * s->diameter + 1.0) return -1;
+      if (limit > max_limit || !std::isfinite(limit)) return -1;
       limit *= 2.0;
     }
   }
@@ -509,15 +515,20 @@ struct ColumnGrid {
   int64_t index(double x, int axis) const {
     const double q = std::floor((x - origin[axis]) / cell);
     if (!(q > 0.0)) return 0;
-    return std::min<int64_t>(dims[axis] - 1, static_cast<int64_t>(q));
+    if (q >= static_cast<double>(dims[axis] - 1)) return dims[axis] - 1;
+    return static_cast<int64_t>(q);
   }
 
   void build(const Surface& s, double requested) {
     const double extent = std::max(s.upper[0] - s.lower[0], s.upper[1] - s.lower[1]);
-    cell = std::max(requested, extent / 1024.0);
+    cell = std::max({requested, extent / 1024.0, 1e-300});
     for (int a = 0; a < 2; ++a) {
       origin[a] = s.lower[a];
-      dims[a] = std::max<int64_t>(1, static_cast<int64_t>((s.upper[a] - s.lower[a]) / cell) + 1);
+      const double span = (s.upper[a] - s.lower[a]) / cell;
+      const int64_t count = (std::isfinite(span) && span > 0.0)
+                                ? std::min<int64_t>(1024, static_cast<int64_t>(span)) + 1
+                                : 1;
+      dims[a] = std::max<int64_t>(1, count);
     }
     const int64_t total = dims[0] * dims[1];
     std::vector<int64_t> counts(total + 1, 0);
@@ -586,9 +597,31 @@ int32_t region_at(const Surface& s, const ColumnGrid& grid, const double* q) {
         perturbed_orient2d(d, a, q) != orientation) {
       continue;
     }
+    // Exact check that the ray crossing lies strictly above q[2]:
+    // orient3d(a, b, d, q) = sign(((b-a) x (d-a)) . (q-a)) = sign(-N_z * (z - q[2])).
+    if (orient3d(a, b, d, q) != -orientation) continue;
     const double* n = s.normal(t);
-    const double z = a[2] - (n[0] * (q[0] - a[0]) + n[1] * (q[1] - a[1])) / n[2];
-    if (z <= q[2] || z >= best) continue;
+    double z = HUGE_VAL;
+    if (std::fabs(n[2]) > 1e-12 && ((n[2] > 0.0) == (orientation > 0))) {
+      z = a[2] - (n[0] * (q[0] - a[0]) + n[1] * (q[1] - a[1])) / n[2];
+    }
+    if (!std::isfinite(z) || z <= q[2]) {
+      // Exact expansion height for nearly-vertical triangles where binary64 n[2] loses precision.
+      Expansion ab[3], ad[3], qa[2];
+      for (int k = 0; k < 3; ++k) {
+        ab[k] = Expansion::difference(b[k], a[k]);
+        ad[k] = Expansion::difference(d[k], a[k]);
+      }
+      qa[0] = Expansion::difference(q[0], a[0]);
+      qa[1] = Expansion::difference(q[1], a[1]);
+      const Expansion nx = ab[1] * ad[2] - ab[2] * ad[1];
+      const Expansion ny = ab[2] * ad[0] - ab[0] * ad[2];
+      const Expansion nz = ab[0] * ad[1] - ab[1] * ad[0];
+      if (nz.sign() == 0) continue;
+      const Expansion num = nz.scaled(a[2]) - (nx * qa[0] + ny * qa[1]);
+      z = rounded_quotient(num, nz);
+    }
+    if (!std::isfinite(z) || z >= best) continue;
     best = z;
     // orientation > 0: the normal points up, so the back lies below.
     region = orientation > 0 ? s.back(t) : s.front(t);
@@ -609,32 +642,70 @@ uint64_t morton(const double* p, const double* lower, double scale) {
   return key;
 }
 
-// Points in a hash grid of cell `cell`.
+// Points in a hash grid of cell `cell` anchored at a local origin.
 struct PointGrid {
+  struct CellKey {
+    int64_t i, j, k;
+    bool operator==(const CellKey&) const = default;
+  };
+  struct CellKeyHash {
+    std::size_t operator()(const CellKey& c) const noexcept {
+      uint64_t h = static_cast<uint64_t>(c.i) * 0x9e3779b97f4a7c15ULL;
+      h ^= static_cast<uint64_t>(c.j) * 0xbf58476d1ce4e5b9ULL + (h << 6) + (h >> 2);
+      h ^= static_cast<uint64_t>(c.k) * 0x94d049bb133111ebULL + (h << 6) + (h >> 2);
+      return static_cast<std::size_t>(h);
+    }
+  };
+  double origin[3]{0.0, 0.0, 0.0};
   double cell;
-  std::unordered_map<uint64_t, std::vector<int32_t>> bins;
-  explicit PointGrid(double c) : cell(c) {}
-  static uint64_t key(int64_t i, int64_t j, int64_t k) {
-    return (static_cast<uint64_t>(i + (1 << 20)) << 42) |
-           (static_cast<uint64_t>(j + (1 << 20)) << 21) | static_cast<uint64_t>(k + (1 << 20));
+  std::unordered_map<CellKey, std::vector<int32_t>, CellKeyHash> bins;
+  explicit PointGrid(double c, const double* o = nullptr) : cell(c) {
+    if (o != nullptr) {
+      origin[0] = o[0];
+      origin[1] = o[1];
+      origin[2] = o[2];
+    }
   }
-  int64_t index(double x) const { return static_cast<int64_t>(std::floor(x / cell)); }
+  void clear() { bins.clear(); }
+  int64_t index(double x, int axis) const {
+    if (!(cell > 0.0) || !std::isfinite(cell)) return 0;
+    const double q = std::floor((x - origin[axis]) / cell);
+    constexpr double kLimit = 0x1p52;
+    if (!std::isfinite(q)) return 0;
+    if (q <= -kLimit) return -static_cast<int64_t>(kLimit);
+    if (q >= kLimit) return static_cast<int64_t>(kLimit);
+    return static_cast<int64_t>(q);
+  }
   void add(const double* p, int32_t id) {
-    bins[key(index(p[0]), index(p[1]), index(p[2]))].push_back(id);
+    bins[{index(p[0], 0), index(p[1], 1), index(p[2], 2)}].push_back(id);
   }
   // Calls f(id) for the points of the 27 cells about p.
   template <class F>
   void visit(const double* p, F&& f) const {
-    const int64_t i = index(p[0]), j = index(p[1]), k = index(p[2]);
+    const int64_t i = index(p[0], 0), j = index(p[1], 1), k = index(p[2], 2);
     for (int64_t dk = -1; dk <= 1; ++dk)
       for (int64_t dj = -1; dj <= 1; ++dj)
         for (int64_t di = -1; di <= 1; ++di) {
-          const auto found = bins.find(key(i + di, j + dj, k + dk));
+          const auto found = bins.find({i + di, j + dj, k + dk});
           if (found == bins.end()) continue;
           for (const int32_t id : found->second) f(id);
         }
   }
 };
+
+int64_t safe_ceil_count(double value, int64_t max_allowed) {
+  if (!std::isfinite(value) || value < 0.0 || value > static_cast<double>(max_allowed)) {
+    throw Failure(PHX_MC_INDEX_RANGE_ERROR);
+  }
+  return static_cast<int64_t>(std::ceil(value));
+}
+
+int64_t safe_round_count(double value, int64_t max_allowed) {
+  if (!std::isfinite(value) || value < 0.0 || value > static_cast<double>(max_allowed)) {
+    throw Failure(PHX_MC_INDEX_RANGE_ERROR);
+  }
+  return static_cast<int64_t>(std::llround(value));
+}
 
 // ------------------------------------------------------------------ seeds
 struct SeedSet {
@@ -659,8 +730,11 @@ class Seeder {
     double largest = 0.0;
     for (int k = 0; k < 3; ++k)
       largest = std::max({largest, std::fabs(s.lower[k]), std::fabs(s.upper[k])});
-    largest += 4.0 * s.diameter + 1.0;
-    grid_ = std::ldexp(1.0, std::ilogb(largest) - 40);
+    const double scale = std::max({largest, 4.0 * s.diameter, 4.0 * h_});
+    const int exp_scale = std::ilogb(std::max(scale, std::numeric_limits<double>::min()));
+    const int exp_depth = std::ilogb(std::max(depth_, std::numeric_limits<double>::min()));
+    const int exp_grid = std::max(exp_scale - 48, std::min(exp_scale - 40, exp_depth - 12));
+    grid_ = std::ldexp(1.0, exp_grid);
     triangles_.build(s, std::max(reach_, 0.5 * h));
     columns_.build(s, 0.5 * h);
   }
@@ -672,7 +746,11 @@ class Seeder {
   const std::vector<double>& shifts() const { return shift_; }
 
   void snap(double* p) const {
-    for (int k = 0; k < 3; ++k) p[k] = std::nearbyint(p[k] / grid_) * grid_;
+    if (!(grid_ > 0.0) || !std::isfinite(grid_)) return;
+    for (int k = 0; k < 3; ++k) {
+      const double q = p[k] / grid_;
+      if (std::isfinite(q)) p[k] = std::nearbyint(q) * grid_;
+    }
   }
 
   void interior(SeedSet& out) {
@@ -719,9 +797,15 @@ class Seeder {
     const double a = std::cbrt(2.0) * h_;
     double center[3];
     int64_t half[3];
+    constexpr int64_t kMaxLatticeAxis = int64_t{1} << 20;
+    constexpr uint64_t kMaxLatticePoints = uint64_t{1} << 26;
+    uint64_t lattice_cells = 1;
     for (int axis = 0; axis < 3; ++axis) {
       center[axis] = std::midpoint(s_.lower[axis], s_.upper[axis]);
-      half[axis] = static_cast<int64_t>(std::ceil((s_.upper[axis] - s_.lower[axis]) / (2.0 * a)));
+      half[axis] = safe_ceil_count((s_.upper[axis] - s_.lower[axis]) / (2.0 * a), kMaxLatticeAxis);
+      const uint64_t span = static_cast<uint64_t>(2 * half[axis] + 1);
+      if (span > kMaxLatticePoints / lattice_cells) throw Failure(PHX_MC_INDEX_RANGE_ERROR);
+      lattice_cells *= span;
     }
     for (int shift = 0; shift < 2; ++shift)
       for (int64_t k = -half[2]; k <= half[2] - shift; ++k)
@@ -851,6 +935,9 @@ class Seeder {
   // ghost exactly (which then mirrors i as well).
   bool add_ghost(SeedSet& seeds, PointGrid& ghost_grid, int32_t i, int32_t t,
                  const double* g) const {
+    for (int k = 0; k < 3; ++k) {
+      if (!std::isfinite(g[k]) || !coordinate_in_domain(g[k])) return false;
+    }
     int32_t repeated = -1;
     ghost_grid.visit(g, [&](int32_t id) {
       const double* x = seeds.points.data() + 3 * static_cast<int64_t>(id);
@@ -911,7 +998,7 @@ class Seeder {
     }
     feature_offsets_ = adjacency_offsets;
     feature_edges_ = adjacency;
-    PointGrid grid(r_);
+    PointGrid grid(r_, s_.lower);
     const auto push = [&](const double* p, Kind kind, int32_t element) {
       Sample sample{};
       std::copy_n(p, 3, sample.p);
@@ -951,7 +1038,7 @@ class Seeder {
       for (std::size_t k = 1; k < chain.size(); ++k)
         length += std::sqrt(geometry::squared_distance(s_.point(chain[k - 1]), s_.point(chain[k])));
       const bool closed = chain.front() == chain.back() && degree[chain.front()] == 2;
-      const int64_t pieces = std::max<int64_t>(1, std::llround(length / r_));
+      const int64_t pieces = std::max<int64_t>(1, safe_round_count(length / r_, int64_t{1} << 22));
       const double step = length / static_cast<double>(pieces);
       double travelled = 0.0;
       std::size_t segment = 1;
@@ -998,7 +1085,13 @@ class Seeder {
       // Interior barycentric points; a triangle of at most twice the
       // candidate spacing offers its centroid.
       const int64_t K =
-          std::max<int64_t>(1, static_cast<int64_t>(std::ceil(std::sqrt(longest) / (r_ / 3.0))));
+          std::max<int64_t>(1, safe_ceil_count(std::sqrt(longest) / (r_ / 3.0), 8192));
+      if (K > 2) {
+        const uint64_t add_count = static_cast<uint64_t>(K - 1) * static_cast<uint64_t>(K - 2) / 2;
+        if (candidates.size() + add_count > (std::size_t{1} << 24)) {
+          throw Failure(PHX_MC_INDEX_RANGE_ERROR);
+        }
+      }
       const auto offer = [&](const double* w) {
         Candidate c{};
         for (int a = 0; a < 3; ++a)
@@ -1034,7 +1127,7 @@ class Seeder {
   void curvature_shifts() {
     const int64_t m = s_.in->triangle_count;
     std::vector<double> sample_shift(samples_.size(), 0.0);
-    PointGrid smooth(1.5 * r_);
+    PointGrid smooth(1.5 * r_, s_.lower);
     for (std::size_t k = 0; k < samples_.size(); ++k)
       if (samples_[k].kind == kSmooth) smooth.add(samples_[k].p, static_cast<int32_t>(k));
     for (std::size_t k = 0; k < samples_.size(); ++k) {
@@ -1301,7 +1394,7 @@ class Builder {
       }
     double extent = 0.0;
     for (int k = 0; k < 3; ++k) extent = std::max(extent, upper[k] - lower[k]);
-    const double margin = 4.0 * extent + 1.0;
+    const double margin = std::max(4.0 * extent, 8.0 * h_);
     for (int corner = 0; corner < 8; ++corner) {
       double p[3];
       for (int k = 0; k < 3; ++k)
@@ -1857,15 +1950,48 @@ void Builder::certify(const phx_mc_voronoi_cells& out) {
 
 int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
   const auto start = Clock::now();
+  // Exact Sterbenz frame localization: when the mesh lies far from the world
+  // origin, subtract an exact coordinate bound so all vertex differences are
+  // bit-exact and local coordinates stay O(diameter) regardless of translation.
+  double world_lo[3] = {in.vertices[0], in.vertices[1], in.vertices[2]};
+  double world_hi[3] = {in.vertices[0], in.vertices[1], in.vertices[2]};
+  for (int64_t v = 1; v < in.vertex_count; ++v) {
+    for (int k = 0; k < 3; ++k) {
+      world_lo[k] = std::min(world_lo[k], in.vertices[3 * v + k]);
+      world_hi[k] = std::max(world_hi[k], in.vertices[3 * v + k]);
+    }
+  }
+  double origin[3] = {0.0, 0.0, 0.0};
+  for (int k = 0; k < 3; ++k) {
+    if (world_lo[k] > 0.0 && world_hi[k] <= 2.0 * world_lo[k]) {
+      origin[k] = world_lo[k];
+    } else if (world_hi[k] < 0.0 && world_lo[k] >= 2.0 * world_hi[k]) {
+      origin[k] = world_hi[k];
+    }
+  }
+  const bool shifted = origin[0] != 0.0 || origin[1] != 0.0 || origin[2] != 0.0;
+  std::vector<double> local_vertices;
+  Input local_in = in;
+  if (shifted) {
+    local_vertices.resize(static_cast<std::size_t>(3 * in.vertex_count));
+    for (int64_t v = 0; v < in.vertex_count; ++v) {
+      for (int k = 0; k < 3; ++k) {
+        local_vertices[3 * static_cast<std::size_t>(v) + static_cast<std::size_t>(k)] =
+            in.vertices[3 * v + k] - origin[k];
+      }
+    }
+    local_in.vertices = local_vertices.data();
+  }
+
   Surface surface;
-  build_surface(in, surface);
-  const double h = in.size;
+  build_surface(local_in, surface);
+  const double h = local_in.size;
   auto clock = Clock::now();
   Seeder seeder(surface, h);
   SeedSet seeds;
   seeder.interior(seeds);
   if (seeds.interior == 0) return PHX_MC_UNRESOLVED;
-  PointGrid ghost_grid(seeder.spacing());
+  PointGrid ghost_grid(seeder.spacing(), surface.lower);
   seeder.ghosts(seeds, ghost_grid);
   double timings[3] = {0, 0, 0};
   const double seeding = seconds_since(clock);
@@ -1896,12 +2022,17 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
     }
     // Nearly cospherical apex pairs: one staged move per pair and round (each
     // pair passes every stage at most once, so the rebuilds terminate).
-    if (added == 0) {
+    if (added == 0 && !builder.near().empty()) {
       std::vector<int32_t> moved;
       std::vector<std::pair<int32_t, int32_t>> round;  // pairs moved this round
       const auto taken = [&](int32_t s) {
         return std::find(moved.begin(), moved.end(), s) != moved.end();
       };
+      PointGrid all_seeds_grid(seeder.spacing(), surface.lower);
+      const int32_t total_seeds = static_cast<int32_t>(seeds.regions.size());
+      for (int32_t id = 0; id < total_seeds; ++id) {
+        all_seeds_grid.add(seeds.points.data() + 3 * static_cast<int64_t>(id), id);
+      }
       for (const Perturbation& p : builder.near()) {
         const std::pair<int32_t, int32_t> key{p.a, p.b};
         if (std::find(round.begin(), round.end(), key) != round.end()) continue;
@@ -1917,15 +2048,64 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
           resolved.emplace_back(key, next);
         else
           found->second = next;
-        round.push_back(key);
-        double* x = seeds.points.data() + 3 * static_cast<int64_t>(p.seed);
-        for (int a = 0; a < 3; ++a) x[a] += p.shift[a];
-        seeder.snap(x);
-        moved.push_back(p.seed);
+
+        // Stage candidate positions and verify finiteness, domain bounds, and uniqueness
+        // against all other seeds before committing.
+        std::vector<std::pair<int32_t, std::array<double, 3>>> staged;
+        staged.reserve(1 + p.mirrors.size());
+        std::array<double, 3> root_pos{};
+        const double* old_root = seeds.points.data() + 3 * static_cast<int64_t>(p.seed);
+        for (int a = 0; a < 3; ++a) root_pos[a] = old_root[a] + p.shift[a];
+        seeder.snap(root_pos.data());
+        staged.emplace_back(p.seed, root_pos);
+        const auto staged_point = [&](int32_t id) -> const double* {
+          for (const auto& [sid, pos] : staged) {
+            if (sid == id) return pos.data();
+          }
+          return seeds.points.data() + 3 * static_cast<int64_t>(id);
+        };
         for (const auto& [child, parent, t] : p.mirrors) {
-          seeder.mirror(seeds.points.data() + 3 * static_cast<int64_t>(parent), t,
-                        seeds.points.data() + 3 * static_cast<int64_t>(child));
-          moved.push_back(child);
+          std::array<double, 3> child_pos{};
+          seeder.mirror(staged_point(parent), t, child_pos.data());
+          staged.emplace_back(child, child_pos);
+        }
+        auto in_staged = [&](int32_t id) {
+          for (const auto& [sid, pos] : staged) {
+            if (sid == id) return true;
+          }
+          return false;
+        };
+        bool valid_move = true;
+        for (std::size_t idx = 0; idx < staged.size() && valid_move; ++idx) {
+          const auto& pos = staged[idx].second;
+          for (int a = 0; a < 3; ++a) {
+            if (!std::isfinite(pos[a]) || !coordinate_in_domain(pos[a])) {
+              valid_move = false;
+              break;
+            }
+          }
+          if (!valid_move) break;
+          for (std::size_t prev = 0; prev < idx; ++prev) {
+            if (staged[prev].second == pos) {
+              valid_move = false;
+              break;
+            }
+          }
+          if (!valid_move) break;
+          all_seeds_grid.visit(pos.data(), [&](int32_t other) {
+            if (!valid_move || in_staged(other)) return;
+            const double* op = seeds.points.data() + 3 * static_cast<int64_t>(other);
+            if (op[0] == pos[0] && op[1] == pos[1] && op[2] == pos[2]) valid_move = false;
+          });
+        }
+        if (!valid_move) continue;
+
+        round.push_back(key);
+        for (const auto& [sid, pos] : staged) {
+          double* dst = seeds.points.data() + 3 * static_cast<int64_t>(sid);
+          std::copy_n(pos.data(), 3, dst);
+          all_seeds_grid.add(dst, sid);
+          moved.push_back(sid);
         }
         // A seed moved alone is no mirror any more: later rigid moves must not
         // reflect it back onto the symmetry it was moved off.
@@ -1933,6 +2113,14 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
           std::erase_if(seeds.mirrors,
                         [&](const auto& e) { return e[0] == p.seed || e[1] == p.seed; });
         ++added;
+      }
+      if (!moved.empty()) {
+        // Refresh ghost_grid after seed/mirror coordinate updates so subsequent
+        // repairs do not miss or duplicate moved ghosts.
+        ghost_grid.clear();
+        for (int32_t id = seeds.interior; id < total_seeds; ++id) {
+          ghost_grid.add(seeds.points.data() + 3 * static_cast<int64_t>(id), id);
+        }
       }
     }
     if (added > 0) {
@@ -1943,13 +2131,13 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
     builder.publish(out);
     timings[2] += seconds_since(clock);
     clock = Clock::now();
-    if (in.prove) builder.certify(out);
+    if (local_in.prove) builder.certify(out);
     certification = seconds_since(clock);
     // Signed volume error against the regions of the input, and its bound:
     // the error of each rounded fan volume is far below 2^-40 of its magnitude.
-    std::vector<double> expected(surface.region_count, 0.0);
+    std::map<int32_t, double> expected;
     double magnitude = builder.volume_magnitude();
-    for (int64_t t = 0; t < in.triangle_count; ++t) {
+    for (int64_t t = 0; t < local_in.triangle_count; ++t) {
       double a[3], b[3], c[3], bc[3];
       geometry::difference(surface.corner(t, 0), surface.lower, a);
       geometry::difference(surface.corner(t, 1), surface.lower, b);
@@ -1961,8 +2149,52 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
       magnitude += std::fabs(volume);
     }
     double total = 0.0, achieved = 0.0;
-    for (const double v : expected) total += v;
+    for (const auto& [reg_id, v] : expected) total += v;
     for (const double v : out.cell_volumes) achieved += v;
+
+    // Map published vertices, exact rational expansions, centroids, and seeds
+    // back to the caller's world coordinate frame when localized.
+    if (shifted) {
+      const int64_t v_count = static_cast<int64_t>(out.vertices.size() / 3);
+      std::vector<int64_t> world_exact_offsets;
+      world_exact_offsets.reserve(out.exact_offsets.size());
+      world_exact_offsets.push_back(0);
+      std::vector<double> world_exact_values;
+      world_exact_values.reserve(out.exact_values.size());
+      for (int64_t v = 0; v < v_count; ++v) {
+        const int64_t d_begin = out.exact_offsets[4 * v + 3];
+        const int64_t d_end = out.exact_offsets[4 * v + 4];
+        const Expansion denom = Expansion::from_components(
+            out.exact_values.data() + d_begin, static_cast<int>(d_end - d_begin));
+        for (int k = 0; k < 3; ++k) {
+          const int64_t n_begin = out.exact_offsets[4 * v + k];
+          const int64_t n_end = out.exact_offsets[4 * v + k + 1];
+          Expansion num = Expansion::from_components(out.exact_values.data() + n_begin,
+                                                     static_cast<int>(n_end - n_begin));
+          if (origin[k] != 0.0) {
+            num = compressed(num + denom.scaled(origin[k]));
+            out.vertices[3 * static_cast<std::size_t>(v) + static_cast<std::size_t>(k)] =
+                rounded_quotient(num, denom);
+          }
+          const Expansion& cnum = num;
+          world_exact_values.insert(world_exact_values.end(), cnum.data(),
+                                    cnum.data() + cnum.size());
+          world_exact_offsets.push_back(static_cast<int64_t>(world_exact_values.size()));
+        }
+        world_exact_values.insert(world_exact_values.end(), denom.data(),
+                                  denom.data() + denom.size());
+        world_exact_offsets.push_back(static_cast<int64_t>(world_exact_values.size()));
+      }
+      out.exact_offsets = std::move(world_exact_offsets);
+      out.exact_values = std::move(world_exact_values);
+      for (std::size_t c = 0; c < out.cell_centroids.size(); c += 3) {
+        for (int k = 0; k < 3; ++k) out.cell_centroids[c + static_cast<std::size_t>(k)] += origin[k];
+      }
+      for (std::size_t i = 0; i < out.seeds.size(); i += 3) {
+        for (int k = 0; k < 3; ++k) out.seeds[i + static_cast<std::size_t>(k)] += origin[k];
+      }
+    }
+
     double* stats = out.stats.data();
     stats[0] = seeding;
     stats[1] = timings[0];
@@ -1979,12 +2211,12 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
     stats[12] = static_cast<double>(builder.boundary_faces());
     stats[13] = static_cast<double>(out.face_facets.size());
     stats[14] = static_cast<double>(repairs);
-    stats[15] = in.prove ? (builder.certified() ? 1.0 : 0.0) : -1.0;
-    stats[16] = in.prove ? static_cast<double>(builder.open_edges()) : -1.0;
-    stats[17] = in.prove ? static_cast<double>(builder.violations()) : -1.0;
+    stats[15] = local_in.prove ? (builder.certified() ? 1.0 : 0.0) : -1.0;
+    stats[16] = local_in.prove ? static_cast<double>(builder.open_edges()) : -1.0;
+    stats[17] = local_in.prove ? static_cast<double>(builder.violations()) : -1.0;
     stats[18] = total != 0.0 ? achieved / total - 1.0 : 0.0;
     stats[19] = builder.vertex_distance() / h;
-    stats[20] = in.prove ? builder.distance_bound() / h : -1.0;
+    stats[20] = local_in.prove ? builder.distance_bound() / h : -1.0;
     stats[21] = static_cast<double>(surface.feature_edges);
     stats[22] = h;
     stats[23] = seeder.spacing();
@@ -1992,7 +2224,7 @@ int32_t build(const Input& in, phx_mc_voronoi_cells& out) {
     stats[25] = total != 0.0 ? (std::fabs(achieved - total) + 0x1p-40 * magnitude) / std::fabs(total)
                              : HUGE_VAL;
     if (!builder.leaks().empty()) return PHX_MC_UNRESOLVED;
-    return !in.prove || builder.certified() ? PHX_MC_OK : PHX_MC_UNRESOLVED;
+    return !local_in.prove || builder.certified() ? PHX_MC_OK : PHX_MC_UNRESOLVED;
   }
 }
 

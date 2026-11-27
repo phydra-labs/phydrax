@@ -31,6 +31,7 @@ from ..._trainable import NonTrainableState
 from ...discretization import CellGeometrySpec, CellMesh
 from ...discretization._cell_geometry_validity import cell_geometry_id
 from ...geometry._compartments import CompartmentMeshingSource
+from ...geometry._mapped_reference_domain import MappedReferenceDomain
 from ...geometry._meshing_domain import MeshingDomain
 from ...geometry.brep._model import BRepModel
 from ...geometry.implicit._analytic_profile import AnalyticImplicitProfile
@@ -76,6 +77,7 @@ from ._native_sources import (
     NativeSweepSource,
 )
 from ._native_surface import _PreparedNativeSurface, NativeSurfaceRequest
+from ._native_voronoi import _DeferredVoronoiProof
 
 
 if TYPE_CHECKING:
@@ -246,6 +248,12 @@ def _source_coordinate_contract(
         return source.metadata.coordinate_contract
     if isinstance(source, SurfaceEnvelopeSource):
         return source.coordinate_contract
+    if isinstance(source, NativeSweepSource) and isinstance(
+        source.domain, MappedReferenceDomain
+    ):
+        return source.domain.coordinate_contract
+    if isinstance(source, NativeMappedHexSource):
+        return source.domain.coordinate_contract
     return None
 
 
@@ -485,8 +493,30 @@ def _options_for_route(
     *,
     force: bool = False,
 ) -> NativeMeshingOptions:
-    if not force and options.route == route:
-        return options
+    if not force:
+        if options.route == route:
+            return options
+        try:
+            return NativeMeshingOptions(
+                route,
+                implicit_policy=options.implicit_policy,
+                curve_schedule=options.curve_schedule,
+                surface_schedule=options.surface_schedule,
+                volume_schedule=options.volume_schedule,
+                polyhedral_schedule=options.polyhedral_schedule,
+                structured_schedule=options.structured_schedule,
+                hex_core_fraction=options.hex_core_fraction,
+                grid_schedule=options.grid_schedule,
+                sampled_minimum_scaled_jacobian=options.sampled_minimum_scaled_jacobian,
+                sampled_minimum_determinant_ratio=options.sampled_minimum_determinant_ratio,
+                cad_maximum_dihedral_degrees=options.cad_maximum_dihedral_degrees,
+            )
+        except (TypeError, ValueError) as error:
+            raise _failure(
+                MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+                f"The selected native route {route!r} cannot use the supplied numerical "
+                f"schedule: {error}",
+            ) from error
     implicit_routes = {
         "implicit_surface",
         "implicit_adaptive_tetrahedral",
@@ -819,8 +849,10 @@ class _PreparedDirectBRepCadVolume(StrictModule, NonTrainableState):
             }
         )
 
-    def execute(self, /) -> NativeMeshConstruction:
-        """The existing construction, for plans the native route does not take."""
+    def execute_for_acceptance(
+        self, /
+    ) -> tuple[NativeMeshConstruction, VolumeMeshingSpec]:
+        """Construct the volume and return the specification bound to its witnesses."""
         if self.specification.target.geometry_order != 1:
             raise _failure(
                 MeshingFailureCategory.UNSUPPORTED_COMBINATION,
@@ -841,7 +873,10 @@ class _PreparedDirectBRepCadVolume(StrictModule, NonTrainableState):
             else surface_proofs,
         )
         if self.specification.layer_controls:
-            from .._layer_core_brep import brep_layer_core_source
+            from .._layer_core_brep import (
+                brep_layer_core_source,
+                rebind_brep_layer_core_specification,
+            )
             from ._native_layer import prepare_native_layer
 
             try:
@@ -851,17 +886,21 @@ class _PreparedDirectBRepCadVolume(StrictModule, NonTrainableState):
                 layer_source = brep_layer_core_source(
                     self.domain, boundary_result, self.specification, surface_schedule
                 )
+                layer_specification = rebind_brep_layer_core_specification(
+                    self.domain, layer_source, self.specification
+                )
             except ValueError as error:
                 raise _failure(
                     MeshingFailureCategory.UNSUPPORTED_COMBINATION,
                     f"The source-face layer control has no native CAD realization: {error}",
                 ) from error
-            return prepare_native_layer(
+            construction = prepare_native_layer(
                 layer_source,
-                self.specification,
+                layer_specification,
                 _options_for_route(self.options, "layer_core", force=True),
                 self.coordinate_contract,
             ).execute()
+            return construction, layer_specification
         from ._native_cad_volume import NativeCadVolumeSource, prepare_native_cad_volume
 
         cad_source = NativeCadVolumeSource(
@@ -878,7 +917,11 @@ class _PreparedDirectBRepCadVolume(StrictModule, NonTrainableState):
             self.options,
             self.coordinate_contract,
         )
-        return prepared_volume.execute()
+        return prepared_volume.execute(), self.specification
+
+    def execute(self, /) -> NativeMeshConstruction:
+        """The existing construction, for plans the native route does not take."""
+        return self.execute_for_acceptance()[0]
 
 
 def _prepare_brep_volume(
@@ -1365,6 +1408,7 @@ class CellMeshingCandidate(StrictModule, NonTrainableState):
     plan_id: str = eqx.field(static=True)
     route: NativeMeshingRoute = eqx.field(static=True)
     candidate_id: str = eqx.field(static=True)
+    _voronoi_proof: _DeferredVoronoiProof | None = eqx.field(repr=False)
 
     @checked
     def __init__(
@@ -1376,6 +1420,8 @@ class CellMeshingCandidate(StrictModule, NonTrainableState):
         plan_id: str,
         route: NativeMeshingRoute,
         /,
+        *,
+        voronoi_proof: _DeferredVoronoiProof | None = None,
     ) -> None:
         route_ = parse(route, NativeMeshingRoute, "route")
         request = construction.certification
@@ -1386,6 +1432,7 @@ class CellMeshingCandidate(StrictModule, NonTrainableState):
         self._actual_version = actual_version
         self.plan_id = plan_id
         self.route = route_
+        self._voronoi_proof = voronoi_proof
         self.candidate_id = canonical_fingerprint(
             {
                 "kind": "cell-meshing-candidate",
@@ -1429,8 +1476,11 @@ class CellMeshingCandidate(StrictModule, NonTrainableState):
 
     def prove(self, /) -> CellMeshingResult:
         """Certify this mesh without reconstruction or repair."""
+        construction = self._construction
+        if self._voronoi_proof is not None:
+            construction = self._voronoi_proof.prepare(construction)
         return _accept_native_construction(
-            self._construction,
+            construction,
             self.specification,
             self.provider,
             self._actual_version,
@@ -1550,20 +1600,23 @@ class NativeMeshingPlan(StrictModule, NonTrainableState):
                 raise TypeError("An owner-local native route must return MeshAssembly.")
             return assembly
         construction: object
+        effective_specification: _Specification = self.specification
+        voronoi_proof: _DeferredVoronoiProof | None = None
         if isinstance(self.prepared, _PreparedDirectBRepCadVolume):
             # Admitted CAD sources use the same native candidate at both
             # proof levels. Regional admission needs exact planar material
             # boundaries; unsupported sources and controls keep their owner.
             from ._native_cad_mesh import cad_solid_support_issues, execute_cad_solid
 
-            construction = (
-                self.prepared.execute()
-                if cad_solid_support_issues(self.prepared)
-                else execute_cad_solid(self.prepared)
-            )
+            if cad_solid_support_issues(self.prepared):
+                construction, effective_specification = (
+                    self.prepared.execute_for_acceptance()
+                )
+            else:
+                construction = execute_cad_solid(self.prepared)
         elif isinstance(self.prepared, _PreparedNativeVoronoi):
-            # The native call certifies its cells only for a proved result.
-            construction = self.prepared.execute(prove=prove)
+            # The native call certifies its cells during eager or deferred proof.
+            construction, voronoi_proof = self.prepared.execute_with_proof(prove=prove)
         else:
             construction = self.prepared.execute()
         if not isinstance(construction, NativeMeshConstruction):
@@ -1571,15 +1624,16 @@ class NativeMeshingPlan(StrictModule, NonTrainableState):
         if not prove:
             return CellMeshingCandidate(
                 construction,
-                self.specification,
+                effective_specification,
                 _NATIVE_PROVIDER,
                 meshcore_identity(),
                 self.plan_id,
                 self.route,
+                voronoi_proof=voronoi_proof,
             )
         return _accept_native_construction(
             construction,
-            self.specification,
+            effective_specification,
             _NATIVE_PROVIDER,
             meshcore_identity(),
             self.plan_id,

@@ -887,10 +887,11 @@ bool positive_area_overlap_2d(const double* t0, const double* t1, const double* 
       } else if (det < -bound) {
         cross_source_edge[slot] = true;
       } else {
+        // Within the lifted rounding band of source edge `slot`: the exact lifted
+        // vertex may cross into the neighbor even if the rounded vertex lies inside.
         any_near = true;
-        const int s = orient2d(a, b, tp[i]);
-        if (s > 0) any_pos = true;
-        if (s <= 0) cross_source_edge[slot] = true;
+        cross_source_edge[slot] = true;
+        if (orient2d(a, b, tp[i]) > 0) any_pos = true;
       }
     }
     if (!any_pos) {

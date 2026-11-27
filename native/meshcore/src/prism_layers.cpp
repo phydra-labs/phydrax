@@ -78,7 +78,7 @@ inline Vec cross(const Vec& a, const Vec& b) {
 inline double norm(const Vec& a) { return std::sqrt(dot(a, a)); }
 inline Vec unit(const Vec& a) {
   const double l = norm(a);
-  return l > 0.0 ? mul(a, 1.0 / l) : Vec{0.0, 0.0, 0.0};
+  return l > 0.0 && std::isfinite(l) ? mul(a, 1.0 / l) : Vec{0.0, 0.0, 0.0};
 }
 inline Vec tangential(const Vec& a, const Vec& g) { return sub(a, mul(g, dot(a, g))); }
 inline double seconds(Clock::time_point from) {
@@ -92,18 +92,36 @@ struct Jet {
   double a = 0.0, b = 0.0, c = 0.0;
   double curvature(const Vec& s) const {
     const double x = dot(s, t1), y = dot(s, t2), r = x * x + y * y;
-    return r > 0.0 ? (a * x * x + 2.0 * b * x * y + c * y * y) / r : 0.0;
+    if (!(r > 0.0) || !std::isfinite(r)) return 0.0;
+    const double k = (a * x * x + 2.0 * b * x * y + c * y * y) / r;
+    return std::isfinite(k) ? k : 0.0;
   }
 };
 
 // Normal height a placing p + s + a g at distance D from a circle of
 // curvature kappa through p tangent to the wall (exact on a sphere or a
-// cylinder section); D itself where the radius is below D.
+// cylinder section); D itself where the radius is below D or non-finite.
 double corrected_height(double depth, double kappa, double offset) {
+  if (!std::isfinite(depth) || !std::isfinite(kappa) || !std::isfinite(offset)) return depth;
   const double reach = 1.0 - kappa * depth;
-  const double disc = reach * reach - kappa * kappa * offset * offset;
-  if (reach <= 0.0 || disc <= 0.0) return depth;
-  return (2.0 * depth - kappa * depth * depth + kappa * offset * offset) / (1.0 + std::sqrt(disc));
+  if (!(reach > 0.0) || !std::isfinite(reach)) return depth;
+  const double ko = kappa * offset;
+  if (!std::isfinite(ko)) return depth;
+  const double abs_ko = std::fabs(ko);
+  if (!(reach > abs_ko)) return depth;
+  // Factor reach^2 - ko^2 and scale for huge reach to avoid +inf - +inf = NaN.
+  double sqrt_disc = 0.0;
+  if (reach > 1.0e150) {
+    const double r = abs_ko / reach;
+    sqrt_disc = reach * std::sqrt(std::max(0.0, 1.0 - r * r));
+  } else {
+    sqrt_disc = std::sqrt((reach - abs_ko) * (reach + abs_ko));
+  }
+  const double num = 2.0 * depth - (kappa * depth) * depth + ko * offset;
+  const double denom = 1.0 + sqrt_disc;
+  if (!std::isfinite(num) || !std::isfinite(denom) || !(denom > 0.0)) return depth;
+  const double result = num / denom;
+  return std::isfinite(result) ? result : depth;
 }
 
 // Solves the symmetric positive definite k x k system in place (Cholesky);
@@ -396,7 +414,7 @@ bool medial(const std::vector<Jet>& jets, const std::vector<double>& heights, Ve
   if (!cholesky_solve(m, r, k)) return false;
   w = {0.0, 0.0, 0.0};
   for (int i = 0; i < k; ++i) w = add(w, mul(jets[i].g, r[static_cast<size_t>(i)]));
-  return true;
+  return std::isfinite(w[0]) && std::isfinite(w[1]) && std::isfinite(w[2]);
 }
 
 // The Jacobian of a linear prism (bottom q0 q1 q2, tops q3 q4 q5) is
@@ -449,12 +467,23 @@ int mixed_control_sign(const double* const q[6], int i) {
 }
 
 struct Grid {
+  static constexpr int64_t kMaxCoord = (int64_t{1} << 21) - 1;
   double lo[3] = {0, 0, 0};
   double cell = 1.0;
-  int64_t key(const double* x) const {
-    int64_t c[3];
-    for (int a = 0; a < 3; ++a) c[a] = static_cast<int64_t>(std::floor((x[a] - lo[a]) / cell));
-    return (c[0] << 42) | (c[1] << 21) | c[2];
+  int64_t coord(double x, int a) const {
+    if (!(cell > 0.0) || !std::isfinite(cell)) return 0;
+    const double q = std::floor((x - lo[a]) / cell);
+    if (!std::isfinite(q) || q <= 0.0) return 0;
+    if (q >= static_cast<double>(kMaxCoord)) return kMaxCoord;
+    return static_cast<int64_t>(q);
+  }
+  static uint64_t pack(int64_t i, int64_t j, int64_t k) {
+    return (static_cast<uint64_t>(i & kMaxCoord) << 42) |
+           (static_cast<uint64_t>(j & kMaxCoord) << 21) |
+           static_cast<uint64_t>(k & kMaxCoord);
+  }
+  uint64_t key(const double* x) const {
+    return pack(coord(x[0], 0), coord(x[1], 1), coord(x[2], 2));
   }
 };
 
@@ -517,29 +546,43 @@ int32_t grow(const Input& in, const Output& out) {
     // Curvature correction: a fixed point that contracts while the column
     // offset stays below the curvature radius; stop when it no longer moves.
     double previous = std::numeric_limits<double>::infinity();
-    while (true) {
+    constexpr int kMaxCurvatureIterations = 64;
+    for (int iter = 0; iter < kMaxCurvatureIterations; ++iter) {
       double change = 0.0;
+      bool finite_step = true;
       for (size_t i = 0; i < jets.size(); ++i) {
         const Vec s = tangential(wv, jets[i].g);
         const double a = corrected_height(depth, jets[i].curvature(s), norm(s));
-        change = std::max(change, std::fabs(a - heights[i]));
+        const double delta = std::fabs(a - heights[i]);
+        if (!std::isfinite(a) || !std::isfinite(delta)) {
+          finite_step = false;
+          break;
+        }
+        change = std::max(change, delta);
         heights[i] = a;
       }
+      if (!finite_step) break;
       Vec next{};
       if (!medial(jets, heights, next)) break;
       wv = next;
       if (!(change < previous) || change <= 1e-14 * depth) break;
       previous = change;
     }
+    if (!std::isfinite(wv[0]) || !std::isfinite(wv[1]) || !std::isfinite(wv[2])) {
+      wv = mul(unit(mean), depth);
+    }
     disp[static_cast<size_t>(v)] = wv;
-    for (const Jet& j : jets) largest_offset = std::max(largest_offset, norm(tangential(wv, j.g)));
+    for (const Jet& j : jets) {
+      const double off = norm(tangential(wv, j.g));
+      if (std::isfinite(off)) largest_offset = std::max(largest_offset, off);
+    }
     stats[kind[static_cast<size_t>(v)] == 1 ? 7 : 8] += 1.0;
   }
   stats[2] = seconds(stage);
 
   // Relaxation of the smooth columns' tangential offsets near features.
   stage = Clock::now();
-  if (largest_offset > 0.0) {
+  if (largest_offset > 0.0 && std::isfinite(largest_offset)) {
     const double decay = kDecayFactor * largest_offset;
     const double tolerance = kRelaxationTolerance * depth;
     std::vector<Vec> offset(static_cast<size_t>(n), Vec{0.0, 0.0, 0.0});
@@ -552,20 +595,24 @@ int32_t grow(const Input& in, const Output& out) {
       bool near = false;
       const int64_t b = w.ring_offsets[static_cast<size_t>(v)];
       const int64_t e = w.ring_offsets[static_cast<size_t>(v) + 1];
+      if (e <= b) continue;
       for (int64_t j = b; j < e; ++j) {
         const int32_t u = w.ring[static_cast<size_t>(j)];
         length += norm(sub(w.x + 3 * u, w.x + 3 * v));
         near = near || kind[static_cast<size_t>(u)] != 0;
       }
       length /= static_cast<double>(e - b);
-      screen[static_cast<size_t>(v)] = 1.0 + (length / decay) * (length / decay);
+      const double ratio = decay > 0.0 ? (length / decay) : std::numeric_limits<double>::infinity();
+      screen[static_cast<size_t>(v)] =
+          std::isfinite(ratio) ? (1.0 + ratio * ratio) : std::numeric_limits<double>::infinity();
       if (near) {
         work.push_back(v);
         queued[static_cast<size_t>(v)] = 1;
       }
     }
     int64_t updates = 0;
-    while (!work.empty()) {
+    const int64_t max_updates = std::max<int64_t>(1'000'000, 1024 * n);
+    while (!work.empty() && updates < max_updates) {
       const int64_t v = work.front();
       work.pop_front();
       queued[static_cast<size_t>(v)] = 0;
@@ -574,16 +621,19 @@ int32_t grow(const Input& in, const Output& out) {
       Vec sum{0.0, 0.0, 0.0};
       const int64_t b = w.ring_offsets[static_cast<size_t>(v)];
       const int64_t e = w.ring_offsets[static_cast<size_t>(v) + 1];
+      if (e <= b) continue;
+      const double denom = static_cast<double>(e - b) * screen[static_cast<size_t>(v)];
+      if (!(denom > 0.0) || !std::isfinite(denom)) continue;
       for (int64_t j = b; j < e; ++j) {
         const int32_t u = w.ring[static_cast<size_t>(j)];
         sum = add(sum, kind[static_cast<size_t>(u)] != 0 ? disp[static_cast<size_t>(u)]
                                                          : offset[static_cast<size_t>(u)]);
       }
-      const Vec next = mul(tangential(sum, g),
-                           1.0 / (static_cast<double>(e - b) * screen[static_cast<size_t>(v)]));
+      const Vec next = mul(tangential(sum, g), 1.0 / denom);
+      if (!std::isfinite(next[0]) || !std::isfinite(next[1]) || !std::isfinite(next[2])) continue;
       const double change = norm(sub(next, offset[static_cast<size_t>(v)]));
       offset[static_cast<size_t>(v)] = next;
-      if (change <= tolerance) continue;
+      if (!(change > tolerance)) continue;
       for (int64_t j = b; j < e; ++j) {
         const int32_t u = w.ring[static_cast<size_t>(j)];
         if (kind[static_cast<size_t>(u)] == 0 && !queued[static_cast<size_t>(u)]) {
@@ -744,24 +794,75 @@ int32_t grow(const Input& in, const Output& out) {
       }
       double extent = 0.0;
       for (int a = 0; a < 3; ++a) extent = std::max(extent, hi[a] - grid.lo[a]);
-      grid.cell = std::max(edge / static_cast<double>(m), extent / static_cast<double>(1 << 20));
-      std::vector<std::pair<int64_t, int64_t>> entries;
+      grid.cell = std::max(
+          {edge / static_cast<double>(m), extent / static_cast<double>(1 << 20), 1e-300});
+      const bool grid_usable = std::isfinite(grid.cell) && grid.cell > 0.0 && std::isfinite(extent);
+      std::vector<std::pair<uint64_t, int64_t>> entries;
       entries.reserve(static_cast<size_t>(16 * m));
+      std::vector<int64_t> large_tris;
+      std::vector<uint8_t> is_large(static_cast<size_t>(2 * m), 0);
+      constexpr uint64_t kMaxCellsPerTri = 512;
       for (int64_t tri = 0; tri < 2 * m; ++tri) {
+        if (!grid_usable) {
+          is_large[static_cast<size_t>(tri)] = 1;
+          large_tris.push_back(tri);
+          continue;
+        }
         const Box& bx = box[static_cast<size_t>(tri)];
         int64_t lo[3], up[3];
         for (int a = 0; a < 3; ++a) {
-          lo[a] = static_cast<int64_t>(std::floor((bx.lo[a] - grid.lo[a]) / grid.cell));
-          up[a] = static_cast<int64_t>(std::floor((bx.hi[a] - grid.lo[a]) / grid.cell));
+          lo[a] = grid.coord(bx.lo[a], a);
+          up[a] = grid.coord(bx.hi[a], a);
+        }
+        const uint64_t sx = static_cast<uint64_t>(up[0] - lo[0]) + 1ULL;
+        const uint64_t sy = static_cast<uint64_t>(up[1] - lo[1]) + 1ULL;
+        const uint64_t sz = static_cast<uint64_t>(up[2] - lo[2]) + 1ULL;
+        if (!(sx <= kMaxCellsPerTri && sy <= kMaxCellsPerTri / sx &&
+              sz <= kMaxCellsPerTri / (sx * sy))) {
+          is_large[static_cast<size_t>(tri)] = 1;
+          large_tris.push_back(tri);
+          continue;
         }
         for (int64_t i = lo[0]; i <= up[0]; ++i) {
           for (int64_t j = lo[1]; j <= up[1]; ++j) {
             for (int64_t k = lo[2]; k <= up[2]; ++k) {
-              entries.emplace_back((i << 42) | (j << 21) | k, tri);
+              entries.emplace_back(Grid::pack(i, j, k), tri);
             }
           }
         }
       }
+      auto test_pair = [&](int64_t ta, int64_t tb, bool check_key, uint64_t cell_key) {
+        if (ta >= m && tb >= m) return;  // wall pairs are the input
+        const Box& ba = box[static_cast<size_t>(ta)];
+        const Box& bb = box[static_cast<size_t>(tb)];
+        double corner[3];
+        bool overlap = true;
+        for (int a = 0; a < 3; ++a) {
+          overlap = overlap && ba.lo[a] <= bb.hi[a] && bb.lo[a] <= ba.hi[a];
+          corner[a] = std::max(ba.lo[a], bb.lo[a]);
+        }
+        if (!overlap) return;
+        if (check_key && grid.key(corner) != cell_key) return;
+        const double* first[3] = {vertex(ta, 0), vertex(ta, 1), vertex(ta, 2)};
+        const double* second[3] = {vertex(tb, 0), vertex(tb, 1), vertex(tb, 2)};
+        int64_t ida[3], idb[3];
+        for (int c = 0; c < 3; ++c) {
+          ida[c] = w.f[3 * (ta % m) + c] + (ta < m ? top : 0);
+          idb[c] = w.f[3 * (tb % m) + c] + (tb < m ? top : 0);
+        }
+        Contact contact;
+        const int32_t result = intersect_triangles(first, second, ida, idb, contact);
+        if (result == PHX_MC_OK &&
+            (contact.kind == PHX_MC_DISJOINT || contact.kind == PHX_MC_SHARED_VERTEX ||
+             contact.kind == PHX_MC_SHARED_EDGE)) {
+          return;
+        }
+        ++crossings;
+        for (const int64_t tri : {ta, tb}) {
+          if (tri >= m) continue;
+          for (int c = 0; c < 3; ++c) marked[static_cast<size_t>(w.f[3 * tri + c])] = 1;
+        }
+      };
       std::sort(entries.begin(), entries.end());
       for (size_t s = 0; s < entries.size();) {
         size_t e = s;
@@ -769,39 +870,19 @@ int32_t grow(const Input& in, const Output& out) {
         for (size_t i = s; i < e; ++i) {
           const int64_t ta = entries[i].second;
           for (size_t j = i + 1; j < e; ++j) {
-            const int64_t tb = entries[j].second;
-            if (ta >= m && tb >= m) continue;  // wall pairs are the input
-            const Box& ba = box[static_cast<size_t>(ta)];
-            const Box& bb = box[static_cast<size_t>(tb)];
-            double corner[3];
-            bool overlap = true;
-            for (int a = 0; a < 3; ++a) {
-              overlap = overlap && ba.lo[a] <= bb.hi[a] && bb.lo[a] <= ba.hi[a];
-              corner[a] = std::max(ba.lo[a], bb.lo[a]);
-            }
-            if (!overlap || grid.key(corner) != entries[s].first) continue;
-            const double* first[3] = {vertex(ta, 0), vertex(ta, 1), vertex(ta, 2)};
-            const double* second[3] = {vertex(tb, 0), vertex(tb, 1), vertex(tb, 2)};
-            int64_t ida[3], idb[3];
-            for (int c = 0; c < 3; ++c) {
-              ida[c] = w.f[3 * (ta % m) + c] + (ta < m ? top : 0);
-              idb[c] = w.f[3 * (tb % m) + c] + (tb < m ? top : 0);
-            }
-            Contact contact;
-            const int32_t result = intersect_triangles(first, second, ida, idb, contact);
-            if (result == PHX_MC_OK &&
-                (contact.kind == PHX_MC_DISJOINT || contact.kind == PHX_MC_SHARED_VERTEX ||
-                 contact.kind == PHX_MC_SHARED_EDGE)) {
-              continue;
-            }
-            ++crossings;
-            for (const int64_t tri : {ta, tb}) {
-              if (tri >= m) continue;
-              for (int c = 0; c < 3; ++c) marked[static_cast<size_t>(w.f[3 * tri + c])] = 1;
-            }
+            test_pair(ta, entries[j].second, true, entries[s].first);
           }
         }
         s = e;
+      }
+      for (size_t idx_a = 0; idx_a < large_tris.size(); ++idx_a) {
+        const int64_t ta = large_tris[idx_a];
+        for (int64_t tb = 0; tb < 2 * m; ++tb) {
+          if (!is_large[static_cast<size_t>(tb)]) test_pair(ta, tb, false, 0);
+        }
+        for (size_t idx_b = idx_a + 1; idx_b < large_tris.size(); ++idx_b) {
+          test_pair(ta, large_tris[idx_b], false, 0);
+        }
       }
       detected += invalid + crossings;
       if ((invalid == 0 && crossings == 0) || !thin()) break;

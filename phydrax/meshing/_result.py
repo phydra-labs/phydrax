@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, TYPE_CHECKING
 
 import equinox as eqx
@@ -11,7 +12,11 @@ import equinox as eqx
 from .._fingerprint import canonical_fingerprint
 from .._identity import SemanticProvenance
 from .._physical import SpatialCoordinateContract
-from .._strict import StrictModule
+from .._strict import (
+    reconstruct_strict,
+    register_strict_reconstruction,
+    StrictModule,
+)
 from .._trainable import NonTrainableState
 from ..discretization import CellGeometrySpec, CellMesh
 from ..discretization._cell_geometry_validity import cell_geometry_id
@@ -57,6 +62,7 @@ from ._trace import MeshingTrace
 if TYPE_CHECKING:
     from ..geometry._global_embedding import GlobalEmbeddingCertificate
     from ..geometry._nested_restriction_embedding import NestedRestrictionPremise
+    from ..geometry.multiregion_surface._topology import MultiRegionSurfaceTopology
     from ._canonical import _CellMeshAcceptance
     from .providers._native_sources import NativeLayerCoreSource
 
@@ -495,8 +501,6 @@ def _with_stored_quality_evidence(
     recomputed structure (block layout, cell IDs, array shapes and dtypes), and
     every stored copy of it must be the same evidence.
     """
-    from copy import copy
-
     import jax
     import numpy as np
 
@@ -539,13 +543,115 @@ def _with_stored_quality_evidence(
             stored_array, recomputed_array
         ):
             raise ValueError("Stored quality evaluation names other cells.")
-    audit = copy(result.audit)
-    object.__setattr__(audit, "quality", stored_quality)
+    audit = dataclasses.replace(result.audit, quality=stored_quality)
     certification = result.certification
     if certification is not None:
-        certification = copy(certification)
-        object.__setattr__(certification, "audit", audit)
+        register_strict_reconstruction(MeshCertificationReport)
+        certification = reconstruct_strict(
+            MeshCertificationReport,
+            {
+                **{
+                    field.name: getattr(certification, field.name)
+                    for field in dataclasses.fields(MeshCertificationReport)
+                },
+                "audit": audit,
+            },
+        )
     return audit, certification
+
+
+def _restore_multiregion_surface(
+    stored: MultiRegionSurfaceTopology, /
+) -> MultiRegionSurfaceTopology:
+    import numpy as np
+
+    from ..geometry.multiregion_surface._contracts import (
+        MultiRegionSurfaceCapacityPlan,
+    )
+    from ..geometry.multiregion_surface._topology import MultiRegionSurfaceTopology
+
+    if type(stored) is not MultiRegionSurfaceTopology:
+        raise TypeError("Stored multiregion surface must be MultiRegionSurfaceTopology.")
+    stored_plan = stored.plan
+    if type(stored_plan) is not MultiRegionSurfaceCapacityPlan:
+        raise TypeError(
+            "Stored multiregion surface plan must be MultiRegionSurfaceCapacityPlan."
+        )
+    plan = MultiRegionSurfaceCapacityPlan(
+        vertex_capacity=stored_plan.vertex_capacity,
+        edge_capacity=stored_plan.edge_capacity,
+        face_capacity=stored_plan.face_capacity,
+        region_capacity=stored_plan.region_capacity,
+        region_pair_capacity=stored_plan.region_pair_capacity,
+        maximum_edge_valence=stored_plan.maximum_edge_valence,
+        maximum_vertex_region_pairs=stored_plan.maximum_vertex_region_pairs,
+        resource_id=stored_plan.resource_id,
+        coordinate_dtype=stored_plan.coordinate_dtype,
+        index_dtype=stored_plan.index_dtype,
+    )
+    if not _same_tree_content(plan, stored_plan):
+        raise ValueError("Stored multiregion surface capacity plan changed.")
+    faces = np.asarray(stored.faces[: stored.face_count], dtype=np.int64)
+    labels = np.asarray(stored.face_labels[: stored.face_count], dtype=np.int64)
+    vertex_ids = np.asarray(
+        stored.vertex_global_ids[: stored.vertex_count], dtype=np.int64
+    )
+    face_ids = np.asarray(stored.face_global_ids[: stored.face_count], dtype=np.int64)
+    rebuilt = MultiRegionSurfaceTopology(
+        plan,
+        faces,
+        labels,
+        stored.region_ids,
+        stored.region_kinds,
+        vertex_count=stored.vertex_count,
+        vertex_global_ids=vertex_ids,
+        face_global_ids=face_ids,
+        epoch=stored.epoch,
+        domain=stored.domain,
+    )
+    if not _same_tree_content(rebuilt, stored):
+        raise ValueError(
+            "Stored multiregion surface topology differs from its canonical fields."
+        )
+    return rebuilt
+
+
+def _restore_mesh_and_geometry(
+    stored_mesh: CellMesh,
+    stored_geometry: CellGeometrySpec,
+    /,
+    *,
+    multiregion_surface: MultiRegionSurfaceTopology | None = None,
+) -> tuple[CellMesh, CellGeometrySpec]:
+    from ..discretization._periodic_topology import PeriodicMeshTopology
+    from ..geometry._surface_source_archive import _geometry
+    from ._model_codec import _same_model_content
+
+    if type(stored_mesh) is not CellMesh:
+        raise TypeError("Stored mesh must be CellMesh.")
+    if type(stored_geometry) is not CellGeometrySpec:
+        raise TypeError("Stored geometry must be CellGeometrySpec.")
+    periodic = stored_mesh.periodic_topology
+    if periodic is None:
+        mesh = CellMesh.from_stored_fields(
+            stored_mesh, multiregion_surface=multiregion_surface
+        )
+        return mesh, _geometry(stored_geometry, mesh)
+    if multiregion_surface is not None:
+        raise ValueError(
+            "Periodic mesh restoration cannot bind a multiregion surface premise."
+        )
+    if type(periodic) is not PeriodicMeshTopology:
+        raise TypeError("CellMesh periodic topology has an unexpected type.")
+    if periodic._actual_geometry is None:
+        mesh = CellMesh.from_stored_fields(stored_mesh)
+        return mesh, _geometry(stored_geometry, mesh)
+    candidate_geometry = _geometry(stored_geometry, stored_mesh)
+    mesh = CellMesh.from_stored_fields(stored_mesh, actual_geometry=candidate_geometry)
+    geometry = _geometry(stored_geometry, mesh)
+    if not _same_model_content(geometry, candidate_geometry):
+        raise ValueError("Periodic endpoint geometry changed across mesh restoration.")
+    return mesh, geometry
 
 
 class CellMeshingResult(StrictModule, NonTrainableState):
@@ -864,8 +970,6 @@ class CellMeshingResult(StrictModule, NonTrainableState):
         without certification inputs) is re-audited under the audit policy its
         stored audit report retains.
         """
-        from copy import copy
-
         from .._model._structure import (
             AdaptiveImplicitBoundarySourceArchiveRecipe,
             LayerCoreFidelitySourceReferenceArchiveRecipe,
@@ -876,10 +980,7 @@ class CellMeshingResult(StrictModule, NonTrainableState):
             NativeImplicitBoundaryQueryArchiveRecipe,
         )
         from ..discretization._cell_geometry_validity import CellValidityPolicy
-        from ..geometry._surface_source_archive import (
-            _geometry,
-            restore_surface_source_charts,
-        )
+        from ..geometry._surface_source_archive import restore_surface_source_charts
         from ..interchange._cad_archive import _reconstruct_brep_graph
         from ._association import GeometryAssociationArchiveRecipe
         from ._audit import CellMeshManifoldScope
@@ -940,8 +1041,15 @@ class CellMeshingResult(StrictModule, NonTrainableState):
                     f"Stored {name} evidence requires independent lifecycle replay."
                 )
 
-        mesh = CellMesh.from_stored_fields(value.mesh)
-        geometry = _geometry(value.geometry, mesh)
+        multiregion_surface = (
+            None
+            if value.certification is None
+            or value.certification.multiregion_surface is None
+            else _restore_multiregion_surface(value.certification.multiregion_surface)
+        )
+        mesh, geometry = _restore_mesh_and_geometry(
+            value.mesh, value.geometry, multiregion_surface=multiregion_surface
+        )
         if computed_root is not None:
             root = layer_core_root_geometry
             if (
@@ -1188,8 +1296,9 @@ class CellMeshingResult(StrictModule, NonTrainableState):
             )
         report = value.certification
         original = report.inputs
-        input_mesh = CellMesh.from_stored_fields(original.mesh)
-        input_geometry = _geometry(original.geometry, input_mesh)
+        input_mesh, input_geometry = _restore_mesh_and_geometry(
+            original.mesh, original.geometry, multiregion_surface=multiregion_surface
+        )
         if input_mesh.mesh_id != mesh.mesh_id or not _same_model_content(
             input_geometry, geometry
         ):
@@ -1467,15 +1576,38 @@ class CellMeshingResult(StrictModule, NonTrainableState):
             associations=associations,
             surface_source=surface_source,
             region_boundary_evidence=region_boundaries,
+            multiregion_surface=multiregion_surface,
         )
         stored_report = report
         if report.coverage is not None:
-            stored_report = copy(report)
-            coverage = copy(report.coverage)
-            object.__setattr__(
-                coverage, "source", restore_model_archive_value(coverage.source)
+            from ..geometry._domain_certification import DomainCoverageCertificate
+
+            if type(report.coverage) is not DomainCoverageCertificate:
+                raise TypeError(
+                    "Stored domain coverage must be DomainCoverageCertificate."
+                )
+            register_strict_reconstruction(DomainCoverageCertificate)
+            register_strict_reconstruction(MeshCertificationReport)
+            coverage = reconstruct_strict(
+                DomainCoverageCertificate,
+                {
+                    **{
+                        field.name: getattr(report.coverage, field.name)
+                        for field in dataclasses.fields(DomainCoverageCertificate)
+                    },
+                    "source": restore_model_archive_value(report.coverage.source),
+                },
             )
-            object.__setattr__(stored_report, "coverage", coverage)
+            stored_report = reconstruct_strict(
+                MeshCertificationReport,
+                {
+                    **{
+                        field.name: getattr(report, field.name)
+                        for field in dataclasses.fields(MeshCertificationReport)
+                    },
+                    "coverage": coverage,
+                },
+            )
         stored_report.require_premises(
             inputs, audit_policy=policy, organization=organization
         )
@@ -1515,40 +1647,95 @@ class CellMeshingResult(StrictModule, NonTrainableState):
                     computed_validity.certificate,
                     validated_validity=computed_validity,
                 )
-        result = _certify_cell_mesh_acceptance(
-            mesh,
-            contract,
-            geometry=geometry,
-            audit_policy=policy,
-            boundary=boundary,
-            certification_inputs=inputs,
-            patches=patches,
-            zones=zones,
-            labels=labels,
-            attributes=attributes,
-            associations=associations,
-            surface_source=surface_source,
-            region_boundary_evidence=region_boundaries,
-            planar_embedding=embedding,
-            layer_curving_evidence=layer_curving_evidence,
-            layer_core_carrier_witness=layer_core_carrier_witness,
-            layer_core_overlap_stencils=layer_core_overlap_stencils,
-            layer_core_column_certification=layer_core_column_certification,
-            layer_core_root_geometry=layer_core_root_geometry,
-            computed_root=computed_root,
-            _validated_embedding=computed_embedding,
-            _validated_chart_parent_embedding=_validated_chart_parent_embedding,
-            embedding_premise=embedding_premise,
-            validated_witnesses=validated,
-            # Certified fidelity bounds are stored evidence: each recomputed
-            # certificate must reproduce the stored one, which is then kept.
-            stored_fidelity=(report.fidelity, report.scoped_fidelity),
-        )
+        if multiregion_surface is None:
+            result = _certify_cell_mesh_acceptance(
+                mesh,
+                contract,
+                geometry=geometry,
+                audit_policy=policy,
+                boundary=boundary,
+                certification_inputs=inputs,
+                patches=patches,
+                zones=zones,
+                labels=labels,
+                attributes=attributes,
+                associations=associations,
+                surface_source=surface_source,
+                region_boundary_evidence=region_boundaries,
+                planar_embedding=embedding,
+                layer_curving_evidence=layer_curving_evidence,
+                layer_core_carrier_witness=layer_core_carrier_witness,
+                layer_core_overlap_stencils=layer_core_overlap_stencils,
+                layer_core_column_certification=layer_core_column_certification,
+                layer_core_root_geometry=layer_core_root_geometry,
+                computed_root=computed_root,
+                _validated_embedding=computed_embedding,
+                _validated_chart_parent_embedding=_validated_chart_parent_embedding,
+                embedding_premise=embedding_premise,
+                validated_witnesses=validated,
+                # Certified fidelity bounds are stored evidence: each recomputed
+                # certificate must reproduce the stored one, which is then kept.
+                stored_fidelity=(report.fidelity, report.scoped_fidelity),
+            )
+        else:
+            from ._canonical import _CellMeshAcceptance, canonicalize_cell_mesh
+
+            canonical = canonicalize_cell_mesh(mesh)
+            if canonical is not mesh:
+                raise ValueError(
+                    "Canonicalization would reorder supplied geometry DOF rows; canonicalize "
+                    "the mesh before constructing CellGeometrySpec."
+                )
+            validated_current = inputs.require_current(
+                canonical,
+                geometry,
+                domain=inputs.domain,
+                source=inputs.source,
+                validated=validated,
+            )
+            reproved_certification = MeshCertificationReport(
+                inputs,
+                audit_policy=policy,
+                organization=organization,
+                embedding_premise=embedding_premise,
+                validated=validated_current,
+                computed_root=computed_root,
+                validated_embedding=computed_embedding,
+                _validated_chart_parent_embedding=_validated_chart_parent_embedding,
+                stored_fidelity=(report.fidelity, report.scoped_fidelity),
+            )
+            reproved_certification.require_passed()
+            reproved_certification.audit.require_passed()
+            result = _CellMeshAcceptance(
+                canonical,
+                geometry,
+                contract,
+                reproved_certification.audit,
+                reproved_certification,
+                boundary,
+                patches,
+                zones,
+                labels,
+                attributes,
+                associations,
+                surface_source,
+                region_boundaries,
+                embedding,
+                layer_curving_evidence,
+                layer_core_carrier_witness,
+                layer_core_overlap_stencils,
+                layer_core_column_certification,
+                layer_core_root_geometry,
+                validated_current,
+            )
         rebuilt = cls._complete_reproved_acceptance(
             value, result, stored_quality, computed_root=computed_root
         )
         if computed_embedding is not None:
-            assert _computed_embedding_out is not None
+            if _computed_embedding_out is None:
+                raise RuntimeError(
+                    "Computed embedding requires its operation-local output container."
+                )
             _computed_embedding_out.append(computed_embedding)
         return rebuilt
 

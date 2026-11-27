@@ -539,21 +539,39 @@ def simplex_blossom_extremes(
     count = len(nets)
     if len(corners) != count or len(degrees) != count:
         raise ValueError("every net needs its corners and degree.")
+    if isinstance(parts, bool) or not isinstance(parts, int) or parts < 1:
+        raise ValueError("parts must be a positive integer.")
+    results: list[tuple[int, int] | None] = [None] * count
     starts: list[int | None] = []
-    for net, corner_rows, degree in zip(nets, corners, degrees, strict=True):
-        if len(net) != comb(int(degree) + parts - 1, parts - 1):
+    for item_index, (net, corner_rows, degree) in enumerate(
+        zip(nets, corners, degrees, strict=True)
+    ):
+        deg = int(degree)
+        if deg < 0:
+            raise ValueError("simplex degree must be non-negative.")
+        if len(net) != comb(deg + parts - 1, parts - 1):
             raise ValueError("a simplex net must hold every control of its degree.")
         if len(corner_rows) != parts or any(len(row) != parts for row in corner_rows):
             raise ValueError("corners must be (parts, parts) integer weights.")
+        if deg == 0:
+            for row in corner_rows:
+                for weight in row:
+                    if isinstance(weight, bool) or not isinstance(weight, int):
+                        raise TypeError("corners must contain integer weights.")
+            constant = net[0]
+            if isinstance(constant, bool) or not isinstance(constant, int):
+                raise TypeError("a simplex net must contain integer controls.")
+            results[item_index] = (constant, constant)
+            starts.append(None)
+            continue
         net_bits = max((value.bit_length() for value in net), default=0)
         corner_bits = max(
             (value.bit_length() for row in corner_rows for value in row), default=0
         )
-        starts.append(
-            _limbs_for(net_bits + int(degree) * (corner_bits + parts.bit_length()) + 2)
-        )
-    results: list[tuple[int, int] | None] = [None] * count
+        starts.append(_limbs_for(net_bits + deg * (corner_bits + parts.bit_length()) + 2))
     pending = [item for item in range(count) if starts[item] is not None]
+    if not pending:
+        return results
     workers = _workers(parallelism)
     for limbs in _WORD_LIMBS:
         batch = [item for item in pending if cast(int, starts[item]) <= limbs]

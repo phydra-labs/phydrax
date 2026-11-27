@@ -3450,7 +3450,64 @@ def _periodic_geometry_after_reorder(
     if geometry is None:
         return None
 
-    elements, routes, coordinates = geometry.resolve(source)
+    resolve_mesh = source
+    if geometry.source_mesh_id is not None and (
+        source.mesh_id != geometry.source_mesh_id
+        or source.topology_id != geometry.source_topology_id
+    ):
+        if geometry.source_topology_id == source.lifted_topology_id:
+            lifted_entity_ids = {
+                degree: np.asarray(source.entity_set(degree).entity_ids, dtype=np.int64)
+                for degree in range(1, source.topological_dimension)
+            }
+            unbound = CellMesh(
+                source.coordinates,
+                source.blocks,
+                vertex_global_ids=source.vertex_global_ids,
+                entity_global_ids=lifted_entity_ids,
+                numeric_version=source.numeric_version,
+            )
+            if unbound.mesh_id == geometry.source_mesh_id:
+                resolve_mesh = unbound
+    if (
+        resolve_mesh is source
+        and geometry.source_mesh_id is not None
+        and (
+            source.mesh_id != geometry.source_mesh_id
+            or source.topology_id != geometry.source_topology_id
+        )
+        and geometry.source_topology_id == source.lifted_topology_id
+        and geometry.source_map is not None
+        and geometry.restriction_source is None
+        and np.array_equal(
+            np.asarray(geometry.coordinates), np.asarray(source.coordinates)
+        )
+    ):
+        element_by_name = dict(zip(geometry.block_names, geometry.elements, strict=True))
+        route_by_name = dict(
+            zip(geometry.block_names, geometry.geometry_dofs, strict=True)
+        )
+        if set(element_by_name) != {block.name for block in source.blocks}:
+            raise ValueError("Coordinate element assignments must match mesh blocks.")
+        elements = tuple(element_by_name[block.name] for block in source.blocks)
+        routes = tuple(route_by_name[block.name] for block in source.blocks)
+        for block, element, route in zip(source.blocks, elements, routes, strict=True):
+            if block.cell_kind != element.cell_kind:
+                raise ValueError("Coordinate element cell kind does not match its block.")
+            if not np.array_equal(np.asarray(route), np.asarray(block.vertices)):
+                raise ValueError(
+                    "Periodic geometry must resolve to the lifted vertex-indexed carrier."
+                )
+            if isinstance(element, PerCellRestrictedCellGeometryElement) and (
+                tuple(np.asarray(block.global_ids, dtype=np.int64).tolist())
+                != element.target_cell_ids
+            ):
+                raise ValueError(
+                    "Per-cell charts must align with target cell global-ID order."
+                )
+        coordinates = geometry.coordinates
+    else:
+        elements, routes, coordinates = geometry.resolve(resolve_mesh)
     source_vertex_ids = np.asarray(source.vertex_global_ids, dtype=np.int64)
     target_vertex_ids = np.asarray(target.vertex_global_ids, dtype=np.int64)
     source_vertex_rows = {

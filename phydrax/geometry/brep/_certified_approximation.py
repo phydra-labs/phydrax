@@ -13,13 +13,21 @@ import equinox as eqx
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ..._validation import positive_finite_float
 from ...typing import parse
 
 
 CertifiedApproximationMode: TypeAlias = Literal["exact_only", "certified_bounded"]
 CertifiedApproximationContinuity: TypeAlias = Literal["G0", "G1", "G2"]
 CertifiedApproximationStatus: TypeAlias = Literal["certified", "refused", "unresolved"]
+
+
+def _positive_finite_float(value: float, name: str, /) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a real number.")
+    scalar = float(value)
+    if not math.isfinite(scalar) or scalar <= 0.0:
+        raise ValueError(f"{name} must be finite and positive; got {value!r}.")
+    return scalar
 
 
 def _nonnegative_finite_float(value: float, name: str, /) -> float:
@@ -49,6 +57,7 @@ class CertifiedApproximationPolicy(StrictModule, NonTrainableState):
     max_degree: int = eqx.field(static=True)
     max_spans: int = eqx.field(static=True)
     require_regularity_proof: bool = eqx.field(static=True)
+    require_non_self_intersection_proof: bool = eqx.field(static=True)
     policy_id: str = eqx.field(static=True)
 
     def __init__(
@@ -62,6 +71,7 @@ class CertifiedApproximationPolicy(StrictModule, NonTrainableState):
         max_degree: int = 5,
         max_spans: int = 64,
         require_regularity_proof: bool = True,
+        require_non_self_intersection_proof: bool = False,
     ) -> None:
         parsed_mode = parse(mode, CertifiedApproximationMode, "approximation.mode")
         parsed_continuity = parse(
@@ -69,16 +79,20 @@ class CertifiedApproximationPolicy(StrictModule, NonTrainableState):
             CertifiedApproximationContinuity,
             "approximation.required_continuity",
         )
-        pos_tol = positive_finite_float(
+        pos_tol = _positive_finite_float(
             position_tolerance, "approximation.position_tolerance"
         )
-        ang_tol = positive_finite_float(
+        ang_tol = _positive_finite_float(
             angular_tolerance, "approximation.angular_tolerance"
         )
+        if ang_tol >= math.pi:
+            raise ValueError(
+                f"approximation.angular_tolerance must be less than pi; got {angular_tolerance!r}."
+            )
         curv_tol = (
             None
             if curvature_tolerance is None
-            else positive_finite_float(
+            else _positive_finite_float(
                 curvature_tolerance, "approximation.curvature_tolerance"
             )
         )
@@ -96,6 +110,10 @@ class CertifiedApproximationPolicy(StrictModule, NonTrainableState):
             )
         if not isinstance(require_regularity_proof, bool):
             raise TypeError("approximation.require_regularity_proof must be a boolean.")
+        if not isinstance(require_non_self_intersection_proof, bool):
+            raise TypeError(
+                "approximation.require_non_self_intersection_proof must be a boolean."
+            )
         self.mode = parsed_mode
         self.position_tolerance = pos_tol
         self.angular_tolerance = ang_tol
@@ -104,6 +122,7 @@ class CertifiedApproximationPolicy(StrictModule, NonTrainableState):
         self.max_degree = max_degree
         self.max_spans = max_spans
         self.require_regularity_proof = require_regularity_proof
+        self.require_non_self_intersection_proof = require_non_self_intersection_proof
         self.policy_id = canonical_fingerprint(
             {
                 "kind": "certified-approximation-policy",
@@ -115,6 +134,7 @@ class CertifiedApproximationPolicy(StrictModule, NonTrainableState):
                 "max_degree": max_degree,
                 "max_spans": max_spans,
                 "require_regularity_proof": require_regularity_proof,
+                "require_non_self_intersection_proof": require_non_self_intersection_proof,
             }
         )
 
@@ -236,18 +256,39 @@ class CertifiedApproximationEvidence(StrictModule, NonTrainableState):
         """Return whether certified bounds satisfy every requirement of policy."""
         if self.status != "certified":
             return False
+        if policy.mode == "exact_only" and (
+            self.position_bound > 0.0
+            or self.angular_bound > 0.0
+            or (self.curvature_bound is not None and self.curvature_bound > 0.0)
+        ):
+            return False
         if self.position_bound > policy.position_tolerance:
             return False
         if policy.required_continuity in ("G1", "G2") and (
             self.angular_bound > policy.angular_tolerance
         ):
             return False
-        if policy.required_continuity == "G2" and policy.curvature_tolerance is not None:
+        if policy.required_continuity == "G2":
+            if self.curvature_bound is None:
+                return False
+            if (
+                policy.curvature_tolerance is not None
+                and self.curvature_bound > policy.curvature_tolerance
+            ):
+                return False
+        elif policy.curvature_tolerance is not None:
             if (
                 self.curvature_bound is None
                 or self.curvature_bound > policy.curvature_tolerance
             ):
                 return False
-        if policy.require_regularity_proof and not self.regularity_certified:
+        if policy.require_regularity_proof and (
+            not self.regularity_certified or not (self.minimum_jacobian_lower_bound > 0.0)
+        ):
+            return False
+        if (
+            policy.require_non_self_intersection_proof
+            and not self.non_self_intersection_certified
+        ):
             return False
         return True

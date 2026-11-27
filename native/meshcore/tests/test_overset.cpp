@@ -465,6 +465,69 @@ void test_invalid_arguments() {
   PHX_CHECK(phx_mc_overset_assemble(nullptr, nullptr) == PHX_MC_INVALID_ARGUMENT);
 }
 
+void test_bystander_outside_cell_does_not_poison_closed_star() {
+  // Part 0: receptor hex whose receptor face contains a vertex at (0, 0.5, 0.5).
+  // Part 1: two hexes sharing the slightly warped bilinear face around x = 0 so
+  // the receptor lies on their shared face (closed star {C1, C2}).
+  // Part 2: a bystander hex just outside (0, 0.5, 0.5) at x in [1e-11, 1] whose
+  // Krawczyk enclosure straddles its exterior face x = 1e-11 (outside, straddled != 0).
+  auto make_hex_part = [](const std::vector<double>& pts, const std::vector<int32_t>& cells,
+                          const std::vector<int32_t>& faces = {},
+                          const std::vector<uint8_t>& roles = {}) {
+    Part p;
+    p.x = pts;
+    p.c = cells;
+    p.f = faces;
+    p.role = roles;
+    return p;
+  };
+  // Part 0: single hex on [0, 0.5] x [0.25, 0.75] x [0.25, 0.75] with a receptor
+  // boundary face on x = 0 containing vertex 0 = (0.0, 0.5, 0.5).
+  const Part receptor_part = make_hex_part(
+      {
+          0.0, 0.5, 0.5,    0.5, 0.5, 0.5,    0.5, 0.75, 0.5,   0.0, 0.75, 0.5,
+          0.0, 0.5, 0.75,   0.5, 0.5, 0.75,   0.5, 0.75, 0.75,  0.0, 0.75, 0.75,
+      },
+      {0, 1, 2, 3, 4, 5, 6, 7},
+      {0, 4, 7, 3},
+      {2});
+  // Part 1: two hexes spanning [-1, 0] x [0, 1]^2 and [0, 1] x [0, 1]^2 sharing
+  // a warped hyperbolic-paraboloid face x = 0.05 * (y - 0.5) * (z - 0.5) passing
+  // through (0, 0.5, 0.5), where bilinear face_side may stay undecided and rely on
+  // closed-star recovery.
+  const double w = 0.05;
+  const Part valid_donor = make_hex_part(
+      {
+          -1.0, 0.0, 0.0,   0.0 + w * 0.25, 0.0, 0.0,   0.0 - w * 0.25, 1.0, 0.0,  -1.0, 1.0, 0.0,
+          -1.0, 0.0, 1.0,   0.0 - w * 0.25, 0.0, 1.0,   0.0 + w * 0.25, 1.0, 1.0,  -1.0, 1.0, 1.0,
+           1.0, 0.0, 0.0,   1.0, 1.0, 0.0,              1.0, 0.0, 1.0,              1.0, 1.0, 1.0,
+      },
+      {
+          0, 1, 2, 3, 4, 5, 6, 7,
+          1, 8, 9, 2, 5, 10, 11, 6,
+      });
+  // Part 2: bystander hex [1e-11, 1.0] x [0, 1]^2 — strictly outside (0, 0.5, 0.5)
+  // yet within Krawczyk radius 1e-9 of its exterior face x = 1e-11.
+  const Part bystander = make_hex_part(
+      {
+          1.0e-11, 0.0, 0.0,  1.0, 0.0, 0.0,  1.0, 1.0, 0.0,  1.0e-11, 1.0, 0.0,
+          1.0e-11, 0.0, 1.0,  1.0, 0.0, 1.0,  1.0, 1.0, 1.0,  1.0e-11, 1.0, 1.0,
+      },
+      {0, 1, 2, 3, 4, 5, 6, 7});
+
+  Assembly a;
+  a.add(receptor_part);
+  a.add(valid_donor);
+  a.add(bystander);
+  Result r;
+  PHX_CHECK(a.run(1, r) == PHX_MC_OK);
+  // Vertex 0 at (0, 0.5, 0.5) must find a certified donor in Part 1 rather than
+  // being rejected as unresolved due to Part 2's bystander cell.
+  PHX_CHECK(r.vertex_status[0] == 1);
+  PHX_CHECK(r.donor_status[0] == 0);
+  PHX_CHECK(a.part_of_cell(r.donor_cell[0]) == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -474,5 +537,6 @@ int main() {
   test_pair(false, true);
   test_orphans_are_reported();
   test_invalid_arguments();
+  test_bystander_outside_cell_does_not_poison_closed_star();
   return phx::mc::test::finish("test_overset");
 }

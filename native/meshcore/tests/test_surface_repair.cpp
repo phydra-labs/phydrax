@@ -320,6 +320,286 @@ void test_orient_nested_cavities_and_prune_debris() {
   CHECK(std::fabs(signed_volume(fixed) - 56.0) < 1.0e-9);
 }
 
+void test_t_junction_overflow_guard_and_secondary_edge() {
+  // Large-coordinate / tiny-tolerance edge that previously overflowed int64 span
+  // and triggered float-to-int64 UB, plus a triangle whose first edge matches only
+  // its opposite vertex while its second edge carries a genuine T-junction.
+  Mesh mesh;
+  const double base = 1.0e8;
+  // Triangle 0: large right triangle at x ~ 1e8, y ~ 1e8.
+  // Edge (0, 1) has length 10 (with tol 1e-6 -> span would overflow int64 without guard).
+  // Vertex 3 lies on edge (0, 1) at midpoint.
+  mesh.vertices = {
+      base,       base,       0.0,  // 0
+      base + 10., base,       0.0,  // 1
+      base,       base + 10., 0.0,  // 2
+      base + 5.,  base,       0.0,  // 3 (T-junction on edge 0-1)
+      base + 5.,  base - 5.,  0.0,  // 4
+  };
+  mesh.triangles = {
+      0, 1, 2,  // main triangle
+      0, 4, 3,  // adjacent triangle creating boundary vertex 3 on edge (0, 1)
+      3, 4, 1,
+  };
+  phx_mc_surface_clean_request req{};
+  req.vertices = mesh.vertices.data();
+  req.vertex_count = static_cast<int64_t>(mesh.vertices.size() / 3);
+  req.triangles = mesh.triangles.data();
+  req.triangle_count = static_cast<int64_t>(mesh.triangles.size() / 3);
+  req.t_junction_tolerance = 1.0e-6;
+  phx_mc_surface_clean_report rep{};
+  void* out_handle = nullptr;
+  CHECK(phx_mc_surface_weld_and_clean(&req, &rep, &out_handle) == PHX_MC_OK);
+  const Mesh cleaned = take_surface(out_handle);
+  CHECK(rep.t_junction_splits >= 1);
+  CHECK(cleaned.triangles.size() / 3 == 4);
+
+  // Secondary edge T-junction: skinny triangle (0, 1, 2) where opposite vertex 2 is
+  // within tolerance of edge (0, 1), while edge (1, 2) carries a real T-junction vertex 3.
+  Mesh sec;
+  sec.vertices = {
+      0.0, 0.0,   0.0,  // 0
+      1.0, 0.0,   0.0,  // 1
+      0.5, 5e-4,  0.0,  // 2 (within tol=1e-3 of edge 0-1)
+      0.75, 2.5e-4, 0.0,  // 3 (midpoint of edge 1-2)
+      0.75, 0.5,  0.0,  // 4
+  };
+  sec.triangles = {
+      0, 1, 2,
+      2, 3, 4,
+      3, 1, 4,
+  };
+  phx_mc_surface_clean_request req2{};
+  req2.vertices = sec.vertices.data();
+  req2.vertex_count = static_cast<int64_t>(sec.vertices.size() / 3);
+  req2.triangles = sec.triangles.data();
+  req2.triangle_count = static_cast<int64_t>(sec.triangles.size() / 3);
+  req2.t_junction_tolerance = 1.0e-3;
+  phx_mc_surface_clean_report rep2{};
+  void* out2 = nullptr;
+  CHECK(phx_mc_surface_weld_and_clean(&req2, &rep2, &out2) == PHX_MC_OK);
+  const Mesh cleaned2 = take_surface(out2);
+  CHECK(rep2.t_junction_splits >= 1);
+  CHECK(cleaned2.triangles.size() / 3 == 4);
+}
+
+void test_sliver_many_caps_boundary_link_and_cumulative_displacement() {
+  // 1) Closed box with 6 obtuse zero-area caps (> 4 cap limit): flipping all 6
+  // must keep the box watertight without punching any holes.
+  Mesh box = make_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+  // Replace each of the 6 faces (originally 2 triangles sharing a diagonal) with
+  // 3 triangles including a collinear cap on the diagonal midpoint.
+  const int64_t quads[6][4] = {
+      {0, 3, 2, 1},  // -z
+      {4, 5, 6, 7},  // +z
+      {0, 1, 5, 4},  // -y
+      {3, 7, 6, 2},  // +y
+      {0, 4, 7, 3},  // -x
+      {1, 2, 6, 5},  // +x
+  };
+  box.triangles.clear();
+  for (int f = 0; f < 6; ++f) {
+    const int64_t a = quads[f][0], b = quads[f][1], c = quads[f][2], d = quads[f][3];
+    const int64_t mid = static_cast<int64_t>(box.vertices.size() / 3);
+    box.vertices.push_back(0.5 * (box.vertices[3 * a] + box.vertices[3 * c]));
+    box.vertices.push_back(0.5 * (box.vertices[3 * a + 1] + box.vertices[3 * c + 1]));
+    box.vertices.push_back(0.5 * (box.vertices[3 * a + 2] + box.vertices[3 * c + 2]));
+    // Shift mid slightly toward b (inside triangle (a, b, c)) so (c, a, mid) is a valid
+    // outward tiny-area obtuse cap sharing longest edge (c, a) with outward triangle (a, c, d).
+    const double dx = box.vertices[3 * b] - box.vertices[3 * d];
+    const double dy = box.vertices[3 * b + 1] - box.vertices[3 * d + 1];
+    const double dz = box.vertices[3 * b + 2] - box.vertices[3 * d + 2];
+    box.vertices[3 * mid] += 1.0e-6 * dx;
+    box.vertices[3 * mid + 1] += 1.0e-6 * dy;
+    box.vertices[3 * mid + 2] += 1.0e-6 * dz;
+    box.triangles.insert(box.triangles.end(), {a, b, mid, b, c, mid, c, a, mid, a, c, d});
+  }
+  phx_mc_surface_clean_request req{};
+  req.vertices = box.vertices.data();
+  req.vertex_count = static_cast<int64_t>(box.vertices.size() / 3);
+  req.triangles = box.triangles.data();
+  req.triangle_count = static_cast<int64_t>(box.triangles.size() / 3);
+  req.min_triangle_area = 1.0e-4;
+  req.drop_degenerate = 1;
+  phx_mc_surface_clean_report rep{};
+  void* h_caps = nullptr;
+  CHECK(phx_mc_surface_weld_and_clean(&req, &rep, &h_caps) == PHX_MC_OK);
+  const Mesh fixed_caps = take_surface(h_caps);
+  CHECK(rep.flipped_caps == 6);
+  CHECK(rep.dropped_degenerate_faces == 0);
+  phx_mc_surface_closure_report closure{};
+  CHECK(phx_mc_surface_closure_audit(
+            static_cast<int64_t>(fixed_caps.vertices.size() / 3), fixed_caps.vertices.data(),
+            static_cast<int64_t>(fixed_caps.triangles.size() / 3), fixed_caps.triangles.data(),
+            &closure) == PHX_MC_OK);
+  CHECK(closure.boundary_edges == 0);
+  CHECK(closure.nonmanifold_edges == 0);
+  CHECK(closure.nonmanifold_vertices == 0);
+
+  // 2) Boundary link condition: an open strip whose interior diagonal connects two
+  // boundary vertices must not collapse that diagonal into a pinched non-manifold vertex.
+  Mesh strip;
+  strip.vertices = {
+      0.0,  0.0,  0.0,  // 0 (boundary)
+      0.0,  1e-3, 0.0,  // 1 (boundary) -> short interior edge (0, 1)
+      -1.0, 5e-4, 0.0,  // 2 (boundary)
+      1.0,  5e-4, 0.0,  // 3 (boundary)
+  };
+  strip.triangles = {
+      0, 1, 2,
+      1, 0, 3,
+  };
+  phx_mc_surface_clean_request req_b{};
+  req_b.vertices = strip.vertices.data();
+  req_b.vertex_count = 4;
+  req_b.triangles = strip.triangles.data();
+  req_b.triangle_count = 2;
+  req_b.min_edge_length = 5e-3;
+  phx_mc_surface_clean_report rep_b{};
+  void* h_strip = nullptr;
+  CHECK(phx_mc_surface_weld_and_clean(&req_b, &rep_b, &h_strip) == PHX_MC_OK);
+  const Mesh out_strip = take_surface(h_strip);
+  CHECK(rep_b.collapsed_edges == 0);
+  CHECK(out_strip.triangles.size() / 3 == 2);
+
+  // 3) Cumulative displacement tracking across weld + collapse steps:
+  // Step 1 welds v2 (x=+0.003) -> v1 (x=0.0) (disp 0.003 <= weld_tol 0.0035).
+  // Step 2 collapses edge (0, 1) (v1 -> v0 at x=-0.004, single-step disp 0.004 <= 0.0045).
+  // True cumulative displacement of v2 from +0.003 to -0.004 is 0.007 > max(0.003, 0.004).
+  Mesh chain;
+  chain.vertices = {
+      -0.004, 0.0, 0.0,  // 0
+       0.0,   0.0, 0.0,  // 1
+       0.003, 0.0, 0.0,  // 2
+       0.0,   1.0, 0.0,  // 3
+       1.0,   0.0, 0.0,  // 4
+       1.0,   1.0, 0.0,  // 5
+  };
+  chain.triangles = {
+      0, 1, 3,
+      1, 2, 3,
+      2, 4, 3,
+      4, 5, 3,
+  };
+  phx_mc_surface_clean_request req_c{};
+  req_c.vertices = chain.vertices.data();
+  req_c.vertex_count = 6;
+  req_c.triangles = chain.triangles.data();
+  req_c.triangle_count = 4;
+  req_c.weld_tolerance = 0.0035;
+  req_c.min_edge_length = 0.0045;
+  phx_mc_surface_clean_report rep_c{};
+  void* h_chain = nullptr;
+  CHECK(phx_mc_surface_weld_and_clean(&req_c, &rep_c, &h_chain) == PHX_MC_OK);
+  const Mesh out_chain = take_surface(h_chain);
+  CHECK(rep_c.welded_vertices == 1);
+  CHECK(rep_c.collapsed_edges == 1);
+  CHECK(rep_c.max_vertex_displacement >= 0.007 - 1.0e-12);
+  CHECK(out_chain.triangles.size() / 3 == 2);
+}
+
+void test_shifted_volume_orient_after_prune_and_touching_shells() {
+  // 1) Unit tetrahedron translated by D = 2^27 (audit B 11.1):
+  // unshifted world-origin triple products suffer catastrophic cancellation.
+  const double D = 134217728.0;  // 2^27
+  Mesh tet;
+  tet.vertices = {
+      D,       D,       D,
+      D + 1.0, D,       D,
+      D,       D + 1.0, D,
+      D,       D,       D + 1.0,
+  };
+  // Deliberately inverted outward faces: (0,1,2), (0,3,1), (0,2,3), (1,3,2) -> vol = -1/6.
+  tet.triangles = {0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2};
+  phx_mc_surface_orient_request oreq{};
+  oreq.vertices = tet.vertices.data();
+  oreq.vertex_count = 4;
+  oreq.triangles = tet.triangles.data();
+  oreq.triangle_count = 4;
+  oreq.orient_shells = 1;
+  phx_mc_surface_orient_report orep{};
+  void* h_tet = nullptr;
+  CHECK(phx_mc_surface_orient_and_prune(&oreq, &orep, &h_tet) == PHX_MC_OK);
+  const Mesh fixed_tet = take_surface(h_tet);
+  CHECK(orep.flipped_face_count == 4);
+  phx_mc_surface_closure_report closure{};
+  CHECK(phx_mc_surface_closure_audit(
+            4, fixed_tet.vertices.data(), 4, fixed_tet.triangles.data(), &closure) == PHX_MC_OK);
+  CHECK(std::fabs(closure.signed_volume - (1.0 / 6.0)) < 1.0e-12);
+
+  // 2) Orient-before-prune cavity flip bug: coarse 4-face enclosing tet pruned by
+  // min_component_faces = 12 must NOT flip the surviving inner 12-face box inward.
+  Mesh nested = make_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, /*invert=*/false);
+  const int64_t toff = static_cast<int64_t>(nested.vertices.size() / 3);
+  nested.vertices.insert(nested.vertices.end(), {
+      -10.0, -10.0, -10.0,
+       30.0, -10.0, -10.0,
+      -10.0,  30.0, -10.0,
+      -10.0, -10.0,  30.0,
+  });
+  nested.triangles.insert(nested.triangles.end(), {
+      toff + 0, toff + 2, toff + 1,
+      toff + 0, toff + 1, toff + 3,
+      toff + 0, toff + 3, toff + 2,
+      toff + 1, toff + 2, toff + 3,
+  });
+  phx_mc_surface_orient_request preq{};
+  preq.vertices = nested.vertices.data();
+  preq.vertex_count = static_cast<int64_t>(nested.vertices.size() / 3);
+  preq.triangles = nested.triangles.data();
+  preq.triangle_count = static_cast<int64_t>(nested.triangles.size() / 3);
+  preq.orient_shells = 1;
+  preq.prune_small = 1;
+  preq.min_component_faces = 12;
+  phx_mc_surface_orient_report prep{};
+  void* h_nested = nullptr;
+  CHECK(phx_mc_surface_orient_and_prune(&preq, &prep, &h_nested) == PHX_MC_OK);
+  const Mesh surviving = take_surface(h_nested);
+  CHECK(prep.pruned_component_count == 1);
+  CHECK(prep.cavity_component_count == 0);
+  CHECK(prep.flipped_face_count == 0);
+  CHECK(std::fabs(signed_volume(surviving) - 1.0) < 1.0e-12);
+
+  // 3) Externally touching boxes sharing a coplanar face x = 1: both must stay outward.
+  Mesh touching = make_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+  append_mesh(touching, make_box(1.0, 0.0, 0.0, 2.0, 1.0, 1.0));
+  phx_mc_surface_orient_request treq{};
+  treq.vertices = touching.vertices.data();
+  treq.vertex_count = static_cast<int64_t>(touching.vertices.size() / 3);
+  treq.triangles = touching.triangles.data();
+  treq.triangle_count = static_cast<int64_t>(touching.triangles.size() / 3);
+  treq.orient_shells = 1;
+  phx_mc_surface_orient_report trep{};
+  void* h_touch = nullptr;
+  CHECK(phx_mc_surface_orient_and_prune(&treq, &trep, &h_touch) == PHX_MC_OK);
+  const Mesh fixed_touch = take_surface(h_touch);
+  CHECK(trep.cavity_component_count == 0);
+  CHECK(std::fabs(signed_volume(fixed_touch) - 2.0) < 1.0e-12);
+}
+
+void test_arrangement_thin_cell_generalized_winding() {
+  // Thin closed slab of thickness 1e-9 (<< 1e-7 * diag) alongside an open baffle
+  // triangle so solid extraction uses the generalized-winding fallback.
+  Mesh soup = make_box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0e-9);
+  const int64_t off = static_cast<int64_t>(soup.vertices.size() / 3);
+  soup.vertices.insert(soup.vertices.end(), {2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 2.0, 1.0, 0.0});
+  soup.triangles.insert(soup.triangles.end(), {off, off + 1, off + 2});
+  int64_t failed_face = -1;
+  phx_mc_arrangement* arr = nullptr;
+  CHECK(phx_mc_arrange_soup(static_cast<int64_t>(soup.vertices.size() / 3), soup.vertices.data(),
+                            static_cast<int64_t>(soup.triangles.size() / 3), soup.triangles.data(),
+                            0, nullptr, &failed_face, &arr) == PHX_MC_OK);
+  phx_mc_solid_extraction_report rep{};
+  void* out_handle = nullptr;
+  CHECK(phx_mc_arrangement_extract_solid(arr, PHX_MC_WINDING_GENERALIZED_HALF, 0, &rep,
+                                         &out_handle) == PHX_MC_OK);
+  phx_mc_arrangement_free(arr);
+  const Mesh solid = take_surface(out_handle);
+  CHECK(rep.used_generalized_winding == 1);
+  CHECK(rep.closed == 1);
+  CHECK(std::fabs(signed_volume(solid) - 1.0e-9) < 1.0e-15);
+}
+
 }  // namespace
 
 int main() {
@@ -329,6 +609,10 @@ int main() {
   test_weld_t_junction_and_sliver_clean();
   test_liepa_hole_filling_and_embedding_gate();
   test_orient_nested_cavities_and_prune_debris();
-  std::printf("test_surface_repair: all 6 native test groups passed\n");
+  test_t_junction_overflow_guard_and_secondary_edge();
+  test_sliver_many_caps_boundary_link_and_cumulative_displacement();
+  test_shifted_volume_orient_after_prune_and_touching_shells();
+  test_arrangement_thin_cell_generalized_winding();
+  std::printf("test_surface_repair: all 10 native test groups passed\n");
   return 0;
 }

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import comb, fsum, isfinite
 from numbers import Integral, Real
-from typing import final, Literal
+from typing import final, Literal, NoReturn
 
 import equinox as eqx
 import jax
@@ -1478,13 +1478,16 @@ def _exact_parameter_area(geometry: BRepGeometry, face: int, /) -> Fraction | No
     """Exact Green area of the p-curve loops, closed by exact parameter chords."""
     area = Fraction(0)
     for loop in geometry.face_loops[face]:
-        terms = [_exact_coedge(geometry, coedge) for coedge in loop]
-        if any(term is None for term in terms):
-            return None
+        terms: list[
+            tuple[Fraction, tuple[Fraction, Fraction], tuple[Fraction, Fraction]]
+        ] = []
+        for coedge in loop:
+            term = _exact_coedge(geometry, coedge)
+            if term is None:
+                return None
+            terms.append(term)
         for index, term in enumerate(terms):
-            assert term is not None
             following = terms[(index + 1) % len(terms)]
-            assert following is not None
             end, start = term[2], following[1]
             area += term[0] + (end[0] * start[1] - start[0] * end[1]) / 2
     return area
@@ -2238,7 +2241,7 @@ def _torus_periodic_face(
     ):
         return None
 
-    def refuse() -> None:
+    def refuse() -> NoReturn:
         raise _MeasureFailure(
             "unsupported", f"source face {face} torus trim is not proved once-wound"
         )
@@ -2288,13 +2291,15 @@ def _torus_periodic_face(
         if not chain:
             refuse()
         first_curve = geometry.pcurves[chain[0]]
-        assert isinstance(first_curve, TorusRootedCirclePCurve)
+        if not isinstance(first_curve, TorusRootedCirclePCurve):
+            refuse()
         first_root = first_curve.root_line.root
         root_key = (first_root.cosine_exact, first_root.sine_exact, first_root.turns)
         direction = first_curve.orientation * geometry.coedge_senses[chain[0]]
         for coedge in chain:
             curve = geometry.pcurves[coedge]
-            assert isinstance(curve, TorusRootedCirclePCurve)
+            if not isinstance(curve, TorusRootedCirclePCurve):
+                refuse()
             root = curve.root_line.root
             if (
                 root.cosine_exact,
@@ -2592,7 +2597,11 @@ def _plan_face(
                     float(value) for value in edge_ranges[geometry.coedge_edges[coedge]]
                 )
                 piece_breaks = _green_curve_breaks(pcurve)
-                assert piece_breaks is not None
+                if piece_breaks is None:
+                    raise _MeasureFailure(
+                        "unsupported",
+                        f"{label} p-curve {type(pcurve).__name__} declares no smooth pieces",
+                    )
                 coedge_label = f"{label} coedge {coedge}"
                 if isinstance(pcurve, TorusRootedCirclePCurve):
                     # The root is a constant latitude, so dv is identically
@@ -2944,14 +2953,24 @@ def brep_mass_properties(
                     f"source integration could not be represented: {error}",
                 )
         local = solids[solid]
+        scale = _placement_volume_factor(occurrence)
         if isinstance(local, _MeasureFailure):
             statuses.append(local.status)
             reasons.append(local.reason)
             exact_flags.append(False)
             evaluations.append(0)
-            reached[row] = local.enclosure
+            if np.all(np.isfinite(local.enclosure)):
+                scaled_failure = interval_multiply(
+                    (
+                        np.float64(local.enclosure[0]),
+                        np.float64(local.enclosure[1]),
+                    ),
+                    (np.float64(fraction_down(scale)), np.float64(fraction_up(scale))),
+                )
+                reached[row] = (float(scaled_failure[0]), float(scaled_failure[1]))
+            else:
+                reached[row] = local.enclosure
             continue
-        scale = _placement_volume_factor(occurrence)
         if local.exact is not None:
             volume = local.exact * scale
             placed = (fraction_down(volume), fraction_up(volume))
@@ -2961,12 +2980,14 @@ def brep_mass_properties(
                 (np.float64(fraction_down(scale)), np.float64(fraction_up(scale))),
             )
         placed = (float(placed[0]), float(placed[1]))
-        half_width = float(np.nextafter((placed[1] - placed[0]) * 0.5, np.inf))
+        half_width = (
+            0.0
+            if placed[0] == placed[1]
+            else float(np.nextafter((placed[1] - placed[0]) * 0.5, np.inf))
+        )
         reached[row] = placed
         evaluations.append(local.evaluations)
-        if placed[0] > 0.0 and (
-            local.exact is not None or half_width <= tolerance * placed[0]
-        ):
+        if placed[0] > 0.0 and half_width <= tolerance * placed[0]:
             statuses.append("certified")
             reasons.append("")
             exact_flags.append(local.exact is not None)

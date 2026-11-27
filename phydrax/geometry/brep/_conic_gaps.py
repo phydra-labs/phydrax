@@ -1107,6 +1107,136 @@ def _rational_spline_line_gap_squared(
     return maximum_upper * maximum_upper
 
 
+def _within_curve_domains(
+    curve: AbstractCurve, pcurve: AbstractCurve, first: float, last: float, /
+) -> bool:
+    for item in (curve, pcurve):
+        domain = item.parameter_domain
+        if domain is not None and (first < domain[0] or last > domain[1]):
+            return False
+    return True
+
+
+def _region_exact_box(
+    source_region: SurfaceRegion, /
+) -> tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]] | None:
+    box = np.asarray(source_region.parameter_box, dtype=np.float64)
+    if box.shape != (2, 2) or not np.all(np.isfinite(box)):
+        return None
+    return (
+        (Fraction.from_float(float(box[0, 0])), Fraction.from_float(float(box[0, 1]))),
+        (Fraction.from_float(float(box[1, 0])), Fraction.from_float(float(box[1, 1]))),
+    )
+
+
+def _affine_pcurve_in_region(
+    pcurve: AbstractCurve,
+    source_region: SurfaceRegion,
+    first: float,
+    last: float,
+    /,
+) -> bool:
+    uv = _affine_coefficients(pcurve)
+    region_box = _region_exact_box(source_region)
+    if uv is None or len(uv[0]) != 2 or region_box is None:
+        return False
+    origin_uv, direction_uv = uv
+    first_exact = Fraction.from_float(float(first))
+    last_exact = Fraction.from_float(float(last))
+    for parameter in (first_exact, last_exact):
+        for axis in range(2):
+            lo, hi = coefficient_interval(
+                origin_uv[axis] + parameter * direction_uv[axis]
+            )
+            if lo < region_box[0][axis] or hi > region_box[1][axis]:
+                return False
+    patch = source_region.patch
+    if isinstance(patch, ExtrusionSurface):
+        profile_domain = patch.curve.parameter_domain
+        if profile_domain is not None:
+            dom_lo = Fraction.from_float(float(profile_domain[0]))
+            dom_hi = Fraction.from_float(float(profile_domain[1]))
+            for parameter in (first_exact, last_exact):
+                lo, hi = coefficient_interval(origin_uv[0] + parameter * direction_uv[0])
+                if lo < dom_lo or hi > dom_hi:
+                    return False
+    return True
+
+
+def _bspline_pcurve_in_region(
+    pcurve: BSplineCurve,
+    source_region: SurfaceRegion,
+    first: float,
+    last: float,
+    /,
+) -> bool:
+    from ._correspondence import _affine_bspline_pcurve
+
+    affine = _affine_bspline_pcurve(pcurve, first, last)
+    if affine is not None:
+        return _affine_pcurve_in_region(affine, source_region, first, last)
+    region_box = _region_exact_box(source_region)
+    if region_box is None:
+        return False
+    if all(
+        region_box[0][0] <= point[0] <= region_box[1][0]
+        and region_box[0][1] <= point[1] <= region_box[1][1]
+        for point in pcurve.exact_control_points
+    ):
+        return True
+    first_exact = Fraction.from_float(float(first))
+    last_exact = Fraction.from_float(float(last))
+    covered = False
+    for span in pcurve.prepare_spans().spans:
+        span_lo, span_hi = span.parameter_bounds
+        sub_lo = max(first_exact, span_lo)
+        sub_hi = min(last_exact, span_hi)
+        if sub_lo > sub_hi:
+            continue
+        enclosure = span.enclose((sub_lo, sub_hi))
+        if not enclosure.positive_denominator or len(enclosure.value_bounds) != 2:
+            return False
+        for axis in range(2):
+            lo, hi = enclosure.value_bounds[axis]
+            if lo < region_box[0][axis] or hi > region_box[1][axis]:
+                return False
+        covered = True
+    return covered
+
+
+def _conic_pcurve_in_region(
+    pcurve: CircleCurve | EllipseCurve,
+    source_region: SurfaceRegion,
+    first: float,
+    last: float,
+    /,
+) -> bool:
+    region_box = _region_exact_box(source_region)
+    if region_box is None:
+        return False
+    if first == last:
+        chart = _conic_coefficients(pcurve)
+        cosine, sine = _trig_intervals(first, last)
+        for axis in range(2):
+            c0 = coefficient_interval(chart[0][axis])
+            c1 = _scaled_interval(chart[1][axis], cosine)
+            c2 = _scaled_interval(chart[2][axis], sine)
+            lo = c0[0] + c1[0] + c2[0]
+            hi = c0[1] + c1[1] + c2[1]
+            if lo < region_box[0][axis] or hi > region_box[1][axis]:
+                return False
+        return True
+    bounds = np.asarray(pcurve.bounding_box(first, last), dtype=np.float64)
+    if bounds.shape != (2, 2) or not np.all(np.isfinite(bounds)):
+        return False
+    for axis in range(2):
+        lo = Fraction.from_float(float(bounds[0, axis]))
+        hi = Fraction.from_float(float(bounds[1, axis]))
+        if lo < region_box[0][axis] or hi > region_box[1][axis]:
+            return False
+    return True
+
+
 def native_face_gap_squared(
     curve: AbstractCurve,
     pcurve: AbstractCurve,
@@ -1123,6 +1253,21 @@ def native_face_gap_squared(
         raise TypeError("source_region must be a SurfaceRegion.")
     if not np.isfinite(first) or not np.isfinite(last) or first > last:
         raise ValueError("Face-gap parameters must be finite and ordered.")
+    if not _within_curve_domains(curve, pcurve, first, last):
+        return None
+    if isinstance(source_region.patch, PlanePatch):
+        if _affine_coefficients(pcurve) is not None and not _affine_pcurve_in_region(
+            pcurve, source_region, first, last
+        ):
+            return None
+        if isinstance(pcurve, BSplineCurve) and not _bspline_pcurve_in_region(
+            pcurve, source_region, first, last
+        ):
+            return None
+        if isinstance(
+            pcurve, (CircleCurve, EllipseCurve)
+        ) and not _conic_pcurve_in_region(pcurve, source_region, first, last):
+            return None
     from ._boolean_core import _pcurve_execution_shadows_match
     from ._correspondence import (
         _affine_bspline_pcurve,
@@ -1186,7 +1331,13 @@ def native_face_gap_squared(
     if isinstance(patch, (PlanePatch, ExtrusionSurface, CylinderPatch)):
         lifted = _affine_face_coefficients(patch, pcurve)
         source = _affine_coefficients(curve)
-        if lifted is not None and source is not None and len(source[0]) == 3:
+        if (
+            lifted is not None
+            and source is not None
+            and len(source[0]) == 3
+            and _within_curve_domains(curve, pcurve, first, last)
+            and _affine_pcurve_in_region(pcurve, source_region, first, last)
+        ):
             residual = tuple(a - b for a, b in zip(source[0], lifted[0], strict=True))
             slope = tuple(a - b for a, b in zip(source[1], lifted[1], strict=True))
             zero = (Fraction(0), Fraction(0), Fraction(0))
@@ -1201,7 +1352,10 @@ def native_face_gap_squared(
                 for parameter in (first, last)
             )
     if isinstance(curve, SurfaceMappedCurve) and isinstance(patch, PlanePatch):
-        return _mapped_cylinder_plane_gap_squared(curve, pcurve, patch, first, last)
+        if _within_curve_domains(curve, pcurve, first, last) and _affine_pcurve_in_region(
+            pcurve, source_region, first, last
+        ):
+            return _mapped_cylinder_plane_gap_squared(curve, pcurve, patch, first, last)
     if (
         isinstance(curve, BSplineCurve)
         and isinstance(pcurve, BSplineCurve)
@@ -1209,6 +1363,8 @@ def native_face_gap_squared(
         and curve.degree == pcurve.degree
         and curve.exact_knots == pcurve.exact_knots
         and curve.exact_weights == pcurve.exact_weights
+        and _within_curve_domains(curve, pcurve, first, last)
+        and _bspline_pcurve_in_region(pcurve, source_region, first, last)
     ):
         origin = rational_vector(np.asarray(patch.origin))
         axes = (
@@ -1232,6 +1388,8 @@ def native_face_gap_squared(
         isinstance(curve, (CircleCurve, EllipseCurve))
         and isinstance(pcurve, (CircleCurve, EllipseCurve))
         and isinstance(patch, PlanePatch)
+        and _within_curve_domains(curve, pcurve, first, last)
+        and _conic_pcurve_in_region(pcurve, source_region, first, last)
     ):
         source = _conic_coefficients(curve)
         chart = _conic_coefficients(pcurve)

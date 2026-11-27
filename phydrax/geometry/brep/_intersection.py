@@ -3292,7 +3292,8 @@ def _coincident_planes(
     first: SurfaceRegion, second: SurfaceRegion, /
 ) -> CoincidentParameterRegion | Literal[False] | None:
     a, b = first.patch, second.patch
-    assert isinstance(a, PlanePatch) and isinstance(b, PlanePatch)
+    if not isinstance(a, PlanePatch) or not isinstance(b, PlanePatch):
+        raise TypeError("_coincident_planes requires two PlanePatch regions.")
     a1, a2 = (
         rational_vector(np.asarray(a.first_axis)),
         rational_vector(np.asarray(a.second_axis)),
@@ -3311,13 +3312,20 @@ def _coincident_planes(
         b1[2] * b2[0] - b1[0] * b2[2],
         b1[0] * b2[1] - b1[1] * b2[0],
     )
+    if all(value == 0 for value in normal_a) or all(value == 0 for value in normal_b):
+        return None
     if any(
         normal_a[i] * normal_b[j] != normal_a[j] * normal_b[i]
         for i in range(3)
         for j in range(3)
     ):
         return None
-    origin_delta = rational_vector(np.asarray(a.origin) - np.asarray(b.origin))
+    origin_a = rational_vector(np.asarray(a.origin))
+    origin_b = rational_vector(np.asarray(b.origin))
+    origin_delta = tuple(
+        first_val - second_val
+        for first_val, second_val in zip(origin_a, origin_b, strict=True)
+    )
     if rational_dot(normal_b, origin_delta) != 0:
         return None
     g00, g01, g11 = rational_dot(b1, b1), rational_dot(b1, b2), rational_dot(b2, b2)
@@ -3763,7 +3771,9 @@ def _isolate_square_system(
             )
             continue
         axis = int(
-            np.argmax(widths / np.maximum(np.abs(domain_width), np.finfo(float).tiny))
+            np.argmax(
+                widths / np.maximum(np.abs(domain_width), np.finfo(np.float64).tiny)
+            )
         )
         left_upper = box_upper.copy()
         left_upper[axis] = midpoint[axis]
@@ -5380,7 +5390,7 @@ def _orthogonal_cylinder_branch(
         pad = np.maximum(
             0.2 * (chart_hi[free] - chart_lo[free]),
             128
-            * np.finfo(float).eps
+            * np.finfo(np.float64).eps
             * (1 + np.maximum(np.abs(chart_lo[free]), np.abs(chart_hi[free]))),
         )
         chart_lo[free] -= pad
@@ -5898,17 +5908,25 @@ def _plane_plane_intersection(
         b1[2] * b2[0] - b1[0] * b2[2],
         b1[0] * b2[1] - b1[1] * b2[0],
     )
+    if all(value == 0 for value in normal_a) or all(value == 0 for value in normal_b):
+        return _unresolved_surface(first, second, "singular")
     direction = (
         normal_a[1] * normal_b[2] - normal_a[2] * normal_b[1],
         normal_a[2] * normal_b[0] - normal_a[0] * normal_b[2],
         normal_a[0] * normal_b[1] - normal_a[1] * normal_b[0],
     )
-    if all(value == 0 for value in direction):
-        return SurfaceIntersectionResult()
     origin_a, origin_b = (
         rational_vector(np.asarray(a.origin)),
         rational_vector(np.asarray(b.origin)),
     )
+    if all(value == 0 for value in direction):
+        origin_delta = tuple(
+            first_val - second_val
+            for first_val, second_val in zip(origin_a, origin_b, strict=True)
+        )
+        if rational_dot(normal_b, origin_delta) != 0:
+            return SurfaceIntersectionResult()
+        return None
     rhs = (
         rational_dot(normal_a, origin_a),
         rational_dot(normal_b, origin_b),
@@ -6004,7 +6022,8 @@ def _plane_plane_intersection(
     slopes = tuple(float(value) for value in (*map_a[1], *map_b[1]))
     axis = int(
         np.argmax(
-            np.abs(np.asarray(slopes)) / np.maximum(domain_width, np.finfo(float).tiny)
+            np.abs(np.asarray(slopes))
+            / np.maximum(domain_width, np.finfo(np.float64).tiny)
         )
     )
     if slopes[axis] == 0.0:
@@ -6025,7 +6044,7 @@ def _plane_plane_intersection(
         free = np.asarray([index for index in range(4) if index != axis], dtype=np.int64)
         pad = (
             128
-            * np.finfo(float).eps
+            * np.finfo(np.float64).eps
             * (1 + np.maximum(np.abs(chart_low[free]), np.abs(chart_high[free])))
         )
         chart_low[free] -= pad
@@ -6061,7 +6080,7 @@ def _plane_plane_intersection(
         q = np.asarray(tuple(float(component) for component in q_exact))
         system = _NodeSystem(pair, axis, float(q[axis]))
         isolated = _PreparedNode(system)
-        radius = 128 * np.finfo(float).eps * (1 + float(np.max(np.abs(q))))
+        radius = 128 * np.finfo(np.float64).eps * (1 + float(np.max(np.abs(q))))
         upper_radius = policy.relative_probe * (1 + float(np.max(np.abs(q))))
         root_box = None
         while radius <= upper_radius:
@@ -10201,7 +10220,8 @@ def _placed_surface_result(
     from ._exact import gram_deviation_bound, square_root_interval
     from ._placed import PlacedSurface
 
-    assert isinstance(first, PlacedSurface) and isinstance(second, PlacedSurface)
+    if not isinstance(first, PlacedSurface) or not isinstance(second, PlacedSurface):
+        raise TypeError("_placed_surface_result requires two PlacedSurface patches.")
     rotation = np.asarray(first.rotation, dtype=np.float64)
     translation = np.asarray(first.translation, dtype=np.float64)
     rotation_exact = tuple(rational_vector(row) for row in rotation)

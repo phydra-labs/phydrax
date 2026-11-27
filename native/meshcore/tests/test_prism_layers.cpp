@@ -301,6 +301,51 @@ void invalid_walls_are_refused() {
   PHX_CHECK(grow(s, kHeights, 1, 0.0).status == PHX_MC_INVALID_ARGUMENT);
 }
 
+void extreme_curvature_shape_operator_terminates_finitely() {
+  // Huge negative curvature on ridge vertices previously produced +inf - +inf = NaN
+  // in corrected_height and caused an infinite relaxation loop.
+  Surface s = box(1.0, 1.0, 1.0, 2);
+  flip(s);
+  Frames frames;
+  const size_t m = s.f.size() / 3;
+  frames.normals.reserve(9 * m);
+  frames.shapes.reserve(18 * m);
+  for (size_t t = 0; t < m; ++t) {
+    const double* p0 = &s.x[3 * static_cast<size_t>(s.f[3 * t])];
+    const double* p1 = &s.x[3 * static_cast<size_t>(s.f[3 * t + 1])];
+    const double* p2 = &s.x[3 * static_cast<size_t>(s.f[3 * t + 2])];
+    const double e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+    const double e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+    double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+                   e1[0] * e2[1] - e1[1] * e2[0]};
+    const double len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    for (int a = 0; a < 3; ++a) n[a] /= len;
+    for (int c = 0; c < 3; ++c) {
+      frames.normals.insert(frames.normals.end(), {n[0], n[1], n[2]});
+      // Tangent-projected shape operator with huge negative curvature -1e160.
+      const double k = -1.0e160;
+      frames.shapes.insert(frames.shapes.end(),
+                           {k * (1.0 - n[0] * n[0]), -k * n[0] * n[1], -k * n[0] * n[2],
+                            k * (1.0 - n[1] * n[1]), -k * n[1] * n[2], k * (1.0 - n[2] * n[2])});
+    }
+  }
+  const Layers r = grow(s, {0.02, 0.05}, 1, 0.05, frames);
+  PHX_CHECK(r.status == PHX_MC_OK);
+  for (const double v : r.points) PHX_CHECK(std::isfinite(v));
+  for (const double v : r.displacement) PHX_CHECK(std::isfinite(v));
+}
+
+void graded_wall_large_triangle_crossing_grid_bounded() {
+  // Strongly graded closed box: 50x1x1 thin-strip subdivision along one face vs
+  // large faces across the box exercises the large-triangle crossing fallback.
+  Surface s = box(10.0, 0.02, 0.02, 2);
+  flip(s);
+  const Layers r = grow(s, {0.001, 0.002}, 1);
+  PHX_CHECK(r.status == PHX_MC_OK);
+  PHX_CHECK(r.stats[16] == 1.0);
+  PHX_CHECK(lowest_corner(r) > 0.0L);
+}
+
 }  // namespace
 
 int main() {
@@ -309,5 +354,7 @@ int main() {
   box_tops_at_offset();
   slab_is_thinned_until_embedded();
   invalid_walls_are_refused();
+  extreme_curvature_shape_operator_terminates_finitely();
+  graded_wall_large_triangle_crossing_grid_bounded();
   return phx::mc::test::finish("test_prism_layers");
 }

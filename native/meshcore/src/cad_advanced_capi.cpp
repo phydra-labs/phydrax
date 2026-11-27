@@ -1,6 +1,7 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
 // C-ABI adapters for Phase 2 SSI, Phase 3 Rolling-Ball Blends, and Phase 5 P-Curve Recovery.
 
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -12,6 +13,60 @@
 #include "capi_guard.hpp"
 #include "floating_point_mode.hpp"
 #include "phydrax_meshcore.h"
+
+namespace {
+
+constexpr double kZeroCoeffSentinel = 0.0;
+
+// Validates optional caller-supplied coefficient bounds without altering them; when omitted
+// (both pointers null and count 0), falls back to the model's exact node_reals bank (using a
+// non-null sentinel for valid 0-real models so downstream null checks accept count == 0).
+bool resolve_capi_coeffs(const phx_mc_cad_model& model, const double* req_lo, const double* req_hi,
+                         int64_t req_count, const double*& out_lo, const double*& out_hi,
+                         int64_t& out_count) noexcept {
+  if (req_count < 0) return false;
+  if ((req_lo != nullptr) != (req_hi != nullptr)) return false;
+  if (req_count > 0 && (req_lo == nullptr || req_hi == nullptr)) return false;
+  if (req_lo != nullptr) {
+    for (int64_t i = 0; i < req_count; ++i) {
+      if (!std::isfinite(req_lo[i]) || !std::isfinite(req_hi[i]) || !(req_lo[i] <= req_hi[i])) {
+        return false;
+      }
+    }
+    out_lo = req_lo;
+    out_hi = req_hi;
+    out_count = req_count;
+    return true;
+  }
+  const int64_t total_reals =
+      (model.node_count > 0 && model.node_real_offsets != nullptr)
+          ? model.node_real_offsets[model.node_count]
+          : 0;
+  if (total_reals < 0) return false;
+  out_count = total_reals;
+  if (total_reals == 0) {
+    out_lo = &kZeroCoeffSentinel;
+    out_hi = &kZeroCoeffSentinel;
+  } else {
+    out_lo = model.node_reals;
+    out_hi = model.node_reals;
+  }
+  return out_lo != nullptr && out_hi != nullptr;
+}
+
+bool optional_positive_double(double raw, double fallback, double& out) noexcept {
+  if (!std::isfinite(raw) || raw < 0.0) return false;
+  out = (raw > 0.0) ? raw : fallback;
+  return true;
+}
+
+bool optional_positive_i32(int32_t raw, int32_t fallback, int32_t& out) noexcept {
+  if (raw < 0) return false;
+  out = (raw > 0) ? raw : fallback;
+  return true;
+}
+
+}  // namespace
 
 struct phx_mc_cad_ssi_result {
   phx::mc::cad::SsiResult result;
@@ -34,6 +89,7 @@ int32_t phx_mc_cad_intersect_surfaces(const phx_mc_cad_ssi_request* request,
                                       phx_mc_cad_ssi_summary* summary) {
   return phx::mc::guarded([&]() -> int32_t {
     if (out_result != nullptr) *out_result = nullptr;
+    if (summary != nullptr) std::memset(summary, 0, sizeof(*summary));
     if (request == nullptr || request->model == nullptr || out_result == nullptr ||
         summary == nullptr) {
       return PHX_MC_INVALID_ARGUMENT;
@@ -41,30 +97,32 @@ int32_t phx_mc_cad_intersect_surfaces(const phx_mc_cad_ssi_request* request,
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
 
+    phx::mc::cad::SsiOptions opts{};
+    int32_t workers_i32 = 1;
+    if (!optional_positive_double(request->step_size, 0.05, opts.step_size) ||
+        !optional_positive_i32(request->max_steps, 4096, opts.max_steps) ||
+        !optional_positive_i32(request->max_depth, 14, opts.max_depth) ||
+        !optional_positive_i32(request->max_boxes, 4096, opts.max_boxes) ||
+        !optional_positive_double(request->fit_position_tolerance, 1e-6,
+                                  opts.fit_position_tolerance) ||
+        !optional_positive_double(request->fit_angular_tolerance, 1e-4,
+                                  opts.fit_angular_tolerance) ||
+        !optional_positive_i32(request->parallelism, 1, workers_i32)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    opts.fit_splines = request->fit_splines != 0;
+    opts.parallelism = static_cast<uint32_t>(workers_i32);
+
     phx::mc::cad::CadGeometry geom;
     const int32_t bind_rc = geom.bind(*request->model);
     if (bind_rc != PHX_MC_OK) return bind_rc;
 
-    phx::mc::cad::SsiOptions opts{};
-    opts.step_size = request->step_size > 0.0 ? request->step_size : 0.05;
-    opts.max_steps = request->max_steps > 0 ? request->max_steps : 4096;
-    opts.max_depth = request->max_depth > 0 ? request->max_depth : 14;
-    opts.max_boxes = request->max_boxes > 0 ? request->max_boxes : 4096;
-    opts.fit_splines = request->fit_splines != 0;
-    opts.fit_position_tolerance =
-        request->fit_position_tolerance > 0.0 ? request->fit_position_tolerance : 1e-6;
-    opts.fit_angular_tolerance =
-        request->fit_angular_tolerance > 0.0 ? request->fit_angular_tolerance : 1e-4;
-    opts.parallelism =
-        request->parallelism > 0 ? static_cast<uint32_t>(request->parallelism) : 1u;
-
-    const double* clo = request->coeff_lo;
-    const double* chi = request->coeff_hi;
-    int64_t ccount = request->coeff_count;
-    if (clo == nullptr && chi == nullptr && ccount == 0 && request->model->node_count > 0) {
-      clo = request->model->node_reals;
-      chi = request->model->node_reals;
-      ccount = request->model->node_real_offsets[request->model->node_count];
+    const double* clo = nullptr;
+    const double* chi = nullptr;
+    int64_t ccount = 0;
+    if (!resolve_capi_coeffs(*request->model, request->coeff_lo, request->coeff_hi,
+                             request->coeff_count, clo, chi, ccount)) {
+      return PHX_MC_INVALID_ARGUMENT;
     }
 
     auto handle = std::make_unique<phx_mc_cad_ssi_result>();
@@ -74,7 +132,6 @@ int32_t phx_mc_cad_intersect_surfaces(const phx_mc_cad_ssi_request* request,
     if (rc != PHX_MC_OK && rc != PHX_MC_UNRESOLVED) return rc;
 
     const auto& r = handle->result;
-    std::memset(summary, 0, sizeof(*summary));
     summary->status = static_cast<int32_t>(r.status);
     summary->overlap_coincident = r.overlap.coincident ? 1 : 0;
     summary->overlap_normal_sign = r.overlap.normal_sign;
@@ -109,7 +166,10 @@ int32_t phx_mc_cad_ssi_export(
     phx_mc_cad_ssi_singularity_row* singularities, int64_t unresolved_capacity,
     phx_mc_cad_ssi_unresolved_row* unresolved) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (result == nullptr) return PHX_MC_INVALID_ARGUMENT;
+    if (result == nullptr || branch_capacity < 0 || chart_capacity < 0 || knot_capacity < 0 ||
+        ctrl_capacity < 0 || singularity_capacity < 0 || unresolved_capacity < 0) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
     const auto& r = result->result;
     const int64_t nb = static_cast<int64_t>(r.branches.size());
     const int64_t ns = static_cast<int64_t>(r.singularities.size());
@@ -223,6 +283,7 @@ int32_t phx_mc_cad_trace_blend_ribbon(const phx_mc_cad_blend_request* request,
                                       phx_mc_cad_blend_summary* summary) {
   return phx::mc::guarded([&]() -> int32_t {
     if (out_result != nullptr) *out_result = nullptr;
+    if (summary != nullptr) std::memset(summary, 0, sizeof(*summary));
     if (request == nullptr || request->model == nullptr || out_result == nullptr ||
         summary == nullptr) {
       return PHX_MC_INVALID_ARGUMENT;
@@ -231,16 +292,43 @@ int32_t phx_mc_cad_trace_blend_ribbon(const phx_mc_cad_blend_request* request,
         request->radius_law_kind > 3) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    if ((request->radius_knot_count > 0 && request->radius_knots == nullptr) ||
+    if (request->radius_knot_count < 0 || request->radius_ctrl_count < 0 ||
+        request->radius_degree < 0 ||
+        (request->radius_knot_count > 0 && request->radius_knots == nullptr) ||
         (request->radius_ctrl_count > 0 && request->radius_ctrl_values == nullptr)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    if ((request->sign1 != 0 && request->sign1 != 1 && request->sign1 != -1) ||
+        (request->sign2 != 0 && request->sign2 != 1 && request->sign2 != -1)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
 
+    phx::mc::cad::BlendOptions opts{};
+    int32_t workers_i32 = 1;
+    if (!optional_positive_i32(request->radius_degree, 3, opts.radius_law.degree) ||
+        !optional_positive_i32(request->min_samples, 17, opts.min_samples) ||
+        !optional_positive_i32(request->max_samples, 129, opts.max_samples) ||
+        !optional_positive_double(request->position_tolerance, 1e-6, opts.position_tolerance) ||
+        !optional_positive_double(request->angular_tolerance, 1e-4, opts.angular_tolerance) ||
+        !optional_positive_double(request->curvature_safety_factor, 0.99,
+                                  opts.curvature_safety_factor) ||
+        !optional_positive_i32(request->parallelism, 1, workers_i32)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+
     phx::mc::cad::CadGeometry geom;
     const int32_t bind_rc = geom.bind(*request->model);
     if (bind_rc != PHX_MC_OK) return bind_rc;
+
+    const double* clo = nullptr;
+    const double* chi = nullptr;
+    int64_t ccount = 0;
+    if (!resolve_capi_coeffs(*request->model, request->coeff_lo, request->coeff_hi,
+                             request->coeff_count, clo, chi, ccount)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
 
     phx::mc::cad::BlendGuide guide{};
     guide.edge_node = request->edge_node;
@@ -257,14 +345,12 @@ int32_t phx_mc_cad_trace_blend_ribbon(const phx_mc_cad_blend_request* request,
     std::memcpy(guide.seed_uv1_end, request->seed_uv1_end, sizeof(guide.seed_uv1_end));
     std::memcpy(guide.seed_uv2_end, request->seed_uv2_end, sizeof(guide.seed_uv2_end));
 
-    phx::mc::cad::BlendOptions opts{};
     opts.profile = static_cast<phx::mc::cad::BlendProfileKind>(request->profile_kind);
     opts.radius_law.kind = static_cast<phx::mc::cad::RadiusLawKind>(request->radius_law_kind);
     opts.radius_law.r0 = request->r0;
     opts.radius_law.r1 = request->r1;
     opts.radius_law.dr0 = request->dr0;
     opts.radius_law.dr1 = request->dr1;
-    opts.radius_law.degree = request->radius_degree > 0 ? request->radius_degree : 3;
     if (request->radius_knot_count > 0) {
       opts.radius_law.knots.assign(request->radius_knots,
                                    request->radius_knots + request->radius_knot_count);
@@ -278,23 +364,13 @@ int32_t phx_mc_cad_trace_blend_ribbon(const phx_mc_cad_blend_request* request,
     opts.chamfer_angle = request->chamfer_angle;
     opts.sign1 = request->sign1 != 0 ? request->sign1 : static_cast<int8_t>(1);
     opts.sign2 = request->sign2 != 0 ? request->sign2 : static_cast<int8_t>(1);
-    opts.min_samples = request->min_samples > 0 ? request->min_samples : 17;
-    opts.max_samples = request->max_samples > 0 ? request->max_samples : 129;
-    opts.position_tolerance =
-        request->position_tolerance > 0.0 ? request->position_tolerance : 1e-6;
-    opts.angular_tolerance = request->angular_tolerance > 0.0 ? request->angular_tolerance : 1e-4;
-    opts.curvature_safety_factor =
-        request->curvature_safety_factor > 0.0 ? request->curvature_safety_factor : 0.99;
-    opts.parallelism =
-        request->parallelism > 0 ? static_cast<uint32_t>(request->parallelism) : 1u;
+    opts.parallelism = static_cast<uint32_t>(workers_i32);
 
     auto handle = std::make_unique<phx_mc_cad_blend_result>();
     handle->result = phx::mc::cad::trace_rolling_ball_ribbon(
-        geom, request->surf1, request->surf2, guide, opts, request->coeff_lo, request->coeff_hi,
-        request->coeff_count);
+        geom, request->surf1, request->surf2, guide, opts, clo, chi, ccount);
 
     const auto& r = handle->result;
-    std::memset(summary, 0, sizeof(*summary));
     summary->status = static_cast<int32_t>(r.status);
     summary->regularity_certified = r.regularity_certified ? 1 : 0;
     summary->non_self_intersection_certified = r.non_self_intersection_certified ? 1 : 0;
@@ -330,7 +406,14 @@ int32_t phx_mc_cad_trace_blend_ribbon(const phx_mc_cad_blend_request* request,
 int32_t phx_mc_cad_blend_export(const phx_mc_cad_blend_result* result,
                                 const phx_mc_cad_blend_export_arrays* arrays) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (result == nullptr || arrays == nullptr) return PHX_MC_INVALID_ARGUMENT;
+    if (result == nullptr || arrays == nullptr || arrays->u_knot_capacity < 0 ||
+        arrays->v_knot_capacity < 0 || arrays->ctrl_capacity < 0 ||
+        arrays->rail1_knot_capacity < 0 || arrays->rail1_ctrl_capacity < 0 ||
+        arrays->rail2_knot_capacity < 0 || arrays->rail2_ctrl_capacity < 0 ||
+        arrays->spine_knot_capacity < 0 || arrays->spine_ctrl_capacity < 0 ||
+        arrays->sample_capacity < 0 || arrays->reason_capacity < 0) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
     const auto& r = result->result;
     const int64_t nu_k = static_cast<int64_t>(r.ribbon.u_knots.size());
     const int64_t nv_k = static_cast<int64_t>(r.ribbon.v_knots.size());
@@ -423,33 +506,39 @@ int32_t phx_mc_cad_recover_pcurve(const phx_mc_cad_pcurve_request* request,
                                   phx_mc_cad_pcurve_summary* summary) {
   return phx::mc::guarded([&]() -> int32_t {
     if (out_result != nullptr) *out_result = nullptr;
+    if (summary != nullptr) std::memset(summary, 0, sizeof(*summary));
     if (request == nullptr || request->model == nullptr || out_result == nullptr ||
         summary == nullptr) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(request->max_healing_tolerance) || request->max_healing_tolerance < 0.0) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
 
+    phx::mc::cad::PCurveRecoverOptions opts{};
+    int32_t workers_i32 = 1;
+    opts.max_healing_tolerance = request->max_healing_tolerance;
+    if (!optional_positive_i32(request->min_samples, 17, opts.min_samples) ||
+        !optional_positive_i32(request->max_samples, 257, opts.max_samples) ||
+        !optional_positive_i32(request->degree, 3, opts.degree) ||
+        !optional_positive_i32(request->cert_max_depth, 10, opts.cert_max_depth) ||
+        !optional_positive_i32(request->parallelism, 1, workers_i32)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    opts.parallelism = static_cast<uint32_t>(workers_i32);
+
     phx::mc::cad::CadGeometry geom;
     const int32_t bind_rc = geom.bind(*request->model);
     if (bind_rc != PHX_MC_OK) return bind_rc;
 
-    phx::mc::cad::PCurveRecoverOptions opts{};
-    opts.max_healing_tolerance = request->max_healing_tolerance;
-    opts.min_samples = request->min_samples > 0 ? request->min_samples : 17;
-    opts.max_samples = request->max_samples > 0 ? request->max_samples : 257;
-    opts.degree = request->degree > 0 ? request->degree : 3;
-    opts.cert_max_depth = request->cert_max_depth > 0 ? request->cert_max_depth : 10;
-    opts.parallelism =
-        request->parallelism > 0 ? static_cast<uint32_t>(request->parallelism) : 1u;
-
-    const double* clo = request->coeff_lo;
-    const double* chi = request->coeff_hi;
-    int64_t ccount = request->coeff_count;
-    if (clo == nullptr && chi == nullptr && ccount == 0 && request->model->node_count > 0) {
-      clo = request->model->node_reals;
-      chi = request->model->node_reals;
-      ccount = request->model->node_real_offsets[request->model->node_count];
+    const double* clo = nullptr;
+    const double* chi = nullptr;
+    int64_t ccount = 0;
+    if (!resolve_capi_coeffs(*request->model, request->coeff_lo, request->coeff_hi,
+                             request->coeff_count, clo, chi, ccount)) {
+      return PHX_MC_INVALID_ARGUMENT;
     }
 
     auto handle = std::make_unique<phx_mc_cad_pcurve_result>();
@@ -458,7 +547,6 @@ int32_t phx_mc_cad_recover_pcurve(const phx_mc_cad_pcurve_request* request,
         request->uv_hi, request->periods, clo, chi, ccount, opts);
 
     const auto& r = handle->result;
-    std::memset(summary, 0, sizeof(*summary));
     summary->status = static_cast<int32_t>(r.status);
     summary->degree = r.degree;
     summary->knot_count = static_cast<int64_t>(r.knots.size());
@@ -475,7 +563,9 @@ int32_t phx_mc_cad_recover_pcurve(const phx_mc_cad_pcurve_request* request,
 int32_t phx_mc_cad_pcurve_export(const phx_mc_cad_pcurve_result* result, int64_t knot_capacity,
                                  double* knots, int64_t ctrl_capacity, double* ctrl_uv) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (result == nullptr) return PHX_MC_INVALID_ARGUMENT;
+    if (result == nullptr || knot_capacity < 0 || ctrl_capacity < 0) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
     const auto& r = result->result;
     const int64_t nk = static_cast<int64_t>(r.knots.size());
     const int64_t np = static_cast<int64_t>(r.ctrl_uv.size() / 2);

@@ -270,6 +270,57 @@ class CurvingSource {
     return PHX_MC_OK;
   }
 
+  // Free p-curve axis of each pole use, keyed by (face, corner).
+  template <int Order>
+  int32_t load_pole_axes(std::vector<PoleAxis>& poles) const {
+    return pole_axes<Order>(poles);
+  }
+
+  // Computes the chart site for a cubic face interior node, aligning any pole
+  // corner's degenerate free coordinate to the angular bisector of the non-pole
+  // corners before averaging so non-spherical pole surfaces stay symmetric.
+  ChartPoint face_chart_site(const std::vector<PoleAxis>& poles, int32_t patch,
+                             const std::array<int32_t, 3>& sorted_verts,
+                             std::array<ChartPoint, 3> corners) const {
+    constexpr double third = 1.0 / 3.0;
+    int pa[3] = {pole_axis(poles, patch, sorted_verts[0]),
+                 pole_axis(poles, patch, sorted_verts[1]),
+                 pole_axis(poles, patch, sorted_verts[2])};
+    int pole_count = 0;
+    for (int m = 0; m < 3; ++m)
+      if (pa[m] >= 0) ++pole_count;
+    ChartPoint linear = centroid(corners[0], corners[1], corners[2]);
+    if (pole_count == 1) {
+      int p = -1, a = -1, b = -1;
+      for (int m = 0; m < 3; ++m) {
+        if (pa[m] >= 0) p = m;
+        else if (a < 0) a = m;
+        else b = m;
+      }
+      const int axis = pa[p];
+      const double mid = std::midpoint(corners[a][axis], corners[b][axis]);
+      corners[p][axis] = mid;
+      linear = centroid(corners[0], corners[1], corners[2]);
+      linear[axis] = mid;
+    } else if (pole_count == 2) {
+      int np = -1;
+      for (int m = 0; m < 3; ++m)
+        if (pa[m] < 0) np = m;
+      int shared_axis = -1;
+      bool same_axis = true;
+      for (int m = 0; m < 3; ++m) {
+        if (pa[m] >= 0) {
+          corners[m][pa[m]] = corners[np][pa[m]];
+          if (shared_axis < 0) shared_axis = pa[m];
+          else if (shared_axis != pa[m]) same_axis = false;
+        }
+      }
+      linear = centroid(corners[0], corners[1], corners[2]);
+      if (same_axis && shared_axis >= 0) linear[shared_axis] = corners[np][shared_axis];
+    }
+    return chart_site(patch, corners, {third, third, third}, linear);
+  }
+
  private:
   static int64_t find_edge(const std::vector<Edge>& edges, int32_t a, int32_t b) {
     const Edge key{std::min(a, b), std::max(a, b)};
@@ -731,6 +782,9 @@ int32_t place_cubic_faces(const cad::CadGeometry& geometry, const CurvingSource&
   result.nodes.resize(edge_nodes + face_count);
   if (face_owners != nullptr) face_owners->reserve(face_count);
 
+  std::vector<PoleAxis> poles;
+  const int32_t pole_status = source.load_pole_axes<3>(poles);
+  if (pole_status != PHX_MC_OK) return pole_status;
   cad::EvaluationWorkspace workspace;
   std::size_t node = edge_nodes;
   for (std::size_t first = 0; first < slots.size(); ++node) {
@@ -750,9 +804,7 @@ int32_t place_cubic_faces(const cad::CadGeometry& geometry, const CurvingSource&
       const int64_t row = ~owner;
       const auto corners = chart_corners(input.triangles + 3 * row, input.triangle_uv + 6 * row);
       const auto patch = input.triangle_patches[row];
-      constexpr double third = 1.0 / 3.0;
-      const auto uv = source.chart_site(patch, corners, {third, third, third},
-                                        centroid(corners[0], corners[1], corners[2]));
+      const auto uv = source.face_chart_site(poles, patch, key, corners);
       if (!geometry.jets(geometry.surface_node(patch), uv.data(), 0, xyz.data(), workspace))
         return PHX_MC_INVALID_INPUT;
     } else {

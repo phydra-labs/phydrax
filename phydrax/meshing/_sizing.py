@@ -27,7 +27,7 @@ from ._metric import (
     MeshMetricField,
     MetricGradationKind,
 )
-from ._scope import MeshingScope
+from ._scope import MeshingEntityKind, MeshingScope
 
 
 class SizeControlStrength(StrEnum):
@@ -396,7 +396,10 @@ class SizeComplianceDeclaration:
         above_value = _extreme(measures, np.flatnonzero(above), largest=False)
         if above_value is None:
             return True
-        assert below_value is not None
+        if below_value is None:
+            raise RuntimeError(
+                "Finite size-measure order statistic is unexpectedly absent."
+            )
         # sign((1-g) sqrt(x) + g sqrt(y) - sqrt(F) c - d), both sides >= 0:
         # sign(r + p sqrt(xy) - q sqrt(F)) with p, q >= 0.
         alpha, beta = 1 - weight, weight
@@ -1114,6 +1117,18 @@ class SizeResolutionReport(StrictModule, NonTrainableState):
         )
 
 
+def _scope_binding(
+    scope: MeshingScope, /
+) -> tuple[str, str, MeshingEntityKind, int, str]:
+    return (
+        scope.source_id,
+        scope.source_revision,
+        scope.entity_kind,
+        scope.entity_dimension,
+        scope.entity_set_id,
+    )
+
+
 def _control_scopes(control: SizeControl, /) -> tuple[MeshingScope, ...]:
     if isinstance(control, ProximitySizeControl):
         return control.source_scope, control.target_scope
@@ -1162,7 +1177,10 @@ def _proximity_gaps(
     ):
         nearest, distance = _nearest_rows(points, queries, candidates)
         if control.opposite_normals_only:
-            assert normals is not None
+            if normals is None:
+                raise ValueError(
+                    "Opposite-normal proximity controls require sample normals."
+                )
             facing = np.sum(normals[queries] * normals[nearest], axis=1) < 0.0
             distance = np.where(facing, distance, np.inf)
         gaps[queries] = np.minimum(gaps[queries], distance)
@@ -1365,6 +1383,20 @@ def resolve_size_controls(
         normal_values.shape != points.shape or not np.all(np.isfinite(normal_values))
     ):
         raise ValueError("Sample normals must be finite and aligned with samples.")
+    bindings = {
+        _scope_binding(scope)
+        for control in controls_
+        for scope in _control_scopes(control)
+    }
+    if len(bindings) != 1:
+        raise ValueError(
+            "Size controls resolved against unqualified sample_entity_ids must share "
+            "one exact entity binding."
+        )
+    sample_binding = next(iter(bindings))
+    sample_keys = {
+        (sample_binding, int(identifier)) for identifier in identifiers.tolist()
+    }
     candidates = []
     masks = []
     lower_bounds = []
@@ -1372,17 +1404,25 @@ def resolve_size_controls(
     overlaps = []
     for left, control in enumerate(controls_):
         scopes = _control_scopes(control)
-        entity_ids = np.unique(
-            np.concatenate(
-                tuple(np.asarray(scope.entity_ids, dtype=np.int64) for scope in scopes)
-            )
+        control_keys = {
+            (_scope_binding(scope), int(identifier))
+            for scope in scopes
+            for identifier in np.asarray(scope.entity_ids, dtype=np.int64).tolist()
+        }
+        matched_ids = np.asarray(
+            sorted(
+                identifier
+                for binding, identifier in control_keys
+                if (binding, identifier) in sample_keys
+            ),
+            dtype=np.int64,
         )
-        mask = np.isin(identifiers, entity_ids)
+        mask = np.isin(identifiers, matched_ids)
         if not np.any(mask):
             raise ValueError("A size control resolves to no supplied sample entities.")
         for second in controls_[left + 1 :]:
             if any(
-                first_scope.entity_set_id == second_scope.entity_set_id
+                _scope_binding(first_scope) == _scope_binding(second_scope)
                 and np.intersect1d(first_scope.entity_ids, second_scope.entity_ids).size
                 for first_scope in scopes
                 for second_scope in _control_scopes(second)

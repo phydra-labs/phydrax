@@ -92,6 +92,11 @@ struct HealingReport {
   int64_t shells_flipped = 0;
   std::vector<EntityDisplacement> vertex_displacements;
   std::vector<int32_t> unhealed_open_edges;
+  // Provenance across compaction: for each compacted output vertex, the canonical
+  // minimum original input vertex ID; and for each original input vertex, its output
+  // vertex ID (or -1 if removed/unreferenced).
+  std::vector<int32_t> output_vertex_source_ids;
+  std::vector<int32_t> input_to_output_vertex;
 };
 
 // Runs the enabled displacement-bounded topology healing passes on `input` and writes

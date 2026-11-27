@@ -34,6 +34,7 @@ from ...geometry._source_boundary_records import (
     rational_chart_tokens,
     SourceBoundaryChartWitness,
 )
+from ...geometry._source_identity import source_entity_id
 from ...typing import checked
 from .._association import (
     GeometryAssociation,
@@ -50,7 +51,13 @@ from .._contracts import (
     VolumeFillStrategy,
     VolumeMeshingSpec,
 )
-from .._controls import BoundaryLayerRoute, PatchControl, TransfiniteCurveControl
+from .._controls import (
+    BlockInterfaceControl,
+    BoundaryLayerRoute,
+    PatchControl,
+    RegionControl,
+    TransfiniteCurveControl,
+)
 from .._multiblock import (
     glue_structured_blocks,
     logical_face_vertices,
@@ -72,7 +79,11 @@ from .._organization import (
 from .._result import MeshingComplianceReport
 from .._scope import _SourceEntityScopes, MeshingEntityKind, MeshingScope
 from .._sizing import SizeControlStrength, UniformSizeControl
-from .._structured import generate_structured_block, StructuredConstruction
+from .._structured import (
+    generate_structured_block,
+    StructuredConstruction,
+    TransfiniteBlock,
+)
 from .._sweep import generate_sweep, SweepConstruction, SweepMapKind
 from ._native_options import NativeMeshingOptions
 from ._native_schedules import NativeStructuredSchedule
@@ -159,6 +170,148 @@ def _source_scope_is_bound(
     return _source_scope_keys(source, scope) is not None
 
 
+def _effective_maximum_deviation(
+    source: NativeStructuredSource | NativeSweepSource,
+    specification: SurfaceMeshingSpec | VolumeMeshingSpec,
+    /,
+) -> float | None:
+    """Return the tighter declared fidelity bound across source and request."""
+    bounds = tuple(
+        bound
+        for bound in (source.maximum_deviation, specification.maximum_deviation)
+        if bound is not None
+    )
+    return min(bounds) if bounds else None
+
+
+def _resolve_region_scope(
+    source: NativeStructuredSource | NativeSweepSource,
+    scope: MeshingScope,
+    /,
+) -> str | None:
+    """Resolve one dimension-3 region scope to its canonical declared source region."""
+    if scope.entity_kind is not MeshingEntityKind.GEOMETRY or scope.entity_dimension != 3:
+        return None
+    keys = _source_scope_keys(source, scope)
+    if keys is None or len(keys) != 1:
+        return None
+    regions = _domain_region_ids(source.domain)
+    if not regions:
+        return None
+    key_to_region: dict[str, str] = {}
+    for region in regions:
+        key_to_region[region] = region
+        key_to_region[
+            source_entity_id(
+                source.source_id,
+                source.source_revision,
+                "region",
+                region,
+                occurrence_path=(),
+            )
+        ] = region
+    return key_to_region.get(keys[0])
+
+
+def _region_control_bindings(
+    source: NativeStructuredSource | NativeSweepSource,
+    specification: SurfaceMeshingSpec | VolumeMeshingSpec,
+    /,
+) -> tuple[dict[str, RegionControl], list[str]]:
+    """Map canonical source regions to validated region controls via scope identity."""
+    issues: list[str] = []
+    controls_by_region: dict[str, RegionControl] = {}
+    for control in specification.region_controls:
+        resolved = _resolve_region_scope(source, control.scope)
+        if resolved is None:
+            issues.append(
+                "source-owned entity banks selecting one declared source region for region controls"
+            )
+            continue
+        if not control.meshing_enabled:
+            issues.append(
+                "enabled region controls for every occupied block (meshing_enabled=False is unsupported)"
+            )
+            continue
+        previous = controls_by_region.get(resolved)
+        if previous is not None and (
+            previous.region_name,
+            previous.material_id,
+            previous.role,
+        ) != (control.region_name, control.material_id, control.role):
+            issues.append("consistent region controls per declared source region")
+            continue
+        controls_by_region[resolved] = control
+    return controls_by_region, issues
+
+
+def _selected_structured_blocks(
+    source: NativeStructuredSource,
+    specification: SurfaceMeshingSpec | VolumeMeshingSpec,
+    /,
+) -> tuple[tuple[TransfiniteBlock, ...], tuple[BlockInterfaceControl, ...]] | None:
+    """Resolve the blocks and internal interfaces selected by a structured scope."""
+    if not isinstance(specification, SurfaceMeshingSpec):
+        return source.blocks, source.interfaces
+    scope = specification.scope
+    all_ids = np.asarray(source.scope_entity_ids(2), dtype=np.int64)
+    selected_ids = np.asarray(scope.entity_ids, dtype=np.int64)
+    if (
+        scope.entity_kind is MeshingEntityKind.GEOMETRY
+        and scope.entity_dimension == 2
+        and (scope.source_id, scope.source_revision)
+        == (source.source_id, source.source_revision)
+        and scope.entity_set_id == source.scope_entity_set_id(2)
+        and np.array_equal(np.sort(selected_ids), np.sort(all_ids))
+    ):
+        return source.blocks, source.interfaces
+    keys = _source_scope_keys(source, scope)
+    if keys is None or not keys:
+        return None
+    block_by_key: dict[str, TransfiniteBlock] = {}
+    for block in source.blocks:
+        block_by_key[
+            source_entity_id(
+                source.source_id,
+                source.source_revision,
+                "surface",
+                block.name,
+                occurrence_path=(),
+            )
+        ] = block
+        block_by_key.setdefault(block.name, block)
+    if all(key in block_by_key for key in keys):
+        selected_names = {block_by_key[key].name for key in keys}
+        selected_blocks = tuple(
+            block for block in source.blocks if block.name in selected_names
+        )
+        selected_interfaces = tuple(
+            interface
+            for interface in source.interfaces
+            if interface.first_block in selected_names
+            and interface.second_block in selected_names
+        )
+        return selected_blocks, selected_interfaces
+    owner = (
+        source.fidelity_source.owner
+        if isinstance(source.fidelity_source, PiecewiseLinearBoundarySource)
+        else None
+    )
+    for candidate in (source.domain, source.fidelity_source, owner):
+        if (
+            isinstance(candidate, _SourceEntityScopes)
+            and (candidate.source_id, candidate.source_revision)
+            == (scope.source_id, scope.source_revision)
+            and candidate.scope_entity_set_id(2) == scope.entity_set_id
+            and np.array_equal(
+                np.sort(selected_ids),
+                np.sort(np.asarray(candidate.scope_entity_ids(2), dtype=np.int64)),
+            )
+        ):
+            return source.blocks, source.interfaces
+    return None
+
+
 def _structured_interface_patch_regions(
     source: NativeStructuredSource,
     control: PatchControl,
@@ -215,6 +368,8 @@ def _structured_interface_patches(
     mesh: CellMesh,
     zones: tuple[MeshZone, ...],
     /,
+    *,
+    zone_ids_by_region: dict[str, str] | None = None,
 ) -> tuple[MeshPatch, ...]:
     """Publish admitted interface patch controls on block-region separating faces."""
     if not isinstance(specification, VolumeMeshingSpec) or not (
@@ -238,9 +393,13 @@ def _structured_interface_patches(
             for local in local_faces:
                 key = tuple(sorted(int(cell[index]) for index in local))
                 face_regions.setdefault(face_rows[key], []).append(region)
-    zone_ids = {
-        zone.name: zone.zone_id for zone in zones if zone.role is MeshZoneRole.REGION
-    }
+    zone_ids = (
+        dict(zone_ids_by_region)
+        if zone_ids_by_region is not None
+        else {
+            zone.name: zone.zone_id for zone in zones if zone.role is MeshZoneRole.REGION
+        }
+    )
     patches: list[MeshPatch] = []
     for control in specification.patch_controls:
         names = _structured_interface_patch_regions(source, control)
@@ -310,6 +469,37 @@ def structured_support_issues(
     scope = _specification_scope(specification)
     if _source_scope_keys(source, scope) is None:
         issues.append("a source-owned entity bank for the structured scope")
+    elif isinstance(specification, SurfaceMeshingSpec):
+        selection = _selected_structured_blocks(source, specification)
+        if selection is None:
+            issues.append(
+                "a complete source scope or block-level surface scope for structured blocks"
+            )
+        else:
+            selected_blocks, selected_interfaces = selection
+            if (
+                len(selected_blocks) < len(source.blocks)
+                and target.ambient_dimension == 2
+                and isinstance(source.fidelity_source, ParametricCurveBoundarySource)
+            ):
+                active_interfaces = {
+                    face
+                    for interface in selected_interfaces
+                    for face in (
+                        (interface.first_block, interface.first_face),
+                        (interface.second_block, interface.second_face),
+                    )
+                }
+                curve_ids = set(source.fidelity_source.curve_entity_ids)
+                if any(
+                    (block.name, face) not in active_interfaces
+                    and boundary.source_id not in curve_ids
+                    for block in selected_blocks
+                    for face, boundary in enumerate(block.boundaries)
+                ):
+                    issues.append(
+                        "authored source curve charts for every exterior boundary of the selected blocks"
+                    )
     if any(not interface.conforming for interface in source.interfaces):
         issues.append("conforming interfaces for one canonical mesh topology")
     if any(
@@ -352,11 +542,10 @@ def structured_support_issues(
                 "background metrics not represented by the declared block contract"
             )
     if isinstance(specification, VolumeMeshingSpec):
-        if any(
-            _source_scope_keys(source, control.scope) is None
-            for control in specification.region_controls
-        ):
-            issues.append("source-owned entity banks for structured region controls")
+        controls_by_region, region_issues = _region_control_bindings(
+            source, specification
+        )
+        issues.extend(region_issues)
         if specification.protected_features:
             issues.append(
                 "volume feature scopes not bound to transfinite source boundaries"
@@ -379,13 +568,13 @@ def structured_support_issues(
             or any(seed.region_name not in names for seed in seeds)
         ):
             issues.append("region seeds naming distinct declared source regions")
-        controls = {
-            control.region_name: control for control in specification.region_controls
-        }
         if any(
-            seed.region_name in controls
+            seed.region_name in controls_by_region
             and (seed.material_id, seed.role)
-            != (controls[seed.region_name].material_id, controls[seed.region_name].role)
+            != (
+                controls_by_region[seed.region_name].material_id,
+                controls_by_region[seed.region_name].role,
+            )
             for seed in seeds
         ):
             issues.append("region seed and region control material agreement")
@@ -538,11 +727,8 @@ def sweep_support_issues(
     if specification.periodic_constraints:
         issues.append("periodic controls outside the explicit sweep map")
     issues.extend(_sweep_layer_control_issues(source, specification))
-    if any(
-        _source_scope_keys(source, control.scope) is None
-        for control in specification.region_controls
-    ):
-        issues.append("source-owned entity banks for sweep region controls")
+    _, sweep_region_issues = _region_control_bindings(source, specification)
+    issues.extend(sweep_region_issues)
     if specification.patch_controls or specification.protected_features:
         issues.append("volume facet/feature scopes not bound to the swept source profile")
     if specification.region_seeds or specification.hole_seeds:
@@ -1042,6 +1228,8 @@ def _structured_curve_witness(
     constructions: tuple[StructuredConstruction, ...],
     combined: MultiblockConstruction,
     /,
+    *,
+    active_interfaces: tuple[BlockInterfaceControl, ...] | None = None,
 ) -> SourceBoundaryChartWitness | None:
     query = source.fidelity_source
     if (combined.mesh.topological_dimension, combined.mesh.ambient_dimension) != (2, 2):
@@ -1051,9 +1239,12 @@ def _structured_curve_witness(
     mesh = combined.mesh
     source_blocks = {block.name: block for block in source.blocks}
     local_blocks = {item.mesh.blocks[0].name: item for item in constructions}
+    used_interfaces = (
+        source.interfaces if active_interfaces is None else active_interfaces
+    )
     interfaces = {
         face
-        for interface in source.interfaces
+        for interface in used_interfaces
         for face in (
             (interface.first_block, interface.first_face),
             (interface.second_block, interface.second_face),
@@ -1082,7 +1273,9 @@ def _structured_curve_witness(
         topology = reference_cell_topology(block.cell_kind)
         reference_vertices = np.asarray(topology.vertices, dtype=np.float64)
         local_cells = np.asarray(construction.mesh.blocks[0].vertices, dtype=np.int64)
-        for row, vertices in enumerate(np.asarray(block.vertices, dtype=np.int64)):
+        block_vertices = np.asarray(block.vertices, dtype=np.int64)
+        for row in range(block_vertices.shape[0]):
+            vertices = block_vertices[row]
             logical = np.stack(
                 np.unravel_index(local_cells[row], construction.logical_shape, order="C"),
                 axis=-1,
@@ -1185,9 +1378,7 @@ def _anchor_proved_planar_boundary(
         or geometry.restriction_source is not None
     ):
         return combined
-    tolerance = source.maximum_deviation
-    if tolerance is None:
-        tolerance = specification.maximum_deviation
+    tolerance = _effective_maximum_deviation(source, specification)
     if tolerance is None or tolerance <= 0.0:
         return combined
     source_points = np.asarray(domain.vertices, dtype=np.float64)
@@ -1430,6 +1621,8 @@ def _structured_organization(
     combined: MultiblockConstruction,
     fidelity_witness: SourceBoundaryChartWitness | None,
     /,
+    *,
+    active_interfaces: tuple[BlockInterfaceControl, ...] | None = None,
 ) -> NativeMeshOrganization:
     mesh = combined.mesh
     block_vertices = dict(combined.block_vertex_ids)
@@ -1493,7 +1686,10 @@ def _structured_organization(
                         _mesh_scope(mesh, boundary_dimension, selected),
                     )
                 )
-    for interface in source.interfaces:
+    used_interfaces = (
+        source.interfaces if active_interfaces is None else active_interfaces
+    )
+    for interface in used_interfaces:
         first = constructions_by_name[interface.first_block]
         face = logical_face_vertices(first.logical_shape, interface.first_face).reshape(
             -1
@@ -1941,7 +2137,7 @@ def _sweep_organization(
                     _mesh_scope(mesh, 2, seam_faces),
                 )
             )
-    zones = _region_zones(source, specification, mesh)
+    zones, _ = _region_zones(source, specification, mesh)
     return NativeMeshOrganization(
         labels=tuple(labels),
         attributes=tuple(attributes),
@@ -2103,11 +2299,9 @@ def _minimum_surface_angle(mesh: CellMesh, geometry: CellGeometrySpec, /) -> flo
         topology = reference_cell_topology(block.cell_kind)
         vertices = np.asarray(topology.vertices, dtype=np.float64)
         _, gradients = element.tabulate(vertices)
-        jacobians = np.einsum(
-            "vjd,cjk->cvkd",
-            np.asarray(gradients),
-            points[np.asarray(route, dtype=np.int64)],
-        )
+        grads = np.asarray(gradients, dtype=np.float64)
+        cell_points = points[np.asarray(route, dtype=np.int64)]
+        jacobians = np.swapaxes(cell_points, 1, 2)[:, None, :, :] @ grads[None, :, :, :]
         for corner, vertex in enumerate(vertices):
             neighbors = [
                 second if first == corner else first
@@ -2117,7 +2311,7 @@ def _minimum_surface_angle(mesh: CellMesh, geometry: CellGeometrySpec, /) -> flo
             if len(neighbors) != 2:
                 raise ValueError("Surface corner quality requires two incident edges.")
             directions = vertices[neighbors] - vertex
-            tangents = np.einsum("ckd,ed->cek", jacobians[:, corner], directions)
+            tangents = np.swapaxes(jacobians[:, corner] @ directions.T, 1, 2)
             lengths = np.linalg.norm(tangents, axis=-1)
             if not np.all(np.isfinite(lengths)) or np.any(lengths <= 0.0):
                 raise ValueError(
@@ -2270,8 +2464,8 @@ def _cell_regions(
     names = tuple(block.name for block in mesh.blocks)
     if not block_regions and len(region_ids) == 1:
         block_regions = {name: region_ids[0] for name in names}
-    if set(block_regions) != set(names) or any(
-        region not in region_ids for region in block_regions.values()
+    if not set(names) <= set(block_regions) or any(
+        block_regions[name] not in region_ids for name in names
     ):
         raise ValueError(
             "Every structured output block must have one declared source-domain region."
@@ -2384,17 +2578,24 @@ def _region_zones(
     specification: SurfaceMeshingSpec | VolumeMeshingSpec,
     mesh: CellMesh,
     /,
-) -> tuple[MeshZone, ...]:
+) -> tuple[tuple[MeshZone, ...], dict[str, str]]:
     if mesh.topological_dimension != 3:
-        return ()
+        return (), {}
     regions = _domain_region_ids(source.domain)
     if not regions:
-        return ()
+        return (), {}
+    controls_by_region, region_issues = _region_control_bindings(source, specification)
+    if region_issues:
+        raise MeshingFailure(
+            MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+            "; ".join(dict.fromkeys(region_issues)),
+            provider_code="native_structured_organization",
+            stage="organization",
+        )
     block_regions = dict(source.block_regions)
     names = tuple(block.name for block in mesh.blocks)
     if not block_regions and len(regions) == 1:
         block_regions = {name: regions[0] for name in names}
-    controls = {control.region_name: control for control in specification.region_controls}
     seeds = {
         seed.region_name: seed
         for seed in (
@@ -2403,27 +2604,44 @@ def _region_zones(
             else ()
         )
     }
+    occupied = [
+        (
+            region,
+            tuple(
+                int(identifier)
+                for name, block in zip(names, mesh.blocks, strict=True)
+                if block_regions.get(name) == region
+                for identifier in np.asarray(block.global_ids, dtype=np.int64)
+            ),
+        )
+        for region in regions
+    ]
+    occupied = [(region, ids) for region, ids in occupied if ids]
+    proposed_names: dict[str, str] = {}
+    for region, _ in occupied:
+        control = controls_by_region.get(region)
+        proposed_names[region] = region if control is None else control.region_name
+    counts: dict[str, int] = {}
+    for candidate_name in proposed_names.values():
+        counts[candidate_name] = counts.get(candidate_name, 0) + 1
     zones: list[MeshZone] = []
-    for region in regions:
-        ids = tuple(
-            int(identifier)
-            for name, block in zip(names, mesh.blocks, strict=True)
-            if block_regions.get(name) == region
-            for identifier in np.asarray(block.global_ids, dtype=np.int64)
+    zone_ids_by_region: dict[str, str] = {}
+    for region, ids in occupied:
+        control = controls_by_region.get(region)
+        seed = seeds.get(region)
+        effective = control if control is not None else seed
+        proposed = proposed_names[region]
+        zone_name = region if counts[proposed] > 1 else proposed
+        zone = MeshZone(
+            zone_name,
+            MeshZoneRole.REGION,
+            _mesh_scope(mesh, 3, np.asarray(ids, dtype=np.int64)),
+            material_id=None if effective is None else effective.material_id,
+            region_role=None if effective is None else effective.role,
         )
-        if not ids:
-            continue
-        control = controls.get(region) or seeds.get(region)
-        zones.append(
-            MeshZone(
-                region,
-                MeshZoneRole.REGION,
-                _mesh_scope(mesh, 3, np.asarray(ids, dtype=np.int64)),
-                material_id=None if control is None else control.material_id,
-                region_role=None if control is None else control.role,
-            )
-        )
-    return tuple(zones)
+        zones.append(zone)
+        zone_ids_by_region[region] = zone.zone_id
+    return tuple(zones), zone_ids_by_region
 
 
 def _certification_request(
@@ -2473,11 +2691,7 @@ def _certification_request(
         domain=source.domain,
         cell_regions=_cell_regions(source, mesh),
         fidelity_source=source.fidelity_source,
-        fidelity_tolerance=(
-            source.maximum_deviation
-            if source.maximum_deviation is not None
-            else specification.maximum_deviation
-        ),
+        fidelity_tolerance=_effective_maximum_deviation(source, specification),
         fidelity_witness=fidelity_witness,
         feature_source=source,
         junction_vertices=junction_vertices,
@@ -2527,27 +2741,50 @@ class PreparedStructured(StrictModule):
 
     def execute(self, /) -> NativeMeshConstruction:
         source, specification = self.source, self.specification
+        selection = _selected_structured_blocks(source, specification)
+        if selection is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+                "The structured scope does not resolve to declared blocks.",
+                provider_code="native_structured_preflight",
+                stage="source_inspection",
+            )
+        selected_blocks, selected_interfaces = selection
         constructions = tuple(
             generate_structured_block(
                 block,
                 geometry_degree=specification.target.geometry_order,
                 optimization_steps=self.schedule.optimization_steps,
             )
-            for block in source.blocks
+            for block in selected_blocks
         )
-        combined = glue_structured_blocks(constructions, source.interfaces)
+        combined = glue_structured_blocks(constructions, selected_interfaces)
         if isinstance(specification, VolumeMeshingSpec):
             _validate_structured_region_seeds(
                 source, specification, combined.mesh, combined.geometry
             )
-        curve_witness = _structured_curve_witness(source, constructions, combined)
-        if isinstance(specification, SurfaceMeshingSpec) and curve_witness is not None:
+        curve_witness = _structured_curve_witness(
+            source,
+            constructions,
+            combined,
+            active_interfaces=selected_interfaces,
+        )
+        if (
+            isinstance(specification, SurfaceMeshingSpec)
+            and curve_witness is not None
+            and len(selected_blocks) == len(source.blocks)
+        ):
             anchored = _anchor_proved_planar_boundary(
                 source, specification, combined, curve_witness
             )
             if anchored is not combined:
                 combined = anchored
-                curve_witness = _structured_curve_witness(source, constructions, combined)
+                curve_witness = _structured_curve_witness(
+                    source,
+                    constructions,
+                    combined,
+                    active_interfaces=selected_interfaces,
+                )
         compliance = _size_compliance(combined.mesh, combined.geometry, specification)
         fidelity_witness = (
             _pwl_affine_boundary_overlay_witness(source, combined)
@@ -2557,14 +2794,22 @@ class PreparedStructured(StrictModule):
             else curve_witness
         )
         organization = _structured_organization(
-            source, constructions, combined, curve_witness
+            source,
+            constructions,
+            combined,
+            curve_witness,
+            active_interfaces=selected_interfaces,
         )
-        zones = _region_zones(source, specification, combined.mesh)
+        zones, zone_ids_by_region = _region_zones(source, specification, combined.mesh)
         organization = NativeMeshOrganization(
             patches=(
                 *organization.patches,
                 *_structured_interface_patches(
-                    source, specification, combined.mesh, zones
+                    source,
+                    specification,
+                    combined.mesh,
+                    zones,
+                    zone_ids_by_region=zone_ids_by_region,
                 ),
             ),
             zones=zones,
@@ -2623,6 +2868,21 @@ class PreparedSweep(StrictModule):
                 provider_code="native_sweep_preflight",
                 stage="source_inspection",
             )
+        if isinstance(source.domain, MappedReferenceDomain):
+            from ...geometry._mesh_certificates import _same_tree_content
+
+            owned = source.domain.coordinate_contract
+            rebuilt = SpatialCoordinateContract.from_dict(coordinate_contract.to_dict())
+            if not _same_tree_content(
+                coordinate_contract, rebuilt
+            ) or not _same_tree_content(owned, coordinate_contract):
+                raise MeshingFailure(
+                    MeshingFailureCategory.INVALID_SOURCE,
+                    "coordinate_contract must match the mapped sweep domain's bound "
+                    "units, coordinate system, and reference frame.",
+                    provider_code="native_sweep_preflight",
+                    stage="source_inspection",
+                )
         self.source = source
         self.specification = specification
         self.coordinate_contract = coordinate_contract
@@ -2656,9 +2916,10 @@ class PreparedSweep(StrictModule):
         organization = _sweep_organization(
             source, specification, construction, fidelity_witness
         )
+        zones, _ = _region_zones(source, specification, construction.mesh)
         organization = NativeMeshOrganization(
             patches=organization.patches,
-            zones=_region_zones(source, specification, construction.mesh),
+            zones=zones,
             labels=organization.labels,
             attributes=organization.attributes,
             associations=organization.associations,

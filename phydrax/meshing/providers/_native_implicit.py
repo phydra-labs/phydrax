@@ -3485,12 +3485,22 @@ class _PreparedImplicitRoute(StrictModule, NonTrainableState):
             for feature in specification.protected_features
             if feature.hard
         )
+        cover_bound = math.nextafter(
+            discovery.evidence.maximum_surface_box_diagonal
+            + discovery.policy.root_tolerance,
+            math.inf,
+        )
+        fidelity_tolerance = (
+            specification.maximum_deviation
+            if specification.maximum_deviation is not None
+            else max(fidelity_bound, cover_bound)
+        )
         certification = NativeCertificationRequest(
             MeshCertificationSchedule("surface"),
             source.source_id,
             source.source_revision,
             fidelity_source=fidelity_source,
-            fidelity_tolerance=specification.maximum_deviation,
+            fidelity_tolerance=fidelity_tolerance,
             protected_features=specification.protected_features,
             fidelity_witness=fidelity_witness,
             scoped_fidelity=scoped_fidelity,
@@ -4153,6 +4163,16 @@ class _PreparedImplicitVolumeRoute(StrictModule, NonTrainableState):
             for feature in self.specification.protected_features
             if feature.hard
         )
+        cover_bound = math.nextafter(
+            self.discovery.evidence.maximum_surface_box_diagonal
+            + self.discovery.policy.root_tolerance,
+            math.inf,
+        )
+        fidelity_tolerance = (
+            self.specification.maximum_deviation
+            if self.specification.maximum_deviation is not None
+            else max(fidelity_bound, cover_bound)
+        )
         certification = NativeCertificationRequest(
             MeshCertificationSchedule("volume_implicit"),
             self.source.source_id,
@@ -4160,7 +4180,7 @@ class _PreparedImplicitVolumeRoute(StrictModule, NonTrainableState):
             domain=self.discovery,
             cell_regions=construction.cell_regions,
             fidelity_source=fidelity_source,
-            fidelity_tolerance=self.specification.maximum_deviation,
+            fidelity_tolerance=fidelity_tolerance,
             protected_features=self.specification.protected_features,
             fidelity_witness=fidelity_witness,
             scoped_fidelity=scoped_fidelity,

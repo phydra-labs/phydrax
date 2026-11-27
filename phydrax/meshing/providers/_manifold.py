@@ -97,7 +97,14 @@ def _vertex_property_columns(
     ):
         if not isinstance(values, tuple) or len(values) != len(operands):
             raise ValueError(f"Vertex property {name!r} needs one array per operand.")
-        arrays = tuple(np.asarray(value, dtype=np.float64) for value in values)
+        raw_arrays = tuple(np.asarray(value) for value in values)
+        for raw in raw_arrays:
+            if np.iscomplexobj(raw) or raw.dtype.kind not in "iuf":
+                raise TypeError(
+                    f"Vertex property {name!r} must be real-valued; dtype "
+                    f"{raw.dtype} is unsupported."
+                )
+        arrays = tuple(raw.astype(np.float64, copy=False) for raw in raw_arrays)
         component_shape = arrays[0].shape[1:]
         for surface, array, block in zip(operands, arrays, blocks, strict=True):
             if (

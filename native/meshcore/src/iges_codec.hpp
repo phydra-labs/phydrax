@@ -62,6 +62,7 @@ struct IgesEntry {
   int32_t form = 0;
   int32_t param_line_count = 0;
   int32_t status_number = 0;
+  int32_t color_number = 0;
   uint32_t param_offset = 0;
   uint32_t param_count = 0;
   char label[9] = {};

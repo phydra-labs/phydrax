@@ -67,6 +67,7 @@ from ..geometry._rational import (
 )
 from ..typing import checked
 from ._metric import interpolate_mesh_metric, MeshMetricField
+from ._scope import MeshingEntityKind
 
 
 class CellQualityEvaluation(StrictModule):
@@ -105,6 +106,8 @@ class CellQualityEvaluation(StrictModule):
     measure_absolute_errors: Array | None = None
     measure_geometry_id: str | None = eqx.field(static=True, default=None)
     measure_exact: bool | None = eqx.field(static=True, default=None)
+    mesh_id: str | None = eqx.field(static=True, default=None)
+    measure_mesh_id: str | None = eqx.field(static=True, default=None)
 
 
 def _nan_extreme(values: np.ndarray, reducer: Any, /) -> float:
@@ -328,6 +331,14 @@ class CellQualityReport(StrictModule, NonTrainableState):
         _require_quality_thresholds(_GateThresholds(*thresholds))
         if not isinstance(mesh_id, str) or not mesh_id:
             raise ValueError("Quality report requires the summarized mesh identity.")
+        if (
+            evaluation.measure_absolute_errors is not None
+            and evaluation.measure_mesh_id is not None
+            and evaluation.measure_mesh_id != mesh_id
+        ):
+            raise ValueError(
+                "Mapped quality measures are not bound to the summarized mesh."
+            )
         known = set(identifiers.tolist())
         failure_sets = tuple(
             tuple(int(value) for value in values)
@@ -1548,14 +1559,32 @@ def _vertex_metric(mesh: CellMesh, metric: MeshMetricField | None, /) -> Array |
         return None
     if not isinstance(metric, MeshMetricField):
         raise TypeError("metric must be MeshMetricField or None.")
+    scope = metric.scope
+    vertices = mesh.entity_set(0)
+    if (
+        scope.entity_kind is not MeshingEntityKind.MESH
+        or scope.entity_dimension != 0
+        or scope.source_id != mesh.mesh_id
+        or scope.source_revision != mesh.numeric_version
+        or scope.entity_set_id != vertices.entity_set_id
+    ):
+        raise ValueError("Quality metric must be bound to the mesh vertices.")
     dimension = mesh.ambient_dimension
-    if metric.values.shape != (mesh.coordinates.shape[0], dimension, dimension) or not (
-        np.array_equal(
-            np.asarray(metric.scope.entity_ids), np.asarray(mesh.vertex_global_ids)
-        )
+    identifiers = np.asarray(scope.entity_ids, dtype=np.int64)
+    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    if (
+        metric.values.shape != (vertex_ids.size, dimension, dimension)
+        or identifiers.size != vertex_ids.size
     ):
         raise ValueError("Quality metric must be one ambient tensor per mesh vertex.")
-    return metric.values
+    if np.array_equal(identifiers, vertex_ids):
+        return metric.values
+    positions = np.searchsorted(identifiers, vertex_ids)
+    if np.any(positions >= identifiers.size) or not np.array_equal(
+        identifiers[positions], vertex_ids
+    ):
+        raise ValueError("Quality metric must cover every mesh vertex.")
+    return metric.values[jnp.asarray(positions, dtype=jnp.int32)]
 
 
 def _cell_metric(values: Array | None, rows: np.ndarray, /) -> Array | None:
@@ -1667,6 +1696,16 @@ def evaluate_cell_quality(
             "metric": None if metric is None else metric.metric_id,
         }
     )
+    bound_mesh_id = (
+        (
+            mesh.mesh_id
+            if coordinates is None
+            or np.array_equal(points, np.asarray(mesh.coordinates, dtype=np.float64))
+            else ""
+        )
+        if host
+        else None
+    )
     return CellQualityEvaluation(
         cell_global_ids=jnp.concatenate(tuple(block.global_ids for block in mesh.blocks)),
         measures=jnp.asarray(fields.measure),
@@ -1685,6 +1724,7 @@ def evaluate_cell_quality(
         block_offsets=tuple(offsets),
         topology_id=mesh.topology_id,
         evaluation_id=evaluation_id,
+        mesh_id=bound_mesh_id,
     )
 
 
@@ -1705,6 +1745,7 @@ def _with_certified_mapped_measures(
         {
             "kind": "mapped-cell-quality-evaluation",
             "sampled_evaluation": evaluation.evaluation_id,
+            "mesh": mesh.mesh_id,
             "geometry": geometry_id,
             "values": array_tree_fingerprint(measures.values),
             "absolute_errors": array_tree_fingerprint(measures.absolute_errors),
@@ -1717,6 +1758,8 @@ def _with_certified_mapped_measures(
         measure_absolute_errors=jnp.asarray(measures.absolute_errors),
         measure_geometry_id=geometry_id,
         measure_exact=measures.exact,
+        mesh_id=mesh.mesh_id,
+        measure_mesh_id=mesh.mesh_id,
         evaluation_id=identifier,
     )
 
@@ -2744,6 +2787,7 @@ def summarize_cell_quality(
         minimum_mean_ratio,
         maximum_aspect_ratio,
         degree_certified=False,
+        require_coordinate_binding=True,
     )
 
 
@@ -2756,6 +2800,7 @@ def _summarized_cell_quality(
     /,
     *,
     degree_certified: bool,
+    require_coordinate_binding: bool = False,
 ) -> CellQualityReport:
     """``summarize_cell_quality``; ``degree_certified`` states that the native
     tetrahedral degree theorem certified the global embedding of exactly this
@@ -2775,6 +2820,19 @@ def _summarized_cell_quality(
                 [np.asarray(block.global_ids, dtype=np.int64) for block in mesh.blocks]
             ),
         )
+    ):
+        raise ValueError("Quality evaluation is not bound to the summarized mesh.")
+    if evaluation.measure_absolute_errors is not None and (
+        evaluation.measure_geometry_id is None
+        or evaluation.measure_mesh_id != mesh.mesh_id
+    ):
+        raise ValueError(
+            "Mapped quality evaluation is not bound to the summarized mesh geometry."
+        )
+    if (
+        require_coordinate_binding
+        and evaluation.mesh_id is not None
+        and evaluation.mesh_id != mesh.mesh_id
     ):
         raise ValueError("Quality evaluation is not bound to the summarized mesh.")
     thresholds = _GateThresholds(
@@ -3106,23 +3164,24 @@ def evaluate_finite_volume_quality(mesh: CellMesh, /) -> FiniteVolumeQualityEval
     volume = jnp.concatenate(volumes)
     centroids = jnp.concatenate(moments) / jnp.where(volume == 0.0, 1.0, volume)[:, None]
     face_centroids, face_normals = _facet_geometry(mesh, points)
-    relation = mesh.topology.incidences[-1].relation
+    incidence = mesh.topology.incidences[-1]
+    relation = incidence.relation
     valid = np.asarray(relation.valid, dtype=np.bool_)
     facets = np.asarray(relation.source_indices, dtype=np.int64)[valid]
     cells = np.asarray(relation.target_indices, dtype=np.int64)[valid]
+    signs = np.asarray(incidence.signs, dtype=np.float64)[valid]
     order = np.lexsort((cells, facets))
     facets = facets[order]
     cells = cells[order]
+    signs = signs[order]
     paired = np.flatnonzero(facets[1:] == facets[:-1])
     face = facets[paired]
     owner = cells[paired]
     neighbor = cells[paired + 1]
+    owner_sign = jnp.asarray(signs[paired], dtype=points.dtype)[:, None]
     delta = centroids[neighbor] - centroids[owner]
-    normal = face_normals[face]
+    normal = owner_sign * face_normals[face]
     offset = face_centroids[face] - centroids[owner]
-    normal = jnp.where(
-        jnp.sum(normal * offset, axis=-1, keepdims=True) < 0.0, -normal, normal
-    )
     projection = jnp.sum(delta * normal, axis=-1)
     if dimension == 2:
         sine = jnp.abs(delta[:, 0] * normal[:, 1] - delta[:, 1] * normal[:, 0])

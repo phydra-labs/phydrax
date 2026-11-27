@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from itertools import combinations
 from typing import final, NamedTuple, TYPE_CHECKING
 
@@ -80,11 +81,23 @@ def _admit_cell_kind(kind: str, /) -> ReferenceCellTopology | None:
     return None if kind in ("polygon", "polyhedron") else reference_cell_topology(kind)
 
 
+def _narrow_int32_indices(values: ConvertibleToArray, name: str, /) -> np.ndarray:
+    """Validate integer dtype and signed 32-bit range before narrowing."""
+    raw = np.asarray(values)
+    if raw.dtype.kind not in "iu":
+        raise TypeError(f"{name} must contain integer vertex indices.")
+    if raw.size:
+        info = np.iinfo(np.int32)
+        if (raw.dtype.kind == "i" and np.any(raw < info.min)) or np.any(raw > info.max):
+            raise ValueError(f"{name} exceed signed 32-bit integer storage.")
+    return raw.astype(np.int32, copy=False)
+
+
 def _admit_cell_rows(
     kind: str, reference: ReferenceCellTopology | None, vertices: ConvertibleToArray, /
 ) -> tuple[np.ndarray, int]:
     """Admit rank-two connectivity, including an explicit zero-cell local block."""
-    cells = np.asarray(vertices, dtype=np.int32)
+    cells = _narrow_int32_indices(vertices, "Cell vertex indices")
     if reference is None:
         arity = cells.shape[1] if cells.ndim == 2 else -1
         minimum_arity = 4 if kind == "polyhedron" else 3
@@ -135,11 +148,18 @@ def _admit_cell_global_ids(
     cell_count: int, global_ids: ConvertibleToArray | None, /
 ) -> np.ndarray:
     """Admit one unique stable identity per cell without changing numeric representation."""
-    ids = (
-        np.arange(cell_count, dtype=np.int64)
-        if global_ids is None
-        else np.asarray(global_ids, dtype=np.int64)
-    )
+    if global_ids is None:
+        ids = np.arange(cell_count, dtype=np.int64)
+    else:
+        raw_ids = np.asarray(global_ids)
+        if raw_ids.dtype.kind not in "iu":
+            raise TypeError("Cell global_ids must contain integer identifiers.")
+        if raw_ids.size and (
+            (raw_ids.dtype.kind == "i" and np.any(raw_ids < 0))
+            or (raw_ids.dtype.kind == "u" and np.any(raw_ids > np.iinfo(np.int64).max))
+        ):
+            raise ValueError("Cell global_ids must be unique non-negative integers.")
+        ids = raw_ids.astype(np.int64, copy=False)
     if ids.shape != (cell_count,):
         raise ValueError("Cell global_ids must have shape (cell_count,).")
     if np.any(ids < 0) or has_repeated_values(ids):
@@ -231,7 +251,7 @@ class PolyhedralBlock(StrictModule, NonTrainableState):
         global_ids: ArrayLike | None = None,
     ) -> None:
         block_name = str(name)
-        cells = np.asarray(vertices, dtype=np.int32)
+        cells = _narrow_int32_indices(vertices, "Polyhedral cell vertex indices")
         if not block_name:
             raise ValueError("Polyhedral block name must be non-empty.")
         if cells.ndim != 2 or cells.shape[0] == 0 or cells.shape[1] < 4:
@@ -1941,34 +1961,51 @@ class CellMesh(StrictModule, NonTrainableState):
         """Build a canonical mixed-arity polygon mesh from cyclic vertex loops."""
 
         points = np.asarray(coordinates, dtype=np.float64)
-        loops = tuple(np.asarray(loop, dtype=np.int32) for loop in polygons)
+        loops = tuple(
+            _narrow_int32_indices(loop, "Polygon loop vertex indices")
+            for loop in polygons
+        )
         if not loops:
             raise ValueError("from_polygons requires at least one cell.")
         if any(loop.ndim != 1 or loop.size < 3 for loop in loops):
             raise ValueError(
                 "Every polygon must be one rank-1 loop with at least 3 vertices."
             )
-        identifiers = (
-            np.arange(len(loops), dtype=np.int64)
-            if cell_global_ids is None
-            else np.asarray(cell_global_ids, dtype=np.int64)
-        )
-        if identifiers.shape != (len(loops),):
-            raise ValueError("cell_global_ids must have one ID per polygon.")
+        identifiers = _admit_cell_global_ids(len(loops), cell_global_ids)
         grouped: dict[int, list[tuple[np.ndarray, int]]] = {}
         for loop, identifier in zip(loops, identifiers, strict=True):
             if np.any(loop < 0) or np.any(loop >= points.shape[0]):
                 raise ValueError("Polygon loop indexes an undeclared vertex.")
             cell_points = points[loop]
-            area2 = float(
-                np.sum(
-                    cell_points[:, 0] * np.roll(cell_points[:, 1], -1)
-                    - np.roll(cell_points[:, 0], -1) * cell_points[:, 1]
-                )
-            )
-            if not np.isfinite(area2) or area2 == 0.0:
+            if not np.all(np.isfinite(cell_points)):
                 raise ValueError("Polygon loops require finite nonzero signed area.")
-            oriented = loop[::-1] if area2 < 0.0 else loop
+            dx = cell_points[1:, 0] - cell_points[0, 0]
+            dy = cell_points[1:, 1] - cell_points[0, 1]
+            cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
+            area2 = float(np.sum(cross))
+            bound = float(np.sum(np.abs(dx[:-1] * dy[1:]) + np.abs(dx[1:] * dy[:-1])))
+            if (
+                not np.isfinite(area2)
+                or not np.isfinite(bound)
+                or abs(area2) <= 64.0 * np.finfo(np.float64).eps * bound
+            ):
+                x0 = Fraction(float(cell_points[0, 0]))
+                y0 = Fraction(float(cell_points[0, 1]))
+                ex = [Fraction(float(value)) - x0 for value in cell_points[1:, 0]]
+                ey = [Fraction(float(value)) - y0 for value in cell_points[1:, 1]]
+                exact_area2 = sum(
+                    (
+                        ex[index] * ey[index + 1] - ex[index + 1] * ey[index]
+                        for index in range(len(ex) - 1)
+                    ),
+                    Fraction(0),
+                )
+                if exact_area2 == 0:
+                    raise ValueError("Polygon loops require finite nonzero signed area.")
+                negative_area = exact_area2 < 0
+            else:
+                negative_area = area2 < 0.0
+            oriented = loop[::-1] if negative_area else loop
             grouped.setdefault(loop.size, []).append((oriented, int(identifier)))
         blocks = []
         for arity in sorted(grouped):
@@ -2205,7 +2242,9 @@ class CellMesh(StrictModule, NonTrainableState):
                         {
                             int(vertex)
                             for face in cell
-                            for vertex in np.asarray(face, dtype=np.int32)
+                            for vertex in _narrow_int32_indices(
+                                face, "Polyhedral face vertex indices"
+                            )
                         }
                     )
                     for cell in cells
@@ -2226,7 +2265,9 @@ class CellMesh(StrictModule, NonTrainableState):
                             {
                                 int(vertex)
                                 for face in cell
-                                for vertex in np.asarray(face, dtype=np.int32)
+                                for vertex in _narrow_int32_indices(
+                                    face, "Polyhedral face vertex indices"
+                                )
                             }
                         )
                         for cell in selected_cells

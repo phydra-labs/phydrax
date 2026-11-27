@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 
+#include "dyadic.hpp"
 #include "floating_point_mode.hpp"
 
 namespace phx::mc::cad {
@@ -350,6 +351,244 @@ bool eval_tangency_4d_interval(const CadGeometry& geom, int32_t s1, int32_t s2, 
     }
   }
   return true;
+}
+
+bool node_coeffs_exact(const CadGeometry& geom, int32_t node, const double* coeff_lo,
+                       const double* coeff_hi, int64_t coeff_count, int depth = 0) noexcept {
+  if (depth > 32 || coeff_lo == nullptr || coeff_hi == nullptr || coeff_count < 0) return false;
+  const phx_mc_cad_model& m = geom.model();
+  if (node < 0 || node >= m.node_count) return false;
+  const int64_t rb = m.node_real_offsets[node];
+  const int64_t re = m.node_real_offsets[node + 1];
+  if (rb < 0 || re < rb || re > coeff_count) return false;
+  for (int64_t r = rb; r < re; ++r) {
+    if (!std::isfinite(coeff_lo[r]) || !std::isfinite(coeff_hi[r]) || coeff_lo[r] != coeff_hi[r]) {
+      return false;
+    }
+  }
+  const Node& nd = geom.node(node);
+  const int32_t kind = nd.kind;
+  const bool has_child0 =
+      (kind == PHX_MC_CAD_NODE_AFFINE || kind == PHX_MC_CAD_NODE_REPARAMETERIZED ||
+       kind == PHX_MC_CAD_NODE_OFFSET_SURFACE || kind == PHX_MC_CAD_NODE_OFFSET_CURVE ||
+       kind == PHX_MC_CAD_NODE_RULED || kind == PHX_MC_CAD_NODE_EXTRUSION ||
+       kind == PHX_MC_CAD_NODE_REVOLUTION || kind == PHX_MC_CAD_NODE_SURFACE_MAPPED ||
+       kind == PHX_MC_CAD_NODE_ISOPARAMETRIC || kind == PHX_MC_CAD_NODE_INTERSECTION);
+  const bool has_child1 =
+      (kind == PHX_MC_CAD_NODE_RULED || kind == PHX_MC_CAD_NODE_SURFACE_MAPPED ||
+       kind == PHX_MC_CAD_NODE_INTERSECTION);
+  if (has_child0 && nd.integer_count >= 1) {
+    if (!node_coeffs_exact(geom, static_cast<int32_t>(nd.integers[0]), coeff_lo, coeff_hi,
+                           coeff_count, depth + 1)) {
+      return false;
+    }
+  }
+  if (has_child1 && nd.integer_count >= 2) {
+    if (!node_coeffs_exact(geom, static_cast<int32_t>(nd.integers[1]), coeff_lo, coeff_hi,
+                           coeff_count, depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+enum class ExactQuadricTangency : int32_t {
+  kUnknown = 0,
+  kDisjointRefuted = 1,
+  kParabolicProved = 2,
+};
+
+struct DyadicVec3 {
+  Dyadic x;
+  Dyadic y;
+  Dyadic z;
+};
+
+DyadicVec3 dyadic_vec3(const double* p) { return {Dyadic(p[0]), Dyadic(p[1]), Dyadic(p[2])}; }
+DyadicVec3 dyadic_sub(const DyadicVec3& a, const DyadicVec3& b) {
+  return {a.x - b.x, a.y - b.y, a.z - b.z};
+}
+DyadicVec3 dyadic_scale(const Dyadic& s, const DyadicVec3& v) { return {s * v.x, s * v.y, s * v.z}; }
+Dyadic dyadic_dot(const DyadicVec3& a, const DyadicVec3& b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+DyadicVec3 dyadic_cross(const DyadicVec3& a, const DyadicVec3& b) {
+  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+Dyadic dyadic_sq(const Dyadic& v) { return v * v; }
+Dyadic dyadic_abs(const Dyadic& v) { return v.sign() < 0 ? -v : v; }
+bool dyadic_eq(const Dyadic& a, const Dyadic& b) { return (a - b).is_zero(); }
+
+bool dyadic_frame_orthonormal(const DyadicVec3& u, const DyadicVec3& v, const DyadicVec3& w) {
+  return dyadic_dot(u, u).is_positive_one() && dyadic_dot(v, v).is_positive_one() &&
+         dyadic_dot(w, w).is_positive_one() && dyadic_dot(u, v).is_zero() &&
+         dyadic_dot(u, w).is_zero() && dyadic_dot(v, w).is_zero();
+}
+
+ExactQuadricTangency exact_quadric_tangency_check(const CadGeometry& geom, int32_t s1, int32_t s2,
+                                                  bool exact_coeffs) {
+  if (!exact_coeffs) return ExactQuadricTangency::kUnknown;
+  const Node& n1 = geom.node(s1);
+  const Node& n2 = geom.node(s2);
+  auto is_quadric = [](const Node& nd) {
+    if (nd.kind != PHX_MC_CAD_NODE_TEMPLATE) return false;
+    return nd.closed == ClosedForm::kPlane || nd.closed == ClosedForm::kSphere ||
+           nd.closed == ClosedForm::kCylinder || nd.closed == ClosedForm::kCone;
+  };
+  if (!is_quadric(n1) || !is_quadric(n2)) return ExactQuadricTangency::kUnknown;
+
+  auto extract = [](const Node& nd, DyadicVec3& orig, DyadicVec3& axis, Dyadic& s0,
+                    Dyadic& s1_out) -> bool {
+    const double* d = nd.closed_data;
+    if (nd.closed == ClosedForm::kPlane) {
+      if (nd.real_count < 9) return false;
+      orig = dyadic_vec3(d);
+      const DyadicVec3 u = dyadic_vec3(d + 3);
+      const DyadicVec3 v = dyadic_vec3(d + 6);
+      axis = dyadic_cross(u, v);
+      if (!dyadic_dot(axis, axis).is_positive_one()) return false;
+      s0 = Dyadic();
+      s1_out = Dyadic();
+      return true;
+    }
+    if (nd.closed == ClosedForm::kSphere || nd.closed == ClosedForm::kCylinder) {
+      if (nd.real_count < 13) return false;
+      orig = dyadic_vec3(d);
+      const DyadicVec3 u = dyadic_vec3(d + 3);
+      const DyadicVec3 v = dyadic_vec3(d + 6);
+      axis = dyadic_vec3(d + 9);
+      if (!dyadic_frame_orthonormal(u, v, axis)) return false;
+      s0 = Dyadic(d[12]);
+      s1_out = Dyadic();
+      return !s0.is_zero();
+    }
+    if (nd.closed == ClosedForm::kCone) {
+      if (nd.real_count < 14) return false;
+      orig = dyadic_vec3(d);
+      const DyadicVec3 u = dyadic_vec3(d + 3);
+      const DyadicVec3 v = dyadic_vec3(d + 6);
+      axis = dyadic_vec3(d + 9);
+      if (!dyadic_frame_orthonormal(u, v, axis)) return false;
+      s0 = Dyadic(d[12]);
+      s1_out = Dyadic(d[13]);
+      return !s1_out.is_zero();
+    }
+    return false;
+  };
+
+  DyadicVec3 o1, w1, o2, w2;
+  Dyadic a0, a1, b0, b1;
+  if (!extract(n1, o1, w1, a0, a1) || !extract(n2, o2, w2, b0, b1)) {
+    return ExactQuadricTangency::kUnknown;
+  }
+
+  const ClosedForm k1 = n1.closed, k2 = n2.closed;
+  if (k1 == ClosedForm::kSphere && k2 == ClosedForm::kSphere) {
+    const DyadicVec3 d = dyadic_sub(o2, o1);
+    const Dyadic d2 = dyadic_dot(d, d);
+    const Dyadic r1 = dyadic_abs(a0), r2 = dyadic_abs(b0);
+    if (d2.is_zero() && dyadic_eq(r1, r2)) return ExactQuadricTangency::kUnknown;
+    const Dyadic sum2 = dyadic_sq(r1 + r2);
+    const Dyadic diff2 = dyadic_sq(r1 - r2);
+    if (!dyadic_eq(d2, sum2) && !dyadic_eq(d2, diff2)) {
+      return ExactQuadricTangency::kDisjointRefuted;
+    }
+    return ExactQuadricTangency::kUnknown;
+  }
+
+  auto check_sphere_plane = [](const DyadicVec3& sc, const Dyadic& sr, const DyadicVec3& po,
+                               const DyadicVec3& pn) -> ExactQuadricTangency {
+    const Dyadic d = dyadic_dot(dyadic_sub(sc, po), pn);
+    if (!dyadic_eq(dyadic_sq(d), dyadic_sq(sr))) return ExactQuadricTangency::kDisjointRefuted;
+    return ExactQuadricTangency::kUnknown;
+  };
+  if (k1 == ClosedForm::kSphere && k2 == ClosedForm::kPlane) {
+    return check_sphere_plane(o1, a0, o2, w2);
+  }
+  if (k1 == ClosedForm::kPlane && k2 == ClosedForm::kSphere) {
+    return check_sphere_plane(o2, b0, o1, w1);
+  }
+
+  auto check_cyl_plane = [](const DyadicVec3& co, const DyadicVec3& cw, const Dyadic& cr,
+                            const DyadicVec3& po, const DyadicVec3& pn) -> ExactQuadricTangency {
+    if (!dyadic_dot(cw, pn).is_zero()) return ExactQuadricTangency::kDisjointRefuted;
+    const Dyadic d = dyadic_dot(dyadic_sub(co, po), pn);
+    if (dyadic_eq(dyadic_sq(d), dyadic_sq(cr))) return ExactQuadricTangency::kParabolicProved;
+    return ExactQuadricTangency::kDisjointRefuted;
+  };
+  if (k1 == ClosedForm::kCylinder && k2 == ClosedForm::kPlane) {
+    return check_cyl_plane(o1, w1, a0, o2, w2);
+  }
+  if (k1 == ClosedForm::kPlane && k2 == ClosedForm::kCylinder) {
+    return check_cyl_plane(o2, w2, b0, o1, w1);
+  }
+
+  if (k1 == ClosedForm::kCylinder && k2 == ClosedForm::kCylinder) {
+    const DyadicVec3 d = dyadic_sub(o2, o1);
+    const DyadicVec3 c = dyadic_cross(w1, w2);
+    const Dyadic c2 = dyadic_dot(c, c);
+    const Dyadic r1 = dyadic_abs(a0), r2 = dyadic_abs(b0);
+    const Dyadic sum2 = dyadic_sq(r1 + r2);
+    const Dyadic diff2 = dyadic_sq(r1 - r2);
+    if (c2.is_zero()) {
+      const Dyadic dw = dyadic_dot(d, w1);
+      const DyadicVec3 perp = dyadic_sub(d, dyadic_scale(dw, w1));
+      const Dyadic p2 = dyadic_dot(perp, perp);
+      if (p2.is_zero() && dyadic_eq(r1, r2)) return ExactQuadricTangency::kUnknown;
+      if (dyadic_eq(p2, sum2) || dyadic_eq(p2, diff2)) {
+        return ExactQuadricTangency::kParabolicProved;
+      }
+      return ExactQuadricTangency::kDisjointRefuted;
+    }
+    const Dyadic dc2 = dyadic_sq(dyadic_dot(d, c));
+    if (!dyadic_eq(dc2, c2 * sum2) && !dyadic_eq(dc2, c2 * diff2)) {
+      return ExactQuadricTangency::kDisjointRefuted;
+    }
+    return ExactQuadricTangency::kUnknown;
+  }
+
+  auto check_sphere_cyl = [](const DyadicVec3& sc, const Dyadic& sr, const DyadicVec3& co,
+                             const DyadicVec3& cw, const Dyadic& cr) -> ExactQuadricTangency {
+    const DyadicVec3 d = dyadic_sub(sc, co);
+    const Dyadic dw = dyadic_dot(d, cw);
+    const DyadicVec3 perp = dyadic_sub(d, dyadic_scale(dw, cw));
+    const Dyadic p2 = dyadic_dot(perp, perp);
+    const Dyadic rs = dyadic_abs(sr), rc = dyadic_abs(cr);
+    if (p2.is_zero()) {
+      return dyadic_eq(rs, rc) ? ExactQuadricTangency::kParabolicProved
+                               : ExactQuadricTangency::kDisjointRefuted;
+    }
+    if (!dyadic_eq(p2, dyadic_sq(rs + rc)) && !dyadic_eq(p2, dyadic_sq(rs - rc))) {
+      return ExactQuadricTangency::kDisjointRefuted;
+    }
+    return ExactQuadricTangency::kUnknown;
+  };
+  if (k1 == ClosedForm::kSphere && k2 == ClosedForm::kCylinder) {
+    return check_sphere_cyl(o1, a0, o2, w2, b0);
+  }
+  if (k1 == ClosedForm::kCylinder && k2 == ClosedForm::kSphere) {
+    return check_sphere_cyl(o2, b0, o1, w1, a0);
+  }
+
+  auto check_cone_plane = [](const DyadicVec3& co, const DyadicVec3& cw, const Dyadic& r0,
+                             const Dyadic& slope, const DyadicVec3& po,
+                             const DyadicVec3& pn) -> ExactQuadricTangency {
+    const Dyadic wn = dyadic_dot(cw, pn);
+    const Dyadic s2 = dyadic_sq(slope);
+    const Dyadic lhs = dyadic_sq(wn) * (Dyadic(1.0) + s2);
+    const Dyadic apex_num = dyadic_dot(dyadic_sub(dyadic_scale(slope, dyadic_sub(co, po)),
+                                                  dyadic_scale(r0, cw)),
+                                       pn);
+    if (dyadic_eq(lhs, s2) && apex_num.is_zero()) return ExactQuadricTangency::kParabolicProved;
+    return ExactQuadricTangency::kDisjointRefuted;
+  };
+  if (k1 == ClosedForm::kCone && k2 == ClosedForm::kPlane) {
+    return check_cone_plane(o1, w1, a0, a1, o2, w2);
+  }
+  if (k1 == ClosedForm::kPlane && k2 == ClosedForm::kCone) {
+    return check_cone_plane(o2, w2, b0, b1, o1, w1);
+  }
+  return ExactQuadricTangency::kUnknown;
 }
 
 }  // namespace
@@ -1125,54 +1364,187 @@ int32_t deflate_ssi_singularity(const CadGeometry& geom, int32_t s1, int32_t s2,
 
   // Interval Krawczyk certification of the tangency point & second fundamental form sign.
   if (coeff_lo == nullptr || coeff_hi == nullptr) return PHX_MC_OK;
+  const bool exact_coeffs =
+      node_coeffs_exact(geom, s1, coeff_lo, coeff_hi, coeff_count) &&
+      node_coeffs_exact(geom, s2, coeff_lo, coeff_hi, coeff_count);
+  const ExactQuadricTangency qcheck = exact_quadric_tangency_check(geom, s1, s2, exact_coeffs);
+  if (qcheck == ExactQuadricTangency::kDisjointRefuted) {
+    out.kind = SingularityKind::kNone;
+    out.certified = true;
+    return PHX_MC_OK;
+  }
+
   IntervalEvaluationWorkspace iv_ws;
   bind_interval_workspace(iv_ws, coeff_lo, coeff_hi, coeff_count);
-  auto eval_4d = [&](const double* lo, const double* hi, bool need_jac, Interval* f_out,
-                     Interval* j_out) -> bool {
-    return eval_tangency_4d_interval(geom, s1, s2, ea, eb, pin_axis,
-                                     pin_axis >= 0 ? q[pin_axis] : 0.0, drop_tangent_row, lo, hi,
-                                     need_jac, f_out, j_out, iv_ws);
+
+  const IntervalVector n1_iv = {point(n1[0]), point(n1[1]), point(n1[2])};
+  const IntervalVector ea_iv = {point(ea[0]), point(ea[1]), point(ea[2])};
+  const IntervalVector eb_iv = {point(eb[0]), point(eb[1]), point(eb[2])};
+  const auto add_vec_iv = [](const IntervalVector& u, const IntervalVector& v) -> IntervalVector {
+    return {add(u[0], v[0]), add(u[1], v[1]), add(u[2], v[2])};
   };
-  const double radii[4] = {1e-7, 1e-5, 1e-4, 1e-9};
-  for (const double rad : radii) {
-    double tlo[4], thi[4];
-    for (int k = 0; k < 4; ++k) {
-      const double span = rad * std::max(1.0, std::fabs(q[k]));
-      tlo[k] = q[k] - span;
-      thi[k] = q[k] + span;
+
+  // Attempts to certify either an isolated (unpinned, pin_ax < 0) or pinned (pin_ax >= 0)
+  // tangency root, polishing the Krawczyk box before evaluating the omitted normal gap (and,
+  // when pinned, the omitted tangency row) via centered-form enclosures.
+  auto try_certify = [&](int32_t use_pin_axis, int32_t use_drop_row, bool& refuted_none) -> bool {
+    refuted_none = false;
+    auto eval_4d = [&](const double* lo, const double* hi, bool need_jac, Interval* f_out,
+                       Interval* j_out) -> bool {
+      return eval_tangency_4d_interval(geom, s1, s2, ea, eb, use_pin_axis,
+                                       use_pin_axis >= 0 ? q[use_pin_axis] : 0.0, use_drop_row, lo,
+                                       hi, need_jac, f_out, j_out, iv_ws);
+    };
+    const double radii[4] = {1e-7, 1e-5, 1e-4, 1e-9};
+    for (const double rad : radii) {
+      double tlo[4], thi[4];
+      for (int k = 0; k < 4; ++k) {
+        const double span = rad * std::max(1.0, std::fabs(q[k]));
+        tlo[k] = q[k] - span;
+        thi[k] = q[k] + span;
+      }
+      KrawczykBox kbox;
+      if (krawczyk_polish(4, tlo, thi, 10, eval_4d, kbox) != KrawczykStatus::kUnique ||
+          !(kbox.contraction < 1.0)) {
+        continue;
+      }
+      bool intersects_domain = true;
+      for (int k = 0; k < 4; ++k) {
+        if (kbox.upper[k] < box_lo[k] || kbox.lower[k] > box_hi[k]) {
+          intersects_domain = false;
+          break;
+        }
+      }
+      if (!intersects_domain) continue;
+
+      double kmid[4];
+      for (int k = 0; k < 4; ++k) kmid[k] = interval_midpoint({kbox.lower[k], kbox.upper[k]});
+      double lo1[18], hi1[18], lo2[18], hi2[18];
+      double mlo1[18], mhi1[18], mlo2[18], mhi2[18];
+      if (!eval_interval_jets_tight(geom, s1, kbox.lower, kbox.upper, 2, lo1, hi1, iv_ws) ||
+          !eval_interval_jets_tight(geom, s2, kbox.lower + 2, kbox.upper + 2, 2, lo2, hi2, iv_ws) ||
+          !eval_interval_jets_tight(geom, s1, kmid, kmid, 1, mlo1, mhi1, iv_ws) ||
+          !eval_interval_jets_tight(geom, s2, kmid + 2, kmid + 2, 1, mlo2, mhi2, iv_ws)) {
+        continue;
+      }
+      const IntervalVector s1u = jet_vec(lo1, hi1, 1), s1v = jet_vec(lo1, hi1, 2);
+      const IntervalVector s2u = jet_vec(lo2, hi2, 1), s2v = jet_vec(lo2, hi2, 2);
+      const IntervalVector m1_iv = cross(s1u, s1v), m2_iv = cross(s2u, s2v);
+      const double m1_lo = remesh::norm_lower(m1_iv);
+      const double m2_lo = remesh::norm_lower(m2_iv);
+      const double m12_mig = remesh::mignitude(dot(m1_iv, m2_iv));
+      if (!(m1_lo > 0.0) || !(m2_lo > 0.0) || !(m12_mig > 0.0)) continue;
+
+      Interval dx[4];
+      for (int k = 0; k < 4; ++k) {
+        dx[k] = subtract(Interval{kbox.lower[k], kbox.upper[k]}, point(kmid[k]));
+      }
+      IntervalVector gap_direct, gap_mid;
+      for (int c = 0; c < 3; ++c) {
+        gap_direct[c] = subtract(Interval{lo1[c], hi1[c]}, Interval{lo2[c], hi2[c]});
+        gap_mid[c] = subtract(Interval{mlo1[c], mhi1[c]}, Interval{mlo2[c], mhi2[c]});
+      }
+      const Interval ng_direct = dot(gap_direct, n1_iv);
+      Interval ng_cf = dot(gap_mid, n1_iv);
+      ng_cf = add(ng_cf, multiply(dot(s1u, n1_iv), dx[0]));
+      ng_cf = add(ng_cf, multiply(dot(s1v, n1_iv), dx[1]));
+      ng_cf = subtract(ng_cf, multiply(dot(s2u, n1_iv), dx[2]));
+      ng_cf = subtract(ng_cf, multiply(dot(s2v, n1_iv), dx[3]));
+      Interval normal_gap;
+      if (!interval_intersect(ng_direct, ng_cf, normal_gap) ||
+          !interval_contains_zero(normal_gap)) {
+        out.kind = SingularityKind::kNone;
+        out.certified = true;
+        refuted_none = true;
+        return true;
+      }
+
+      const double gap_tol = 1e-12 * pt_scale;
+      if (!(interval_width_upper(normal_gap) <= gap_tol)) continue;
+
+      if (use_pin_axis >= 0) {
+        const IntervalVector& drop_e = (use_drop_row == 0) ? ea_iv : eb_iv;
+        const IntervalVector m1_m = cross(jet_vec(mlo1, mhi1, 1), jet_vec(mlo1, mhi1, 2));
+        const IntervalVector m2_m = cross(jet_vec(mlo2, mhi2, 1), jet_vec(mlo2, mhi2, 2));
+        const Interval dt_direct = dot(cross(m1_iv, m2_iv), drop_e);
+        const IntervalVector dm1u =
+            add_vec_iv(cross(jet_vec(lo1, hi1, 3), s1v), cross(s1u, jet_vec(lo1, hi1, 4)));
+        const IntervalVector dm1v =
+            add_vec_iv(cross(jet_vec(lo1, hi1, 4), s1v), cross(s1u, jet_vec(lo1, hi1, 5)));
+        const IntervalVector dm2u =
+            add_vec_iv(cross(jet_vec(lo2, hi2, 3), s2v), cross(s2u, jet_vec(lo2, hi2, 4)));
+        const IntervalVector dm2v =
+            add_vec_iv(cross(jet_vec(lo2, hi2, 4), s2v), cross(s2u, jet_vec(lo2, hi2, 5)));
+        const IntervalVector dmc[4] = {cross(dm1u, m2_iv), cross(dm1v, m2_iv), cross(m1_iv, dm2u),
+                                       cross(m1_iv, dm2v)};
+        Interval dt_cf = dot(cross(m1_m, m2_m), drop_e);
+        for (int k = 0; k < 4; ++k) dt_cf = add(dt_cf, multiply(dot(dmc[k], drop_e), dx[k]));
+        Interval dropped_tang;
+        if (!interval_intersect(dt_direct, dt_cf, dropped_tang) ||
+            !interval_contains_zero(dropped_tang)) {
+          out.kind = SingularityKind::kNone;
+          out.certified = true;
+          refuted_none = true;
+          return true;
+        }
+        const double m_scale =
+            std::max(1.0, geometry::next_up(remesh::norm_upper(m1_iv) * remesh::norm_upper(m2_iv)));
+        if (!(interval_width_upper(dropped_tang) <= 1e-12 * m_scale)) continue;
+      }
+
+      if (!exact_coeffs) continue;
+
+      Interval det_iv;
+      if (!relative_second_form_det_interval(lo1, hi1, lo2, hi2, n1, ea, eb, det_iv)) continue;
+      if (use_pin_axis < 0) {
+        if (det_iv.lower > 0.0) {
+          out.kind = SingularityKind::kElliptic;
+          out.certified = true;
+          return true;
+        }
+        if (det_iv.upper < 0.0) {
+          // Populate hyperbolic branch tangents if this was initially near-parabolic.
+          if (out.kind != SingularityKind::kHyperbolic && evals[0] < 0.0 && evals[1] > 0.0) {
+            const double c0 = std::sqrt(evals[1]);
+            const double c1 = std::sqrt(-evals[0]);
+            for (int branch = 0; branch < 2; ++branch) {
+              const double sgn = (branch == 0) ? 1.0 : -1.0;
+              const double a_comp = c0 * evec0[0] + sgn * c1 * evec1[0];
+              const double b_comp = c0 * evec0[1] + sgn * c1 * evec1[1];
+              double w[3];
+              for (int c = 0; c < 3; ++c) w[c] = a_comp * ea[c] + b_comp * eb[c];
+              double uv1[2], uv2[2];
+              if (!map_tangent_to_uv(j1, w, uv1) || !map_tangent_to_uv(j2, w, uv2)) continue;
+              out.branch_tangents[branch][0] = uv1[0];
+              out.branch_tangents[branch][1] = uv1[1];
+              out.branch_tangents[branch][2] = uv2[0];
+              out.branch_tangents[branch][3] = uv2[1];
+              canonicalize_4d(out.branch_tangents[branch]);
+            }
+          }
+          out.kind = SingularityKind::kHyperbolic;
+          out.certified = true;
+          return true;
+        }
+      } else {
+        // Parabolic tangency certification requires exact algebraic proof of parabolic contact
+        // in addition to Krawczyk transversality of the deflated slice and 0 in det(II_1 - II_2).
+        if (qcheck == ExactQuadricTangency::kParabolicProved && interval_contains_zero(det_iv)) {
+          out.kind = SingularityKind::kParabolic;
+          out.certified = true;
+          return true;
+        }
+      }
     }
-    KrawczykBox kbox;
-    if (krawczyk_step(4, tlo, thi, eval_4d, kbox) != KrawczykStatus::kUnique) continue;
-    double lo1[18], hi1[18], lo2[18], hi2[18];
-    if (!eval_interval_jets_tight(geom, s1, kbox.lower, kbox.upper, 2, lo1, hi1, iv_ws) ||
-        !eval_interval_jets_tight(geom, s2, kbox.lower + 2, kbox.upper + 2, 2, lo2, hi2, iv_ws)) {
-      continue;
-    }
-    const IntervalVector n1_iv = {point(n1[0]), point(n1[1]), point(n1[2])};
-    IntervalVector gap_iv;
-    for (int c = 0; c < 3; ++c) {
-      gap_iv[c] = subtract(Interval{lo1[c], hi1[c]}, Interval{lo2[c], hi2[c]});
-    }
-    const Interval normal_gap = dot(gap_iv, n1_iv);
-    if (!interval_contains_zero(normal_gap)) {
-      out.kind = SingularityKind::kNone;
-      out.certified = true;
-      return PHX_MC_OK;
-    }
-    Interval det_iv;
-    if (!relative_second_form_det_interval(lo1, hi1, lo2, hi2, n1, ea, eb, det_iv)) continue;
-    if (out.kind == SingularityKind::kElliptic && det_iv.lower > 0.0) {
-      out.certified = true;
-      break;
-    }
-    if (out.kind == SingularityKind::kHyperbolic && det_iv.upper < 0.0) {
-      out.certified = true;
-      break;
-    }
-    if (out.kind == SingularityKind::kParabolic && interval_contains_zero(det_iv)) {
-      out.certified = true;
-      break;
-    }
+    return false;
+  };
+
+  bool refuted = false;
+  if (std::fabs(det) > 0.0) {
+    if (try_certify(-1, -1, refuted)) return PHX_MC_OK;
+  }
+  if (pin_axis >= 0 && std::fabs(det) <= det_tol) {
+    (void)try_certify(pin_axis, drop_tangent_row, refuted);
   }
   return PHX_MC_OK;
 }

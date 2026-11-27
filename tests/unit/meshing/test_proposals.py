@@ -955,7 +955,7 @@ def test_implicit_size_proposals_use_three_dimensional_metric_adaptation(
     assert isinstance(connectivity, SimplicialConnectivity)
     edges = np.asarray(connectivity.entities[1], dtype=np.int64)
     lengths = np.linalg.norm(coordinates[edges[:, 1]] - coordinates[edges[:, 0]], axis=1)
-    size = max(_policy(source).minimum_size, 0.6 * float(np.median(lengths)))
+    size = max(_policy(source).minimum_size, 0.8 * float(np.median(lengths)))
     proposal = MeshSizeProposal(
         source,
         mesh_proposal_scope(source, 0),

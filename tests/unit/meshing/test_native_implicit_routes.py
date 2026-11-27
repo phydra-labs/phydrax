@@ -336,7 +336,9 @@ def _assert_consumer_metadata(
     assert certification.fidelity_source.source_id == source.source_id
     assert certification.fidelity_source.source_revision == source.source_revision
     if specification.maximum_deviation is None:
-        assert certification.fidelity_tolerance is None
+        assert certification.fidelity_tolerance is not None
+        assert np.isfinite(certification.fidelity_tolerance)
+        assert certification.fidelity_tolerance > 0.0
     else:
         assert certification.fidelity_tolerance is not None
         assert certification.fidelity_tolerance <= specification.maximum_deviation

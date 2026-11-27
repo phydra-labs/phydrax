@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import weakref
 from typing import final, Literal, TypeAlias
 
 import equinox as eqx
@@ -122,6 +123,24 @@ class SurfaceEnvelopeReproduction(StrictModule, NonTrainableState):
         ) and self.output_id == _output_id(bounds, surface_vertices, surface_triangles)
 
 
+_PRODUCED_REPRODUCTIONS: dict[int, weakref.ref[SurfaceEnvelopeReproduction]] = {}
+
+
+def _register_produced(record: SurfaceEnvelopeReproduction, /) -> None:
+    key = id(record)
+
+    def _drop(ref: weakref.ref[SurfaceEnvelopeReproduction], /, _key: int = key) -> None:
+        if _PRODUCED_REPRODUCTIONS.get(_key) is ref:
+            _PRODUCED_REPRODUCTIONS.pop(_key, None)
+
+    _PRODUCED_REPRODUCTIONS[key] = weakref.ref(record, _drop)
+
+
+def _is_produced(record: SurfaceEnvelopeReproduction, /) -> bool:
+    ref = _PRODUCED_REPRODUCTIONS.get(id(record))
+    return ref is not None and ref() is record
+
+
 def produce_envelope(
     vertices: np.ndarray,
     triangles: np.ndarray,
@@ -142,6 +161,7 @@ def produce_envelope(
         ),
         carrier_id=_carrier_id(result.volume_vertices, result.tetrahedra),
     )
+    _register_produced(record)
     return result, record
 
 
@@ -161,20 +181,24 @@ def envelope_reproduces(
     """Whether the ``mode`` native envelope of the input reproduces the retained output.
 
     ``carrier`` (volume vertices and tetrahedra), when given, must reproduce
-    too. A retained record that binds exactly this input and output proves
-    it; any other record (or none) is not trusted and the kernel reruns.
-    Raises the kernel's ``MeshcoreError`` when the input no longer admits an
-    envelope.
+    too. Only a process-local record issued by :func:`produce_envelope` that
+    binds exactly this input and output skips replay; any other record (or
+    none) is not trusted and the kernel reruns. Raises the kernel's
+    ``MeshcoreError`` when the input no longer admits an envelope.
     """
     checked_mode = parse_envelope_mode(mode)
-    if record is not None and record.binds(
-        vertices,
-        triangles,
-        controls,
-        checked_mode,
-        bounds,
-        surface_vertices,
-        surface_triangles,
+    if (
+        record is not None
+        and _is_produced(record)
+        and record.binds(
+            vertices,
+            triangles,
+            controls,
+            checked_mode,
+            bounds,
+            surface_vertices,
+            surface_triangles,
+        )
     ):
         return carrier is None or record.carrier_id == _carrier_id(*carrier)
     fresh = _run(vertices, triangles, controls, checked_mode)

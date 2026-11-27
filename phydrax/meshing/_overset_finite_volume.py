@@ -49,7 +49,13 @@ from ._distribution import (
     _owner_group_allgather,
     _owner_group_fail_with_reasons,
 )
-from ._overset import _to_source, OversetCellStatus, OversetConnectivity
+from ._overset import (
+    _relative_image,
+    _to_source,
+    OversetCellStatus,
+    OversetConnectivity,
+    OversetPartSpec,
+)
 from ._overset_exchange import _periodic_donor_image_frame, _periodic_donor_images
 
 
@@ -371,6 +377,53 @@ def _periodic_lattice(view: OwnerLocalCellGeometry, /) -> PeriodicCell | None:
     return source.domain.cell
 
 
+def _transformed_fringe_submesh(
+    fringe_mesh: CellMesh,
+    donor_spec: OversetPartSpec,
+    receptor_spec: OversetPartSpec,
+    /,
+) -> CellMesh:
+    """Place fringe receptor cells into the donor part's physical coordinate frame."""
+    if donor_spec.image_rotation is None and receptor_spec.image_rotation is None:
+        return fringe_mesh
+    coordinates = np.asarray(fringe_mesh.coordinates, dtype=np.float64)
+    rotation, _ = _relative_image(donor_spec, receptor_spec, coordinates.shape[1])
+    transformed = _to_source(coordinates, donor_spec, receptor_spec)
+    if float(np.linalg.det(rotation)) >= 0.0:
+        return CellMesh(
+            transformed,
+            fringe_mesh.blocks,
+            vertex_global_ids=fringe_mesh.vertex_global_ids,
+        )
+    # Reflections invert cell orientation; reverse winding to preserve positive measure.
+    flipped_blocks: list[CellBlock] = []
+    for block in fringe_mesh.blocks:
+        if not isinstance(block, CellBlock):
+            raise TypeError("Owner-local FV overset requires homogeneous blocks.")
+        verts = np.asarray(block.vertices, dtype=np.int64).copy()
+        if fringe_mesh.topological_dimension == 2:
+            verts = verts[:, ::-1]
+        elif block.cell_kind == "tetrahedron":
+            verts[:, [0, 1]] = verts[:, [1, 0]]
+        else:
+            raise ValueError(
+                "Improper orthogonal image maps are unsupported for non-simplicial 3D FV overlap."
+            )
+        flipped_blocks.append(
+            CellBlock(
+                block.name,
+                block.cell_kind,
+                verts,
+                global_ids=block.global_ids,
+            )
+        )
+    return CellMesh(
+        transformed,
+        tuple(flipped_blocks),
+        vertex_global_ids=fringe_mesh.vertex_global_ids,
+    )
+
+
 def _periodic_image_overlap(
     donor_mesh: CellMesh,
     fringe_mesh: CellMesh,
@@ -470,15 +523,35 @@ def _periodic_image_overlap(
             row = by_receptor.setdefault(receptor_id, {})
             row[donor_id] = row.get(donor_id, 0.0) + float(volume)
             covered[receptor_id] = covered.get(receptor_id, 0.0) + float(volume)
+    diameter_of: dict[int, float] = {}
+    for block in fringe_mesh.blocks:
+        if not isinstance(block, CellBlock):
+            raise TypeError("Owner-local FV overset requires homogeneous blocks.")
+        block_verts = np.asarray(block.vertices, dtype=np.int64)
+        for cell_id, row_verts in zip(
+            np.asarray(block.global_ids, dtype=np.int64).tolist(),
+            block_verts,
+            strict=True,
+        ):
+            pts = coordinates[row_verts]
+            extent = np.max(pts, axis=0) - np.min(pts, axis=0)
+            diameter_of[int(cell_id)] = float(np.linalg.norm(extent))
+    dimension = fringe_mesh.topological_dimension
+    eps = float(np.finfo(np.float64).eps)
     uncovered: set[int] = set()
-    for receptor_id, measure in measure_of.items():
-        tolerance = policy.coverage_tolerance * measure + 64.0 * np.finfo(
-            np.float64
-        ).eps * max(measure, 1.0)
+    for receptor_id in diameter_of:
+        measure = measure_of.get(receptor_id)
+        if measure is None:
+            uncovered.add(receptor_id)
+            continue
+        diameter = diameter_of[receptor_id]
+        tolerance = policy.coverage_tolerance * measure + 64.0 * eps * (
+            diameter**dimension
+        )
         defect = covered.get(receptor_id, 0.0) - measure
         if defect > tolerance:
             return {}, "double coverage", set()
-        if -defect > tolerance:
+        if not by_receptor.get(receptor_id) or -defect > tolerance:
             uncovered.add(receptor_id)
     routes = {
         receptor_id: sorted(row.items()) for receptor_id, row in by_receptor.items()
@@ -640,18 +713,83 @@ def prepare_owner_local_finite_volume_overset(
         raise TypeError("connectivity must be OversetConnectivity.")
     if not isinstance(execution_group, ExecutionGroup):
         raise TypeError("execution_group must be ExecutionGroup.")
-    if set(views) != {donor_name, receptor_name} or donor_name == receptor_name:
-        raise ValueError(
-            "Owner-local FV overset requires exactly its donor and receptor."
-        )
-    donor_view = views[donor_name]
-    receptor_view = views[receptor_name]
-    if not isinstance(donor_view, OwnerLocalCellGeometry) or not isinstance(
-        receptor_view, OwnerLocalCellGeometry
-    ):
-        raise TypeError("Owner-local FV overset parts require OwnerLocalCellGeometry.")
     members = execution_group.spec.process_indices
     rank = members.index(jax.process_index())
+    local_view_error: str | None = None
+    local_view_type_error: TypeError | None = None
+    donor_view: OwnerLocalCellGeometry | None = None
+    receptor_view: OwnerLocalCellGeometry | None = None
+    try:
+        if not connectivity.owner_local:
+            raise ValueError(
+                "Owner-local FV overset requires owner-local overset connectivity."
+            )
+        if connectivity.assembly.local_rank != rank:
+            raise ValueError(
+                "Connectivity owner-local rank differs from the execution-group rank."
+            )
+        if set(views) != {donor_name, receptor_name} or donor_name == receptor_name:
+            raise ValueError(
+                "Owner-local FV overset requires exactly its donor and receptor."
+            )
+        donor_candidate = views[donor_name]
+        receptor_candidate = views[receptor_name]
+        if not isinstance(donor_candidate, OwnerLocalCellGeometry) or not isinstance(
+            receptor_candidate, OwnerLocalCellGeometry
+        ):
+            raise TypeError(
+                "Owner-local FV overset parts require OwnerLocalCellGeometry."
+            )
+        donor_view = donor_candidate
+        receptor_view = receptor_candidate
+        registered_parts = {part.name: part for part in connectivity.assembly.parts}
+        for name, view in ((donor_name, donor_view), (receptor_name, receptor_view)):
+            if name not in registered_parts:
+                raise ValueError(
+                    f"Owner-local FV overset part {name!r} is not registered in connectivity."
+                )
+            registered_part = registered_parts[name]
+            registered_view = registered_part.carrier
+            if not isinstance(registered_view, OwnerLocalCellGeometry):
+                raise TypeError(
+                    f"Connectivity part {name!r} does not carry OwnerLocalCellGeometry."
+                )
+            blanking = connectivity.blanking_of(name)
+            if (
+                view.part_name != name
+                or view.owner_rank != rank
+                or view.part_id != registered_part.part_id
+                or view.part_id != blanking.part_id
+                or view.local_view_id != registered_view.local_view_id
+                or view.source_mesh_id != registered_view.source_mesh_id
+                or view.source_topology_id != registered_view.source_topology_id
+                or view.source_geometry_id != registered_view.source_geometry_id
+                or view.local_geometry_id != registered_view.local_geometry_id
+                or view.distribution_id != registered_view.distribution_id
+                or not np.array_equal(
+                    np.asarray(view.cell_ids, dtype=np.int64),
+                    np.asarray(blanking.cell_ids, dtype=np.int64),
+                )
+            ):
+                raise ValueError(
+                    f"Supplied local view for part {name!r} does not match the "
+                    "connectivity revision that supplied its blanking."
+                )
+    except TypeError as error:
+        local_view_type_error = error
+        local_view_error = f"{type(error).__name__}: {error}"
+    except Exception as error:
+        local_view_error = f"{type(error).__name__}: {error}"
+    try:
+        _owner_group_fail_with_reasons(
+            local_view_error, execution_group, f"{axis_name}_views"
+        )
+    except ValueError:
+        if local_view_type_error is not None:
+            raise local_view_type_error
+        raise
+    if donor_view is None or receptor_view is None:
+        raise ValueError("Owner-local FV overset views failed collective validation.")
     spec_by_name = {spec.part_name: spec for spec in connectivity.specs}
     donor_spec, receptor_spec = spec_by_name[donor_name], spec_by_name[receptor_name]
 
@@ -723,7 +861,7 @@ def prepare_owner_local_finite_volume_overset(
                         (
                             None,
                             _to_source(
-                                coordinates[row][None, :], receptor_spec, donor_spec
+                                coordinates[row][None, :], donor_spec, receptor_spec
                             )[0],
                         ),
                     )
@@ -831,7 +969,11 @@ def prepare_owner_local_finite_volume_overset(
                 else:
                     overlap_routes, coverage_status, uncovered = _periodic_image_overlap(
                         _cell_submesh(union, live_donors),
-                        _fringe_submesh(receptor_view, fringe_ids),
+                        _transformed_fringe_submesh(
+                            _fringe_submesh(receptor_view, fringe_ids),
+                            donor_spec,
+                            receptor_spec,
+                        ),
                         _periodic_lattice(donor_view),
                     )
                     covered = coverage_status == "covered"
@@ -1001,6 +1143,13 @@ def prepare_owner_local_finite_volume_overset(
             status = receptor_status[identifier]
             receptor_hole[row] = status == int(OversetCellStatus.HOLE)
             receptor_fringe[row] = status == int(OversetCellStatus.FRINGE)
+    expected_fringe = [int(value) for value in fringe_ids.tolist()]
+    if sorted(overlap_routes) != expected_fringe or any(
+        not overlap_routes[receptor_id] for receptor_id in expected_fringe
+    ):
+        raise ValueError(
+            "Owner-local FV overlap did not produce a nonempty route for every owned fringe cell."
+        )
     route_cells: list[int] = []
     offsets = [0]
     donors: list[int] = []

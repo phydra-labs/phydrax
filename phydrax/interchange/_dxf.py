@@ -643,6 +643,12 @@ def _quarter_roots(
         return None, None
 
     def root(parameter: float) -> ConicParameterRoot | None:
+        if parameter < 0.0:
+            k = _right_angle(-parameter)
+            if k is None or not 1 <= k <= 3:
+                return None
+            cosine, sine = ((0, -1), (-1, 0), (0, 1))[k - 1]
+            return ConicParameterRoot(curve, Fraction(cosine), Fraction(sine))
         k = _right_angle(parameter)
         if k is None or not 1 <= k <= 3:
             return None
@@ -900,7 +906,39 @@ def _reverse(edge: _Edge) -> _Edge:
                 segment.degree,
             )
         case ProfileCurveUse():
-            reversed_segment = ProfileCurveUse(segment.curve, segment.last, segment.first)
+            curve = segment.curve
+            if isinstance(curve, CircleCurve):
+                reversed_curve: CircleCurve | EllipseCurve = CircleCurve(
+                    curve.center,
+                    curve.first_axis,
+                    -curve.second_axis,
+                    curve.radius,
+                    center_exact=curve.center_exact,
+                    first_axis_exact=curve.first_axis_exact,
+                    second_axis_exact=tuple(-value for value in curve.second_axis_exact),
+                    radius_exact=curve.radius_exact,
+                )
+            elif isinstance(curve, EllipseCurve):
+                reversed_curve = EllipseCurve(
+                    curve.center,
+                    curve.first_axis,
+                    -curve.second_axis,
+                    curve.first_radius,
+                    curve.second_radius,
+                    center_exact=curve.center_exact,
+                    first_axis_exact=curve.first_axis_exact,
+                    second_axis_exact=tuple(-value for value in curve.second_axis_exact),
+                    first_radius_exact=curve.first_radius_exact,
+                    second_radius_exact=curve.second_radius_exact,
+                )
+            else:
+                raise TypeError(
+                    "DxfExport.segment must have a supported profile kind; got "
+                    + "Unsupported DXF profile curve."
+                )
+            first_param = 0.0 if segment.last == 0.0 else -segment.last
+            last_param = 0.0 if segment.first == 0.0 else -segment.first
+            reversed_segment = ProfileCurveUse(reversed_curve, first_param, last_param)
         case _:
             raise TypeError(
                 "DxfExport.segment must have a supported profile kind; got "
@@ -1037,6 +1075,40 @@ def _profile(
     )
 
 
+def _entity_space(groups: _Groups) -> tuple[int, str]:
+    """Return normalized ``(space_code, layout_key)`` from DXF groups 67 and 410."""
+    space_values = _values(groups, 67)
+    has_space = bool(space_values)
+    space = _integer(groups, 67, 0)
+    if space not in (0, 1):
+        raise _SourceRefusal(
+            "DxfSource.geometry must satisfy its declared planar source contract; got "
+            + f"unsupported DXF space code {space} (expected 0 for model space or 1 for paper space)."
+        )
+    layouts = _values(groups, 410)
+    if len(layouts) > 1:
+        raise _SourceRefusal(
+            "DxfSource.geometry must satisfy its declared planar source contract; got "
+            + "DXF entity has multiple group 410 layout names."
+        )
+    if layouts:
+        layout = layouts[0]
+        normalized = layout.casefold()
+        is_model = normalized == "model"
+        if has_space and space == 0 and not is_model:
+            raise _SourceRefusal(
+                "DxfSource.geometry must satisfy its declared planar source contract; got "
+                + f"DXF model-space entity declares non-Model layout {layout!r}."
+            )
+        if has_space and space == 1 and is_model:
+            raise _SourceRefusal(
+                "DxfSource.geometry must satisfy its declared planar source contract; got "
+                + "DXF paper-space entity declares Model layout."
+            )
+        return (0, "model") if is_model else (1, normalized)
+    return (0, "model") if space == 0 else (1, "")
+
+
 def _decode_dxf_source(
     data: bytes | mmap.mmap,
     digest: str,
@@ -1054,9 +1126,17 @@ def _decode_dxf_source(
         unit = _unit(header, source_length_unit)
         edges: list[_Edge] = []
         closed: list[ProfileLoop] = []
+        spaces: set[tuple[int, str]] = set()
         for name, groups, label in labelled:
             if name in _ANNOTATIONS:
                 continue
+            space = _entity_space(groups)
+            spaces.add(space)
+            if len(spaces) > 1:
+                raise _SourceRefusal(
+                    "DxfSource.geometry must satisfy its declared planar source contract; got "
+                    + "DXF profile entities mix model space and paper space or multiple layouts."
+                )
             decoded = _decode_entity(name, groups, label)
             closed_loop = (
                 _closed_ellipse(groups, decoded[0], policy.maximum_junction_gap)
@@ -1136,7 +1216,7 @@ def read_dxf(
             )
     except DxfImportError:
         raise
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, OverflowError) as error:
         report = _report(
             "unreadable",
             consumed=(),

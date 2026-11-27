@@ -321,6 +321,58 @@ class TJunctionExtension2D(StrictModule, NonTrainableState):
         self.forward_crossings = int(forward_crossings)
 
 
+def _tmesh_content_fingerprint(
+    degrees: Sequence[int],
+    cells: Sequence[TCell2D],
+    anchors: Sequence[TAnchor2D],
+    cell_lineage: Sequence[tuple[int, Sequence[int]]],
+    reserved_cell_ids: Sequence[int],
+    reserved_anchor_ids: Sequence[int],
+    /,
+) -> str:
+    return canonical_fingerprint(
+        {
+            "kind": "asts2d-bicubic-tmesh",
+            "degree": list(degrees),
+            "cells": [
+                {
+                    "id": cell.cell_id,
+                    "bounds": _fraction_payload(cell.parameter_bounds),
+                    "level": cell.level,
+                    "parent_id": cell.parent_id,
+                    "refinement_address": list(cell.refinement_address),
+                }
+                for cell in cells
+            ],
+            "anchors": [
+                {
+                    "id": anchor.anchor_id,
+                    "parameter": _fraction_payload(anchor.parameter),
+                    "u": _fraction_payload(anchor.local_knots.u),
+                    "v": _fraction_payload(anchor.local_knots.v),
+                }
+                for anchor in anchors
+            ],
+            "cell_lineage": [
+                [parent, list(children)] for parent, children in cell_lineage
+            ],
+            "reserved_cell_ids": list(reserved_cell_ids),
+            "reserved_anchor_ids": list(reserved_anchor_ids),
+        }
+    )
+
+
+def _tmesh_derived_id(mesh: TMesh2D, /) -> str:
+    return _tmesh_content_fingerprint(
+        mesh.degree,
+        mesh.cells,
+        mesh.anchors,
+        mesh.cell_lineage,
+        mesh.reserved_cell_ids,
+        mesh.reserved_anchor_ids,
+    )
+
+
 class TMesh2D(StrictModule, NonTrainableState):
     """Immutable rectilinear bicubic T-mesh with explicit blending anchors."""
 
@@ -472,39 +524,15 @@ class TMesh2D(StrictModule, NonTrainableState):
         self.reserved_anchor_ids = reserved_anchors
         self.degree = (degree_u, degree_v)
         self.parameter_domain = domain
-        payload = {
-            "kind": "asts2d-bicubic-tmesh",
-            "degree": list(degrees),
-            "cells": [
-                {
-                    "id": cell.cell_id,
-                    "bounds": _fraction_payload(cell.parameter_bounds),
-                    "level": cell.level,
-                    "parent_id": cell.parent_id,
-                    "refinement_address": list(cell.refinement_address),
-                }
-                for cell in cells_
-            ],
-            "anchors": [
-                {
-                    "id": anchor.anchor_id,
-                    "parameter": _fraction_payload(anchor.parameter),
-                    "u": _fraction_payload(anchor.local_knots.u),
-                    "v": _fraction_payload(anchor.local_knots.v),
-                }
-                for anchor in self.anchors
-            ],
-            "cell_lineage": [
-                [parent, list(children)] for parent, children in self.cell_lineage
-            ],
-            "reserved_cell_ids": list(self.reserved_cell_ids),
-            "reserved_anchor_ids": list(self.reserved_anchor_ids),
-        }
-        self.mesh_id = (
-            canonical_fingerprint(payload)
-            if mesh_id is None
-            else _identifier("mesh_id", mesh_id)
+        derived_id = _tmesh_content_fingerprint(
+            degrees,
+            cells_,
+            self.anchors,
+            self.cell_lineage,
+            self.reserved_cell_ids,
+            self.reserved_anchor_ids,
         )
+        self.mesh_id = derived_id if mesh_id is None else _identifier("mesh_id", mesh_id)
 
     @classmethod
     def tensor_product(
@@ -1353,6 +1381,17 @@ class ExtractedBernstein(StrictModule, NonTrainableState):
         if points.ndim != 2 or points.shape[1] != 2:
             raise ValueError("parameter_points must have shape (point, 2).")
         u0, u1, v0, v1 = (float(value) for value in self.parameter_bounds)
+        du_width = u1 - u0
+        dv_width = v1 - v0
+        if (
+            not (isfinite(u0) and isfinite(u1) and isfinite(v0) and isfinite(v1))
+            or not (isfinite(du_width) and isfinite(dv_width))
+            or du_width <= 0.0
+            or dv_width <= 0.0
+        ):
+            raise ValueError(
+                "Extraction cell parameter bounds collapse or overflow in binary64 execution."
+            )
         points = eqx.error_if(
             points,
             jnp.any(~jnp.isfinite(points))
@@ -1365,11 +1404,11 @@ class ExtractedBernstein(StrictModule, NonTrainableState):
             "Parameter points must be finite and lie inside the extraction cell.",
         )
         reference = jnp.stack(
-            ((points[:, 0] - u0) / (u1 - u0), (points[:, 1] - v0) / (v1 - v0)),
+            ((points[:, 0] - u0) / du_width, (points[:, 1] - v0) / dv_width),
             axis=-1,
         )
         du, dv = derivative
-        scale = (u1 - u0) ** (-du) * (v1 - v0) ** (-dv)
+        scale = du_width ** (-du) * dv_width ** (-dv)
         return scale * self.evaluate_reference(reference, derivative=derivative)
 
 
@@ -1405,11 +1444,8 @@ class LocalExtractedBernsteinRealization(StrictModule, NonTrainableState):
         basis_certificate: ASTSCertificate,
         /,
     ) -> None:
-        if (
-            not isinstance(basis_certificate, ASTSCertificate)
-            or basis_certificate.mesh_id != mesh.mesh_id
-            or not basis_certificate.passed
-        ):
+        basis_certificate = _validated_asts_certificate(mesh, basis_certificate)
+        if not basis_certificate.passed:
             raise ValueError(
                 "A realization requires passing ASTS evidence for its exact mesh."
             )
@@ -1472,6 +1508,21 @@ class LocalExtractedBernsteinRealization(StrictModule, NonTrainableState):
             ],
             dtype=np.float64,
         )
+        cell_du = cell_bounds[:, 1] - cell_bounds[:, 0]
+        cell_dv = cell_bounds[:, 3] - cell_bounds[:, 2]
+        piece_du = piece_bounds[:, 1] - piece_bounds[:, 0]
+        piece_dv = piece_bounds[:, 3] - piece_bounds[:, 2]
+        if (
+            not np.all(np.isfinite(cell_bounds))
+            or not np.all(np.isfinite(piece_bounds))
+            or not np.all(np.isfinite(cell_du) & (cell_du > 0.0))
+            or not np.all(np.isfinite(cell_dv) & (cell_dv > 0.0))
+            or not np.all(np.isfinite(piece_du) & (piece_du > 0.0))
+            or not np.all(np.isfinite(piece_dv) & (piece_dv > 0.0))
+        ):
+            raise ValueError(
+                "T-mesh parameter intervals collapse or overflow in binary64 realization."
+            )
         self.mesh = mesh
         self.extractions = extractions_
         self.basis_certificate = basis_certificate
@@ -1592,6 +1643,7 @@ class LocalExtractedBernsteinRealization(StrictModule, NonTrainableState):
                     "cell_ids must contain one integer ID per parameter point."
                 )
             matches = (self.piece_cell_ids[None, :] == requested[:, None]) & contained
+        matched = jnp.any(matches, axis=1)
         rows = jnp.argmin(
             jnp.where(
                 matches,
@@ -1602,10 +1654,10 @@ class LocalExtractedBernsteinRealization(StrictModule, NonTrainableState):
         )
         rows = eqx.error_if(
             rows,
-            jnp.any(rows == piece_count),
+            jnp.any(~matched),
             "A parameter point lies outside its fixed T-mesh cell route.",
         )
-        return jnp.minimum(rows, piece_count - 1)
+        return rows
 
     def evaluate(
         self,
@@ -2479,7 +2531,7 @@ def certify_asts(
         tolerance_,
         failure_reasons,
         _asts_certificate_id(
-            mesh.mesh_id,
+            _tmesh_derived_id(mesh),
             checks,
             maximum_partition_error,
             minimum_basis_value,
@@ -2570,7 +2622,7 @@ def _validated_asts_certificate(
         if not passed
     )
     if reasons != expected_reasons or certificate.certificate_id != _asts_certificate_id(
-        certificate.mesh_id,
+        _tmesh_derived_id(mesh),
         checks,
         certificate.maximum_partition_error,
         certificate.minimum_basis_value,

@@ -861,7 +861,16 @@ class _Tables:
                 [
                     ((-np.inf, np.inf), (-np.inf, np.inf))
                     if surface.parameter_domain is None
-                    else surface.parameter_domain
+                    else (
+                        (
+                            float(surface.parameter_domain[0][0]),
+                            float(surface.parameter_domain[1][0]),
+                        ),
+                        (
+                            float(surface.parameter_domain[0][1]),
+                            float(surface.parameter_domain[1][1]),
+                        ),
+                    )
                     for surface in self.surfaces
                 ],
                 dtype=np.float64,
@@ -1046,7 +1055,9 @@ def cad_geometry_bundle(domain: MeshingDomain, /) -> CadGeometryBundle:
 _ExactInterval = tuple[ExactScalar, ExactScalar]
 
 
-def _float_interval(lower: SupportsFloat, upper: SupportsFloat, /) -> tuple[Fraction, Fraction]:
+def _float_interval(
+    lower: SupportsFloat, upper: SupportsFloat, /
+) -> tuple[Fraction, Fraction]:
     """Exact endpoints of an already outward binary64 enclosure."""
     return Fraction.from_float(float(lower)), Fraction.from_float(float(upper))
 
@@ -1070,7 +1081,10 @@ def _unit_shift(
         return None
     result = []
     for component in direction:
-        candidates = (distance * component / norm_lower, distance * component / norm_upper)
+        candidates = (
+            distance * component / norm_lower,
+            distance * component / norm_upper,
+        )
         result.append((min(candidates), max(candidates)))
     return tuple(result)
 
@@ -1079,14 +1093,17 @@ def _cross(
     first: tuple[Fraction, ...], second: tuple[Fraction, ...], /
 ) -> tuple[Fraction, ...]:
     return tuple(
-        first[(i + 1) % 3] * second[(i + 2) % 3] - first[(i + 2) % 3] * second[(i + 1) % 3]
+        first[(i + 1) % 3] * second[(i + 2) % 3]
+        - first[(i + 2) % 3] * second[(i + 1) % 3]
         for i in range(3)
     )
 
 
 def _stored(vector: object, /) -> tuple[Fraction, ...]:
     """A stored binary64 constructor array: exact by the source contract."""
-    return tuple(Fraction.from_float(float(value)) for value in _host(vector).reshape((-1,)))
+    return tuple(
+        Fraction.from_float(float(value)) for value in _host(vector).reshape((-1,))
+    )
 
 
 def _computed_coefficient_intervals(
@@ -1108,7 +1125,9 @@ def _computed_coefficient_intervals(
         return tuple((value, value) for value in values)
 
     def conic_angle(curve: ConicRootLinePCurve, /) -> _ExactInterval:
-        return _float_interval(*_conic_root_phase_enclosure(curve.root, curve.phase_shift_exact))
+        return _float_interval(
+            *_conic_root_phase_enclosure(curve.root, curve.phase_shift_exact)
+        )
 
     def two_pi_turns(turns: Fraction, /) -> _ExactInterval:
         return _float_interval(*period_scalar_bounds(period_offset(Fraction(0), turns)))
@@ -1124,8 +1143,12 @@ def _computed_coefficient_intervals(
                 return exact, exact
             return _float_interval(*root.parameter_enclosure())
 
-        return {index: (endpoint(entity.first_root, entity.first),
-                        endpoint(entity.last_root, entity.last))}
+        return {
+            index: (
+                endpoint(entity.first_root, entity.first),
+                endpoint(entity.last_root, entity.last),
+            )
+        }
     if type(entity) is PlaneCylinderSectionPCurve:
         root = entity.angle_offset_root
         angle: _ExactInterval = (
@@ -1133,8 +1156,19 @@ def _computed_coefficient_intervals(
             if root is None
             else _float_interval(root.parameter_lower, root.parameter_upper)
         )
-        return {index: (*same((*entity.offset_exact, *entity.linear_exact,
-                               *entity.cosine_exact, *entity.sine_exact)), angle)}
+        return {
+            index: (
+                *same(
+                    (
+                        *entity.offset_exact,
+                        *entity.linear_exact,
+                        *entity.cosine_exact,
+                        *entity.sine_exact,
+                    )
+                ),
+                angle,
+            )
+        }
     if isinstance(entity, (IntersectionCurve, IntersectionPCurve)):
         # Chart rectangles, endpoints and preconditioners are the curve's
         # stored definition; the native side encloses the root they bound.
@@ -1145,14 +1179,22 @@ def _computed_coefficient_intervals(
         first, last = Fraction.from_float(entity.first), Fraction.from_float(entity.last)
         return {index: (*same((first + last, last)), *charts)}
     if type(entity) is ConicRootLinePCurve:
-        return {index: (conic_angle(entity), *same((entity.height_origin_exact,
-                                                    entity.height_direction_exact)))}
+        return {
+            index: (
+                conic_angle(entity),
+                *same((entity.height_origin_exact, entity.height_direction_exact)),
+            )
+        }
     if type(entity) is TorusRootedCirclePCurve:
         return {index: (two_pi_turns(entity.turns), conic_angle(entity.root_line))}
     if isinstance(entity, PeriodicPCurve):
         identity = (Fraction(1), Fraction(0), Fraction(0), Fraction(1))
-        return {index: (*same(identity),
-                        *(two_pi_turns(Fraction(shift)) for shift in entity.period_shifts))}
+        return {
+            index: (
+                *same(identity),
+                *(two_pi_turns(Fraction(shift)) for shift in entity.period_shifts),
+            )
+        }
     if isinstance(entity, OffsetCurve):
         layers: list[OffsetCurve] = []
         line: AbstractCurve = entity
@@ -1161,7 +1203,9 @@ def _computed_coefficient_intervals(
             line = line.base
         if isinstance(line, ExactLineCurve):
             origin_source, last_source = tuple(line.first_exact), tuple(line.last_exact)
-            tangent_source = tuple(b - a for a, b in zip(origin_source, last_source, strict=True))
+            tangent_source = tuple(
+                b - a for a, b in zip(origin_source, last_source, strict=True)
+            )
         elif type(line) is LineCurve:
             origin_source = tuple(line.origin_exact)
             tangent_source = tuple(line.direction_exact)
@@ -1172,7 +1216,9 @@ def _computed_coefficient_intervals(
         tangent = tuple(value for value in tangent_source if isinstance(value, Fraction))
         last = tuple(value for value in last_source if isinstance(value, Fraction))
         if (len(origin), len(tangent), len(last)) != (
-            len(origin_source), len(tangent_source), len(last_source)
+            len(origin_source),
+            len(tangent_source),
+            len(last_source),
         ):
             return None
         shift = [(Fraction(0), Fraction(0)) for _ in origin]
@@ -1187,10 +1233,14 @@ def _computed_coefficient_intervals(
             if part is None:
                 return None
             shift = [(a[0] + b[0], a[1] + b[1]) for a, b in zip(shift, part, strict=True)]
-        moved = tuple((value + lo, value + hi) for value, (lo, hi) in zip(origin, shift, strict=True))
+        moved = tuple(
+            (value + lo, value + hi)
+            for value, (lo, hi) in zip(origin, shift, strict=True)
+        )
         if isinstance(line, ExactLineCurve):
             moved_last = tuple(
-                (value + lo, value + hi) for value, (lo, hi) in zip(last, shift, strict=True)
+                (value + lo, value + hi)
+                for value, (lo, hi) in zip(last, shift, strict=True)
             )
             return {index: (*moved, *moved_last)}
         return {index: (*moved, *same(tangent))}
@@ -1202,8 +1252,9 @@ def _computed_coefficient_intervals(
         surface_layers.append(base)
         base = base.base
     if type(base) is PlanePatch:
-        origin3, first, second = (_stored(v) for v in (base.origin, base.first_axis,
-                                                        base.second_axis))
+        origin3, first, second = (
+            _stored(v) for v in (base.origin, base.first_axis, base.second_axis)
+        )
         distance = sum(
             (layer.distance_exact * (layer.frame_sign or 1) for layer in surface_layers),
             Fraction(0),
@@ -1211,7 +1262,9 @@ def _computed_coefficient_intervals(
         part = _unit_shift(_cross(first, second), distance)
         if part is None:
             return None
-        shifted = tuple((v + lo, v + hi) for v, (lo, hi) in zip(origin3, part, strict=True))
+        shifted = tuple(
+            (v + lo, v + hi) for v, (lo, hi) in zip(origin3, part, strict=True)
+        )
         return {index: (*shifted, *same((*first, *second)))}
     inner, sign = entity.base, entity.frame_sign
     signed = entity.distance_exact * (sign or 1)
@@ -1223,17 +1276,22 @@ def _computed_coefficient_intervals(
         axis = _stored(inner.axis)
         moved_sine = _scale_interval(signed, sine)
         origin3 = tuple(
-            (value - max(_scale_interval(a, moved_sine)), value - min(_scale_interval(a, moved_sine)))
+            (
+                value - max(_scale_interval(a, moved_sine)),
+                value - min(_scale_interval(a, moved_sine)),
+            )
             for value, a in zip(_stored(inner.origin), axis, strict=True)
         )
         radius = Fraction.from_float(float(inner.reference_radius))
         moved_cosine = _scale_interval(signed, cosine)
-        return {index: (
-            *origin3,
-            *same((*_stored(inner.first_axis), *_stored(inner.second_axis), *axis)),
-            (radius + moved_cosine[0], radius + moved_cosine[1]),
-            *same((Fraction.from_float(angle),)),
-        )}
+        return {
+            index: (
+                *origin3,
+                *same((*_stored(inner.first_axis), *_stored(inner.second_axis), *axis)),
+                (radius + moved_cosine[0], radius + moved_cosine[1]),
+                *same((Fraction.from_float(angle),)),
+            )
+        }
     if (
         isinstance(inner, RevolutionSurface)
         and entity.exact_sphere_revolution_witness() is not None
@@ -1243,8 +1301,14 @@ def _computed_coefficient_intervals(
         circle = bank.children[index][0]
         return {
             index: same((*_stored(inner.axis_origin), *_stored(inner.axis_direction))),
-            circle: same((*profile.center_exact, *profile.first_axis_exact,
-                          *profile.second_axis_exact, profile.radius_exact + sign * entity.distance_exact)),
+            circle: same(
+                (
+                    *profile.center_exact,
+                    *profile.first_axis_exact,
+                    *profile.second_axis_exact,
+                    profile.radius_exact + sign * entity.distance_exact,
+                )
+            ),
         }
     return None
 
@@ -1263,7 +1327,12 @@ def _coefficient_sources(
         return (
             *entity.exact_u_knots,
             *entity.exact_v_knots,
-            *(value for row in entity.exact_control_points for point in row for value in point),
+            *(
+                value
+                for row in entity.exact_control_points
+                for point in row
+                for value in point
+            ),
             *(value for row in entity.exact_weights for value in row),
         )
     if isinstance(entity, TSplineSurfacePatch):
@@ -1275,7 +1344,11 @@ def _coefficient_sources(
         zero_row = (Fraction(0),) * 16
         homogeneous = entity.exact_target_homogeneous
         return (
-            *(value for piece in realization.extractions for value in piece.parameter_bounds),
+            *(
+                value
+                for piece in realization.extractions
+                for value in piece.parameter_bounds
+            ),
             *(
                 value
                 for piece in realization.extractions
@@ -1296,15 +1369,30 @@ def _coefficient_sources(
         if isinstance(base, SpherePatch) and entity.frame_sign != 0:
             vectors = (base.center, base.first_axis, base.second_axis, base.axis)
             return (
-                *(Fraction.from_float(float(value)) for vector in vectors for value in _host(vector)),
+                *(
+                    Fraction.from_float(float(value))
+                    for vector in vectors
+                    for value in _host(vector)
+                ),
                 Fraction.from_float(float(base.radius)) + distance,
             )
         if isinstance(base, CylinderPatch) and entity.frame_sign != 0:
-            return (*base.origin_exact, *base.first_axis_exact, *base.second_axis_exact,
-                    *base.axis_exact, base.radius_exact + distance)
+            return (
+                *base.origin_exact,
+                *base.first_axis_exact,
+                *base.second_axis_exact,
+                *base.axis_exact,
+                base.radius_exact + distance,
+            )
         if isinstance(base, TorusPatch) and entity.frame_sign != 0:
-            return (*base.center_exact, *base.first_axis_exact, *base.second_axis_exact,
-                    *base.axis_exact, base.major_radius_exact, base.minor_radius_exact + distance)
+            return (
+                *base.center_exact,
+                *base.first_axis_exact,
+                *base.second_axis_exact,
+                *base.axis_exact,
+                base.major_radius_exact,
+                base.minor_radius_exact + distance,
+            )
         return None
     if isinstance(entity, OffsetCurve):
         base = entity.base
@@ -1312,45 +1400,76 @@ def _coefficient_sources(
             base = base.base
         if isinstance(base, (LineCurve, ExactLineCurve)):
             return None
-        direction = () if entity.direction is None else tuple(
-            Fraction.from_float(float(value)) for value in _host(entity.direction)
+        direction = (
+            ()
+            if entity.direction is None
+            else tuple(
+                Fraction.from_float(float(value)) for value in _host(entity.direction)
+            )
         )
         return (entity.distance_exact, *direction)
     if isinstance(entity, CylinderPatch):
-        return (*entity.origin_exact, *entity.first_axis_exact, *entity.second_axis_exact,
-                *entity.axis_exact, entity.radius_exact)
+        return (
+            *entity.origin_exact,
+            *entity.first_axis_exact,
+            *entity.second_axis_exact,
+            *entity.axis_exact,
+            entity.radius_exact,
+        )
     if isinstance(entity, TorusPatch):
-        return (*entity.center_exact, *entity.first_axis_exact, *entity.second_axis_exact,
-                *entity.axis_exact, entity.major_radius_exact, entity.minor_radius_exact)
+        return (
+            *entity.center_exact,
+            *entity.first_axis_exact,
+            *entity.second_axis_exact,
+            *entity.axis_exact,
+            entity.major_radius_exact,
+            entity.minor_radius_exact,
+        )
     if isinstance(entity, LineCurve):
         return (*entity.origin_exact, *entity.direction_exact)
     if isinstance(entity, ExactLineCurve):
         return (*entity.first_exact, *entity.last_exact)
     if isinstance(entity, CircleCurve):
-        return (*entity.center_exact, *entity.first_axis_exact, *entity.second_axis_exact,
-                entity.radius_exact)
+        return (
+            *entity.center_exact,
+            *entity.first_axis_exact,
+            *entity.second_axis_exact,
+            entity.radius_exact,
+        )
     if isinstance(entity, EllipseCurve):
-        return (*entity.center_exact, *entity.first_axis_exact, *entity.second_axis_exact,
-                entity.first_radius_exact, entity.second_radius_exact)
+        return (
+            *entity.center_exact,
+            *entity.first_axis_exact,
+            *entity.second_axis_exact,
+            entity.first_radius_exact,
+            entity.second_radius_exact,
+        )
     if isinstance(entity, AffinePCurve):
         return (*entity.matrix[0], *entity.matrix[1], *entity.offset)
     if isinstance(entity, _PlacedSurfacePatch):
         matrix = entity.placement.matrix
-        return tuple(matrix[row][column] for row in range(3) for column in range(3)) + tuple(
-            matrix[row][3] for row in range(3)
-        )
+        return tuple(
+            matrix[row][column] for row in range(3) for column in range(3)
+        ) + tuple(matrix[row][3] for row in range(3))
     if isinstance(entity, (PlacedSurface, PlacedCurve)):
         matrix = entity.affine.matrix
-        return tuple(matrix[row][column] for row in range(3) for column in range(3)) + tuple(
-            matrix[row][3] for row in range(3)
-        )
+        return tuple(
+            matrix[row][column] for row in range(3) for column in range(3)
+        ) + tuple(matrix[row][3] for row in range(3))
     if isinstance(entity, SurfaceIsoparametricCurve):
         exact = entity.fixed_value_exact
         return (Fraction.from_float(entity.fixed_value) if exact is None else exact,)
     if isinstance(entity, CurveTrimSegment):
         return (Fraction.from_float(entity.first), Fraction.from_float(entity.last))
-    if type(entity) in (PlanePatch, SpherePatch, ConePatch, ParabolaCurve, HyperbolaCurve,
-                        ExtrusionSurface, RevolutionSurface):
+    if type(entity) in (
+        PlanePatch,
+        SpherePatch,
+        ConePatch,
+        ParabolaCurve,
+        HyperbolaCurve,
+        ExtrusionSurface,
+        RevolutionSurface,
+    ):
         return tuple(Fraction.from_float(float(value)) for value in numeric)
     return None
 
@@ -1370,7 +1489,11 @@ def _bound_symbolic_sphere_poles(
     for patch in domain.patches:
         surface = patch.surface
         while isinstance(surface, (_PlacedSurfacePatch, PlacedSurface)):
-            surface = surface.source if isinstance(surface, _PlacedSurfacePatch) else surface.definition
+            surface = (
+                surface.source
+                if isinstance(surface, _PlacedSurfacePatch)
+                else surface.definition
+            )
         for loop in patch.loops:
             for use in loop:
                 if not isinstance(use, PatchPoleUse):
@@ -1392,7 +1515,11 @@ def _bound_symbolic_sphere_poles(
                 # rational affine or 2π-gauge wrappers are enclosed exactly.
                 rooted = curve
                 while isinstance(rooted, (AffinePCurve, PeriodicPCurve)):
-                    rooted = rooted.curve if isinstance(rooted, AffinePCurve) else rooted.source_curve
+                    rooted = (
+                        rooted.curve
+                        if isinstance(rooted, AffinePCurve)
+                        else rooted.source_curve
+                    )
                 if type(rooted) is ConicRootLinePCurve:
                     continue
                 # Any other pole p-curve's source semantics are not represented
@@ -1431,7 +1558,9 @@ def coefficient_bounds(
     integer_offsets, integers = _ragged(bank.integers, np.int64)
     real_offsets, reals = _ragged(bank.reals, np.float64)
     if (
-        not np.array_equal(np.asarray(bank.kinds, dtype=np.int32), bundle.model.node_kinds)
+        not np.array_equal(
+            np.asarray(bank.kinds, dtype=np.int32), bundle.model.node_kinds
+        )
         or not np.array_equal(integer_offsets, bundle.model.node_integer_offsets)
         or not np.array_equal(integers, bundle.model.node_integers)
         or not np.array_equal(real_offsets, bundle.model.node_real_offsets)
@@ -1448,18 +1577,28 @@ def coefficient_bounds(
             for node, intervals in computed.items():
                 node_first = real_offsets[node]
                 if len(intervals) != real_offsets[node + 1] - node_first:
-                    raise ValueError("CAD exact coefficient count does not match its native node.")
+                    raise ValueError(
+                        "CAD exact coefficient count does not match its native node."
+                    )
                 for offset, (lo, hi) in enumerate(intervals):
-                    lower[node_first + offset] = coefficient_endpoint(lo, upper=False, saturate=True)
-                    upper[node_first + offset] = coefficient_endpoint(hi, upper=True, saturate=True)
+                    lower[node_first + offset] = coefficient_endpoint(
+                        lo, upper=False, saturate=True
+                    )
+                    upper[node_first + offset] = coefficient_endpoint(
+                        hi, upper=True, saturate=True
+                    )
             continue
         exact = _coefficient_sources(entity, reals[first:last])
         if exact is None:
             continue
         if len(exact) != last - first:
-            raise ValueError("CAD exact coefficient count does not match its native node.")
+            raise ValueError(
+                "CAD exact coefficient count does not match its native node."
+            )
         for offset, value in enumerate(exact):
-            lower[first + offset] = coefficient_endpoint(value, upper=False, saturate=True)
+            lower[first + offset] = coefficient_endpoint(
+                value, upper=False, saturate=True
+            )
             upper[first + offset] = coefficient_endpoint(value, upper=True, saturate=True)
     authority = domain.brep_authority
     if authority is not None:
@@ -1474,14 +1613,22 @@ def coefficient_bounds(
             if not path:
                 continue
             matrix = exact_placements[path]
-            values = (*(matrix[row][column] for row in range(3) for column in range(3)),
-                      *(matrix[row][3] for row in range(3)))
+            values = (
+                *(matrix[row][column] for row in range(3) for column in range(3)),
+                *(matrix[row][3] for row in range(3)),
+            )
             first = real_offsets[node]
             if len(values) != real_offsets[node + 1] - first:
-                raise ValueError("CAD exact coefficient count does not match its native node.")
+                raise ValueError(
+                    "CAD exact coefficient count does not match its native node."
+                )
             for offset, value in enumerate(values):
-                lower[first + offset] = coefficient_endpoint(value, upper=False, saturate=True)
-                upper[first + offset] = coefficient_endpoint(value, upper=True, saturate=True)
+                lower[first + offset] = coefficient_endpoint(
+                    value, upper=False, saturate=True
+                )
+                upper[first + offset] = coefficient_endpoint(
+                    value, upper=True, saturate=True
+                )
     _bound_symbolic_sphere_poles(bank, domain, real_offsets, lower, upper)
     lower.setflags(write=False)
     upper.setflags(write=False)

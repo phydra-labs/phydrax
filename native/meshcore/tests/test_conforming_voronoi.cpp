@@ -505,6 +505,73 @@ void test_invalid_requests_are_refused() {
   PHX_CHECK(run(flat, 0.2, 0).status == PHX_MC_DEGENERATE_INPUT);
 }
 
+void test_large_region_ids_no_overflow_or_oom() {
+  Surface s;
+  const double lo[3] = {0, 0, 0}, hi[3] = {1, 1, 1};
+  add_box(s, lo, hi, -1, 2147483647);  // INT32_MAX
+  const Cells c = run(s, 0.35, 1);
+  PHX_CHECK(c.status == PHX_MC_OK);
+  PHX_CHECK(c.stats[15] == 1.0);
+  double total = 0.0;
+  for (const double v : c.cell_volumes) total += v;
+  PHX_CHECK_NEAR(total, 1.0, 1e-12);
+  for (const int32_t r : c.cell_regions) PHX_CHECK(r == 2147483647);
+}
+
+void test_translation_and_scale_invariance() {
+  // Baseline unit cube at origin.
+  Surface origin_cube;
+  const double lo0[3] = {0, 0, 0}, hi0[3] = {1, 1, 1};
+  add_box(origin_cube, lo0, hi0, -1, 0);
+  const Cells ref = run(origin_cube, 0.35, 1);
+  PHX_CHECK(ref.status == PHX_MC_OK);
+
+  // Audit B 11.2: unit cube translated by 2^50 must produce the exact same cell
+  // count, volume, and certification as the cube at the origin.
+  const double shift = std::ldexp(1.0, 50);
+  Surface far_cube;
+  const double lo_far[3] = {shift, shift, shift};
+  const double hi_far[3] = {shift + 1.0, shift + 1.0, shift + 1.0};
+  add_box(far_cube, lo_far, hi_far, -1, 0);
+  const Cells far = run(far_cube, 0.35, 1);
+  PHX_CHECK(far.status == PHX_MC_OK);
+  PHX_CHECK(far.stats[15] == 1.0);
+  PHX_CHECK(far.stats[24] == 1.0);
+  PHX_CHECK(far.cell_seeds.size() == ref.cell_seeds.size());
+  double far_vol = 0.0;
+  for (const double v : far.cell_volumes) far_vol += v;
+  PHX_CHECK_NEAR(far_vol, 1.0, 1e-12);
+
+  // Large negative translation (previously corrupted unmasked 21-bit PointGrid keys).
+  Surface neg_cube;
+  const double lo_neg[3] = {-1.0e6, -1.0e6, -1.0e6};
+  const double hi_neg[3] = {-1.0e6 + 1.0, -1.0e6 + 1.0, -1.0e6 + 1.0};
+  add_box(neg_cube, lo_neg, hi_neg, -1, 0);
+  const Cells neg = run(neg_cube, 0.35, 1);
+  PHX_CHECK(neg.status == PHX_MC_OK);
+  PHX_CHECK(neg.stats[15] == 1.0);
+  PHX_CHECK(neg.cell_seeds.size() == ref.cell_seeds.size());
+  double neg_vol = 0.0;
+  for (const double v : neg.cell_volumes) neg_vol += v;
+  PHX_CHECK_NEAR(neg_vol, 1.0, 1e-12);
+
+  // Tiny scale below 1e-11 (previously collapsed by +1.0 grid floor).
+  const double scale = 1.0e-13;
+  Surface tiny_cube;
+  const double lo_tiny[3] = {0.0, 0.0, 0.0};
+  const double hi_tiny[3] = {scale, scale, scale};
+  add_box(tiny_cube, lo_tiny, hi_tiny, -1, 0);
+  const Cells tiny = run(tiny_cube, 0.35 * scale, 1);
+  PHX_CHECK(tiny.status == PHX_MC_OK);
+  PHX_CHECK(tiny.stats[15] == 1.0);
+  double tiny_vol = 0.0;
+  for (const double v : tiny.cell_volumes) tiny_vol += v;
+  PHX_CHECK(std::fabs(tiny_vol / (scale * scale * scale) - 1.0) < 1e-12);
+
+  // Absurdly tiny target size relative to diameter must be refused cleanly without UB.
+  PHX_CHECK(run(origin_cube, 1.0e-25, 0).status == PHX_MC_INDEX_RANGE_ERROR);
+}
+
 }  // namespace
 
 int main() {
@@ -513,5 +580,7 @@ int main() {
   test_stacked_regions_share_their_interface();
   test_notched_block_keeps_its_volume();
   test_invalid_requests_are_refused();
+  test_large_region_ids_no_overflow_or_oom();
+  test_translation_and_scale_invariance();
   return phx::mc::test::finish("test_conforming_voronoi");
 }

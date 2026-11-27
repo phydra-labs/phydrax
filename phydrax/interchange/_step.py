@@ -54,6 +54,7 @@ from ..geometry.brep._assembly import (
     BRepAssemblyGraph,
     BRepAssemblyUse,
 )
+from ..geometry.brep._exact import exact_determinant, gram_deviation_bound
 from ..geometry.brep._model import BRepGeometry, BRepModel
 from ..geometry.brep._patches import (
     AbstractCurve,
@@ -104,10 +105,12 @@ from ._cad import (
     StagedCoedge,
     transform_pcurve,
     unrepresentable_cad_tolerance_loss,
+    validate_cad_export_exact_splines,
 )
 from ._cad_carriers import RigidPlacement, surface_tag
 from ._cad_io import CadResource, decode_cad_bytes, read_cad_file
 from ._cad_placement_evidence import certify_placed_model, source_placement_evidence
+from ._cad_placement_frame import pose_deviation_bounds, source_frame
 from ._report import (
     AdapterFormatProfile,
     AdapterLoss,
@@ -361,6 +364,17 @@ class _Derived:
 _DERIVED = _Derived()
 
 _PAGE_ESCAPE = re.compile(r"\\P[A-I]\\")
+_ISO_8859_PAGES: dict[str, str] = {
+    "A": "iso-8859-1",
+    "B": "iso-8859-2",
+    "C": "iso-8859-3",
+    "D": "iso-8859-4",
+    "E": "iso-8859-5",
+    "F": "iso-8859-6",
+    "G": "iso-8859-7",
+    "H": "iso-8859-8",
+    "I": "iso-8859-9",
+}
 
 
 def _decode_string(raw: str, position: int, /) -> str:
@@ -370,6 +384,7 @@ def _decode_string(raw: str, position: int, /) -> str:
     """
     text = raw[1:-1].replace("''", "'")
     result: list[str] = []
+    page = "iso-8859-1"
     index = 0
     length = len(text)
     while index < length:
@@ -400,9 +415,24 @@ def _decode_string(raw: str, position: int, /) -> str:
             result.append(chr(int(text[index + 3 : index + 5], 16)))
             index += 5
         elif text.startswith("\\S\\", index) and length - index >= 4:
-            result.append(chr(ord(text[index + 3]) + 128))
+            code = ord(text[index + 3])
+            if code >= 128:
+                raise refuse(
+                    "malformed",
+                    f"offset {position}",
+                    "Invalid \\S\\ string escape character.",
+                )
+            try:
+                result.append(bytes((code + 128,)).decode(page))
+            except UnicodeDecodeError as error:
+                raise refuse(
+                    "malformed",
+                    f"offset {position}",
+                    f"Byte 0x{code + 128:02X} is undefined in {page}.",
+                ) from error
             index += 4
         elif _PAGE_ESCAPE.match(text, index):
+            page = _ISO_8859_PAGES[text[index + 2]]
             index += 4
         else:
             raise refuse("malformed", f"offset {position}", "Invalid string escape.")
@@ -538,6 +568,7 @@ class _Units:
     length_meters: Fraction
     angle_radians: float
     scale: float
+    exact_scale: Fraction
 
 
 def _unit(vector: np.ndarray, label: str, /) -> np.ndarray:
@@ -600,6 +631,7 @@ class _Decoder:
         self.faces: dict[int, tuple[int, int]] = {}
         self.solids: dict[int, int] = {}
         self.representations: dict[int, list[int]] = {}
+        self.representation_sheets: dict[int, list[int]] = {}
         self.mapped_items: dict[int, list[tuple[int, int, RigidPlacement]]] = {}
         self.occurrence_counts: dict[int, int] = {}
         self.unit_cache: dict[int, _Units] = {}
@@ -612,6 +644,7 @@ class _Decoder:
         self.source_uncertainty_units: dict[int, float] = {}
         self.unrepresentable_uncertainties: dict[int, str] = {}
         self.ignored_units: set[int] = set()
+        self.unsupported_style_sides: list[str] = []
 
     # -------------------------------------------------------------- access
 
@@ -779,6 +812,7 @@ class _Decoder:
             lengths[0],
             float(angles[0]),
             length_factor(lengths[0], self.policy.coordinate_contract),
+            lengths[0] / self.policy.coordinate_contract.length_unit.scale_to_reference,
         )
         if "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT" in instance.names:
             self._context_uncertainties(instance)
@@ -1797,69 +1831,84 @@ class _Decoder:
         return index, 1
 
     def _shell(self, reference: Any, sign: int) -> int:
-        instance = self._get(reference)
-        self._enter(instance)
-        record = self._simple(instance)
-        if record.name == "ORIENTED_CLOSED_SHELL":
-            _, _, element, orientation = self._params(instance, 4)
-            index = self._shell(
-                element, sign * (1 if self._bool(orientation, instance) else -1)
-            )
-            self._leave()
-            return index
-        if record.name not in ("CLOSED_SHELL", "OPEN_SHELL"):
-            raise self._refuse(
-                "unsupported-entity",
-                instance,
-                f"Shell entity {record.name} is not supported.",
-            )
-        if self.repair_policy.orient_face_senses and not (
-            self.healing_policy is not None and self.healing_policy.orient_general_shells
-        ):
-            reachable = {instance.id}
-            pending = [instance.id]
-            while pending:
-                for child in self.children.get(pending.pop(), ()):
-                    if child not in reachable:
-                        reachable.add(child)
-                        pending.append(child)
-            stage = self._stage()
-            if record.name != "CLOSED_SHELL" or any(
-                not isinstance(stage.curves[stage.edge_curves[edge.index]], LineCurve)
-                for identifier, edge in self.edges.items()
-                if identifier in reachable
-            ):
+        entered = 0
+        seen_shells: set[int] = set()
+        current_ref = reference
+        try:
+            while True:
+                instance = self._get(current_ref)
+                if instance.id in seen_shells:
+                    raise self._refuse(
+                        "cyclic-reference",
+                        instance,
+                        "ORIENTED_CLOSED_SHELL references must be acyclic.",
+                    )
+                seen_shells.add(instance.id)
+                self._enter(instance)
+                entered += 1
+                record = self._simple(instance)
+                if record.name == "ORIENTED_CLOSED_SHELL":
+                    _, _, element, orientation = self._params(instance, 4)
+                    sign *= 1 if self._bool(orientation, instance) else -1
+                    current_ref = element
+                    continue
+                break
+            if record.name not in ("CLOSED_SHELL", "OPEN_SHELL"):
                 raise self._refuse(
                     "unsupported-entity",
                     instance,
-                    "Face-sense repair requires a closed convex shell with linear edges.",
+                    f"Shell entity {record.name} is not supported.",
                 )
-            self.sense_vertices = tuple(
-                stage.vertices[index]
-                for identifier, index in self.vertices.items()
-                if identifier in reachable
-            )
-        faces = []
-        orientations = []
-        for item in self._list(self._params(instance, 2)[1], instance):
-            face = self._get(item)
-            if not face.complex and face.records[0].name == "ORIENTED_FACE":
-                self._enter(face)
-                _, _, element, orientation = self._params(face, 4)
-                index, incidence = self._face(
-                    element, sign * (1 if self._bool(orientation, face) else -1)
+            if self.repair_policy.orient_face_senses and not (
+                self.healing_policy is not None
+                and self.healing_policy.orient_general_shells
+            ):
+                reachable = {instance.id}
+                pending = [instance.id]
+                while pending:
+                    for child in self.children.get(pending.pop(), ()):
+                        if child not in reachable:
+                            reachable.add(child)
+                            pending.append(child)
+                stage = self._stage()
+                if record.name != "CLOSED_SHELL" or any(
+                    not isinstance(stage.curves[stage.edge_curves[edge.index]], LineCurve)
+                    for identifier, edge in self.edges.items()
+                    if identifier in reachable
+                ):
+                    raise self._refuse(
+                        "unsupported-entity",
+                        instance,
+                        "Face-sense repair requires a closed convex shell with linear edges.",
+                    )
+                self.sense_vertices = tuple(
+                    stage.vertices[index]
+                    for identifier, index in self.vertices.items()
+                    if identifier in reachable
                 )
+            faces = []
+            orientations = []
+            for item in self._list(self._params(instance, 2)[1], instance):
+                face = self._get(item)
+                if not face.complex and face.records[0].name == "ORIENTED_FACE":
+                    self._enter(face)
+                    _, _, element, orientation = self._params(face, 4)
+                    index, incidence = self._face(
+                        element, sign * (1 if self._bool(orientation, face) else -1)
+                    )
+                    self._leave()
+                else:
+                    index, incidence = self._face(item, sign)
+                faces.append(index)
+                orientations.append(incidence)
+            stage = self._stage()
+            stage.shells.append((faces, record.name == "CLOSED_SHELL"))
+            stage.shell_orientations[len(stage.shells) - 1] = orientations
+            self.shell_labels.append(instance.label)
+            return len(stage.shells) - 1
+        finally:
+            for _ in range(entered):
                 self._leave()
-            else:
-                index, incidence = self._face(item, sign)
-            faces.append(index)
-            orientations.append(incidence)
-        stage = self._stage()
-        stage.shells.append((faces, record.name == "CLOSED_SHELL"))
-        stage.shell_orientations[len(stage.shells) - 1] = orientations
-        self.shell_labels.append(instance.label)
-        self._leave()
-        return len(stage.shells) - 1
 
     def _prestage(self, root: int) -> None:
         """Stage reachable vertices and edges in authored file order."""
@@ -1880,7 +1929,9 @@ class _Decoder:
                     else:
                         self._edge(_Ref(identifier))
 
-    def _solid(self, instance: _Instance) -> int | None:
+    def _solid(
+        self, instance: _Instance, *, sheet_shells: list[int] | None = None
+    ) -> int | None:
         """Stage one representation item; returns a solid index (None for shells)."""
         if instance.id in self.solids:
             self._check_units(instance)
@@ -1912,8 +1963,12 @@ class _Decoder:
                     self._shell(item, 1) for item in self._list(voids, instance)
                 ]
             case "SHELL_BASED_SURFACE_MODEL":
-                for item in self._list(self._params(instance, 2)[1], instance):
+                staged_sheets = [
                     self._shell(item, 1)
+                    for item in self._list(self._params(instance, 2)[1], instance)
+                ]
+                if sheet_shells is not None:
+                    sheet_shells.extend(staged_sheets)
                 self._leave()
                 return None
             case _:
@@ -1954,6 +2009,7 @@ class _Decoder:
             self._enter(instance)
             previous = self.units
             solids: list[int] = []
+            sheet_shells: list[int] = []
             mapped_representations: list[int] = []
             try:
                 record = next(
@@ -1991,12 +2047,14 @@ class _Decoder:
                             element,
                             "Unsupported complex representation item.",
                         )
-                    solid = self._solid(element)
+                    solid = self._solid(element, sheet_shells=sheet_shells)
                     if solid is not None:
                         solids.append(solid)
             finally:
                 self.units = previous
                 self._leave()
+            if sheet_shells:
+                self.representation_sheets[current] = sheet_shells
             direct[current] = solids
             active.add(current)
             pending.append((current, True))
@@ -2038,18 +2096,27 @@ class _Decoder:
                 operator,
                 "A mapped occurrence requires exactly unit scale.",
             )
-        axes = tuple(
-            np.eye(3)[i] if axis is None else self._direction(axis, 3, normalize=False)
-            for i, axis in enumerate((axis1, axis2, axis3))
+        axis1_vec = (
+            np.eye(3)[0] if axis1 is None else self._direction(axis1, 3, normalize=False)
         )
-        if axis1 is None and axes[2][1] == 0.0 and axes[2][2] == 0.0:
-            axes = (np.eye(3)[1], axes[1], axes[2])
+        axis2_vec = None if axis2 is None else self._direction(axis2, 3, normalize=False)
+        axis3_vec = (
+            np.eye(3)[2] if axis3 is None else self._direction(axis3, 3, normalize=False)
+        )
+        if axis1 is None and axis3_vec[1] == 0.0 and axis3_vec[2] == 0.0:
+            axis1_vec = np.eye(3)[1]
         previous = self.units
         self.units = self._context_units(context)
-        translation = self._point(location, 3, True)
+        translation = self._point(location, 3, False)
+        translation_scale = self._scale.exact_scale
         self.units = previous
         destination = self._source_frame(
-            axes[0], axes[2], translation, operator.label, second_axis=axes[1]
+            axis1_vec,
+            axis3_vec,
+            translation,
+            operator.label,
+            second_axis=axis2_vec,
+            translation_scale=translation_scale,
         )
         return mapped.id, self._compose(
             destination,
@@ -2089,13 +2156,16 @@ class _Decoder:
                 "STEP.placement must be AXIS2_PLACEMENT_3D; got an unsupported source frame.",
             )
         _, location, axis, ref = self._params(instance, 4)
-        origin = self._point(location, 3, True)
+        origin = self._point(location, 3, False)
+        translation_scale = self._scale.exact_scale
         z = np.eye(3)[2] if axis is None else self._direction(axis, 3, normalize=False)
         x = np.eye(3)[0] if ref is None else self._direction(ref, 3, normalize=False)
         if ref is None and z[1] == 0.0 and z[2] == 0.0:
             x = np.eye(3)[1]
         self.units = previous
-        return self._source_frame(x, z, origin, instance.label)
+        return self._source_frame(
+            x, z, origin, instance.label, translation_scale=translation_scale
+        )
 
     def _source_frame(
         self,
@@ -2105,14 +2175,30 @@ class _Decoder:
         label: str,
         *,
         second_axis: np.ndarray | None = None,
+        translation_scale: Fraction | None = None,
     ) -> RigidPlacement:
         """Certify a source frame and enforce its physical deviation request."""
-        placement = RigidPlacement.from_source_directions(
+        matrix, enclosure = source_frame(
             first_axis,
             third_axis,
             translation,
             label,
             second_axis=second_axis,
+            translation_scale=translation_scale,
+        )
+        if exact_determinant(matrix[:, :3]) <= 0:
+            raise self._refuse(
+                "unsupported-entity",
+                label,
+                "RigidPlacement.rotation must be certified proper; got an unresolved represented frame.",
+            )
+        rotation_bound, translation_bound = pose_deviation_bounds(matrix, enclosure)
+        placement = RigidPlacement(
+            matrix[:, :3],
+            matrix[:, 3],
+            max(rotation_bound, gram_deviation_bound(matrix[:, :3])),
+            translation_bound,
+            enclosure,
         )
         if self.policy.maximum_placement_deviation > 0.0:
             return placement
@@ -2477,6 +2563,43 @@ def _step_assembly_graph(
     graph = BRepAssemblyGraph(
         tuple(root_uses), tuple(definitions), len(decoder._stage().solids)
     )
+    if decoder.representation_sheets:
+        # Native assembly occurrences only reference solid leaves; refuse
+        # placed or repeated SHELL_BASED_SURFACE_MODEL uses rather than
+        # silently returning a single sheet at its unplaced definition origin.
+        defs_by_id = {d.definition_id: d for d in graph.definitions}
+        rep_id_to_num = {
+            definition_id: rep_num
+            for rep_num, definition_id in representation_ids.items()
+            if rep_num in decoder.representation_sheets
+        }
+        sheet_placements: dict[int, list[BRepAffinePlacement]] = {
+            rep_num: [] for rep_num in decoder.representation_sheets
+        }
+        walk_stack: list[tuple[str, BRepAffinePlacement]] = [
+            (use.definition_id, use.placement)
+            for use in reversed(graph.roots)
+            if use.definition_id is not None
+        ]
+        while walk_stack:
+            def_id, current_pose = walk_stack.pop()
+            if def_id in rep_id_to_num:
+                sheet_placements[rep_id_to_num[def_id]].append(current_pose)
+            definition = defs_by_id.get(def_id)
+            if definition is None:
+                continue
+            for use in reversed(definition.uses):
+                if use.definition_id is not None:
+                    walk_stack.append(
+                        (use.definition_id, current_pose.compose(use.placement))
+                    )
+        for rep_num, poses in sorted(sheet_placements.items()):
+            if len(poses) != 1 or poses[0] != identity:
+                raise refuse(
+                    "unsupported-entity",
+                    decoder.instances[rep_num].label,
+                    "STEP placed or repeated SHELL_BASED_SURFACE_MODEL occurrences cannot be represented as solid assembly leaves.",
+                )
     return graph, tuple(provenance)
 
 
@@ -2484,6 +2607,7 @@ class _DecodedStep(StrictModule):
     model: BRepModel
     schema: StepSchema = eqx.field(static=True)
     units: _Units = eqx.field(static=True)
+    representation_units: tuple[tuple[str, _Units], ...] = eqx.field(static=True)
     decoder: _Decoder = eqx.field(static=True)
     healing_evidence: BRepHealingEvidence | None = eqx.field(static=True, default=None)
 
@@ -2496,17 +2620,41 @@ def _parse_step_native(
 
     ast = step_parse_native(memoryview(data), validate_graph=True)
     if not ast.ok:
+        # StepErrorKind: 10=kDanglingReference, 11=kCyclicReference, 12=kUnsupportedMultipleDataSections
+        if ast.error_kind in (10, 11):
+            label_map: dict[int, str] = {}
+            label_ast = step_parse_native(memoryview(data), validate_graph=False)
+            if label_ast.ok:
+                label_types = label_ast.type_names
+                label_parts = label_ast.parts
+                for erow in label_ast.entities:
+                    eid = int(erow["id"])
+                    p_off = int(erow["part_offset"])
+                    p_cnt = int(erow["part_count"])
+                    names = "+".join(
+                        label_types[int(label_parts[p]["type_name_id"])]
+                        for p in range(p_off, p_off + p_cnt)
+                    )
+                    label_map[eid] = f"#{eid} {names}"
+            if ast.error_kind == 10:
+                chain = tuple(
+                    label_map.get(int(eid), f"#{int(eid)}")
+                    for eid in ast.error_chain
+                    if not label_map or int(eid) in label_map
+                )
+                entity = f"#{ast.error_entity_id}"
+                raise refuse("dangling-reference", entity, ast.error_message, chain)
+            chain = tuple(
+                label_map.get(int(eid), f"#{int(eid)}") for eid in ast.error_chain
+            )
+            entity = label_map.get(ast.error_entity_id, f"#{ast.error_entity_id}")
+            raise refuse("cyclic-reference", entity, ast.error_message, chain)
         chain = tuple(f"#{eid}" for eid in ast.error_chain)
         entity = (
             f"#{ast.error_entity_id}"
             if ast.error_entity_id > 0
             else f"offset {ast.error_byte_offset}"
         )
-        # StepErrorKind: 10=kDanglingReference, 11=kCyclicReference, 12=kUnsupportedMultipleDataSections
-        if ast.error_kind == 10:
-            raise refuse("dangling-reference", entity, ast.error_message, chain)
-        if ast.error_kind == 11:
-            raise refuse("cyclic-reference", entity, ast.error_message, chain)
         if ast.error_kind == 12:
             raise refuse("unsupported-entity", "DATA", ast.error_message, chain)
         raise refuse("malformed", entity, ast.error_message, chain)
@@ -2747,7 +2895,14 @@ def _decode(
             "DATA",
             "The file contains no admitted B-Rep or empty shape.",
         )
-    units = decoder._context_units(decoder._items_context(representations[0].id))
+    representation_units = tuple(
+        (
+            f"#{instance.id}",
+            decoder._context_units(decoder._items_context(instance.id)),
+        )
+        for instance in sorted(representations, key=lambda item: item.id)
+    )
+    units = representation_units[0][1]
     digest = resource.digest
     identity = resource.source_identity("step")
     healing_evidence: BRepHealingEvidence | None = None
@@ -2796,6 +2951,7 @@ def _decode(
         model=model,
         schema=schema,
         units=units,
+        representation_units=representation_units,
         decoder=decoder,
         healing_evidence=healing_evidence,
     )
@@ -2845,6 +3001,17 @@ def _presentation_colors(
     colors: _Colors | None = None
     if record.name == "COLOUR_RGB":
         colors = _rgb_color(record.params)
+    elif record.name == "SURFACE_STYLE_USAGE":
+        if len(record.params) == 2 and isinstance(record.params[0], _Enum):
+            side_name = record.params[0].value
+            if side_name == "BOTH":
+                colors = _presentation_colors(
+                    decoder, record.params[1], "SURFACE_SIDE_STYLE", decoded
+                )
+            elif side_name in ("POSITIVE", "NEGATIVE"):
+                label = f"{instance.label} (.{side_name}.)"
+                if label not in decoder.unsupported_style_sides:
+                    decoder.unsupported_style_sides.append(label)
     else:
         count, index, child_name = _PRESENTATION_CHILDREN[record.name]
         if len(record.params) == count:
@@ -2981,28 +3148,34 @@ def _metadata_layers(decoder: _Decoder, layers: dict[int, list[str]], /) -> None
 
 def _entity_metadata(model: BRepModel, decoder: _Decoder, /) -> StepEntityMetadata:
     """Bind presentation only through explicit source entity relationships."""
-    targets = {
-        **{
-            key: model.vertex_ids[index]
-            for key, index in decoder.vertices.items()
-            if 0 <= index < len(model.vertex_ids)
-        },
-        **{
-            key: model.edge_ids[edge.index]
-            for key, edge in decoder.edges.items()
-            if 0 <= edge.index < len(model.edge_ids)
-        },
-        **{
-            key: model.face_ids[index]
-            for key, (index, _) in decoder.faces.items()
-            if 0 <= index < len(model.face_ids)
-        },
-        **{
-            key: model.solid_ids[index]
-            for key, index in decoder.solids.items()
-            if 0 <= index < len(model.solid_ids)
-        },
-    }
+    stage = decoder._stage()
+    remap = stage.healed_entity_maps
+
+    def _mapped_index(kind: str, raw_index: int) -> int | None:
+        if remap is None:
+            return raw_index
+        table = remap.get(kind)
+        if table is None:
+            return raw_index
+        return table.get(raw_index)
+
+    targets: dict[int, Any] = {}
+    for key, index in decoder.vertices.items():
+        mapped = _mapped_index("vertex", index)
+        if mapped is not None and 0 <= mapped < len(model.vertex_ids):
+            targets[key] = model.vertex_ids[mapped]
+    for key, edge in decoder.edges.items():
+        mapped = _mapped_index("edge", edge.index)
+        if mapped is not None and 0 <= mapped < len(model.edge_ids):
+            targets[key] = model.edge_ids[mapped]
+    for key, (index, _) in decoder.faces.items():
+        mapped = _mapped_index("face", index)
+        if mapped is not None and 0 <= mapped < len(model.face_ids):
+            targets[key] = model.face_ids[mapped]
+    for key, index in decoder.solids.items():
+        mapped = _mapped_index("solid", index)
+        if mapped is not None and 0 <= mapped < len(model.solid_ids):
+            targets[key] = model.solid_ids[mapped]
     names: dict[int, list[str]] = {key: [] for key in targets}
     colors: dict[int, list[tuple[float, float, float]]] = {key: [] for key in targets}
     layers: dict[int, list[str]] = {key: [] for key in targets}
@@ -3010,17 +3183,26 @@ def _entity_metadata(model: BRepModel, decoder: _Decoder, /) -> StepEntityMetada
     _metadata_product_names(decoder, names)
     _metadata_colors(decoder, colors)
     _metadata_layers(decoder, layers)
+    # Multiple merged source entities may map to one healed model entity; combine
+    # their labels deterministically instead of colliding in StepEntityMetadata.
+    merged_names: dict[Any, list[str]] = {}
+    merged_colors: dict[Any, list[tuple[float, float, float]]] = {}
+    merged_layers: dict[Any, list[str]] = {}
+    for key, entity in targets.items():
+        if names[key] or colors[key] or layers[key]:
+            merged_names.setdefault(entity, []).extend(names[key])
+            merged_colors.setdefault(entity, []).extend(colors[key])
+            merged_layers.setdefault(entity, []).extend(layers[key])
     return StepEntityMetadata(
         model,
         tuple(
             StepEntityLabels(
                 entity,
-                names=tuple(names[key]),
-                colors=tuple(colors[key]),
-                layers=tuple(layers[key]),
+                names=tuple(merged_names[entity]),
+                colors=tuple(merged_colors[entity]),
+                layers=tuple(merged_layers[entity]),
             )
-            for key, entity in targets.items()
-            if names[key] or colors[key] or layers[key]
+            for entity in merged_names
         ),
     )
 
@@ -3047,6 +3229,7 @@ def _import_report(
     model: BRepModel,
     schema: StepSchema,
     units: _Units,
+    representation_units: tuple[tuple[str, _Units], ...],
     stage: CadStage,
     digest: str,
     decoder: _Decoder,
@@ -3065,15 +3248,48 @@ def _import_report(
                 changes_interpretation=False,
             ),
         )
+    if decoder.unsupported_style_sides:
+        losses += (
+            AdapterLoss(
+                "presentation.surface-style-side",
+                "import",
+                "dropped",
+                "Single-sided STEP SURFACE_STYLE_USAGE records are not flattened to .BOTH.: "
+                + ", ".join(sorted(decoder.unsupported_style_sides)),
+                changes_interpretation=False,
+            ),
+        )
     losses += tolerance_evidence.losses
     losses += tuple(decoder.repairs)
     losses += cad_import_stage_losses(stage)
     uncertainty = tolerance_evidence.uncertainty
+    unique_lengths = sorted({row[1].length_meters for row in representation_units})
+    unique_angles = sorted({row[1].angle_radians for row in representation_units})
+    length_qualifier = (
+        format(float(unique_lengths[0]), ".17g") if len(unique_lengths) == 1 else "mixed"
+    )
+    angle_qualifier = (
+        format(unique_angles[0], ".17g") if len(unique_angles) == 1 else "mixed"
+    )
     qualifiers = {
         "schema": schema,
         "artifact-sha256": digest,
-        "length-unit-m": format(float(units.length_meters), ".17g"),
-        "plane-angle-unit-rad": format(units.angle_radians, ".17g"),
+        "length-unit-m": length_qualifier,
+        "plane-angle-unit-rad": angle_qualifier,
+        "representation-length-units-m": json.dumps(
+            tuple(
+                (label, float(rep_units.length_meters))
+                for label, rep_units in representation_units
+            ),
+            separators=(",", ":"),
+        ),
+        "representation-plane-angle-units-rad": json.dumps(
+            tuple(
+                (label, rep_units.angle_radians)
+                for label, rep_units in representation_units
+            ),
+            separators=(",", ":"),
+        ),
         "declared-tolerance-limit": format(tolerance_evidence.declared_limit, ".17g"),
         "carried-uncertainty": (
             "absent" if uncertainty is None else format(uncertainty, ".17g")
@@ -3104,6 +3320,12 @@ def _import_report(
         for loss in losses
         if loss.changes_interpretation and decoder.healing_policy is not None
     )
+    unit_mappings = tuple(
+        f"source length unit {float(length_m):.17g} m -> "
+        f"{model.coordinate_contract.length_unit.symbol}"
+        for length_m in unique_lengths
+    )
+    del units
     return AdapterReport(
         AdapterStatus.DECLARED_LOSS if losses else AdapterStatus.LOSSLESS,
         "step",
@@ -3117,8 +3339,7 @@ def _import_report(
             qualifiers={"coordinate-contract": model.coordinate_contract.spatial_id},
         ),
         coordinate_mapping=(
-            f"source length unit {float(units.length_meters):.17g} m -> "
-            f"{model.coordinate_contract.length_unit.symbol}",
+            *unit_mappings,
             "assembly definition/use placements -> native assembly graph",
         ),
         preserved_fields=(
@@ -3168,10 +3389,11 @@ def decode_step_resource(
         RecursionError,
     ) as error:
         raise refuse("malformed", "DATA", f"Invalid STEP record: {error}") from error
-    model, schema, units, decoder = (
+    model, schema, units, rep_units, decoder = (
         decoded.model,
         decoded.schema,
         decoded.units,
+        decoded.representation_units,
         decoded.decoder,
     )
     stage = decoder._stage()
@@ -3195,18 +3417,25 @@ def decode_step_resource(
         model,
         schema,
         units,
+        rep_units,
         stage,
         resource.digest,
         decoder,
         tolerance_evidence,
     )
+    unique_lengths = {row[1].length_meters for row in rep_units}
+    unique_angles = {row[1].angle_radians for row in rep_units}
+    common_length = (
+        float(next(iter(unique_lengths))) if len(unique_lengths) == 1 else float("nan")
+    )
+    common_angle = next(iter(unique_angles)) if len(unique_angles) == 1 else float("nan")
     return CadImportResult(
         model=model,
         format="step",
         schema=schema,
         source_digest=resource.digest,
-        source_length_unit_meters=float(units.length_meters),
-        source_angle_unit_radians=units.angle_radians,
+        source_length_unit_meters=common_length,
+        source_angle_unit_radians=common_angle,
         report=report,
         coverage=stage.coverage(decoder.used),
         provenance=tuple(stage.provenance)
@@ -3220,6 +3449,10 @@ def decode_step_resource(
         source_tolerances=tuple(sorted(decoder.raw_source_uncertainties.items())),
         tolerance_evidence=tolerance_evidence,
         healing_evidence=decoded.healing_evidence,
+        representation_units=tuple(
+            (label, float(rep_u.length_meters), rep_u.angle_radians)
+            for label, rep_u in rep_units
+        ),
     )
 
 
@@ -4073,6 +4306,33 @@ class _Writer:
         return definition, shape
 
     def encode(self) -> str:
+        geometry = self.geometry
+        bound_edges = set(geometry.coedge_edges)
+        loose_edges = [
+            index
+            for index in range(len(geometry.edge_curves))
+            if index not in bound_edges
+        ]
+        if loose_edges:
+            raise refuse(
+                "inexact-export",
+                f"edge:{loose_edges[0]}",
+                "STEP B-Rep export cannot preserve loose edges outside face boundaries.",
+            )
+        bound_vertices = {
+            vertex for edge in bound_edges for vertex in geometry.edge_vertices[edge]
+        }
+        loose_vertices = [
+            index
+            for index in range(len(geometry.vertex_points))
+            if index not in bound_vertices
+        ]
+        if loose_vertices:
+            raise refuse(
+                "inexact-export",
+                f"vertex:{loose_vertices[0]}",
+                "STEP B-Rep export cannot preserve loose vertices outside face boundaries.",
+            )
         schema_id, application, protocol, year = _SCHEMA_IDENTIFIERS[self.schema]
         shapes = self.shapes()
         solids, free = shapes.solids, shapes.free
@@ -4172,6 +4432,32 @@ class _Writer:
             )
             self.add(f"SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})")
             parts[index] = (definition, representation, axis)
+        definitions_by_id = {
+            definition.definition_id: definition for definition in graph.definitions
+        }
+        reachable_defs: set[str] = set()
+        pending_defs = [
+            use.definition_id
+            for use in reversed(graph.roots)
+            if use.definition_id is not None
+        ]
+        while pending_defs:
+            definition_id = pending_defs.pop()
+            if definition_id in reachable_defs:
+                continue
+            reachable_defs.add(definition_id)
+            definition = definitions_by_id[definition_id]
+            pending_defs.extend(
+                use.definition_id
+                for use in reversed(definition.uses)
+                if use.definition_id is not None
+            )
+        if reachable_defs != set(definitions_by_id):
+            raise refuse(
+                "inexact-export",
+                "assembly",
+                "STEP cannot preserve unreferenced assembly definitions.",
+            )
         nodes: dict[str, tuple[int, int, int, list[int]]] = {}
         for assembly_definition in graph.definitions:
             identifier = assembly_definition.definition_id
@@ -4358,6 +4644,7 @@ def write_step(
         model, model.geometry, policy_, format_name="step"
     )
     surface_carriers, surface_losses = prepare_cad_export_surfaces(model.patches, "STEP")
+    validate_cad_export_exact_splines(model, surface_carriers, "STEP")
     uncertainty = _certified_cad_export_tolerances(
         model, _cad_export_gap_surfaces(surface_carriers)
     ).uncertainty

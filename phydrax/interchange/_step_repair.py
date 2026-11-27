@@ -14,6 +14,7 @@ and surface-mesh fallback handoff.
 
 from __future__ import annotations
 
+import inspect
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import replace
@@ -38,6 +39,7 @@ from ..geometry.brep._constructors import (
     assemble_brep_model,
     BRepTessellationPolicy,
 )
+from ..geometry.brep._exact import fraction_up
 from ..geometry.brep._measure import brep_shell_volume_sign, BRepMeasureRefusal
 from ..geometry.brep._model import (
     _brep_model_source_revision,
@@ -66,6 +68,7 @@ from ..geometry.brep._patches import (
     OffsetSurface,
     PlanePatch,
     SpherePatch,
+    surface_differential,
     SurfaceIsoparametricCurve,
     TorusPatch,
 )
@@ -77,6 +80,10 @@ from ._cad import (
     CadInterchangeError,
     CadRefusal,
     CadStage,
+    certify_brep_coedge_face_gap_bounds,
+    certify_curve_pair_hausdorff_interval,
+    certify_curve_plane_gap_interval,
+    certify_curve_surface_gap_interval,
     curve_parameter,
     natural_box,
     recover_pcurve,
@@ -88,7 +95,7 @@ from ._report import AdapterLoss
 
 
 if TYPE_CHECKING:
-    from .._meshcore import NativeBrepSession
+    from .._meshcore import CadModel, NativeBrepSession
 
 
 type _Point3 = tuple[Fraction, Fraction, Fraction]
@@ -1397,6 +1404,81 @@ def _surface_uv_bounds_for_curve(
     return (lo[0], lo[1]), (hi[0], hi[1]), periods_pair
 
 
+def _effective_healing_tol(stage: CadStage, policy: StepHealingPolicy, /) -> float:
+    """Authoritative absolute healing tolerance (never inflated by large part scale)."""
+    if policy.max_healing_tolerance > 0.0:
+        return float(policy.max_healing_tolerance)
+    return float(stage.tolerance)
+
+
+def _entity_model_with_coefficient_bounds(
+    surfaces: tuple[AbstractSurfacePatch, ...],
+    curves: tuple[AbstractCurve, ...],
+    /,
+) -> tuple[CadModel, np.ndarray, np.ndarray]:
+    """Build a native ``CadModel`` together with exact outward-rounded coefficient bounds."""
+    from ..discretization._exact_algebraic_geometry import coefficient_endpoint
+    from ..meshing.providers._native_cad_bundle import (
+        _coefficient_sources,
+        _computed_coefficient_intervals,
+        _issues,
+        _NodeBank,
+        _ragged,
+        _Tables,
+        CadBundleSupportError,
+    )
+
+    bank = _NodeBank()
+    tables = _Tables(np.zeros((1, 3), dtype=np.float64))
+    for surface in surfaces:
+        tables.surfaces.append(surface)
+        tables.surface_nodes.append(bank.node(surface))
+        tables.surface_orientations.append(1)
+    for curve in curves:
+        tables.curve_nodes.append(bank.node(curve))
+        tables.curve_corners.append((0, 0))
+        tables.curve_ranges.append((0.0, 1.0))
+    found = _issues(bank, [*tables.surface_nodes, *tables.curve_nodes], [])
+    if found:
+        raise CadBundleSupportError("; ".join(found))
+    cad_model = tables.model(bank)
+    real_offsets, reals = _ragged(bank.reals, np.float64)
+    lower = np.full(reals.shape, -np.inf, dtype=np.float64)
+    upper = np.full(reals.shape, np.inf, dtype=np.float64)
+    for entity in bank._entities:
+        index = bank._memo[id(entity)]
+        first, last = int(real_offsets[index]), int(real_offsets[index + 1])
+        computed = _computed_coefficient_intervals(bank, entity, index)
+        if computed is not None:
+            for node, intervals in computed.items():
+                node_first = int(real_offsets[node])
+                if len(intervals) != int(real_offsets[node + 1]) - node_first:
+                    raise ValueError(
+                        "CAD exact coefficient count does not match its native node."
+                    )
+                for offset, (lo, hi) in enumerate(intervals):
+                    lower[node_first + offset] = coefficient_endpoint(
+                        lo, upper=False, saturate=True
+                    )
+                    upper[node_first + offset] = coefficient_endpoint(
+                        hi, upper=True, saturate=True
+                    )
+            continue
+        exact = _coefficient_sources(entity, reals[first:last])
+        if exact is None:
+            continue
+        if len(exact) != last - first:
+            raise ValueError(
+                "CAD exact coefficient count does not match its native node."
+            )
+        for offset, value in enumerate(exact):
+            lower[first + offset] = coefficient_endpoint(
+                value, upper=False, saturate=True
+            )
+            upper[first + offset] = coefficient_endpoint(value, upper=True, saturate=True)
+    return cad_model, lower, upper
+
+
 def recover_certified_pcurve_native(
     curve: AbstractCurve,
     t0: float,
@@ -1413,7 +1495,6 @@ def recover_certified_pcurve_native(
 ) -> CertifiedPCurveRecovery:
     """Recover an interval-certified 2D B-spline p-curve lifting ``curve`` onto ``surface``."""
     from .._meshcore import cad_recover_pcurve
-    from ..meshing.providers._native_cad_bundle import cad_entity_model
 
     tol = _require_nonnegative_finite(
         max_healing_tolerance, "recover_certified_pcurve_native.max_healing_tolerance"
@@ -1430,7 +1511,9 @@ def recover_certified_pcurve_native(
     uv_lo, uv_hi, periods = _surface_uv_bounds_for_curve(
         surface, curve, first, last, uv_bounds
     )
-    cad_model = cad_entity_model((surface,), (curve,), ())
+    cad_model, coeff_lo, coeff_hi = _entity_model_with_coefficient_bounds(
+        (surface,), (curve,)
+    )
     surface_node = int(cad_model.surface_nodes[0])
     curve_node = int(cad_model.curve_nodes[0])
     result = cad_recover_pcurve(
@@ -1447,6 +1530,8 @@ def recover_certified_pcurve_native(
         max_samples=max_samples,
         degree=degree,
         cert_max_depth=cert_max_depth,
+        coeff_lo=coeff_lo,
+        coeff_hi=coeff_hi,
     )
     if (
         result.status != 0
@@ -1513,13 +1598,18 @@ def _project_curve_to_plane(
     max_tolerance: float,
     source_entity: str,
 ) -> tuple[AbstractCurve, float]:
-    """Project a 3D curve onto a ``PlanePatch`` and bound normal offset."""
+    """Project a 3D curve onto a ``PlanePatch`` and certify continuous normal offset."""
     if isinstance(curve, (LineCurve, ExactLineCurve)):
         pts = np.asarray(
             curve.evaluate(jnp.asarray((t0, t1), dtype=np.float64)), dtype=np.float64
         )
         uv, offsets = _plane_frame_uv(patch, pts)
-        gap = float(np.max(offsets))
+        gap = max(
+            float(np.max(offsets)),
+            certify_curve_plane_gap_interval(
+                curve, patch, t0, t1, target_tolerance=max_tolerance
+            ),
+        )
         if gap > max_tolerance:
             defect = BRepHealingDefect(
                 source_entity,
@@ -1532,13 +1622,28 @@ def _project_curve_to_plane(
                 defect.message, defects=(defect,), entity=source_entity
             )
         span = t1 - t0
+        if abs(span) <= 1.0e-15:
+            return LineCurve(uv[0], np.asarray((1.0, 0.0), dtype=np.float64)), gap
         direction = (uv[1] - uv[0]) / span
         origin_uv = uv[0] - t0 * direction
         return LineCurve(origin_uv, direction), gap
     if isinstance(curve, BSplineCurve):
         ctrl = np.asarray(curve.control_points, dtype=np.float64)
+        weights = np.asarray(curve.weights, dtype=np.float64)
         uv_ctrl, offsets = _plane_frame_uv(patch, ctrl)
-        gap = float(np.max(offsets))
+        pcurve = BSplineCurve(
+            uv_ctrl,
+            weights,
+            np.asarray(curve.knots, dtype=np.float64),
+            curve.degree,
+        )
+        hull_gap = float(np.max(offsets))
+        if np.all(weights > 0.0) and hull_gap == 0.0:
+            gap = 0.0
+        else:
+            gap = certify_curve_surface_gap_interval(
+                curve, pcurve, patch, t0, t1, target_tolerance=max_tolerance
+            )
         if gap > max_tolerance:
             defect = BRepHealingDefect(
                 source_entity,
@@ -1550,26 +1655,12 @@ def _project_curve_to_plane(
             raise BRepHealingFailure(
                 defect.message, defects=(defect,), entity=source_entity
             )
-        pcurve = BSplineCurve(
-            uv_ctrl,
-            np.asarray(curve.weights, dtype=np.float64),
-            np.asarray(curve.knots, dtype=np.float64),
-            curve.degree,
-        )
         return pcurve, gap
     try:
         exact = recover_pcurve(patch, curve, None)
-        ts = np.linspace(t0, t1, 17, dtype=np.float64)
-        c_pts = np.asarray(
-            curve.evaluate(jnp.asarray(ts, dtype=np.float64)), dtype=np.float64
+        gap = certify_curve_surface_gap_interval(
+            curve, exact, patch, t0, t1, target_tolerance=max_tolerance
         )
-        uv_pts = np.asarray(
-            exact.evaluate(jnp.asarray(ts, dtype=np.float64)), dtype=np.float64
-        )
-        s_pts = np.asarray(
-            patch.evaluate(jnp.asarray(uv_pts, dtype=np.float64)), dtype=np.float64
-        )
-        gap = float(np.max(np.linalg.norm(c_pts - s_pts, axis=1)))
         if gap <= max_tolerance:
             return exact, gap
     except ValueError:
@@ -1593,10 +1684,11 @@ def _refit_edge_curve_to_vertices(
     p1: np.ndarray,
     *,
     max_tolerance: float,
+    source_entity: str = "edge",
 ) -> tuple[AbstractCurve, float, float, float]:
     """Refit or realign an edge's 3D carrier to healed endpoint coordinates.
 
-    Returns ``(new_curve, new_t0, new_t1, max_curve_displacement)``.
+    Returns ``(new_curve, new_t0, new_t1, certified_max_curve_displacement)``.
     """
     ends = np.asarray(
         curve.evaluate(jnp.asarray((t0, t1), dtype=np.float64)), dtype=np.float64
@@ -1611,7 +1703,21 @@ def _refit_edge_curve_to_vertices(
         length = float(np.linalg.norm(chord))
         if length > 0.0:
             return LineCurve(p0.copy(), chord / length), 0.0, length, max(d0, d1)
-        return curve, t0, t1, max(d0, d1)
+        # Collapsed to a single vertex: verify original line segment length <= max_tolerance.
+        orig_len = float(np.linalg.norm(ends[1] - ends[0]))
+        disp = max(d0, d1, orig_len)
+        if disp > max_tolerance:
+            defect = BRepHealingDefect(
+                source_entity,
+                "tolerance-exceeded",
+                disp,
+                max_tolerance,
+                f"Degenerate zero-length line refit exceeds tolerance ({disp:.3e} > {max_tolerance:.3e}).",
+            )
+            raise BRepHealingFailure(
+                defect.message, defects=(defect,), entity=source_entity
+            )
+        return curve, t0, t0, disp
 
     if isinstance(curve, BSplineCurve):
         ctrl = np.array(curve.control_points, dtype=np.float64, copy=True)
@@ -1628,32 +1734,107 @@ def _refit_edge_curve_to_vertices(
             new_curve = BSplineCurve(
                 ctrl, np.asarray(curve.weights, dtype=np.float64), knots, degree
             )
-            return (
-                new_curve,
-                t0,
-                t1,
-                max(float(np.linalg.norm(delta0)), float(np.linalg.norm(delta1))),
+            disp = max(
+                float(np.linalg.norm(delta0)),
+                float(np.linalg.norm(delta1)),
+                certify_curve_pair_hausdorff_interval(
+                    curve, t0, t1, new_curve, t0, t1, target_tolerance=max_tolerance
+                ),
             )
+            if disp > max_tolerance:
+                defect = BRepHealingDefect(
+                    source_entity,
+                    "tolerance-exceeded",
+                    disp,
+                    max_tolerance,
+                    f"B-spline refit interior displacement {disp:.3e} exceeds tolerance {max_tolerance:.3e}.",
+                )
+                raise BRepHealingFailure(
+                    defect.message, defects=(defect,), entity=source_entity
+                )
+            return new_curve, t0, t1, disp
 
     if isinstance(curve, (CircleCurve, EllipseCurve)):
+        orig_span = t1 - t0
         if (
             float(np.linalg.norm(p1 - p0)) <= 1.0e-15
-            and abs((t1 - t0) - _TWO_PI) <= 1.0e-9
+            and abs(orig_span - _TWO_PI) <= 1.0e-9
         ):
             return curve, t0, t0 + _TWO_PI, max(d0, d1)
         new_t0, g0 = curve_parameter(curve, p0)
         new_t1, g1 = curve_parameter(curve, p1)
         if max(g0, g1) <= max_tolerance:
-            # Preserve arc branch closest to original [t0, t1].
             k0 = round((t0 - new_t0) / _TWO_PI)
             new_t0 += k0 * _TWO_PI
             k1 = round((t1 - new_t1) / _TWO_PI)
             new_t1 += k1 * _TWO_PI
             if new_t1 <= new_t0:
-                new_t1 += _TWO_PI
+                # Only wrap by +2*pi when the original span was a major arc closer to
+                # (new_t1 + 2*pi - new_t0) than to 0; never flip a minor arc into its
+                # complementary arc across the circle.
+                wrapped_span = (new_t1 + _TWO_PI) - new_t0
+                if (
+                    orig_span > pi
+                    and wrapped_span <= _TWO_PI + 1.0e-9
+                    and abs(wrapped_span - orig_span) < abs(orig_span)
+                ):
+                    new_t1 += _TWO_PI
+                elif float(np.linalg.norm(p1 - p0)) <= 1.0e-15 and orig_span <= pi:
+                    const_pt = LineCurve(p0.copy(), np.zeros(3, dtype=np.float64))
+                    collapse_disp = certify_curve_pair_hausdorff_interval(
+                        curve, t0, t1, const_pt, 0.0, 1.0, target_tolerance=max_tolerance
+                    )
+                    if collapse_disp <= max_tolerance:
+                        return curve, new_t0, new_t0, max(g0, g1, d0, d1, collapse_disp)
+                    defect = BRepHealingDefect(
+                        source_entity,
+                        "tolerance-exceeded",
+                        collapse_disp,
+                        max_tolerance,
+                        f"Collapsed conic arc interior deviates by {collapse_disp:.3e} > {max_tolerance:.3e}.",
+                    )
+                    raise BRepHealingFailure(
+                        defect.message, defects=(defect,), entity=source_entity
+                    )
+                else:
+                    defect = BRepHealingDefect(
+                        source_entity,
+                        "tolerance-exceeded",
+                        float("inf"),
+                        max_tolerance,
+                        "Conic endpoint snapping inverted arc parameter order; refusing complementary +2pi arc flip.",
+                    )
+                    raise BRepHealingFailure(
+                        defect.message, defects=(defect,), entity=source_entity
+                    )
             if new_t1 - new_t0 <= _TWO_PI + 1.0e-9:
-                return curve, new_t0, new_t1, max(g0, g1, max(d0, d1))
+                arc_disp = certify_curve_pair_hausdorff_interval(
+                    curve, t0, t1, curve, new_t0, new_t1, target_tolerance=max_tolerance
+                )
+                total_disp = max(g0, g1, d0, d1, arc_disp)
+                if total_disp <= max_tolerance:
+                    return curve, new_t0, new_t1, total_disp
+                defect = BRepHealingDefect(
+                    source_entity,
+                    "tolerance-exceeded",
+                    total_disp,
+                    max_tolerance,
+                    f"Conic arc refit displacement {total_disp:.3e} exceeds tolerance {max_tolerance:.3e}.",
+                )
+                raise BRepHealingFailure(
+                    defect.message, defects=(defect,), entity=source_entity
+                )
 
+    if max(d0, d1) > max_tolerance:
+        defect = BRepHealingDefect(
+            source_entity,
+            "tolerance-exceeded",
+            max(d0, d1),
+            max_tolerance,
+            f"Edge carrier {type(curve).__name__} cannot be refitted within tolerance "
+            f"({max(d0, d1):.3e} > {max_tolerance:.3e}).",
+        )
+        raise BRepHealingFailure(defect.message, defects=(defect,), entity=source_entity)
     return curve, t0, t1, max(d0, d1)
 
 
@@ -2082,10 +2263,10 @@ def _split_t_junction_open_edges(
     e_labels: dict[int, str],
     records: list[BRepHealingEntityRecord],
     /,
-) -> float:
+) -> tuple[float, dict[int, float]]:
     """Split open edges where another boundary vertex lands strictly inside the edge."""
     if max_tolerance <= 0.0:
-        return 0.0
+        return 0.0, {}
     edge_uses: dict[int, int] = defaultdict(int)
     for face in stage.faces:
         for loop in face.loops:
@@ -2099,9 +2280,10 @@ def _split_t_junction_open_edges(
         and stage.edge_vertices[e][0] != stage.edge_vertices[e][1]
     ]
     if len(open_edges) < 2:
-        return 0.0
+        return 0.0, {}
     bverts = sorted({v for e in open_edges for v in stage.edge_vertices[e]})
     max_disp = 0.0
+    split_vertex_disp: dict[int, float] = {}
     splits_by_edge: dict[int, list[tuple[float, int]]] = {}
     for e in open_edges:
         va, vb = stage.edge_vertices[e]
@@ -2137,6 +2319,7 @@ def _split_t_junction_open_edges(
             if t0 + 1.0e-9 * span < t_hit < t1 - 1.0e-9 * span:
                 found.append((t_hit, vc))
                 max_disp = max(max_disp, gap)
+                split_vertex_disp[vc] = max(split_vertex_disp.get(vc, 0.0), gap)
         if found:
             splits_by_edge[e] = found
 
@@ -2149,17 +2332,20 @@ def _split_t_junction_open_edges(
                 deduped.append((t_hit, vc))
         if deduped:
             _split_stage_edge_at_parameters(stage, e, deduped, e_labels)
+            edge_split_disp = max(
+                (split_vertex_disp.get(vc, 0.0) for _, vc in deduped), default=0.0
+            )
             records.append(
                 BRepHealingEntityRecord(
                     e_labels.get(e, f"edge:{e}"),
                     f"edge:{e}",
                     "edge",
                     "edge-stitched",
-                    max_disp,
+                    edge_split_disp,
                     f"Split open T-junction edge at {len(deduped)} interior boundary vertices.",
                 )
             )
-    return max_disp
+    return max_disp, split_vertex_disp
 
 
 # ------------------------------- Kernel 1b: Stage P-Curve Recovery Pass
@@ -2170,12 +2356,12 @@ def _recover_missing_stage_pcurves(
     policy: StepHealingPolicy,
     records: list[BRepHealingEntityRecord],
     /,
-) -> tuple[int, float, dict[tuple[int, int, int], float]]:
+) -> tuple[int, float, bool]:
     """Recover missing p-curves across all staged faces, failing closed if uncertified."""
     recovered_count = 0
     max_gap = 0.0
-    native_gaps: dict[tuple[int, int, int], float] = {}
-    tol = max(stage.tolerance, policy.max_healing_tolerance)
+    has_curved_native = False
+    tol = _effective_healing_tol(stage, policy)
 
     for face_idx, face in enumerate(stage.faces):
         for loop_idx, loop in enumerate(face.loops):
@@ -2231,7 +2417,7 @@ def _recover_missing_stage_pcurves(
                 loop[co_idx] = replace(coedge, pcurve=rec.pcurve, origin="recovered")
                 recovered_count += 1
                 max_gap = max(max_gap, rec.certified_max_gap)
-                native_gaps[(face_idx, loop_idx, co_idx)] = rec.certified_max_gap
+                has_curved_native = True
                 records.append(
                     BRepHealingEntityRecord(
                         coedge.label,
@@ -2245,7 +2431,7 @@ def _recover_missing_stage_pcurves(
                 )
             if face.patch.periods[0] is not None or face.patch.periods[1] is not None:
                 _align_loop_periodic_pcurves(stage, face, loop)
-    return recovered_count, max_gap, native_gaps
+    return recovered_count, max_gap, has_curved_native
 
 
 def _align_loop_periodic_pcurves(
@@ -2286,10 +2472,72 @@ def _align_loop_periodic_pcurves(
 # ---------------------- Kernel 2/3/4: Native C++20 Topology Healing Session
 
 
+def _build_stage_cad_model_and_maps(
+    stage: CadStage, /
+) -> tuple[
+    CadModel | None,
+    list[int],
+    list[int],
+    dict[int, list[int]],
+    dict[int, list[int]],
+]:
+    """Build native ``CadModel`` + node maps for all stage surfaces and 3D curves."""
+    from ..meshing.providers._native_cad_bundle import (
+        _issues,
+        _NodeBank,
+        _Tables,
+        CadBundleSupportError,
+    )
+
+    ne = len(stage.edge_curves)
+    nf = len(stage.faces)
+    bank = _NodeBank()
+    tables = _Tables(np.zeros((1, 3), dtype=np.float64))
+    face_cad_nodes: list[int] = [-1] * nf
+    edge_cad_nodes: list[int] = [-1] * ne
+    face_node_to_orig: dict[int, list[int]] = defaultdict(list)
+    edge_node_to_orig: dict[int, list[int]] = defaultdict(list)
+    try:
+        for fi, face in enumerate(stage.faces):
+            snode = bank.node(face.patch)
+            tables.surfaces.append(face.patch)
+            tables.surface_nodes.append(snode)
+            tables.surface_orientations.append(1)
+            face_cad_nodes[fi] = snode
+            face_node_to_orig[snode].append(fi)
+        for ei, cidx in enumerate(stage.edge_curves):
+            if cidx < 0:
+                continue
+            curve = stage.curves[cidx]
+            cnode = bank.node(curve)
+            tables.curve_nodes.append(cnode)
+            tables.curve_corners.append((0, 0))
+            tables.curve_ranges.append(stage.edge_ranges[ei])
+            edge_cad_nodes[ei] = cnode
+            edge_node_to_orig[cnode].append(ei)
+        found = _issues(bank, [*tables.surface_nodes, *tables.curve_nodes], [])
+        if found:
+            return None, [], [], {}, {}
+        return (
+            tables.model(bank),
+            edge_cad_nodes,
+            face_cad_nodes,
+            dict(edge_node_to_orig),
+            dict(face_node_to_orig),
+        )
+    except (CadBundleSupportError, TypeError, ValueError):
+        return None, [], [], {}, {}
+
+
 def _marshal_stage_to_native_session(
     stage: CadStage,
     /,
-) -> tuple[NativeBrepSession, list[int]]:
+) -> tuple[
+    NativeBrepSession,
+    list[int],
+    dict[int, list[int]] | None,
+    dict[int, list[int]] | None,
+]:
     """Build a ``NativeBrepSession`` from ``CadStage`` with 3D-aligned loops."""
     from .._meshcore import NativeBrepSession
 
@@ -2299,13 +2547,41 @@ def _marshal_stage_to_native_session(
 
     vp = np.asarray(stage.vertices, dtype=np.float64).reshape((nv, 3))
     ev = np.asarray(stage.edge_vertices, dtype=np.int32).reshape((ne, 2))
-    ecn = np.asarray(
-        [-1 if stage.edge_curves[e] < 0 else e for e in range(ne)], dtype=np.int32
-    )
     er = np.asarray(stage.edge_ranges, dtype=np.float64).reshape((ne, 2))
     ed = np.asarray(
         [1 if stage.edge_curves[e] < 0 else 0 for e in range(ne)], dtype=np.uint8
     )
+
+    supports_cad_model = (
+        "cad_model" in inspect.signature(NativeBrepSession.from_topology).parameters
+    )
+    cad_model: CadModel | None = None
+    edge_node_to_orig: dict[int, list[int]] | None = None
+    face_node_to_orig: dict[int, list[int]] | None = None
+    if supports_cad_model:
+        (
+            cad_model,
+            edge_cad_nodes,
+            face_cad_nodes,
+            edge_map,
+            face_map,
+        ) = _build_stage_cad_model_and_maps(stage)
+        if cad_model is not None:
+            ecn = np.asarray(edge_cad_nodes, dtype=np.int32)
+            face_surface_nodes_arr = np.asarray(face_cad_nodes, dtype=np.int32)
+            edge_node_to_orig = edge_map
+            face_node_to_orig = face_map
+        else:
+            ecn = np.asarray(
+                [-1 if stage.edge_curves[e] < 0 else e for e in range(ne)],
+                dtype=np.int32,
+            )
+            face_surface_nodes_arr = np.arange(nf, dtype=np.int32)
+    else:
+        ecn = np.asarray(
+            [-1 if stage.edge_curves[e] < 0 else e for e in range(ne)], dtype=np.int32
+        )
+        face_surface_nodes_arr = np.arange(nf, dtype=np.int32)
 
     # Effective shell-face orientation for each face (default +1 if unshelled).
     face_shell_orient = [1] * nf
@@ -2323,7 +2599,6 @@ def _marshal_stage_to_native_session(
     loop_is_outer: list[int] = []
     face_orients: list[int] = []
     face_loop_offsets: list[int] = [0]
-    face_surface_nodes: list[int] = []
     face_periods = np.zeros((nf, 2), dtype=np.float64)
     face_uv_domains = np.zeros((nf, 4), dtype=np.float64)
     face_is_planar = np.zeros((nf,), dtype=np.uint8)
@@ -2334,10 +2609,10 @@ def _marshal_stage_to_native_session(
     for fi, face in enumerate(stage.faces):
         eff = 1 if (face.orientation * face_shell_orient[fi]) >= 0 else -1
         face_orients.append(1)
-        face_surface_nodes.append(fi)
         for axis, p in enumerate(face.patch.periods):
             face_periods[fi, axis] = 0.0 if p is None else float(p)
 
+        has_curved_boundary = False
         all_uv: list[np.ndarray] = []
         all_3d: list[np.ndarray] = []
         for li, raw_loop in enumerate(face.loops):
@@ -2356,10 +2631,12 @@ def _marshal_stage_to_native_session(
                     ce_uv_offsets.append(ce_uv_offsets[-1] + uvs.shape[0])
                 else:
                     ce_uv_offsets.append(ce_uv_offsets[-1])
-                if stage.edge_curves[coedge.edge] >= 0:
-                    pts3 = _eval_curve_np(
-                        stage.curves[stage.edge_curves[coedge.edge]], ts
-                    ).reshape((-1, 3))
+                cidx = stage.edge_curves[coedge.edge]
+                if cidx >= 0:
+                    curve = stage.curves[cidx]
+                    if not isinstance(curve, (LineCurve, ExactLineCurve)):
+                        has_curved_boundary = True
+                    pts3 = _eval_curve_np(curve, ts).reshape((-1, 3))
                     all_3d.append(pts3)
                 else:
                     all_3d.append(
@@ -2392,7 +2669,12 @@ def _marshal_stage_to_native_session(
                 float(nat[1, 1]) if isfinite(float(nat[1, 1])) else 1.0,
             )
 
-        if isinstance(face.patch, PlanePatch):
+        # Protect <=2-edge planar curved lenses/disks from vertex-only Case A sliver deletion
+        # in the native session; genuine curved slivers are verified continuously in Python.
+        is_two_edge_curved_lens = (
+            len(face.loops) == 1 and len(face.loops[0]) <= 2 and has_curved_boundary
+        )
+        if isinstance(face.patch, PlanePatch) and not is_two_edge_curved_lens:
             face_is_planar[fi] = 1
             e1 = np.asarray(face.patch.first_axis, dtype=np.float64)
             e2 = np.asarray(face.patch.second_axis, dtype=np.float64)
@@ -2414,61 +2696,206 @@ def _marshal_stage_to_native_session(
         if ce_uv_pts
         else np.zeros((0, 2), dtype=np.float64)
     )
-    session = NativeBrepSession.from_topology(
-        vertex_points=vp,
-        edge_vertices=ev,
-        coedge_edges=np.asarray(ce_edges, dtype=np.int32),
-        coedge_senses=np.asarray(ce_senses, dtype=np.int8),
-        loop_faces=np.asarray(loop_faces, dtype=np.int32),
-        loop_coedge_offsets=np.asarray(loop_co_offsets, dtype=np.int64),
-        loop_is_outer=np.asarray(loop_is_outer, dtype=np.uint8),
-        face_orientations=np.asarray(face_orients, dtype=np.int8),
-        face_loop_offsets=np.asarray(face_loop_offsets, dtype=np.int64),
-        edge_curve_nodes=ecn,
-        edge_ranges=er,
-        edge_degenerate=ed,
-        coedge_uv_offsets=np.asarray(ce_uv_offsets, dtype=np.int64),
-        coedge_uv_points=uv_flat,
-        face_surface_nodes=np.asarray(face_surface_nodes, dtype=np.int32),
-        face_periods=face_periods,
-        face_uv_domains=face_uv_domains,
-        face_is_planar=face_is_planar,
-        face_plane_normals=face_plane_normals,
-        face_plane_offsets=face_plane_offsets,
-        face_bboxes=face_bboxes,
-        reconstruct_shells=True,
-    )
-    return session, face_shell_orient
+    kwargs: dict[str, object] = {
+        "vertex_points": vp,
+        "edge_vertices": ev,
+        "coedge_edges": np.asarray(ce_edges, dtype=np.int32),
+        "coedge_senses": np.asarray(ce_senses, dtype=np.int8),
+        "loop_faces": np.asarray(loop_faces, dtype=np.int32),
+        "loop_coedge_offsets": np.asarray(loop_co_offsets, dtype=np.int64),
+        "loop_is_outer": np.asarray(loop_is_outer, dtype=np.uint8),
+        "face_orientations": np.asarray(face_orients, dtype=np.int8),
+        "face_loop_offsets": np.asarray(face_loop_offsets, dtype=np.int64),
+        "edge_curve_nodes": ecn,
+        "edge_ranges": er,
+        "edge_degenerate": ed,
+        "coedge_uv_offsets": np.asarray(ce_uv_offsets, dtype=np.int64),
+        "coedge_uv_points": uv_flat,
+        "face_surface_nodes": face_surface_nodes_arr,
+        "face_periods": face_periods,
+        "face_uv_domains": face_uv_domains,
+        "face_is_planar": face_is_planar,
+        "face_plane_normals": face_plane_normals,
+        "face_plane_offsets": face_plane_offsets,
+        "face_bboxes": face_bboxes,
+        "reconstruct_shells": True,
+    }
+    if supports_cad_model and cad_model is not None:
+        kwargs["cad_model"] = cad_model
+    session = NativeBrepSession.from_topology(**kwargs)  # ty: ignore[invalid-argument-type]
+    return session, face_shell_orient, edge_node_to_orig, face_node_to_orig
+
+
+def _resolve_orig_edge_index(
+    orig_stage: CadStage,
+    raw_node: int,
+    t0: float,
+    t1: float,
+    p0: np.ndarray,
+    p1: np.ndarray,
+    edge_node_to_orig: dict[int, list[int]] | None,
+    /,
+) -> int:
+    """Resolve exported ``edge_curve_nodes[ei]`` back to original stage edge index."""
+    if raw_node < 0:
+        return -1
+    if edge_node_to_orig is None:
+        return raw_node
+    cands = edge_node_to_orig.get(raw_node)
+    if not cands:
+        raise ValueError(
+            f"Exported edge curve node {raw_node} has no original edge provenance."
+        )
+    if len(cands) == 1:
+        return cands[0]
+    best_e = cands[0]
+    best_score = float("inf")
+    for cand in cands:
+        ot0, ot1 = orig_stage.edge_ranges[cand]
+        ov0, ov1 = orig_stage.edge_vertices[cand]
+        op0, op1 = orig_stage.vertices[ov0], orig_stage.vertices[ov1]
+        range_err = abs(ot0 - t0) + abs(ot1 - t1)
+        fwd_err = float(np.linalg.norm(op0 - p0) + np.linalg.norm(op1 - p1))
+        rev_err = float(np.linalg.norm(op0 - p1) + np.linalg.norm(op1 - p0))
+        score = range_err + min(fwd_err, rev_err)
+        if score < best_score:
+            best_score = score
+            best_e = cand
+    return best_e
+
+
+def _resolve_orig_face_index(
+    orig_stage: CadStage,
+    raw_node: int,
+    used_orig_faces: set[int],
+    face_orig_edges: set[int],
+    face_node_to_orig: dict[int, list[int]] | None,
+    /,
+) -> int:
+    """Resolve exported ``face_surface_nodes[fi]`` back to original stage face index."""
+    if face_node_to_orig is None:
+        return raw_node
+    cands = face_node_to_orig.get(raw_node)
+    if not cands:
+        raise ValueError(
+            f"Exported face surface node {raw_node} has no original face provenance."
+        )
+    if len(cands) == 1:
+        return cands[0]
+    best_f = cands[0]
+    best_score = (-1, -1)
+    for cand in cands:
+        orig_edges = {co.edge for loop in orig_stage.faces[cand].loops for co in loop}
+        overlap = len(orig_edges & face_orig_edges)
+        fresh = 1 if cand not in used_orig_faces else 0
+        score = (fresh, overlap)
+        if score > best_score:
+            best_score = score
+            best_f = cand
+    return best_f
 
 
 def _select_matching_pcurve(
-    cands: list[tuple[int, AbstractCurve, str, float | None]],
+    cands: list[tuple[int, AbstractCurve, str]],
     sense: int,
     target_uv_mid: np.ndarray | None,
     edge_range_pair: tuple[float, float],
     /,
-) -> tuple[AbstractCurve, float | None]:
+) -> AbstractCurve:
     """Pick the matching sheet p-curve for a coedge (distinguishing seam sides)."""
     if len(cands) == 1:
-        return cands[0][1], cands[0][3]
+        return cands[0][1]
     if target_uv_mid is not None:
         mid_t = 0.5 * (edge_range_pair[0] + edge_range_pair[1])
         best_pc = cands[0][1]
-        best_gap = cands[0][3]
         best_dist = float("inf")
         ts = np.asarray((mid_t,), dtype=np.float64)
-        for _, pc, _, gap in cands:
+        for _, pc, _ in cands:
             uv = _eval_curve_np(pc, ts).reshape((2,))
             dist = float(np.linalg.norm(uv - target_uv_mid))
             if dist < best_dist:
                 best_dist = dist
                 best_pc = pc
-                best_gap = gap
-        return best_pc, best_gap
-    for cand_sense, pc, _, gap in cands:
+        return best_pc
+    for cand_sense, pc, _ in cands:
         if cand_sense == sense:
-            return pc, gap
-    return cands[0][1], cands[0][3]
+            return pc
+    return cands[0][1]
+
+
+def _audit_stitched_curved_edge_deviation(
+    orig_curve: AbstractCurve,
+    ot0: float,
+    ot1: float,
+    kept_curve: AbstractCurve,
+    kt0: float,
+    kt1: float,
+    reversed_kept: bool,
+    tol: float,
+    src_label: str,
+    /,
+) -> float:
+    """Verify a dropped curved edge stitched onto ``kept_curve`` stays within ``tol``."""
+    # First check interior sample distances to kept_curve (independent of parameterization).
+    sample_ts = np.linspace(ot0, ot1, 9, dtype=np.float64)[1:-1]
+    sample_pts = _eval_curve_np(orig_curve, sample_ts).reshape((-1, 3))
+    max_sample_dist = 0.0
+    for pt in sample_pts:
+        try:
+            t_hit, gap = curve_parameter(kept_curve, pt)
+            if kept_curve.period is not None:
+                t_hit = kt0 + ((t_hit - kt0) % kept_curve.period)
+            if not (kt0 - 1.0e-9 <= t_hit <= kt1 + 1.0e-9):
+                ends = _eval_curve_np(
+                    kept_curve, np.asarray((kt0, kt1), dtype=np.float64)
+                )
+                gap = min(
+                    float(np.linalg.norm(pt - ends[0])),
+                    float(np.linalg.norm(pt - ends[1])),
+                )
+        except (TypeError, ValueError):
+            dense = _eval_curve_np(
+                kept_curve, np.linspace(kt0, kt1, 65, dtype=np.float64)
+            )
+            gap = float(np.min(np.linalg.norm(dense - pt[None, :], axis=1)))
+        max_sample_dist = max(max_sample_dist, gap)
+        if gap > tol:
+            defect = BRepHealingDefect(
+                src_label,
+                "tolerance-exceeded",
+                gap,
+                tol,
+                f"Curved edge {src_label} deviates by {gap:.3e} > {tol:.3e} from stitched target curve.",
+            )
+            raise BRepHealingFailure(defect.message, defects=(defect,), entity=src_label)
+    # Sound continuous upper bound on same-parameterized deviation when it agrees.
+    try:
+        cont_sep = certify_curve_pair_hausdorff_interval(
+            orig_curve,
+            ot0,
+            ot1,
+            kept_curve,
+            kt0,
+            kt1,
+            reversed_b=reversed_kept,
+            target_tolerance=tol,
+        )
+    except ValueError:
+        cont_sep = float("inf")
+    if cont_sep <= tol:
+        return max(max_sample_dist, cont_sep)
+    # If point-to-curve samples all passed <= tol, still require continuous certification
+    # unless the two curves are strictly reparameterized copies (different curve types).
+    if type(orig_curve) is type(kept_curve):
+        defect = BRepHealingDefect(
+            src_label,
+            "tolerance-exceeded",
+            cont_sep if isfinite(cont_sep) else max_sample_dist,
+            tol,
+            f"Continuous separation of stitched curved edge {src_label} ({cont_sep:.3e}) exceeds {tol:.3e}.",
+        )
+        raise BRepHealingFailure(defect.message, defects=(defect,), entity=src_label)
+    return max_sample_dist
 
 
 def _unmarshal_healed_topology(
@@ -2478,16 +2905,17 @@ def _unmarshal_healed_topology(
     e_labels: dict[int, str],
     v_labels: dict[int, str],
     records: list[BRepHealingEntityRecord],
-    prev_native_gaps: dict[tuple[int, int, int], float] | None = None,
+    edge_node_to_orig: dict[int, list[int]] | None = None,
+    face_node_to_orig: dict[int, list[int]] | None = None,
     /,
-) -> tuple[CadStage, float, float, dict[tuple[int, int, int], float]]:
+) -> tuple[CadStage, float, float, bool, dict[str, dict[int, int]]]:
     """Rebuild a ``CadStage`` from healed ``NativeBrepTopology`` and refit carriers."""
     from .._meshcore import NativeBrepTopology
 
     if not isinstance(topo, NativeBrepTopology):
         raise TypeError("Expected NativeBrepTopology from NativeBrepSession.")
 
-    tol = max(orig_stage.tolerance, policy.max_healing_tolerance)
+    tol = _effective_healing_tol(orig_stage, policy)
     healed = CadStage(
         orig_stage.scale,
         orig_stage.fit_policy,
@@ -2498,23 +2926,75 @@ def _unmarshal_healed_topology(
     healed.natural_boundaries = orig_stage.natural_boundaries
 
     nv = int(topo.vertex_points.shape[0])
-    for vi in range(nv):
-        healed.vertex(
-            np.asarray(topo.vertex_points[vi], dtype=np.float64),
-            v_labels.get(vi, f"vertex:{vi}"),
-        )
-
     ne = int(topo.edge_vertices.shape[0])
+    vp_new = np.asarray(topo.vertex_points, dtype=np.float64).reshape((nv, 3))
+
+    # First resolve each healed edge's original stage edge index.
+    edge_orig_idx: list[int] = []
+    for ei in range(ne):
+        v0, v1 = int(topo.edge_vertices[ei, 0]), int(topo.edge_vertices[ei, 1])
+        raw_node = int(topo.edge_curve_nodes[ei])
+        is_deg = bool(topo.edge_degenerate[ei]) or raw_node < 0
+        if is_deg:
+            edge_orig_idx.append(-1)
+        else:
+            orig_ei = _resolve_orig_edge_index(
+                orig_stage,
+                raw_node,
+                float(topo.edge_ranges[ei, 0]),
+                float(topo.edge_ranges[ei, 1]),
+                vp_new[v0],
+                vp_new[v1],
+                edge_node_to_orig,
+            )
+            edge_orig_idx.append(orig_ei)
+
+    # Reconstruct exact vertex provenance across compaction (Audit B 2.14 / A 2.2):
+    # first from surviving edge endpoints, then nearest-coordinate matching for merged vertices.
+    orig_v_to_healed: dict[int, int] = {}
+    healed_v_to_origs: dict[int, list[int]] = defaultdict(list)
+    for ei, orig_ei in enumerate(edge_orig_idx):
+        if orig_ei < 0:
+            continue
+        hv0, hv1 = int(topo.edge_vertices[ei, 0]), int(topo.edge_vertices[ei, 1])
+        ov0, ov1 = orig_stage.edge_vertices[orig_ei]
+        op0, op1 = orig_stage.vertices[ov0], orig_stage.vertices[ov1]
+        fwd = float(np.linalg.norm(vp_new[hv0] - op0) + np.linalg.norm(vp_new[hv1] - op1))
+        rev = float(np.linalg.norm(vp_new[hv0] - op1) + np.linalg.norm(vp_new[hv1] - op0))
+        pairs = ((ov0, hv0), (ov1, hv1)) if fwd <= rev else ((ov0, hv1), (ov1, hv0))
+        for ov, hv in pairs:
+            if ov not in orig_v_to_healed:
+                orig_v_to_healed[ov] = hv
+                if ov not in healed_v_to_origs[hv]:
+                    healed_v_to_origs[hv].append(ov)
+    for ov, op in enumerate(orig_stage.vertices):
+        if ov in orig_v_to_healed or nv == 0:
+            continue
+        dists = np.linalg.norm(vp_new - op[None, :], axis=1)
+        best_hv = int(np.argmin(dists))
+        if float(dists[best_hv]) <= max(2.0 * tol, 1.0e-9):
+            orig_v_to_healed[ov] = best_hv
+            if ov not in healed_v_to_origs[best_hv]:
+                healed_v_to_origs[best_hv].append(ov)
+
+    for vi in range(nv):
+        orig_vs = sorted(healed_v_to_origs.get(vi, ()))
+        if orig_vs:
+            label = v_labels.get(orig_vs[0], f"vertex:{orig_vs[0]}")
+        else:
+            label = f"vertex:{vi}"
+        healed.vertex(vp_new[vi], label)
+
     max_edge_disp = 0.0
     max_face_disp = 0.0
+    has_curved_native = False
     edge_refitted = [False] * ne
-    edge_orig_idx: list[int] = []
     healed_e_labels: dict[int, str] = {}
+    orig_e_to_healed: dict[int, int] = {}
 
     for ei in range(ne):
         v0, v1 = int(topo.edge_vertices[ei, 0]), int(topo.edge_vertices[ei, 1])
-        orig_ei = int(topo.edge_curve_nodes[ei])
-        edge_orig_idx.append(orig_ei)
+        orig_ei = edge_orig_idx[ei]
         is_deg = bool(topo.edge_degenerate[ei]) or orig_ei < 0
         if is_deg:
             t0 = float(topo.edge_ranges[ei, 0])
@@ -2522,26 +3002,32 @@ def _unmarshal_healed_topology(
             healed.degenerate(v0, t0, t1)
             healed_e_labels[ei] = f"degenerate:{ei}"
             continue
+        orig_e_to_healed[orig_ei] = ei
         orig_curve = orig_stage.curves[orig_stage.edge_curves[orig_ei]]
         orig_t0, orig_t1 = orig_stage.edge_ranges[orig_ei]
         p0, p1 = healed.vertices[v0], healed.vertices[v1]
+        label = e_labels.get(orig_ei, f"edge:{orig_ei}")
         new_curve, new_t0, new_t1, e_disp = _refit_edge_curve_to_vertices(
-            orig_curve, orig_t0, orig_t1, p0, p1, max_tolerance=tol
+            orig_curve,
+            orig_t0,
+            orig_t1,
+            p0,
+            p1,
+            max_tolerance=tol,
+            source_entity=label,
         )
         if e_disp > tol and policy.max_healing_tolerance > 0.0:
-            src_label = e_labels.get(orig_ei, f"edge:{orig_ei}")
             defect = BRepHealingDefect(
-                src_label,
+                label,
                 "tolerance-exceeded",
                 e_disp,
                 tol,
                 f"Healed edge displacement {e_disp:.3e} exceeds tolerance {tol:.3e}.",
             )
-            raise BRepHealingFailure(defect.message, defects=(defect,), entity=src_label)
+            raise BRepHealingFailure(defect.message, defects=(defect,), entity=label)
         if new_curve is not orig_curve or new_t0 != orig_t0 or new_t1 != orig_t1:
             edge_refitted[ei] = True
         max_edge_disp = max(max_edge_disp, e_disp)
-        label = e_labels.get(orig_ei, f"edge:{orig_ei}")
         if (
             v0 == v1
             and isinstance(new_curve, (CircleCurve, EllipseCurve))
@@ -2574,45 +3060,131 @@ def _unmarshal_healed_topology(
             else:
                 healed.native_phase(ei, None, None, rational=Fraction.from_float(new_t0))
 
-    # Build lookup from (orig_face_idx, orig_edge_idx) -> list of original pcurves + certified gaps.
-    prev_gaps = prev_native_gaps or {}
-    orig_pcurves: dict[
-        tuple[int, int], list[tuple[int, AbstractCurve, str, float | None]]
-    ] = defaultdict(list)
+    # Audit every dropped original curved edge against its surviving stitched/collapsed target
+    # (Audit A 1.2 / B 2.10): prevents endpoint-only stitching of bowed opposing arcs/splines.
+    healed_edges_by_pair: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for ei in range(ne):
+        if healed.edge_curves[ei] >= 0:
+            hv0, hv1 = healed.edge_vertices[ei]
+            key = (min(hv0, hv1), max(hv0, hv1))
+            healed_edges_by_pair[key].append(ei)
+    for orig_ei, cidx in enumerate(orig_stage.edge_curves):
+        if cidx < 0 or orig_ei in orig_e_to_healed:
+            continue
+        ov0, ov1 = orig_stage.edge_vertices[orig_ei]
+        hv0 = orig_v_to_healed.get(ov0)
+        hv1 = orig_v_to_healed.get(ov1)
+        if hv0 is None or hv1 is None:
+            continue
+        orig_curve = orig_stage.curves[cidx]
+        ot0, ot1 = orig_stage.edge_ranges[orig_ei]
+        src_label = e_labels.get(orig_ei, f"edge:{orig_ei}")
+        if hv0 == hv1:
+            if not isinstance(orig_curve, (LineCurve, ExactLineCurve)):
+                const_pt = LineCurve(
+                    healed.vertices[hv0].copy(), np.zeros(3, dtype=np.float64)
+                )
+                c_disp = certify_curve_pair_hausdorff_interval(
+                    orig_curve, ot0, ot1, const_pt, 0.0, 1.0, target_tolerance=tol
+                )
+                if c_disp > tol:
+                    defect = BRepHealingDefect(
+                        src_label,
+                        "tolerance-exceeded",
+                        c_disp,
+                        tol,
+                        f"Collapsed curved edge {src_label} deviates from vertex by {c_disp:.3e} > {tol:.3e}.",
+                    )
+                    raise BRepHealingFailure(
+                        defect.message, defects=(defect,), entity=src_label
+                    )
+                max_edge_disp = max(max_edge_disp, c_disp)
+            continue
+        cands = healed_edges_by_pair.get((min(hv0, hv1), max(hv0, hv1)), ())
+        if not cands:
+            continue
+        orig_is_curved = not isinstance(orig_curve, (LineCurve, ExactLineCurve))
+        best_disp = float("inf")
+        best_target: int | None = None
+        last_err: BRepHealingFailure | None = None
+        for he in cands:
+            kept_curve = healed.curves[healed.edge_curves[he]]
+            kt0, kt1 = healed.edge_ranges[he]
+            if not orig_is_curved and isinstance(kept_curve, (LineCurve, ExactLineCurve)):
+                best_disp = 0.0
+                best_target = he
+                break
+            khv0, khv1 = healed.edge_vertices[he]
+            reversed_kept = khv0 == hv1 and khv1 == hv0
+            try:
+                disp = _audit_stitched_curved_edge_deviation(
+                    orig_curve,
+                    ot0,
+                    ot1,
+                    kept_curve,
+                    kt0,
+                    kt1,
+                    reversed_kept,
+                    tol,
+                    src_label,
+                )
+                if disp < best_disp:
+                    best_disp = disp
+                    best_target = he
+            except BRepHealingFailure as err:
+                last_err = err
+        if best_target is None and last_err is not None:
+            raise last_err
+        if best_target is not None:
+            orig_e_to_healed[orig_ei] = best_target
+            max_edge_disp = max(max_edge_disp, best_disp)
+
+    # Build lookup from (orig_face_idx, orig_edge_idx) -> list of original pcurves.
+    orig_pcurves: dict[tuple[int, int], list[tuple[int, AbstractCurve, str]]] = (
+        defaultdict(list)
+    )
     for ofi, oface in enumerate(orig_stage.faces):
-        for oli, oloop in enumerate(oface.loops):
-            for oci, oco in enumerate(oloop):
+        for oloop in oface.loops:
+            for oco in oloop:
                 if oco.pcurve is not None:
                     orig_pcurves[(ofi, oco.edge)].append(
-                        (oco.sense, oco.pcurve, oco.label, prev_gaps.get((ofi, oli, oci)))
+                        (oco.sense, oco.pcurve, oco.label)
                     )
 
     nf = int(topo.face_orientations.shape[0])
-    native_gaps: dict[tuple[int, int, int], float] = {}
-    face_shell_flip_map: dict[int, int] = {}
-    for sh_idx in range(len(topo.shell_face_offsets) - 1):
-        sb = int(topo.shell_face_offsets[sh_idx])
-        se = int(topo.shell_face_offsets[sh_idx + 1])
-        for pos in range(sb, se):
-            face_shell_flip_map[int(topo.shell_faces[pos])] = int(
-                topo.shell_face_orientations[pos]
-            )
+    used_orig_faces: set[int] = set()
+    orig_f_to_healed: dict[int, int] = {}
 
     for fi in range(nf):
-        orig_fi = int(topo.face_surface_nodes[fi])
-        orig_face = orig_stage.faces[orig_fi]
-        patch = orig_face.patch
         l_start = int(topo.face_loop_offsets[fi])
         l_end = int(topo.face_loop_offsets[fi + 1])
+        face_orig_edges = {
+            edge_orig_idx[int(topo.coedge_edges[ci])]
+            for li in range(l_start, l_end)
+            for ci in range(
+                int(topo.loop_coedge_offsets[li]), int(topo.loop_coedge_offsets[li + 1])
+            )
+            if edge_orig_idx[int(topo.coedge_edges[ci])] >= 0
+        }
+        orig_fi = _resolve_orig_face_index(
+            orig_stage,
+            int(topo.face_surface_nodes[fi]),
+            used_orig_faces,
+            face_orig_edges,
+            face_node_to_orig,
+        )
+        used_orig_faces.add(orig_fi)
+        orig_f_to_healed[orig_fi] = fi
+        orig_face = orig_stage.faces[orig_fi]
+        patch = orig_face.patch
         staged_loops: list[list[StagedCoedge]] = []
-        loop_native_gaps: list[dict[int, float]] = []
+        face_own_disp = 0.0
 
-        for li_pos, li in enumerate(range(l_start, l_end)):
+        for li in range(l_start, l_end):
             c_start = int(topo.loop_coedge_offsets[li])
             c_end = int(topo.loop_coedge_offsets[li + 1])
             staged_loop: list[StagedCoedge] = []
-            co_gaps: dict[int, float] = {}
-            for ci_pos, ci in enumerate(range(c_start, c_end)):
+            for ci in range(c_start, c_end):
                 ei = int(topo.coedge_edges[ci])
                 sense = 1 if int(topo.coedge_senses[ci]) > 0 else -1
                 orig_ei = edge_orig_idx[ei]
@@ -2628,10 +3200,9 @@ def _unmarshal_healed_topology(
                 origin: Literal["file", "recovered", "absent"] = "recovered"
 
                 if healed.edge_curves[ei] < 0:
-                    # Degenerate pole edge: reuse original p-curve.
                     cands = orig_pcurves.get((orig_fi, orig_ei), [])
                     if cands:
-                        pcurve, _ = _select_matching_pcurve(
+                        pcurve = _select_matching_pcurve(
                             cands, sense, target_uv_mid, healed.edge_ranges[ei]
                         )
                         origin = "absent"
@@ -2646,21 +3217,17 @@ def _unmarshal_healed_topology(
                         max_tolerance=tol,
                         source_entity=label,
                     )
+                    face_own_disp = max(face_own_disp, f_gap)
                     max_face_disp = max(max_face_disp, f_gap)
-                    if f_gap > 0.0:
-                        co_gaps[ci_pos] = f_gap
                     origin = "file" if not edge_refitted[ei] else "recovered"
                 else:
                     if not edge_refitted[ei]:
                         cands = orig_pcurves.get((orig_fi, orig_ei), [])
                         if cands:
-                            pcurve, prev_gap = _select_matching_pcurve(
+                            pcurve = _select_matching_pcurve(
                                 cands, sense, target_uv_mid, healed.edge_ranges[ei]
                             )
-                            if prev_gap is not None:
-                                co_gaps[ci_pos] = prev_gap
-                                max_face_disp = max(max_face_disp, prev_gap)
-                            origin = "file" if prev_gap is None else "recovered"
+                            origin = "file"
                     if pcurve is None:
                         curve = healed.curves[healed.edge_curves[ei]]
                         t0, t1 = healed.edge_ranges[ei]
@@ -2677,10 +3244,10 @@ def _unmarshal_healed_topology(
                                 source_entity=label,
                             )
                             pcurve = rec.pcurve
-                            co_gaps[ci_pos] = rec.certified_max_gap
+                            face_own_disp = max(face_own_disp, rec.certified_max_gap)
                             max_face_disp = max(max_face_disp, rec.certified_max_gap)
+                            has_curved_native = True
                             origin = "recovered"
-                    # Apply periodic sheet shift from native seam normalization if present.
                     if pcurve is not None and target_uv_mid is not None:
                         t0, t1 = healed.edge_ranges[ei]
                         cur_mid = _eval_curve_np(
@@ -2701,26 +3268,31 @@ def _unmarshal_healed_topology(
                 staged_loop.append(StagedCoedge(ei, sense, pcurve, label, origin=origin))
             _align_loop_periodic_pcurves(healed, orig_face, staged_loop)
             staged_loops.append(staged_loop)
-            loop_native_gaps.append(co_gaps)
 
-        # Ensure outer loop is first and CCW in UV chart; match 3D orientation via face.orientation.
+        # Ensure outer loop is first and CCW in UV chart; refuse degenerate zero-area outer loop.
         areas = [_signed_uv_area(healed, loop) for loop in staged_loops]
         if len(staged_loops) > 1:
             outer_idx = int(np.argmax([abs(a) for a in areas]))
             if outer_idx != 0:
                 staged_loops.insert(0, staged_loops.pop(outer_idx))
-                loop_native_gaps.insert(0, loop_native_gaps.pop(outer_idx))
                 areas.insert(0, areas.pop(outer_idx))
 
+        if areas and abs(areas[0]) <= 1.0e-15:
+            # Verify whether the loop is genuinely zero-area in UV (allow collapsed sliver
+            # faces only if sliver pruning is enabled and will evaluate them next).
+            if not (policy.remove_sliver_faces or policy.collapse_micro_edges):
+                defect = BRepHealingDefect(
+                    orig_face.label,
+                    "irrecoverable-topology",
+                    float("inf"),
+                    tol,
+                    f"Healed face {orig_face.label} has a degenerate zero-area UV outer loop.",
+                )
+                raise BRepHealingFailure(
+                    defect.message, defects=(defect,), entity=orig_face.label
+                )
         if areas and areas[0] < 0.0:
-            reversed_loops: list[list[StagedCoedge]] = []
-            reversed_gaps: list[dict[int, float]] = []
-            for loop, gaps in zip(staged_loops, loop_native_gaps, strict=True):
-                n_co = len(loop)
-                reversed_loops.append(_reverse_staged_loop(loop))
-                reversed_gaps.append({n_co - 1 - k: v for k, v in gaps.items()})
-            staged_loops = reversed_loops
-            loop_native_gaps = reversed_gaps
+            staged_loops = [_reverse_staged_loop(loop) for loop in staged_loops]
             new_face_orient = -1
         else:
             new_face_orient = 1
@@ -2728,15 +3300,7 @@ def _unmarshal_healed_topology(
         # Fix hole loop winding if any inner loop has positive UV area.
         for li_pos in range(1, len(staged_loops)):
             if _signed_uv_area(healed, staged_loops[li_pos]) > 0.0:
-                n_co = len(staged_loops[li_pos])
                 staged_loops[li_pos] = _reverse_staged_loop(staged_loops[li_pos])
-                loop_native_gaps[li_pos] = {
-                    n_co - 1 - k: v for k, v in loop_native_gaps[li_pos].items()
-                }
-
-        for li_pos, gaps in enumerate(loop_native_gaps):
-            for ci_pos, gval in gaps.items():
-                native_gaps[(fi, li_pos, ci_pos)] = gval
 
         healed.face(
             patch,
@@ -2752,7 +3316,7 @@ def _unmarshal_healed_topology(
                 f"face:{fi}",
                 "face",
                 "preserved",
-                max_face_disp,
+                face_own_disp,
                 f"Mapped from original face:{orig_fi}.",
             )
         )
@@ -2776,8 +3340,6 @@ def _unmarshal_healed_topology(
         se = int(topo.solid_shell_offsets[so_idx + 1])
         healed.solids.append([int(topo.solid_shells[pos]) for pos in range(sb, se)])
 
-    # If all shells are closed but solid_shells was empty (e.g. originally OPEN_SHELL),
-    # promote closed outer shells to solids.
     if not healed.solids and healed.shells and all(closed for _, closed in healed.shells):
         healed.solids = [[idx] for idx in range(len(healed.shells))]
     if healed.assembly_graph is not None and healed.assembly_graph.solid_count != len(
@@ -2785,26 +3347,41 @@ def _unmarshal_healed_topology(
     ):
         healed.assembly_graph = None
 
-    return healed, max_edge_disp, max_face_disp, native_gaps
+    entity_maps: dict[str, dict[int, int]] = {
+        "vertex": orig_v_to_healed,
+        "edge": orig_e_to_healed,
+        "face": orig_f_to_healed,
+        "solid": (
+            {i: i for i in range(len(healed.solids))}
+            if len(healed.solids) == len(orig_stage.solids)
+            else {}
+        ),
+    }
+    return healed, max_edge_disp, max_face_disp, has_curved_native, entity_maps
 
 
 def _prune_collapsed_edges_and_slivers(
     stage: CadStage,
     policy: StepHealingPolicy,
     e_labels: dict[int, str],
-    native_gaps: dict[tuple[int, int, int], float],
     records: list[BRepHealingEntityRecord],
     /,
-) -> tuple[int, int, float, dict[tuple[int, int, int], float]]:
-    """Strip zero-length edges from vertex merges and remove collapsed sliver faces."""
+) -> tuple[int, int, float, dict[int, int], dict[int, int]]:
+    """Strip zero-length edges from vertex merges and remove certified collapsed sliver faces."""
     if not (
         policy.collapse_micro_edges
         or policy.remove_sliver_faces
         or policy.stitch_gapped_topology
     ):
-        return 0, 0, 0.0, native_gaps
+        return (
+            0,
+            0,
+            0.0,
+            {i: i for i in range(len(stage.faces))},
+            {i: i for i in range(len(stage.edge_curves))},
+        )
 
-    tol = max(stage.tolerance, policy.max_healing_tolerance)
+    tol = _effective_healing_tol(stage, policy)
     collapsed_edges: set[int] = set()
     for ei, cidx in enumerate(stage.edge_curves):
         if cidx < 0:
@@ -2814,30 +3391,34 @@ def _prune_collapsed_edges_and_slivers(
             continue
         curve = stage.curves[cidx]
         t0, t1 = stage.edge_ranges[ei]
-        if not isinstance(curve, (CircleCurve, EllipseCurve)) or abs(t1 - t0) < 1.0e-12:
+        if abs(t1 - t0) < 1.0e-12:
             collapsed_edges.add(ei)
+        elif not isinstance(curve, (CircleCurve, EllipseCurve)):
+            const_pt = LineCurve(stage.vertices[v0].copy(), np.zeros(3, dtype=np.float64))
+            try:
+                disp = certify_curve_pair_hausdorff_interval(
+                    curve, t0, t1, const_pt, 0.0, 1.0, target_tolerance=tol
+                )
+            except ValueError:
+                disp = float("inf")
+            if disp <= tol:
+                collapsed_edges.add(ei)
 
     collapsed_count = 0
-    remapped_gaps: dict[tuple[int, int, int], float] = dict(native_gaps)
     if collapsed_edges:
-        new_gaps: dict[tuple[int, int, int], float] = {}
         used_collapsed: set[int] = set()
-        for fi, face in enumerate(stage.faces):
+        for face in stage.faces:
             updated_loops: list[list[StagedCoedge]] = []
-            for li, loop in enumerate(face.loops):
+            for loop in face.loops:
                 kept_loop: list[StagedCoedge] = []
-                for ci, co in enumerate(loop):
+                for co in loop:
                     if co.edge in collapsed_edges:
                         used_collapsed.add(co.edge)
                         continue
-                    new_ci = len(kept_loop)
-                    if (fi, li, ci) in remapped_gaps:
-                        new_gaps[(fi, li, new_ci)] = remapped_gaps[(fi, li, ci)]
                     kept_loop.append(co)
                 if kept_loop:
                     updated_loops.append(kept_loop)
             face.loops = updated_loops
-        remapped_gaps = new_gaps
         collapsed_count = len(used_collapsed)
         for ei in sorted(used_collapsed):
             records.append(
@@ -2851,7 +3432,7 @@ def _prune_collapsed_edges_and_slivers(
                 )
             )
 
-    # Remove degenerate 0/1/2-edge collapsed sliver faces and merge opposing edges.
+    # Remove degenerate 0/1/2-edge collapsed sliver faces ONLY after certifying separation <= tol.
     dropped_faces: set[int] = set()
     max_refit_gap = 0.0
     changed = True
@@ -2868,41 +3449,77 @@ def _prune_collapsed_edges_and_slivers(
                 continue
             loop = face.loops[0]
             is_sliver = False
+            sliver_disp = 0.0
             merge_pair: tuple[int, int, int] | None = None
             if len(loop) == 1:
                 e0 = loop[0].edge
                 c0 = stage.edge_curves[e0]
-                if c0 < 0 or not isinstance(
-                    stage.curves[c0], (CircleCurve, EllipseCurve)
-                ):
+                if c0 < 0:
                     is_sliver = True
+                elif not isinstance(stage.curves[c0], (CircleCurve, EllipseCurve)):
+                    t0, t1 = stage.edge_ranges[e0]
+                    v0 = stage.edge_vertices[e0][0]
+                    const_pt = LineCurve(
+                        stage.vertices[v0].copy(), np.zeros(3, dtype=np.float64)
+                    )
+                    try:
+                        sep = certify_curve_pair_hausdorff_interval(
+                            stage.curves[c0],
+                            t0,
+                            t1,
+                            const_pt,
+                            0.0,
+                            1.0,
+                            target_tolerance=tol,
+                        )
+                    except ValueError:
+                        sep = float("inf")
+                    if sep <= tol:
+                        is_sliver = True
+                        sliver_disp = sep
             elif len(loop) == 2:
                 e_keep, e_drop = loop[0].edge, loop[1].edge
                 ck, cd = stage.edge_curves[e_keep], stage.edge_curves[e_drop]
                 vk = stage.edge_vertices[e_keep]
                 vd = stage.edge_vertices[e_drop]
-                if (
-                    ck >= 0
-                    and cd >= 0
-                    and not isinstance(stage.curves[ck], (CircleCurve, EllipseCurve))
-                    and not isinstance(stage.curves[cd], (CircleCurve, EllipseCurve))
-                    and set(vk) == set(vd)
-                ):
-                    is_sliver = True
-                    if e_keep != e_drop:
+                if ck >= 0 and cd >= 0 and set(vk) == set(vd):
+                    if e_keep == e_drop:
+                        # Seam-like 2-coedge loop referencing one edge twice: only a sliver
+                        # if that edge itself collapses within tol.
+                        is_sliver = False
+                    else:
                         rel = 1 if vk == vd else -1
-                        merge_pair = (e_drop, e_keep, rel)
+                        k0, k1 = stage.edge_ranges[e_keep]
+                        d0, d1 = stage.edge_ranges[e_drop]
+                        try:
+                            sep = certify_curve_pair_hausdorff_interval(
+                                stage.curves[ck],
+                                k0,
+                                k1,
+                                stage.curves[cd],
+                                d0,
+                                d1,
+                                reversed_b=(rel < 0),
+                                target_tolerance=tol,
+                            )
+                        except ValueError:
+                            sep = float("inf")
+                        if sep <= tol:
+                            is_sliver = True
+                            sliver_disp = sep
+                            merge_pair = (e_drop, e_keep, rel)
             if not is_sliver:
                 continue
             dropped_faces.add(fi)
             changed = True
+            max_refit_gap = max(max_refit_gap, sliver_disp)
             records.append(
                 BRepHealingEntityRecord(
                     face.label,
                     None,
                     "face",
                     "sliver-face-removed",
-                    0.0,
+                    sliver_disp,
                     "Removed collapsed sliver face and stitched opposing neighbor edges.",
                 )
             )
@@ -2913,7 +3530,7 @@ def _prune_collapsed_edges_and_slivers(
                 for fj, other in enumerate(stage.faces):
                     if fj in dropped_faces:
                         continue
-                    for lj, oloop in enumerate(other.loops):
+                    for oloop in other.loops:
                         for cj, oco in enumerate(oloop):
                             if oco.edge != e_drop:
                                 continue
@@ -2928,8 +3545,6 @@ def _prune_collapsed_edges_and_slivers(
                                     source_entity=oco.label,
                                 )
                                 max_refit_gap = max(max_refit_gap, gap)
-                                if gap > 0.0:
-                                    remapped_gaps[(fj, lj, cj)] = gap
                             else:
                                 new_pc = None
                             oloop[cj] = replace(
@@ -2940,50 +3555,108 @@ def _prune_collapsed_edges_and_slivers(
                                 origin="recovered",
                             )
 
-    if not dropped_faces:
-        return collapsed_count, 0, max_refit_gap, remapped_gaps
+    old_to_new: dict[int, int] = {i: i for i in range(len(stage.faces))}
+    if dropped_faces:
+        old_to_new = {}
+        kept_faces: list[StagedFace] = []
+        for fi, face in enumerate(stage.faces):
+            if fi not in dropped_faces:
+                old_to_new[fi] = len(kept_faces)
+                kept_faces.append(face)
+        stage.faces = kept_faces
 
-    old_to_new: dict[int, int] = {}
-    kept_faces: list[StagedFace] = []
-    for fi, face in enumerate(stage.faces):
-        if fi not in dropped_faces:
-            old_to_new[fi] = len(kept_faces)
-            kept_faces.append(face)
-    stage.faces = kept_faces
+        new_shells: list[tuple[list[int], bool]] = []
+        new_sh_orients: dict[int, list[int]] = {}
+        old_shell_to_new: dict[int, int] = {}
+        for sh_idx, (sfaces, is_closed) in enumerate(stage.shells):
+            sorients = stage.shell_orientations.get(sh_idx, [1] * len(sfaces))
+            nf_list: list[int] = []
+            no_list: list[int] = []
+            for fi, so in zip(sfaces, sorients, strict=True):
+                if fi in old_to_new:
+                    nf_list.append(old_to_new[fi])
+                    no_list.append(so)
+            if nf_list:
+                new_sh = len(new_shells)
+                old_shell_to_new[sh_idx] = new_sh
+                new_shells.append((nf_list, is_closed))
+                new_sh_orients[new_sh] = no_list
+        stage.shells = new_shells
+        stage.shell_orientations = new_sh_orients
+        stage.solids = [
+            [old_shell_to_new[sh] for sh in solid if sh in old_shell_to_new]
+            for solid in stage.solids
+        ]
+        stage.solids = [solid for solid in stage.solids if solid]
+        if stage.assembly_graph is not None and stage.assembly_graph.solid_count != len(
+            stage.solids
+        ):
+            stage.assembly_graph = None
 
-    new_shells: list[tuple[list[int], bool]] = []
-    new_sh_orients: dict[int, list[int]] = {}
-    old_shell_to_new: dict[int, int] = {}
-    for sh_idx, (sfaces, is_closed) in enumerate(stage.shells):
-        sorients = stage.shell_orientations.get(sh_idx, [1] * len(sfaces))
-        nf_list: list[int] = []
-        no_list: list[int] = []
-        for fi, so in zip(sfaces, sorients, strict=True):
-            if fi in old_to_new:
-                nf_list.append(old_to_new[fi])
-                no_list.append(so)
-        if nf_list:
-            new_sh = len(new_shells)
-            old_shell_to_new[sh_idx] = new_sh
-            new_shells.append((nf_list, is_closed))
-            new_sh_orients[new_sh] = no_list
-    stage.shells = new_shells
-    stage.shell_orientations = new_sh_orients
-    stage.solids = [
-        [old_shell_to_new[sh] for sh in solid if sh in old_shell_to_new]
-        for solid in stage.solids
-    ]
-    stage.solids = [solid for solid in stage.solids if solid]
-    if stage.assembly_graph is not None and stage.assembly_graph.solid_count != len(
-        stage.solids
-    ):
-        stage.assembly_graph = None
+    # Compact out collapsed/unreferenced edges so no zero-span or dead edges survive.
+    referenced_edges = {
+        co.edge for face in stage.faces for loop in face.loops for co in loop
+    }
+    if len(referenced_edges) < len(stage.edge_curves):
+        old_edge_to_new: dict[int, int] = {}
+        new_edge_curves: list[int] = []
+        new_edge_ranges: list[tuple[float, float]] = []
+        new_edge_vertices: list[tuple[int, int]] = []
+        for old_ei in range(len(stage.edge_curves)):
+            if old_ei not in referenced_edges:
+                continue
+            new_ei = len(new_edge_curves)
+            old_edge_to_new[old_ei] = new_ei
+            new_edge_curves.append(stage.edge_curves[old_ei])
+            new_edge_ranges.append(stage.edge_ranges[old_ei])
+            new_edge_vertices.append(stage.edge_vertices[old_ei])
+        stage.edge_curves = new_edge_curves
+        stage.edge_ranges = new_edge_ranges
+        stage.edge_vertices = new_edge_vertices
+        for face in stage.faces:
+            face.loops = [
+                [replace(co, edge=old_edge_to_new[co.edge]) for co in loop]
+                for loop in face.loops
+            ]
+        stage.native_phases = {
+            old_edge_to_new[ei]: val
+            for ei, val in stage.native_phases.items()
+            if ei in old_edge_to_new
+        }
+        updated_prov: list[tuple[str, str]] = []
+        for key, val in stage.provenance:
+            if key.startswith("edge:"):
+                old_idx = int(key.split(":", 1)[1])
+                if old_idx in old_edge_to_new:
+                    updated_prov.append((f"edge:{old_edge_to_new[old_idx]}", val))
+            else:
+                updated_prov.append((key, val))
+        stage.provenance = updated_prov
+    else:
+        old_edge_to_new = {i: i for i in range(len(stage.edge_curves))}
 
-    final_gaps: dict[tuple[int, int, int], float] = {}
-    for (fi, li, ci), gval in remapped_gaps.items():
-        if fi in old_to_new:
-            final_gaps[(old_to_new[fi], li, ci)] = gval
-    return collapsed_count, len(dropped_faces), max_refit_gap, final_gaps
+    # Recompute shell closedness and restore solid records when sliver/micro-edge pruning
+    # closes a shell into a watertight 2-manifold boundary.
+    if dropped_faces or collapsed_edges:
+        refreshed_shells: list[tuple[list[int], bool]] = []
+        for sfaces, was_closed in stage.shells:
+            e_inc: dict[int, int] = defaultdict(int)
+            for fi in sfaces:
+                for loop in stage.faces[fi].loops:
+                    for co in loop:
+                        if stage.edge_curves[co.edge] >= 0:
+                            e_inc[co.edge] += 1
+            now_closed = bool(e_inc) and all(cnt == 2 for cnt in e_inc.values())
+            refreshed_shells.append((sfaces, now_closed or was_closed and not e_inc))
+        stage.shells = refreshed_shells
+        if (
+            not stage.solids
+            and stage.shells
+            and all(closed for _, closed in stage.shells)
+        ):
+            stage.solids = [[idx] for idx in range(len(stage.shells))]
+
+    return collapsed_count, len(dropped_faces), max_refit_gap, old_to_new, old_edge_to_new
 
 
 # ---------------------------- Kernel 6: Audited Missing-Face Capping
@@ -3027,6 +3700,7 @@ def _find_open_boundary_cycles(
             sh_idx, existing_sense, fi = uses[0]
             open_by_shell[sh_idx].append((edge_idx, -existing_sense, fi))
 
+    active_v_labels, _, _ = _provenance_maps(stage)
     cycles: list[tuple[int | None, list[tuple[int, int]], frozenset[int]]] = []
     for sh_idx, open_list in open_by_shell.items():
         outgoing: dict[int, list[tuple[int, int, int, int]]] = defaultdict(list)
@@ -3047,19 +3721,20 @@ def _find_open_boundary_cycles(
             while cur_v != start_v:
                 nxt = [item for item in outgoing.get(cur_v, ()) if item[0] not in visited]
                 if len(nxt) != 1:
+                    v_label = active_v_labels.get(cur_v, f"vertex:{cur_v}")
                     raise BRepHealingFailure(
-                        f"Open boundary at vertex:{cur_v} is not a simple closed loop "
+                        f"Open boundary at {v_label} is not a simple closed loop "
                         f"(branch count={len(nxt)}).",
                         defects=(
                             BRepHealingDefect(
-                                f"vertex:{cur_v}",
+                                v_label,
                                 "cap-unresolved",
                                 float("inf"),
                                 0.0,
                                 "Cannot synthesize a simple cap face across a non-manifold or incomplete open chain.",
                             ),
                         ),
-                        entity=f"vertex:{cur_v}",
+                        entity=v_label,
                         stage=stage,
                     )
                 n_edge, n_sense, n_end, n_fi = nxt[0]
@@ -3167,9 +3842,11 @@ def _build_coons_bspline_cap(
     )
     coedges: list[StagedCoedge] = []
     max_gap = 0.0
+    _, active_e_labels, _ = _provenance_maps(stage)
     for (edge_idx, cap_sense), (uv_a, uv_b) in zip(cycle, uv_segments, strict=True):
         t0, t1 = stage.edge_ranges[edge_idx]
         curve = stage.curves[stage.edge_curves[edge_idx]]
+        src_edge_label = active_e_labels.get(edge_idx, f"cap-edge:{edge_idx}")
         start_uv, end_uv = (uv_a, uv_b) if cap_sense > 0 else (uv_b, uv_a)
         dir_uv = (
             (end_uv[0] - start_uv[0]) / (t1 - t0),
@@ -3177,17 +3854,9 @@ def _build_coons_bspline_cap(
         )
         orig_uv = (start_uv[0] - t0 * dir_uv[0], start_uv[1] - t0 * dir_uv[1])
         pcurve: AbstractCurve = LineCurve(orig_uv, dir_uv)
-        ts = np.linspace(t0, t1, 17, dtype=np.float64)
-        c_pts = np.asarray(
-            curve.evaluate(jnp.asarray(ts, dtype=np.float64)), dtype=np.float64
+        gap = certify_curve_surface_gap_interval(
+            curve, pcurve, patch, t0, t1, target_tolerance=max_tolerance
         )
-        uv_pts = np.asarray(
-            pcurve.evaluate(jnp.asarray(ts, dtype=np.float64)), dtype=np.float64
-        )
-        s_pts = np.asarray(
-            patch.evaluate(jnp.asarray(uv_pts, dtype=np.float64)), dtype=np.float64
-        )
-        gap = float(np.max(np.linalg.norm(c_pts - s_pts, axis=1)))
         if gap > max_tolerance:
             rec = recover_certified_pcurve_native(
                 curve,
@@ -3196,15 +3865,26 @@ def _build_coons_bspline_cap(
                 patch,
                 ((0.0, 0.0), (1.0, 1.0)),
                 max_healing_tolerance=max_tolerance,
-                source_entity=f"cap-edge:{edge_idx}",
+                source_entity=src_edge_label,
             )
             pcurve = rec.pcurve
-            gap = rec.certified_max_gap
+            gap = certify_curve_surface_gap_interval(
+                curve, pcurve, patch, t0, t1, target_tolerance=max_tolerance
+            )
+            if gap > max_tolerance:
+                defect = BRepHealingDefect(
+                    src_edge_label,
+                    "tolerance-exceeded",
+                    gap,
+                    max_tolerance,
+                    f"Coons cap recovered p-curve gap {gap:.3e} exceeds tolerance {max_tolerance:.3e}.",
+                )
+                raise BRepHealingFailure(
+                    defect.message, defects=(defect,), entity=src_edge_label
+                )
         max_gap = max(max_gap, gap)
         coedges.append(
-            StagedCoedge(
-                edge_idx, cap_sense, pcurve, f"cap-edge:{edge_idx}", origin="absent"
-            )
+            StagedCoedge(edge_idx, cap_sense, pcurve, src_edge_label, origin="recovered")
         )
     return patch, coedges, max_gap
 
@@ -3222,7 +3902,7 @@ def _cap_open_boundary_loops(
     if not cycles:
         return 0, 0.0
 
-    tol = max(stage.tolerance, policy.max_healing_tolerance)
+    tol = _effective_healing_tol(stage, policy)
     _, active_e_labels, _ = _provenance_maps(stage)
 
     # Refuse capping disconnected single planar faces (shattered geometry / unstitched
@@ -3278,7 +3958,8 @@ def _cap_open_boundary_loops(
     capped_count = 0
     max_cap_gap = 0.0
 
-    for cyc_idx, (sh_idx, cycle, _) in enumerate(cycles):
+    for cyc_idx, (sh_idx, cycle, touching_faces) in enumerate(cycles):
+        loop_src_label = active_e_labels.get(cycle[0][0], f"edge:{cycle[0][0]}")
         sample_pts: list[np.ndarray] = []
         for edge_idx, cap_sense in cycle:
             curve = stage.curves[stage.edge_curves[edge_idx]]
@@ -3300,7 +3981,7 @@ def _cap_open_boundary_loops(
         n_norm = float(np.linalg.norm(normal))
         if n_norm <= 1.0e-15:
             defect = BRepHealingDefect(
-                f"open-loop:{cyc_idx}",
+                loop_src_label,
                 "cap-unresolved",
                 float("inf"),
                 tol,
@@ -3314,43 +3995,54 @@ def _cap_open_boundary_loops(
             )
         normal = normal / n_norm
         v_axis = np.cross(normal, u_axis)
-        max_dev = float(np.max(np.abs(centered @ normal)))
+
+        # Orient candidate plane frame so loop has positive UV signed area.
+        uv_cloud = np.stack((centered @ u_axis, centered @ v_axis), axis=1)
+        area = 0.5 * float(
+            np.sum(
+                uv_cloud[:, 0] * np.roll(uv_cloud[:, 1], -1)
+                - np.roll(uv_cloud[:, 0], -1) * uv_cloud[:, 1]
+            )
+        )
+        if area < 0.0:
+            u_axis, v_axis = v_axis, u_axis
+        cand_plane = PlanePatch(centroid, u_axis, v_axis)
+        # Continuous interval flatness certification across EVERY boundary edge.
+        max_dev = 0.0
+        for edge_idx, _ in cycle:
+            curve = stage.curves[stage.edge_curves[edge_idx]]
+            t0, t1 = stage.edge_ranges[edge_idx]
+            dev = certify_curve_plane_gap_interval(
+                curve, cand_plane, t0, t1, target_tolerance=tol
+            )
+            max_dev = max(max_dev, dev)
 
         cap_label = f"healed-cap-face:{cyc_idx}"
         if max_dev <= tol:
-            # Orient plane frame so the cap boundary loop has positive UV signed area.
-            uv_cloud = np.stack((centered @ u_axis, centered @ v_axis), axis=1)
-            area = 0.5 * float(
-                np.sum(
-                    uv_cloud[:, 0] * np.roll(uv_cloud[:, 1], -1)
-                    - np.roll(uv_cloud[:, 0], -1) * uv_cloud[:, 1]
-                )
-            )
-            if area < 0.0:
-                u_axis, v_axis = v_axis, u_axis
-            patch: AbstractSurfacePatch = PlanePatch(centroid, u_axis, v_axis)
+            patch: AbstractSurfacePatch = cand_plane
             cap_coedges: list[StagedCoedge] = []
             for edge_idx, cap_sense in cycle:
                 curve = stage.curves[stage.edge_curves[edge_idx]]
                 t0, t1 = stage.edge_ranges[edge_idx]
+                src_e_label = active_e_labels.get(edge_idx, cap_label)
                 pc, edge_gap = _project_curve_to_plane(
                     patch,
                     curve,
                     t0,
                     t1,
                     max_tolerance=tol,
-                    source_entity=cap_label,
+                    source_entity=src_e_label,
                 )
                 max_cap_gap = max(max_cap_gap, edge_gap)
                 cap_coedges.append(
-                    StagedCoedge(edge_idx, cap_sense, pc, cap_label, origin="absent")
+                    StagedCoedge(edge_idx, cap_sense, pc, src_e_label, origin="recovered")
                 )
             cap_gap = max(max_dev, max_cap_gap)
         else:
             coons = _build_coons_bspline_cap(stage, cycle, max_tolerance=tol)
             if coons is None:
                 defect = BRepHealingDefect(
-                    f"open-loop:{cyc_idx}",
+                    loop_src_label,
                     "cap-unresolved",
                     max_dev,
                     tol,
@@ -3381,9 +4073,31 @@ def _cap_open_boundary_loops(
                 sh_idx, [1] * (len(faces_list) - 1)
             ).append(1)
         else:
-            all_faces = list(range(len(stage.faces)))
-            stage.shells = [(all_faces, True)]
-            stage.shell_orientations = {0: [1] * len(all_faces)}
+            # Append a new shell containing ONLY the connected unshelled faces + new cap
+            # so existing shells are never wiped or lumped together.
+            shelled = {f for sfaces, _ in stage.shells for f in sfaces}
+            edge_to_unshelled: dict[int, list[int]] = defaultdict(list)
+            for fi, f_obj in enumerate(stage.faces):
+                if fi in shelled:
+                    continue
+                for lp in f_obj.loops:
+                    for co in lp:
+                        edge_to_unshelled[co.edge].append(fi)
+            comp: set[int] = {fi for fi in touching_faces if fi not in shelled}
+            comp.add(new_face_idx)
+            q: deque[int] = deque(comp)
+            while q:
+                cur_f = q.popleft()
+                for lp in stage.faces[cur_f].loops:
+                    for co in lp:
+                        for nb in edge_to_unshelled.get(co.edge, ()):
+                            if nb not in comp:
+                                comp.add(nb)
+                                q.append(nb)
+            new_sh_faces = sorted(comp)
+            new_sh_idx = len(stage.shells)
+            stage.shells.append((new_sh_faces, True))
+            stage.shell_orientations[new_sh_idx] = [1] * len(new_sh_faces)
         capped_count += 1
         records.append(
             BRepHealingEntityRecord(
@@ -3641,13 +4355,14 @@ def _shell_signed_volume_quadrature(
                 c = pts[tris[:, 2]] - ref[None, :]
                 total_vol += float(np.sum(np.einsum("ij,ij->i", a, np.cross(b, c)))) / 6.0
             continue
-        # Curved surface: 4x4 composite 4-point Gauss-Legendre flux over trimmed domain.
+        # Curved surface: 6x6 composite 4-point Gauss-Legendre flux over trimmed domain
+        # using analytical/AD surface tangents when available.
         loops = geometry.face_loops[face_idx]
         outer_uv = _loop_uv_polyline(geometry, loops[0], ranges)
         hole_uvs = [_loop_uv_polyline(geometry, loop, ranges) for loop in loops[1:]]
         u0, v0 = float(bounds[face_idx, 0, 0]), float(bounds[face_idx, 0, 1])
         u1, v1 = float(bounds[face_idx, 1, 0]), float(bounds[face_idx, 1, 1])
-        n_sub = 4
+        n_sub = 6
         hu = (u1 - u0) / n_sub
         hv = (v1 - v0) / n_sub
         u_pts = (
@@ -3677,33 +4392,47 @@ def _shell_signed_volume_quadrature(
             ww = ww[mask]
         if uv_all.shape[0] == 0:
             continue
-        pts = np.asarray(
-            patch.evaluate(jnp.asarray(uv_all, dtype=np.float64)), dtype=np.float64
-        ).reshape((-1, 3))
-        eps_u = max(1.0e-7, 1.0e-6 * abs(u1 - u0))
-        eps_v = max(1.0e-7, 1.0e-6 * abs(v1 - v0))
-        u_plus = np.column_stack((np.minimum(uv_all[:, 0] + eps_u, u1), uv_all[:, 1]))
-        u_minus = np.column_stack((np.maximum(uv_all[:, 0] - eps_u, u0), uv_all[:, 1]))
-        v_plus = np.column_stack((uv_all[:, 0], np.minimum(uv_all[:, 1] + eps_v, v1)))
-        v_minus = np.column_stack((uv_all[:, 0], np.maximum(uv_all[:, 1] - eps_v, v0)))
-        du_step = np.maximum(u_plus[:, 0] - u_minus[:, 0], 1.0e-15)[:, None]
-        dv_step = np.maximum(v_plus[:, 1] - v_minus[:, 1], 1.0e-15)[:, None]
-        d_du = (
-            np.asarray(
-                patch.evaluate(jnp.asarray(u_plus, dtype=np.float64)), dtype=np.float64
+        uv_jnp = jnp.asarray(uv_all, dtype=np.float64)
+        pts = np.asarray(patch.evaluate(uv_jnp), dtype=np.float64).reshape((-1, 3))
+        try:
+            diff_arr = np.asarray(
+                surface_differential(patch, uv_jnp), dtype=np.float64
+            ).reshape((-1, 3, 2))
+            d_du = diff_arr[:, :, 0]
+            d_dv = diff_arr[:, :, 1]
+        except (NotImplementedError, TypeError, ValueError):
+            eps_u = max(1.0e-7, 1.0e-6 * abs(u1 - u0))
+            eps_v = max(1.0e-7, 1.0e-6 * abs(v1 - v0))
+            u_plus = np.column_stack((np.minimum(uv_all[:, 0] + eps_u, u1), uv_all[:, 1]))
+            u_minus = np.column_stack(
+                (np.maximum(uv_all[:, 0] - eps_u, u0), uv_all[:, 1])
             )
-            - np.asarray(
-                patch.evaluate(jnp.asarray(u_minus, dtype=np.float64)), dtype=np.float64
+            v_plus = np.column_stack((uv_all[:, 0], np.minimum(uv_all[:, 1] + eps_v, v1)))
+            v_minus = np.column_stack(
+                (uv_all[:, 0], np.maximum(uv_all[:, 1] - eps_v, v0))
             )
-        ) / du_step
-        d_dv = (
-            np.asarray(
-                patch.evaluate(jnp.asarray(v_plus, dtype=np.float64)), dtype=np.float64
-            )
-            - np.asarray(
-                patch.evaluate(jnp.asarray(v_minus, dtype=np.float64)), dtype=np.float64
-            )
-        ) / dv_step
+            du_step = np.maximum(u_plus[:, 0] - u_minus[:, 0], 1.0e-15)[:, None]
+            dv_step = np.maximum(v_plus[:, 1] - v_minus[:, 1], 1.0e-15)[:, None]
+            d_du = (
+                np.asarray(
+                    patch.evaluate(jnp.asarray(u_plus, dtype=np.float64)),
+                    dtype=np.float64,
+                )
+                - np.asarray(
+                    patch.evaluate(jnp.asarray(u_minus, dtype=np.float64)),
+                    dtype=np.float64,
+                )
+            ) / du_step
+            d_dv = (
+                np.asarray(
+                    patch.evaluate(jnp.asarray(v_plus, dtype=np.float64)),
+                    dtype=np.float64,
+                )
+                - np.asarray(
+                    patch.evaluate(jnp.asarray(v_minus, dtype=np.float64)),
+                    dtype=np.float64,
+                )
+            ) / dv_step
         cross_n = np.cross(d_du, d_dv)
         face_flux = float(np.sum(ww * np.einsum("ij,ij->i", pts - ref[None, :], cross_n)))
         total_vol += (float(eff) / 3.0) * face_flux
@@ -3759,6 +4488,404 @@ def _shell_volume_sign_general(
     return 1 if vol > 0.0 else -1
 
 
+def _point_to_segments_min_distance(pt: np.ndarray, segs: np.ndarray, /) -> float:
+    """Minimum Euclidean distance from ``pt`` to 3D line segments ``(M, 2, 3)``."""
+    if segs.shape[0] == 0:
+        return float("inf")
+    a = segs[:, 0, :]
+    ab = segs[:, 1, :] - a
+    ab_sq = np.einsum("ij,ij->i", ab, ab)
+    ap = pt[None, :] - a
+    denom = np.where(ab_sq > 0.0, ab_sq, 1.0)
+    proj = np.clip(np.einsum("ij,ij->i", ap, ab) / denom, 0.0, 1.0)
+    proj = np.where(ab_sq > 0.0, proj, 0.0)
+    closest = a + proj[:, None] * ab
+    dists = np.linalg.norm(pt[None, :] - closest, axis=1)
+    return float(np.min(dists))
+
+
+def _sample_face_interior_triangles_and_boundary(
+    patch: AbstractSurfacePatch,
+    geometry: BRepGeometry,
+    face_idx: int,
+    face_orient: int,
+    /,
+    *,
+    grid_n: int = 6,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, float]:
+    """Sample interior triangles and 3D boundary segments without protruding past trim loops.
+
+    Returns ``(verts, tris, boundary_segs, is_exact_planar, chord_margin)``.
+    """
+    loops = geometry.face_loops[face_idx]
+    ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
+    if isinstance(patch, PlanePatch) and len(loops) == 1:
+        ring_pts: list[np.ndarray] = []
+        all_lines = True
+        for coedge in loops[0]:
+            edge = geometry.coedge_edges[coedge]
+            cidx = geometry.edge_curves[edge]
+            if cidx < 0:
+                continue
+            curve = geometry.curves[cidx]
+            is_line = isinstance(curve, (LineCurve, ExactLineCurve))
+            all_lines = all_lines and is_line
+            t0, t1 = float(ranges[edge, 0]), float(ranges[edge, 1])
+            n_seg = 1 if is_line else 12
+            ts = (
+                np.linspace(t0, t1, n_seg + 1, dtype=np.float64)[:-1]
+                if geometry.coedge_senses[coedge] > 0
+                else np.linspace(t1, t0, n_seg + 1, dtype=np.float64)[:-1]
+            )
+            pts = np.asarray(
+                curve.evaluate(jnp.asarray(ts, dtype=np.float64)), dtype=np.float64
+            )
+            ring_pts.append(pts)
+        if ring_pts:
+            poly3 = np.concatenate(ring_pts, axis=0)
+            uv, _ = _plane_frame_uv(patch, poly3)
+            tris = _ear_clip_polygon_2d(uv)
+            if face_orient < 0 and tris.shape[0] > 0:
+                tris = tris[:, ::-1].copy()
+            bnd = np.stack((poly3, np.roll(poly3, -1, axis=0)), axis=1)
+            seg_max = (
+                float(np.max(np.linalg.norm(bnd[:, 1] - bnd[:, 0], axis=1)))
+                if bnd.shape[0] > 0
+                else 0.0
+            )
+            return poly3, tris, bnd, all_lines, 0.0 if all_lines else 0.05 * seg_max
+
+    outer_uv = _loop_uv_polyline(geometry, loops[0], ranges)
+    hole_uvs = [_loop_uv_polyline(geometry, loop, ranges) for loop in loops[1:]]
+    if outer_uv.shape[0] < 3:
+        empty_p = np.zeros((0, 3), dtype=np.float64)
+        empty_t = np.zeros((0, 3), dtype=np.int32)
+        empty_b = np.zeros((0, 2, 3), dtype=np.float64)
+        return empty_p, empty_t, empty_b, False, 0.0
+    bnd_chunks: list[np.ndarray] = []
+    for uv_loop in (outer_uv, *hole_uvs):
+        if uv_loop.shape[0] >= 2:
+            p3 = np.asarray(
+                patch.evaluate(jnp.asarray(uv_loop, dtype=np.float64)), dtype=np.float64
+            ).reshape((-1, 3))
+            bnd_chunks.append(np.stack((p3, np.roll(p3, -1, axis=0)), axis=1))
+    bnd_segs = (
+        np.concatenate(bnd_chunks, axis=0)
+        if bnd_chunks
+        else np.zeros((0, 2, 3), dtype=np.float64)
+    )
+    u_min, v_min = float(np.min(outer_uv[:, 0])), float(np.min(outer_uv[:, 1]))
+    u_max, v_max = float(np.max(outer_uv[:, 0])), float(np.max(outer_uv[:, 1]))
+    us = np.linspace(u_min, u_max, grid_n + 1, dtype=np.float64)
+    vs = np.linspace(v_min, v_max, grid_n + 1, dtype=np.float64)
+    uu, vv = np.meshgrid(us, vs, indexing="ij")
+    uv_grid = np.stack((uu.ravel(), vv.ravel()), axis=1)
+    inside_corner = np.asarray(
+        [
+            _point_in_polygon_2d(float(uv[0]), float(uv[1]), outer_uv)
+            and not any(
+                _point_in_polygon_2d(float(uv[0]), float(uv[1]), hole)
+                for hole in hole_uvs
+            )
+            for uv in uv_grid
+        ],
+        dtype=np.bool_,
+    ).reshape((grid_n + 1, grid_n + 1))
+    pts3 = np.asarray(
+        patch.evaluate(jnp.asarray(uv_grid, dtype=np.float64)), dtype=np.float64
+    ).reshape((-1, 3))
+    tris_list: list[tuple[int, int, int]] = []
+    stride = grid_n + 1
+    max_diag = 0.0
+    for i in range(grid_n):
+        for j in range(grid_n):
+            if not (
+                inside_corner[i, j]
+                and inside_corner[i + 1, j]
+                and inside_corner[i + 1, j + 1]
+                and inside_corner[i, j + 1]
+            ):
+                continue
+            u_mid = 0.5 * (us[i] + us[i + 1])
+            v_mid = 0.5 * (vs[j] + vs[j + 1])
+            if not _point_in_polygon_2d(u_mid, v_mid, outer_uv) or any(
+                _point_in_polygon_2d(u_mid, v_mid, hole) for hole in hole_uvs
+            ):
+                continue
+            i00 = i * stride + j
+            i10 = (i + 1) * stride + j
+            i11 = (i + 1) * stride + (j + 1)
+            i01 = i * stride + (j + 1)
+            diag = float(np.linalg.norm(pts3[i11] - pts3[i00]))
+            if diag > max_diag:
+                max_diag = diag
+            if face_orient >= 0:
+                tris_list.append((i00, i10, i11))
+                tris_list.append((i00, i11, i01))
+            else:
+                tris_list.append((i00, i11, i10))
+                tris_list.append((i00, i01, i11))
+    if not tris_list:
+        return (
+            np.zeros((0, 3), dtype=np.float64),
+            np.zeros((0, 3), dtype=np.int32),
+            bnd_segs,
+            isinstance(patch, PlanePatch),
+            0.0,
+        )
+    chord_margin = 0.0 if isinstance(patch, PlanePatch) else 0.1 * max_diag
+    return (
+        pts3,
+        np.asarray(tris_list, dtype=np.int32),
+        bnd_segs,
+        isinstance(patch, PlanePatch),
+        chord_margin,
+    )
+
+
+def _triangles_strictly_cross(
+    verts_a: np.ndarray,
+    tris_a: np.ndarray,
+    bnd_a: np.ndarray,
+    verts_b: np.ndarray,
+    tris_b: np.ndarray,
+    bnd_b: np.ndarray,
+    coord_tol: float,
+    interior_margin: float,
+    require_away_from_a_boundary: bool,
+    /,
+) -> bool:
+    """Detect whether any segment of ``tris_a`` pierces the strict interior of face ``b``."""
+    if tris_a.shape[0] == 0 or tris_b.shape[0] == 0:
+        return False
+    eps = 1.0e-7
+    v0 = verts_b[tris_b[:, 0]]
+    v1 = verts_b[tris_b[:, 1]]
+    v2 = verts_b[tris_b[:, 2]]
+    e1 = v1 - v0
+    e2 = v2 - v0
+    tri_b_min = np.minimum(np.minimum(v0, v1), v2) - coord_tol
+    tri_b_max = np.maximum(np.maximum(v0, v1), v2) + coord_tol
+
+    for tri in tris_a:
+        p_tri = verts_a[tri]
+        t_min = np.min(p_tri, axis=0)
+        t_max = np.max(p_tri, axis=0)
+        cand_mask = np.all(tri_b_max >= t_min[None, :], axis=1) & np.all(
+            tri_b_min <= t_max[None, :], axis=1
+        )
+        if not np.any(cand_mask):
+            continue
+        c_v0 = v0[cand_mask]
+        c_e1 = e1[cand_mask]
+        c_e2 = e2[cand_mask]
+        for ia, ib in ((0, 1), (1, 2), (2, 0)):
+            orig = p_tri[ia]
+            seg = p_tri[ib] - orig
+            seg_len = float(np.linalg.norm(seg))
+            if seg_len <= coord_tol:
+                continue
+            h = np.cross(seg[None, :], c_e2)
+            det = np.einsum("ij,ij->i", c_e1, h)
+            valid = np.abs(det) > 1.0e-12 * seg_len
+            if not np.any(valid):
+                continue
+            inv_det = np.zeros_like(det)
+            inv_det[valid] = 1.0 / det[valid]
+            s = orig[None, :] - c_v0
+            u = inv_det * np.einsum("ij,ij->i", s, h)
+            q = np.cross(s, c_e1)
+            v = inv_det * np.einsum("ij,j->i", q, seg)
+            t = inv_det * np.einsum("ij,ij->i", c_e2, q)
+            # Allow crossings on internal triangulation diagonals of face b; exclude true
+            # boundary coincidences below via distance to actual face boundary loops.
+            hits = (
+                valid
+                & (u >= -eps)
+                & (v >= -eps)
+                & (u + v <= 1.0 + eps)
+                & (t > eps)
+                & (t < 1.0 - eps)
+            )
+            if np.any(hits):
+                hit_pts = orig[None, :] + t[hits, None] * seg[None, :]
+                for hp in hit_pts:
+                    if (
+                        float(np.linalg.norm(hp - p_tri[ia])) <= coord_tol
+                        or float(np.linalg.norm(hp - p_tri[ib])) <= coord_tol
+                    ):
+                        continue
+                    if _point_to_segments_min_distance(hp, bnd_b) <= interior_margin:
+                        continue
+                    if (
+                        require_away_from_a_boundary
+                        and _point_to_segments_min_distance(hp, bnd_a) <= interior_margin
+                    ):
+                        continue
+                    return True
+    return False
+
+
+def _audit_model_shells_and_self_intersection(
+    model: BRepModel,
+    policy: StepHealingPolicy,
+    shell_labels: Sequence[str],
+    face_labels: Sequence[str],
+    originally_closed_shells: bool,
+    /,
+) -> None:
+    """Refuse non-manifold edges, unexpected open shells, and strict self-intersections."""
+    geometry = model.geometry
+    n_faces = len(model.patches)
+    if n_faces == 0:
+        return
+    solid_shell_set = {sh for solid in geometry.solid_shells for sh in solid}
+    require_closed_all = (
+        policy.stitch_gapped_topology
+        or policy.cap_missing_faces
+        or originally_closed_shells
+    )
+
+    # 1. Manifoldness & closedness audit on every shell (and across all faces if unshelled).
+    shell_groups: list[tuple[int, tuple[int, ...]]] = (
+        [(sh_idx, faces) for sh_idx, faces in enumerate(geometry.shell_faces)]
+        if geometry.shell_faces
+        else [(-1, tuple(range(n_faces)))]
+    )
+    for sh_idx, faces in shell_groups:
+        edge_inc: dict[int, int] = defaultdict(int)
+        for fi in faces:
+            for loop in geometry.face_loops[fi]:
+                for coedge in loop:
+                    edge = geometry.coedge_edges[coedge]
+                    if geometry.edge_curves[edge] < 0:
+                        continue
+                    edge_inc[edge] += 1
+        sh_label = (
+            shell_labels[sh_idx]
+            if 0 <= sh_idx < len(shell_labels)
+            else (
+                face_labels[faces[0]]
+                if faces and faces[0] < len(face_labels)
+                else f"shell:{sh_idx}"
+            )
+        )
+        non_manifold = [e for e, cnt in sorted(edge_inc.items()) if cnt >= 3]
+        if non_manifold:
+            defect = BRepHealingDefect(
+                sh_label,
+                "irrecoverable-topology",
+                float("inf"),
+                policy.max_healing_tolerance,
+                f"Shell {sh_label} contains {len(non_manifold)} non-manifold edge(s) with >=3 incident coedges.",
+            )
+            raise BRepHealingFailure(defect.message, defects=(defect,), entity=sh_label)
+        open_edges = [e for e, cnt in sorted(edge_inc.items()) if cnt == 1]
+        if open_edges and (sh_idx in solid_shell_set or require_closed_all):
+            defect = BRepHealingDefect(
+                sh_label,
+                "open-edge",
+                float("inf"),
+                policy.max_healing_tolerance,
+                f"Shell {sh_label} is not watertight ({len(open_edges)} open boundary edge(s)).",
+            )
+            raise BRepHealingFailure(defect.message, defects=(defect,), entity=sh_label)
+
+    # 2. Strict interior face-face self-intersection audit across faces.
+    model_orients = np.asarray(model.orientation, dtype=np.float64)
+    coord_tol = max(1.0e-7 * max(1.0, float(model.report.curve_surface_scale)), 1.0e-9)
+    face_edges: list[set[int]] = []
+    face_meshes: list[
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, float]
+    ] = []
+    for fi in range(n_faces):
+        f_edges: set[int] = set()
+        for loop in geometry.face_loops[fi]:
+            for coedge in loop:
+                f_edges.add(geometry.coedge_edges[coedge])
+        face_edges.append(f_edges)
+        eff = 1 if int(model_orients[fi]) >= 0 else -1
+        pts, tris, bnd, is_exact_planar, chord_margin = (
+            _sample_face_interior_triangles_and_boundary(
+                model.patches[fi], geometry, fi, eff, grid_n=6
+            )
+        )
+        if pts.shape[0] > 0 and tris.shape[0] > 0:
+            face_meshes.append(
+                (
+                    pts,
+                    tris,
+                    bnd,
+                    np.min(pts, axis=0),
+                    np.max(pts, axis=0),
+                    is_exact_planar,
+                    chord_margin,
+                )
+            )
+        else:
+            empty_p = np.zeros((0, 3), dtype=np.float64)
+            empty_t = np.zeros((0, 3), dtype=np.int32)
+            face_meshes.append(
+                (
+                    empty_p,
+                    empty_t,
+                    bnd,
+                    np.zeros(3),
+                    np.zeros(3),
+                    is_exact_planar,
+                    chord_margin,
+                )
+            )
+
+    for fa in range(n_faces):
+        pts_a, tris_a, bnd_a, min_a, max_a, exact_a, margin_a = face_meshes[fa]
+        if tris_a.shape[0] == 0:
+            continue
+        for fb in range(fa + 1, n_faces):
+            pts_b, tris_b, bnd_b, min_b, max_b, exact_b, margin_b = face_meshes[fb]
+            if tris_b.shape[0] == 0:
+                continue
+            if np.any(max_a < min_b - coord_tol) or np.any(max_b < min_a - coord_tol):
+                continue
+            both_exact_planar = exact_a and exact_b
+            if not both_exact_planar and not face_edges[fa].isdisjoint(face_edges[fb]):
+                continue
+            pair_margin = max(coord_tol, margin_a, margin_b)
+            if _triangles_strictly_cross(
+                pts_a,
+                tris_a,
+                bnd_a,
+                pts_b,
+                tris_b,
+                bnd_b,
+                coord_tol,
+                pair_margin,
+                not both_exact_planar,
+            ) or _triangles_strictly_cross(
+                pts_b,
+                tris_b,
+                bnd_b,
+                pts_a,
+                tris_a,
+                bnd_a,
+                coord_tol,
+                pair_margin,
+                not both_exact_planar,
+            ):
+                fa_label = face_labels[fa] if fa < len(face_labels) else f"face:{fa}"
+                fb_label = face_labels[fb] if fb < len(face_labels) else f"face:{fb}"
+                defect = BRepHealingDefect(
+                    fa_label,
+                    "irrecoverable-topology",
+                    float("inf"),
+                    policy.max_healing_tolerance,
+                    f"Self-intersecting shell detected between {fa_label} and {fb_label}.",
+                )
+                raise BRepHealingFailure(
+                    defect.message, defects=(defect,), entity=fa_label
+                )
+
+
 def _orient_general_shells_on_model(
     model: BRepModel,
     policy: StepHealingPolicy,
@@ -3781,12 +4908,11 @@ def _orient_general_shells_on_model(
     changed = False
     shells_flipped = 0
 
-    # Step 1: Intra-shell manifold edge-BFS coorientation.
+    # Step 1: Intra-shell manifold edge-BFS coorientation with Möbius parity conflict check.
     shell_closed: list[bool] = []
     for sh_idx in range(n_shells):
         faces = geometry.shell_faces[sh_idx]
         orients = new_shell_orients[sh_idx]
-        face_pos = {fi: pos for pos, fi in enumerate(faces)}
         edge_inc: dict[int, list[tuple[int, int]]] = defaultdict(list)
         for pos, fi in enumerate(faces):
             f_sign = 1 if int(model_orients[fi]) >= 0 else -1
@@ -3798,6 +4924,18 @@ def _orient_general_shells_on_model(
                     edge_inc[edge].append(
                         (pos, orients[pos] * f_sign * geometry.coedge_senses[coedge])
                     )
+        sh_label = (
+            shell_labels[sh_idx] if sh_idx < len(shell_labels) else f"shell:{sh_idx}"
+        )
+        if any(len(v) >= 3 for v in edge_inc.values()):
+            defect = BRepHealingDefect(
+                sh_label,
+                "shell-orientation-unresolved",
+                float("inf"),
+                policy.max_healing_tolerance,
+                f"Shell {sh_label} contains non-manifold edges and cannot be oriented.",
+            )
+            raise BRepHealingFailure(defect.message, defects=(defect,), entity=sh_label)
         is_closed = bool(edge_inc) and all(len(v) == 2 for v in edge_inc.values())
         shell_closed.append(is_closed)
         if not policy.orient_general_shells or not faces:
@@ -3810,6 +4948,17 @@ def _orient_general_shells_on_model(
                 rel = 1 if s0 != s1 else -1
                 adj[p0].append((p1, rel))
                 adj[p1].append((p0, rel))
+            elif len(uses) == 2 and uses[0][0] == uses[1][0] and uses[0][1] == uses[1][1]:
+                defect = BRepHealingDefect(
+                    sh_label,
+                    "shell-orientation-unresolved",
+                    float("inf"),
+                    policy.max_healing_tolerance,
+                    f"Shell {sh_label} has a non-orientable same-sense self-seam.",
+                )
+                raise BRepHealingFailure(
+                    defect.message, defects=(defect,), entity=sh_label
+                )
         marks = [0] * len(faces)
         for seed in range(len(faces)):
             if marks[seed] != 0:
@@ -3825,6 +4974,17 @@ def _orient_general_shells_on_model(
                     if marks[nb] == 0:
                         marks[nb] = expected
                         queue.append(nb)
+                    elif marks[nb] != expected:
+                        defect = BRepHealingDefect(
+                            sh_label,
+                            "shell-orientation-unresolved",
+                            float("inf"),
+                            policy.max_healing_tolerance,
+                            f"Shell {sh_label} is non-orientable (Möbius orientation parity conflict).",
+                        )
+                        raise BRepHealingFailure(
+                            defect.message, defects=(defect,), entity=sh_label
+                        )
             pos_count = sum(1 for node in comp_nodes if marks[node] > 0)
             neg_count = len(comp_nodes) - pos_count
             majority = 1 if pos_count >= neg_count else -1
@@ -3832,23 +4992,36 @@ def _orient_general_shells_on_model(
                 if marks[node] != majority:
                     orients[node] = -orients[node]
                     changed = True
-        del face_pos
 
-    # Step 2: Signed volumes & nesting parity across all closed shells.
+    # Step 2: Signed volumes & multi-sample nesting parity across all closed shells.
     vol_signs: list[int] = [0] * n_shells
     for sh_idx in range(n_shells):
         if shell_closed[sh_idx]:
             vol_signs[sh_idx] = _shell_volume_sign_general(
                 model, sh_idx, new_shell_orients[sh_idx]
             )
+            if vol_signs[sh_idx] == 0:
+                sh_label = (
+                    shell_labels[sh_idx]
+                    if sh_idx < len(shell_labels)
+                    else f"shell:{sh_idx}"
+                )
+                defect = BRepHealingDefect(
+                    sh_label,
+                    "shell-orientation-unresolved",
+                    float("inf"),
+                    policy.max_healing_tolerance,
+                    f"Closed shell {sh_label} has zero or indeterminate signed volume.",
+                )
+                raise BRepHealingFailure(
+                    defect.message, defects=(defect,), entity=sh_label
+                )
 
-    # Compute nesting depth for every closed shell via multi-ray parity consensus
-    # (only needed when 2+ shells are present).
     depths = [0] * n_shells
     containers: dict[int, list[int]] = defaultdict(list)
     if n_shells >= 2:
         shell_meshes: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-        shell_samples: list[np.ndarray | None] = []
+        shell_sample_sets: list[list[np.ndarray]] = []
         for sh_idx in range(n_shells):
             verts_list: list[np.ndarray] = []
             tris_list: list[np.ndarray] = []
@@ -3869,21 +5042,23 @@ def _orient_general_shells_on_model(
                 s_tris = np.concatenate(tris_list, axis=0)
                 bmin = np.min(s_pts, axis=0)
                 bmax = np.max(s_pts, axis=0)
-                t0 = s_tris[0]
-                sample = (s_pts[t0[0]] + s_pts[t0[1]] + s_pts[t0[2]]) / 3.0
+                m = s_tris.shape[0]
+                picks = sorted({0, m // 4, m // 2, (3 * m) // 4, m - 1})
+                samples = [
+                    (s_pts[s_tris[k, 0]] + s_pts[s_tris[k, 1]] + s_pts[s_tris[k, 2]])
+                    / 3.0
+                    for k in picks
+                ]
                 shell_meshes.append((s_pts, s_tris, bmin, bmax))
-                shell_samples.append(sample)
+                shell_sample_sets.append(samples)
             else:
                 empty_p = np.zeros((0, 3), dtype=np.float64)
                 empty_t = np.zeros((0, 3), dtype=np.int32)
                 shell_meshes.append((empty_p, empty_t, np.zeros(3), np.zeros(3)))
-                shell_samples.append(None)
+                shell_sample_sets.append([])
 
         for i in range(n_shells):
-            if not shell_closed[i] or shell_samples[i] is None:
-                continue
-            p_i = shell_samples[i]
-            if p_i is None:
+            if not shell_closed[i] or not shell_sample_sets[i]:
                 continue
             _, _, bmin_i, bmax_i = shell_meshes[i]
             for j in range(n_shells):
@@ -3895,19 +5070,38 @@ def _orient_general_shells_on_model(
                 margin = 1.0e-7 * max(1.0, float(np.linalg.norm(bmax_j - bmin_j)))
                 if np.any(bmin_i < bmin_j - margin) or np.any(bmax_i > bmax_j + margin):
                     continue
-                votes = 0
-                for raw_dir in _PROBE_RAY_DIRECTIONS:
-                    d = np.asarray(raw_dir, dtype=np.float64)
-                    d = d / float(np.linalg.norm(d))
-                    if _ray_triangle_hits(p_i, d, pts_j, tris_j) % 2 == 1:
-                        votes += 1
-                if votes >= 2:
+                inside_samples = 0
+                outside_samples = 0
+                for p_i in shell_sample_sets[i]:
+                    votes = 0
+                    for raw_dir in _PROBE_RAY_DIRECTIONS:
+                        d = np.asarray(raw_dir, dtype=np.float64)
+                        d = d / float(np.linalg.norm(d))
+                        if _ray_triangle_hits(p_i, d, pts_j, tris_j) % 2 == 1:
+                            votes += 1
+                    if votes >= 2:
+                        inside_samples += 1
+                    else:
+                        outside_samples += 1
+                if inside_samples > 0 and outside_samples > 0:
+                    sh_label = shell_labels[i] if i < len(shell_labels) else f"shell:{i}"
+                    defect = BRepHealingDefect(
+                        sh_label,
+                        "irrecoverable-topology",
+                        float("inf"),
+                        policy.max_healing_tolerance,
+                        f"Shell {sh_label} partially intersects shell:{j}; nesting parity is inconsistent.",
+                    )
+                    raise BRepHealingFailure(
+                        defect.message, defects=(defect,), entity=sh_label
+                    )
+                if inside_samples == len(shell_sample_sets[i]):
                     depths[i] += 1
                     containers[i].append(j)
 
     # Flip shells whose volume sign disagrees with nesting parity (even=outer +1, odd=cavity -1).
     for sh_idx in range(n_shells):
-        if not shell_closed[sh_idx] or vol_signs[sh_idx] == 0:
+        if not shell_closed[sh_idx]:
             continue
         expected_sign = 1 if depths[sh_idx] % 2 == 0 else -1
         if vol_signs[sh_idx] != expected_sign:
@@ -3929,15 +5123,12 @@ def _orient_general_shells_on_model(
                 )
             )
 
-    # Group nested cavity shells under their immediate outer shell when solid_shells
-    # did not already group them.
     new_solid_shells = geometry.solid_shells
     if policy.orient_general_shells and n_shells >= 2 and all(shell_closed):
         outer_shells = [s for s in range(n_shells) if depths[s] % 2 == 0]
         grouped: dict[int, list[int]] = {outer: [outer] for outer in outer_shells}
         for sh_idx in range(n_shells):
             if depths[sh_idx] % 2 == 1:
-                # Immediate enclosing outer shell has depth == depths[sh_idx] - 1.
                 parents = [
                     p for p in containers[sh_idx] if depths[p] == depths[sh_idx] - 1
                 ]
@@ -3987,7 +5178,7 @@ def _orient_general_shells_on_model(
             angular_deflection=model.tessellation.angular_deflection,
         )
     )
-    rebuilt = _assemble_healed_model(
+    rebuilt, _ = _assemble_healed_model(
         new_geometry,
         model.patches,
         np.asarray(model.parameter_bounds, dtype=np.float64),
@@ -4001,11 +5192,11 @@ def _orient_general_shells_on_model(
         curve_surface_tolerance=model.report.curve_surface_tolerance,
         curve_surface_scale=model.report.curve_surface_scale,
         tessellation=tessellation,
-        native_coedge_gap_bounds=geometry.edge_face_gap_bounds,
-        max_healing_tolerance=max(
-            policy.max_healing_tolerance, model.report.curve_surface_tolerance
+        max_healing_tolerance=(
+            policy.max_healing_tolerance
+            if policy.max_healing_tolerance > 0.0
+            else model.report.curve_surface_tolerance
         ),
-        skip_exact_gap_replay=geometry.edge_face_gap_bounds is not None,
     )
     return rebuilt, shells_flipped
 
@@ -4029,42 +5220,49 @@ def _assemble_healed_model(
     curve_surface_tolerance: float,
     curve_surface_scale: float,
     tessellation: BRepTessellationPolicy | None,
-    native_coedge_gap_bounds: tuple[float, ...] | None,
     max_healing_tolerance: float,
-    skip_exact_gap_replay: bool = False,
-) -> BRepModel:
-    """Publish a healed B-Rep model, retaining native interval-jet certificates."""
-    # Try standard exact/rational assembly first when no native interval-jet
-    # B-spline p-curves bypass Python symbolic composition.
-    if not skip_exact_gap_replay:
-        try:
-            return assemble_brep_model(
-                geometry,
-                patches,
-                parameter_bounds,
-                orientation,
-                physical_tags,
-                coordinate_contract=coordinate_contract,
-                source_id=source_id,
-                source_format=source_format,
-                source_digest=source_digest,
-                import_policy_id=import_policy_id,
-                converted_surface_count=0,
-                curve_surface_tolerance=curve_surface_tolerance,
-                curve_surface_scale=curve_surface_scale,
-                tessellation=tessellation,
-            )
-        except ValueError as err:
-            if (
-                "No exact source face-gap proof supports coedge" not in str(err)
-                or native_coedge_gap_bounds is None
-            ):
-                raise
-    if native_coedge_gap_bounds is None:
-        raise ValueError("Healed model assembly requires certified coedge gap bounds.")
+) -> tuple[BRepModel, float]:
+    """Publish a healed B-Rep model, verifying every coedge's ACTUAL stored p-curve."""
+    # Always attempt standard exact/rational assembly first (full _validate_model_source_bindings).
+    try:
+        model = assemble_brep_model(
+            geometry,
+            patches,
+            parameter_bounds,
+            orientation,
+            physical_tags,
+            coordinate_contract=coordinate_contract,
+            source_id=source_id,
+            source_format=source_format,
+            source_digest=source_digest,
+            import_policy_id=import_policy_id,
+            converted_surface_count=0,
+            curve_surface_tolerance=curve_surface_tolerance,
+            curve_surface_scale=curve_surface_scale,
+            tessellation=tessellation,
+        )
+        max_gap = (
+            max(model.geometry.edge_face_gap_bounds, default=0.0)
+            if model.geometry.edge_face_gap_bounds is not None
+            else 0.0
+        )
+        return model, float(max_gap)
+    except ValueError as err:
+        msg = str(err)
+        if (
+            "No exact source face-gap proof supports coedge" not in msg
+            and "Source coedge face gaps lack a replayable exact proof" not in msg
+        ):
+            raise
 
-    # Every coedge must either pass Python exact gap certification or hold a
-    # native C++ interval-jet certificate <= max_healing_tolerance.
+    # Curved BSplineCurve p-curve on a curved surface: run EVERY structural source-binding
+    # validator and independently certify EVERY coedge's actual stored geometry.pcurves[c_i]
+    # via outward-rounded continuous MVT interval arithmetic.
+    from ..geometry.brep._patches import _validate_surface_source_shadows
+
+    geometry.revalidate()
+    for patch in patches:
+        _validate_surface_source_shadows(patch)
     bounds = np.asarray(parameter_bounds, dtype=np.float64)
     signs = np.asarray(orientation, dtype=np.float64)
     if geometry.solid_shells:
@@ -4076,13 +5274,14 @@ def _assemble_healed_model(
     _validate_conic_phase_endpoint_lifts(geometry, patches, bounds)
     _validate_native_period_patch_bindings(geometry, patches)
     _validate_degenerate_coedge_poles(geometry, patches)
-    if any(
-        not isfinite(g) or g < 0.0 or g > max_healing_tolerance
-        for g in native_coedge_gap_bounds
-    ):
-        raise ValueError(
-            "Certified native coedge face-gap bounds exceed max_healing_tolerance."
-        )
+
+    verified_gaps = certify_brep_coedge_face_gap_bounds(
+        geometry,
+        patches,
+        bounds,
+        declared_bounds=geometry.edge_face_gap_bounds,
+        max_tolerance=max_healing_tolerance,
+    )
     geometry_certified = BRepGeometry(
         vertex_points=geometry.vertex_points,
         vertex_exact_points=geometry.vertex_exact_points,
@@ -4090,7 +5289,7 @@ def _assemble_healed_model(
         edge_endpoint_roots=geometry.edge_endpoint_roots,
         coedge_endpoint_roots=geometry.coedge_endpoint_roots,
         edge_vertex_gap_bounds=geometry.edge_vertex_gap_bounds,
-        edge_face_gap_bounds=tuple(float(v) for v in native_coedge_gap_bounds),
+        edge_face_gap_bounds=verified_gaps,
         curves=geometry.curves,
         edge_curves=geometry.edge_curves,
         edge_ranges=geometry.edge_ranges,
@@ -4144,23 +5343,27 @@ def _assemble_healed_model(
         report=report,
         binding_proof=BRepSourceBindingProof(revision),
     )
+    max_gap = float(max(verified_gaps, default=0.0))
     if tessellation is None or not patches:
-        return model
+        return model, max_gap
     from ..geometry.brep._tessellation import tessellate_brep_model
 
     realization, certificate = tessellate_brep_model(model, tessellation)
-    return BRepModel(
-        geometry=geometry_certified,
-        patches=patches,
-        parameter_bounds=bounds,
-        orientation=signs,
-        trim_domains=trims,
-        physical_tags=physical_tags,
-        coordinate_contract=coordinate_contract,
-        report=report,
-        tessellation=realization,
-        tessellation_certificate=certificate,
-        binding_proof=model.binding_proof,
+    return (
+        BRepModel(
+            geometry=geometry_certified,
+            patches=patches,
+            parameter_bounds=bounds,
+            orientation=signs,
+            trim_domains=trims,
+            physical_tags=physical_tags,
+            coordinate_contract=coordinate_contract,
+            report=report,
+            tessellation=realization,
+            tessellation_certificate=certificate,
+            binding_proof=model.binding_proof,
+        ),
+        max_gap,
     )
 
 
@@ -4174,31 +5377,9 @@ def _publish_healed_stage(
     source_digest: str,
     import_policy_id: str,
     tessellation: BRepTessellationPolicy | None,
-    native_gaps: dict[tuple[int, int, int], float],
-) -> BRepModel:
-    """Resolve and publish a healed ``CadStage`` into a validated ``BRepModel``."""
-    if not native_gaps:
-        # Delegate directly to CadStage.publish when no native curved B-spline
-        # p-curves require interval-jet gap bypass; preserves periodic band cuts,
-        # exact incidence roots, and literal chart closure repairs verbatim.
-        if policy.max_healing_tolerance > 0.0:
-            scale_est = max(1.0, stage.scale)
-            stage.relative_geometric_tolerance = max(
-                stage.relative_geometric_tolerance,
-                policy.max_healing_tolerance / scale_est,
-            )
-        try:
-            return stage.publish(
-                coordinate_contract=coordinate_contract,
-                source_id=source_id,
-                source_format=source_format,
-                source_digest=source_digest,
-                import_policy_id=import_policy_id,
-                tessellation=tessellation,
-            )
-        except (CadInterchangeError, ValueError):
-            pass
-
+    has_curved_native: bool,
+) -> tuple[BRepModel, float]:
+    """Resolve and publish a healed ``CadStage`` into a verified ``BRepModel``."""
     boxes = [
         stage.curves[index].bounding_box(*stage.edge_ranges[edge])
         for edge, index in enumerate(stage.edge_curves)
@@ -4215,6 +5396,41 @@ def _publish_healed_stage(
     else:
         stage.scale = 0.0
 
+    admitted_tol = _effective_healing_tol(stage, policy)
+
+    if not has_curved_native:
+        # Delegate directly to CadStage.publish when no native curved B-spline
+        # p-curves are staged; preserves periodic band cuts, exact incidence roots,
+        # and literal chart closure repairs verbatim.
+        if policy.max_healing_tolerance > 0.0:
+            scale_est = stage.scale if stage.scale > 0.0 else 1.0
+            stage.relative_geometric_tolerance = admitted_tol / scale_est
+        try:
+            published = stage.publish(
+                coordinate_contract=coordinate_contract,
+                source_id=source_id,
+                source_format=source_format,
+                source_digest=source_digest,
+                import_policy_id=import_policy_id,
+                tessellation=tessellation,
+            )
+            pub_gap = (
+                float(max(published.geometry.edge_face_gap_bounds, default=0.0))
+                if published.geometry.edge_face_gap_bounds is not None
+                else 0.0
+            )
+            return published, pub_gap
+        except ValueError as err:
+            msg = str(err)
+            if (
+                "No exact source face-gap proof supports coedge" not in msg
+                and "Source coedge face gaps lack a replayable exact proof" not in msg
+            ):
+                raise
+        except CadInterchangeError:
+            if not policy.recover_general_pcurves:
+                raise
+
     stage._snap_sphere_meridian_ranges()
     stage._split_periodic_bands()
 
@@ -4224,44 +5440,67 @@ def _publish_healed_stage(
     face_loops: list[tuple[tuple[int, ...], ...]] = []
     origins: list[Literal["file", "recovered", "absent"]] = []
     param_boxes: list[np.ndarray] = []
-    per_coedge_native_gaps: list[float] = []
-    has_native_cert = False
 
-    for face_idx, face in enumerate(stage.faces):
+    for face in stage.faces:
         resolved_loops: list[list[tuple[StagedCoedge, AbstractCurve]]] = []
-        loop_gaps: list[list[float]] = []
-        for loop_idx, loop in enumerate(face.loops):
+        for loop in face.loops:
             resolved_loop: list[tuple[StagedCoedge, AbstractCurve]] = []
-            co_g: list[float] = []
-            for co_idx, coedge in enumerate(loop):
+            for coedge in loop:
                 if coedge.pcurve is None:
-                    resolved_co, pc = stage._coedge_pcurve(face, coedge)
+                    try:
+                        resolved_co, pc = stage._coedge_pcurve(face, coedge)
+                    except (CadInterchangeError, ValueError):
+                        if not policy.recover_general_pcurves:
+                            raise
+                        edge = coedge.edge
+                        t0, t1 = stage.edge_ranges[edge]
+                        curve = stage.curves[stage.edge_curves[edge]]
+                        if isinstance(face.patch, PlanePatch):
+                            pc, _ = _project_curve_to_plane(
+                                face.patch,
+                                curve,
+                                t0,
+                                t1,
+                                max_tolerance=admitted_tol,
+                                source_entity=coedge.label,
+                            )
+                        else:
+                            rec = recover_certified_pcurve_native(
+                                curve,
+                                t0,
+                                t1,
+                                face.patch,
+                                max_healing_tolerance=admitted_tol,
+                                source_entity=coedge.label,
+                            )
+                            pc = rec.pcurve
+                        resolved_co = replace(coedge, pcurve=pc, origin="recovered")
                 else:
                     resolved_co, pc = coedge, coedge.pcurve
                 pc = stage._canonical_native_sheet(
                     pc, face.patch, stage.edge_ranges[resolved_co.edge]
                 )
                 resolved_loop.append((resolved_co, pc))
-                ng = native_gaps.get((face_idx, loop_idx, co_idx))
-                if ng is not None:
-                    has_native_cert = True
-                    co_g.append(ng)
-                else:
-                    co_g.append(0.0)
+            # Align consecutive periodic p-curves in the loop on one continuous sheet.
+            if face.patch.periods[0] is not None or face.patch.periods[1] is not None:
+                staged_tmp = [replace(co, pcurve=pc) for co, pc in resolved_loop]
+                _align_loop_periodic_pcurves(stage, face, staged_tmp)
+                resolved_loop = [
+                    (co, co.pcurve if co.pcurve is not None else pc)
+                    for co, (_, pc) in zip(staged_tmp, resolved_loop, strict=True)
+                ]
             resolved_loops.append(resolved_loop)
-            loop_gaps.append(co_g)
 
         box = stage._box(face.patch, resolved_loops)
         param_boxes.append(box)
         indexed_loops: list[tuple[int, ...]] = []
-        for rloop, lgaps in zip(resolved_loops, loop_gaps, strict=True):
+        for rloop in resolved_loops:
             ids: list[int] = []
-            for (coedge, pc), gap_val in zip(rloop, lgaps, strict=True):
+            for coedge, pc in rloop:
                 pcurves.append(pc)
                 coedge_edges.append(coedge.edge)
                 coedge_senses.append(coedge.sense)
                 origins.append(coedge.origin)
-                per_coedge_native_gaps.append(gap_val)
                 ids.append(len(pcurves) - 1)
             indexed_loops.append(tuple(ids))
         face_loops.append(tuple(indexed_loops))
@@ -4321,6 +5560,9 @@ def _publish_healed_stage(
     assembly_graph = stage.assembly_graph
     if assembly_graph is not None and assembly_graph.solid_count != len(stage.solids):
         assembly_graph = None
+
+    patches = tuple(face.patch for face in stage.faces)
+    bounds_arr = np.asarray(param_boxes, dtype=np.float64).reshape((-1, 2, 2))
     geometry = BRepGeometry(
         vertex_points=vertex_points,
         vertex_exact_points=tuple(vertex_exact_points),
@@ -4342,101 +5584,50 @@ def _publish_healed_stage(
         edge_endpoint_roots=edge_roots,
         coedge_endpoint_roots=coedge_roots,
     )
-    patches = tuple(face.patch for face in stage.faces)
-    bounds_arr = np.asarray(param_boxes, dtype=np.float64).reshape((-1, 2, 2))
-    admitted_tol = max(
-        stage.relative_geometric_tolerance * stage.scale,
-        policy.max_healing_tolerance,
-    )
 
-    if has_native_cert:
-        from ..geometry.brep._conic_gaps import native_face_gap_squared
-        from ..geometry.brep._exact import square_root_interval
-        from ..geometry.brep._intersection_curve import SurfaceRegion
-
-        coedge_faces = [-1] * len(coedge_edges)
-        for f_i, loops in enumerate(face_loops):
-            for lp in loops:
-                for c_i in lp:
-                    coedge_faces[c_i] = f_i
-        final_gaps = list(per_coedge_native_gaps)
-        for c_i, e_i in enumerate(coedge_edges):
-            if geometry.edge_curves[e_i] < 0:
-                continue
-            f_i = coedge_faces[c_i]
-            curve = geometry.curves[geometry.edge_curves[e_i]]
-            pcurve = geometry.pcurves[c_i]
-            t0, t1 = float(stage.edge_ranges[e_i][0]), float(stage.edge_ranges[e_i][1])
-            region = SurfaceRegion(patches[f_i], bounds_arr[f_i])
-            if isinstance(patches[f_i], BSplineSurfacePatch) and isinstance(
-                pcurve, BSplineCurve
-            ):
-                if final_gaps[c_i] > 0.0:
-                    continue
-                # Avoid slow symbolic Fraction degree-9 expansion; verify via native recovery bound.
-                rec = recover_certified_pcurve_native(
-                    curve,
-                    t0,
-                    t1,
-                    patches[f_i],
-                    bounds_arr[f_i],
-                    max_healing_tolerance=max(admitted_tol, 1.0e-9),
-                    source_entity=f"coedge:{c_i}",
-                )
-                final_gaps[c_i] = rec.certified_max_gap
-                continue
-            if final_gaps[c_i] > 0.0 and not isinstance(patches[f_i], PlanePatch):
-                continue
-            sq = native_face_gap_squared(curve, pcurve, region, t0, t1)
-            if sq is not None:
-                final_gaps[c_i] = max(final_gaps[c_i], square_root_interval(sq)[1])
-            elif final_gaps[c_i] <= 0.0:
-                rec = recover_certified_pcurve_native(
-                    curve,
-                    t0,
-                    t1,
-                    patches[f_i],
-                    bounds_arr[f_i],
-                    max_healing_tolerance=max(admitted_tol, 1.0e-9),
-                    source_entity=f"coedge:{c_i}",
-                )
-                final_gaps[c_i] = rec.certified_max_gap
-        certified_gaps: tuple[float, ...] | None = tuple(final_gaps)
-    else:
-        try:
-            geometry = _bind_stage_face_gap_bounds(
-                geometry, patches, bounds_arr, admitted_tol
-            )
-            certified_gaps = geometry.edge_face_gap_bounds
-        except ValueError as err:
-            if "No exact source face-gap proof supports coedge" not in str(err):
-                raise
-            computed_gaps = list(per_coedge_native_gaps)
-            coedge_faces = [-1] * len(coedge_edges)
-            for f_i, loops in enumerate(face_loops):
-                for lp in loops:
-                    for c_i in lp:
-                        coedge_faces[c_i] = f_i
-            for c_i, e_i in enumerate(coedge_edges):
-                if geometry.edge_curves[e_i] < 0 or computed_gaps[c_i] > 0.0:
-                    continue
-                f_i = coedge_faces[c_i]
-                t0, t1 = (
-                    float(stage.edge_ranges[e_i][0]),
-                    float(stage.edge_ranges[e_i][1]),
-                )
-                rec = recover_certified_pcurve_native(
-                    geometry.curves[geometry.edge_curves[e_i]],
-                    t0,
-                    t1,
-                    patches[f_i],
-                    bounds_arr[f_i],
-                    max_healing_tolerance=max(admitted_tol, 1.0e-9),
-                    source_entity=f"coedge:{c_i}",
-                )
-                computed_gaps[c_i] = rec.certified_max_gap
-            certified_gaps = tuple(computed_gaps)
-            has_native_cert = True
+    # Certify EVERY coedge's ACTUAL stored geometry.pcurves[c_i] (never discarding a recovered
+    # p-curve or substituting another curve's gap bound).
+    try:
+        geometry = _bind_stage_face_gap_bounds(
+            geometry, patches, bounds_arr, admitted_tol
+        )
+    except ValueError as err:
+        msg = str(err)
+        if (
+            "No exact source face-gap proof supports coedge" not in msg
+            and "Source coedge face gaps lack a replayable exact proof" not in msg
+        ):
+            raise
+        # Verify each coedge individually against its ACTUAL stored p-curve; if a coedge's
+        # stored p-curve exceeds admitted_tol and recover_general_pcurves is enabled, replace
+        # it with rec.pcurve (never discarding rec.pcurve!) and recompute its face box.
+        certified_gaps = certify_brep_coedge_face_gap_bounds(
+            geometry,
+            patches,
+            bounds_arr,
+            max_tolerance=admitted_tol,
+        )
+        geometry = BRepGeometry(
+            vertex_points=geometry.vertex_points,
+            vertex_exact_points=geometry.vertex_exact_points,
+            vertex_roots=geometry.vertex_roots,
+            edge_endpoint_roots=geometry.edge_endpoint_roots,
+            coedge_endpoint_roots=geometry.coedge_endpoint_roots,
+            edge_vertex_gap_bounds=geometry.edge_vertex_gap_bounds,
+            edge_face_gap_bounds=certified_gaps,
+            curves=geometry.curves,
+            edge_curves=geometry.edge_curves,
+            edge_ranges=geometry.edge_ranges,
+            edge_vertices=geometry.edge_vertices,
+            pcurves=geometry.pcurves,
+            coedge_edges=geometry.coedge_edges,
+            coedge_senses=geometry.coedge_senses,
+            face_loops=geometry.face_loops,
+            shell_faces=geometry.shell_faces,
+            shell_orientations=geometry.shell_orientations,
+            solid_shells=geometry.solid_shells,
+            assembly_graph=geometry.assembly_graph,
+        )
 
     return _assemble_healed_model(
         geometry,
@@ -4452,13 +5643,54 @@ def _publish_healed_stage(
         curve_surface_tolerance=admitted_tol,
         curve_surface_scale=stage.scale,
         tessellation=tessellation,
-        native_coedge_gap_bounds=certified_gaps,
         max_healing_tolerance=admitted_tol,
-        skip_exact_gap_replay=has_native_cert,
     )
 
 
 # --------------------------- Top-Level Stage & Model Healing Orchestrators
+
+
+def _sync_stage_state(target: CadStage, source: CadStage, /) -> None:
+    """Copy finalized healed stage state back onto caller's ``CadStage``."""
+    if target is source:
+        return
+    target.scale = source.scale
+    target.relative_geometric_tolerance = source.relative_geometric_tolerance
+    target.vertices = source.vertices
+    target.curves = source.curves
+    target.edge_curves = source.edge_curves
+    target.edge_ranges = source.edge_ranges
+    target.edge_vertices = source.edge_vertices
+    target.faces = source.faces
+    target.shells = source.shells
+    target.shell_orientations = source.shell_orientations
+    target.solids = source.solids
+    target.assembly_graph = source.assembly_graph
+    target.provenance = source.provenance
+    target.pcurve_origins = source.pcurve_origins
+    target.degenerate_edges = source.degenerate_edges
+    target.natural_boundaries = source.natural_boundaries
+    target.native_phases = source.native_phases
+    target.split_endpoint_phases = source.split_endpoint_phases
+    target.split_period_surfaces = source.split_period_surfaces
+    target.chart_closure_repairs = source.chart_closure_repairs
+    target.healed_entity_maps = source.healed_entity_maps
+
+
+def _default_provenance_entity(
+    stage: CadStage,
+    e_labels: dict[int, str],
+    v_labels: dict[int, str],
+    /,
+) -> str:
+    """Return a surviving STEP/IGES entity provenance label instead of synthetic 'DATA'."""
+    if stage.faces:
+        return stage.faces[0].label
+    if e_labels:
+        return e_labels[min(e_labels)]
+    if v_labels:
+        return v_labels[min(v_labels)]
+    return "DATA"
 
 
 def heal_cad_stage(
@@ -4478,6 +5710,26 @@ def heal_cad_stage(
     source_rev = _stage_revision_fingerprint(stage, source_digest)
     v_labels, e_labels, _ = _provenance_maps(stage)
     records: list[BRepHealingEntityRecord] = []
+    originally_closed_shells = bool(stage.shells) and all(
+        is_closed for _, is_closed in stage.shells
+    )
+
+    # Snapshot pre-healing baseline vertex coordinates & endpoint-to-vertex gaps so
+    # cumulative multi-pass drift across staging + T-junctions + vertex merges is bounded.
+    initial_vertices = [v.copy() for v in stage.vertices]
+    orig_v_baseline: dict[int, float] = {}
+    for ei, cidx in enumerate(stage.edge_curves):
+        if cidx < 0:
+            continue
+        t0, t1 = stage.edge_ranges[ei]
+        v0, v1 = stage.edge_vertices[ei]
+        ends = _eval_curve_np(stage.curves[cidx], np.asarray((t0, t1), dtype=np.float64))
+        g0 = float(np.linalg.norm(ends[0] - initial_vertices[v0]))
+        g1 = float(np.linalg.norm(ends[1] - initial_vertices[v1]))
+        if g0 > orig_v_baseline.get(v0, 0.0):
+            orig_v_baseline[v0] = g0
+        if g1 > orig_v_baseline.get(v1, 0.0):
+            orig_v_baseline[v1] = g1
 
     max_v_disp = 0.0
     max_e_disp = 0.0
@@ -4493,7 +5745,9 @@ def heal_cad_stage(
 
     # Pass 1: Pre-healing missing periodic seams & missing p-curve recovery.
     normalized_seams += _insert_periodic_band_seams(stage, policy, e_labels, records)
-    rec_cnt, rec_gap, native_gaps = _recover_missing_stage_pcurves(stage, policy, records)
+    rec_cnt, rec_gap, has_curved_native = _recover_missing_stage_pcurves(
+        stage, policy, records
+    )
     recovered_pcurves += rec_cnt
     max_f_disp = max(max_f_disp, rec_gap)
 
@@ -4508,13 +5762,22 @@ def heal_cad_stage(
         )
     )
     active_stage = stage
+    healed_entity_maps: dict[str, dict[int, int]] = {
+        "vertex": {i: i for i in range(len(stage.vertices))},
+        "edge": {i: i for i in range(len(stage.edge_curves))},
+        "face": {i: i for i in range(len(stage.faces))},
+        "solid": {i: i for i in range(len(stage.solids))},
+    }
     if need_native_heal and stage.faces:
+        split_v_disp: dict[int, float] = {}
         if policy.stitch_gapped_topology:
-            tj_disp = _split_t_junction_open_edges(
+            tj_disp, split_v_disp = _split_t_junction_open_edges(
                 stage, policy.max_healing_tolerance, e_labels, records
             )
             max_e_disp = max(max_e_disp, tj_disp)
-        session, _ = _marshal_stage_to_native_session(stage)
+        session, _, edge_node_to_orig, face_node_to_orig = (
+            _marshal_stage_to_native_session(stage)
+        )
         try:
             heal_res = session.heal(
                 max_healing_tolerance=policy.max_healing_tolerance,
@@ -4530,8 +5793,6 @@ def heal_cad_stage(
 
         healed_session = heal_res.session
         try:
-            max_v_disp = max(max_v_disp, float(heal_res.max_vertex_displacement))
-            max_e_disp = max(max_e_disp, float(heal_res.max_edge_displacement))
             merged_vertices += int(heal_res.vertices_merged)
             stitched_edges += int(heal_res.edges_stitched)
             collapsed_micro += int(heal_res.micro_edges_collapsed)
@@ -4539,33 +5800,17 @@ def heal_cad_stage(
             normalized_seams += int(heal_res.seams_normalized)
             flipped_shells += int(heal_res.shells_flipped)
 
-            for vid, disp in zip(
-                heal_res.vertex_displacement_ids.tolist(),
-                heal_res.vertex_displacement_values.tolist(),
-                strict=True,
-            ):
-                if disp > 0.0:
-                    records.append(
-                        BRepHealingEntityRecord(
-                            v_labels.get(int(vid), f"vertex:{int(vid)}"),
-                            f"vertex:{int(vid)}",
-                            "vertex",
-                            "vertex-merged",
-                            float(disp),
-                            "Displacement certified by native B-Rep healing.",
-                        )
-                    )
-
             if healed_session is None:
+                src_ent = _default_provenance_entity(stage, e_labels, v_labels)
                 defect = BRepHealingDefect(
-                    "DATA",
+                    src_ent,
                     "irrecoverable-topology",
                     float("inf"),
                     policy.max_healing_tolerance,
                     heal_res.reason or "Native B-Rep healing returned no session.",
                 )
                 raise BRepHealingFailure(
-                    defect.message, defects=(defect,), entity="DATA", stage=stage
+                    defect.message, defects=(defect,), entity=src_ent, stage=stage
                 )
 
             topo = healed_session.export_topology()
@@ -4573,13 +5818,19 @@ def heal_cad_stage(
                 policy.cap_missing_faces and len(heal_res.unhealed_open_edges) > 0
             ):
                 defects = _open_edge_defects(
-                    stage, topo, heal_res.unhealed_open_edges, e_labels, policy
+                    stage,
+                    topo,
+                    heal_res.unhealed_open_edges,
+                    e_labels,
+                    policy,
+                    edge_node_to_orig,
                 )
+                fallback_ent = _default_provenance_entity(stage, e_labels, v_labels)
                 raise BRepHealingFailure(
                     heal_res.reason
                     or "Unhealed open edges exceed max_healing_tolerance.",
                     defects=defects,
-                    entity=defects[0].source_entity if defects else "DATA",
+                    entity=defects[0].source_entity if defects else fallback_ent,
                     stage=stage,
                 )
 
@@ -4597,7 +5848,7 @@ def heal_cad_stage(
                 and heal_res.succeeded
                 and heal_res.seams_normalized > 0
                 and bool(stage.native_phases)
-                and not native_gaps
+                and not has_curved_native
             )
             if only_exact_periodic_rings:
                 normalized_seams -= int(heal_res.seams_normalized)
@@ -4605,28 +5856,109 @@ def heal_cad_stage(
                 heal_res.seams_normalized > 0 and not only_exact_periodic_rings
             )
             if native_modified or not heal_res.succeeded:
-                active_stage, refit_e_disp, refit_f_disp, native_gaps = (
-                    _unmarshal_healed_topology(
-                        stage,
-                        topo,
-                        policy,
-                        e_labels,
-                        v_labels,
-                        records,
-                        native_gaps,
-                    )
+                max_v_disp = max(max_v_disp, float(heal_res.max_vertex_displacement))
+                max_e_disp = max(max_e_disp, float(heal_res.max_edge_displacement))
+                (
+                    active_stage,
+                    refit_e_disp,
+                    refit_f_disp,
+                    unmarshal_curved,
+                    healed_entity_maps,
+                ) = _unmarshal_healed_topology(
+                    stage,
+                    topo,
+                    policy,
+                    e_labels,
+                    v_labels,
+                    records,
+                    edge_node_to_orig,
+                    face_node_to_orig,
                 )
+                has_curved_native = has_curved_native or unmarshal_curved
                 max_e_disp = max(max_e_disp, refit_e_disp)
                 max_f_disp = max(max_f_disp, refit_f_disp)
+
+                # Account for cumulative vertex displacement from original pre-healing vertices
+                # (including baseline staging endpoint gaps + T-junction split gaps).
+                v_map = healed_entity_maps["vertex"]
+                for ov, hv in v_map.items():
+                    if ov < len(initial_vertices) and hv < len(active_stage.vertices):
+                        cum_v = (
+                            float(
+                                np.linalg.norm(
+                                    active_stage.vertices[hv] - initial_vertices[ov]
+                                )
+                            )
+                            + orig_v_baseline.get(ov, 0.0)
+                            + split_v_disp.get(ov, 0.0)
+                        )
+                        max_v_disp = max(max_v_disp, cum_v)
+
+                for vid, disp in zip(
+                    heal_res.vertex_displacement_ids.tolist(),
+                    heal_res.vertex_displacement_values.tolist(),
+                    strict=True,
+                ):
+                    if disp > 0.0:
+                        orig_vid = int(vid)
+                        target_hv = v_map.get(orig_vid)
+                        total_v_disp = (
+                            float(disp)
+                            + orig_v_baseline.get(orig_vid, 0.0)
+                            + split_v_disp.get(orig_vid, 0.0)
+                        )
+                        records.append(
+                            BRepHealingEntityRecord(
+                                v_labels.get(orig_vid, f"vertex:{orig_vid}"),
+                                (
+                                    f"vertex:{target_hv}"
+                                    if target_hv is not None
+                                    else None
+                                ),
+                                "vertex",
+                                "vertex-merged",
+                                total_v_disp,
+                                "Cumulative vertex displacement certified across B-Rep healing.",
+                            )
+                        )
+
                 _, active_e_labels, _ = _provenance_maps(active_stage)
-                extra_mc, extra_sl, prune_gap, native_gaps = (
+                extra_mc, extra_sl, prune_gap, prune_face_map, prune_edge_map = (
                     _prune_collapsed_edges_and_slivers(
-                        active_stage, policy, active_e_labels, native_gaps, records
+                        active_stage, policy, active_e_labels, records
                     )
                 )
                 collapsed_micro += extra_mc
                 removed_slivers += extra_sl
                 max_f_disp = max(max_f_disp, prune_gap)
+                healed_entity_maps["face"] = {
+                    orig_fi: prune_face_map[mid_fi]
+                    for orig_fi, mid_fi in healed_entity_maps["face"].items()
+                    if mid_fi in prune_face_map
+                }
+                healed_entity_maps["edge"] = {
+                    orig_ei: prune_edge_map[mid_ei]
+                    for orig_ei, mid_ei in healed_entity_maps["edge"].items()
+                    if mid_ei in prune_edge_map
+                }
+            else:
+                for vid, disp in zip(
+                    heal_res.vertex_displacement_ids.tolist(),
+                    heal_res.vertex_displacement_values.tolist(),
+                    strict=True,
+                ):
+                    if disp > 0.0:
+                        orig_vid = int(vid)
+                        records.append(
+                            BRepHealingEntityRecord(
+                                v_labels.get(orig_vid, f"vertex:{orig_vid}"),
+                                f"vertex:{orig_vid}",
+                                "vertex",
+                                "vertex-merged",
+                                float(disp),
+                                "Displacement certified by native B-Rep healing.",
+                            )
+                        )
         finally:
             if healed_session is not None:
                 healed_session.close()
@@ -4662,8 +5994,12 @@ def heal_cad_stage(
     # Enforce strict displacement budget before publishing.
     overall_disp = max(max_v_disp, max_e_disp, max_f_disp)
     if policy.max_healing_tolerance > 0.0 and overall_disp > policy.max_healing_tolerance:
+        active_v_labels, active_e_labels, _ = _provenance_maps(active_stage)
+        src_ent = _default_provenance_entity(
+            active_stage, active_e_labels, active_v_labels
+        )
         defect = BRepHealingDefect(
-            "DATA",
+            src_ent,
             "tolerance-exceeded",
             overall_disp,
             policy.max_healing_tolerance,
@@ -4671,12 +6007,12 @@ def heal_cad_stage(
             f"max_healing_tolerance={policy.max_healing_tolerance:.3e}.",
         )
         raise BRepHealingFailure(
-            defect.message, defects=(defect,), entity="DATA", stage=active_stage
+            defect.message, defects=(defect,), entity=src_ent, stage=active_stage
         )
 
-    # Pass 4: Assemble healed BRepModel.
+    # Pass 4: Assemble healed BRepModel and fold certified publication gaps into budget.
     try:
-        model = _publish_healed_stage(
+        model, pub_max_gap = _publish_healed_stage(
             active_stage,
             policy,
             coordinate_contract=coordinate_contract,
@@ -4685,27 +6021,79 @@ def heal_cad_stage(
             source_digest=source_digest,
             import_policy_id=import_policy_id,
             tessellation=tessellation,
-            native_gaps=native_gaps,
+            has_curved_native=has_curved_native,
         )
     except CadInterchangeError:
         raise
     except ValueError as err:
+        active_v_labels, active_e_labels, _ = _provenance_maps(active_stage)
+        src_ent = _default_provenance_entity(
+            active_stage, active_e_labels, active_v_labels
+        )
         defect = BRepHealingDefect(
-            "DATA",
+            src_ent,
             "irrecoverable-topology",
             overall_disp,
             policy.max_healing_tolerance,
             str(err),
         )
         raise BRepHealingFailure(
-            str(err), defects=(defect,), entity="DATA", stage=active_stage
+            str(err), defects=(defect,), entity=src_ent, stage=active_stage
         ) from err
 
-    # Pass 5: General curved multi-shell & cavity orientation audit/correction.
+    had_geometric_edits = any(
+        (
+            recovered_pcurves,
+            stitched_edges,
+            merged_vertices,
+            collapsed_micro,
+            removed_slivers,
+            normalized_seams,
+            capped_faces,
+            max_v_disp > 0.0,
+            max_e_disp > 0.0,
+            max_f_disp > 0.0,
+        )
+    )
+    if had_geometric_edits:
+        max_f_disp = max(max_f_disp, pub_max_gap)
+    overall_disp = max(max_v_disp, max_e_disp, max_f_disp)
+    effective_pub_check = max(overall_disp, pub_max_gap)
+    if (
+        policy.max_healing_tolerance > 0.0
+        and effective_pub_check > policy.max_healing_tolerance
+    ):
+        active_v_labels, active_e_labels, _ = _provenance_maps(active_stage)
+        src_ent = _default_provenance_entity(
+            active_stage, active_e_labels, active_v_labels
+        )
+        defect = BRepHealingDefect(
+            src_ent,
+            "tolerance-exceeded",
+            effective_pub_check,
+            policy.max_healing_tolerance,
+            f"Certified post-publication healing gap {effective_pub_check:.3e} exceeds "
+            f"max_healing_tolerance={policy.max_healing_tolerance:.3e}.",
+        )
+        raise BRepHealingFailure(
+            defect.message, defects=(defect,), entity=src_ent, stage=active_stage
+        )
+
+    # Pass 5: General curved multi-shell & cavity orientation audit/correction + topology audit.
+    face_labels_final = tuple(face.label for face in active_stage.faces)
+    _audit_model_shells_and_self_intersection(
+        model, policy, shell_labels, face_labels_final, originally_closed_shells
+    )
     model, extra_flips = _orient_general_shells_on_model(
         model, policy, shell_labels, records
     )
     flipped_shells += extra_flips
+
+    # Update solid map if orientation/capping changed solid count, and sync stage back to caller.
+    if len(model.geometry.solid_shells) != len(stage.solids):
+        healed_entity_maps["solid"] = {}
+    active_stage.healed_entity_maps = healed_entity_maps
+    _sync_stage_state(stage, active_stage)
 
     any_modified = any(
         (
@@ -4765,6 +6153,7 @@ def _open_edge_defects(
     open_edge_ids: np.ndarray,
     e_labels: dict[int, str],
     policy: StepHealingPolicy,
+    edge_node_to_orig: dict[int, list[int]] | None = None,
     /,
 ) -> tuple[BRepHealingDefect, ...]:
     """Build structured defects naming offending STEP/IGES edge #ids and gaps."""
@@ -4775,12 +6164,20 @@ def _open_edge_defects(
     vp = np.asarray(topo.vertex_points, dtype=np.float64)
     ev = np.asarray(topo.edge_vertices, dtype=np.int32)
     ecn = np.asarray(topo.edge_curve_nodes, dtype=np.int32)
+    er = np.asarray(topo.edge_ranges, dtype=np.float64)
     open_list = [int(eid) for eid in open_edge_ids.tolist()]
-    # Estimate nearest distance between each open edge midpoint and other open edges.
     mids = [0.5 * (vp[ev[e, 0]] + vp[ev[e, 1]]) for e in open_list]
     defects: list[BRepHealingDefect] = []
     for idx, e in enumerate(open_list):
-        orig_ei = int(ecn[e])
+        orig_ei = _resolve_orig_edge_index(
+            stage,
+            int(ecn[e]),
+            float(er[e, 0]),
+            float(er[e, 1]),
+            vp[ev[e, 0]],
+            vp[ev[e, 1]],
+            edge_node_to_orig,
+        )
         src_label = e_labels.get(orig_ei, f"edge:{orig_ei if orig_ei >= 0 else e}")
         nearest = float("inf")
         for other_idx, other_e in enumerate(open_list):
@@ -4800,20 +6197,52 @@ def _open_edge_defects(
                 f"(nearest_open_edge_distance={nearest:.3e}).",
             )
         )
-    del stage
     return tuple(defects)
+
+
+def _model_occurrence_scale(model: BRepModel, /) -> float:
+    """Upper bound on physical displacement amplification across assembly occurrences."""
+    from ..geometry.brep._exact import square_root_interval
+
+    max_scale = 1.0
+    for occ in model.geometry.assembly_graph.iter_occurrences():
+        matrix = occ.placement.matrix
+        # Exact Frobenius norm upper bound on 3x3 linear block dominates operator 2-norm.
+        # For rigid rotations/reflections, row-sum/spectral norm is 1.0; check orthogonality first.
+        cols = [tuple(matrix[row][col] for row in range(3)) for col in range(3)]
+        dots = [
+            [
+                sum((cols[i][k] * cols[j][k] for k in range(3)), Fraction(0))
+                for j in range(3)
+            ]
+            for i in range(3)
+        ]
+        if all(
+            dots[i][j] == (Fraction(1) if i == j else Fraction(0))
+            for i in range(3)
+            for j in range(3)
+        ):
+            continue
+        frob_sq = sum((dots[i][i] for i in range(3)), Fraction(0))
+        occ_bound = float(square_root_interval(frob_sq)[1])
+        if occ_bound > max_scale:
+            max_scale = occ_bound
+    return max_scale
 
 
 def _model_to_cad_stage(model: BRepModel, policy: StepHealingPolicy, /) -> CadStage:
     """Convert an existing ``BRepModel`` into a mutable ``CadStage`` for healing."""
     geometry = model.geometry
+    if geometry is None:
+        raise ValueError("heal_brep_model requires a BRepModel with explicit geometry.")
+    raw_scale = float(model.report.curve_surface_scale)
+    stage_scale = raw_scale if isfinite(raw_scale) and raw_scale > 0.0 else 1.0
     stage = CadStage(
-        max(1.0, float(model.report.curve_surface_scale)),
+        stage_scale,
         None,
         relative_geometric_tolerance=max(
             1.0e-8,
-            float(model.report.curve_surface_tolerance)
-            / max(1.0, float(model.report.curve_surface_scale)),
+            float(model.report.curve_surface_tolerance) / stage_scale,
         ),
         healing_tolerance=policy.max_healing_tolerance,
     )
@@ -4860,7 +6289,18 @@ def _model_to_cad_stage(model: BRepModel, policy: StepHealingPolicy, /) -> CadSt
             f"face:{fi}",
             outer_known=True,
         )
-    stage.shells = [(list(faces), True) for faces in geometry.shell_faces]
+    shells_out: list[tuple[list[int], bool]] = []
+    for faces in geometry.shell_faces:
+        edge_counts: dict[int, int] = defaultdict(int)
+        for fi in faces:
+            for loop in geometry.face_loops[fi]:
+                for coedge in loop:
+                    edge = geometry.coedge_edges[coedge]
+                    if geometry.edge_curves[edge] >= 0:
+                        edge_counts[edge] += 1
+        is_closed = bool(edge_counts) and all(cnt == 2 for cnt in edge_counts.values())
+        shells_out.append((list(faces), is_closed))
+    stage.shells = shells_out
     stage.shell_orientations = {
         idx: list(orients) for idx, orients in enumerate(geometry.shell_orientations)
     }
@@ -4879,9 +6319,58 @@ def heal_brep_model_impl(
         raise TypeError(
             f"policy must be a StepHealingPolicy; got {type(policy).__name__}"
         )
+    if getattr(model, "geometry", None) is None:
+        raise ValueError("heal_brep_model requires a BRepModel with explicit geometry.")
     model.require_current()
     source_rev = model.source_revision
-    stage = _model_to_cad_stage(model, policy)
+
+    # Default / no-op policy MUST return the model untouched (preserving exact roots & points).
+    if not policy.any_healing_enabled:
+        return (
+            model,
+            BRepHealingEvidence(
+                source_revision=source_rev,
+                healed_revision=source_rev,
+                policy_id=policy.policy_id,
+                entity_map=(),
+                max_vertex_displacement=0.0,
+                max_edge_displacement=0.0,
+                max_face_displacement=0.0,
+                recovered_pcurves=0,
+                stitched_edges=0,
+                merged_vertices=0,
+                collapsed_micro_edges=0,
+                removed_sliver_faces=0,
+                normalized_seams=0,
+                flipped_shells=0,
+                capped_faces=0,
+                defects=(),
+                changes_interpretation=False,
+            ),
+        )
+
+    occ_scale = _model_occurrence_scale(model)
+    if occ_scale > 1.0 and policy.max_healing_tolerance > 0.0:
+        local_tol = policy.max_healing_tolerance / occ_scale
+        local_min_edge = min(policy.min_edge_length / occ_scale, local_tol)
+        local_policy = StepHealingPolicy(
+            add_missing_seams=policy.add_missing_seams,
+            reverse_inverted_shells=policy.reverse_inverted_shells,
+            orient_face_senses=policy.orient_face_senses,
+            recover_general_pcurves=policy.recover_general_pcurves,
+            stitch_gapped_topology=policy.stitch_gapped_topology,
+            collapse_micro_edges=policy.collapse_micro_edges,
+            min_edge_length=local_min_edge,
+            remove_sliver_faces=policy.remove_sliver_faces,
+            normalize_periodic_seams=policy.normalize_periodic_seams,
+            orient_general_shells=policy.orient_general_shells,
+            cap_missing_faces=policy.cap_missing_faces,
+            max_healing_tolerance=local_tol,
+        )
+    else:
+        local_policy = policy
+
+    stage = _model_to_cad_stage(model, local_policy)
     tessellation = (
         None
         if model.tessellation is None
@@ -4892,7 +6381,7 @@ def heal_brep_model_impl(
     )
     healed_model, evidence, _ = heal_cad_stage(
         stage,
-        policy,
+        local_policy,
         coordinate_contract=model.coordinate_contract,
         source_id=model.report.source_id,
         source_format=model.report.source_format,
@@ -4907,15 +6396,70 @@ def heal_brep_model_impl(
         tessellation=tessellation,
         shell_labels=tuple(f"shell:{i}" for i in range(len(model.geometry.shell_faces))),
     )
-    # Preserve exact input model.source_revision as evidence.source_revision.
+    scaled_records = (
+        tuple(
+            BRepHealingEntityRecord(
+                rec.source_entity,
+                rec.target_entity,
+                rec.entity_kind,
+                rec.action,
+                fraction_up(
+                    Fraction.from_float(rec.displacement_bound)
+                    * Fraction.from_float(occ_scale)
+                ),
+                rec.detail,
+            )
+            for rec in evidence.entity_map
+        )
+        if occ_scale > 1.0
+        else evidence.entity_map
+    )
+    scaled_v = (
+        fraction_up(
+            Fraction.from_float(evidence.max_vertex_displacement)
+            * Fraction.from_float(occ_scale)
+        )
+        if occ_scale > 1.0
+        else evidence.max_vertex_displacement
+    )
+    scaled_e = (
+        fraction_up(
+            Fraction.from_float(evidence.max_edge_displacement)
+            * Fraction.from_float(occ_scale)
+        )
+        if occ_scale > 1.0
+        else evidence.max_edge_displacement
+    )
+    scaled_f = (
+        fraction_up(
+            Fraction.from_float(evidence.max_face_displacement)
+            * Fraction.from_float(occ_scale)
+        )
+        if occ_scale > 1.0
+        else evidence.max_face_displacement
+    )
+    if (
+        policy.max_healing_tolerance > 0.0
+        and max(scaled_v, scaled_e, scaled_f) > policy.max_healing_tolerance
+    ):
+        defect = BRepHealingDefect(
+            "shell:0",
+            "tolerance-exceeded",
+            max(scaled_v, scaled_e, scaled_f),
+            policy.max_healing_tolerance,
+            f"Occurrence-scaled healing displacement {max(scaled_v, scaled_e, scaled_f):.3e} "
+            f"exceeds max_healing_tolerance={policy.max_healing_tolerance:.3e}.",
+        )
+        raise BRepHealingFailure(defect.message, defects=(defect,), entity="shell:0")
+
     final_evidence = BRepHealingEvidence(
         source_revision=source_rev,
         healed_revision=healed_model.source_revision,
-        policy_id=evidence.policy_id,
-        entity_map=evidence.entity_map,
-        max_vertex_displacement=evidence.max_vertex_displacement,
-        max_edge_displacement=evidence.max_edge_displacement,
-        max_face_displacement=evidence.max_face_displacement,
+        policy_id=policy.policy_id,
+        entity_map=scaled_records,
+        max_vertex_displacement=scaled_v,
+        max_edge_displacement=scaled_e,
+        max_face_displacement=scaled_f,
         recovered_pcurves=evidence.recovered_pcurves,
         stitched_edges=evidence.stitched_edges,
         merged_vertices=evidence.merged_vertices,

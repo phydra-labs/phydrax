@@ -1144,15 +1144,13 @@ class FiniteElementHaloPlan(StrictModule, NonTrainableState):
         return total
 
     def _replace_group_values(self, value: Array, group_values: Array, /) -> Array:
-        safe = jnp.where(self.valid, self.replica_groups, 0)
+        sentinel = value.shape[0]
         result = value
         for column in range(self.replica_groups.shape[1]):
-            indices = safe[:, column]
-            mask = self.valid[:, column].reshape(
-                self.valid[:, column].shape + (1,) * (value.ndim - 1)
+            indices = jnp.where(
+                self.valid[:, column], self.replica_groups[:, column], sentinel
             )
-            delta = jnp.where(mask, group_values - result[indices], 0.0)
-            result = result.at[indices].add(delta)
+            result = result.at[indices].set(group_values, mode="drop")
         return result
 
     def sum_contributions(self, values: ArrayLike, /) -> Array:
@@ -1204,13 +1202,16 @@ class FiniteElementHaloPlan(StrictModule, NonTrainableState):
                 "owner_column must be valid for every halo group.",
             )
         total = self._ordered_total(value)
+        sentinel = value.shape[0]
         result = value
+        zeros = jnp.zeros(
+            (self.replica_groups.shape[0],) + value.shape[1:], dtype=value.dtype
+        )
         for column in range(self.replica_groups.shape[1]):
-            indices = safe[:, column]
-            mask = self.valid[:, column].reshape(
-                self.valid[:, column].shape + (1,) * (value.ndim - 1)
+            indices = jnp.where(
+                self.valid[:, column], self.replica_groups[:, column], sentinel
             )
-            result = result.at[indices].add(jnp.where(mask, -result[indices], 0.0))
+            result = result.at[indices].set(zeros, mode="drop")
         owner_indices = safe[jnp.arange(safe.shape[0]), owners]
         return result.at[owner_indices].add(total)
 
@@ -1735,6 +1736,16 @@ class FiniteElementDistributedPhasePlan(StrictModule, NonTrainableState):
                 )
             ):
                 raise ValueError("Supplied FE halos omit an adjacent remote cell.")
+        facet_entity_set = discretization.mesh.entity_set(
+            discretization.mesh.topological_dimension - 1
+        )
+        if facet_entity_set.entity_set_id != domain.entity_set_id:
+            raise ValueError(
+                "Interior facet domain does not match the mesh facet entity set."
+            )
+        facet_global_ids = np.asarray(facet_entity_set.entity_ids, dtype=np.int64)[
+            np.asarray(domain.entity_indices, dtype=np.int64)
+        ]
         ownership = FiniteElementFacetOwnershipPlan(
             partition,
             facets,
@@ -1743,7 +1754,7 @@ class FiniteElementDistributedPhasePlan(StrictModule, NonTrainableState):
                     np.asarray(block.global_ids) for block in discretization.mesh.blocks
                 )
             ),
-            facet_global_ids=np.asarray(domain.entity_indices, dtype=np.int64),
+            facet_global_ids=facet_global_ids,
         )
         names = (
             "owned-local",

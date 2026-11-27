@@ -247,6 +247,22 @@ def _cylinder_trigonometric_program() -> PreparedIntervalFunction:
         return prepare_interval_function(values, 1, batch_capacity=1)
 
 
+def _validate_uv_box(
+    lower: np.ndarray, upper: np.ndarray, /
+) -> tuple[np.ndarray, np.ndarray]:
+    lo = np.asarray(lower, dtype=np.float64)
+    hi = np.asarray(upper, dtype=np.float64)
+    if (
+        lo.shape != (2,)
+        or hi.shape != (2,)
+        or not np.all(np.isfinite(lo))
+        or not np.all(np.isfinite(hi))
+        or np.any(lo > hi)
+    ):
+        raise ValueError("A patch source box requires two finite ordered UV coordinates.")
+    return lo, hi
+
+
 def _exact_cylinder_patch_box(
     patch: object, lower: np.ndarray, upper: np.ndarray, /
 ) -> np.ndarray:
@@ -255,6 +271,7 @@ def _exact_cylinder_patch_box(
 
     if not isinstance(patch, CylinderPatch):
         raise TypeError("Exact cylinder bounds require a CylinderPatch source.")
+    lower, upper = _validate_uv_box(lower, upper)
     trig_lower, trig_upper = _cylinder_trigonometric_program().evaluate(
         np.asarray(lower[:1], dtype=np.float64)[None],
         np.asarray(upper[:1], dtype=np.float64)[None],
@@ -337,6 +354,7 @@ def _exact_torus_patch_box(
 
     if not isinstance(patch, TorusPatch):
         raise TypeError("Exact torus bounds require a TorusPatch source.")
+    lower, upper = _validate_uv_box(lower, upper)
 
     def add(
         first: tuple[Fraction, Fraction],
@@ -410,6 +428,8 @@ def _exact_span_surface_box(
     """Union of exact rational Bernstein span value bounds over a UV box."""
     from .._rational import fraction_down, fraction_up
 
+    lower, upper = _validate_uv_box(lower, upper)
+
     query = tuple(
         (
             Fraction.from_float(float(lower[axis])),
@@ -466,6 +486,7 @@ def _exact_line_extrusion_box(
 
     if not isinstance(patch, ExtrusionSurface):
         return None
+    lower, upper = _validate_uv_box(lower, upper)
     curve = patch.curve
     if isinstance(curve, LineCurve):
         origin, direction = curve.origin_exact, curve.direction_exact
@@ -510,6 +531,7 @@ def _exact_line_revolution_box(
 
     if not isinstance(patch, RevolutionSurface):
         return None
+    lower, upper = _validate_uv_box(lower, upper)
     curve = patch.curve
     if isinstance(curve, LineCurve):
         origin, direction = curve.origin_exact, curve.direction_exact
@@ -627,8 +649,7 @@ def _patch_box(
     )
     from ._tspline import TSplineSurfacePatch
 
-    if lower.shape != (2,) or upper.shape != (2,):
-        raise ValueError("A patch source box requires two ordered UV coordinates.")
+    lower, upper = _validate_uv_box(lower, upper)
     if isinstance(patch, PlacedSurface):
         from ._placed import _affine_interval_transform
 

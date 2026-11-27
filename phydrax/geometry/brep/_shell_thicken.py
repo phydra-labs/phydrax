@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations
-from math import asin, cos, isfinite, isqrt, pi, sin, sqrt, tan
+from math import asin, atan2, comb, cos, isfinite, isqrt, pi, sin, sqrt, tan
 from numbers import Real
 from typing import assert_never, final, Literal, TypeAlias
 
@@ -29,6 +29,7 @@ from ...typing import checked, parse
 from .._cad_revision import (
     AssociationCoverageEvidence,
     AssociationGraph,
+    CADRevision,
     OccurrenceCorrespondence,
     OccurrenceCorrespondenceTransaction,
 )
@@ -39,6 +40,7 @@ from .._rational import (
     rational_cross,
     rational_vector,
 )
+from ._assembly import BRepAffinePlacement, BRepAssemblyGraph
 from ._certified_approximation import (
     CertifiedApproximationEvidence,
     CertifiedApproximationPolicy,
@@ -46,7 +48,6 @@ from ._certified_approximation import (
 from ._conic_gaps import endpoint_gap_bounds
 from ._constructors import (
     _axial_plane,
-    _axis_frame,
     _Builder,
     assemble_brep_model,
     brep_extrusion,
@@ -63,7 +64,10 @@ from ._constructors import (
     ProfileSegment,
 )
 from ._edge_classification import brep_edge_classification
-from ._loft_sweep import certify_surface_regularity
+from ._loft_sweep import (
+    certify_bspline_patches_embedding,
+    certify_surface_regularity,
+)
 from ._model import BRepEntityId, BRepGeometry, BRepModel
 from ._offset_rounding import publish_endpoint_rounding, rounding_norm
 from ._partition import _entity_text, cad_revision_from_brep_model
@@ -347,6 +351,135 @@ def _signed_offset_bounds(
             assert_never(direction)
 
 
+def _placement_is_exact_isometry(placement: BRepAffinePlacement, /) -> bool:
+    """Return True iff the linear part L of placement satisfies L^T L == I_3 exactly."""
+    m = placement.matrix
+    for i in range(3):
+        for j in range(3):
+            dot = sum((m[k][i] * m[k][j] for k in range(3)), _ZERO)
+            expected = _ONE if i == j else _ZERO
+            if dot != expected:
+                return False
+    return True
+
+
+def _assembly_is_default_identity(assembly: BRepAssemblyGraph, /) -> bool:
+    return (
+        assembly.solid_count == 1
+        and len(assembly.roots) == 1
+        and not assembly.definitions
+        and assembly.roots[0].solid_index == 0
+        and assembly.roots[0].placement == BRepAffinePlacement.identity()
+        and not assembly.occurrence_evidence
+    )
+
+
+def _verify_shell_assembly_and_shells(model: BRepModel, /) -> str | None:
+    if len(model.geometry.solid_shells) != 1 or len(model.geometry.solid_shells[0]) != 1:
+        return (
+            "brep_shell requires a single-shell solid (re-shelling a multi-shell hollow "
+            "solid is not supported)."
+        )
+    for occ in model.geometry.iter_occurrences():
+        if not _placement_is_exact_isometry(occ.placement):
+            return (
+                f"brep_shell requires rigid isometric occurrence placements; occurrence "
+                f"{occ.path!r} applies non-isometric scaling or shear."
+            )
+    return None
+
+
+def _attach_assembly_graph(
+    published: BRepModel,
+    assembly: BRepAssemblyGraph,
+    /,
+    *,
+    source_id: str,
+    tessellation: BRepTessellationPolicy | None,
+) -> BRepModel | None:
+    """Attach source assembly_graph onto a shelled BRepModel preserving placements & multiplicity."""
+    if (
+        _assembly_is_default_identity(assembly)
+        or published.geometry.assembly_graph == assembly
+    ):
+        return published
+    if published.topology.num_solids != assembly.solid_count:
+        return None
+    g = published.geometry
+    new_geom = BRepGeometry(
+        vertex_points=np.asarray(g.vertex_points, dtype=np.float64),
+        vertex_exact_points=g.vertex_exact_points,
+        vertex_roots=g.vertex_roots,
+        edge_endpoint_roots=g.edge_endpoint_roots,
+        coedge_endpoint_roots=g.coedge_endpoint_roots,
+        edge_vertex_gap_bounds=g.edge_vertex_gap_bounds,
+        edge_face_gap_bounds=g.edge_face_gap_bounds,
+        curves=g.curves,
+        edge_curves=g.edge_curves,
+        edge_ranges=np.asarray(g.edge_ranges, dtype=np.float64),
+        edge_vertices=g.edge_vertices,
+        pcurves=g.pcurves,
+        coedge_edges=g.coedge_edges,
+        coedge_senses=g.coedge_senses,
+        face_loops=g.face_loops,
+        shell_faces=g.shell_faces,
+        shell_orientations=g.shell_orientations,
+        solid_shells=g.solid_shells,
+        assembly_graph=assembly,
+    )
+    return assemble_brep_model(
+        new_geom,
+        published.patches,
+        np.asarray(published.parameter_bounds, dtype=np.float64),
+        np.asarray(published.orientation, dtype=np.float64),
+        published.physical_tags,
+        coordinate_contract=published.coordinate_contract,
+        source_id=source_id,
+        tessellation=tessellation,
+        trim_domains=published.trim_domains,
+    )
+
+
+def _qualified_occurrence_lookup(
+    model: BRepModel, rev: CADRevision, /
+) -> tuple[
+    dict[tuple[str, int, tuple[str, ...]], str],
+    dict[tuple[str, ...], str],
+]:
+    """Index revision occurrence_ids by exact (kind, index, path) and assembly namespace."""
+    by_kind_text: dict[tuple[str, str], str] = {
+        (occ.kind, occ.entity_id): occ.occurrence_id for occ in rev.occurrences
+    }
+    entity_lookup: dict[tuple[str, int, tuple[str, ...]], str] = {}
+    records = model.geometry.qualified_entity_incidence(
+        model.source_id, model.source_revision
+    )
+    for rec in records:
+        ent = rec.member
+        occ_id = by_kind_text.get((ent.kind, _entity_text(ent)))
+        if occ_id is not None:
+            entity_lookup[(ent.kind, ent.index, ent.occurrence_path)] = occ_id
+    namespaces = (
+        {rec.member.occurrence_path for rec in records if rec.member.occurrence_path}
+        | {c.path for c in model.geometry.iter_assembly_containers()}
+        | {o.path for o in model.geometry.iter_occurrences()}
+    )
+    ns_lookup: dict[tuple[str, ...], str] = {}
+    for ns in namespaces:
+        ns_id = canonical_fingerprint(
+            {
+                "kind": "cad-instance-namespace",
+                "source_id": model.source_id,
+                "source_revision": model.source_revision,
+                "path": ns,
+            }
+        )
+        occ_id = by_kind_text.get(("assembly", ns_id))
+        if occ_id is not None:
+            ns_lookup[ns] = occ_id
+    return entity_lookup, ns_lookup
+
+
 def _build_association_graph(
     source: BRepModel,
     target: BRepModel,
@@ -354,16 +487,20 @@ def _build_association_graph(
     operation: str,
     face_map: Mapping[int, Sequence[int]],
     include_solid_pair: bool,
+    deleted_source_faces: frozenset[int] = frozenset(),
+    created_target_faces: frozenset[int] = frozenset(),
+    edge_map: Mapping[int, Sequence[int]] | None = None,
+    vertex_map: Mapping[int, Sequence[int]] | None = None,
+    deleted_source_edges: frozenset[int] = frozenset(),
+    created_target_edges: frozenset[int] = frozenset(),
+    deleted_source_vertices: frozenset[int] = frozenset(),
+    created_target_vertices: frozenset[int] = frozenset(),
 ) -> AssociationGraph:
-    """Build a deterministic revision-to-revision AssociationGraph."""
+    """Build a deterministic occurrence-qualified AssociationGraph with honest coverage."""
     source_rev = cad_revision_from_brep_model(source)
     target_rev = cad_revision_from_brep_model(target)
-    source_by_kind_entity: dict[tuple[str, str], str] = {
-        (occ.kind, occ.entity_id): occ.occurrence_id for occ in source_rev.occurrences
-    }
-    target_by_kind_entity: dict[tuple[str, str], str] = {
-        (occ.kind, occ.entity_id): occ.occurrence_id for occ in target_rev.occurrences
-    }
+    src_ent, src_ns = _qualified_occurrence_lookup(source, source_rev)
+    tgt_ent, tgt_ns = _qualified_occurrence_lookup(target, target_rev)
 
     certificate_id = canonical_fingerprint(
         {
@@ -373,41 +510,209 @@ def _build_association_graph(
             "face_map": tuple(
                 (src, tuple(sorted(set(tgts)))) for src, tgts in sorted(face_map.items())
             ),
+            "deleted_source_faces": tuple(sorted(deleted_source_faces)),
+            "created_target_faces": tuple(sorted(created_target_faces)),
         }
     )
 
     pair_set: set[tuple[str, str]] = set()
-    if include_solid_pair and source.solid_ids and target.solid_ids:
-        src_solid = source_by_kind_entity.get(
-            ("solid", _entity_text(source.solid_ids[0]))
-        )
-        tgt_solid = target_by_kind_entity.get(
-            ("solid", _entity_text(target.solid_ids[0]))
-        )
-        if src_solid is not None and tgt_solid is not None:
-            pair_set.add((src_solid, tgt_solid))
+    declared_deleted_src: set[str] = set()
+    declared_created_tgt: set[str] = set()
 
-    src_asm = [occ for occ in source_rev.occurrences if occ.kind == "assembly"]
-    tgt_asm = [occ for occ in target_rev.occurrences if occ.kind == "assembly"]
-    if len(src_asm) == 1 and len(tgt_asm) == 1:
-        pair_set.add((src_asm[0].occurrence_id, tgt_asm[0].occurrence_id))
+    src_occs = tuple(source.geometry.iter_occurrences())
+    tgt_occs = tuple(target.geometry.iter_occurrences())
+    src_occ_paths = tuple(occ.path for occ in src_occs)
+    tgt_occ_paths = tuple(occ.path for occ in tgt_occs)
+    tgt_path_set = frozenset(tgt_occ_paths)
 
-    source_faces = source.face_ids
-    target_faces = target.face_ids
-    for src_idx, tgt_indices in sorted(face_map.items()):
-        if not 0 <= src_idx < len(source_faces):
-            continue
-        src_occ = source_by_kind_entity.get(("face", _entity_text(source_faces[src_idx])))
-        if src_occ is None:
-            continue
-        for tgt_idx in tgt_indices:
-            if not 0 <= tgt_idx < len(target_faces):
+    # Map every shared assembly container namespace.
+    for ns, s_oid in src_ns.items():
+        t_oid = tgt_ns.get(ns)
+        if t_oid is not None:
+            pair_set.add((s_oid, t_oid))
+
+    if include_solid_pair and src_occs and tgt_occs:
+        same_paths = bool(src_occ_paths) and all(p in tgt_path_set for p in src_occ_paths)
+        if same_paths:
+            for occ in src_occs:
+                path = occ.path
+                s_sol = src_ent.get(("solid", occ.solid_index, path))
+                t_sol = tgt_ent.get(("solid", occ.solid_index, path))
+                if s_sol is not None and t_sol is not None:
+                    pair_set.add((s_sol, t_sol))
+                for src_f, tgt_fs in sorted(face_map.items()):
+                    sf_oid = src_ent.get(("face", src_f, path))
+                    if sf_oid is None:
+                        continue
+                    for tgt_f in tgt_fs:
+                        tf_oid = tgt_ent.get(("face", tgt_f, path))
+                        if tf_oid is not None:
+                            pair_set.add((sf_oid, tf_oid))
+                for df in deleted_source_faces:
+                    df_oid = src_ent.get(("face", df, path))
+                    if df_oid is not None:
+                        declared_deleted_src.add(df_oid)
+                for cf in created_target_faces:
+                    cf_oid = tgt_ent.get(("face", cf, path))
+                    if cf_oid is not None:
+                        declared_created_tgt.add(cf_oid)
+                if edge_map is not None:
+                    for src_e, tgt_es in sorted(edge_map.items()):
+                        se_oid = src_ent.get(("edge", src_e, path))
+                        if se_oid is None:
+                            continue
+                        for tgt_e in tgt_es:
+                            te_oid = tgt_ent.get(("edge", tgt_e, path))
+                            if te_oid is not None:
+                                pair_set.add((se_oid, te_oid))
+                    for de in deleted_source_edges:
+                        de_oid = src_ent.get(("edge", de, path))
+                        if de_oid is not None:
+                            declared_deleted_src.add(de_oid)
+                    for ce in created_target_edges:
+                        ce_oid = tgt_ent.get(("edge", ce, path))
+                        if ce_oid is not None:
+                            declared_created_tgt.add(ce_oid)
+                if vertex_map is not None:
+                    for src_v, tgt_vs in sorted(vertex_map.items()):
+                        sv_oid = src_ent.get(("vertex", src_v, path))
+                        if sv_oid is None:
+                            continue
+                        for tgt_v in tgt_vs:
+                            tv_oid = tgt_ent.get(("vertex", tgt_v, path))
+                            if tv_oid is not None:
+                                pair_set.add((sv_oid, tv_oid))
+                    for dv in deleted_source_vertices:
+                        dv_oid = src_ent.get(("vertex", dv, path))
+                        if dv_oid is not None:
+                            declared_deleted_src.add(dv_oid)
+                    for cv in created_target_vertices:
+                        cv_oid = tgt_ent.get(("vertex", cv, path))
+                        if cv_oid is not None:
+                            declared_created_tgt.add(cv_oid)
+        else:
+            # Disconnected shell split: 1 source solid -> K target solids.
+            s_path = src_occs[0].path
+            s_sol = src_ent.get(("solid", src_occs[0].solid_index, s_path))
+            s_ns = src_ns.get(s_path)
+            for t_occ in tgt_occs:
+                t_sol = tgt_ent.get(("solid", t_occ.solid_index, t_occ.path))
+                if s_sol is not None and t_sol is not None:
+                    pair_set.add((s_sol, t_sol))
+                t_ns_oid = tgt_ns.get(t_occ.path)
+                if s_ns is not None and t_ns_oid is not None:
+                    pair_set.add((s_ns, t_ns_oid))
+            for src_f, tgt_fs in sorted(face_map.items()):
+                sf_oid = src_ent.get(("face", src_f, s_path))
+                if sf_oid is None:
+                    continue
+                for tgt_f in tgt_fs:
+                    for t_occ in tgt_occs:
+                        tf_oid = tgt_ent.get(("face", tgt_f, t_occ.path))
+                        if tf_oid is not None:
+                            pair_set.add((sf_oid, tf_oid))
+            for df in deleted_source_faces:
+                df_oid = src_ent.get(("face", df, s_path))
+                if df_oid is not None:
+                    declared_deleted_src.add(df_oid)
+            for cf in created_target_faces:
+                for t_occ in tgt_occs:
+                    cf_oid = tgt_ent.get(("face", cf, t_occ.path))
+                    if cf_oid is not None:
+                        declared_created_tgt.add(cf_oid)
+            if edge_map is not None:
+                for src_e, tgt_es in sorted(edge_map.items()):
+                    se_oid = src_ent.get(("edge", src_e, s_path))
+                    if se_oid is None:
+                        continue
+                    for tgt_e in tgt_es:
+                        for t_occ in tgt_occs:
+                            te_oid = tgt_ent.get(("edge", tgt_e, t_occ.path))
+                            if te_oid is not None:
+                                pair_set.add((se_oid, te_oid))
+                for de in deleted_source_edges:
+                    de_oid = src_ent.get(("edge", de, s_path))
+                    if de_oid is not None:
+                        declared_deleted_src.add(de_oid)
+                for ce in created_target_edges:
+                    for t_occ in tgt_occs:
+                        ce_oid = tgt_ent.get(("edge", ce, t_occ.path))
+                        if ce_oid is not None:
+                            declared_created_tgt.add(ce_oid)
+            if vertex_map is not None:
+                for src_v, tgt_vs in sorted(vertex_map.items()):
+                    sv_oid = src_ent.get(("vertex", src_v, s_path))
+                    if sv_oid is None:
+                        continue
+                    for tgt_v in tgt_vs:
+                        for t_occ in tgt_occs:
+                            tv_oid = tgt_ent.get(("vertex", tgt_v, t_occ.path))
+                            if tv_oid is not None:
+                                pair_set.add((sv_oid, tv_oid))
+                for dv in deleted_source_vertices:
+                    dv_oid = src_ent.get(("vertex", dv, s_path))
+                    if dv_oid is not None:
+                        declared_deleted_src.add(dv_oid)
+                for cv in created_target_vertices:
+                    for t_occ in tgt_occs:
+                        cv_oid = tgt_ent.get(("vertex", cv, t_occ.path))
+                        if cv_oid is not None:
+                            declared_created_tgt.add(cv_oid)
+    else:
+        # Open-sheet thickening: source entities have path (), target entities live under tgt_occs.
+        tgt_paths = tgt_occ_paths if tgt_occ_paths else ((),)
+        for t_path in tgt_paths:
+            t_ns_oid = tgt_ns.get(t_path)
+            if t_ns_oid is not None:
+                declared_created_tgt.add(t_ns_oid)
+        for t_occ in tgt_occs:
+            t_sol = tgt_ent.get(("solid", t_occ.solid_index, t_occ.path))
+            if t_sol is not None:
+                declared_created_tgt.add(t_sol)
+        for src_f, tgt_fs in sorted(face_map.items()):
+            sf_oid = src_ent.get(("face", src_f, ()))
+            if sf_oid is None:
                 continue
-            tgt_occ = target_by_kind_entity.get(
-                ("face", _entity_text(target_faces[tgt_idx]))
-            )
-            if tgt_occ is not None:
-                pair_set.add((src_occ, tgt_occ))
+            for tgt_f in tgt_fs:
+                for t_path in tgt_paths:
+                    tf_oid = tgt_ent.get(("face", tgt_f, t_path))
+                    if tf_oid is not None:
+                        pair_set.add((sf_oid, tf_oid))
+        for cf in created_target_faces:
+            for t_path in tgt_paths:
+                cf_oid = tgt_ent.get(("face", cf, t_path))
+                if cf_oid is not None:
+                    declared_created_tgt.add(cf_oid)
+
+    mapped_src = {s for s, _ in pair_set}
+    mapped_tgt = {t for _, t in pair_set}
+    declared_deleted_src -= mapped_src
+    declared_created_tgt -= mapped_tgt
+
+    unresolved_src = frozenset(
+        occ.occurrence_id
+        for occ in source_rev.occurrences
+        if occ.occurrence_id not in mapped_src
+        and occ.occurrence_id not in declared_deleted_src
+    )
+    unresolved_tgt = frozenset(
+        occ.occurrence_id
+        for occ in target_rev.occurrences
+        if occ.occurrence_id not in mapped_tgt
+        and occ.occurrence_id not in declared_created_tgt
+    )
+
+    # Every face/solid must be explicitly mapped, deleted, or created for exhaustive coverage;
+    # untracked lower-dimensional entities (edges/vertices when not explicitly mapped) remain
+    # in unresolved_source_ids/unresolved_target_ids so they resolve UNRESOLVED, never falsely deleted/created.
+    src_faces_solids_resolved = not any(
+        occ.kind in ("solid", "face") and occ.occurrence_id in unresolved_src
+        for occ in source_rev.occurrences
+    )
+    tgt_faces_solids_resolved = not any(
+        occ.kind in ("solid", "face") and occ.occurrence_id in unresolved_tgt
+        for occ in target_rev.occurrences
+    )
 
     correspondences = tuple(
         OccurrenceCorrespondence(
@@ -429,9 +734,14 @@ def _build_association_graph(
         source_rev.revision_id,
         target_rev.revision_id,
         correspondences,
-        frozenset(),
-        frozenset(),
-        AssociationCoverageEvidence(True, True, certificate_id, f"native-{operation}"),
+        unresolved_src,
+        unresolved_tgt,
+        AssociationCoverageEvidence(
+            src_faces_solids_resolved,
+            tgt_faces_solids_resolved,
+            certificate_id,
+            f"native-{operation}",
+        ),
     )
     return AssociationGraph(source_rev, target_rev, transaction)
 
@@ -443,6 +753,7 @@ def _merge_two_shell_solid(
     *,
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
+    assembly_graph: BRepAssemblyGraph | None = None,
 ) -> BRepModel:
     """Combine an outer closed solid and an inner closed cavity into one 2-shell solid."""
     go, gi = outer.geometry, inner.geometry
@@ -515,6 +826,7 @@ def _merge_two_shell_solid(
         shell_faces=shell_faces,
         shell_orientations=shell_orientations,
         solid_shells=solid_shells,
+        assembly_graph=assembly_graph,
     )
     patches = outer.patches + inner.patches
     bounds = np.concatenate(
@@ -686,6 +998,227 @@ def _boxes_overlap(first: _Box, second: _Box, /) -> bool:
     return all(a[0] <= b[1] and b[0] <= a[1] for a, b in zip(first, second, strict=True))
 
 
+def _segments_intersect_exact_3d(
+    a: _ExactVec, b: _ExactVec, c: _ExactVec, d: _ExactVec, /
+) -> bool:
+    """Exact rational test for whether 3D closed segments [a, b] and [c, d] intersect."""
+    u_vec = _sub(b, a)
+    v_vec = _sub(d, c)
+    w_vec = _sub(a, c)
+    uu, uv, vv = _dot3(u_vec, u_vec), _dot3(u_vec, v_vec), _dot3(v_vec, v_vec)
+    det = uu * vv - uv * uv
+    if det != _ZERO:
+        cross = rational_cross(u_vec, v_vec)
+        if _dot3(w_vec, cross) != _ZERO:
+            return False
+        uw, vw = _dot3(u_vec, w_vec), _dot3(v_vec, w_vec)
+        s_num = uv * vw - vv * uw
+        t_num = uu * vw - uv * uw
+        return _ZERO <= s_num <= det and _ZERO <= t_num <= det
+    # Parallel / collinear (det == 0): check collinearity and 1D overlap.
+    if uu == _ZERO:
+        if vv == _ZERO:
+            return a == c
+        if rational_cross(w_vec, v_vec) != (_ZERO, _ZERO, _ZERO):
+            return False
+        proj = _dot3(w_vec, v_vec)
+        return _ZERO <= proj <= vv
+    if rational_cross(w_vec, u_vec) != (_ZERO, _ZERO, _ZERO):
+        return False
+    tc = _dot3(_sub(c, a), u_vec)
+    td = _dot3(_sub(d, a), u_vec)
+    lo_t, hi_t = (tc, td) if tc <= td else (td, tc)
+    return max(lo_t, _ZERO) <= min(hi_t, uu)
+
+
+def _moving_edges_cross_in_unit_interval(
+    a0: _ExactVec,
+    va: _ExactVec,
+    b0: _ExactVec,
+    vb: _ExactVec,
+    c0: _ExactVec,
+    vc: _ExactVec,
+    d0: _ExactVec,
+    vd: _ExactVec,
+    /,
+) -> bool:
+    """Detect whether linearly moving 3D segments [A(s), B(s)] and [C(s), D(s)] intersect for s in (0, 1]."""
+    u0 = _sub(b0, a0)
+    du = _sub(vb, va)
+    v0 = _sub(d0, c0)
+    dv = _sub(vd, vc)
+    w0 = _sub(a0, c0)
+    dw = _sub(va, vc)
+
+    # Exact cubic coplanarity polynomial f(s) = W(s) . (U(s) x V(s)) = c0 + c1 s + c2 s^2 + c3 s^3.
+    q0 = rational_cross(u0, v0)
+    q1_a = rational_cross(u0, dv)
+    q1_b = rational_cross(du, v0)
+    q1 = (q1_a[0] + q1_b[0], q1_a[1] + q1_b[1], q1_a[2] + q1_b[2])
+    q2 = rational_cross(du, dv)
+    c_0 = _dot3(w0, q0)
+    c_1 = _dot3(w0, q1) + _dot3(dw, q0)
+    c_2 = _dot3(w0, q2) + _dot3(dw, q1)
+    c_3 = _dot3(dw, q2)
+
+    def eval_pt(p0: _ExactVec, vp: _ExactVec, s: Fraction) -> _ExactVec:
+        return (p0[0] + s * vp[0], p0[1] + s * vp[1], p0[2] + s * vp[2])
+
+    def eval_f(s: Fraction) -> Fraction:
+        return c_0 + s * (c_1 + s * (c_2 + s * c_3))
+
+    if c_0 == _ZERO and c_1 == _ZERO and c_2 == _ZERO and c_3 == _ZERO:
+        # Coplanar for all s: a crossing in (0, 1) without crossing at s = 1 requires
+        # an endpoint of one segment to lie on the carrier line of the other at some s in (0, 1].
+        cand_roots: list[Fraction] = [_ONE]
+        endpoint_tests = (
+            (a0, va, c0, vc, v0, dv),
+            (b0, vb, c0, vc, v0, dv),
+            (c0, vc, a0, va, u0, du),
+            (d0, vd, a0, va, u0, du),
+        )
+        for p0, vp, q_start, vq, dir0, ddir in endpoint_tests:
+            r0 = _sub(p0, q_start)
+            dr = _sub(vp, vq)
+            x0 = rational_cross(r0, dir0)
+            x1a = rational_cross(r0, ddir)
+            x1b = rational_cross(dr, dir0)
+            x1 = (x1a[0] + x1b[0], x1a[1] + x1b[1], x1a[2] + x1b[2])
+            x2 = rational_cross(dr, ddir)
+            for ax in range(3):
+                qa, qb, qc = x2[ax], x1[ax], x0[ax]
+                if qa == _ZERO:
+                    if qb != _ZERO:
+                        r = -qc / qb
+                        if _ZERO < r <= _ONE:
+                            cand_roots.append(r)
+                else:
+                    disc = qb * qb - Fraction(4) * qa * qc
+                    if disc >= _ZERO:
+                        af, bf, df = float(qa), float(qb), sqrt(float(disc))
+                        for r_f in ((-bf - df) / (2.0 * af), (-bf + df) / (2.0 * af)):
+                            if 0.0 < r_f <= 1.0:
+                                cand_roots.append(Fraction.from_float(r_f))
+        for r in cand_roots:
+            if _segments_intersect_exact_3d(
+                eval_pt(a0, va, r),
+                eval_pt(b0, vb, r),
+                eval_pt(c0, vc, r),
+                eval_pt(d0, vd, r),
+            ):
+                return True
+        # Also test midpoint of (0, 1) in case two segments cross identically over an interval.
+        return _segments_intersect_exact_3d(
+            eval_pt(a0, va, Fraction(1, 2)),
+            eval_pt(b0, vb, Fraction(1, 2)),
+            eval_pt(c0, vc, Fraction(1, 2)),
+            eval_pt(d0, vd, Fraction(1, 2)),
+        )
+
+    # Isolate all monotone intervals of cubic f(s) on [0, 1] using exact f'(s) = c1 + 2 c2 s + 3 c3 s^2.
+    breaks: list[Fraction] = [_ZERO, _ONE]
+    da = Fraction(3) * c_3
+    db = Fraction(2) * c_2
+    dc = c_1
+    if da == _ZERO:
+        if db != _ZERO:
+            crit = -dc / db
+            if _ZERO < crit < _ONE:
+                breaks.append(crit)
+    else:
+        disc = db * db - Fraction(4) * da * dc
+        if disc >= _ZERO:
+            # Conservative rational bracket around each critical point.
+            daf, dbf, sq = float(da), float(db), sqrt(float(disc))
+            for rf in ((-dbf - sq) / (2.0 * daf), (-dbf + sq) / (2.0 * daf)):
+                if 0.0 < rf < 1.0:
+                    breaks.append(Fraction.from_float(rf))
+    breaks = sorted(set(breaks))
+
+    # Convert coefficients to float arrays for fast interval bounding on narrowed root brackets.
+    a0_f = np.asarray(tuple(float(v) for v in a0), dtype=np.float64)
+    va_f = np.asarray(tuple(float(v) for v in va), dtype=np.float64)
+    u0_f = np.asarray(tuple(float(v) for v in u0), dtype=np.float64)
+    du_f = np.asarray(tuple(float(v) for v in du), dtype=np.float64)
+    c0_f = np.asarray(tuple(float(v) for v in c0), dtype=np.float64)
+    vc_f = np.asarray(tuple(float(v) for v in vc), dtype=np.float64)
+    v0_f = np.asarray(tuple(float(v) for v in v0), dtype=np.float64)
+    dv_f = np.asarray(tuple(float(v) for v in dv), dtype=np.float64)
+    w0_f = a0_f - c0_f
+    dw_f = va_f - vc_f
+
+    def bracket_may_intersect(s_lo: Fraction, s_hi: Fraction) -> bool:
+        s_iv = (fraction_down(s_lo), fraction_up(s_hi))
+        u_iv = _iv_vec3_add(
+            _iv_vec3_const(u0_f), _iv_vec3_scale(s_iv, _iv_vec3_const(du_f))
+        )
+        v_iv = _iv_vec3_add(
+            _iv_vec3_const(v0_f), _iv_vec3_scale(s_iv, _iv_vec3_const(dv_f))
+        )
+        w_iv = _iv_vec3_add(
+            _iv_vec3_const(w0_f), _iv_vec3_scale(s_iv, _iv_vec3_const(dw_f))
+        )
+        uu_iv = _iv_vec3_dot(u_iv, u_iv)
+        uv_iv = _iv_vec3_dot(u_iv, v_iv)
+        vv_iv = _iv_vec3_dot(v_iv, v_iv)
+        det_iv = _iv_sub(_iv_mul(uu_iv, vv_iv), _iv_mul(uv_iv, uv_iv))
+        if det_iv[0] <= 0.0:
+            return True
+        uw_iv = _iv_vec3_dot(u_iv, w_iv)
+        vw_iv = _iv_vec3_dot(v_iv, w_iv)
+        sn_iv = _iv_sub(_iv_mul(uv_iv, vw_iv), _iv_mul(vv_iv, uw_iv))
+        tn_iv = _iv_sub(_iv_mul(uu_iv, vw_iv), _iv_mul(uv_iv, uw_iv))
+        if sn_iv[1] < 0.0 or sn_iv[0] > det_iv[1]:
+            return False
+        if tn_iv[1] < 0.0 or tn_iv[0] > det_iv[1]:
+            return False
+        return True
+
+    for lo, hi in zip(breaks, breaks[1:], strict=False):
+        flo, fhi = eval_f(lo), eval_f(hi)
+        if flo == _ZERO and lo > _ZERO:
+            if _segments_intersect_exact_3d(
+                eval_pt(a0, va, lo),
+                eval_pt(b0, vb, lo),
+                eval_pt(c0, vc, lo),
+                eval_pt(d0, vd, lo),
+            ):
+                return True
+        if fhi == _ZERO and hi > _ZERO:
+            if _segments_intersect_exact_3d(
+                eval_pt(a0, va, hi),
+                eval_pt(b0, vb, hi),
+                eval_pt(c0, vc, hi),
+                eval_pt(d0, vd, hi),
+            ):
+                return True
+        if (flo < _ZERO and fhi > _ZERO) or (flo > _ZERO and fhi < _ZERO):
+            a_b, b_b = lo, hi
+            fa_b = flo
+            for _ in range(44):
+                if not bracket_may_intersect(a_b, b_b):
+                    break
+                mid = (a_b + b_b) / 2
+                fm = eval_f(mid)
+                if fm == _ZERO:
+                    if _segments_intersect_exact_3d(
+                        eval_pt(a0, va, mid),
+                        eval_pt(b0, vb, mid),
+                        eval_pt(c0, vc, mid),
+                        eval_pt(d0, vd, mid),
+                    ):
+                        return True
+                    break
+                if (fa_b < _ZERO and fm < _ZERO) or (fa_b > _ZERO and fm > _ZERO):
+                    a_b, fa_b = mid, fm
+                else:
+                    b_b = mid
+            else:
+                if bracket_may_intersect(a_b, b_b):
+                    return True
+    return False
+
+
 def _certify_variable_planar_motion(
     model: BRepModel,
     planes: tuple[_Plane, ...],
@@ -749,29 +1282,62 @@ def _certify_variable_planar_motion(
                         f"at fraction {float(root):.6g} of requested thickness."
                     )
 
-    # Check exact edge-edge contacts at s = 1 for non-adjacent edges.
+    # Check exact edge-edge crossings during s in (0, 1] AND overlaps (including det == 0) at s = 1.
     edges = geometry.edge_vertices
-    edge_boxes = tuple(_box_exact((shifted_verts[a], shifted_verts[b])) for a, b in edges)
+    swept_boxes = tuple(
+        _box_exact((origin_verts[a], origin_verts[b], shifted_verts[a], shifted_verts[b]))
+        for a, b in edges
+    )
     for e1, e2 in combinations(range(len(edges)), 2):
         a, b = edges[e1]
         c, d = edges[e2]
         if a in (c, d) or b in (c, d):
             continue
-        if not _boxes_overlap(edge_boxes[e1], edge_boxes[e2]):
+        if not _boxes_overlap(swept_boxes[e1], swept_boxes[e2]):
             continue
-        u_vec = _sub(shifted_verts[b], shifted_verts[a])
-        v_vec = _sub(shifted_verts[d], shifted_verts[c])
-        w_vec = _sub(shifted_verts[a], shifted_verts[c])
-        uu, uv, vv = _dot3(u_vec, u_vec), _dot3(u_vec, v_vec), _dot3(v_vec, v_vec)
-        det = uu * vv - uv * uv
-        if det != 0:
-            uw, vw = _dot3(u_vec, w_vec), _dot3(v_vec, w_vec)
-            s_num = uv * vw - vv * uw
-            t_num = uu * vw - uv * uw
-            if _ZERO <= s_num <= det and _ZERO <= t_num <= det:
-                cross = rational_cross(u_vec, v_vec)
-                if _dot3(w_vec, cross) == 0:
-                    return f"Non-incident edges {e1} and {e2} intersect at requested thickness."
+        if _segments_intersect_exact_3d(
+            shifted_verts[a], shifted_verts[b], shifted_verts[c], shifted_verts[d]
+        ):
+            return f"Non-incident edges {e1} and {e2} intersect or overlap at requested thickness."
+        if _moving_edges_cross_in_unit_interval(
+            origin_verts[a],
+            velocity[a],
+            origin_verts[b],
+            velocity[b],
+            origin_verts[c],
+            velocity[c],
+            origin_verts[d],
+            velocity[d],
+        ):
+            return f"Non-incident edges {e1} and {e2} cross in 3D during shell thickness motion."
+
+    # Check exact 3D edge-piercing-face-interior at s = 1.
+    face_boxes_1 = tuple(
+        _box_exact(tuple(shifted_verts[v] for loop in loops for v in loop))
+        for loops in face_loops
+    )
+    edge_boxes_1 = tuple(
+        _box_exact((shifted_verts[a], shifted_verts[b])) for a, b in edges
+    )
+    for face, (normal, height) in enumerate(planes):
+        h1 = height + deltas[face]
+        loops_1 = tuple(
+            tuple(shifted_verts[v] for v in loop) for loop in face_loops[face]
+        )
+        f_verts = face_vertex_sets[face]
+        for e_idx, (a, b) in enumerate(edges):
+            if a in f_verts or b in f_verts:
+                continue
+            if not _boxes_overlap(edge_boxes_1[e_idx], face_boxes_1[face]):
+                continue
+            da = _dot3(normal, shifted_verts[a]) - h1
+            db = _dot3(normal, shifted_verts[b]) - h1
+            if (da < _ZERO < db) or (db < _ZERO < da):
+                t_hit = -da / (db - da)
+                ab = _sub(shifted_verts[b], shifted_verts[a])
+                p_hit = tuple(shifted_verts[a][ax] + t_hit * ab[ax] for ax in range(3))
+                if _closed_face_contains_exact(normal, loops_1, p_hit):
+                    return f"Edge {e_idx} pierces non-incident face {face} at requested thickness."
     return None
 
 
@@ -1079,6 +1645,140 @@ def _build_planar_shell_graph(
     )
 
 
+def _partition_connected_face_shells(
+    builder: _Builder, /
+) -> tuple[
+    tuple[tuple[int, ...], ...] | None,
+    tuple[tuple[int, ...], ...] | None,
+    tuple[tuple[int, ...], ...] | None,
+]:
+    """Partition staged faces into connected shell components by shared edges."""
+    num_faces = len(builder.faces)
+    if num_faces == 0:
+        return None, None, None
+    edge_to_faces: dict[int, list[int]] = {}
+    for f_idx, face in enumerate(builder.faces):
+        for loop in face.loops:
+            for ce in loop:
+                e_idx = builder.coedge_edges[ce]
+                edge_to_faces.setdefault(e_idx, []).append(f_idx)
+    visited = [False] * num_faces
+    components: list[tuple[int, ...]] = []
+    for start in range(num_faces):
+        if visited[start]:
+            continue
+        comp: list[int] = []
+        queue: deque[int] = deque((start,))
+        visited[start] = True
+        while queue:
+            curr = queue.popleft()
+            comp.append(curr)
+            for loop in builder.faces[curr].loops:
+                for ce in loop:
+                    for nb in edge_to_faces[builder.coedge_edges[ce]]:
+                        if not visited[nb]:
+                            visited[nb] = True
+                            queue.append(nb)
+        components.append(tuple(sorted(comp)))
+    if len(components) <= 1:
+        return None, None, None
+    shell_faces = tuple(components)
+    shell_orients = tuple((1,) * len(c) for c in components)
+    solid_shells = tuple((idx,) for idx in range(len(components)))
+    return shell_faces, shell_orients, solid_shells
+
+
+def _verify_closed_manifold_builder(builder: _Builder, /) -> None:
+    """Verify every staged edge has two opposite-oriented incident coedges."""
+    counts: dict[int, list[int]] = {}
+    for face in builder.faces:
+        f_orient = face.orientation
+        for loop in face.loops:
+            for ce in loop:
+                e_idx = builder.coedge_edges[ce]
+                counts.setdefault(e_idx, []).append(builder.coedge_senses[ce] * f_orient)
+    for e_idx, senses in counts.items():
+        if len(senses) != 2 or senses[0] + senses[1] != 0:
+            raise ValueError(
+                f"Planar shell topology is non-manifold along edge {e_idx} (incident senses {senses!r})."
+            )
+
+
+def _group_rim_cycles_into_faces(
+    builder: _Builder,
+    patch: PlanePatch,
+    eff_orient: int,
+    rim_cycles: Sequence[list[tuple[int, int]]],
+    exact_map: Mapping[int, _ExactVec3],
+    /,
+) -> list[list[list[tuple[int, int]]]]:
+    """Group planar rim cycles into (outer, *holes) face loop sets using exact 2D area & nesting."""
+    if len(rim_cycles) <= 1:
+        return [[list(c)] for c in rim_cycles]
+    first_edge = rim_cycles[0][0][0]
+    anchor = exact_map[builder.edge_vertices[first_edge][0]]
+    ax1 = _normalize_rational_axis(
+        rational_vector(np.asarray(patch.first_axis, dtype=np.float64))
+    )
+    ax2 = _normalize_rational_axis(
+        rational_vector(np.asarray(patch.second_axis, dtype=np.float64))
+    )
+
+    def cycle_uv_poly(
+        cycle: Sequence[tuple[int, int]],
+    ) -> tuple[tuple[Fraction, Fraction], ...]:
+        pts: list[tuple[Fraction, Fraction]] = []
+        for edge_idx, sense in cycle:
+            a, b = builder.edge_vertices[edge_idx]
+            vid = a if sense == 1 else b
+            u, v = _project_plane_uv(anchor, ax1, ax2, exact_map[vid])
+            pts.append((u, v))
+        return tuple(pts)
+
+    def signed_area2(poly: Sequence[tuple[Fraction, Fraction]]) -> Fraction:
+        acc = _ZERO
+        n = len(poly)
+        for i in range(n):
+            p0, p1 = poly[i], poly[(i + 1) % n]
+            acc += p0[0] * p1[1] - p1[0] * p0[1]
+        return acc
+
+    outers: list[tuple[int, Fraction, tuple[tuple[Fraction, Fraction], ...]]] = []
+    holes: list[tuple[int, tuple[tuple[Fraction, Fraction], ...]]] = []
+    del eff_orient
+    for idx, cyc in enumerate(rim_cycles):
+        poly = cycle_uv_poly(cyc)
+        area2 = signed_area2(poly)
+        if area2 == _ZERO:
+            raise ValueError(
+                "Degenerate zero-area rim cycle encountered during shelling."
+            )
+        if area2 > _ZERO:
+            outers.append((idx, area2, poly))
+        else:
+            holes.append((idx, poly))
+    if not outers:
+        raise ValueError("Rim cycles contain no positively oriented outer boundary loop.")
+
+    groups: dict[int, list[list[tuple[int, int]]]] = {
+        o_idx: [list(rim_cycles[o_idx])] for o_idx, _, _ in outers
+    }
+    for h_idx, h_poly in holes:
+        probe = h_poly[0]
+        enclosing = [
+            (o_area, o_idx)
+            for o_idx, o_area, o_poly in outers
+            if inside_loop(probe, o_poly)
+        ]
+        if not enclosing:
+            raise ValueError(
+                "Inner rim hole loop does not lie inside any outer rim loop."
+            )
+        _, owner = min(enclosing)
+        groups[owner].append(list(rim_cycles[h_idx]))
+    return [groups[o_idx] for o_idx, _, _ in sorted(outers)]
+
+
 def _planar_rim_directed_edges(
     geometry: BRepGeometry,
     r_face: int,
@@ -1088,6 +1788,9 @@ def _planar_rim_directed_edges(
     e_out_map: dict[int, int],
     e_in_map: dict[int, int],
     conn_edge_map: dict[int, int],
+    builder: _Builder,
+    outer_verts: tuple[_ExactVec3, ...],
+    inner_verts: tuple[_ExactVec3, ...],
     /,
 ) -> list[tuple[int, int, int, int]]:
     directed: list[tuple[int, int, int, int]] = []
@@ -1109,11 +1812,24 @@ def _planar_rim_directed_edges(
             used_out_ends.add(src_end)
     if not directed:
         return []
-    for v in sorted((used_out_starts | used_out_ends) & conn_edge_map.keys()):
-        if v in used_out_ends and v not in used_out_starts:
-            directed.append((v_out_map[v], v_in_map[v], conn_edge_map[v], 1))
-        elif v in used_out_starts and v not in used_out_ends:
-            directed.append((v_in_map[v], v_out_map[v], conn_edge_map[v], -1))
+    for v in sorted(used_out_starts | used_out_ends):
+        if (v in used_out_ends) != (v in used_out_starts):
+            if v not in conn_edge_map:
+                if v_out_map[v] == v_in_map[v]:
+                    raise ValueError(
+                        f"Zero-thickness pinch at removed-face contact vertex {v}."
+                    )
+                conn_edge_map[v] = builder.edge(
+                    ExactLineCurve(outer_verts[v], inner_verts[v]),
+                    0.0,
+                    1.0,
+                    v_out_map[v],
+                    v_in_map[v],
+                )
+            if v in used_out_ends and v not in used_out_starts:
+                directed.append((v_out_map[v], v_in_map[v], conn_edge_map[v], 1))
+            elif v in used_out_starts and v not in used_out_ends:
+                directed.append((v_in_map[v], v_out_map[v], conn_edge_map[v], -1))
     return directed
 
 
@@ -1127,7 +1843,16 @@ def _assemble_planar_shelled_solid(
     *,
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
-) -> tuple[BRepModel, dict[int, list[int]]]:
+) -> tuple[
+    BRepModel,
+    dict[int, list[int]],
+    frozenset[int],
+    dict[int, list[int]],
+    frozenset[int],
+    frozenset[int],
+    dict[int, list[int]],
+    frozenset[int],
+]:
     """Assemble exact outer kept faces, reversed inner kept faces, and planar rim walls."""
     geometry = model.geometry
     orientations = np.asarray(model.orientation, dtype=np.float64)
@@ -1155,6 +1880,7 @@ def _assemble_planar_shelled_solid(
 
     all_gaps: dict[int, float] = {}
     face_map: dict[int, list[int]] = {}
+    created_rim_faces: list[int] = []
 
     for face in kept_faces:
         eff_orient = int(orientations[face]) * shell_signs.get(face, 1)
@@ -1202,22 +1928,37 @@ def _assemble_planar_shelled_solid(
             e_out_map,
             e_in_map,
             conn_edge_map,
+            builder,
+            outer_verts,
+            inner_verts,
         )
         if not directed:
             continue
         eff_orient = int(orientations[r_face]) * shell_signs.get(r_face, 1)
         rim_cycles = _trace_directed_cycles(directed)
-        _, gaps_rim = _planar_face_stage_from_loops(
-            builder,
-            carriers[r_face],
-            eff_orient,
-            f"rim:{model.physical_tags[r_face]}",
-            rim_cycles,
-            exact_map,
+        face_groups = _group_rim_cycles_into_faces(
+            builder, carriers[r_face], eff_orient, rim_cycles, exact_map
         )
-        for ce, g in gaps_rim:
-            all_gaps[ce] = g
+        for g_idx, loop_group in enumerate(face_groups):
+            tag = (
+                f"rim:{model.physical_tags[r_face]}"
+                if len(face_groups) == 1
+                else f"rim:{model.physical_tags[r_face]}:{g_idx}"
+            )
+            f_rim, gaps_rim = _planar_face_stage_from_loops(
+                builder,
+                carriers[r_face],
+                eff_orient,
+                tag,
+                loop_group,
+                exact_map,
+            )
+            created_rim_faces.append(f_rim)
+            for ce, g in gaps_rim:
+                all_gaps[ce] = g
 
+    _verify_closed_manifold_builder(builder)
+    shell_faces, shell_orients, solid_shells = _partition_connected_face_shells(builder)
     ev_gaps = publish_endpoint_rounding(builder)
     ef_list = [all_gaps.get(ce, 0.0) for ce in range(len(builder.coedge_edges))]
     ef_gaps = tuple(ef_list) if any(ef_list) else None
@@ -1230,6 +1971,9 @@ def _assemble_planar_shelled_solid(
         staged_trims,
     ) = builder.geometry(
         solid=True,
+        shell_faces=shell_faces,
+        shell_orientations=shell_orients,
+        solid_shells=solid_shells,
         edge_vertex_gap_bounds=ev_gaps,
         edge_face_gap_bounds=ef_gaps,
     )
@@ -1244,7 +1988,29 @@ def _assemble_planar_shelled_solid(
         tessellation=tessellation,
         trim_domains=staged_trims,
     )
-    return published, face_map
+    edge_map = {e: [e_out_map[e], e_in_map[e]] for e in sorted(active_edges)}
+    deleted_edges = frozenset(
+        e for e in range(len(geometry.edge_vertices)) if e not in active_edges
+    )
+    created_edges = frozenset(conn_edge_map.values())
+    active_vertices = set(v_out_map.keys())
+    vertex_map = {
+        v: [v_out_map[v]] if v_in_map[v] == v_out_map[v] else [v_out_map[v], v_in_map[v]]
+        for v in sorted(active_vertices)
+    }
+    deleted_vertices = frozenset(
+        v for v in range(geometry.topology.num_vertices) if v not in active_vertices
+    )
+    return (
+        published,
+        face_map,
+        frozenset(created_rim_faces),
+        edge_map,
+        deleted_edges,
+        created_edges,
+        vertex_map,
+        deleted_vertices,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1303,22 +2069,168 @@ def _detect_axis_aligned_box(
     return _AxisAlignedBoxInfo(lo, hi, side_to_face, face_to_side)
 
 
-def _equiangular_unit_octant_grids(
-    deg: int = 5,
+def _bernstein_mul_2d_exact(
+    a: Sequence[Sequence[Fraction]], b: Sequence[Sequence[Fraction]], /
+) -> list[list[Fraction]]:
+    """Exact 2D tensor-product Bernstein polynomial multiplication."""
+    da, ea = len(a) - 1, len(a[0]) - 1
+    db, eb = len(b) - 1, len(b[0]) - 1
+    du, dv = da + db, ea + eb
+    out = [[_ZERO] * (dv + 1) for _ in range(du + 1)]
+    for i in range(da + 1):
+        ci_a = comb(da, i)
+        for j in range(ea + 1):
+            val = a[i][j]
+            if val == _ZERO:
+                continue
+            w_a = val * (ci_a * comb(ea, j))
+            for k in range(db + 1):
+                ci_b = comb(db, k)
+                for m in range(eb + 1):
+                    out[i + k][j + m] += w_a * b[k][m] * (ci_b * comb(eb, m))
+    for i in range(du + 1):
+        ci_d = comb(du, i)
+        for j in range(dv + 1):
+            out[i][j] = out[i][j] / (ci_d * comb(dv, j))
+    return out
+
+
+def _bernstein_du_exact(a: Sequence[Sequence[Fraction]], /) -> list[list[Fraction]]:
+    d = len(a) - 1
+    e = len(a[0]) - 1
+    return [
+        [Fraction(d) * (a[i + 1][j] - a[i][j]) for j in range(e + 1)] for i in range(d)
+    ]
+
+
+def _bernstein_dv_exact(a: Sequence[Sequence[Fraction]], /) -> list[list[Fraction]]:
+    d = len(a) - 1
+    e = len(a[0]) - 1
+    return [
+        [Fraction(e) * (a[i][j + 1] - a[i][j]) for j in range(e)] for i in range(d + 1)
+    ]
+
+
+def _bernstein_add_2d_exact(
+    a: Sequence[Sequence[Fraction]],
+    b: Sequence[Sequence[Fraction]],
+    sign: int = 1,
+    /,
+) -> list[list[Fraction]]:
+    return [[a[i][j] + sign * b[i][j] for j in range(len(a[0]))] for i in range(len(a))]
+
+
+def _certify_unit_octant_bernstein_bounds(
+    qx_pts: tuple[tuple[_ExactVec3, ...], ...], /
+) -> tuple[float, float, float]:
+    """Compute exact zero-dependency Bernstein bounds (unit_rad_ub, ang_ub, unit_jac_lb)."""
+    x_b = [[pt[0] for pt in row] for row in qx_pts]
+    y_b = [[pt[1] for pt in row] for row in qx_pts]
+    z_b = [[pt[2] for pt in row] for row in qx_pts]
+
+    r2 = _bernstein_add_2d_exact(
+        _bernstein_add_2d_exact(
+            _bernstein_mul_2d_exact(x_b, x_b), _bernstein_mul_2d_exact(y_b, y_b), 1
+        ),
+        _bernstein_mul_2d_exact(z_b, z_b),
+        1,
+    )
+    r2_m1 = [[val - _ONE for val in row] for row in r2]
+    r2_min = min(val for row in r2 for val in row)
+    r2_max = max(val for row in r2 for val in row)
+    max_abs_r2_m1 = max(abs(val) for row in r2_m1 for val in row)
+    r_lo = _iv_sqrt_nonneg((fraction_down(r2_min), fraction_up(r2_min)))[0]
+    r_hi = _iv_sqrt_nonneg((fraction_down(r2_max), fraction_up(r2_max)))[1]
+    denom_rad = _iv_add((r_lo, r_lo), (1.0, 1.0))
+    unit_rad_ub = _iv_div_pos(
+        (fraction_down(max_abs_r2_m1), fraction_up(max_abs_r2_m1)), denom_rad
+    )[1]
+
+    xu, yu, zu = (
+        _bernstein_du_exact(x_b),
+        _bernstein_du_exact(y_b),
+        _bernstein_du_exact(z_b),
+    )
+    xv, yv, zv = (
+        _bernstein_dv_exact(x_b),
+        _bernstein_dv_exact(y_b),
+        _bernstein_dv_exact(z_b),
+    )
+    nx = _bernstein_add_2d_exact(
+        _bernstein_mul_2d_exact(yu, zv), _bernstein_mul_2d_exact(zu, yv), -1
+    )
+    ny = _bernstein_add_2d_exact(
+        _bernstein_mul_2d_exact(zu, xv), _bernstein_mul_2d_exact(xu, zv), -1
+    )
+    nz = _bernstein_add_2d_exact(
+        _bernstein_mul_2d_exact(xu, yv), _bernstein_mul_2d_exact(yu, xv), -1
+    )
+    ndp = _bernstein_add_2d_exact(
+        _bernstein_add_2d_exact(
+            _bernstein_mul_2d_exact(nx, x_b), _bernstein_mul_2d_exact(ny, y_b), 1
+        ),
+        _bernstein_mul_2d_exact(nz, z_b),
+        1,
+    )
+    ndp_min = min(val for row in ndp for val in row)
+    ndp_lo = fraction_down(ndp_min)
+    if ndp_lo <= 0.0:
+        return unit_rad_ub, pi, 0.0
+
+    cx = _bernstein_add_2d_exact(
+        _bernstein_mul_2d_exact(ny, z_b), _bernstein_mul_2d_exact(nz, y_b), -1
+    )
+    cy = _bernstein_add_2d_exact(
+        _bernstein_mul_2d_exact(nz, x_b), _bernstein_mul_2d_exact(nx, z_b), -1
+    )
+    cz = _bernstein_add_2d_exact(
+        _bernstein_mul_2d_exact(nx, y_b), _bernstein_mul_2d_exact(ny, x_b), -1
+    )
+    cx_hi = fraction_up(max(abs(v) for row in cx for v in row))
+    cy_hi = fraction_up(max(abs(v) for row in cy for v in row))
+    cz_hi = fraction_up(max(abs(v) for row in cz for v in row))
+    c_sq = _iv_add(
+        _iv_add(
+            _iv_mul((cx_hi, cx_hi), (cx_hi, cx_hi)),
+            _iv_mul((cy_hi, cy_hi), (cy_hi, cy_hi)),
+        ),
+        _iv_mul((cz_hi, cz_hi), (cz_hi, cz_hi)),
+    )
+    c_hi = _iv_sqrt_nonneg(c_sq)[1]
+    ang_ub = float(np.nextafter(atan2(c_hi, ndp_lo), np.inf))
+    unit_jac_lb = _iv_div_pos((ndp_lo, ndp_lo), (r_hi, r_hi))[0]
+    return unit_rad_ub, ang_ub, unit_jac_lb
+
+
+_OCTANT_CACHE: dict[
+    int,
+    tuple[
+        tuple[
+            tuple[tuple[tuple[_ExactVec3, ...], ...], tuple[tuple[Fraction, ...], ...]],
+            ...,
+        ],
+        float,
+        float,
+        float,
+    ],
+] = {}
+
+
+def _equiangular_unit_octant_certified(
+    deg: int = 6, /
 ) -> tuple[
     tuple[
-        tuple[tuple[_ExactVec3, ...], ...],
-        tuple[tuple[Fraction, ...], ...],
+        tuple[tuple[tuple[_ExactVec3, ...], ...], tuple[tuple[Fraction, ...], ...]],
+        ...,
     ],
-    ...,
+    float,
+    float,
+    float,
 ]:
-    """Build symmetric unit-weight polynomial Bezier grids for the 3-quad octant sphere.
-
-    Uses the equiangular cubed-sphere map P_X(u, v) = (1, tan(pi/4*u), tan(pi/4*v)) / R
-    interpolated at Chebyshev-Lobatto nodes on [0, 1]^2. All three quads are exact
-    coordinate permutations of P_X so every shared interior edge and every 45-degree
-    exterior circular arc half matches bit-for-bit with unit polynomial weights.
-    """
+    """Build unit-weight polynomial Bezier octant grids with exact Bernstein error bounds."""
+    cached = _OCTANT_CACHE.get(deg)
+    if cached is not None:
+        return cached
     knots = np.asarray([0.0] * (deg + 1) + [1.0] * (deg + 1), dtype=np.float64)
     nodes = 0.5 * (1.0 - np.cos(pi * np.arange(deg + 1, dtype=np.float64) / deg))
     nodes[0], nodes[-1] = 0.0, 1.0
@@ -1334,8 +2246,6 @@ def _equiangular_unit_octant_grids(
     inv_r = 1.0 / np.sqrt(1.0 + aa * aa + bb * bb)
     samp_x = np.stack((inv_r, aa * inv_r, bb * inv_r), axis=-1)
     ctrl_x = np.einsum("ia,abk,jb->ijk", inv_mat, samp_x, inv_mat)
-    # Enforce exact symmetry ctrl_x[i, j, 0] == ctrl_x[j, i, 0] and
-    # ctrl_x[i, j, 1] == ctrl_x[j, i, 2] plus exact boundary zeros and corners.
     sym_0 = 0.5 * (ctrl_x[:, :, 0] + ctrl_x[:, :, 0].T)
     sym_1 = 0.5 * (ctrl_x[:, :, 1] + ctrl_x[:, :, 2].T)
     ctrl_x[:, :, 0] = sym_0
@@ -1345,10 +2255,8 @@ def _equiangular_unit_octant_grids(
     ctrl_x[:, 0, 2] = 0.0
     ctrl_x[0, 0] = np.asarray((1.0, 0.0, 0.0), dtype=np.float64)
 
-    # Permute coordinates for Y and Z quads so shared edges are bit-for-bit identical.
     ctrl_y = ctrl_x[:, :, (1, 0, 2)].copy()
     ctrl_z = ctrl_x[:, :, (2, 1, 0)].copy()
-
     unit_wts = tuple((_ONE,) * (deg + 1) for _ in range(deg + 1))
 
     def to_exact_grid(arr: np.ndarray) -> tuple[tuple[_ExactVec3, ...], ...]:
@@ -1364,11 +2272,16 @@ def _equiangular_unit_octant_grids(
             for i in range(deg + 1)
         )
 
-    return (
-        (to_exact_grid(ctrl_x), unit_wts),
+    qx_pts = to_exact_grid(ctrl_x)
+    octant = (
+        (qx_pts, unit_wts),
         (to_exact_grid(ctrl_y), unit_wts),
         (to_exact_grid(ctrl_z), unit_wts),
     )
+    unit_rad_ub, ang_ub, unit_jac_lb = _certify_unit_octant_bernstein_bounds(qx_pts)
+    result = (octant, unit_rad_ub, ang_ub, unit_jac_lb)
+    _OCTANT_CACHE[deg] = result
+    return result
 
 
 def _bspline_patch_from_exact(
@@ -1384,40 +2297,6 @@ def _bspline_patch_from_exact(
         [[[float(c) for c in pt] for pt in row] for row in pts_exact], dtype=np.float64
     )
     wts_num = np.asarray([[float(w) for w in row] for row in wts_exact], dtype=np.float64)
-    # Ensure exact shadows round exactly to numeric arrays.
-    pts_shadow = tuple(
-        tuple(
-            (
-                Fraction.from_float(float(pts_num[i, j, 0])),
-                Fraction.from_float(float(pts_num[i, j, 1])),
-                Fraction.from_float(float(pts_num[i, j, 2])),
-            )
-            for j in range(nv)
-        )
-        for i in range(nu)
-    )
-    wts_shadow = tuple(
-        tuple(Fraction.from_float(float(wts_num[i, j])) for j in range(nv))
-        for i in range(nu)
-    )
-    use_exact = all(
-        pts_shadow[i][j] == pts_exact[i][j] and wts_shadow[i][j] == wts_exact[i][j]
-        for i in range(nu)
-        for j in range(nv)
-    )
-    if use_exact:
-        return BSplineSurfacePatch(
-            pts_num,
-            wts_num,
-            [float(k) for k in uk_exact],
-            [float(k) for k in vk_exact],
-            pu,
-            pv,
-            exact_control_points=pts_exact,
-            exact_weights=wts_exact,
-            exact_u_knots=uk_exact,
-            exact_v_knots=vk_exact,
-        )
     return BSplineSurfacePatch(
         pts_num,
         wts_num,
@@ -1425,6 +2304,10 @@ def _bspline_patch_from_exact(
         [float(k) for k in vk_exact],
         pu,
         pv,
+        exact_control_points=pts_exact,
+        exact_weights=wts_exact,
+        exact_u_knots=uk_exact,
+        exact_v_knots=vk_exact,
     )
 
 
@@ -1438,26 +2321,15 @@ def _bspline_curve_from_exact(
     knots_exact = (_ZERO,) * (deg + 1) + (_ONE,) * (deg + 1)
     pts_num = np.asarray([[float(c) for c in pt] for pt in pts_exact], dtype=np.float64)
     wts_num = np.asarray([float(w) for w in wts_exact], dtype=np.float64)
-    pts_shadow = tuple(
-        (
-            Fraction.from_float(float(pts_num[i, 0])),
-            Fraction.from_float(float(pts_num[i, 1])),
-            Fraction.from_float(float(pts_num[i, 2])),
-        )
-        for i in range(n)
+    return BSplineCurve(
+        pts_num,
+        wts_num,
+        [float(k) for k in knots_exact],
+        deg,
+        exact_control_points=pts_exact,
+        exact_weights=wts_exact,
+        exact_knots=knots_exact,
     )
-    wts_shadow = tuple(Fraction.from_float(float(wts_num[i])) for i in range(n))
-    if pts_shadow == pts_exact and wts_shadow == wts_exact:
-        return BSplineCurve(
-            pts_num,
-            wts_num,
-            [float(k) for k in knots_exact],
-            deg,
-            exact_control_points=pts_exact,
-            exact_weights=wts_exact,
-            exact_knots=knots_exact,
-        )
-    return BSplineCurve(pts_num, wts_num, [float(k) for k in knots_exact], deg)
 
 
 def _transform_octant_grid(
@@ -1546,18 +2418,13 @@ class _RoundedBoxSession:
         self.line_edge_cache: dict[tuple[int, int], tuple[int, int]] = {}
 
     def get_vertex(self, pt: _ExactVec3) -> int:
-        pt_b = (
-            Fraction.from_float(float(pt[0])),
-            Fraction.from_float(float(pt[1])),
-            Fraction.from_float(float(pt[2])),
-        )
-        vid = self.vertex_cache.get(pt_b)
+        vid = self.vertex_cache.get(pt)
         if vid is None:
             vid = self.builder.vertex(
-                (float(pt_b[0]), float(pt_b[1]), float(pt_b[2])), exact_point=pt_b
+                (float(pt[0]), float(pt[1]), float(pt[2])), exact_point=pt
             )
-            self.vertex_cache[pt_b] = vid
-            self.exact_map[vid] = pt_b
+            self.vertex_cache[pt] = vid
+            self.exact_map[vid] = pt
         return vid
 
     def get_line_edge(self, a_pt: _ExactVec3, b_pt: _ExactVec3) -> tuple[int, int]:
@@ -1577,25 +2444,16 @@ class _RoundedBoxSession:
     def get_bspline_edge(
         self, pts: tuple[_ExactVec3, ...], wts: tuple[Fraction, ...]
     ) -> tuple[int, int]:
-        pts_b = tuple(
-            (
-                Fraction.from_float(float(p[0])),
-                Fraction.from_float(float(p[1])),
-                Fraction.from_float(float(p[2])),
-            )
-            for p in pts
-        )
-        wts_b = tuple(Fraction.from_float(float(w)) for w in wts)
-        va, vb = self.get_vertex(pts_b[0]), self.get_vertex(pts_b[-1])
-        key_fwd = (va, vb, tuple(zip(pts_b, wts_b, strict=True)))
+        va, vb = self.get_vertex(pts[0]), self.get_vertex(pts[-1])
+        key_fwd = (va, vb, tuple(zip(pts, wts, strict=True)))
         hit = self.edge_cache.get(key_fwd)
         if hit is not None:
             return hit
-        key_rev = (vb, va, tuple(zip(reversed(pts_b), reversed(wts_b), strict=True)))
+        key_rev = (vb, va, tuple(zip(reversed(pts), reversed(wts), strict=True)))
         rev = self.edge_cache.get(key_rev)
         if rev is not None:
             return rev[0], -rev[1]
-        curve = _bspline_curve_from_exact(pts_b, wts_b)
+        curve = _bspline_curve_from_exact(pts, wts)
         eid = self.builder.edge(curve, 0.0, 1.0, va, vb)
         self.edge_cache[key_fwd] = (eid, 1)
         return eid, 1
@@ -1626,14 +2484,14 @@ class _RoundedBoxSession:
         tag: str,
     ) -> int:
         patch = _bspline_patch_from_exact(pts_grid, wts_grid)
-        ep = patch.exact_control_points
-        ew = patch.exact_weights
-        e_bot, s_bot = self._bound_edge(tuple(r[0] for r in ep), tuple(r[0] for r in ew))
-        e_right, s_right = self._bound_edge(tuple(ep[-1]), tuple(ew[-1]))
-        e_top, s_top = self._bound_edge(
-            tuple(r[-1] for r in ep), tuple(r[-1] for r in ew)
+        e_bot, s_bot = self._bound_edge(
+            tuple(r[0] for r in pts_grid), tuple(r[0] for r in wts_grid)
         )
-        e_left, s_left = self._bound_edge(tuple(ep[0]), tuple(ew[0]))
+        e_right, s_right = self._bound_edge(tuple(pts_grid[-1]), tuple(wts_grid[-1]))
+        e_top, s_top = self._bound_edge(
+            tuple(r[-1] for r in pts_grid), tuple(r[-1] for r in wts_grid)
+        )
+        e_left, s_left = self._bound_edge(tuple(pts_grid[0]), tuple(wts_grid[0]))
 
         eps_uv = 1.0e-5
         sample_uvs = jnp.asarray(
@@ -1905,7 +2763,7 @@ def _add_rounded_box_rim_face(
     in_hi: _ExactVec3,
     unit_arc_halves: dict[int, _UnitArcPair],
     /,
-) -> None:
+) -> list[int]:
     lo, hi = box.lower, box.upper
     axis, side = box.face_to_side[r_face]
     coord = lo[axis] if side == -1 else hi[axis]
@@ -1929,7 +2787,7 @@ def _add_rounded_box_rim_face(
         (u_ax, -1, (u0 - r_out, v1), (u0 - r_out, v0), (iu0, iv1), (iu0, iv0)),
     )
     if not any((s_ax, s_sgn) in kept_sides for s_ax, s_sgn, *_ in side_defs):
-        return
+        return []
 
     rim_segments: list[tuple[int, int, int, int, AbstractCurve]] = []
     for s_idx, (s_ax, s_sgn, o_start, o_end, i_start, i_end) in enumerate(side_defs):
@@ -2007,21 +2865,49 @@ def _add_rounded_box_rim_face(
     rim_cycles = _trace_directed_cycles(
         [(va, vb, eid, sgn) for va, vb, eid, sgn, _ in rim_segments]
     )
-    ce_loops = [
-        [session.builder.coedge(eid, sgn, pcurve_by_edge[(eid, sgn)]) for eid, sgn in cyc]
-        for cyc in rim_cycles
-    ]
+    cycle_groups = _group_rim_cycles_into_faces(
+        session.builder, patch, 1, rim_cycles, session.exact_map
+    )
     u_min = lo[u_ax] - (r_out if (u_ax, -1) in kept_sides else _ZERO)
     u_max = hi[u_ax] + (r_out if (u_ax, 1) in kept_sides else _ZERO)
     v_min = lo[v_ax] - (r_out if (v_ax, -1) in kept_sides else _ZERO)
     v_max = hi[v_ax] + (r_out if (v_ax, 1) in kept_sides else _ZERO)
+    for _, _, _, _, pc in rim_segments:
+        if isinstance(pc, BSplineCurve):
+            for cpt in pc.exact_control_points:
+                cu, cv = cpt[0], cpt[1]
+                if isinstance(cu, Fraction) and isinstance(cv, Fraction):
+                    if cu < u_min:
+                        u_min = cu
+                    if cu > u_max:
+                        u_max = cu
+                    if cv < v_min:
+                        v_min = cv
+                    if cv > v_max:
+                        v_max = cv
     chart_box = np.asarray(
-        ((float(u_min), float(v_min)), (float(u_max), float(v_max))),
+        (
+            (fraction_down(u_min), fraction_down(v_min)),
+            (fraction_up(u_max), fraction_up(v_max)),
+        ),
         dtype=np.float64,
     )
-    session.builder.face(
-        patch, chart_box, 1, f"rim_round:{model.physical_tags[r_face]}", ce_loops
-    )
+    added_faces: list[int] = []
+    for g_idx, group in enumerate(cycle_groups):
+        ce_loops = [
+            [
+                session.builder.coedge(eid, sgn, pcurve_by_edge[(eid, sgn)])
+                for eid, sgn in cyc
+            ]
+            for cyc in group
+        ]
+        tag = (
+            f"rim_round:{model.physical_tags[r_face]}"
+            if len(cycle_groups) == 1
+            else f"rim_round:{model.physical_tags[r_face]}:{g_idx}"
+        )
+        added_faces.append(session.builder.face(patch, chart_box, 1, tag, ce_loops))
+    return added_faces
 
 
 def _shell_box_rounded(
@@ -2032,10 +2918,11 @@ def _shell_box_rounded(
     direction: ShellDirection,
     /,
     *,
+    degree: int = 6,
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
-) -> tuple[BRepModel, dict[int, list[int]]]:
-    """Construct a polynomial B-spline rounded-corner outward/symmetric box shell."""
+) -> tuple[BRepModel, dict[int, list[int]], frozenset[int], float, float, float]:
+    """Construct a certified polynomial Bezier rounded-corner outward/symmetric box shell."""
     d_lo_f, d_hi_f = _signed_offset_bounds(thickness, direction)
     r_out = Fraction.from_float(d_hi_f)
     r_in = Fraction.from_float(-d_lo_f)
@@ -2054,10 +2941,13 @@ def _shell_box_rounded(
         hi[2] - (r_in if (2, 1) in kept_sides else _ZERO),
     )
 
-    unit_octant = _equiangular_unit_octant_grids(deg=6)
+    unit_octant, unit_rad_ub, ang_ub, unit_jac_lb = _equiangular_unit_octant_certified(
+        degree
+    )
     unit_arc_halves = _extract_unit_arc_halves(unit_octant)
     session = _RoundedBoxSession()
     face_map: dict[int, list[int]] = {}
+    created_faces: list[int] = []
     outer_face_indices: list[int] = []
     inner_face_indices: list[int] = []
 
@@ -2070,12 +2960,16 @@ def _shell_box_rounded(
         outer_face_indices.append(f_out)
         face_map.setdefault(src_face, []).append(f_out)
 
-    outer_face_indices.extend(
-        _add_rounded_box_edge_blends(session, lo, hi, kept_sides, r_out, unit_arc_halves)
+    edge_blends = _add_rounded_box_edge_blends(
+        session, lo, hi, kept_sides, r_out, unit_arc_halves
     )
-    outer_face_indices.extend(
-        _add_rounded_box_corner_blends(session, lo, hi, kept_sides, r_out, unit_octant)
+    corner_blends = _add_rounded_box_corner_blends(
+        session, lo, hi, kept_sides, r_out, unit_octant
     )
+    outer_face_indices.extend(edge_blends)
+    outer_face_indices.extend(corner_blends)
+    created_faces.extend(edge_blends)
+    created_faces.extend(corner_blends)
 
     if not removed_indices:
         for axis in range(3):
@@ -2117,20 +3011,22 @@ def _shell_box_rounded(
             )
             face_map.setdefault(src_face, []).append(f_in)
         for r_face in sorted(removed_indices):
-            _add_rounded_box_rim_face(
-                session,
-                model,
-                box,
-                r_face,
-                kept_sides,
-                r_out,
-                in_lo,
-                in_hi,
-                unit_arc_halves,
+            created_faces.extend(
+                _add_rounded_box_rim_face(
+                    session,
+                    model,
+                    box,
+                    r_face,
+                    kept_sides,
+                    r_out,
+                    in_lo,
+                    in_hi,
+                    unit_arc_halves,
+                )
             )
-        shell_faces = None
-        shell_orients = None
-        solid_shells = None
+        shell_faces, shell_orients, solid_shells = _partition_connected_face_shells(
+            session.builder
+        )
 
     geom, patches, bounds, orients, tags, trims = session.builder.geometry(
         solid=True,
@@ -2149,7 +3045,10 @@ def _shell_box_rounded(
         tessellation=tessellation,
         trim_domains=trims,
     )
-    return published, face_map
+    r_f = float(r_out)
+    pos_bound = _iv_mul((r_f, r_f), (unit_rad_ub, unit_rad_ub))[1]
+    jac_lb = _iv_mul(_iv_mul((r_f, r_f), (r_f, r_f)), (unit_jac_lb, unit_jac_lb))[0]
+    return published, face_map, frozenset(created_faces), pos_bound, ang_ub, jac_lb
 
 
 # ---------------------------------------------------------------------------
@@ -2208,39 +3107,50 @@ def _classify_cylinder_or_cone_face(
     model: BRepModel, face: int, patch: object, /
 ) -> _AxisymmetricWallSpec | float | None:
     """Classify one face of a candidate cylinder/cone as a wall spec, cap z-coord, or None."""
+    if len(model.geometry.face_loops[face]) != 1:
+        return None
     if isinstance(patch, CylinderPatch):
         axis = np.asarray(patch.axis, dtype=np.float64)
-        axis = axis / float(binary64_norm(axis))
+        axis_len = float(binary64_norm(axis))
+        axis_unit = axis / axis_len
         b = np.asarray(model.parameter_bounds[face], dtype=np.float64)
+        if abs((float(b[1, 0]) - float(b[0, 0])) - _TWO_PI) > 1.0e-12:
+            return None
         r = float(patch.radius)
         return _AxisymmetricWallSpec(
             face,
             np.asarray(patch.origin, dtype=np.float64),
-            axis,
-            float(b[0, 1]),
-            float(b[1, 1]),
+            axis_unit,
+            float(b[0, 1]) * axis_len,
+            float(b[1, 1]) * axis_len,
             r,
             r,
         )
     if isinstance(patch, ConePatch):
         axis = np.asarray(patch.axis, dtype=np.float64)
-        axis = axis / float(binary64_norm(axis))
+        axis_len = float(binary64_norm(axis))
+        axis_unit = axis / axis_len
         b = np.asarray(model.parameter_bounds[face], dtype=np.float64)
-        z_lo, z_hi = float(b[0, 1]), float(b[1, 1])
+        if abs((float(b[1, 0]) - float(b[0, 0])) - _TWO_PI) > 1.0e-12:
+            return None
+        v_lo, v_hi = float(b[0, 1]), float(b[1, 1])
         slope = tan(float(patch.semi_angle))
         r_ref = float(patch.reference_radius)
         return _AxisymmetricWallSpec(
             face,
             np.asarray(patch.origin, dtype=np.float64),
-            axis,
-            z_lo,
-            z_hi,
-            r_ref + z_lo * slope,
-            r_ref + z_hi * slope,
+            axis_unit,
+            v_lo * axis_len,
+            v_hi * axis_len,
+            r_ref + v_lo * slope,
+            r_ref + v_hi * slope,
         )
     if isinstance(patch, PlanePatch):
         return float("nan")
     if not isinstance(patch, RevolutionSurface):
+        return None
+    b = np.asarray(model.parameter_bounds[face], dtype=np.float64)
+    if abs((float(b[1, 0]) - float(b[0, 0])) - _TWO_PI) > 1.0e-12:
         return None
     witness = _quadric_witness_for_face(model, face)
     if witness is None:
@@ -2300,19 +3210,65 @@ def _detect_cylinder_or_cone(model: BRepModel, /) -> _CylinderConeInfo | None:
     bottom_face: int | None = None
     top_face: int | None = None
     tol = 1.0e-9 * max(1.0, wall.z_hi - wall.z_lo)
+    verts_f = np.asarray(model.geometry.vertex_points, dtype=np.float64)
     for face, z_val in cap_planes:
+        patch = model.patches[face]
         if not isfinite(z_val):
-            patch = model.patches[face]
             if not isinstance(patch, PlanePatch):
+                return None
+            n_raw = np.cross(
+                np.asarray(patch.first_axis, dtype=np.float64),
+                np.asarray(patch.second_axis, dtype=np.float64),
+            )
+            n_len = float(binary64_norm(n_raw))
+            if n_len <= 1.0e-12:
+                return None
+            n_unit = n_raw / n_len
+            if float(binary64_norm(np.cross(n_unit, wall.axis))) > 1.0e-9:
                 return None
             rel = np.asarray(patch.origin, dtype=np.float64) - wall.origin
             z_val = float(np.dot(rel, wall.axis))
+        elif isinstance(patch, RevolutionSurface):
+            witness = _quadric_witness_for_face(model, face)
+            if witness is None or witness.origin_exact is None:
+                return None
+            cap_axis = np.asarray(
+                tuple(float(v) for v in witness.axis_exact), dtype=np.float64
+            )
+            cap_axis = cap_axis / float(binary64_norm(cap_axis))
+            if float(binary64_norm(np.cross(cap_axis, wall.axis))) > 1.0e-9:
+                return None
+            # Re-project cap plane onto wall.origin / wall.axis frame.
+            cap_orig = np.asarray(
+                tuple(float(v) for v in witness.origin_exact), dtype=np.float64
+            )
+            cap_pt = cap_orig + z_val * cap_axis
+            z_val = float(np.dot(cap_pt - wall.origin, wall.axis))
+        # Verify every vertex incident to this cap lies at axial level z_val (rejects oblique caps).
+        for loop in model.geometry.face_loops[face]:
+            for ce in loop:
+                e_idx = model.geometry.coedge_edges[ce]
+                for vid in model.geometry.edge_vertices[e_idx]:
+                    vz = float(np.dot(verts_f[vid] - wall.origin, wall.axis))
+                    if abs(vz - z_val) > 1.0e-7 * max(1.0, wall.z_hi - wall.z_lo):
+                        return None
         if abs(z_val - wall.z_lo) <= tol and bottom_face is None:
             bottom_face = face
         elif abs(z_val - wall.z_hi) <= tol and top_face is None:
             top_face = face
         else:
             return None
+
+    # Every wall boundary vertex must lie at z_lo or z_hi (rejects oblique/non-planar trims on wall).
+    for loop in model.geometry.face_loops[wall.face]:
+        for ce in loop:
+            e_idx = model.geometry.coedge_edges[ce]
+            for vid in model.geometry.edge_vertices[e_idx]:
+                vz = float(np.dot(verts_f[vid] - wall.origin, wall.axis))
+                if abs(vz - wall.z_lo) > 1.0e-7 * max(1.0, wall.z_hi - wall.z_lo) and abs(
+                    vz - wall.z_hi
+                ) > 1.0e-7 * max(1.0, wall.z_hi - wall.z_lo):
+                    return None
 
     return _CylinderConeInfo(
         base_center=wall.origin + wall.z_lo * wall.axis,
@@ -2327,10 +3283,16 @@ def _detect_cylinder_or_cone(model: BRepModel, /) -> _CylinderConeInfo | None:
 
 
 def _detect_sphere(model: BRepModel, /) -> _SphereInfo | None:
-    if len(model.patches) != 1:
+    if len(model.patches) != 1 or len(model.geometry.face_loops[0]) != 1:
         return None
     patch = model.patches[0]
+    b = np.asarray(model.parameter_bounds[0], dtype=np.float64)
     if isinstance(patch, SpherePatch):
+        if (
+            abs((float(b[1, 0]) - float(b[0, 0])) - _TWO_PI) > 1.0e-12
+            or abs((float(b[1, 1]) - float(b[0, 1])) - pi) > 1.0e-12
+        ):
+            return None
         axis = np.asarray(patch.axis, dtype=np.float64)
         return _SphereInfo(
             center=np.asarray(patch.center, dtype=np.float64),
@@ -2338,6 +3300,8 @@ def _detect_sphere(model: BRepModel, /) -> _SphereInfo | None:
             radius=float(patch.radius),
         )
     if isinstance(patch, RevolutionSurface):
+        if abs((float(b[1, 0]) - float(b[0, 0])) - _TWO_PI) > 1.0e-12:
+            return None
         witness = patch.exact_sphere_revolution_witness()
         if witness is not None:
             center_e, radius_e, axis_e, _ = witness
@@ -2351,10 +3315,16 @@ def _detect_sphere(model: BRepModel, /) -> _SphereInfo | None:
 
 
 def _detect_torus(model: BRepModel, /) -> _TorusInfo | None:
-    if len(model.patches) != 1:
+    if len(model.patches) != 1 or len(model.geometry.face_loops[0]) != 1:
         return None
     patch = model.patches[0]
+    b = np.asarray(model.parameter_bounds[0], dtype=np.float64)
     if isinstance(patch, TorusPatch):
+        if (
+            abs((float(b[1, 0]) - float(b[0, 0])) - _TWO_PI) > 1.0e-12
+            or abs((float(b[1, 1]) - float(b[0, 1])) - _TWO_PI) > 1.0e-12
+        ):
+            return None
         axis = np.asarray(patch.axis, dtype=np.float64)
         return _TorusInfo(
             center=np.asarray(patch.center, dtype=np.float64),
@@ -2363,6 +3333,11 @@ def _detect_torus(model: BRepModel, /) -> _TorusInfo | None:
             minor_radius=float(patch.minor_radius),
         )
     if isinstance(patch, RevolutionSurface) and isinstance(patch.curve, CircleCurve):
+        if (
+            abs((float(b[1, 0]) - float(b[0, 0])) - _TWO_PI) > 1.0e-12
+            or abs((float(b[1, 1]) - float(b[0, 1])) - _TWO_PI) > 1.0e-12
+        ):
+            return None
         axis = np.asarray(patch.axis_direction, dtype=np.float64)
         axis = axis / float(binary64_norm(axis))
         origin = np.asarray(patch.axis_origin, dtype=np.float64)
@@ -2379,6 +3354,80 @@ def _detect_torus(model: BRepModel, /) -> _TorusInfo | None:
     return None
 
 
+def _classify_revolved_shell_lineage(
+    shelled: BRepModel,
+    info: _CylinderConeInfo,
+    *,
+    has_bot: bool,
+    has_top: bool,
+    z_out_bot: float,
+    z_in_bot: float,
+    z_out_top: float,
+    z_in_top: float,
+) -> tuple[dict[int, list[int]], frozenset[int]]:
+    """Classify each face of a revolved axisymmetric shell to source face or created rim/fillet."""
+    fmap: dict[int, list[int]] = {info.wall_face: []}
+    if has_bot and info.bottom_face is not None:
+        fmap[info.bottom_face] = []
+    if has_top and info.top_face is not None:
+        fmap[info.top_face] = []
+    created: list[int] = []
+    tol = 1.0e-7 * max(1.0, info.height)
+
+    for idx, patch in enumerate(shelled.patches):
+        if isinstance(patch, (CylinderPatch, ConePatch)):
+            fmap[info.wall_face].append(idx)
+            continue
+        if isinstance(patch, TorusPatch):
+            created.append(idx)
+            continue
+        z_plane: float | None = None
+        if isinstance(patch, PlanePatch):
+            rel = np.asarray(patch.origin, dtype=np.float64) - info.base_center
+            z_plane = float(np.dot(rel, info.axis))
+        elif isinstance(patch, RevolutionSurface):
+            wit = _quadric_witness_for_face(shelled, idx)
+            if wit is not None and wit.family in ("cylinder", "cone"):
+                fmap[info.wall_face].append(idx)
+                continue
+            if (
+                wit is not None
+                and wit.family == "plane"
+                and wit.axial_origin_exact is not None
+                and wit.origin_exact is not None
+            ):
+                p_orig = np.asarray(
+                    tuple(float(v) for v in wit.origin_exact), dtype=np.float64
+                )
+                p_ax = np.asarray(
+                    tuple(float(v) for v in wit.axis_exact), dtype=np.float64
+                )
+                p_ax = p_ax / float(binary64_norm(p_ax))
+                pt = p_orig + float(wit.axial_origin_exact) * p_ax
+                z_plane = float(np.dot(pt - info.base_center, info.axis))
+            else:
+                created.append(idx)
+                continue
+        if z_plane is None:
+            created.append(idx)
+            continue
+        if (
+            has_bot
+            and info.bottom_face is not None
+            and (abs(z_plane - z_out_bot) <= tol or abs(z_plane - z_in_bot) <= tol)
+        ):
+            fmap[info.bottom_face].append(idx)
+        elif (
+            has_top
+            and info.top_face is not None
+            and (abs(z_plane - z_out_top) <= tol or abs(z_plane - z_in_top) <= tol)
+        ):
+            fmap[info.top_face].append(idx)
+        else:
+            created.append(idx)
+    return fmap, frozenset(created)
+
+
 def _shell_cylinder_or_cone(
     model: BRepModel,
     info: _CylinderConeInfo,
@@ -2391,12 +3440,17 @@ def _shell_cylinder_or_cone(
     *,
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
-) -> tuple[BRepModel | None, dict[int, list[int]], str]:
-    """Shell a cylinder or conical frustum (0, 1, or 2 removed caps)."""
+) -> tuple[
+    BRepModel | None, dict[int, list[int]], frozenset[int], ShellThickenStatus, str
+]:
+    """Shell a cylinder, conical frustum, or true apex cone (0, 1, or 2 removed caps)."""
+    del thickness
     if info.wall_face in removed_indices:
         return (
             None,
             {},
+            frozenset(),
+            "unresolved",
             "Removing the lateral cylindrical/conical wall leaves no connected shell.",
         )
     t_wall = face_thicknesses[info.wall_face]
@@ -2411,62 +3465,147 @@ def _shell_cylinder_or_cone(
         face_thicknesses[info.top_face] if has_top and info.top_face is not None else 0.0
     )
 
-    # Slant wall radial shift per unit normal offset: sec(alpha) = L / H.
     dr = info.r_top - info.r_bottom
+    is_cylinder = abs(dr) <= 1.0e-12 * max(1.0, info.r_bottom, info.r_top)
+    is_top_apex = info.top_face is None and abs(info.r_top) <= 1.0e-12
+    is_bot_apex = info.bottom_face is None and abs(info.r_bottom) <= 1.0e-12
     slant_len = sqrt(dr * dr + info.height * info.height)
     radial_scale = slant_len / info.height
+
+    use_round = corner_mode == "round" and direction in ("outward", "symmetric")
+    if use_round and (has_bot or has_top or is_top_apex or is_bot_apex):
+        kept_vals = {t_wall}
+        if has_bot:
+            kept_vals.add(t_bot)
+        if has_top:
+            kept_vals.add(t_top)
+        if len(kept_vals) > 1:
+            return (
+                None,
+                {},
+                frozenset(),
+                "unsupported",
+                "corner_mode='round' requires uniform wall thickness across rounded corners.",
+            )
+        if not is_cylinder:
+            return (
+                None,
+                {},
+                frozenset(),
+                "unsupported",
+                "corner_mode='round' outward/symmetric shelling on conical solids is not supported.",
+            )
 
     w_lo, w_hi = _signed_offset_bounds(t_wall, direction)
     b_lo, b_hi = _signed_offset_bounds(t_bot, direction) if has_bot else (0.0, 0.0)
     u_lo, u_hi = _signed_offset_bounds(t_top, direction) if has_top else (0.0, 0.0)
 
-    # Outer and inner axial bounds.
-    z_out_bot = -b_hi
-    z_out_top = info.height + u_hi
-    z_in_bot = -b_lo
-    z_in_top = info.height + u_lo
+    def radius_on_wall(z: float, normal_shift: float) -> float:
+        base_r = info.r_bottom + (dr / info.height) * z
+        return base_r + normal_shift * radial_scale
+
+    # Outer and inner axial bounds; true apex cones extend/recess along the axis without truncation.
+    if is_bot_apex:
+        z_out_bot = -w_hi * slant_len / info.r_top
+        z_in_bot = -w_lo * slant_len / info.r_top
+        r_out_bot = 0.0
+        r_in_bot = 0.0
+    else:
+        z_out_bot = -b_hi
+        z_in_bot = -b_lo
+        r_out_bot = radius_on_wall(z_out_bot, w_hi)
+        r_in_bot = radius_on_wall(z_in_bot, w_lo)
+
+    if is_top_apex:
+        z_out_top = info.height + w_hi * slant_len / info.r_bottom
+        z_in_top = info.height + w_lo * slant_len / info.r_bottom
+        r_out_top = 0.0
+        r_in_top = 0.0
+    else:
+        z_out_top = info.height + u_hi
+        z_in_top = info.height + u_lo
+        r_out_top = radius_on_wall(z_out_top, w_hi)
+        r_in_top = radius_on_wall(z_in_top, w_lo)
 
     if not (z_in_top > z_in_bot):
         return (
             None,
             {},
+            frozenset(),
+            "unresolved",
             f"Axial wall thickness ({t_bot + t_top:g}) meets or exceeds height ({info.height:g}).",
         )
 
-    def radius_on_wall(z: float, normal_shift: float) -> float:
-        base_r = info.r_bottom + (dr / info.height) * z
-        return base_r + normal_shift * radial_scale
-
-    r_out_bot = radius_on_wall(z_out_bot, w_hi)
-    r_out_top = radius_on_wall(z_out_top, w_hi)
-    r_in_bot = radius_on_wall(z_in_bot, w_lo)
-    r_in_top = radius_on_wall(z_in_top, w_lo)
-
     min_in_r = min(r_in_bot, r_in_top)
     max_in_r = max(r_in_bot, r_in_top)
-    if min_in_r < 0.0 or max_in_r <= 0.0:
+    if min_in_r < -1.0e-12 or max_in_r <= 0.0:
         return (
             None,
             {},
+            frozenset(),
+            "unresolved",
             f"Radial wall thickness ({t_wall:g}) causes inner wall to collapse past the axis.",
         )
-    if min(r_out_bot, r_out_top) < 0.0 or max(r_out_bot, r_out_top) <= 0.0:
-        return None, {}, "Outer cylindrical/conical wall radius collapsed."
+    r_in_bot = max(0.0, r_in_bot)
+    r_in_top = max(0.0, r_in_top)
+    if min(r_out_bot, r_out_top) < -1.0e-12 or max(r_out_bot, r_out_top) <= 0.0:
+        return (
+            None,
+            {},
+            frozenset(),
+            "unresolved",
+            "Outer cylindrical/conical wall radius collapsed.",
+        )
+    r_out_bot = max(0.0, r_out_bot)
+    r_out_top = max(0.0, r_out_top)
     if not (r_in_bot < r_out_bot or r_in_top < r_out_top):
-        return None, {}, "Inner wall radius does not stay strictly inside outer wall."
+        return (
+            None,
+            {},
+            frozenset(),
+            "unresolved",
+            "Inner wall radius does not stay strictly inside outer wall.",
+        )
+
+    plane = _axial_plane(info.base_center, info.axis)
+    assembly = model.geometry.assembly_graph
 
     # Case 1: Zero removed faces -> watertight 2-shell closed cavity solid!
     if not removed_indices:
-        plane = _axial_plane(info.base_center, info.axis)
 
         def _revolved_frustum(
-            rb: float, rt: float, zb: float, zt: float, tag_id: str
+            rb: float,
+            rt: float,
+            zb: float,
+            zt: float,
+            tag_id: str,
+            rounded_r: float = 0.0,
         ) -> BRepModel:
-            raw_pts = [(0.0, zb), (rb, zb), (rt, zt), (0.0, zt)]
-            uniq = [pt for idx, pt in enumerate(raw_pts) if pt not in raw_pts[:idx]]
-            prof = PlanarProfile(
-                plane, ProfileLoop.polygon(np.asarray(uniq, dtype=np.float64))
-            )
+            if rounded_r > 0.0 and is_cylinder:
+                r_base = info.r_bottom
+                pts_r = (
+                    (0.0, -rounded_r),
+                    (r_base, -rounded_r),
+                    (r_base + rounded_r, 0.0),
+                    (r_base + rounded_r, info.height),
+                    (r_base, info.height + rounded_r),
+                    (0.0, info.height + rounded_r),
+                )
+                segs_r: tuple[ProfileSegment, ...] = (
+                    ProfileLine(),
+                    ProfileArc((r_base, 0.0), counterclockwise=True),
+                    ProfileLine(),
+                    ProfileArc((r_base, info.height), counterclockwise=True),
+                    ProfileLine(),
+                    ProfileLine(),
+                )
+                prof = PlanarProfile(plane, ProfileLoop(pts_r, segs_r))
+            else:
+                raw_pts = [(0.0, zb), (rb, zb), (rt, zt), (0.0, zt)]
+                uniq = [pt for idx, pt in enumerate(raw_pts) if pt not in raw_pts[:idx]]
+                prof = PlanarProfile(
+                    plane, ProfileLoop.polygon(np.asarray(uniq, dtype=np.float64))
+                )
             return brep_revolution(
                 prof,
                 (0.0, 0.0),
@@ -2479,7 +3618,12 @@ def _shell_cylinder_or_cone(
             model
             if direction == "inward"
             else _revolved_frustum(
-                r_out_bot, r_out_top, z_out_bot, z_out_top, f"{source_id}-outer"
+                r_out_bot,
+                r_out_top,
+                z_out_bot,
+                z_out_top,
+                f"{source_id}-outer",
+                rounded_r=w_hi if use_round else 0.0,
             )
         )
         inner_model = (
@@ -2490,19 +3634,33 @@ def _shell_cylinder_or_cone(
             )
         )
         merged = _merge_two_shell_solid(
-            outer_model, inner_model, source_id=source_id, tessellation=tessellation
+            outer_model,
+            inner_model,
+            source_id=source_id,
+            tessellation=tessellation,
+            assembly_graph=assembly,
         )
-        nf = len(outer_model.patches)
-        fmap = {i: [i, i + nf] for i in range(min(nf, len(model.patches)))}
-        return merged, fmap, ""
+        fmap, created = _classify_revolved_shell_lineage(
+            merged,
+            info,
+            has_bot=has_bot,
+            has_top=has_top,
+            z_out_bot=z_out_bot,
+            z_in_bot=z_in_bot,
+            z_out_top=z_out_top,
+            z_in_top=z_in_top,
+        )
+        return merged, fmap, created, "certified", ""
 
-    # Case 2: Open cup (1 cap kept) or open pipe (0 caps kept) -> exact 2pi revolution!
-    if not has_bot and not has_top:
-        # Both caps removed -> pipe/frustum tube: require strictly positive inner radius at both ends.
+    # Case 2: Open cup (1 cap kept), open-bottom true cone, or open pipe (0 caps kept)!
+    loop_out: ProfileLoop
+    if not has_bot and not has_top and not is_top_apex and not is_bot_apex:
         if r_in_bot <= 0.0 or r_in_top <= 0.0:
             return (
                 None,
                 {},
+                frozenset(),
+                "unresolved",
                 f"Wall thickness ({t_wall:g}) collapses open pipe inner radius to non-positive.",
             )
         corners = (
@@ -2511,60 +3669,161 @@ def _shell_cylinder_or_cone(
             (r_out_top, z_out_top),
             (r_in_top, z_in_top),
         )
-    elif has_bot and not has_top:
-        # Top cap removed -> open-top cup!
-        if r_in_top <= 0.0:
-            return (
-                None,
-                {},
-                f"Wall thickness ({t_wall:g}) collapses top opening radius to non-positive.",
-            )
-        raw_corners = [
-            (0.0, z_out_bot),
-            (r_out_bot, z_out_bot),
-            (r_out_top, z_out_top),
-            (r_in_top, z_out_top),
-            (r_in_bot, z_in_bot),
-            (0.0, z_in_bot),
-        ]
-        corners = tuple(
-            pt for idx, pt in enumerate(raw_corners) if pt not in raw_corners[:idx]
-        )
-    else:
-        # Bottom cap removed -> inverted open-bottom cup!
+        loop_out = ProfileLoop.polygon(np.asarray(corners, dtype=np.float64))
+    elif not has_bot and is_top_apex:
+        # True apex cone with bottom cap removed -> hollow cone terminating at sharp inner/outer apices!
         if r_in_bot <= 0.0:
             return (
                 None,
                 {},
-                f"Wall thickness ({t_wall:g}) collapses bottom opening radius to non-positive.",
+                frozenset(),
+                "unresolved",
+                f"Wall thickness ({t_wall:g}) collapses open-bottom cone inner radius to non-positive.",
             )
-        raw_corners = [
+        corners = (
             (0.0, z_in_top),
-            (r_in_top, z_in_top),
             (r_in_bot, z_out_bot),
             (r_out_bot, z_out_bot),
-            (r_out_top, z_out_top),
             (0.0, z_out_top),
-        ]
-        corners = tuple(
-            pt for idx, pt in enumerate(raw_corners) if pt not in raw_corners[:idx]
         )
+        loop_out = ProfileLoop.polygon(np.asarray(corners, dtype=np.float64))
+    elif not has_top and is_bot_apex:
+        # Inverted true apex cone with top cap removed.
+        if r_in_top <= 0.0:
+            return (
+                None,
+                {},
+                frozenset(),
+                "unresolved",
+                f"Wall thickness ({t_wall:g}) collapses open-top cone inner radius to non-positive.",
+            )
+        corners = (
+            (0.0, z_out_bot),
+            (r_out_top, z_out_top),
+            (r_in_top, z_out_top),
+            (0.0, z_in_bot),
+        )
+        loop_out = ProfileLoop.polygon(np.asarray(corners, dtype=np.float64))
+    elif has_bot and not has_top:
+        if r_in_top <= 0.0:
+            return (
+                None,
+                {},
+                frozenset(),
+                "unresolved",
+                f"Wall thickness ({t_wall:g}) collapses top opening radius to non-positive.",
+            )
+        if use_round and w_hi > 0.0:
+            r_base = info.r_bottom
+            pts_c = (
+                (0.0, z_out_bot),
+                (r_base, z_out_bot),
+                (r_out_bot, 0.0),
+                (r_out_top, z_out_top),
+                (r_in_top, z_out_top),
+                (r_in_bot, z_in_bot),
+                (0.0, z_in_bot),
+            )
+            segs_c: tuple[ProfileSegment, ...] = (
+                ProfileLine(),
+                ProfileArc((r_base, 0.0), counterclockwise=True),
+                ProfileLine(),
+                ProfileLine(),
+                ProfileLine(),
+                ProfileLine(),
+                ProfileLine(),
+            )
+            loop_out = ProfileLoop(pts_c, segs_c)
+        else:
+            raw_corners = [
+                (0.0, z_out_bot),
+                (r_out_bot, z_out_bot),
+                (r_out_top, z_out_top),
+                (r_in_top, z_out_top),
+                (r_in_bot, z_in_bot),
+                (0.0, z_in_bot),
+            ]
+            corners = tuple(
+                pt for idx, pt in enumerate(raw_corners) if pt not in raw_corners[:idx]
+            )
+            loop_out = ProfileLoop.polygon(np.asarray(corners, dtype=np.float64))
+    else:
+        if r_in_bot <= 0.0:
+            return (
+                None,
+                {},
+                frozenset(),
+                "unresolved",
+                f"Wall thickness ({t_wall:g}) collapses bottom opening radius to non-positive.",
+            )
+        if use_round and w_hi > 0.0:
+            r_base = info.r_top
+            pts_c = (
+                (0.0, z_in_top),
+                (r_in_top, z_in_top),
+                (r_in_bot, z_out_bot),
+                (r_out_bot, z_out_bot),
+                (r_out_top, info.height),
+                (r_base, z_out_top),
+                (0.0, z_out_top),
+            )
+            segs_c = (
+                ProfileLine(),
+                ProfileLine(),
+                ProfileLine(),
+                ProfileLine(),
+                ProfileArc((r_base, info.height), counterclockwise=True),
+                ProfileLine(),
+                ProfileLine(),
+            )
+            loop_out = ProfileLoop(pts_c, segs_c)
+        else:
+            raw_corners = [
+                (0.0, z_in_top),
+                (r_in_top, z_in_top),
+                (r_in_bot, z_out_bot),
+                (r_out_bot, z_out_bot),
+                (r_out_top, z_out_top),
+                (0.0, z_out_top),
+            ]
+            corners = tuple(
+                pt for idx, pt in enumerate(raw_corners) if pt not in raw_corners[:idx]
+            )
+            loop_out = ProfileLoop.polygon(np.asarray(corners, dtype=np.float64))
 
-    del corner_mode, thickness
-    plane = _axial_plane(info.base_center, info.axis)
-    profile = PlanarProfile(
-        plane, ProfileLoop.polygon(np.asarray(corners, dtype=np.float64))
-    )
+    profile = PlanarProfile(plane, loop_out)
     shelled = brep_revolution(
         profile,
         (0.0, 0.0),
         (0.0, 1.0),
         coordinate_contract=model.coordinate_contract,
-        tessellation=tessellation,
+        tessellation=None
+        if not _assembly_is_default_identity(assembly)
+        else tessellation,
         source_id=source_id,
     )
-    fmap = {info.wall_face: list(range(len(shelled.patches)))}
-    return shelled, fmap, ""
+    attached = _attach_assembly_graph(
+        shelled, assembly, source_id=source_id, tessellation=tessellation
+    )
+    if attached is None:
+        return (
+            None,
+            {},
+            frozenset(),
+            "unsupported",
+            "Unable to preserve source assembly graph on shelled axisymmetric solid.",
+        )
+    fmap, created = _classify_revolved_shell_lineage(
+        attached,
+        info,
+        has_bot=has_bot,
+        has_top=has_top,
+        z_out_bot=z_out_bot,
+        z_in_bot=z_in_bot,
+        z_out_top=z_out_top,
+        z_in_top=z_in_top,
+    )
+    return attached, fmap, created, "certified", ""
 
 
 def _shell_sphere(
@@ -2609,7 +3868,11 @@ def _shell_sphere(
         )
     )
     merged = _merge_two_shell_solid(
-        outer_m, inner_m, source_id=source_id, tessellation=tessellation
+        outer_m,
+        inner_m,
+        source_id=source_id,
+        tessellation=tessellation,
+        assembly_graph=model.geometry.assembly_graph,
     )
     return merged, {0: [0, 1]}, ""
 
@@ -2664,7 +3927,11 @@ def _shell_torus(
         )
     )
     merged = _merge_two_shell_solid(
-        outer_m, inner_m, source_id=source_id, tessellation=tessellation
+        outer_m,
+        inner_m,
+        source_id=source_id,
+        tessellation=tessellation,
+        assembly_graph=model.geometry.assembly_graph,
     )
     return merged, {0: [0, 1]}, ""
 
@@ -2771,6 +4038,7 @@ def _shell_planar_solid(
     thickness: float,
     corner_mode: ShellCornerMode,
     direction: ShellDirection,
+    approximation: CertifiedApproximationPolicy | None,
     /,
     *,
     source_id: str,
@@ -2788,7 +4056,7 @@ def _shell_planar_solid(
             "Planar solid edges lack certified convexity classification.",
         )
 
-    # Exact rounded outward / symmetric box shelling.
+    # Certified polynomial Bezier rounded outward / symmetric box shelling.
     box_info = _detect_axis_aligned_box(model, planes)
     if corner_mode == "round" and direction in ("outward", "symmetric"):
         if box_info is None:
@@ -2799,6 +4067,27 @@ def _shell_planar_solid(
                 corner_mode,
                 "unsupported",
                 "corner_mode='round' outward shelling is supported on axis-aligned boxes.",
+            )
+        if approximation is not None and approximation.mode == "exact_only":
+            refusal_ev = CertifiedApproximationEvidence(
+                status="refused",
+                operation="brep_shell",
+                source_revisions=(model.source_revision,),
+                target_revision="",
+                policy_id=approximation.policy_id,
+                position_bound=0.0,
+                angular_bound=0.0,
+                regularity_certified=False,
+                reason="Policy mode 'exact_only' refuses polynomial rounded-corner box approximation.",
+            )
+            return _shell_refusal(
+                model,
+                removed,
+                thickness,
+                corner_mode,
+                "unsupported",
+                refusal_ev.reason,
+                evidence=refusal_ev,
             )
         kept_vals = set(face_thicknesses.values())
         if len(kept_vals) > 1:
@@ -2836,27 +4125,151 @@ def _shell_planar_solid(
                         "unresolved",
                         f"Symmetric rounded shell thickness ({t_uniform:g}) collapses box axis {ax} span ({float(span):g}).",
                     )
-        published, fmap = _shell_box_rounded(
-            model,
-            box_info,
-            removed_indices,
-            t_uniform,
-            direction,
-            source_id=source_id,
-            tessellation=tessellation,
+        _, d_hi_f = _signed_offset_bounds(t_uniform, direction)
+        max_deg = (
+            6 if approximation is None else min(10, max(2, approximation.max_degree))
         )
+        start_deg = min(6, max_deg)
+        chosen_deg = start_deg
+        if approximation is not None:
+            for cand_deg in range(start_deg, max_deg + 1):
+                _, u_rad, u_ang, u_jac = _equiangular_unit_octant_certified(cand_deg)
+                p_b = _iv_mul((d_hi_f, d_hi_f), (u_rad, u_rad))[1]
+                chosen_deg = cand_deg
+                if (
+                    u_jac > 0.0
+                    and p_b <= approximation.position_tolerance
+                    and (
+                        approximation.required_continuity == "G0"
+                        or u_ang <= approximation.angular_tolerance
+                    )
+                ):
+                    break
+        assembly = model.geometry.assembly_graph
+        try:
+            (
+                published_raw,
+                fmap,
+                created_faces,
+                pos_bound,
+                ang_bound,
+                jac_lb,
+            ) = _shell_box_rounded(
+                model,
+                box_info,
+                removed_indices,
+                t_uniform,
+                direction,
+                degree=chosen_deg,
+                source_id=source_id,
+                tessellation=(
+                    None if not _assembly_is_default_identity(assembly) else tessellation
+                ),
+            )
+        except ValueError as err:
+            return _shell_refusal(
+                model, removed, thickness, corner_mode, "unresolved", str(err)
+            )
+        policy_id = (
+            _EXACT_SHELL_POLICY_ID if approximation is None else approximation.policy_id
+        )
+        if jac_lb <= 0.0:
+            ev_fail = CertifiedApproximationEvidence(
+                status="unresolved",
+                operation="brep_shell",
+                source_revisions=(model.source_revision,),
+                target_revision="",
+                policy_id=policy_id,
+                position_bound=pos_bound,
+                angular_bound=ang_bound,
+                minimum_jacobian_lower_bound=0.0,
+                regularity_certified=False,
+                non_self_intersection_certified=False,
+                reason="Rounded box Bezier octant failed regularity certification.",
+            )
+            return _shell_refusal(
+                model,
+                removed,
+                thickness,
+                corner_mode,
+                "unresolved",
+                ev_fail.reason,
+                evidence=ev_fail,
+            )
+        published = _attach_assembly_graph(
+            published_raw, assembly, source_id=source_id, tessellation=tessellation
+        )
+        if published is None:
+            return _shell_refusal(
+                model,
+                removed,
+                thickness,
+                corner_mode,
+                "unsupported",
+                "Rounded shelling split a custom-assembly solid into multiple disconnected components.",
+            )
+        ev = CertifiedApproximationEvidence(
+            status="certified",
+            operation="brep_shell",
+            source_revisions=(model.source_revision,),
+            target_revision=published.source_revision,
+            policy_id=policy_id,
+            position_bound=pos_bound,
+            angular_bound=ang_bound,
+            minimum_jacobian_lower_bound=jac_lb,
+            regularity_certified=True,
+            non_self_intersection_certified=True,
+            differentiable_fixed_topology=True,
+            reason=(
+                f"certified degree-{chosen_deg} polynomial Bezier rounded-corner planar shell "
+                f"(radial_bound={pos_bound:.3e}, angular_bound={ang_bound:.3e})"
+            ),
+        )
+        if approximation is not None and not ev.within_policy(approximation):
+            ev_unres = CertifiedApproximationEvidence(
+                status="unresolved",
+                operation="brep_shell",
+                source_revisions=(model.source_revision,),
+                target_revision="",
+                policy_id=approximation.policy_id,
+                position_bound=pos_bound,
+                angular_bound=ang_bound,
+                minimum_jacobian_lower_bound=jac_lb,
+                regularity_certified=True,
+                non_self_intersection_certified=True,
+                reason=(
+                    f"Degree-{chosen_deg} polynomial rounded-corner box approximation "
+                    f"(position_bound={pos_bound:.3e}, angular_bound={ang_bound:.3e}) "
+                    "does not satisfy the requested CertifiedApproximationPolicy."
+                ),
+            )
+            return _shell_refusal(
+                model,
+                removed,
+                thickness,
+                corner_mode,
+                "unresolved",
+                ev_unres.reason,
+                evidence=ev_unres,
+            )
         graph = _build_association_graph(
-            model, published, operation="shell", face_map=fmap, include_solid_pair=True
+            model,
+            published,
+            operation="shell",
+            face_map=fmap,
+            include_solid_pair=True,
+            deleted_source_faces=removed_indices,
+            created_target_faces=created_faces,
         )
         return BRepShellResult(
             status="certified",
-            reason="certified exact rational rounded-corner planar shell",
+            reason=ev.reason,
             source_model_id=model.source_revision,
             removed_faces=removed,
             thickness=thickness,
             corner_mode=corner_mode,
             model=published,
-            evidence=None,
+            evidence=ev,
             association_graph=graph,
         )
 
@@ -2910,6 +4323,13 @@ def _shell_planar_solid(
                 model, removed, thickness, corner_mode, "unresolved", inner_err
             )
 
+    assembly = model.geometry.assembly_graph
+    created_faces_pl: frozenset[int] = frozenset()
+    edge_map_pl: dict[int, list[int]] | None = None
+    deleted_edges_pl: frozenset[int] = frozenset()
+    created_edges_pl: frozenset[int] = frozenset()
+    vertex_map_pl: dict[int, list[int]] | None = None
+    deleted_vertices_pl: frozenset[int] = frozenset()
     if not removed_indices:
         outer_model = (
             model
@@ -2934,22 +4354,70 @@ def _shell_planar_solid(
             )
         )
         published = _merge_two_shell_solid(
-            outer_model, inner_model, source_id=source_id, tessellation=tessellation
-        )
-        fmap = {i: [i, i + n_faces] for i in range(n_faces)}
-    else:
-        published, fmap = _assemble_planar_shelled_solid(
-            model,
-            carriers,
-            outer_verts,
-            inner_verts,
-            removed_indices,
+            outer_model,
+            inner_model,
             source_id=source_id,
             tessellation=tessellation,
+            assembly_graph=assembly,
         )
+        ne_o = len(outer_model.geometry.edge_vertices)
+        nv_o = outer_model.geometry.topology.num_vertices
+        fmap = {i: [i, i + n_faces] for i in range(n_faces)}
+        edge_map_pl = {i: [i, i + ne_o] for i in range(ne_o)}
+        vertex_map_pl = {i: [i, i + nv_o] for i in range(nv_o)}
+    else:
+        try:
+            (
+                published_raw,
+                fmap,
+                created_faces_pl,
+                edge_map_pl,
+                deleted_edges_pl,
+                created_edges_pl,
+                vertex_map_pl,
+                deleted_vertices_pl,
+            ) = _assemble_planar_shelled_solid(
+                model,
+                carriers,
+                outer_verts,
+                inner_verts,
+                removed_indices,
+                source_id=source_id,
+                tessellation=(
+                    None if not _assembly_is_default_identity(assembly) else tessellation
+                ),
+            )
+        except ValueError as err:
+            return _shell_refusal(
+                model, removed, thickness, corner_mode, "unresolved", str(err)
+            )
+        attached = _attach_assembly_graph(
+            published_raw, assembly, source_id=source_id, tessellation=tessellation
+        )
+        if attached is None:
+            return _shell_refusal(
+                model,
+                removed,
+                thickness,
+                corner_mode,
+                "unsupported",
+                "Planar shelling split a custom-assembly solid into multiple disconnected components.",
+            )
+        published = attached
 
     graph = _build_association_graph(
-        model, published, operation="shell", face_map=fmap, include_solid_pair=True
+        model,
+        published,
+        operation="shell",
+        face_map=fmap,
+        include_solid_pair=True,
+        deleted_source_faces=removed_indices,
+        created_target_faces=created_faces_pl,
+        edge_map=edge_map_pl,
+        vertex_map=vertex_map_pl,
+        deleted_source_edges=deleted_edges_pl,
+        created_target_edges=created_edges_pl,
+        deleted_source_vertices=deleted_vertices_pl,
     )
     return BRepShellResult(
         status="certified",
@@ -2978,8 +4446,7 @@ def brep_shell(
     tessellation: BRepTessellationPolicy | None = None,
     source_id: str = "native-shell",
 ) -> BRepShellResult:
-    """Hollow a closed solid into a thin-walled shell with exact wall thickness."""
-    del approximation
+    """Hollow a closed solid into a thin-walled shell with exact or certified wall thickness."""
     (
         removed,
         removed_indices,
@@ -3010,6 +4477,11 @@ def brep_shell(
             "unsupported",
             "brep_shell requires a single closed solid BRepModel; use brep_thicken for open sheets.",
         )
+    asm_err = _verify_shell_assembly_and_shells(model)
+    if asm_err is not None:
+        return _shell_refusal(
+            model, removed, thickness_, corner_mode_, "unsupported", asm_err
+        )
 
     planar_data = _extract_planar_planes(model)
     if planar_data is not None:
@@ -3024,13 +4496,14 @@ def brep_shell(
             thickness_,
             corner_mode_,
             direction_,
+            approximation,
             source_id=source_id,
             tessellation=tessellation,
         )
 
     cyl_cone = _detect_cylinder_or_cone(model)
     if cyl_cone is not None:
-        published, fmap, err = _shell_cylinder_or_cone(
+        published, fmap, created_cc, cc_status, err = _shell_cylinder_or_cone(
             model,
             cyl_cone,
             removed_indices,
@@ -3043,10 +4516,16 @@ def brep_shell(
         )
         if published is None:
             return _shell_refusal(
-                model, removed, thickness_, corner_mode_, "unresolved", err
+                model, removed, thickness_, corner_mode_, cc_status, err
             )
         graph = _build_association_graph(
-            model, published, operation="shell", face_map=fmap, include_solid_pair=True
+            model,
+            published,
+            operation="shell",
+            face_map=fmap,
+            include_solid_pair=True,
+            deleted_source_faces=removed_indices,
+            created_target_faces=created_cc,
         )
         return BRepShellResult(
             status="certified",
@@ -3065,7 +4544,7 @@ def brep_shell(
         published, fmap, err = _shell_sphere(
             model,
             sphere_info,
-            thickness_,
+            face_thicknesses[0],
             direction_,
             source_id=source_id,
             tessellation=tessellation,
@@ -3074,8 +4553,26 @@ def brep_shell(
             return _shell_refusal(
                 model, removed, thickness_, corner_mode_, "unresolved", err
             )
+        ne_o = len(model.geometry.edge_vertices)
+        nv_o = model.geometry.topology.num_vertices
+        edge_map_s = (
+            {i: [i, i + ne_o] for i in range(ne_o)}
+            if len(published.geometry.edge_vertices) == 2 * ne_o
+            else None
+        )
+        vert_map_s = (
+            {i: [i, i + nv_o] for i in range(nv_o)}
+            if published.geometry.topology.num_vertices == 2 * nv_o
+            else None
+        )
         graph = _build_association_graph(
-            model, published, operation="shell", face_map=fmap, include_solid_pair=True
+            model,
+            published,
+            operation="shell",
+            face_map=fmap,
+            include_solid_pair=True,
+            edge_map=edge_map_s,
+            vertex_map=vert_map_s,
         )
         return BRepShellResult(
             status="certified",
@@ -3094,7 +4591,7 @@ def brep_shell(
         published, fmap, err = _shell_torus(
             model,
             torus_info,
-            thickness_,
+            face_thicknesses[0],
             direction_,
             source_id=source_id,
             tessellation=tessellation,
@@ -3103,8 +4600,26 @@ def brep_shell(
             return _shell_refusal(
                 model, removed, thickness_, corner_mode_, "unresolved", err
             )
+        ne_o = len(model.geometry.edge_vertices)
+        nv_o = model.geometry.topology.num_vertices
+        edge_map_t = (
+            {i: [i, i + ne_o] for i in range(ne_o)}
+            if len(published.geometry.edge_vertices) == 2 * ne_o
+            else None
+        )
+        vert_map_t = (
+            {i: [i, i + nv_o] for i in range(nv_o)}
+            if published.geometry.topology.num_vertices == 2 * nv_o
+            else None
+        )
         graph = _build_association_graph(
-            model, published, operation="shell", face_map=fmap, include_solid_pair=True
+            model,
+            published,
+            operation="shell",
+            face_map=fmap,
+            include_solid_pair=True,
+            edge_map=edge_map_t,
+            vertex_map=vert_map_t,
         )
         return BRepShellResult(
             status="certified",
@@ -3130,6 +4645,147 @@ def brep_shell(
 
 # ---------------------------------------------------------------------------
 # Open-sheet thickening: planar & analytic curved sheets
+
+
+def _trim_bspline_curve_1d(curve: BSplineCurve, t0: float, t1: float, /) -> BSplineCurve:
+    """Trim a 2D BSplineCurve to exact sub-range [t0, t1] via Boehm knot insertion."""
+    knots_orig = tuple(_exact_scalar_fraction(k) for k in curve.exact_knots)
+    dom_lo, dom_hi = knots_orig[curve.degree], knots_orig[-curve.degree - 1]
+    u0 = Fraction.from_float(t0)
+    u1 = Fraction.from_float(t1)
+    tol_f = Fraction(1, 10**12) * max(_ONE, dom_hi - dom_lo)
+    if abs(u0 - dom_lo) <= tol_f and abs(u1 - dom_hi) <= tol_f:
+        return curve
+    if u0 < dom_lo:
+        u0 = dom_lo
+    if u1 > dom_hi:
+        u1 = dom_hi
+    if not (u1 > u0):
+        raise ValueError("Trimmed BSplineCurve parameter range must be increasing.")
+    p = curve.degree
+    dim = curve.ambient_dimension
+    hom: list[tuple[Fraction, ...]] = [
+        tuple(
+            _exact_scalar_fraction(pt[ax]) * _exact_scalar_fraction(w)
+            for ax in range(dim)
+        )
+        + (_exact_scalar_fraction(w),)
+        for pt, w in zip(curve.exact_control_points, curve.exact_weights, strict=True)
+    ]
+    knots = list(knots_orig)
+
+    def insert_knot_once(u_ins: Fraction) -> None:
+        nonlocal hom, knots
+        n = len(hom)
+        span = p
+        for idx in range(p, n):
+            if knots[idx] <= u_ins < knots[idx + 1]:
+                span = idx
+                break
+        else:
+            span = n - 1
+        new_hom: list[tuple[Fraction, ...]] = []
+        for i in range(n + 1):
+            if i <= span - p:
+                new_hom.append(hom[i])
+            elif i >= span + 1:
+                new_hom.append(hom[i - 1])
+            else:
+                denom = knots[i + p] - knots[i]
+                alpha = _ZERO if denom == _ZERO else (u_ins - knots[i]) / denom
+                one_m = _ONE - alpha
+                new_hom.append(
+                    tuple(
+                        alpha * hom[i][ax] + one_m * hom[i - 1][ax]
+                        for ax in range(dim + 1)
+                    )
+                )
+        knots = knots[: span + 1] + [u_ins] + knots[span + 1 :]
+        hom = new_hom
+
+    for target in (u0, u1):
+        if target in (dom_lo, dom_hi):
+            continue
+        mult = sum(1 for k in knots if k == target)
+        for _ in range(max(0, p - mult)):
+            insert_knot_once(target)
+
+    first_u0 = knots.index(u0) if u0 > dom_lo else 0
+    first_u1 = knots.index(u1) if u1 < dom_hi else len(hom)
+    ctrl_start = max(0, first_u0 - 1) if u0 > dom_lo else 0
+    ctrl_end = first_u1 if u1 < dom_hi else len(hom)
+    sub_hom = hom[ctrl_start:ctrl_end]
+    interior = [k for k in knots if u0 < k < u1]
+    sub_knots = tuple([u0] * (p + 1) + interior + [u1] * (p + 1))
+    sub_pts = tuple(tuple(row[ax] / row[-1] for ax in range(dim)) for row in sub_hom)
+    sub_wts = tuple(row[-1] for row in sub_hom)
+    return BSplineCurve(
+        np.asarray([[float(c) for c in pt] for pt in sub_pts], dtype=np.float64),
+        np.asarray([float(w) for w in sub_wts], dtype=np.float64),
+        np.asarray([float(k) for k in sub_knots], dtype=np.float64),
+        p,
+        exact_control_points=sub_pts,
+        exact_weights=sub_wts,
+        exact_knots=sub_knots,
+    )
+
+
+def _is_untrimmed_rectangular_face(
+    sheet: BRepModel, face_idx: int, expected_box: np.ndarray, /
+) -> bool:
+    """Verify face has a single outer loop matching the exact rectangular parameter box (no holes)."""
+    loops = sheet.geometry.face_loops[face_idx]
+    if len(loops) != 1 or not loops[0]:
+        return False
+    u0, v0 = float(expected_box[0, 0]), float(expected_box[0, 1])
+    u1, v1 = float(expected_box[1, 0]), float(expected_box[1, 1])
+    du, dv = u1 - u0, v1 - v0
+    if du <= 0.0 or dv <= 0.0:
+        return False
+    tol_u = 1.0e-7 * max(1.0, du)
+    tol_v = 1.0e-7 * max(1.0, dv)
+    ranges = np.asarray(sheet.geometry.edge_ranges, dtype=np.float64)
+    sampled_ring: list[np.ndarray] = []
+    for ce in loops[0]:
+        e_idx = sheet.geometry.coedge_edges[ce]
+        sense = sheet.geometry.coedge_senses[ce]
+        pcurve = sheet.geometry.pcurves[ce]
+        t_lo, t_hi = float(ranges[e_idx, 0]), float(ranges[e_idx, 1])
+        ts = (
+            np.linspace(t_lo, t_hi, 5, dtype=np.float64)
+            if sense == 1
+            else np.linspace(t_hi, t_lo, 5, dtype=np.float64)
+        )
+        pts = np.asarray(
+            pcurve.evaluate(jnp.asarray(ts, dtype=jnp.float64)), dtype=np.float64
+        )
+        on_u0 = bool(np.all(np.abs(pts[:, 0] - u0) <= tol_u))
+        on_u1 = bool(np.all(np.abs(pts[:, 0] - u1) <= tol_u))
+        on_v0 = bool(np.all(np.abs(pts[:, 1] - v0) <= tol_v))
+        on_v1 = bool(np.all(np.abs(pts[:, 1] - v1) <= tol_v))
+        if not (on_u0 or on_u1 or on_v0 or on_v1):
+            return False
+        if bool(
+            np.any(pts[:, 0] < u0 - tol_u)
+            or np.any(pts[:, 0] > u1 + tol_u)
+            or np.any(pts[:, 1] < v0 - tol_v)
+            or np.any(pts[:, 1] > v1 + tol_v)
+        ):
+            return False
+        sampled_ring.extend(pts[:-1])
+    if len(sampled_ring) < 3:
+        return False
+    poly = np.asarray(sampled_ring, dtype=np.float64)
+    area = 0.5 * abs(
+        float(
+            np.sum(
+                poly[:, 0] * np.roll(poly[:, 1], -1)
+                - np.roll(poly[:, 0], -1) * poly[:, 1]
+            )
+        )
+    )
+    box_area = du * dv
+    return abs(area - box_area) <= 1.0e-5 * max(1.0, box_area)
 
 
 def _planar_sheet_to_profile(
@@ -3190,7 +4846,6 @@ def _planar_sheet_to_profile(
                 if sense == 1:
                     segs.append(ProfileCurveUse(pcurve, t0, t1))
                 else:
-                    # Reverse orientation via mirrored second axis so parameter increases.
                     if isinstance(pcurve, CircleCurve):
                         mirrored = CircleCurve(
                             pcurve.center,
@@ -3208,14 +4863,29 @@ def _planar_sheet_to_profile(
                         )
                     segs.append(ProfileCurveUse(mirrored, -t1, -t0))
             elif isinstance(pcurve, BSplineCurve) and is_identity_chart:
+                trimmed = _trim_bspline_curve_1d(pcurve, t0, t1)
                 if sense == 1:
-                    segs.append(pcurve)
+                    segs.append(trimmed)
                 else:
-                    ctrl = np.asarray(pcurve.control_points, dtype=np.float64)[::-1]
-                    wts = np.asarray(pcurve.weights, dtype=np.float64)[::-1]
-                    ks = np.asarray(pcurve.knots, dtype=np.float64)
+                    ctrl = np.asarray(trimmed.control_points, dtype=np.float64)[::-1]
+                    wts = np.asarray(trimmed.weights, dtype=np.float64)[::-1]
+                    ks = np.asarray(trimmed.knots, dtype=np.float64)
                     ks_rev = ks[0] + ks[-1] - ks[::-1]
-                    segs.append(BSplineCurve(ctrl, wts, ks_rev, pcurve.degree))
+                    e_pts = tuple(reversed(trimmed.exact_control_points))
+                    e_wts = tuple(reversed(trimmed.exact_weights))
+                    ek = tuple(_exact_scalar_fraction(k) for k in trimmed.exact_knots)
+                    ek_rev = tuple(ek[0] + ek[-1] - k for k in reversed(ek))
+                    segs.append(
+                        BSplineCurve(
+                            ctrl,
+                            wts,
+                            ks_rev,
+                            trimmed.degree,
+                            exact_control_points=e_pts,
+                            exact_weights=e_wts,
+                            exact_knots=ek_rev,
+                        )
+                    )
             else:
                 return None
         loops_out.append(ProfileLoop(tuple(verts), tuple(segs)))
@@ -3273,12 +4943,30 @@ def _thicken_planar_sheet(
         tessellation=tessellation,
         source_id=source_id,
     )
+    # In brep_extrusion, cap faces are parallel to unit_normal (base + top); side walls are created.
+    cap_faces: list[int] = []
+    wall_faces: list[int] = []
+    for f_idx, p_f in enumerate(solid.patches):
+        if isinstance(p_f, PlanePatch):
+            n_f = np.cross(
+                np.asarray(p_f.first_axis, dtype=np.float64),
+                np.asarray(p_f.second_axis, dtype=np.float64),
+            )
+            nl = float(binary64_norm(n_f))
+            if (
+                nl > 0.0
+                and float(binary64_norm(np.cross(n_f / nl, unit_normal))) <= 1.0e-9
+            ):
+                cap_faces.append(f_idx)
+                continue
+        wall_faces.append(f_idx)
     graph = _build_association_graph(
         sheet,
         solid,
         operation="thicken",
-        face_map={0: list(range(len(solid.patches)))},
+        face_map={0: cap_faces if cap_faces else list(range(len(solid.patches)))},
         include_solid_pair=False,
+        created_target_faces=frozenset(wall_faces) if cap_faces else frozenset(),
     )
     return BRepThickenResult(
         status="certified",
@@ -3301,11 +4989,24 @@ def _thicken_cylinder_sheet(
     *,
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
+    uv_override: tuple[float, float, float, float] | None = None,
+    normal_sign_override: int | None = None,
 ) -> BRepThickenResult:
-    """Thicken a full-turn or partial-arc cylindrical open sheet."""
+    """Thicken an untrimmed full-turn or partial-arc cylindrical open sheet."""
     bounds = np.asarray(sheet.parameter_bounds[0], dtype=np.float64)
-    u0, v0 = float(bounds[0, 0]), float(bounds[0, 1])
-    u1, v1 = float(bounds[1, 0]), float(bounds[1, 1])
+    if not _is_untrimmed_rectangular_face(sheet, 0, bounds):
+        return _thicken_refusal(
+            sheet,
+            thickness,
+            direction,
+            "unsupported",
+            "Cylindrical sheet thickening requires an untrimmed rectangular face without holes.",
+        )
+    if uv_override is not None:
+        u0, u1, v0, v1 = uv_override
+    else:
+        u0, v0 = float(bounds[0, 0]), float(bounds[0, 1])
+        u1, v1 = float(bounds[1, 0]), float(bounds[1, 1])
     orient = int(np.asarray(sheet.orientation, dtype=np.float64)[0])
     e1 = np.asarray(patch.first_axis, dtype=np.float64)
     e2 = np.asarray(patch.second_axis, dtype=np.float64)
@@ -3313,7 +5014,11 @@ def _thicken_cylinder_sheet(
     axis_len = float(binary64_norm(axis))
     axis_unit = axis / axis_len
     frame_det = float(np.dot(np.cross(e1, e2), axis_unit))
-    normal_sign = orient * (1 if frame_det >= 0.0 else -1)
+    normal_sign = (
+        normal_sign_override
+        if normal_sign_override is not None
+        else orient * (1 if frame_det >= 0.0 else -1)
+    )
 
     radius = float(patch.radius)
     d_lo, d_hi = _signed_offset_bounds(thickness, direction)
@@ -3332,6 +5037,14 @@ def _thicken_cylinder_sheet(
     origin = np.asarray(patch.origin, dtype=np.float64)
     base_pt = origin + v0 * axis
     height = (v1 - v0) * axis_len
+    if height <= 0.0:
+        return _thicken_refusal(
+            sheet,
+            thickness,
+            direction,
+            "unresolved",
+            "Cylindrical sheet has non-positive axial height.",
+        )
     span_u = u1 - u0
     if abs(span_u - _TWO_PI) <= 1.0e-12:
         plane = _axial_plane(base_pt, axis_unit)
@@ -3366,7 +5079,6 @@ def _thicken_cylinder_sheet(
                 "unresolved",
                 f"Cylindrical sheet angular span ({span_u:g}) must lie in (0, 2pi].",
             )
-        # Extrude exact circular-annulus sector along axis!
         e1_unit = e1 / float(binary64_norm(e1))
         e2_unit = e2 / float(binary64_norm(e2))
 
@@ -3457,12 +5169,26 @@ def _thicken_cylinder_sheet(
             source_id=source_id,
         )
 
+    cyl_faces: list[int] = []
+    rim_faces: list[int] = []
+    for f_idx, p_f in enumerate(solid.patches):
+        if isinstance(p_f, CylinderPatch):
+            cyl_faces.append(f_idx)
+        elif isinstance(p_f, RevolutionSurface):
+            wit = _quadric_witness_for_face(solid, f_idx)
+            if wit is not None and wit.family == "cylinder":
+                cyl_faces.append(f_idx)
+            else:
+                rim_faces.append(f_idx)
+        else:
+            rim_faces.append(f_idx)
     graph = _build_association_graph(
         sheet,
         solid,
         operation="thicken",
-        face_map={0: list(range(len(solid.patches)))},
+        face_map={0: cyl_faces if cyl_faces else list(range(len(solid.patches)))},
         include_solid_pair=False,
+        created_target_faces=frozenset(rim_faces) if cyl_faces else frozenset(),
     )
     return BRepThickenResult(
         status="certified",
@@ -3486,8 +5212,16 @@ def _thicken_cone_sheet(
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
 ) -> BRepThickenResult:
-    """Thicken a full-turn conical open sheet via exact meridian revolution."""
+    """Thicken an untrimmed full-turn conical open sheet via exact meridian revolution."""
     bounds = np.asarray(sheet.parameter_bounds[0], dtype=np.float64)
+    if not _is_untrimmed_rectangular_face(sheet, 0, bounds):
+        return _thicken_refusal(
+            sheet,
+            thickness,
+            direction,
+            "unsupported",
+            "Conical sheet thickening requires an untrimmed rectangular face without holes.",
+        )
     u0, v0 = float(bounds[0, 0]), float(bounds[0, 1])
     u1, v1 = float(bounds[1, 0]), float(bounds[1, 1])
     if abs((u1 - u0) - _TWO_PI) > 1.0e-12:
@@ -3502,7 +5236,8 @@ def _thicken_cone_sheet(
     e1 = np.asarray(patch.first_axis, dtype=np.float64)
     e2 = np.asarray(patch.second_axis, dtype=np.float64)
     axis = np.asarray(patch.axis, dtype=np.float64)
-    axis_unit = axis / float(binary64_norm(axis))
+    axis_len = float(binary64_norm(axis))
+    axis_unit = axis / axis_len
     normal_sign = orient * (
         1 if float(np.dot(np.cross(e1, e2), axis_unit)) >= 0.0 else -1
     )
@@ -3511,13 +5246,14 @@ def _thicken_cone_sheet(
     r_ref = float(patch.reference_radius)
     r0 = r_ref + v0 * tan(alpha)
     r1 = r_ref + v1 * tan(alpha)
+    z0 = v0 * axis_len
+    z1 = v1 * axis_len
     nr, nz = normal_sign * cos(alpha), -normal_sign * sin(alpha)
     d_lo, d_hi = _signed_offset_bounds(thickness, direction)
-    # Check both ends stay strictly positive radius on both offset surfaces.
-    p_a0 = (r0 + d_lo * nr, v0 + d_lo * nz)
-    p_a1 = (r1 + d_lo * nr, v1 + d_lo * nz)
-    p_b1 = (r1 + d_hi * nr, v1 + d_hi * nz)
-    p_b0 = (r0 + d_hi * nr, v0 + d_hi * nz)
+    p_a0 = (r0 + d_lo * nr, z0 + d_lo * nz)
+    p_a1 = (r1 + d_lo * nr, z1 + d_lo * nz)
+    p_b1 = (r1 + d_hi * nr, z1 + d_hi * nz)
+    p_b0 = (r0 + d_hi * nr, z0 + d_hi * nz)
     if min(p_a0[0], p_a1[0], p_b0[0], p_b1[0]) <= 0.0:
         return _thicken_refusal(
             sheet,
@@ -3526,10 +5262,15 @@ def _thicken_cone_sheet(
             "unresolved",
             "Conical sheet thickening collapses radius across the symmetry axis.",
         )
-    plane = _axial_plane(np.asarray(patch.origin, dtype=np.float64), axis_unit)
-    prof = PlanarProfile(
-        plane, ProfileLoop.polygon(np.asarray((p_a0, p_b0, p_b1, p_a1), dtype=np.float64))
+    quad = (p_a0, p_b0, p_b1, p_a1)
+    area2 = sum(
+        quad[i][0] * quad[(i + 1) % 4][1] - quad[(i + 1) % 4][0] * quad[i][1]
+        for i in range(4)
     )
+    if area2 < 0.0:
+        quad = (p_a0, p_a1, p_b1, p_b0)
+    plane = _axial_plane(np.asarray(patch.origin, dtype=np.float64), axis_unit)
+    prof = PlanarProfile(plane, ProfileLoop.polygon(np.asarray(quad, dtype=np.float64)))
     solid = brep_revolution(
         prof,
         (0.0, 0.0),
@@ -3538,12 +5279,26 @@ def _thicken_cone_sheet(
         tessellation=tessellation,
         source_id=source_id,
     )
+    cone_faces: list[int] = []
+    rim_faces: list[int] = []
+    for f_idx, p_f in enumerate(solid.patches):
+        if isinstance(p_f, ConePatch):
+            cone_faces.append(f_idx)
+        elif isinstance(p_f, RevolutionSurface):
+            wit = _quadric_witness_for_face(solid, f_idx)
+            if wit is not None and wit.family == "cone":
+                cone_faces.append(f_idx)
+            else:
+                rim_faces.append(f_idx)
+        else:
+            rim_faces.append(f_idx)
     graph = _build_association_graph(
         sheet,
         solid,
         operation="thicken",
-        face_map={0: list(range(len(solid.patches)))},
+        face_map={0: cone_faces if cone_faces else list(range(len(solid.patches)))},
         include_solid_pair=False,
+        created_target_faces=frozenset(rim_faces) if cone_faces else frozenset(),
     )
     return BRepThickenResult(
         status="certified",
@@ -3567,8 +5322,16 @@ def _thicken_sphere_sheet(
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
 ) -> BRepThickenResult:
-    """Thicken a full-turn spherical zone or complete spherical sheet."""
+    """Thicken an untrimmed full-turn spherical zone or complete spherical sheet."""
     bounds = np.asarray(sheet.parameter_bounds[0], dtype=np.float64)
+    if not _is_untrimmed_rectangular_face(sheet, 0, bounds):
+        return _thicken_refusal(
+            sheet,
+            thickness,
+            direction,
+            "unsupported",
+            "Spherical sheet thickening requires an untrimmed rectangular face without holes.",
+        )
     u0, v0 = float(bounds[0, 0]), float(bounds[0, 1])
     u1, v1 = float(bounds[1, 0]), float(bounds[1, 1])
     orient = int(np.asarray(sheet.orientation, dtype=np.float64)[0])
@@ -3657,12 +5420,26 @@ def _thicken_sphere_sheet(
             tessellation=tessellation,
             source_id=source_id,
         )
+    sph_faces: list[int] = []
+    rim_faces: list[int] = []
+    for f_idx, p_f in enumerate(solid.patches):
+        if isinstance(p_f, SpherePatch):
+            sph_faces.append(f_idx)
+        elif isinstance(p_f, RevolutionSurface):
+            wit = _quadric_witness_for_face(solid, f_idx)
+            if wit is not None and wit.family == "sphere":
+                sph_faces.append(f_idx)
+            else:
+                rim_faces.append(f_idx)
+        else:
+            rim_faces.append(f_idx)
     graph = _build_association_graph(
         sheet,
         solid,
         operation="thicken",
-        face_map={0: list(range(len(solid.patches)))},
+        face_map={0: sph_faces if sph_faces else list(range(len(solid.patches)))},
         include_solid_pair=False,
+        created_target_faces=frozenset(rim_faces) if sph_faces else frozenset(),
     )
     return BRepThickenResult(
         status="certified",
@@ -3686,8 +5463,16 @@ def _thicken_torus_sheet(
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
 ) -> BRepThickenResult:
-    """Thicken a full-turn toroidal sheet."""
+    """Thicken an untrimmed full-turn toroidal sheet."""
     bounds = np.asarray(sheet.parameter_bounds[0], dtype=np.float64)
+    if not _is_untrimmed_rectangular_face(sheet, 0, bounds):
+        return _thicken_refusal(
+            sheet,
+            thickness,
+            direction,
+            "unsupported",
+            "Toroidal sheet thickening requires an untrimmed rectangular face without holes.",
+        )
     u0, v0 = float(bounds[0, 0]), float(bounds[0, 1])
     u1, v1 = float(bounds[1, 0]), float(bounds[1, 1])
     orient = int(np.asarray(sheet.orientation, dtype=np.float64)[0])
@@ -3743,7 +5528,7 @@ def _thicken_torus_sheet(
         sheet,
         solid,
         operation="thicken",
-        face_map={0: list(range(len(solid.patches)))},
+        face_map={0: [0, 1]},
         include_solid_pair=False,
     )
     return BRepThickenResult(
@@ -3793,6 +5578,11 @@ def _iv_sqrt_nonneg(a: _IntervalScalar, /) -> _IntervalScalar:
     lo = 0.0 if a[0] <= 0.0 else float(np.nextafter(sqrt(a[0]), -np.inf))
     hi = 0.0 if a[1] <= 0.0 else float(np.nextafter(sqrt(a[1]), np.inf))
     return max(0.0, lo), hi
+
+
+def _iv_vec3_const(vec: np.ndarray, /) -> _IntervalVec3:
+    arr = np.asarray(vec, dtype=np.float64)
+    return arr.copy(), arr.copy()
 
 
 def _iv_vec3_from_fractions(
@@ -4138,14 +5928,26 @@ def _fit_offset_bspline_surface(
     v1_f = v_k_exact[len(base.exact_control_points[0])]
 
     def make_knots(
-        a: Fraction, b: Fraction, deg: int, n_sp: int
+        a: Fraction,
+        b: Fraction,
+        deg: int,
+        n_sp: int,
+        base_knots: tuple[Fraction, ...],
     ) -> tuple[tuple[Fraction, ...], np.ndarray]:
-        interior = tuple(a + (b - a) * Fraction(k, n_sp) for k in range(1, n_sp))
-        exact_k = (a,) * (deg + 1) + interior + (b,) * (deg + 1)
+        base_by_float = {float(v): v for v in base_knots if a < v < b}
+        interior_list: list[Fraction] = []
+        for k in range(1, n_sp):
+            cand = a + (b - a) * Fraction(k, n_sp)
+            cand_f = float(cand)
+            if cand_f in base_by_float:
+                interior_list.append(base_by_float[cand_f])
+            else:
+                interior_list.append(Fraction.from_float(cand_f))
+        exact_k = (a,) * (deg + 1) + tuple(interior_list) + (b,) * (deg + 1)
         return exact_k, np.asarray([float(v) for v in exact_k], dtype=np.float64)
 
-    uk_ex, uk_num = make_knots(u0_f, u1_f, degree_u, u_spans)
-    vk_ex, vk_num = make_knots(v0_f, v1_f, degree_v, v_spans)
+    uk_ex, uk_num = make_knots(u0_f, u1_f, degree_u, u_spans, u_k_exact)
+    vk_ex, vk_num = make_knots(v0_f, v1_f, degree_v, v_spans, v_k_exact)
     nu = len(uk_num) - degree_u - 1
     nv = len(vk_num) - degree_v - 1
 
@@ -4160,7 +5962,42 @@ def _fit_offset_bspline_surface(
     u_grev[0], u_grev[-1] = float(u0_f), float(u1_f)
     v_grev[0], v_grev[-1] = float(v0_f), float(v1_f)
 
-    base_pts, base_nrms = _eval_base_grid_and_normals(base, orient, u_grev, v_grev)
+    base_pts_ro, base_nrms_ro = _eval_base_grid_and_normals(base, orient, u_grev, v_grev)
+    base_pts = np.array(base_pts_ro, dtype=np.float64, copy=True)
+    base_nrms = np.array(base_nrms_ro, dtype=np.float64, copy=True)
+    # On C1-periodic seams, one-sided forward/backward FD normals differ by O(eps);
+    # average them into a symmetric central normal so the fitted offset stays exact-closed.
+    seam_scale = max(
+        1.0, float(np.linalg.norm(np.ptp(base_pts.reshape((-1, 3)), axis=0)))
+    )
+    u_seam_c1 = (
+        float(np.max(np.linalg.norm(base_pts[0] - base_pts[-1], axis=-1)))
+        <= 1.0e-12 * seam_scale
+        and float(np.max(np.linalg.norm(base_nrms[0] - base_nrms[-1], axis=-1))) <= 1.0e-3
+    )
+    if u_seam_c1:
+        n_avg_u = base_nrms[0] + base_nrms[-1]
+        n_avg_u = n_avg_u / np.linalg.norm(n_avg_u, axis=-1, keepdims=True)
+        base_nrms[0] = n_avg_u
+        base_nrms[-1] = n_avg_u
+        p_avg_u = 0.5 * (base_pts[0] + base_pts[-1])
+        base_pts[0] = p_avg_u
+        base_pts[-1] = p_avg_u
+    v_seam_c1 = (
+        float(np.max(np.linalg.norm(base_pts[:, 0] - base_pts[:, -1], axis=-1)))
+        <= 1.0e-12 * seam_scale
+        and float(np.max(np.linalg.norm(base_nrms[:, 0] - base_nrms[:, -1], axis=-1)))
+        <= 1.0e-3
+    )
+    if v_seam_c1:
+        n_avg_v = base_nrms[:, 0] + base_nrms[:, -1]
+        n_avg_v = n_avg_v / np.linalg.norm(n_avg_v, axis=-1, keepdims=True)
+        base_nrms[:, 0] = n_avg_v
+        base_nrms[:, -1] = n_avg_v
+        p_avg_v = 0.5 * (base_pts[:, 0] + base_pts[:, -1])
+        base_pts[:, 0] = p_avg_v
+        base_pts[:, -1] = p_avg_v
+
     samples = base_pts + distance * base_nrms
 
     mat_u = np.stack(
@@ -4174,6 +6011,10 @@ def _fit_offset_bspline_surface(
     ctrl = np.empty((nu, nv, 3), dtype=np.float64)
     for i in range(nu):
         ctrl[i] = np.linalg.solve(mat_v, temp[i])
+    if u_seam_c1:
+        ctrl[-1] = ctrl[0]
+    if v_seam_c1:
+        ctrl[:, -1] = ctrl[:, 0]
 
     wts = np.ones((nu, nv), dtype=np.float64)
     return BSplineSurfacePatch(
@@ -4310,23 +6151,19 @@ def _eval_offset_mvt_tile(
         ),
         _iv_vec3_scale(d_iv, _iv_vec3_sub(b_jet.nv, bm_jet.nv)),
     )
-    pos_ub = float(
-        np.nextafter(
-            pos_mid
-            + hu * _iv_vec3_norm_upper(du_tight)
-            + hv * _iv_vec3_norm_upper(dv_tight),
-            np.inf,
-        )
-    )
+    du_upper = _iv_vec3_norm_upper(du_tight)
+    dv_upper = _iv_vec3_norm_upper(dv_tight)
+    pos_ub = _iv_add(
+        _iv_add((pos_mid, pos_mid), _iv_mul((hu, hu), (du_upper, du_upper))),
+        _iv_mul((hv, hv), (dv_upper, dv_upper)),
+    )[1]
     n_mid = _iv_vec3_norm_upper(_iv_vec3_sub(om_jet.normal, bm_jet.normal))
-    chord_ub = float(
-        np.nextafter(
-            n_mid
-            + hu * _iv_vec3_norm_upper(_iv_vec3_sub(o_jet.nu, b_jet.nu))
-            + hv * _iv_vec3_norm_upper(_iv_vec3_sub(o_jet.nv, b_jet.nv)),
-            np.inf,
-        )
-    )
+    nu_upper = _iv_vec3_norm_upper(_iv_vec3_sub(o_jet.nu, b_jet.nu))
+    nv_upper = _iv_vec3_norm_upper(_iv_vec3_sub(o_jet.nv, b_jet.nv))
+    chord_ub = _iv_add(
+        _iv_add((n_mid, n_mid), _iv_mul((hu, hu), (nu_upper, nu_upper))),
+        _iv_mul((hv, hv), (nv_upper, nv_upper)),
+    )[1]
     ang_ub = (
         pi
         if chord_ub >= 2.0
@@ -4790,105 +6627,25 @@ def _bspline_corner_exact(patch: BSplineSurfacePatch, i: int, j: int, /) -> _Exa
     )
 
 
-def _add_bspline_ruled_walls(
-    builder: _Builder,
-    walls: tuple[
-        BSplineSurfacePatch, BSplineSurfacePatch, BSplineSurfacePatch, BSplineSurfacePatch
-    ],
-    lo_edges: tuple[int, int, int, int],
-    hi_edges: tuple[int, int, int, int],
-    e_v: tuple[int, int, int, int],
-    orient: int,
-    u0: float,
-    u1: float,
-    v0: float,
-    v1: float,
+def _hom_boundaries_coincide(
+    a: tuple[_ExactVec, ...],
+    b: tuple[_ExactVec, ...],
     /,
-) -> None:
-    wall_u_box = np.asarray(((u0, 0.0), (u1, 1.0)), dtype=np.float64)
-    wall_v_box = np.asarray(((v0, 0.0), (v1, 1.0)), dtype=np.float64)
-    w_bot = LineCurve((0.0, 0.0), (1.0, 0.0))
-    w_top = LineCurve((0.0, 1.0), (1.0, 0.0))
-    wu_r = LineCurve((u1, 0.0), (0.0, 1.0))
-    wu_l = LineCurve((u0, 0.0), (0.0, 1.0))
-    wv_r = LineCurve((v1, 0.0), (0.0, 1.0))
-    wv_l = LineCurve((v0, 0.0), (0.0, 1.0))
-    wall_specs = (
-        (
-            walls[0],
-            wall_u_box,
-            orient,
-            "thicken_south",
-            lo_edges[0],
-            hi_edges[0],
-            e_v[1],
-            e_v[0],
-            wu_r,
-            wu_l,
-        ),
-        (
-            walls[1],
-            wall_v_box,
-            orient,
-            "thicken_east",
-            lo_edges[1],
-            hi_edges[1],
-            e_v[2],
-            e_v[1],
-            wv_r,
-            wv_l,
-        ),
-        (
-            walls[2],
-            wall_u_box,
-            -orient,
-            "thicken_north",
-            lo_edges[2],
-            hi_edges[2],
-            e_v[2],
-            e_v[3],
-            wu_r,
-            wu_l,
-        ),
-        (
-            walls[3],
-            wall_v_box,
-            -orient,
-            "thicken_west",
-            lo_edges[3],
-            hi_edges[3],
-            e_v[3],
-            e_v[0],
-            wv_r,
-            wv_l,
-        ),
+) -> bool:
+    if len(a) != len(b):
+        return False
+    if a == b:
+        return True
+    pts_a = np.asarray(
+        [(float(r[0] / r[3]), float(r[1] / r[3]), float(r[2] / r[3])) for r in a],
+        dtype=np.float64,
     )
-    for (
-        w_patch,
-        w_box,
-        w_orient,
-        w_tag,
-        e_lo,
-        e_hi,
-        e_right,
-        e_left,
-        pc_r,
-        pc_l,
-    ) in wall_specs:
-        builder.face(
-            w_patch,
-            w_box,
-            w_orient,
-            w_tag,
-            [
-                [
-                    builder.coedge(e_lo, 1, w_bot),
-                    builder.coedge(e_right, 1, pc_r),
-                    builder.coedge(e_hi, -1, w_top),
-                    builder.coedge(e_left, -1, pc_l),
-                ]
-            ],
-        )
+    pts_b = np.asarray(
+        [(float(r[0] / r[3]), float(r[1] / r[3]), float(r[2] / r[3])) for r in b],
+        dtype=np.float64,
+    )
+    scale = max(1.0, float(np.linalg.norm(np.ptp(pts_a, axis=0))))
+    return float(np.max(np.linalg.norm(pts_a - pts_b, axis=-1))) <= 1.0e-10 * scale
 
 
 def _assemble_thickened_bspline_solid(
@@ -4900,8 +6657,10 @@ def _assemble_thickened_bspline_solid(
     coordinate_contract: SpatialCoordinateContract,
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
-) -> tuple[BRepModel | None, str]:
-    """Assemble 2 compatible BSplineSurfacePatch faces + 4 ruled walls into a closed BRepModel."""
+    u_closed: bool = False,
+    v_closed: bool = False,
+) -> tuple[BRepModel | None, frozenset[int], str]:
+    """Assemble 2 compatible BSplineSurfacePatch faces + boundary walls (welding periodic seams)."""
     s_lo, s_hi = _unify_bspline_surfaces_pair(surf_lo, surf_hi)
     (u0, v0), (u1, v1) = s_lo.parameter_domain
     uv_box = np.asarray(((u0, v0), (u1, v1)), dtype=np.float64)
@@ -4916,21 +6675,24 @@ def _assemble_thickened_bspline_solid(
     hi_west, _, _ = _exact_surface_boundary_hom(s_hi, 0, 0)
     hi_east, _, _ = _exact_surface_boundary_hom(s_hi, 0, 1)
 
-    walls = (
-        _ruled_wall_patch_from_hom(lo_south, hi_south, uk, udeg),
-        _ruled_wall_patch_from_hom(lo_east, hi_east, vk, vdeg),
-        _ruled_wall_patch_from_hom(lo_north, hi_north, uk, udeg),
-        _ruled_wall_patch_from_hom(lo_west, hi_west, vk, vdeg),
-    )
-    for wall_name, wall_patch in zip(
-        ("south", "east", "north", "west"), walls, strict=True
+    if u_closed and (
+        not _hom_boundaries_coincide(lo_west, lo_east)
+        or not _hom_boundaries_coincide(hi_west, hi_east)
     ):
-        ok, _, reason = certify_surface_regularity(wall_patch)
-        if not ok:
-            return (
-                None,
-                f"Thickened B-spline {wall_name} wall regularity failed: {reason}",
-            )
+        return (
+            None,
+            frozenset(),
+            "Offset B-spline surface opened across periodic u-seam (non-C1 seam cannot be closed).",
+        )
+    if v_closed and (
+        not _hom_boundaries_coincide(lo_south, lo_north)
+        or not _hom_boundaries_coincide(hi_south, hi_north)
+    ):
+        return (
+            None,
+            frozenset(),
+            "Offset B-spline surface opened across periodic v-seam (non-C1 seam cannot be closed).",
+        )
 
     builder = _Builder()
     c_lo = tuple(
@@ -4939,49 +6701,112 @@ def _assemble_thickened_bspline_solid(
     c_hi = tuple(
         _bspline_corner_exact(s_hi, i, j) for i, j in ((0, 0), (-1, 0), (-1, -1), (0, -1))
     )
-    v_lo = tuple(
-        builder.vertex((float(p[0]), float(p[1]), float(p[2])), exact_point=p)
-        for p in c_lo
+    v_lo_0 = builder.vertex(
+        (float(c_lo[0][0]), float(c_lo[0][1]), float(c_lo[0][2])), exact_point=c_lo[0]
     )
-    v_hi = tuple(
-        builder.vertex((float(p[0]), float(p[1]), float(p[2])), exact_point=p)
-        for p in c_hi
+    v_lo_1 = (
+        v_lo_0
+        if u_closed
+        else builder.vertex(
+            (float(c_lo[1][0]), float(c_lo[1][1]), float(c_lo[1][2])), exact_point=c_lo[1]
+        )
     )
+    v_lo_3 = (
+        v_lo_0
+        if v_closed
+        else builder.vertex(
+            (float(c_lo[3][0]), float(c_lo[3][1]), float(c_lo[3][2])), exact_point=c_lo[3]
+        )
+    )
+    v_lo_2 = (
+        v_lo_3
+        if u_closed
+        else (
+            v_lo_1
+            if v_closed
+            else builder.vertex(
+                (float(c_lo[2][0]), float(c_lo[2][1]), float(c_lo[2][2])),
+                exact_point=c_lo[2],
+            )
+        )
+    )
+    v_lo = (v_lo_0, v_lo_1, v_lo_2, v_lo_3)
 
-    lo_edges = (
-        builder.edge(
-            _bspline_curve_from_hom(lo_south, uk, udeg), u0, u1, v_lo[0], v_lo[1]
-        ),
-        builder.edge(
-            _bspline_curve_from_hom(lo_east, vk, vdeg), v0, v1, v_lo[1], v_lo[2]
-        ),
-        builder.edge(
+    v_hi_0 = builder.vertex(
+        (float(c_hi[0][0]), float(c_hi[0][1]), float(c_hi[0][2])), exact_point=c_hi[0]
+    )
+    v_hi_1 = (
+        v_hi_0
+        if u_closed
+        else builder.vertex(
+            (float(c_hi[1][0]), float(c_hi[1][1]), float(c_hi[1][2])), exact_point=c_hi[1]
+        )
+    )
+    v_hi_3 = (
+        v_hi_0
+        if v_closed
+        else builder.vertex(
+            (float(c_hi[3][0]), float(c_hi[3][1]), float(c_hi[3][2])), exact_point=c_hi[3]
+        )
+    )
+    v_hi_2 = (
+        v_hi_3
+        if u_closed
+        else (
+            v_hi_1
+            if v_closed
+            else builder.vertex(
+                (float(c_hi[2][0]), float(c_hi[2][1]), float(c_hi[2][2])),
+                exact_point=c_hi[2],
+            )
+        )
+    )
+    v_hi = (v_hi_0, v_hi_1, v_hi_2, v_hi_3)
+
+    e_lo_south = builder.edge(
+        _bspline_curve_from_hom(lo_south, uk, udeg), u0, u1, v_lo[0], v_lo[1]
+    )
+    e_lo_north = (
+        e_lo_south
+        if v_closed
+        else builder.edge(
             _bspline_curve_from_hom(lo_north, uk, udeg), u0, u1, v_lo[3], v_lo[2]
-        ),
-        builder.edge(
-            _bspline_curve_from_hom(lo_west, vk, vdeg), v0, v1, v_lo[0], v_lo[3]
-        ),
+        )
     )
-    hi_edges = (
-        builder.edge(
-            _bspline_curve_from_hom(hi_south, uk, udeg), u0, u1, v_hi[0], v_hi[1]
-        ),
-        builder.edge(
-            _bspline_curve_from_hom(hi_east, vk, vdeg), v0, v1, v_hi[1], v_hi[2]
-        ),
-        builder.edge(
+    e_lo_west = builder.edge(
+        _bspline_curve_from_hom(lo_west, vk, vdeg), v0, v1, v_lo[0], v_lo[3]
+    )
+    e_lo_east = (
+        e_lo_west
+        if u_closed
+        else builder.edge(
+            _bspline_curve_from_hom(lo_east, vk, vdeg), v0, v1, v_lo[1], v_lo[2]
+        )
+    )
+    lo_edges = (e_lo_south, e_lo_east, e_lo_north, e_lo_west)
+
+    e_hi_south = builder.edge(
+        _bspline_curve_from_hom(hi_south, uk, udeg), u0, u1, v_hi[0], v_hi[1]
+    )
+    e_hi_north = (
+        e_hi_south
+        if v_closed
+        else builder.edge(
             _bspline_curve_from_hom(hi_north, uk, udeg), u0, u1, v_hi[3], v_hi[2]
-        ),
-        builder.edge(
-            _bspline_curve_from_hom(hi_west, vk, vdeg), v0, v1, v_hi[0], v_hi[3]
-        ),
+        )
     )
-    e_v = (
-        builder.edge(ExactLineCurve(c_lo[0], c_hi[0]), 0.0, 1.0, v_lo[0], v_hi[0]),
-        builder.edge(ExactLineCurve(c_lo[1], c_hi[1]), 0.0, 1.0, v_lo[1], v_hi[1]),
-        builder.edge(ExactLineCurve(c_lo[2], c_hi[2]), 0.0, 1.0, v_lo[2], v_hi[2]),
-        builder.edge(ExactLineCurve(c_lo[3], c_hi[3]), 0.0, 1.0, v_lo[3], v_hi[3]),
+    e_hi_west = builder.edge(
+        _bspline_curve_from_hom(hi_west, vk, vdeg), v0, v1, v_hi[0], v_hi[3]
     )
+    e_hi_east = (
+        e_hi_west
+        if u_closed
+        else builder.edge(
+            _bspline_curve_from_hom(hi_east, vk, vdeg), v0, v1, v_hi[1], v_hi[2]
+        )
+    )
+    hi_edges = (e_hi_south, e_hi_east, e_hi_north, e_hi_west)
+
     pc_uv = (
         LineCurve((0.0, v0), (1.0, 0.0)),
         LineCurve((u1, 0.0), (0.0, 1.0)),
@@ -5006,11 +6831,159 @@ def _assemble_thickened_bspline_solid(
                 ]
             ],
         )
-    _add_bspline_ruled_walls(
-        builder, walls, lo_edges, hi_edges, e_v, orient, u0, u1, v0, v1
-    )
 
-    geom, patches, bounds, orients, tags, trims = builder.geometry(solid=True)
+    created_walls: list[int] = []
+    if not (u_closed and v_closed):
+        ev0 = builder.edge(ExactLineCurve(c_lo[0], c_hi[0]), 0.0, 1.0, v_lo[0], v_hi[0])
+        ev1 = (
+            ev0
+            if u_closed
+            else builder.edge(
+                ExactLineCurve(c_lo[1], c_hi[1]), 0.0, 1.0, v_lo[1], v_hi[1]
+            )
+        )
+        ev3 = (
+            ev0
+            if v_closed
+            else builder.edge(
+                ExactLineCurve(c_lo[3], c_hi[3]), 0.0, 1.0, v_lo[3], v_hi[3]
+            )
+        )
+        ev2 = (
+            ev3
+            if u_closed
+            else (
+                ev1
+                if v_closed
+                else builder.edge(
+                    ExactLineCurve(c_lo[2], c_hi[2]), 0.0, 1.0, v_lo[2], v_hi[2]
+                )
+            )
+        )
+        u_box = np.asarray(((u0, 0.0), (u1, 1.0)), dtype=np.float64)
+        v_box = np.asarray(((v0, 0.0), (v1, 1.0)), dtype=np.float64)
+        pc_bot = LineCurve((0.0, 0.0), (1.0, 0.0))
+        pc_top = LineCurve((0.0, 1.0), (1.0, 0.0))
+        active_walls: list[
+            tuple[
+                str,
+                BSplineSurfacePatch,
+                np.ndarray,
+                int,
+                int,
+                int,
+                int,
+                int,
+                LineCurve,
+                LineCurve,
+            ]
+        ] = []
+        if not v_closed:
+            active_walls.append(
+                (
+                    "south",
+                    _ruled_wall_patch_from_hom(lo_south, hi_south, uk, udeg),
+                    u_box,
+                    orient,
+                    lo_edges[0],
+                    hi_edges[0],
+                    ev1,
+                    ev0,
+                    LineCurve((u1, 0.0), (0.0, 1.0)),
+                    LineCurve((u0, 0.0), (0.0, 1.0)),
+                )
+            )
+            active_walls.append(
+                (
+                    "north",
+                    _ruled_wall_patch_from_hom(lo_north, hi_north, uk, udeg),
+                    u_box,
+                    -orient,
+                    lo_edges[2],
+                    hi_edges[2],
+                    ev2,
+                    ev3,
+                    LineCurve((u1, 0.0), (0.0, 1.0)),
+                    LineCurve((u0, 0.0), (0.0, 1.0)),
+                )
+            )
+        if not u_closed:
+            active_walls.append(
+                (
+                    "east",
+                    _ruled_wall_patch_from_hom(lo_east, hi_east, vk, vdeg),
+                    v_box,
+                    orient,
+                    lo_edges[1],
+                    hi_edges[1],
+                    ev2,
+                    ev1,
+                    LineCurve((v1, 0.0), (0.0, 1.0)),
+                    LineCurve((v0, 0.0), (0.0, 1.0)),
+                )
+            )
+            active_walls.append(
+                (
+                    "west",
+                    _ruled_wall_patch_from_hom(lo_west, hi_west, vk, vdeg),
+                    v_box,
+                    -orient,
+                    lo_edges[3],
+                    hi_edges[3],
+                    ev3,
+                    ev0,
+                    LineCurve((v1, 0.0), (0.0, 1.0)),
+                    LineCurve((v0, 0.0), (0.0, 1.0)),
+                )
+            )
+        for (
+            w_name,
+            w_patch,
+            w_box,
+            w_orient,
+            e_lo,
+            e_hi,
+            e_right,
+            e_left,
+            pc_r,
+            pc_l,
+        ) in active_walls:
+            ok, _, reason = certify_surface_regularity(w_patch)
+            if not ok:
+                return (
+                    None,
+                    frozenset(),
+                    f"Thickened B-spline {w_name} wall regularity failed: {reason}",
+                )
+            wf = builder.face(
+                w_patch,
+                w_box,
+                w_orient,
+                f"thicken_wall_{w_name}",
+                [
+                    [
+                        builder.coedge(e_lo, 1, pc_bot),
+                        builder.coedge(e_right, 1, pc_r),
+                        builder.coedge(e_hi, -1, pc_top),
+                        builder.coedge(e_left, -1, pc_l),
+                    ]
+                ],
+            )
+            created_walls.append(wf)
+        shell_faces: tuple[tuple[int, ...], ...] | None = None
+        shell_orients: tuple[tuple[int, ...], ...] | None = None
+        solid_shells: tuple[tuple[int, ...], ...] | None = None
+    else:
+        shell_faces = ((1,), (0,))
+        shell_orients = ((1,), (1,))
+        solid_shells = ((0, 1),)
+
+    geom, patches, bounds, orients, tags, trims = builder.geometry(
+        solid=True,
+        shell_faces=shell_faces,
+        shell_orientations=shell_orients,
+        solid_shells=solid_shells,
+    )
     model = assemble_brep_model(
         geom,
         patches,
@@ -5022,7 +6995,7 @@ def _assemble_thickened_bspline_solid(
         tessellation=tessellation,
         trim_domains=trims,
     )
-    return model, ""
+    return model, frozenset(created_walls), ""
 
 
 def _build_certified_bspline_offset(
@@ -5112,7 +7085,7 @@ def _thicken_bspline_sheet(
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
 ) -> BRepThickenResult:
-    """Thicken a BSplineSurfacePatch sheet with certified curvature & approximation bounds."""
+    """Thicken a BSplineSurfacePatch sheet with certified curvature, embedding & bounds."""
     bounds = np.asarray(sheet.parameter_bounds[0], dtype=np.float64)
     domain = patch.parameter_domain
     if (
@@ -5120,13 +7093,14 @@ def _thicken_bspline_sheet(
         or abs(float(bounds[0, 1]) - domain[0][1]) > 1.0e-12
         or abs(float(bounds[1, 0]) - domain[1][0]) > 1.0e-12
         or abs(float(bounds[1, 1]) - domain[1][1]) > 1.0e-12
+        or not _is_untrimmed_rectangular_face(sheet, 0, bounds)
     ):
         return _thicken_refusal(
             sheet,
             thickness,
             direction,
             "unsupported",
-            "BSplineSurfacePatch thickening requires a full-domain untrimmed B-spline sheet.",
+            "BSplineSurfacePatch thickening requires a full-domain untrimmed B-spline sheet without holes.",
         )
 
     orient = int(np.asarray(sheet.orientation, dtype=np.float64)[0])
@@ -5182,13 +7156,64 @@ def _thicken_bspline_sheet(
             sheet, thickness, direction, approximation.policy_id, pos_hi, ang_hi, err_hi
         )
 
-    solid, asm_err = _assemble_thickened_bspline_solid(
+    base_south, _, _ = _exact_surface_boundary_hom(patch, 1, 0)
+    base_north, _, _ = _exact_surface_boundary_hom(patch, 1, 1)
+    base_west, _, _ = _exact_surface_boundary_hom(patch, 0, 0)
+    base_east, _, _ = _exact_surface_boundary_hom(patch, 0, 1)
+    u_closed = _hom_boundaries_coincide(base_west, base_east)
+    v_closed = _hom_boundaries_coincide(base_south, base_north)
+
+    # Global non-self-intersection proof across s_lo, s_hi, and (s_lo vs s_hi).
+    nsi_lo_ok, nsi_lo_conf, nsi_lo_msg = certify_bspline_patches_embedding(
+        (s_lo,), closed_u=u_closed, closed_v=v_closed, strip_chain=False
+    )
+    if nsi_lo_conf:
+        return _bspline_thicken_unresolved(
+            sheet,
+            thickness,
+            direction,
+            approximation.policy_id,
+            max(pos_lo, pos_hi),
+            max(ang_lo, ang_hi),
+            f"Lower offset surface self-intersects globally: {nsi_lo_msg}",
+        )
+    nsi_hi_ok, nsi_hi_conf, nsi_hi_msg = certify_bspline_patches_embedding(
+        (s_hi,), closed_u=u_closed, closed_v=v_closed, strip_chain=False
+    )
+    if nsi_hi_conf:
+        return _bspline_thicken_unresolved(
+            sheet,
+            thickness,
+            direction,
+            approximation.policy_id,
+            max(pos_lo, pos_hi),
+            max(ang_lo, ang_hi),
+            f"Upper offset surface self-intersects globally: {nsi_hi_msg}",
+        )
+    nsi_pair_ok, nsi_pair_conf, nsi_pair_msg = certify_bspline_patches_embedding(
+        (s_lo, s_hi), closed_u=u_closed, closed_v=v_closed, strip_chain=False
+    )
+    if nsi_pair_conf:
+        return _bspline_thicken_unresolved(
+            sheet,
+            thickness,
+            direction,
+            approximation.policy_id,
+            max(pos_lo, pos_hi),
+            max(ang_lo, ang_hi),
+            f"Opposite offset surfaces intersect globally: {nsi_pair_msg}",
+        )
+    nsi_ok = nsi_lo_ok and nsi_hi_ok and nsi_pair_ok
+
+    solid, created_walls, asm_err = _assemble_thickened_bspline_solid(
         s_lo,
         s_hi,
         orient,
         coordinate_contract=sheet.coordinate_contract,
         source_id=source_id,
         tessellation=tessellation,
+        u_closed=u_closed,
+        v_closed=v_closed,
     )
     if solid is None:
         return _bspline_thicken_unresolved(
@@ -5211,18 +7236,29 @@ def _thicken_bspline_sheet(
         angular_bound=max(ang_lo, ang_hi),
         minimum_jacobian_lower_bound=min(j_lower, j_lo, j_hi),
         regularity_certified=True,
-        non_self_intersection_certified=True,
+        non_self_intersection_certified=nsi_ok,
         differentiable_fixed_topology=True,
         reason=(
             f"certified B-spline sheet thickening (|d|*kappa_max <= {max_abs_d * kappa_max:.4g} < 1)"
         ),
     )
+    if not evidence.within_policy(approximation):
+        return _bspline_thicken_unresolved(
+            sheet,
+            thickness,
+            direction,
+            approximation.policy_id,
+            max(pos_lo, pos_hi),
+            max(ang_lo, ang_hi),
+            "Thickened B-spline approximation evidence does not satisfy all policy tolerances or proofs.",
+        )
     graph = _build_association_graph(
         sheet,
         solid,
         operation="thicken",
         face_map={0: [0, 1]},
         include_solid_pair=False,
+        created_target_faces=created_walls,
     )
     return BRepThickenResult(
         status="certified",
@@ -5333,6 +7369,8 @@ def brep_thicken(
             and witness.family == "cylinder"
             and witness.radius_exact is not None
             and witness.origin_exact is not None
+            and witness.axial_origin_exact is not None
+            and witness.axial_direction_exact is not None
         ):
             origin = np.asarray(
                 tuple(float(v) for v in witness.origin_exact), dtype=np.float64
@@ -5341,16 +7379,38 @@ def brep_thicken(
                 tuple(float(v) for v in witness.axis_exact), dtype=np.float64
             )
             axis = axis / float(binary64_norm(axis))
-            e1, e2 = _axis_frame(axis)
-            cyl = CylinderPatch(origin, e1, e2, axis, float(witness.radius_exact))
-            return _thicken_cylinder_sheet(
-                sheet,
-                cyl,
-                thickness_,
-                direction_,
-                source_id=source_id,
-                tessellation=tessellation,
+            e1 = np.asarray(
+                tuple(float(v) for v in witness.radial_axis_exact), dtype=np.float64
             )
+            e2 = np.asarray(
+                tuple(float(v) for v in witness.second_radial_axis_exact),
+                dtype=np.float64,
+            )
+            e1 = e1 / float(binary64_norm(e1))
+            e2 = e2 / float(binary64_norm(e2))
+            bounds_rev = np.asarray(sheet.parameter_bounds[0], dtype=np.float64)
+            u0_r, u1_r = float(bounds_rev[0, 0]), float(bounds_rev[1, 0])
+            t0_r, t1_r = (float(v) for v in witness.profile_parameter_interval)
+            a0_r = float(witness.axial_origin_exact)
+            ad_r = float(witness.axial_direction_exact)
+            if ad_r != 0.0:
+                z_a, z_b = a0_r + t0_r * ad_r, a0_r + t1_r * ad_r
+                z_lo_r, z_hi_r = (z_a, z_b) if z_a <= z_b else (z_b, z_a)
+                orient_r = int(np.asarray(sheet.orientation, dtype=np.float64)[0])
+                frame_det_r = float(np.dot(np.cross(e1, e2), axis))
+                gen_sign_r = 1 if ad_r > 0.0 else -1
+                norm_sign_r = orient_r * (1 if frame_det_r >= 0.0 else -1) * gen_sign_r
+                cyl = CylinderPatch(origin, e1, e2, axis, float(witness.radius_exact))
+                return _thicken_cylinder_sheet(
+                    sheet,
+                    cyl,
+                    thickness_,
+                    direction_,
+                    source_id=source_id,
+                    tessellation=tessellation,
+                    uv_override=(u0_r, u1_r, z_lo_r, z_hi_r),
+                    normal_sign_override=norm_sign_r,
+                )
     if isinstance(patch, BSplineSurfacePatch):
         return _thicken_bspline_sheet(
             sheet,

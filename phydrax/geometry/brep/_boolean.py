@@ -292,6 +292,140 @@ def _namespace_paths(model: BRepModel, /) -> tuple[tuple[str, ...], ...]:
     )
 
 
+def _realize_model_under_policy(
+    source_model: BRepModel,
+    certificate: str,
+    policy: BRepBooleanPolicy,
+    /,
+) -> BRepModel:
+    """Publish a surviving source B-Rep realized under the requested Boolean policy."""
+    report = replace(
+        source_model.report,
+        source_digest=certificate,
+        source_id=f"native-boolean:{certificate}",
+    )
+    model = BRepModel(
+        geometry=source_model.geometry,
+        patches=source_model.patches,
+        parameter_bounds=source_model.parameter_bounds,
+        orientation=source_model.orientation,
+        physical_tags=source_model.physical_tags,
+        coordinate_contract=source_model.coordinate_contract,
+        report=report,
+        trim_domains=source_model.trim_domains,
+        tessellation=None,
+    )
+    if policy.tessellation is None or not source_model.patches:
+        return model
+    from ._tessellation import tessellate_brep_model
+
+    realization, tessellation_certificate = tessellate_brep_model(
+        model, policy.tessellation
+    )
+    return BRepModel(
+        geometry=source_model.geometry,
+        patches=source_model.patches,
+        parameter_bounds=source_model.parameter_bounds,
+        orientation=source_model.orientation,
+        physical_tags=source_model.physical_tags,
+        coordinate_contract=source_model.coordinate_contract,
+        report=report,
+        trim_domains=source_model.trim_domains,
+        tessellation=realization,
+        tessellation_certificate=tessellation_certificate,
+        binding_proof=model.binding_proof,
+    )
+
+
+def _identity_correspondence_pairs(
+    models: tuple[BRepModel, BRepModel],
+    source: BooleanSourceLineage,
+    model: BRepModel,
+    source_operands: tuple[int, ...],
+    certificate: str,
+    /,
+) -> tuple[OccurrenceCorrespondence, ...]:
+    target = cad_revision_from_brep_model(model)
+    target_index = entity_occurrence_index(model, target)
+    pair_values: set[tuple[str, str]] = set()
+    for (kind, index), target_entities in target_index.items():
+        for target_entity, target_occurrence in target_entities:
+            for operand in source_operands:
+                for source_entity in source.entities_for_index(operand, kind, index):
+                    if source_entity.occurrence_path == target_entity.occurrence_path:
+                        pair_values.add(
+                            (
+                                source.occurrence_id(operand, source_entity),
+                                target_occurrence,
+                            )
+                        )
+    target_assembly = {
+        occurrence.entity_id: occurrence.occurrence_id
+        for occurrence in target.occurrences
+        if occurrence.kind == "assembly"
+    }
+    for path in _namespace_paths(model):
+        target_namespace = _assembly_namespace_occurrence_id(
+            model.source_id, model.source_revision, path
+        )
+        target_occurrence = target_assembly.get(target_namespace)
+        if target_occurrence is None:
+            raise BRepBooleanFailure(
+                "BRepBoolean.lineage.target_assembly must exist in the canonical CAD revision",
+                (target_namespace,),
+            )
+        for operand in source_operands:
+            source_model = models[operand]
+            source_namespace = _assembly_namespace_occurrence_id(
+                source_model.source_id, source_model.source_revision, path
+            )
+            source_occurrence = source.local_occurrence_ids.get(
+                (operand, source_namespace)
+            )
+            if source_occurrence is None:
+                raise BRepBooleanFailure(
+                    "BRepBoolean.lineage.source_assembly must exist in the canonical CAD revision",
+                    (source_namespace,),
+                )
+            pair_values.add((source_occurrence, target_occurrence))
+    return tuple(
+        OccurrenceCorrespondence(source_id, target_id, certificate)
+        for source_id, target_id in sorted(pair_values)
+    )
+
+
+def _finalize_identity_boolean(
+    models: tuple[BRepModel, BRepModel],
+    model: BRepModel,
+    source: BooleanSourceLineage,
+    pairs: tuple[OccurrenceCorrespondence, ...],
+    operation: BRepBooleanOperation,
+    certificate: str,
+    evidence_kind: str,
+    /,
+) -> BRepBooleanResult:
+    target = cad_revision_from_brep_model(model)
+    transaction = OccurrenceCorrespondenceTransaction(
+        certificate,
+        source.revision.revision_id,
+        target.revision_id,
+        pairs,
+        frozenset(),
+        frozenset(),
+        AssociationCoverageEvidence(True, True, certificate, evidence_kind),
+    )
+    graph = AssociationGraph(source.revision, target, transaction)
+    mapped = {edge.source_occurrence_id for edge in pairs}
+    deleted = tuple(
+        sorted(
+            occurrence.occurrence_id
+            for occurrence in source.revision.occurrences
+            if occurrence.occurrence_id not in mapped
+        )
+    )
+    return BRepBooleanResult(model, graph, operation, certificate, deleted)
+
+
 def _coincident_result(
     models: tuple[BRepModel, BRepModel],
     operation: BRepBooleanOperation,
@@ -310,89 +444,62 @@ def _coincident_result(
         model = assemble(models, ((), (), ()), (), policy, certificate)
         pairs: tuple[OccurrenceCorrespondence, ...] = ()
     else:
-        model = BRepModel(
-            geometry=first.geometry,
-            patches=first.patches,
-            parameter_bounds=first.parameter_bounds,
-            orientation=first.orientation,
-            physical_tags=first.physical_tags,
-            coordinate_contract=first.coordinate_contract,
-            report=replace(
-                first.report,
-                source_digest=certificate,
-                source_id=f"native-boolean:{certificate}",
-            ),
-            trim_domains=first.trim_domains,
-            tessellation=first.tessellation,
-        )
-        target = cad_revision_from_brep_model(model)
-        target_index = entity_occurrence_index(model, target)
-        pair_values: set[tuple[str, str]] = set()
-        for (kind, index), target_entities in target_index.items():
-            for target_entity, target_occurrence in target_entities:
-                for operand in range(len(models)):
-                    for source_entity in source.entities_for_index(operand, kind, index):
-                        if source_entity.occurrence_path == target_entity.occurrence_path:
-                            pair_values.add(
-                                (
-                                    source.occurrence_id(operand, source_entity),
-                                    target_occurrence,
-                                )
-                            )
-        target_assembly = {
-            occurrence.entity_id: occurrence.occurrence_id
-            for occurrence in target.occurrences
-            if occurrence.kind == "assembly"
-        }
-        for path in _namespace_paths(model):
-            target_namespace = _assembly_namespace_occurrence_id(
-                model.source_id, model.source_revision, path
-            )
-            target_occurrence = target_assembly.get(target_namespace)
-            if target_occurrence is None:
-                raise BRepBooleanFailure(
-                    "BRepBoolean.lineage.target_assembly must exist in the canonical CAD revision",
-                    (target_namespace,),
-                )
-            for operand, source_model in enumerate(models):
-                source_namespace = _assembly_namespace_occurrence_id(
-                    source_model.source_id, source_model.source_revision, path
-                )
-                source_occurrence = source.local_occurrence_ids.get(
-                    (operand, source_namespace)
-                )
-                if source_occurrence is None:
-                    raise BRepBooleanFailure(
-                        "BRepBoolean.lineage.source_assembly must exist in the canonical CAD revision",
-                        (source_namespace,),
-                    )
-                pair_values.add((source_occurrence, target_occurrence))
-        pairs = tuple(
-            OccurrenceCorrespondence(source_id, target_id, certificate)
-            for source_id, target_id in sorted(pair_values)
-        )
-    target = cad_revision_from_brep_model(model)
-    transaction = OccurrenceCorrespondenceTransaction(
-        certificate,
-        source.revision.revision_id,
-        target.revision_id,
+        model = _realize_model_under_policy(first, certificate, policy)
+        pairs = _identity_correspondence_pairs(models, source, model, (0, 1), certificate)
+    return _finalize_identity_boolean(
+        models,
+        model,
+        source,
         pairs,
-        frozenset(),
-        frozenset(),
-        AssociationCoverageEvidence(
-            True, True, certificate, "native-identical-cad-boolean"
-        ),
+        operation,
+        certificate,
+        "native-identical-cad-boolean",
     )
-    graph = AssociationGraph(source.revision, target, transaction)
-    mapped = {edge.source_occurrence_id for edge in pairs}
-    deleted = tuple(
-        sorted(
-            occurrence.occurrence_id
-            for occurrence in source.revision.occurrences
-            if occurrence.occurrence_id not in mapped
+
+
+def _is_empty_solid_model(model: BRepModel, /) -> bool:
+    return model.topology.num_solids == 0 or not any(model.geometry.iter_occurrences())
+
+
+def _empty_operand_result(
+    models: tuple[BRepModel, BRepModel],
+    operation: BRepBooleanOperation,
+    policy: BRepBooleanPolicy,
+    empty_flags: tuple[bool, bool],
+    /,
+) -> BRepBooleanResult:
+    certificate = canonical_fingerprint(
+        {
+            "kind": "native-empty-operand-cad-boolean",
+            "sources": [model.model_id for model in models],
+            "operation": operation,
+            "empty": empty_flags,
+        }
+    )
+    source = source_lineage(models, certificate)
+    result_is_empty = (
+        all(empty_flags)
+        or operation == "intersection"
+        or (operation == "difference" and empty_flags[0])
+    )
+    if result_is_empty:
+        model = assemble(models, ((), (), ()), (), policy, certificate)
+        pairs: tuple[OccurrenceCorrespondence, ...] = ()
+    else:
+        survivor_operand = 1 if empty_flags[0] else 0
+        model = _realize_model_under_policy(models[survivor_operand], certificate, policy)
+        pairs = _identity_correspondence_pairs(
+            models, source, model, (survivor_operand,), certificate
         )
+    return _finalize_identity_boolean(
+        models,
+        model,
+        source,
+        pairs,
+        operation,
+        certificate,
+        "native-empty-operand-cad-boolean",
     )
-    return BRepBooleanResult(model, graph, operation, certificate, deleted)
 
 
 def _boolean_world(
@@ -428,6 +535,9 @@ def _boolean_world(
             )
     if first.model_id == second.model_id and first.geometry is not None:
         return _coincident_result(models, operation_, policy_)
+    empty_flags = (_is_empty_solid_model(first), _is_empty_solid_model(second))
+    if any(empty_flags):
+        return _empty_operand_result(models, operation_, policy_, empty_flags)
     if not rectilinear_family(models):
         coincident = boolean_coincidence_owner.coincident_boolean_brep(
             models, operation_, policy_
@@ -497,7 +607,21 @@ def boolean_brep(
 ) -> BRepBooleanResult:
     """Compute a Boolean of authored physical instances with source lineage."""
     policy_ = BRepBooleanPolicy() if policy is None else policy
+    if first.coordinate_contract.spatial_id != second.coordinate_contract.spatial_id:
+        raise ValueError(
+            "boolean_brep.operands.coordinate_contract must use the same spatial identity; got different spatial IDs"
+        )
+    operation_ = parse(operation, BRepBooleanOperation, "operation")
     originals = (first, second)
+    for model in originals:
+        if model.geometry is None or (model.patches and not model.topology.num_solids):
+            raise BRepBooleanFailure(
+                "boolean_brep.operands must contain closed-solid geometry; got missing geometry or solids",
+                (model.source_revision,),
+            )
+    empty_flags = (_is_empty_solid_model(first), _is_empty_solid_model(second))
+    if any(empty_flags):
+        return _empty_operand_result(originals, operation_, policy_, empty_flags)
     physical_instances = False
     identity = BRepAffinePlacement.identity()
     for model in originals:
@@ -513,7 +637,7 @@ def boolean_brep(
         if occurrence_count != model.topology.num_solids:
             physical_instances = True
     if not physical_instances:
-        return _boolean_world(first, second, operation, policy=policy_)
+        return _boolean_world(first, second, operation_, policy=policy_)
     lifts = tuple(
         placement_owner.materialize_brep_occurrences(
             model, tessellation=policy_.tessellation

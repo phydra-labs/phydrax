@@ -94,6 +94,13 @@ double metric_fraction(double delta, double mass_fraction) {
 }
 
 std::size_t round_even(double x) {
+  if (!(x > 0.0) || !std::isfinite(x)) return 0;
+  constexpr double kMaxExact = 4503599627370496.0;  // 2^52
+  if (x >= kMaxExact) {
+    constexpr double kMaxSafe = static_cast<double>(std::numeric_limits<std::size_t>::max() >> 12);
+    if (x >= kMaxSafe) return std::numeric_limits<std::size_t>::max();
+    return static_cast<std::size_t>(x);
+  }
   const auto floor_val = static_cast<std::size_t>(x);
   const double frac = x - static_cast<double>(floor_val);
   return floor_val + (frac > 0.5 || (frac == 0.5 && (floor_val & 1U) != 0));
@@ -334,7 +341,7 @@ bool build_wall_sites(const ScalarField2D& field, int wall_id, std::vector<Point
   }
   double total_mass = 0.0;
   for (const auto& seg : segments) total_mass += seg.mass;
-  if (!positive_finite(total_mass)) return false;
+  if (!positive_finite(total_mass) || total_mass > 65'536.5) return false;
   std::size_t n = std::max<std::size_t>(1, round_even(total_mass));
   if (total_mass / static_cast<double>(n) > 1.35) ++n;
   if (n > 65'536) return false;
@@ -374,8 +381,11 @@ bool seed_scalar_box_2d(const ScalarField2D& field, ScalarSites2D& sites) {
 
   const double min_rate = deterministic::exp(field.minimum_log_rate);
   if (!positive_finite(min_rate)) return false;
-  std::size_t nx = std::clamp<std::size_t>(round_even(lx * min_rate), 1, 256);
-  std::size_t ny = std::clamp<std::size_t>(round_even(ly * min_rate), 1, 256);
+  const double raw_nx = lx * min_rate;
+  const double raw_ny = ly * min_rate;
+  if (std::isnan(raw_nx) || std::isnan(raw_ny)) return false;
+  std::size_t nx = raw_nx >= 256.0 ? 256 : std::clamp<std::size_t>(round_even(raw_nx), 1, 256);
+  std::size_t ny = raw_ny >= 256.0 ? 256 : std::clamp<std::size_t>(round_even(raw_ny), 1, 256);
   while (nx * ny > 65'536) {
     if (nx >= ny && nx > 1) nx = (nx + 1) / 2;
     else if (ny > 1) ny = (ny + 1) / 2;

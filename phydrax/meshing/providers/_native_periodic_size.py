@@ -10,7 +10,7 @@ import numpy as np
 
 from ...discretization._cell_mesh import CellMesh
 from ...meshing._contracts import SurfaceMeshingSpec, VolumeMeshingSpec
-from ...meshing._sizing import UniformSizeControl
+from ...meshing._sizing import SizeControlStrength, UniformSizeControl
 from ...typing import checked
 from ._native_periodic_algebraic import periodic_quotient_edge_squared_lengths
 
@@ -105,6 +105,7 @@ def periodic_size_compliance(
             if exact_zero
             else []
         )
+        hard = control.strength is SizeControlStrength.HARD
         target_square = Fraction.from_float(control.target_size) ** 2
         for statistic in statistics:
             quantile = 0.50 if statistic == "p50" else 0.95
@@ -131,25 +132,31 @@ def periodic_size_compliance(
                     achieved[-1] = (name, control.target_size)
             else:
                 violated = abs(actual - control.target_size) > allowed
-            if violated:
+            if hard and violated:
                 issues.append(
                     f"Periodic quotient-edge {statistic} size {actual:g} differs from target {control.target_size:g} beyond the declared compliance tolerance."
                 )
         if control.minimum_size is not None:
+            min_name = f"periodic-size:{control.control_id}:minimum"
+            requested.append((min_name, control.minimum_size))
+            achieved.append((min_name, float(np.min(values))))
             below = (
                 exact_values[0] < Fraction.from_float(control.minimum_size) ** 2
                 if exact_zero
-                else np.any(values < control.minimum_size)
+                else bool(np.any(values < control.minimum_size))
             )
-            if below:
+            if hard and below:
                 issues.append("Periodic quotient edges violate a declared minimum size.")
         if control.maximum_size is not None:
+            max_name = f"periodic-size:{control.control_id}:maximum"
+            requested.append((max_name, control.maximum_size))
+            achieved.append((max_name, float(np.max(values))))
             above = (
                 exact_values[-1] > Fraction.from_float(control.maximum_size) ** 2
                 if exact_zero
-                else np.any(values > control.maximum_size)
+                else bool(np.any(values > control.maximum_size))
             )
-            if above:
+            if hard and above:
                 issues.append("Periodic quotient edges violate a declared maximum size.")
     return tuple(requested), tuple(achieved), tuple(issues)
 

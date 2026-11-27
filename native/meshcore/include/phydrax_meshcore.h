@@ -4521,7 +4521,12 @@ typedef struct phx_mc_step_value_row {
 /* Parse and optionally graph-validate a STEP Part-21 ASCII buffer.
  * Always writes `summary`. On parse/graph error, returns PHX_MC_INVALID_INPUT
  * while still populating `*out_doc` with error details when non-null so caller
- * can read the exact chain/message via phx_mc_step_error_detail before freeing. */
+ * can read the exact chain/message via phx_mc_step_error_detail before freeing.
+ *
+ * LIFETIME CONTRACT: `*out_doc` borrows `data[0..length)` zero-copy without
+ * duplicating the input buffer. The caller MUST keep `data` alive and
+ * unmodified until `phx_mc_step_free(*out_doc)` (including across any
+ * `phx_mc_step_export_*` and `phx_mc_step_packed_counts` calls). */
 PHX_MC_API int32_t phx_mc_step_parse(const char* data, int64_t length, int32_t validate_graph,
                                      phx_mc_step_doc** out_doc, phx_mc_step_summary* summary);
 PHX_MC_API int32_t phx_mc_step_error_detail(const phx_mc_step_doc* doc, int64_t chain_capacity,
@@ -4617,6 +4622,7 @@ typedef struct phx_mc_brep_session_create_request {
   const int8_t* coedge_senses;      /* (CE,) */
   const int64_t* coedge_uv_offsets; /* (CE + 1,) optional */
   const double* coedge_uv_points;   /* (U_pts, 2) optional */
+  int64_t coedge_uv_point_count;    /* U_pts; bounds-checked against coedge_uv_offsets */
   int64_t loop_count;
   const int32_t* loop_faces;        /* (L,) */
   const int64_t* loop_coedge_offsets; /* (L + 1,) */
@@ -4633,6 +4639,7 @@ typedef struct phx_mc_brep_session_create_request {
   const double* face_bboxes;         /* (F, 6): min3, max3 optional */
   int32_t reconstruct_shells;        /* nonzero: run radial shell/solid assembly */
   int32_t parallelism;
+  const phx_mc_cad_model* cad_model; /* optional; cloned into session's owned CAD nodes */
 } phx_mc_brep_session_create_request;
 
 PHX_MC_API int32_t phx_mc_brep_session_create(const phx_mc_brep_session_create_request* request,

@@ -2309,10 +2309,23 @@ class PreparedTSplineIsogeometricDiscretization(AbstractPreparedLocalDiscretizat
             )
         if np.any(np.asarray(self.trim.classify(query)) < 0):
             raise ValueError("ASTS query lies outside the trimmed source surface.")
-        query_array = jnp.asarray(query)
+        bounds = np.asarray(self.basis_realization.piece_bounds, dtype=np.float64)
+        piece_cell_ids = np.asarray(self.basis_realization.piece_cell_ids, dtype=np.int64)
+        u = query[:, 0, None]
+        v = query[:, 1, None]
+        contained = (
+            (u >= bounds[None, :, 0])
+            & (u <= bounds[None, :, 1])
+            & (v >= bounds[None, :, 2])
+            & (v <= bounds[None, :, 3])
+        )
         if cell_ids is None:
-            rows = np.asarray(self.basis_realization._route_cells(query_array, None))
-            routes = np.asarray(self.basis_realization.piece_cell_ids)[rows]
+            if not np.all(np.any(contained, axis=1)):
+                raise ValueError(
+                    "A parameter point lies outside its fixed T-mesh cell route."
+                )
+            rows = np.argmax(contained, axis=1)
+            routes = piece_cell_ids[rows]
         else:
             routes = np.asarray(cell_ids)
             if routes.shape != query.shape[:1] or not np.issubdtype(
@@ -2324,8 +2337,15 @@ class PreparedTSplineIsogeometricDiscretization(AbstractPreparedLocalDiscretizat
             if routes.dtype.kind == "u" and np.any(routes > np.iinfo(np.int64).max):
                 raise ValueError("ASTS query cell IDs must fit signed 64-bit storage.")
             routes = np.asarray(routes, dtype=np.int64)
+            matched = (piece_cell_ids[None, :] == routes[:, None]) & contained
+            if not np.all(np.any(matched, axis=1)):
+                raise ValueError(
+                    "A parameter point lies outside its fixed T-mesh cell route."
+                )
             np.asarray(
-                self.basis_realization._route_cells(query_array, jnp.asarray(routes))
+                self.basis_realization._route_cells(
+                    jnp.asarray(query), jnp.asarray(routes)
+                )
             )
         return TSplineQueryRoute(
             query,

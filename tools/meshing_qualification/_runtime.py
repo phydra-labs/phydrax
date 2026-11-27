@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import platform
 from pathlib import Path
@@ -13,14 +14,40 @@ from phydrax._fingerprint import canonical_fingerprint
 from phydrax._meshcore import meshcore_available, meshcore_identity
 
 
+def _python_source_digest(roots: tuple[tuple[str, Path], ...], /) -> str:
+    """Hash all on-disk Python source under ``roots``, including uncommitted edits."""
+    digest = hashlib.sha256()
+    for label, root in roots:
+        if not root.is_dir():
+            continue
+        files = sorted(
+            path
+            for path in root.rglob("*.py")
+            if "__pycache__" not in path.parts and path.is_file()
+        )
+        for path in files:
+            rel = path.relative_to(root).as_posix()
+            data = path.read_bytes()
+            header = f"{label}:{rel}:{len(data)}\0".encode()
+            digest.update(header)
+            digest.update(data)
+    return digest.hexdigest()
+
+
 def runtime_identity() -> dict[str, object]:
     """Canonical build, interpreter, backend, and precision identity for one run."""
+    phydrax_root = Path(phx.__file__).resolve().parent
+    qualification_root = Path(__file__).resolve().parent
     meshcore = meshcore_identity() if meshcore_available() else "unavailable"
+    python_source_digest = _python_source_digest(
+        (("phydrax", phydrax_root), ("meshing_qualification", qualification_root))
+    )
     build_id = canonical_fingerprint(
         {
             "kind": "meshing-qualification-build",
             "phydrax": importlib.metadata.version("phydrax"),
-            "phydrax_path": str(Path(phx.__file__).resolve().parent),
+            "phydrax_path": str(phydrax_root),
+            "python_source_digest": python_source_digest,
             "meshcore": meshcore,
         }
     )
@@ -40,7 +67,11 @@ def runtime_identity() -> dict[str, object]:
         f"processes-{jax.process_count()}-devices-{jax.device_count()}",
         str(jnp.asarray(0.0).dtype),
     )
-    return {**identity.to_record(), "meshcore": meshcore}
+    return {
+        **identity.to_record(),
+        "meshcore": meshcore,
+        "python_source_digest": python_source_digest,
+    }
 
 
 def require_meshcore() -> str:

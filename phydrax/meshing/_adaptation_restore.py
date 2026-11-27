@@ -1366,7 +1366,7 @@ def _restored_distribution_transition(
         # The inherited branch accepts exactly when every target cell inherits an
         # owner and no part is empty; the retained imbalance bound only selects
         # between this branch and a rebalance, which the stored flag records.
-        owner, rebalanced, inherited = _transition_owners(
+        owner, rebalanced, inherited, _ = _transition_owners(
             source_distribution,
             target_distribution.part,
             routes,
@@ -1648,7 +1648,12 @@ def _restore_hp_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptatio
             else None
         )
         if refinement is None:
-            status, kind = MeshAdaptationStatus.UNCHANGED, None
+            status = (
+                MeshAdaptationStatus.PARTIAL
+                if coarsen.size
+                else MeshAdaptationStatus.UNCHANGED
+            )
+            kind = None
         else:
             covered = np.asarray(refinement.lineage.source_slots)[
                 np.asarray(refinement.lineage.relation_mask("coarsening"), dtype=np.bool_)
@@ -1943,7 +1948,10 @@ def restore_route_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptat
             )
         hierarchy = None
         if changed:
-            assert lineage is not None and raw.metric is not None
+            if lineage is None or raw.metric is None:
+                raise ValueError(
+                    "Changed surface adaptation requires lineage and metric."
+                )
             metric = _target_metric(raw.metric, target.mesh)
             surface_chart_witness = _surface_chart_witness(
                 raw.surface_chart_witness, target

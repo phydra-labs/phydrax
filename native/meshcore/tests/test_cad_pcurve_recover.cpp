@@ -1036,6 +1036,273 @@ void test_healing_worker_invariance() {
   }
 }
 
+// ------------------------------------------------------------ Test 8: Audit Regressions
+
+void test_healing_and_pcurve_audit_regressions() {
+  // 1. eval_bspline_2d rejects out-of-range parameter t (M10).
+  {
+    const std::vector<double> knots = {0.0, 0.0, 1.0, 1.0};
+    const std::vector<double> ctrl = {0.0, 0.0, 1.0, 1.0};
+    double uv[2]{};
+    PHX_CHECK(eval_bspline_2d(1, knots, ctrl, 0.5, uv));
+    PHX_CHECK(!eval_bspline_2d(1, knots, ctrl, -0.01, uv));
+    PHX_CHECK(!eval_bspline_2d(1, knots, ctrl, 1.01, uv));
+    PHX_CHECK(!eval_bspline_2d(1, knots, ctrl, std::numeric_limits<double>::quiet_NaN(), uv));
+  }
+
+  // 2. Curved edge stitch refuses without cad_nodes (B 2.10) & refuses curved vs straight bow (H14).
+  {
+    BrepSession s;
+    const double p0[3] = {1.0, 0.0, 0.0}, p1[3] = {-1.0, 0.0, 0.0};
+    const double p2[3] = {0.0, -1.0, 0.0}, p3[3] = {0.0, 1.0, 0.0};
+    s.add_vertex(p0);
+    s.add_vertex(p1);
+    s.add_vertex(p2);
+    s.add_vertex(p3);
+    // Face 0 uses curved edge (curve_node = 0), Face 1 uses straight edge (curve_node = -1) between same endpoints!
+    const int32_t e_arc = s.add_edge(0, 1, 0, 0.0, kPi, false);
+    const int32_t e_str = s.add_edge(1, 0, -1, 0.0, 1.0, false);
+    const int32_t e_a1 = s.add_edge(1, 2);
+    const int32_t e_a2 = s.add_edge(2, 0);
+    const int32_t e_b1 = s.add_edge(0, 3);
+    const int32_t e_b2 = s.add_edge(3, 1);
+    s.add_coedge(e_arc, 1, nullptr, 0);
+    s.add_coedge(e_a1, 1, nullptr, 0);
+    s.add_coedge(e_a2, 1, nullptr, 0);
+    s.add_coedge(e_str, 1, nullptr, 0);
+    s.add_coedge(e_b1, 1, nullptr, 0);
+    s.add_coedge(e_b2, 1, nullptr, 0);
+    s.add_loop(0, 0, 3, true);
+    s.add_loop(1, 3, 3, true);
+    const double per[2] = {0, 0}, dom[4] = {-1, 1, -1, 1}, nz[3] = {0, 0, 1};
+    s.add_face(-1, 1, per, dom, 0, 1, true, nz, 0.0);
+    s.add_face(-1, 1, per, dom, 1, 1, true, nz, 0.0);
+    s.commit();
+
+    // Without cad_nodes, curved edge must NOT be stitched!
+    HealingOptions opts;
+    opts.max_healing_tolerance = 1e-2;
+    opts.stitch_gaps = true;
+    BrepSession out1;
+    HealingReport rep1;
+    heal_brep_session(s, opts, out1, rep1);
+    PHX_CHECK(rep1.edges_stitched == 0);
+
+    // Even WITH cad_nodes bound (unit semicircle of bow 1.0), arc vs straight chord MUST NOT stitch!
+    ModelBuilder mb;
+    mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
+    s.cad_nodes().node_kinds = mb.node_kinds;
+    s.cad_nodes().node_integer_offsets = mb.int_offsets;
+    s.cad_nodes().node_integers = mb.ints;
+    s.cad_nodes().node_real_offsets = mb.real_offsets;
+    s.cad_nodes().node_reals = mb.reals;
+    BrepSession out2;
+    HealingReport rep2;
+    heal_brep_session(s, opts, out2, rep2);
+    PHX_CHECK(rep2.edges_stitched == 0);
+  }
+
+  // 3. Two curved edges separated by h_gap = 2e-4 report exact max_edge_displacement >= 2e-4 (H14).
+  {
+    ModelBuilder mb;
+    const int32_t c0 = mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
+    const int32_t c1 = mb.add_circle3(0.0, 0.0, 2e-4, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
+    BrepSession s;
+    const double pts[6][3] = {
+        {1.0, 0.0, 0.0},  {-1.0, 0.0, 0.0},  {0.0, -1.0, 0.0},
+        {1.0, 0.0, 2e-4}, {-1.0, 0.0, 2e-4}, {0.0, 1.0, 2e-4},
+    };
+    for (int i = 0; i < 6; ++i) s.add_vertex(pts[i]);
+    const int32_t e0 = s.add_edge(0, 1, c0, 0.0, kPi, false);
+    const int32_t e1 = s.add_edge(1, 2);
+    const int32_t e2 = s.add_edge(2, 0);
+    const int32_t e3 = s.add_edge(4, 3, c1, kPi, 0.0, false);
+    const int32_t e4 = s.add_edge(3, 5);
+    const int32_t e5 = s.add_edge(5, 4);
+    s.add_coedge(e0, 1, nullptr, 0);
+    s.add_coedge(e1, 1, nullptr, 0);
+    s.add_coedge(e2, 1, nullptr, 0);
+    s.add_coedge(e3, 1, nullptr, 0);
+    s.add_coedge(e4, 1, nullptr, 0);
+    s.add_coedge(e5, 1, nullptr, 0);
+    s.add_loop(0, 0, 3, true);
+    s.add_loop(1, 3, 3, true);
+    const double per[2] = {0, 0}, dom[4] = {-1, 1, -1, 1};
+    s.add_face(-1, 1, per, dom, 0, 1, false);
+    s.add_face(-1, 1, per, dom, 1, 1, false);
+    s.cad_nodes().node_kinds = mb.node_kinds;
+    s.cad_nodes().node_integer_offsets = mb.int_offsets;
+    s.cad_nodes().node_integers = mb.ints;
+    s.cad_nodes().node_real_offsets = mb.real_offsets;
+    s.cad_nodes().node_reals = mb.reals;
+    s.commit();
+
+    HealingOptions opts;
+    opts.max_healing_tolerance = 1e-3;
+    opts.stitch_gaps = true;
+    BrepSession out;
+    HealingReport rep;
+    heal_brep_session(s, opts, out, rep);
+    PHX_CHECK(rep.edges_stitched == 1);
+    PHX_CHECK(rep.max_edge_displacement >= 2e-4 - 1e-12);
+    // Vertex provenance surviving compaction (B 2.14):
+    PHX_CHECK(rep.input_to_output_vertex.size() == 6);
+    PHX_CHECK(rep.output_vertex_source_ids.size() == static_cast<std::size_t>(out.vertex_count()));
+    PHX_CHECK(out.vertex_source_ids() == rep.output_vertex_source_ids);
+  }
+
+  // 4. 2-edge curved lens planar face is NOT deleted as a sliver (B 2.11) and keeps UV (B 2.3).
+  {
+    ModelBuilder mb;
+    const int32_t c_top = mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
+    const int32_t c_bot = mb.add_circle3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0);
+    BrepSession lens;
+    const double p0[3] = {1.0, 0.0, 0.0}, p1[3] = {-1.0, 0.0, 0.0};
+    lens.add_vertex(p0);
+    lens.add_vertex(p1);
+    const int32_t e0 = lens.add_edge(0, 1, c_top, 0.0, kPi, false);
+    const int32_t e1 = lens.add_edge(1, 0, c_bot, kPi, kTwoPi, false);
+    const double uv0[6] = {1.0, 0.0, 0.0, 1.0, -1.0, 0.0};
+    const double uv1[6] = {-1.0, 0.0, 0.0, -1.0, 1.0, 0.0};
+    lens.add_coedge(e0, 1, uv0, 3);
+    lens.add_coedge(e1, 1, uv1, 3);
+    lens.add_loop(0, 0, 2, true);
+    const double per[2] = {0, 0}, dom[4] = {-1, 1, -1, 1}, nz[3] = {0, 0, 1};
+    lens.add_face(-1, 1, per, dom, 0, 1, true, nz, 0.0);
+    lens.cad_nodes().node_kinds = mb.node_kinds;
+    lens.cad_nodes().node_integer_offsets = mb.int_offsets;
+    lens.cad_nodes().node_integers = mb.ints;
+    lens.cad_nodes().node_real_offsets = mb.real_offsets;
+    lens.cad_nodes().node_reals = mb.reals;
+    lens.commit();
+
+    HealingOptions opts;
+    opts.max_healing_tolerance = 1e-3;
+    opts.remove_sliver_faces = true;
+    BrepSession out;
+    HealingReport rep;
+    heal_brep_session(lens, opts, out, rep);
+    PHX_CHECK(rep.sliver_faces_removed == 0);
+    PHX_CHECK(out.face_count() == 1);
+    // Multi-point bowed UV polylines must survive untouched (B 2.3):
+    PHX_CHECK(out.coedge_uv_count()[0] == 3);
+    PHX_CHECK(out.coedge_uv_count()[1] == 3);
+    PHX_CHECK_NEAR(out.coedge_uv_points()[3], 1.0, 1e-12);
+  }
+
+  // 5. Periodic seam normalization preserves full-winding 2-point [0, 2*pi] coedge (B 2.6).
+  {
+    BrepSession s;
+    const double p0[3] = {1.0, 0.0, 0.0}, p1[3] = {1.0, 0.0, 1.0};
+    s.add_vertex(p0);
+    s.add_vertex(p1);
+    const int32_t e_bot = s.add_edge(0, 0, -1, 0.0, kTwoPi, false);
+    const int32_t e_seam = s.add_edge(0, 1);
+    const int32_t e_top = s.add_edge(1, 1, -1, 0.0, kTwoPi, false);
+    const double uv0[4] = {0.0, 0.0, kTwoPi, 0.0};
+    const double uv1[4] = {kTwoPi, 0.0, kTwoPi, 1.0};
+    const double uv2[4] = {kTwoPi, 1.0, 0.0, 1.0};
+    const double uv3[4] = {0.0, 1.0, 0.0, 0.0};
+    s.add_coedge(e_bot, 1, uv0, 2);
+    s.add_coedge(e_seam, 1, uv1, 2);
+    s.add_coedge(e_top, -1, uv2, 2);
+    s.add_coedge(e_seam, -1, uv3, 2);
+    s.add_loop(0, 0, 4, true);
+    const double per[2] = {kTwoPi, 0.0}, dom[4] = {0.0, kTwoPi, 0.0, 1.0};
+    s.add_face(-1, 1, per, dom, 0, 1, false);
+    s.commit();
+
+    HealingOptions opts;
+    opts.normalize_periodic_seams = true;
+    BrepSession out;
+    HealingReport rep;
+    heal_brep_session(s, opts, out, rep);
+    const int64_t off0 = out.coedge_uv_offset()[0];
+    const double u_start = out.coedge_uv_points()[static_cast<std::size_t>(off0) * 2 + 0];
+    const double u_end = out.coedge_uv_points()[static_cast<std::size_t>(off0 + 1) * 2 + 0];
+    PHX_CHECK_NEAR(u_end - u_start, kTwoPi, 1e-12);
+    // Open-edge audit must still report non-degenerate closed edges e_bot and e_top (B 2.12):
+    PHX_CHECK(rep.unhealed_open_edges.size() == 2);
+  }
+
+  // 6. Trimmed curved face signed volume uses trim loop, NOT untrimmed full UV box (B 2.7 / C7).
+  {
+    ModelBuilder mb;
+    // Watertight degree-(2,2) Bezier bubble z(u,v) = 1 + 24*u*v*(1 - u - v) on [0,1]^2:
+    // - Identically z = 1 on ALL THREE edges of triangle T = {u>=0, v>=0, u+v<=1}.
+    // - Exact trimmed prism volume over T: 0.5 + 24/120 = 0.7 (POSITIVE!).
+    // - Untrimmed [0,1]^2 integral is -1.0 (NEGATIVE -> old untrimmed code would invert shell!).
+    const std::vector<double> knots = {0.0, 0.0, 0.0, 1.0, 1.0, 1.0};
+    const double z_poles[3][3] = {{1.0, 1.0, 1.0}, {1.0, 7.0, 1.0}, {1.0, 1.0, -23.0}};
+    std::vector<double> ctrl;
+    std::vector<double> wts(9, 1.0);
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        ctrl.push_back(0.5 * static_cast<double>(i));
+        ctrl.push_back(0.5 * static_cast<double>(j));
+        ctrl.push_back(z_poles[i][j]);
+      }
+    }
+    const int32_t snode = mb.add_bspline_surface(2, 2, 3, 3, knots, knots, ctrl, wts);
+
+    BrepSession prism;
+    const double pts[6][3] = {
+        {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0},
+        {0.0, 0.0, 1.0}, {1.0, 0.0, 1.0}, {0.0, 1.0, 1.0},
+    };
+    for (int i = 0; i < 6; ++i) prism.add_vertex(pts[i]);
+    phx::mc::KeyMap emap(32);
+    const double n_bot[3] = {0, 0, -1}, n_xm[3] = {-1, 0, 0}, n_ym[3] = {0, -1, 0};
+    const double is2 = 1.0 / std::sqrt(2.0);
+    const double n_hyp[3] = {is2, is2, 0.0};
+    add_planar_face(prism, emap, n_bot, 0.0, {0, 2, 1});
+    add_planar_face(prism, emap, n_ym, 0.0, {0, 1, 4, 3});
+    add_planar_face(prism, emap, n_xm, 0.0, {0, 3, 5, 2});
+    add_planar_face(prism, emap, n_hyp, is2, {1, 2, 5, 4});
+    // Top trimmed curved face over triangle (3, 4, 5) with UV triangle (0,0)->(1,0)->(0,1):
+    auto get_e = [&](int32_t a, int32_t b, int8_t& sense) -> int32_t {
+      const uint64_t k = phx::mc::topology::undirected_edge(a, b);
+      const int32_t ex = emap.find(k);
+      PHX_CHECK(ex >= 0);
+      sense = (prism.edge_v0()[static_cast<std::size_t>(ex)] == a) ? 1 : -1;
+      return ex;
+    };
+    int8_t s0 = 1, s1 = 1, s2 = 1;
+    const int32_t te0 = get_e(3, 4, s0);
+    const int32_t te1 = get_e(4, 5, s1);
+    const int32_t te2 = get_e(5, 3, s2);
+    const double uv_t0[4] = {0.0, 0.0, 1.0, 0.0};
+    const double uv_t1[4] = {1.0, 0.0, 0.0, 1.0};
+    const double uv_t2[4] = {0.0, 1.0, 0.0, 0.0};
+    const int32_t c_start = prism.add_coedge(te0, s0, uv_t0, 2);
+    prism.add_coedge(te1, s1, uv_t1, 2);
+    prism.add_coedge(te2, s2, uv_t2, 2);
+    const int32_t l_top = prism.add_loop(4, c_start, 3, true);
+    const double per[2] = {0, 0}, dom[4] = {0, 1, 0, 1};
+    prism.add_face(snode, 1, per, dom, l_top, 1, false);
+    prism.cad_nodes().node_kinds = mb.node_kinds;
+    prism.cad_nodes().node_integer_offsets = mb.int_offsets;
+    prism.cad_nodes().node_integers = mb.ints;
+    prism.cad_nodes().node_real_offsets = mb.real_offsets;
+    prism.cad_nodes().node_reals = mb.reals;
+    PHX_CHECK(prism.reconstruct_shells() == PHX_MC_OK);
+    PHX_CHECK(prism.shell_count() == 1);
+    PHX_CHECK(prism.shell_is_closed()[0] == 1u);
+    PHX_CHECK(prism.shell_signed_volume_sign()[0] == 1);
+    PHX_CHECK_NEAR(prism.shell_signed_volume()[0], 0.7, 1e-9);
+
+    // Orienting this already-positive trimmed curved shell must NOT flip it!
+    HealingOptions opts;
+    opts.orient_shells = true;
+    BrepSession fixed;
+    HealingReport rep;
+    PHX_CHECK(orient_general_shells(prism, opts, fixed, rep) == PHX_MC_OK);
+    PHX_CHECK(rep.shells_flipped == 0);
+    PHX_CHECK(fixed.solid_count() == 1);
+    PHX_CHECK_NEAR(fixed.solid_volume(0), 0.7, 1e-9);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1048,5 +1315,6 @@ int main() {
   test_periodic_seam_normalization();
   test_shell_and_cavity_orientation();
   test_healing_worker_invariance();
+  test_healing_and_pcurve_audit_regressions();
   return phx::mc::test::finish("test_cad_pcurve_recover");
 }

@@ -471,7 +471,9 @@ def _classes_by_cell(
     }
 
 
-def _protected_faces(mesh: CellMesh, values: ConvertibleToArray, /) -> set[int]:
+def _protected_entity_ids(
+    mesh: CellMesh, dimension: int, values: ConvertibleToArray, name: str, label: str, /
+) -> set[int]:
     connectivity = mesh.connectivity
     if not isinstance(connectivity, PolyhedralConnectivity):
         raise TypeError("mesh must have packed polyhedral connectivity.")
@@ -479,14 +481,169 @@ def _protected_faces(mesh: CellMesh, values: ConvertibleToArray, /) -> set[int]:
     if supplied.size == 0:
         return set()
     if supplied.ndim != 1 or supplied.dtype.kind not in "iu":
-        raise TypeError("protected_face_ids must be an integer vector.")
-    identifiers = np.asarray(connectivity.face_global_ids, dtype=np.int64)
+        raise TypeError(f"{name} must be an integer vector.")
+    identifiers = np.asarray(mesh.entity_set(dimension).entity_ids, dtype=np.int64)
     requested = set(int(value) for value in supplied)
     if any(value < 0 for value in requested) or not requested.issubset(
         set(int(value) for value in identifiers)
     ):
-        raise ValueError("protected_face_ids must name current polyhedral faces.")
+        raise ValueError(f"{name} must name current polyhedral {label}.")
     return requested
+
+
+def _protected_faces(mesh: CellMesh, values: ConvertibleToArray, /) -> set[int]:
+    return _protected_entity_ids(mesh, 2, values, "protected_face_ids", "faces")
+
+
+def _protected_face_signatures(
+    mesh: CellMesh, protected_faces: set[int], /
+) -> dict[tuple[int, ...], int]:
+    if not protected_faces:
+        return {}
+    connectivity = mesh.connectivity
+    if not isinstance(connectivity, PolyhedralConnectivity):
+        raise TypeError("mesh must have packed polyhedral connectivity.")
+    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    face_ids = np.asarray(connectivity.face_global_ids, dtype=np.int64)
+    face_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+    face_values = np.asarray(connectivity.face_vertex_values, dtype=np.int64)
+    signatures: dict[tuple[int, ...], int] = {}
+    for face_row, identifier_raw in enumerate(face_ids):
+        identifier = int(identifier_raw)
+        if identifier not in protected_faces:
+            continue
+        vertices = face_values[
+            int(face_offsets[face_row]) : int(face_offsets[face_row + 1])
+        ]
+        signature = tuple(sorted(int(vertex_ids[int(vertex)]) for vertex in vertices))
+        signatures[signature] = identifier
+    return signatures
+
+
+def _rebound_protected_face_ids(
+    mesh: CellMesh, signatures: Mapping[tuple[int, ...], int], /
+) -> set[int]:
+    if not signatures:
+        return set()
+    connectivity = mesh.connectivity
+    if not isinstance(connectivity, PolyhedralConnectivity):
+        raise TypeError("mesh must have packed polyhedral connectivity.")
+    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    face_ids = np.asarray(connectivity.face_global_ids, dtype=np.int64)
+    face_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+    face_values = np.asarray(connectivity.face_vertex_values, dtype=np.int64)
+    rebound: set[int] = set()
+    found: set[tuple[int, ...]] = set()
+    for face_row, identifier_raw in enumerate(face_ids):
+        vertices = face_values[
+            int(face_offsets[face_row]) : int(face_offsets[face_row + 1])
+        ]
+        signature = tuple(sorted(int(vertex_ids[int(vertex)]) for vertex in vertices))
+        if signature in signatures:
+            rebound.add(int(identifier_raw))
+            found.add(signature)
+    if len(found) != len(signatures):
+        missing = tuple(
+            sorted(
+                identifier
+                for signature, identifier in signatures.items()
+                if signature not in found
+            )
+        )
+        raise PolyhedralAdaptationError(
+            "A protected polyhedral face was not preserved across plane cuts.",
+            entity_ids=missing,
+        )
+    return rebound
+
+
+def _protected_edge_signatures(
+    mesh: CellMesh, protected_edges: set[int], /
+) -> dict[tuple[int, int], int]:
+    if not protected_edges:
+        return {}
+    connectivity = mesh.connectivity
+    if not isinstance(connectivity, PolyhedralConnectivity):
+        raise TypeError("mesh must have packed polyhedral connectivity.")
+    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    edge_ids = np.asarray(connectivity.edge_global_ids, dtype=np.int64)
+    edges = np.asarray(connectivity.edges, dtype=np.int64)
+    signatures: dict[tuple[int, int], int] = {}
+    for edge_row, identifier_raw in enumerate(edge_ids):
+        identifier = int(identifier_raw)
+        if identifier not in protected_edges:
+            continue
+        first = int(vertex_ids[int(edges[edge_row, 0])])
+        second = int(vertex_ids[int(edges[edge_row, 1])])
+        key = (first, second) if first <= second else (second, first)
+        signatures[key] = identifier
+    return signatures
+
+
+def _require_plane_preserves_protected_cells_and_edges(
+    mesh: CellMesh,
+    exact_coordinates: tuple[tuple[Fraction, Fraction, Fraction], ...],
+    plane: np.ndarray,
+    protected_cells: set[int],
+    protected_edge_signatures: Mapping[tuple[int, int], int],
+    /,
+) -> None:
+    if not protected_cells and not protected_edge_signatures:
+        return
+    connectivity = mesh.connectivity
+    if not isinstance(connectivity, PolyhedralConnectivity):
+        raise TypeError("mesh must have packed polyhedral connectivity.")
+    exact_normal = (
+        Fraction(float(plane[0])),
+        Fraction(float(plane[1])),
+        Fraction(float(plane[2])),
+    )
+    offset = Fraction(float(plane[3]))
+    values = [
+        sum((exact_normal[axis] * point[axis] for axis in range(3)), -offset)
+        for point in exact_coordinates
+    ]
+    if protected_cells:
+        cell_ids = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
+        cell_vertex_offsets = np.asarray(connectivity.cell_vertex_offsets, dtype=np.int64)
+        cell_vertex_values = np.asarray(connectivity.cell_vertex_values, dtype=np.int64)
+        for cell_row, cell_id_raw in enumerate(cell_ids):
+            cell_id = int(cell_id_raw)
+            if cell_id not in protected_cells:
+                continue
+            vertices = cell_vertex_values[
+                int(cell_vertex_offsets[cell_row]) : int(
+                    cell_vertex_offsets[cell_row + 1]
+                )
+            ]
+            signed = tuple(values[int(vertex)] for vertex in vertices)
+            if signed and min(signed) < 0 < max(signed):
+                raise PolyhedralAdaptationError(
+                    "A protected polyhedral cell would be subdivided by the plane.",
+                    entity_ids=(cell_id,),
+                )
+    if protected_edge_signatures:
+        vertex_row_by_id = {
+            int(identifier): row
+            for row, identifier in enumerate(
+                np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+            )
+        }
+        for (first_id, second_id), edge_id in protected_edge_signatures.items():
+            first_row = vertex_row_by_id.get(first_id)
+            second_row = vertex_row_by_id.get(second_id)
+            if first_row is None or second_row is None:
+                raise PolyhedralAdaptationError(
+                    "A protected polyhedral edge was not preserved across plane cuts.",
+                    entity_ids=(edge_id,),
+                )
+            first_value = values[first_row]
+            second_value = values[second_row]
+            if min(first_value, second_value) < 0 < max(first_value, second_value):
+                raise PolyhedralAdaptationError(
+                    "A protected polyhedral edge would be subdivided by the plane.",
+                    entity_ids=(edge_id,),
+                )
 
 
 def _split_candidate(
@@ -496,6 +653,9 @@ def _split_candidate(
     protected: set[int],
     classes: Mapping[int, int],
     /,
+    *,
+    protected_edges: set[int] | None = None,
+    protected_cells: set[int] | None = None,
 ) -> tuple[
     CellMesh,
     tuple[tuple[Fraction, Fraction, Fraction], ...],
@@ -518,12 +678,24 @@ def _split_candidate(
     ancestors: dict[int, tuple[int, ...]] = {
         identifier: (identifier,) for identifier in source_ids
     }
+    edges_protected = set() if protected_edges is None else protected_edges
+    cells_protected = set() if protected_cells is None else protected_cells
+    protected_face_sigs = _protected_face_signatures(mesh, protected)
+    protected_edge_sigs = _protected_edge_signatures(mesh, edges_protected)
     maximum_error = 0.0
     for plane in np.asarray(request.planes, dtype=np.float64):
+        _require_plane_preserves_protected_cells_and_edges(
+            current,
+            exact_coordinates,
+            plane,
+            cells_protected,
+            protected_edge_sigs,
+        )
+        current_protected = _rebound_protected_face_ids(current, protected_face_sigs)
         restricted = restrict_polyhedral_plane(
             current,
             plane,
-            protected,
+            current_protected,
             vertex_support,
             exact_coordinates=exact_coordinates,
         )
@@ -574,6 +746,10 @@ def _agglomerate_candidate(
     protected: set[int],
     classes: Mapping[int, int],
     /,
+    *,
+    protected_vertices: set[int] | None = None,
+    protected_edges: set[int] | None = None,
+    protected_cells: set[int] | None = None,
 ) -> tuple[
     CellMesh,
     tuple[tuple[Fraction, Fraction, Fraction], ...],
@@ -597,6 +773,16 @@ def _agglomerate_candidate(
     removed = {identifier for group in groups for identifier in group}
     if not removed.issubset(row_by_id):
         raise ValueError("Agglomeration groups must name current polyhedral cells.")
+    vertices_protected = set() if protected_vertices is None else protected_vertices
+    edges_protected = set() if protected_edges is None else protected_edges
+    cells_protected = set() if protected_cells is None else protected_cells
+    blocked_cells = sorted(removed & cells_protected)
+    if blocked_cells:
+        raise PolyhedralAdaptationError(
+            "A protected polyhedral cell cannot be merged by agglomeration.",
+            entity_ids=tuple(blocked_cells),
+        )
+    protected_edge_sigs = _protected_edge_signatures(mesh, edges_protected)
     for group in groups:
         rows = {row_by_id[identifier] for identifier in group}
         if len({classes[identifier] for identifier in group}) != 1:
@@ -669,6 +855,14 @@ def _agglomerate_candidate(
     )
     coordinates = np.asarray(mesh.coordinates, dtype=np.float64)[used]
     vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)[used]
+    if vertices_protected:
+        retained_vertices = {int(identifier) for identifier in vertex_ids}
+        missing_vertices = sorted(vertices_protected - retained_vertices)
+        if missing_vertices:
+            raise PolyhedralAdaptationError(
+                "A protected polyhedral vertex cannot be removed by agglomeration.",
+                entity_ids=tuple(missing_vertices),
+            )
     target = CellMesh.from_polyhedra(
         coordinates,
         compact_cells,
@@ -677,6 +871,28 @@ def _agglomerate_candidate(
         cell_global_ids=np.asarray(output_ids, dtype=np.int64),
         numeric_version=mesh.numeric_version,
     )
+    if protected_edge_sigs:
+        target_connectivity = target.connectivity
+        if not isinstance(target_connectivity, PolyhedralConnectivity):
+            raise TypeError("An agglomerated target lost polyhedral connectivity.")
+        target_edges = np.asarray(target_connectivity.edges, dtype=np.int64)
+        retained_edges = {
+            (
+                min(int(vertex_ids[int(row[0])]), int(vertex_ids[int(row[1])])),
+                max(int(vertex_ids[int(row[0])]), int(vertex_ids[int(row[1])])),
+            )
+            for row in target_edges
+        }
+        missing_edges = sorted(
+            edge_id
+            for signature, edge_id in protected_edge_sigs.items()
+            if signature not in retained_edges
+        )
+        if missing_edges:
+            raise PolyhedralAdaptationError(
+                "A protected polyhedral edge cannot be removed by agglomeration.",
+                entity_ids=tuple(missing_edges),
+            )
     exact_source = _exact_coordinate_bank(mesh, geometry)
     exact_coordinates = tuple(exact_source[int(row)] for row in used)
     supports = {
@@ -1052,7 +1268,10 @@ def adapt_polyhedral_mesh(
     *,
     source_geometry: CellGeometrySpec | None = None,
     cell_classes: ArrayLike | None = None,
+    protected_vertex_ids: ConvertibleToArray = (),
+    protected_edge_ids: ConvertibleToArray = (),
     protected_face_ids: ConvertibleToArray = (),
+    protected_cell_ids: ConvertibleToArray = (),
     common_refinement_policy: CommonRefinementPolicy | None = None,
     source_coverage_witness: TubularProjectionCoverageWitness | None = None,
     source_distance_witness: SourceBoundaryDistanceWitness | None = None,
@@ -1115,7 +1334,16 @@ def adapt_polyhedral_mesh(
         raise TypeError("source_coverage_profile must be AnalyticImplicitProfile.")
     geometry.resolve(mesh)
     classes = _classes_by_cell(mesh, cell_classes)
+    protected_vertices = _protected_entity_ids(
+        mesh, 0, protected_vertex_ids, "protected_vertex_ids", "vertices"
+    )
+    protected_edges = _protected_entity_ids(
+        mesh, 1, protected_edge_ids, "protected_edge_ids", "edges"
+    )
     protected = _protected_faces(mesh, protected_face_ids)
+    protected_cells = _protected_entity_ids(
+        mesh, 3, protected_cell_ids, "protected_cell_ids", "cells"
+    )
     policy = (
         CommonRefinementPolicy()
         if common_refinement_policy is None
@@ -1137,7 +1365,15 @@ def adapt_polyhedral_mesh(
             target_classes,
             changed,
             maximum_coordinate_rounding_error,
-        ) = _split_candidate(mesh, geometry, request, protected, classes)
+        ) = _split_candidate(
+            mesh,
+            geometry,
+            request,
+            protected,
+            classes,
+            protected_edges=protected_edges,
+            protected_cells=protected_cells,
+        )
         relations = _cell_relations_from_parents(
             mesh, candidate, parent_map, request.operation
         )
@@ -1150,17 +1386,30 @@ def adapt_polyhedral_mesh(
             parent_map,
             target_classes,
             changed,
-        ) = _agglomerate_candidate(mesh, geometry, request, protected, classes)
+        ) = _agglomerate_candidate(
+            mesh,
+            geometry,
+            request,
+            protected,
+            classes,
+            protected_vertices=protected_vertices,
+            protected_edges=protected_edges,
+            protected_cells=protected_cells,
+        )
         relations = _cell_relations_from_parents(
             mesh, candidate, parent_map, request.operation
         )
         target_geometry_source = geometry
     else:
-        if protected:
+        if protected_vertices or protected_edges or protected or protected_cells:
             raise PolyhedralAdaptationError(
-                "Site regeneration cannot preserve selected individual face IDs.",
+                "Site regeneration cannot preserve selected individual protected entities.",
                 category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-                entity_ids=tuple(sorted(protected)),
+                entity_ids=tuple(
+                    sorted(
+                        protected_vertices | protected_edges | protected | protected_cells
+                    )
+                ),
             )
         candidate, construction = _regenerate_candidate(mesh, request)
         exact_coordinates = ()

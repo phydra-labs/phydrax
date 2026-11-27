@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, cast
+from typing import Any, assert_never, Callable, cast, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -18,7 +18,11 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._numerics._compensated import compensated_sum_chunks
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...typing import parse
 from ._unstructured import UnstructuredFiniteVolumeDiscretization
+
+
+type ReceptorValueLayout = Literal["routed", "native"]
 
 
 class UnstructuredOversetReport(StrictModule):
@@ -1196,21 +1200,41 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
         return receptor.at[self.receptor_cells].set(remapped)
 
     def conservation_defect(
-        self, donor_cell_averages: ArrayLike, remapped_receptor: ArrayLike, /
+        self,
+        donor_cell_averages: ArrayLike,
+        remapped_receptor: ArrayLike,
+        /,
+        *,
+        receptor_layout: ReceptorValueLayout = "routed",
     ) -> Array:
-        """Return the content defect of the conservative physical overlap remap."""
+        """Return the content defect of the conservative physical overlap remap.
+
+        ``receptor_layout="routed"`` (the default) interprets ``remapped_receptor``
+        in ``receptor_cells`` route order, matching :meth:`remap_to_receptors`.
+        ``receptor_layout="native"`` interprets it in full native receptor cell
+        order, matching :meth:`apply`, and gathers ``self.receptor_cells``.
+        """
+        layout = parse(receptor_layout, ReceptorValueLayout, "receptor_layout")
         donor = jnp.asarray(donor_cell_averages)
         receptor = jnp.asarray(remapped_receptor)
         if donor.ndim < 1 or donor.shape[0] != self.donor_eligible.size:
             raise ValueError("Overset donor values must begin with donor cell count.")
         if receptor.ndim < 1:
             raise ValueError("Overset receptor values must have a cell axis.")
-        if receptor.shape[0] == self.receptor_mask.size:
-            receptor = receptor[self.receptor_cells]
-        elif receptor.shape[0] != self.receptor_cells.size:
-            raise ValueError(
-                "Overset receptor values must contain either all cells or routed cells."
-            )
+        match layout:
+            case "routed":
+                if receptor.shape[0] != self.receptor_cells.size:
+                    raise ValueError(
+                        "Routed overset receptor values must match receptor_cells length."
+                    )
+            case "native":
+                if receptor.shape[0] != self.receptor_mask.size:
+                    raise ValueError(
+                        "Native overset receptor values must match total receptor cell count."
+                    )
+                receptor = receptor[self.receptor_cells]
+            case other:
+                assert_never(other)
         trailing = (1,) * (donor.ndim - 1)
         donor_terms = donor[self.donor_indices] * self.overlap_measures.astype(
             donor.dtype

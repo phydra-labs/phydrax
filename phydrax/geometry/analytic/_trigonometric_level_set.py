@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from fractions import Fraction
@@ -871,6 +872,37 @@ def _quarter_critical_points(
     return np.asarray(points, dtype=np.float64).reshape((-1, 3)) / 4.0, tuple(values)
 
 
+_CERTIFIED_CRITICAL_LEVELS: dict[int, weakref.ref[TrigonometricCriticalLevels]] = {}
+
+
+def _register_certified_critical_levels(
+    certificate: TrigonometricCriticalLevels, /
+) -> TrigonometricCriticalLevels:
+    key = id(certificate)
+
+    def _drop(ref: weakref.ref[TrigonometricCriticalLevels], /, _key: int = key) -> None:
+        if _CERTIFIED_CRITICAL_LEVELS.get(_key) is ref:
+            _CERTIFIED_CRITICAL_LEVELS.pop(_key, None)
+
+    _CERTIFIED_CRITICAL_LEVELS[key] = weakref.ref(certificate, _drop)
+    return certificate
+
+
+def _is_certified_critical_levels(certificate: TrigonometricCriticalLevels, /) -> bool:
+    ref = _CERTIFIED_CRITICAL_LEVELS.get(id(certificate))
+    return ref is not None and ref() is certificate
+
+
+def _require_certified_critical_levels(
+    certificate: TrigonometricCriticalLevels, /
+) -> None:
+    if not _is_certified_critical_levels(certificate):
+        raise ValueError(
+            "critical_levels must be an exhaustive certificate produced by "
+            "certify_trigonometric_critical_levels."
+        )
+
+
 class TrigonometricCriticalLevels(StrictModule, NonTrainableState):
     """Certified enclosure of every critical value of a table on the quotient cell.
 
@@ -956,6 +988,7 @@ class TrigonometricCriticalLevels(StrictModule, NonTrainableState):
 
     def separation(self, level: float, /) -> float:
         """Lower bound of the distance from ``level`` to every critical value."""
+        _require_certified_critical_levels(self)
         value = float(level)
         if not self.value_lower.size:
             return math.inf
@@ -1024,6 +1057,11 @@ class TrigonometricLevelSeparation(StrictModule, NonTrainableState):
     @property
     def separated(self) -> bool:
         return self.outcome == "separated"
+
+    @property
+    def certified_singular(self) -> bool:
+        """Whether equality to an exact critical value was proved."""
+        return self.outcome == "quarter_point"
 
 
 def _contract_root(
@@ -1218,19 +1256,22 @@ def certify_trigonometric_critical_levels(
     else:
         root_values = np.empty((0, 2))
     unresolved_boxes, unresolved_values = _stack_deferrals(unresolved)
-    return TrigonometricCriticalLevels(
-        table,
-        root_boxes=np.stack((root_lower, root_upper), axis=1),
-        root_values=root_values,
-        unresolved_boxes=unresolved_boxes,
-        unresolved_values=unresolved_values,
-        value_resolution=resolution,
+    return _register_certified_critical_levels(
+        TrigonometricCriticalLevels(
+            table,
+            root_boxes=np.stack((root_lower, root_upper), axis=1),
+            root_values=root_values,
+            unresolved_boxes=unresolved_boxes,
+            unresolved_values=unresolved_values,
+            value_resolution=resolution,
+        )
     )
 
 
 def _separate_level(
     certificate: TrigonometricCriticalLevels, level: float, /
 ) -> TrigonometricLevelSeparation:
+    _require_certified_critical_levels(certificate)
     value = float(level)
     if not math.isfinite(value):
         raise ValueError("level must be finite.")
@@ -1336,13 +1377,15 @@ def _separate_level(
         lower, upper = _stack_boxes(children)
     root_lower, root_upper = _stack_boxes(roots)
     unresolved_boxes, unresolved_values = _stack_deferrals(kept)
-    resolved = TrigonometricCriticalLevels(
-        certificate.table,
-        root_boxes=np.stack((root_lower, root_upper), axis=1),
-        root_values=np.concatenate(root_value_parts, axis=0),
-        unresolved_boxes=unresolved_boxes,
-        unresolved_values=unresolved_values,
-        value_resolution=certificate.value_resolution,
+    resolved = _register_certified_critical_levels(
+        TrigonometricCriticalLevels(
+            certificate.table,
+            root_boxes=np.stack((root_lower, root_upper), axis=1),
+            root_values=np.concatenate(root_value_parts, axis=0),
+            unresolved_boxes=unresolved_boxes,
+            unresolved_values=unresolved_values,
+            value_resolution=certificate.value_resolution,
+        )
     )
     return decided("separated", resolved, None, None, refined)
 
@@ -1351,22 +1394,49 @@ class TrigonometricSingularLevelError(ValueError):
     """A requested boundary level is not separated from the critical values.
 
     ``separation`` carries the decided outcome and its evidence box/value.
+    ``certified_singular`` is ``True`` only when exact equality to a critical
+    value was proved (``quarter_point``); ``critical_point`` and
+    ``binary64_resolution`` refusals report unresolved separation rather than
+    certifying a topology-change event.
     """
 
     def __init__(self, separation: TrigonometricLevelSeparation, /) -> None:
         enclosure = separation.evidence_value
         if separation.separated or enclosure is None:
             raise ValueError("A singular-level refusal needs a decided refusal.")
+        match separation.outcome:
+            case "quarter_point":
+                detail = (
+                    "the level equals an exact critical value (a certified "
+                    "singular level / topology-change event) and is refused."
+                )
+            case "critical_point":
+                detail = (
+                    "a certified critical point's value enclosure contains the "
+                    "level; separation is unresolved (not a certified "
+                    "singularity) and the level is refused."
+                )
+            case "binary64_resolution":
+                detail = (
+                    "a possible critical box reached binary64 resolution with "
+                    "a value enclosure containing the level; separation is "
+                    "unresolved (not a certified singularity) and the level "
+                    "is refused."
+                )
+            case "separated":
+                raise ValueError("A singular-level refusal needs a decided refusal.")
+            case _ as unreachable:
+                assert_never(unreachable)
         super().__init__(
             f"Level {separation.level!r} is not separated from the critical values "
             f"({separation.outcome}; value enclosure [{enclosure[0]!r}, "
-            f"{enclosure[1]!r}]): the level set is singular (a certified "
-            "topology-change event) and is refused."
+            f"{enclosure[1]!r}]): {detail}"
         )
         self.level = separation.level
         self.enclosure = enclosure
         self.critical_levels = separation.critical_levels
         self.separation = separation
+        self.certified_singular = separation.certified_singular
 
 
 def _matrix_norm_upper(matrix: np.ndarray, /) -> float:
@@ -1981,6 +2051,7 @@ class TrigonometricLevelSet(GeometrySource):
         )
         if certificate.table_id != table.table_id:
             raise ValueError("critical_levels certify a different table.")
+        _require_certified_critical_levels(certificate)
         half_width, thickness = _sheet_half_width(selected, sheet, table, cell, center)
         for boundary in _boundary_levels(selected, center, half_width)[0]:
             separation = certificate.separate(boundary)

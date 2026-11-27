@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "bvh_query.hpp"
+#include "cad_geometry.hpp"
+#include "expansion.hpp"
 #include "floating_point_mode.hpp"
 #include "geometry3.hpp"
 #include "key_map.hpp"
@@ -391,11 +393,38 @@ int32_t FlatBvh3D::build(int64_t item_count, const double* item_min, const doubl
   if (item_count == 0) return PHX_MC_OK;
   if (item_min == nullptr || item_max == nullptr) return PHX_MC_INVALID_ARGUMENT;
 
+  const std::size_t n = static_cast<std::size_t>(item_count);
+  bool has_infinite = false;
+  for (std::size_t i = 0; i < n * 3; ++i) {
+    const double lo = item_min[i];
+    const double hi = item_max[i];
+    if (std::isnan(lo) || std::isnan(hi) || lo > hi) return PHX_MC_INVALID_INPUT;
+    if (!std::isfinite(lo) || !std::isfinite(hi)) has_infinite = true;
+  }
+
   item_count_ = item_count;
   leaf_width_ = leaf_size;
-  const std::size_t n = static_cast<std::size_t>(item_count);
   item_min_.assign(item_min, item_min + n * 3);
   item_max_.assign(item_max, item_max + n * 3);
+
+  // If any box has infinite extents, pass finite clamped proxy boxes to
+  // phx_mc_bvh_build so centroid arithmetic (0.5 * (lo + hi)) never forms NaN,
+  // while preserving exact infinite extents in item_min_/max_ and node_min_/max_.
+  std::vector<double> proxy_min;
+  std::vector<double> proxy_max;
+  const double* build_min = item_min_.data();
+  const double* build_max = item_max_.data();
+  if (has_infinite) {
+    constexpr double kClamp = 1e300;
+    proxy_min.resize(n * 3);
+    proxy_max.resize(n * 3);
+    for (std::size_t i = 0; i < n * 3; ++i) {
+      proxy_min[i] = std::clamp(item_min_[i], -kClamp, kClamp);
+      proxy_max[i] = std::clamp(item_max_[i], -kClamp, kClamp);
+    }
+    build_min = proxy_min.data();
+    build_max = proxy_max.data();
+  }
 
   const std::size_t capacity = static_cast<std::size_t>(2 * item_count);
   order_.resize(n);
@@ -409,7 +438,7 @@ int32_t FlatBvh3D::build(int64_t item_count, const double* item_min, const doubl
   const int32_t build_kind =
       (item_count_ > 4096) ? PHX_MC_BVH_BUILD_MEDIAN : PHX_MC_BVH_BUILD_SAH;
   const int32_t status = phx_mc_bvh_build(
-      build_kind, item_count_, 3, item_min_.data(), item_max_.data(), nullptr, leaf_width_,
+      build_kind, item_count_, 3, build_min, build_max, nullptr, leaf_width_,
       sah_bins, order_.data(), start_.data(), stop_.data(), left_.data(), right_.data(),
       level_offsets.data(), &node_count_, &level_count);
   if (status != PHX_MC_OK) {
@@ -466,9 +495,14 @@ int32_t FlatBvh3D::build(int64_t item_count, const double* item_min, const doubl
         node_max_[u * 3 + off] = std::max(node_max_[l * 3 + off], node_max_[r * 3 + off]);
       }
     }
-    node_size_[u] = (node_max_[u * 3 + 0] - node_min_[u * 3 + 0]) +
-                    (node_max_[u * 3 + 1] - node_min_[u * 3 + 1]) +
-                    (node_max_[u * 3 + 2] - node_min_[u * 3 + 2]);
+    double size_acc = 0.0;
+    for (int a = 0; a < 3; ++a) {
+      const double lo = node_min_[u * 3 + static_cast<std::size_t>(a)];
+      const double hi = node_max_[u * 3 + static_cast<std::size_t>(a)];
+      const double span = (lo == hi) ? 0.0 : (hi - lo);
+      size_acc += std::isfinite(span) ? span : kInf;
+    }
+    node_size_[u] = size_acc;
   }
 
   const phx_mc_bvh_tree_view v = view();
@@ -500,7 +534,7 @@ phx_mc_bvh_tree_view FlatBvh3D::view() const noexcept {
 std::vector<FacePair> FlatBvh3D::overlap_pairs(const FlatBvh3D& other, double tolerance,
                                                int32_t parallelism) const {
   std::vector<FacePair> result;
-  if (empty() || other.empty()) return result;
+  if (empty() || other.empty() || std::isnan(tolerance)) return result;
   const double tol = tolerance < 0.0 ? 0.0 : tolerance;
   if (!boxes_overlap_3d(&node_min_[0], &node_max_[0], &other.node_min_[0], &other.node_max_[0],
                         tol)) {
@@ -643,7 +677,7 @@ std::vector<FacePair> FlatBvh3D::overlap_pairs(const FlatBvh3D& other, double to
 
 std::vector<FacePair> FlatBvh3D::self_overlap_pairs(double tolerance, int32_t parallelism) const {
   std::vector<FacePair> result;
-  if (item_count_ < 2) return result;
+  if (item_count_ < 2 || std::isnan(tolerance)) return result;
   const double tol = tolerance < 0.0 ? 0.0 : tolerance;
   const uint32_t workers = static_cast<uint32_t>(std::max<int32_t>(parallelism, 1));
   const std::size_t target_frontier = std::max<std::size_t>(64, static_cast<std::size_t>(workers) * 16);
@@ -1165,6 +1199,11 @@ void BrepSession::clear() {
   edge_bvh_.clear();
   face_triangle_offsets_.clear();
   face_triangles_.clear();
+  face_tri_coord_offsets_.clear();
+  face_tri_coords_.clear();
+  face_sample_points_.clear();
+  face_has_sample_.clear();
+  vertex_source_ids_.clear();
   face_solid_use_offsets_.clear();
   face_solid_uses_.clear();
 }
@@ -1217,7 +1256,9 @@ int32_t BrepSession::add_coedge(int32_t edge_id, int8_t sense, const double* uv_
   coedge_uv_offset_.push_back(uv_off);
   const int32_t count = (uv_points != nullptr && uv_count > 0) ? uv_count : 0;
   coedge_uv_count_.push_back(count);
-  for (int32_t i = 0; i < count * 2; ++i) {
+  const std::size_t nvals = static_cast<std::size_t>(count) * 2;
+  coedge_uv_points_.reserve(coedge_uv_points_.size() + nvals);
+  for (std::size_t i = 0; i < nvals; ++i) {
     coedge_uv_points_.push_back(clean_zero(uv_points[i]));
   }
   coedge_periodic_shift_.push_back(clean_zero(periodic_shift_u));
@@ -1360,28 +1401,330 @@ bool BrepSession::face_supporting_plane_frame(int32_t face_id, PlaneFrame& out) 
   return make_plane_frame(&face_plane_normal_[f * 3], face_plane_offset_[f], out);
 }
 
+namespace {
+
+bool bind_session_cad_geometry(const BrepSession& session, ExportedCadModel& model_storage,
+                               cad::CadGeometry& out_geom) {
+  const OwnedCadNodes& bank = session.cad_nodes();
+  if (bank.node_count() <= 0) return false;
+  // Bind the node graph directly without exporting face_surface_node/edge_curve_node
+  // sentinel (-1) entries so mixed planar+curved sessions bind cleanly.
+  model_storage = ExportedCadModel{};
+  model_storage.node_kinds = bank.node_kinds;
+  model_storage.node_integer_offsets = bank.node_integer_offsets;
+  model_storage.node_integers = bank.node_integers;
+  model_storage.node_real_offsets = bank.node_real_offsets;
+  model_storage.node_reals = bank.node_reals;
+  model_storage.loop_use_offsets.assign(1, 0);
+  model_storage.region_surface_offsets.assign(1, 0);
+  const phx_mc_cad_model view = model_storage.view();
+  return out_geom.bind(view) == PHX_MC_OK;
+}
+
+bool extract_face_uv_trim_polygon(const BrepSession& session, int32_t face_id,
+                                  std::vector<std::array<double, 2>>& uv_pts,
+                                  std::vector<int32_t>& outer_local,
+                                  std::vector<std::vector<int32_t>>& holes_local) {
+  uv_pts.clear();
+  outer_local.clear();
+  holes_local.clear();
+
+  const std::size_t fu = static_cast<std::size_t>(face_id);
+  const int64_t l_begin = session.face_loop_offset()[fu];
+  const int32_t l_count = session.face_loop_count()[fu];
+  if (l_count <= 0) return false;
+
+  const int8_t f_orient = session.face_orientation()[fu];
+  const double per[2] = {session.face_periods()[fu * 2], session.face_periods()[fu * 2 + 1]};
+
+  for (int32_t li = 0; li < l_count; ++li) {
+    const std::size_t l_idx = static_cast<std::size_t>(l_begin + li);
+    const int64_t c_begin = session.loop_coedge_offset()[l_idx];
+    const int32_t c_count = session.loop_coedge_count()[l_idx];
+    if (c_count <= 0) return false;
+
+    std::vector<int32_t> loop_local;
+    bool have_cur = false;
+    std::array<double, 2> cur = {0.0, 0.0};
+
+    for (int32_t ci = 0; ci < c_count; ++ci) {
+      const std::size_t c_idx = static_cast<std::size_t>(c_begin + ci);
+      const int32_t uvc = session.coedge_uv_count()[c_idx];
+      if (uvc < 2) return false;
+      const std::size_t uv_off = static_cast<std::size_t>(session.coedge_uv_offset()[c_idx]) * 2;
+      const double* raw = session.coedge_uv_points().data() + uv_off;
+
+      double shift[2] = {0.0, 0.0};
+      if (have_cur) {
+        for (int a = 0; a < 2; ++a) {
+          if (per[a] > 0.0) {
+            shift[a] = std::round((cur[static_cast<std::size_t>(a)] - raw[a]) / per[a]) * per[a];
+          }
+        }
+      }
+
+      const int32_t emit_end = uvc - 1;
+      for (int32_t k = 0; k < emit_end; ++k) {
+        const std::array<double, 2> pt = {raw[static_cast<std::size_t>(k) * 2] + shift[0],
+                                          raw[static_cast<std::size_t>(k) * 2 + 1] + shift[1]};
+        if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) return false;
+        if (!loop_local.empty()) {
+          const auto& prev = uv_pts[static_cast<std::size_t>(loop_local.back())];
+          if (std::hypot(pt[0] - prev[0], pt[1] - prev[1]) <= 1e-12) continue;
+        }
+        const int32_t lid = static_cast<int32_t>(uv_pts.size());
+        uv_pts.push_back(pt);
+        loop_local.push_back(lid);
+      }
+      cur = {raw[static_cast<std::size_t>(uvc - 1) * 2] + shift[0],
+             raw[static_cast<std::size_t>(uvc - 1) * 2 + 1] + shift[1]};
+      if (!std::isfinite(cur[0]) || !std::isfinite(cur[1])) return false;
+      have_cur = true;
+    }
+
+    if (loop_local.size() >= 2) {
+      const auto& first = uv_pts[static_cast<std::size_t>(loop_local.front())];
+      const auto& last = uv_pts[static_cast<std::size_t>(loop_local.back())];
+      if (std::hypot(last[0] - first[0], last[1] - first[1]) <= 1e-12) {
+        loop_local.pop_back();
+      }
+    }
+    if (loop_local.size() < 3) return false;
+
+    if (f_orient < 0) std::reverse(loop_local.begin(), loop_local.end());
+    if (session.loop_is_outer()[l_idx] != 0 && outer_local.empty()) {
+      outer_local = std::move(loop_local);
+    } else {
+      holes_local.push_back(std::move(loop_local));
+    }
+  }
+  return outer_local.size() >= 3;
+}
+
+bool eval_surface_jet_periodic(const cad::CadGeometry& geom, int32_t surface_node,
+                               const double periods[2], const double uv_domain[4],
+                               const double uv_in[2], int order, double* jet,
+                               cad::EvaluationWorkspace& ws) {
+  if (geom.jets(surface_node, uv_in, order, jet, ws)) return true;
+  double folded[2] = {uv_in[0], uv_in[1]};
+  bool changed = false;
+  for (int a = 0; a < 2; ++a) {
+    if (periods[a] > 0.0) {
+      const double lo = uv_domain[a * 2];
+      const double hi = uv_domain[a * 2 + 1];
+      if (std::isfinite(lo) && std::isfinite(hi) && hi > lo) {
+        double v = folded[a];
+        while (v < lo) v += periods[a];
+        while (v > hi) v -= periods[a];
+        if (v != folded[a]) {
+          folded[a] = v;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (!changed) return false;
+  return geom.jets(surface_node, folded, order, jet, ws);
+}
+
+bool planar_uv_matches_frame(const BrepSession& session, int32_t face_id, const PlaneFrame& frame) {
+  const std::size_t fu = static_cast<std::size_t>(face_id);
+  const int64_t l_begin = session.face_loop_offset()[fu];
+  const int32_t l_count = session.face_loop_count()[fu];
+  for (int32_t li = 0; li < l_count; ++li) {
+    const std::size_t l_idx = static_cast<std::size_t>(l_begin + li);
+    const int64_t c_begin = session.loop_coedge_offset()[l_idx];
+    const int32_t c_count = session.loop_coedge_count()[l_idx];
+    for (int32_t ci = 0; ci < c_count; ++ci) {
+      const std::size_t c_idx = static_cast<std::size_t>(c_begin + ci);
+      const int32_t uvc = session.coedge_uv_count()[c_idx];
+      if (uvc < 2) return false;
+      const int32_t e = session.coedge_edge()[c_idx];
+      const int8_t sense = session.coedge_sense()[c_idx];
+      const int32_t v_start = (sense > 0) ? session.edge_v0()[static_cast<std::size_t>(e)]
+                                          : session.edge_v1()[static_cast<std::size_t>(e)];
+      const int32_t v_end = (sense > 0) ? session.edge_v1()[static_cast<std::size_t>(e)]
+                                        : session.edge_v0()[static_cast<std::size_t>(e)];
+      const double* p_start = session.vertex_point(v_start);
+      const double* p_end = session.vertex_point(v_end);
+      const auto proj_start = project_to_plane(frame, p_start);
+      const auto proj_end = project_to_plane(frame, p_end);
+      const std::size_t uv_off = static_cast<std::size_t>(session.coedge_uv_offset()[c_idx]) * 2;
+      const double* raw = session.coedge_uv_points().data() + uv_off;
+      const double scale = std::max(1.0, std::max(geometry::length(p_start), geometry::length(p_end)));
+      const double tol = 1e-5 * scale + 1e-6;
+      if (std::hypot(raw[0] - proj_start[0], raw[1] - proj_start[1]) > tol) return false;
+      const std::size_t last = static_cast<std::size_t>(uvc - 1) * 2;
+      if (std::hypot(raw[last] - proj_end[0], raw[last + 1] - proj_end[1]) > tol) return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 void BrepSession::rebuild_face_triangulations() {
   const int32_t fcount = face_count();
   face_triangle_offsets_.assign(static_cast<std::size_t>(fcount) + 1, 0);
   face_triangles_.clear();
   face_triangles_.reserve(static_cast<std::size_t>(fcount) * 2);
 
+  face_tri_coord_offsets_.assign(static_cast<std::size_t>(fcount) + 1, 0);
+  face_tri_coords_.clear();
+  face_tri_coords_.reserve(static_cast<std::size_t>(fcount) * 2);
+
+  face_sample_points_.assign(static_cast<std::size_t>(fcount) * 3, 0.0);
+  face_has_sample_.assign(static_cast<std::size_t>(fcount), 0u);
+
+  ExportedCadModel cad_storage;
+  cad::CadGeometry cad_geom;
+  const bool has_cad = bind_session_cad_geometry(*this, cad_storage, cad_geom);
+  cad::EvaluationWorkspace cad_ws;
+
   std::vector<std::array<double, 2>> uv_pts;
   std::vector<int32_t> local_to_global;
   std::vector<int32_t> outer_local;
   std::vector<std::vector<int32_t>> holes_local;
 
+  auto emit_tri_coord = [&](const double* p0, const double* p1, const double* p2) {
+    face_tri_coords_.push_back({clean_zero(p0[0]), clean_zero(p0[1]), clean_zero(p0[2]),
+                                clean_zero(p1[0]), clean_zero(p1[1]), clean_zero(p1[2]),
+                                clean_zero(p2[0]), clean_zero(p2[1]), clean_zero(p2[2])});
+  };
+
+  auto compute_sample_from_coords = [&](int32_t f, int64_t tc_begin, int64_t tc_end) {
+    if (tc_begin >= tc_end) return;
+    int64_t best_t = tc_begin;
+    double best_area2 = -1.0;
+    for (int64_t t = tc_begin; t < tc_end; ++t) {
+      const auto& tri = face_tri_coords_[static_cast<std::size_t>(t)];
+      double ab[3], ac[3], cr[3];
+      geometry::difference(&tri[3], &tri[0], ab);
+      geometry::difference(&tri[6], &tri[0], ac);
+      geometry::cross(ab, ac, cr);
+      const double area2 = geometry::dot(cr, cr);
+      if (area2 > best_area2) {
+        best_area2 = area2;
+        best_t = t;
+      }
+    }
+    const auto& tri = face_tri_coords_[static_cast<std::size_t>(best_t)];
+    constexpr double kThird = 1.0 / 3.0;
+    const std::size_t fu = static_cast<std::size_t>(f);
+    face_sample_points_[fu * 3 + 0] = clean_zero((tri[0] + tri[3] + tri[6]) * kThird);
+    face_sample_points_[fu * 3 + 1] = clean_zero((tri[1] + tri[4] + tri[7]) * kThird);
+    face_sample_points_[fu * 3 + 2] = clean_zero((tri[2] + tri[5] + tri[8]) * kThird);
+    face_has_sample_[fu] = 1u;
+  };
+
   for (int32_t f = 0; f < fcount; ++f) {
-    face_triangle_offsets_[static_cast<std::size_t>(f)] =
-        static_cast<int64_t>(face_triangles_.size());
-    const int64_t l_begin = face_loop_offset_[static_cast<std::size_t>(f)];
-    const int32_t l_count = face_loop_count_[static_cast<std::size_t>(f)];
+    const std::size_t fu = static_cast<std::size_t>(f);
+    face_triangle_offsets_[fu] = static_cast<int64_t>(face_triangles_.size());
+    face_tri_coord_offsets_[fu] = static_cast<int64_t>(face_tri_coords_.size());
+    const int64_t l_begin = face_loop_offset_[fu];
+    const int32_t l_count = face_loop_count_[fu];
     if (l_count <= 0) continue;
 
     PlaneFrame frame{};
     const bool planar = face_supporting_plane_frame(f, frame);
-    const int8_t f_orient = face_orientation_[static_cast<std::size_t>(f)];
+    const int8_t f_orient = face_orientation_[fu];
+    const int32_t snode = face_surface_node_[fu];
+    const bool can_eval_cad =
+        has_cad && snode >= 0 && snode < cad_nodes_.node_count() &&
+        cad_geom.node(snode).inputs == 2 && cad_geom.node(snode).outputs == 3;
 
+    // Check whether any loop on this face has <3 coedges or intermediate UV points.
+    bool needs_uv_polygonal = false;
+    for (int32_t li = 0; li < l_count; ++li) {
+      const std::size_t l_idx = static_cast<std::size_t>(l_begin + li);
+      const int64_t c_begin = loop_coedge_offset_[l_idx];
+      const int32_t c_count = loop_coedge_count_[l_idx];
+      if (c_count < 3) {
+        needs_uv_polygonal = true;
+        break;
+      }
+      for (int32_t ci = 0; ci < c_count; ++ci) {
+        const std::size_t c_idx = static_cast<std::size_t>(c_begin + ci);
+        if (coedge_uv_count_[c_idx] > 2) {
+          needs_uv_polygonal = true;
+          break;
+        }
+      }
+      if (needs_uv_polygonal) break;
+    }
+
+    // Path 1: Curved face with bound CAD geometry or planar face with <3-coedge / curved UV trim.
+    if ((!planar && can_eval_cad) || (planar && needs_uv_polygonal)) {
+      if (extract_face_uv_trim_polygon(*this, f, uv_pts, outer_local, holes_local)) {
+        const bool lift_via_cad = can_eval_cad && (!planar || !planar_uv_matches_frame(*this, f, frame));
+        const bool lift_via_plane = planar && !lift_via_cad && planar_uv_matches_frame(*this, f, frame);
+        if (lift_via_cad || lift_via_plane) {
+          auto tris_local = triangulate_polygon_with_holes_2d(uv_pts, outer_local, holes_local);
+          if (!tris_local.empty()) {
+            const double* per = &face_periods_[fu * 2];
+            const double* dom = &face_uv_domain_[fu * 4];
+            double best_uv_area2 = -1.0;
+            std::array<double, 2> best_uv_mid = {0.0, 0.0};
+            bool all_ok = true;
+            const std::size_t start_tc = face_tri_coords_.size();
+
+            for (const auto& t : tris_local) {
+              const auto& u0 = uv_pts[static_cast<std::size_t>(t[0])];
+              const auto& u1 = uv_pts[static_cast<std::size_t>(f_orient < 0 ? t[2] : t[1])];
+              const auto& u2 = uv_pts[static_cast<std::size_t>(f_orient < 0 ? t[1] : t[2])];
+              std::array<double, 3> p0{}, p1{}, p2{};
+              if (lift_via_plane) {
+                p0 = unproject_from_plane(frame, u0[0], u0[1]);
+                p1 = unproject_from_plane(frame, u1[0], u1[1]);
+                p2 = unproject_from_plane(frame, u2[0], u2[1]);
+              } else {
+                double j0[3], j1[3], j2[3];
+                if (!eval_surface_jet_periodic(cad_geom, snode, per, dom, u0.data(), 0, j0, cad_ws) ||
+                    !eval_surface_jet_periodic(cad_geom, snode, per, dom, u1.data(), 0, j1, cad_ws) ||
+                    !eval_surface_jet_periodic(cad_geom, snode, per, dom, u2.data(), 0, j2, cad_ws)) {
+                  all_ok = false;
+                  break;
+                }
+                p0 = {j0[0], j0[1], j0[2]};
+                p1 = {j1[0], j1[1], j1[2]};
+                p2 = {j2[0], j2[1], j2[2]};
+              }
+              emit_tri_coord(p0.data(), p1.data(), p2.data());
+              const double uv_a2 = std::fabs((u1[0] - u0[0]) * (u2[1] - u0[1]) -
+                                             (u1[1] - u0[1]) * (u2[0] - u0[0]));
+              if (uv_a2 > best_uv_area2) {
+                best_uv_area2 = uv_a2;
+                constexpr double kThird = 1.0 / 3.0;
+                best_uv_mid = {(u0[0] + u1[0] + u2[0]) * kThird,
+                               (u0[1] + u1[1] + u2[1]) * kThird};
+              }
+            }
+            if (all_ok) {
+              if (lift_via_cad) {
+                double jmid[3];
+                if (eval_surface_jet_periodic(cad_geom, snode, per, dom, best_uv_mid.data(), 0,
+                                              jmid, cad_ws)) {
+                  face_sample_points_[fu * 3 + 0] = clean_zero(jmid[0]);
+                  face_sample_points_[fu * 3 + 1] = clean_zero(jmid[1]);
+                  face_sample_points_[fu * 3 + 2] = clean_zero(jmid[2]);
+                  face_has_sample_[fu] = 1u;
+                } else {
+                  compute_sample_from_coords(f, static_cast<int64_t>(start_tc),
+                                             static_cast<int64_t>(face_tri_coords_.size()));
+                }
+              } else {
+                compute_sample_from_coords(f, static_cast<int64_t>(start_tc),
+                                           static_cast<int64_t>(face_tri_coords_.size()));
+              }
+              continue;
+            }
+            face_tri_coords_.resize(start_tc);
+          }
+        }
+      }
+    }
+
+    // Path 2: Standard topological-vertex triangulation for straight >=3-coedge loops.
     uv_pts.clear();
     local_to_global.clear();
     outer_local.clear();
@@ -1416,8 +1759,6 @@ void BrepSession::rebuild_face_triangulations() {
         loop_local.push_back(local_id);
       }
 
-      // If face_orientation == -1, loops are CW in underlying UV; reverse so
-      // triangulate_polygon_with_holes_2d receives CCW outer / CW holes.
       if (f_orient < 0) {
         std::reverse(loop_local.begin(), loop_local.end());
       }
@@ -1431,13 +1772,15 @@ void BrepSession::rebuild_face_triangulations() {
 
     if (outer_local.size() < 3) continue;
 
-    // O(1) fast path for triangles and convex quads without holes!
+    const int64_t tc_start = static_cast<int64_t>(face_tri_coords_.size());
     if (holes_local.empty() && outer_local.size() == 3) {
       int32_t g0 = local_to_global[static_cast<std::size_t>(outer_local[0])];
       int32_t g1 = local_to_global[static_cast<std::size_t>(outer_local[1])];
       int32_t g2 = local_to_global[static_cast<std::size_t>(outer_local[2])];
       if (f_orient < 0) std::swap(g1, g2);
       face_triangles_.push_back({g0, g1, g2});
+      emit_tri_coord(vertex_point(g0), vertex_point(g1), vertex_point(g2));
+      compute_sample_from_coords(f, tc_start, static_cast<int64_t>(face_tri_coords_.size()));
       continue;
     }
     if (holes_local.empty() && outer_local.size() == 4) {
@@ -1456,10 +1799,15 @@ void BrepSession::rebuild_face_triangulations() {
         if (f_orient < 0) {
           face_triangles_.push_back({g0, g2, g1});
           face_triangles_.push_back({g0, g3, g2});
+          emit_tri_coord(vertex_point(g0), vertex_point(g2), vertex_point(g1));
+          emit_tri_coord(vertex_point(g0), vertex_point(g3), vertex_point(g2));
         } else {
           face_triangles_.push_back({g0, g1, g2});
           face_triangles_.push_back({g0, g2, g3});
+          emit_tri_coord(vertex_point(g0), vertex_point(g1), vertex_point(g2));
+          emit_tri_coord(vertex_point(g0), vertex_point(g2), vertex_point(g3));
         }
+        compute_sample_from_coords(f, tc_start, static_cast<int64_t>(face_tri_coords_.size()));
         continue;
       }
     }
@@ -1469,13 +1817,16 @@ void BrepSession::rebuild_face_triangulations() {
       int32_t g0 = local_to_global[static_cast<std::size_t>(t[0])];
       int32_t g1 = local_to_global[static_cast<std::size_t>(t[1])];
       int32_t g2 = local_to_global[static_cast<std::size_t>(t[2])];
-      // Flip triangle winding back so 3D normal always matches face outward normal.
       if (f_orient < 0) std::swap(g1, g2);
       face_triangles_.push_back({g0, g1, g2});
+      emit_tri_coord(vertex_point(g0), vertex_point(g1), vertex_point(g2));
     }
+    compute_sample_from_coords(f, tc_start, static_cast<int64_t>(face_tri_coords_.size()));
   }
   face_triangle_offsets_[static_cast<std::size_t>(fcount)] =
       static_cast<int64_t>(face_triangles_.size());
+  face_tri_coord_offsets_[static_cast<std::size_t>(fcount)] =
+      static_cast<int64_t>(face_tri_coords_.size());
 }
 
 void BrepSession::rebuild_face_solid_uses() {
@@ -1527,12 +1878,20 @@ void BrepSession::rebuild_face_solid_uses() {
 
 int32_t BrepSession::commit() {
   GradualNearestScope fp_scope;
-  // Populate any uninitialized face AABBs from their loop edges.
+  // Populate any uninitialized face AABBs (marked by the {+inf, -inf} empty sentinel)
+  // from their loop edges, while preserving explicitly supplied infinite/unbounded extents.
   const int32_t fcount = face_count();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
   for (int32_t f = 0; f < fcount; ++f) {
     const std::size_t fu = static_cast<std::size_t>(f);
-    if (!std::isfinite(face_bbox_min_[fu * 3]) || !std::isfinite(face_bbox_max_[fu * 3])) {
-      constexpr double kInf = std::numeric_limits<double>::infinity();
+    bool is_uninitialized_sentinel = true;
+    for (int a = 0; a < 3; ++a) {
+      const double lo = face_bbox_min_[fu * 3 + static_cast<std::size_t>(a)];
+      const double hi = face_bbox_max_[fu * 3 + static_cast<std::size_t>(a)];
+      if (std::isnan(lo) || std::isnan(hi)) return PHX_MC_INVALID_INPUT;
+      if (!(lo == kInf && hi == -kInf)) is_uninitialized_sentinel = false;
+    }
+    if (is_uninitialized_sentinel) {
       double lo[3] = {kInf, kInf, kInf};
       double hi[3] = {-kInf, -kInf, -kInf};
       const int64_t l_begin = face_loop_offset_[fu];
@@ -1560,6 +1919,34 @@ int32_t BrepSession::commit() {
         face_bbox_min_[fu * 3 + static_cast<std::size_t>(a)] = clean_zero(lo[a]);
         face_bbox_max_[fu * 3 + static_cast<std::size_t>(a)] = clean_zero(hi[a]);
       }
+    } else {
+      for (int a = 0; a < 3; ++a) {
+        if (face_bbox_min_[fu * 3 + static_cast<std::size_t>(a)] >
+            face_bbox_max_[fu * 3 + static_cast<std::size_t>(a)]) {
+          return PHX_MC_INVALID_INPUT;
+        }
+      }
+    }
+  }
+
+  // Build triangulations first so bowed/curved face triangle vertices also tighten
+  // uninitialized face bboxes if needed before building BVHs.
+  rebuild_face_triangulations();
+  for (int32_t f = 0; f < fcount; ++f) {
+    const std::size_t fu = static_cast<std::size_t>(f);
+    const int64_t tc_begin = face_tri_coord_offsets_[fu];
+    const int64_t tc_end = face_tri_coord_offsets_[fu + 1];
+    for (int64_t t = tc_begin; t < tc_end; ++t) {
+      const auto& tri = face_tri_coords_[static_cast<std::size_t>(t)];
+      for (int k = 0; k < 3; ++k) {
+        for (int a = 0; a < 3; ++a) {
+          const double v = tri[static_cast<std::size_t>(k * 3 + a)];
+          face_bbox_min_[fu * 3 + static_cast<std::size_t>(a)] =
+              std::min(face_bbox_min_[fu * 3 + static_cast<std::size_t>(a)], v);
+          face_bbox_max_[fu * 3 + static_cast<std::size_t>(a)] =
+              std::max(face_bbox_max_[fu * 3 + static_cast<std::size_t>(a)], v);
+        }
+      }
     }
   }
 
@@ -1575,7 +1962,6 @@ int32_t BrepSession::commit() {
                            edge_bbox_max_.empty() ? nullptr : edge_bbox_max_.data());
   if (status != PHX_MC_OK) return status;
 
-  rebuild_face_triangulations();
   rebuild_face_solid_uses();
   ++generation_;
   return PHX_MC_OK;
@@ -1614,6 +2000,7 @@ std::vector<int32_t> BrepSession::query_faces_near_box(const double box_min[3],
 
 std::vector<int32_t> BrepSession::query_faces_near_point(const double point[3],
                                                          double radius) const {
+  if (std::isnan(radius)) return {};
   const double r = radius < 0.0 ? 0.0 : radius;
   const double lo[3] = {point[0] - r, point[1] - r, point[2] - r};
   const double hi[3] = {point[0] + r, point[1] + r, point[2] + r};
@@ -1622,13 +2009,14 @@ std::vector<int32_t> BrepSession::query_faces_near_point(const double point[3],
   std::vector<int32_t> result;
   result.reserve(candidates.size());
   for (int32_t f : candidates) {
-    const int64_t t_begin = face_triangle_offsets_[static_cast<std::size_t>(f)];
-    const int64_t t_end = face_triangle_offsets_[static_cast<std::size_t>(f) + 1];
+    const std::size_t fu = static_cast<std::size_t>(f);
+    const int64_t t_begin = face_tri_coord_offsets_[fu];
+    const int64_t t_end = face_tri_coord_offsets_[fu + 1];
     bool hit = (t_begin == t_end);
     for (int64_t t = t_begin; t < t_end; ++t) {
-      const auto& tri = face_triangles_[static_cast<std::size_t>(t)];
-      const double dist = geometry::point_triangle_distance(
-          point, vertex_point(tri[0]), vertex_point(tri[1]), vertex_point(tri[2]));
+      const auto& tri = face_tri_coords_[static_cast<std::size_t>(t)];
+      const double dist =
+          geometry::point_triangle_distance(point, &tri[0], &tri[3], &tri[6]);
       if (dist <= r) {
         hit = true;
         break;
@@ -1641,20 +2029,24 @@ std::vector<int32_t> BrepSession::query_faces_near_point(const double point[3],
 
 bool BrepSession::face_interior_sample(int32_t face_id, double out_point[3]) const noexcept {
   if (face_id < 0 || face_id >= face_count()) return false;
-  const int64_t t_begin = face_triangle_offsets_[static_cast<std::size_t>(face_id)];
-  const int64_t t_end = face_triangle_offsets_[static_cast<std::size_t>(face_id) + 1];
+  const std::size_t fu = static_cast<std::size_t>(face_id);
+  if (fu < face_has_sample_.size() && face_has_sample_[fu] != 0) {
+    out_point[0] = face_sample_points_[fu * 3 + 0];
+    out_point[1] = face_sample_points_[fu * 3 + 1];
+    out_point[2] = face_sample_points_[fu * 3 + 2];
+    return true;
+  }
+  const int64_t t_begin = face_tri_coord_offsets_[fu];
+  const int64_t t_end = face_tri_coord_offsets_[fu + 1];
   if (t_begin >= t_end) return false;
 
   int64_t best_t = t_begin;
   double best_area2 = -1.0;
   for (int64_t t = t_begin; t < t_end; ++t) {
-    const auto& tri = face_triangles_[static_cast<std::size_t>(t)];
-    const double* a = vertex_point(tri[0]);
-    const double* b = vertex_point(tri[1]);
-    const double* c = vertex_point(tri[2]);
+    const auto& tri = face_tri_coords_[static_cast<std::size_t>(t)];
     double ab[3], ac[3], cr[3];
-    geometry::difference(b, a, ab);
-    geometry::difference(c, a, ac);
+    geometry::difference(&tri[3], &tri[0], ab);
+    geometry::difference(&tri[6], &tri[0], ac);
     geometry::cross(ab, ac, cr);
     const double area2 = geometry::dot(cr, cr);
     if (area2 > best_area2) {
@@ -1662,14 +2054,11 @@ bool BrepSession::face_interior_sample(int32_t face_id, double out_point[3]) con
       best_t = t;
     }
   }
-  const auto& tri = face_triangles_[static_cast<std::size_t>(best_t)];
-  const double* a = vertex_point(tri[0]);
-  const double* b = vertex_point(tri[1]);
-  const double* c = vertex_point(tri[2]);
+  const auto& tri = face_tri_coords_[static_cast<std::size_t>(best_t)];
   constexpr double kThird = 1.0 / 3.0;
-  out_point[0] = clean_zero((a[0] + b[0] + c[0]) * kThird);
-  out_point[1] = clean_zero((a[1] + b[1] + c[1]) * kThird);
-  out_point[2] = clean_zero((a[2] + b[2] + c[2]) * kThird);
+  out_point[0] = clean_zero((tri[0] + tri[3] + tri[6]) * kThird);
+  out_point[1] = clean_zero((tri[1] + tri[4] + tri[7]) * kThird);
+  out_point[2] = clean_zero((tri[2] + tri[5] + tri[8]) * kThird);
   return true;
 }
 
@@ -1679,7 +2068,7 @@ PointLocationResult BrepSession::locate_single_point(const double point[3],
                                                      double coplanar_cos_threshold) const {
   PointLocationResult res{};
   if (solid_count() == 0 || face_bvh_.empty()) return res;
-  if (!geometry::point_in_domain(point)) {
+  if (!geometry::point_in_domain(point) || std::isnan(boundary_tolerance)) {
     res.status = PointSolidStatus::kUnresolved;
     return res;
   }
@@ -1699,19 +2088,18 @@ PointLocationResult BrepSession::locate_single_point(const double point[3],
       const double cos_ang = std::fabs(geometry::dot(fn, required_coplanar_normal));
       if (cos_ang < coplanar_cos_threshold) continue;
     }
-    const int64_t t_begin = face_triangle_offsets_[static_cast<std::size_t>(f)];
-    const int64_t t_end = face_triangle_offsets_[static_cast<std::size_t>(f) + 1];
+    const std::size_t fu = static_cast<std::size_t>(f);
+    const int64_t t_begin = face_tri_coord_offsets_[fu];
+    const int64_t t_end = face_tri_coord_offsets_[fu + 1];
     for (int64_t t = t_begin; t < t_end; ++t) {
-      const auto& tri = face_triangles_[static_cast<std::size_t>(t)];
-      const double* a = vertex_point(tri[0]);
-      const double* b = vertex_point(tri[1]);
-      const double* c = vertex_point(tri[2]);
-      const double dist = geometry::point_triangle_distance(point, a, b, c);
+      const auto& tri = face_tri_coords_[static_cast<std::size_t>(t)];
+      const double dist =
+          geometry::point_triangle_distance(point, &tri[0], &tri[3], &tri[6]);
       if (dist <= tol) {
         res.status = PointSolidStatus::kOnBoundary;
         res.face_id = f;
-        const int64_t u_begin = face_solid_use_offsets_[static_cast<std::size_t>(f)];
-        const int64_t u_end = face_solid_use_offsets_[static_cast<std::size_t>(f) + 1];
+        const int64_t u_begin = face_solid_use_offsets_[fu];
+        const int64_t u_end = face_solid_use_offsets_[fu + 1];
         if (u_begin < u_end) {
           res.solid_id = face_solid_uses_[static_cast<std::size_t>(u_begin)].solid_id;
         }
@@ -1737,13 +2125,12 @@ PointLocationResult BrepSession::locate_single_point(const double point[3],
     const int64_t u_end = face_solid_use_offsets_[fu + 1];
     if (u_begin == u_end) continue;
 
-    const int64_t t_begin = face_triangle_offsets_[fu];
-    const int64_t t_end = face_triangle_offsets_[fu + 1];
+    const int64_t t_begin = face_tri_coord_offsets_[fu];
+    const int64_t t_end = face_tri_coord_offsets_[fu + 1];
     int32_t face_winding = 0;
     for (int64_t t = t_begin; t < t_end; ++t) {
-      const auto& tri = face_triangles_[static_cast<std::size_t>(t)];
-      face_winding += ray_plus_x_triangle_winding(point, vertex_point(tri[0]),
-                                                  vertex_point(tri[1]), vertex_point(tri[2]));
+      const auto& tri = face_tri_coords_[static_cast<std::size_t>(t)];
+      face_winding += ray_plus_x_triangle_winding(point, &tri[0], &tri[3], &tri[6]);
     }
     if (face_winding == 0) continue;
 
@@ -1901,12 +2288,93 @@ int32_t BrepSession::export_cad_model(ExportedCadModel& out) const {
 
 // ------------------------------------------------------------------ Shell Reconstruction
 
+bool curved_face_trimmed_signed_volume(const BrepSession& session, int32_t face_id,
+                                       int8_t half_face_orientation, const double ref[3],
+                                       const cad::CadGeometry& geom, double& out_vol) {
+  out_vol = 0.0;
+  if (face_id < 0 || face_id >= session.face_count()) return false;
+  const std::size_t fu = static_cast<std::size_t>(face_id);
+  const int32_t snode = session.face_surface_node()[fu];
+  if (snode < 0 || snode >= session.cad_nodes().node_count()) return false;
+  const auto& node = geom.node(snode);
+  if (node.inputs != 2 || node.outputs != 3) return false;
+
+  std::vector<std::array<double, 2>> uv_pts;
+  std::vector<int32_t> outer_local;
+  std::vector<std::vector<int32_t>> holes_local;
+  if (!extract_face_uv_trim_polygon(session, face_id, uv_pts, outer_local, holes_local)) {
+    return false;
+  }
+  const auto tris_uv = triangulate_polygon_with_holes_2d(uv_pts, outer_local, holes_local);
+  if (tris_uv.empty()) return false;
+
+  // 5-point Gauss-Legendre rule on [0, 1] collapsed via Duffy transform onto each UV triangle
+  // (25 interior quadrature points per triangle; exact for all polynomials up to degree 9).
+  static constexpr double kGL5Nodes[5] = {
+      0.04691007703066800360, 0.23076534494715845448, 0.50000000000000000000,
+      0.76923465505284154552, 0.95308992296933199640,
+  };
+  static constexpr double kGL5Weights[5] = {
+      0.11846344252809454376, 0.23931433524968323402, 0.28444444444444444444,
+      0.23931433524968323402, 0.11846344252809454376,
+  };
+
+  const double eff_s =
+      static_cast<double>(session.face_orientation()[fu]) * static_cast<double>(half_face_orientation);
+  const double* per = &session.face_periods()[fu * 2];
+  const double* dom = &session.face_uv_domain()[fu * 4];
+  cad::EvaluationWorkspace ws;
+  double jet[9];
+  double flux_sum = 0.0;
+
+  for (const auto& t : tris_uv) {
+    const auto& q0 = uv_pts[static_cast<std::size_t>(t[0])];
+    const auto& q1 = uv_pts[static_cast<std::size_t>(t[1])];
+    const auto& q2 = uv_pts[static_cast<std::size_t>(t[2])];
+    const double du1 = q1[0] - q0[0];
+    const double dv1 = q1[1] - q0[1];
+    const double du2 = q2[0] - q0[0];
+    const double dv2 = q2[1] - q0[1];
+    const double area2 = std::fabs(du1 * dv2 - dv1 * du2);
+    if (!(area2 > 0.0)) continue;
+
+    for (int i = 0; i < 5; ++i) {
+      const double xi = kGL5Nodes[i];
+      const double one_m_xi = 1.0 - xi;
+      const double w_outer = kGL5Weights[i] * one_m_xi * area2;
+      for (int j = 0; j < 5; ++j) {
+        const double eta = kGL5Nodes[j];
+        const double r = xi;
+        const double s = one_m_xi * eta;
+        const double uv[2] = {q0[0] + r * du1 + s * du2, q0[1] + r * dv1 + s * dv2};
+        if (!eval_surface_jet_periodic(geom, snode, per, dom, uv, 1, jet, ws)) return false;
+        const double px = jet[0] - ref[0];
+        const double py = jet[1] - ref[1];
+        const double pz = jet[2] - ref[2];
+        double cross_uv[3];
+        geometry::cross(jet + 3, jet + 6, cross_uv);
+        const double integrand = px * cross_uv[0] + py * cross_uv[1] + pz * cross_uv[2];
+        if (!std::isfinite(integrand)) return false;
+        flux_sum += (w_outer * kGL5Weights[j]) * eff_s * integrand;
+      }
+    }
+  }
+  if (!std::isfinite(flux_sum)) return false;
+  out_vol = clean_zero(flux_sum / 3.0);
+  return true;
+}
+
 ReconstructedShells reconstruct_shells_from_oriented_faces(
     const BrepSession& session, const uint8_t* double_sided_faces, int32_t /*parallelism*/) {
   GradualNearestScope fp_scope;
   ReconstructedShells out;
   const int32_t fcount = session.face_count();
   if (fcount == 0) return out;
+
+  ExportedCadModel cad_storage;
+  cad::CadGeometry cad_geom;
+  const bool has_cad = bind_session_cad_geometry(session, cad_storage, cad_geom);
+  cad::EvaluationWorkspace cad_ws;
 
   // Build half-face bank: each face emits (+1), plus (-1) if marked double-sided.
   struct HalfFace {
@@ -1930,14 +2398,15 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
     if (session.face_outward_normal(f, n)) {
       face_normals[static_cast<std::size_t>(f)] = {n[0], n[1], n[2]};
     } else {
-      const int64_t t_begin = session.face_triangle_offsets()[static_cast<std::size_t>(f)];
-      const int64_t t_end = session.face_triangle_offsets()[static_cast<std::size_t>(f) + 1];
+      const std::size_t fu = static_cast<std::size_t>(f);
+      const int64_t t_begin = session.face_tri_coord_offsets()[fu];
+      const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
       double acc[3] = {0.0, 0.0, 0.0};
       for (int64_t t = t_begin; t < t_end; ++t) {
-        const auto& tri = session.face_triangles()[static_cast<std::size_t>(t)];
+        const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
         double ab[3], ac[3], cr[3];
-        geometry::difference(session.vertex_point(tri[1]), session.vertex_point(tri[0]), ab);
-        geometry::difference(session.vertex_point(tri[2]), session.vertex_point(tri[0]), ac);
+        geometry::difference(&tri[3], &tri[0], ab);
+        geometry::difference(&tri[6], &tri[0], ac);
         geometry::cross(ab, ac, cr);
         acc[0] += cr[0];
         acc[1] += cr[1];
@@ -1945,19 +2414,23 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
       }
       const double len = geometry::length(acc);
       if (len > 0.0) {
-        face_normals[static_cast<std::size_t>(f)] = {acc[0] / len, acc[1] / len, acc[2] / len};
+        face_normals[fu] = {acc[0] / len, acc[1] / len, acc[2] / len};
       }
     }
   }
 
-  // Collect every coedge use across all half-faces keyed by canonical undirected vertex pair.
+  // Collect every coedge use across all half-faces keyed by canonical undirected vertex pair
+  // (or dedicated closed-edge key for non-degenerate closed curves where v0 == v1).
   struct EdgeUse {
     uint64_t edge_key = 0;
     int32_t u = -1;
     int32_t v = -1;
     int32_t hf_id = -1;
     int32_t use_id = -1;
-    int8_t sense = 1;  // +1 along u->v, -1 along v->u
+    int8_t sense = 1;  // +1 along canonical edge orientation, -1 opposite
+    bool is_closed_curve = false;
+    bool has_inward = false;
+    std::array<double, 3> edge_dir = {0.0, 0.0, 0.0};
     std::array<double, 3> inward_tangent = {0.0, 0.0, 0.0};
   };
 
@@ -1982,12 +2455,59 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
       for (int32_t ci = 0; ci < c_count; ++ci) {
         const std::size_t c_idx = static_cast<std::size_t>(c_begin + ci);
         const int32_t e = session.coedge_edge()[c_idx];
-        if (session.edge_degenerate()[static_cast<std::size_t>(e)] != 0) continue;
-        const int32_t ev0 = session.edge_v0()[static_cast<std::size_t>(e)];
-        const int32_t ev1 = session.edge_v1()[static_cast<std::size_t>(e)];
-        if (ev0 == ev1) continue;
-
+        const std::size_t eu = static_cast<std::size_t>(e);
+        if (session.edge_degenerate()[eu] != 0) continue;
+        const int32_t ev0 = session.edge_v0()[eu];
+        const int32_t ev1 = session.edge_v1()[eu];
         const int8_t cs = session.coedge_sense()[c_idx];
+
+        if (ev0 == ev1) {
+          // Non-degenerate closed curve (e.g. circle/ellipse rim): pair by topological edge ID
+          // and effective traversal sense instead of skipping.
+          const uint64_t closed_key =
+              (uint64_t{1} << 63) | static_cast<uint64_t>(static_cast<uint32_t>(e));
+          const int8_t eff_sense =
+              static_cast<int8_t>((cs > 0 ? 1 : -1) * (h_orient > 0 ? 1 : -1));
+          double edge_dir[3] = {0.0, 0.0, 0.0};
+          double inward[3] = {0.0, 0.0, 0.0};
+          bool has_inward = false;
+          const int32_t cnode = session.edge_curve_node()[eu];
+          if (has_cad && cnode >= 0 && cnode < session.cad_nodes().node_count() &&
+              cad_geom.node(cnode).inputs == 1 && cad_geom.node(cnode).outputs == 3) {
+            const double t_mid = 0.5 * (session.edge_t0()[eu] + session.edge_t1()[eu]);
+            double cjet[6];
+            if (cad_geom.jets(cnode, &t_mid, 1, cjet, cad_ws)) {
+              const double t_len = geometry::length(cjet + 3);
+              if (t_len > 0.0 && std::isfinite(t_len)) {
+                edge_dir[0] = cjet[3] / t_len;
+                edge_dir[1] = cjet[4] / t_len;
+                edge_dir[2] = cjet[5] / t_len;
+                const double dir_t[3] = {
+                    edge_dir[0] * static_cast<double>(eff_sense),
+                    edge_dir[1] * static_cast<double>(eff_sense),
+                    edge_dir[2] * static_cast<double>(eff_sense),
+                };
+                geometry::cross(eff_n, dir_t, inward);
+                const double b_len = geometry::length(inward);
+                if (b_len > 1e-12 && std::isfinite(b_len)) {
+                  inward[0] /= b_len;
+                  inward[1] /= b_len;
+                  inward[2] /= b_len;
+                  double perp_chk[3];
+                  geometry::cross(edge_dir, inward, perp_chk);
+                  has_inward = geometry::length(perp_chk) > 1e-12;
+                }
+              }
+            }
+          }
+          const int32_t uid = static_cast<int32_t>(uses.size());
+          uses.push_back({closed_key, ev0, ev1, hf, uid, eff_sense, true, has_inward,
+                          {edge_dir[0], edge_dir[1], edge_dir[2]},
+                          {inward[0], inward[1], inward[2]}});
+          ++hf_use_counts[static_cast<std::size_t>(hf)];
+          continue;
+        }
+
         const int32_t start_v = (cs > 0) ? ev0 : ev1;
         const int32_t end_v = (cs > 0) ? ev1 : ev0;
         // Effective directed traversal after applying half-face orientation.
@@ -2003,26 +2523,35 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
         double t_vec[3];
         geometry::difference(pv, pu, t_vec);
         const double t_len = geometry::length(t_vec);
+        double edge_dir[3] = {0.0, 0.0, 0.0};
         double inward[3] = {0.0, 0.0, 0.0};
-        if (t_len > 0.0) {
+        bool has_inward = false;
+        if (t_len > 0.0 && std::isfinite(t_len)) {
+          edge_dir[0] = t_vec[0] / t_len;
+          edge_dir[1] = t_vec[1] / t_len;
+          edge_dir[2] = t_vec[2] / t_len;
           const double dir_t[3] = {
-              (t_vec[0] / t_len) * static_cast<double>(eff_sense),
-              (t_vec[1] / t_len) * static_cast<double>(eff_sense),
-              (t_vec[2] / t_len) * static_cast<double>(eff_sense),
+              edge_dir[0] * static_cast<double>(eff_sense),
+              edge_dir[1] * static_cast<double>(eff_sense),
+              edge_dir[2] * static_cast<double>(eff_sense),
           };
           // Face interior lies to the left of directed edge tangent when viewed from eff_n:
           // inward = eff_n x dir_t.
           geometry::cross(eff_n, dir_t, inward);
           const double b_len = geometry::length(inward);
-          if (b_len > 0.0) {
+          if (b_len > 1e-12 && std::isfinite(b_len)) {
             inward[0] /= b_len;
             inward[1] /= b_len;
             inward[2] /= b_len;
+            double perp_chk[3];
+            geometry::cross(edge_dir, inward, perp_chk);
+            has_inward = geometry::length(perp_chk) > 1e-12;
           }
         }
 
         const int32_t uid = static_cast<int32_t>(uses.size());
-        uses.push_back({topology::undirected_edge(u, v), u, v, hf, uid, eff_sense,
+        uses.push_back({topology::undirected_edge(u, v), u, v, hf, uid, eff_sense, false,
+                        has_inward, {edge_dir[0], edge_dir[1], edge_dir[2]},
                         {inward[0], inward[1], inward[2]}});
         ++hf_use_counts[static_cast<std::size_t>(hf)];
       }
@@ -2054,51 +2583,77 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
       ++hf_paired_counts[static_cast<std::size_t>(a_hf)];
       ++hf_paired_counts[static_cast<std::size_t>(b_hf)];
     } else if (m >= 2) {
-      const double* pu = session.vertex_point(uses[idx].u);
-      const double* pv = session.vertex_point(uses[idx].v);
-      const auto& b0 = uses[idx].inward_tangent;
-      const double p0[3] = {pu[0] + b0[0], pu[1] + b0[1], pu[2] + b0[2]};
+      // Partition valid-tangent uses before degenerate zero-tangent uses so the radial
+      // comparator always defines a strict weak ordering (no UB in std::sort).
+      std::size_t ref_idx = end;
+      for (std::size_t k = idx; k < end; ++k) {
+        if (uses[k].has_inward) {
+          ref_idx = k;
+          break;
+        }
+      }
 
-      // Exact radial order CCW around edge u -> v using orient3d_filtered.
-      // For equal inward tangents (double-sided face), sense +1 precedes sense -1
-      // because its material side is CW (-eps) while sense -1's material side is CCW (+eps).
-      auto radial_half = [&](const EdgeUse& eu) -> int {
-        const double pi[3] = {pu[0] + eu.inward_tangent[0], pu[1] + eu.inward_tangent[1],
-                              pu[2] + eu.inward_tangent[2]};
-        const int o = orient3d_filtered(pu, pv, p0, pi);
-        if (o > 0) return 0;  // (0, pi)
-        if (o < 0) return 1;  // (pi, 2pi)
-        const double d = geometry::dot(b0.data(), eu.inward_tangent.data());
-        return (d >= 0.0) ? 0 : 1;  // 0 deg -> 0, 180 deg -> 1
-      };
+      if (ref_idx == end) {
+        std::sort(uses.begin() + static_cast<std::ptrdiff_t>(idx),
+                  uses.begin() + static_cast<std::ptrdiff_t>(end),
+                  [](const EdgeUse& a, const EdgeUse& b) {
+                    if (a.sense != b.sense) return a.sense > b.sense;
+                    if (a.hf_id != b.hf_id) return a.hf_id < b.hf_id;
+                    return a.use_id < b.use_id;
+                  });
+      } else {
+        const double origin[3] = {0.0, 0.0, 0.0};
+        const auto edge_dir = uses[ref_idx].edge_dir;
+        const auto b0 = uses[ref_idx].inward_tangent;
 
-      std::sort(uses.begin() + static_cast<std::ptrdiff_t>(idx),
-                uses.begin() + static_cast<std::ptrdiff_t>(end),
-                [&](const EdgeUse& a, const EdgeUse& b) {
-                  const int ha = radial_half(a);
-                  const int hb = radial_half(b);
-                  if (ha != hb) return ha < hb;
-                  const double pa[3] = {pu[0] + a.inward_tangent[0], pu[1] + a.inward_tangent[1],
-                                        pu[2] + a.inward_tangent[2]};
-                  const double pb[3] = {pu[0] + b.inward_tangent[0], pu[1] + b.inward_tangent[1],
-                                        pu[2] + b.inward_tangent[2]};
-                  const int o = orient3d_filtered(pu, pv, pa, pb);
-                  if (o != 0) return o > 0;
-                  // Equal tangent angle: sense +1 (CW side) precedes sense -1 (CCW side).
-                  if (a.sense != b.sense) return a.sense > b.sense;
-                  return a.hf_id < b.hf_id;
-                });
+        // Exact radial order CCW around canonical edge_dir using shifted orient3d_filtered
+        // (immune to |pu| >= 1e16 cancellation and guaranteed strict weak ordering).
+        auto radial_half = [&](const EdgeUse& eu) -> int {
+          const int o = orient3d_filtered(origin, edge_dir.data(), b0.data(),
+                                          eu.inward_tangent.data());
+          if (o > 0) return 0;  // (0, pi)
+          if (o < 0) return 1;  // (pi, 2pi)
+          const double d = geometry::dot(b0.data(), eu.inward_tangent.data());
+          return (d >= 0.0) ? 0 : 1;  // 0 deg -> 0, 180 deg -> 1
+        };
 
-      // Pair each sense = -1 half-face (material CCW) with immediately next sense = +1
-      // half-face (material CW) in cyclic radial order.
-      for (std::size_t k = 0; k < m; ++k) {
-        const EdgeUse& cur = uses[idx + k];
-        const EdgeUse& nxt = uses[idx + ((k + 1) % m)];
-        if (cur.sense < 0 && nxt.sense > 0) {
-          adj[static_cast<std::size_t>(cur.hf_id)].push_back(nxt.hf_id);
-          adj[static_cast<std::size_t>(nxt.hf_id)].push_back(cur.hf_id);
-          ++hf_paired_counts[static_cast<std::size_t>(cur.hf_id)];
-          ++hf_paired_counts[static_cast<std::size_t>(nxt.hf_id)];
+        std::sort(uses.begin() + static_cast<std::ptrdiff_t>(idx),
+                  uses.begin() + static_cast<std::ptrdiff_t>(end),
+                  [&](const EdgeUse& a, const EdgeUse& b) {
+                    if (a.has_inward != b.has_inward) return a.has_inward > b.has_inward;
+                    if (!a.has_inward) {
+                      if (a.sense != b.sense) return a.sense > b.sense;
+                      if (a.hf_id != b.hf_id) return a.hf_id < b.hf_id;
+                      return a.use_id < b.use_id;
+                    }
+                    const int ha = radial_half(a);
+                    const int hb = radial_half(b);
+                    if (ha != hb) return ha < hb;
+                    const int o = orient3d_filtered(origin, edge_dir.data(),
+                                                    a.inward_tangent.data(),
+                                                    b.inward_tangent.data());
+                    if (o != 0) return o > 0;
+                    // Equal tangent angle: sense +1 (CW side) precedes sense -1 (CCW side).
+                    if (a.sense != b.sense) return a.sense > b.sense;
+                    if (a.hf_id != b.hf_id) return a.hf_id < b.hf_id;
+                    return a.use_id < b.use_id;
+                  });
+
+        std::size_t valid_count = 0;
+        while (valid_count < m && uses[idx + valid_count].has_inward) ++valid_count;
+        // Pair each sense = -1 half-face (material CCW) with immediately next sense = +1
+        // half-face (material CW) in cyclic radial order among valid-tangent uses.
+        if (valid_count >= 2) {
+          for (std::size_t k = 0; k < valid_count; ++k) {
+            const EdgeUse& cur = uses[idx + k];
+            const EdgeUse& nxt = uses[idx + ((k + 1) % valid_count)];
+            if (cur.sense < 0 && nxt.sense > 0) {
+              adj[static_cast<std::size_t>(cur.hf_id)].push_back(nxt.hf_id);
+              adj[static_cast<std::size_t>(nxt.hf_id)].push_back(cur.hf_id);
+              ++hf_paired_counts[static_cast<std::size_t>(cur.hf_id)];
+              ++hf_paired_counts[static_cast<std::size_t>(nxt.hf_id)];
+            }
+          }
         }
       }
     }
@@ -2178,37 +2733,153 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
     if (closed) {
       // Divergence theorem signed volume with origin shift to avoid cancellation.
       double ref[3] = {sh.bbox_min[0], sh.bbox_min[1], sh.bbox_min[2]};
-      if (!std::isfinite(ref[0])) ref[0] = ref[1] = ref[2] = 0.0;
-      double vol6 = 0.0;
-      for (std::size_t i = 0; i < sh.faces.size(); ++i) {
-        const int32_t f = sh.faces[i];
-        const int8_t h_orient = sh.orientations[i];
-        const int64_t t_begin = session.face_triangle_offsets()[static_cast<std::size_t>(f)];
-        const int64_t t_end = session.face_triangle_offsets()[static_cast<std::size_t>(f) + 1];
-        for (int64_t t = t_begin; t < t_end; ++t) {
-          const auto& tri = session.face_triangles()[static_cast<std::size_t>(t)];
-          const double* p0 = session.vertex_point(tri[0]);
-          const double* p1 = session.vertex_point(h_orient > 0 ? tri[1] : tri[2]);
-          const double* p2 = session.vertex_point(h_orient > 0 ? tri[2] : tri[1]);
-          double a[3], b[3], c[3], cr[3];
-          geometry::difference(p0, ref, a);
-          geometry::difference(p1, ref, b);
-          geometry::difference(p2, ref, c);
-          geometry::cross(b, c, cr);
-          vol6 += geometry::dot(a, cr);
+      if (!std::isfinite(ref[0]) || !std::isfinite(ref[1]) || !std::isfinite(ref[2])) {
+        ref[0] = ref[1] = ref[2] = 0.0;
+      }
+
+      bool has_curved_cad_face = false;
+      for (int32_t f : sh.faces) {
+        const std::size_t fu = static_cast<std::size_t>(f);
+        if (session.face_is_planar()[fu] == 0 && has_cad && session.face_surface_node()[fu] >= 0 &&
+            session.face_surface_node()[fu] < session.cad_nodes().node_count()) {
+          has_curved_cad_face = true;
+          break;
         }
       }
-      sh.volume = clean_zero(vol6 / 6.0);
-      const double diag = geometry::length(
-          std::array<double, 3>{sh.bbox_max[0] - sh.bbox_min[0], sh.bbox_max[1] - sh.bbox_min[1],
-                                sh.bbox_max[2] - sh.bbox_min[2]});
-      const double vol_eps = 1e-15 * diag * diag * diag;
-      if (sh.volume > vol_eps) {
-        sh.vol_sign = 1;
-      } else if (sh.volume < -vol_eps) {
-        sh.vol_sign = -1;
+
+      if (has_curved_cad_face) {
+        double total_vol = 0.0;
+        double abs_vol_sum = 0.0;
+        bool all_resolved = true;
+        for (std::size_t i = 0; i < sh.faces.size(); ++i) {
+          const int32_t f = sh.faces[i];
+          const std::size_t fu = static_cast<std::size_t>(f);
+          const int8_t h_orient = sh.orientations[i];
+          if (session.face_is_planar()[fu] == 0 && session.face_surface_node()[fu] >= 0 &&
+              session.face_surface_node()[fu] < session.cad_nodes().node_count()) {
+            double fvol = 0.0;
+            if (!curved_face_trimmed_signed_volume(session, f, h_orient, ref, cad_geom, fvol)) {
+              all_resolved = false;
+              break;
+            }
+            total_vol += fvol;
+            abs_vol_sum += std::fabs(fvol);
+          } else {
+            const int64_t t_begin = session.face_tri_coord_offsets()[fu];
+            const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
+            double fvol6 = 0.0;
+            for (int64_t t = t_begin; t < t_end; ++t) {
+              const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
+              const double* p0 = &tri[0];
+              const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
+              const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
+              double a[3], b[3], c[3], cr[3];
+              geometry::difference(p0, ref, a);
+              geometry::difference(p1, ref, b);
+              geometry::difference(p2, ref, c);
+              geometry::cross(b, c, cr);
+              fvol6 += geometry::dot(a, cr);
+            }
+            const double fvol = fvol6 / 6.0;
+            total_vol += fvol;
+            abs_vol_sum += std::fabs(fvol);
+          }
+        }
+        if (all_resolved && std::isfinite(total_vol)) {
+          sh.volume = clean_zero(total_vol);
+          const double tol = 1e-12 * std::max(abs_vol_sum, 0.0);
+          if (sh.volume > tol) {
+            sh.vol_sign = 1;
+          } else if (sh.volume < -tol) {
+            sh.vol_sign = -1;
+          } else {
+            sh.vol_sign = 0;
+          }
+        } else {
+          sh.volume = 0.0;
+          sh.vol_sign = 0;
+        }
       } else {
-        sh.vol_sign = 0;
+        double vol6 = 0.0;
+        double abs_det_sum = 0.0;
+        int64_t tri_count = 0;
+        bool all_in_domain = coordinate_in_domain(ref[0]) && coordinate_in_domain(ref[1]) &&
+                             coordinate_in_domain(ref[2]);
+
+        for (std::size_t i = 0; i < sh.faces.size(); ++i) {
+          const int32_t f = sh.faces[i];
+          const std::size_t fu = static_cast<std::size_t>(f);
+          const int8_t h_orient = sh.orientations[i];
+          const int64_t t_begin = session.face_tri_coord_offsets()[fu];
+          const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
+          for (int64_t t = t_begin; t < t_end; ++t) {
+            const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
+            const double* p0 = &tri[0];
+            const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
+            const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
+            if (all_in_domain &&
+                (!geometry::point_in_domain(p0) || !geometry::point_in_domain(p1) ||
+                 !geometry::point_in_domain(p2))) {
+              all_in_domain = false;
+            }
+            double a[3], b[3], c[3], cr[3];
+            geometry::difference(p0, ref, a);
+            geometry::difference(p1, ref, b);
+            geometry::difference(p2, ref, c);
+            geometry::cross(b, c, cr);
+            vol6 += geometry::dot(a, cr);
+            abs_det_sum +=
+                std::fabs(a[0]) * (std::fabs(b[1] * c[2]) + std::fabs(b[2] * c[1])) +
+                std::fabs(a[1]) * (std::fabs(b[2] * c[0]) + std::fabs(b[0] * c[2])) +
+                std::fabs(a[2]) * (std::fabs(b[0] * c[1]) + std::fabs(b[1] * c[0]));
+            ++tri_count;
+          }
+        }
+        sh.volume = clean_zero(vol6 / 6.0);
+        constexpr double kEps = std::numeric_limits<double>::epsilon();
+        const double err_bound =
+            32.0 * kEps * abs_det_sum * (1.0 + 4.0 * static_cast<double>(tri_count) * kEps);
+
+        if (tri_count == 0) {
+          sh.vol_sign = 0;
+        } else if (vol6 > err_bound) {
+          sh.vol_sign = 1;
+        } else if (vol6 < -err_bound) {
+          sh.vol_sign = -1;
+        } else if (all_in_domain) {
+          // Exact Shewchuk expansion fallback: certifies positive-volume thin solids
+          // even under extreme aspect ratios or heavy cancellation.
+          Expansion exact_vol6;
+          for (std::size_t i = 0; i < sh.faces.size(); ++i) {
+            const int32_t f = sh.faces[i];
+            const std::size_t fu = static_cast<std::size_t>(f);
+            const int8_t h_orient = sh.orientations[i];
+            const int64_t t_begin = session.face_tri_coord_offsets()[fu];
+            const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
+            for (int64_t t = t_begin; t < t_end; ++t) {
+              const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
+              const double* p0 = &tri[0];
+              const double* p1 = h_orient > 0 ? &tri[3] : &tri[6];
+              const double* p2 = h_orient > 0 ? &tri[6] : &tri[3];
+              const Expansion ax = Expansion::difference(p0[0], ref[0]);
+              const Expansion ay = Expansion::difference(p0[1], ref[1]);
+              const Expansion az = Expansion::difference(p0[2], ref[2]);
+              const Expansion bx = Expansion::difference(p1[0], ref[0]);
+              const Expansion by = Expansion::difference(p1[1], ref[1]);
+              const Expansion bz = Expansion::difference(p1[2], ref[2]);
+              const Expansion cx = Expansion::difference(p2[0], ref[0]);
+              const Expansion cy = Expansion::difference(p2[1], ref[1]);
+              const Expansion cz = Expansion::difference(p2[2], ref[2]);
+              const Expansion det =
+                  ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+              exact_vol6 = exact_vol6 + det;
+            }
+          }
+          sh.vol_sign = static_cast<int8_t>(exact_vol6.sign());
+          sh.volume = clean_zero(exact_vol6.estimate() / 6.0);
+        } else {
+          sh.vol_sign = 0;
+        }
       }
     }
     raw_shells.push_back(std::move(sh));
@@ -2277,14 +2948,13 @@ ReconstructedShells reconstruct_shells_from_oriented_faces(
       for (int32_t f : hit_faces) {
         const auto& owners = face_pos_shells[static_cast<std::size_t>(f)];
         if (owners.empty()) continue;
-        const int64_t t_begin = session.face_triangle_offsets()[static_cast<std::size_t>(f)];
-        const int64_t t_end = session.face_triangle_offsets()[static_cast<std::size_t>(f) + 1];
+        const std::size_t fu = static_cast<std::size_t>(f);
+        const int64_t t_begin = session.face_tri_coord_offsets()[fu];
+        const int64_t t_end = session.face_tri_coord_offsets()[fu + 1];
         int32_t fw = 0;
         for (int64_t t = t_begin; t < t_end; ++t) {
-          const auto& tri = session.face_triangles()[static_cast<std::size_t>(t)];
-          fw += ray_plus_x_triangle_winding(cav.sample_point, session.vertex_point(tri[0]),
-                                            session.vertex_point(tri[1]),
-                                            session.vertex_point(tri[2]));
+          const auto& tri = session.face_tri_coords()[static_cast<std::size_t>(t)];
+          fw += ray_plus_x_triangle_winding(cav.sample_point, &tri[0], &tri[3], &tri[6]);
         }
         if (fw == 0) continue;
         for (const auto& [pi, orient] : owners) {

@@ -1180,7 +1180,7 @@ def reconstruct_planar_region(
     points_ = _validated_points(points, 2)
     if alpha < 0.0 or tolerance < 0.0 or offset <= 0.0:
         raise ValueError("alpha/tolerance must be non-negative and offset positive.")
-    vertices_2d, faces, _ = _planar_triangulation(
+    vertices_2d, faces, retained_indices = _planar_triangulation(
         points_,
         tolerance=float(tolerance),
         alpha=float(alpha),
@@ -1211,7 +1211,7 @@ def reconstruct_planar_region(
         algorithm=algorithm,
         input_digest=_point_digest(points_),
         input_points=points_.shape[0],
-        retained_points=points_.shape[0],
+        retained_points=retained_indices.shape[0],
         output_vertices=vertices.shape[0],
         output_cells=faces.shape[0],
         connected_components=1,
@@ -1635,7 +1635,7 @@ def _terrain_points(
     y: ArrayLike | None,
 ) -> np.ndarray:
     values = np.asarray(points_or_grid, dtype=np.float64)
-    if values.ndim == 2 and values.shape[1] != 3:
+    if values.ndim == 2 and (x is not None or y is not None or values.shape[1] != 3):
         rows, columns = values.shape
         x_values = (
             np.arange(columns, dtype=np.float64)
@@ -1688,7 +1688,8 @@ def reconstruct_dem_region(
         tolerance=float(tolerance),
         alpha=float(alpha),
     )
-    top_vertices = points[retained_indices].copy()
+    retained_points = points[retained_indices]
+    top_vertices = retained_points.copy()
     top_vertices[:, :2] = planar_vertices
     topology = TriangleTopology(top_faces, num_vertices=top_vertices.shape[0])
     boundary = np.asarray(topology.boundary_halfedges, dtype=np.int32)
@@ -1710,7 +1711,7 @@ def reconstruct_dem_region(
         axis=0,
     )
     return _surface_source(
-        points,
+        retained_points,
         (solid_vertices, solid_faces),
         source_kind="digital_elevation_model",
         algorithm="native_delaunay_2d_capped_extrusion",
@@ -1722,6 +1723,7 @@ def reconstruct_dem_region(
             extrude_depth=float(extrude_depth),
         ),
         input_points=points.shape[0],
+        input_digest=_point_digest(points),
         feature_id=feature_id,
     )
 

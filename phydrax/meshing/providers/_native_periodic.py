@@ -11186,6 +11186,16 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
                 source_entity_set_id=source_size_entity_set_id,
                 target_scope_entity_ids=target_scope_ids,
             )
+        if (
+            isinstance(self.specification, SurfaceMeshingSpec)
+            and self.specification.quality_target is not None
+        ):
+            quality = self.specification.quality_target
+            minimum_angle = _minimum_periodic_triangle_angle(mesh)
+            requested = (*requested, ("minimum_angle", float(quality.minimum_angle)))
+            achieved = (*achieved, ("minimum_angle", minimum_angle))
+            if quality.hard and minimum_angle < quality.minimum_angle:
+                issues = (*issues, "minimum_angle")
         compliance = MeshingComplianceReport(
             self.specification.specification_id,
             issues=issues,
@@ -11261,6 +11271,32 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
         )
 
 
+def _minimum_periodic_triangle_angle(mesh: CellMesh, /) -> float:
+    """Return the minimum interior angle (radians) over all realized 2D triangles."""
+    coordinates = np.asarray(mesh.coordinates, dtype=np.float64)
+    minimum = np.inf
+    for block in mesh.blocks:
+        if block.cell_count == 0:
+            continue
+        if block.cell_kind != "triangle":
+            raise ValueError("Periodic surface angle quality requires triangular cells.")
+        corners = coordinates[np.asarray(block.vertices, dtype=np.int64)]
+        for corner in range(3):
+            first = corners[:, (corner + 1) % 3] - corners[:, corner]
+            second = corners[:, (corner + 2) % 3] - corners[:, corner]
+            norms = np.linalg.norm(first, axis=1) * np.linalg.norm(second, axis=1)
+            if not np.all(np.isfinite(norms)) or np.any(norms <= 0.0):
+                raise ValueError(
+                    "Periodic surface angle quality requires nondegenerate triangles."
+                )
+            cosine = np.sum(first * second, axis=1) / norms
+            angles = np.arccos(np.clip(cosine, -1.0, 1.0))
+            minimum = min(minimum, float(np.min(angles)))
+    if not np.isfinite(minimum):
+        raise ValueError("Periodic surface angle quality requires at least one triangle.")
+    return minimum
+
+
 @checked
 def prepare_native_periodic(
     source: NativePeriodicSource,
@@ -11286,14 +11322,19 @@ def prepare_native_periodic(
         raise ValueError(
             "Periodic meshing requires a full-dimensional target matching the source lattice."
         )
+    if specification.target.geometry_order != 1:
+        raise ValueError(
+            "Periodic meshing supports affine (geometry_order=1) cells only."
+        )
     periodic_power = options.route == "periodic_power"
+    families = specification.target.cell_families
     if periodic_power:
         if (
             not isinstance(source.domain, PeriodicPointOrbits)
             or dimension != 3
             or not isinstance(specification, VolumeMeshingSpec)
             or specification.fill_strategy is not VolumeFillStrategy.POLYHEDRAL
-            or set(specification.target.cell_families.required) != {"polyhedron"}
+            or set(families.required) != {"polyhedron"}
         ):
             raise ValueError(
                 "Periodic power requires a 3D point-orbit source and an exclusively polyhedral volume target."
@@ -11305,12 +11346,9 @@ def prepare_native_periodic(
         required_kind = "polyhedron"
     else:
         required_kind = {2: "triangle", 3: "tetrahedron"}.get(dimension)
-        if (
-            required_kind is None
-            or required_kind not in specification.target.cell_families.required
-        ):
+        if required_kind is None or set(families.required) != {required_kind}:
             raise ValueError(
-                "Periodic Delaunay requires the corresponding simplex family as a required target."
+                "Periodic Delaunay requires only the corresponding simplex family as its required target."
             )
     size_controls = tuple(
         control
@@ -11350,12 +11388,16 @@ def prepare_native_periodic(
                 or specification.periodic_constraints
                 or specification.layer_controls
                 or (
+                    isinstance(specification, SurfaceMeshingSpec)
+                    and specification.quality_target is not None
+                )
+                or (
                     isinstance(specification, VolumeMeshingSpec)
                     and (specification.region_seeds or specification.hole_seeds)
                 )
             ):
                 raise ValueError(
-                    "Periodic Delaunay point-orbit generation does not yet own protected, material, patch, layered, or additional source-pair controls."
+                    "Periodic Delaunay point-orbit generation does not yet own protected, material, patch, layered, quality-target, or additional source-pair controls."
                 )
             for control in size_controls:
                 if (

@@ -80,6 +80,7 @@ DirectMoveConstraint: TypeAlias = Literal[
 DirectModelingStatus: TypeAlias = Literal[
     "certified", "unsupported", "unresolved", "topology_flip"
 ]
+AnalyticAxisKind: TypeAlias = Literal["cylinder", "cone", "sphere", "torus"]
 
 type _Vec3F = tuple[Fraction, Fraction, Fraction]
 type _Vec2F = tuple[Fraction, Fraction]
@@ -298,9 +299,9 @@ def _cayley_so3(matrix: np.ndarray, /) -> _Mat3F:
     eye = np.eye(3, dtype=np.float64)
     skew = np.linalg.solve(eye + r_mat, eye - r_mat)
     skew = 0.5 * (skew - skew.T)
-    ax = Fraction.from_float(float(skew[2, 1])).limit_denominator(10**7)
-    ay = Fraction.from_float(float(skew[0, 2])).limit_denominator(10**7)
-    az = Fraction.from_float(float(skew[1, 0])).limit_denominator(10**7)
+    ax = Fraction.from_float(float(skew[2, 1])).limit_denominator(10**12)
+    ay = Fraction.from_float(float(skew[0, 2])).limit_denominator(10**12)
+    az = Fraction.from_float(float(skew[1, 0])).limit_denominator(10**12)
     denom = _ONE_F + ax * ax + ay * ay + az * az
     q_rows: _Mat3F = (
         (
@@ -331,8 +332,14 @@ def _cayley_so3(matrix: np.ndarray, /) -> _Mat3F:
     )
 
 
+def _mat3_to_f64(matrix: _Mat3F, /) -> np.ndarray:
+    return np.asarray(
+        [[float(entry) for entry in row] for row in matrix], dtype=np.float64
+    )
+
+
 def _rodrigues_exact(axis: _Vec3F, angle: float, /) -> tuple[_Mat3F, np.ndarray]:
-    """Exact rational SO(3) matrix and float64 matrix for rotation about ``axis``."""
+    """Exact rational SO(3) matrix and its consistent float64 realization."""
     axis_np = _to_np3(axis)
     axis_unit = axis_np / float(binary64_norm(axis_np))
     c_f = math.cos(angle)
@@ -366,8 +373,9 @@ def _rodrigues_exact(axis: _Vec3F, angle: float, /) -> tuple[_Mat3F, np.ndarray]
                 c + u[2] * u[2] * omc,
             ),
         )
-        return r_exact, r_f64
-    return _cayley_so3(r_f64), r_f64
+        return r_exact, _mat3_to_f64(r_exact)
+    r_cayley = _cayley_so3(r_f64)
+    return r_cayley, _mat3_to_f64(r_cayley)
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,7 +522,7 @@ def _effective_face_orientation(model: BRepModel, face: int, /) -> int:
 class _AxisInfo:
     """Extracted axis/center and radial orientation for curved analytic faces."""
 
-    kind: Literal["cylinder", "cone", "sphere", "torus"]
+    kind: AnalyticAxisKind
     origin: _Vec3F
     first_axis: _Vec3F
     second_axis: _Vec3F
@@ -743,13 +751,6 @@ def _face_planar_carrier(model: BRepModel, face: int, /) -> PlanePatch | None:
     return PlanePatch(_to_np3(origin), _to_np3(line[1]), _to_np3(second))
 
 
-def _edge_is_tangent(model: BRepModel, edge: int, /) -> bool:
-    records = brep_edge_classification(model, model.geometry)
-    record = records[edge]
-    bounds = np.asarray(record.dihedral_range, dtype=np.float64)
-    return bool(bounds.shape == (2,) and bounds[0] <= 1.0e-5 and bounds[1] >= -1.0e-5)
-
-
 def _expand_face_selection(
     model: BRepModel,
     initial: set[int],
@@ -794,11 +795,19 @@ def _expand_face_selection(
                             changed = True
             return expanded
         case "preserve_tangent":
+            edge_records = brep_edge_classification(model, model.geometry)
             queue: deque[int] = deque(sorted(expanded))
             while queue:
                 current = queue.popleft()
                 for edge in model.topology.face_edges[current]:
-                    if not _edge_is_tangent(model, edge):
+                    bounds = np.asarray(
+                        edge_records[edge].dihedral_range, dtype=np.float64
+                    )
+                    if not (
+                        bounds.shape == (2,)
+                        and bounds[0] <= 1.0e-5
+                        and bounds[1] >= -1.0e-5
+                    ):
                         continue
                     for neighbor in model.topology.edge_faces[edge]:
                         if neighbor == current or neighbor in expanded:
@@ -998,12 +1007,16 @@ def _transform_patch(
     patch: AbstractSurfacePatch, transform: _RigidTransform, /
 ) -> AbstractSurfacePatch:
     if isinstance(patch, PlanePatch):
-        orig = transform.apply_point_f64(np.asarray(patch.origin, dtype=np.float64))
-        first = transform.apply_vector_f64(np.asarray(patch.first_axis, dtype=np.float64))
-        second = transform.apply_vector_f64(
-            np.asarray(patch.second_axis, dtype=np.float64)
+        orig_ex = transform.apply_point(
+            _vec3_from_f64(np.asarray(patch.origin, dtype=np.float64))
         )
-        return PlanePatch(orig, first, second)
+        first_ex = transform.apply_vector(
+            _vec3_from_f64(np.asarray(patch.first_axis, dtype=np.float64))
+        )
+        second_ex = transform.apply_vector(
+            _vec3_from_f64(np.asarray(patch.second_axis, dtype=np.float64))
+        )
+        return PlanePatch(_to_np3(orig_ex), _to_np3(first_ex), _to_np3(second_ex))
     if isinstance(patch, CylinderPatch):
         origin = _fraction_vec3(patch.origin_exact)
         first = _fraction_vec3(patch.first_axis_exact)
@@ -1030,20 +1043,44 @@ def _transform_patch(
             radius_exact=patch.radius_exact,
         )
     if isinstance(patch, ConePatch):
+        new_o = transform.apply_point(
+            _vec3_from_f64(np.asarray(patch.origin, dtype=np.float64))
+        )
+        new_x = transform.apply_vector(
+            _vec3_from_f64(np.asarray(patch.first_axis, dtype=np.float64))
+        )
+        new_y = transform.apply_vector(
+            _vec3_from_f64(np.asarray(patch.second_axis, dtype=np.float64))
+        )
+        new_a = transform.apply_vector(
+            _vec3_from_f64(np.asarray(patch.axis, dtype=np.float64))
+        )
         return ConePatch(
-            transform.apply_point_f64(np.asarray(patch.origin, dtype=np.float64)),
-            transform.apply_vector_f64(np.asarray(patch.first_axis, dtype=np.float64)),
-            transform.apply_vector_f64(np.asarray(patch.second_axis, dtype=np.float64)),
-            transform.apply_vector_f64(np.asarray(patch.axis, dtype=np.float64)),
+            _to_np3(new_o),
+            _to_np3(new_x),
+            _to_np3(new_y),
+            _to_np3(new_a),
             float(np.asarray(patch.reference_radius)),
             float(np.asarray(patch.semi_angle)),
         )
     if isinstance(patch, SpherePatch):
+        new_c = transform.apply_point(
+            _vec3_from_f64(np.asarray(patch.center, dtype=np.float64))
+        )
+        new_x = transform.apply_vector(
+            _vec3_from_f64(np.asarray(patch.first_axis, dtype=np.float64))
+        )
+        new_y = transform.apply_vector(
+            _vec3_from_f64(np.asarray(patch.second_axis, dtype=np.float64))
+        )
+        new_a = transform.apply_vector(
+            _vec3_from_f64(np.asarray(patch.axis, dtype=np.float64))
+        )
         return SpherePatch(
-            transform.apply_point_f64(np.asarray(patch.center, dtype=np.float64)),
-            transform.apply_vector_f64(np.asarray(patch.first_axis, dtype=np.float64)),
-            transform.apply_vector_f64(np.asarray(patch.second_axis, dtype=np.float64)),
-            transform.apply_vector_f64(np.asarray(patch.axis, dtype=np.float64)),
+            _to_np3(new_c),
+            _to_np3(new_x),
+            _to_np3(new_y),
+            _to_np3(new_a),
             float(np.asarray(patch.radius)),
         )
     if isinstance(patch, TorusPatch):
@@ -1443,6 +1480,85 @@ def _signed_polyhedron_volume(
     return total / 6
 
 
+def _box3_exact(
+    points: Sequence[_Vec3F], /
+) -> tuple[
+    tuple[Fraction, Fraction], tuple[Fraction, Fraction], tuple[Fraction, Fraction]
+]:
+    return (
+        (min(p[0] for p in points), max(p[0] for p in points)),
+        (min(p[1] for p in points), max(p[1] for p in points)),
+        (min(p[2] for p in points), max(p[2] for p in points)),
+    )
+
+
+def _boxes_overlap3_exact(
+    first: tuple[
+        tuple[Fraction, Fraction], tuple[Fraction, Fraction], tuple[Fraction, Fraction]
+    ],
+    second: tuple[
+        tuple[Fraction, Fraction], tuple[Fraction, Fraction], tuple[Fraction, Fraction]
+    ],
+    /,
+) -> bool:
+    return all(
+        first[ax][0] <= second[ax][1] and second[ax][0] <= first[ax][1] for ax in range(3)
+    )
+
+
+def _point_on_segment3_exact(pt: _Vec3F, a: _Vec3F, b: _Vec3F, /) -> bool:
+    d = _sub3(b, a)
+    off = _sub3(pt, a)
+    if _cross3(off, d) != (_ZERO_F, _ZERO_F, _ZERO_F):
+        return False
+    along = _dot3(off, d)
+    return _ZERO_F <= along <= _dot3(d, d)
+
+
+def _segments_touch3_exact(a: _Vec3F, b: _Vec3F, c: _Vec3F, d: _Vec3F, /) -> bool:
+    u = _sub3(b, a)
+    v = _sub3(d, c)
+    w = _sub3(a, c)
+    if _dot3(w, _cross3(u, v)) != _ZERO_F:
+        return False
+    uu = _dot3(u, u)
+    uv = _dot3(u, v)
+    vv = _dot3(v, v)
+    det = uu * vv - uv * uv
+    if det != _ZERO_F:
+        uw = _dot3(u, w)
+        vw = _dot3(v, w)
+        s = uv * vw - vv * uw
+        t = uu * vw - uv * uw
+        if _ZERO_F <= s <= det and _ZERO_F <= t <= det:
+            return True
+    return (
+        _point_on_segment3_exact(a, c, d)
+        or _point_on_segment3_exact(b, c, d)
+        or _point_on_segment3_exact(c, a, b)
+        or _point_on_segment3_exact(d, a, b)
+    )
+
+
+def _uv_in_face_2d(
+    uv: Point2F,
+    face_loops_2d: tuple[tuple[Point2F, ...], ...],
+    /,
+    *,
+    strict: bool = False,
+) -> bool:
+    on_edge = any(
+        on_segment(uv, (a, b))
+        for loop in face_loops_2d
+        for a, b in zip(loop, (*loop[1:], loop[0]), strict=True)
+    )
+    if on_edge:
+        return not strict
+    return inside_loop(uv, face_loops_2d[0]) and not any(
+        inside_loop(uv, hole) for hole in face_loops_2d[1:]
+    )
+
+
 def _check_planar_topology_validity(
     model: BRepModel,
     old_vertices: tuple[_Vec3F, ...],
@@ -1531,10 +1647,15 @@ def _check_planar_topology_validity(
                     for seg_o in zip(other, (*other[1:], other[0]), strict=True):
                         if intersections(seg_h, seg_o):
                             return f"loops intersect on face {face}"
+        for i_a, hole_a in enumerate(projected_new[1:]):
+            for hole_b in projected_new[i_a + 2 :]:
+                if inside_loop(hole_a[0], hole_b) or inside_loop(hole_b[0], hole_a):
+                    return f"inner loops nested inside each other on face {face}"
 
     volume = _signed_polyhedron_volume(geometry, new_vertices, orientations)
     if volume <= 0:
         return "edited solid inverted to non-positive volume"
+
     face_vertex_sets = [
         {
             v
@@ -1544,6 +1665,14 @@ def _check_planar_topology_validity(
         }
         for loops in geometry.face_loops
     ]
+    face_edge_sets = [set(model.topology.face_edges[f]) for f in range(len(new_planes))]
+    face_boxes = [
+        _box3_exact([new_vertices[v] for v in sorted(vset)]) for vset in face_vertex_sets
+    ]
+    edge_boxes = [
+        _box3_exact((new_vertices[a], new_vertices[b])) for a, b in geometry.edge_vertices
+    ]
+
     for face, (normal, offset) in enumerate(new_planes):
         patch = new_patches[face]
         origin = _vec3_from_f64(np.asarray(patch.origin, dtype=np.float64))
@@ -1568,18 +1697,47 @@ def _check_planar_topology_validity(
         for vertex, pt in enumerate(new_vertices):
             if vertex in face_vertex_sets[face]:
                 continue
+            if not _boxes_overlap3_exact(_box3_exact((pt,)), face_boxes[face]):
+                continue
             if _dot3(normal, pt) == offset:
                 uv = _plane_uv_exact(origin, first, second, pt)
-                on_edge = any(
-                    on_segment(uv, (a, b))
-                    for loop in face_loops_2d
-                    for a, b in zip(loop, (*loop[1:], loop[0]), strict=True)
-                )
-                in_face = inside_loop(uv, face_loops_2d[0]) and not any(
-                    inside_loop(uv, hole) for hole in face_loops_2d[1:]
-                )
-                if on_edge or in_face:
+                if _uv_in_face_2d(uv, face_loops_2d, strict=False):
                     return f"non-incident vertex {vertex} collides with face {face}"
+        for edge, (u, v) in enumerate(geometry.edge_vertices):
+            if edge in face_edge_sets[face]:
+                continue
+            if not _boxes_overlap3_exact(edge_boxes[edge], face_boxes[face]):
+                continue
+            du = _dot3(normal, new_vertices[u]) - offset
+            dv = _dot3(normal, new_vertices[v]) - offset
+            if (du < 0 and dv > 0) or (du > 0 and dv < 0):
+                t = du / (du - dv)
+                hit = _add3(
+                    new_vertices[u], _scale3(t, _sub3(new_vertices[v], new_vertices[u]))
+                )
+                uv_hit = _plane_uv_exact(origin, first, second, hit)
+                if _uv_in_face_2d(uv_hit, face_loops_2d, strict=False):
+                    return f"edge {edge} pierces non-incident face {face}"
+            elif du == 0 and dv == 0:
+                mid = _scale3(Fraction(1, 2), _add3(new_vertices[u], new_vertices[v]))
+                uv_mid = _plane_uv_exact(origin, first, second, mid)
+                both_non_inc = (
+                    u not in face_vertex_sets[face] and v not in face_vertex_sets[face]
+                )
+                if _uv_in_face_2d(uv_mid, face_loops_2d, strict=not both_non_inc):
+                    return f"coplanar edge {edge} penetrates non-incident face {face}"
+
+    for e0, e1 in combinations(range(len(geometry.edge_vertices)), 2):
+        a, b = geometry.edge_vertices[e0]
+        c, d = geometry.edge_vertices[e1]
+        if a in (c, d) or b in (c, d):
+            continue
+        if _boxes_overlap3_exact(
+            edge_boxes[e0], edge_boxes[e1]
+        ) and _segments_touch3_exact(
+            new_vertices[a], new_vertices[b], new_vertices[c], new_vertices[d]
+        ):
+            return f"non-adjacent edges {e0} and {e1} intersect in 3D"
     return None
 
 
@@ -1645,13 +1803,13 @@ def _edit_planar_solid(
         orientations,
     )
     if flip_reason is not None:
-        if not allow_topology_flip:
-            raise _DirectEditFailure("topology_flip", flip_reason)
-        if (
-            any(new_vertices[a] == new_vertices[b] for a, b in geometry.edge_vertices)
-            or _signed_polyhedron_volume(geometry, new_vertices, orientations) <= 0
-        ):
-            raise _DirectEditFailure("topology_flip", flip_reason)
+        if allow_topology_flip:
+            raise _DirectEditFailure(
+                "topology_flip",
+                f"fixed-topology planar re-intersection cannot certify topological flip "
+                f"without self-intersection: {flip_reason}",
+            )
+        raise _DirectEditFailure("topology_flip", flip_reason)
 
     builder = Builder()
     for pt in new_vertices:
@@ -1863,6 +2021,250 @@ def _planar_outer_loop_2d(
     return tuple(pts)
 
 
+def _point_to_segment_dist2_exact(pt: _Vec2F, a: _Vec2F, b: _Vec2F, /) -> Fraction | None:
+    dx = b[0] - a[0]
+    dy = b[1] - a[1]
+    seg_len2 = dx * dx + dy * dy
+    if seg_len2 == 0:
+        return None
+    px = pt[0] - a[0]
+    py = pt[1] - a[1]
+    proj = px * dx + py * dy
+    if proj <= 0:
+        return px * px + py * py
+    if proj >= seg_len2:
+        qx = pt[0] - b[0]
+        qy = pt[1] - b[1]
+        return qx * qx + qy * qy
+    cross = px * dy - py * dx
+    return (cross * cross) / seg_len2
+
+
+def _circle_outside_polygon_strict(
+    center: _Vec2F, radius: Fraction, poly: tuple[Point2F, ...], /
+) -> bool:
+    """Return True iff the closed disk (center, radius) is strictly disjoint from ``poly``."""
+    if inside_loop(center, poly):
+        return False
+    r2 = radius * radius
+    for vertex in poly:
+        dx = vertex[0] - center[0]
+        dy = vertex[1] - center[1]
+        if dx * dx + dy * dy <= r2:
+            return False
+    for a, b in zip(poly, (*poly[1:], poly[0]), strict=True):
+        dist2 = _point_to_segment_dist2_exact(center, a, b)
+        if dist2 is None or dist2 <= r2:
+            return False
+    return True
+
+
+def _extract_linear_loop_2d(
+    model: BRepModel,
+    loop: tuple[int, ...],
+    p_orig: _Vec3F,
+    p_u: _Vec3F,
+    p_v: _Vec3F,
+    /,
+) -> tuple[Point2F, ...] | None:
+    geometry = model.geometry
+    if len(loop) < 3:
+        return None
+    pts: list[Point2F] = []
+    for coedge in loop:
+        edge = geometry.coedge_edges[coedge]
+        c_idx = geometry.edge_curves[edge]
+        if c_idx < 0 or not isinstance(
+            geometry.curves[c_idx], (LineCurve, ExactLineCurve)
+        ):
+            return None
+        v_idx = geometry.edge_vertices[edge][
+            0 if geometry.coedge_senses[coedge] == 1 else 1
+        ]
+        pts.append(_plane_uv_exact(p_orig, p_u, p_v, _exact_vertex(geometry, v_idx)))
+    return tuple(pts)
+
+
+def _arc_distance_to_point_f64(
+    point: tuple[float, float],
+    center: tuple[float, float],
+    radius: float,
+    start: tuple[float, float],
+    end: tuple[float, float],
+    ccw: bool,
+    /,
+) -> float:
+    px, py = point
+    cx, cy = center
+    d_start = math.hypot(px - start[0], py - start[1])
+    d_end = math.hypot(px - end[0], py - end[1])
+    best = min(d_start, d_end)
+    vx, vy = px - cx, py - cy
+    dist_c = math.hypot(vx, vy)
+    if dist_c <= 1.0e-15:
+        return min(best, radius)
+    a_start = math.atan2(start[1] - cy, start[0] - cx)
+    a_end = math.atan2(end[1] - cy, end[0] - cx)
+    a_pt = math.atan2(vy, vx)
+    if ccw:
+        sweep = (a_end - a_start) % _TWO_PI
+        rel = (a_pt - a_start) % _TWO_PI
+    else:
+        sweep = (a_start - a_end) % _TWO_PI
+        rel = (a_start - a_pt) % _TWO_PI
+    if rel <= sweep + 1.0e-12:
+        best = min(best, abs(dist_c - radius))
+    return best
+
+
+def _extract_mixed_line_arc_loop_2d(
+    model: BRepModel,
+    loop: tuple[int, ...],
+    p_orig: _Vec3F,
+    p_u: _Vec3F,
+    p_v: _Vec3F,
+    scale: Fraction,
+    /,
+) -> (
+    tuple[
+        list[tuple[_Vec2F, _Vec2F]],
+        list[tuple[_Vec2F, Fraction, _Vec2F, _Vec2F, bool]],
+        tuple[tuple[float, float], ...],
+    ]
+    | None
+):
+    """Parse a planar loop of LineCurve/ExactLineCurve and CircleCurve arcs."""
+    geometry = model.geometry
+    lines: list[tuple[_Vec2F, _Vec2F]] = []
+    arcs: list[tuple[_Vec2F, Fraction, _Vec2F, _Vec2F, bool]] = []
+    sampled_poly: list[tuple[float, float]] = []
+    plane_n = _cross3(p_u, p_v)
+    for coedge in loop:
+        edge = geometry.coedge_edges[coedge]
+        sense = geometry.coedge_senses[coedge]
+        c_idx = geometry.edge_curves[edge]
+        if c_idx < 0:
+            return None
+        curve = geometry.curves[c_idx]
+        v0, v1 = geometry.edge_vertices[edge]
+        if sense < 0:
+            v0, v1 = v1, v0
+        p0 = _plane_uv_exact(p_orig, p_u, p_v, _exact_vertex(geometry, v0))
+        p1 = _plane_uv_exact(p_orig, p_u, p_v, _exact_vertex(geometry, v1))
+        if isinstance(curve, (LineCurve, ExactLineCurve)):
+            lines.append((p0, p1))
+            sampled_poly.append(_to_f2(p0))
+        elif isinstance(curve, CircleCurve):
+            c3 = _fraction_vec3(curve.center_exact)
+            r = curve.radius_exact
+            cx = _fraction_vec3(curve.first_axis_exact)
+            cy = _fraction_vec3(curve.second_axis_exact)
+            if c3 is None or not isinstance(r, Fraction) or cx is None or cy is None:
+                return None
+            c2 = _plane_uv_exact(p_orig, p_u, p_v, c3)
+            r2 = r * scale
+            ccw = (_dot3(_cross3(cx, cy), plane_n) > 0) == (sense > 0)
+            arcs.append((c2, r2, p0, p1, ccw))
+            # Sample arc finely for point-in-region parity check.
+            cf = _to_f2(c2)
+            rf = float(r2)
+            p0f, p1f = _to_f2(p0), _to_f2(p1)
+            a0 = math.atan2(p0f[1] - cf[1], p0f[0] - cf[0])
+            a1 = math.atan2(p1f[1] - cf[1], p1f[0] - cf[0])
+            sweep = (a1 - a0) % _TWO_PI if ccw else -((a0 - a1) % _TWO_PI)
+            if abs(sweep) <= 1.0e-12:
+                sweep = _TWO_PI if ccw else -_TWO_PI
+            n_arc = 32
+            for k in range(n_arc):
+                ang = a0 + sweep * (k / n_arc)
+                sampled_poly.append(
+                    (cf[0] + rf * math.cos(ang), cf[1] + rf * math.sin(ang))
+                )
+        else:
+            return None
+    return lines, arcs, tuple(sampled_poly)
+
+
+def _point_in_poly_f64(
+    point: tuple[float, float], poly: tuple[tuple[float, float], ...], /
+) -> bool:
+    px, py = point
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % n]
+        if (y0 > py) != (y1 > py) and px < x0 + (py - y0) * (x1 - x0) / (y1 - y0):
+            inside = not inside
+    return inside
+
+
+def _circle_clear_of_mixed_loop(
+    c2: _Vec2F,
+    r_uv: Fraction,
+    lines: list[tuple[_Vec2F, _Vec2F]],
+    arcs: list[tuple[_Vec2F, Fraction, _Vec2F, _Vec2F, bool]],
+    sampled_poly: tuple[tuple[float, float], ...],
+    *,
+    must_be_inside: bool,
+) -> bool:
+    r2 = r_uv * r_uv
+    r_f = float(r_uv)
+    c2_f = _to_f2(c2)
+    margin = 1.0e-12 * max(1.0, r_f)
+    for a, b in lines:
+        dist2 = _point_to_segment_dist2_exact(c2, a, b)
+        if dist2 is None or dist2 <= r2:
+            return False
+    for ac, ar, a0, a1, ccw in arcs:
+        if (
+            _arc_distance_to_point_f64(
+                c2_f, _to_f2(ac), float(ar), _to_f2(a0), _to_f2(a1), ccw
+            )
+            <= r_f + margin
+        ):
+            return False
+    is_in = _point_in_poly_f64(c2_f, sampled_poly)
+    if must_be_inside:
+        return is_in
+    if is_in:
+        return False
+    # Also ensure the inner loop is not swallowed entirely inside the edited circle.
+    for pt_f in sampled_poly:
+        if math.hypot(pt_f[0] - c2_f[0], pt_f[1] - c2_f[1]) <= r_f + margin:
+            return False
+    return True
+
+
+def _is_full_circle_loop(
+    model: BRepModel,
+    loop: tuple[int, ...],
+    p_orig: _Vec3F,
+    p_u: _Vec3F,
+    p_v: _Vec3F,
+    scale: Fraction,
+    /,
+) -> tuple[_Vec2F, Fraction] | None:
+    if len(loop) != 1:
+        return None
+    geometry = model.geometry
+    edge = geometry.coedge_edges[loop[0]]
+    v0, v1 = geometry.edge_vertices[edge]
+    if v0 != v1:
+        return None
+    t0, t1 = (float(v) for v in np.asarray(geometry.edge_ranges[edge], dtype=np.float64))
+    if abs(abs(t1 - t0) - _TWO_PI) > 1.0e-7:
+        return None
+    c_idx = geometry.edge_curves[edge]
+    if c_idx < 0 or not isinstance(curve := geometry.curves[c_idx], CircleCurve):
+        return None
+    c3 = _fraction_vec3(curve.center_exact)
+    r = curve.radius_exact
+    if c3 is None or not isinstance(r, Fraction):
+        return None
+    return _plane_uv_exact(p_orig, p_u, p_v, c3), r * scale
+
+
 def _check_circle_host_clearance(
     model: BRepModel,
     host_face: int,
@@ -1870,7 +2272,7 @@ def _check_circle_host_clearance(
     edited_circles: dict[int, tuple[_Vec3F, Fraction]],
     /,
 ) -> None:
-    """Verify edited circles stay strictly inside host outer boundary and disjoint."""
+    """Verify edited circles stay strictly inside host outer boundary and disjoint from all inner loops."""
     geometry = model.geometry
     p_orig = _vec3_from_f64(np.asarray(host_plane.origin, dtype=np.float64))
     p_u = _vec3_from_f64(np.asarray(host_plane.first_axis, dtype=np.float64))
@@ -1878,37 +2280,137 @@ def _check_circle_host_clearance(
     len_u = _exact_sqrt(_dot3(p_u, p_u))
     len_v = _exact_sqrt(_dot3(p_v, p_v))
     if len_u is None or len_v is None or len_u != len_v or len_u == 0:
-        return
+        raise _DirectEditFailure(
+            "unsupported",
+            f"host face {host_face} plane chart lacks isotropic rational axes for exact clearance check",
+        )
     scale = _ONE_F / len_u
-    outer_poly = _planar_outer_loop_2d(model, host_face, host_plane)
-    outer_circle: tuple[_Vec2F, Fraction] | None = None
-    if outer_poly is None:
-        for edge in model.topology.face_edges[host_face]:
-            if edge in edited_circles:
-                continue
-            c_idx = geometry.edge_curves[edge]
-            if c_idx >= 0 and isinstance(curve := geometry.curves[c_idx], CircleCurve):
-                c3 = _fraction_vec3(curve.center_exact)
-                r = curve.radius_exact
-                if c3 is not None and isinstance(r, Fraction):
-                    c2 = _plane_uv_exact(p_orig, p_u, p_v, c3)
-                    r2 = r * scale
-                    if outer_circle is None or r2 > outer_circle[1]:
-                        outer_circle = (c2, r2)
+    loops = geometry.face_loops[host_face]
+    if not loops:
+        raise _DirectEditFailure(
+            "unresolved", f"host face {host_face} has no boundary loops"
+        )
 
+    loop0 = loops[0]
+    # Revolved annular host faces (e.g. stepped cylinder shoulders) pack the outer
+    # circle, edited inner circle(s), and opposite-sense radial seam coedges into
+    # loop0. Strip self-seam and edited-circle coedges to isolate surviving boundaries.
+    loop0_edge_counts: dict[int, int] = {}
+    for ce in loop0:
+        e_i = geometry.coedge_edges[ce]
+        loop0_edge_counts[e_i] = loop0_edge_counts.get(e_i, 0) + 1
+    self_seams = {
+        e_i
+        for e_i, cnt in loop0_edge_counts.items()
+        if cnt == 2 and set(model.topology.edge_faces[e_i]) == {host_face}
+    }
     other_circles: list[tuple[_Vec2F, Fraction]] = []
-    for loop in geometry.face_loops[host_face][1:]:
-        if len(loop) != 1:
+    other_polys: list[tuple[Point2F, ...]] = []
+    other_mixed: list[
+        tuple[
+            list[tuple[_Vec2F, _Vec2F]],
+            list[tuple[_Vec2F, Fraction, _Vec2F, _Vec2F, bool]],
+            tuple[tuple[float, float], ...],
+        ]
+    ] = []
+    outer_poly: tuple[Point2F, ...] | None = None
+    outer_circle: tuple[_Vec2F, Fraction] | None = None
+    outer_mixed: (
+        tuple[
+            list[tuple[_Vec2F, _Vec2F]],
+            list[tuple[_Vec2F, Fraction, _Vec2F, _Vec2F, bool]],
+            tuple[tuple[float, float], ...],
+        ]
+        | None
+    ) = None
+    outer_is_edited = False
+    if self_seams:
+        surviving_ces = tuple(
+            ce
+            for ce in loop0
+            if geometry.coedge_edges[ce] not in self_seams
+            and geometry.coedge_edges[ce] not in edited_circles
+            and geometry.edge_curves[geometry.coedge_edges[ce]] >= 0
+        )
+        if not surviving_ces and any(
+            geometry.coedge_edges[ce] in edited_circles for ce in loop0
+        ):
+            outer_is_edited = True
+        else:
+            circle_candidates: list[tuple[_Vec2F, Fraction]] = []
+            all_full_circles = bool(surviving_ces)
+            for ce in surviving_ces:
+                parsed_c = _is_full_circle_loop(model, (ce,), p_orig, p_u, p_v, scale)
+                if parsed_c is None:
+                    all_full_circles = False
+                    break
+                circle_candidates.append(parsed_c)
+            if all_full_circles:
+                circle_candidates.sort(key=lambda item: item[1], reverse=True)
+                outer_circle = circle_candidates[0]
+                other_circles.extend(circle_candidates[1:])
+            else:
+                outer_poly = _extract_linear_loop_2d(
+                    model, surviving_ces, p_orig, p_u, p_v
+                )
+                if outer_poly is None:
+                    outer_mixed = _extract_mixed_line_arc_loop_2d(
+                        model, surviving_ces, p_orig, p_u, p_v, scale
+                    )
+    elif loop0 and all(geometry.coedge_edges[ce] in edited_circles for ce in loop0):
+        outer_is_edited = True
+    else:
+        outer_poly = _extract_linear_loop_2d(model, loop0, p_orig, p_u, p_v)
+        outer_circle = (
+            None
+            if outer_poly is not None
+            else _is_full_circle_loop(model, loop0, p_orig, p_u, p_v, scale)
+        )
+        outer_mixed = (
+            None
+            if (outer_poly is not None or outer_circle is not None)
+            else _extract_mixed_line_arc_loop_2d(model, loop0, p_orig, p_u, p_v, scale)
+        )
+    if (
+        not outer_is_edited
+        and outer_poly is None
+        and outer_circle is None
+        and outer_mixed is None
+    ):
+        raise _DirectEditFailure(
+            "unsupported",
+            f"host face {host_face} outer boundary curve family cannot be certified for circle clearance",
+        )
+    if outer_is_edited and len(loops) > 1:
+        raise _DirectEditFailure(
+            "unsupported",
+            f"host face {host_face} outer circular cap with inner loops cannot be shifted independently",
+        )
+    for loop in loops[1:]:
+        loop_edges = {geometry.coedge_edges[c] for c in loop}
+        if loop_edges <= set(edited_circles):
             continue
-        edge = geometry.coedge_edges[loop[0]]
-        if edge in edited_circles:
+        if loop_edges & set(edited_circles):
+            raise _DirectEditFailure(
+                "unsupported",
+                f"partial inner loop edit on host face {host_face} is unsupported",
+            )
+        full_c = _is_full_circle_loop(model, loop, p_orig, p_u, p_v, scale)
+        if full_c is not None:
+            other_circles.append(full_c)
             continue
-        c_idx = geometry.edge_curves[edge]
-        if c_idx >= 0 and isinstance(curve := geometry.curves[c_idx], CircleCurve):
-            c3 = _fraction_vec3(curve.center_exact)
-            r = curve.radius_exact
-            if c3 is not None and isinstance(r, Fraction):
-                other_circles.append((_plane_uv_exact(p_orig, p_u, p_v, c3), r * scale))
+        lin_p = _extract_linear_loop_2d(model, loop, p_orig, p_u, p_v)
+        if lin_p is not None:
+            other_polys.append(lin_p)
+            continue
+        mix_l = _extract_mixed_line_arc_loop_2d(model, loop, p_orig, p_u, p_v, scale)
+        if mix_l is not None:
+            other_mixed.append(mix_l)
+            continue
+        raise _DirectEditFailure(
+            "unsupported",
+            f"host face {host_face} contains an inner loop curve family that cannot be certified for clearance",
+        )
 
     edited_uv: list[tuple[_Vec2F, Fraction]] = []
     for c3, r in edited_circles.values():
@@ -1928,11 +2430,38 @@ def _check_circle_host_clearance(
                     "topology_flip",
                     f"edited circular feature crosses outer rim of host face {host_face}",
                 )
+        elif outer_mixed is not None:
+            if not _circle_clear_of_mixed_loop(
+                c2,
+                r_uv,
+                outer_mixed[0],
+                outer_mixed[1],
+                outer_mixed[2],
+                must_be_inside=True,
+            ):
+                raise _DirectEditFailure(
+                    "topology_flip",
+                    f"edited circular feature crosses curved outer boundary of host face {host_face}",
+                )
         for other_c, other_r in other_circles:
             if not _circles_disjoint_strict(c2, r_uv, other_c, other_r):
                 raise _DirectEditFailure(
                     "topology_flip",
-                    f"edited circular feature collides with another loop on face {host_face}",
+                    f"edited circular feature collides with another circular loop on face {host_face}",
+                )
+        for inner_poly in other_polys:
+            if not _circle_outside_polygon_strict(c2, r_uv, inner_poly):
+                raise _DirectEditFailure(
+                    "topology_flip",
+                    f"edited circular feature collides with polygonal inner loop on face {host_face}",
+                )
+        for lines_m, arcs_m, poly_m in other_mixed:
+            if not _circle_clear_of_mixed_loop(
+                c2, r_uv, lines_m, arcs_m, poly_m, must_be_inside=False
+            ):
+                raise _DirectEditFailure(
+                    "topology_flip",
+                    f"edited circular feature collides with mixed inner loop on face {host_face}",
                 )
         edited_uv.append((c2, r_uv))
     for i, (c_a, r_a) in enumerate(edited_uv):
@@ -2014,6 +2543,120 @@ def _emit_cylinder_face(
     )
 
 
+def _is_full_circle_edge(geometry: BRepGeometry, edge: int, /) -> bool:
+    v0, v1 = geometry.edge_vertices[edge]
+    if v0 != v1:
+        return False
+    t0, t1 = (float(v) for v in np.asarray(geometry.edge_ranges[edge], dtype=np.float64))
+    if abs(abs(t1 - t0) - _TWO_PI) > 1.0e-7:
+        return False
+    c_idx = geometry.edge_curves[edge]
+    return c_idx >= 0 and isinstance(geometry.curves[c_idx], CircleCurve)
+
+
+def _check_cylinder_axial_clearance(
+    model: BRepModel,
+    moved_all: set[int],
+    cyl_adjacent_hosts: set[int],
+    new_cyl_params: dict[
+        int, tuple[_Vec3F, _Vec3F, _Vec3F, _Vec3F, Fraction, Fraction, Fraction]
+    ],
+    /,
+) -> None:
+    """Verify moved cylinders (including blind holes/bosses) do not pierce unrelated faces."""
+    geometry = model.geometry
+    pts_f64 = np.asarray(geometry.vertex_points, dtype=np.float64)
+    for cyl_face, (orig, _, _, u_ax, radius, z_lo, z_hi) in new_cyl_params.items():
+        orig_np = _to_np3(orig)
+        u_np = _to_np3(u_ax)
+        r_f = float(radius)
+        z0_f, z1_f = float(z_lo), float(z_hi)
+        # 3D bounding box of the edited cylinder.
+        end0 = orig_np + z0_f * u_np
+        end1 = orig_np + z1_f * u_np
+        rad_ext = r_f * np.sqrt(np.maximum(0.0, 1.0 - u_np * u_np))
+        cyl_lo = np.minimum(end0, end1) - rad_ext
+        cyl_hi = np.maximum(end0, end1) + rad_ext
+
+        for other in range(len(model.patches)):
+            if other in moved_all or other in cyl_adjacent_hosts:
+                continue
+            other_verts = sorted(
+                {
+                    v
+                    for loop in geometry.face_loops[other]
+                    for c in loop
+                    for v in geometry.edge_vertices[geometry.coedge_edges[c]]
+                }
+            )
+            if not other_verts:
+                continue
+            other_pts = pts_f64[other_verts]
+            o_lo = np.min(other_pts, axis=0)
+            o_hi = np.max(other_pts, axis=0)
+            if np.any(cyl_hi < o_lo - 1.0e-12) or np.any(o_hi < cyl_lo - 1.0e-12):
+                continue
+            other_plane = _face_planar_carrier(model, other)
+            if other_plane is None:
+                raise _DirectEditFailure(
+                    "topology_flip",
+                    f"edited cylinder face {cyl_face} collides with non-planar face {other}",
+                )
+            p_n_ex = _cross3(
+                _vec3_from_f64(np.asarray(other_plane.first_axis, dtype=np.float64)),
+                _vec3_from_f64(np.asarray(other_plane.second_axis, dtype=np.float64)),
+            )
+            p_o_ex = _vec3_from_f64(np.asarray(other_plane.origin, dtype=np.float64))
+            if not any(_cross3(p_n_ex, u_ax)):
+                # Plane perpendicular to cylinder axis (e.g. bottom face under a blind hole!).
+                z_other = _dot3(p_n_ex, _sub3(p_o_ex, orig)) / _dot3(p_n_ex, u_ax)
+                if z_lo <= z_other <= z_hi:
+                    # Check whether the cylinder disk overlaps other_plane's face region.
+                    p_u = _vec3_from_f64(
+                        np.asarray(other_plane.first_axis, dtype=np.float64)
+                    )
+                    p_v = _vec3_from_f64(
+                        np.asarray(other_plane.second_axis, dtype=np.float64)
+                    )
+                    len_u = _exact_sqrt(_dot3(p_u, p_u))
+                    len_v = _exact_sqrt(_dot3(p_v, p_v))
+                    if len_u is None or len_v is None or len_u != len_v or len_u == 0:
+                        raise _DirectEditFailure(
+                            "topology_flip",
+                            f"edited cylinder face {cyl_face} breaks through face {other}",
+                        )
+                    scale_o = _ONE_F / len_u
+                    c_on_other = _add3(orig, _scale3(z_other, u_ax))
+                    c2_o = _plane_uv_exact(p_o_ex, p_u, p_v, c_on_other)
+                    r_o = radius * scale_o
+                    poly_o = _extract_linear_loop_2d(
+                        model, geometry.face_loops[other][0], p_o_ex, p_u, p_v
+                    )
+                    if poly_o is None or not _circle_outside_polygon_strict(
+                        c2_o, r_o, poly_o
+                    ):
+                        raise _DirectEditFailure(
+                            "topology_flip",
+                            f"edited cylinder face {cyl_face} breaks through planar face {other}",
+                        )
+            else:
+                # Non-perpendicular plane overlapping the cylinder's 3D bounding box:
+                # check exact signed-distance range of cylinder to plane.
+                n_np = _to_np3(p_n_ex)
+                n_unit = n_np / float(binary64_norm(n_np))
+                o_np = _to_np3(p_o_ex)
+                d0 = float(np.dot(end0 - o_np, n_unit))
+                d1 = float(np.dot(end1 - o_np, n_unit))
+                sin_theta = math.sqrt(max(0.0, 1.0 - float(np.dot(n_unit, u_np)) ** 2))
+                cyl_d_min = min(d0, d1) - r_f * sin_theta
+                cyl_d_max = max(d0, d1) + r_f * sin_theta
+                if cyl_d_min <= 1.0e-12 and cyl_d_max >= -1.0e-12:
+                    raise _DirectEditFailure(
+                        "topology_flip",
+                        f"edited cylinder face {cyl_face} collides with planar face {other}",
+                    )
+
+
 def _edit_cylinder_cluster(
     model: BRepModel,
     moved_indices: set[int],
@@ -2031,6 +2674,7 @@ def _edit_cylinder_cluster(
     new_cyl_params: dict[
         int, tuple[_Vec3F, _Vec3F, _Vec3F, _Vec3F, Fraction, Fraction, Fraction]
     ] = {}
+    cyl_adjacent_hosts: set[int] = set()
     for face, info in cyl_infos.items():
         if info.kind != "cylinder":
             raise _DirectEditFailure(
@@ -2054,14 +2698,26 @@ def _edit_cylinder_cluster(
             new_radius = info.radius
             axial_comp = _dot3(shift_vec, unit_axis)
             lateral = _sub3(shift_vec, _scale3(axial_comp, unit_axis))
+            if lateral == (_ZERO_F, _ZERO_F, _ZERO_F) and not internal_planes:
+                raise _DirectEditFailure(
+                    "unsupported",
+                    "purely axial translation of a through-cylinder without movable axial caps has no geometric effect",
+                )
             new_origin = _add3(info.origin, lateral)
         else:
             raise _DirectEditFailure("unsupported", "no cylinder edit specified")
-        heights: list[Fraction] = []
+        height_pairs: list[tuple[Fraction, Fraction]] = []
         for edge in model.topology.face_edges[face]:
-            for other in model.topology.edge_faces[edge]:
-                if other == face:
-                    continue
+            owners = set(model.topology.edge_faces[edge])
+            if owners == {face}:
+                continue
+            if not _is_full_circle_edge(geometry, edge):
+                raise _DirectEditFailure(
+                    "unsupported",
+                    f"cylinder cluster edit requires full circular cap boundaries; edge {edge} on face {face} is partial or split",
+                )
+            for other in owners - {face}:
+                cyl_adjacent_hosts.add(other)
                 plane = _face_planar_carrier(model, other)
                 if plane is None:
                     raise _DirectEditFailure(
@@ -2078,13 +2734,26 @@ def _edit_cylinder_cluster(
                         f"cylinder face {face} neighbor face {other} is not normal to cylinder axis",
                     )
                 p_o = _vec3_from_f64(np.asarray(plane.origin, dtype=np.float64))
-                h = _dot3(p_n, _sub3(p_o, new_origin)) / _dot3(p_n, unit_axis)
+                old_h = _dot3(p_n, _sub3(p_o, info.origin)) / _dot3(p_n, unit_axis)
+                new_h = _dot3(p_n, _sub3(p_o, new_origin)) / _dot3(p_n, unit_axis)
                 if shift_vec is not None and other in internal_planes:
-                    h = h + _dot3(shift_vec, unit_axis)
-                heights.append(h)
-        if len(heights) < 2 or min(heights) == max(heights):
+                    new_h = new_h + _dot3(shift_vec, unit_axis)
+                height_pairs.append((old_h, new_h))
+        if len(height_pairs) != 2:
             raise _DirectEditFailure(
-                "unsupported", f"cylinder face {face} lacks two distinct axial cap planes"
+                "unsupported",
+                f"cylinder face {face} requires exactly two full circular axial cap planes; found {len(height_pairs)}",
+            )
+        (old_h0, new_h0), (old_h1, new_h1) = height_pairs[0], height_pairs[1]
+        if old_h0 == old_h1:
+            raise _DirectEditFailure(
+                "unsupported",
+                f"cylinder face {face} lacks two distinct source axial cap planes",
+            )
+        if new_h0 == new_h1 or (old_h0 < old_h1) != (new_h0 < new_h1):
+            raise _DirectEditFailure(
+                "topology_flip",
+                f"axial shift collapses or inverts cylinder face {face}",
             )
         new_cyl_params[face] = (
             new_origin,
@@ -2092,8 +2761,8 @@ def _edit_cylinder_cluster(
             info.second_axis,
             unit_axis,
             new_radius,
-            min(heights),
-            max(heights),
+            min(new_h0, new_h1),
+            max(new_h0, new_h1),
         )
 
     cyl_face_set = set(cyl_infos)
@@ -2109,11 +2778,19 @@ def _edit_cylinder_cluster(
             raise _DirectEditFailure(
                 "unsupported", f"cylinder face {face} requires a single boundary loop"
             )
+        face_seam_count = 0
+        face_circle_count = 0
         for edge in model.topology.face_edges[face]:
             owners = set(model.topology.edge_faces[edge])
             if owners == {face}:
                 seam_edges[edge] = face
+                face_seam_count += 1
                 continue
+            if not _is_full_circle_edge(geometry, edge):
+                raise _DirectEditFailure(
+                    "unsupported",
+                    f"cylinder face {face} edge {edge} is not a full closed circular boundary",
+                )
             others = owners - {face}
             if len(others) != 1:
                 raise _DirectEditFailure(
@@ -2137,8 +2814,15 @@ def _edit_cylinder_cluster(
                 z_val = z_val + _dot3(shift_vec, u_ax)
             center = _add3(orig, _scale3(z_val, u_ax))
             circle_edge_spec[edge] = (face, center, x_ax, y_ax, new_r, z_val)
+            face_circle_count += 1
             if other not in moved_all:
                 host_edited_circles.setdefault(other, {})[edge] = (center, new_r)
+        if face_circle_count != 2 or face_seam_count != 1:
+            raise _DirectEditFailure(
+                "unsupported",
+                f"cylinder face {face} requires two full circle caps and one seam edge; "
+                f"found {face_circle_count} circles and {face_seam_count} seams",
+            )
 
     for host_face, edited_map in host_edited_circles.items():
         host_plane = _face_planar_carrier(model, host_face)
@@ -2147,6 +2831,11 @@ def _edit_cylinder_cluster(
                 "unsupported", f"host face {host_face} has no planar carrier"
             )
         _check_circle_host_clearance(model, host_face, host_plane, edited_map)
+
+    if not revolved_host_faces:
+        _check_cylinder_axial_clearance(
+            model, moved_all, cyl_adjacent_hosts, new_cyl_params
+        )
 
     if revolved_host_faces:
         return _rebuild_revolved_cylinder_edit(
@@ -2588,12 +3277,18 @@ def _rebuild_revolved_cylinder_edit(
                 for e in model.topology.face_edges[face]
                 if e in all_circle_specs
             ]
+            face_seams = [
+                e for e in model.topology.face_edges[face] if e in all_cyl_seams
+            ]
+            if len(face_circles) != 2 or len(face_seams) != 1:
+                raise _DirectEditFailure(
+                    "unsupported",
+                    f"revolved cylinder edit requires full closed cylinders with two caps and one seam; face {face} has {len(face_circles)} caps and {len(face_seams)} seams",
+                )
             face_circles.sort(key=lambda item: item[1])
             bot_edge, z_bot = face_circles[0]
             top_edge, z_top = face_circles[1]
-            seam_edge = next(
-                e for e in model.topology.face_edges[face] if e in all_cyl_seams
-            )
+            seam_edge = face_seams[0]
             s_start, s_end = geometry.edge_vertices[seam_edge]
             z_s0 = _dot3(_sub3(new_v_exact[s_start], orig), u_ax)
             z_s1 = _dot3(_sub3(new_v_exact[s_end], orig), u_ax)
@@ -2622,6 +3317,10 @@ def _rebuild_revolved_cylinder_edit(
             for e in model.topology.face_edges[face]
             if e in all_circle_specs
         ]
+        if not cap_edges:
+            raise _DirectEditFailure(
+                "unsupported", f"revolved cap face {face} has no full circular boundaries"
+            )
         cap_edges.sort(key=lambda item: item[1][4], reverse=True)
         _, (_, c_outer, x_ax, y_ax, _, _) = cap_edges[0]
         plane_patch = PlanePatch(_to_np3(c_outer), _to_np3(x_ax), _to_np3(y_ax))
@@ -2959,16 +3658,48 @@ def _try_edit_filleted_prism(
         raise _DirectEditFailure(
             "unresolved", "rebuilt filleted prism volume could not be certified"
         )
-    # Match face lineage cleanly: brep_extrusion creates base cap (0), top cap (1),
-    # then lateral faces in profile segment order (2 .. 2 + n_seg - 1).
+    # Match face, edge, and vertex lineage cleanly by incident face correspondence:
+    # brep_extrusion creates base cap (0), top cap (1), then lateral faces (2 .. 2+n_seg-1).
     face_images: dict[int, int] = {cap_a: 0, cap_b: 1}
     for idx, rec in enumerate(seg_records):
         face_images[rec[0]] = 2 + idx
+    tgt_edge_by_faces: dict[frozenset[int], int] = {}
+    for t_e, t_owners in enumerate(rebuilt.topology.edge_faces):
+        key = frozenset(t_owners)
+        if len(key) == 2 and key not in tgt_edge_by_faces:
+            tgt_edge_by_faces[key] = t_e
+    edge_images: dict[int, int] = {}
+    for s_e, s_owners in enumerate(model.topology.edge_faces):
+        if len(s_owners) == 2 and all(f in face_images for f in s_owners):
+            t_e = tgt_edge_by_faces.get(frozenset(face_images[f] for f in s_owners))
+            if t_e is not None:
+                edge_images[s_e] = t_e
+    tgt_v_faces: list[set[int]] = [set() for _ in range(rebuilt.topology.num_vertices)]
+    for t_f, loops in enumerate(rebuilt.geometry.face_loops):
+        for loop in loops:
+            for c in loop:
+                for v in rebuilt.geometry.edge_vertices[rebuilt.geometry.coedge_edges[c]]:
+                    tgt_v_faces[v].add(t_f)
+    tgt_v_by_faces: dict[frozenset[int], int] = {
+        frozenset(fs): v for v, fs in enumerate(tgt_v_faces) if len(fs) >= 3
+    }
+    src_v_faces: list[set[int]] = [set() for _ in range(geometry.topology.num_vertices)]
+    for s_f, loops in enumerate(geometry.face_loops):
+        for loop in loops:
+            for c in loop:
+                for v in geometry.edge_vertices[geometry.coedge_edges[c]]:
+                    src_v_faces[v].add(s_f)
+    vertex_images: dict[int, int] = {}
+    for s_v, s_fs in enumerate(src_v_faces):
+        if len(s_fs) >= 3 and all(f in face_images for f in s_fs):
+            t_v = tgt_v_by_faces.get(frozenset(face_images[f] for f in s_fs))
+            if t_v is not None:
+                vertex_images[s_v] = t_v
     images: dict[str, dict[int, int]] = {
         "solid": {0: 0},
         "face": face_images,
-        "edge": {},
-        "vertex": {},
+        "edge": edge_images,
+        "vertex": vertex_images,
     }
     return _build_direct_result(
         model,

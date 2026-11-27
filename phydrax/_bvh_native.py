@@ -142,13 +142,26 @@ def _simplices(
     vertices: np.ndarray, simplices: np.ndarray, corners: int, item_count: int, /
 ) -> tuple[np.ndarray, np.ndarray]:
     vertex_values = np.ascontiguousarray(vertices, dtype=np.float64)
-    simplex_values = np.ascontiguousarray(simplices, dtype=np.int32)
+    raw_simplices = np.asarray(simplices)
     if vertex_values.ndim != 2 or vertex_values.shape[1] != 3:
         raise ValueError("vertices must have shape (vertices, 3).")
-    if simplex_values.ndim != 2 or simplex_values.shape[1] != corners:
+    if np.issubdtype(raw_simplices.dtype, np.bool_) or not np.issubdtype(
+        raw_simplices.dtype, np.integer
+    ):
+        raise TypeError("simplices must be an integer array.")
+    if raw_simplices.ndim != 2 or raw_simplices.shape[1] != corners:
         raise ValueError(f"simplices must have shape (items, {corners}).")
-    if simplex_values.shape[0] != item_count:
+    if raw_simplices.shape[0] != item_count:
         raise ValueError("Native point queries require one simplex per tree item.")
+    vertex_count = vertex_values.shape[0]
+    if raw_simplices.size:
+        if raw_simplices.dtype.kind == "i" and np.any(raw_simplices < 0):
+            raise ValueError("simplex vertex indices must be non-negative.")
+        if np.any(raw_simplices >= vertex_count):
+            raise ValueError("simplex vertex indices exceed the vertex array.")
+        if np.any(raw_simplices > int(np.iinfo(np.int32).max)):
+            raise OverflowError("simplex vertex indices exceed the native int32 range.")
+    simplex_values = np.ascontiguousarray(raw_simplices, dtype=np.int32)
     return vertex_values, simplex_values
 
 
@@ -293,12 +306,35 @@ def triangle_winding_exact(
     /,
 ) -> np.ndarray:
     """Exact generalized winding numbers by hierarchical closing fans."""
-    offsets = np.ascontiguousarray(boundary_offsets, dtype=np.int64)
-    edges = np.ascontiguousarray(boundary_edges, dtype=np.int32)
-    if offsets.shape != (tree[0].shape[0] + 1,):
+    raw_offsets = np.asarray(boundary_offsets)
+    if np.issubdtype(raw_offsets.dtype, np.bool_) or not np.issubdtype(
+        raw_offsets.dtype, np.integer
+    ):
+        raise TypeError("boundary_offsets must be an integer array.")
+    if raw_offsets.shape != (tree[0].shape[0] + 1,):
         raise ValueError("boundary offsets must have one entry per node plus one.")
-    if edges.ndim != 2 or edges.shape[1] != 2:
+    if raw_offsets.dtype.kind == "u" and np.any(
+        raw_offsets > int(np.iinfo(np.int64).max)
+    ):
+        raise OverflowError("boundary_offsets exceed the native int64 range.")
+    offsets = np.ascontiguousarray(raw_offsets, dtype=np.int64)
+
+    raw_edges = np.asarray(boundary_edges)
+    if np.issubdtype(raw_edges.dtype, np.bool_) or not np.issubdtype(
+        raw_edges.dtype, np.integer
+    ):
+        raise TypeError("boundary_edges must be an integer array.")
+    if raw_edges.ndim != 2 or raw_edges.shape[1] != 2:
         raise ValueError("boundary edges must have shape (edges, 2).")
+    vertex_count = np.asarray(vertices).shape[0] if np.asarray(vertices).ndim >= 1 else 0
+    if raw_edges.size:
+        if raw_edges.dtype.kind == "i" and np.any(raw_edges < 0):
+            raise ValueError("boundary edge vertex indices must be non-negative.")
+        if np.any(raw_edges >= vertex_count):
+            raise ValueError("boundary edge vertex indices exceed the vertex array.")
+        if np.any(raw_edges > int(np.iinfo(np.int32).max)):
+            raise OverflowError("boundary edge indices exceed the native int32 range.")
+    edges = np.ascontiguousarray(raw_edges, dtype=np.int32)
     return _winding(
         tree, vertices, faces, points, _WINDING_EXACT, offsets, edges, None, 0.0
     )

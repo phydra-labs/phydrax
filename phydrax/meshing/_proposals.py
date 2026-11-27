@@ -50,12 +50,14 @@ from ._adaptation import (
     MeshAdaptationPolicy,
     MeshAdaptationResult,
     MeshAdaptationRoute,
+    MeshAdaptationStatus,
     MetricMeshAdaptation,
     prepare_mesh_adaptation,
 )
 from ._association import GeometryAssociationKind
 from ._audit import audit_cell_mesh, CellMeshAuditPolicy, CellMeshAuditReport
 from ._bisection import BisectionCompatibility
+from ._canonical import certify_cell_mesh
 from ._implicit_association_transfer import ImplicitAssociationTransfer
 from ._metric import (
     _grade_scalar_sizes,
@@ -1016,6 +1018,16 @@ def _preservation_issues(source: Any, candidate: Any, projection: Any) -> Any:
     issues = []
     if candidate.coordinate_contract.spatial_id != source.coordinate_contract.spatial_id:
         issues.append("coordinate_contract")
+    source_embedding = (
+        None if source.planar_embedding is None else source.planar_embedding.embedding_id
+    )
+    candidate_embedding = (
+        None
+        if candidate.planar_embedding is None
+        else candidate.planar_embedding.embedding_id
+    )
+    if source_embedding != candidate_embedding:
+        issues.append("planar_embedding")
     fixed = _protected_vertices(source, policy)
     source_ids = np.asarray(source.mesh.vertex_global_ids)
     target_ids = np.asarray(candidate.mesh.vertex_global_ids)
@@ -1124,19 +1136,42 @@ class MeshProposalTransaction(StrictModule, NonTrainableState):
             raise ValueError("Proposal adaptation must match the source and candidate.")
         if isinstance(projection.proposal, MeshCoordinateProposal):
             # A failed optimization leaves the exact source as its candidate.
-            if (
-                optimization is None
-                or adaptation is not None
-                or (
-                    optimization.result.result_id
-                    if optimization.accepted
-                    else source.result_id
-                )
-                != trusted_result.result_id
-            ):
+            if optimization is None or adaptation is not None:
                 raise ValueError(
                     "Coordinate proposal candidate must match its trusted optimization."
                 )
+            if not optimization.accepted:
+                if trusted_result.result_id != source.result_id:
+                    raise ValueError(
+                        "Coordinate proposal candidate must match its trusted optimization."
+                    )
+            elif source.planar_embedding is None:
+                if (
+                    optimization.result is None
+                    or optimization.result.result_id != trusted_result.result_id
+                ):
+                    raise ValueError(
+                        "Coordinate proposal candidate must match its trusted optimization."
+                    )
+            else:
+                if (
+                    optimization.result is None
+                    or trusted_result.mesh.mesh_id != optimization.result.mesh.mesh_id
+                    or trusted_result.geometry.geometry_layout_id
+                    != optimization.result.geometry.geometry_layout_id
+                    or not np.array_equal(
+                        trusted_result.geometry.coordinates,
+                        optimization.result.geometry.coordinates,
+                    )
+                    or trusted_result.coordinate_contract.spatial_id
+                    != source.coordinate_contract.spatial_id
+                    or trusted_result.planar_embedding is None
+                    or trusted_result.planar_embedding.embedding_id
+                    != source.planar_embedding.embedding_id
+                ):
+                    raise ValueError(
+                        "Coordinate proposal candidate must match its trusted optimization."
+                    )
         elif projection.marked_cell_ids.size or not isinstance(
             projection.proposal, MeshMarkingProposal
         ):
@@ -1379,6 +1414,14 @@ def prepare_mesh_proposal(
             if optimization.result is None:
                 raise RuntimeError("Accepted mesh optimization omitted its result.")
             candidate = optimization.result
+            if source.planar_embedding is not None:
+                candidate = certify_cell_mesh(
+                    candidate.mesh,
+                    source.coordinate_contract,
+                    geometry=candidate.geometry,
+                    audit_policy=plan.audit_policy,
+                    planar_embedding=source.planar_embedding,
+                )
     elif projection.marked_cell_ids.size or not isinstance(proposal, MeshMarkingProposal):
         adaptation = _execute_adaptation(
             source, projection, association_transfer, compatibility
@@ -1444,6 +1487,14 @@ def prepare_mesh_proposal(
         issues += ("mesh_optimization",)
     if adaptation is not None:
         issues += adaptation.compliance.issues
+        if adaptation.status in (
+            MeshAdaptationStatus.STALLED,
+            MeshAdaptationStatus.NUMERICAL_STOP,
+        ) or (
+            isinstance(proposal, (MeshSizeProposal, MeshMetricProposal))
+            and not adaptation.status.converged
+        ):
+            issues += (f"adaptation_{adaptation.status.value}",)
     compliance = MeshingComplianceReport(
         projection.projection_id,
         issues=tuple(dict.fromkeys(issues)),

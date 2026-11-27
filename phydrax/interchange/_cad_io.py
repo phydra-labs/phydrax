@@ -41,28 +41,50 @@ class CadResource:
 type CadResourceDecoder = Callable[[CadResource, CadImportPolicy], CadImportResult]
 
 
+_MAX_CAD_RESOURCE_DEPTH = 32
+_MAX_CAD_RESOURCE_BYTES = 512 * 1024 * 1024
+
+
 @contextmanager
 def _mapped_resource(
-    path: str | os.PathLike[str], trusted_root: str | os.PathLike[str], /
+    path: str | os.PathLike[str],
+    trusted_root: str | os.PathLike[str],
+    /,
+    *,
+    maximum_depth: int = _MAX_CAD_RESOURCE_DEPTH,
+    maximum_bytes: int = _MAX_CAD_RESOURCE_BYTES,
 ) -> Iterator[CadResource]:
+    if maximum_depth <= 0:
+        raise ValueError("maximum_depth must be positive.")
+    if maximum_bytes <= 0:
+        raise ValueError("maximum_bytes must be positive.")
     with open_regular_beneath(
         path,
         trusted_root=trusted_root,
-        maximum_depth=max(1, len(Path(path).parts)),
+        maximum_depth=maximum_depth,
     ) as opened:
+        if opened.file_status.st_size > maximum_bytes:
+            raise OverflowError(
+                f"CAD resource exceeds the configured {maximum_bytes}-byte size limit."
+            )
         with opened.duplicate_stream() as stream:
             hasher = hashlib.sha256()
+            chunks: list[bytes] = []
+            total = 0
             while chunk := stream.read(1024 * 1024):
+                total += len(chunk)
+                if total > maximum_bytes:
+                    raise OverflowError(
+                        f"CAD resource exceeds the configured {maximum_bytes}-byte size limit."
+                    )
                 hasher.update(chunk)
+                chunks.append(chunk)
             digest = hasher.hexdigest()
-            stream.seek(0, os.SEEK_END)
-            size = stream.tell()
-            stream.seek(0)
-            if size:
-                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-                    yield CadResource(mapped, digest, os.fspath(path))
-            else:
-                yield CadResource(b"", digest, os.fspath(path))
+            payload = b"".join(chunks)
+        # Verify stability before yielding caller-owned bytes so concurrent
+        # file truncation cannot trigger SIGBUS on a live file mapping.
+        opened.verify_stable()
+        yield CadResource(payload, digest, os.fspath(path))
         opened.verify_stable()
 
 

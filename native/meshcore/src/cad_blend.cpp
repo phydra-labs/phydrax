@@ -202,7 +202,7 @@ Interval interval_convex_blend(const Interval& x, const Interval& y, double a_lo
 // exact de Boor recursion on the `deg + 1` local derivative control points `ctrl[0..deg]`.
 bool de_boor_eval_interval(const double* knots, int span, int orig_deg, int deriv_order,
                            const Interval* ctrl, double t_lo, double t_hi,
-                           Interval& out) noexcept {
+                           Interval& out, bool allow_ext = false) noexcept {
   const int deg = orig_deg - deriv_order;
   if (deg < 0) {
     out = point(0.0);
@@ -220,9 +220,14 @@ bool de_boor_eval_interval(const double* knots, int span, int orig_deg, int deri
           !pos_interval_div(subtract(point(t_hi), point(k_left)), denom, alpha_hi_iv)) {
         return false;
       }
-      const double a_lo = std::clamp(alpha_lo_iv.lower, 0.0, 1.0);
-      const double a_hi = std::clamp(alpha_hi_iv.upper, 0.0, 1.0);
-      d[j] = interval_convex_blend(d[j - 1], d[j], a_lo, a_hi);
+      if (allow_ext) {
+        const Interval alpha{alpha_lo_iv.lower, alpha_hi_iv.upper};
+        d[j] = add(d[j - 1], multiply(alpha, subtract(d[j], d[j - 1])));
+      } else {
+        const double a_lo = std::clamp(alpha_lo_iv.lower, 0.0, 1.0);
+        const double a_hi = std::clamp(alpha_hi_iv.upper, 0.0, 1.0);
+        d[j] = interval_convex_blend(d[j - 1], d[j], a_lo, a_hi);
+      }
       if (!finite(d[j])) return false;
     }
   }
@@ -308,13 +313,27 @@ bool eval_bspline_curve_interval(const std::vector<double>& knots, int32_t degre
     const double sub_hi = std::min(t_hi, s_hi);
     for (int c = 0; c < dim; ++c) {
       Interval d0[kMaxSplineDegree + 1], d1[kMaxSplineDegree + 1], d2[kMaxSplineDegree + 1];
+      double c_min = std::numeric_limits<double>::infinity();
+      double c_max = -std::numeric_limits<double>::infinity();
       for (int j = 0; j <= degree; ++j) {
         const std::size_t idx = static_cast<std::size_t>((span - degree + j) * dim + c);
         d0[j] = point(ctrl[idx]);
+        c_min = std::min(c_min, ctrl[idx]);
+        c_max = std::max(c_max, ctrl[idx]);
       }
       Interval val[3] = {point(0.0), point(0.0), point(0.0)};
       if (!de_boor_eval_interval(knots.data(), span, degree, 0, d0, sub_lo, sub_hi, val[0])) {
         return false;
+      }
+      // Exact B-spline convex-hull property on [knots[span], knots[span+1]]:
+      // sum_j N_j(t) = 1, N_j(t) >= 0 => C(t) in [min_j ctrl[j], max_j ctrl[j]].
+      // Intersecting val[0] with [c_min, c_max] removes only outward-rounding ULP artifacts past
+      // exact control-point bounds without shrinking any true curve excursion.
+      val[0].lower = std::max(val[0].lower, c_min);
+      val[0].upper = std::min(val[0].upper, c_max);
+      if (val[0].lower > val[0].upper) {
+        val[0].lower = c_min;
+        val[0].upper = c_max;
       }
       if (order >= 1 && degree >= 1) {
         if (!bspline_diff_local_interval(knots.data(), span, degree, 0, d0, d1) ||
@@ -573,8 +592,40 @@ bool eval_nurbs_surface_interval(const BlendSurfacePatchData& patch, double u_lo
 bool eval_surface_interval_jets_tight(const CadGeometry& geom, int32_t surf_node,
                                       const double uv_lo[2], const double uv_hi[2], int order,
                                       double* out_lo, double* out_hi,
-                                      IntervalEvaluationWorkspace& iv_ws) {
+                                      IntervalEvaluationWorkspace& iv_ws, int depth = 0) {
+  if (depth > 16 || surf_node < 0 || surf_node >= geom.model().node_count) return false;
   const Node& nd = geom.node(surf_node);
+  if (nd.kind == PHX_MC_CAD_NODE_AFFINE && nd.integer_count >= 2 && nd.integers[1] == 3 &&
+      nd.real_count == 12 && iv_ws.coefficient_lower != nullptr &&
+      iv_ws.coefficient_upper != nullptr) {
+    const int64_t offset = geom.model().node_real_offsets[surf_node];
+    if (offset >= 0 && offset + 12 <= iv_ws.coefficient_count) {
+      double child_lo[18], child_hi[18];
+      if (!eval_surface_interval_jets_tight(geom, static_cast<int32_t>(nd.integers[0]), uv_lo,
+                                            uv_hi, order, child_lo, child_hi, iv_ws, depth + 1)) {
+        return false;
+      }
+      const double* a_lo = iv_ws.coefficient_lower + offset;
+      const double* a_hi = iv_ws.coefficient_upper + offset;
+      const double* b_lo = a_lo + 9;
+      const double* b_hi = a_hi + 9;
+      const int terms = (order + 1) * (order + 2) / 2;
+      for (int t = 0; t < terms; ++t) {
+        for (int r = 0; r < 3; ++r) {
+          Interval acc = (t == 0) ? Interval{b_lo[r], b_hi[r]} : point(0.0);
+          for (int c = 0; c < 3; ++c) {
+            const Interval mat{a_lo[3 * r + c], a_hi[3 * r + c]};
+            const Interval val{child_lo[3 * t + c], child_hi[3 * t + c]};
+            acc = add(acc, multiply(mat, val));
+          }
+          if (!finite(acc)) return false;
+          out_lo[3 * t + r] = acc.lower;
+          out_hi[3 * t + r] = acc.upper;
+        }
+      }
+      return true;
+    }
+  }
   if (nd.kind == PHX_MC_CAD_NODE_BSPLINE_SURFACE && iv_ws.coefficient_lower != nullptr &&
       iv_ws.coefficient_upper != nullptr) {
     const int64_t offset = geom.model().node_real_offsets[surf_node];
@@ -608,6 +659,241 @@ bool eval_surface_interval_jets_tight(const CadGeometry& geom, int32_t surf_node
     }
   }
   return eval_interval_jets_tight(geom, surf_node, uv_lo, uv_hi, order, out_lo, out_hi, iv_ws);
+}
+
+// Evaluates the exact analytic rational-polynomial continuation of a B-spline boundary knot span
+// when a tiny symmetric Krawczyk box straddles an end knot wall (never used for whole-domain
+// certification; solely enables strict Brouwer K(X) subset int(X) proofs at boundary contacts).
+bool eval_nurbs_boundary_span_ext(int p, int q, int nu, int nv, const double* u_knots,
+                                  const double* v_knots, const double* ctrl_lo,
+                                  const double* ctrl_hi, const double* w_lo, const double* w_hi,
+                                  double u_lo, double u_hi, double v_lo, double v_hi, int order,
+                                  double* out_lo, double* out_hi) noexcept {
+  if (p < 0 || q < 0 || p > kMaxSplineDegree || q > kMaxSplineDegree || nu <= p || nv <= q ||
+      order < 0 || order > 2) {
+    return false;
+  }
+  if (!std::isfinite(u_lo) || !std::isfinite(u_hi) || !std::isfinite(v_lo) ||
+      !std::isfinite(v_hi) || !(u_lo <= u_hi) || !(v_lo <= v_hi)) {
+    return false;
+  }
+  const double uk_min = u_knots[p], uk_max = u_knots[nu];
+  const double vk_min = v_knots[q], vk_max = v_knots[nv];
+  const double u_clamp = std::clamp(interval_midpoint({u_lo, u_hi}), uk_min, uk_max);
+  const double v_clamp = std::clamp(interval_midpoint({v_lo, v_hi}), vk_min, vk_max);
+  const int us = (u_lo < uk_min) ? p : ((u_hi > uk_max) ? (nu - 1) : find_knot_span(u_knots, p, nu, u_clamp));
+  const int vs = (v_lo < vk_min) ? q : ((v_hi > vk_max) ? (nv - 1) : find_knot_span(v_knots, q, nv, v_clamp));
+  const double uk0 = u_knots[us], uk1 = u_knots[us + 1];
+  const double vk0 = v_knots[vs], vk1 = v_knots[vs + 1];
+  if (!(uk0 < uk1) || !(vk0 < vk1)) return false;
+  const double u_margin = 1e-2 * (uk1 - uk0);
+  const double v_margin = 1e-2 * (vk1 - vk0);
+  // Box must stay within this single boundary polynomial span plus at most a tiny outer overhang.
+  if (u_lo < uk0 - u_margin || u_hi > uk1 + u_margin || v_lo < vk0 - v_margin ||
+      v_hi > vk1 + v_margin) {
+    return false;
+  }
+  if ((u_lo < uk_min && u_hi > uk1) || (u_hi > uk_max && u_lo < uk0) ||
+      (v_lo < vk_min && v_hi > vk1) || (v_hi > vk_max && v_lo < vk0)) {
+    return false;
+  }
+
+  double p_ref[3] = {0.0, 0.0, 0.0};
+  if (!eval_nurbs_raw_point0(p, q, nu, nv, u_knots, v_knots, ctrl_lo, w_lo, u_clamp, v_clamp,
+                             p_ref)) {
+    return false;
+  }
+
+  const int terms = (order + 1) * (order + 2) / 2;
+  const int du_arr[6] = {0, 1, 0, 2, 1, 0};
+  const int dv_arr[6] = {0, 0, 1, 0, 1, 2};
+  Interval h_net[4][kMaxSplineDegree + 1][kMaxSplineDegree + 1];
+  for (int a = 0; a <= p; ++a) {
+    for (int b = 0; b <= q; ++b) {
+      const std::size_t row =
+          static_cast<std::size_t>(us - p + a) * static_cast<std::size_t>(nv) +
+          static_cast<std::size_t>(vs - q + b);
+      const Interval w_iv{w_lo[row], w_hi[row]};
+      if (!finite(w_iv) || !(w_iv.lower > 0.0)) return false;
+      h_net[3][a][b] = w_iv;
+      for (int c = 0; c < 3; ++c) {
+        const Interval p_iv{ctrl_lo[3 * row + c], ctrl_hi[3 * row + c]};
+        if (!finite(p_iv)) return false;
+        h_net[c][a][b] = multiply(w_iv, subtract(p_iv, point(p_ref[c])));
+      }
+    }
+  }
+
+  Interval numer[6][3]{};
+  Interval denom[6]{};
+  for (int comp = 0; comp < 4; ++comp) {
+    Interval hu[3][kMaxSplineDegree + 1][kMaxSplineDegree + 1];
+    for (int a = 0; a <= p; ++a) {
+      for (int b = 0; b <= q; ++b) hu[0][a][b] = h_net[comp][a][b];
+    }
+    if (order >= 1 && p >= 1) {
+      for (int b = 0; b <= q; ++b) {
+        Interval col_in[kMaxSplineDegree + 1], col_out[kMaxSplineDegree + 1];
+        for (int a = 0; a <= p; ++a) col_in[a] = hu[0][a][b];
+        if (!bspline_diff_local_interval(u_knots, us, p, 0, col_in, col_out)) return false;
+        for (int a = 0; a < p; ++a) hu[1][a][b] = col_out[a];
+      }
+    }
+    if (order >= 2 && p >= 2) {
+      for (int b = 0; b <= q; ++b) {
+        Interval col_in[kMaxSplineDegree + 1], col_out[kMaxSplineDegree + 1];
+        for (int a = 0; a < p; ++a) col_in[a] = hu[1][a][b];
+        if (!bspline_diff_local_interval(u_knots, us, p, 1, col_in, col_out)) return false;
+        for (int a = 0; a < p - 1; ++a) hu[2][a][b] = col_out[a];
+      }
+    }
+    for (int t = 0; t < terms; ++t) {
+      const int du = du_arr[t];
+      const int dv = dv_arr[t];
+      Interval val = point(0.0);
+      if (du <= p && dv <= q) {
+        Interval col_v[kMaxSplineDegree + 1];
+        for (int a = 0; a <= p - du; ++a) {
+          Interval row0[kMaxSplineDegree + 1], row1[kMaxSplineDegree + 1],
+              row2[kMaxSplineDegree + 1];
+          for (int b = 0; b <= q; ++b) row0[b] = hu[du][a][b];
+          if (dv == 0) {
+            if (!de_boor_eval_interval(v_knots, vs, q, 0, row0, v_lo, v_hi, col_v[a], true)) {
+              return false;
+            }
+          } else if (dv == 1) {
+            if (!bspline_diff_local_interval(v_knots, vs, q, 0, row0, row1) ||
+                !de_boor_eval_interval(v_knots, vs, q, 1, row1, v_lo, v_hi, col_v[a], true)) {
+              return false;
+            }
+          } else {
+            if (!bspline_diff_local_interval(v_knots, vs, q, 0, row0, row1) ||
+                !bspline_diff_local_interval(v_knots, vs, q, 1, row1, row2) ||
+                !de_boor_eval_interval(v_knots, vs, q, 2, row2, v_lo, v_hi, col_v[a], true)) {
+              return false;
+            }
+          }
+        }
+        if (!de_boor_eval_interval(u_knots, us, p, du, col_v, u_lo, u_hi, val, true)) {
+          return false;
+        }
+      }
+      if (comp == 3) {
+        denom[t] = val;
+      } else {
+        numer[t][comp] = val;
+      }
+    }
+  }
+  if (!finite(denom[0]) || !(denom[0].lower > 0.0)) return false;
+
+  Interval result[6][3]{};
+  for (int c = 0; c < 3; ++c) {
+    if (!pos_interval_div(numer[0][c], denom[0], result[0][c])) return false;
+    for (int t = 1; t < terms; ++t) {
+      Interval rhs = subtract(numer[t][c], multiply(denom[t], result[0][c]));
+      if (du_arr[t] == 2) {
+        rhs = subtract(rhs, multiply(point(2.0), multiply(denom[1], result[1][c])));
+      }
+      if (dv_arr[t] == 2) {
+        rhs = subtract(rhs, multiply(point(2.0), multiply(denom[2], result[2][c])));
+      }
+      if (du_arr[t] == 1 && dv_arr[t] == 1) {
+        rhs = subtract(rhs, multiply(denom[1], result[2][c]));
+        rhs = subtract(rhs, multiply(denom[2], result[1][c]));
+      }
+      if (!pos_interval_div(rhs, denom[0], result[t][c])) return false;
+    }
+  }
+  for (int c = 0; c < 3; ++c) result[0][c] = add(result[0][c], point(p_ref[c]));
+  for (int t = 0; t < terms; ++t) {
+    for (int c = 0; c < 3; ++c) {
+      if (!finite(result[t][c])) return false;
+      const int slot = 3 * t + c;
+      out_lo[slot] = result[t][c].lower;
+      out_hi[slot] = result[t][c].upper;
+    }
+  }
+  return true;
+}
+
+bool eval_surface_interval_jets_krawczyk_ext(const CadGeometry& geom, int32_t surf_node,
+                                             const double uv_lo[2], const double uv_hi[2],
+                                             int order, double* out_lo, double* out_hi,
+                                             IntervalEvaluationWorkspace& iv_ws, int depth = 0) {
+  if (depth > 16 || surf_node < 0 || surf_node >= geom.model().node_count) return false;
+  const Node& nd = geom.node(surf_node);
+  if (nd.kind == PHX_MC_CAD_NODE_AFFINE && nd.integer_count >= 2 && nd.integers[1] == 3 &&
+      nd.real_count == 12 && iv_ws.coefficient_lower != nullptr &&
+      iv_ws.coefficient_upper != nullptr) {
+    const int64_t offset = geom.model().node_real_offsets[surf_node];
+    if (offset >= 0 && offset + 12 <= iv_ws.coefficient_count) {
+      double child_lo[18], child_hi[18];
+      if (!eval_surface_interval_jets_krawczyk_ext(geom, static_cast<int32_t>(nd.integers[0]),
+                                                   uv_lo, uv_hi, order, child_lo, child_hi, iv_ws,
+                                                   depth + 1)) {
+        return false;
+      }
+      const double* a_lo = iv_ws.coefficient_lower + offset;
+      const double* a_hi = iv_ws.coefficient_upper + offset;
+      const double* b_lo = a_lo + 9;
+      const double* b_hi = a_hi + 9;
+      const int terms = (order + 1) * (order + 2) / 2;
+      for (int t = 0; t < terms; ++t) {
+        for (int r = 0; r < 3; ++r) {
+          Interval acc = (t == 0) ? Interval{b_lo[r], b_hi[r]} : point(0.0);
+          for (int c = 0; c < 3; ++c) {
+            const Interval mat{a_lo[3 * r + c], a_hi[3 * r + c]};
+            const Interval val{child_lo[3 * t + c], child_hi[3 * t + c]};
+            acc = add(acc, multiply(mat, val));
+          }
+          if (!finite(acc)) return false;
+          out_lo[3 * t + r] = acc.lower;
+          out_hi[3 * t + r] = acc.upper;
+        }
+      }
+      return true;
+    }
+  }
+  if (nd.kind == PHX_MC_CAD_NODE_BSPLINE_SURFACE && iv_ws.coefficient_lower != nullptr &&
+      iv_ws.coefficient_upper != nullptr && nd.integer_count >= 4) {
+    const int64_t offset = geom.model().node_real_offsets[surf_node];
+    if (offset >= 0 && offset + nd.real_count <= iv_ws.coefficient_count) {
+      const int p = static_cast<int>(nd.integers[0]);
+      const int q = static_cast<int>(nd.integers[1]);
+      const int nu = static_cast<int>(nd.integers[2]);
+      const int nv = static_cast<int>(nd.integers[3]);
+      const int64_t nu_k = static_cast<int64_t>(nu) + p + 1;
+      const int64_t nv_k = static_cast<int64_t>(nv) + q + 1;
+      const double* uk_lo = iv_ws.coefficient_lower + offset;
+      const double* uk_hi = iv_ws.coefficient_upper + offset;
+      const double* vk_lo = uk_lo + nu_k;
+      const double* vk_hi = uk_hi + nu_k;
+      bool knots_exact = true;
+      for (int64_t i = 0; i < nu_k + nv_k; ++i) {
+        if (uk_lo[i] != uk_hi[i]) {
+          knots_exact = false;
+          break;
+        }
+      }
+      if (knots_exact) {
+        const bool outside_wall =
+            (uv_lo[0] < uk_lo[p] || uv_hi[0] > uk_lo[nu] || uv_lo[1] < vk_lo[q] ||
+             uv_hi[1] > vk_lo[nv]);
+        if (outside_wall) {
+          const double* pts_lo = vk_lo + nv_k;
+          const double* pts_hi = vk_hi + nv_k;
+          const double* wts_lo = pts_lo + 3 * static_cast<int64_t>(nu) * nv;
+          const double* wts_hi = pts_hi + 3 * static_cast<int64_t>(nu) * nv;
+          return eval_nurbs_boundary_span_ext(p, q, nu, nv, uk_lo, vk_lo, pts_lo, pts_hi, wts_lo,
+                                              wts_hi, uv_lo[0], uv_hi[0], uv_lo[1], uv_hi[1], order,
+                                              out_lo, out_hi);
+        }
+      }
+    }
+  }
+  return eval_surface_interval_jets_tight(geom, surf_node, uv_lo, uv_hi, order, out_lo, out_hi,
+                                          iv_ws);
 }
 
 // -------------------------------------------------- RadiusLaw interval eval
@@ -904,12 +1190,24 @@ struct CoeffSpan {
 
 CoeffSpan resolve_coeffs(const CadGeometry& geom, const double* coeff_lo, const double* coeff_hi,
                          int64_t coeff_count) noexcept {
-  if (coeff_lo != nullptr && coeff_hi != nullptr && coeff_count > 0) {
+  static constexpr double kZeroCoeff = 0.0;
+  if (coeff_count < 0) return {nullptr, nullptr, 0};
+  if ((coeff_lo != nullptr) != (coeff_hi != nullptr)) return {nullptr, nullptr, 0};
+  if (coeff_count > 0 && (coeff_lo == nullptr || coeff_hi == nullptr)) return {nullptr, nullptr, 0};
+  if (coeff_lo != nullptr && coeff_hi != nullptr) {
+    for (int64_t i = 0; i < coeff_count; ++i) {
+      if (!std::isfinite(coeff_lo[i]) || !std::isfinite(coeff_hi[i]) ||
+          !(coeff_lo[i] <= coeff_hi[i])) {
+        return {nullptr, nullptr, 0};
+      }
+    }
     return {coeff_lo, coeff_hi, coeff_count};
   }
   const phx_mc_cad_model& m = geom.model();
-  if (m.node_count > 0 && m.node_reals != nullptr && m.node_real_offsets != nullptr) {
-    return {m.node_reals, m.node_reals, m.node_real_offsets[m.node_count]};
+  if (m.node_count > 0 && m.node_real_offsets != nullptr) {
+    const int64_t total = m.node_real_offsets[m.node_count];
+    if (total == 0) return {&kZeroCoeff, &kZeroCoeff, 0};
+    if (total > 0 && m.node_reals != nullptr) return {m.node_reals, m.node_reals, total};
   }
   return {nullptr, nullptr, 0};
 }
@@ -928,26 +1226,35 @@ SurfaceDomain effective_surface_domain(const CadGeometry& geom, int32_t surf_nod
   dom.lo[1] = guide_lo[1];
   dom.hi[0] = guide_hi[0];
   dom.hi[1] = guide_hi[1];
-  const Node& nd = geom.node(surf_node);
-  if (nd.kind == PHX_MC_CAD_NODE_BSPLINE_SURFACE) {
-    const int64_t p = nd.integers[0], q = nd.integers[1];
-    const int64_t nu = nd.integers[2], nv = nd.integers[3];
-    const double* uk = nd.reals;
-    const double* vk = uk + nu + p + 1;
-    dom.lo[0] = std::max(dom.lo[0], uk[p]);
-    dom.hi[0] = std::min(dom.hi[0], uk[nu]);
-    dom.lo[1] = std::max(dom.lo[1], vk[q]);
-    dom.hi[1] = std::min(dom.hi[1], vk[nv]);
-    dom.spline_clamped[0] = true;
-    dom.spline_clamped[1] = true;
-  } else if (nd.kind == PHX_MC_CAD_NODE_TSPLINE_SURFACE && !nd.u_breaks.empty() &&
-             !nd.v_breaks.empty()) {
-    dom.lo[0] = std::max(dom.lo[0], nd.u_breaks.front());
-    dom.hi[0] = std::min(dom.hi[0], nd.u_breaks.back());
-    dom.lo[1] = std::max(dom.lo[1], nd.v_breaks.front());
-    dom.hi[1] = std::min(dom.hi[1], nd.v_breaks.back());
-    dom.spline_clamped[0] = true;
-    dom.spline_clamped[1] = true;
+  int32_t cur = surf_node;
+  for (int depth = 0; depth < 16 && cur >= 0 && cur < geom.model().node_count; ++depth) {
+    const Node& nd = geom.node(cur);
+    if ((nd.kind == PHX_MC_CAD_NODE_AFFINE || nd.kind == PHX_MC_CAD_NODE_OFFSET_SURFACE) &&
+        nd.integer_count >= 1) {
+      cur = static_cast<int32_t>(nd.integers[0]);
+      continue;
+    }
+    if (nd.kind == PHX_MC_CAD_NODE_BSPLINE_SURFACE) {
+      const int64_t p = nd.integers[0], q = nd.integers[1];
+      const int64_t nu = nd.integers[2], nv = nd.integers[3];
+      const double* uk = nd.reals;
+      const double* vk = uk + nu + p + 1;
+      dom.lo[0] = std::max(dom.lo[0], uk[p]);
+      dom.hi[0] = std::min(dom.hi[0], uk[nu]);
+      dom.lo[1] = std::max(dom.lo[1], vk[q]);
+      dom.hi[1] = std::min(dom.hi[1], vk[nv]);
+      dom.spline_clamped[0] = true;
+      dom.spline_clamped[1] = true;
+    } else if (nd.kind == PHX_MC_CAD_NODE_TSPLINE_SURFACE && !nd.u_breaks.empty() &&
+               !nd.v_breaks.empty()) {
+      dom.lo[0] = std::max(dom.lo[0], nd.u_breaks.front());
+      dom.hi[0] = std::min(dom.hi[0], nd.u_breaks.back());
+      dom.lo[1] = std::max(dom.lo[1], nd.v_breaks.front());
+      dom.hi[1] = std::min(dom.hi[1], nd.v_breaks.back());
+      dom.spline_clamped[0] = true;
+      dom.spline_clamped[1] = true;
+    }
+    break;
   }
   return dom;
 }
@@ -967,6 +1274,35 @@ bool valid_curve3_node(const CadGeometry& geom, int32_t idx) noexcept {
 bool is_chamfer_profile(BlendProfileKind kind) noexcept {
   return kind == BlendProfileKind::kChamferTwoDistance ||
          kind == BlendProfileKind::kChamferDistanceAngle;
+}
+
+bool verify_radius_law_positive_interval(const RadiusLaw& law) {
+  struct Span {
+    double a;
+    double b;
+    int depth;
+  };
+  std::vector<Span> stack;
+  stack.push_back({0.0, 1.0, 0});
+  int visited = 0;
+  constexpr int kMaxSpans = 256;
+  constexpr int kMaxDepth = 10;
+  while (!stack.empty()) {
+    if (++visited > kMaxSpans) return false;
+    const Span cur = stack.back();
+    stack.pop_back();
+    Interval r_iv, dr_iv, d2r_iv;
+    if (!eval_radius_law_interval(law, cur.a, cur.b, r_iv, dr_iv, d2r_iv)) return false;
+    if (r_iv.lower > 0.0) continue;
+    if (r_iv.upper <= 0.0) return false;
+    const double mid = interval_midpoint({cur.a, cur.b});
+    double r_m = 0.0, dr_m = 0.0, d2r_m = 0.0;
+    if (!law.evaluate(mid, r_m, dr_m, d2r_m) || !(r_m > 0.0)) return false;
+    if (cur.depth >= kMaxDepth || !(mid > cur.a && mid < cur.b)) return false;
+    stack.push_back({mid, cur.b, cur.depth + 1});
+    stack.push_back({cur.a, mid, cur.depth + 1});
+  }
+  return true;
 }
 
 bool validate_inputs(const CadGeometry& geom, int32_t s1, int32_t s2, const BlendGuide& guide,
@@ -1000,6 +1336,17 @@ bool validate_inputs(const CadGeometry& geom, int32_t s1, int32_t s2, const Blen
       return false;
     }
   }
+  const SurfaceDomain eff1 =
+      effective_surface_domain(geom, s1, guide.domain1_lo, guide.domain1_hi);
+  const SurfaceDomain eff2 =
+      effective_surface_domain(geom, s2, guide.domain2_lo, guide.domain2_hi);
+  for (int k = 0; k < 2; ++k) {
+    if (!std::isfinite(eff1.lo[k]) || !std::isfinite(eff1.hi[k]) || !(eff1.lo[k] < eff1.hi[k]) ||
+        !std::isfinite(eff2.lo[k]) || !std::isfinite(eff2.hi[k]) || !(eff2.lo[k] < eff2.hi[k])) {
+      reason = "guide surface domain is disjoint from intrinsic spline knot domain";
+      return false;
+    }
+  }
   if (guide.edge_node >= 0) {
     if (!valid_curve3_node(geom, guide.edge_node) || !std::isfinite(guide.edge_t0) ||
         !std::isfinite(guide.edge_t1) || guide.edge_t0 == guide.edge_t1) {
@@ -1018,7 +1365,8 @@ bool validate_inputs(const CadGeometry& geom, int32_t s1, int32_t s2, const Blen
       double r0 = 0.0, dr0 = 0.0, d2r0 = 0.0;
       double r1 = 0.0, dr1 = 0.0, d2r1 = 0.0;
       if (!options.radius_law.evaluate(0.0, r0, dr0, d2r0) ||
-          !options.radius_law.evaluate(1.0, r1, dr1, d2r1) || !(r0 > 0.0) || !(r1 > 0.0)) {
+          !options.radius_law.evaluate(1.0, r1, dr1, d2r1) || !(r0 > 0.0) || !(r1 > 0.0) ||
+          !verify_radius_law_positive_interval(options.radius_law)) {
         reason = "invalid or non-positive radius_law";
         return false;
       }
@@ -1176,10 +1524,18 @@ bool project_point_to_surface(const CadGeometry& geom, int32_t surf_node, const 
   const double span_v = dom.hi[1] - dom.lo[1];
   const bool wide_u = span_u > 100.0;
   const bool wide_v = span_v > 100.0;
-  const double u_lo_s = wide_u ? std::max(dom.lo[0], -kPi) : dom.lo[0];
-  const double u_hi_s = wide_u ? std::min(dom.hi[0], kPi) : dom.hi[0];
-  const double v_lo_s = wide_v ? std::max(dom.lo[1], -2.0) : dom.lo[1];
-  const double v_hi_s = wide_v ? std::min(dom.hi[1], 2.0) : dom.hi[1];
+  double u_lo_s = wide_u ? std::max(dom.lo[0], -kPi) : dom.lo[0];
+  double u_hi_s = wide_u ? std::min(dom.hi[0], kPi) : dom.hi[0];
+  if (!(u_lo_s < u_hi_s)) {
+    u_lo_s = dom.lo[0];
+    u_hi_s = dom.hi[0];
+  }
+  double v_lo_s = wide_v ? std::max(dom.lo[1], -2.0) : dom.lo[1];
+  double v_hi_s = wide_v ? std::min(dom.hi[1], 2.0) : dom.hi[1];
+  if (!(v_lo_s < v_hi_s)) {
+    v_lo_s = dom.lo[1];
+    v_hi_s = dom.hi[1];
+  }
   constexpr int kGrid = 5;
   for (int iu = 0; iu < kGrid; ++iu) {
     const double fu = static_cast<double>(iu) / static_cast<double>(kGrid - 1);
@@ -1250,7 +1606,7 @@ void eval_rb_4d_point(const double* j1, const double* j2, double r1, double r2,
 
 bool polish_rb_4d_newton(const CadGeometry& geom, int32_t s1, int32_t s2, const SurfaceDomain& d1,
                          const SurfaceDomain& d2, double r1, double r2, const double p_ref[3],
-                         const double t_ref[3], double q[4], EvaluationWorkspace& ws) noexcept {
+                         const double t_ref[3], double q[4], EvaluationWorkspace& ws) {
   q[0] = std::clamp(q[0], d1.lo[0], d1.hi[0]);
   q[1] = std::clamp(q[1], d1.lo[1], d1.hi[1]);
   q[2] = std::clamp(q[2], d2.lo[0], d2.hi[0]);
@@ -1306,7 +1662,7 @@ bool polish_rb_4d_newton(const CadGeometry& geom, int32_t s1, int32_t s2, const 
 bool certify_rb_5d_krawczyk(const CadGeometry& geom, int32_t s1, int32_t s2,
                             const SurfaceDomain& d1, const SurfaceDomain& d2, double r1, double r2,
                             const double p_ref[3], const double t_ref[3], double q[4],
-                            IntervalEvaluationWorkspace& iv_ws) noexcept {
+                            IntervalEvaluationWorkspace& iv_ws) {
   RollingBallConfig cfg;
   cfg.surf1 = s1;
   cfg.surf2 = s2;
@@ -1324,66 +1680,145 @@ bool certify_rb_5d_krawczyk(const CadGeometry& geom, int32_t s1, int32_t s2,
   const double dom_hi[4] = {d1.hi[0], d1.hi[1], d2.hi[0], d2.hi[1]};
   const bool clamped_dom[4] = {d1.spline_clamped[0], d1.spline_clamped[1], d2.spline_clamped[0],
                                d2.spline_clamped[1]};
+  bool any_boundary_pin = false;
+  for (int k = 0; k < 4; ++k) {
+    if (clamped_dom[k] && std::min(q[k] - dom_lo[k], dom_hi[k] - q[k]) <= 1e-11) {
+      any_boundary_pin = true;
+    }
+  }
   const double radii[5] = {1e-7, 1e-6, 1e-5, 1e-8, 1e-4};
 
-  for (const double rad : radii) {
-    double blo[5], bhi[5];
-    bool any_boundary_pin = false;
-    for (int k = 0; k < 4; ++k) {
-      double span = rad * std::max(1.0, std::fabs(q[k]));
-      if (clamped_dom[k]) {
-        const double dist_lo = q[k] - dom_lo[k];
-        const double dist_hi = dom_hi[k] - q[k];
-        const double dist_wall = std::min(dist_lo, dist_hi);
-        if (dist_wall > 1e-11) {
+  if (!any_boundary_pin) {
+    for (const double rad : radii) {
+      double blo[5], bhi[5];
+      for (int k = 0; k < 4; ++k) {
+        double span = rad * std::max(1.0, std::fabs(q[k]));
+        if (clamped_dom[k]) {
+          const double dist_wall = std::min(q[k] - dom_lo[k], dom_hi[k] - q[k]);
           span = std::min(span, 0.5 * dist_wall);
-          blo[k] = q[k] - span;
-          bhi[k] = q[k] + span;
-        } else {
-          any_boundary_pin = true;
-          blo[k] = std::max(dom_lo[k], q[k] - span);
-          bhi[k] = std::min(dom_hi[k], q[k] + span);
-          if (!(blo[k] < bhi[k])) {
-            blo[k] = dom_lo[k];
-            bhi[k] = std::min(dom_hi[k], dom_lo[k] + 1e-6);
-          }
         }
-      } else {
         blo[k] = q[k] - span;
         bhi[k] = q[k] + span;
       }
-    }
-    blo[4] = -rad;
-    bhi[4] = rad;
+      blo[4] = -rad;
+      bhi[4] = rad;
 
+      KrawczykBox kbox;
+      const KrawczykStatus ks = krawczyk_rolling_ball_5d(geom, cfg, blo, bhi, iv_ws, kbox);
+      // Brouwer existence+uniqueness requires strict interior inclusion K(X) subset int(X) (kUnique).
+      if (ks == KrawczykStatus::kUnique && kbox.contraction < 1.0) {
+        KrawczykBox polished = kbox;
+        for (int it = 0; it < 4; ++it) {
+          KrawczykBox next;
+          const KrawczykStatus ns =
+              krawczyk_rolling_ball_5d(geom, cfg, polished.lower, polished.upper, iv_ws, next);
+          if (ns == KrawczykStatus::kUnique || ns == KrawczykStatus::kContracted) {
+            polished = next;
+          } else {
+            break;
+          }
+        }
+        for (int k = 0; k < 4; ++k) {
+          q[k] = interval_midpoint({polished.lower[k], polished.upper[k]});
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // At a spline boundary contact (q[k] == dom_lo[k] or dom_hi[k]), run strict K(X) subset int(X)
+  // 4D Krawczyk on the exact analytic boundary-span polynomial continuation over a symmetric box,
+  // then verify the polished unique root enclosure intersects [dom_lo, dom_hi].
+  const Interval r1_iv = point(r1);
+  const Interval r2_iv = point(r2);
+  const IntervalVector pref_iv = {point(p_ref[0]), point(p_ref[1]), point(p_ref[2])};
+  const IntervalVector tref_iv = {point(t_ref[0]), point(t_ref[1]), point(t_ref[2])};
+  auto eval_rb_4d_ext = [&](const double* lo, const double* hi, bool need_jac, Interval* f_out,
+                            Interval* j_out) -> bool {
+    double lo1[18], hi1[18], lo2[18], hi2[18];
+    if (!eval_surface_interval_jets_krawczyk_ext(geom, s1, lo, hi, 2, lo1, hi1, iv_ws) ||
+        !eval_surface_interval_jets_krawczyk_ext(geom, s2, lo + 2, hi + 2, 2, lo2, hi2, iv_ws)) {
+      return false;
+    }
+    IntervalVector n1, n1u, n1v, n2, n2u, n2v;
+    if (!unit_normal_and_partials_interval(lo1, hi1, n1, n1u, n1v) ||
+        !unit_normal_and_partials_interval(lo2, hi2, n2, n2u, n2v)) {
+      return false;
+    }
+    const IntervalVector s1p = jet_iv(lo1, hi1, 0), s2p = jet_iv(lo2, hi2, 0);
+    const IntervalVector s1u = jet_iv(lo1, hi1, 1), s1v = jet_iv(lo1, hi1, 2);
+    const IntervalVector s2u = jet_iv(lo2, hi2, 1), s2v = jet_iv(lo2, hi2, 2);
+    IntervalVector c1, c2, c1u, c1v, c2u, c2v;
+    for (int c = 0; c < 3; ++c) {
+      c1[c] = add(s1p[c], multiply(r1_iv, n1[c]));
+      c2[c] = add(s2p[c], multiply(r2_iv, n2[c]));
+      c1u[c] = add(s1u[c], multiply(r1_iv, n1u[c]));
+      c1v[c] = add(s1v[c], multiply(r1_iv, n1v[c]));
+      c2u[c] = add(s2u[c], multiply(r2_iv, n2u[c]));
+      c2v[c] = add(s2v[c], multiply(r2_iv, n2v[c]));
+    }
+    if (f_out != nullptr) {
+      IntervalVector c1_minus_p;
+      for (int c = 0; c < 3; ++c) {
+        f_out[c] = subtract(c1[c], c2[c]);
+        c1_minus_p[c] = subtract(c1[c], pref_iv[c]);
+      }
+      f_out[3] = dot(c1_minus_p, tref_iv);
+    }
+    if (need_jac && j_out != nullptr) {
+      for (int c = 0; c < 3; ++c) {
+        j_out[4 * c + 0] = c1u[c];
+        j_out[4 * c + 1] = c1v[c];
+        j_out[4 * c + 2] = interval_neg(c2u[c]);
+        j_out[4 * c + 3] = interval_neg(c2v[c]);
+      }
+      j_out[12] = dot(c1u, tref_iv);
+      j_out[13] = dot(c1v, tref_iv);
+      j_out[14] = point(0.0);
+      j_out[15] = point(0.0);
+    }
+    return true;
+  };
+
+  for (const double rad : radii) {
+    double blo[4], bhi[4];
+    for (int k = 0; k < 4; ++k) {
+      double span = rad * std::max(1.0, std::fabs(q[k]));
+      if (clamped_dom[k]) {
+        const double dist_wall = std::min(q[k] - dom_lo[k], dom_hi[k] - q[k]);
+        if (dist_wall > 1e-11) span = std::min(span, 0.5 * dist_wall);
+      }
+      blo[k] = q[k] - span;
+      bhi[k] = q[k] + span;
+    }
     KrawczykBox kbox;
-    const KrawczykStatus ks = krawczyk_rolling_ball_5d(geom, cfg, blo, bhi, iv_ws, kbox);
-    if (ks == KrawczykStatus::kUnique) {
+    const KrawczykStatus ks = krawczyk_step(4, blo, bhi, eval_rb_4d_ext, kbox);
+    if (ks == KrawczykStatus::kUnique && kbox.contraction < 1.0) {
       KrawczykBox polished = kbox;
-      for (int it = 0; it < 4; ++it) {
+      for (int it = 0; it < 6; ++it) {
         KrawczykBox next;
         const KrawczykStatus ns =
-            krawczyk_rolling_ball_5d(geom, cfg, polished.lower, polished.upper, iv_ws, next);
+            krawczyk_step(4, polished.lower, polished.upper, eval_rb_4d_ext, next);
         if (ns == KrawczykStatus::kUnique || ns == KrawczykStatus::kContracted) {
           polished = next;
         } else {
           break;
         }
       }
+      bool in_dom = true;
       for (int k = 0; k < 4; ++k) {
-        q[k] = interval_midpoint({polished.lower[k], polished.upper[k]});
-      }
-      return true;
-    }
-    if (any_boundary_pin && ks == KrawczykStatus::kContracted && kbox.contraction < 1.0) {
-      bool tight = true;
-      for (int k = 0; k < 4; ++k) {
-        if (!(kbox.lower[k] <= q[k] + 1e-12 && q[k] - 1e-12 <= kbox.upper[k]) ||
-            (kbox.upper[k] - kbox.lower[k]) > 1e-8) {
-          tight = false;
+        if (clamped_dom[k] && (polished.upper[k] < dom_lo[k] || polished.lower[k] > dom_hi[k])) {
+          in_dom = false;
+          break;
         }
       }
-      if (tight) return true;
+      if (!in_dom) continue;
+      for (int k = 0; k < 4; ++k) {
+        const double mid = interval_midpoint({polished.lower[k], polished.upper[k]});
+        q[k] = clamped_dom[k] ? std::clamp(mid, dom_lo[k], dom_hi[k]) : mid;
+      }
+      return true;
     }
   }
   return false;
@@ -1393,7 +1828,7 @@ bool solve_chamfer_contact_2d(const CadGeometry& geom, int32_t surf_node, const 
                               const double e_pt[3], const double t_hat[3], const double dir_hint[3],
                               double dist_target, const double* seed_uv, double uv_out[2],
                               bool& krawczyk_ok, EvaluationWorkspace& ws,
-                              IntervalEvaluationWorkspace& iv_ws) noexcept {
+                              IntervalEvaluationWorkspace& iv_ws) {
   double uv[2];
   if (seed_uv != nullptr && std::isfinite(seed_uv[0]) && std::isfinite(seed_uv[1])) {
     uv[0] = std::clamp(seed_uv[0], dom.lo[0], dom.hi[0]);
@@ -1466,7 +1901,8 @@ bool solve_chamfer_contact_2d(const CadGeometry& geom, int32_t surf_node, const 
   auto eval_2d = [&](const double* lo, const double* hi, bool need_jac, Interval* f_out,
                      Interval* j_out) -> bool {
     double slo[9], shi[9];
-    if (!eval_interval_jets_tight(geom, surf_node, lo, hi, need_jac ? 1 : 0, slo, shi, iv_ws)) {
+    if (!eval_surface_interval_jets_krawczyk_ext(geom, surf_node, lo, hi, need_jac ? 1 : 0, slo,
+                                                 shi, iv_ws)) {
       return false;
     }
     const IntervalVector sp = jet_iv(slo, shi, 0);
@@ -1491,39 +1927,40 @@ bool solve_chamfer_contact_2d(const CadGeometry& geom, int32_t surf_node, const 
   const double radii[4] = {1e-7, 1e-6, 1e-5, 1e-8};
   for (const double rad : radii) {
     double blo[2], bhi[2];
-    bool boundary_pin = false;
     for (int k = 0; k < 2; ++k) {
       double span = rad * std::max(1.0, std::fabs(uv[k]));
       if (dom.spline_clamped[k]) {
         const double dist_wall = std::min(uv[k] - dom.lo[k], dom.hi[k] - uv[k]);
-        if (dist_wall > 1e-11) {
-          span = std::min(span, 0.5 * dist_wall);
-          blo[k] = uv[k] - span;
-          bhi[k] = uv[k] + span;
-        } else {
-          boundary_pin = true;
-          blo[k] = std::max(dom.lo[k], uv[k] - span);
-          bhi[k] = std::min(dom.hi[k], uv[k] + span);
-        }
-      } else {
-        blo[k] = uv[k] - span;
-        bhi[k] = uv[k] + span;
+        if (dist_wall > 1e-11) span = std::min(span, 0.5 * dist_wall);
       }
+      blo[k] = uv[k] - span;
+      bhi[k] = uv[k] + span;
     }
     KrawczykBox kbox;
     const KrawczykStatus ks = krawczyk_step(2, blo, bhi, eval_2d, kbox);
-    if (ks == KrawczykStatus::kUnique) {
-      KrawczykBox pol;
-      if (krawczyk_polish(2, kbox.lower, kbox.upper, 4, eval_2d, pol) == KrawczykStatus::kUnique) {
-        kbox = pol;
+    if (ks == KrawczykStatus::kUnique && kbox.contraction < 1.0) {
+      KrawczykBox pol = kbox;
+      for (int it = 0; it < 6; ++it) {
+        KrawczykBox next;
+        const KrawczykStatus ns = krawczyk_step(2, pol.lower, pol.upper, eval_2d, next);
+        if (ns == KrawczykStatus::kUnique || ns == KrawczykStatus::kContracted) {
+          pol = next;
+        } else {
+          break;
+        }
       }
-      uv[0] = interval_midpoint({kbox.lower[0], kbox.upper[0]});
-      uv[1] = interval_midpoint({kbox.lower[1], kbox.upper[1]});
-      krawczyk_ok = true;
-      break;
-    }
-    if (boundary_pin && ks == KrawczykStatus::kContracted && kbox.contraction < 1.0 &&
-        (kbox.upper[0] - kbox.lower[0]) < 1e-8 && (kbox.upper[1] - kbox.lower[1]) < 1e-8) {
+      bool in_dom = true;
+      for (int k = 0; k < 2; ++k) {
+        if (dom.spline_clamped[k] && (pol.upper[k] < dom.lo[k] || pol.lower[k] > dom.hi[k])) {
+          in_dom = false;
+          break;
+        }
+      }
+      if (!in_dom) continue;
+      for (int k = 0; k < 2; ++k) {
+        const double mid = interval_midpoint({pol.lower[k], pol.upper[k]});
+        uv[k] = dom.spline_clamped[k] ? std::clamp(mid, dom.lo[k], dom.hi[k]) : mid;
+      }
       krawczyk_ok = true;
       break;
     }
@@ -1928,8 +2365,7 @@ BlendStatus solve_station_internal(const CadGeometry& geom, int32_t s1, int32_t 
 
 // -------------------------------------------- global cubic B-spline lofting
 
-bool factor_lu_partial_pivot(int32_t n, std::vector<double>& a,
-                             std::vector<int32_t>& perm) noexcept {
+bool factor_lu_partial_pivot(int32_t n, std::vector<double>& a, std::vector<int32_t>& perm) {
   perm.resize(static_cast<std::size_t>(n));
   for (int32_t i = 0; i < n; ++i) perm[static_cast<std::size_t>(i)] = i;
   const std::size_t un = static_cast<std::size_t>(n);
@@ -1967,7 +2403,7 @@ bool factor_lu_partial_pivot(int32_t n, std::vector<double>& a,
 }
 
 bool solve_lu(int32_t n, const std::vector<double>& lu, const std::vector<int32_t>& perm,
-              const std::vector<double>& rhs, std::vector<double>& x) noexcept {
+              const std::vector<double>& rhs, std::vector<double>& x) {
   const std::size_t un = static_cast<std::size_t>(n);
   x.resize(un);
   for (int32_t i = 0; i < n; ++i) {
@@ -2033,18 +2469,19 @@ bool fit_bspline_ribbon_and_rails(const std::vector<SolvedStation>& stations,
   std::vector<int32_t> perm;
   if (!factor_lu_partial_pivot(m, mat, perm)) return false;
 
-  ribbon = BlendSurfacePatchData{};
-  ribbon.u_degree = u_deg;
-  ribbon.v_degree = v_deg;
-  ribbon.num_u = num_u;
-  ribbon.num_v = m;
-  ribbon.u_knots.assign(static_cast<std::size_t>(num_u + u_deg + 1), 0.0);
+  // Build into temporaries and commit atomically so mid-fit failure never corrupts caller state.
+  BlendSurfacePatchData tmp_ribbon{};
+  tmp_ribbon.u_degree = u_deg;
+  tmp_ribbon.v_degree = v_deg;
+  tmp_ribbon.num_u = num_u;
+  tmp_ribbon.num_v = m;
+  tmp_ribbon.u_knots.assign(static_cast<std::size_t>(num_u + u_deg + 1), 0.0);
   for (int32_t i = num_u; i < num_u + u_deg + 1; ++i) {
-    ribbon.u_knots[static_cast<std::size_t>(i)] = 1.0;
+    tmp_ribbon.u_knots[static_cast<std::size_t>(i)] = 1.0;
   }
-  ribbon.v_knots = v_knots;
-  ribbon.control_points.assign(static_cast<std::size_t>(num_u * m * 3), 0.0);
-  ribbon.weights.assign(static_cast<std::size_t>(num_u * m), 1.0);
+  tmp_ribbon.v_knots = v_knots;
+  tmp_ribbon.control_points.assign(static_cast<std::size_t>(num_u * m * 3), 0.0);
+  tmp_ribbon.weights.assign(static_cast<std::size_t>(num_u * m), 1.0);
 
   std::vector<double> rhs(um), sol(um);
   for (int32_t ui = 0; ui < num_u; ++ui) {
@@ -2057,14 +2494,17 @@ bool fit_bspline_ribbon_and_rails(const std::vector<SolvedStation>& stations,
     }
     std::vector<double> w_ctrl(um, 1.0);
     if (!unit_weights) {
-      for (int32_t k = 0; k < m; ++k) rhs[static_cast<std::size_t>(k)] = stations[static_cast<std::size_t>(k)].cross_w[ui];
+      for (int32_t k = 0; k < m; ++k) {
+        rhs[static_cast<std::size_t>(k)] = stations[static_cast<std::size_t>(k)].cross_w[ui];
+      }
       if (!solve_lu(m, mat, perm, rhs, w_ctrl)) return false;
       for (int32_t j = 0; j < m; ++j) {
         if (!(w_ctrl[static_cast<std::size_t>(j)] > 0.0)) return false;
       }
     }
     for (int32_t j = 0; j < m; ++j) {
-      ribbon.weights[static_cast<std::size_t>(ui * m + j)] = w_ctrl[static_cast<std::size_t>(j)];
+      tmp_ribbon.weights[static_cast<std::size_t>(ui * m + j)] =
+          w_ctrl[static_cast<std::size_t>(j)];
     }
     for (int c = 0; c < 3; ++c) {
       for (int32_t k = 0; k < m; ++k) {
@@ -2074,7 +2514,7 @@ bool fit_bspline_ribbon_and_rails(const std::vector<SolvedStation>& stations,
       if (!solve_lu(m, mat, perm, rhs, sol)) return false;
       for (int32_t j = 0; j < m; ++j) {
         const double w = w_ctrl[static_cast<std::size_t>(j)];
-        ribbon.control_points[static_cast<std::size_t>((ui * m + j) * 3 + c)] =
+        tmp_ribbon.control_points[static_cast<std::size_t>((ui * m + j) * 3 + c)] =
             sol[static_cast<std::size_t>(j)] / w;
       }
     }
@@ -2089,17 +2529,18 @@ bool fit_bspline_ribbon_and_rails(const std::vector<SolvedStation>& stations,
     curve.ctrl_3d.assign(static_cast<std::size_t>(m * 3), 0.0);
     if (with_uv) curve.ctrl_uv.assign(static_cast<std::size_t>(m * 2), 0.0);
   };
-  setup_rail(rail1, true);
-  setup_rail(rail2, true);
-  setup_rail(spine, false);
+  BlendRailCurveData tmp_rail1{}, tmp_rail2{}, tmp_spine{};
+  setup_rail(tmp_rail1, true);
+  setup_rail(tmp_rail2, true);
+  setup_rail(tmp_spine, false);
 
   // Copy exact boundary control points from ribbon rows 0 and num_u-1 (guaranteed bit-identical).
   for (int32_t j = 0; j < m; ++j) {
     for (int c = 0; c < 3; ++c) {
-      rail1.ctrl_3d[static_cast<std::size_t>(j * 3 + c)] =
-          ribbon.control_points[static_cast<std::size_t>(j * 3 + c)];
-      rail2.ctrl_3d[static_cast<std::size_t>(j * 3 + c)] =
-          ribbon.control_points[static_cast<std::size_t>(((num_u - 1) * m + j) * 3 + c)];
+      tmp_rail1.ctrl_3d[static_cast<std::size_t>(j * 3 + c)] =
+          tmp_ribbon.control_points[static_cast<std::size_t>(j * 3 + c)];
+      tmp_rail2.ctrl_3d[static_cast<std::size_t>(j * 3 + c)] =
+          tmp_ribbon.control_points[static_cast<std::size_t>(((num_u - 1) * m + j) * 3 + c)];
     }
   }
   for (int c = 0; c < 2; ++c) {
@@ -2108,14 +2549,14 @@ bool fit_bspline_ribbon_and_rails(const std::vector<SolvedStation>& stations,
     }
     if (!solve_lu(m, mat, perm, rhs, sol)) return false;
     for (int32_t j = 0; j < m; ++j) {
-      rail1.ctrl_uv[static_cast<std::size_t>(j * 2 + c)] = sol[static_cast<std::size_t>(j)];
+      tmp_rail1.ctrl_uv[static_cast<std::size_t>(j * 2 + c)] = sol[static_cast<std::size_t>(j)];
     }
     for (int32_t k = 0; k < m; ++k) {
       rhs[static_cast<std::size_t>(k)] = stations[static_cast<std::size_t>(k)].sample.uv2[c];
     }
     if (!solve_lu(m, mat, perm, rhs, sol)) return false;
     for (int32_t j = 0; j < m; ++j) {
-      rail2.ctrl_uv[static_cast<std::size_t>(j * 2 + c)] = sol[static_cast<std::size_t>(j)];
+      tmp_rail2.ctrl_uv[static_cast<std::size_t>(j * 2 + c)] = sol[static_cast<std::size_t>(j)];
     }
   }
   for (int c = 0; c < 3; ++c) {
@@ -2124,28 +2565,108 @@ bool fit_bspline_ribbon_and_rails(const std::vector<SolvedStation>& stations,
     }
     if (!solve_lu(m, mat, perm, rhs, sol)) return false;
     for (int32_t j = 0; j < m; ++j) {
-      spine.ctrl_3d[static_cast<std::size_t>(j * 3 + c)] = sol[static_cast<std::size_t>(j)];
+      tmp_spine.ctrl_3d[static_cast<std::size_t>(j * 3 + c)] = sol[static_cast<std::size_t>(j)];
     }
   }
+  ribbon = std::move(tmp_ribbon);
+  rail1 = std::move(tmp_rail1);
+  rail2 = std::move(tmp_rail2);
+  spine = std::move(tmp_spine);
   return true;
 }
 
 // ----------------------------------------- whole-domain interval certification
 
-bool clamp_uv_box_to_domain(const SurfaceDomain& dom, double uv_lo[2], double uv_hi[2]) noexcept {
+// Sound domain containment check: never shrinks an interval enclosure inward.
+bool uv_box_within_domain(const SurfaceDomain& dom, const double uv_lo[2],
+                          const double uv_hi[2]) noexcept {
   for (int k = 0; k < 2; ++k) {
-    if (dom.spline_clamped[k]) {
-      // If the fitted p-curve slightly overshoots a spline knot wall due to rounding, reject large
-      // excursions and snap tiny 1e-12 numerical overshoots inside the domain.
-      if (uv_lo[k] < dom.lo[k] - 1e-7 || uv_hi[k] > dom.hi[k] + 1e-7) return false;
-      uv_lo[k] = std::max(uv_lo[k], dom.lo[k]);
-      uv_hi[k] = std::min(uv_hi[k], dom.hi[k]);
-      if (uv_lo[k] > uv_hi[k]) {
-        const double m = std::clamp(0.5 * (uv_lo[k] + uv_hi[k]), dom.lo[k], dom.hi[k]);
-        uv_lo[k] = m;
-        uv_hi[k] = m;
-      }
+    if (!std::isfinite(uv_lo[k]) || !std::isfinite(uv_hi[k]) || !(uv_lo[k] <= uv_hi[k])) {
+      return false;
     }
+    if (dom.spline_clamped[k]) {
+      if (uv_lo[k] < dom.lo[k] || uv_hi[k] > dom.hi[k]) return false;
+    }
+  }
+  return true;
+}
+
+int bspline_axis_smoothness_over_interval(const double* knots, int64_t deg, int64_t nctrl,
+                                          double lo, double hi) noexcept {
+  int order = 2;
+  const double strict_lo = geometry::next_down(lo);
+  const double strict_hi = geometry::next_up(hi);
+  int64_t i = deg + 1;
+  while (i < nctrl) {
+    const double kv = knots[i];
+    int64_t mult = 1;
+    while (i + mult < nctrl && knots[i + mult] == kv) ++mult;
+    if (kv > strict_lo && kv < strict_hi) {
+      const int cont = static_cast<int>(std::max<int64_t>(0, deg - mult));
+      order = std::min(order, cont);
+    }
+    i += mult;
+  }
+  return order;
+}
+
+int surface_smoothness_order(const CadGeometry& geom, int32_t surf_node, const double uv_lo[2],
+                             const double uv_hi[2], int depth = 0) noexcept {
+  if (depth > 16 || surf_node < 0 || surf_node >= geom.model().node_count) return 0;
+  const Node& nd = geom.node(surf_node);
+  switch (nd.kind) {
+    case PHX_MC_CAD_NODE_TEMPLATE:
+      return 2;
+    case PHX_MC_CAD_NODE_BSPLINE_SURFACE: {
+      if (nd.integer_count < 4) return 0;
+      const int64_t p = nd.integers[0], q = nd.integers[1];
+      const int64_t nu = nd.integers[2], nv = nd.integers[3];
+      const double* uk = nd.reals;
+      const double* vk = uk + nu + p + 1;
+      const int su = bspline_axis_smoothness_over_interval(uk, p, nu, uv_lo[0], uv_hi[0]);
+      const int sv = bspline_axis_smoothness_over_interval(vk, q, nv, uv_lo[1], uv_hi[1]);
+      return std::min(su, sv);
+    }
+    case PHX_MC_CAD_NODE_TSPLINE_SURFACE: {
+      const double u_lo = geometry::next_down(uv_lo[0]), u_hi = geometry::next_up(uv_hi[0]);
+      const double v_lo = geometry::next_down(uv_lo[1]), v_hi = geometry::next_up(uv_hi[1]);
+      for (double b : nd.u_breaks) {
+        if (b > u_lo && b < u_hi) return 1;
+      }
+      for (double b : nd.v_breaks) {
+        if (b > v_lo && b < v_hi) return 1;
+      }
+      return 2;
+    }
+    case PHX_MC_CAD_NODE_OFFSET_SURFACE: {
+      if (nd.integer_count < 1) return 0;
+      const int base = surface_smoothness_order(geom, static_cast<int32_t>(nd.integers[0]), uv_lo,
+                                                uv_hi, depth + 1);
+      return std::max(0, base - 1);
+    }
+    case PHX_MC_CAD_NODE_AFFINE: {
+      if (nd.integer_count < 1) return 0;
+      return surface_smoothness_order(geom, static_cast<int32_t>(nd.integers[0]), uv_lo, uv_hi,
+                                      depth + 1);
+    }
+    default:
+      // Conservative for compound/reparameterized/swept/ruled surfaces that may contain interior
+      // spline knots: avoid unverified 2nd-order Taylor across unknown breakpoints.
+      return 0;
+  }
+}
+
+bool unit_normal_interval_only(const double* lo, const double* hi,
+                               IntervalVector& unit_n) noexcept {
+  const IntervalVector su = jet_iv(lo, hi, 1);
+  const IntervalVector sv = jet_iv(lo, hi, 2);
+  const IntervalVector m = cross(su, sv);
+  const Interval m2 = add(add(interval_sq(m[0]), interval_sq(m[1])), interval_sq(m[2]));
+  if (!(m2.lower > 0.0)) return false;
+  Interval len;
+  if (!interval_sqrt(m2, len) || !(len.lower > 0.0)) return false;
+  for (int c = 0; c < 3; ++c) {
+    if (!interval_div(m[c], len, unit_n[c])) return false;
   }
   return true;
 }
@@ -2170,7 +2691,7 @@ bool eval_rail_span_bounds_once(const CadGeometry& geom, int32_t surf_node,
                                 double ribbon_orient, const BlendOptions& options,
                                 const BlendSurfacePatchData& ribbon, const BlendRailCurveData& rail,
                                 double va, double vb, IntervalEvaluationWorkspace& iv_ws,
-                                RailCertMetrics& out) noexcept {
+                                RailCertMetrics& out) {
   out = RailCertMetrics{};
   const double mid = interval_midpoint({va, vb});
   const double h = std::max(geometry::next_up(mid - va), geometry::next_up(vb - mid));
@@ -2185,14 +2706,16 @@ bool eval_rail_span_bounds_once(const CadGeometry& geom, int32_t surf_node,
                                    1, uvm_lo, uvm_hi)) {
     return false;
   }
-  double suv_lo[2] = {uv_lo[0], uv_lo[1]};
-  double suv_hi[2] = {uv_hi[0], uv_hi[1]};
-  double suvm_lo[2] = {uvm_lo[0], uvm_lo[1]};
-  double suvm_hi[2] = {uvm_hi[0], uvm_hi[1]};
-  if (!clamp_uv_box_to_domain(dom, suv_lo, suv_hi) ||
-      !clamp_uv_box_to_domain(dom, suvm_lo, suvm_hi)) {
+  const double suv_lo[2] = {uv_lo[0], uv_lo[1]};
+  const double suv_hi[2] = {uv_hi[0], uv_hi[1]};
+  const double suvm_lo[2] = {uvm_lo[0], uvm_lo[1]};
+  const double suvm_hi[2] = {uvm_hi[0], uvm_hi[1]};
+  if (!uv_box_within_domain(dom, suv_lo, suv_hi) ||
+      !uv_box_within_domain(dom, suvm_lo, suvm_hi)) {
     return false;
   }
+  const int smooth = surface_smoothness_order(geom, surf_node, suv_lo, suv_hi);
+  const int mid_smooth = surface_smoothness_order(geom, surf_node, suvm_lo, suvm_hi);
 
   // 2. Evaluate surface interval jets over [suv_lo, suv_hi] and [suvm_lo, suvm_hi].
   double s_lo[18], s_hi[18], sm_lo[18], sm_hi[18];
@@ -2209,10 +2732,17 @@ bool eval_rail_span_bounds_once(const CadGeometry& geom, int32_t surf_node,
     return false;
   }
 
-  // 4. Curvature limit R(v) * kappa_concave(S_i) for rolling-ball profiles.
+  // 4. Curvature limit R(v) * kappa_concave(S_i) and strict positivity of R(v) for rolling-ball.
   if (!is_chamfer_profile(options.profile)) {
     Interval r_iv, dr_iv, d2r_iv;
-    if (!eval_radius_law_interval(options.radius_law, va, vb, r_iv, dr_iv, d2r_iv)) return false;
+    if (!eval_radius_law_interval(options.radius_law, va, vb, r_iv, dr_iv, d2r_iv) ||
+        !(r_iv.lower > 0.0)) {
+      return false;
+    }
+    if (smooth < 1) {
+      // Across a C0 surface crease, curvature is undefined / unbounded: refuse certification.
+      return false;
+    }
     double kappa_hi = 0.0;
     if (!concave_curvature_interval_upper(s_lo, s_hi, surf_sign, kappa_hi)) return false;
     out.rk_bound = geometry::next_up(r_iv.upper * kappa_hi);
@@ -2223,7 +2753,7 @@ bool eval_rail_span_bounds_once(const CadGeometry& geom, int32_t surf_node,
       double sm_mid[18];
       for (int k = 0; k < 18; ++k) sm_mid[k] = 0.5 * (sm_lo[k] + sm_hi[k]);
       double k_mid = 0.0;
-      if (options.radius_law.evaluate(mid, r_m, dr_m, d2r_m) &&
+      if (options.radius_law.evaluate(mid, r_m, dr_m, d2r_m) && r_m > 0.0 &&
           concave_curvature_point(sm_mid, surf_sign, k_mid) &&
           r_m * k_mid >= options.curvature_safety_factor) {
         out.curvature_confirmed_at_mid = true;
@@ -2233,59 +2763,90 @@ bool eval_rail_span_bounds_once(const CadGeometry& geom, int32_t surf_node,
     out.rk_bound = 0.0;
   }
 
-  // 5. Certified 2nd-order Taylor centered bound on position gap g(v) = R(u_rail, v) - S(uv(v)).
+  // 5. Certified position gap bound on g(v) = R(u_rail, v) - S(uv(v)), gated by surface smoothness.
   const IntervalVector gm = iv_sub(jet_iv(rm_lo, rm_hi, 0), jet_iv(sm_lo, sm_hi, 0));
-  const Interval u1m{uvm_lo[2], uvm_hi[2]};
-  const Interval v1m{uvm_lo[3], uvm_hi[3]};
-  const IntervalVector dsm =
-      iv_add(iv_scale(u1m, jet_iv(sm_lo, sm_hi, 1)), iv_scale(v1m, jet_iv(sm_lo, sm_hi, 2)));
-  const IntervalVector dgm = iv_sub(jet_iv(rm_lo, rm_hi, 2), dsm);
-
   const Interval u1{uv_lo[2], uv_hi[2]};
   const Interval v1{uv_lo[3], uv_hi[3]};
-  const Interval u2{uv_lo[4], uv_hi[4]};
-  const Interval v2{uv_lo[5], uv_hi[5]};
-  const IntervalVector d2s = iv_add(
-      iv_add(iv_add(iv_scale(interval_sq(u1), jet_iv(s_lo, s_hi, 3)),
-                    iv_scale(multiply(point(2.0), multiply(u1, v1)), jet_iv(s_lo, s_hi, 4))),
-             iv_scale(interval_sq(v1), jet_iv(s_lo, s_hi, 5))),
-      iv_add(iv_scale(u2, jet_iv(s_lo, s_hi, 1)), iv_scale(v2, jet_iv(s_lo, s_hi, 2))));
-  const IntervalVector d2g = iv_sub(jet_iv(r_lo, r_hi, 5), d2s);
-
   IntervalVector g_box;
-  for (int c = 0; c < 3; ++c) {
-    g_box[c] = add(add(gm[c], multiply(dgm[c], delta)), multiply(d2g[c], half_delta2));
-    if (!finite(g_box[c])) return false;
+  if (smooth >= 2) {
+    const Interval u1m{uvm_lo[2], uvm_hi[2]};
+    const Interval v1m{uvm_lo[3], uvm_hi[3]};
+    const IntervalVector dsm =
+        iv_add(iv_scale(u1m, jet_iv(sm_lo, sm_hi, 1)), iv_scale(v1m, jet_iv(sm_lo, sm_hi, 2)));
+    const IntervalVector dgm = iv_sub(jet_iv(rm_lo, rm_hi, 2), dsm);
+    const Interval u2{uv_lo[4], uv_hi[4]};
+    const Interval v2{uv_lo[5], uv_hi[5]};
+    const IntervalVector d2s = iv_add(
+        iv_add(iv_add(iv_scale(interval_sq(u1), jet_iv(s_lo, s_hi, 3)),
+                      iv_scale(multiply(point(2.0), multiply(u1, v1)), jet_iv(s_lo, s_hi, 4))),
+               iv_scale(interval_sq(v1), jet_iv(s_lo, s_hi, 5))),
+        iv_add(iv_scale(u2, jet_iv(s_lo, s_hi, 1)), iv_scale(v2, jet_iv(s_lo, s_hi, 2))));
+    const IntervalVector d2g = iv_sub(jet_iv(r_lo, r_hi, 5), d2s);
+    for (int c = 0; c < 3; ++c) {
+      g_box[c] = add(add(gm[c], multiply(dgm[c], delta)), multiply(d2g[c], half_delta2));
+      if (!finite(g_box[c])) return false;
+    }
+  } else if (smooth == 1) {
+    const IntervalVector ds_box =
+        iv_add(iv_scale(u1, jet_iv(s_lo, s_hi, 1)), iv_scale(v1, jet_iv(s_lo, s_hi, 2)));
+    const IntervalVector dg_box = iv_sub(jet_iv(r_lo, r_hi, 2), ds_box);
+    for (int c = 0; c < 3; ++c) {
+      g_box[c] = add(gm[c], multiply(dg_box[c], delta));
+      if (!finite(g_box[c])) return false;
+    }
+  } else {
+    g_box = iv_sub(jet_iv(r_lo, r_hi, 0), jet_iv(s_lo, s_hi, 0));
+    for (int c = 0; c < 3; ++c) {
+      if (!finite(g_box[c])) return false;
+    }
   }
   out.pos_bound = norm_upper(g_box);
   out.pos_mid_lo = norm_lower(gm);
 
-  // 6. Certified G1 normal-angle bound via 1st-order Mean Value Form (non-chamfer profiles).
+  // 6. Certified G1 normal-angle bound (non-chamfer profiles), gated by surface smoothness.
   if (!is_chamfer_profile(options.profile)) {
-    IntervalVector nm_r, dnr_u_m, dnr_v_m, nm_s, dns_u_m, dns_v_m;
-    IntervalVector n_r, dnr_u, dnr_v, n_s, dns_u, dns_v;
-    if (!unit_normal_and_partials_interval(rm_lo, rm_hi, nm_r, dnr_u_m, dnr_v_m) ||
-        !unit_normal_and_partials_interval(sm_lo, sm_hi, nm_s, dns_u_m, dns_v_m) ||
-        !unit_normal_and_partials_interval(r_lo, r_hi, n_r, dnr_u, dnr_v) ||
-        !unit_normal_and_partials_interval(s_lo, s_hi, n_s, dns_u, dns_v)) {
-      return false;
-    }
     const Interval ro_iv = point(ribbon_orient);
     const Interval ss_iv = point(static_cast<double>(surf_sign));
-    const IntervalVector nr_m = iv_scale(ro_iv, nm_r);
-    const IntervalVector ns_m = iv_scale(ss_iv, nm_s);
-    const IntervalVector dnr_dv = iv_scale(ro_iv, dnr_v);
-    const IntervalVector dns_dv =
-        iv_scale(ss_iv, iv_add(iv_scale(u1, dns_u), iv_scale(v1, dns_v)));
-    const IntervalVector dm = iv_sub(nr_m, ns_m);
-    const IntervalVector dd = iv_sub(dnr_dv, dns_dv);
     IntervalVector diff_n;
-    for (int c = 0; c < 3; ++c) {
-      diff_n[c] = add(dm[c], multiply(dd[c], delta));
-      if (!finite(diff_n[c])) return false;
+    IntervalVector n_r;
+    if (smooth >= 2) {
+      IntervalVector nm_r, dnr_u_m, dnr_v_m, nm_s, dns_u_m, dns_v_m;
+      IntervalVector dnr_u, dnr_v, n_s, dns_u, dns_v;
+      if (!unit_normal_and_partials_interval(rm_lo, rm_hi, nm_r, dnr_u_m, dnr_v_m) ||
+          !unit_normal_and_partials_interval(sm_lo, sm_hi, nm_s, dns_u_m, dns_v_m) ||
+          !unit_normal_and_partials_interval(r_lo, r_hi, n_r, dnr_u, dnr_v) ||
+          !unit_normal_and_partials_interval(s_lo, s_hi, n_s, dns_u, dns_v)) {
+        return false;
+      }
+      const IntervalVector nr_m = iv_scale(ro_iv, nm_r);
+      const IntervalVector ns_m = iv_scale(ss_iv, nm_s);
+      const IntervalVector dnr_dv = iv_scale(ro_iv, dnr_v);
+      const IntervalVector dns_dv =
+          iv_scale(ss_iv, iv_add(iv_scale(u1, dns_u), iv_scale(v1, dns_v)));
+      const IntervalVector dm = iv_sub(nr_m, ns_m);
+      const IntervalVector dd = iv_sub(dnr_dv, dns_dv);
+      for (int c = 0; c < 3; ++c) {
+        diff_n[c] = add(dm[c], multiply(dd[c], delta));
+        if (!finite(diff_n[c])) return false;
+      }
+      out.g1_mid_lo = norm_lower(dm);
+    } else {
+      // C1 (non-C2) or C0 surface: normal derivatives are discontinuous; use 0th-order direct
+      // normal-vector enclosure over the span (no MVT across non-C2 knots).
+      IntervalVector n_s, nm_r, nm_s;
+      if (!unit_normal_interval_only(r_lo, r_hi, n_r) ||
+          !unit_normal_interval_only(s_lo, s_hi, n_s)) {
+        return false;
+      }
+      diff_n = iv_sub(iv_scale(ro_iv, n_r), iv_scale(ss_iv, n_s));
+      for (int c = 0; c < 3; ++c) {
+        if (!finite(diff_n[c])) return false;
+      }
+      if (mid_smooth >= 1 && unit_normal_interval_only(rm_lo, rm_hi, nm_r) &&
+          unit_normal_interval_only(sm_lo, sm_hi, nm_s)) {
+        out.g1_mid_lo = norm_lower(iv_sub(iv_scale(ro_iv, nm_r), iv_scale(ss_iv, nm_s)));
+      }
     }
-    // For unit vectors a, b: ||a - b|| = 2*sin(theta/2) <= theta, so norm_lower(dm) <= g1(mid).
-    out.g1_mid_lo = norm_lower(dm);
     const double chord_hi = norm_upper(diff_n);
     if (chord_hi >= 2.0) {
       out.g1_bound = remesh::kPiUpper;
@@ -2296,6 +2857,7 @@ bool eval_rail_span_bounds_once(const CadGeometry& geom, int32_t surf_node,
 
     // 7. Certified G2 normal-curvature bound along cross-section tangent direction R_u.
     if (options.profile == BlendProfileKind::kQuinticG2) {
+      if (smooth < 2) return false;
       const IntervalVector ru = jet_iv(r_lo, r_hi, 1);
       const IntervalVector ruu = jet_iv(r_lo, r_hi, 3);
       const Interval ru2 = add(add(interval_sq(ru[0]), interval_sq(ru[1])), interval_sq(ru[2]));
@@ -2448,16 +3010,55 @@ bool tiles_disjoint_recursive(const BlendSurfacePatchData& ribbon, double ua0, d
     return false;
   }
   if (aabb_disjoint_3d(alo, ahi, blo, bhi)) return true;
-  // If the boxes touch/overlap in parameter space, check joint injectivity on their hull.
-  const bool param_touch = !(ua1 < ub0 || ub1 < ua0 || va1 < vb0 || vb1 < va0);
-  if (param_touch) {
+  // Univalence over the convex parameter hull proves R(A) and R(B) cannot meet at distinct
+  // parameter points (holds whether or not A and B touch in parameter space).
+  {
     double dummy_jac = 0.0;
     if (box_is_certified_injective(ribbon, std::min(ua0, ub0), std::max(ua1, ub1),
                                    std::min(va0, vb0), std::max(va1, vb1), dummy_jac)) {
       return true;
     }
   }
-  if (depth >= 4) return false;
+  // Centered-form oriented separating-plane check along the midpoint displacement vector:
+  // eliminates diagonal AABB false overlaps on oblique cylinders and curved ribbons.
+  const bool param_touch = !(ua1 < ub0 || ub1 < ua0 || va1 < vb0 || vb1 < va0);
+  if (!param_touch) {
+    const double uma = interval_midpoint({ua0, ua1});
+    const double vma = interval_midpoint({va0, va1});
+    const double umb = interval_midpoint({ub0, ub1});
+    const double vmb = interval_midpoint({vb0, vb1});
+    double pa[3], pb[3], ja_lo[9], ja_hi[9], jb_lo[9], jb_hi[9];
+    if (evaluate_blend_surface(ribbon, uma, vma, 0, pa) &&
+        evaluate_blend_surface(ribbon, umb, vmb, 0, pb) &&
+        eval_nurbs_surface_interval(ribbon, ua0, ua1, va0, va1, 1, ja_lo, ja_hi) &&
+        eval_nurbs_surface_interval(ribbon, ub0, ub1, vb0, vb1, 1, jb_lo, jb_hi)) {
+      double dir[3] = {pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]};
+      if (normalize3(dir, dir)) {
+        const IntervalVector d_iv = {point(dir[0]), point(dir[1]), point(dir[2])};
+        double pa_lo[3], pa_hi[3], pb_lo[3], pb_hi[3];
+        if (eval_nurbs_surface_interval(ribbon, uma, uma, vma, vma, 0, pa_lo, pa_hi) &&
+            eval_nurbs_surface_interval(ribbon, umb, umb, vmb, vmb, 0, pb_lo, pb_hi)) {
+          const IntervalVector ma = jet_iv(pa_lo, pa_hi, 0);
+          const IntervalVector mb = jet_iv(pb_lo, pb_hi, 0);
+          const Interval dua = subtract(Interval{ua0, ua1}, point(uma));
+          const Interval dva = subtract(Interval{va0, va1}, point(vma));
+          const Interval dub = subtract(Interval{ub0, ub1}, point(umb));
+          const Interval dvb = subtract(Interval{vb0, vb1}, point(vmb));
+          const Interval proj_a =
+              add(dot(d_iv, ma), add(multiply(dot(d_iv, jet_iv(ja_lo, ja_hi, 1)), dua),
+                                     multiply(dot(d_iv, jet_iv(ja_lo, ja_hi, 2)), dva)));
+          const Interval proj_b =
+              add(dot(d_iv, mb), add(multiply(dot(d_iv, jet_iv(jb_lo, jb_hi, 1)), dub),
+                                     multiply(dot(d_iv, jet_iv(jb_lo, jb_hi, 2)), dvb)));
+          if (finite(proj_a) && finite(proj_b) &&
+              (proj_a.upper < proj_b.lower || proj_b.upper < proj_a.lower)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  if (depth >= 6) return false;
   // Split the wider box along its longer parameter axis.
   const double da = std::max(ua1 - ua0, va1 - va0);
   const double db = std::max(ub1 - ub0, vb1 - vb0);
@@ -2522,11 +3123,91 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
     }
   }
 
-  // Collect distinct v-knot breakpoints and split each knot span into 2 base certification spans.
+  // Collect distinct v-knot breakpoints plus crossings of non-C2 surface knots, and split each
+  // span into 2 base certification spans.
   std::vector<double> v_breaks;
-  v_breaks.reserve(ribbon.v_knots.size());
+  v_breaks.reserve(ribbon.v_knots.size() + 16);
   for (double kv : ribbon.v_knots) {
     if (v_breaks.empty() || kv > v_breaks.back()) v_breaks.push_back(kv);
+  }
+  auto add_surface_non_c2_crossings = [&](int32_t surf_node, const BlendRailCurveData& rail) {
+    std::vector<double> bad_u, bad_v;
+    auto collect_bad = [&](auto&& self, int32_t node_idx, int depth) -> void {
+      if (depth > 16 || node_idx < 0 || node_idx >= geom.model().node_count) return;
+      const Node& nd = geom.node(node_idx);
+      if (nd.kind == PHX_MC_CAD_NODE_BSPLINE_SURFACE && nd.integer_count >= 4) {
+        const int64_t p = nd.integers[0], q = nd.integers[1];
+        const int64_t nu = nd.integers[2], nv = nd.integers[3];
+        const double* uk = nd.reals;
+        const double* vk = uk + nu + p + 1;
+        auto scan = [](const double* kn, int64_t deg, int64_t nctrl, std::vector<double>& dst) {
+          int64_t i = deg + 1;
+          while (i < nctrl) {
+            const double val = kn[i];
+            int64_t mult = 1;
+            while (i + mult < nctrl && kn[i + mult] == val) ++mult;
+            if (deg - mult < 2) dst.push_back(val);
+            i += mult;
+          }
+        };
+        scan(uk, p, nu, bad_u);
+        scan(vk, q, nv, bad_v);
+      } else if (nd.kind == PHX_MC_CAD_NODE_TSPLINE_SURFACE) {
+        for (std::size_t i = 1; i + 1 < nd.u_breaks.size(); ++i) bad_u.push_back(nd.u_breaks[i]);
+        for (std::size_t i = 1; i + 1 < nd.v_breaks.size(); ++i) bad_v.push_back(nd.v_breaks[i]);
+      } else if ((nd.kind == PHX_MC_CAD_NODE_OFFSET_SURFACE ||
+                  nd.kind == PHX_MC_CAD_NODE_AFFINE) &&
+                 nd.integer_count >= 1) {
+        self(self, static_cast<int32_t>(nd.integers[0]), depth + 1);
+      }
+    };
+    collect_bad(collect_bad, surf_node, 0);
+    if (bad_u.empty() && bad_v.empty()) return;
+    const std::size_t n_base = v_breaks.size();
+    auto find_crossings = [&](int axis, const std::vector<double>& targets) {
+      for (double target : targets) {
+        for (std::size_t i = 0; i + 1 < n_base; ++i) {
+          double a = v_breaks[i], b = v_breaks[i + 1];
+          double uva[2], uvb[2];
+          if (!evaluate_blend_rail_uv(rail, a, 0, uva) || !evaluate_blend_rail_uv(rail, b, 0, uvb)) {
+            continue;
+          }
+          double fa = uva[axis] - target, fb = uvb[axis] - target;
+          if ((fa < 0.0 && fb > 0.0) || (fa > 0.0 && fb < 0.0)) {
+            for (int it = 0; it < 48; ++it) {
+              const double m = interval_midpoint({a, b});
+              if (!(m > a && m < b)) break;
+              double uvm[2];
+              if (!evaluate_blend_rail_uv(rail, m, 0, uvm)) break;
+              const double fm = uvm[axis] - target;
+              if ((fa < 0.0 && fm <= 0.0) || (fa > 0.0 && fm >= 0.0)) {
+                a = m;
+                fa = fm;
+              } else {
+                b = m;
+                fb = fm;
+              }
+            }
+            const double vc = interval_midpoint({a, b});
+            if (vc > v_breaks[0] && vc < v_breaks[n_base - 1]) v_breaks.push_back(vc);
+          }
+        }
+      }
+    };
+    find_crossings(0, bad_u);
+    find_crossings(1, bad_v);
+  };
+  add_surface_non_c2_crossings(s1, rail1);
+  add_surface_non_c2_crossings(s2, rail2);
+  std::sort(v_breaks.begin(), v_breaks.end());
+  {
+    std::vector<double> dedup;
+    dedup.reserve(v_breaks.size());
+    for (double kv : v_breaks) {
+      if (dedup.empty() || kv > dedup.back() + 1e-12) dedup.push_back(kv);
+    }
+    if (!v_breaks.empty() && !dedup.empty()) dedup.back() = v_breaks.back();
+    v_breaks.swap(dedup);
   }
   struct VSpan {
     double a = 0.0;
@@ -2669,6 +3350,16 @@ FullCertSummary certify_whole_ribbon_parallel(const CadGeometry& geom, int32_t s
   }
   summary.regularity_ok = all_regular && (global_min_jac > 0.0);
   summary.min_jac_lo = std::isfinite(global_min_jac) ? global_min_jac : 0.0;
+
+  // Fast global univalence proof: if the entire convex domain [0, 1]^2 projects injectively onto
+  // its midpoint tangent plane, global non-self-intersection is certified in O(1).
+  if (summary.regularity_ok) {
+    double whole_jac = 0.0;
+    if (box_is_certified_injective(ribbon, 0.0, 1.0, 0.0, 1.0, whole_jac)) {
+      summary.non_self_intersecting = true;
+      return summary;
+    }
+  }
 
   // Pairwise non-self-intersection check (parallel over first tile index i, deterministic fold).
   std::vector<uint8_t> pair_ok(total_tiles, 1u);

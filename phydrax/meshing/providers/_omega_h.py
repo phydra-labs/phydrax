@@ -26,13 +26,25 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
-from ..._external_runtime import NativeWorkerCall, NativeWorkerPolicy
+from ..._external_runtime import (
+    NativeWorkerCall,
+    NativeWorkerIdentity,
+    NativeWorkerPolicy,
+)
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._frozendict import frozendict
 from ..._identity import SemanticProvenance
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...discretization import CellBlock, CellMesh, CellPartition
+from ...discretization import (
+    CellBlock,
+    CellGeometrySpec,
+    CellMesh,
+    CellPartition,
+    PolygonalConnectivity,
+    PolyhedralConnectivity,
+    TetrahedralConnectivity,
+)
 from ...typing import checked
 from .._assembly import MeshPart
 from .._association import BRepAssociationTransfer
@@ -812,15 +824,43 @@ def _entity_scope(mesh: CellMesh, dimension: int, identifiers: np.ndarray, /) ->
 
 def _facet_rows(mesh: CellMesh, /) -> np.ndarray:
     """Local vertex rows of the facet entity set, in entity-set order."""
+    connectivity = mesh.connectivity
     match mesh.topological_dimension:
         case 2:
-            # ty: ignore[unresolved-attribute]
-            return np.asarray(mesh.connectivity.edges, dtype=np.int64)
+            if not isinstance(connectivity, PolygonalConnectivity):
+                raise ValueError("Omega_h 2-D meshes require PolygonalConnectivity.")
+            return np.asarray(connectivity.edges, dtype=np.int64)
         case 3:
-            # ty: ignore[unresolved-attribute]
-            return np.asarray(mesh.connectivity.faces, dtype=np.int64)
+            if isinstance(connectivity, TetrahedralConnectivity):
+                return np.asarray(connectivity.faces, dtype=np.int64)
+            if isinstance(connectivity, PolyhedralConnectivity):
+                offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+                values = np.asarray(connectivity.face_vertex_values, dtype=np.int64)
+                if offsets.size == 0 or np.any(np.diff(offsets) != 3):
+                    raise ValueError(
+                        "Omega_h 3-D multi-block facets must all be triangular."
+                    )
+                return values.reshape(-1, 3)
+            raise ValueError(
+                "Omega_h 3-D meshes require tetrahedral or triangular-face "
+                "polyhedral connectivity."
+            )
         case _:
             raise ValueError("Omega_h facets exist for 2-D and 3-D simplices only.")
+
+
+def _require_affine(source: CellMeshingResult, /) -> None:
+    affine = CellGeometrySpec.affine(source.mesh)
+    if (
+        affine.geometry_layout_id != source.geometry.geometry_layout_id
+        or not np.array_equal(
+            np.asarray(source.geometry.coordinates), np.asarray(source.mesh.coordinates)
+        )
+    ):
+        raise _failure(
+            MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
+            "Omega_h adapts affine simplices; curved (high-order) geometry would be discarded.",
+        )
 
 
 def _source_mesh(
@@ -840,6 +880,13 @@ def _source_mesh(
         raise _failure(
             MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
             "Omega_h adapts affine planar triangles and volume tetrahedra only.",
+        )
+    _require_affine(source)
+    if mesh.periodic_topology is not None:
+        raise _failure(
+            MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
+            "Omega_h does not preserve periodic mesh topology; periodic quotient "
+            "carriers are unsupported.",
         )
     if (
         source.boundary is not None
@@ -1773,9 +1820,10 @@ class OmegaHProvider:
                 self._workers[count] = worker
         return worker
 
-    def _identity(self, ranks: int, /) -> tuple[ProviderWorker, Mapping[str, Any], str]:
-        worker = self.worker(ranks)
-        identity = worker.identity
+    @staticmethod
+    def _validate_identity(
+        worker: ProviderWorker, identity: NativeWorkerIdentity, ranks: int, /
+    ) -> tuple[Mapping[str, Any], str]:
         reported = identity.reported
         if (
             reported.get("library") != "Omega_h"
@@ -1794,7 +1842,40 @@ class OmegaHProvider:
                 MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
                 f"The Omega_h worker did not start as one {ranks}-rank MPI world.",
             )
-        return worker, reported, identity.identity_id
+        return reported, identity.identity_id
+
+    @staticmethod
+    def _entity_limits(
+        policy: NativeWorkerPolicy,
+        dimension: int,
+        vertex_count: int,
+        cell_count: int,
+        /,
+    ) -> dict[str, int]:
+        """Indexing and exchange-byte entity limits matching native/providers/omega_h/main.cpp."""
+        exchange_bytes = max(
+            policy.maximum_input_exchange_bytes, policy.maximum_output_exchange_bytes
+        )
+        vertex_stride = 8 * (dimension + 1)
+        cell_stride = 8 + 4 * (dimension + 1)
+        maximum_vertices = min(
+            _LOCAL_INDEX_LIMIT,
+            max(vertex_count, max(1, exchange_bytes // vertex_stride)),
+        )
+        maximum_cells = min(
+            _LOCAL_INDEX_LIMIT,
+            max(cell_count, max(1, exchange_bytes // cell_stride)),
+        )
+        return {
+            "maximum_vertices": maximum_vertices,
+            "maximum_cells": maximum_cells,
+            "maximum_connectivity_entries": maximum_cells * (dimension + 1),
+        }
+
+    def _identity(self, ranks: int, /) -> tuple[ProviderWorker, Mapping[str, Any], str]:
+        worker = self.worker(ranks)
+        reported, identity_id = self._validate_identity(worker, worker.identity, ranks)
+        return worker, reported, identity_id
 
     def info(self) -> MeshingProviderInfo:
         return self._provider(self._identity(1)[1])
@@ -1862,20 +1943,29 @@ class OmegaHProvider:
         _, dimension = _source_mesh(source, association_transfer)
         carrier = _carrier(source, metric, fields_, options_)
 
-        worker, reported, identity_id = self._identity(count)
-        parameters = {
-            "dimension": dimension,
-            **options_.worker_record(),
-            "fields": [
-                {
-                    "name": f"field-{index}",
-                    "transfer": field.transfer.value,
-                    "diffusion_tolerance": field.diffusion_tolerance,
-                }
-                for index, field in enumerate(fields_)
-            ],
-        }
-        call = worker.call("adapt", parameters, carrier.arrays)
+        worker = self.worker(count)
+        with worker._lock:
+            identity = worker.session().identity
+            reported, identity_id = self._validate_identity(worker, identity, count)
+            parameters = {
+                "dimension": dimension,
+                **options_.worker_record(),
+                **self._entity_limits(
+                    worker.policy,
+                    dimension,
+                    carrier.arrays["vertex_global_ids"].size,
+                    carrier.arrays["cell_global_ids"].size,
+                ),
+                "fields": [
+                    {
+                        "name": f"field-{index}",
+                        "transfer": field.transfer.value,
+                        "diffusion_tolerance": field.diffusion_tolerance,
+                    }
+                    for index, field in enumerate(fields_)
+                ],
+            }
+            call = worker.call("adapt", parameters, carrier.arrays)
         return self._result(
             source,
             metric,

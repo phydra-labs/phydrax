@@ -65,15 +65,26 @@ inline double signed_area_2d(const std::vector<std::array<double, 2>>& pts,
   return 0.5 * sum;
 }
 
-// Compact deterministic 2D BVH over segment/point AABBs using phx_mc_bvh_build (SAH).
+// Compact deterministic 2D BVH over segment/point AABBs using phx_mc_bvh_build.
 class FlatBvh2D {
  public:
-  void build(const std::vector<double>& lo, const std::vector<double>& hi) {
+  int32_t build(const std::vector<double>& lo, const std::vector<double>& hi) {
     item_count_ = static_cast<int64_t>(lo.size() / 2);
     node_count_ = 0;
     lo_ = lo;
     hi_ = hi;
-    if (item_count_ == 0) return;
+    if (lo.size() != hi.size() || (lo.size() % 2) != 0) {
+      item_count_ = 0;
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    if (item_count_ == 0) return PHX_MC_OK;
+
+    for (std::size_t i = 0; i < lo_.size(); ++i) {
+      if (!std::isfinite(lo_[i]) || !std::isfinite(hi_[i]) || lo_[i] > hi_[i]) {
+        item_count_ = 0;
+        return PHX_MC_INVALID_INPUT;
+      }
+    }
 
     const std::size_t n = static_cast<std::size_t>(item_count_);
     const std::size_t cap = static_cast<std::size_t>(2 * item_count_);
@@ -92,7 +103,7 @@ class FlatBvh2D {
     if (status != PHX_MC_OK) {
       item_count_ = 0;
       node_count_ = 0;
-      return;
+      return status;
     }
 
     const std::size_t nodes = static_cast<std::size_t>(node_count_);
@@ -132,6 +143,7 @@ class FlatBvh2D {
       node_size_[u] = (node_hi_[u * 2 + 0] - node_lo_[u * 2 + 0]) +
                       (node_hi_[u * 2 + 1] - node_lo_[u * 2 + 1]);
     }
+    return PHX_MC_OK;
   }
 
   static bool overlap2(const double* amin, const double* amax, const double* bmin,
@@ -483,11 +495,35 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     result.status = TrimArrangeStatus::kInvalidInput;
     return result;
   }
+  if (!std::isfinite(input.snap_tolerance) || input.snap_tolerance < 0.0 ||
+      !std::isfinite(input.periods[0]) || input.periods[0] < 0.0 ||
+      !std::isfinite(input.periods[1]) || input.periods[1] < 0.0) {
+    result.status = TrimArrangeStatus::kInvalidInput;
+    return result;
+  }
 
   const double tol = input.snap_tolerance > 0.0 ? input.snap_tolerance : 1e-11;
   const double tol2 = tol * tol;
   const double periods[2] = {input.periods[0] > 0.0 ? input.periods[0] : 0.0,
                              input.periods[1] > 0.0 ? input.periods[1] : 0.0};
+
+  // Validate all UV points in boundary and intersection arcs are finite (no NaN/Inf).
+  for (const TrimArc2D& arc : input.boundary_arcs) {
+    for (const auto& pt : arc.uv_points) {
+      if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) {
+        result.status = TrimArrangeStatus::kInvalidInput;
+        return result;
+      }
+    }
+  }
+  for (const TrimArc2D& arc : input.intersection_arcs) {
+    for (const auto& pt : arc.uv_points) {
+      if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) {
+        result.status = TrimArrangeStatus::kInvalidInput;
+        return result;
+      }
+    }
+  }
 
   // ------------------------------------------------------------------
   // Stage 1: Unwrap boundary loops & lift periodic segments cleanly.
@@ -619,8 +655,21 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
         }
       } else {
         std::array<double, 2> a_start = arc->uv_points[0];
+        double junction_shift[2] = {0.0, 0.0};
         if (ai > 0) {
-          a_start = unwrap_step(cur, a_start, periods, tol);
+          // Translate the entire next arc by whole periods to align its start vertex
+          // with the previous arc's end vertex, while preserving integral turns inside
+          // each individual arc via unwrap_step below.
+          for (int a = 0; a < 2; ++a) {
+            if (periods[a] > 0.0) {
+              junction_shift[a] =
+                  std::round((cur[static_cast<std::size_t>(a)] -
+                              a_start[static_cast<std::size_t>(a)]) /
+                             periods[a]) *
+                  periods[a];
+              a_start[static_cast<std::size_t>(a)] += junction_shift[a];
+            }
+          }
           // Check continuity between consecutive arcs of the same loop.
           if (dist2_2d(cur.data(), a_start.data()) > tol2 * 16.0) {
             result.status = TrimArrangeStatus::kOpenLoop;
@@ -630,7 +679,11 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
         }
         pts.push_back(a_start);
         for (std::size_t k = 1; k < arc->uv_points.size(); ++k) {
-          pts.push_back(unwrap_step(pts.back(), arc->uv_points[k], periods, tol));
+          const std::array<double, 2> shifted_pt = {
+              arc->uv_points[k][0] + junction_shift[0],
+              arc->uv_points[k][1] + junction_shift[1],
+          };
+          pts.push_back(unwrap_step(pts.back(), shifted_pt, periods, tol));
           expand_sheet(pts.back());
         }
       }
@@ -775,7 +828,10 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
         hi[i * 2 + 1] = bends[i].pt[1];
       }
       FlatBvh2D pbvh;
-      pbvh.build(lo, hi);
+      if (pbvh.build(lo, hi) != PHX_MC_OK) {
+        result.status = TrimArrangeStatus::kUnresolved;
+        return result;
+      }
       for (const auto& [i, j] : pbvh.self_pairs(tol * 4.0)) {
         if (dist2_2d(bends[static_cast<std::size_t>(i)].pt.data(),
                      bends[static_cast<std::size_t>(j)].pt.data()) <= tol2 * 16.0) {
@@ -857,6 +913,19 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
     }
   }
 
+  // Guard against degenerate tiny periods spanning excessive sheet copies on the boundary itself.
+  constexpr int64_t kMaxPeriodicCopies = 1024;
+  for (int a = 0; a < 2; ++a) {
+    if (periods[a] > 0.0) {
+      const double span = sheet_max[a] - sheet_min[a];
+      if (!std::isfinite(span) ||
+          span > static_cast<double>(kMaxPeriodicCopies) * periods[a]) {
+        result.status = TrimArrangeStatus::kUnresolved;
+        return result;
+      }
+    }
+  }
+
   // Lift incoming intersection arcs into all canonical periodic sheet copies overlapping boundary.
   for (const TrimArc2D& arc : input.intersection_arcs) {
     if (arc.uv_points.size() < 2) continue;
@@ -876,11 +945,19 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       arc_max[1] = std::max(arc_max[1], p[1]);
     }
 
+    constexpr double kMaxSheetIndex = 1e6;
     int64_t ku_lo = 0, ku_hi = 0;
     int64_t kv_lo = 0, kv_hi = 0;
     if (periods[0] > 0.0) {
-      ku_lo = static_cast<int64_t>(std::floor((sheet_min[0] - tol - arc_max[0]) / periods[0]));
-      ku_hi = static_cast<int64_t>(std::ceil((sheet_max[0] + tol - arc_min[0]) / periods[0]));
+      const double lo_f = std::floor((sheet_min[0] - tol - arc_max[0]) / periods[0]);
+      const double hi_f = std::ceil((sheet_max[0] + tol - arc_min[0]) / periods[0]);
+      if (!std::isfinite(lo_f) || !std::isfinite(hi_f) || std::fabs(lo_f) > kMaxSheetIndex ||
+          std::fabs(hi_f) > kMaxSheetIndex || (hi_f - lo_f) > static_cast<double>(kMaxPeriodicCopies)) {
+        result.status = TrimArrangeStatus::kUnresolved;
+        return result;
+      }
+      ku_lo = static_cast<int64_t>(lo_f);
+      ku_hi = static_cast<int64_t>(hi_f);
       // Clamp shifts to exact overlapping range.
       while (ku_lo <= ku_hi && arc_max[0] + static_cast<double>(ku_lo) * periods[0] < sheet_min[0] - tol) {
         ++ku_lo;
@@ -890,14 +967,28 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       }
     }
     if (periods[1] > 0.0) {
-      kv_lo = static_cast<int64_t>(std::floor((sheet_min[1] - tol - arc_max[1]) / periods[1]));
-      kv_hi = static_cast<int64_t>(std::ceil((sheet_max[1] + tol - arc_min[1]) / periods[1]));
+      const double lo_f = std::floor((sheet_min[1] - tol - arc_max[1]) / periods[1]);
+      const double hi_f = std::ceil((sheet_max[1] + tol - arc_min[1]) / periods[1]);
+      if (!std::isfinite(lo_f) || !std::isfinite(hi_f) || std::fabs(lo_f) > kMaxSheetIndex ||
+          std::fabs(hi_f) > kMaxSheetIndex || (hi_f - lo_f) > static_cast<double>(kMaxPeriodicCopies)) {
+        result.status = TrimArrangeStatus::kUnresolved;
+        return result;
+      }
+      kv_lo = static_cast<int64_t>(lo_f);
+      kv_hi = static_cast<int64_t>(hi_f);
       while (kv_lo <= kv_hi && arc_max[1] + static_cast<double>(kv_lo) * periods[1] < sheet_min[1] - tol) {
         ++kv_lo;
       }
       while (kv_hi >= kv_lo && arc_min[1] + static_cast<double>(kv_hi) * periods[1] > sheet_max[1] + tol) {
         --kv_hi;
       }
+    }
+    const int64_t nu_copies = (ku_hi >= ku_lo) ? (ku_hi - ku_lo + 1) : 0;
+    const int64_t nv_copies = (kv_hi >= kv_lo) ? (kv_hi - kv_lo + 1) : 0;
+    if (nu_copies > kMaxPeriodicCopies || nv_copies > kMaxPeriodicCopies ||
+        nu_copies * nv_copies > kMaxPeriodicCopies) {
+      result.status = TrimArrangeStatus::kUnresolved;
+      return result;
     }
 
     for (int64_t ku = ku_lo; ku <= ku_hi; ++ku) {
@@ -944,7 +1035,10 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       hi[i * 2 + 1] = std::max(segments[i].a[1], segments[i].b[1]);
     }
     FlatBvh2D sbvh;
-    sbvh.build(lo, hi);
+    if (sbvh.build(lo, hi) != PHX_MC_OK) {
+      result.status = TrimArrangeStatus::kUnresolved;
+      return result;
+    }
     cand_pairs = sbvh.self_pairs(tol);
   }
 
@@ -1147,7 +1241,10 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       phi[i * 2 + 1] = pt[1];
     }
     FlatBvh2D pbvh;
-    pbvh.build(plo, phi);
+    if (pbvh.build(plo, phi) != PHX_MC_OK) {
+      result.status = TrimArrangeStatus::kUnresolved;
+      return result;
+    }
     for (const auto& [i, j] : pbvh.self_pairs(tol)) {
       const int32_t ri = uniq_reps[static_cast<std::size_t>(i)];
       const int32_t rj = uniq_reps[static_cast<std::size_t>(j)];
@@ -1469,7 +1566,10 @@ TrimArrangeResult TrimArrangement2D::arrange(const TrimArrangeInput& input) {
       phi[pi * 2 + 0] = pos_cycles[pi].bbox_max[0];
       phi[pi * 2 + 1] = pos_cycles[pi].bbox_max[1];
     }
-    pos_bvh.build(plo, phi);
+    if (pos_bvh.build(plo, phi) != PHX_MC_OK) {
+      result.status = TrimArrangeStatus::kUnresolved;
+      return result;
+    }
   }
   std::vector<int32_t> cand_parents;
 

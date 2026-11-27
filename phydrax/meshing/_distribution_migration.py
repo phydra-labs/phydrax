@@ -659,7 +659,7 @@ def prepare_ownerlocal_migration(
     Every transfer is privately staged. No caller-visible state is changed until
     ``accept_ownerlocal_migration`` completes its collective identity agreement.
     """
-    from ._distribution import _owner_group_fail_if_any
+    from ._distribution import _owner_group_allgather, _owner_group_fail_if_any
 
     if not isinstance(state, OwnerLocalMigrationState):
         raise TypeError("state must be OwnerLocalMigrationState.")
@@ -786,6 +786,34 @@ def prepare_ownerlocal_migration(
         f"{axis}_content",
         "simplex migration content preservation",
     )
+    local_placement = canonical_fingerprint(
+        {
+            "rank": rank,
+            "source_cells": canonical_array_hex_fingerprint(
+                np.sort(np.asarray(forest.cell_ids, dtype=np.int64))
+            ),
+            "source_vertices": canonical_array_hex_fingerprint(
+                np.sort(np.asarray(forest.vertex_ids, dtype=np.int64))
+            ),
+            "target_cells": canonical_array_hex_fingerprint(
+                np.sort(np.asarray(candidate_state.forest.cell_ids, dtype=np.int64))
+            ),
+            "target_vertices": canonical_array_hex_fingerprint(
+                np.sort(np.asarray(candidate_state.forest.vertex_ids, dtype=np.int64))
+            ),
+            "target_edges": canonical_array_hex_fingerprint(
+                np.asarray(candidate_state.forest.protected_edge_ids, dtype=np.int64)
+            ),
+        }
+    )
+    placement_copies = _owner_group_allgather(
+        np.frombuffer(bytes.fromhex(local_placement), dtype=np.uint8),
+        execution_group,
+        f"{axis}_placement",
+    )
+    placement_digests = [
+        np.asarray(row, dtype=np.uint8).tobytes().hex() for row in placement_copies
+    ]
     migration_id = canonical_fingerprint(
         {
             "kind": "owner-local-simplex-migration",
@@ -794,6 +822,7 @@ def prepare_ownerlocal_migration(
             "group": execution_group.spec.group_id,
             "part_count": part_count,
             "axis": axis,
+            "placement": placement_digests,
         }
     )
     evidence = OwnerLocalMigrationEvidence(

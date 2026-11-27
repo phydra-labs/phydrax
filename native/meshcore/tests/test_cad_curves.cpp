@@ -713,6 +713,75 @@ void intersection_chart_shift() {
   PHX_CHECK_NEAR(right_limit[0]-left_limit[0],2*pi,1e-12);
   PHX_CHECK_NEAR(right_limit[1],left_limit[1],1e-12);
 }
+
+// Verifies C-ABI error-path zero-initialization, NaN/negative volume tolerance rejection,
+// and safe handling of unresolved curve results without unsigned 0 - 1 underflow.
+void capi_error_and_underflow_guards() {
+  int64_t surf_sizes[9];
+  std::fill(surf_sizes, surf_sizes + 9, int64_t{-7});
+  PHX_CHECK(phx_mc_cad_surface_result_sizes(nullptr, surf_sizes) == PHX_MC_INVALID_ARGUMENT);
+  for (int64_t v : surf_sizes) PHX_CHECK(v == 0);
+
+  int64_t vol_sizes[7];
+  std::fill(vol_sizes, vol_sizes + 7, int64_t{-7});
+  PHX_CHECK(phx_mc_cad_volume_bank_sizes(nullptr, vol_sizes) == PHX_MC_INVALID_ARGUMENT);
+  for (int64_t v : vol_sizes) PHX_CHECK(v == 0);
+
+  int64_t chart_sizes[3];
+  std::fill(chart_sizes, chart_sizes + 3, int64_t{-7});
+  PHX_CHECK(phx_mc_cad_chart_sizes(nullptr, chart_sizes) == PHX_MC_INVALID_ARGUMENT);
+  for (int64_t v : chart_sizes) PHX_CHECK(v == 0);
+
+  int64_t count = -7;
+  int32_t retries = -7;
+  PHX_CHECK(phx_mc_cad_surface_pole_sectors(nullptr, 0, nullptr, &count) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(count == 0);
+  count = -7;
+  PHX_CHECK(phx_mc_cad_surface_refinement(nullptr, 0, nullptr, &count, &retries) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(count == 0 && retries == 0);
+
+  // Trigger an early curve discretization PHX_MC_UNRESOLVED on a degenerate zero-speed curve,
+  // ensuring phx_mc_cad_surface_result_sizes/export never underflow curves.offsets.size() - 1.
+  Fixture f;
+  auto s = plane(f);
+  auto pc = line2(f);
+  auto zero_curve = f.templ("line3", {0, 0, 0, 0, 0, 0});
+  f.face(s);
+  f.curve(zero_curve, 0, 1);
+  f.use(0, 0, pc, 0, 1);
+  auto m = f.model();
+  const double sizes_arr[] = {0.5};
+  const double tols[] = {0.01};
+  phx_mc_cad_surface_controls sc{sizes_arr, tols, tols, 0.5, 1.3, 1e-8};
+  phx_mc_cad_surface_result* handle = nullptr;
+  const int32_t st = phx_mc_cad_mesh_surface(&m, &sc, &handle, 1);
+  if (handle != nullptr) {
+    int64_t out_sizes[9];
+    std::fill(out_sizes, out_sizes + 9, int64_t{-1});
+    PHX_CHECK(phx_mc_cad_surface_result_sizes(handle, out_sizes) == PHX_MC_OK);
+    PHX_CHECK(out_sizes[5] >= 0);
+    phx_mc_cad_surface_result_free(handle);
+  }
+  PHX_CHECK(st != PHX_MC_OK);
+
+  // Reject NaN and negative volume quality controls in phx_mc_cad_tetrahedralize_solid.
+  phx_mc_cad_volume_controls vc{};
+  vc.radius_edge_bound = std::numeric_limits<double>::quiet_NaN();
+  vc.min_dihedral_degrees = 10.0;
+  vc.min_relative_determinant = 0.01;
+  vc.geometry_order = 1;
+  vc.max_dihedral_degrees = 170.0;
+  phx_mc_cad_surface_result* vol_handle = nullptr;
+  PHX_CHECK(phx_mc_cad_tetrahedralize_solid(&m, &sc, &vc, &vol_handle, 1) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(vol_handle == nullptr);
+  vc.radius_edge_bound = 2.0;
+  vc.min_dihedral_degrees = -1.0;
+  PHX_CHECK(phx_mc_cad_tetrahedralize_solid(&m, &sc, &vc, &vol_handle, 1) ==
+            PHX_MC_INVALID_ARGUMENT);
+}
 }  // namespace
 
 int main() {
@@ -722,5 +791,6 @@ int main() {
   one_sided_spline_jets(); one_sided_cubic_jets();
   surface_knot_crossing(); degree_thirty_one_composite(); intersection_chart_shift(); quadric_closed_integral();
   anisotropic_small_features(); same_curve_small_feature(); gradation(); c_entry();
+  capi_error_and_underflow_guards();
   return phx::mc::test::finish("test_cad_curves");
 }

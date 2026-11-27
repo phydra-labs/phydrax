@@ -27,6 +27,7 @@ from ..._meshcore import (
     mesh_certify,
     mesh_remesh,
     MeshcoreError,
+    MeshcoreStatus,
     SolidWindingCode,
     surface_closure_audit,
     surface_fill_holes,
@@ -527,8 +528,17 @@ class SurfaceRepairArrays(StrictModule, NonTrainableState):
         evidence: SurfaceRepairEvidence,
         policy: SurfaceRepairPolicy,
     ) -> None:
-        pts = np.ascontiguousarray(np.asarray(vertices, dtype=np.float64))
-        tris = np.ascontiguousarray(np.asarray(triangles, dtype=np.int64))
+        raw_tris = np.asarray(triangles)
+        if raw_tris.dtype.kind not in "iu":
+            raise TypeError(
+                "SurfaceRepairArrays.triangles must contain integer vertex indices."
+            )
+        if raw_tris.dtype.kind == "u" and np.any(raw_tris > np.iinfo(np.int64).max):
+            raise ValueError(
+                "SurfaceRepairArrays.triangles exceed signed 64-bit index storage."
+            )
+        pts = np.ascontiguousarray(np.array(vertices, dtype=np.float64, copy=True))
+        tris = np.ascontiguousarray(np.array(raw_tris, dtype=np.int64, copy=True))
         if pts.ndim != 2 or pts.shape[1] != 3:
             raise ValueError("SurfaceRepairArrays.vertices must have shape (V, 3).")
         if tris.ndim != 2 or tris.shape[1] != 3:
@@ -537,6 +547,8 @@ class SurfaceRepairArrays(StrictModule, NonTrainableState):
             raise TypeError("evidence must be SurfaceRepairEvidence.")
         if not isinstance(policy, SurfaceRepairPolicy):
             raise TypeError("policy must be SurfaceRepairPolicy.")
+        pts.setflags(write=False)
+        tris.setflags(write=False)
         self.vertices = pts
         self.triangles = tris
         self.evidence = evidence
@@ -640,7 +652,16 @@ def _extract_input_arrays(
             "surface must be a SurfaceModel or a (vertices, triangles) tuple."
         )
     pts = np.ascontiguousarray(np.asarray(surface[0], dtype=np.float64))
-    tris = np.ascontiguousarray(np.asarray(surface[1], dtype=np.int64))
+    raw_tris = np.asarray(surface[1])
+    if raw_tris.dtype.kind not in "iu":
+        raise SurfaceRepairError(
+            "invalid_input", "Input triangles must contain integer vertex indices."
+        )
+    if raw_tris.dtype.kind == "u" and np.any(raw_tris > np.iinfo(np.int64).max):
+        raise SurfaceRepairError(
+            "invalid_input", "Input triangle vertex indices exceed signed 64-bit range."
+        )
+    tris = np.ascontiguousarray(raw_tris.astype(np.int64, copy=False))
     if pts.ndim != 2 or pts.shape[1] != 3:
         raise SurfaceRepairError(
             "invalid_input", "Input vertices must have shape (V, 3)."
@@ -713,7 +734,19 @@ def _run_arrangement_stage(
             )
             return stage.vertices, stage.triangles, True
         return stage.vertices, stage.triangles, False
-    except (ArrangementFailure, MeshcoreError) as error:
+    except ArrangementFailure as error:
+        raise SurfaceRepairError(
+            "embedding_failed",
+            f"Exact self-arrangement refused input soup: {error}",
+        ) from error
+    except MeshcoreError as error:
+        if error.status in (
+            MeshcoreStatus.ALLOCATION_FAILURE,
+            MeshcoreStatus.CAPACITY_EXCEEDED,
+            MeshcoreStatus.INTERNAL_ERROR,
+            MeshcoreStatus.INVALID_ARGUMENT,
+        ):
+            raise
         raise SurfaceRepairError(
             "embedding_failed",
             f"Exact self-arrangement refused input soup: {error}",
@@ -820,31 +853,78 @@ def _verify_repaired_surface(
         return closure, False
     embedding = verify_surface_embedding(pts, tris)
     finding_count = int(embedding.findings.shape[0])
-    if closure.boundary_edges == 0 and counters.split_pinch_vertices == 0:
-        if finding_count > 0:
-            raise SurfaceRepairError(
-                "embedding_failed",
-                f"Post-repair exact embedding audit reported {finding_count} defect(s).",
-                finding_count=finding_count,
-            )
-        return closure, True
-    illegal_kinds = (
-        int(SurfaceFindingKind.OUTSIDE_DOMAIN),
-        int(SurfaceFindingKind.DEGENERATE),
-        int(SurfaceFindingKind.CONTACT),
-    )
     kinds = (
         embedding.findings["kind"]
         if finding_count > 0
         else np.empty((0,), dtype=np.int32)
     )
-    illegal = int(np.sum(np.isin(kinds, illegal_kinds)))
-    if illegal > 0 and counters.split_pinch_vertices == 0:
-        raise SurfaceRepairError(
-            "embedding_failed",
-            f"Post-repair exact contact audit reported {illegal} illegal contact(s).",
-            finding_count=illegal,
+    if closure.boundary_edges == 0:
+        non_contact = int(np.sum(kinds != int(SurfaceFindingKind.CONTACT)))
+        if non_contact > 0:
+            raise SurfaceRepairError(
+                "embedding_failed",
+                f"Post-repair exact embedding audit reported {non_contact} non-contact defect(s).",
+                finding_count=non_contact,
+            )
+    else:
+        non_contact_illegal = (
+            int(SurfaceFindingKind.OUTSIDE_DOMAIN),
+            int(SurfaceFindingKind.DEGENERATE),
+            int(SurfaceFindingKind.EMPTY),
         )
+        illegal_non_contact = int(np.sum(np.isin(kinds, non_contact_illegal)))
+        if illegal_non_contact > 0:
+            raise SurfaceRepairError(
+                "embedding_failed",
+                f"Post-repair exact embedding audit reported {illegal_non_contact} defect(s).",
+                finding_count=illegal_non_contact,
+            )
+    contact_count = int(np.sum(kinds == int(SurfaceFindingKind.CONTACT)))
+    if contact_count > 0:
+        if counters.split_pinch_vertices == 0:
+            raise SurfaceRepairError(
+                "embedding_failed",
+                f"Post-repair exact contact audit reported {contact_count} illegal contact(s).",
+                finding_count=contact_count,
+            )
+        # Pinch splitting duplicates coincident vertices with zero drift. Welding
+        # bitwise-identical coordinates turns legitimate pinch touches into shared
+        # combinatorial incidence while preserving any genuine transverse contact,
+        # coplanar overlap, degeneracy, or out-of-domain failure.
+        unique_pts, inverse = np.unique(pts, axis=0, return_inverse=True)
+        merged_tris = inverse.reshape(-1)[tris]
+        if np.any(
+            (merged_tris[:, 0] == merged_tris[:, 1])
+            | (merged_tris[:, 1] == merged_tris[:, 2])
+            | (merged_tris[:, 2] == merged_tris[:, 0])
+        ):
+            raise SurfaceRepairError(
+                "embedding_failed",
+                "Post-repair surface contains a triangle with coincident vertices.",
+                finding_count=contact_count,
+            )
+        welded_embedding = verify_surface_embedding(
+            np.ascontiguousarray(unique_pts, dtype=np.float64),
+            np.ascontiguousarray(merged_tris, dtype=np.int64),
+        )
+        welded_kinds = (
+            welded_embedding.findings["kind"]
+            if welded_embedding.findings.shape[0] > 0
+            else np.empty((0,), dtype=np.int32)
+        )
+        genuine_illegal = (
+            int(SurfaceFindingKind.OUTSIDE_DOMAIN),
+            int(SurfaceFindingKind.DEGENERATE),
+            int(SurfaceFindingKind.CONTACT),
+            int(SurfaceFindingKind.EMPTY),
+        )
+        genuine_count = int(np.sum(np.isin(welded_kinds, genuine_illegal)))
+        if genuine_count > 0:
+            raise SurfaceRepairError(
+                "embedding_failed",
+                f"Post-repair exact embedding audit reported {genuine_count} defect(s) beyond pinch-vertex contact.",
+                finding_count=genuine_count,
+            )
     return closure, finding_count == 0
 
 
@@ -905,42 +985,57 @@ def _repair_surface_core(
             pts, tris, active_policy, counters
         )
 
-    # Stage 5a: exact 3D arrangement cell-complex solid extraction.
+    # Stage 5a: resolve hole-fill cap collisions via exact self-arrangement,
+    # and run solid extraction only when explicitly requested by policy.
     if not extracted_solid and (active_policy.extract_solid or had_cap_collision):
         pts, tris, extracted_solid = _run_arrangement_stage(
             pts,
             tris,
             active_policy,
             counters,
-            extract_if_closed=True,
-            force_extract=True,
+            extract_if_closed=active_policy.extract_solid,
+            force_extract=active_policy.extract_solid,
         )
     if tris.shape[0] == 0:
         raise SurfaceRepairError(
             "empty_output", "Surface repair produced zero surviving triangles."
         )
 
-    # Stage 5b / 6a: shell orientation & debris pruning (skip no-op calls).
-    need_orient = active_policy.orient_shells and not extracted_solid
-    if need_orient or active_policy.prune_small_components:
-        oriented = surface_orient_and_prune(
+    # Stage 5b / 6a: prune debris before orienting shells so pruning an enclosing
+    # shell never leaves an inner cavity inverted.
+    if active_policy.prune_small_components:
+        pruned = surface_orient_and_prune(
             pts,
             tris,
-            orient_shells=need_orient,
-            prune_small=active_policy.prune_small_components,
+            orient_shells=False,
+            prune_small=True,
             min_component_faces=active_policy.min_component_faces,
             min_component_area_fraction=active_policy.min_component_area_fraction,
             min_component_volume_fraction=active_policy.min_component_volume_fraction,
         )
+        pts, tris = pruned.vertices, pruned.triangles
+        counters.pruned_component_count += pruned.pruned_component_count
+        counters.pruned_face_count += pruned.pruned_face_count
+        if tris.shape[0] == 0:
+            raise SurfaceRepairError(
+                "empty_output", "All surface components were pruned by size filters."
+            )
+    need_orient = active_policy.orient_shells and (
+        not extracted_solid or counters.pruned_component_count > 0
+    )
+    if need_orient:
+        oriented = surface_orient_and_prune(
+            pts,
+            tris,
+            orient_shells=True,
+            prune_small=False,
+            min_component_faces=0,
+            min_component_area_fraction=0.0,
+            min_component_volume_fraction=0.0,
+        )
         pts, tris = oriented.vertices, oriented.triangles
         counters.flipped_face_count += oriented.flipped_face_count
         counters.cavity_component_count += oriented.cavity_component_count
-        counters.pruned_component_count += oriented.pruned_component_count
-        counters.pruned_face_count += oriented.pruned_face_count
-    if tris.shape[0] == 0:
-        raise SurfaceRepairError(
-            "empty_output", "All surface components were pruned by size filters."
-        )
 
     # Stage 6b: optional certified surface remesh & Hausdorff bound.
     pts, tris = _run_polish_stage(pts, tris, active_policy, counters)
@@ -1026,6 +1121,11 @@ def repair_surface_mesh(
         ),
         cell_tags=(),
     )
+    if pts.shape[0] > np.iinfo(np.int32).max:
+        raise SurfaceRepairError(
+            "invalid_input",
+            "Repaired surface vertex count exceeds signed 32-bit connectivity range.",
+        )
     repaired_surface = SurfaceModel.from_triangles(
         pts,
         tris.astype(np.int32, copy=False),

@@ -471,6 +471,7 @@ struct IgesBuilder {
     std::string label;
     int32_t subscript = 0;
     std::string pd_text;  // full PD text including leading entity_type and record_delim
+    int32_t color_number = 0;
   };
   std::vector<DeRecord> records;
 
@@ -547,8 +548,8 @@ struct IgesBuilder {
                     pd_ptrs[i], r.structure_ptr, 0, 0, 0, r.transform_ptr, 0,
                     r.status_number);
       char d2[80];
-      std::snprintf(d2, sizeof(d2), "%8d%8d%8d%8u%8d%8s%8s%8.8s%8d", r.entity_type, 0, 0,
-                    pd_counts[i], r.form, "", "", r.label.c_str(), r.subscript);
+      std::snprintf(d2, sizeof(d2), "%8d%8d%8d%8u%8d%8s%8s%8.8s%8d", r.entity_type, 0,
+                    r.color_number, pd_counts[i], r.form, "", "", r.label.c_str(), r.subscript);
       out += pad_line(std::string_view(d1, 72), 72, 'D', ++d_count, use_crlf);
       out += pad_line(std::string_view(d2, 72), 72, 'D', ++d_count, use_crlf);
     }
@@ -860,6 +861,168 @@ void test_iges_refusals() {
   }
 }
 
+void test_codec_audit_regressions() {
+  // 1. STEP ISO-8859-2..9 codepages (B 8.16) & UTF-16 surrogate / control-char refusal (M4).
+  {
+    std::string dec;
+    std::string derr;
+    // ISO-8859-2 (\PB\) shifted '!' (0x21 + 0x80 = 0xA1) -> U+0104 'Ą' (0xC4 0x84)
+    PHX_CHECK(decode_step_string("'\\PB\\\\S\\!\\PA\\\\S\\!'", dec, derr));
+    PHX_CHECK(dec == std::string("\xC4\x84\xC2\xA1"));
+    // Undefined slot in ISO-8859-3 (\PC\ + 0xA5 = '%') must fail closed.
+    PHX_CHECK(!decode_step_string("'\\PC\\\\S\\%'", dec, derr));
+    // UTF-16 surrogates in \X2\ and \X4\ must be rejected.
+    PHX_CHECK(!decode_step_string("'\\X2\\D800\\X0\\'", dec, derr));
+    PHX_CHECK(!decode_step_string("'\\X4\\0000DFFF\\X0\\'", dec, derr));
+    // ISO 10303-21 §5.6: CR/LF inside Part 21 string literals are legal line-wrapping
+    // characters that must be skipped during lexing and decoding.
+    {
+      const std::string wrapped_step =
+          "ISO-10303-21;HEADER;FILE_DESCRIPTION(('of mechanical parts and assemblies\r\n'),'2;1');"
+          "FILE_SCHEMA(('AP214'));ENDSEC;DATA;#1=A('line1\r\nline2','don'\r\n't');ENDSEC;"
+          "END-ISO-10303-21;\r\n";
+      StepDocument doc;
+      StepParseError err;
+      PHX_CHECK(parse_step(wrapped_step.data(), static_cast<int64_t>(wrapped_step.size()), doc, err));
+      PHX_CHECK(doc.header.file_description.size() == 1U);
+      PHX_CHECK(doc.header.file_description[0] == "of mechanical parts and assemblies");
+      PHX_CHECK(doc.entities.size() == 1U);
+      const auto& p0 = doc.parts[doc.entities[0].part_offset];
+      PHX_CHECK(p0.arg_count == 2U);
+      PHX_CHECK(decode_step_string(doc.slice(doc.values[p0.arg_offset].raw_span), dec, derr));
+      PHX_CHECK(dec == "line1line2");
+      PHX_CHECK(decode_step_string(doc.slice(doc.values[p0.arg_offset + 1U].raw_span), dec, derr));
+      PHX_CHECK(dec == "don't");
+    }
+    // Other raw ASCII control bytes (< 0x20 excluding CR/LF, and 0x7F) MUST still be rejected.
+    for (const char bad_ctrl : {'\x01', '\x09', '\x1f', '\x7f'}) {
+      std::string ctrl_step =
+          "ISO-10303-21;HEADER;FILE_SCHEMA(('AP214'));ENDSEC;DATA;#1=A('a";
+      ctrl_step.push_back(bad_ctrl);
+      ctrl_step += "b');ENDSEC;END-ISO-10303-21;";
+      StepDocument doc;
+      StepParseError err;
+      PHX_CHECK(!parse_step(ctrl_step.data(), static_cast<int64_t>(ctrl_step.size()), doc, err));
+      PHX_CHECK(err.kind == StepErrorKind::kMalformedSyntax);
+      std::string bad_quoted = "'a";
+      bad_quoted.push_back(bad_ctrl);
+      bad_quoted += "b'";
+      PHX_CHECK(!decode_step_string(bad_quoted, dec, derr));
+    }
+  }
+
+  // 2. IGES negative DE color ref (Type 314) in reference graph (B 8.20).
+  {
+    IgesBuilder b;
+    IgesBuilder::DeRecord color_def{};
+    color_def.entity_type = 314;
+    color_def.label = "CLR1";
+    color_def.pd_text = "314,100.0,0.0,0.0;";
+    const int32_t clr_de = b.add(color_def);
+    IgesBuilder::DeRecord line_rec{};
+    line_rec.entity_type = 110;
+    line_rec.label = "L1";
+    line_rec.pd_text = "110,0.0,0.0,0.0,1.0,0.0,0.0;";
+    line_rec.color_number = -clr_de;
+    b.add(line_rec);
+    const std::string iges = b.build();
+    IgesDocument doc;
+    IgesParseError err;
+    PHX_CHECK(parse_iges(iges.data(), static_cast<int64_t>(iges.size()), doc, err));
+    const IgesCsrGraph csr = extract_reference_graph(doc);
+    PHX_CHECK(csr.target_de_pointers.size() == 1U);
+    PHX_CHECK(csr.target_de_pointers[0] == clr_de);
+
+    // Dangling negative color DE must fail graph validation!
+    IgesBuilder b_bad;
+    IgesBuilder::DeRecord bad_line{};
+    bad_line.entity_type = 110;
+    bad_line.label = "L2";
+    bad_line.pd_text = "110,0.0,0.0,0.0,1.0,0.0,0.0;";
+    bad_line.color_number = -99;
+    b_bad.add(bad_line);
+    const std::string bad_iges = b_bad.build();
+    IgesDocument bad_doc;
+    IgesParseError bad_err;
+    PHX_CHECK(!parse_iges(bad_iges.data(), static_cast<int64_t>(bad_iges.size()), bad_doc, bad_err));
+    PHX_CHECK(bad_err.kind == IgesErrorKind::kDanglingReference);
+    PHX_CHECK(bad_err.de_pointer == 99);
+  }
+
+  // 3. IGES Form-0 analytic surfaces (190-198) ignore trailing NA backpointer count (H13).
+  {
+    IgesBuilder b;
+    const int32_t pt = b.add({116, 0, 0, 0, 0, "P", 0, "116,0.0,0.0,0.0,0;"});
+    const int32_t dir = b.add({123, 0, 0, 0, 0, "D", 0, "123,0.0,0.0,1.0;"});
+    // Form 0 Plane (190) with trailing NA=2, NP=0 must NOT treat 2 as a dangling DE!
+    b.add({190, 0, 0, 0, 0, "PLN0", 0,
+           "190," + std::to_string(pt) + "," + std::to_string(dir) + ",2,0;"});
+    // Form 0 Cylinder (192) with radius 1.0 and trailing NA=2
+    b.add({192, 0, 0, 0, 0, "CYL0", 0,
+           "192," + std::to_string(pt) + "," + std::to_string(dir) + ",1.0,2,0;"});
+    // Form 0 Sphere (196) with radius 1.0 and trailing NA=2
+    b.add({196, 0, 0, 0, 0, "SPH0", 0, "196," + std::to_string(pt) + ",1.0,2,0;"});
+    const std::string iges = b.build();
+    IgesDocument doc;
+    IgesParseError err;
+    PHX_CHECK(parse_iges(iges.data(), static_cast<int64_t>(iges.size()), doc, err));
+
+    // Form 1 Plane with dangling DEREFD=99 MUST still be caught!
+    IgesBuilder b1;
+    const int32_t pt1 = b1.add({116, 0, 0, 0, 0, "P", 0, "116,0.0,0.0,0.0,0;"});
+    const int32_t dir1 = b1.add({123, 0, 0, 0, 0, "D", 0, "123,0.0,0.0,1.0;"});
+    b1.add({190, 0, 0, 0, 1, "PLN1", 0,
+            "190," + std::to_string(pt1) + "," + std::to_string(dir1) + ",99;"});
+    const std::string iges1 = b1.build();
+    PHX_CHECK(!parse_iges(iges1.data(), static_cast<int64_t>(iges1.size()), doc, err));
+    PHX_CHECK(err.kind == IgesErrorKind::kDanglingReference);
+    PHX_CHECK(err.de_pointer == 99);
+  }
+
+  // 4. IGES Global delimiter validation + Entity 118/130/402 ref traversal (M5).
+  {
+    IgesBuilder b_sp;
+    b_sp.global_text =
+        "  1H| , 1H@ |6Hsender|8Hcust.igs|7Hphydrax|7Hphydrax|32|38|6|308|15|5Hmodel|"
+        "1.0|6|1HM|1|0.001|15H20260101.000000|1.0D-05|100.0|6Hauthor|6Hphydra|11|0@";
+    // Note: spaces before/after 1H| followed by '|' then spaces before 1H@ followed by '|'.
+    b_sp.global_text =
+        "  1H| |  1H@ |6Hsender|8Hcust.igs|7Hphydrax|7Hphydrax|32|38|6|308|15|5Hmodel|"
+        "1.0|6|1HM|1|0.001|15H20260101.000000|1.0D-05|100.0|6Hauthor|6Hphydra|11|0@";
+    b_sp.add({110, 0, 0, 0, 0, "L1", 0, "110|0.0|0.0|0.0|1.0|0.0|0.0@"});
+    const std::string sp_iges = b_sp.build();
+    IgesDocument doc;
+    IgesParseError err;
+    PHX_CHECK(parse_iges(sp_iges.data(), static_cast<int64_t>(sp_iges.size()), doc, err));
+    PHX_CHECK(doc.global.param_delimiter == '|');
+    PHX_CHECK(doc.global.record_delimiter == '@');
+
+    // Space delimiter '1H ' must be refused!
+    IgesBuilder b_bad_d;
+    b_bad_d.global_text = "1H  1H; 6Hsender;";
+    b_bad_d.add({110, 0, 0, 0, 0, "L1", 0, "110 0.0 0.0 0.0 1.0 0.0 0.0;"});
+    const std::string bad_d = b_bad_d.build();
+    PHX_CHECK(!parse_iges(bad_d.data(), static_cast<int64_t>(bad_d.size()), doc, err));
+    PHX_CHECK(err.kind == IgesErrorKind::kMalformedGlobal);
+
+    // Entity 118 (Ruled Surface) dangling ref must be caught!
+    IgesBuilder b118;
+    b118.add({118, 0, 0, 0, 0, "RUL", 0, "118,99,101,0,0;"});
+    const std::string s118 = b118.build();
+    PHX_CHECK(!parse_iges(s118.data(), static_cast<int64_t>(s118.size()), doc, err));
+    PHX_CHECK(err.kind == IgesErrorKind::kDanglingReference);
+    PHX_CHECK(err.de_pointer == 99);
+
+    // Entity 402 Form 1 (Group) dangling ref must be caught!
+    IgesBuilder b402;
+    b402.add({402, 0, 0, 0, 1, "GRP", 0, "402,1,77;"});
+    const std::string s402 = b402.build();
+    PHX_CHECK(!parse_iges(s402.data(), static_cast<int64_t>(s402.size()), doc, err));
+    PHX_CHECK(err.kind == IgesErrorKind::kDanglingReference);
+    PHX_CHECK(err.de_pointer == 77);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -873,6 +1036,7 @@ int main() {
   test_iges_valid_geometry_and_brep();
   test_iges_custom_delimiters();
   test_iges_refusals();
+  test_codec_audit_regressions();
 
   return phx::mc::test::finish("test_cad_codecs");
 }

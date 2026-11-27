@@ -59,6 +59,11 @@ from ._adaptation import (
     MetricMeshAdaptation,
     prepare_mesh_adaptation,
 )
+from ._association import (
+    _incidence_pairs,
+    GeometryAssociation,
+    GeometryAssociationKind,
+)
 from ._audit import CellMeshManifoldScope
 from ._canonical import certify_cell_mesh
 from ._certification import MeshCertificationReport
@@ -835,6 +840,94 @@ def _boundary_mask(mesh: CellMesh, /) -> np.ndarray:
     return np.asarray(mesh.topology.entities(0).subset("boundary").mask, dtype=np.bool_)
 
 
+def _require_motion_associations_valid(
+    source: CellMeshingResult,
+    target_mesh: CellMesh,
+    associations: tuple[GeometryAssociation, ...],
+    /,
+) -> None:
+    """Refuse unrefreshed coordinate-dependent associations on moved mesh entities."""
+    if not associations:
+        return
+    moved_vertices = ~np.all(
+        np.asarray(source.mesh.coordinates) == np.asarray(target_mesh.coordinates),
+        axis=1,
+    )
+    if not np.any(moved_vertices):
+        return
+    entity_sets = {
+        target_mesh.entity_set(dimension).entity_set_id: dimension
+        for dimension in range(target_mesh.topological_dimension + 1)
+    }
+    moved_by_dim: dict[int, np.ndarray] = {0: moved_vertices}
+    row_lookup_by_dim: dict[int, dict[int, int]] = {}
+    for association in associations:
+        dimension = entity_sets.get(association.target_entity_set_id)
+        if dimension is None:
+            continue
+        entity_moved = moved_by_dim.get(dimension)
+        if entity_moved is None:
+            count = target_mesh.entity_set(dimension).count
+            pairs = _incidence_pairs(target_mesh, 0, dimension)
+            entity_moved = np.zeros((count,), dtype=np.bool_)
+            entity_moved[pairs[moved_vertices[pairs[:, 0]], 1]] = True
+            moved_by_dim[dimension] = entity_moved
+        row_by_id = row_lookup_by_dim.get(dimension)
+        if row_by_id is None:
+            entity_ids = np.asarray(
+                target_mesh.entity_set(dimension).entity_ids, dtype=np.int64
+            )
+            row_by_id = {
+                int(identifier): row for row, identifier in enumerate(entity_ids)
+            }
+            row_lookup_by_dim[dimension] = row_by_id
+        target_ids = np.asarray(association.target_global_ids, dtype=np.int64)
+        moved_rows = np.asarray(
+            [
+                bool(entity_moved[row_by_id[int(identifier)]])
+                if int(identifier) in row_by_id
+                else False
+                for identifier in target_ids
+            ],
+            dtype=np.bool_,
+        )
+        if not np.any(moved_rows):
+            continue
+        moved_indices = np.flatnonzero(moved_rows).tolist()
+        parameters = np.asarray(association.parameters, dtype=np.float64)
+        has_parameters = bool(np.any(np.isfinite(parameters[moved_rows])))
+        has_exact_points = any(
+            association.source_parameter_points[row] is not None for row in moved_indices
+        )
+        has_intervals = any(
+            association.source_parameter_intervals[row] is not None
+            or association.target_parameter_intervals[row] is not None
+            for row in moved_indices
+        )
+        has_pieces = any(
+            association.target_reference_pieces[row] is not None for row in moved_indices
+        )
+        resolved_moved = np.asarray(association.resolved, dtype=np.bool_)[moved_rows]
+        dims_moved = np.asarray(association.source_dimensions, dtype=np.int64)[moved_rows]
+        has_boundary_geometry = association.association_kind in (
+            GeometryAssociationKind.BREP,
+            GeometryAssociationKind.CURVE,
+            GeometryAssociationKind.SURFACE,
+        ) and bool(np.any(resolved_moved & (dims_moved < target_mesh.ambient_dimension)))
+        if (
+            has_parameters
+            or has_exact_points
+            or has_intervals
+            or has_pieces
+            or association.exact
+            or has_boundary_geometry
+        ):
+            raise ValueError(
+                "Fixed-topology mesh motion cannot carry stale coordinate-dependent "
+                "geometry associations without a reprojection authority."
+            )
+
+
 def _motion_target(
     source: CellMeshingResult,
     mesh: CellMesh,
@@ -858,6 +951,7 @@ def _motion_target(
     transition = None
     material_transition = None
     associations = source.associations
+    associations_renewed = False
     try:
         if not _piecewise_linear_geometry(source.mesh, source.geometry):
             raise ValueError(
@@ -927,12 +1021,19 @@ def _motion_target(
                 transition=transition,
             )
             if renewed_inputs is not None:
-                inputs, validated_witnesses, _ = renewed_inputs
+                inputs, validated_witnesses, cad_tables = renewed_inputs
+                if cad_tables:
+                    associations = cad_tables
+                    associations_renewed = True
         else:
             inputs, validated_witnesses, associations = renew_planar_motion_source(
                 source, mesh, geometry, source_transition
             )
-            assert source.certification is not None
+            associations_renewed = True
+            if source.certification is None:
+                raise ValueError(
+                    "Planar source translation requires retained source certification."
+                )
             original_features = source.certification.inputs.protected_features or ()
             successor_features = inputs.protected_features or ()
             renamed_features = {
@@ -953,8 +1054,12 @@ def _motion_target(
                 else label
                 for label in labels
             )
+        if not associations_renewed:
+            _require_motion_associations_valid(source, mesh, associations)
         audit_policy = (
-            None if source.certification is None else source.certification.audit_policy
+            source.audit.policy
+            if source.certification is None
+            else source.certification.audit_policy
         )
         result = certify_cell_mesh(
             mesh,
@@ -3263,23 +3368,6 @@ def advance_owner_local_mesh_motion(
                     recovered[route] = value
                     assigned[route] = True
                 target_coordinates[assigned] = recovered[assigned]
-                target_coordinates, _, _ = _owner_local_sync_coordinates(
-                    source,
-                    target_coordinates,
-                    execution_group,
-                    local_rank,
-                    f"{axis}_accepted",
-                )
-                target_mesh_check, _, _, _, _ = _owner_local_motion_mesh(
-                    source, target_coordinates, fixed
-                )
-                if not np.array_equal(
-                    np.asarray(target_mesh_check.coordinates),
-                    np.asarray(local_motion.result.mesh.coordinates),
-                ):
-                    raise ValueError(
-                        "Owner-authored motion coordinates differ from the accepted transition."
-                    )
                 motion = local_motion
         elif periodic_target is None and (
             # The periodic coordinate bank is collective; only the local
@@ -3301,6 +3389,50 @@ def advance_owner_local_mesh_motion(
         )
     except Exception as error:
         return _owner_local_rejected(source, proposed, boundary_residual, str(error))
+
+    if periodic_target is None:
+        try:
+            target_coordinates, _, _ = _owner_local_sync_coordinates(
+                source,
+                target_coordinates,
+                execution_group,
+                local_rank,
+                f"{axis}_accepted",
+            )
+        except Exception as error:
+            return _owner_local_rejected(
+                source, target_coordinates, boundary_residual, str(error)
+            )
+        post_sync_error: str | None = None
+        try:
+            if np.asarray(source.cell_ids).size:
+                if motion is None or motion.result is None:
+                    raise ValueError(
+                        "Owner-local motion did not produce an accepted fixed-topology transition."
+                    )
+                target_mesh_check, _, _, _, _ = _owner_local_motion_mesh(
+                    source, target_coordinates, fixed
+                )
+                if not np.array_equal(
+                    np.asarray(target_mesh_check.coordinates),
+                    np.asarray(motion.result.mesh.coordinates),
+                ):
+                    raise ValueError(
+                        "Owner-authored motion coordinates differ from the accepted transition."
+                    )
+        except Exception as error:
+            post_sync_error = str(error)
+        try:
+            _owner_group_fail_if_any(
+                post_sync_error,
+                execution_group,
+                f"{axis}_accepted_check",
+                "owner-local motion geometry",
+            )
+        except Exception as error:
+            return _owner_local_rejected(
+                source, target_coordinates, boundary_residual, str(error)
+            )
 
     accepted_flag = np.asarray(
         [1 if motion is None or motion.accepted else 0], dtype=np.int32

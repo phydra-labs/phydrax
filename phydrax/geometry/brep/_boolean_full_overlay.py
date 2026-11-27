@@ -756,17 +756,46 @@ def _discover_all_source_pairs(
         for owner, region in regions.items()
     }
     owners = tuple(regions)
-    if len(owners) >= 8:
-        from ..._meshcore import NativeBrepSession
+    from ..._meshcore import meshcore_available, NativeBrepSession
 
+    if len(owners) >= 8 and meshcore_available():
         bbox_rows = np.empty((len(owners), 6), dtype=np.float64)
+        finite_indices: list[int] = []
+        nonfinite_indices: list[int] = []
         for idx, owner in enumerate(owners):
             lower, upper = boxes[owner]
-            bbox_rows[idx, :3] = np.asarray(lower, dtype=np.float64)
-            bbox_rows[idx, 3:] = np.asarray(upper, dtype=np.float64)
-        with NativeBrepSession.from_face_bboxes(bbox_rows) as bvh_session:
-            pair_indices = bvh_session.broad_phase_pairs(tolerance=1e-9)
-        candidate_pairs = [(owners[int(i)], owners[int(j)]) for i, j in pair_indices]
+            lo = np.asarray(lower, dtype=np.float64)
+            hi = np.asarray(upper, dtype=np.float64)
+            bbox_rows[idx, :3] = lo
+            bbox_rows[idx, 3:] = hi
+            if np.all(np.isfinite(lo)) and np.all(np.isfinite(hi)) and np.all(lo <= hi):
+                finite_indices.append(idx)
+            else:
+                nonfinite_indices.append(idx)
+        pair_index_set: set[tuple[int, int]] = set()
+        if len(finite_indices) >= 8:
+            with NativeBrepSession.from_face_bboxes(
+                bbox_rows[finite_indices]
+            ) as bvh_session:
+                pair_indices = bvh_session.broad_phase_pairs(tolerance=1e-9)
+            for i, j in pair_indices:
+                a_idx = finite_indices[int(i)]
+                b_idx = finite_indices[int(j)]
+                pair_index_set.add((a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx))
+        else:
+            for a_idx, b_idx in combinations(finite_indices, 2):
+                if overlap(boxes[owners[a_idx]], boxes[owners[b_idx]]):
+                    pair_index_set.add((a_idx, b_idx))
+        for nf_idx in nonfinite_indices:
+            for other_idx in range(len(owners)):
+                if other_idx == nf_idx:
+                    continue
+                first_idx, second_idx = (
+                    (nf_idx, other_idx) if nf_idx < other_idx else (other_idx, nf_idx)
+                )
+                if overlap(boxes[owners[first_idx]], boxes[owners[second_idx]]):
+                    pair_index_set.add((first_idx, second_idx))
+        candidate_pairs = [(owners[i], owners[j]) for i, j in sorted(pair_index_set)]
     else:
         candidate_pairs = [
             pair
@@ -1015,8 +1044,7 @@ def _coaxial_faces_meet_on_shared_circle(
     quadratics = []
     ranges = []
     disks: list[Fraction | None] = []
-    for frame, region in zip(frames, regions, strict=True):
-        assert frame is not None
+    for frame, region in zip((first, second), regions, strict=True):
         if frame.axial_rate == 0:
             # A disk lies at one height along the common axis.
             height = rational_dot(
@@ -1056,7 +1084,8 @@ def _coaxial_faces_meet_on_shared_circle(
     if lower > upper:
         return True
     geometry = model.geometry
-    assert geometry is not None
+    if geometry is None:
+        return False
     circles = []
     for edge, edge_faces in enumerate(geometry.topology.edge_faces):
         if set(edge_faces) != set(faces) or geometry.edge_curves[edge] < 0:
@@ -1086,8 +1115,8 @@ def _coaxial_faces_meet_on_shared_circle(
         return disks[0] != disks[1]
     if disks[0] is not None or disks[1] is not None:
         height = disks[0] if disks[0] is not None else disks[1]
-        assert height is not None
-        return not (lower <= height <= upper) or shared(height)
+        if height is not None:
+            return not (lower <= height <= upper) or shared(height)
     difference = tuple(a - b for a, b in zip(quadratics[0], quadratics[1], strict=True))
     if all(value == 0 for value in difference):
         return False
@@ -1453,7 +1482,8 @@ def _lifted_arc_meets_only_at_vertices(
     parameter = gap / rate
     model_index, edge = lifted.lifted_edge
     geometry = state.models[model_index].geometry
-    assert geometry is not None
+    if geometry is None:
+        return False
     bounds = [Fraction.from_float(float(value)) for value in geometry.edge_ranges[edge]]
     if parameter < bounds[0] or parameter > bounds[1]:
         return True
@@ -1765,7 +1795,11 @@ def _boundary_facts(
             model_index, edge = arc.lifted_edge
             source_model = state.models[model_index]
             source_geometry = source_model.geometry
-            assert source_geometry is not None
+            if source_geometry is None:
+                raise BRepBooleanFailure(
+                    "BRepBoolean.lifted_edge.geometry must define source coedges; got None",
+                    (source_model.source_revision,),
+                )
             face = source_model.topology.edge_faces[edge][0]
             coedge = next(
                 coedge

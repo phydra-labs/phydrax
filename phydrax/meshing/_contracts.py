@@ -15,7 +15,12 @@ import numpy as np
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from .._validation import finite_real_scalar, nonnegative_integer, normalized_identifier
+from .._validation import (
+    finite_real_scalar,
+    integer,
+    nonnegative_integer,
+    normalized_identifier,
+)
 from ..geometry._planar_embedding import PlanarEmbedding
 from ..geometry.brep._model import BRepModel
 from ..typing import checked, parse
@@ -314,9 +319,9 @@ class CellMeshingTarget(StrictModule, NonTrainableState):
         geometry_order: int = 1,
         require_conforming: bool = True,
     ) -> None:
-        topological = int(topological_dimension)
-        ambient = int(ambient_dimension)
-        order = int(geometry_order)
+        topological = integer(topological_dimension, "topological_dimension")
+        ambient = integer(ambient_dimension, "ambient_dimension")
+        order = integer(geometry_order, "geometry_order")
         if topological <= 0 or ambient < topological:
             raise ValueError(
                 "Meshing dimensions must satisfy 0 < topological <= ambient."
@@ -1392,14 +1397,15 @@ class MeshingProviderInfo(StrictModule, NonTrainableState):
             or not execution_modes
         ):
             raise ValueError("Provider support sets must be non-empty.")
-        if any(dimension <= 0 for dimension in dimensions):
+        dims = tuple(integer(dimension, "dimensions") for dimension in dimensions)
+        if any(dimension <= 0 for dimension in dims):
             raise ValueError("Provider dimensions must be positive.")
         self.name, self.version, self.license_spdx = values
         self.operations = tuple(operations)
         self.source_kinds = tuple(source_kinds)
         self.capabilities = tuple(capabilities)
         self.cell_kinds = tuple(str(value) for value in cell_kinds)
-        self.dimensions = tuple(dimensions)
+        self.dimensions = dims
         self.execution_modes = tuple(execution_modes)
         self.provider_id = canonical_fingerprint(
             {
@@ -1439,8 +1445,8 @@ class MeshingSourceDescriptor(StrictModule, NonTrainableState):
     ) -> None:
         source = str(source_id).strip()
         revision = str(source_revision).strip()
-        topological = int(topological_dimension)
-        ambient = int(ambient_dimension)
+        topological = integer(topological_dimension, "topological_dimension")
+        ambient = integer(ambient_dimension, "ambient_dimension")
         if not source or not revision:
             raise ValueError("Meshing source identities must be non-empty.")
         if not isinstance(source_kind, MeshingSourceKind):

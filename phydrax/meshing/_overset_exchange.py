@@ -526,8 +526,8 @@ def _local_donor_candidates(
         donor_points = {
             index: _to_source(
                 np.asarray(query_points[index], dtype=np.float64)[None, :],
-                spec_by_name[queries[index][0]],
                 donor_spec,
+                spec_by_name[queries[index][0]],
             )
             for index in donor_queries
         }
@@ -2872,30 +2872,71 @@ class PreparedOwnerLocalOversetExchange(StrictModule, NonTrainableState):
         layouts: tuple[_LocalLayout, ...],
         /,
     ) -> np.ndarray:
-        if set(values) != {name for name, _, _ in layouts}:
-            raise ValueError(
-                "Owner-local overset values must match this process's exact field inventory."
+        local_error: Exception | None = None
+        local_arrays: dict[str, np.ndarray] = {}
+        is_complex = 0
+        try:
+            if not isinstance(values, Mapping) or set(values) != {
+                name for name, _, _ in layouts
+            }:
+                raise ValueError(
+                    "Owner-local overset values must match this process's exact field inventory."
+                )
+            arrays = {name: jnp.asarray(value) for name, value in values.items()}
+            if any(
+                not array.is_fully_addressable or array.shape != shape
+                for name, shape, _ in layouts
+                for array in (arrays[name],)
+            ):
+                raise ValueError(
+                    "Owner-local overset arrays must have their exact local shapes and be addressable."
+                )
+            local_dtype = np.dtype(
+                jnp.result_type(jnp.float64, *(array.dtype for array in arrays.values()))
             )
-        arrays = {name: jnp.asarray(value) for name, value in values.items()}
-        if any(
-            not array.is_fully_addressable or array.shape != shape
-            for name, shape, _ in layouts
-            for array in (arrays[name],)
+            if not np.issubdtype(local_dtype, np.inexact):
+                raise TypeError(
+                    "Owner-local overset field values must be real or complex."
+                )
+            is_complex = int(np.issubdtype(local_dtype, np.complexfloating))
+            for name, _, rows in layouts:
+                local = np.asarray(jax.device_get(arrays[name])).reshape(-1)
+                if local.size != len(rows):
+                    raise ValueError(
+                        "Owner-local field rows do not match their scalar entity layout."
+                    )
+                local_arrays[name] = local
+        except Exception as error:
+            local_error = error
+        if _synchronize_owner_search_failure(
+            local_error is not None, self.devices, f"{self.axis_name}_pack"
         ):
-            raise ValueError(
-                "Owner-local overset arrays must have their exact local shapes and be addressable."
+            if isinstance(local_error, TypeError):
+                raise local_error
+            detail = (
+                str(local_error)
+                if local_error is not None
+                else "another owner rejected its overset field input"
             )
-        dtype = np.dtype(
-            jnp.result_type(jnp.float64, *(array.dtype for array in arrays.values()))
+            raise ValueError(
+                "Owner-local overset field packing failed collectively: " + detail
+            )
+        dtype_rows = _owner_local_all_gather_rows(
+            np.asarray(((is_complex,),), dtype=np.int64),
+            self.devices,
+            f"{self.axis_name}_pack_dtype",
+        )
+        any_complex = any(int(rows[0, 0]) != 0 for rows in dtype_rows if rows.size)
+        dtype = (
+            np.dtype(jnp.result_type(jnp.float64, jnp.complex128))
+            if any_complex
+            else np.dtype(jnp.result_type(jnp.float64))
         )
         packed = np.zeros((self.local_capacity,), dtype=dtype)
-        for name, shape, rows in layouts:
-            local = np.asarray(jax.device_get(arrays[name])).reshape(-1)
-            if local.size != len(rows):
-                raise ValueError(
-                    "Owner-local field rows do not match their scalar entity layout."
-                )
-            packed[np.asarray(rows, dtype=np.int32)] = local.astype(dtype, copy=False)
+        for name, _, rows in layouts:
+            packed[np.asarray(rows, dtype=np.int32)] = local_arrays[name].astype(
+                dtype, copy=False
+            )
         return packed
 
     def _distributed(self, local: np.ndarray, /) -> Array:

@@ -36,7 +36,7 @@ from enum import IntEnum
 from fractions import Fraction
 from math import lcm
 from pathlib import Path
-from typing import Any, final, NamedTuple
+from typing import Any, final, NamedTuple, NoReturn
 
 import numpy as np
 
@@ -2470,7 +2470,13 @@ def _library_location(configured: str, /) -> Path | str:
             "'phydrax[meshcore]' extra or set "
             f"{LIBRARY_ENVIRONMENT['meshcore']} to libphydrax_meshcore."
         )
-    return Path(importlib.import_module("phydrax_meshcore").library_path())
+    try:
+        path = Path(importlib.import_module("phydrax_meshcore").library_path())
+    except (ImportError, OSError, AttributeError) as error:
+        return f"The packaged meshcore library is unavailable: {error}"
+    if not path.is_file():
+        return f"The packaged meshcore library is missing: {str(path)!r}."
+    return path
 
 
 @final
@@ -5766,44 +5772,172 @@ _CAD_MODEL_DTYPES = (
 )
 
 
+def _flag_array(value: object, name: str, dtype: np.dtype, /) -> np.ndarray:
+    """Convert a boolean or integer flag bank to a contiguous native byte array."""
+    array = np.asarray(value)
+    if np.issubdtype(array.dtype, np.bool_):
+        return np.ascontiguousarray(array, dtype=dtype)
+    return _native_integer_array(array, name, dtype)
+
+
+def _validate_csr_offsets(
+    offsets: np.ndarray,
+    owner_count: int,
+    target_count: int,
+    name: str,
+    /,
+    *,
+    exact_end: bool = False,
+) -> None:
+    if offsets.shape != (owner_count + 1,):
+        raise ValueError(f"{name} must have shape ({owner_count + 1},).")
+    if int(offsets[0]) != 0 or np.any(offsets[1:] < offsets[:-1]):
+        raise ValueError(f"{name} must start at zero and be nondecreasing.")
+    end = int(offsets[-1])
+    if exact_end:
+        if end != target_count:
+            raise ValueError(f"{name} must end at {target_count}, got {end}.")
+    elif end > target_count:
+        raise ValueError(
+            f"{name} terminal offset {end} exceeds buffer length {target_count}."
+        )
+
+
+def _data_pointer(array: np.ndarray | None, /) -> int:
+    if array is None or array.size == 0:
+        return 0
+    return int(array.ctypes.data)
+
+
 def _cad_model_structure(model: CadModel, /) -> tuple[_CadModel, tuple[np.ndarray, ...]]:
     """The native view of ``model`` and the contiguous arrays it points into."""
-    arrays = tuple(
-        np.ascontiguousarray(value, dtype=dtype)
-        for value, dtype in zip(model, _CAD_MODEL_DTYPES, strict=True)
-    )
+    if not isinstance(model, CadModel):
+        raise TypeError("model must be a CadModel.")
+    converted: list[np.ndarray] = []
+    for field_name, value, dtype in zip(
+        CadModel._fields, model, _CAD_MODEL_DTYPES, strict=True
+    ):
+        np_dtype = np.dtype(dtype)
+        if np.issubdtype(np_dtype, np.floating):
+            converted.append(_real_array(value, field_name))
+        else:
+            converted.append(_native_integer_array(value, field_name, np_dtype))
+    arrays = tuple(converted)
     view = CadModel(*arrays)
+
+    if view.node_kinds.ndim != 1:
+        raise ValueError("node_kinds must be one-dimensional.")
+    node_count = view.node_kinds.shape[0]
+    if view.node_integers.ndim != 1:
+        raise ValueError("node_integers must be one-dimensional.")
+    if view.node_reals.ndim != 1:
+        raise ValueError("node_reals must be one-dimensional.")
+    _validate_csr_offsets(
+        view.node_integer_offsets,
+        node_count,
+        view.node_integers.size,
+        "node_integer_offsets",
+    )
+    _validate_csr_offsets(
+        view.node_real_offsets,
+        node_count,
+        view.node_reals.size,
+        "node_real_offsets",
+    )
+
+    if view.corner_points.ndim == 2 and view.corner_points.shape[1] == 3:
+        corner_count = view.corner_points.shape[0]
+    elif view.corner_points.ndim == 1 and view.corner_points.size % 3 == 0:
+        corner_count = view.corner_points.size // 3
+    else:
+        raise ValueError("corner_points must have shape (corners, 3).")
+
+    if view.surface_nodes.ndim != 1:
+        raise ValueError("surface_nodes must be one-dimensional.")
+    surface_count = view.surface_nodes.shape[0]
+    if view.surface_orientations.shape != (surface_count,):
+        raise ValueError("surface_orientations must match surface_nodes.")
+    if view.surface_periods.shape != (surface_count, 2):
+        raise ValueError("surface_periods must have shape (surfaces, 2).")
+    if view.surface_parameter_domains.shape not in (
+        (surface_count, 2, 2),
+        (surface_count, 4),
+    ):
+        raise ValueError(
+            "surface_parameter_domains must have shape (surfaces, 2, 2) or (surfaces, 4)."
+        )
+
+    if view.curve_nodes.ndim != 1:
+        raise ValueError("curve_nodes must be one-dimensional.")
+    curve_count = view.curve_nodes.shape[0]
+    if view.curve_corners.shape != (curve_count, 2):
+        raise ValueError("curve_corners must have shape (curves, 2).")
+    if view.curve_ranges.shape != (curve_count, 2):
+        raise ValueError("curve_ranges must have shape (curves, 2).")
+
+    if view.loop_surfaces.ndim != 1:
+        raise ValueError("loop_surfaces must be one-dimensional.")
+    loop_count = view.loop_surfaces.shape[0]
+
+    if view.use_kinds.ndim != 1:
+        raise ValueError("use_kinds must be one-dimensional.")
+    use_count = view.use_kinds.shape[0]
+    if (
+        view.use_entities.shape != (use_count,)
+        or view.use_senses.shape != (use_count,)
+        or view.use_ranges.shape != (use_count, 2)
+        or view.use_pcurve_nodes.shape != (use_count,)
+    ):
+        raise ValueError("use arrays must align with use_kinds.")
+    _validate_csr_offsets(
+        view.loop_use_offsets, loop_count, use_count, "loop_use_offsets"
+    )
+
+    if view.region_surfaces.ndim != 1:
+        raise ValueError("region_surfaces must be one-dimensional.")
+    if view.region_orientations.shape != view.region_surfaces.shape:
+        raise ValueError("region_orientations must match region_surfaces.")
+    if view.region_surface_offsets.ndim != 1 or view.region_surface_offsets.size < 1:
+        raise ValueError("region_surface_offsets must have shape (regions + 1,).")
+    region_count = view.region_surface_offsets.shape[0] - 1
+    _validate_csr_offsets(
+        view.region_surface_offsets,
+        region_count,
+        view.region_surfaces.size,
+        "region_surface_offsets",
+    )
+
     structure = _CadModel(
-        node_count=view.node_kinds.size,
-        node_kinds=view.node_kinds.ctypes.data,
-        node_integer_offsets=view.node_integer_offsets.ctypes.data,
-        node_integers=view.node_integers.ctypes.data,
-        node_real_offsets=view.node_real_offsets.ctypes.data,
-        node_reals=view.node_reals.ctypes.data,
-        corner_count=view.corner_points.size // 3,
-        corner_points=view.corner_points.ctypes.data,
-        surface_count=view.surface_nodes.size,
-        surface_nodes=view.surface_nodes.ctypes.data,
-        surface_orientations=view.surface_orientations.ctypes.data,
-        surface_periods=view.surface_periods.ctypes.data,
-        surface_parameter_domains=view.surface_parameter_domains.ctypes.data,
-        curve_count=view.curve_nodes.size,
-        curve_nodes=view.curve_nodes.ctypes.data,
-        curve_corners=view.curve_corners.ctypes.data,
-        curve_ranges=view.curve_ranges.ctypes.data,
-        loop_count=view.loop_surfaces.size,
-        loop_use_offsets=view.loop_use_offsets.ctypes.data,
-        loop_surfaces=view.loop_surfaces.ctypes.data,
-        use_count=view.use_kinds.size,
-        use_kinds=view.use_kinds.ctypes.data,
-        use_entities=view.use_entities.ctypes.data,
-        use_senses=view.use_senses.ctypes.data,
-        use_ranges=view.use_ranges.ctypes.data,
-        use_pcurve_nodes=view.use_pcurve_nodes.ctypes.data,
-        region_count=view.region_surface_offsets.size - 1,
-        region_surface_offsets=view.region_surface_offsets.ctypes.data,
-        region_surfaces=view.region_surfaces.ctypes.data,
-        region_orientations=view.region_orientations.ctypes.data,
+        node_count=node_count,
+        node_kinds=_data_pointer(view.node_kinds),
+        node_integer_offsets=_data_pointer(view.node_integer_offsets),
+        node_integers=_data_pointer(view.node_integers),
+        node_real_offsets=_data_pointer(view.node_real_offsets),
+        node_reals=_data_pointer(view.node_reals),
+        corner_count=corner_count,
+        corner_points=_data_pointer(view.corner_points),
+        surface_count=surface_count,
+        surface_nodes=_data_pointer(view.surface_nodes),
+        surface_orientations=_data_pointer(view.surface_orientations),
+        surface_periods=_data_pointer(view.surface_periods),
+        surface_parameter_domains=_data_pointer(view.surface_parameter_domains),
+        curve_count=curve_count,
+        curve_nodes=_data_pointer(view.curve_nodes),
+        curve_corners=_data_pointer(view.curve_corners),
+        curve_ranges=_data_pointer(view.curve_ranges),
+        loop_count=loop_count,
+        loop_use_offsets=_data_pointer(view.loop_use_offsets),
+        loop_surfaces=_data_pointer(view.loop_surfaces),
+        use_count=use_count,
+        use_kinds=_data_pointer(view.use_kinds),
+        use_entities=_data_pointer(view.use_entities),
+        use_senses=_data_pointer(view.use_senses),
+        use_ranges=_data_pointer(view.use_ranges),
+        use_pcurve_nodes=_data_pointer(view.use_pcurve_nodes),
+        region_count=region_count,
+        region_surface_offsets=_data_pointer(view.region_surface_offsets),
+        region_surfaces=_data_pointer(view.region_surfaces),
+        region_orientations=_data_pointer(view.region_orientations),
     )
     return structure, arrays
 
@@ -6162,24 +6296,35 @@ def verify_chart_partition(
     chord_loop = _cad_fidelity_array(chords.chord_loop, np.int64, "chord_loop")
     chord_uv = _cad_fidelity_array(chords.chord_uv, np.float64, "chord_uv")
     chord_range = _cad_fidelity_array(chords.chord_range, np.float64, "chord_range")
+    if use_patch.ndim != 1 or use_range.shape != (use_patch.size, 2):
+        raise ValueError("Use rows and ranges must align.")
+    if chord_use.ndim != 1:
+        raise ValueError("chord_use must be one-dimensional.")
+    chord_count = chord_use.size
+    if (
+        chord_loop.shape != (chord_count,)
+        or chord_uv.shape != (chord_count, 2, 2)
+        or chord_range.shape != (chord_count, 2)
+    ):
+        raise ValueError("Chord rows, UV and ranges must align.")
     evidence_count = ctypes.c_int64()
-    capacity = 3 * count + chord_use.size + 16
+    capacity = 3 * count + chord_count + 16
     while True:
         evidence = np.empty(capacity, dtype=_CHART_FAILURE_DTYPE)
         status = load_meshcore()["phx_mc_verify_chart_partition"](
             patch_count,
             count,
-            patches.ctypes.data,
-            uv.ctypes.data,
+            _data_pointer(patches),
+            _data_pointer(uv),
             use_patch.size,
-            use_patch.ctypes.data,
-            use_range.ctypes.data,
+            _data_pointer(use_patch),
+            _data_pointer(use_range),
             chords.loop_count,
-            chord_use.size,
-            chord_use.ctypes.data,
-            chord_loop.ctypes.data,
-            chord_uv.ctypes.data,
-            chord_range.ctypes.data,
+            chord_count,
+            _data_pointer(chord_use),
+            _data_pointer(chord_loop),
+            _data_pointer(chord_uv),
+            _data_pointer(chord_range),
             capacity,
             evidence.ctypes.data,
             ctypes.addressof(evidence_count),
@@ -6270,6 +6415,23 @@ def implicit_restricted_delaunay(
     points near the zero set added to the box-tree seeds. The result is a
     proposal: it is certified afterwards.
     """
+    instruction_array = _native_integer_array(
+        instructions, "instructions", np.dtype(np.int64)
+    )
+    index_array = _native_integer_array(indices, "indices", np.dtype(np.int64))
+    parameter_array = _real_array(parameters, "parameters")
+    seed_lo_array = _real_array(seed_lower, "seed_lower")
+    seed_hi_array = _real_array(seed_upper, "seed_upper")
+    if instruction_array.ndim != 2 or instruction_array.shape[1] != 8:
+        raise ValueError("instructions must have shape (rows, 8).")
+    if index_array.ndim != 1 or parameter_array.ndim != 1:
+        raise ValueError("indices and parameters must be one-dimensional.")
+    if seed_lo_array.ndim != 1 or seed_hi_array.shape != seed_lo_array.shape:
+        raise ValueError(
+            "seed_lower and seed_upper must be equal-shaped one-dimensional arrays."
+        )
+    if isinstance(output_entry, bool) or not isinstance(output_entry, (int, np.integer)):
+        raise TypeError("output_entry must be an integer.")
     lower_array = _real_array(lower, "lower")
     upper_array = _real_array(upper, "upper")
     if lower_array.shape != (3,) or upper_array.shape != (3,):
@@ -6279,7 +6441,7 @@ def implicit_restricted_delaunay(
     )
     if guard_array.ndim != 1:
         raise ValueError("guards must be one-dimensional.")
-    seeds = np.ascontiguousarray(extra_seeds, dtype=np.float64)
+    seeds = _real_array(extra_seeds, "extra_seeds")
     if seeds.ndim != 2 or seeds.shape[1] != 3:
         raise ValueError("extra_seeds must have shape (n, 3).")
     values = np.asarray(
@@ -6300,24 +6462,24 @@ def implicit_restricted_delaunay(
     handle = ctypes.c_void_p()
     status = MeshcoreStatus(
         library["phx_mc_implicit_restricted_delaunay"](
-            instructions.ctypes.data,
-            instructions.shape[0],
-            indices.ctypes.data,
-            indices.size,
-            parameters.ctypes.data,
-            parameters.size,
-            seed_lower.ctypes.data,
-            seed_upper.ctypes.data,
-            seed_lower.size,
-            output_entry,
-            guard_array.ctypes.data,
+            _data_pointer(instruction_array),
+            instruction_array.shape[0],
+            _data_pointer(index_array),
+            index_array.size,
+            _data_pointer(parameter_array),
+            parameter_array.size,
+            _data_pointer(seed_lo_array),
+            _data_pointer(seed_hi_array),
+            seed_lo_array.size,
+            int(output_entry),
+            _data_pointer(guard_array),
             guard_array.size,
             lower_array.ctypes.data,
             upper_array.ctypes.data,
             values.ctypes.data,
             topology.ctypes.data,
             seeds.shape[0],
-            seeds.ctypes.data,
+            _data_pointer(seeds),
             ctypes.addressof(handle),
         )
     )
@@ -6612,8 +6774,18 @@ class NativePlcRecovery:
         self._handle = handle
         self.preseeded_radius = preseeded_radius
 
+    def close(self) -> None:
+        handle = getattr(self, "_handle", None)
+        library = getattr(self, "_library", None)
+        if library is not None and handle is not None and handle.value:
+            self._handle = ctypes.c_void_p()
+            library["phx_mc_plc3d_free"](handle)
+
     def __del__(self) -> None:
-        self._library["phx_mc_plc3d_free"](self._handle)
+        try:
+            self.close()
+        except BaseException:
+            pass
 
 
 class PlcRecovery3D(NamedTuple):
@@ -10971,6 +11143,13 @@ def _tet_mesh_uint64(value: object, name: str, /) -> int:
     return result
 
 
+def _require_tet_mesh_global_ids(values: object, count: int, name: str, /) -> np.ndarray:
+    bank = _tet_mesh_global_ids(values, count, name)
+    if bank is None:
+        raise ValueError(f"{name} must not be None.")
+    return bank
+
+
 def _tet_mesh_global_ids(
     values: object | None, count: int, name: str, /
 ) -> np.ndarray | None:
@@ -11095,15 +11274,14 @@ def _periodic_identity_view(
         quotient_raw = np.asarray(mapping.quotient_entity_ids)
         if lifted_raw.ndim != 1 or quotient_raw.ndim != 1:
             raise ValueError("Periodic entity global IDs must be one-dimensional banks.")
-        lifted_ids = _tet_mesh_global_ids(
+        lifted_ids = _require_tet_mesh_global_ids(
             lifted_raw, lifted_raw.size, f"entity_maps[{dimension}].lifted_entity_ids"
         )
-        quotient_ids = _tet_mesh_global_ids(
+        quotient_ids = _require_tet_mesh_global_ids(
             quotient_raw,
             quotient_raw.size,
             f"entity_maps[{dimension}].quotient_entity_ids",
         )
-        assert lifted_ids is not None and quotient_ids is not None
         lifted_count, quotient_count = lifted_ids.size, quotient_ids.size
         lifted_to = _periodic_integer_bank(
             mapping.lifted_to_quotient,
@@ -11308,20 +11486,18 @@ def _tet_mesh_periodic_state_payload(
         if cell_id in quotient_ids:
             raise ValueError("Periodic quotient cell IDs must be unique.")
         quotient_ids.append(cell_id)
-        vertices = _tet_mesh_global_ids(
+        vertices = _require_tet_mesh_global_ids(
             cell.representative_vertices, 4, "periodic representative cell vertices"
         )
-        assert vertices is not None
         winding = _periodic_integer_bank(
             cell.winding, "periodic quotient cell winding", np.dtype(np.int64), (4, 3)
         )
         lifted = np.asarray(cell.lifted_cell_ids)
         if lifted.ndim != 1:
             raise TypeError("periodic quotient lifted_cell_ids must be one-dimensional.")
-        lifted_bank = _tet_mesh_global_ids(
+        lifted_bank = _require_tet_mesh_global_ids(
             lifted, lifted.size, "periodic quotient lifted cell IDs"
         )
-        assert lifted_bank is not None
         if set(lifted_ids) & set(int(value) for value in lifted_bank.tolist()):
             raise ValueError(
                 "A lifted periodic cell may belong to only one quotient cell."
@@ -11420,17 +11596,15 @@ def _tet_mesh_periodic_edit_payload(edit: TetMeshPeriodicEdit, /) -> _TetPeriodi
     removed_orbits_raw = np.asarray(edit.removed_periodic_orbit_ids)
     if removed_orbits_raw.ndim != 1:
         raise TypeError("removed_periodic_orbit_ids must be a one-dimensional bank.")
-    removed_orbits = _tet_mesh_global_ids(
+    removed_orbits = _require_tet_mesh_global_ids(
         removed_orbits_raw, removed_orbits_raw.size, "removed_periodic_orbit_ids"
     )
-    assert removed_orbits is not None
     removed_cells_raw = np.asarray(edit.removed_quotient_cell_ids)
     if removed_cells_raw.ndim != 1:
         raise TypeError("removed_quotient_cell_ids must be a one-dimensional bank.")
-    removed_cells = _tet_mesh_global_ids(
+    removed_cells = _require_tet_mesh_global_ids(
         removed_cells_raw, removed_cells_raw.size, "removed_quotient_cell_ids"
     )
-    assert removed_cells is not None
     if not isinstance(edit.periodic_members, tuple):
         raise TypeError("periodic_members must be a tuple of exact member records.")
     members = edit.periodic_members
@@ -11547,10 +11721,9 @@ def _tet_mesh_periodic_edit_payload(edit: TetMeshPeriodicEdit, /) -> _TetPeriodi
                 "Replacement quotient group and cell IDs must belong to the target dim-3 entity bank."
             )
         replacement_cell_ids.append(identifier)
-        vertices = _tet_mesh_global_ids(
+        vertices = _require_tet_mesh_global_ids(
             cell.representative_vertices, 4, "replacement representative cell vertices"
         )
-        assert vertices is not None
         cell_winding = _periodic_integer_bank(
             cell.winding, "replacement quotient cell winding", np.dtype(np.int64), (4, 3)
         )
@@ -11559,10 +11732,9 @@ def _tet_mesh_periodic_edit_payload(edit: TetMeshPeriodicEdit, /) -> _TetPeriodi
             raise TypeError(
                 "replacement quotient lifted-cell IDs must be one-dimensional."
             )
-        lifted = _tet_mesh_global_ids(
+        lifted = _require_tet_mesh_global_ids(
             lifted_raw, lifted_raw.size, "replacement quotient lifted-cell IDs"
         )
-        assert lifted is not None
         if set(replacement_lifted_ids) & set(int(value) for value in lifted.tolist()):
             raise ValueError(
                 "Replacement lifted cells must belong to exactly one quotient cell."
@@ -11727,17 +11899,16 @@ def _periodic_snapshot_from_buffers(
             raise MeshcoreError(
                 MeshcoreStatus.INTERNAL_ERROR, "invalid periodic entity-map descriptor"
             )
-        lifted = _tet_mesh_global_ids(
+        lifted = _require_tet_mesh_global_ids(
             entity_lifted_ids[lifted_offset : lifted_offset + lifted_count],
             lifted_count,
             f"periodic entity map {dimension} lifted IDs",
         )
-        quotient = _tet_mesh_global_ids(
+        quotient = _require_tet_mesh_global_ids(
             entity_quotient_ids[quotient_offset : quotient_offset + quotient_count],
             quotient_count,
             f"periodic entity map {dimension} quotient IDs",
         )
-        assert lifted is not None and quotient is not None
         lifted_to = _periodic_integer_bank(
             entity_lifted_to_quotient[lifted_offset : lifted_offset + lifted_count],
             f"periodic entity map {dimension} lifted-to-quotient rows",
@@ -11942,17 +12113,16 @@ def _periodic_snapshot_from_buffers(
             )
         seen_qcell_ids.add(cell_id)
         quotient_seen[offset : offset + count] = True
-        vertices = _tet_mesh_global_ids(
+        vertices = _require_tet_mesh_global_ids(
             np.asarray(descriptor.representative_vertices, dtype=np.uint64),
             4,
             "periodic quotient representative vertices",
         )
-        lifted = _tet_mesh_global_ids(
+        lifted = _require_tet_mesh_global_ids(
             quotient_lifted_ids[offset : offset + count],
             count,
             "periodic quotient lifted cell IDs",
         )
-        assert vertices is not None and lifted is not None
         winding = _periodic_integer_bank(
             np.asarray(descriptor.winding, dtype=np.int64).reshape((4, 3)),
             "periodic quotient winding",
@@ -12028,7 +12198,7 @@ def _source_group_labels(
             MeshcoreStatus.INTERNAL_ERROR, f"a {kind} source group row is negative"
         )
     span = int(groups.max()) + 1
-    present = np.zeros((span,), dtype=bool)
+    present = np.zeros((span,), dtype=np.bool_)
     present[groups] = True
     table = np.empty((span,), dtype=labels.dtype)
     table[groups] = labels
@@ -12119,7 +12289,7 @@ def _source_id_bank(ids: np.ndarray, /) -> tuple[np.ndarray, np.ndarray]:
         bank, rows = np.unique(ids, return_inverse=True)
         return bank, rows.astype(np.int32)
     # Already sorted: a row opens a new ID where it differs from its predecessor.
-    opens = np.empty(ids.shape, dtype=bool)
+    opens = np.empty(ids.shape, dtype=np.bool_)
     opens[0] = True
     np.not_equal(ids[1:], ids[:-1], out=opens[1:])
     rows = np.cumsum(opens, dtype=np.int32)
@@ -13718,71 +13888,86 @@ class TetMesh3D:
             exact_source = MetricSource(
                 banks[0], exact_source_points, banks[16], banks[1], banks[2]
             )
-            if exact_source._library is not self._library:
+        try:
+            if exact_source is not None and exact_source._library is not self._library:
                 raise ValueError(
                     "The authored source and mesh must use the same meshcore library."
                 )
-        request = _MetricAdaptRequest(
-            sources,
-            banks[0].ctypes.data,
-            banks[1].ctypes.data,
-            banks[2].ctypes.data,
-            banks[3].ctypes.data,
-            banks[16].shape[0],
-            banks[16].ctypes.data,
-            vertices,
-            banks[4].ctypes.data,
-            banks[5].ctypes.data,
-            banks[6].ctypes.data,
-            banks[7].ctypes.data,
-            banks[8].ctypes.data,
-            cells,
-            banks[9].ctypes.data,
-            banks[10].ctypes.data,
-            banks[11].ctypes.data,
-            banks[12].ctypes.data,
-            banks[13].ctypes.data,
-            banks[14].ctypes.data,
-            banks[15].shape[0],
-            banks[15].ctypes.data,
-            *(_tet_mesh_uint64(value, "next_ids") for value in next_ids),
-            lower,
-            topology_operations,
-            relocation,
-            None if exact_source is None else exact_source._handle,
-        )
-        edit_status = _I32(0)
-        handle = _P()
-        identity_bound, identity_bytes, identity_buffers = _tet_mesh_identity_payload(
-            source_id, source_revision, source_map_id, frame_id
-        )
-        with self._lock:
-            _raise_for_call(
-                self._library["phx_mc_tet_mesh_metric_adapt"](
-                    self._live(),
-                    generation,
-                    identity_bound,
-                    _tet_mesh_identity_pointer(identity_bound, identity_buffers[0]),
-                    len(identity_bytes[0]),
-                    _tet_mesh_identity_pointer(identity_bound, identity_buffers[1]),
-                    len(identity_bytes[1]),
-                    _tet_mesh_identity_pointer(identity_bound, identity_buffers[2]),
-                    len(identity_bytes[2]),
-                    _tet_mesh_identity_pointer(identity_bound, identity_buffers[3]),
-                    len(identity_bytes[3]),
-                    ctypes.byref(request),
-                    ctypes.byref(edit_status),
-                    ctypes.byref(handle),
-                ),
-                "tet_mesh_metric_adapt",
+            request = _MetricAdaptRequest(
+                sources,
+                banks[0].ctypes.data,
+                banks[1].ctypes.data,
+                banks[2].ctypes.data,
+                banks[3].ctypes.data,
+                banks[16].shape[0],
+                banks[16].ctypes.data,
+                vertices,
+                banks[4].ctypes.data,
+                banks[5].ctypes.data,
+                banks[6].ctypes.data,
+                banks[7].ctypes.data,
+                banks[8].ctypes.data,
+                cells,
+                banks[9].ctypes.data,
+                banks[10].ctypes.data,
+                banks[11].ctypes.data,
+                banks[12].ctypes.data,
+                banks[13].ctypes.data,
+                banks[14].ctypes.data,
+                banks[15].shape[0],
+                banks[15].ctypes.data,
+                *(_tet_mesh_uint64(value, "next_ids") for value in next_ids),
+                lower,
+                topology_operations,
+                relocation,
+                None if exact_source is None else exact_source._handle,
             )
-        status = TetMeshEditStatus(edit_status.value)
-        if status is not TetMeshEditStatus.APPLIED or not handle.value:
-            raise RuntimeError(f"Native metric adaptation failed with {status.name}.")
-        try:
-            return self._metric_adaptation(handle)
+            edit_status = _I32(0)
+            handle = _P()
+            identity_bound, identity_bytes, identity_buffers = _tet_mesh_identity_payload(
+                source_id, source_revision, source_map_id, frame_id
+            )
+            try:
+                with self._lock:
+                    _raise_for_call(
+                        self._library["phx_mc_tet_mesh_metric_adapt"](
+                            self._live(),
+                            generation,
+                            identity_bound,
+                            _tet_mesh_identity_pointer(
+                                identity_bound, identity_buffers[0]
+                            ),
+                            len(identity_bytes[0]),
+                            _tet_mesh_identity_pointer(
+                                identity_bound, identity_buffers[1]
+                            ),
+                            len(identity_bytes[1]),
+                            _tet_mesh_identity_pointer(
+                                identity_bound, identity_buffers[2]
+                            ),
+                            len(identity_bytes[2]),
+                            _tet_mesh_identity_pointer(
+                                identity_bound, identity_buffers[3]
+                            ),
+                            len(identity_bytes[3]),
+                            ctypes.byref(request),
+                            ctypes.byref(edit_status),
+                            ctypes.byref(handle),
+                        ),
+                        "tet_mesh_metric_adapt",
+                    )
+                status = TetMeshEditStatus(edit_status.value)
+                if status is not TetMeshEditStatus.APPLIED or not handle.value:
+                    raise RuntimeError(
+                        f"Native metric adaptation failed with {status.name}."
+                    )
+                return self._metric_adaptation(handle)
+            finally:
+                if handle.value:
+                    self._library["phx_mc_metric_adaptation_free"](handle)
         finally:
-            self._library["phx_mc_metric_adaptation_free"](handle)
+            if exact_source is not None:
+                exact_source.close()
 
     def _metric_adaptation(self, handle: ctypes.c_void_p, /) -> TetMeshMetricAdaptation:
         sizes = np.zeros(6, dtype=np.int64)
@@ -14593,7 +14778,10 @@ class TetMesh3D:
     def __del__(self) -> None:
         library = getattr(self, "_library", None)
         handle = getattr(self, "_handle", None)
-        if library is not None and handle is not None and handle.value:
+        closed = getattr(self, "_closed", True)
+        if not closed and library is not None and handle is not None and handle.value:
+            self._handle = ctypes.c_void_p()
+            self._closed = True
             try:
                 library["phx_mc_tet_mesh_free"](handle)
             except BaseException:
@@ -14817,42 +15005,66 @@ def metric_adapt_2d_box(
     lower: float,
 ) -> MetricAdapt2DBoxResult | None:
     """Run whole-rectangle 2D scalar metric adaptation in meshcore."""
-    pts = np.ascontiguousarray(points, dtype=np.float64)
-    scalars = np.ascontiguousarray(scalar_metrics, dtype=np.float64)
-    vids = np.ascontiguousarray(vertex_ids, dtype=np.uint64)
-    fixed = np.ascontiguousarray(fixed_vertices, dtype=np.int8)
-    tris = np.ascontiguousarray(cells, dtype=np.int64)
-    cids = np.ascontiguousarray(cell_ids, dtype=np.uint64)
-    edge_rows = np.ascontiguousarray(edges, dtype=np.int64)
-    eclasses = np.ascontiguousarray(edge_classes, dtype=np.int64)
-    eprot = np.ascontiguousarray(protected_edges, dtype=np.int8)
+    pts = _real_array(points, "points")
+    if pts.ndim != 2 or pts.shape[1] != 2:
+        raise ValueError("points must have shape (vertices, 2).")
+    nv = pts.shape[0]
+    scalars = _real_array(scalar_metrics, "scalar_metrics")
+    if scalars.shape != (nv,):
+        raise ValueError("scalar_metrics must have shape (vertices,).")
+    vids = _native_integer_array(vertex_ids, "vertex_ids", np.dtype(np.uint64))
+    if vids.shape != (nv,):
+        raise ValueError("vertex_ids must have shape (vertices,).")
+    fixed = _flag_array(fixed_vertices, "fixed_vertices", np.dtype(np.int8))
+    if fixed.shape != (nv,):
+        raise ValueError("fixed_vertices must have shape (vertices,).")
+    tris = _native_integer_array(cells, "cells", np.dtype(np.int64))
+    if tris.ndim != 2 or tris.shape[1] != 3:
+        raise ValueError("cells must have shape (cells, 3).")
+    nc = tris.shape[0]
+    cids = _native_integer_array(cell_ids, "cell_ids", np.dtype(np.uint64))
+    if cids.shape != (nc,):
+        raise ValueError("cell_ids must have shape (cells,).")
+    edge_rows = _native_integer_array(edges, "edges", np.dtype(np.int64))
+    if edge_rows.ndim != 2 or edge_rows.shape[1] != 2:
+        raise ValueError("edges must have shape (edges, 2).")
+    ne = edge_rows.shape[0]
+    eclasses = _native_integer_array(edge_classes, "edge_classes", np.dtype(np.int64))
+    if eclasses.shape != (ne,):
+        raise ValueError("edge_classes must have shape (edges,).")
+    eprot = _flag_array(protected_edges, "protected_edges", np.dtype(np.int8))
+    if eprot.shape != (ne,):
+        raise ValueError("protected_edges must have shape (edges,).")
+    next_vid = _tet_mesh_uint64(next_vertex_id, "next_vertex_id")
+    next_cid = _tet_mesh_uint64(next_cell_id, "next_cell_id")
+    lower_val = finite_real_scalar(lower, "lower")
     request = _MetricAdapt2DBoxRequest(
-        vertex_count=pts.shape[0],
+        vertex_count=nv,
         points=_tet_mesh_pointer(pts),
         scalar_metrics=_tet_mesh_pointer(scalars),
         vertex_ids=_tet_mesh_pointer(vids),
         fixed_vertices=_tet_mesh_pointer(fixed),
-        cell_count=tris.shape[0],
+        cell_count=nc,
         cells=_tet_mesh_pointer(tris),
         cell_ids=_tet_mesh_pointer(cids),
-        edge_count=edge_rows.shape[0],
+        edge_count=ne,
         edges=_tet_mesh_pointer(edge_rows),
         edge_classes=_tet_mesh_pointer(eclasses),
         protected_edges=_tet_mesh_pointer(eprot),
-        next_vertex_id=int(next_vertex_id),
-        next_cell_id=int(next_cell_id),
-        lower=float(lower),
+        next_vertex_id=next_vid,
+        next_cell_id=next_cid,
+        lower=lower_val,
     )
     library = load_meshcore()
     outcome = _I32()
     handle = ctypes.c_void_p()
-    status = library["phx_mc_metric_adapt_2d_box"](
-        ctypes.byref(request), ctypes.addressof(outcome), ctypes.addressof(handle)
-    )
-    _raise_for_call(status, "metric_adapt_2d_box")
-    if outcome.value == 0 or not handle.value:
-        return None
     try:
+        status = library["phx_mc_metric_adapt_2d_box"](
+            ctypes.byref(request), ctypes.addressof(outcome), ctypes.addressof(handle)
+        )
+        _raise_for_call(status, "metric_adapt_2d_box")
+        if outcome.value == 0 or not handle.value:
+            return None
         sizes = np.empty((6,), dtype=np.int64)
         _raise_for_call(
             library["phx_mc_metric_adapt_2d_sizes"](handle, sizes.ctypes.data),
@@ -14915,7 +15127,8 @@ def metric_adapt_2d_box(
             minimum_metric_quality=float(measurements[3]),
         )
     finally:
-        library["phx_mc_metric_adapt_2d_free"](handle)
+        if handle.value:
+            library["phx_mc_metric_adapt_2d_free"](handle)
 
 
 def metric_band_quanta(lengths: np.ndarray, /) -> tuple[np.ndarray, np.ndarray]:
@@ -15972,9 +16185,17 @@ class MetricSource:
     def __del__(self) -> None:
         # A constructor that raised before the handle existed leaves nothing
         # to free; interpreter shutdown may already have unloaded the library.
+        searches = getattr(self, "_searches", None)
+        if searches is not None:
+            for search in tuple(searches):
+                try:
+                    search.close()
+                except BaseException:
+                    pass
         handle = getattr(self, "_handle", None)
         library = getattr(self, "_library", None)
         if library is not None and handle is not None and handle.value:
+            self._handle = ctypes.c_void_p()
             try:
                 library["phx_mc_metric_source_free"](handle)
             except BaseException:
@@ -16239,6 +16460,7 @@ class MetricRelocationSearch:
         handle = getattr(self, "_handle", None)
         library = getattr(self, "_library", None)
         if library is not None and handle is not None and handle.value:
+            self._handle = ctypes.c_void_p()
             try:
                 library["phx_mc_metric_relocation_free"](handle)
             except BaseException:
@@ -16861,21 +17083,25 @@ def cad_mesh_solid(
     The sampled curved targets are claims about the degree-six simplex
     sample sites, not exact map validity or a global shape certificate.
     """
-    faces = [
-        (
-            np.ascontiguousarray(control.source_faces, dtype=np.int32),
-            np.ascontiguousarray(control.target_faces, dtype=np.int32),
+    faces = []
+    for control in proximity_controls:
+        src = _native_integer_array(
+            control.source_faces, "source_faces", np.dtype(np.int32)
         )
-        for control in proximity_controls
-    ]
+        tgt = _native_integer_array(
+            control.target_faces, "target_faces", np.dtype(np.int32)
+        )
+        if src.ndim != 1 or tgt.ndim != 1:
+            raise ValueError("proximity_controls face banks must be one-dimensional.")
+        faces.append((src, tgt))
     rows = (_CadProximityControl * max(len(faces), 1))(
         *(
             _CadProximityControl(
                 source.size,
-                source.ctypes.data,
+                _data_pointer(source),
                 target.size,
-                target.ctypes.data,
-                int(control.elements_per_gap),
+                _data_pointer(target),
+                _int32_argument(control.elements_per_gap, "elements_per_gap"),
                 int(bool(control.opposite_normals_only)),
                 0.0 if control.minimum_size is None else float(control.minimum_size),
                 np.inf if control.maximum_size is None else float(control.maximum_size),
@@ -17046,6 +17272,16 @@ def _cad_mesh(
             library["phx_mc_cad_surface_result_sizes"](handle, counts.ctypes.data),
             "cad_surface_result_sizes",
         )
+        if (
+            status == MeshcoreStatus.UNRESOLVED
+            and int(counts[5]) == -1
+            and int(counts[6]) == 0
+            and np.all(counts[:5] >= 0)
+            and np.all(counts[6:] >= 0)
+        ):
+            raise MeshcoreError(
+                MeshcoreStatus.UNRESOLVED, "cad_mesh: unresolved curve discretization"
+            )
         if np.any(counts < 0):
             raise MeshcoreError(
                 MeshcoreStatus.INTERNAL_ERROR, "negative CAD surface size"
@@ -17289,7 +17525,7 @@ class NativeStepAst:
     parts: np.ndarray
     header_records: np.ndarray
     values: np.ndarray
-    packed_counts: np.ndarray
+    packed_counts: np.ndarray | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -17364,7 +17600,7 @@ def step_parse_native(
                 parts=np.empty((0,), dtype=_STEP_PART_DTYPE),
                 header_records=np.empty((0,), dtype=_STEP_PART_DTYPE),
                 values=np.empty((0,), dtype=_STEP_VALUE_DTYPE),
-                packed_counts=np.zeros((10,), dtype=np.int64),
+                packed_counts=None,
             )
         total_bytes = ctypes.c_int64()
         _raise_for_call(
@@ -17409,8 +17645,18 @@ def step_parse_native(
             ),
             "step_export_ast",
         )
-        packed_counts = np.zeros((10,), dtype=np.int64)
-        library["phx_mc_step_packed_counts"](handle, packed_counts.ctypes.data)
+        packed_counts_arr = np.zeros((10,), dtype=np.int64)
+        packed_status = MeshcoreStatus(
+            library["phx_mc_step_packed_counts"](handle, packed_counts_arr.ctypes.data)
+        )
+        packed_counts: np.ndarray | None
+        if packed_status == MeshcoreStatus.OK:
+            packed_counts = packed_counts_arr
+        elif packed_status == MeshcoreStatus.INVALID_INPUT:
+            packed_counts = None
+        else:
+            _raise_for_call(packed_status, "step_packed_counts")
+            packed_counts = None
         return NativeStepAst(
             ok=True,
             schema=int(summary.schema),
@@ -17563,6 +17809,7 @@ class _BrepSessionCreateRequest(ctypes.Structure):
         ("coedge_senses", _P),
         ("coedge_uv_offsets", _P),
         ("coedge_uv_points", _P),
+        ("coedge_uv_point_count", _I64),
         ("loop_count", _I64),
         ("loop_faces", _P),
         ("loop_coedge_offsets", _P),
@@ -17579,18 +17826,73 @@ class _BrepSessionCreateRequest(ctypes.Structure):
         ("face_bboxes", _P),
         ("reconstruct_shells", _I32),
         ("parallelism", _I32),
+        ("cad_model", _P),
     ]
+
+
+def _nonnegative_int32_argument(value: object, name: str, /) -> int:
+    result = _int32_argument(value, name)
+    if result < 0:
+        raise ValueError(f"{name} must be non-negative.")
+    return result
+
+
+def _validate_coeff_bounds(
+    model: CadModel,
+    coeff_lo: np.ndarray | None,
+    coeff_hi: np.ndarray | None,
+    /,
+) -> tuple[np.ndarray | None, np.ndarray | None, int]:
+    if (coeff_lo is None) != (coeff_hi is None):
+        raise ValueError("coeff_lo and coeff_hi must both be provided or both be None.")
+    if coeff_lo is None or coeff_hi is None:
+        return None, None, 0
+    clo = _real_array(coeff_lo, "coeff_lo")
+    chi = _real_array(coeff_hi, "coeff_hi")
+    if clo.ndim != 1 or chi.ndim != 1:
+        raise ValueError("coeff_lo and coeff_hi must be one-dimensional arrays.")
+    if clo.shape != chi.shape:
+        raise ValueError(
+            f"coeff_lo length {clo.size} does not match coeff_hi length {chi.size}."
+        )
+    expected = int(model.node_reals.size)
+    if clo.size != expected:
+        raise ValueError(
+            f"coeff_lo and coeff_hi length {clo.size} must match model.node_reals length {expected}."
+        )
+    if clo.size and (
+        bool(np.any(np.isnan(clo)))
+        or bool(np.any(np.isnan(chi)))
+        or bool(np.any(clo > chi))
+    ):
+        raise ValueError(
+            "coeff_lo and coeff_hi must be non-NaN with coeff_lo <= coeff_hi."
+        )
+    return clo, chi, int(clo.size)
 
 
 @final
 class NativeBrepSession:
     """Managed opaque handle to a committed native phx_mc_brep_session."""
 
-    def __init__(self, handle: _P, library: MeshcoreLibrary) -> None:
+    def __init__(
+        self,
+        handle: _P,
+        library: MeshcoreLibrary,
+        *,
+        cad_model: CadModel | None = None,
+    ) -> None:
         self._handle = handle
         self._library = library
         self._lock = threading.Lock()
         self._closed = False
+        self._cad_model = cad_model
+
+    def __copy__(self) -> NoReturn:
+        raise TypeError("NativeBrepSession owns a native handle and cannot be copied.")
+
+    def __deepcopy__(self, memo: dict[int, object], /) -> NoReturn:
+        raise TypeError("NativeBrepSession owns a native handle and cannot be copied.")
 
     @classmethod
     def from_face_bboxes(
@@ -17602,27 +17904,34 @@ class NativeBrepSession:
         parallelism: int | None = None,
     ) -> NativeBrepSession:
         """Create a lightweight BVH-indexed session from (F, 6) face AABBs."""
-        boxes = np.ascontiguousarray(face_bboxes, dtype=np.float64)
+        boxes = _real_array(face_bboxes, "face_bboxes")
         if boxes.ndim != 2 or boxes.shape[1] != 6:
             raise ValueError("face_bboxes must have shape (F, 6).")
         n = boxes.shape[0]
-        orients = (
-            np.ones((n,), dtype=np.int8)
-            if face_orientations is None
-            else np.ascontiguousarray(face_orientations, dtype=np.int8)
-        )
+        if face_orientations is None:
+            orients = np.ones((n,), dtype=np.int8)
+        else:
+            orients = _native_integer_array(
+                face_orientations, "face_orientations", np.dtype(np.int8)
+            )
+            if orients.shape != (n,):
+                raise ValueError("face_orientations must have shape (F,).")
         loop_offsets = np.zeros((n + 1,), dtype=np.int64)
-        req = _BrepSessionCreateRequest()
-        req.face_count = n
-        req.face_orientations = orients.ctypes.data if n else 0
-        req.face_loop_offsets = loop_offsets.ctypes.data
-        req.face_bboxes = boxes.ctypes.data if n else 0
-        req.reconstruct_shells = 0
         from ._exact_kernels import exact_kernel_parallelism
 
-        req.parallelism = (
-            exact_kernel_parallelism() if parallelism is None else parallelism
+        workers = _nonnegative_int32_argument(
+            exact_kernel_parallelism() if parallelism is None else parallelism,
+            "parallelism",
         )
+        req = _BrepSessionCreateRequest()
+        req.face_count = n
+        req.face_orientations = _data_pointer(orients)
+        req.face_loop_offsets = loop_offsets.ctypes.data
+        req.face_bboxes = _data_pointer(boxes)
+        req.coedge_uv_point_count = 0
+        req.reconstruct_shells = 0
+        req.parallelism = workers
+        req.cad_model = 0
         library = load_meshcore()
         handle = _P()
         _raise_for_call(
@@ -17636,9 +17945,12 @@ class NativeBrepSession:
     def close(self) -> None:
         with self._lock:
             if not self._closed and self._handle.value:
-                self._library["phx_mc_brep_session_free"](self._handle)
+                handle = self._handle
                 self._handle = _P()
-            self._closed = True
+                self._closed = True
+                self._library["phx_mc_brep_session_free"](handle)
+            else:
+                self._closed = True
 
     def __enter__(self) -> NativeBrepSession:
         return self
@@ -17678,21 +17990,30 @@ class NativeBrepSession:
         parallelism: int | None = None,
     ) -> np.ndarray:
         """Return canonically sorted (K, 2) int32 overlapping face pairs."""
+        tol = finite_real_scalar(tolerance, "tolerance")
+        if tol < 0.0:
+            raise ValueError("tolerance must be non-negative.")
         from ._exact_kernels import exact_kernel_parallelism
 
-        workers = exact_kernel_parallelism() if parallelism is None else parallelism
-        with self._lock:
-            if self._closed or not self._handle.value:
-                raise MeshcoreError(
-                    MeshcoreStatus.STALE_GENERATION, "BrepSession is closed."
+        workers = _nonnegative_int32_argument(
+            exact_kernel_parallelism() if parallelism is None else parallelism,
+            "parallelism",
+        )
+        if other is not None:
+            if not isinstance(other, NativeBrepSession):
+                raise TypeError("other must be a NativeBrepSession or None.")
+            if other._library is not self._library:
+                raise ValueError(
+                    "Both B-Rep sessions must belong to the same meshcore library."
                 )
-            other_handle = _P(0) if other is None else other._handle
+
+        def _query(other_handle: _P) -> np.ndarray:
             count = ctypes.c_int64()
             _raise_for_call(
                 self._library["phx_mc_brep_session_broad_phase_pairs"](
                     self._handle,
                     other_handle,
-                    float(tolerance),
+                    tol,
                     workers,
                     0,
                     0,
@@ -17706,7 +18027,7 @@ class NativeBrepSession:
                     self._library["phx_mc_brep_session_broad_phase_pairs"](
                         self._handle,
                         other_handle,
-                        float(tolerance),
+                        tol,
                         workers,
                         count.value,
                         pairs.ctypes.data,
@@ -17715,6 +18036,32 @@ class NativeBrepSession:
                     "brep_session_broad_phase_pairs",
                 )
             return pairs
+
+        if other is None:
+            with self._lock:
+                if self._closed or not self._handle.value:
+                    raise MeshcoreError(
+                        MeshcoreStatus.STALE_GENERATION, "BrepSession is closed."
+                    )
+                return _query(_P(0))
+        if other is self:
+            with self._lock:
+                if self._closed or not self._handle.value:
+                    raise MeshcoreError(
+                        MeshcoreStatus.STALE_GENERATION, "BrepSession is closed."
+                    )
+                return _query(self._handle)
+        first, second = (self, other) if id(self) < id(other) else (other, self)
+        with first._lock, second._lock:
+            if self._closed or not self._handle.value:
+                raise MeshcoreError(
+                    MeshcoreStatus.STALE_GENERATION, "BrepSession is closed."
+                )
+            if other._closed or not other._handle.value:
+                raise MeshcoreError(
+                    MeshcoreStatus.STALE_GENERATION, "Other BrepSession is closed."
+                )
+            return _query(other._handle)
 
     def locate_points(
         self,
@@ -17725,13 +18072,19 @@ class NativeBrepSession:
         parallelism: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Classify (N, 3) points against solids via BVH ray parity."""
-        pts = np.ascontiguousarray(points, dtype=np.float64)
+        pts = _real_array(points, "points")
         if pts.ndim != 2 or pts.shape[1] != 3:
             raise ValueError("points must have shape (N, 3).")
+        btol = finite_real_scalar(boundary_tolerance, "boundary_tolerance")
+        if btol < 0.0:
+            raise ValueError("boundary_tolerance must be non-negative.")
         n = pts.shape[0]
         from ._exact_kernels import exact_kernel_parallelism
 
-        workers = exact_kernel_parallelism() if parallelism is None else parallelism
+        workers = _nonnegative_int32_argument(
+            exact_kernel_parallelism() if parallelism is None else parallelism,
+            "parallelism",
+        )
         solid_ids = np.empty((n,), dtype=np.int32)
         face_ids = np.empty((n,), dtype=np.int32)
         statuses = np.empty((n,), dtype=np.int8)
@@ -17744,12 +18097,12 @@ class NativeBrepSession:
                 self._library["phx_mc_brep_session_locate_points"](
                     self._handle,
                     n,
-                    pts.ctypes.data if n else 0,
-                    float(boundary_tolerance),
+                    _data_pointer(pts),
+                    btol,
                     workers,
-                    solid_ids.ctypes.data if n else 0,
-                    face_ids.ctypes.data if n else 0,
-                    statuses.ctypes.data if n else 0,
+                    _data_pointer(solid_ids),
+                    _data_pointer(face_ids),
+                    _data_pointer(statuses),
                 ),
                 "brep_session_locate_points",
             )
@@ -17783,117 +18136,183 @@ class NativeBrepSession:
         face_bboxes: np.ndarray | None = None,
         reconstruct_shells: bool = True,
         parallelism: int | None = None,
+        cad_model: CadModel | None = None,
     ) -> NativeBrepSession:
         """Create a committed native B-Rep session from full SoA topology banks."""
-        vp = np.ascontiguousarray(vertex_points, dtype=np.float64)
-        ev = np.ascontiguousarray(edge_vertices, dtype=np.int32)
-        ce_e = np.ascontiguousarray(coedge_edges, dtype=np.int32)
-        ce_s = np.ascontiguousarray(coedge_senses, dtype=np.int8)
-        lf = np.ascontiguousarray(loop_faces, dtype=np.int32)
-        lco = np.ascontiguousarray(loop_coedge_offsets, dtype=np.int64)
-        lio = np.ascontiguousarray(loop_is_outer, dtype=np.uint8)
-        fo = np.ascontiguousarray(face_orientations, dtype=np.int8)
-        flo = np.ascontiguousarray(face_loop_offsets, dtype=np.int64)
+        vp = _real_array(vertex_points, "vertex_points")
+        if vp.ndim != 2 or vp.shape[1] != 3:
+            raise ValueError("vertex_points must have shape (V, 3).")
+        nv = vp.shape[0]
 
-        vt = (
-            None
-            if vertex_tolerances is None
-            else np.ascontiguousarray(vertex_tolerances, dtype=np.float64)
+        ev = _native_integer_array(edge_vertices, "edge_vertices", np.dtype(np.int32))
+        if ev.ndim != 2 or ev.shape[1] != 2:
+            raise ValueError("edge_vertices must have shape (E, 2).")
+        ne = ev.shape[0]
+
+        ce_e = _native_integer_array(coedge_edges, "coedge_edges", np.dtype(np.int32))
+        if ce_e.ndim != 1:
+            raise ValueError("coedge_edges must have shape (CE,).")
+        nce = ce_e.shape[0]
+
+        ce_s = _native_integer_array(coedge_senses, "coedge_senses", np.dtype(np.int8))
+        if ce_s.shape != (nce,):
+            raise ValueError("coedge_senses must have shape (CE,).")
+
+        lf = _native_integer_array(loop_faces, "loop_faces", np.dtype(np.int32))
+        if lf.ndim != 1:
+            raise ValueError("loop_faces must have shape (L,).")
+        nl = lf.shape[0]
+
+        lco = _native_integer_array(
+            loop_coedge_offsets, "loop_coedge_offsets", np.dtype(np.int64)
         )
-        ecn = (
-            None
-            if edge_curve_nodes is None
-            else np.ascontiguousarray(edge_curve_nodes, dtype=np.int32)
+        _validate_csr_offsets(lco, nl, nce, "loop_coedge_offsets", exact_end=True)
+
+        lio = _flag_array(loop_is_outer, "loop_is_outer", np.dtype(np.uint8))
+        if lio.shape != (nl,):
+            raise ValueError("loop_is_outer must have shape (L,).")
+
+        fo = _native_integer_array(
+            face_orientations, "face_orientations", np.dtype(np.int8)
         )
-        er = (
-            None
-            if edge_ranges is None
-            else np.ascontiguousarray(edge_ranges, dtype=np.float64)
+        if fo.ndim != 1:
+            raise ValueError("face_orientations must have shape (F,).")
+        nf = fo.shape[0]
+
+        flo = _native_integer_array(
+            face_loop_offsets, "face_loop_offsets", np.dtype(np.int64)
         )
-        ed = (
-            None
-            if edge_degenerate is None
-            else np.ascontiguousarray(edge_degenerate, dtype=np.uint8)
-        )
-        cuo = (
-            None
-            if coedge_uv_offsets is None
-            else np.ascontiguousarray(coedge_uv_offsets, dtype=np.int64)
-        )
-        cup = (
-            None
-            if coedge_uv_points is None
-            else np.ascontiguousarray(coedge_uv_points, dtype=np.float64)
-        )
-        fsn = (
-            None
-            if face_surface_nodes is None
-            else np.ascontiguousarray(face_surface_nodes, dtype=np.int32)
-        )
-        fp = (
-            None
-            if face_periods is None
-            else np.ascontiguousarray(face_periods, dtype=np.float64)
-        )
-        fud = (
-            None
-            if face_uv_domains is None
-            else np.ascontiguousarray(face_uv_domains, dtype=np.float64)
-        )
-        fip = (
-            None
-            if face_is_planar is None
-            else np.ascontiguousarray(face_is_planar, dtype=np.uint8)
-        )
-        fpn = (
-            None
-            if face_plane_normals is None
-            else np.ascontiguousarray(face_plane_normals, dtype=np.float64)
-        )
-        fpo = (
-            None
-            if face_plane_offsets is None
-            else np.ascontiguousarray(face_plane_offsets, dtype=np.float64)
-        )
-        fbb = (
-            None
-            if face_bboxes is None
-            else np.ascontiguousarray(face_bboxes, dtype=np.float64)
-        )
+        _validate_csr_offsets(flo, nf, nl, "face_loop_offsets", exact_end=True)
+
+        vt: np.ndarray | None = None
+        if vertex_tolerances is not None:
+            vt = _real_array(vertex_tolerances, "vertex_tolerances")
+            if vt.shape != (nv,):
+                raise ValueError("vertex_tolerances must have shape (V,).")
+
+        ecn: np.ndarray | None = None
+        if edge_curve_nodes is not None:
+            ecn = _native_integer_array(
+                edge_curve_nodes, "edge_curve_nodes", np.dtype(np.int32)
+            )
+            if ecn.shape != (ne,):
+                raise ValueError("edge_curve_nodes must have shape (E,).")
+
+        er: np.ndarray | None = None
+        if edge_ranges is not None:
+            er = _real_array(edge_ranges, "edge_ranges")
+            if er.shape != (ne, 2):
+                raise ValueError("edge_ranges must have shape (E, 2).")
+
+        ed: np.ndarray | None = None
+        if edge_degenerate is not None:
+            ed = _flag_array(edge_degenerate, "edge_degenerate", np.dtype(np.uint8))
+            if ed.shape != (ne,):
+                raise ValueError("edge_degenerate must have shape (E,).")
+
+        cuo: np.ndarray | None = None
+        cup: np.ndarray | None = None
+        uv_count = 0
+        if coedge_uv_points is not None and coedge_uv_offsets is None:
+            raise ValueError("coedge_uv_points requires coedge_uv_offsets.")
+        if coedge_uv_offsets is not None:
+            cuo = _native_integer_array(
+                coedge_uv_offsets, "coedge_uv_offsets", np.dtype(np.int64)
+            )
+            if coedge_uv_points is not None:
+                cup = _real_array(coedge_uv_points, "coedge_uv_points")
+                if cup.ndim != 2 or cup.shape[1] != 2:
+                    raise ValueError("coedge_uv_points must have shape (U, 2).")
+                uv_count = cup.shape[0]
+            _validate_csr_offsets(cuo, nce, uv_count, "coedge_uv_offsets")
+
+        fsn: np.ndarray | None = None
+        if face_surface_nodes is not None:
+            fsn = _native_integer_array(
+                face_surface_nodes, "face_surface_nodes", np.dtype(np.int32)
+            )
+            if fsn.shape != (nf,):
+                raise ValueError("face_surface_nodes must have shape (F,).")
+
+        fp: np.ndarray | None = None
+        if face_periods is not None:
+            fp = _real_array(face_periods, "face_periods")
+            if fp.shape != (nf, 2):
+                raise ValueError("face_periods must have shape (F, 2).")
+
+        fud: np.ndarray | None = None
+        if face_uv_domains is not None:
+            fud = _real_array(face_uv_domains, "face_uv_domains")
+            if fud.shape != (nf, 4):
+                raise ValueError("face_uv_domains must have shape (F, 4).")
+
+        fip: np.ndarray | None = None
+        if face_is_planar is not None:
+            fip = _flag_array(face_is_planar, "face_is_planar", np.dtype(np.uint8))
+            if fip.shape != (nf,):
+                raise ValueError("face_is_planar must have shape (F,).")
+
+        fpn: np.ndarray | None = None
+        if face_plane_normals is not None:
+            fpn = _real_array(face_plane_normals, "face_plane_normals")
+            if fpn.shape != (nf, 3):
+                raise ValueError("face_plane_normals must have shape (F, 3).")
+
+        fpo: np.ndarray | None = None
+        if face_plane_offsets is not None:
+            fpo = _real_array(face_plane_offsets, "face_plane_offsets")
+            if fpo.shape != (nf,):
+                raise ValueError("face_plane_offsets must have shape (F,).")
+
+        fbb: np.ndarray | None = None
+        if face_bboxes is not None:
+            fbb = _real_array(face_bboxes, "face_bboxes")
+            if fbb.shape != (nf, 6):
+                raise ValueError("face_bboxes must have shape (F, 6).")
+
+        cad_struct: _CadModel | None = None
+        _cad_keep: tuple[np.ndarray, ...] = ()
+        if cad_model is not None:
+            cad_struct, _cad_keep = _cad_model_structure(cad_model)
 
         from ._exact_kernels import exact_kernel_parallelism
 
-        workers = exact_kernel_parallelism() if parallelism is None else parallelism
+        workers = _nonnegative_int32_argument(
+            exact_kernel_parallelism() if parallelism is None else parallelism,
+            "parallelism",
+        )
         req = _BrepSessionCreateRequest()
-        req.vertex_count = vp.shape[0]
-        req.vertex_points = vp.ctypes.data if vp.size else 0
-        req.vertex_tolerances = vt.ctypes.data if vt is not None and vt.size else 0
-        req.edge_count = ev.shape[0]
-        req.edge_vertices = ev.ctypes.data if ev.size else 0
-        req.edge_curve_nodes = ecn.ctypes.data if ecn is not None and ecn.size else 0
-        req.edge_ranges = er.ctypes.data if er is not None and er.size else 0
-        req.edge_degenerate = ed.ctypes.data if ed is not None and ed.size else 0
-        req.coedge_count = ce_e.shape[0]
-        req.coedge_edges = ce_e.ctypes.data if ce_e.size else 0
-        req.coedge_senses = ce_s.ctypes.data if ce_s.size else 0
-        req.coedge_uv_offsets = cuo.ctypes.data if cuo is not None and cuo.size else 0
-        req.coedge_uv_points = cup.ctypes.data if cup is not None and cup.size else 0
-        req.loop_count = lf.shape[0]
-        req.loop_faces = lf.ctypes.data if lf.size else 0
-        req.loop_coedge_offsets = lco.ctypes.data if lco.size else 0
-        req.loop_is_outer = lio.ctypes.data if lio.size else 0
-        req.face_count = fo.shape[0]
-        req.face_surface_nodes = fsn.ctypes.data if fsn is not None and fsn.size else 0
-        req.face_orientations = fo.ctypes.data if fo.size else 0
-        req.face_periods = fp.ctypes.data if fp is not None and fp.size else 0
-        req.face_uv_domains = fud.ctypes.data if fud is not None and fud.size else 0
-        req.face_loop_offsets = flo.ctypes.data if flo.size else 0
-        req.face_is_planar = fip.ctypes.data if fip is not None and fip.size else 0
-        req.face_plane_normals = fpn.ctypes.data if fpn is not None and fpn.size else 0
-        req.face_plane_offsets = fpo.ctypes.data if fpo is not None and fpo.size else 0
-        req.face_bboxes = fbb.ctypes.data if fbb is not None and fbb.size else 0
+        req.vertex_count = nv
+        req.vertex_points = _data_pointer(vp)
+        req.vertex_tolerances = _data_pointer(vt)
+        req.edge_count = ne
+        req.edge_vertices = _data_pointer(ev)
+        req.edge_curve_nodes = _data_pointer(ecn)
+        req.edge_ranges = _data_pointer(er)
+        req.edge_degenerate = _data_pointer(ed)
+        req.coedge_count = nce
+        req.coedge_edges = _data_pointer(ce_e)
+        req.coedge_senses = _data_pointer(ce_s)
+        req.coedge_uv_offsets = _data_pointer(cuo)
+        req.coedge_uv_points = _data_pointer(cup)
+        req.coedge_uv_point_count = uv_count
+        req.loop_count = nl
+        req.loop_faces = _data_pointer(lf)
+        req.loop_coedge_offsets = _data_pointer(lco)
+        req.loop_is_outer = _data_pointer(lio)
+        req.face_count = nf
+        req.face_surface_nodes = _data_pointer(fsn)
+        req.face_orientations = _data_pointer(fo)
+        req.face_periods = _data_pointer(fp)
+        req.face_uv_domains = _data_pointer(fud)
+        req.face_loop_offsets = _data_pointer(flo)
+        req.face_is_planar = _data_pointer(fip)
+        req.face_plane_normals = _data_pointer(fpn)
+        req.face_plane_offsets = _data_pointer(fpo)
+        req.face_bboxes = _data_pointer(fbb)
         req.reconstruct_shells = 1 if reconstruct_shells else 0
         req.parallelism = workers
+        req.cad_model = 0 if cad_struct is None else ctypes.addressof(cad_struct)
 
         library = load_meshcore()
         handle = _P()
@@ -17903,7 +18322,8 @@ class NativeBrepSession:
             ),
             "brep_session_create",
         )
-        return cls(handle, library)
+        del _cad_keep
+        return cls(handle, library, cad_model=cad_model)
 
     def export_topology(self) -> NativeBrepTopology:
         """Export committed topology arrays from this native B-Rep session."""
@@ -18021,12 +18441,21 @@ class NativeBrepSession:
         parallelism: int | None = None,
     ) -> NativeBrepHealResult:
         """Run displacement-bounded native topology healing passes on this session."""
+        max_tol = finite_real_scalar(max_healing_tolerance, "max_healing_tolerance")
+        if max_tol < 0.0:
+            raise ValueError("max_healing_tolerance must be non-negative.")
+        min_len = finite_real_scalar(min_edge_length, "min_edge_length")
+        if min_len < 0.0:
+            raise ValueError("min_edge_length must be non-negative.")
         from ._exact_kernels import exact_kernel_parallelism
 
-        workers = exact_kernel_parallelism() if parallelism is None else parallelism
+        workers = _nonnegative_int32_argument(
+            exact_kernel_parallelism() if parallelism is None else parallelism,
+            "parallelism",
+        )
         req = _BrepHealRequest(
-            max_healing_tolerance=float(max_healing_tolerance),
-            min_edge_length=float(min_edge_length),
+            max_healing_tolerance=max_tol,
+            min_edge_length=min_len,
             stitch_gaps=1 if stitch_gaps else 0,
             collapse_micro_edges=1 if collapse_micro_edges else 0,
             remove_sliver_faces=1 if remove_sliver_faces else 0,
@@ -18050,10 +18479,15 @@ class NativeBrepSession:
                 ctypes.byref(summary),
             )
             library = self._library
+            cad_model_ref = self._cad_model
+        healed_session: NativeBrepSession | None = (
+            NativeBrepSession(out_handle, library, cad_model=cad_model_ref)
+            if out_handle.value
+            else None
+        )
+        returned = False
         try:
             if status not in (MeshcoreStatus.OK, MeshcoreStatus.UNRESOLVED):
-                if out_handle.value:
-                    library["phx_mc_brep_session_free"](out_handle)
                 _raise_for_call(status, "brep_session_heal")
             nd = int(summary.vertex_displacement_count)
             no = int(summary.unhealed_open_edge_count)
@@ -18076,10 +18510,7 @@ class NativeBrepSession:
                     ),
                     "brep_heal_report_export",
                 )
-            healed_session = (
-                NativeBrepSession(out_handle, library) if out_handle.value else None
-            )
-            return NativeBrepHealResult(
+            result = NativeBrepHealResult(
                 succeeded=bool(summary.succeeded),
                 reason=reason_buf.raw[:nr].decode("utf-8", errors="replace"),
                 session=healed_session,
@@ -18095,7 +18526,11 @@ class NativeBrepSession:
                 vertex_displacement_values=disp_vals,
                 unhealed_open_edges=open_edges,
             )
+            returned = True
+            return result
         finally:
+            if not returned and healed_session is not None:
+                healed_session.close()
             if report_handle.value:
                 library["phx_mc_brep_heal_report_free"](report_handle)
 
@@ -18242,28 +18677,29 @@ def cad_intersect_surfaces(
     """Invoke the native C++20 certified surface-surface intersection engine."""
     from ._exact_kernels import exact_kernel_parallelism
 
-    workers = exact_kernel_parallelism() if parallelism is None else parallelism
+    workers = _nonnegative_int32_argument(
+        exact_kernel_parallelism() if parallelism is None else parallelism,
+        "parallelism",
+    )
     structure, _keep = _cad_model_structure(model)
-    clo = None if coeff_lo is None else np.ascontiguousarray(coeff_lo, dtype=np.float64)
-    chi = None if coeff_hi is None else np.ascontiguousarray(coeff_hi, dtype=np.float64)
-    ccount = 0 if clo is None or chi is None else min(clo.size, chi.size)
+    clo, chi, ccount = _validate_coeff_bounds(model, coeff_lo, coeff_hi)
     req = _CadSsiRequest(
         model=ctypes.addressof(structure),
-        surf1=int(surf1),
-        surf2=int(surf2),
+        surf1=_int32_argument(surf1, "surf1"),
+        surf2=_int32_argument(surf2, "surf2"),
         b1_lo=(_F64 * 2)(float(b1_lo[0]), float(b1_lo[1])),
         b1_hi=(_F64 * 2)(float(b1_hi[0]), float(b1_hi[1])),
         p1=(_F64 * 2)(float(p1[0]), float(p1[1])),
         b2_lo=(_F64 * 2)(float(b2_lo[0]), float(b2_lo[1])),
         b2_hi=(_F64 * 2)(float(b2_hi[0]), float(b2_hi[1])),
         p2=(_F64 * 2)(float(p2[0]), float(p2[1])),
-        coeff_lo=clo.ctypes.data if clo is not None and ccount else 0,
-        coeff_hi=chi.ctypes.data if chi is not None and ccount else 0,
+        coeff_lo=_data_pointer(clo),
+        coeff_hi=_data_pointer(chi),
         coeff_count=ccount,
         step_size=float(step_size),
-        max_steps=int(max_steps),
-        max_depth=int(max_depth),
-        max_boxes=int(max_boxes),
+        max_steps=_nonnegative_int32_argument(max_steps, "max_steps"),
+        max_depth=_nonnegative_int32_argument(max_depth, "max_depth"),
+        max_boxes=_nonnegative_int32_argument(max_boxes, "max_boxes"),
         fit_splines=1 if fit_splines else 0,
         fit_position_tolerance=float(fit_position_tolerance),
         fit_angular_tolerance=float(fit_angular_tolerance),
@@ -18537,29 +18973,46 @@ def cad_trace_blend_ribbon(
     """Trace and continuously certify a rolling-ball/variable-radius/chamfer blend ribbon."""
     from ._exact_kernels import exact_kernel_parallelism
 
-    workers = exact_kernel_parallelism() if parallelism is None else parallelism
+    workers = _nonnegative_int32_argument(
+        exact_kernel_parallelism() if parallelism is None else parallelism,
+        "parallelism",
+    )
+    if isinstance(sign1, bool) or not isinstance(sign1, (int, np.integer)):
+        raise TypeError("sign1 must be an integer (+1 or -1).")
+    if isinstance(sign2, bool) or not isinstance(sign2, (int, np.integer)):
+        raise TypeError("sign2 must be an integer (+1 or -1).")
+    s1 = int(sign1)
+    s2 = int(sign2)
+    if s1 not in (-1, 1) or s2 not in (-1, 1):
+        raise ValueError("sign1 and sign2 must each be +1 or -1.")
+    if (seed_uv1_start is None) != (seed_uv2_start is None):
+        raise ValueError(
+            "seed_uv1_start and seed_uv2_start must both be provided or both be None."
+        )
+    if (seed_uv1_end is None) != (seed_uv2_end is None):
+        raise ValueError(
+            "seed_uv1_end and seed_uv2_end must both be provided or both be None."
+        )
     structure, _keep = _cad_model_structure(model)
-    rk = (
-        None
-        if radius_knots is None
-        else np.ascontiguousarray(radius_knots, dtype=np.float64)
-    )
-    rc = (
-        None
-        if radius_ctrl_values is None
-        else np.ascontiguousarray(radius_ctrl_values, dtype=np.float64)
-    )
-    clo = None if coeff_lo is None else np.ascontiguousarray(coeff_lo, dtype=np.float64)
-    chi = None if coeff_hi is None else np.ascontiguousarray(coeff_hi, dtype=np.float64)
-    ccount = 0 if clo is None or chi is None else min(clo.size, chi.size)
+    rk: np.ndarray | None = None
+    if radius_knots is not None:
+        rk = _real_array(radius_knots, "radius_knots")
+        if rk.ndim != 1:
+            raise ValueError("radius_knots must be one-dimensional.")
+    rc: np.ndarray | None = None
+    if radius_ctrl_values is not None:
+        rc = _real_array(radius_ctrl_values, "radius_ctrl_values")
+        if rc.ndim != 1:
+            raise ValueError("radius_ctrl_values must be one-dimensional.")
+    clo, chi, ccount = _validate_coeff_bounds(model, coeff_lo, coeff_hi)
 
     has_start = seed_uv1_start is not None and seed_uv2_start is not None
     has_end = seed_uv1_end is not None and seed_uv2_end is not None
     req = _CadBlendRequest(
         model=ctypes.addressof(structure),
-        surf1=int(surf1),
-        surf2=int(surf2),
-        edge_node=int(edge_node),
+        surf1=_int32_argument(surf1, "surf1"),
+        surf2=_int32_argument(surf2, "surf2"),
+        edge_node=_int32_argument(edge_node, "edge_node"),
         edge_t0=float(edge_t0),
         edge_t1=float(edge_t1),
         domain1_lo=(_F64 * 2)(float(domain1_lo[0]), float(domain1_lo[1])),
@@ -18580,30 +19033,30 @@ def cad_trace_blend_ribbon(
         seed_uv2_end=(_F64 * 2)(float(seed_uv2_end[0]), float(seed_uv2_end[1]))
         if has_end and seed_uv2_end is not None
         else (_F64 * 2)(0.0, 0.0),
-        profile_kind=int(profile_kind),
-        radius_law_kind=int(radius_law_kind),
+        profile_kind=_int32_argument(profile_kind, "profile_kind"),
+        radius_law_kind=_int32_argument(radius_law_kind, "radius_law_kind"),
         r0=float(r0),
         r1=float(r1),
         dr0=float(dr0),
         dr1=float(dr1),
-        radius_degree=int(radius_degree),
+        radius_degree=_nonnegative_int32_argument(radius_degree, "radius_degree"),
         radius_knot_count=0 if rk is None else rk.size,
-        radius_knots=rk.ctypes.data if rk is not None and rk.size else 0,
+        radius_knots=_data_pointer(rk),
         radius_ctrl_count=0 if rc is None else rc.size,
-        radius_ctrl_values=rc.ctypes.data if rc is not None and rc.size else 0,
+        radius_ctrl_values=_data_pointer(rc),
         chamfer_d1=float(chamfer_d1),
         chamfer_d2=float(chamfer_d2),
         chamfer_angle=float(chamfer_angle),
-        sign1=int(sign1),
-        sign2=int(sign2),
-        min_samples=int(min_samples),
-        max_samples=int(max_samples),
+        sign1=s1,
+        sign2=s2,
+        min_samples=_nonnegative_int32_argument(min_samples, "min_samples"),
+        max_samples=_nonnegative_int32_argument(max_samples, "max_samples"),
         position_tolerance=float(position_tolerance),
         angular_tolerance=float(angular_tolerance),
         curvature_safety_factor=float(curvature_safety_factor),
         parallelism=workers,
-        coeff_lo=clo.ctypes.data if clo is not None and ccount else 0,
-        coeff_hi=chi.ctypes.data if chi is not None and ccount else 0,
+        coeff_lo=_data_pointer(clo),
+        coeff_hi=_data_pointer(chi),
         coeff_count=ccount,
     )
     library = load_meshcore()
@@ -18774,28 +19227,29 @@ def cad_recover_pcurve(
     """Recover an interval-certified 2D B-spline p-curve lifting C_3d onto S(u,v)."""
     from ._exact_kernels import exact_kernel_parallelism
 
-    workers = exact_kernel_parallelism() if parallelism is None else parallelism
+    workers = _nonnegative_int32_argument(
+        exact_kernel_parallelism() if parallelism is None else parallelism,
+        "parallelism",
+    )
     structure, _keep = _cad_model_structure(model)
-    clo = None if coeff_lo is None else np.ascontiguousarray(coeff_lo, dtype=np.float64)
-    chi = None if coeff_hi is None else np.ascontiguousarray(coeff_hi, dtype=np.float64)
-    ccount = 0 if clo is None or chi is None else min(clo.size, chi.size)
+    clo, chi, ccount = _validate_coeff_bounds(model, coeff_lo, coeff_hi)
     req = _CadPcurveRequest(
         model=ctypes.addressof(structure),
-        curve_node=int(curve_node),
-        surface_node=int(surface_node),
+        curve_node=_int32_argument(curve_node, "curve_node"),
+        surface_node=_int32_argument(surface_node, "surface_node"),
         t0=float(t0),
         t1=float(t1),
         uv_lo=(_F64 * 2)(float(uv_lo[0]), float(uv_lo[1])),
         uv_hi=(_F64 * 2)(float(uv_hi[0]), float(uv_hi[1])),
         periods=(_F64 * 2)(float(periods[0]), float(periods[1])),
-        coeff_lo=clo.ctypes.data if clo is not None and ccount else 0,
-        coeff_hi=chi.ctypes.data if chi is not None and ccount else 0,
+        coeff_lo=_data_pointer(clo),
+        coeff_hi=_data_pointer(chi),
         coeff_count=ccount,
         max_healing_tolerance=float(max_healing_tolerance),
-        min_samples=int(min_samples),
-        max_samples=int(max_samples),
-        degree=int(degree),
-        cert_max_depth=int(cert_max_depth),
+        min_samples=_nonnegative_int32_argument(min_samples, "min_samples"),
+        max_samples=_nonnegative_int32_argument(max_samples, "max_samples"),
+        degree=_nonnegative_int32_argument(degree, "degree"),
+        cert_max_depth=_nonnegative_int32_argument(cert_max_depth, "cert_max_depth"),
         parallelism=workers,
     )
     library = load_meshcore()

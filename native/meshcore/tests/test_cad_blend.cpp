@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <vector>
@@ -952,6 +953,278 @@ void test_parallel_worker_invariance() {
   }
 }
 
+void test_audit_regressions() {
+  ModelBuilder mb;
+  const int32_t bsp_unit = mb.add_bicubic_bspline_surface(
+      0.0, 1.0, 0.0, 1.0, [](double u, double v) -> std::array<double, 3> { return {u, 0.0, v}; });
+  const int32_t plane_z0 = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+  const int32_t edge_x = mb.add_line3(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+  // Clamped B-spline plane starting at v = 0.200000001 (true rolling-ball contact for R=0.20 is v=0.20,
+  // strictly outside the spline knot domain -> Krawczyk MUST NOT falsely certify via kContracted!).
+  const int32_t bsp_wall = mb.add_bicubic_bspline_surface(
+      -0.2, 1.2, 0.200000001, 1.2,
+      [](double u, double v) -> std::array<double, 3> { return {u, 0.0, v}; });
+  // C0 creased B-spline surface (degree 3 with interior knot multiplicity 3 at u = 0.5) where the
+  // vertical wall folds sharply at u = 0.5 along the blend rail path.
+  int32_t bsp_creased = -1;
+  {
+    std::vector<double> data = {0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0,
+                                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0};
+    const double u_x[7] = {0.0, 1.0 / 6.0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 5.0 / 6.0, 1.0};
+    const double u_y[7] = {0.0, 0.0, 0.0, 0.0, 0.08, 0.16, 0.24};
+    for (int i = 0; i < 7; ++i) {
+      for (int j = 0; j < 4; ++j) {
+        data.push_back(u_x[i]);
+        data.push_back(u_y[i]);
+        data.push_back(static_cast<double>(j) / 3.0);
+      }
+    }
+    data.insert(data.end(), 28, 1.0);
+    bsp_creased = mb.add_raw(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {3, 3, 7, 4}, data);
+  }
+
+  CadGeometry geom;
+  PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
+
+  // H15: Disjoint guide vs B-spline knot domain returns kInvalidInput cleanly (no std::clamp UB).
+  {
+    BlendGuide guide;
+    guide.edge_node = edge_x;
+    guide.edge_t0 = 0.0;
+    guide.edge_t1 = 1.0;
+    guide.domain1_lo[0] = 2.0, guide.domain1_hi[0] = 3.0;
+    guide.domain1_lo[1] = 2.0, guide.domain1_hi[1] = 3.0;
+    guide.domain2_lo[0] = -1.0, guide.domain2_hi[0] = 2.0;
+    guide.domain2_lo[1] = -1.0, guide.domain2_hi[1] = 2.0;
+    BlendOptions opts;
+    opts.radius_law.kind = RadiusLawKind::kConstant;
+    opts.radius_law.r0 = 0.2;
+    const BlendRibbonResult res = trace_rolling_ball_ribbon(geom, bsp_unit, plane_z0, guide, opts);
+    PHX_CHECK(res.status == BlendStatus::kInvalidInput);
+  }
+
+  // H17: Cubic Hermite RadiusLaw positive at endpoints {0, 1} but dipping <= 0 in interior rejected.
+  {
+    BlendGuide guide;
+    guide.edge_node = edge_x;
+    guide.edge_t0 = 0.1;
+    guide.edge_t1 = 0.9;
+    guide.domain1_lo[0] = 0.0, guide.domain1_hi[0] = 1.0;
+    guide.domain1_lo[1] = 0.0, guide.domain1_hi[1] = 1.0;
+    guide.domain2_lo[0] = -1.0, guide.domain2_hi[0] = 2.0;
+    guide.domain2_lo[1] = -1.0, guide.domain2_hi[1] = 2.0;
+    BlendOptions opts;
+    opts.profile = BlendProfileKind::kCircularG1;
+    opts.radius_law.kind = RadiusLawKind::kCubicHermite;
+    opts.radius_law.r0 = 0.1;
+    opts.radius_law.r1 = 0.1;
+    opts.radius_law.dr0 = -1.5;
+    opts.radius_law.dr1 = 1.5;
+    opts.sign1 = -1;
+    opts.sign2 = 1;
+    const BlendRibbonResult res = trace_rolling_ball_ribbon(geom, bsp_unit, plane_z0, guide, opts);
+    PHX_CHECK(res.status == BlendStatus::kInvalidInput);
+  }
+
+  // C4: Clamped boundary root slightly outside spline knot domain must NOT certify via kContracted.
+  {
+    BlendGuide guide;
+    guide.edge_node = edge_x;
+    guide.edge_t0 = 0.1;
+    guide.edge_t1 = 0.9;
+    guide.domain1_lo[0] = -0.2, guide.domain1_hi[0] = 1.2;
+    guide.domain1_lo[1] = 0.200000001, guide.domain1_hi[1] = 1.2;
+    guide.domain2_lo[0] = -1.0, guide.domain2_hi[0] = 2.0;
+    guide.domain2_lo[1] = -1.0, guide.domain2_hi[1] = 2.0;
+    BlendOptions opts;
+    opts.profile = BlendProfileKind::kCircularG1;
+    opts.radius_law.kind = RadiusLawKind::kConstant;
+    opts.radius_law.r0 = 0.2;
+    opts.sign1 = -1;
+    opts.sign2 = 1;
+    BlendRibbonSample sample{};
+    const BlendStatus st = solve_rolling_ball_station(geom, bsp_wall, plane_z0, guide, opts, 0.5,
+                                                      nullptr, nullptr, nullptr, nullptr, 0,
+                                                      sample);
+    PHX_CHECK(st != BlendStatus::kCertified || !sample.krawczyk_certified);
+  }
+
+  // C6: C0 creased B-spline surface must NOT falsely certify smooth G1 blend across crease.
+  {
+    BlendGuide guide;
+    guide.edge_node = edge_x;
+    guide.edge_t0 = 0.1;
+    guide.edge_t1 = 0.9;
+    guide.domain1_lo[0] = 0.0, guide.domain1_hi[0] = 1.0;
+    guide.domain1_lo[1] = 0.0, guide.domain1_hi[1] = 1.0;
+    guide.domain2_lo[0] = -1.0, guide.domain2_hi[0] = 2.0;
+    guide.domain2_lo[1] = -1.0, guide.domain2_hi[1] = 2.0;
+    BlendOptions opts;
+    opts.profile = BlendProfileKind::kCircularG1;
+    opts.radius_law.kind = RadiusLawKind::kConstant;
+    opts.radius_law.r0 = 0.2;
+    opts.sign1 = -1;
+    opts.sign2 = 1;
+    opts.position_tolerance = 1e-6;
+    opts.angular_tolerance = 1e-4;
+    opts.min_samples = 9;
+    opts.max_samples = 17;
+    const BlendRibbonResult res =
+        trace_rolling_ball_ribbon(geom, bsp_creased, plane_z0, guide, opts);
+    PHX_CHECK(res.status != BlendStatus::kCertified);
+  }
+
+  // M1: C-ABI phx_mc_cad_trace_blend_ribbon zeroes summary on error & rejects NaN/negative fields.
+  {
+    const phx_mc_cad_model mv = mb.view();
+    phx_mc_cad_blend_request req{};
+    req.model = &mv;
+    req.surf1 = bsp_unit;
+    req.surf2 = plane_z0;
+    req.edge_node = edge_x;
+    req.edge_t0 = 0.1, req.edge_t1 = 0.9;
+    req.domain1_lo[0] = 0.0, req.domain1_hi[0] = 1.0, req.domain1_lo[1] = 0.0, req.domain1_hi[1] = 1.0;
+    req.domain2_lo[0] = -1.0, req.domain2_hi[0] = 2.0, req.domain2_lo[1] = -1.0, req.domain2_hi[1] = 2.0;
+    req.r0 = 0.2;
+    req.position_tolerance = std::numeric_limits<double>::quiet_NaN();
+    phx_mc_cad_blend_result* handle = nullptr;
+    phx_mc_cad_blend_summary summary{};
+    std::memset(&summary, 0x5A, sizeof(summary));
+    PHX_CHECK(phx_mc_cad_trace_blend_ribbon(&req, &handle, &summary) == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(handle == nullptr);
+    PHX_CHECK(summary.status == 0 && summary.num_u == 0 && summary.sample_count == 0);
+
+    req.position_tolerance = 1e-6;
+    req.radius_knot_count = -1;
+    std::memset(&summary, 0x5A, sizeof(summary));
+    PHX_CHECK(phx_mc_cad_trace_blend_ribbon(&req, &handle, &summary) == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(summary.status == 0 && summary.num_u == 0);
+
+    req.radius_knot_count = 0;
+    req.coeff_count = 1;
+    req.coeff_lo = nullptr;
+    req.coeff_hi = nullptr;
+    std::memset(&summary, 0x5A, sizeof(summary));
+    PHX_CHECK(phx_mc_cad_trace_blend_ribbon(&req, &handle, &summary) == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(summary.status == 0);
+  }
+
+  // Boundary-pinned AFFINE-wrapped cubic B-spline surface (contacts at exact knot walls v=0, v=1):
+  // strict Krawczyk kUnique certifies both G1/G2 fillets and two-distance chamfers cleanly,
+  // and exact B-spline convex-hull rail bounds avoid spurious 1-ULP domain-wall excursions.
+  {
+    ModelBuilder mb_b;
+    const double kn4[8] = {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0};
+    const double kn5[9] = {0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0};
+    const double u4[4] = {0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0};
+    const double v5[5] = {0.0, 1.0 / 6.0, 0.5, 5.0 / 6.0, 1.0};
+    const double zp[5] = {4.0, 4.0, 4.25, 4.0, 4.0};
+    std::vector<double> r_top(kn4, kn4 + 8);
+    r_top.insert(r_top.end(), kn5, kn5 + 9);
+    for (int i = 0; i < 4; ++i) {
+      for (int j = 0; j < 5; ++j) {
+        r_top.push_back(2.0 * u4[i]);
+        r_top.push_back(3.0 * v5[j]);
+        r_top.push_back(zp[j]);
+      }
+    }
+    r_top.insert(r_top.end(), 20, 1.0);
+    const int32_t raw_top = mb_b.add_raw(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {3, 3, 4, 5}, r_top);
+    const std::vector<double> id_aff = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                                        0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+    const int32_t aff_top = mb_b.add_raw(PHX_MC_CAD_NODE_AFFINE, {raw_top, 3}, id_aff);
+    const int32_t raw_right = mb_b.add_plane(2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+    const int32_t aff_right = mb_b.add_raw(PHX_MC_CAD_NODE_AFFINE, {raw_right, 3}, id_aff);
+    std::vector<double> r_edge(kn5, kn5 + 9);
+    for (int j = 0; j < 5; ++j) {
+      r_edge.push_back(2.0);
+      r_edge.push_back(3.0 * v5[j]);
+      r_edge.push_back(zp[j]);
+    }
+    r_edge.insert(r_edge.end(), 5, 1.0);
+    const int32_t raw_edge = mb_b.add_raw(PHX_MC_CAD_NODE_BSPLINE_CURVE, {3, 5, 3}, r_edge);
+    const int32_t aff_edge = mb_b.add_raw(PHX_MC_CAD_NODE_AFFINE, {raw_edge, 3}, id_aff);
+
+    CadGeometry g_b;
+    PHX_CHECK(g_b.bind(mb_b.view()) == PHX_MC_OK);
+    BlendGuide guide;
+    guide.edge_node = aff_edge;
+    guide.edge_t0 = 0.0, guide.edge_t1 = 1.0;
+    guide.domain1_lo[0] = 0.0, guide.domain1_lo[1] = 0.0;
+    guide.domain1_hi[0] = 1.0, guide.domain1_hi[1] = 1.0;
+    guide.domain2_lo[0] = -0.1, guide.domain2_lo[1] = -0.1;
+    guide.domain2_hi[0] = 3.1, guide.domain2_hi[1] = 4.6;
+
+    for (BlendProfileKind prof :
+         {BlendProfileKind::kCircularG1, BlendProfileKind::kQuinticG2,
+          BlendProfileKind::kChamferTwoDistance}) {
+      BlendOptions opts;
+      opts.profile = prof;
+      opts.radius_law.kind = RadiusLawKind::kConstant;
+      opts.radius_law.r0 = 0.2;
+      opts.chamfer_d1 = 0.16;
+      opts.chamfer_d2 = 0.24;
+      opts.sign1 = -1;
+      opts.sign2 = -1;
+      opts.position_tolerance = 1e-6;
+      opts.angular_tolerance = 1e-4;
+      const BlendRibbonResult res =
+          trace_rolling_ball_ribbon(g_b, aff_top, aff_right, guide, opts);
+      PHX_CHECK(res.status == BlendStatus::kCertified);
+      PHX_CHECK(res.regularity_certified);
+      PHX_CHECK(res.non_self_intersection_certified);
+    }
+  }
+
+  // Oblique diagonal pyramid edge (Plane x Plane along (1, 1, 2.5), R=0.08):
+  // global univalence + centered-form separating plane certifies non-self-intersection cleanly.
+  {
+    ModelBuilder mb_pyr;
+    auto add_plane_from_3pts = [&](const double a[3], const double b[3],
+                                   const double c[3]) -> int32_t {
+      double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+      const double l1 = std::sqrt(e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]);
+      for (int k = 0; k < 3; ++k) e1[k] /= l1;
+      const double ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+      double n[3] = {e1[1] * ac[2] - e1[2] * ac[1], e1[2] * ac[0] - e1[0] * ac[2],
+                     e1[0] * ac[1] - e1[1] * ac[0]};
+      const double ln = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+      for (int k = 0; k < 3; ++k) n[k] /= ln;
+      const double e2[3] = {n[1] * e1[2] - n[2] * e1[1], n[2] * e1[0] - n[0] * e1[2],
+                            n[0] * e1[1] - n[1] * e1[0]};
+      return mb_pyr.add_plane(a[0], a[1], a[2], e1[0], e1[1], e1[2], e2[0], e2[1], e2[2]);
+    };
+    const double v0[3] = {-1.0, -1.0, 0.0};
+    const double v1[3] = {1.0, -1.0, 0.0};
+    const double v3[3] = {-1.0, 1.0, 0.0};
+    const double apex[3] = {0.0, 0.0, 2.5};
+    const int32_t pl0 = add_plane_from_3pts(v0, v1, apex);
+    const int32_t pl3 = add_plane_from_3pts(v3, v0, apex);
+    const int32_t e_diag = mb_pyr.add_line3(-1.0, -1.0, 0.0, 1.0, 1.0, 2.5);
+
+    CadGeometry g_pyr;
+    PHX_CHECK(g_pyr.bind(mb_pyr.view()) == PHX_MC_OK);
+    BlendGuide guide;
+    guide.edge_node = e_diag;
+    guide.edge_t0 = 0.0, guide.edge_t1 = 1.0;
+    guide.domain1_lo[0] = -4.0, guide.domain1_lo[1] = -4.0;
+    guide.domain1_hi[0] = 4.0, guide.domain1_hi[1] = 4.0;
+    guide.domain2_lo[0] = -4.0, guide.domain2_lo[1] = -4.0;
+    guide.domain2_hi[0] = 4.0, guide.domain2_hi[1] = 4.0;
+    BlendOptions opts;
+    opts.profile = BlendProfileKind::kCircularG1;
+    opts.radius_law.kind = RadiusLawKind::kConstant;
+    opts.radius_law.r0 = 0.08;
+    opts.sign1 = -1;
+    opts.sign2 = -1;
+    opts.min_samples = 17;
+    const BlendRibbonResult res = trace_rolling_ball_ribbon(g_pyr, pl0, pl3, guide, opts);
+    PHX_CHECK(res.status == BlendStatus::kCertified);
+    PHX_CHECK(res.regularity_certified);
+    PHX_CHECK(res.non_self_intersection_certified);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -963,5 +1236,6 @@ int main() {
   test_chamfers_on_cylinder_plane_edge();
   test_curvature_limit_refusal();
   test_parallel_worker_invariance();
+  test_audit_regressions();
   return phx::mc::test::finish("test_cad_blend");
 }

@@ -385,7 +385,9 @@ def resource_components(
     if "\x00" in path_text or "\x00" in root_input:
         raise ValueError("Resource paths cannot contain null bytes.")
     expanded_root = os.path.expanduser(root_input)
-    expanded_path = os.path.expanduser(path_text)
+    # Never apply shell tilde expansion to the untrusted resource path; doing so
+    # lets relative names such as "~user/file" escape under a parent trusted_root.
+    expanded_path = path_text
     if remote_location(expanded_path) or remote_location(expanded_root):
         raise ValueError("Network resource locations are disabled.")
     separator = os.sep

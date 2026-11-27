@@ -34,6 +34,7 @@ from ...discretization._periodic_cell import PeriodicCell
 from ...discretization._periodic_exact import apply_periodic
 from ...discretization._periodic_topology import PeriodicMeshTopology
 from ...typing import checked
+from .._interval_enclosure import interval_add, interval_multiply, interval_subtract
 from .._rational import (
     binary64_difference_magnitude,
     binary64_norm_lower,
@@ -281,6 +282,84 @@ class PeriodicLatticeMetrics(StrictModule, NonTrainableState):
         )
 
 
+def cartesian_lift_displacement_upper(
+    cell: PeriodicCell,
+    reduced: np.ndarray,
+    coordinates: np.ndarray,
+    representatives: np.ndarray,
+    windings: np.ndarray,
+    /,
+) -> float:
+    """Outward Euclidean bound on ``||x_stored - (origin + (u_rep + w) @ V)||_2``.
+
+    Uses exact-when-exact TwoSum/TwoProduct interval operations so exact lifts
+    (such as power-of-two diagonal cells at the origin) report zero rounding
+    error while shifted or skew cells rigorously bound both representative and
+    translated-representative lift rounding.
+    """
+    coords = np.asarray(coordinates, dtype=np.float64)
+    if coords.shape[0] == 0:
+        return 0.0
+    reduced_points = np.asarray(reduced, dtype=np.float64)
+    reps = np.asarray(representatives, dtype=np.int64)
+    shifts = np.asarray(windings, dtype=np.float64)
+    origin = np.asarray(cell.origin, dtype=np.float64)
+    vectors = np.asarray(cell.vectors, dtype=np.float64)
+    u_rep = reduced_points[reps]
+    u_lo, u_hi = interval_add((u_rep, u_rep), (shifts, shifts))
+    u_lo_array = np.asarray(u_lo, dtype=np.float64)
+    u_hi_array = np.asarray(u_hi, dtype=np.float64)
+    deltas = np.empty((coords.shape[0], 3), dtype=np.float64)
+    for axis in range(3):
+        acc: tuple[np.ndarray, np.ndarray] = (
+            np.full(coords.shape[0], origin[axis], dtype=np.float64),
+            np.full(coords.shape[0], origin[axis], dtype=np.float64),
+        )
+        for basis in range(3):
+            weight = float(vectors[basis, axis])
+            if weight == 0.0:
+                continue
+            coeff = np.full(coords.shape[0], weight, dtype=np.float64)
+            term_lo, term_hi = interval_multiply(
+                (u_lo_array[:, basis], u_hi_array[:, basis]), (coeff, coeff)
+            )
+            sum_lo, sum_hi = interval_add(
+                acc,
+                (
+                    np.asarray(term_lo, dtype=np.float64),
+                    np.asarray(term_hi, dtype=np.float64),
+                ),
+            )
+            acc = (
+                np.asarray(sum_lo, dtype=np.float64),
+                np.asarray(sum_hi, dtype=np.float64),
+            )
+        diff_lo, diff_hi = interval_subtract(acc, (coords[:, axis], coords[:, axis]))
+        deltas[:, axis] = np.maximum(
+            np.abs(np.asarray(diff_lo, dtype=np.float64)),
+            np.abs(np.asarray(diff_hi, dtype=np.float64)),
+        )
+    return float(np.max(binary64_norm_upper(deltas), initial=0.0))
+
+
+def periodic_vertex_root_distance(
+    cell: PeriodicCell,
+    root_error: float,
+    /,
+    *,
+    lift_error: float = 0.0,
+) -> float:
+    """Cartesian bound combining stretched reduced root error and lift rounding."""
+    vectors = np.asarray(cell.vectors, dtype=np.float64)
+    stretch = binary64_spectral_upper(vectors)
+    stretched = (
+        float(np.nextafter(stretch * root_error, np.inf)) if root_error > 0.0 else 0.0
+    )
+    if lift_error <= 0.0:
+        return stretched
+    return float(np.nextafter(stretched + lift_error, np.inf))
+
+
 @final
 class PeriodicImplicitSurface(StrictModule, NonTrainableState):
     """Quotient discovery of a trigonometric level set over its lattice cell.
@@ -397,14 +476,30 @@ class PeriodicImplicitSurface(StrictModule, NonTrainableState):
         corners = coordinates[np.asarray(self.mesh.blocks[0].vertices, dtype=np.int64)]
         normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
         area = float(0.5 * np.sum(np.linalg.norm(normals, axis=1)))
-        # A reduced displacement d moves a point by d @ vectors in space.
-        stretch = binary64_spectral_upper(vectors)
+        # A reduced displacement d moves a point by d @ vectors in space, and
+        # storing the lifted vertex adds its binary64 lift displacement.
+        lift_error = 0.0
+        periodic = self.mesh.periodic_topology
+        if (
+            periodic is not None
+            and self.reduced_points.shape[0] == coordinates.shape[0]
+            and coordinates.shape[0] > 0
+        ):
+            lift_error = cartesian_lift_displacement_upper(
+                self.cell,
+                self.reduced_points,
+                coordinates,
+                np.asarray(periodic.vertex_representatives, dtype=np.int64),
+                np.asarray(periodic.vertex_shifts, dtype=np.int64),
+            )
         return PeriodicLatticeMetrics(
             cell_volume=float(abs(np.linalg.det(vectors))),
             solid_fraction_lower=volume.fraction_lower,
             solid_fraction_upper=volume.fraction_upper,
             measured_surface_area=area,
-            vertex_root_distance=float(np.nextafter(stretch * self.root_error, np.inf)),
+            vertex_root_distance=periodic_vertex_root_distance(
+                self.cell, self.root_error, lift_error=lift_error
+            ),
         )
 
 

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <type_traits>
 
 #include "cad_geometry.hpp"
@@ -28,13 +29,17 @@ inline constexpr int32_t kMaxDenseSolveDim = 10;
 inline Interval interval_neg(const Interval& a) noexcept { return {-a.upper, -a.lower}; }
 
 inline Interval interval_sq(const Interval& a) noexcept {
+  if (std::isnan(a.lower) || std::isnan(a.upper)) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    return {nan, nan};
+  }
   if (a.lower >= 0.0) {
     return {geometry::next_down(a.lower * a.lower), geometry::next_up(a.upper * a.upper)};
   }
   if (a.upper <= 0.0) {
     return {geometry::next_down(a.upper * a.upper), geometry::next_up(a.lower * a.lower)};
   }
-  const double m = std::max(-a.lower, a.upper);
+  const double m = remesh::greatest(-a.lower, a.upper);
   return {0.0, geometry::next_up(m * m)};
 }
 
@@ -42,8 +47,10 @@ inline bool interval_div(const Interval& a, const Interval& b, Interval& out) no
   if (!remesh::finite(a) || !remesh::finite(b)) return false;
   if (b.lower <= 0.0 && b.upper >= 0.0) return false;
   const double q[4] = {a.lower / b.lower, a.lower / b.upper, a.upper / b.lower, a.upper / b.upper};
-  out = {geometry::next_down(remesh::least(q[0], q[1], q[2], q[3])),
-         geometry::next_up(remesh::greatest(q[0], q[1], q[2], q[3]))};
+  const double lo = remesh::least(q[0], q[1], q[2], q[3]);
+  const double hi = remesh::greatest(q[0], q[1], q[2], q[3]);
+  if (std::isnan(lo) || std::isnan(hi)) return false;
+  out = {geometry::next_down(lo), geometry::next_up(hi)};
   return remesh::finite(out);
 }
 
@@ -55,19 +62,27 @@ inline bool interval_sqrt(const Interval& a, Interval& out) noexcept {
 }
 
 inline bool interval_intersect(const Interval& a, const Interval& b, Interval& out) noexcept {
-  const double lo = std::max(a.lower, b.lower);
-  const double hi = std::min(a.upper, b.upper);
+  if (std::isnan(a.lower) || std::isnan(a.upper) || std::isnan(b.lower) || std::isnan(b.upper)) {
+    return false;
+  }
+  const double lo = remesh::greatest(a.lower, b.lower);
+  const double hi = remesh::least(a.upper, b.upper);
   if (!(lo <= hi)) return false;
   out = {lo, hi};
   return true;
 }
 
 inline Interval interval_hull(const Interval& a, const Interval& b) noexcept {
-  return {std::min(a.lower, b.lower), std::max(a.upper, b.upper)};
+  if (std::isnan(a.lower) || std::isnan(a.upper) || std::isnan(b.lower) || std::isnan(b.upper)) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    return {nan, nan};
+  }
+  return {remesh::least(a.lower, b.lower), remesh::greatest(a.upper, b.upper)};
 }
 
 inline double interval_midpoint(const Interval& a) noexcept {
-  return std::clamp(0.5 * a.lower + 0.5 * a.upper, a.lower, a.upper);
+  if (!remesh::finite(a)) return std::numeric_limits<double>::quiet_NaN();
+  return std::clamp(std::midpoint(a.lower, a.upper), a.lower, a.upper);
 }
 
 inline double interval_width_upper(const Interval& a) noexcept {

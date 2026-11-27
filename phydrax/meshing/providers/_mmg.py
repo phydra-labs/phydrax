@@ -22,7 +22,11 @@ from typing import Any, final, NamedTuple
 import equinox as eqx
 import numpy as np
 
-from ..._external_runtime import NativeWorkerCall, NativeWorkerPolicy
+from ..._external_runtime import (
+    NativeWorkerCall,
+    NativeWorkerIdentity,
+    NativeWorkerPolicy,
+)
 from ..._fingerprint import canonical_fingerprint
 from ..._identity import SemanticProvenance
 from ..._strict import StrictModule
@@ -324,15 +328,24 @@ def _entity_vertices(mesh: CellMesh, dimension: int, /) -> np.ndarray:
     """Vertex rows of edges or faces, aligned with ``mesh.entity_set(dimension)``."""
     connectivity = mesh.connectivity
     if dimension == 1:
-        assert isinstance(
+        if not isinstance(
             connectivity,
             (PolygonalConnectivity, TetrahedralConnectivity, PolyhedralConnectivity),
-        )
+        ):
+            raise TypeError(
+                "Mmg edge extraction requires polygonal, tetrahedral, or polyhedral connectivity."
+            )
         return np.asarray(connectivity.edges, dtype=np.int64)
     if isinstance(connectivity, TetrahedralConnectivity):
         return np.asarray(connectivity.faces, dtype=np.int64)
     # Several tetrahedron blocks share packed polyhedral incidence of triangles.
-    assert isinstance(connectivity, PolyhedralConnectivity) and dimension == 2
+    if not isinstance(connectivity, PolyhedralConnectivity) or dimension != 2:
+        raise TypeError(
+            "Mmg face extraction requires tetrahedral or triangular-face polyhedral connectivity."
+        )
+    offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+    if offsets.size == 0 or np.any(np.diff(offsets) != 3):
+        raise ValueError("Mmg polyhedral face connectivity must contain triangles only.")
     return np.asarray(connectivity.face_vertex_values, dtype=np.int64).reshape(-1, 3)
 
 
@@ -431,7 +444,20 @@ def _regions(
     cell_zones = tuple(zone for zone in zones if zone.scope.entity_dimension == dimension)
     zone_index = np.full(cell_ids.shape, -1, dtype=np.int64)
     for index, zone in enumerate(cell_zones):
-        zone_index[np.isin(cell_ids, np.asarray(zone.scope.entity_ids))] = index
+        scope = zone.scope
+        if (
+            scope.source_id != mesh.mesh_id
+            or scope.source_revision != mesh.numeric_version
+            or scope.entity_kind is not MeshingEntityKind.MESH
+            or scope.entity_set_id != mesh.entity_set(dimension).entity_set_id
+        ):
+            raise MeshingFailure(
+                MeshingFailureCategory.INVALID_SOURCE,
+                f"Cell zone {zone.name!r} scope does not bind the source mesh revision.",
+            )
+        zone_index[np.isin(cell_ids, np.asarray(scope.entity_ids, dtype=np.int64))] = (
+            index
+        )
     keys = block_index * (len(cell_zones) + 1) + zone_index + 1
     unique, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
     members = [
@@ -478,6 +504,91 @@ def _boundary_references(
     return [_DISPLACED_BOUNDARY_REFERENCE if flag else next(free) for flag in moving]
 
 
+def _facet_scope_mask(
+    source: CellMeshingResult,
+    scope: MeshingScope,
+    what: str,
+    /,
+    *,
+    facet_ids: np.ndarray,
+    carrier_global_verts: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Resolve a facet patch/zone scope by its owning mesh (carrier or boundary)."""
+    mesh = source.mesh
+    dimension = mesh.topological_dimension - 1
+    if (
+        scope.entity_kind is not MeshingEntityKind.MESH
+        or scope.entity_dimension != dimension
+    ):
+        raise MeshingFailure(
+            MeshingFailureCategory.INVALID_SOURCE,
+            f"{what} scope must select mesh entities of facet dimension {dimension}.",
+        )
+    requested = np.asarray(scope.entity_ids, dtype=np.int64)
+    if (
+        scope.source_id == mesh.mesh_id
+        and scope.source_revision == mesh.numeric_version
+        and scope.entity_set_id == mesh.entity_set(dimension).entity_set_id
+    ):
+        mask = np.isin(facet_ids, requested)
+        if np.count_nonzero(mask) != requested.size:
+            raise MeshingFailure(
+                MeshingFailureCategory.INVALID_SOURCE,
+                f"{what} contains undeclared carrier facet IDs.",
+            )
+        return mask, carrier_global_verts
+    if source.boundary is not None:
+        boundary_mesh = source.boundary.mesh
+        if (
+            dimension <= boundary_mesh.topological_dimension
+            and scope.source_id == boundary_mesh.mesh_id
+            and scope.source_revision == boundary_mesh.numeric_version
+            and scope.entity_set_id == boundary_mesh.entity_set(dimension).entity_set_id
+        ):
+            if dimension == boundary_mesh.topological_dimension:
+                boundary_ids = _cell_ids(boundary_mesh)
+                boundary_verts = np.concatenate(
+                    [
+                        np.asarray(block.vertices, dtype=np.int64)
+                        for block in boundary_mesh.blocks
+                    ]
+                )
+            else:
+                boundary_ids = _entity_ids(boundary_mesh, dimension)
+                boundary_verts = _entity_vertices(boundary_mesh, dimension)
+            selected = np.isin(boundary_ids, requested)
+            if np.count_nonzero(selected) != requested.size:
+                raise MeshingFailure(
+                    MeshingFailureCategory.INVALID_SOURCE,
+                    f"{what} contains undeclared boundary facet IDs.",
+                )
+            query_global = np.asarray(boundary_mesh.vertex_global_ids, dtype=np.int64)[
+                boundary_verts[selected]
+            ]
+            if carrier_global_verts is None:
+                carrier_global_verts = np.asarray(mesh.vertex_global_ids, dtype=np.int64)[
+                    _entity_vertices(mesh, dimension)
+                ]
+            if query_global.shape[1] != carrier_global_verts.shape[1]:
+                raise MeshingFailure(
+                    MeshingFailureCategory.INVALID_SOURCE,
+                    f"{what} boundary facets have incompatible vertex arity for the carrier.",
+                )
+            matched = _row_positions(carrier_global_verts, query_global)
+            if np.any(matched < 0):
+                raise MeshingFailure(
+                    MeshingFailureCategory.INVALID_SOURCE,
+                    f"{what} boundary facets do not match carrier facets by vertex identity.",
+                )
+            mask = np.zeros(facet_ids.shape, dtype=np.bool_)
+            mask[matched] = True
+            return mask, carrier_global_verts
+    raise MeshingFailure(
+        MeshingFailureCategory.INVALID_SOURCE,
+        f"{what} scope does not bind the source carrier mesh or its boundary surface.",
+    )
+
+
 def _boundaries(
     source: CellMeshingResult, moving: np.ndarray | None, /
 ) -> tuple[np.ndarray, tuple[_Boundary, ...]]:
@@ -491,8 +602,26 @@ def _boundaries(
     zones = tuple(
         zone for zone in source.zones if zone.scope.entity_dimension == dimension
     )
-    columns = [np.isin(facet_ids, np.asarray(item.scope.entity_ids)) for item in patches]
-    columns += [np.isin(facet_ids, np.asarray(item.scope.entity_ids)) for item in zones]
+    carrier_global_verts: np.ndarray | None = None
+    columns: list[np.ndarray] = []
+    for item in patches:
+        mask, carrier_global_verts = _facet_scope_mask(
+            source,
+            item.scope,
+            f"Patch {item.name!r}",
+            facet_ids=facet_ids,
+            carrier_global_verts=carrier_global_verts,
+        )
+        columns.append(mask)
+    for item in zones:
+        mask, carrier_global_verts = _facet_scope_mask(
+            source,
+            item.scope,
+            f"Facet zone {item.name!r}",
+            facet_ids=facet_ids,
+            carrier_global_verts=carrier_global_verts,
+        )
+        columns.append(mask)
     if moving is not None:
         columns.append(moving)
     if not columns:
@@ -663,7 +792,10 @@ def _explicit_facets(mesh: CellMesh, cell_references: np.ndarray, /) -> np.ndarr
         ]
         cell_references = cell_references[rows]
     else:
-        assert isinstance(connectivity, PolygonalConnectivity)
+        if not isinstance(connectivity, PolygonalConnectivity):
+            raise TypeError(
+                "Mmg explicit facet extraction requires polygonal connectivity for 2D meshes."
+            )
         incidence = np.asarray(connectivity.cell_edges, dtype=np.int64)
         counts = np.asarray(connectivity.edge_cell_counts)
     references = np.repeat(cell_references, incidence.shape[1])
@@ -869,6 +1001,12 @@ def _encode(plan: MmgAdaptationPlan, /) -> _Encoding:
     mesh = source.mesh
     backend = _backend(mesh)
     _require_affine(source)
+    if mesh.periodic_topology is not None:
+        raise MeshingFailure(
+            MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
+            "Mmg does not preserve periodic mesh topology; periodic quotient "
+            "carriers are unsupported.",
+        )
     if plan.level_set is not None and plan.motion is not None:
         raise ValueError("Mmg runs either level-set discretization or Lagrangian motion.")
     masks, ridges = _required_masks(mesh, backend, plan.required, plan.ridges)
@@ -1554,7 +1692,8 @@ def _cell_organization(
                 )
     if encoding.program == "levelset":
         level_set = plan.level_set
-        assert level_set is not None
+        if level_set is None:
+            raise RuntimeError("Mmg level-set plan lost its level-set specification.")
         for code, name in ((1, level_set.interior), (2, level_set.exterior)):
             members = cell_ids[side == code]
             if members.size:
@@ -1644,7 +1783,8 @@ def _facet_organization(
     ]
     if encoding.program == "levelset":
         level_set = plan.level_set
-        assert level_set is not None
+        if level_set is None:
+            raise RuntimeError("Mmg level-set plan lost its level-set specification.")
         interface = np.unique(facet_ids[facet_references == encoding.interface_reference])
         references.append(
             MmgReference(
@@ -1764,6 +1904,36 @@ def _adapted_metric(
     )
 
 
+def _provider_info(identity: NativeWorkerIdentity, /) -> MeshingProviderInfo:
+    reported = identity.reported
+    collective = bool(reported["collective"])
+    version = f"{reported['release']} ({str(reported['git_commit'])[:12]})"
+    if collective:
+        parmmg = reported["parmmg"]
+        version = f"ParMmg {parmmg['release']} ({str(parmmg['git_commit'])[:12]}) / Mmg {version}"
+    capabilities = (
+        MeshingCapability.ANISOTROPIC_METRIC,
+        MeshingCapability.MULTI_MATERIAL,
+        MeshingCapability.IMPLICIT_CONFORMING,
+    )
+    return MeshingProviderInfo(
+        "mmg",
+        version,
+        "LGPL-3.0-or-later",
+        operations=(MeshingOperation.REMESH_SURFACE, MeshingOperation.ADAPT_VOLUME),
+        source_kinds=(MeshingSourceKind.CELL_MESH,),
+        capabilities=capabilities
+        + (
+            (MeshingCapability.PARALLEL, MeshingCapability.DISTRIBUTED)
+            if collective
+            else ()
+        ),
+        cell_kinds=("tetrahedron",) if collective else ("triangle", "tetrahedron"),
+        dimensions=(3,) if collective else (2, 3),
+        execution_modes=(MeshingExecutionMode.SUBPROCESS,),
+    )
+
+
 class MmgProvider:
     """Persistent Mmg library worker: mmg2d, mmgs, and mmg3d (or collective ParMmg).
 
@@ -1804,33 +1974,7 @@ class MmgProvider:
 
     @property
     def info(self) -> MeshingProviderInfo:
-        reported = self.worker.identity.reported
-        collective = bool(reported["collective"])
-        version = f"{reported['release']} ({str(reported['git_commit'])[:12]})"
-        if collective:
-            parmmg = reported["parmmg"]
-            version = f"ParMmg {parmmg['release']} ({str(parmmg['git_commit'])[:12]}) / Mmg {version}"
-        capabilities = (
-            MeshingCapability.ANISOTROPIC_METRIC,
-            MeshingCapability.MULTI_MATERIAL,
-            MeshingCapability.IMPLICIT_CONFORMING,
-        )
-        return MeshingProviderInfo(
-            "mmg",
-            version,
-            "LGPL-3.0-or-later",
-            operations=(MeshingOperation.REMESH_SURFACE, MeshingOperation.ADAPT_VOLUME),
-            source_kinds=(MeshingSourceKind.CELL_MESH,),
-            capabilities=capabilities
-            + (
-                (MeshingCapability.PARALLEL, MeshingCapability.DISTRIBUTED)
-                if collective
-                else ()
-            ),
-            cell_kinds=("tetrahedron",) if collective else ("triangle", "tetrahedron"),
-            dimensions=(3,) if collective else (2, 3),
-            execution_modes=(MeshingExecutionMode.SUBPROCESS,),
-        )
+        return _provider_info(self.worker.identity)
 
     @staticmethod
     def vertex_scope(mesh: CellMesh, /) -> MeshingScope:
@@ -1915,7 +2059,11 @@ class MmgProvider:
             provider=encoding.backend,
             program=encoding.program,
         )
-        call = self.worker.call(encoding.backend, encoding.parameters, encoding.arrays)
+        with self.worker._lock:
+            identity = self.worker.session().identity
+            call = self.worker.call(
+                encoding.backend, encoding.parameters, encoding.arrays
+            )
         emit(
             "DEBUG",
             "provider.worker.completed",
@@ -1926,11 +2074,20 @@ class MmgProvider:
             elapsed_seconds=call.evidence["elapsed_seconds"],
             peak_rss_bytes=call.evidence["peak_rss_bytes"],
         )
-        return self._result(plan, call)
+        return self._result(plan, call, identity)
 
     def _result(
-        self, plan: MmgAdaptationPlan, call: NativeWorkerCall, /
+        self,
+        plan: MmgAdaptationPlan,
+        call: NativeWorkerCall,
+        identity: NativeWorkerIdentity,
+        /,
     ) -> MmgAdaptationResult:
+        if call.evidence.get("session_id") != identity.session_id:
+            raise MeshingFailure(
+                MeshingFailureCategory.CONVERSION_FAILED,
+                "Mmg call evidence does not match its executing worker session.",
+            )
         encoding = plan._encoding
         source = plan.source
         output = _compact(_collect(call), encoding.backend)
@@ -1972,10 +2129,9 @@ class MmgProvider:
                 attributes=attributes,
                 associations=associations,
             )
-        identity = self.worker.identity
-        provider = self.info
+        provider = _provider_info(identity)
         session = MmgSessionEvidence(
-            call.evidence["session_id"],
+            identity.session_id,
             identity.identity_id,
             sequence=call.sequence,
             ranks=identity.ranks,

@@ -1444,10 +1444,155 @@ void pole_chord_contacts() {
   PHX_CHECK(cad_face_segments_conflict(0, 1, a, b, 1, 3, b, middle));
 }
 
+void split_surface_edge_atomic_and_periodic_alignment() {
+  // Build a minimal periodic cylinder surface model with a seam curve at u = 0 / 2*pi.
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kTurn = 2.0 * kPi;
+  PlaneWithHole bank;
+  bank.loop_offsets = {0, 4};
+  bank.loop_surfaces = {0};
+  bank.orientation = {1};
+  bank.periods = {kTurn, 0.0};
+  bank.domains = {0.0, kTurn, 0.0, 1.0};
+  bank.surface_nodes = {bank.add("cylinder", {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1.0})};
+  bank.curve_nodes = {bank.add("line3", {1, 0, 0, 0, 0, 1})};
+  bank.corners = {1, 0, 0, 1, 0, 1};
+  bank.curve_corners = {0, 1};
+  bank.ranges = {0.0, 1.0};
+  // Use 0: seam at u = 0, Use 1: seam at u = 2*pi (same 3D curve, period-shifted UV).
+  bank.pcurve_nodes = {bank.add("line2", {0.0, 0.0, 0.0, 1.0}),
+                       bank.add("line2", {kTurn, 0.0, 0.0, 1.0}),
+                       bank.add("line2", {0.0, 0.0, 1.0, 0.0}),
+                       bank.add("line2", {0.0, 1.0, 1.0, 0.0})};
+  bank.use_kinds = {0, 0, 0, 0};
+  bank.use_entities = {0, 0, 0, 0};
+  bank.senses = {1, -1, 1, -1};
+  bank.use_ranges = {0.0, 1.0, 0.0, 1.0, 0.0, kTurn, 0.0, kTurn};
+  bank.region_offsets = {0, 1};
+  const std::vector<int32_t> region_surfaces{0};
+  const std::vector<int8_t> region_orientations{1};
+
+  phx_mc_cad_model m{};
+  m.node_count = static_cast<int64_t>(bank.kinds.size());
+  m.node_kinds = bank.kinds.data();
+  m.node_integer_offsets = bank.integer_offsets.data();
+  m.node_integers = bank.integers.data();
+  m.node_real_offsets = bank.real_offsets.data();
+  m.node_reals = bank.reals.data();
+  m.corner_count = 2;
+  m.corner_points = bank.corners.data();
+  m.surface_count = 1;
+  m.surface_nodes = bank.surface_nodes.data();
+  m.surface_orientations = bank.orientation.data();
+  m.surface_periods = bank.periods.data();
+  m.surface_parameter_domains = bank.domains.data();
+  m.curve_count = 1;
+  m.curve_nodes = bank.curve_nodes.data();
+  m.curve_corners = bank.curve_corners.data();
+  m.curve_ranges = bank.ranges.data();
+  m.loop_count = 1;
+  m.loop_use_offsets = bank.loop_offsets.data();
+  m.loop_surfaces = bank.loop_surfaces.data();
+  m.use_count = 4;
+  m.use_kinds = bank.use_kinds.data();
+  m.use_entities = bank.use_entities.data();
+  m.use_senses = bank.senses.data();
+  m.use_ranges = bank.use_ranges.data();
+  m.use_pcurve_nodes = bank.pcurve_nodes.data();
+  m.region_count = 1;
+  m.region_surface_offsets = bank.region_offsets.data();
+  m.region_surfaces = region_surfaces.data();
+  m.region_orientations = region_orientations.data();
+
+  CadGeometry geometry;
+  PHX_CHECK(geometry.bind(m) == PHX_MC_OK);
+
+  auto make_mesh = [&](bool break_second_chord) {
+    phx::mc::CadSurfaceMesh mesh;
+    mesh.points = {{1, 0, 0}, {1, 0, 1}, {std::cos(0.5), std::sin(0.5), 0.5},
+                   {std::cos(-0.5), std::sin(-0.5), 0.5}};
+    mesh.vertex_dimensions = {0, 0, 2, 2};
+    mesh.vertex_entities = {0, 1, 0, 0};
+    mesh.vertex_parameters = {{0, 0}, {1, 0}, {0.5, 0.5}, {kTurn - 0.5, 0.5}};
+    // Triangle 0 uses seam edge (0, 1) at u = 0; Triangle 1 uses seam edge (1, 0) at u = 2*pi,
+    // while chord 1 is stored in the shifted period copy u = 0 (offset by -2*pi from triangle 1!).
+    mesh.triangles = {{0, 1, 2}, {1, 0, 3}};
+    mesh.triangle_patches = {0, 0};
+    mesh.triangle_uv = {{0.0, 0.0, 0.0, 1.0, 0.5, 0.5},
+                        {kTurn, 1.0, kTurn, 0.0, kTurn - 0.5, 0.5}};
+    mesh.triangle_edge_uses = {{0, -1, -1}, {1, -1, -1}};
+    mesh.facet_regions = {{-1, 0}, {-1, 0}};
+    mesh.curve_edges = {{0, 1}};
+    mesh.curve_edge_curves = {0};
+    mesh.curve_edge_parameters = {{0.0, 1.0}};
+    mesh.chart.triangles = {{0, 1, 2}, {1, 0, 3}};
+    mesh.chart.patches = {0, 0};
+    mesh.chart.uv = mesh.triangle_uv;
+    mesh.chart.chart_to_mesh = {0, 1};
+    mesh.chart.edge_chord = {{0, -1, -1}, {1, -1, -1}};
+    mesh.chart.chord_use = {0, 1};
+    mesh.chart.chord_loop = {0, 0};
+    // Chord 0 goes (0, 0) -> (0, 1) (forward for tri 0's edge 0->1).
+    // Chord 1 goes (0, 0) -> (0, 1) in period-0 coordinates (reversed wrt tri 1's edge 1->0
+    // at u = 2*pi: start (0,0) aligns with uy=(2*pi,0), end (0,1) aligns with ux=(2*pi,1)).
+    mesh.chart.chord_uv = {{0.0, 0.0, 0.0, 1.0}, {0.0, 0.0, 0.0, 1.0}};
+    mesh.chart.chord_range = {{0.0, 1.0},
+                              break_second_chord ? std::array<double, 2>{std::nan(""), std::nan("")}
+                                                 : std::array<double, 2>{0.0, 1.0}};
+    return mesh;
+  };
+
+  // Case A: Mid-split pcurve evaluation failure on side i = 1 must leave mesh & curves untouched.
+  {
+    phx::mc::CadSurfaceMesh mesh = make_mesh(true);
+    const auto saved_points = mesh.points;
+    const auto saved_triangles = mesh.triangles;
+    const auto saved_chart_tris = mesh.chart.triangles;
+    const auto saved_chords = mesh.chart.chord_uv;
+    phx::mc::cad::CurveDiscretization curves;
+    curves.offsets = {0, 2};
+    curves.parameters = {0.0, 1.0};
+    phx_mc_cad_boundary_split rec{};
+    PHX_CHECK(phx::mc::cad_split_surface_edge(geometry, curves, mesh, 0, 1, rec) ==
+              PHX_MC_INVALID_INPUT);
+    PHX_CHECK(mesh.points == saved_points);
+    PHX_CHECK(mesh.triangles == saved_triangles);
+    PHX_CHECK(mesh.chart.triangles == saved_chart_tris);
+    PHX_CHECK(mesh.chart.chord_uv == saved_chords);
+    PHX_CHECK(curves.parameters.size() == 2);
+  }
+
+  // Case B: Periodic-shifted chord_uv on side i = 1 must align chord orientation cleanly
+  // (chord_xm carries (1->m) = (0,1)->(0,0.5) and chord_my carries (m->0) = (0,0.5)->(0,0)).
+  {
+    phx::mc::CadSurfaceMesh mesh = make_mesh(false);
+    phx::mc::cad::CurveDiscretization curves;
+    curves.offsets = {0, 2};
+    curves.parameters = {0.0, 1.0};
+    phx_mc_cad_boundary_split rec{};
+    PHX_CHECK(phx::mc::cad_split_surface_edge(geometry, curves, mesh, 0, 1, rec) == PHX_MC_OK);
+    PHX_CHECK(mesh.triangles.size() == 4);
+    // Side 1 replaced chart_row 1 with (1, m, 3) and appended (m, 0, 3).
+    // Since chord 1 ran 0->1 (v: 0->1) while side 1's edge ran 1->0 (v: 1->0),
+    // side 1 is reversed: chord_xm must be the upper half [0.5, 1.0], chord_my the lower [0.0, 0.5].
+    const int64_t chord_1m = mesh.chart.edge_chord[1][0];
+    const int64_t chord_m0 = mesh.chart.edge_chord[3][0];
+    PHX_CHECK(chord_1m >= 0 && chord_m0 >= 0 && chord_1m != chord_m0);
+    PHX_CHECK(std::abs(mesh.chart.chord_uv[chord_1m][1] - 0.5) < 1e-12 &&
+              std::abs(mesh.chart.chord_uv[chord_1m][3] - 1.0) < 1e-12);
+    PHX_CHECK(std::abs(mesh.chart.chord_uv[chord_m0][1] - 0.0) < 1e-12 &&
+              std::abs(mesh.chart.chord_uv[chord_m0][3] - 0.5) < 1e-12);
+    // Chord UVs must stay in their own period copy (no 2*pi seam jump).
+    PHX_CHECK(std::abs(mesh.chart.chord_uv[chord_1m][0] - mesh.chart.chord_uv[chord_1m][2]) < 1e-12);
+    PHX_CHECK(std::abs(mesh.chart.chord_uv[chord_m0][0] - mesh.chart.chord_uv[chord_m0][2]) < 1e-12);
+  }
+}
+
 }  // namespace
 
 int main() {
   pole_chord_contacts();
+  split_surface_edge_atomic_and_periodic_alignment();
   plane_with_hole();
   short_long_corner();
   periodic_rounding_gap();

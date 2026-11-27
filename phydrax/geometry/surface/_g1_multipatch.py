@@ -47,6 +47,7 @@ from ...linalg import (
     FactorizationPolicy,
     factorize,
     LinearSolvePolicy,
+    LinearSolveStatus,
     LinearSubspace,
     LinearSystem,
     RankPolicy,
@@ -519,7 +520,7 @@ def _coefficient_value(
     if value.ndim < 3 or tuple(value.shape[:3]) != expected:
         raise ValueError(f"Biquintic coefficients must begin with shape {expected}.")
     if not jnp.issubdtype(value.dtype, jnp.inexact):
-        value = value.astype("float64")
+        value = value.astype(jnp.float64)
     return value
 
 
@@ -1202,6 +1203,7 @@ class ExtraordinaryCornerSeamEvidence(StrictModule, NonTrainableState):
     minimum_jacobian_lower_bound: float = eqx.field(static=True)
     regularity_certified: bool = eqx.field(static=True)
     evidence_id: str = eqx.field(static=True)
+    outer_g2_curvature_mismatch: float | None = eqx.field(static=True, default=None)
 
 
 @final
@@ -1241,6 +1243,34 @@ def _reduce_degree_6_to_5(controls: Array, /) -> Array:
     return jnp.stack((d0, d1, d2, d3, d4, d5), axis=1)
 
 
+def _require_small_solve_success(
+    value: Array, successful: Array, context: str, /
+) -> Array:
+    if not isinstance(successful, Tracer) and not bool(
+        np.all(np.asarray(successful, dtype=np.bool_))
+    ):
+        raise ValueError(f"{context} linear solve failed due to singular geometry.")
+    return value
+
+
+def _require_linear_solve_success(value: Array, status: Array, context: str, /) -> Array:
+    if not isinstance(status, Tracer):
+        status_arr = np.asarray(status)
+        bad = status_arr != int(LinearSolveStatus.SUCCESS)
+        if bool(np.any(bad)):
+            first_bad = int(status_arr[bad].reshape((-1,))[0])
+            raise ValueError(f"{context} linear solve failed with status {first_bad}.")
+    return value
+
+
+def _safe_unit_vectors(vectors: Array, /) -> tuple[Array, Array]:
+    sq = jnp.sum(vectors * vectors, axis=-1, keepdims=True)
+    positive = sq > 1.0e-60
+    safe_norms = jnp.sqrt(jnp.where(positive, sq, 1.0))
+    unit = jnp.where(positive, vectors / safe_norms, 0.0)
+    return unit, jnp.where(positive, safe_norms, 0.0)
+
+
 def _refine_quintic_cross_normal_alignment(
     w_controls: Array,
     edge_deriv: Array,
@@ -1274,8 +1304,7 @@ def _refine_quintic_cross_normal_alignment(
     eb = contract("qj,njc->nqc", basis_b, edge_deriv, backend="jax")
     tc = contract("qj,njc->nqc", basis_t, target_cross, backend="jax")
     normals = jnp.cross(tc, eb)
-    norms = jnp.linalg.norm(normals, axis=-1, keepdims=True)
-    unit_n = normals / jnp.maximum(norms, 1.0e-30)
+    unit_n, _ = _safe_unit_vectors(normals)
 
     w_eval = contract("qj,njc->nqc", basis_5, w_controls, backend="jax")
     residual = jnp.sum(w_eval * unit_n, axis=-1)
@@ -1288,7 +1317,10 @@ def _refine_quintic_cross_normal_alignment(
     lhs = contract("q,nqa,nqb->nab", qw, design, design, backend="jax")
     lhs = lhs + 1.0e-14 * jnp.eye(2, dtype=jnp.float64)[None, :, :]
     rhs = -contract("q,nqa,nq->na", qw, design, residual, backend="jax")
-    delta = solve_small_linear(_SMALL_PLAN_2, lhs, rhs).value
+    solve_res = solve_small_linear(_SMALL_PLAN_2, lhs, rhs)
+    delta = _require_small_solve_success(
+        solve_res.value, solve_res.successful, "Outer cross-normal refinement"
+    )
     w_updated = w_controls.at[:, 2, :].add(delta[:, 0:1] * n2)
     return w_updated.at[:, 3, :].add(delta[:, 1:2] * n3)
 
@@ -1310,20 +1342,26 @@ def _solve_corner_gluing_scalars(
     w_u = -0.5 * bp[:, 0, :]
 
     m_plus = jnp.stack((t_prev_end, w_v), axis=-1)
-    ab_plus_prev = solve_small_linear(
+    res_plus = solve_small_linear(
         _SMALL_PLAN_2,
         contract("nci,ncj->nij", m_plus, m_plus, backend="jax"),
         contract("nci,nc->ni", m_plus, w_u, backend="jax"),
-    ).value
+    )
+    ab_plus_prev = _require_small_solve_success(
+        res_plus.value, res_plus.successful, "Outer corner plus gluing"
+    )
     a_plus_1 = jnp.roll(ab_plus_prev[:, 0], shift=-1, axis=0)
     b_plus_1 = jnp.roll(ab_plus_prev[:, 1], shift=-1, axis=0)
 
     m_minus = jnp.stack((cross_derivatives[:, 0, :], w_u), axis=-1)
-    ab_minus = solve_small_linear(
+    res_minus = solve_small_linear(
         _SMALL_PLAN_2,
         contract("nci,ncj->nij", m_minus, m_minus, backend="jax"),
         contract("nci,nc->ni", m_minus, w_v, backend="jax"),
-    ).value
+    )
+    ab_minus = _require_small_solve_success(
+        res_minus.value, res_minus.successful, "Outer corner minus gluing"
+    )
     a_minus_1, b_minus_1 = ab_minus[:, 0], ab_minus[:, 1]
 
     if not isinstance(boundary_curves, Tracer) and not isinstance(
@@ -1355,11 +1393,14 @@ def _solve_corner_gluing_scalars(
         + 0.25 * b_minus_1[:, None] * bpp[:, 0, :]
     )
     m_tw = jnp.stack((w_v, -w_u), axis=-1)
-    sol_tw = solve_small_linear(
+    res_tw = solve_small_linear(
         _SMALL_PLAN_2,
         contract("nci,ncj->nij", m_tw, m_tw, backend="jax"),
         contract("nci,nc->ni", m_tw, r_minus - r_plus, backend="jax"),
-    ).value
+    )
+    sol_tw = _require_small_solve_success(
+        res_tw.value, res_tw.successful, "Outer corner twist compatibility"
+    )
     bp_prime_1 = jnp.roll(sol_tw[:, 0], shift=-1, axis=0)
     bm_prime_1 = sol_tw[:, 1]
 
@@ -1370,6 +1411,87 @@ def _solve_corner_gluing_scalars(
     a_p_c = jnp.stack((lam, a_plus_1), axis=1)
     b_m_c = jnp.stack((-beta, m1, b_minus_1), axis=1)
     b_p_c = jnp.stack((beta, p1, b_plus_1), axis=1)
+    return a_m_c, a_p_c, b_m_c, b_p_c
+
+
+def _solve_dual_corner_gluing_scalars(
+    cross_derivatives: Array,
+    bp: Array,
+    bpp: Array,
+    tp: Array,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    """Solve quadratic ``a_k`` (deg 2) and linear ``b_k`` (deg 1) G1 outer gluing scalars.
+
+    For degree-5 boundaries (``deg_b == 5``) with ``deg_t <= 3``, both ``a(t)*T(t)`` and
+    ``b(t)*B'(t)`` stay exact degree <= 5 without degree-6 reduction, yielding exact
+    algebraic G1 outer seams while preserving midpoint C1 spoke and outer corner twist.
+    """
+    bp_prev_end = jnp.roll(bp[:, -1, :], shift=1, axis=0)
+    t_prev_end = jnp.roll(cross_derivatives[:, -1, :], shift=1, axis=0)
+    tp_prev_end = jnp.roll(tp[:, -1, :], shift=1, axis=0)
+    bpp_prev_end = jnp.roll(bpp[:, -1, :], shift=1, axis=0)
+    w_v = 0.5 * bp_prev_end
+    w_u = -0.5 * bp[:, 0, :]
+
+    m_plus = jnp.stack((t_prev_end, w_v), axis=-1)
+    res_plus = solve_small_linear(
+        _SMALL_PLAN_2,
+        contract("nci,ncj->nij", m_plus, m_plus, backend="jax"),
+        contract("nci,nc->ni", m_plus, w_u, backend="jax"),
+    )
+    ab_plus_prev = _require_small_solve_success(
+        res_plus.value, res_plus.successful, "Outer corner plus gluing"
+    )
+    a_plus_1 = jnp.roll(ab_plus_prev[:, 0], shift=-1, axis=0)
+    b_plus_1 = jnp.roll(ab_plus_prev[:, 1], shift=-1, axis=0)
+
+    m_minus = jnp.stack((cross_derivatives[:, 0, :], w_u), axis=-1)
+    res_minus = solve_small_linear(
+        _SMALL_PLAN_2,
+        contract("nci,ncj->nij", m_minus, m_minus, backend="jax"),
+        contract("nci,nc->ni", m_minus, w_v, backend="jax"),
+    )
+    ab_minus = _require_small_solve_success(
+        res_minus.value, res_minus.successful, "Outer corner minus gluing"
+    )
+    a_minus_1, b_minus_1 = ab_minus[:, 0], ab_minus[:, 1]
+
+    beta = 0.5 * (b_plus_1 - b_minus_1)
+    bm_prime_1 = 0.5 * (b_minus_1 + b_plus_1)
+    bp_prime_prev = jnp.roll(bm_prime_1, shift=1, axis=0)
+    a_plus_1_prev = jnp.roll(a_plus_1, shift=1, axis=0)
+    b_plus_1_prev = jnp.roll(b_plus_1, shift=1, axis=0)
+
+    r_plus_known = (
+        0.5 * a_plus_1_prev[:, None] * tp_prev_end
+        + bp_prime_prev[:, None] * w_v
+        + 0.25 * b_plus_1_prev[:, None] * bpp_prev_end
+    )
+    r_minus_known = (
+        -0.5 * a_minus_1[:, None] * tp[:, 0, :]
+        + bm_prime_1[:, None] * w_u
+        + 0.25 * b_minus_1[:, None] * bpp[:, 0, :]
+    )
+    m_tw = jnp.stack((t_prev_end, -cross_derivatives[:, 0, :]), axis=-1)
+    res_tw = solve_small_linear(
+        _SMALL_PLAN_2,
+        contract("nci,ncj->nij", m_tw, m_tw, backend="jax"),
+        contract("nci,nc->ni", m_tw, r_minus_known - r_plus_known, backend="jax"),
+    )
+    sol_tw = _require_small_solve_success(
+        res_tw.value, res_tw.successful, "Dual outer corner twist compatibility"
+    )
+    ap_prime_1 = jnp.roll(sol_tw[:, 0], shift=-1, axis=0)
+    am_prime_1 = sol_tw[:, 1]
+
+    am_mid = a_minus_1 - 0.5 * am_prime_1
+    ap_mid = a_plus_1 - 0.5 * ap_prime_1
+    lam = 0.5 * (am_mid + ap_mid)
+    a_m_c = jnp.stack((lam, am_mid, a_minus_1), axis=1)
+    a_p_c = jnp.stack((lam, ap_mid, a_plus_1), axis=1)
+    b_m_c = jnp.stack((-beta, b_minus_1), axis=1)
+    b_p_c = jnp.stack((beta, b_plus_1), axis=1)
     return a_m_c, a_p_c, b_m_c, b_p_c
 
 
@@ -1384,7 +1506,11 @@ def _solve_outer_boundary_ribbons(
     boundary_curves: Array,
     cross_derivatives: Array,
     /,
-) -> tuple[Array, Array, Array, Array, Array, Array]:
+    *,
+    allow_dual_gluing: bool = True,
+) -> tuple[
+    Array, Array, Array, Array, Array, Array, Array, Array, Array, Array, Array, Array
+]:
     """Compute half-edge degree-5 positions and G1-compatible cross ribbons."""
     side_count = boundary_curves.shape[0]
     deg_b = boundary_curves.shape[1] - 1
@@ -1458,7 +1584,56 @@ def _solve_outer_boundary_ribbons(
     if deg6_a or deg6_b:
         w_minus = _refine_quintic_cross_normal_alignment(w_minus, bm_deriv, t_minus_raw)
         w_plus = _refine_quintic_cross_normal_alignment(w_plus, bp_deriv, t_plus_raw)
-    return b_minus, b_plus, w_minus, w_plus, a_m_c, a_p_c
+    if allow_dual_gluing and deg_b == _BIQUINTIC_DEGREE and deg_t <= 3:
+        a_m_d, a_p_d, b_m_d, b_p_d = _solve_dual_corner_gluing_scalars(
+            cross_derivatives, bp, bpp, tp
+        )
+        p_2_t = jnp.asarray(_bernstein_product_tensor(2, deg_t))
+        p_1_b = jnp.asarray(_bernstein_product_tensor(1, deg_b - 1))
+        at_md5, _ = _project_ribbon_term_to_quintic(
+            contract("kij,ni,njc->nkc", p_2_t, a_m_d, t_minus_raw, backend="jax"),
+            2 + deg_t,
+        )
+        at_pd5, _ = _project_ribbon_term_to_quintic(
+            contract("kij,ni,njc->nkc", p_2_t, a_p_d, t_plus_raw, backend="jax"),
+            2 + deg_t,
+        )
+        bb_md5, _ = _project_ribbon_term_to_quintic(
+            contract("kij,ni,njc->nkc", p_1_b, b_m_d, bm_deriv, backend="jax"),
+            1 + deg_b - 1,
+        )
+        bb_pd5, _ = _project_ribbon_term_to_quintic(
+            contract("kij,ni,njc->nkc", p_1_b, b_p_d, bp_deriv, backend="jax"),
+            1 + deg_b - 1,
+        )
+        w_minus_d = at_md5 + bb_md5
+        w_plus_d = at_pd5 + bb_pd5
+        use_dual = jnp.all(a_m_d > 1.0e-6) & jnp.all(a_p_d > 1.0e-6)
+        e12 = jnp.asarray(_bernstein_elevation_matrix(1, 2))
+        a_m_p2 = contract("ij,nj->ni", e12, a_m_c, backend="jax")
+        a_p_p2 = contract("ij,nj->ni", e12, a_p_c, backend="jax")
+        b_m_d2 = contract("ij,nj->ni", e12, b_m_d, backend="jax")
+        b_p_d2 = contract("ij,nj->ni", e12, b_p_d, backend="jax")
+        w_minus = jnp.where(use_dual, w_minus_d, w_minus)
+        w_plus = jnp.where(use_dual, w_plus_d, w_plus)
+        a_m_c = jnp.where(use_dual, a_m_d, a_m_p2)
+        a_p_c = jnp.where(use_dual, a_p_d, a_p_p2)
+        b_m_c = jnp.where(use_dual, b_m_d2, b_m_c)
+        b_p_c = jnp.where(use_dual, b_p_d2, b_p_c)
+    return (
+        b_minus,
+        b_plus,
+        w_minus,
+        w_plus,
+        a_m_c,
+        a_p_c,
+        b_m_c,
+        b_p_c,
+        b_minus_raw,
+        b_plus_raw,
+        t_minus_raw,
+        t_plus_raw,
+    )
 
 
 @lru_cache(maxsize=32)
@@ -1497,7 +1672,7 @@ def _extraordinary_cap_basis(
         q_basis[k, 2, 5] = (cy[k] ** 2) / 12.0
 
     e45 = _bernstein_elevation_matrix(4, _BIQUINTIC_DEGREE)
-    r_basis = np.einsum("ij,njf->nif", e45, q_basis)
+    r_basis = contract("ij,njf->nif", e45, q_basis)
     v_basis = 4.0 * (q_basis[:, 1:, :] - q_basis[:, :-1, :])
 
     basis = np.zeros(
@@ -1664,6 +1839,140 @@ def _assemble_cap_particular_controls(
     return p0
 
 
+@lru_cache(maxsize=16)
+def _outer_g2_energy_operators(
+    side_count: int, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Static Gauss-Legendre L2 operators for outer-boundary S_{vv}(u,1) and S_{uu}(1,v)."""
+    total_controls = side_count * _CONTROL_COUNT_PER_PATCH
+    nodes, weights = np.polynomial.legendre.leggauss(8)
+    ts = 0.5 * (nodes + 1.0)
+    ws = 0.5 * weights
+    b5 = np.stack([_bernstein_basis_values(5, float(t)) for t in ts], axis=0)  # (8, 6)
+    n_q = ts.shape[0]
+    row_minus = np.zeros((side_count, n_q, total_controls), dtype=np.float64)
+    row_plus = np.zeros((side_count, n_q, total_controls), dtype=np.float64)
+    for k in range(side_count):
+        kp1 = (k + 1) % side_count
+        off_m = k * _CONTROL_COUNT_PER_PATCH
+        off_p = kp1 * _CONTROL_COUNT_PER_PATCH
+        for q_i in range(n_q):
+            for idx in range(6):
+                c = 20.0 * float(b5[q_i, idx])
+                # S_{k, vv}(u, 1) = 20 * sum_i B_i^5(u) (P_{k,i,5} - 2*P_{k,i,4} + P_{k,i,3})
+                row_minus[k, q_i, off_m + idx * 6 + 5] += c
+                row_minus[k, q_i, off_m + idx * 6 + 4] -= 2.0 * c
+                row_minus[k, q_i, off_m + idx * 6 + 3] += c
+                # S_{kp1, uu}(1, v) = 20 * sum_j B_j^5(v) (P_{kp1,5,j} - 2*P_{kp1,4,j} + P_{kp1,3,j})
+                row_plus[k, q_i, off_p + 5 * 6 + idx] += c
+                row_plus[k, q_i, off_p + 4 * 6 + idx] -= 2.0 * c
+                row_plus[k, q_i, off_p + 3 * 6 + idx] += c
+    h_outer = contract("q,nqa,nqb->ab", ws, row_minus, row_minus)
+    h_outer = h_outer + contract("q,nqa,nqb->ab", ws, row_plus, row_plus)
+    return ts, ws, h_outer, np.stack((row_minus, row_plus), axis=0)
+
+
+def _outer_g2_fairing_contribution(
+    basis: np.ndarray,
+    p0: Array,
+    second_cross_derivatives: Array,
+    a_m_c: Array,
+    a_p_c: Array,
+    b_m_c: Array,
+    b_p_c: Array,
+    b_minus_raw: Array,
+    b_plus_raw: Array,
+    t_minus_raw: Array,
+    t_plus_raw: Array,
+    /,
+    *,
+    weight: float = 16.0,
+) -> tuple[np.ndarray, Array]:
+    """Assemble exact outer-boundary G2 energy ``weight * (A^T H_outer A)`` and RHS.
+
+    Matches the full G2 reparameterization formula
+    ``Q(t) = a(t)^2 K(t) + 2 a(t) b(t) T'(t) + b(t)^2 B''(t)``
+    in L2 via 8-point Gauss-Legendre quadrature jointly inside the SPD fairing solve.
+    """
+    side_count = b_minus_raw.shape[0]
+    n_free = basis.shape[-1]
+    basis_flat = basis.reshape((side_count * _CONTROL_COUNT_PER_PATCH, n_free))
+    ts, ws, h_outer, rows_mp = _outer_g2_energy_operators(side_count)
+    deg_k = second_cross_derivatives.shape[1] - 1
+    deg_t = t_minus_raw.shape[1] - 1
+    deg_b = b_minus_raw.shape[1] - 1
+
+    l_k, r_k = _bernstein_split_half_matrices(deg_k)
+    k_minus_raw = contract(
+        "ij,njc->nic", jnp.asarray(l_k), second_cross_derivatives, backend="jax"
+    )[:, ::-1, :]
+    k_plus_raw = contract(
+        "ij,njc->nic", jnp.asarray(r_k), second_cross_derivatives, backend="jax"
+    )
+    dt_mat = jnp.asarray(_bernstein_derivative_matrix(deg_t))
+    tm_d = (
+        contract("ij,njc->nic", dt_mat, t_minus_raw, backend="jax")
+        if deg_t >= 1
+        else jnp.zeros((side_count, 1, 3), dtype=jnp.float64)
+    )
+    tp_d = (
+        contract("ij,njc->nic", dt_mat, t_plus_raw, backend="jax")
+        if deg_t >= 1
+        else jnp.zeros((side_count, 1, 3), dtype=jnp.float64)
+    )
+    d2_b_mat = (
+        _bernstein_derivative_matrix(deg_b - 1) @ _bernstein_derivative_matrix(deg_b)
+        if deg_b >= 2
+        else np.zeros((1, deg_b + 1), dtype=np.float64)
+    )
+    bm_dd = (
+        contract("ij,njc->nic", jnp.asarray(d2_b_mat), b_minus_raw, backend="jax")
+        if deg_b >= 2
+        else jnp.zeros((side_count, 1, 3), dtype=jnp.float64)
+    )
+    bp_dd = (
+        contract("ij,njc->nic", jnp.asarray(d2_b_mat), b_plus_raw, backend="jax")
+        if deg_b >= 2
+        else jnp.zeros((side_count, 1, 3), dtype=jnp.float64)
+    )
+
+    def eval_bank(bank: Array) -> Array:
+        deg = bank.shape[1] - 1
+        b_mat = jnp.asarray(
+            np.stack([_bernstein_basis_values(deg, float(t)) for t in ts], axis=0),
+            dtype=jnp.float64,
+        )
+        return contract("qj,nj...->nq...", b_mat, bank, backend="jax")
+
+    a_m_q = eval_bank(a_m_c)
+    a_p_q = eval_bank(a_p_c)
+    b_m_q = eval_bank(b_m_c)
+    b_p_q = eval_bank(b_p_c)
+    q_minus = (
+        (a_m_q**2)[:, :, None] * eval_bank(k_minus_raw)
+        + (2.0 * a_m_q * b_m_q)[:, :, None] * eval_bank(tm_d)
+        + (b_m_q**2)[:, :, None] * eval_bank(bm_dd)
+    )
+    q_plus = (
+        (a_p_q**2)[:, :, None] * eval_bank(k_plus_raw)
+        + (2.0 * a_p_q * b_p_q)[:, :, None] * eval_bank(tp_d)
+        + (b_p_q**2)[:, :, None] * eval_bank(bp_dd)
+    )
+
+    p0_flat = p0.reshape((-1, 3))
+    r_m = jnp.asarray(rows_mp[0], dtype=jnp.float64)
+    r_p = jnp.asarray(rows_mp[1], dtype=jnp.float64)
+    res_m = q_minus - contract("nqa,ac->nqc", r_m, p0_flat, backend="jax")
+    res_p = q_plus - contract("nqa,ac->nqc", r_p, p0_flat, backend="jax")
+    qw = jnp.asarray(ws, dtype=jnp.float64)
+    grad_p = contract("q,nqa,nqc->ac", qw, r_m, res_m, backend="jax") + contract(
+        "q,nqa,nqc->ac", qw, r_p, res_p, backend="jax"
+    )
+    delta_sys = weight * (basis_flat.T @ h_outer @ basis_flat)
+    delta_rhs = weight * (jnp.asarray(basis_flat.T, dtype=jnp.float64) @ grad_p)
+    return delta_sys, delta_rhs
+
+
 def _solve_cap_free_variables(
     system_matrix: np.ndarray,
     rhs_operator: np.ndarray,
@@ -1671,11 +1980,14 @@ def _solve_cap_free_variables(
     *,
     central_point: Array | None,
     central_normal: Array | None,
+    extra_rhs: Array | None = None,
 ) -> tuple[Array, Array, Array, Array]:
     """Solve the SPD fairing system using ``phydrax.linalg.solve``."""
     n_free = system_matrix.shape[0]
     p0_flat = p0.reshape((-1, 3))
     rhs_full = jnp.asarray(rhs_operator) @ p0_flat  # (n_free, 3)
+    if extra_rhs is not None:
+        rhs_full = rhs_full + extra_rhs
 
     if central_point is not None:
         m_sub = jnp.asarray(system_matrix[1:, 1:], dtype=jnp.float64)
@@ -1696,17 +2008,20 @@ def _solve_cap_free_variables(
     system = LinearSystem(operator)
 
     if central_normal is None:
-        solved = solve(system, rhs_sub, policy=policy, rhs_layout=RHSLayout((3,))).value
+        res_unc = solve(system, rhs_sub, policy=policy, rhs_layout=RHSLayout((3,)))
+        solved = _require_linear_solve_success(
+            res_unc.value, res_unc.status, "Extraordinary cap fairing"
+        )
     else:
-        n_norm = jnp.linalg.norm(central_normal)
-        n_hat = central_normal / n_norm
+        n_hat, _ = _safe_unit_vectors(central_normal)
         e_u = jnp.zeros((sub_size, 2), dtype=jnp.float64)
         e_u = e_u.at[u1_idx, 0].set(1.0)
         e_u = e_u.at[u2_idx, 1].set(1.0)
         combined_rhs = jnp.concatenate((rhs_sub, e_u), axis=1)  # (sub_size, 5)
-        combined_sol = solve(
-            system, combined_rhs, policy=policy, rhs_layout=RHSLayout((5,))
-        ).value
+        res_comb = solve(system, combined_rhs, policy=policy, rhs_layout=RHSLayout((5,)))
+        combined_sol = _require_linear_solve_success(
+            res_comb.value, res_comb.status, "Extraordinary cap constrained fairing"
+        )
         x_unc = combined_sol[:, :3]
         g_cols = combined_sol[:, 3:]  # (sub_size, 2)
         schur = jnp.stack(
@@ -1718,7 +2033,10 @@ def _solve_cap_free_variables(
         violation = jnp.stack(
             (jnp.dot(x_unc[u1_idx], n_hat), jnp.dot(x_unc[u2_idx], n_hat))
         )
-        multipliers = solve_small_linear(_SMALL_PLAN_2, schur, violation).value
+        res_mult = solve_small_linear(_SMALL_PLAN_2, schur, violation)
+        multipliers = _require_small_solve_success(
+            res_mult.value, res_mult.successful, "Extraordinary cap normal multiplier"
+        )
         solved = x_unc - (g_cols @ multipliers)[:, None] * n_hat[None, :]
 
     if central_point is not None:
@@ -1734,54 +2052,9 @@ def _solve_cap_free_variables(
     center = x_full[0]
     u1, u2 = x_full[1], x_full[2]
     normal_raw = jnp.cross(u1, u2)
-    normal_norm = jnp.linalg.norm(normal_raw)
-    computed_normal = normal_raw / jnp.maximum(normal_norm, 1.0e-30)
+    computed_normal, normal_norm_vec = _safe_unit_vectors(normal_raw)
+    normal_norm = normal_norm_vec[0]
     return x_full, center, computed_normal, normal_norm
-
-
-def _apply_second_cross_derivative_refinement(
-    coefficients: Array,
-    second_cross_derivatives: Array,
-    a_m_c: Array,
-    a_p_c: Array,
-    /,
-) -> Array:
-    """Adjust free interior controls ``(2,3), (3,2), (3,3)`` to match outer ``K_k(s)``."""
-    deg_k = second_cross_derivatives.shape[1] - 1
-    l_k, r_k = _bernstein_split_half_matrices(deg_k)
-    k_first = contract(
-        "ij,njc->nic", jnp.asarray(l_k), second_cross_derivatives, backend="jax"
-    )
-    k_minus_raw = k_first[:, ::-1, :]
-    k_plus_raw = contract(
-        "ij,njc->nic", jnp.asarray(r_k), second_cross_derivatives, backend="jax"
-    )
-    # Match S_{k, vv}(u, 1) = 20*(P_{k,i,5} - 2*P_{k,i,4} + P_{k,i,3}) at i=2,3
-    # and S_{k, uu}(1, v) = 20*(P_{k,5,j} - 2*P_{k,4,j} + P_{k,3,j}) at j=2,3.
-    # Evaluate target a(t)^2 * K(t) at Greville abscissae t = 2/5, 3/5.
-    target_v2 = _eval_scaled_second_cross(a_m_c, k_minus_raw, 0.4)
-    target_v3 = _eval_scaled_second_cross(a_m_c, k_minus_raw, 0.6)
-    target_u2 = _eval_scaled_second_cross(
-        jnp.roll(a_p_c, shift=1, axis=0), jnp.roll(k_plus_raw, shift=1, axis=0), 0.4
-    )
-    target_u3 = _eval_scaled_second_cross(
-        jnp.roll(a_p_c, shift=1, axis=0), jnp.roll(k_plus_raw, shift=1, axis=0), 0.6
-    )
-    p23 = 2.0 * coefficients[:, 2, 4, :] - coefficients[:, 2, 5, :] + target_v2 / 20.0
-    p32 = 2.0 * coefficients[:, 4, 2, :] - coefficients[:, 5, 2, :] + target_u2 / 20.0
-    p33_v = 2.0 * coefficients[:, 3, 4, :] - coefficients[:, 3, 5, :] + target_v3 / 20.0
-    p33_u = 2.0 * coefficients[:, 4, 3, :] - coefficients[:, 5, 3, :] + target_u3 / 20.0
-    updated = coefficients.at[:, 2, 3, :].set(p23)
-    updated = updated.at[:, 3, 2, :].set(p32)
-    return updated.at[:, 3, 3, :].set(0.5 * (p33_v + p33_u))
-
-
-def _eval_scaled_second_cross(a_lin: Array, k_raw: Array, parameter: float, /) -> Array:
-    deg_k = k_raw.shape[1] - 1
-    a_val = (1.0 - parameter) * a_lin[:, 0] + parameter * a_lin[:, 1]
-    basis = jnp.asarray(_bernstein_basis_values(deg_k, parameter), dtype=jnp.float64)
-    k_val = contract("j,njc->nc", basis, k_raw, backend="jax")
-    return (a_val**2)[:, None] * k_val
 
 
 # --- Outward-rounded binary64 interval & exact Bernstein certification ---
@@ -2073,6 +2346,8 @@ def _certify_jacobian_lower_bound_2d(
     max_splits: int = 64,
 ) -> float:
     """Continuous lower bound on ``inf_{(u,v) in [0,1]^2} ||S_u x S_v||_2``."""
+    if not np.all(np.isfinite(patch)):
+        return 0.0
     if exact_rational:
         c_lo, c_hi = _exact_surface_jacobian_net(patch)
     else:
@@ -2081,6 +2356,8 @@ def _certify_jacobian_lower_bound_2d(
         sv_lo, sv_hi = _iv_sub(patch[:, 1:], patch[:, 1:], patch[:, :-1], patch[:, :-1])
         v_lo, v_hi = _iv_mul(5.0, 5.0, sv_lo, sv_hi)
         c_lo, c_hi = _iv_bernstein_cross_2d(u_lo, u_hi, v_lo, v_hi)
+    if not (np.all(np.isfinite(c_lo)) and np.all(np.isfinite(c_hi))):
+        return 0.0
 
     def box_bounds(blo: np.ndarray, bhi: np.ndarray, /) -> tuple[float, float]:
         mid = 0.5 * (blo + bhi)
@@ -2126,6 +2403,60 @@ def _certify_jacobian_lower_bound_2d(
     return max(0.0, float(heap[0][0]))
 
 
+def _iv_vector_norm_lower_1d(cl: np.ndarray, ch: np.ndarray, /) -> float:
+    """Certified lower bound on ``inf_{t in [0,1]} ||C(t)||_2`` from Bernstein hull."""
+    if not (np.all(np.isfinite(cl)) and np.all(np.isfinite(ch))):
+        return 0.0
+    mid = 0.5 * (cl + ch)
+    mean_v = np.mean(mid, axis=0)
+    lb = 0.0
+    n_hi = float(_iv_vector_norm_upper(mean_v, mean_v))
+    if math.isfinite(n_hi) and n_hi > 0.0:
+        direction = (mean_v / n_hi) * (1.0 - 4.0 * _FLOAT64_EPS)
+        if float(_iv_vector_norm_upper(direction, direction)) > 1.0:
+            direction = direction * (1.0 - 8.0 * _FLOAT64_EPS)
+        if float(_iv_vector_norm_upper(direction, direction)) <= 1.0:
+            prod_lo = np.nextafter(
+                np.where(direction >= 0.0, direction * cl, direction * ch), -np.inf
+            )
+            dot_lo, _ = _iv_sum(prod_lo, prod_lo, -1)
+            dot_min = float(np.min(dot_lo))
+            if math.isfinite(dot_min):
+                lb = max(lb, dot_min)
+    for comp in range(3):
+        c_lo = float(np.min(cl[:, comp]))
+        c_hi = float(-np.max(ch[:, comp]))
+        if math.isfinite(c_lo):
+            lb = max(lb, c_lo)
+        if math.isfinite(c_hi):
+            lb = max(lb, c_hi)
+    return max(0.0, lb)
+
+
+def _interval_atan2_upper(l_c: float, u_c: float, l_d: float, /) -> float:
+    """Rigorous upper bound on ``sup atan2(c, d)`` over ``c in [l_c, u_c], d >= l_d``.
+
+    Since ``d/dd atan2(c, d) = -c/(c^2+d^2) <= 0``, the supremum is attained at ``d = l_d``.
+    Since ``d/dc atan2(c, l_d) = l_d/(c^2+l_d^2)`` has the sign of ``l_d``:
+    - for ``l_d > 0`` it is increasing in ``c`` -> attained at ``u_c``;
+    - for ``l_d < 0`` it is decreasing in ``c`` -> attained at ``l_c`` (or ``pi`` if ``l_c == 0``);
+    - for ``l_d == 0`` it is ``pi`` if ``l_c == 0`` else ``pi/2``.
+    """
+    if not (math.isfinite(l_c) and math.isfinite(u_c) and math.isfinite(l_d)):
+        return math.pi
+    if l_d > 0.0:
+        if u_c <= 0.0:
+            return 0.0
+        return min(math.pi, math.nextafter(math.atan2(u_c, l_d), math.inf))
+    if l_d == 0.0:
+        if l_c <= 0.0:
+            return math.pi
+        return min(math.pi, math.nextafter(0.5 * math.pi, math.inf))
+    if l_c <= 0.0:
+        return math.pi
+    return min(math.pi, math.nextafter(math.atan2(l_c, l_d), math.inf))
+
+
 def _certify_g1_angle_bound_1d(
     c_lo: np.ndarray,
     c_hi: np.ndarray,
@@ -2136,22 +2467,26 @@ def _certify_g1_angle_bound_1d(
     max_splits: int = 64,
 ) -> float:
     """Continuous upper bound on ``sup_{t in [0,1]} atan2(||C(t)||_2, D(t))``."""
+    if not (
+        np.all(np.isfinite(c_lo))
+        and np.all(np.isfinite(c_hi))
+        and np.all(np.isfinite(d_lo))
+        and np.all(np.isfinite(d_hi))
+    ):
+        return math.pi
 
     def segment_bounds(
         cl: np.ndarray, ch: np.ndarray, dl: np.ndarray, dh: np.ndarray, /
     ) -> tuple[float, float]:
         u_c = float(np.max(_iv_vector_norm_upper(cl, ch)))
+        l_c = _iv_vector_norm_lower_1d(cl, ch)
         l_d = float(np.min(dl))
-        if u_c == 0.0 and l_d == 0.0:
-            ub = math.pi
-        else:
-            ub = min(math.pi, math.nextafter(math.atan2(u_c, l_d), math.inf))
+        ub = _interval_atan2_upper(l_c, u_c, l_d)
         cm = 0.5 * (cl + ch)
         dm = 0.5 * (dl + dh)
-        lb = max(
-            math.atan2(float(np.linalg.norm(cm[0])), float(dm[0])),
-            math.atan2(float(np.linalg.norm(cm[-1])), float(dm[-1])),
-        )
+        lb0 = math.atan2(float(np.linalg.norm(cm[0])), float(dm[0]))
+        lb1 = math.atan2(float(np.linalg.norm(cm[-1])), float(dm[-1]))
+        lb = max(lb0, lb1) if (math.isfinite(lb0) and math.isfinite(lb1)) else 0.0
         return ub, lb
 
     ub0, best_lb = segment_bounds(c_lo, c_hi, d_lo, d_hi)
@@ -2384,103 +2719,643 @@ def _certify_outer_side_bounds(
     return pos_minus, pos_plus, ang_minus, ang_plus
 
 
-def _eval_biquintic_jet_host(
-    patch: np.ndarray, u: float, v: float, /
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    bu = _bernstein_basis_values(5, u)
-    bv = _bernstein_basis_values(5, v)
-    b4u = _bernstein_basis_values(4, u)
-    b4v = _bernstein_basis_values(4, v)
-    b3u = _bernstein_basis_values(3, u)
-    b3v = _bernstein_basis_values(3, v)
-    du = 5.0 * np.einsum("i,j,ijc->c", b4u, bv, patch[1:, :] - patch[:-1, :])
-    dv = 5.0 * np.einsum("i,j,ijc->c", bu, b4v, patch[:, 1:] - patch[:, :-1])
-    duu = 20.0 * np.einsum(
-        "i,j,ijc->c", b3u, bv, patch[2:, :] - 2.0 * patch[1:-1, :] + patch[:-2, :]
-    )
-    dvv = 20.0 * np.einsum(
-        "i,j,ijc->c", bu, b3v, patch[:, 2:] - 2.0 * patch[:, 1:-1] + patch[:, :-2]
-    )
-    duv = 25.0 * np.einsum(
-        "i,j,ijc->c",
-        b4u,
-        b4v,
-        patch[1:, 1:] - patch[1:, :-1] - patch[:-1, 1:] + patch[:-1, :-1],
-    )
-    return du, dv, duu, duv, dvv
+type _ScalarIv = tuple[float, float]
+type _DualIv = tuple[float, float, float, float]
+type _Vec3Iv = tuple[_ScalarIv, _ScalarIv, _ScalarIv]
+type _Vec3Dual = tuple[_DualIv, _DualIv, _DualIv]
+type _Mat2Iv = tuple[_ScalarIv, _ScalarIv, _ScalarIv, _ScalarIv]
+type _Mat2Dual = tuple[_DualIv, _DualIv, _DualIv, _DualIv]
+type _CurveIv = tuple[np.ndarray, np.ndarray]
 
 
-def _shape_operator_in_frame(
-    du: np.ndarray,
-    dv: np.ndarray,
-    duu: np.ndarray,
-    duv: np.ndarray,
-    dvv: np.ndarray,
-    t1: np.ndarray,
-    t2: np.ndarray,
-    normal: np.ndarray,
+def _siv_add(a: _ScalarIv, b: _ScalarIv, /) -> _ScalarIv:
+    return math.nextafter(a[0] + b[0], -math.inf), math.nextafter(a[1] + b[1], math.inf)
+
+
+def _siv_sub(a: _ScalarIv, b: _ScalarIv, /) -> _ScalarIv:
+    return math.nextafter(a[0] - b[1], -math.inf), math.nextafter(a[1] - b[0], math.inf)
+
+
+def _siv_mul(a: _ScalarIv, b: _ScalarIv, /) -> _ScalarIv:
+    p1 = a[0] * b[0]
+    p2 = a[0] * b[1]
+    p3 = a[1] * b[0]
+    p4 = a[1] * b[1]
+    return (
+        math.nextafter(min(p1, p2, p3, p4), -math.inf),
+        math.nextafter(max(p1, p2, p3, p4), math.inf),
+    )
+
+
+def _siv_div(a: _ScalarIv, b: _ScalarIv, /) -> _ScalarIv | None:
+    if not (
+        math.isfinite(a[0])
+        and math.isfinite(a[1])
+        and math.isfinite(b[0])
+        and math.isfinite(b[1])
+    ):
+        return None
+    if b[0] <= 0.0 <= b[1]:
+        return None
+    q1 = a[0] / b[0]
+    q2 = a[0] / b[1]
+    q3 = a[1] / b[0]
+    q4 = a[1] / b[1]
+    return (
+        math.nextafter(min(q1, q2, q3, q4), -math.inf),
+        math.nextafter(max(q1, q2, q3, q4), math.inf),
+    )
+
+
+def _siv_sqrt(a: _ScalarIv, /) -> _ScalarIv | None:
+    if not (math.isfinite(a[0]) and math.isfinite(a[1])) or a[0] <= 0.0:
+        return None
+    return (
+        max(0.0, math.nextafter(math.sqrt(a[0]), -math.inf)),
+        math.nextafter(math.sqrt(a[1]), math.inf),
+    )
+
+
+def _div_add(a: _DualIv, b: _DualIv, /) -> _DualIv:
+    vl, vh = _siv_add((a[0], a[1]), (b[0], b[1]))
+    dl, dh = _siv_add((a[2], a[3]), (b[2], b[3]))
+    return vl, vh, dl, dh
+
+
+def _div_sub(a: _DualIv, b: _DualIv, /) -> _DualIv:
+    vl, vh = _siv_sub((a[0], a[1]), (b[0], b[1]))
+    dl, dh = _siv_sub((a[2], a[3]), (b[2], b[3]))
+    return vl, vh, dl, dh
+
+
+def _div_mul(a: _DualIv, b: _DualIv, /) -> _DualIv:
+    av = (a[0], a[1])
+    ad = (a[2], a[3])
+    bv = (b[0], b[1])
+    bd = (b[2], b[3])
+    vl, vh = _siv_mul(av, bv)
+    dl, dh = _siv_add(_siv_mul(ad, bv), _siv_mul(av, bd))
+    return vl, vh, dl, dh
+
+
+def _div_div(a: _DualIv, b: _DualIv, /) -> _DualIv | None:
+    av = (a[0], a[1])
+    ad = (a[2], a[3])
+    bv = (b[0], b[1])
+    bd = (b[2], b[3])
+    q = _siv_div(av, bv)
+    if q is None:
+        return None
+    num = _siv_sub(_siv_mul(ad, bv), _siv_mul(av, bd))
+    b2 = _siv_mul(bv, bv)
+    dq = _siv_div(num, b2)
+    if dq is None:
+        return None
+    return q[0], q[1], dq[0], dq[1]
+
+
+def _div_sqrt(a: _DualIv, /) -> _DualIv | None:
+    s = _siv_sqrt((a[0], a[1]))
+    if s is None:
+        return None
+    denom = _siv_mul((2.0, 2.0), s)
+    ds = _siv_div((a[2], a[3]), denom)
+    if ds is None:
+        return None
+    return s[0], s[1], ds[0], ds[1]
+
+
+def _vec3_dot_siv(a: _Vec3Iv, b: _Vec3Iv, /) -> _ScalarIv:
+    return _siv_add(
+        _siv_add(_siv_mul(a[0], b[0]), _siv_mul(a[1], b[1])), _siv_mul(a[2], b[2])
+    )
+
+
+def _vec3_cross_siv(a: _Vec3Iv, b: _Vec3Iv, /) -> _Vec3Iv:
+    return (
+        _siv_sub(_siv_mul(a[1], b[2]), _siv_mul(a[2], b[1])),
+        _siv_sub(_siv_mul(a[2], b[0]), _siv_mul(a[0], b[2])),
+        _siv_sub(_siv_mul(a[0], b[1]), _siv_mul(a[1], b[0])),
+    )
+
+
+def _vec3_unit_siv(a: _Vec3Iv, /) -> _Vec3Iv | None:
+    n = _siv_sqrt(_vec3_dot_siv(a, a))
+    if n is None:
+        return None
+    c0 = _siv_div(a[0], n)
+    c1 = _siv_div(a[1], n)
+    c2 = _siv_div(a[2], n)
+    if c0 is None or c1 is None or c2 is None:
+        return None
+    return c0, c1, c2
+
+
+def _vec3_dot_div(a: _Vec3Dual, b: _Vec3Dual, /) -> _DualIv:
+    return _div_add(
+        _div_add(_div_mul(a[0], b[0]), _div_mul(a[1], b[1])), _div_mul(a[2], b[2])
+    )
+
+
+def _vec3_cross_div(a: _Vec3Dual, b: _Vec3Dual, /) -> _Vec3Dual:
+    return (
+        _div_sub(_div_mul(a[1], b[2]), _div_mul(a[2], b[1])),
+        _div_sub(_div_mul(a[2], b[0]), _div_mul(a[0], b[2])),
+        _div_sub(_div_mul(a[0], b[1]), _div_mul(a[1], b[0])),
+    )
+
+
+def _vec3_unit_div(a: _Vec3Dual, /) -> _Vec3Dual | None:
+    n = _div_sqrt(_vec3_dot_div(a, a))
+    if n is None:
+        return None
+    c0 = _div_div(a[0], n)
+    c1 = _div_div(a[1], n)
+    c2 = _div_div(a[2], n)
+    if c0 is None or c1 is None or c2 is None:
+        return None
+    return c0, c1, c2
+
+
+def _shape_operator_siv(
+    du: _Vec3Iv,
+    dv: _Vec3Iv,
+    duu: _Vec3Iv,
+    duv: _Vec3Iv,
+    dvv: _Vec3Iv,
+    t1: _Vec3Iv,
+    t2: _Vec3Iv,
+    normal: _Vec3Iv,
     /,
-) -> np.ndarray:
-    jac = np.asarray(
-        [[np.dot(t1, du), np.dot(t1, dv)], [np.dot(t2, du), np.dot(t2, dv)]],
-        dtype=np.float64,
-    )
-    second_form = np.asarray(
-        [
-            [np.dot(normal, duu), np.dot(normal, duv)],
-            [np.dot(normal, duv), np.dot(normal, dvv)],
-        ],
-        dtype=np.float64,
-    )
-    det = float(jac[0, 0] * jac[1, 1] - jac[0, 1] * jac[1, 0])
-    if abs(det) <= 1.0e-30:
-        return np.full((2, 2), np.nan, dtype=np.float64)
-    # Solve J^T Y = II then J^T Z = Y^T without explicit matrix inversion.
-    y = np.linalg.solve(jac.T, second_form)
-    return np.linalg.solve(jac.T, y.T).T
+) -> _Mat2Iv | None:
+    """Outward-rounded interval enclosure of 2x2 shape operator ``J^{-T} II J^{-1}``."""
+    j00 = _vec3_dot_siv(t1, du)
+    j01 = _vec3_dot_siv(t1, dv)
+    j10 = _vec3_dot_siv(t2, du)
+    j11 = _vec3_dot_siv(t2, dv)
+    det = _siv_sub(_siv_mul(j00, j11), _siv_mul(j01, j10))
+    if det[0] <= 0.0 <= det[1] or not (math.isfinite(det[0]) and math.isfinite(det[1])):
+        return None
+    if max(abs(det[0]), abs(det[1])) <= 1.0e-30:
+        return None
+    # Also require surface normal ||du x dv|| strictly positive (catch degenerate sector)
+    n_self_sq = _vec3_dot_siv(_vec3_cross_siv(du, dv), _vec3_cross_siv(du, dv))
+    if not math.isfinite(n_self_sq[0]) or n_self_sq[0] <= 1.0e-60:
+        return None
+    l_sf = _vec3_dot_siv(normal, duu)
+    m_sf = _vec3_dot_siv(normal, duv)
+    k_sf = _vec3_dot_siv(normal, dvv)
+    # Adj(J) = [[j11, -j01], [-j10, j00]], so J^{-1} = Adj(J) / det.
+    # Let A = Adj(J)^T II Adj(J), then W = A / det^2.
+    neg_j01 = (-j01[1], -j01[0])
+    neg_j10 = (-j10[1], -j10[0])
+    # First column of Adj(J): (j11, -j10); second column: (-j01, j00)
+    b00 = _siv_add(_siv_mul(l_sf, j11), _siv_mul(m_sf, neg_j10))
+    b10 = _siv_add(_siv_mul(m_sf, j11), _siv_mul(k_sf, neg_j10))
+    b01 = _siv_add(_siv_mul(l_sf, neg_j01), _siv_mul(m_sf, j00))
+    b11 = _siv_add(_siv_mul(m_sf, neg_j01), _siv_mul(k_sf, j00))
+    a00 = _siv_add(_siv_mul(j11, b00), _siv_mul(neg_j10, b10))
+    a01 = _siv_add(_siv_mul(j11, b01), _siv_mul(neg_j10, b11))
+    a10 = _siv_add(_siv_mul(neg_j01, b00), _siv_mul(j00, b10))
+    a11 = _siv_add(_siv_mul(neg_j01, b01), _siv_mul(j00, b11))
+    det2 = _siv_mul(det, det)
+    w00 = _siv_div(a00, det2)
+    w01 = _siv_div(a01, det2)
+    w10 = _siv_div(a10, det2)
+    w11 = _siv_div(a11, det2)
+    if w00 is None or w01 is None or w10 is None or w11 is None:
+        return None
+    return w00, w01, w10, w11
 
 
-def _central_and_spoke_g2_mismatch(coefficients: np.ndarray, /) -> tuple[float, float]:
-    side_count = coefficients.shape[0]
-    du0, dv0, _, _, _ = _eval_biquintic_jet_host(coefficients[0], 0.0, 0.0)
-    n0 = np.cross(du0, dv0)
-    n0_norm = float(np.linalg.norm(n0))
-    du0_norm = float(np.linalg.norm(du0))
-    if n0_norm <= 1.0e-30 or du0_norm <= 1.0e-30:
-        return float("inf"), float("inf")
-    normal_c = n0 / n0_norm
-    t1_c = du0 / du0_norm
-    t2_c = np.cross(normal_c, t1_c)
-    center_forms = [
-        _shape_operator_in_frame(
-            *_eval_biquintic_jet_host(coefficients[k], 0.0, 0.0), t1_c, t2_c, normal_c
+def _shape_operator_div(
+    du: _Vec3Dual,
+    dv: _Vec3Dual,
+    duu: _Vec3Dual,
+    duv: _Vec3Dual,
+    dvv: _Vec3Dual,
+    t1: _Vec3Dual,
+    t2: _Vec3Dual,
+    normal: _Vec3Dual,
+    /,
+) -> _Mat2Dual | None:
+    """Dual-interval enclosure of shape operator ``(W, dW/ds)`` over ``s in [0, 1]``."""
+    j00 = _vec3_dot_div(t1, du)
+    j01 = _vec3_dot_div(t1, dv)
+    j10 = _vec3_dot_div(t2, du)
+    j11 = _vec3_dot_div(t2, dv)
+    det = _div_sub(_div_mul(j00, j11), _div_mul(j01, j10))
+    if det[0] <= 0.0 <= det[1] or not (math.isfinite(det[0]) and math.isfinite(det[1])):
+        return None
+    n_self = _vec3_cross_div(du, dv)
+    n_self_sq = _vec3_dot_div(n_self, n_self)
+    if not math.isfinite(n_self_sq[0]) or n_self_sq[0] <= 1.0e-60:
+        return None
+    l_sf = _vec3_dot_div(normal, duu)
+    m_sf = _vec3_dot_div(normal, duv)
+    k_sf = _vec3_dot_div(normal, dvv)
+    neg_j01 = (-j01[1], -j01[0], -j01[3], -j01[2])
+    neg_j10 = (-j10[1], -j10[0], -j10[3], -j10[2])
+    b00 = _div_add(_div_mul(l_sf, j11), _div_mul(m_sf, neg_j10))
+    b10 = _div_add(_div_mul(m_sf, j11), _div_mul(k_sf, neg_j10))
+    b01 = _div_add(_div_mul(l_sf, neg_j01), _div_mul(m_sf, j00))
+    b11 = _div_add(_div_mul(m_sf, neg_j01), _div_mul(k_sf, j00))
+    a00 = _div_add(_div_mul(j11, b00), _div_mul(neg_j10, b10))
+    a01 = _div_add(_div_mul(j11, b01), _div_mul(neg_j10, b11))
+    a10 = _div_add(_div_mul(neg_j01, b00), _div_mul(j00, b10))
+    a11 = _div_add(_div_mul(neg_j01, b01), _div_mul(j00, b11))
+    det2 = _div_mul(det, det)
+    w00 = _div_div(a00, det2)
+    w01 = _div_div(a01, det2)
+    w10 = _div_div(a10, det2)
+    w11 = _div_div(a11, det2)
+    if w00 is None or w01 is None or w10 is None or w11 is None:
+        return None
+    return w00, w01, w10, w11
+
+
+def _mat2_frob_bounds(mat: _Mat2Iv, /) -> tuple[float, float]:
+    """Outward-rounded lower and upper bounds on Frobenius norm of a 2x2 interval matrix."""
+    sum_lo = 0.0
+    sum_hi = 0.0
+    for lo, hi in mat:
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            return 0.0, float("inf")
+        min_abs = 0.0 if lo <= 0.0 <= hi else min(abs(lo), abs(hi))
+        max_abs = max(abs(lo), abs(hi))
+        sum_lo = math.nextafter(
+            sum_lo + math.nextafter(min_abs * min_abs, -math.inf), -math.inf
         )
-        for k in range(side_count)
-    ]
+        sum_hi = math.nextafter(
+            sum_hi + math.nextafter(max_abs * max_abs, math.inf), math.inf
+        )
+    lb = 0.0 if sum_lo <= 0.0 else max(0.0, math.nextafter(math.sqrt(sum_lo), -math.inf))
+    ub = math.nextafter(math.sqrt(max(0.0, sum_hi)), math.inf)
+    return lb, ub
+
+
+def _iv_eval_mid_1d(lo: np.ndarray, hi: np.ndarray, /) -> _Vec3Iv:
+    """Outward-rounded de Casteljau evaluation of 1D Bernstein interval curve at s = 0.5."""
+    cur_lo = lo
+    cur_hi = hi
+    for _ in range(lo.shape[0] - 1):
+        cur_lo = np.nextafter(0.5 * (cur_lo[:-1] + cur_lo[1:]), -np.inf)
+        cur_hi = np.nextafter(0.5 * (cur_hi[:-1] + cur_hi[1:]), np.inf)
+    return (
+        (float(cur_lo[0, 0]), float(cur_hi[0, 0])),
+        (float(cur_lo[0, 1]), float(cur_hi[0, 1])),
+        (float(cur_lo[0, 2]), float(cur_hi[0, 2])),
+    )
+
+
+def _iv_curve_to_dual_box(lo: np.ndarray, hi: np.ndarray, /) -> _Vec3Dual:
+    """Bernstein convex-hull value and first-derivative interval enclosure on s in [0, 1]."""
+    deg = lo.shape[0] - 1
+    v_lo = np.min(lo, axis=0)
+    v_hi = np.max(hi, axis=0)
+    if deg == 0:
+        d_lo = np.zeros((3,), dtype=np.float64)
+        d_hi = np.zeros((3,), dtype=np.float64)
+    else:
+        diff_lo, diff_hi = _iv_sub(lo[1:], hi[1:], lo[:-1], hi[:-1])
+        scaled_lo, scaled_hi = _iv_mul(float(deg), float(deg), diff_lo, diff_hi)
+        d_lo = np.min(scaled_lo, axis=0)
+        d_hi = np.max(scaled_hi, axis=0)
+    return (
+        (float(v_lo[0]), float(v_hi[0]), float(d_lo[0]), float(d_hi[0])),
+        (float(v_lo[1]), float(v_hi[1]), float(d_lo[1]), float(d_hi[1])),
+        (float(v_lo[2]), float(v_hi[2]), float(d_lo[2]), float(d_hi[2])),
+    )
+
+
+def _iv_bernstein_deriv_1d(lo: np.ndarray, hi: np.ndarray, /) -> _CurveIv:
+    deg = lo.shape[0] - 1
+    if deg == 0:
+        z = np.zeros((1, *lo.shape[1:]), dtype=np.float64)
+        return z, z
+    dl, dh = _iv_sub(lo[1:], hi[1:], lo[:-1], hi[:-1])
+    return _iv_mul(float(deg), float(deg), dl, dh)
+
+
+def _biquintic_edge_jet_curves(
+    patch: np.ndarray, edge: Literal["u0", "v0", "v1", "u1"], /
+) -> tuple[_CurveIv, _CurveIv, _CurveIv, _CurveIv, _CurveIv]:
+    """Exact outward-rounded 1D Bernstein interval jet ``(Su, Sv, Suu, Suv, Svv)`` on a patch edge."""
+
+    def diff1(high: np.ndarray, low: np.ndarray, scale: float) -> _CurveIv:
+        dl, dh = _iv_sub(high, high, low, low)
+        return _iv_mul(scale, scale, dl, dh)
+
+    def diff2(a: np.ndarray, b: np.ndarray, c: np.ndarray, scale: float) -> _CurveIv:
+        t1_lo, t1_hi = _iv_sub(a, a, b, b)
+        t2_lo, t2_hi = _iv_sub(b, b, c, c)
+        d_lo, d_hi = _iv_sub(t1_lo, t1_hi, t2_lo, t2_hi)
+        return _iv_mul(scale, scale, d_lo, d_hi)
+
+    def diff_uv(
+        p11: np.ndarray, p10: np.ndarray, p01: np.ndarray, p00: np.ndarray
+    ) -> _CurveIv:
+        a_lo, a_hi = _iv_sub(p11, p11, p10, p10)
+        b_lo, b_hi = _iv_sub(p01, p01, p00, p00)
+        d_lo, d_hi = _iv_sub(a_lo, a_hi, b_lo, b_hi)
+        return _iv_mul(25.0, 25.0, d_lo, d_hi)
+
+    match edge:
+        case "u0":
+            return (
+                diff1(patch[1, :], patch[0, :], 5.0),
+                diff1(patch[0, 1:], patch[0, :-1], 5.0),
+                diff2(patch[2, :], patch[1, :], patch[0, :], 20.0),
+                diff_uv(patch[1, 1:], patch[1, :-1], patch[0, 1:], patch[0, :-1]),
+                diff2(patch[0, 2:], patch[0, 1:-1], patch[0, :-2], 20.0),
+            )
+        case "v0":
+            return (
+                diff1(patch[1:, 0], patch[:-1, 0], 5.0),
+                diff1(patch[:, 1], patch[:, 0], 5.0),
+                diff2(patch[2:, 0], patch[1:-1, 0], patch[:-2, 0], 20.0),
+                diff_uv(patch[1:, 1], patch[1:, 0], patch[:-1, 1], patch[:-1, 0]),
+                diff2(patch[:, 2], patch[:, 1], patch[:, 0], 20.0),
+            )
+        case "v1":
+            return (
+                diff1(patch[1:, 5], patch[:-1, 5], 5.0),
+                diff1(patch[:, 5], patch[:, 4], 5.0),
+                diff2(patch[2:, 5], patch[1:-1, 5], patch[:-2, 5], 20.0),
+                diff_uv(patch[1:, 5], patch[1:, 4], patch[:-1, 5], patch[:-1, 4]),
+                diff2(patch[:, 5], patch[:, 4], patch[:, 3], 20.0),
+            )
+        case "u1":
+            return (
+                diff1(patch[5, :], patch[4, :], 5.0),
+                diff1(patch[5, 1:], patch[5, :-1], 5.0),
+                diff2(patch[5, :], patch[4, :], patch[3, :], 20.0),
+                diff_uv(patch[5, 1:], patch[5, :-1], patch[4, 1:], patch[4, :-1]),
+                diff2(patch[5, 2:], patch[5, 1:-1], patch[5, :-2], 20.0),
+            )
+        case unreachable:
+            assert_never(unreachable)
+
+
+def _certify_seam_g2_mismatch_1d(
+    left_jet: tuple[_CurveIv, _CurveIv, _CurveIv, _CurveIv, _CurveIv],
+    right_jet: tuple[_CurveIv, _CurveIv, _CurveIv, _CurveIv, _CurveIv],
+    *,
+    tangent_axis: Literal["u", "v"],
+    max_splits: int = 64,
+) -> float:
+    """Continuous whole-domain upper bound on ``sup_{t in [0,1]} ||W_L(t) - W_R(t)||_F``.
+
+    Uses outward-rounded dual-interval Mean Value Form over adaptive Bernstein
+    bisections. Any degenerate normal/Jacobian or non-finite entry yields ``inf``.
+    """
+    for lo, hi in (*left_jet, *right_jet):
+        if not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
+            return float("inf")
+
+    def segment_bounds(
+        lj: tuple[_CurveIv, _CurveIv, _CurveIv, _CurveIv, _CurveIv],
+        rj: tuple[_CurveIv, _CurveIv, _CurveIv, _CurveIv, _CurveIv],
+    ) -> tuple[float, float]:
+        # Midpoint s = 0.5 exact interval evaluation (gives tight cancellation & lower bound)
+        lm = tuple(_iv_eval_mid_1d(lo, hi) for lo, hi in lj)
+        rm = tuple(_iv_eval_mid_1d(lo, hi) for lo, hi in rj)
+        nl_m = _vec3_unit_siv(_vec3_cross_siv(lm[0], lm[1]))
+        t1_m = _vec3_unit_siv(lm[0] if tangent_axis == "u" else lm[1])
+        if nl_m is None or t1_m is None:
+            return float("inf"), float("inf")
+        t2_m = _vec3_cross_siv(nl_m, t1_m)
+        wl_m = _shape_operator_siv(lm[0], lm[1], lm[2], lm[3], lm[4], t1_m, t2_m, nl_m)
+        wr_m = _shape_operator_siv(rm[0], rm[1], rm[2], rm[3], rm[4], t1_m, t2_m, nl_m)
+        if wl_m is None or wr_m is None:
+            return float("inf"), float("inf")
+        mid_diff: _Mat2Iv = (
+            _siv_sub(wl_m[0], wr_m[0]),
+            _siv_sub(wl_m[1], wr_m[1]),
+            _siv_sub(wl_m[2], wr_m[2]),
+            _siv_sub(wl_m[3], wr_m[3]),
+        )
+        lb, _ = _mat2_frob_bounds(mid_diff)
+
+        # Dual-interval Mean Value Form on s in [0, 1] with midpoint 0.5 and radius 0.5
+        ld = tuple(_iv_curve_to_dual_box(lo, hi) for lo, hi in lj)
+        rd = tuple(_iv_curve_to_dual_box(lo, hi) for lo, hi in rj)
+        nl_d = _vec3_unit_div(_vec3_cross_div(ld[0], ld[1]))
+        t1_d = _vec3_unit_div(ld[0] if tangent_axis == "u" else ld[1])
+        if nl_d is None or t1_d is None:
+            return float("inf"), lb
+        t2_d = _vec3_cross_div(nl_d, t1_d)
+        wl_d = _shape_operator_div(ld[0], ld[1], ld[2], ld[3], ld[4], t1_d, t2_d, nl_d)
+        wr_d = _shape_operator_div(rd[0], rd[1], rd[2], rd[3], rd[4], t1_d, t2_d, nl_d)
+        if wl_d is None or wr_d is None:
+            return float("inf"), lb
+        combined: list[_ScalarIv] = []
+        for idx in range(4):
+            diff_d = _div_sub(wl_d[idx], wr_d[idx])
+            rad = math.nextafter(0.5 * max(abs(diff_d[2]), abs(diff_d[3])), math.inf)
+            mvf_lo = math.nextafter(mid_diff[idx][0] - rad, -math.inf)
+            mvf_hi = math.nextafter(mid_diff[idx][1] + rad, math.inf)
+            c_lo = max(diff_d[0], mvf_lo)
+            c_hi = min(diff_d[1], mvf_hi)
+            if c_lo > c_hi:
+                c_lo, c_hi = min(diff_d[0], mvf_lo), max(diff_d[1], mvf_hi)
+            combined.append((c_lo, c_hi))
+        _, ub = _mat2_frob_bounds((combined[0], combined[1], combined[2], combined[3]))
+        return ub, lb
+
+    ub0, best_lb = segment_bounds(left_jet, right_jet)
+    if not math.isfinite(best_lb):
+        return float("inf")
+    heap: list[
+        tuple[
+            float,
+            int,
+            tuple[_CurveIv, _CurveIv, _CurveIv, _CurveIv, _CurveIv],
+            tuple[_CurveIv, _CurveIv, _CurveIv, _CurveIv, _CurveIv],
+        ]
+    ] = [(-ub0, 0, left_jet, right_jet)]
+    counter = 1
+    for _ in range(max_splits):
+        neg_ub, _, lj, rj = heap[0]
+        ub = -neg_ub
+        if math.isfinite(ub) and ub <= max(1.0e-10, 1.02 * best_lb):
+            break
+        heapq.heappop(heap)
+        l_splits = tuple(_iv_split_half_axis0(lo, hi) for lo, hi in lj)
+        r_splits = tuple(_iv_split_half_axis0(lo, hi) for lo, hi in rj)
+        for side in (0, 1):
+            sub_l = (
+                l_splits[0][side],
+                l_splits[1][side],
+                l_splits[2][side],
+                l_splits[3][side],
+                l_splits[4][side],
+            )
+            sub_r = (
+                r_splits[0][side],
+                r_splits[1][side],
+                r_splits[2][side],
+                r_splits[3][side],
+                r_splits[4][side],
+            )
+            sub_ub, sub_lb = segment_bounds(sub_l, sub_r)
+            if not math.isfinite(sub_lb):
+                return float("inf")
+            best_lb = max(best_lb, sub_lb)
+            heapq.heappush(heap, (-sub_ub, counter, sub_l, sub_r))
+            counter += 1
+    worst = -heap[0][0]
+    return float("inf") if not math.isfinite(worst) else max(0.0, worst)
+
+
+def _central_g2_mismatch_certified(coefficients: np.ndarray, /) -> float:
+    """Outward-rounded shape-operator mismatch across all sectors at central vertex (0,0)."""
+    if not np.all(np.isfinite(coefficients)):
+        return float("inf")
+    side_count = coefficients.shape[0]
+
+    def pt_jet_at_origin(
+        patch: np.ndarray, /
+    ) -> tuple[_Vec3Iv, _Vec3Iv, _Vec3Iv, _Vec3Iv, _Vec3Iv]:
+        u0 = _biquintic_edge_jet_curves(patch, "u0")
+        return (
+            (
+                (float(u0[0][0][0, 0]), float(u0[0][1][0, 0])),
+                (float(u0[0][0][0, 1]), float(u0[0][1][0, 1])),
+                (float(u0[0][0][0, 2]), float(u0[0][1][0, 2])),
+            ),
+            (
+                (float(u0[1][0][0, 0]), float(u0[1][1][0, 0])),
+                (float(u0[1][0][0, 1]), float(u0[1][1][0, 1])),
+                (float(u0[1][0][0, 2]), float(u0[1][1][0, 2])),
+            ),
+            (
+                (float(u0[2][0][0, 0]), float(u0[2][1][0, 0])),
+                (float(u0[2][0][0, 1]), float(u0[2][1][0, 1])),
+                (float(u0[2][0][0, 2]), float(u0[2][1][0, 2])),
+            ),
+            (
+                (float(u0[3][0][0, 0]), float(u0[3][1][0, 0])),
+                (float(u0[3][0][0, 1]), float(u0[3][1][0, 1])),
+                (float(u0[3][0][0, 2]), float(u0[3][1][0, 2])),
+            ),
+            (
+                (float(u0[4][0][0, 0]), float(u0[4][1][0, 0])),
+                (float(u0[4][0][0, 1]), float(u0[4][1][0, 1])),
+                (float(u0[4][0][0, 2]), float(u0[4][1][0, 2])),
+            ),
+        )
+
+    j0 = pt_jet_at_origin(coefficients[0])
+    normal_c = _vec3_unit_siv(_vec3_cross_siv(j0[0], j0[1]))
+    t1_c = _vec3_unit_siv(j0[0])
+    if normal_c is None or t1_c is None:
+        return float("inf")
+    t2_c = _vec3_cross_siv(normal_c, t1_c)
+
+    center_forms: list[_Mat2Iv] = []
+    for k in range(side_count):
+        jk = j0 if k == 0 else pt_jet_at_origin(coefficients[k])
+        form = _shape_operator_siv(
+            jk[0], jk[1], jk[2], jk[3], jk[4], t1_c, t2_c, normal_c
+        )
+        if form is None:
+            return float("inf")
+        center_forms.append(form)
+
     central_mismatch = 0.0
     for k in range(side_count):
         for other in range(k + 1, side_count):
-            diff = float(np.linalg.norm(center_forms[k] - center_forms[other]))
-            central_mismatch = max(central_mismatch, diff)
+            diff_mat: _Mat2Iv = (
+                _siv_sub(center_forms[k][0], center_forms[other][0]),
+                _siv_sub(center_forms[k][1], center_forms[other][1]),
+                _siv_sub(center_forms[k][2], center_forms[other][2]),
+                _siv_sub(center_forms[k][3], center_forms[other][3]),
+            )
+            _, ub = _mat2_frob_bounds(diff_mat)
+            if not math.isfinite(ub):
+                return float("inf")
+            central_mismatch = max(central_mismatch, ub)
+    return central_mismatch
 
+
+def _central_and_spoke_g2_mismatch(coefficients: np.ndarray, /) -> tuple[float, float]:
+    """Continuous whole-domain G2 curvature mismatch at center and along all N spokes."""
+    central_mismatch = _central_g2_mismatch_certified(coefficients)
+    if not math.isfinite(central_mismatch):
+        return float("inf"), float("inf")
+    side_count = coefficients.shape[0]
     spoke_mismatch = 0.0
     for k in range(side_count):
         kp1 = (k + 1) % side_count
-        for t in (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0):
-            l_jet = _eval_biquintic_jet_host(coefficients[k], 0.0, t)
-            r_jet = _eval_biquintic_jet_host(coefficients[kp1], t, 0.0)
-            nl = np.cross(l_jet[0], l_jet[1])
-            nl_norm = float(np.linalg.norm(nl))
-            tang_norm = float(np.linalg.norm(l_jet[1]))
-            if nl_norm <= 1.0e-30 or tang_norm <= 1.0e-30:
-                return central_mismatch, float("inf")
-            n_unit = nl / nl_norm
-            t1 = l_jet[1] / tang_norm
-            t2 = np.cross(n_unit, t1)
-            form_l = _shape_operator_in_frame(*l_jet, t1, t2, n_unit)
-            form_r = _shape_operator_in_frame(*r_jet, t1, t2, n_unit)
-            spoke_mismatch = max(spoke_mismatch, float(np.linalg.norm(form_l - form_r)))
+        l_jet = _biquintic_edge_jet_curves(coefficients[k], "u0")
+        r_jet = _biquintic_edge_jet_curves(coefficients[kp1], "v0")
+        ub = _certify_seam_g2_mismatch_1d(l_jet, r_jet, tangent_axis="v")
+        if not math.isfinite(ub):
+            return central_mismatch, float("inf")
+        spoke_mismatch = max(spoke_mismatch, ub)
     return central_mismatch, spoke_mismatch
+
+
+def _certify_outer_boundary_g2_mismatch(
+    coefficients: np.ndarray,
+    boundary_curves: np.ndarray,
+    cross_derivatives: np.ndarray,
+    second_cross_derivatives: np.ndarray,
+    /,
+) -> float:
+    """Continuous whole-domain G2 curvature mismatch along all 2N outer half-edges."""
+    if not (
+        np.all(np.isfinite(coefficients))
+        and np.all(np.isfinite(boundary_curves))
+        and np.all(np.isfinite(cross_derivatives))
+        and np.all(np.isfinite(second_cross_derivatives))
+    ):
+        return float("inf")
+    side_count = coefficients.shape[0]
+    outer_mismatch = 0.0
+    for k in range(side_count):
+        kp1 = (k + 1) % side_count
+        (b_first_lo, b_first_hi), (b_second_lo, b_second_hi) = _iv_split_half_axis0(
+            boundary_curves[k], boundary_curves[k]
+        )
+        (t_first_lo, t_first_hi), (t_second_lo, t_second_hi) = _iv_split_half_axis0(
+            cross_derivatives[k], cross_derivatives[k]
+        )
+        (k_first_lo, k_first_hi), (k_second_lo, k_second_hi) = _iv_split_half_axis0(
+            second_cross_derivatives[k], second_cross_derivatives[k]
+        )
+        # Left half on sector k at v = 1, u in [0, 1] (reversed first half)
+        bm_lo, bm_hi = b_first_lo[::-1], b_first_hi[::-1]
+        tm_lo, tm_hi = t_first_lo[::-1], t_first_hi[::-1]
+        km_lo, km_hi = k_first_lo[::-1], k_first_hi[::-1]
+        bm_d = _iv_bernstein_deriv_1d(bm_lo, bm_hi)
+        bm_dd = _iv_bernstein_deriv_1d(*bm_d)
+        tm_d = _iv_bernstein_deriv_1d(tm_lo, tm_hi)
+        l_minus = _biquintic_edge_jet_curves(coefficients[k], "v1")
+        r_minus = (bm_d, (tm_lo, tm_hi), bm_dd, tm_d, (km_lo, km_hi))
+        ub_m = _certify_seam_g2_mismatch_1d(l_minus, r_minus, tangent_axis="u")
+        if not math.isfinite(ub_m):
+            return float("inf")
+        outer_mismatch = max(outer_mismatch, ub_m)
+
+        # Right half on sector kp1 at u = 1, v in [0, 1] (second half)
+        bp_d = _iv_bernstein_deriv_1d(b_second_lo, b_second_hi)
+        bp_dd = _iv_bernstein_deriv_1d(*bp_d)
+        tp_d = _iv_bernstein_deriv_1d(t_second_lo, t_second_hi)
+        l_plus = _biquintic_edge_jet_curves(coefficients[kp1], "u1")
+        r_plus = (
+            (t_second_lo, t_second_hi),
+            bp_d,
+            (k_second_lo, k_second_hi),
+            tp_d,
+            bp_dd,
+        )
+        ub_p = _certify_seam_g2_mismatch_1d(l_plus, r_plus, tangent_axis="v")
+        if not math.isfinite(ub_p):
+            return float("inf")
+        outer_mismatch = max(outer_mismatch, ub_p)
+    return outer_mismatch
 
 
 def _certify_extraordinary_cap(
@@ -2488,6 +3363,7 @@ def _certify_extraordinary_cap(
     boundary_curves: np.ndarray,
     cross_derivatives: np.ndarray,
     *,
+    second_cross_derivatives: np.ndarray | None = None,
     continuity: ExtraordinaryCornerContinuity,
     exact_rational: bool,
     policy: CertifiedApproximationPolicy,
@@ -2530,6 +3406,13 @@ def _certify_extraordinary_cap(
         )
 
     central_g2, spoke_g2 = _central_and_spoke_g2_mismatch(coefficients)
+    outer_g2: float | None = (
+        _certify_outer_boundary_g2_mismatch(
+            coefficients, boundary_curves, cross_derivatives, second_cross_derivatives
+        )
+        if second_cross_derivatives is not None
+        else None
+    )
     position_gap_bound = max((*spoke_pos_gaps, *boundary_pos_gaps))
     g1_angle_bound = max((*spoke_angles, *boundary_angles))
     minimum_jac_lb = min(jacobian_lbs)
@@ -2546,6 +3429,7 @@ def _certify_extraordinary_cap(
             "sector_jacobian_lower_bounds": tuple(jacobian_lbs),
             "central_g2_curvature_mismatch": central_g2,
             "spoke_g2_curvature_mismatch": spoke_g2,
+            "outer_g2_curvature_mismatch": outer_g2,
             "exact_rational": exact_rational,
         }
     )
@@ -2562,6 +3446,7 @@ def _certify_extraordinary_cap(
         minimum_jacobian_lower_bound=minimum_jac_lb,
         regularity_certified=regularity_certified,
         evidence_id=seam_id,
+        outer_g2_curvature_mismatch=outer_g2,
     )
     evidence = _build_cap_approximation_evidence(
         continuity=continuity,
@@ -2573,6 +3458,7 @@ def _certify_extraordinary_cap(
         regularity_certified=regularity_certified,
         central_g2=central_g2,
         spoke_g2=spoke_g2,
+        outer_g2=outer_g2,
     )
     return seam_evidence, evidence
 
@@ -2588,21 +3474,34 @@ def _build_cap_approximation_evidence(
     regularity_certified: bool,
     central_g2: float,
     spoke_g2: float,
+    outer_g2: float | None = None,
 ) -> CertifiedApproximationEvidence:
     curvature_bound: float | None
     match continuity:
         case "G1":
             curvature_bound = None
         case "G2":
+            all_g2 = (
+                (central_g2, spoke_g2)
+                if outer_g2 is None
+                else (
+                    central_g2,
+                    spoke_g2,
+                    outer_g2,
+                )
+            )
             curvature_bound = (
-                max(central_g2, spoke_g2)
-                if math.isfinite(central_g2) and math.isfinite(spoke_g2)
-                else None
+                max(all_g2) if all(math.isfinite(val) for val in all_g2) else None
             )
         case unreachable:
             assert_never(unreachable)
 
     reasons: list[str] = []
+    if policy.max_degree < _BIQUINTIC_DEGREE:
+        reasons.append(
+            f"biquintic degree {_BIQUINTIC_DEGREE} exceeds policy.max_degree "
+            f"{policy.max_degree}"
+        )
     if policy.require_regularity_proof and not regularity_certified:
         reasons.append("continuous Jacobian lower bound is not strictly positive")
     if position_gap_bound > policy.position_tolerance:
@@ -2615,12 +3514,17 @@ def _build_cap_approximation_evidence(
             f"G1 angular bound {g1_angle_bound:.3e} exceeds "
             f"{policy.angular_tolerance:.3e}"
         )
-    if (
-        policy.required_continuity == "G2"
-        and policy.curvature_tolerance is not None
-        and (curvature_bound is None or curvature_bound > policy.curvature_tolerance)
-    ):
-        reasons.append("G2 curvature bound exceeds curvature_tolerance")
+    if policy.required_continuity == "G2":
+        if curvature_bound is None:
+            reasons.append("G2 continuity requested without finite certified G2 bound")
+        elif (
+            policy.curvature_tolerance is not None
+            and curvature_bound > policy.curvature_tolerance
+        ):
+            reasons.append(
+                f"G2 curvature bound {curvature_bound:.3e} exceeds "
+                f"{policy.curvature_tolerance:.3e}"
+            )
 
     status: CertifiedApproximationStatus = "certified" if not reasons else "unresolved"
     return CertifiedApproximationEvidence(
@@ -2785,7 +3689,20 @@ def synthesize_extraordinary_corner_cap(
     if exact_rational and traced:
         raise ValueError("exact_rational=True requires concrete boundary inputs.")
 
-    b_minus, b_plus, w_minus, w_plus, a_m_c, a_p_c = _solve_outer_boundary_ribbons(
+    (
+        b_minus,
+        b_plus,
+        w_minus,
+        w_plus,
+        a_m_c,
+        a_p_c,
+        b_m_c,
+        b_p_c,
+        b_minus_raw,
+        b_plus_raw,
+        t_minus_raw,
+        t_plus_raw,
+    ) = _solve_outer_boundary_ribbons(
         boundary.boundary_curves, boundary.cross_derivatives
     )
     basis, system_matrix, rhs_operator, e45, glue_scalars = _extraordinary_cap_basis(
@@ -2794,20 +3711,35 @@ def synthesize_extraordinary_corner_cap(
     p0 = _assemble_cap_particular_controls(
         b_minus, b_plus, w_minus, w_plus, e45, float(glue_scalars[0])
     )
+    effective_sys = system_matrix
+    extra_rhs: Array | None = None
+    if parsed_continuity == "G2" and boundary.second_cross_derivatives is not None:
+        delta_sys, delta_rhs = _outer_g2_fairing_contribution(
+            basis,
+            p0,
+            boundary.second_cross_derivatives,
+            a_m_c,
+            a_p_c,
+            b_m_c,
+            b_p_c,
+            b_minus_raw,
+            b_plus_raw,
+            t_minus_raw,
+            t_plus_raw,
+        )
+        effective_sys = system_matrix + delta_sys
+        extra_rhs = delta_rhs
     x_free, computed_center, computed_normal, _ = _solve_cap_free_variables(
-        system_matrix,
+        effective_sys,
         rhs_operator,
         p0,
         central_point=center_opt,
         central_normal=normal_opt,
+        extra_rhs=extra_rhs,
     )
     coefficients = p0 + contract(
         "nijf,fc->nijc", jnp.asarray(basis, dtype=jnp.float64), x_free, backend="jax"
     )
-    if parsed_continuity == "G2" and boundary.second_cross_derivatives is not None:
-        coefficients = _apply_second_cross_derivative_refinement(
-            coefficients, boundary.second_cross_derivatives, a_m_c, a_p_c
-        )
 
     patches = biquintic_patches_from_coefficients(coefficients)
     effective_policy = (
@@ -2829,6 +3761,11 @@ def synthesize_extraordinary_corner_cap(
     host_coeffs = np.asarray(coefficients, dtype=np.float64)
     host_curves = np.asarray(boundary.boundary_curves, dtype=np.float64)
     host_tangents = np.asarray(boundary.cross_derivatives, dtype=np.float64)
+    host_second = (
+        None
+        if boundary.second_cross_derivatives is None
+        else np.asarray(boundary.second_cross_derivatives, dtype=np.float64)
+    )
     cap_id = canonical_fingerprint(
         {
             "kind": "extraordinary-corner-cap",
@@ -2841,6 +3778,7 @@ def synthesize_extraordinary_corner_cap(
         host_coeffs,
         host_curves,
         host_tangents,
+        second_cross_derivatives=host_second,
         continuity=parsed_continuity,
         exact_rational=exact_rational,
         policy=effective_policy,
@@ -2858,6 +3796,145 @@ def synthesize_extraordinary_corner_cap(
         seam_evidence=seam_evidence,
         continuity=parsed_continuity,
         side_count=boundary.side_count,
+        cap_id=cap_id,
+    )
+
+
+def _synthesize_spherical_octant_cap(
+    boundary_curves: ArrayLike,
+    cross_derivatives: ArrayLike,
+    sphere_center: ArrayLike,
+    sphere_radius: float,
+    central_normal: ArrayLike,
+    /,
+    *,
+    policy: CertifiedApproximationPolicy | None = None,
+) -> ExtraordinaryCornerCapResult:
+    """Synthesize a 3-sector biquintic G1 cap fitted to an exact sphere within the G1 gluing subspace."""
+    boundary = _resolve_corner_boundary(boundary_curves, cross_derivatives, None)
+    if boundary.side_count != 3:
+        raise ValueError("Spherical octant corner cap requires exactly 3 boundary sides.")
+    c_sph = np.asarray(sphere_center, dtype=np.float64).reshape((3,))
+    n_oct = np.asarray(central_normal, dtype=np.float64).reshape((3,))
+    n_oct = n_oct / float(np.linalg.norm(n_oct))
+    center_pt = c_sph + float(sphere_radius) * n_oct
+    center_opt = jnp.asarray(center_pt, dtype=jnp.float64)
+    normal_opt = jnp.asarray(n_oct, dtype=jnp.float64)
+
+    (
+        b_minus,
+        b_plus,
+        w_minus,
+        w_plus,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    ) = _solve_outer_boundary_ribbons(
+        boundary.boundary_curves,
+        boundary.cross_derivatives,
+        allow_dual_gluing=False,
+    )
+    basis, system_matrix, rhs_operator, e45, glue_scalars = _extraordinary_cap_basis(
+        3, "G1"
+    )
+    p0 = _assemble_cap_particular_controls(
+        b_minus, b_plus, w_minus, w_plus, e45, float(glue_scalars[0])
+    )
+    x_free, computed_center, computed_normal, _ = _solve_cap_free_variables(
+        system_matrix,
+        rhs_operator,
+        p0,
+        central_point=center_opt,
+        central_normal=normal_opt,
+    )
+    # Fit unconstrained G1 interior DOFs to the exact sphere via Gauss-Newton!
+    gl_nodes, gl_weights = np.polynomial.legendre.leggauss(7)
+    ts_gl = 0.5 * (gl_nodes + 1.0)
+    ws_gl = 0.5 * gl_weights
+    b5_grid = np.stack(
+        [_bernstein_basis_values(5, float(t)) for t in ts_gl], axis=0
+    )  # (7, 6)
+    n_free = basis.shape[3]
+    # Basis evaluation matrix E_eval: (3, 7, 7, n_free)
+    e_eval = contract("ai,bj,nijf->nabf", b5_grid, b5_grid, basis)
+    p0_np = np.asarray(p0, dtype=np.float64)
+    p0_eval = contract("ai,bj,nijc->nabc", b5_grid, b5_grid, p0_np)
+    w_2d = (ws_gl[:, None] * ws_gl[None, :]).reshape((-1,))
+    w_all = np.tile(w_2d, 3)  # (3*49,)
+    e_flat = e_eval.reshape((-1, n_free))
+    p0_flat_eval = p0_eval.reshape((-1, 3))
+    fair_scale = 1.0e-7
+    h_fit = (e_flat.T * w_all[None, :]) @ e_flat + fair_scale * system_matrix
+    x_cur = np.asarray(x_free, dtype=np.float64)
+    for _ in range(8):
+        pts_cur = p0_flat_eval + e_flat @ x_cur
+        rel = pts_cur - c_sph[None, :]
+        norms = np.linalg.norm(rel, axis=-1, keepdims=True)
+        norms = np.where(norms > 1.0e-15, norms, 1.0)
+        targets = c_sph[None, :] + float(sphere_radius) * (rel / norms)
+        rhs_fit = (e_flat.T * w_all[None, :]) @ (targets - p0_flat_eval)
+        x_next_j, computed_center, computed_normal, _ = _solve_cap_free_variables(
+            h_fit,
+            fair_scale * rhs_operator,
+            p0,
+            central_point=center_opt,
+            central_normal=normal_opt,
+            extra_rhs=jnp.asarray(rhs_fit, dtype=jnp.float64),
+        )
+        x_next = np.asarray(x_next_j, dtype=np.float64)
+        if float(np.max(np.abs(x_next - x_cur))) <= 1.0e-13:
+            x_cur = x_next
+            break
+        x_cur = x_next
+
+    x_final = jnp.asarray(x_cur, dtype=jnp.float64)
+    coefficients = p0 + contract(
+        "nijf,fc->nijc", jnp.asarray(basis, dtype=jnp.float64), x_final, backend="jax"
+    )
+    patches = biquintic_patches_from_coefficients(coefficients)
+    effective_policy = (
+        policy
+        if policy is not None
+        else CertifiedApproximationPolicy(required_continuity="G1")
+    )
+    host_coeffs = np.asarray(coefficients, dtype=np.float64)
+    host_curves = np.asarray(boundary.boundary_curves, dtype=np.float64)
+    host_tangents = np.asarray(boundary.cross_derivatives, dtype=np.float64)
+    cap_id = canonical_fingerprint(
+        {
+            "kind": "extraordinary-corner-cap",
+            "side_count": 3,
+            "continuity": "G1",
+            "coefficients": array_tree_fingerprint(host_coeffs),
+        }
+    )
+    seam_evidence, evidence = _certify_extraordinary_cap(
+        host_coeffs,
+        host_curves,
+        host_tangents,
+        second_cross_derivatives=None,
+        continuity="G1",
+        exact_rational=False,
+        policy=effective_policy,
+        target_revision=cap_id,
+    )
+    return ExtraordinaryCornerCapResult(
+        patches=patches,
+        coefficients=coefficients,
+        central_point=computed_center,
+        central_normal=computed_normal,
+        position_gap_bound=seam_evidence.position_gap_bound,
+        g1_angle_bound=seam_evidence.g1_angle_bound,
+        minimum_jacobian_lower_bound=seam_evidence.minimum_jacobian_lower_bound,
+        evidence=evidence,
+        seam_evidence=seam_evidence,
+        continuity="G1",
+        side_count=3,
         cap_id=cap_id,
     )
 

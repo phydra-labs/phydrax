@@ -962,6 +962,124 @@ void cubic_shape_is_independent_of_global_size_scale() {
   PHX_CHECK(std::abs(shape.minimum_scaled - independent) < 1e-13);
 }
 
+void cubic_pole_face_aligns_free_axis_on_cone() {
+  // Non-spherical cone P(u, v) = (v cos u, v sin u, v) with apex pole at v = 0.
+  // The pole corner's arbitrary stored u_p must NOT skew the P3 face node off
+  // the angular bisector u = midpoint(u1, u2) = 0.5.
+  const double u1 = 0.0, u2 = 1.0;
+  const std::array<double, 3> p0{0.0, 0.0, 0.0};
+  const std::array<double, 3> p1{std::cos(u1), std::sin(u1), 1.0};
+  const std::array<double, 3> p2{std::cos(u2), std::sin(u2), 1.0};
+  const std::array<double, 3> p3{0.0, 0.0, 2.0};
+  auto sub3 = [](const std::array<double, 3>& a, const std::array<double, 3>& b) {
+    return std::array<double, 3>{a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+  };
+  auto plane_coeffs = [&](const std::array<double, 3>& o, const std::array<double, 3>& a,
+                          const std::array<double, 3>& b) {
+    const auto e1 = sub3(a, o), e2 = sub3(b, o);
+    return std::vector<double>{o[0], o[1], o[2], e1[0], e1[1], e1[2], e2[0], e2[1], e2[2]};
+  };
+  auto line_coeffs = [&](const std::array<double, 3>& a, const std::array<double, 3>& b) {
+    const auto d = sub3(b, a);
+    return std::vector<double>{a[0], a[1], a[2], d[0], d[1], d[2]};
+  };
+
+  Bank bank;
+  std::vector<double> cone_coeffs = kFrame;
+  cone_coeffs.push_back(0.0);         // r0 = 0 at apex v = 0
+  cone_coeffs.push_back(kPi / 4.0);   // semi-angle = pi/4 -> tan = 1
+  bank.surface_nodes = {
+      bank.add("cone", cone_coeffs),            // 0: cone face (0, 1, 2)
+      bank.add("plane", plane_coeffs(p0, p1, p3)),  // 1: plane face (0, 1, 3)
+      bank.add("plane", plane_coeffs(p0, p2, p3)),  // 2: plane face (0, 2, 3)
+      bank.add("plane", plane_coeffs(p1, p2, p3)),  // 3: plane face (1, 2, 3)
+  };
+  bank.curve_nodes = {
+      bank.add("line3", line_coeffs(p0, p1)),                      // 0: edge (0, 1)
+      bank.add("line3", line_coeffs(p0, p2)),                      // 1: edge (0, 2)
+      bank.add("circle3", {0, 0, 1, 1, 0, 0, 0, 1, 0, 1.0}),       // 2: edge (1, 2) arc on cone
+      bank.add("line3", line_coeffs(p0, p3)),                      // 3: edge (0, 3)
+      bank.add("line3", line_coeffs(p1, p3)),                      // 4: edge (1, 3)
+      bank.add("line3", line_coeffs(p2, p3)),                      // 5: edge (2, 3)
+  };
+  bank.corners = {p0[0], p0[1], p0[2], p1[0], p1[1], p1[2],
+                  p2[0], p2[1], p2[2], p3[0], p3[1], p3[2]};
+  bank.curve_corners = {0, 1,  0, 2,  1, 2,  0, 3,  1, 3,  2, 3};
+  bank.ranges = {0, 1,  0, 1,  u1, u2,  0, 1,  0, 1,  0, 1};
+  // Loop on surface 0 declaring corner 0 as a pole use along v = 0 (free axis u = 0).
+  bank.pcurve_nodes = {bank.add("line2", {0, 0, 1, 0}), bank.add("line2", {0, 1, 1, 0})};
+  bank.use_kinds = {1, 0};
+  bank.use_entities = {0, 2};
+  bank.senses = {1, -1};
+  bank.use_ranges = {0, kTurn, u1, u2};
+  bank.loop_offsets = {0, 2};
+  bank.loop_surfaces = {0};
+  bank.orientation = {1, 1, 1, 1};
+  bank.periods = {kTurn, 0,  0, 0,  0, 0,  0, 0};
+  bank.domains = {0, kTurn, 0, 1,  -10, 10, -10, 10,  -10, 10, -10, 10,  -10, 10, -10, 10};
+  bank.region_offsets = {0, 4};
+  bank.region_surfaces = {0, 1, 2, 3};
+  bank.region_orientations = {1, 1, 1, 1};
+
+  const phx_mc_cad_model model = bank.model();
+  phx::mc::cad::CadGeometry geometry;
+  PHX_CHECK(geometry.bind(model) == PHX_MC_OK);
+
+  std::vector<double> points = bank.corners;
+  std::vector<int32_t> tet{0, 1, 2, 3};
+  if (orientation(points.data(), tet.data()) < 0) std::swap(tet[2], tet[3]);
+  const std::vector<int8_t> dims{0, 0, 0, 0};
+  const std::vector<int32_t> ents{0, 1, 2, 3};
+  const std::vector<int32_t> tris{0, 1, 2,  0, 1, 3,  0, 2, 3,  1, 2, 3};
+  const std::vector<int32_t> patches{0, 1, 2, 3};
+  const std::vector<int32_t> curve_edges{0, 1,  0, 2,  1, 2,  0, 3,  1, 3,  2, 3};
+  const std::vector<int32_t> curve_edge_curves{0, 1, 2, 3, 4, 5};
+  const std::vector<double> curve_edge_params{0, 1,  0, 1,  u1, u2,  0, 1,  0, 1,  0, 1};
+
+  auto eval_face_node = [&](double u_pole) {
+    const std::vector<double> uv{
+        u_pole, 0.0, u1, 1.0, u2, 1.0,  // face 0 on cone
+        0.0, 0.0, 1.0, 0.0, 0.0, 1.0,   // face 1 on plane 1
+        0.0, 0.0, 1.0, 0.0, 0.0, 1.0,   // face 2 on plane 2
+        0.0, 0.0, 1.0, 0.0, 0.0, 1.0,   // face 3 on plane 3
+    };
+    phx::mc::CadQuadraticInput input{};
+    input.point_count = 4;
+    input.points = points.data();
+    input.surface_point_count = 4;
+    input.vertex_dimensions = dims.data();
+    input.vertex_entities = ents.data();
+    input.tetrahedron_count = 1;
+    input.tetrahedra = tet.data();
+    input.triangle_count = 4;
+    input.triangles = tris.data();
+    input.triangle_patches = patches.data();
+    input.triangle_uv = uv.data();
+    input.curve_edge_count = 6;
+    input.curve_edges = curve_edges.data();
+    input.curve_edge_curves = curve_edge_curves.data();
+    input.curve_edge_parameters = curve_edge_params.data();
+    phx::mc::CadCubicMesh cubic;
+    PHX_CHECK(phx::mc::cad_cubic_nodes(geometry, input, cubic) == PHX_MC_OK);
+    // Corner 3 is opposite face (0, 1, 2) on the cone (slot 12 + opp).
+    int opp = -1;
+    for (int k = 0; k < 4; ++k)
+      if (tet[k] == 3) opp = k;
+    PHX_CHECK(opp >= 0);
+    return cubic.nodes[static_cast<std::size_t>(cubic.cell_nodes[0][12 + opp])];
+  };
+
+  const auto f_at_0 = eval_face_node(0.0);
+  const auto f_at_1 = eval_face_node(1.0);
+  const double expected_u = 0.5 * (u1 + u2);
+  const double expected_v = 2.0 / 3.0;
+  PHX_CHECK_NEAR(f_at_0[0], expected_v * std::cos(expected_u), 1e-13);
+  PHX_CHECK_NEAR(f_at_0[1], expected_v * std::sin(expected_u), 1e-13);
+  PHX_CHECK_NEAR(f_at_0[2], expected_v, 1e-13);
+  // Result must be invariant to the arbitrary stored UV coordinate at the pole.
+  for (int k = 0; k < 3; ++k) PHX_CHECK_NEAR(f_at_0[k], f_at_1[k], 1e-15);
+}
+
 }  // namespace
 
 int main() {
@@ -973,5 +1091,6 @@ int main() {
   bore_repairs();
   stretched_sphere_places_nodes_in_the_source_chart();
   cubic_shape_is_independent_of_global_size_scale();
+  cubic_pole_face_aligns_free_axis_on_cone();
   return phx::mc::test::finish("test_cad_curving");
 }

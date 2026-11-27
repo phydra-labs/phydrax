@@ -25,7 +25,7 @@ given. The volume error and its bound are reported in either case.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import final
 
@@ -43,6 +43,10 @@ from phydrax.discretization._exact_voronoi_geometry import (
     ExactVoronoiCellGeometrySource,
 )
 from phydrax.geometry._domain_coverage import PiecewiseLinearDomain
+from phydrax.geometry._exact_polyhedral_geometry import (
+    point_in_triangle3,
+    point_on_segment3,
+)
 from phydrax.geometry._piecewise_linear_boundary import (
     PiecewiseLinearBoundarySource,
     PiecewiseLinearDomainBoundaryOwner,
@@ -56,6 +60,7 @@ from phydrax.meshing._contracts import (
     MeshingFailureCategory,
     VolumeMeshingSpec,
 )
+from phydrax.meshing._controls import RegionControl
 from phydrax.meshing._native_construction import (
     NativeCertificationRequest,
     NativeMeshConstruction,
@@ -98,13 +103,229 @@ from phydrax.typing import checked
 _SEED_FEATURE_ANGLE_DEGREES = 20.0
 
 # Vertex and edge ancestry codes, indexing _ROLES.
-_REGION, _FACET = 0, 3
+_REGION, _VERTEX, _EDGE, _FACET = 0, 1, 2, 3
 _ROLES = (
     GeometrySourceEntityRole.REGION,
     GeometrySourceEntityRole.VERTEX,
     GeometrySourceEntityRole.EDGE,
     GeometrySourceEntityRole.FACET,
 )
+
+
+def _sub3(
+    first: tuple[Fraction, Fraction, Fraction],
+    second: tuple[Fraction, Fraction, Fraction],
+    /,
+) -> tuple[Fraction, Fraction, Fraction]:
+    return (first[0] - second[0], first[1] - second[1], first[2] - second[2])
+
+
+def _cross3(
+    first: tuple[Fraction, Fraction, Fraction],
+    second: tuple[Fraction, Fraction, Fraction],
+    /,
+) -> tuple[Fraction, Fraction, Fraction]:
+    return (
+        first[1] * second[2] - first[2] * second[1],
+        first[2] * second[0] - first[0] * second[2],
+        first[0] * second[1] - first[1] * second[0],
+    )
+
+
+def _dot3(
+    first: tuple[Fraction, Fraction, Fraction],
+    second: tuple[Fraction, Fraction, Fraction],
+    /,
+) -> Fraction:
+    return first[0] * second[0] + first[1] * second[1] + first[2] * second[2]
+
+
+def _classify_plc_seed_regions(
+    source: NativePlcSource,
+    triangles: np.ndarray,
+    triangle_facets: np.ndarray,
+    seeds: np.ndarray,
+    /,
+) -> np.ndarray:
+    """Classify 3D seed points against exact PLC source regions (-1 outside).
+
+    Uses exact rational point-in-triangle checks and finite generic-direction
+    ray winding against every declared PLC region shell. Seeds lying on any
+    PLC boundary or interface triangle are refused.
+    """
+    complex_ = source.complex
+    vertices = tuple(
+        (
+            Fraction.from_float(float(row[0])),
+            Fraction.from_float(float(row[1])),
+            Fraction.from_float(float(row[2])),
+        )
+        for row in np.asarray(complex_.vertices, dtype=np.float64)
+    )
+    tri_rows = np.asarray(triangles, dtype=np.int64)
+    regions = np.asarray(complex_.facet_regions, dtype=np.int64)[
+        np.asarray(triangle_facets, dtype=np.int64)
+    ]
+    exact_tris = tuple(
+        (vertices[int(a)], vertices[int(b)], vertices[int(c)])
+        for a, b, c in tri_rows.tolist()
+    )
+    normals = tuple(
+        _cross3(_sub3(tri[1], tri[0]), _sub3(tri[2], tri[0])) for tri in exact_tris
+    )
+    region_count = len(complex_.region_ids)
+    result = np.full((seeds.shape[0],), -1, dtype=np.int64)
+    max_attempts = 8 * len(exact_tris) + 1
+    for seed_row, raw_seed in enumerate(seeds):
+        query = (
+            Fraction.from_float(float(raw_seed[0])),
+            Fraction.from_float(float(raw_seed[1])),
+            Fraction.from_float(float(raw_seed[2])),
+        )
+        if any(point_in_triangle3(query, tri) for tri in exact_tris):
+            raise MeshingFailure(
+                MeshingFailureCategory.REGION_RESOLUTION_FAILED,
+                f"PLC seed {raw_seed.tolist()!r} lies on a source boundary facet.",
+                provider_code="plc_source_invalid_seed",
+                stage="volume_meshing",
+            )
+        windings: list[int] | None = None
+        for exponent in range(max_attempts):
+            direction = (
+                Fraction(1),
+                Fraction(exponent),
+                Fraction(exponent * exponent + 1),
+            )
+            counts = [0] * region_count
+            generic = True
+            for tri_idx, (tri, normal) in enumerate(
+                zip(exact_tris, normals, strict=True)
+            ):
+                denom = _dot3(normal, direction)
+                if denom == 0:
+                    generic = False
+                    break
+                parameter = _dot3(normal, _sub3(tri[0], query)) / denom
+                if parameter <= 0:
+                    continue
+                hit = (
+                    query[0] + parameter * direction[0],
+                    query[1] + parameter * direction[1],
+                    query[2] + parameter * direction[2],
+                )
+                if not point_in_triangle3(hit, tri):
+                    continue
+                if any(
+                    point_on_segment3(hit, tri[left], tri[right])
+                    for left, right in ((0, 1), (1, 2), (2, 0))
+                ):
+                    generic = False
+                    break
+                step = 1 if denom > 0 else -1
+                front, back = int(regions[tri_idx, 0]), int(regions[tri_idx, 1])
+                if back >= 0:
+                    counts[back] += step
+                if front >= 0:
+                    counts[front] -= step
+            if generic:
+                windings = counts
+                break
+        if windings is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.REGION_RESOLUTION_FAILED,
+                f"Unable to classify PLC seed {raw_seed.tolist()!r} unambiguously.",
+                provider_code="plc_source_invalid_seed",
+                stage="volume_meshing",
+            )
+        holders = [region for region, count in enumerate(windings) if count != 0]
+        if len(holders) > 1:
+            raise MeshingFailure(
+                MeshingFailureCategory.REGION_RESOLUTION_FAILED,
+                f"PLC seed {raw_seed.tolist()!r} lies in overlapping source regions.",
+                provider_code="plc_source_inconsistent_regions",
+                stage="volume_meshing",
+            )
+        if len(holders) == 1:
+            result[seed_row] = holders[0]
+    return result
+
+
+def _validate_plc_seeds(
+    source: NativePlcSource,
+    specification: VolumeMeshingSpec,
+    triangles: np.ndarray,
+    triangle_facets: np.ndarray,
+    /,
+) -> None:
+    """Verify every region seed lies in its declared region and every hole seed in void."""
+    complex_ = source.complex
+    for hole in specification.hole_seeds:
+        _source_scope_rows(source, hole.scope, 3)
+    points = [
+        np.asarray(seed.point, dtype=np.float64)
+        for seed in (*specification.region_seeds, *specification.hole_seeds)
+    ]
+    if not points:
+        return
+    if any(point.shape != (3,) or not np.all(np.isfinite(point)) for point in points):
+        raise ValueError("PLC volume seeds must be finite three-dimensional points.")
+    expected: list[int] = []
+    for seed in specification.region_seeds:
+        matches = [
+            row
+            for row, name in enumerate(complex_.region_ids)
+            if name == seed.region_name
+        ]
+        if len(matches) != 1:
+            raise MeshingFailure(
+                MeshingFailureCategory.REGION_RESOLUTION_FAILED,
+                f"Region seed {seed.region_name!r} does not match one declared PLC region.",
+                provider_code="plc_source_inconsistent_regions",
+                stage="volume_meshing",
+            )
+        expected.append(matches[0])
+    expected.extend([-1] * len(specification.hole_seeds))
+    found = _classify_plc_seed_regions(
+        source, triangles, triangle_facets, np.stack(points)
+    )
+    for point, region, wanted in zip(points, found.tolist(), expected, strict=True):
+        if region == wanted:
+            continue
+        located = (
+            "outside the solid"
+            if region < 0
+            else f"in region {complex_.region_ids[region]!r}"
+        )
+        raise MeshingFailure(
+            MeshingFailureCategory.REGION_RESOLUTION_FAILED,
+            f"PLC {'hole' if wanted < 0 else 'region'} seed {point.tolist()!r} "
+            f"lies {located}"
+            + (
+                ""
+                if wanted < 0
+                else f", not in its source region {complex_.region_ids[wanted]!r}"
+            )
+            + ".",
+            provider_code=(
+                "plc_source_region_leak"
+                if region < 0 or wanted < 0
+                else "plc_source_inconsistent_regions"
+            ),
+            stage="volume_meshing",
+        )
+
+
+def _point_segment_distance(
+    points: np.ndarray, first: np.ndarray, second: np.ndarray, /
+) -> np.ndarray:
+    """Euclidean distance from each point in ``points`` (N, 3) to segment (first, second)."""
+    edge = second - first
+    length_sq = float(np.dot(edge, edge))
+    if length_sq <= 0.0:
+        return np.linalg.norm(points - first, axis=1)
+    t = np.clip(((points - first) @ edge) / length_sq, 0.0, 1.0)
+    projection = first + t[:, None] * edge[None, :]
+    return np.linalg.norm(points - projection, axis=1)
 
 
 def voronoi_support_issues(
@@ -136,6 +357,18 @@ def voronoi_support_issues(
             issues.append("protected PLC vertices on facet polygons")
     if not specification.size_controls:
         issues.append("a uniform size control giving the Voronoi cell size")
+    for control in specification.region_controls:
+        if not control.meshing_enabled:
+            issues.append(
+                "enabled region controls for every occupied conforming Voronoi region"
+            )
+        try:
+            rows = _source_scope_rows(source, control.scope, 3)
+        except MeshingFailure:
+            issues.append("region controls scoped to one declared PLC region")
+            continue
+        if len(rows) != 1:
+            issues.append("region controls scoped to one declared PLC region")
     return tuple(dict.fromkeys(issues))
 
 
@@ -145,7 +378,7 @@ def _polygon_edge_keys(source: NativePlcSource, /) -> set[tuple[int, int]]:
     following = np.arange(1, loops.size + 1, dtype=np.int64)
     following[offsets[1:] - 1] = offsets[:-1]
     pairs = np.sort(np.stack((loops, loops[following]), axis=1), axis=1)
-    return set(map(tuple, np.unique(pairs, axis=0).tolist()))
+    return {(int(pair[0]), int(pair[1])) for pair in np.unique(pairs, axis=0).tolist()}
 
 
 def _plc_triangles(source: NativePlcSource, /) -> tuple[np.ndarray, np.ndarray]:
@@ -381,8 +614,10 @@ def _vertex_ancestry(
     triangles: np.ndarray,
     triangle_facets: np.ndarray,
     /,
+    *,
+    protected_corners: dict[int, float] | None = None,
 ) -> _Ancestry:
-    """Facet of the nearest PLC triangle for boundary vertices, else the region."""
+    """PLC corner, or facet of the nearest PLC triangle for boundary vertices, else region."""
     complex_ = source.complex
     cells = published.cells
     nearest = np.asarray(cells.vertex_triangles, dtype=np.int64)
@@ -412,7 +647,58 @@ def _vertex_ancestry(
         sides[on_face] = np.where(
             facet_regions[rows[on_face]] < 0, -2, facet_regions[rows[on_face]]
         )
+        # Classify exact PLC corner images and requested protected corner witnesses.
+        boundary_points = points[on_face]
+        exact_corner_rows = set(range(plc_points.shape[0]))
+        for plc_vertex in sorted(exact_corner_rows):
+            distances = np.linalg.norm(boundary_points - plc_points[plc_vertex], axis=1)
+            exact_hits = np.flatnonzero(distances == 0.0)
+            if exact_hits.size:
+                for hit in exact_hits.tolist():
+                    vertex_idx = int(on_face[hit])
+                    codes[vertex_idx] = _VERTEX
+                    rows[vertex_idx] = plc_vertex
+                    residuals[vertex_idx] = 0.0
+                    sides[vertex_idx] = (-2, -2)
+            elif protected_corners is not None and plc_vertex in protected_corners:
+                best = int(np.argmin(distances))
+                vertex_idx = int(on_face[best])
+                if codes[vertex_idx] != _VERTEX:
+                    codes[vertex_idx] = _VERTEX
+                    rows[vertex_idx] = plc_vertex
+                    residuals[vertex_idx] = float(distances[best])
+                    sides[vertex_idx] = (-2, -2)
     return _Ancestry(codes, rows, sides, residuals)
+
+
+def _plc_edge_facet_pairs(
+    source: NativePlcSource, /
+) -> dict[tuple[int, int], tuple[int, ...]]:
+    """Map sorted incident PLC facet pairs to the PLC edge rows separating them."""
+    complex_ = source.complex
+    edge_by_pair: dict[tuple[int, int], int] = {
+        (min(int(a), int(b)), max(int(a), int(b))): row
+        for row, (a, b) in enumerate(complex_.plc_edge_vertices)
+    }
+    offsets = np.asarray(complex_.polygon_offsets, dtype=np.int64)
+    loops = np.asarray(complex_.polygon_vertices, dtype=np.int64)
+    poly_facets = np.asarray(complex_.polygon_facets, dtype=np.int64)
+    edge_facets: dict[int, set[int]] = {}
+    for polygon in range(poly_facets.size):
+        facet = int(poly_facets[polygon])
+        loop = loops[offsets[polygon] : offsets[polygon + 1]].tolist()
+        n = len(loop)
+        for index in range(n):
+            a, b = int(loop[index]), int(loop[(index + 1) % n])
+            edge_row = edge_by_pair.get((min(a, b), max(a, b)))
+            if edge_row is not None:
+                edge_facets.setdefault(edge_row, set()).add(facet)
+    by_pair: dict[tuple[int, int], list[int]] = {}
+    for edge_row, facets in edge_facets.items():
+        if len(facets) == 2:
+            f0, f1 = sorted(facets)
+            by_pair.setdefault((f0, f1), []).append(edge_row)
+    return {pair: tuple(rows) for pair, rows in by_pair.items()}
 
 
 def _edge_ancestry(
@@ -421,8 +707,11 @@ def _edge_ancestry(
     cell_regions: np.ndarray,
     vertices: _Ancestry,
     /,
+    *,
+    source: NativePlcSource | None = None,
+    points: np.ndarray | None = None,
 ) -> _Ancestry:
-    """Facet of the faces around each edge, else the region of its cells."""
+    """PLC edge, or facet of faces around each edge, else region of its cells."""
     edges = np.asarray(connectivity.edges, dtype=np.int64)
     count = edges.shape[0]
     # Facets and regions of the faces around each edge.
@@ -470,6 +759,48 @@ def _edge_ancestry(
         )
     first, second = edges[:, 0], edges[:, 1]
     residuals = np.maximum(vertices.residuals[first], vertices.residuals[second])
+    if (
+        source is not None
+        and points is not None
+        and len(source.complex.plc_edge_vertices)
+    ):
+        plc_points = np.asarray(source.complex.vertices, dtype=np.float64)
+        by_pair = _plc_edge_facet_pairs(source)
+        if by_pair:
+            incident_facets: dict[int, set[int]] = {}
+            for edge_row_idx, face_row_idx in zip(
+                face_edges.tolist(), edge_faces.tolist(), strict=True
+            ):
+                facet_val = int(face_facets[face_row_idx])
+                if facet_val >= 0:
+                    incident_facets.setdefault(edge_row_idx, set()).add(facet_val)
+            for edge_row_idx, facets_set in incident_facets.items():
+                if len(facets_set) != 2:
+                    continue
+                f0, f1 = sorted(facets_set)
+                candidates = by_pair.get((f0, f1))
+                if not candidates:
+                    continue
+                ep = points[edges[edge_row_idx]]
+                best_edge = -1
+                best_residual = np.inf
+                for candidate in candidates:
+                    u, w = source.complex.plc_edge_vertices[candidate]
+                    dist = float(
+                        np.max(
+                            _point_segment_distance(
+                                ep, plc_points[int(u)], plc_points[int(w)]
+                            )
+                        )
+                    )
+                    if dist < best_residual:
+                        best_residual = dist
+                        best_edge = candidate
+                if best_edge >= 0:
+                    codes[edge_row_idx] = _EDGE
+                    rows[edge_row_idx] = best_edge
+                    residuals[edge_row_idx] = best_residual
+                    sides[edge_row_idx] = (-2, -2)
     return _Ancestry(codes, rows, sides, residuals)
 
 
@@ -512,17 +843,68 @@ def _face_ancestry(
     return _Ancestry(codes, rows, sides, residuals)
 
 
+def _protected_corner_tolerances(
+    source: NativePlcSource, specification: VolumeMeshingSpec, /
+) -> dict[int, float]:
+    """Map protected PLC vertex row indices to their tightest declared deviation."""
+    if not specification.protected_features:
+        return {}
+    vertex_rows_by_key = {
+        (identifier, tuple(path)): row
+        for row, (identifier, path) in enumerate(
+            zip(
+                source.complex.vertex_ids,
+                source.complex.vertex_occurrence_paths,
+                strict=True,
+            )
+        )
+    }
+    tolerances: dict[int, float] = {}
+    for feature in specification.protected_features:
+        if feature.scope.entity_dimension != 0:
+            continue
+        for entity_id in np.asarray(feature.scope.entity_ids, dtype=np.int64).tolist():
+            key = source.source_entity_key_for_scope(0, int(entity_id))
+            row = vertex_rows_by_key.get((key[0], tuple(key[1])))
+            if row is not None:
+                previous = tolerances.get(row)
+                tolerances[row] = (
+                    feature.maximum_deviation
+                    if previous is None
+                    else min(previous, feature.maximum_deviation)
+                )
+    return tolerances
+
+
 def _associations(
     source: NativePlcSource,
     published: _Published,
     triangles: np.ndarray,
     triangle_facets: np.ndarray,
     /,
+    *,
+    specification: VolumeMeshingSpec | None = None,
 ) -> tuple[GeometryAssociation, ...]:
     mesh, connectivity = published.mesh, published.connectivity
-    vertices = _vertex_ancestry(source, published, triangles, triangle_facets)
+    protected_corners = (
+        _protected_corner_tolerances(source, specification)
+        if specification is not None
+        else None
+    )
+    vertices = _vertex_ancestry(
+        source,
+        published,
+        triangles,
+        triangle_facets,
+        protected_corners=protected_corners,
+    )
     edges = _edge_ancestry(
-        connectivity, published.face_facets, published.cell_regions, vertices
+        connectivity,
+        published.face_facets,
+        published.cell_regions,
+        vertices,
+        source=source,
+        points=np.asarray(published.cells.vertices, dtype=np.float64),
     )
     faces = _face_ancestry(
         source, connectivity, published.face_facets, published.cell_regions, vertices
@@ -566,6 +948,112 @@ def _associations(
     )
 
 
+def _require_protected_voronoi_witnesses(
+    source: NativePlcSource,
+    specification: VolumeMeshingSpec,
+    published: _Published,
+    associations: tuple[GeometryAssociation, ...],
+    /,
+) -> tuple[tuple[tuple[str, float], ...], tuple[tuple[str, float], ...]]:
+    """Verify every protected PLC corner, curve, and facet witness and return compliance rows."""
+    if not specification.protected_features:
+        return (), ()
+    complex_ = source.complex
+    points = np.asarray(published.cells.vertices, dtype=np.float64)
+    plc_points = np.asarray(complex_.vertices, dtype=np.float64)
+    connectivity = published.connectivity
+    edge_vertices = np.asarray(connectivity.edges, dtype=np.int64)
+    plc_edge_by_key = {
+        (identifier, tuple(path)): row
+        for row, (identifier, path) in enumerate(
+            zip(
+                complex_.plc_edge_ids,
+                complex_.plc_edge_occurrence_paths,
+                strict=True,
+            )
+        )
+    }
+    requested: list[tuple[str, float]] = []
+    achieved: list[tuple[str, float]] = []
+    for feature in specification.protected_features:
+        dimension = feature.scope.entity_dimension
+        entity_ids = np.asarray(feature.scope.entity_ids, dtype=np.int64)
+        expected_list = [
+            source.source_entity_key_for_scope(dimension, int(identifier))
+            for identifier in entity_ids.tolist()
+        ]
+        expected = {(key[0], tuple(key[1])) for key in expected_list}
+        association = associations[dimension]
+        expected_role = _ROLES[dimension + 1]
+        matched_rows: dict[tuple[str, tuple[str, ...]], list[int]] = {
+            key: [] for key in expected
+        }
+        for row_idx, (identifier, role, path) in enumerate(
+            zip(
+                association.source_entity_ids,
+                association.source_roles,
+                association.source_occurrence_paths,
+                strict=True,
+            )
+        ):
+            key = (identifier, tuple(path))
+            if role is expected_role and key in matched_rows:
+                matched_rows[key].append(row_idx)
+        missing = [key for key, rows in matched_rows.items() if not rows]
+        if missing:
+            raise MeshingFailure(
+                MeshingFailureCategory.ASSOCIATION_FAILED,
+                f"Protected feature {feature.feature_id!r} has no conforming Voronoi descendants.",
+                provider_code="native_voronoi_protected_feature",
+                stage="geometry_association",
+                entity_ids=tuple(int(value) for value in entity_ids.tolist()),
+            )
+        residuals = np.asarray(association.residuals, dtype=np.float64)
+        target_ids = np.asarray(association.target_global_ids, dtype=np.int64)
+        max_observed = 0.0
+        failed_targets: list[int] = []
+        for key, rows in matched_rows.items():
+            row_array = np.asarray(rows, dtype=np.int64)
+            key_residuals = residuals[row_array]
+            max_observed = max(max_observed, float(np.max(key_residuals)))
+            bad = row_array[key_residuals > feature.maximum_deviation]
+            failed_targets.extend(int(value) for value in target_ids[bad].tolist())
+            if dimension == 1:
+                plc_edge_row = plc_edge_by_key.get(key)
+                if plc_edge_row is not None:
+                    u, w = complex_.plc_edge_vertices[plc_edge_row]
+                    mesh_v = np.unique(edge_vertices[row_array].reshape(-1))
+                    mesh_pts = points[mesh_v]
+                    for endpoint in (plc_points[int(u)], plc_points[int(w)]):
+                        end_dist = float(
+                            np.min(np.linalg.norm(mesh_pts - endpoint, axis=1))
+                        )
+                        max_observed = max(max_observed, end_dist)
+                        if end_dist > feature.maximum_deviation:
+                            failed_targets.extend(
+                                int(value) for value in target_ids[row_array].tolist()
+                            )
+        requested.append(
+            (
+                f"protected:{feature.feature_id}:maximum_deviation",
+                feature.maximum_deviation,
+            )
+        )
+        achieved.append(
+            (f"protected:{feature.feature_id}:maximum_deviation", max_observed)
+        )
+        if feature.hard and (failed_targets or max_observed > feature.maximum_deviation):
+            raise MeshingFailure(
+                MeshingFailureCategory.COMPLIANCE_FAILED,
+                f"Protected feature {feature.feature_id!r} exceeds its source deviation "
+                f"({max_observed:g} > {feature.maximum_deviation:g}).",
+                provider_code="native_voronoi_protected_feature",
+                stage="geometry_association",
+                entity_ids=tuple(sorted(set(failed_targets))),
+            )
+    return tuple(requested), tuple(achieved)
+
+
 def _organization(
     source: NativePlcSource,
     specification: VolumeMeshingSpec,
@@ -577,7 +1065,24 @@ def _organization(
     complex_ = source.complex
     cell_ids = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
     face_ids = np.asarray(connectivity.face_global_ids, dtype=np.int64)
-    controls = {control.region_name: control for control in specification.region_controls}
+    controls_by_row: dict[int, RegionControl] = {}
+    for control in specification.region_controls:
+        if not control.meshing_enabled:
+            raise MeshingFailure(
+                MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+                "Conforming Voronoi meshing requires every region control to keep meshing enabled.",
+                provider_code="native_voronoi_organization",
+                stage="organization",
+            )
+        scoped_rows = _source_scope_rows(source, control.scope, 3)
+        if len(scoped_rows) != 1:
+            raise MeshingFailure(
+                MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+                "Conforming Voronoi region controls must select one declared PLC region.",
+                provider_code="native_voronoi_organization",
+                stage="organization",
+            )
+        controls_by_row[scoped_rows[0]] = control
     seeds = {seed.region_name: seed for seed in specification.region_seeds}
     zones: list[MeshZone] = []
     for region, name in enumerate(complex_.region_ids):
@@ -589,26 +1094,29 @@ def _organization(
                 provider_code="native_voronoi_organization",
                 stage="organization",
             )
-        control, seed = controls.get(name), seeds.get(name)
+        region_control = controls_by_row.get(region)
+        seed = seeds.get(name)
+        material_id = (
+            region_control.material_id
+            if region_control is not None
+            else seed.material_id
+            if seed is not None
+            else None
+        )
+        region_role = (
+            region_control.role
+            if region_control is not None
+            else seed.role
+            if seed is not None
+            else None
+        )
         zones.append(
             MeshZone(
                 name,
                 MeshZoneRole.REGION,
                 _mesh_scope(mesh, 3, members),
-                material_id=(
-                    control.material_id
-                    if control is not None
-                    else seed.material_id
-                    if seed is not None
-                    else None
-                ),
-                region_role=(
-                    control.role
-                    if control is not None
-                    else seed.role
-                    if seed is not None
-                    else None
-                ),
+                material_id=material_id,
+                region_role=region_role,
             )
         )
     zone_ids = {zone.name: zone.zone_id for zone in zones}
@@ -699,6 +1207,9 @@ def _compliance(
     specification: VolumeMeshingSpec,
     published: _Published,
     /,
+    *,
+    protected_requested: tuple[tuple[str, float], ...] = (),
+    protected_achieved: tuple[tuple[str, float], ...] = (),
 ) -> MeshingComplianceReport:
     """Judge cell size: the edge of the cube of each cell's volume."""
     volumes = np.asarray(published.cells.cell_volumes, dtype=np.float64)
@@ -754,12 +1265,107 @@ def _compliance(
                 ("voronoi:boundary_distance_bound_over_size", float(stats[20])),
             )
         )
+    requested.extend(protected_requested)
+    achieved.extend(protected_achieved)
     return MeshingComplianceReport(
         specification.specification_id,
         issues=tuple(issues),
         requested=tuple(requested),
         achieved=tuple(achieved),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _DeferredVoronoiProof:
+    """Deferred kernel certification hook matching eager ``prove=True``."""
+
+    vertices: np.ndarray
+    triangles: np.ndarray
+    regions: np.ndarray
+    triangle_facets: np.ndarray
+    cell_size: float
+    mesh: CellMesh
+    geometry: CellGeometrySpec
+    candidate_cells: meshcore.ConformingVoronoi
+
+    def prepare(self, construction: NativeMeshConstruction, /) -> NativeMeshConstruction:
+        if (
+            construction.mesh is not self.mesh
+            or construction.geometry is not self.geometry
+        ):
+            raise ValueError(
+                "The deferred Voronoi proof does not bind this mesh and geometry."
+            )
+        certified = meshcore.conforming_voronoi(
+            self.vertices,
+            self.triangles,
+            self.regions,
+            self.triangle_facets,
+            size=self.cell_size,
+            feature_angle_degrees=_SEED_FEATURE_ANGLE_DEGREES,
+            prove=True,
+        )
+        if certified.status is not meshcore.MeshcoreStatus.OK:
+            stats = np.asarray(certified.stats, dtype=np.float64)
+            raise MeshingFailure(
+                MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+                "Conforming Voronoi cells failed after their repairs: "
+                f"{int(stats[16])} open cell edges, {int(stats[17])} local Delaunay "
+                f"violations, {int(stats[14])} repair rounds.",
+                provider_code="native_voronoi_certification",
+                stage="volume_fill",
+            )
+        for field_name in (
+            "vertices",
+            "face_offsets",
+            "face_vertices",
+            "face_cells",
+            "cell_regions",
+            "face_facets",
+            "exact_offsets",
+            "exact_values",
+        ):
+            if not np.array_equal(
+                getattr(certified, field_name),
+                getattr(self.candidate_cells, field_name),
+            ):
+                raise RuntimeError(
+                    "Deferred conforming Voronoi certification did not match the candidate mesh."
+                )
+        stats = np.asarray(certified.stats, dtype=np.float64)
+        if stats[15] < 0.0:
+            raise RuntimeError(
+                "Conforming Voronoi certification did not emit proof diagnostics."
+            )
+        proof_rows = (
+            ("voronoi:certified", float(stats[15])),
+            ("voronoi:open_cell_edges", float(stats[16])),
+            ("voronoi:delaunay_violations", float(stats[17])),
+            ("voronoi:boundary_distance_bound_over_size", float(stats[20])),
+        )
+        base = construction.compliance
+        achieved_rows = list(base.achieved)
+        existing_keys = {name for name, _ in achieved_rows}
+        if "voronoi:certified" not in existing_keys:
+            # Insert right after voronoi:repair_rounds so ordering matches eager prove=True.
+            insert_at = next(
+                (
+                    index + 1
+                    for index, (name, _) in enumerate(achieved_rows)
+                    if name == "voronoi:repair_rounds"
+                ),
+                len(achieved_rows),
+            )
+            achieved_rows[insert_at:insert_at] = proof_rows
+        return replace(
+            construction,
+            compliance=MeshingComplianceReport(
+                base.specification_id,
+                issues=base.issues,
+                requested=base.requested,
+                achieved=tuple(achieved_rows),
+            ),
+        )
 
 
 @final
@@ -782,14 +1388,18 @@ class _PreparedNativeVoronoi(StrictModule, NonTrainableState):
         self.coordinate_contract = coordinate_contract
         self.cell_size = cell_size
 
-    def execute(self, /, *, prove: bool = True) -> NativeMeshConstruction:
-        """Construct the cells; ``prove`` runs the kernel's certification."""
+    def execute_with_proof(
+        self, /, *, prove: bool = True
+    ) -> tuple[NativeMeshConstruction, _DeferredVoronoiProof | None]:
+        """Construct the cells and, when ``prove=False``, return the deferred proof hook."""
         complex_ = self.source.complex
+        vertices = np.asarray(complex_.vertices, dtype=np.float64)
         triangles, polygons = _plc_triangles(self.source)
         triangle_facets = np.asarray(complex_.polygon_facets, dtype=np.int64)[polygons]
+        _validate_plc_seeds(self.source, self.specification, triangles, triangle_facets)
         regions = np.asarray(complex_.facet_regions, dtype=np.int64)[triangle_facets]
         cells = meshcore.conforming_voronoi(
-            np.asarray(complex_.vertices, dtype=np.float64),
+            vertices,
             triangles,
             regions,
             triangle_facets,
@@ -808,7 +1418,16 @@ class _PreparedNativeVoronoi(StrictModule, NonTrainableState):
                 stage="volume_fill",
             )
         published = _publish(cells)
-        associations = _associations(self.source, published, triangles, triangle_facets)
+        associations = _associations(
+            self.source,
+            published,
+            triangles,
+            triangle_facets,
+            specification=self.specification,
+        )
+        protected_requested, protected_achieved = _require_protected_voronoi_witnesses(
+            self.source, self.specification, published, associations
+        )
         organization = _organization(
             self.source, self.specification, published, associations
         )
@@ -842,15 +1461,41 @@ class _PreparedNativeVoronoi(StrictModule, NonTrainableState):
                 created_count=published.cell_order.size,
             ),
         )
-        return NativeMeshConstruction(
+        construction = NativeMeshConstruction(
             published.mesh,
             self.coordinate_contract,
-            _compliance(self.source, self.specification, published),
+            _compliance(
+                self.source,
+                self.specification,
+                published,
+                protected_requested=protected_requested,
+                protected_achieved=protected_achieved,
+            ),
             certification,
             geometry=geometry,
             organization=organization,
             stages=stages,
         )
+        deferred = (
+            None
+            if prove
+            else _DeferredVoronoiProof(
+                vertices,
+                triangles,
+                regions,
+                triangle_facets,
+                self.cell_size,
+                published.mesh,
+                geometry,
+                cells,
+            )
+        )
+        return construction, deferred
+
+    def execute(self, /, *, prove: bool = True) -> NativeMeshConstruction:
+        """Construct the cells; ``prove`` runs the kernel's certification."""
+        construction, _ = self.execute_with_proof(prove=prove)
+        return construction
 
     def _fidelity_request(
         self, mesh: CellMesh, geometry: CellGeometrySpec, domain: PiecewiseLinearDomain, /

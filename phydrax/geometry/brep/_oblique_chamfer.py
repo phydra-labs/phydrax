@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import cast
@@ -47,6 +48,38 @@ def _dot(first: _Vector, second: _Vector, /) -> ExactScalar:
         (a * b for a, b in zip(first, second, strict=True)),
         Fraction(0),
     )
+
+
+def _fraction_down(value: Fraction, /) -> float:
+    try:
+        rounded = float(value)
+    except OverflowError as error:
+        raise BRepBlendUnsupported(
+            "planar chamfer unsupported: exact coordinate exceeds binary64 range"
+        ) from error
+    if not math.isfinite(rounded):
+        raise BRepBlendUnsupported(
+            "planar chamfer unsupported: exact coordinate exceeds binary64 range"
+        )
+    if Fraction(rounded) > value:
+        rounded = math.nextafter(rounded, -math.inf)
+    return rounded
+
+
+def _fraction_up(value: Fraction, /) -> float:
+    try:
+        rounded = float(value)
+    except OverflowError as error:
+        raise BRepBlendUnsupported(
+            "planar chamfer unsupported: exact coordinate exceeds binary64 range"
+        ) from error
+    if not math.isfinite(rounded):
+        raise BRepBlendUnsupported(
+            "planar chamfer unsupported: exact coordinate exceeds binary64 range"
+        )
+    if Fraction(rounded) < value:
+        rounded = math.nextafter(rounded, math.inf)
+    return rounded
 
 
 def _binary(values: _Vector, /) -> np.ndarray:
@@ -481,10 +514,25 @@ def _stage_face(
             first, last = builder.edge_vertices[edge]
             pcurve = _line_curve(coordinates[first], coordinates[last])
         loop.append(builder.coedge(edge, sense, pcurve))
-    points = np.stack([_binary(coordinates[index]) for index in indices])
+    bounds = [
+        [coefficient_interval(coordinates[index][axis]) for index in indices]
+        for axis in range(2)
+    ]
+    lower = np.asarray(
+        [_fraction_down(min(pair[0] for pair in axis_bounds)) for axis_bounds in bounds],
+        dtype=np.float64,
+    )
+    upper = np.asarray(
+        [_fraction_up(max(pair[1] for pair in axis_bounds)) for axis_bounds in bounds],
+        dtype=np.float64,
+    )
+    if not (np.all(np.isfinite(lower)) and np.all(np.isfinite(upper))):
+        raise BRepBlendUnsupported(
+            "planar chamfer unsupported: exact coordinate exceeds binary64 range"
+        )
     builder.face(
         patch,
-        np.stack((points.min(axis=0), points.max(axis=0))),
+        np.stack((lower, upper)),
         orientation,
         tag,
         [loop],

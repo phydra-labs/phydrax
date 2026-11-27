@@ -384,11 +384,44 @@ def _material_occurrence_paths(
     return paths
 
 
+def _coverage_region_identities(
+    coverage: DomainCoverageCertificate, /
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Canonical ``(region_id, occurrence_path)`` rows of one coverage certificate.
+
+    A ``MappedReferenceDomain`` whose reference domain is definition-only carries
+    its placed occurrence paths on ``root_cell_occurrence_paths``; when every root
+    cell of a region shares one placed path, that path identifies the region row.
+    """
+    from ._mapped_reference_domain import MappedReferenceDomain
+
+    domain = coverage.domain
+    if isinstance(domain, MappedReferenceDomain):
+        cell_regions = np.asarray(domain.cell_regions, dtype=np.int64).tolist()
+        identities: list[tuple[str, tuple[str, ...]]] = []
+        for row, (name, path) in enumerate(
+            zip(coverage.region_ids, coverage.region_occurrence_paths, strict=True)
+        ):
+            effective_path = path
+            if not effective_path:
+                placed = {
+                    domain.root_cell_occurrence_paths[index]
+                    for index, region_row in enumerate(cell_regions)
+                    if region_row == row
+                }
+                if len(placed) == 1:
+                    effective_path = next(iter(placed))
+            identities.append((name, effective_path))
+        return tuple(identities)
+    return tuple(zip(coverage.region_ids, coverage.region_occurrence_paths, strict=True))
+
+
 def _require_endpoint_source_coverage(
     mesh: CellMesh,
     geometry: CellGeometrySpec,
     source_map: MaterialSourceMapCapability,
     region_ids: tuple[str, ...],
+    occurrence_paths: tuple[tuple[str, ...], ...],
     coverage: DomainCoverageCertificate,
     role: str,
     /,
@@ -411,14 +444,24 @@ def _require_endpoint_source_coverage(
         raise VolumeMaterialMapError(
             f"{role} source coverage does not match the retained source/revision/domain map."
         )
-    region_rows_by_name = {name: row for row, name in enumerate(coverage.region_ids)}
+    region_rows_by_identity: dict[tuple[str, tuple[str, ...]], int] = {}
+    for row, identity in enumerate(_coverage_region_identities(coverage)):
+        if identity in region_rows_by_identity:
+            raise VolumeMaterialMapError(
+                f"{role} source coverage repeats a canonical (region_id, occurrence_path) identity."
+            )
+        region_rows_by_identity[identity] = row
     try:
         region_rows = np.asarray(
-            [region_rows_by_name[name] for name in region_ids], dtype=np.int64
+            [
+                region_rows_by_identity[(name, path)]
+                for name, path in zip(region_ids, occurrence_paths, strict=True)
+            ],
+            dtype=np.int64,
         )
     except KeyError as error:
         raise VolumeMaterialMapError(
-            f"{role} material regions are absent from certified source coverage."
+            f"{role} material region occurrences are absent from certified source coverage."
         ) from error
     if region_rows.shape != coverage.cell_regions.shape or not np.array_equal(
         region_rows, np.asarray(coverage.cell_regions, dtype=np.int64)
@@ -635,6 +678,7 @@ class EulerianVolumeOverlapMap(StrictModule, NonTrainableState):
             source_geometry,
             source_map,
             source_regions,
+            source_paths,
             source_coverage,
             "source",
             chart_parent=chart_parent
@@ -646,6 +690,7 @@ class EulerianVolumeOverlapMap(StrictModule, NonTrainableState):
             target_geometry,
             source_map,
             target_regions,
+            target_paths,
             target_coverage,
             "target",
             chart_parent=chart_parent
@@ -1241,20 +1286,23 @@ class VolumeMaterialMap(StrictModule, NonTrainableState):
         target_paths = _material_occurrence_paths(
             source_map, target_entities, target_regions, target_occurrence_paths, "target"
         )
-        source_coverage_regions = tuple(
-            source_coverage.region_ids[int(row)]
+        source_identities = _coverage_region_identities(source_coverage)
+        target_identities = _coverage_region_identities(target_coverage)
+        source_coverage_identities = tuple(
+            source_identities[int(row)]
             for row in np.asarray(source_coverage.cell_regions, dtype=np.int64)
         )
-        target_coverage_regions = tuple(
-            target_coverage.region_ids[int(row)]
+        target_coverage_identities = tuple(
+            target_identities[int(row)]
             for row in np.asarray(target_coverage.cell_regions, dtype=np.int64)
         )
-        if (
-            source_coverage_regions != source_regions
-            or target_coverage_regions != target_regions
+        if source_coverage_identities != tuple(
+            zip(source_regions, source_paths, strict=True)
+        ) or target_coverage_identities != tuple(
+            zip(target_regions, target_paths, strict=True)
         ):
             raise VolumeMaterialMapError(
-                "Material region rows must match their independently certified endpoint coverage."
+                "Material region and occurrence rows must match their independently certified endpoint coverage."
             )
         try:
             material_overlap = prepare_material_reference_volume_overlap(

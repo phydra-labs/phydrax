@@ -1563,6 +1563,24 @@ void box_reach_bounds_distance() {
   }
 }
 
+// A constant workspace enclosure spanning [-1e308, +1e308] has exact midpoint 0;
+// computing lower + (upper - lower) / 2 would overflow to +inf and break oracle
+// projection inside phx_mc_zero_set_remesh.
+void extreme_finite_seed_midpoint_no_overflow() {
+  Program value = seeded({1.0, 0.0}, 11);
+  value.lower[4] = -1.0e308;
+  value.upper[4] = 1.0e308;
+  value.row(kSquare, 5, 3, 0, -1, -1, -1, 0);
+  value.row(kReduceSum, 8, 1, 5, -1, -1, 0, 3);
+  value.row(kSubtract, 9, 1, 8, -1, 3, -1, 0);
+  value.row(kAdd, 10, 1, 9, -1, 4, -1, 0);
+  value.outputs = {10};
+  const Surface input = uv_sphere(8, 24);
+  const Remeshed remeshed = construct(input, value, 0.05, 0.3);
+  PHX_CHECK(remeshed.status == PHX_MC_OK);
+  PHX_CHECK(!remeshed.triangles.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1584,5 +1602,6 @@ int main() {
   box_reach_bounds_distance();
   branch_evidence_gates_admission();
   jump_beyond_the_surface_refuses();
+  extreme_finite_seed_midpoint_no_overflow();
   return phx::mc::test::finish("test_zero_set_admission");
 }

@@ -7894,6 +7894,12 @@ def _provider_association_transfer(
     raise TypeError("Provider routes require BRepAssociationTransfer.")
 
 
+def _is_power_provider_label(name: str, /) -> bool:
+    return name in ("interface", "internal_sheet", "internal_curve") or name.startswith(
+        ("power-site:", "power-site-parent:", "power-component:")
+    )
+
+
 def _execute_polyhedral_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutcome:
     request = prepared.request
     if not isinstance(request, PolyhedralAdaptationRequest):
@@ -7904,7 +7910,32 @@ def _execute_polyhedral_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutc
         request.operation is PolyhedralAdaptationOperation.REGENERATE
         and bool(source.attributes or source.associations)
     )
-    protected_faces = _protected_scope_rows(mesh, prepared.policy.protected_scopes, 2)
+    protected_scopes = prepared.policy.protected_scopes
+    protected_cells = _protected_scope_rows(mesh, protected_scopes, 3)
+    protected_faces = _protected_scope_rows(mesh, protected_scopes, 2)
+    if protected_cells.size:
+        protected_faces = np.unique(
+            np.concatenate((protected_faces, _closure_rows(mesh, 3, protected_cells, 2)))
+        )
+    protected_edges = _protected_scope_rows(mesh, protected_scopes, 1)
+    if protected_faces.size:
+        protected_edges = np.unique(
+            np.concatenate((protected_edges, _closure_rows(mesh, 2, protected_faces, 1)))
+        )
+    protected_vertices = _protected_scope_rows(mesh, protected_scopes, 0)
+    if protected_edges.size:
+        protected_vertices = np.unique(
+            np.concatenate(
+                (protected_vertices, _closure_rows(mesh, 1, protected_edges, 0))
+            )
+        )
+    user_labels = (
+        tuple(
+            label for label in source.labels if not _is_power_provider_label(label.name)
+        )
+        if republish_regeneration
+        else ()
+    )
     certification_inputs = (
         None if source.certification is None else source.certification.inputs
     )
@@ -7943,11 +7974,26 @@ def _execute_polyhedral_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutc
         request,
         source_geometry=source.geometry,
         cell_classes=(
-            _cell_classes(mesh, tuple(zone.scope for zone in source.zones))
+            _cell_classes(
+                mesh,
+                (
+                    *(zone.scope for zone in source.zones),
+                    *(
+                        label.scope
+                        for label in user_labels
+                        if label.scope.entity_dimension == 3
+                    ),
+                ),
+            )
             if republish_regeneration
             else prepared.constraints.cell_classes
         ),
+        protected_vertex_ids=np.asarray(mesh.entity_set(0).entity_ids)[
+            protected_vertices
+        ],
+        protected_edge_ids=np.asarray(mesh.entity_set(1).entity_ids)[protected_edges],
         protected_face_ids=np.asarray(mesh.entity_set(2).entity_ids)[protected_faces],
+        protected_cell_ids=np.asarray(mesh.entity_set(3).entity_ids)[protected_cells],
         source_coverage_witness=source_coverage_witness,
         source_distance_witness=source_distance_witness,
         source_coverage_profile=source_coverage_profile,
@@ -7983,6 +8029,35 @@ def _execute_polyhedral_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutc
         if not isinstance(plan.prepared, _PreparedNativePolyhedral):
             raise TypeError("Regeneration requires the native polyhedral publisher.")
         construction = plan.prepared.publish(outcome.construction)
+        if user_labels:
+            published_names = {label.name for label in construction.organization.labels}
+            inherited_user_labels: list[MeshLabel] = []
+            for label in user_labels:
+                if label.name in published_names:
+                    raise ValueError(
+                        f"Regenerated power publication already owns label {label.name!r}."
+                    )
+                inherited_user_labels.append(
+                    MeshLabel(
+                        label.name,
+                        _inherited_scope(
+                            label.scope,
+                            outcome.lineage,
+                            outcome.target_mesh,
+                            label.name,
+                        ),
+                    )
+                )
+            construction = dataclasses.replace(
+                construction,
+                organization=dataclasses.replace(
+                    construction.organization,
+                    labels=(
+                        *construction.organization.labels,
+                        *inherited_user_labels,
+                    ),
+                ),
+            )
         target = _accept_native_construction(
             construction,
             request.volume_specification,
@@ -8280,6 +8355,11 @@ def _execute_hp_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutcome:
                 prepared,
                 HPAdaptationEvidence(request, None, prepared.policy.protected_scopes),
                 epoch,
+                status=(
+                    MeshAdaptationStatus.PARTIAL
+                    if coarsen.size
+                    else MeshAdaptationStatus.UNCHANGED
+                ),
             )
         result = coarsen_tensor_hp_cells(epoch.topology, epoch.geometry, parents)
         kind = MeshTransitionKind.COARSEN

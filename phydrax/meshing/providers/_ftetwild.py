@@ -122,9 +122,18 @@ class FTetWildMeshingPlan:
         return FTetWildProvider(self.options).execute(self)
 
 
+def _effective_envelope(
+    options: FTetWildOptions, specification: VolumeMeshingSpec, /
+) -> float:
+    if specification.maximum_deviation is None:
+        return options.envelope_distance
+    return min(options.envelope_distance, specification.maximum_deviation)
+
+
 def _boundary(mesh: CellMesh, plan: FTetWildMeshingPlan) -> SurfaceModel:
     connectivity = mesh.connectivity
-    assert isinstance(connectivity, TetrahedralConnectivity)
+    if not isinstance(connectivity, TetrahedralConnectivity):
+        raise TypeError("fTetWild boundary extraction requires TetrahedralConnectivity.")
     boundary_mask = np.asarray(connectivity.boundary_faces)
     faces = np.asarray(connectivity.faces)[boundary_mask].copy()
     signs = np.zeros(len(connectivity.faces))
@@ -184,7 +193,8 @@ class FTetWildProvider:
         if not isinstance(source, SurfaceModel):
             raise TypeError("source must be SurfaceModel.")
         connectivity = source.mesh.connectivity
-        assert isinstance(connectivity, PolygonalConnectivity)
+        if not isinstance(connectivity, PolygonalConnectivity):
+            raise TypeError("SurfaceModel source requires PolygonalConnectivity.")
         return MeshingSourceDescriptor(
             source.metadata.source_id,
             source.metadata.source_revision,
@@ -248,15 +258,29 @@ class FTetWildProvider:
                     unsupported.append(
                         "fTetWild uniform sizing is a soft target, not hard edge bounds"
                     )
+        if specification.maximum_deviation is not None:
+            if specification.maximum_deviation == 0.0:
+                unsupported.append(
+                    "fTetWild uses an envelope approximation and sampled audit; "
+                    "exact zero maximum_deviation is unsupported"
+                )
+        weakened = [
+            "sampled boundary envelope audit only",
+            "source entity lineage unavailable",
+        ]
+        if (
+            specification.maximum_deviation is not None
+            and specification.maximum_deviation > 0.0
+        ):
+            weakened.append(
+                "requested maximum_deviation audited by sampled boundary envelope only"
+            )
         return ProviderSupportReport(
             self.info,
             descriptor,
             specification,
             unsupported=tuple(unsupported),
-            weakened_guarantees=(
-                "sampled boundary envelope audit only",
-                "source entity lineage unavailable",
-            ),
+            weakened_guarantees=tuple(weakened),
         )
 
     def plan(
@@ -316,7 +340,9 @@ class FTetWildProvider:
                 "Source bounding-box diagonal is invalid.",
             )
         size = plan.specification.size_controls[0]
-        assert isinstance(size, UniformSizeControl)
+        if not isinstance(size, UniformSizeControl):
+            raise TypeError("fTetWild requires UniformSizeControl sizing.")
+        effective_envelope = _effective_envelope(plan.options, plan.specification)
         # Native parameters are relative to the input bounding-box diagonal,
         # while the native contract carries physical coordinate-unit lengths.
         with _FTETWILD_LOCK:
@@ -325,7 +351,7 @@ class FTetWildProvider:
                     stop_quality=plan.options.stop_quality,
                     max_its=plan.options.maximum_iterations,
                     max_threads=plan.options.maximum_threads,
-                    epsilon=plan.options.envelope_distance / diagonal,
+                    epsilon=effective_envelope / diagonal,
                     edge_length_r=size.target_size / diagonal,
                     skip_simplify=plan.options.skip_simplify,
                     coarsen=plan.options.coarsen,
@@ -384,11 +410,11 @@ class FTetWildProvider:
         )
         if (
             not np.all(np.isfinite(distances))
-            or sampled_deviation > plan.options.envelope_distance + tolerance
+            or sampled_deviation > effective_envelope + tolerance
         ):
             raise MeshingFailure(
                 MeshingFailureCategory.COMPLIANCE_FAILED,
-                f"Boundary deviation {sampled_deviation} exceeds envelope {plan.options.envelope_distance}.",
+                f"Boundary deviation {sampled_deviation} exceeds envelope {effective_envelope}.",
             )
         source_face_ids = np.concatenate(
             [np.asarray(block.global_ids) for block in source.blocks]
@@ -416,17 +442,23 @@ class FTetWildProvider:
             associations=(association,),
         )
         connectivity = mesh.connectivity
-        assert isinstance(connectivity, TetrahedralConnectivity)
+        if not isinstance(connectivity, TetrahedralConnectivity):
+            raise TypeError("fTetWild compliance requires TetrahedralConnectivity.")
         edges = np.asarray(connectivity.edges)
         lengths = np.linalg.norm(
             points_out[edges[:, 1]] - points_out[edges[:, 0]], axis=1
         )
+        requested_entries: list[tuple[str, float]] = [
+            ("soft_target_edge_length", size.target_size),
+            ("boundary_envelope", effective_envelope),
+        ]
+        if plan.specification.maximum_deviation is not None:
+            requested_entries.append(
+                ("requested_maximum_deviation", plan.specification.maximum_deviation)
+            )
         compliance = MeshingComplianceReport(
             plan.specification.specification_id,
-            requested=(
-                ("soft_target_edge_length", size.target_size),
-                ("boundary_envelope", plan.options.envelope_distance),
-            ),
+            requested=tuple(requested_entries),
             achieved=(
                 ("minimum_edge", float(lengths.min())),
                 ("maximum_edge", float(lengths.max())),

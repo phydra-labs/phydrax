@@ -168,6 +168,7 @@ set(PHX_MC_HEADERS
   include/phydrax_meshcore.h
   src/bounded_lbfgs.hpp
   src/boundary_policy.hpp
+  src/bvh_query.hpp
   src/capi_guard.hpp
   src/cavity.hpp
   src/clip3d.hpp
@@ -197,13 +198,16 @@ set(PHX_MC_HEADERS
   src/metric_collapse.hpp
   src/floating_point_mode.hpp
   src/interval_arithmetic.hpp
+  src/interval_program.hpp
   src/geometry3.hpp
   src/intersections.hpp
   src/box_tree.hpp
   src/key_map.hpp
   src/mesh.hpp
   src/parallel.hpp
+  src/periodic.hpp
   src/plc3d.hpp
+  src/prefetch.hpp
   src/volume_lattice.hpp
   src/predicates.hpp
   src/restricted_delaunay.hpp
@@ -246,6 +250,7 @@ set(PHX_MC_HEADERS
   src/verify_cad_pole_chart.hpp
   src/cad_faces.hpp
   src/cad_mesh.hpp
+  src/cad_stored_size.hpp
   src/cad_curving.hpp
   src/cad_quadratic_shape.hpp
   src/cad_cubic_shape.hpp

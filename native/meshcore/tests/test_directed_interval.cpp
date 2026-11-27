@@ -207,11 +207,50 @@ void angles() {
   PHX_CHECK(corner < 0.9553166181245094 + 1.0e-12);  // atan(sqrt(2))
 }
 
+void nan_propagation_and_overflow() {
+  using phx::mc::remesh::Interval;
+  using phx::mc::remesh::IntervalVector;
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+
+  // least/greatest must propagate NaN regardless of argument position.
+  PHX_CHECK(std::isnan(phx::mc::remesh::least(0.0, nan, 1.0)));
+  PHX_CHECK(std::isnan(phx::mc::remesh::least(nan, 0.0, 1.0)));
+  PHX_CHECK(std::isnan(phx::mc::remesh::least(0.0, 1.0, nan)));
+  PHX_CHECK(std::isnan(phx::mc::remesh::greatest(0.0, nan, -1.0)));
+  PHX_CHECK(std::isnan(phx::mc::remesh::greatest(nan, 0.0, -1.0)));
+  PHX_CHECK(std::isnan(phx::mc::remesh::greatest(0.0, -1.0, nan)));
+
+  // 0 * +inf produces NaN in p[1]/p[3]; multiply must never drop NaN behind finite 0.0.
+  const Interval zero_inf = phx::mc::remesh::multiply(Interval{0.0, 0.0}, Interval{1.0, inf});
+  PHX_CHECK(!phx::mc::remesh::finite(zero_inf));
+  PHX_CHECK(std::isnan(zero_inf.lower) && std::isnan(zero_inf.upper));
+
+  const Interval inf_zero = phx::mc::remesh::multiply(Interval{-inf, 1.0}, Interval{0.0, 0.0});
+  PHX_CHECK(!phx::mc::remesh::finite(inf_zero));
+  PHX_CHECK(std::isnan(inf_zero.lower) && std::isnan(inf_zero.upper));
+
+  // add/subtract/magnitude/mignitude propagate NaN.
+  const Interval sum_nan = phx::mc::remesh::add(Interval{1.0, nan}, Interval{2.0, 3.0});
+  PHX_CHECK(std::isnan(sum_nan.lower) && std::isnan(sum_nan.upper));
+  const Interval sub_inf = phx::mc::remesh::subtract(Interval{inf, inf}, Interval{inf, inf});
+  PHX_CHECK(std::isnan(sub_inf.lower) && std::isnan(sub_inf.upper));
+  PHX_CHECK(std::isnan(phx::mc::remesh::magnitude(Interval{1.0, nan})));
+  PHX_CHECK(std::isnan(phx::mc::remesh::mignitude(Interval{1.0, nan})));
+
+  // Large finite vectors whose dot/cross products overflow fail closed to kPiUpper.
+  const IntervalVector huge1 = {Interval{1.0e200, 1.0e200}, Interval{0.0, 0.0}, Interval{0.0, 0.0}};
+  const IntervalVector huge2 = {Interval{1.0e200, 1.0e200}, Interval{1.0e200, 1.0e200},
+                                Interval{0.0, 0.0}};
+  PHX_CHECK(phx::mc::remesh::angle_upper(huge1, huge2) == phx::mc::remesh::kPiUpper);
+}
+
 }  // namespace
 
 int main() {
   const phx::mc::GradualNearestScope mode;
   norms();
   angles();
+  nan_propagation_and_overflow();
   return phx::mc::test::finish("test_directed_interval");
 }

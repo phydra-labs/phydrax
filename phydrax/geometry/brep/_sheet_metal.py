@@ -29,11 +29,13 @@ from .._cad_revision import (
     OccurrenceCorrespondence,
     OccurrenceCorrespondenceTransaction,
 )
+from ._assembly import BRepAssemblyGraph
 from ._constructors import (
     _Builder,
     assemble_brep_model,
     BRepTessellationPolicy,
 )
+from ._measure import brep_mass_properties
 from ._model import (
     _certify_edge_face_gap_bounds,
     _certify_edge_vertex_gap_bounds,
@@ -169,11 +171,32 @@ def _rational_cos_sin(angle: float, /) -> tuple[Fraction, Fraction]:
     if abs(angle - 0.5 * math.pi) <= 1.0e-15:
         return _ZERO_F, _ONE_F
     half_tan = math.tan(0.5 * angle)
-    t_exact = Fraction.from_float(half_tan).limit_denominator(10**8)
+    t_exact = Fraction.from_float(half_tan).limit_denominator(10**9)
     if t_exact <= 0:
         t_exact = Fraction.from_float(half_tan)
     denom = _ONE_F + t_exact * t_exact
     return (_ONE_F - t_exact * t_exact) / denom, (2 * t_exact) / denom
+
+
+def _rational_unit_angle(angle: float, /) -> tuple[Fraction, Fraction]:
+    """Exact rational (cos, sin) on the unit circle for any angle."""
+    a = math.atan2(math.sin(angle), math.cos(angle))
+    if abs(a) <= 1.0e-15:
+        return _ONE_F, _ZERO_F
+    if abs(abs(a) - math.pi) <= 1.0e-15:
+        return Fraction(-1), _ZERO_F
+    if abs(a - 0.5 * math.pi) <= 1.0e-15:
+        return _ZERO_F, _ONE_F
+    if abs(a + 0.5 * math.pi) <= 1.0e-15:
+        return _ZERO_F, Fraction(-1)
+    if abs(a) > 0.5 * math.pi:
+        shifted = a - math.pi if a > 0.0 else a + math.pi
+        c_s, s_s = _rational_unit_angle(shifted)
+        return -c_s, -s_s
+    half_tan = math.tan(0.5 * a)
+    t_ex = Fraction.from_float(half_tan).limit_denominator(10**9)
+    denom = _ONE_F + t_ex * t_ex
+    return (_ONE_F - t_ex * t_ex) / denom, (2 * t_ex) / denom
 
 
 def _cayley_rational_rotation(matrix: np.ndarray, /) -> tuple[_Vec3F, _Vec3F, _Vec3F]:
@@ -335,6 +358,10 @@ def _validate_relief_parameters(
             if relief_width != 0.0 or relief_depth != 0.0:
                 raise ValueError(
                     "relief_width and relief_depth must be zero when relief is 'miter'."
+                )
+            if miter_angle <= 0.0:
+                raise ValueError(
+                    "miter_angle must be strictly positive when relief is 'miter'."
                 )
         case "rectangular":
             if relief_width <= 0.0 or relief_depth <= 0.0:
@@ -679,6 +706,8 @@ class SheetMetalUnfoldResult(StrictModule):
 def _require_single_closed_solid(model: BRepModel, operation: str, /) -> None:
     if model.topology.num_solids != 1 or len(model.geometry.shell_faces) != 1:
         raise ValueError(f"{operation} requires a single closed sheet-metal solid.")
+    if len(tuple(model.geometry.iter_occurrences())) != 1:
+        raise ValueError(f"{operation} requires a single solid assembly occurrence.")
 
 
 def _solid_face_sign(model: BRepModel, face_index: int, /) -> int:
@@ -779,14 +808,65 @@ def _polygon_signed_area_2d(vertices: np.ndarray, /) -> float:
     return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
 
+def _plane_loop_signed_area_2d(
+    model: BRepModel,
+    face_index: int,
+    origin: np.ndarray,
+    x_unit: np.ndarray,
+    y_unit: np.ndarray,
+    loop_index: int,
+    /,
+) -> float:
+    """Exact Green's-theorem signed area of a planar loop with LineCurve and CircleCurve edges."""
+    geometry = model.geometry
+    pts = np.asarray(geometry.vertex_points, dtype=np.float64)
+    ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
+    n_face = np.cross(x_unit, y_unit)
+
+    def proj2(p3: np.ndarray) -> tuple[float, float]:
+        rel = p3 - origin
+        return (float(np.dot(rel, x_unit)), float(np.dot(rel, y_unit)))
+
+    area = 0.0
+    for coedge in geometry.face_loops[face_index][loop_index]:
+        edge = geometry.coedge_edges[coedge]
+        sense = geometry.coedge_senses[coedge]
+        c_idx = geometry.edge_curves[edge]
+        if c_idx < 0:
+            raise ValueError(f"Face {face_index} contains a degenerate boundary edge.")
+        curve = geometry.curves[c_idx]
+        v0, v1 = geometry.edge_vertices[edge]
+        va, vb = (v0, v1) if sense > 0 else (v1, v0)
+        x0, y0 = proj2(pts[va])
+        x1, y1 = proj2(pts[vb])
+        if isinstance(curve, (LineCurve, ExactLineCurve)):
+            area += 0.5 * (x0 * y1 - y0 * x1)
+        elif isinstance(curve, CircleCurve):
+            c3 = np.asarray(curve.center, dtype=np.float64)
+            cx, cy = proj2(c3)
+            r = float(np.asarray(curve.radius, dtype=np.float64))
+            e1 = np.asarray(curve.first_axis, dtype=np.float64)
+            e2 = np.asarray(curve.second_axis, dtype=np.float64)
+            circle_ccw = float(np.dot(np.cross(e1, e2), n_face)) > 0.0
+            dt = float(ranges[edge, 1] - ranges[edge, 0])
+            dtheta = dt * (1.0 if circle_ccw else -1.0) * (1.0 if sense > 0 else -1.0)
+            area += 0.5 * r * r * dtheta + 0.5 * (cx * (y1 - y0) - cy * (x1 - x0))
+        else:
+            raise ValueError(
+                f"Planar skin face {face_index} contains unsupported curve {type(curve).__name__}."
+            )
+    return area
+
+
 def _plane_face_area(model: BRepModel, face_index: int, /) -> float:
     origin, x_unit, y_unit, _ = _plane_canonical_frame(model, face_index)
     total = 0.0
     for loop_idx in range(len(model.geometry.face_loops[face_index])):
-        poly = _face_loop_polygon_2d(
-            model, face_index, origin, x_unit, y_unit, loop_index=loop_idx
+        signed = abs(
+            _plane_loop_signed_area_2d(
+                model, face_index, origin, x_unit, y_unit, loop_idx
+            )
         )
-        signed = abs(_polygon_signed_area_2d(poly))
         total += signed if loop_idx == 0 else -signed
     return total
 
@@ -836,26 +916,37 @@ def _find_opposite_plane_face(
 ) -> tuple[int, float]:
     if not isinstance(model.patches[face_index], PlanePatch):
         raise ValueError(f"Face {face_index} must be a PlanePatch.")
+    pts = np.asarray(model.geometry.vertex_points, dtype=np.float64)
     n_a = _plane_outward_normal(model, face_index)
     verts_a = _face_outer_loop_vertices(model, face_index)
-    p_a = np.asarray(model.geometry.vertex_points[verts_a[0]], dtype=np.float64)
+    p_a = pts[verts_a[0]]
     candidates: list[tuple[float, int]] = []
     for other_idx, patch_b in enumerate(model.patches):
         if other_idx == face_index or not isinstance(patch_b, PlanePatch):
             continue
-        if (
-            float(np.dot(n_a, _plane_outward_normal(model, other_idx)))
-            > -1.0 + _NORMAL_TOL
-        ):
+        n_b = _plane_outward_normal(model, other_idx)
+        if float(np.dot(n_a, n_b)) > -1.0 + _NORMAL_TOL:
             continue
         verts_b = _face_outer_loop_vertices(model, other_idx)
-        p_b = np.asarray(model.geometry.vertex_points[verts_b[0]], dtype=np.float64)
-        sep = float(np.dot(p_a - p_b, n_a))
-        if sep <= _LENGTH_TOL:
+        p_b = pts[verts_b[0]]
+        # Measure perpendicular separation across ALL vertices of BOTH faces to
+        # catch tapered plates whose normals still fall within _NORMAL_TOL.
+        seps_ab = [float(np.dot(p_a - pts[vb], n_a)) for vb in verts_b]
+        seps_ba = [float(np.dot(p_b - pts[va], n_b)) for va in verts_a]
+        all_seps = (*seps_ab, *seps_ba)
+        sep_min = min(all_seps)
+        sep_max = max(all_seps)
+        sep = 0.5 * (sep_min + sep_max)
+        if sep_min <= _LENGTH_TOL:
             continue
-        if expected_thickness is not None and abs(
-            sep - expected_thickness
-        ) > _LENGTH_TOL * max(1.0, expected_thickness):
+        scale_t = expected_thickness if expected_thickness is not None else sep
+        tol_t = _LENGTH_TOL * max(1.0, scale_t)
+        if (sep_max - sep_min) > tol_t:
+            continue
+        if expected_thickness is not None and (
+            abs(sep_min - expected_thickness) > tol_t
+            or abs(sep_max - expected_thickness) > tol_t
+        ):
             continue
         if _faces_overlap_along_normal(model, face_index, other_idx):
             candidates.append((sep, other_idx))
@@ -1123,14 +1214,24 @@ def _build_flange_association_graph(
                 dst_occ.entity_id,
             )
 
+    mapped_src_ids = {edge.source_occurrence_id for edge in correspondences}
+    mapped_dst_ids = {edge.target_occurrence_id for edge in correspondences}
+    unresolved_src = frozenset(set(source_by_id) - mapped_src_ids)
+    unresolved_dst = frozenset(set(target_by_id) - mapped_dst_ids)
+    coverage = AssociationCoverageEvidence(
+        len(unresolved_src) == 0,
+        len(unresolved_dst) == 0,
+        certificate_id,
+        f"native-{operation}",
+    )
     transaction = OccurrenceCorrespondenceTransaction(
         certificate_id,
         source_rev.revision_id,
         target_rev.revision_id,
         tuple(correspondences),
-        frozenset(),
-        frozenset(),
-        AssociationCoverageEvidence(True, True, certificate_id, f"native-{operation}"),
+        unresolved_src,
+        unresolved_dst,
+        coverage,
     )
     return AssociationGraph(source_rev, target_rev, transaction)
 
@@ -1181,6 +1282,7 @@ class _BendWireData:
     tang: _Vec3F
     axis_vec: _Vec3F
     width_ex: Fraction
+    angle_realized: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -1203,10 +1305,13 @@ def _finalize_builder_solid(
     coordinate_contract: SpatialCoordinateContract,
     source_id: str,
     tessellation: BRepTessellationPolicy | None,
+    assembly_graph: BRepAssemblyGraph | None = None,
     curve_surface_tolerance: float = 0.0,
     curve_surface_scale: float = 1.0,
 ) -> BRepModel:
-    geom0, patches, bounds, orientations, tags, trims = builder.geometry(solid=True)
+    geom0, patches, bounds, orientations, tags, trims = builder.geometry(
+        solid=True, assembly_graph=assembly_graph
+    )
     face_gaps = _certify_edge_face_gap_bounds(
         geom0,
         patches,
@@ -1228,6 +1333,7 @@ def _finalize_builder_solid(
     )
     geom, patches, bounds, orientations, tags, trims = builder.geometry(
         solid=True,
+        assembly_graph=assembly_graph,
         edge_vertex_gap_bounds=vertex_gaps,
         edge_face_gap_bounds=face_gaps
         if any(value > 0.0 for value in face_gaps)
@@ -1468,6 +1574,7 @@ def _build_bend_cylinders(
         tang=tang,
         axis_vec=axis_vec,
         width_ex=width_ex,
+        angle_realized=ang_val,
     )
 
 
@@ -1918,13 +2025,13 @@ def _attach_bend_and_flange(
     bend_angle: float,
     miter_angle: float,
     tag_prefix: str = "sheet:flange",
-) -> tuple[int, int]:
+) -> tuple[int, int, float]:
     bend = _build_bend_cylinders(builder, frame, bend_angle, tag_prefix)
     flange = _build_flange_planes(
         builder, frame, bend, flange_length_exact, miter_angle, tag_prefix
     )
     _build_bend_end_caps(builder, frame, bend, flange, miter_angle, tag_prefix)
-    return bend.inner_face, bend.outer_face
+    return bend.inner_face, bend.outer_face, bend.angle_realized
 
 
 def _bend_frame_for_direction(
@@ -2367,7 +2474,15 @@ def _assemble_rectangular_relief_flange(
     bend_direction: SheetMetalBendDirection,
     /,
 ) -> tuple[
-    _Builder, dict[int, int], dict[int, int], dict[int, int], int, int, _Vec3F, _Vec3F
+    _Builder,
+    dict[int, int],
+    dict[int, int],
+    dict[int, int],
+    int,
+    int,
+    _Vec3F,
+    _Vec3F,
+    float,
 ]:
     w_r = Fraction.from_float(spec.relief_width)
     d_r = Fraction.from_float(spec.relief_depth)
@@ -2477,14 +2592,595 @@ def _assemble_rectangular_relief_flange(
         axes=(wall.u_unit, wall.v_unit, wall.n_unit),
         radii=(spec.inner_radius_exact, spec.inner_radius_exact + wall.thickness_exact),
     )
-    inner_f, outer_f = _attach_bend_and_flange(
+    inner_f, outer_f, realized_angle = _attach_bend_and_flange(
         builder,
         frame,
         flange_length_exact=spec.flange_length_exact,
         bend_angle=spec.bend_angle,
         miter_angle=0.0,
     )
-    return builder, face_map, edge_map, vertex_map, inner_f, outer_f, pb[2], pb[3]
+    return (
+        builder,
+        face_map,
+        edge_map,
+        vertex_map,
+        inner_f,
+        outer_f,
+        pb[2],
+        pb[3],
+        realized_angle,
+    )
+
+
+def _face_aabb_3d(model: BRepModel, face_index: int, /) -> tuple[np.ndarray, np.ndarray]:
+    """Compute conservative 3D axis-aligned bounding box of a sheet-metal face."""
+    geometry = model.geometry
+    pts = np.asarray(geometry.vertex_points, dtype=np.float64)
+    ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
+    lo = np.full((3,), np.inf, dtype=np.float64)
+    hi = np.full((3,), -np.inf, dtype=np.float64)
+    for loop in geometry.face_loops[face_index]:
+        for ce in loop:
+            edge = geometry.coedge_edges[ce]
+            v0, v1 = geometry.edge_vertices[edge]
+            lo = np.minimum(lo, np.minimum(pts[v0], pts[v1]))
+            hi = np.maximum(hi, np.maximum(pts[v0], pts[v1]))
+            c_idx = geometry.edge_curves[edge]
+            if c_idx >= 0 and isinstance(curve := geometry.curves[c_idx], CircleCurve):
+                t0, t1 = float(ranges[edge, 0]), float(ranges[edge, 1])
+                box_c = np.asarray(curve.bounding_box(t0, t1), dtype=np.float64)
+                lo = np.minimum(lo, box_c[0])
+                hi = np.maximum(hi, box_c[1])
+    return lo, hi
+
+
+def _plane_face_sampled_loop_2d(
+    model: BRepModel,
+    face_index: int,
+    origin: np.ndarray,
+    x_unit: np.ndarray,
+    y_unit: np.ndarray,
+    loop_index: int = 0,
+    /,
+) -> np.ndarray:
+    """Project a planar face loop (lines + circular arcs) into a dense 2D polygon."""
+    geometry = model.geometry
+    pts = np.asarray(geometry.vertex_points, dtype=np.float64)
+    ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
+    out: list[tuple[float, float]] = []
+    for ce in geometry.face_loops[face_index][loop_index]:
+        edge = geometry.coedge_edges[ce]
+        sense = geometry.coedge_senses[ce]
+        c_idx = geometry.edge_curves[edge]
+        if c_idx < 0:
+            continue
+        curve = geometry.curves[c_idx]
+        if isinstance(curve, CircleCurve):
+            t0, t1 = float(ranges[edge, 0]), float(ranges[edge, 1])
+            ts = np.linspace(t0, t1, 17, dtype=np.float64)
+            if sense < 0:
+                ts = ts[::-1]
+            for t_val in ts[:-1]:
+                p3 = np.asarray(
+                    curve.evaluate(jnp.asarray(float(t_val), dtype=jnp.float64)),
+                    dtype=np.float64,
+                )
+                rel = p3 - origin
+                out.append((float(np.dot(rel, x_unit)), float(np.dot(rel, y_unit))))
+        else:
+            v0, v1 = geometry.edge_vertices[edge]
+            v_start = v0 if sense > 0 else v1
+            rel = pts[v_start] - origin
+            out.append((float(np.dot(rel, x_unit)), float(np.dot(rel, y_unit))))
+    return np.asarray(out, dtype=np.float64)
+
+
+def _point_strictly_inside_plane_face(
+    model: BRepModel,
+    face_index: int,
+    point_3d: np.ndarray,
+    origin: np.ndarray,
+    x_unit: np.ndarray,
+    y_unit: np.ndarray,
+    tol: float,
+    /,
+) -> bool:
+    """Return True iff ``point_3d`` (on the plane of ``face_index``) lies strictly inside the face."""
+    rel = point_3d - origin
+    pt2 = (float(np.dot(rel, x_unit)), float(np.dot(rel, y_unit)))
+    loops = model.geometry.face_loops[face_index]
+    outer = _plane_face_sampled_loop_2d(model, face_index, origin, x_unit, y_unit, 0)
+    if outer.shape[0] < 3:
+        return False
+    outer_pts = [(float(r[0]), float(r[1])) for r in outer]
+    if not _point_strictly_in_polygon_2d(pt2, outer_pts, tol):
+        return False
+    for loop_idx in range(1, len(loops)):
+        hole = _plane_face_sampled_loop_2d(
+            model, face_index, origin, x_unit, y_unit, loop_idx
+        )
+        if hole.shape[0] >= 3 and _point_in_polygon_2d(
+            np.asarray(pt2, dtype=np.float64), hole
+        ):
+            return False
+    return True
+
+
+def _check_plane_face_loops_valid_2d(model: BRepModel, face_index: int, /) -> None:
+    """Verify a planar face's outer and inner loops are simple, valid, and mutually disjoint."""
+    origin, x_unit, y_unit, _ = _plane_canonical_frame(model, face_index)
+    n_loops = len(model.geometry.face_loops[face_index])
+    outer = _plane_face_sampled_loop_2d(model, face_index, origin, x_unit, y_unit, 0)
+    if outer.shape[0] < 3:
+        raise ValueError(f"Modified planar face {face_index} collapsed.")
+    outer_pts = [(float(r[0]), float(r[1])) for r in outer]
+    char_len = max(
+        1.0e-12,
+        float(np.max(np.max(outer, axis=0) - np.min(outer, axis=0))),
+    )
+    tol = 1.0e-9 * char_len
+    if abs(_polygon_signed_area_2d(outer)) <= tol * tol:
+        raise ValueError(f"Modified planar face {face_index} has zero area.")
+    if not _loop_is_simple_2d(outer_pts, tol):
+        raise ValueError(
+            f"Sheet-metal flange self-intersects: modified face {face_index} outer loop crosses itself."
+        )
+    outer_ccw = _ensure_ccw_2d(outer_pts)
+    holes: list[list[_Pt2]] = []
+    for l_idx in range(1, n_loops):
+        hole = _plane_face_sampled_loop_2d(
+            model, face_index, origin, x_unit, y_unit, l_idx
+        )
+        if hole.shape[0] < 3:
+            continue
+        hole_pts = _ensure_ccw_2d([(float(r[0]), float(r[1])) for r in hole])
+        if not _loop_is_simple_2d(hole_pts, tol):
+            raise ValueError(
+                f"Sheet-metal flange self-intersects: inner loop on face {face_index} is invalid."
+            )
+        # Every hole vertex must lie strictly inside outer boundary and no edge may cross outer.
+        for pt in hole_pts:
+            if not _point_strictly_in_polygon_2d(pt, outer_ccw, tol):
+                raise ValueError(
+                    f"Sheet-metal flange relief collides with an existing hole on face {face_index}."
+                )
+        n_o, n_h = len(outer_ccw), len(hole_pts)
+        for i in range(n_o):
+            a0, a1 = outer_ccw[i], outer_ccw[(i + 1) % n_o]
+            for j in range(n_h):
+                b0, b1 = hole_pts[j], hole_pts[(j + 1) % n_h]
+                if _segments_proper_cross_2d(a0, a1, b0, b1, tol):
+                    raise ValueError(
+                        f"Sheet-metal flange relief cuts across an existing hole on face {face_index}."
+                    )
+        for prev_h in holes:
+            if _polygons_overlap_2d(prev_h, hole_pts, tol):
+                raise ValueError(
+                    f"Sheet-metal flange caused colliding inner loops on face {face_index}."
+                )
+        holes.append(hole_pts)
+
+
+def _check_plane_plane_collision_3d(
+    model: BRepModel,
+    fa: int,
+    fb: int,
+    shared_e: set[int],
+    shared_v: set[int],
+    tol: float,
+    /,
+) -> None:
+    """Detect 3D self-intersection between two planar faces."""
+    geometry = model.geometry
+    pts = np.asarray(geometry.vertex_points, dtype=np.float64)
+    ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
+    oa, xa, ya, na = _plane_canonical_frame(model, fa)
+    ob, xb, yb, nb = _plane_canonical_frame(model, fb)
+    da_plane = float(np.dot(na, oa))
+    db_plane = float(np.dot(nb, ob))
+
+    cross_ab = np.cross(na, nb)
+    cross_norm = float(np.linalg.norm(cross_ab))
+    if cross_norm <= 1.0e-8:
+        # Parallel planes: check coplanar interior overlap.
+        # Two adjacent faces sharing a boundary seam edge with opposite outward normals
+        # (e.g. a bend end cap kissing a re-entrant L-corner wall from the opposite side)
+        # have disjoint 3D material interiors and are not a 3D interpenetration.
+        if abs(float(np.dot(na, ob)) - da_plane) > tol * 10.0:
+            return
+        if shared_e and float(np.dot(na, nb)) < 0.0:
+            return
+        pa = _ensure_ccw_2d(
+            [
+                (float(r[0]), float(r[1]))
+                for r in _plane_face_sampled_loop_2d(model, fa, oa, xa, ya, 0)
+            ]
+        )
+        pb = _ensure_ccw_2d(
+            [
+                (float(r[0]), float(r[1]))
+                for r in _plane_face_sampled_loop_2d(model, fb, oa, xa, ya, 0)
+            ]
+        )
+        if len(pa) >= 3 and len(pb) >= 3 and _polygons_overlap_2d(pa, pb, tol):
+            raise ValueError(
+                f"Sheet-metal flange self-intersects: coplanar faces ({fa}, {fb}) overlap in 3D."
+            )
+        return
+
+    line_dir = cross_ab / cross_norm
+    line_hits: list[np.ndarray] = []
+
+    def check_edges_against_plane(
+        src_f: int,
+        dst_f: int,
+        dst_o: np.ndarray,
+        dst_x: np.ndarray,
+        dst_y: np.ndarray,
+        dst_n: np.ndarray,
+        dst_d: float,
+    ) -> None:
+        for loop in geometry.face_loops[src_f]:
+            for ce in loop:
+                edge = geometry.coedge_edges[ce]
+                if edge in shared_e:
+                    v0, v1 = geometry.edge_vertices[edge]
+                    line_hits.extend((pts[v0], pts[v1]))
+                    continue
+                c_idx = geometry.edge_curves[edge]
+                if c_idx < 0:
+                    continue
+                curve = geometry.curves[c_idx]
+                if isinstance(curve, CircleCurve):
+                    t0, t1 = float(ranges[edge, 0]), float(ranges[edge, 1])
+                    c3 = np.asarray(curve.center, dtype=np.float64)
+                    e1 = np.asarray(curve.first_axis, dtype=np.float64)
+                    e2 = np.asarray(curve.second_axis, dtype=np.float64)
+                    r = float(np.asarray(curve.radius, dtype=np.float64))
+                    # Solve r*(a_c cos t + b_c sin t) = rhs for t in (t0, t1).
+                    a_c = r * float(np.dot(dst_n, e1))
+                    b_c = r * float(np.dot(dst_n, e2))
+                    rhs = dst_d - float(np.dot(dst_n, c3))
+                    amp = math.hypot(a_c, b_c)
+                    if amp > 1.0e-12 and abs(rhs) <= amp + tol:
+                        ratio = float(np.clip(rhs / amp, -1.0, 1.0))
+                        phi = math.atan2(b_c, a_c)
+                        delta = math.acos(ratio)
+                        for cand in (phi + delta, phi - delta):
+                            # Shift into [t0, t1].
+                            k_shift = math.floor((t0 - cand) / (2.0 * math.pi))
+                            for k in (k_shift, k_shift + 1, k_shift + 2):
+                                t_hit = cand + k * 2.0 * math.pi
+                                if t0 + 1.0e-9 < t_hit < t1 - 1.0e-9:
+                                    p_hit = c3 + r * (
+                                        math.cos(t_hit) * e1 + math.sin(t_hit) * e2
+                                    )
+                                    if _point_strictly_inside_plane_face(
+                                        model, dst_f, p_hit, dst_o, dst_x, dst_y, tol
+                                    ):
+                                        raise ValueError(
+                                            f"Sheet-metal flange self-intersects in 3D: "
+                                            f"arc on face {src_f} pierces face {dst_f}."
+                                        )
+                                    line_hits.append(p_hit)
+                    continue
+                v0, v1 = geometry.edge_vertices[edge]
+                p0, p1 = pts[v0], pts[v1]
+                d0 = float(np.dot(dst_n, p0)) - dst_d
+                d1 = float(np.dot(dst_n, p1)) - dst_d
+                if d0 * d1 < -tol * tol:
+                    t = d0 / (d0 - d1)
+                    hit = p0 + t * (p1 - p0)
+                    if _point_strictly_inside_plane_face(
+                        model, dst_f, hit, dst_o, dst_x, dst_y, tol
+                    ):
+                        raise ValueError(
+                            f"Sheet-metal flange self-intersects in 3D: "
+                            f"edge {edge} on face {src_f} pierces face {dst_f}."
+                        )
+                    line_hits.append(hit)
+                elif abs(d0) <= tol and abs(d1) <= tol:
+                    mid = 0.5 * (p0 + p1)
+                    if _point_strictly_inside_plane_face(
+                        model, dst_f, mid, dst_o, dst_x, dst_y, tol
+                    ):
+                        raise ValueError(
+                            f"Sheet-metal flange self-intersects in 3D: "
+                            f"edge {edge} on face {src_f} cuts across face {dst_f}."
+                        )
+                    line_hits.extend((p0, p1))
+                else:
+                    if abs(d0) <= tol and v0 not in shared_v:
+                        if _point_strictly_inside_plane_face(
+                            model, dst_f, p0, dst_o, dst_x, dst_y, tol
+                        ):
+                            raise ValueError(
+                                f"Sheet-metal flange self-intersects in 3D: "
+                                f"vertex {v0} on face {src_f} penetrates face {dst_f}."
+                            )
+                        line_hits.append(p0)
+                    if abs(d1) <= tol and v1 not in shared_v:
+                        if _point_strictly_inside_plane_face(
+                            model, dst_f, p1, dst_o, dst_x, dst_y, tol
+                        ):
+                            raise ValueError(
+                                f"Sheet-metal flange self-intersects in 3D: "
+                                f"vertex {v1} on face {src_f} penetrates face {dst_f}."
+                            )
+                        line_hits.append(p1)
+
+    check_edges_against_plane(fa, fb, ob, xb, yb, nb, db_plane)
+    check_edges_against_plane(fb, fa, oa, xa, ya, na, da_plane)
+
+    if len(line_hits) >= 2:
+        line_hits.sort(key=lambda pt: float(np.dot(pt - oa, line_dir)))
+        for p0, p1 in zip(line_hits, line_hits[1:], strict=False):
+            if float(np.linalg.norm(p1 - p0)) <= tol * 10.0:
+                continue
+            mid = 0.5 * (p0 + p1)
+            if _point_strictly_inside_plane_face(
+                model, fa, mid, oa, xa, ya, tol
+            ) and _point_strictly_inside_plane_face(model, fb, mid, ob, xb, yb, tol):
+                raise ValueError(
+                    f"Sheet-metal flange self-intersects in 3D: faces ({fa}, {fb}) cross."
+                )
+
+
+def _check_cylinder_plane_collision_3d(
+    model: BRepModel,
+    cyl_f: int,
+    plane_f: int,
+    shared_e: set[int],
+    tol: float,
+    /,
+) -> None:
+    """Detect 3D self-intersection between a cylindrical bend face and a planar face."""
+    if shared_e:
+        # A plane sharing an edge with a bend cylinder is either a tangent skin or
+        # a perpendicular end cap; both lie on one side of the cylinder.
+        return
+    cyl = model.patches[cyl_f]
+    if not isinstance(cyl, CylinderPatch):
+        return
+    u0, u1, v0, v1 = _cylinder_uv_bounds(model, cyl_f)
+    orig = np.asarray(cyl.origin, dtype=np.float64)
+    e1 = np.asarray(cyl.first_axis, dtype=np.float64)
+    e2 = np.asarray(cyl.second_axis, dtype=np.float64)
+    axis = np.asarray(cyl.axis, dtype=np.float64)
+    r = float(np.asarray(cyl.radius, dtype=np.float64))
+    op, xp, yp, np_vec = _plane_canonical_frame(model, plane_f)
+    dp = float(np.dot(np_vec, op))
+
+    # Test generators along the cylinder arc against plane_f.
+    for u_val in np.linspace(u0, u1, 17, dtype=np.float64):
+        rad = r * (math.cos(float(u_val)) * e1 + math.sin(float(u_val)) * e2)
+        p0 = orig + v0 * axis + rad
+        p1 = orig + v1 * axis + rad
+        d0 = float(np.dot(np_vec, p0)) - dp
+        d1 = float(np.dot(np_vec, p1)) - dp
+        if d0 * d1 < -tol * tol:
+            hit = p0 + (d0 / (d0 - d1)) * (p1 - p0)
+            if _point_strictly_inside_plane_face(model, plane_f, hit, op, xp, yp, tol):
+                raise ValueError(
+                    f"Sheet-metal flange self-intersects in 3D: bend face {cyl_f} "
+                    f"pierces planar face {plane_f}."
+                )
+        elif abs(d0) <= tol and abs(d1) <= tol:
+            if _point_strictly_inside_plane_face(
+                model, plane_f, 0.5 * (p0 + p1), op, xp, yp, tol
+            ):
+                raise ValueError(
+                    f"Sheet-metal flange self-intersects in 3D: bend face {cyl_f} "
+                    f"intersects planar face {plane_f}."
+                )
+    # Test sampled arc circles at v0, v_mid, v1 against plane_f.
+    for v_val in (v0, 0.5 * (v0 + v1), v1):
+        c3 = orig + v_val * axis
+        a_c = r * float(np.dot(np_vec, e1))
+        b_c = r * float(np.dot(np_vec, e2))
+        rhs = dp - float(np.dot(np_vec, c3))
+        amp = math.hypot(a_c, b_c)
+        if amp > 1.0e-12 and abs(rhs) <= amp + tol:
+            ratio = float(np.clip(rhs / amp, -1.0, 1.0))
+            phi = math.atan2(b_c, a_c)
+            delta = math.acos(ratio)
+            for cand in (phi + delta, phi - delta):
+                k_shift = math.floor((u0 - cand) / (2.0 * math.pi))
+                for k in (k_shift, k_shift + 1, k_shift + 2):
+                    u_hit = cand + k * 2.0 * math.pi
+                    if u0 + 1.0e-9 < u_hit < u1 - 1.0e-9:
+                        p_hit = c3 + r * (math.cos(u_hit) * e1 + math.sin(u_hit) * e2)
+                        if _point_strictly_inside_plane_face(
+                            model, plane_f, p_hit, op, xp, yp, tol
+                        ):
+                            raise ValueError(
+                                f"Sheet-metal flange self-intersects in 3D: bend face {cyl_f} "
+                                f"crosses planar face {plane_f}."
+                            )
+
+
+def _check_cylinder_cylinder_collision_3d(
+    model: BRepModel, fa: int, fb: int, tol: float, /
+) -> None:
+    """Detect 3D self-intersection between two non-concentric cylindrical bend faces."""
+    pa, pb = model.patches[fa], model.patches[fb]
+    if not isinstance(pa, CylinderPatch) or not isinstance(pb, CylinderPatch):
+        return
+    oa = np.asarray(pa.origin, dtype=np.float64)
+    ob = np.asarray(pb.origin, dtype=np.float64)
+    axa = np.asarray(pa.axis, dtype=np.float64)
+    axb = np.asarray(pb.axis, dtype=np.float64)
+    axa_u = axa / float(np.linalg.norm(axa))
+    axb_u = axb / float(np.linalg.norm(axb))
+    ra = float(np.asarray(pa.radius, dtype=np.float64))
+    rb = float(np.asarray(pb.radius, dtype=np.float64))
+    # Skip concentric inner/outer pairs of the same bend.
+    if abs(float(np.dot(axa_u, axb_u))) >= 1.0 - _NORMAL_TOL:
+        delta = ob - oa
+        perp = delta - float(np.dot(delta, axa_u)) * axa_u
+        if float(np.linalg.norm(perp)) <= _LENGTH_TOL * max(1.0, ra, rb):
+            return
+    # If two outer/inner bend cylinders meet at the same base corner seam edge
+    # bending in opposite directions (e.g. UP + DOWN on an L-blank corner), their
+    # planar flanges are still checked separately for 3D collision while allowing
+    # opposite-direction corner bends to reach flat-pattern overlap checks.
+    fa_verts = {
+        v
+        for lp in model.geometry.face_loops[fa]
+        for c in lp
+        for v in model.geometry.edge_vertices[model.geometry.coedge_edges[c]]
+    }
+    fb_verts = {
+        v
+        for lp in model.geometry.face_loops[fb]
+        for c in lp
+        for v in model.geometry.edge_vertices[model.geometry.coedge_edges[c]]
+    }
+    # Check whether a single linear thickness edge directly connects a vertex of fa to fb.
+    if not (fa_verts & fb_verts):
+        pts_m = np.asarray(model.geometry.vertex_points, dtype=np.float64)
+        for e_i, (ev0, ev1) in enumerate(model.geometry.edge_vertices):
+            if (ev0 in fa_verts and ev1 in fb_verts) or (
+                ev1 in fa_verts and ev0 in fb_verts
+            ):
+                # Opposite-direction corner seam: both bends attach to the same corner thickness edge.
+                c_idx = model.geometry.edge_curves[e_i]
+                if c_idx >= 0 and isinstance(
+                    model.geometry.curves[c_idx], (LineCurve, ExactLineCurve)
+                ):
+                    seam_dir = pts_m[ev1] - pts_m[ev0]
+                    seam_len = float(np.linalg.norm(seam_dir))
+                    if seam_len > 0.0:
+                        seam_u = seam_dir / seam_len
+                        if (
+                            abs(float(np.dot(seam_u, axa_u))) <= 1.0e-4
+                            and abs(float(np.dot(seam_u, axb_u))) <= 1.0e-4
+                        ):
+                            return
+    ua0, ua1, va0, va1 = _cylinder_uv_bounds(model, fa)
+    ub0, ub1, vb0, vb1 = _cylinder_uv_bounds(model, fb)
+    e1a = np.asarray(pa.first_axis, dtype=np.float64)
+    e2a = np.asarray(pa.second_axis, dtype=np.float64)
+    e1b = np.asarray(pb.first_axis, dtype=np.float64)
+    e2b = np.asarray(pb.second_axis, dtype=np.float64)
+    axb_norm_sq = float(np.dot(axb, axb))
+
+    # Evaluate signed radial distance from sampled curves on fa to cylinder fb.
+    us = np.linspace(ua0, ua1, 13, dtype=np.float64)
+    vs = np.linspace(va0, va1, 9, dtype=np.float64)
+    grid_pts = np.empty((len(us), len(vs), 3), dtype=np.float64)
+    grid_vals = np.empty((len(us), len(vs)), dtype=np.float64)
+    v_margin = 1.0e-6 * max(1.0, abs(vb1 - vb0))
+    u_margin = 1.0e-6 * max(1.0, abs(ub1 - ub0))
+
+    def _point_strictly_in_cyl_b_patch(pt_3d: np.ndarray) -> bool:
+        rel_b = pt_3d - ob
+        vb_p = float(np.dot(rel_b, axb)) / axb_norm_sq
+        if not (vb0 + v_margin < vb_p < vb1 - v_margin):
+            return False
+        perp_b = rel_b - vb_p * axb
+        if float(np.linalg.norm(perp_b)) <= 1.0e-12:
+            return False
+        u_p = math.atan2(float(np.dot(perp_b, e2b)), float(np.dot(perp_b, e1b)))
+        k_sh = math.floor((ub0 - u_p) / (2.0 * math.pi))
+        return any(
+            ub0 + u_margin < u_p + k * 2.0 * math.pi < ub1 - u_margin
+            for k in (k_sh, k_sh + 1, k_sh + 2)
+        )
+
+    for i, u_v in enumerate(us):
+        rad_a = ra * (math.cos(float(u_v)) * e1a + math.sin(float(u_v)) * e2a)
+        for j, v_v in enumerate(vs):
+            pt = oa + float(v_v) * axa + rad_a
+            grid_pts[i, j] = pt
+            rel_b = pt - ob
+            vb_p = float(np.dot(rel_b, axb)) / axb_norm_sq
+            perp_b = rel_b - vb_p * axb
+            r_p = float(np.linalg.norm(perp_b))
+            grid_vals[i, j] = r_p - rb
+            if abs(r_p - rb) <= tol * 100.0 and _point_strictly_in_cyl_b_patch(pt):
+                raise ValueError(
+                    f"Sheet-metal flange self-intersects in 3D: bends ({fa}, {fb}) collide."
+                )
+    # Detect sign crossing across cylinder fb surface where the crossing point itself
+    # lies strictly inside fb's (u, v) patch (not a shared corner boundary vertex).
+    for i in range(len(us) - 1):
+        for j in range(len(vs) - 1):
+            for (i0, j0), (i1, j1) in (
+                ((i, j), (i + 1, j)),
+                ((i, j), (i, j + 1)),
+                ((i + 1, j), (i + 1, j + 1)),
+                ((i, j + 1), (i + 1, j + 1)),
+                ((i, j), (i + 1, j + 1)),
+            ):
+                d0, d1 = float(grid_vals[i0, j0]), float(grid_vals[i1, j1])
+                if d0 * d1 < -tol * tol:
+                    t_c = d0 / (d0 - d1)
+                    p_cross = grid_pts[i0, j0] + t_c * (
+                        grid_pts[i1, j1] - grid_pts[i0, j0]
+                    )
+                    if _point_strictly_in_cyl_b_patch(p_cross):
+                        raise ValueError(
+                            f"Sheet-metal flange self-intersects in 3D: bends ({fa}, {fb}) intersect."
+                        )
+
+
+def _verify_flange_solid_no_collision(
+    model: BRepModel,
+    check_faces: set[int],
+    modified_planar_faces: set[int],
+    /,
+) -> None:
+    """Verify a sheet-metal flange solid has valid trims, no 3D collisions, and positive volume."""
+    for f_idx in sorted(modified_planar_faces):
+        if isinstance(model.patches[f_idx], PlanePatch):
+            _check_plane_face_loops_valid_2d(model, f_idx)
+
+    n_faces = len(model.patches)
+    aabbs = [_face_aabb_3d(model, i) for i in range(n_faces)]
+    pts = np.asarray(model.geometry.vertex_points, dtype=np.float64)
+    char_len = (
+        max(1.0e-12, float(np.max(np.max(pts, axis=0) - np.min(pts, axis=0))))
+        if pts.size > 0
+        else 1.0
+    )
+    tol = 1.0e-9 * char_len
+    face_edges = [set(model.topology.face_edges[i]) for i in range(n_faces)]
+    face_verts = [
+        {v for e in face_edges[i] for v in model.geometry.edge_vertices[e]}
+        for i in range(n_faces)
+    ]
+
+    for fa in range(n_faces):
+        lo_a, hi_a = aabbs[fa]
+        pa = model.patches[fa]
+        for fb in range(fa + 1, n_faces):
+            if fa not in check_faces and fb not in check_faces:
+                continue
+            lo_b, hi_b = aabbs[fb]
+            if np.any(hi_a + tol < lo_b) or np.any(hi_b + tol < lo_a):
+                continue
+            pb = model.patches[fb]
+            shared_e = face_edges[fa] & face_edges[fb]
+            shared_v = face_verts[fa] & face_verts[fb]
+            if isinstance(pa, PlanePatch) and isinstance(pb, PlanePatch):
+                _check_plane_plane_collision_3d(model, fa, fb, shared_e, shared_v, tol)
+            elif isinstance(pa, CylinderPatch) and isinstance(pb, PlanePatch):
+                _check_cylinder_plane_collision_3d(model, fa, fb, shared_e, tol)
+            elif isinstance(pa, PlanePatch) and isinstance(pb, CylinderPatch):
+                _check_cylinder_plane_collision_3d(model, fb, fa, shared_e, tol)
+            elif isinstance(pa, CylinderPatch) and isinstance(pb, CylinderPatch):
+                _check_cylinder_cylinder_collision_3d(model, fa, fb, tol)
+
+    mass = brep_mass_properties(model, relative_tolerance=1.0e-3)
+    if not mass.status or mass.status[0] != "certified":
+        raise ValueError(
+            "Sheet-metal flange failed solid volume certification; geometry may self-intersect."
+        )
+    if float(np.asarray(mass.volume_enclosures[0, 0])) <= 0.0:
+        raise ValueError(
+            "Sheet-metal flange produced a non-positive or inverted solid volume."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2522,7 +3218,11 @@ def brep_sheet_flange(
 
     opp_idx, _ = _find_opposite_plane_face(model, base_idx, spec.thickness)
     wall = _inspect_boundary_wall(model, base_idx, opp_idx, edge_idx, spec.thickness)
+    existing_bend_count = (
+        sum(isinstance(p, (CylinderPatch, ConePatch)) for p in model.patches) // 2
+    )
 
+    modified_planar: set[int] = set()
     match spec.relief:
         case "none" | "miter":
             builder, face_map, edge_map, vertex_map = _copy_preserved_model_into_builder(
@@ -2549,7 +3249,7 @@ def brep_sheet_flange(
                     spec.inner_radius_exact + wall.thickness_exact,
                 ),
             )
-            inner_f, outer_f = _attach_bend_and_flange(
+            inner_f, outer_f, realized_angle = _attach_bend_and_flange(
                 builder,
                 frame,
                 flange_length_exact=spec.flange_length_exact,
@@ -2567,7 +3267,9 @@ def brep_sheet_flange(
                 outer_f,
                 p_line_start,
                 p_line_end,
+                realized_angle,
             ) = _assemble_rectangular_relief_flange(model, wall, spec, direction_)
+            modified_planar.update((face_map[wall.base_face], face_map[wall.opp_face]))
         case _ as unreachable:
             assert_never(unreachable)
 
@@ -2576,8 +3278,14 @@ def brep_sheet_flange(
         coordinate_contract=model.coordinate_contract,
         source_id=source_id_,
         tessellation=tessellation,
+        assembly_graph=model.geometry.assembly_graph,
         curve_surface_tolerance=model.report.curve_surface_tolerance,
         curve_surface_scale=model.report.curve_surface_scale,
+    )
+    preserved_target_faces = set(face_map.values())
+    added_faces = set(range(len(new_model.patches))) - preserved_target_faces
+    _verify_flange_solid_no_collision(
+        new_model, added_faces | modified_planar, modified_planar
     )
     graph = _build_flange_association_graph(
         model, new_model, face_map, edge_map, vertex_map, "sheet-flange"
@@ -2595,15 +3303,20 @@ def brep_sheet_flange(
     q1 = np.asarray(
         (float(np.dot(p1_rel, x_f)), float(np.dot(p1_rel, y_f))), dtype=np.float64
     )
-    bend_allowance = spec.bend_allowance
+    actual_r_in = float(spec.inner_radius_exact)
+    actual_r_out = float(spec.inner_radius_exact + wall.thickness_exact)
+    actual_r_neu = float(
+        spec.inner_radius_exact + spec.k_factor_exact * wall.thickness_exact
+    )
+    bend_allowance = actual_r_neu * realized_angle
     bend_line = SheetMetalBendLine(
-        bend_index=0,
+        bend_index=existing_bend_count,
         inner_face_id=new_model.face_ids[inner_f],
         outer_face_id=new_model.face_ids[outer_f],
-        inner_radius=spec.inner_radius,
-        outer_radius=spec.outer_radius,
-        neutral_radius=spec.neutral_radius,
-        bend_angle=spec.bend_angle,
+        inner_radius=actual_r_in,
+        outer_radius=actual_r_out,
+        neutral_radius=actual_r_neu,
+        bend_angle=realized_angle,
         bend_allowance=bend_allowance,
         flat_start=jnp.asarray(q0 + 0.5 * bend_allowance * u_2d, dtype=jnp.float64),
         flat_end=jnp.asarray(q1 + 0.5 * bend_allowance * u_2d, dtype=jnp.float64),
@@ -2646,6 +3359,8 @@ class _ConeBendInfo:
     inner_radius_low: float
     inner_radius_high: float
     semi_angle: float
+    origin: np.ndarray
+    reference_radius: float
     axis_unit: np.ndarray
     slant_length: float
     bend_angle: float
@@ -2739,6 +3454,52 @@ def _cylinder_uv_bounds(
     return u_min, u_max, min(v_vals), max(v_vals)
 
 
+def _face_axial_interval_3d(
+    model: BRepModel, face_index: int, origin: np.ndarray, axis_unit: np.ndarray, /
+) -> tuple[float, float]:
+    pts = np.asarray(model.geometry.vertex_points, dtype=np.float64)
+    z_vals = [
+        float(np.dot(pts[v] - origin, axis_unit))
+        for loop in model.geometry.face_loops[face_index]
+        for ce in loop
+        for v in model.geometry.edge_vertices[model.geometry.coedge_edges[ce]]
+    ]
+    if not z_vals:
+        raise ValueError(f"Face {face_index} has no boundary vertices.")
+    return min(z_vals), max(z_vals)
+
+
+def _angular_radial_span_matches(
+    e1_a: np.ndarray,
+    e2_a: np.ndarray,
+    ua0: float,
+    ua1: float,
+    e1_b: np.ndarray,
+    e2_b: np.ndarray,
+    ub0: float,
+    ub1: float,
+    /,
+) -> bool:
+    """Verify two coaxial revolution arcs span the same 3D radial angular interval."""
+    if abs((ub1 - ub0) - (ua1 - ua0)) > _NORMAL_TOL:
+        return False
+    mid_a = math.cos(0.5 * (ua0 + ua1)) * e1_a + math.sin(0.5 * (ua0 + ua1)) * e2_a
+    mid_b = math.cos(0.5 * (ub0 + ub1)) * e1_b + math.sin(0.5 * (ub0 + ub1)) * e2_b
+    if float(np.dot(mid_a, mid_b)) < 1.0 - 1.0e-4:
+        return False
+    a0 = math.cos(ua0) * e1_a + math.sin(ua0) * e2_a
+    a1 = math.cos(ua1) * e1_a + math.sin(ua1) * e2_a
+    b0 = math.cos(ub0) * e1_b + math.sin(ub0) * e2_b
+    b1 = math.cos(ub1) * e1_b + math.sin(ub1) * e2_b
+    direct = (
+        float(np.dot(a0, b0)) >= 1.0 - 1.0e-4 and float(np.dot(a1, b1)) >= 1.0 - 1.0e-4
+    )
+    swapped = (
+        float(np.dot(a0, b1)) >= 1.0 - 1.0e-4 and float(np.dot(a1, b0)) >= 1.0 - 1.0e-4
+    )
+    return direct or swapped
+
+
 def _cylinders_match_pair(
     model: BRepModel,
     idx_a: int,
@@ -2775,13 +3536,19 @@ def _cylinders_match_pair(
     r_in, r_out = (rb, ra) if conv_a else (ra, rb)
     if abs((r_out - r_in) - thickness) > _LENGTH_TOL * max(1.0, thickness):
         return False
-    ua0, ua1, va0, va1 = _cylinder_uv_bounds(model, idx_a)
-    ub0, ub1, vb0, vb1 = _cylinder_uv_bounds(model, idx_b)
-    wa, wb = (va1 - va0) * axa_len, (vb1 - vb0) * axb_len
-    return (
-        abs(wb - wa) <= _LENGTH_TOL * max(1.0, wa)
-        and abs((ub1 - ub0) - (ua1 - ua0)) <= _NORMAL_TOL
-    )
+    ua0, ua1, _, _ = _cylinder_uv_bounds(model, idx_a)
+    ub0, ub1, _, _ = _cylinder_uv_bounds(model, idx_b)
+    za0, za1 = _face_axial_interval_3d(model, idx_a, oa, axa_u)
+    zb0, zb1 = _face_axial_interval_3d(model, idx_b, oa, axa_u)
+    wa = za1 - za0
+    tol_z = _LENGTH_TOL * max(1.0, wa)
+    if abs(zb0 - za0) > tol_z or abs(zb1 - za1) > tol_z:
+        return False
+    e1_a = np.asarray(pa.first_axis, dtype=np.float64)
+    e2_a = np.asarray(pa.second_axis, dtype=np.float64)
+    e1_b = np.asarray(pb.first_axis, dtype=np.float64)
+    e2_b = np.asarray(pb.second_axis, dtype=np.float64)
+    return _angular_radial_span_matches(e1_a, e2_a, ua0, ua1, e1_b, e2_b, ub0, ub1)
 
 
 def _pair_concentric_cylinders(
@@ -2852,13 +3619,19 @@ def _cones_match_pair(
     )
     axa = np.asarray(pa.axis, dtype=np.float64)
     axb = np.asarray(pb.axis, dtype=np.float64)
-    axa_u = axa / float(np.linalg.norm(axa))
-    axb_u = axb / float(np.linalg.norm(axb))
-    if abs(float(np.dot(axa_u, axb_u))) < 1.0 - _NORMAL_TOL:
+    axa_len, axb_len = float(np.linalg.norm(axa)), float(np.linalg.norm(axb))
+    if axa_len <= 0.0 or axb_len <= 0.0:
         return False
+    axa_u, axb_u = axa / axa_len, axb / axb_len
+    axis_dot = float(np.dot(axa_u, axb_u))
+    if abs(axis_dot) < 1.0 - _NORMAL_TOL:
+        return False
+    axis_sign = 1.0 if axis_dot > 0.0 else -1.0
     semi_a = float(np.asarray(pa.semi_angle, dtype=np.float64))
     semi_b = float(np.asarray(pb.semi_angle, dtype=np.float64))
-    if abs(abs(semi_a) - abs(semi_b)) > _NORMAL_TOL:
+    # Verify semi-angle sign matches axis polarity (parallel axes -> same sign,
+    # antiparallel axes -> opposite sign).
+    if abs(semi_b - axis_sign * semi_a) > _NORMAL_TOL:
         return False
     ra0 = float(np.asarray(pa.reference_radius, dtype=np.float64))
     delta_o = ob - oa
@@ -2869,8 +3642,37 @@ def _cones_match_pair(
         np.asarray(pb.reference_radius, dtype=np.float64)
     ) - z_shift * math.tan(semi_a)
     r_in0, r_out0 = (rb_at_a0, ra0) if conv_a else (ra0, rb_at_a0)
-    return abs((r_out0 - r_in0) * math.cos(semi_a) - thickness) <= _LENGTH_TOL * max(
+    if abs((r_out0 - r_in0) * math.cos(semi_a) - thickness) > _LENGTH_TOL * max(
         1.0, thickness
+    ):
+        return False
+    # Verify overlapping/matching axial & angular extents (normal offset shifts z by t*sin(semi)).
+    za0, za1 = _face_axial_interval_3d(model, idx_a, oa, axa_u)
+    zb0, zb1 = _face_axial_interval_3d(model, idx_b, oa, axa_u)
+    z_offset_expected = thickness * math.sin(semi_a) * (1.0 if conv_a else -1.0)
+    tol_z = _LENGTH_TOL * max(1.0, za1 - za0, thickness)
+    if (
+        abs((zb0 - za0) - z_offset_expected) > tol_z
+        or abs((zb1 - za1) - z_offset_expected) > tol_z
+    ):
+        # Also allow planar-capped coaxial frustums whose axial spans match directly.
+        if abs(zb0 - za0) > tol_z or abs(zb1 - za1) > tol_z:
+            return False
+    ba = np.asarray(model.parameter_bounds[idx_a], dtype=np.float64)
+    bb = np.asarray(model.parameter_bounds[idx_b], dtype=np.float64)
+    e1_a = np.asarray(pa.first_axis, dtype=np.float64)
+    e2_a = np.asarray(pa.second_axis, dtype=np.float64)
+    e1_b = np.asarray(pb.first_axis, dtype=np.float64)
+    e2_b = np.asarray(pb.second_axis, dtype=np.float64)
+    return _angular_radial_span_matches(
+        e1_a,
+        e2_a,
+        float(ba[0, 0]),
+        float(ba[1, 0]),
+        e1_b,
+        e2_b,
+        float(bb[0, 0]),
+        float(bb[1, 0]),
     )
 
 
@@ -2905,20 +3707,19 @@ def _pair_concentric_cones(
         if not isinstance(p_in, ConePatch):
             raise RuntimeError("Concentric cone pair must remain ConePatch.")
         b_in = np.asarray(model.parameter_bounds[inner_f], dtype=np.float64)
-        u0, u1, v0, v1 = (
-            float(b_in[0, 0]),
-            float(b_in[1, 0]),
-            float(b_in[0, 1]),
-            float(b_in[1, 1]),
-        )
+        u0, u1 = float(b_in[0, 0]), float(b_in[1, 0])
+        axis_arr = np.asarray(p_in.axis, dtype=np.float64)
+        axis_unit = axis_arr / float(np.linalg.norm(axis_arr))
+        origin = np.asarray(p_in.origin, dtype=np.float64)
+        z0, z1 = _face_axial_interval_3d(model, inner_f, origin, axis_unit)
         semi = float(np.asarray(p_in.semi_angle, dtype=np.float64))
         r_ref = float(np.asarray(p_in.reference_radius, dtype=np.float64))
-        r_low, r_high = r_ref + v0 * math.tan(semi), r_ref + v1 * math.tan(semi)
+        r_low = r_ref + z0 * math.tan(semi)
+        r_high = r_ref + z1 * math.tan(semi)
         r_mid = 0.5 * (r_low + r_high)
         bend_angle = u1 - u0
         if not (0.0 < bend_angle < math.pi):
             raise ValueError(f"Conical bend angle {bend_angle} must lie in (0, pi).")
-        axis_arr = np.asarray(p_in.axis, dtype=np.float64)
         info = _ConeBendInfo(
             inner_face=inner_f,
             outer_face=outer_f,
@@ -2927,8 +3728,10 @@ def _pair_concentric_cones(
             inner_radius_low=r_low,
             inner_radius_high=r_high,
             semi_angle=semi,
-            axis_unit=axis_arr / float(np.linalg.norm(axis_arr)),
-            slant_length=abs(v1 - v0) / math.cos(semi),
+            origin=origin,
+            reference_radius=r_ref,
+            axis_unit=axis_unit,
+            slant_length=abs(z1 - z0) / math.cos(semi),
             bend_angle=bend_angle,
         )
         by_face[inner_f] = info
@@ -3011,7 +3814,21 @@ def _find_bend_exit_skin(
 
 
 # ---------------------------------------------------------------------------
-# Flat-Pattern 2D Polygon Union & Planar Solid Construction
+# Flat-Pattern 2D Polygon & Annular-Sector Union & Solid Construction
+
+
+@dataclass(frozen=True, slots=True)
+class _FlatArcInfo:
+    center: _Pt2
+    radius: float
+    ccw: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _FlatBoundaryEdge:
+    start: _Pt2
+    end: _Pt2
+    arc: _FlatArcInfo | None = None
 
 
 def _ensure_ccw_2d(poly: list[_Pt2], /) -> list[_Pt2]:
@@ -3034,103 +3851,364 @@ def _point_on_segment_strict_2d(
     len_sq = dx * dx + dy * dy
     if len_sq <= 0.0:
         return None
+    seg_len = math.sqrt(len_sq)
+    param_tol = min(1.0e-6, tol / max(seg_len, 1.0e-15))
     t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq
-    if not (tol < t < 1.0 - tol):
+    if not (param_tol < t < 1.0 - param_tol):
         return None
-    if math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy)) <= tol * max(
-        1.0, math.sqrt(len_sq)
-    ):
+    if math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy)) <= tol:
         return t
     return None
 
 
-def _canonicalize_and_split_half_edges(
-    polygons: list[list[_Pt2]], /
-) -> tuple[list[list[_Pt2]], list[_Seg2]]:
-    canonical: list[_Pt2] = []
-    snapped_polys: list[list[_Pt2]] = []
-    for poly in polygons:
-        snapped: list[_Pt2] = []
-        for pt in _ensure_ccw_2d(poly):
-            found = _snap_2d(pt, canonical)
-            if found == pt and pt not in canonical:
-                canonical.append(pt)
-            if not snapped or snapped[-1] != found:
-                snapped.append(found)
-        if len(snapped) > 1 and snapped[0] == snapped[-1]:
-            snapped.pop()
-        snapped_polys.append(snapped)
+def _point_to_segment_dist_2d(p: _Pt2, a: _Pt2, b: _Pt2, /) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    len_sq = dx * dx + dy * dy
+    if len_sq <= 0.0:
+        return math.hypot(p[0] - a[0], p[1] - a[1])
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq))
+    return math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy))
 
-    half_edges: list[_Seg2] = []
-    for poly in snapped_polys:
-        n = len(poly)
-        for idx in range(n):
-            a, b = poly[idx], poly[(idx + 1) % n]
+
+def _point_strictly_in_polygon_2d(pt: _Pt2, poly: list[_Pt2], tol: float, /) -> bool:
+    """Return True iff ``pt`` lies strictly inside ``poly`` (at distance > tol from edges)."""
+    px, py = pt
+    n = len(poly)
+    if n < 3:
+        return False
+    inside = False
+    for idx in range(n):
+        a = poly[idx]
+        b = poly[(idx + 1) % n]
+        if _point_to_segment_dist_2d(pt, a, b) <= tol:
+            return False
+        x0, y0 = a
+        x1, y1 = b
+        if (y0 > py) != (y1 > py) and px < x0 + (py - y0) * (x1 - x0) / (y1 - y0):
+            inside = not inside
+    return inside
+
+
+def _segments_proper_cross_2d(
+    a0: _Pt2, a1: _Pt2, b0: _Pt2, b1: _Pt2, tol: float, /
+) -> bool:
+    """Return True iff open segments (a0, a1) and (b0, b1) cross strictly in their interiors."""
+    if (
+        max(a0[0], a1[0]) + tol < min(b0[0], b1[0])
+        or max(b0[0], b1[0]) + tol < min(a0[0], a1[0])
+        or max(a0[1], a1[1]) + tol < min(b0[1], b1[1])
+        or max(b0[1], b1[1]) + tol < min(a0[1], a1[1])
+    ):
+        return False
+    adx, ady = a1[0] - a0[0], a1[1] - a0[1]
+    bdx, bdy = b1[0] - b0[0], b1[1] - b0[1]
+    la = math.hypot(adx, ady)
+    lb = math.hypot(bdx, bdy)
+    if la <= tol or lb <= tol:
+        return False
+    c1 = adx * (b0[1] - a0[1]) - ady * (b0[0] - a0[0])
+    c2 = adx * (b1[1] - a0[1]) - ady * (b1[0] - a0[0])
+    c3 = bdx * (a0[1] - b0[1]) - bdy * (a0[0] - b0[0])
+    c4 = bdx * (a1[1] - b0[1]) - bdy * (a1[0] - b0[0])
+    eps_a = tol * la
+    eps_b = tol * lb
+    return ((c1 > eps_a and c2 < -eps_a) or (c1 < -eps_a and c2 > eps_a)) and (
+        (c3 > eps_b and c4 < -eps_b) or (c3 < -eps_b and c4 > eps_b)
+    )
+
+
+def _collinear_same_dir_overlap_2d(
+    a0: _Pt2, a1: _Pt2, b0: _Pt2, b1: _Pt2, tol: float, /
+) -> bool:
+    """Return True iff collinear segments share positive length in the SAME direction."""
+    adx, ady = a1[0] - a0[0], a1[1] - a0[1]
+    bdx, bdy = b1[0] - b0[0], b1[1] - b0[1]
+    la = math.hypot(adx, ady)
+    lb = math.hypot(bdx, bdy)
+    if la <= tol or lb <= tol:
+        return False
+    ux, uy = adx / la, ady / la
+    # Must point in the same direction (dot > 0) and be collinear.
+    if (ux * bdx + uy * bdy) <= 0.0:
+        return False
+    if abs(ux * bdy - uy * bdx) > 1.0e-7 * lb:
+        return False
+    perp0 = abs((b0[0] - a0[0]) * (-uy) + (b0[1] - a0[1]) * ux)
+    perp1 = abs((b1[0] - a0[0]) * (-uy) + (b1[1] - a0[1]) * ux)
+    if perp0 > tol * 10.0 or perp1 > tol * 10.0:
+        return False
+    t0 = (b0[0] - a0[0]) * ux + (b0[1] - a0[1]) * uy
+    t1 = (b1[0] - a0[0]) * ux + (b1[1] - a0[1]) * uy
+    ov_lo = max(0.0, min(t0, t1))
+    ov_hi = min(la, max(t0, t1))
+    return (ov_hi - ov_lo) > tol * 10.0
+
+
+def _ear_interior_point_2d(poly: list[_Pt2], tol: float, /) -> _Pt2 | None:
+    """Return a guaranteed interior point of a simple CCW polygon via ear finding."""
+    n = len(poly)
+    if n < 3:
+        return None
+    for i in range(n):
+        a, b, c = poly[(i - 1) % n], poly[i], poly[(i + 1) % n]
+        cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+        if cross <= tol * tol:
+            continue
+        cand = ((a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0)
+        if _point_strictly_in_polygon_2d(cand, poly, tol):
+            return cand
+    return None
+
+
+def _polygons_overlap_2d(poly_a: list[_Pt2], poly_b: list[_Pt2], tol: float, /) -> bool:
+    """True 2D open-interior overlap detector between two CCW simple polygons."""
+    if len(poly_a) < 3 or len(poly_b) < 3:
+        return False
+    ax_lo = min(p[0] for p in poly_a)
+    ax_hi = max(p[0] for p in poly_a)
+    ay_lo = min(p[1] for p in poly_a)
+    ay_hi = max(p[1] for p in poly_a)
+    bx_lo = min(p[0] for p in poly_b)
+    bx_hi = max(p[0] for p in poly_b)
+    by_lo = min(p[1] for p in poly_b)
+    by_hi = max(p[1] for p in poly_b)
+    if (
+        ax_hi <= bx_lo + tol
+        or bx_hi <= ax_lo + tol
+        or ay_hi <= by_lo + tol
+        or by_hi <= ay_lo + tol
+    ):
+        return False
+    na, nb = len(poly_a), len(poly_b)
+    # 1. Edge-edge proper crossings and same-direction collinear overlaps.
+    for i in range(na):
+        a0, a1 = poly_a[i], poly_a[(i + 1) % na]
+        for j in range(nb):
+            b0, b1 = poly_b[j], poly_b[(j + 1) % nb]
+            if _segments_proper_cross_2d(a0, a1, b0, b1, tol):
+                return True
+            if _collinear_same_dir_overlap_2d(a0, a1, b0, b1, tol):
+                return True
+    # 2. Vertices and edge midpoints strictly inside the opposite polygon.
+    for i in range(na):
+        a0, a1 = poly_a[i], poly_a[(i + 1) % na]
+        if _point_strictly_in_polygon_2d(a0, poly_b, tol):
+            return True
+        mid = (0.5 * (a0[0] + a1[0]), 0.5 * (a0[1] + a1[1]))
+        if _point_strictly_in_polygon_2d(mid, poly_b, tol):
+            return True
+    for j in range(nb):
+        b0, b1 = poly_b[j], poly_b[(j + 1) % nb]
+        if _point_strictly_in_polygon_2d(b0, poly_a, tol):
+            return True
+        mid = (0.5 * (b0[0] + b1[0]), 0.5 * (b0[1] + b1[1]))
+        if _point_strictly_in_polygon_2d(mid, poly_a, tol):
+            return True
+    # 3. Ear interior points (catches identical or vertex-coincident contained polygons).
+    ear_a = _ear_interior_point_2d(poly_a, tol)
+    if ear_a is not None and _point_strictly_in_polygon_2d(ear_a, poly_b, tol):
+        return True
+    ear_b = _ear_interior_point_2d(poly_b, tol)
+    if ear_b is not None and _point_strictly_in_polygon_2d(ear_b, poly_a, tol):
+        return True
+    return False
+
+
+def _loop_is_simple_2d(loop: list[_Pt2], tol: float, /) -> bool:
+    """Return True iff a closed 2D polygon loop has no non-adjacent self-intersections."""
+    n = len(loop)
+    if n < 3:
+        return False
+    for i in range(n):
+        a0, a1 = loop[i], loop[(i + 1) % n]
+        for j in range(i + 1, n):
+            if j == i + 1 or (i == 0 and j == n - 1):
+                continue
+            b0, b1 = loop[j], loop[(j + 1) % n]
+            if _segments_proper_cross_2d(a0, a1, b0, b1, tol):
+                return False
+            if (
+                _point_to_segment_dist_2d(a0, b0, b1) <= tol
+                or _point_to_segment_dist_2d(a1, b0, b1) <= tol
+                or _point_to_segment_dist_2d(b0, a0, a1) <= tol
+                or _point_to_segment_dist_2d(b1, a0, a1) <= tol
+            ):
+                return False
+    return True
+
+
+def _sample_piece_polygon_2d(edges: list[_FlatBoundaryEdge], /) -> list[_Pt2]:
+    """Sample a straight/arc flat piece into a dense CCW 2D polygon for overlap checking."""
+    pts: list[_Pt2] = []
+    for edge in edges:
+        if edge.arc is None:
+            pts.append(edge.start)
+        else:
+            cx, cy = edge.arc.center
+            r = edge.arc.radius
+            a0 = math.atan2(edge.start[1] - cy, edge.start[0] - cx)
+            a1 = math.atan2(edge.end[1] - cy, edge.end[0] - cx)
+            sweep = (
+                (a1 - a0) % (2.0 * math.pi)
+                if edge.arc.ccw
+                else -((a0 - a1) % (2.0 * math.pi))
+            )
+            n_seg = 16
+            for k in range(n_seg):
+                ang = a0 + sweep * (k / n_seg)
+                pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    return _ensure_ccw_2d(pts)
+
+
+def _piece_signed_area_2d(edges: list[_FlatBoundaryEdge], /) -> float:
+    area = 0.0
+    for edge in edges:
+        x0, y0 = edge.start
+        x1, y1 = edge.end
+        if edge.arc is None:
+            area += 0.5 * (x0 * y1 - y0 * x1)
+        else:
+            cx, cy = edge.arc.center
+            r = edge.arc.radius
+            a0 = math.atan2(y0 - cy, x0 - cx)
+            a1 = math.atan2(y1 - cy, x1 - cx)
+            dtheta = (
+                (a1 - a0) % (2.0 * math.pi)
+                if edge.arc.ccw
+                else -((a0 - a1) % (2.0 * math.pi))
+            )
+            area += 0.5 * r * r * dtheta + 0.5 * (cx * (y1 - y0) - cy * (x1 - x0))
+    return area
+
+
+def _char_length_from_pieces(pieces: list[list[_FlatBoundaryEdge]], /) -> float:
+    xs = [pt[0] for piece in pieces for e in piece for pt in (e.start, e.end)]
+    ys = [pt[1] for piece in pieces for e in piece for pt in (e.start, e.end)]
+    if not xs:
+        return 1.0
+    return max(1.0e-12, max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _canonicalize_and_split_piece_edges(
+    pieces: list[list[_FlatBoundaryEdge]], snap_tol: float, /
+) -> tuple[list[list[_FlatBoundaryEdge]], list[_FlatBoundaryEdge]]:
+    # Deterministic vertex snapping: sort all unique raw coordinates before building anchors.
+    raw_pts = sorted({pt for piece in pieces for e in piece for pt in (e.start, e.end)})
+    canonical: list[_Pt2] = []
+    for pt in raw_pts:
+        if _snap_2d(pt, canonical, snap_tol) == pt:
+            canonical.append(pt)
+
+    snapped_pieces: list[list[_FlatBoundaryEdge]] = []
+    for piece in pieces:
+        snapped: list[_FlatBoundaryEdge] = []
+        for edge in piece:
+            s_pt = _snap_2d(edge.start, canonical, snap_tol)
+            e_pt = _snap_2d(edge.end, canonical, snap_tol)
+            if s_pt != e_pt:
+                snapped.append(_FlatBoundaryEdge(s_pt, e_pt, edge.arc))
+        if _piece_signed_area_2d(snapped) < 0.0:
+            snapped = [
+                _FlatBoundaryEdge(
+                    e.end,
+                    e.start,
+                    None
+                    if e.arc is None
+                    else _FlatArcInfo(e.arc.center, e.arc.radius, not e.arc.ccw),
+                )
+                for e in reversed(snapped)
+            ]
+        snapped_pieces.append(snapped)
+
+    half_edges: list[_FlatBoundaryEdge] = []
+    for piece in snapped_pieces:
+        for edge in piece:
+            if edge.arc is not None:
+                half_edges.append(edge)
+                continue
+            a, b = edge.start, edge.end
             splits = [
                 (t, pt)
                 for pt in canonical
                 if pt != a
                 and pt != b
-                and (t := _point_on_segment_strict_2d(pt, a, b)) is not None
+                and (t := _point_on_segment_strict_2d(pt, a, b, snap_tol)) is not None
             ]
             splits.sort(key=lambda item: item[0])
             chain = [a, *(item[1] for item in splits), b]
             for seg_i in range(len(chain) - 1):
                 if chain[seg_i] != chain[seg_i + 1]:
-                    half_edges.append((chain[seg_i], chain[seg_i + 1]))
-    return snapped_polys, half_edges
+                    half_edges.append(_FlatBoundaryEdge(chain[seg_i], chain[seg_i + 1]))
+    return snapped_pieces, half_edges
 
 
-def _extract_single_boundary_loop(half_edges: list[_Seg2], /) -> list[_Pt2]:
-    edge_counts: dict[_Seg2, int] = {}
-    for a, b in half_edges:
+def _extract_single_boundary_edges(
+    half_edges: list[_FlatBoundaryEdge], /
+) -> list[_FlatBoundaryEdge]:
+    line_counts: dict[_Seg2, int] = {}
+    arc_edges: list[_FlatBoundaryEdge] = []
+    for edge in half_edges:
+        if edge.arc is not None:
+            arc_edges.append(edge)
+            continue
+        a, b = edge.start, edge.end
         rev = (b, a)
-        if edge_counts.get(rev, 0) > 0:
-            edge_counts[rev] -= 1
-            if edge_counts[rev] == 0:
-                del edge_counts[rev]
+        if line_counts.get(rev, 0) > 0:
+            line_counts[rev] -= 1
+            if line_counts[rev] == 0:
+                del line_counts[rev]
         else:
-            edge_counts[(a, b)] = edge_counts.get((a, b), 0) + 1
-    remaining = [edge for edge, count in edge_counts.items() for _ in range(count)]
+            line_counts[(a, b)] = line_counts.get((a, b), 0) + 1
+    remaining: list[_FlatBoundaryEdge] = [
+        _FlatBoundaryEdge(a, b)
+        for (a, b), count in line_counts.items()
+        for _ in range(count)
+    ]
+    remaining.extend(arc_edges)
     if not remaining:
         raise ValueError("Unfolded flat pattern produced an empty boundary.")
-    outgoing: dict[_Pt2, list[_Pt2]] = {}
-    for a, b in remaining:
-        outgoing.setdefault(a, []).append(b)
+    outgoing: dict[_Pt2, list[_FlatBoundaryEdge]] = {}
+    for edge in remaining:
+        outgoing.setdefault(edge.start, []).append(edge)
     if any(len(targets) != 1 for targets in outgoing.values()):
         raise ValueError(
             "Unfolded flat pattern boundary is non-manifold or self-intersecting."
         )
-    start = remaining[0][0]
-    loop: list[_Pt2] = [start]
-    current = outgoing[start][0]
-    while current != start:
-        loop.append(current)
-        if len(loop) > len(remaining) + 1:
+    start_edge = remaining[0]
+    ordered: list[_FlatBoundaryEdge] = [start_edge]
+    current = start_edge.end
+    while current != start_edge.start:
+        if current not in outgoing:
             raise ValueError("Unfolded flat pattern boundary failed to close cleanly.")
-        current = outgoing[current][0]
-    if len(loop) != len(remaining):
+        nxt = outgoing[current][0]
+        ordered.append(nxt)
+        if len(ordered) > len(remaining) + 1:
+            raise ValueError("Unfolded flat pattern boundary failed to close cleanly.")
+        current = nxt.end
+    if len(ordered) != len(remaining):
         raise ValueError(
             "Unfolded flat pattern disconnected into multiple boundary loops."
         )
-    return loop
+    return ordered
 
 
-def _simplify_collinear_loop(loop: list[_Pt2], /) -> list[_Pt2]:
-    simplified = list(loop)
+def _simplify_collinear_edges(
+    edges: list[_FlatBoundaryEdge], /
+) -> list[_FlatBoundaryEdge]:
+    simplified = list(edges)
     changed = True
     while changed and len(simplified) > 3:
         changed = False
-        next_loop: list[_Pt2] = []
         m = len(simplified)
         for idx in range(m):
-            prev_pt, curr_pt, next_pt = (
-                simplified[(idx - 1) % m],
-                simplified[idx],
-                simplified[(idx + 1) % m],
-            )
-            v1x, v1y = curr_pt[0] - prev_pt[0], curr_pt[1] - prev_pt[1]
-            v2x, v2y = next_pt[0] - curr_pt[0], next_pt[1] - curr_pt[1]
+            e_prev = simplified[(idx - 1) % m]
+            e_curr = simplified[idx]
+            if e_prev.arc is not None or e_curr.arc is not None:
+                continue
+            v1x = e_prev.end[0] - e_prev.start[0]
+            v1y = e_prev.end[1] - e_prev.start[1]
+            v2x = e_curr.end[0] - e_curr.start[0]
+            v2y = e_curr.end[1] - e_curr.start[1]
             l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
             if (
                 l1 > 0.0
@@ -3138,33 +4216,70 @@ def _simplify_collinear_loop(loop: list[_Pt2], /) -> list[_Pt2]:
                 and abs(v1x * v2y - v1y * v2x) <= 1.0e-11 * l1 * l2
                 and (v1x * v2x + v1y * v2y) > 0.0
             ):
+                merged = _FlatBoundaryEdge(e_prev.start, e_curr.end)
+                prev_idx = (idx - 1) % m
+                if prev_idx < idx:
+                    simplified = [
+                        *simplified[:prev_idx],
+                        merged,
+                        *simplified[idx + 1 :],
+                    ]
+                else:
+                    simplified = [merged, *simplified[1:prev_idx]]
                 changed = True
-                continue
-            next_loop.append(curr_pt)
-        simplified = next_loop
+                break
     return simplified
 
 
-def _merge_flat_polygons(polygons: list[list[_Pt2]], /) -> list[_Pt2]:
-    snapped_polys, half_edges = _canonicalize_and_split_half_edges(polygons)
-    loop = _extract_single_boundary_loop(half_edges)
-    simplified = _simplify_collinear_loop(loop)
-    merged_area = _polygon_signed_area_2d(np.asarray(simplified, dtype=np.float64))
-    piece_area_sum = sum(
-        abs(_polygon_signed_area_2d(np.asarray(poly, dtype=np.float64)))
-        for poly in snapped_polys
-    )
+def _merge_flat_pieces(
+    pieces: list[list[_FlatBoundaryEdge]], /
+) -> list[_FlatBoundaryEdge]:
+    char_len = _char_length_from_pieces(pieces)
+    snap_tol = 1.0e-9 * char_len
+    snapped_pieces, half_edges = _canonicalize_and_split_piece_edges(pieces, snap_tol)
+
+    # True geometric 2D overlap detection across every pair of unfolded pieces.
+    sampled_polys = [_sample_piece_polygon_2d(piece) for piece in snapped_pieces]
+    overlap_tol = 1.0e-8 * char_len
+    for i in range(len(sampled_polys)):
+        for j in range(i + 1, len(sampled_polys)):
+            if _polygons_overlap_2d(sampled_polys[i], sampled_polys[j], overlap_tol):
+                raise ValueError(
+                    "Unfolded flat pattern is self-intersecting: flanges overlap in the flat plane."
+                )
+
+    ordered = _extract_single_boundary_edges(half_edges)
+    simplified = _simplify_collinear_edges(ordered)
+
+    # Verify the merged outer boundary loop is strictly simple and has positive area.
+    merged_sampled = _sample_piece_polygon_2d(simplified)
+    if not _loop_is_simple_2d(merged_sampled, overlap_tol):
+        raise ValueError(
+            "Unfolded flat pattern boundary is self-intersecting in the flat plane."
+        )
+    merged_area = _piece_signed_area_2d(simplified)
+    piece_area_sum = sum(abs(_piece_signed_area_2d(piece)) for piece in snapped_pieces)
     if merged_area <= 0.0:
         raise ValueError("Unfolded flat pattern has non-positive area.")
     if abs(merged_area - piece_area_sum) > 1.0e-9 * max(1.0, piece_area_sum):
         raise ValueError(
-            "Unfolded flat pattern flanges self-intersect or overlap in the flat plane."
+            "Unfolded flat pattern is self-intersecting: flanges overlap in the flat plane."
         )
     return simplified
 
 
+def _merge_flat_polygons(polygons: list[list[_Pt2]], /) -> list[_Pt2]:
+    pieces: list[list[_FlatBoundaryEdge]] = []
+    for poly in polygons:
+        ccw = _ensure_ccw_2d(poly)
+        n = len(ccw)
+        pieces.append([_FlatBoundaryEdge(ccw[i], ccw[(i + 1) % n]) for i in range(n)])
+    merged = _merge_flat_pieces(pieces)
+    return [edge.start for edge in merged]
+
+
 def _build_flat_planar_solid(
-    polygon_2d: list[_Pt2],
+    boundary: list[_FlatBoundaryEdge],
     origin: np.ndarray,
     x_unit: np.ndarray,
     y_unit: np.ndarray,
@@ -3174,6 +4289,7 @@ def _build_flat_planar_solid(
     coordinate_contract: SpatialCoordinateContract,
     tessellation: BRepTessellationPolicy | None,
     source_id: str,
+    assembly_graph: BRepAssemblyGraph | None = None,
 ) -> BRepModel:
     u_ex, v_ex, n_ex = _exact_orthonormal_frame(
         _exact3_from_array(x_unit),
@@ -3181,13 +4297,51 @@ def _build_flat_planar_solid(
         _exact3_from_array(n_out),
     )
     orig_ex = _exact3_from_array(origin)
-    t_vec = _scale3(-Fraction.from_float(float(thickness)), n_ex)
+    t_ex = Fraction.from_float(float(thickness))
+    t_vec = _scale3(-t_ex, n_ex)
     bot_orig_ex = _add3(orig_ex, t_vec)
 
+    n_edges = len(boundary)
+    # Build exact 2D vertices; vertices incident to circular arcs (conical bends)
+    # are locked onto the exact rational conic endpoints so all B-Rep gaps vanish.
+    vert_2d_ex: list[_Vec2F | None] = [None] * n_edges
+    arc_exact_data: dict[
+        int,
+        tuple[_Vec2F, _Vec2F, _Vec2F, Fraction, Fraction, Fraction, bool],
+    ] = {}
+    for i, edge in enumerate(boundary):
+        if edge.arc is None:
+            continue
+        cx, cy = edge.arc.center
+        c_ex: _Vec2F = (Fraction.from_float(cx), Fraction.from_float(cy))
+        r_ex = Fraction.from_float(edge.arc.radius)
+        a0 = math.atan2(edge.start[1] - cy, edge.start[0] - cx)
+        a1 = math.atan2(edge.end[1] - cy, edge.end[0] - cx)
+        sweep = (
+            (a1 - a0) % (2.0 * math.pi) if edge.arc.ccw else (a0 - a1) % (2.0 * math.pi)
+        )
+        c0, s0 = _rational_unit_angle(a0)
+        e1_2d: _Vec2F = (c0, s0)
+        e2_2d: _Vec2F = (-s0, c0) if edge.arc.ccw else (s0, -c0)
+        c_sw, s_sw = _rational_cos_sin(sweep)
+        p_s: _Vec2F = (c_ex[0] + r_ex * e1_2d[0], c_ex[1] + r_ex * e1_2d[1])
+        p_e: _Vec2F = (
+            c_ex[0] + r_ex * (c_sw * e1_2d[0] + s_sw * e2_2d[0]),
+            c_ex[1] + r_ex * (c_sw * e1_2d[1] + s_sw * e2_2d[1]),
+        )
+        vert_2d_ex[i] = p_s
+        vert_2d_ex[(i + 1) % n_edges] = p_e
+        arc_exact_data[i] = (c_ex, e1_2d, e2_2d, r_ex, c_sw, s_sw, edge.arc.ccw)
+
     poly_ex: list[_Vec2F] = [
-        (Fraction.from_float(pt[0]), Fraction.from_float(pt[1])) for pt in polygon_2d
+        pt_ex
+        if pt_ex is not None
+        else (
+            Fraction.from_float(boundary[i].start[0]),
+            Fraction.from_float(boundary[i].start[1]),
+        )
+        for i, pt_ex in enumerate(vert_2d_ex)
     ]
-    n_verts = len(poly_ex)
     top_pts = [
         _add3(orig_ex, _add3(_scale3(px, u_ex), _scale3(py, v_ex))) for px, py in poly_ex
     ]
@@ -3197,65 +4351,101 @@ def _build_flat_planar_solid(
     v_top = [builder.vertex(_to_f3(pt), exact_point=pt) for pt in top_pts]
     v_bot = [builder.vertex(_to_f3(pt), exact_point=pt) for pt in bot_pts]
 
-    e_top = [
-        builder.edge(
-            _line3(top_pts[i], top_pts[(i + 1) % n_verts]),
-            0.0,
-            1.0,
-            v_top[i],
-            v_top[(i + 1) % n_verts],
-        )
-        for i in range(n_verts)
-    ]
-    e_bot = [
-        builder.edge(
-            _line3(bot_pts[i], bot_pts[(i + 1) % n_verts]),
-            0.0,
-            1.0,
-            v_bot[i],
-            v_bot[(i + 1) % n_verts],
-        )
-        for i in range(n_verts)
-    ]
+    e_top: list[int] = []
+    e_bot: list[int] = []
+    cap_pcurves: list[LineCurve | CircleCurve] = []
+    arc_wall_specs: dict[
+        int,
+        tuple[
+            CylinderPatch,
+            ConicParameterRoot,
+            ConicParameterRoot,
+            float,
+        ],
+    ] = {}
+    cyl_axis = _scale3(t_ex, n_ex)
+    xs: list[float] = [float(pt[0]) for pt in poly_ex]
+    ys: list[float] = [float(pt[1]) for pt in poly_ex]
+
+    for i in range(n_edges):
+        j = (i + 1) % n_edges
+        if i not in arc_exact_data:
+            e_top.append(
+                builder.edge(_line3(top_pts[i], top_pts[j]), 0.0, 1.0, v_top[i], v_top[j])
+            )
+            e_bot.append(
+                builder.edge(_line3(bot_pts[i], bot_pts[j]), 0.0, 1.0, v_bot[i], v_bot[j])
+            )
+            cap_pcurves.append(_line2(poly_ex[i], poly_ex[j]))
+        else:
+            c_ex, e1_2d, e2_2d, r_ex, c_sw, s_sw, _ = arc_exact_data[i]
+            c_top_3d = _add3(
+                orig_ex, _add3(_scale3(c_ex[0], u_ex), _scale3(c_ex[1], v_ex))
+            )
+            c_bot_3d = _add3(c_top_3d, t_vec)
+            e1_3d = _add3(_scale3(e1_2d[0], u_ex), _scale3(e1_2d[1], v_ex))
+            e2_3d = _add3(_scale3(e2_2d[0], u_ex), _scale3(e2_2d[1], v_ex))
+            cyl_patch, circ_bot, circ_top = _make_cylinder_and_circles(
+                c_bot_3d, c_top_3d, e1_3d, e2_3d, cyl_axis, r_ex
+            )
+            root0 = ConicParameterRoot(circ_bot, _ONE_F, _ZERO_F, turns=0)
+            root1 = ConicParameterRoot(circ_bot, c_sw, s_sw, turns=0)
+            ang_val = root1.parameter
+            e_top.append(builder.edge(circ_top, 0.0, ang_val, v_top[i], v_top[j]))
+            e_bot.append(builder.edge(circ_bot, 0.0, ang_val, v_bot[i], v_bot[j]))
+            cap_pcurves.append(
+                CircleCurve(
+                    _to_f2(c_ex),
+                    _to_f2(e1_2d),
+                    _to_f2(e2_2d),
+                    float(r_ex),
+                    center_exact=c_ex,
+                    first_axis_exact=e1_2d,
+                    second_axis_exact=e2_2d,
+                    radius_exact=r_ex,
+                )
+            )
+            arc_wall_specs[i] = (cyl_patch, root0, root1, ang_val)
+            rf = float(r_ex)
+            xs.extend((float(c_ex[0]) - rf, float(c_ex[0]) + rf))
+            ys.extend((float(c_ex[1]) - rf, float(c_ex[1]) + rf))
+
     e_vert = [
         builder.edge(_line3(bot_pts[i], top_pts[i]), 0.0, 1.0, v_bot[i], v_top[i])
-        for i in range(n_verts)
+        for i in range(n_edges)
     ]
 
-    xs = [pt[0] for pt in polygon_2d]
-    ys = [pt[1] for pt in polygon_2d]
     cap_bounds = np.asarray(((min(xs), min(ys)), (max(xs), max(ys))), dtype=np.float64)
     builder.face(
         PlanePatch(_to_f3(orig_ex), _to_f3(u_ex), _to_f3(v_ex)),
         cap_bounds,
         1,
         "flat:top",
-        [
-            [
-                builder.coedge(
-                    e_top[i], 1, _line2(poly_ex[i], poly_ex[(i + 1) % n_verts])
-                )
-                for i in range(n_verts)
-            ]
-        ],
+        [[builder.coedge(e_top[i], 1, cap_pcurves[i]) for i in range(n_edges)]],
     )
     builder.face(
         PlanePatch(_to_f3(bot_orig_ex), _to_f3(u_ex), _to_f3(v_ex)),
         cap_bounds,
         -1,
         "flat:bottom",
-        [
-            [
-                builder.coedge(
-                    e_bot[i], 1, _line2(poly_ex[i], poly_ex[(i + 1) % n_verts])
-                )
-                for i in range(n_verts)
-            ]
-        ],
+        [[builder.coedge(e_bot[i], 1, cap_pcurves[i]) for i in range(n_edges)]],
     )
     wall_bounds = np.asarray(((0.0, 0.0), (1.0, 1.0)), dtype=np.float64)
-    for i in range(n_verts):
-        j = (i + 1) % n_verts
+    for i in range(n_edges):
+        j = (i + 1) % n_edges
+        if i in arc_wall_specs:
+            cyl_patch, root0, root1, ang_val = arc_wall_specs[i]
+            _add_bend_cylinder_face(
+                builder,
+                cyl_patch,
+                roots=(root0, root1),
+                edges=(e_bot[i], e_vert[j], e_top[i], e_vert[i]),
+                start_verts=(v_bot[i], v_top[i]),
+                ang_val=ang_val,
+                orientation=1,
+                tag=f"flat:arc_wall:{i}",
+            )
+            continue
         wall_patch = PlanePatch(
             _to_f3(bot_pts[i]),
             _to_f3(_sub3(bot_pts[j], bot_pts[i])),
@@ -3280,6 +4470,7 @@ def _build_flat_planar_solid(
         coordinate_contract=coordinate_contract,
         source_id=source_id,
         tessellation=tessellation,
+        assembly_graph=assembly_graph,
     )
 
 
@@ -3392,8 +4583,15 @@ def _unfold_one_bend(
     step: _BendStep,
     ctx: _UnfoldContext,
     /,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[_Pt2], SheetMetalBendLine, float]:
-    """Unroll one cylindrical or conical bend and return downstream kinematics + bend line."""
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    list[_FlatBoundaryEdge],
+    SheetMetalBendLine,
+    float,
+]:
+    """Unroll one cylindrical or conical bend and return exact downstream kinematics + bend line."""
     e0_3d, e1_3d = _edge_endpoints_3d(model, step.entry_edge)
     skin_sign = _solid_face_sign(model, state.skin_top)
     entry_coedge = next(
@@ -3408,7 +4606,23 @@ def _unfold_one_bend(
     d_out = d_out / float(np.linalg.norm(d_out))
 
     x0_raw, x1_raw = _edge_endpoints_3d(model, step.exit_edge)
-    x0_3d = x0_raw if float(np.dot(x1_raw - x0_raw, e1_3d - e0_3d)) >= 0.0 else x1_raw
+    bend_info = step.bend_info
+    # Match exit endpoints to entry endpoints by axial coordinate along the bend axis
+    # (never by dot product with entry direction, which flips on wide-angle conical bends).
+    axis_ref = bend_info.axis_unit
+    ref_orig = (
+        bend_info.axis_origin
+        if isinstance(bend_info, _CylinderBendInfo)
+        else bend_info.origin
+    )
+    ze0 = float(np.dot(e0_3d - ref_orig, axis_ref))
+    ze1 = float(np.dot(e1_3d - ref_orig, axis_ref))
+    zx0 = float(np.dot(x0_raw - ref_orig, axis_ref))
+    zx1 = float(np.dot(x1_raw - ref_orig, axis_ref))
+    if abs(zx0 - ze0) + abs(zx1 - ze1) <= abs(zx1 - ze0) + abs(zx0 - ze1):
+        x0_3d, x1_3d = x0_raw, x1_raw
+    else:
+        x0_3d, x1_3d = x1_raw, x0_raw
 
     def to_flat_2d(point_3d: np.ndarray) -> _Pt2:
         rel = point_3d - ctx.flat_origin
@@ -3417,7 +4631,6 @@ def _unfold_one_bend(
     q_e0_3d = state.ref_flat + state.rot @ (e0_3d - state.ref_3d)
     q_e1_3d = state.ref_flat + state.rot @ (e1_3d - state.ref_3d)
     d_out_flat_3d = state.rot @ d_out
-    bend_info = step.bend_info
     direction: SheetMetalBendDirection = (
         "up" if step.bend_face == bend_info.inner_face else "down"
     )
@@ -3429,31 +4642,97 @@ def _unfold_one_bend(
         angle = bend_info.bend_angle
         ba = r_neu * angle
         neutral_area = ba * bend_info.width
-        ba0 = ba1 = ba
+        q_x0_3d = q_e0_3d + ba * d_out_flat_3d
+        q_x1_3d = q_e1_3d + ba * d_out_flat_3d
+        strip_pts = _ensure_ccw_2d(
+            [
+                to_flat_2d(q_e0_3d),
+                to_flat_2d(q_x0_3d),
+                to_flat_2d(q_x1_3d),
+                to_flat_2d(q_e1_3d),
+            ]
+        )
+        strip_edges = [
+            _FlatBoundaryEdge(strip_pts[i], strip_pts[(i + 1) % 4]) for i in range(4)
+        ]
+        line_start_2d = to_flat_2d(q_e0_3d + 0.5 * ba * d_out_flat_3d)
+        line_end_2d = to_flat_2d(q_e1_3d + 0.5 * ba * d_out_flat_3d)
     else:
-        r_in, r_out = bend_info.inner_radius_mid, bend_info.outer_radius_mid
-        r_neu = r_in + ctx.k_val * ctx.sheet_t
+        cos_a = math.cos(bend_info.semi_angle)
+        sin_a = abs(math.sin(bend_info.semi_angle))
+        if sin_a <= 1.0e-12:
+            raise ValueError("Degenerate zero-semi-angle ConePatch in conical unfold.")
+        # Match each entry endpoint (e0_3d, e1_3d) to its true radial distance on the cone.
+        r_in_e0 = bend_info.reference_radius + ze0 * math.tan(bend_info.semi_angle)
+        r_in_e1 = bend_info.reference_radius + ze1 * math.tan(bend_info.semi_angle)
+        r_n_e0 = r_in_e0 + ctx.k_val * ctx.sheet_t / cos_a
+        r_n_e1 = r_in_e1 + ctx.k_val * ctx.sheet_t / cos_a
+        if r_n_e0 <= 0.0 or r_n_e1 <= 0.0:
+            raise ValueError("Conical bend neutral radius must remain strictly positive.")
+        r_in = 0.5 * (r_in_e0 + r_in_e1)
+        r_out = r_in + ctx.sheet_t / cos_a
+        r_neu = r_in + ctx.k_val * ctx.sheet_t / cos_a
         angle = bend_info.bend_angle
         ba = r_neu * angle
-        r_n0 = bend_info.inner_radius_low + ctx.k_val * ctx.sheet_t / math.cos(
-            bend_info.semi_angle
-        )
-        r_n1 = bend_info.inner_radius_high + ctx.k_val * ctx.sheet_t / math.cos(
-            bend_info.semi_angle
-        )
-        ba0, ba1 = r_n0 * angle, r_n1 * angle
-        neutral_area = 0.5 * (r_n0 + r_n1) * angle * bend_info.slant_length
+        slant_len = float(np.linalg.norm(q_e1_3d - q_e0_3d))
+        neutral_area = 0.5 * (r_n_e0 + r_n_e1) * angle * slant_len
 
-    q_x0_3d = q_e0_3d + ba0 * d_out_flat_3d
-    q_x1_3d = q_e1_3d + ba1 * d_out_flat_3d
-    strip_2d = _ensure_ccw_2d(
-        [
-            to_flat_2d(q_e0_3d),
-            to_flat_2d(q_x0_3d),
-            to_flat_2d(q_x1_3d),
-            to_flat_2d(q_e1_3d),
+        # Exact conical development: circular annular sector with sweep phi = theta * sin(|alpha|).
+        l_e0 = r_n_e0 / sin_a
+        l_e1 = r_n_e1 / sin_a
+        if l_e1 >= l_e0:
+            g_unit = (q_e1_3d - q_e0_3d) / slant_len
+            apex_flat_3d = q_e0_3d - l_e0 * g_unit
+        else:
+            g_unit = (q_e0_3d - q_e1_3d) / slant_len
+            apex_flat_3d = q_e1_3d - l_e1 * g_unit
+        phi = angle * sin_a
+        g_exit_flat = math.cos(phi) * g_unit + math.sin(phi) * d_out_flat_3d
+        g_mid_flat = math.cos(0.5 * phi) * g_unit + math.sin(0.5 * phi) * d_out_flat_3d
+        q_x0_3d = apex_flat_3d + l_e0 * g_exit_flat
+        q_x1_3d = apex_flat_3d + l_e1 * g_exit_flat
+
+        apex_2d = to_flat_2d(apex_flat_3d)
+        p_e0_2d = to_flat_2d(q_e0_3d)
+        p_e1_2d = to_flat_2d(q_e1_3d)
+        p_x0_2d = to_flat_2d(q_x0_3d)
+        p_x1_2d = to_flat_2d(q_x1_3d)
+        # Determine whether sweeping from g_unit toward d_out_flat_3d is CCW in (flat_x, flat_y).
+        g2 = (float(np.dot(g_unit, ctx.flat_x)), float(np.dot(g_unit, ctx.flat_y)))
+        d2 = (
+            float(np.dot(d_out_flat_3d, ctx.flat_x)),
+            float(np.dot(d_out_flat_3d, ctx.flat_y)),
+        )
+        sweep_ccw = (g2[0] * d2[1] - g2[1] * d2[0]) > 0.0
+        # Build exact annular sector edges (oriented CCW by _canonicalize_and_split_piece_edges).
+        if l_e1 >= l_e0:
+            p_lo_e, p_hi_e, p_lo_x, p_hi_x = p_e0_2d, p_e1_2d, p_x0_2d, p_x1_2d
+            r_lo, r_hi = l_e0, l_e1
+        else:
+            p_lo_e, p_hi_e, p_lo_x, p_hi_x = p_e1_2d, p_e0_2d, p_x1_2d, p_x0_2d
+            r_lo, r_hi = l_e1, l_e0
+        raw_sector = [
+            _FlatBoundaryEdge(p_lo_e, p_hi_e),
+            _FlatBoundaryEdge(p_hi_e, p_hi_x, _FlatArcInfo(apex_2d, r_hi, sweep_ccw)),
+            _FlatBoundaryEdge(p_hi_x, p_lo_x),
+            _FlatBoundaryEdge(p_lo_x, p_lo_e, _FlatArcInfo(apex_2d, r_lo, not sweep_ccw)),
         ]
-    )
+        if _piece_signed_area_2d(raw_sector) < 0.0:
+            strip_edges = [
+                _FlatBoundaryEdge(
+                    e.end,
+                    e.start,
+                    None
+                    if e.arc is None
+                    else _FlatArcInfo(e.arc.center, e.arc.radius, not e.arc.ccw),
+                )
+                for e in reversed(raw_sector)
+            ]
+        else:
+            strip_edges = raw_sector
+        line_start_2d = to_flat_2d(apex_flat_3d + l_e0 * g_mid_flat)
+        line_end_2d = to_flat_2d(apex_flat_3d + l_e1 * g_mid_flat)
+
     bend_line = SheetMetalBendLine(
         bend_index=step.bend_index,
         inner_face_id=face_ids[bend_info.inner_face],
@@ -3463,24 +4742,25 @@ def _unfold_one_bend(
         neutral_radius=r_neu,
         bend_angle=angle,
         bend_allowance=ba,
-        flat_start=jnp.asarray(
-            to_flat_2d(q_e0_3d + 0.5 * ba0 * d_out_flat_3d), dtype=jnp.float64
-        ),
-        flat_end=jnp.asarray(
-            to_flat_2d(q_e1_3d + 0.5 * ba1 * d_out_flat_3d), dtype=jnp.float64
-        ),
+        flat_start=jnp.asarray(line_start_2d, dtype=jnp.float64),
+        flat_end=jnp.asarray(line_end_2d, dtype=jnp.float64),
         bend_direction=direction,
     )
+    # Exact downstream orthonormal frame alignment mapping (x0->x1, n_next) to (q_x0->q_x1, flat_n).
+    # This handles both cylindrical bends and conical in-plane development rotation phi = theta*sin(alpha).
+    flat_n = state.rot @ state.n_top
     n_next = _plane_outward_normal(model, step.next_top)
-    rot_axis = np.cross(n_next, state.n_top)
-    sin_norm = float(np.linalg.norm(rot_axis))
-    cos_ang = float(np.clip(np.dot(n_next, state.n_top), -1.0, 1.0))
-    r_unbend = (
-        _rodrigues_rotation(rot_axis / sin_norm, math.atan2(sin_norm, cos_ang))
-        if sin_norm > 1.0e-12
-        else np.eye(3, dtype=np.float64)
+    e_exit_3d = (x1_3d - x0_3d) / float(np.linalg.norm(x1_3d - x0_3d))
+    e_exit_flat = (q_x1_3d - q_x0_3d) / float(np.linalg.norm(q_x1_3d - q_x0_3d))
+    b_exit_3d = np.cross(n_next, e_exit_3d)
+    b_exit_3d = b_exit_3d / float(np.linalg.norm(b_exit_3d))
+    b_exit_flat = np.cross(flat_n, e_exit_flat)
+    b_exit_flat = b_exit_flat / float(np.linalg.norm(b_exit_flat))
+    rot_next = (
+        np.column_stack((e_exit_flat, b_exit_flat, flat_n))
+        @ np.column_stack((e_exit_3d, b_exit_3d, n_next)).T
     )
-    return state.rot @ r_unbend, x0_3d, q_x0_3d, strip_2d, bend_line, neutral_area
+    return rot_next, x0_3d, q_x0_3d, strip_edges, bend_line, neutral_area
 
 
 def _traverse_sheet_unfold(
@@ -3491,13 +4771,15 @@ def _traverse_sheet_unfold(
     cone_by_face: dict[int, _ConeBendInfo],
     ctx: _UnfoldContext,
     /,
-) -> tuple[list[list[_Pt2]], list[SheetMetalBendLine], float, set[int], set[int]]:
+) -> tuple[
+    list[list[_FlatBoundaryEdge]], list[SheetMetalBendLine], float, set[int], set[int]
+]:
     pts = np.asarray(model.geometry.vertex_points, dtype=np.float64)
     stat_p0 = pts[_face_outer_loop_vertices(model, stat_idx)[0]]
     visited_skins: set[int] = {stat_idx, stat_opp}
     visited_bends: set[tuple[int, int]] = set()
     bend_faces_all: set[int] = set()
-    flat_polygons: list[list[_Pt2]] = []
+    flat_pieces: list[list[_FlatBoundaryEdge]] = []
     bend_lines: list[SheetMetalBendLine] = []
     folded_neutral_area = 0.0
 
@@ -3506,6 +4788,14 @@ def _traverse_sheet_unfold(
     )
     while queue:
         skin_top, skin_bot, rot, ref_3d, ref_flat = queue.popleft()
+        if (
+            len(model.geometry.face_loops[skin_top]) > 1
+            or len(model.geometry.face_loops[skin_bot]) > 1
+        ):
+            raise ValueError(
+                f"Sheet skin faces ({skin_top}, {skin_bot}) contain interior cutout loops; "
+                "interior holes/cutouts are not yet supported by brep_unfold."
+            )
         n_top = _plane_outward_normal(model, skin_top)
         skin_area = _plane_face_area(model, skin_top)
         opp_area = _plane_face_area(model, skin_bot)
@@ -3520,7 +4810,11 @@ def _traverse_sheet_unfold(
             poly_2d.append(
                 (float(np.dot(rel, ctx.flat_x)), float(np.dot(rel, ctx.flat_y)))
             )
-        flat_polygons.append(_ensure_ccw_2d(poly_2d))
+        ccw_poly = _ensure_ccw_2d(poly_2d)
+        n_p = len(ccw_poly)
+        flat_pieces.append(
+            [_FlatBoundaryEdge(ccw_poly[i], ccw_poly[(i + 1) % n_p]) for i in range(n_p)]
+        )
         state = _SkinUnfoldState(skin_top, n_top, rot, ref_3d, ref_flat)
 
         for entry_edge, bend_face, bend_info in _tangent_bend_neighbors(
@@ -3542,15 +4836,15 @@ def _traverse_sheet_unfold(
             step = _BendStep(
                 entry_edge, exit_edge, bend_face, next_top, bend_info, len(bend_lines)
             )
-            rot_next, x0_3d, q_x0_3d, strip_2d, line, bend_area = _unfold_one_bend(
+            rot_next, x0_3d, q_x0_3d, strip_edges, line, bend_area = _unfold_one_bend(
                 model, state, step, ctx
             )
             folded_neutral_area += bend_area
-            flat_polygons.append(strip_2d)
+            flat_pieces.append(strip_edges)
             bend_lines.append(line)
             queue.append((next_top, next_bot, rot_next, x0_3d, q_x0_3d))
 
-    return flat_polygons, bend_lines, folded_neutral_area, visited_skins, bend_faces_all
+    return flat_pieces, bend_lines, folded_neutral_area, visited_skins, bend_faces_all
 
 
 # ---------------------------------------------------------------------------
@@ -3594,7 +4888,7 @@ def brep_unfold(
     flat_origin, flat_x, flat_y, flat_n = _plane_canonical_frame(model, stat_idx)
     ctx = _UnfoldContext(flat_origin, flat_x, flat_y, k_val, sheet_t)
     (
-        flat_polygons,
+        flat_pieces,
         bend_lines,
         folded_neutral_area,
         visited_skins,
@@ -3608,9 +4902,9 @@ def brep_unfold(
     _validate_all_sheet_faces_accounted(
         model, visited_skins, bend_faces_all, cyl_by_face, cone_by_face, sheet_t
     )
-    merged_loop = _merge_flat_polygons(flat_polygons)
+    merged_boundary = _merge_flat_pieces(flat_pieces)
     flat_model = _build_flat_planar_solid(
-        merged_loop,
+        merged_boundary,
         flat_origin,
         flat_x,
         flat_y,
@@ -3619,6 +4913,7 @@ def brep_unfold(
         coordinate_contract=model.coordinate_contract,
         tessellation=tessellation,
         source_id=source_id_,
+        assembly_graph=model.geometry.assembly_graph,
     )
     flat_area = _plane_face_area(flat_model, 0)
     area_rel_err = abs(flat_area - folded_neutral_area) / max(

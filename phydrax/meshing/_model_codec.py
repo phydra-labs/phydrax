@@ -5050,8 +5050,6 @@ def restore_boundary_layer_state(
     stored_layers: Any, stored_control: Any, stored_policy: Any, /
 ) -> tuple[Any, Any, Any]:
     """Reconstruct and independently reprove an actual retained advancing layer."""
-    from copy import copy
-
     from ..discretization._cell_geometry_validity import (
         CellValidityCertificate,
         CellValidityPolicy,
@@ -5118,8 +5116,18 @@ def restore_boundary_layer_state(
     geometry = _geometry(stored_layers.validity.geometry, layer_mesh)
     if not _same_model_content(stored_layers.validity.geometry, geometry):
         raise ValueError("Stored layer validity geometry changed.")
-    stored_validity = copy(stored_layers.validity)
-    object.__setattr__(stored_validity, "geometry", geometry)
+    from .._strict import reconstruct_strict
+
+    stored_validity = reconstruct_strict(
+        CellValidityCertificate,
+        {
+            **{
+                field.name: getattr(stored_layers.validity, field.name)
+                for field in dataclasses.fields(CellValidityCertificate)
+            },
+            "geometry": geometry,
+        },
+    )
     certificate = CellValidityCertificate.from_stored_fields(
         stored_validity,
         layer_mesh,

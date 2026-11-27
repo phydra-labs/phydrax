@@ -31,9 +31,10 @@ from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization._cell_mesh import CellBlock, CellMesh
 from ..discretization._periodic_topology import PeriodicMeshTopology
-from ..geometry._rational import binary64_spectral_upper
 from ..geometry.implicit._periodic_discovery import (
+    cartesian_lift_displacement_upper,
     lift_reduced_points,
+    periodic_vertex_root_distance,
     PeriodicImplicitSurface,
 )
 from ..typing import checked
@@ -134,6 +135,7 @@ class PeriodicImplicitVolume(StrictModule, NonTrainableState):
     quotient_region_components: int = eqx.field(static=True)
     measure: float = eqx.field(static=True)
     root_error: float = eqx.field(static=True)
+    lift_error: float = eqx.field(static=True)
 
     def __init__(
         self,
@@ -148,6 +150,7 @@ class PeriodicImplicitVolume(StrictModule, NonTrainableState):
         quotient_region_components: int,
         measure: float,
         root_error: float,
+        lift_error: float = 0.0,
     ) -> None:
         self.surface = surface
         self.result = result
@@ -160,6 +163,7 @@ class PeriodicImplicitVolume(StrictModule, NonTrainableState):
         self.quotient_region_components = int(quotient_region_components)
         self.measure = float(measure)
         self.root_error = float(root_error)
+        self.lift_error = float(lift_error)
 
     @property
     def mesh(self) -> CellMesh:
@@ -168,10 +172,9 @@ class PeriodicImplicitVolume(StrictModule, NonTrainableState):
     @property
     def vertex_root_distance(self) -> float:
         """Cartesian bound on every contour vertex's distance from a field root."""
-        # A reduced displacement d moves a point by d @ vectors in space.
-        vectors = np.asarray(self.surface.cell.vectors, dtype=np.float64)
-        stretch = binary64_spectral_upper(vectors)
-        return float(np.nextafter(stretch * self.root_error, np.inf))
+        return periodic_vertex_root_distance(
+            self.surface.cell, self.root_error, lift_error=self.lift_error
+        )
 
 
 def _quotient_components(mesh: CellMesh, topology: PeriodicMeshTopology, /) -> int:
@@ -284,6 +287,14 @@ def mesh_periodic_trigonometric_region(
     points = boundary.points
     coordinates, representatives, windings = lift_reduced_points(
         cell, points, boundary.orbits, boundary.windings
+    )
+    contour_rows = np.unique(boundary.surface)
+    lift_error = cartesian_lift_displacement_upper(
+        cell,
+        points,
+        coordinates[contour_rows],
+        representatives[contour_rows],
+        windings[contour_rows],
     )
     loops = np.asarray(polygons, dtype=np.int64)
     if np.linalg.det(np.asarray(cell.vectors, dtype=np.float64)) < 0.0:
@@ -411,4 +422,5 @@ def mesh_periodic_trigonometric_region(
         quotient_region_components=_quotient_components(periodic, topology),
         measure=float(np.sum(np.abs(np.concatenate(volumes)))),
         root_error=boundary.root_error,
+        lift_error=lift_error,
     )

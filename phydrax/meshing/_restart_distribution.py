@@ -10,6 +10,7 @@ from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax
+import numpy as np
 from jax.typing import ArrayLike
 
 from .._execution_runtime import ExecutionGroup
@@ -121,12 +122,18 @@ def repack_simplex_restart(
     axis_name: str = "simplex_restart_repack",
 ) -> SimplexRestartRepack:
     """Stage forest/field restoration, rebuild owner hashes, then accept atomically."""
-    from ._distribution import repack_sharded_owner_directory
+    from ._distribution import (
+        _owner_directory_lookup,
+        _owner_group_fail_if_any,
+        repack_sharded_owner_directory,
+    )
 
     if not isinstance(stored_state, OwnerLocalMigrationState):
         raise TypeError("stored_state must be OwnerLocalMigrationState.")
     if not isinstance(execution_group, ExecutionGroup):
         raise TypeError("execution_group must be ExecutionGroup.")
+    rank = _rank(execution_group)
+    part_count = len(execution_group.spec.process_indices)
     staged = prepare_ownerlocal_migration(
         stored_state,
         target_cell_owner_ranks,
@@ -135,11 +142,6 @@ def repack_simplex_restart(
         target_vertex_ids,
         execution_group,
         axis_name=f"{axis_name}_forest",
-    )
-    migrated_state = accept_ownerlocal_migration(
-        staged,
-        execution_group,
-        axis_name=f"{axis_name}_accept",
     )
     witness = repack_sharded_owner_directory(
         stored_directory_shards,
@@ -155,6 +157,69 @@ def repack_simplex_restart(
         source_map_id=source_map_id,
         source_context_id=source_context_id,
         axis_name=f"{axis_name}_directory",
+    )
+    migrated_forest = staged.candidate.forest
+    forest_cell_ids = np.asarray(migrated_forest.cell_ids, dtype=np.int64)
+    forest_cell_owners = np.asarray(migrated_forest.cell_owner_ranks, dtype=np.int32)
+    resolved_cell_owners = _owner_directory_lookup(
+        forest_cell_ids,
+        np.asarray(witness.cell_directory_ids, dtype=np.int64),
+        np.asarray(witness.cell_directory_owner_ranks, dtype=np.int32),
+        rank,
+        part_count,
+        execution_group,
+        f"{axis_name}_verify_cells",
+        "mesh-cells",
+    )
+    cell_fields = migrated_forest.cell_field_map()
+    live_cells = (
+        np.asarray(cell_fields["active"], dtype=np.bool_)
+        if "active" in cell_fields
+        else np.ones(forest_cell_ids.shape, dtype=np.bool_)
+    )
+    present_cells = resolved_cell_owners >= 0
+    cells_match = bool(
+        np.all(present_cells[live_cells])
+        and np.array_equal(
+            resolved_cell_owners[present_cells], forest_cell_owners[present_cells]
+        )
+    )
+    _owner_group_fail_if_any(
+        None
+        if cells_match
+        else "Repacked cell owner directory disagrees with migrated forest cell owners.",
+        execution_group,
+        f"{axis_name}_verify_cells_match",
+        "restart cell directory consistency",
+    )
+    forest_vertex_ids = np.asarray(migrated_forest.vertex_ids, dtype=np.int64)
+    forest_vertex_owners = np.asarray(migrated_forest.vertex_owner_ranks, dtype=np.int32)
+    resolved_vertex_owners = _owner_directory_lookup(
+        forest_vertex_ids,
+        np.asarray(witness.vertex_directory_ids, dtype=np.int64),
+        np.asarray(witness.vertex_directory_owner_ranks, dtype=np.int32),
+        rank,
+        part_count,
+        execution_group,
+        f"{axis_name}_verify_vertices",
+        "mesh-vertices",
+    )
+    vertices_match = bool(
+        np.all(resolved_vertex_owners >= 0)
+        and np.array_equal(resolved_vertex_owners, forest_vertex_owners)
+    )
+    _owner_group_fail_if_any(
+        None
+        if vertices_match
+        else "Repacked vertex owner directory disagrees with migrated forest vertex owners.",
+        execution_group,
+        f"{axis_name}_verify_vertices_match",
+        "restart vertex directory consistency",
+    )
+    migrated_state = accept_ownerlocal_migration(
+        staged,
+        execution_group,
+        axis_name=f"{axis_name}_accept",
     )
     return SimplexRestartRepack(
         migrated_state,

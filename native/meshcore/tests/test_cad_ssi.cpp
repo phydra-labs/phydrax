@@ -988,6 +988,230 @@ void test_worker_bit_invariance() {
   check_invariant(dome, d_lo, d_hi, no_per, plane_z05, d_lo, d_hi, no_per, true);
 }
 
+void test_audit_regressions() {
+  ModelBuilder mb;
+  // 1. Identical spheres with non-parallel pole axes (Z vs X).
+  const int32_t sph_z =
+      mb.add_sphere(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
+  const int32_t sph_x =
+      mb.add_sphere(0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0);
+  // 2. Identical cylinders for partial vs full coincidence extent checks.
+  const int32_t cyl_a =
+      mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
+  const int32_t cyl_b =
+      mb.add_cylinder(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0);
+  // 3. Two B-spline paraboloids separated by 1e-9 (must NOT certify coincident!).
+  const int32_t dome_0 = mb.add_paraboloid_bspline(1.0, -1.0);
+  const int32_t dome_sep = mb.add_paraboloid_bspline(1.0 + 1e-9, -1.0);
+  // 4. Perpendicular planes for step-budget failure check (must return kUnresolved, not kEmpty!).
+  const int32_t plane_xy = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+  const int32_t plane_xz = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+  // 5. Tangent cylinder-plane for verify_fitted_spline_interval 0 in N1 x N2 check.
+  const int32_t cyl_tan =
+      mb.add_cylinder(0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0);
+  const int32_t plane_y0 = mb.add_plane(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+
+  CadGeometry geom;
+  PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
+  const int64_t nreals = static_cast<int64_t>(mb.reals.size());
+  const double no_per[2] = {0.0, 0.0};
+  const double c_per[2] = {kTwoPi, 0.0};
+
+  // H6: Coincident spheres with non-parallel pole axes certify kCoincident.
+  {
+    const double s_lo[2] = {-kPi, -1.2}, s_hi[2] = {kPi, 1.2};
+    SsiOptions opts;
+    SsiResult res;
+    PHX_CHECK(intersect_surfaces(geom, sph_z, s_lo, s_hi, c_per, sph_x, s_lo, s_hi, c_per,
+                                 mb.reals.data(), mb.reals.data(), nreals, opts, res) == PHX_MC_OK);
+    PHX_CHECK(res.status == SsiStatus::kCoincident);
+    PHX_CHECK(res.overlap.coincident);
+  }
+
+  // B 2.9: Partial vs full coincidence extents & partial flag.
+  {
+    const double a_lo[2] = {0.0, 0.0}, a_hi[2] = {kTwoPi, 2.0};
+    const double b_part_lo[2] = {0.0, 1.0}, b_part_hi[2] = {kTwoPi, 3.0};
+    SsiOverlapCertificate ov_part;
+    PHX_CHECK(certify_coincident_surfaces(geom, cyl_a, a_lo, a_hi, c_per, cyl_b, b_part_lo,
+                                          b_part_hi, c_per, mb.reals.data(), mb.reals.data(),
+                                          nreals, ov_part));
+    PHX_CHECK(ov_part.coincident);
+    PHX_CHECK(ov_part.partial);
+    PHX_CHECK_NEAR(ov_part.overlap_b1_lo[1], 1.0, 1e-9);
+    PHX_CHECK_NEAR(ov_part.overlap_b1_hi[1], 2.0, 1e-9);
+    PHX_CHECK_NEAR(ov_part.overlap_b2_lo[1], 1.0, 1e-9);
+    PHX_CHECK_NEAR(ov_part.overlap_b2_hi[1], 2.0, 1e-9);
+
+    SsiOverlapCertificate ov_full;
+    PHX_CHECK(certify_coincident_surfaces(geom, cyl_a, a_lo, a_hi, c_per, cyl_b, a_lo, a_hi, c_per,
+                                          mb.reals.data(), mb.reals.data(), nreals, ov_full));
+    PHX_CHECK(ov_full.coincident);
+    PHX_CHECK(!ov_full.partial);
+  }
+
+  // C3: 1e-9 separated B-splines must NOT certify coincident.
+  {
+    const double d_lo[2] = {-1.0, -1.0}, d_hi[2] = {1.0, 1.0};
+    SsiOverlapCertificate ov;
+    PHX_CHECK(!certify_coincident_surfaces(geom, dome_0, d_lo, d_hi, no_per, dome_sep, d_lo, d_hi,
+                                           no_per, mb.reals.data(), mb.reals.data(), nreals, ov));
+  }
+
+  // B 10.1: Uncertain coefficient enclosures (coeff_lo < coeff_hi) on coaxial cylinders refuse
+  // coincidence and return kUnresolved.
+  {
+    std::vector<double> clo = mb.reals, chi = mb.reals;
+    for (std::size_t i = 0; i < clo.size(); ++i) {
+      clo[i] -= 1e-13;
+      chi[i] += 1e-13;
+    }
+    const double a_lo[2] = {0.0, 0.0}, a_hi[2] = {1.0, 1.0};
+    SsiOptions opts;
+    opts.max_depth = 6;
+    opts.max_boxes = 64;
+    SsiResult res;
+    const int32_t rc = intersect_surfaces(geom, cyl_a, a_lo, a_hi, no_per, cyl_b, a_lo, a_hi,
+                                          no_per, clo.data(), chi.data(), nreals, opts, res);
+    PHX_CHECK(rc == PHX_MC_UNRESOLVED);
+    PHX_CHECK(res.status == SsiStatus::kUnresolved);
+    PHX_CHECK(!res.overlap.coincident);
+  }
+
+  // B 2.8: Failed regular march under small step budget returns kUnresolved, NEVER kEmpty.
+  {
+    const double p1_lo[2] = {-5.0, -5.0}, p1_hi[2] = {5.0, 5.0};
+    const double p2_lo[2] = {-10.0, -10.0}, p2_hi[2] = {10.0, 10.0};
+    SsiOptions opts;
+    opts.step_size = 0.2;
+    opts.max_steps = 2;
+    SsiResult res;
+    const int32_t rc = intersect_surfaces(geom, plane_xy, p1_lo, p1_hi, no_per, plane_xz, p2_lo,
+                                          p2_hi, no_per, mb.reals.data(), mb.reals.data(), nreals,
+                                          opts, res);
+    PHX_CHECK(rc == PHX_MC_UNRESOLVED);
+    PHX_CHECK(res.status == SsiStatus::kUnresolved);
+    PHX_CHECK(!res.unresolved.empty());
+  }
+
+  // H8: Fitting a non-parabolic branch where 0 in N1 x N2 fails closed on angular bound.
+  {
+    SsiBranch synthetic;
+    synthetic.complete = true;
+    for (int i = 0; i < 4; ++i) {
+      SsiChart ch{};
+      ch.axis = 1;
+      const double z0 = -1.0 + 0.5 * i;
+      const double z1 = z0 + 0.5;
+      ch.start[0] = 0.0, ch.start[1] = z0, ch.start[2] = 0.0, ch.start[3] = z0;
+      ch.end[0] = 0.0, ch.end[1] = z1, ch.end[2] = 0.0, ch.end[3] = z1;
+      ch.lower[0] = -1e-3, ch.upper[0] = 1e-3;
+      ch.lower[1] = z0, ch.upper[1] = z1;
+      ch.lower[2] = -1e-3, ch.upper[2] = 1e-3;
+      ch.lower[3] = z0, ch.upper[3] = z1;
+      ch.contraction = 0.1;
+      synthetic.charts.push_back(ch);
+    }
+    SsiFittedSpline fitted;
+    const bool cert = fit_ssi_branch_spline(geom, cyl_tan, plane_y0, mb.reals.data(),
+                                            mb.reals.data(), nreals, synthetic,
+                                            /*is_parabolic=*/false, nullptr, nullptr, no_per,
+                                            no_per, 1e-6, 1e-4, fitted);
+    PHX_CHECK(!cert);
+    PHX_CHECK(!fitted.certified);
+  }
+
+  // M1: C-ABI phx_mc_cad_intersect_surfaces zeroes summary on errors and rejects NaN/negative opts.
+  {
+    const phx_mc_cad_model mv = mb.view();
+    phx_mc_cad_ssi_request req{};
+    req.model = &mv;
+    req.surf1 = plane_xy;
+    req.surf2 = plane_xz;
+    req.b1_lo[0] = -1.0, req.b1_lo[1] = -1.0, req.b1_hi[0] = 1.0, req.b1_hi[1] = 1.0;
+    req.b2_lo[0] = -1.0, req.b2_lo[1] = -1.0, req.b2_hi[0] = 1.0, req.b2_hi[1] = 1.0;
+    req.step_size = -0.1;
+    phx_mc_cad_ssi_result* handle = nullptr;
+    phx_mc_cad_ssi_summary summary{};
+    std::memset(&summary, 0x5A, sizeof(summary));
+    PHX_CHECK(phx_mc_cad_intersect_surfaces(&req, &handle, &summary) == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(handle == nullptr);
+    PHX_CHECK(summary.status == 0 && summary.branch_count == 0 && summary.unresolved_count == 0);
+
+    req.step_size = std::numeric_limits<double>::quiet_NaN();
+    std::memset(&summary, 0x5A, sizeof(summary));
+    PHX_CHECK(phx_mc_cad_intersect_surfaces(&req, &handle, &summary) == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(summary.branch_count == 0);
+
+    req.step_size = 0.1;
+    req.coeff_count = -1;
+    std::memset(&summary, 0x5A, sizeof(summary));
+    PHX_CHECK(phx_mc_cad_intersect_surfaces(&req, &handle, &summary) == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(summary.branch_count == 0);
+  }
+
+  // Simultaneous codimension-2 boundary corner entry/exit with 1-ULP coeff_lo < coeff_hi:
+  // flat surface z = 0 on [0, 1]^2 (x = 2u-1, y = 2v-1, extrapolable outside [0, 1] like a
+  // T-spline) vs tilted B-spline z = y on exact knot domain [-1, 1]^2.
+  {
+    ModelBuilder mb_corner;
+    const double knots_ext[6] = {-0.25, -0.25, -0.25, 1.25, 1.25, 1.25};
+    const double knots11[6] = {-1.0, -1.0, -1.0, 1.0, 1.0, 1.0};
+    const double ctrl_ext[3] = {-1.5, 0.0, 1.5};
+    const double ctrl[3] = {-1.0, 0.0, 1.0};
+    std::vector<double> r_flat;
+    r_flat.insert(r_flat.end(), knots_ext, knots_ext + 6);
+    r_flat.insert(r_flat.end(), knots_ext, knots_ext + 6);
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        r_flat.push_back(ctrl_ext[i]);
+        r_flat.push_back(ctrl_ext[j]);
+        r_flat.push_back(0.0);
+      }
+    }
+    for (int k = 0; k < 9; ++k) r_flat.push_back(1.0);
+    const int32_t s_flat = mb_corner.add_node(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 2, 3, 3}, r_flat);
+
+    std::vector<double> r_tilt;
+    r_tilt.insert(r_tilt.end(), knots11, knots11 + 6);
+    r_tilt.insert(r_tilt.end(), knots11, knots11 + 6);
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        r_tilt.push_back(ctrl[i]);
+        r_tilt.push_back(ctrl[j]);
+        r_tilt.push_back(ctrl[j]);
+      }
+    }
+    for (int k = 0; k < 9; ++k) r_tilt.push_back(1.0);
+    const int32_t s_tilt = mb_corner.add_node(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 2, 3, 3}, r_tilt);
+
+    CadGeometry g_corner;
+    PHX_CHECK(g_corner.bind(mb_corner.view()) == PHX_MC_OK);
+    std::vector<double> clo = mb_corner.reals, chi = mb_corner.reals;
+    const int64_t flat_end = mb_corner.real_offsets[1];
+    for (int64_t r = 12; r < flat_end - 9; ++r) {
+      clo[static_cast<std::size_t>(r)] = std::nextafter(clo[static_cast<std::size_t>(r)], -1e300);
+      chi[static_cast<std::size_t>(r)] = std::nextafter(chi[static_cast<std::size_t>(r)], 1e300);
+    }
+    const double b1_lo[2] = {0.0, 0.0}, b1_hi[2] = {1.0, 1.0};
+    const double b2_lo[2] = {-1.0, -1.0}, b2_hi[2] = {1.0, 1.0};
+    SsiOptions opts;
+    opts.step_size = 0.15;
+    SsiResult res;
+    const int32_t rc = intersect_surfaces(g_corner, s_flat, b1_lo, b1_hi, no_per, s_tilt, b2_lo,
+                                          b2_hi, no_per, clo.data(), chi.data(),
+                                          static_cast<int64_t>(clo.size()), opts, res);
+    PHX_CHECK(rc == PHX_MC_OK);
+    PHX_CHECK(res.status == SsiStatus::kComplete);
+    PHX_CHECK(res.unresolved.empty());
+    PHX_CHECK(res.branches.size() == 1);
+    if (res.branches.size() == 1) {
+      PHX_CHECK(!res.branches[0].branch.closed);
+    }
+    verify_all_branches_on_surfaces(g_corner, s_flat, s_tilt, res);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1000,5 +1224,6 @@ int main() {
   test_certified_spline_fitting();
   test_brep_boolean_callback_bridge();
   test_worker_bit_invariance();
+  test_audit_regressions();
   return phx::mc::test::finish("test_cad_ssi");
 }

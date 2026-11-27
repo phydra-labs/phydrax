@@ -172,13 +172,14 @@ def approximate_inverses(matrices: np.ndarray, /) -> np.ndarray:
     if matrices.ndim != 3 or matrices.shape[1] != matrices.shape[2]:
         raise ValueError("Preconditioner matrices must have shape (count, n, n).")
     count, dimension = matrices.shape[0], matrices.shape[-1]
-    if count == 0:
+    if count == 0 or dimension == 0:
         return np.zeros_like(matrices)
     if 1 <= dimension <= 6:
-        from ..._meshcore import invert_small_matrices
+        from ..._meshcore import invert_small_matrices, meshcore_available
 
-        inverses = invert_small_matrices(matrices)
-        return np.where(np.isfinite(inverses), inverses, 0.0)
+        if meshcore_available():
+            inverses = invert_small_matrices(matrices)
+            return np.where(np.isfinite(inverses), inverses, 0.0)
     kernel = _small_preconditioners if dimension <= 4 else _dense_preconditioners
     identity = np.eye(dimension, dtype=np.float64)
     inverses = np.empty_like(matrices)
@@ -208,12 +209,12 @@ def krawczyk(
     dimension = lower.shape[1]
     if (
         dimension == 0
-        or np.any(np.isnan(lower))
-        or np.any(np.isnan(upper))
+        or np.any(~np.isfinite(lower))
+        or np.any(~np.isfinite(upper))
         or np.any(lower > upper)
     ):
         raise ValueError(
-            "Krawczyk bounds must be ordered, non-NaN, and nonempty in dimension."
+            "Krawczyk bounds must be finite, ordered, and nonempty in dimension."
         )
     if parameter_axis is not None and (
         isinstance(parameter_axis, bool)
@@ -277,10 +278,12 @@ def krawczyk(
     excluded = finite & np.any(
         (result_upper < box_lower) | (result_lower > box_upper), axis=1
     )
+    sum_terms = max(8, free.size + 1)
+    row_gamma = sum_terms * _UNIT / (1.0 - sum_terms * _UNIT)
     contraction = np.max(
         np.nextafter(
             np.sum(interval_magnitude(residual_lower, residual_upper), axis=2)
-            * (1.0 + 8.0 * _UNIT),
+            * (1.0 + row_gamma),
             np.inf,
         ),
         axis=1,

@@ -20,7 +20,7 @@ from .._execution_runtime import ExecutionGroup
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..discretization._cell_mesh import CellMesh
+from ..discretization._cell_mesh import CellMesh, EmptyLocalCellMeshAuthority
 from ..discretization._distributed_field import DistributedHaloPlan
 from ..discretization._mapped_locator import prepare_owner_local_mapped_cell_locator
 from ..discretization._view_support import OwnerLocalCellGeometry, OwnerLocalFieldSupport
@@ -50,6 +50,7 @@ from ..lifecycle import (
     CompositionRebindReceipt,
     CompositionTransport,
 )
+from ..lifecycle._composition_rebind import _transport_accepted
 from ..linalg._distributed import (
     DistributedKrylovPolicy,
     DistributedLinearOperator,
@@ -265,7 +266,14 @@ class PreparedMovingOversetPoissonUpdate(StrictModule, NonTrainableState):
             raise ValueError(
                 "Moving Poisson evidence must cover every overset part exactly once."
             )
-        accepted = candidate.complete and all(item.accepted for item in ordered)
+        transports_accepted = all(
+            _transport_accepted(item) for item in motion.rebind.transports
+        )
+        accepted = (
+            candidate.complete
+            and all(item.accepted for item in ordered)
+            and transports_accepted
+        )
         if collective_accepted is not None:
             accepted = accepted and collective_accepted
         self.previous = previous
@@ -293,7 +301,10 @@ class PreparedMovingOversetPoissonUpdate(StrictModule, NonTrainableState):
     def commit(self, /, *, accepted_boundary: bool) -> CompositionRebindReceipt:
         if not isinstance(accepted_boundary, bool):
             raise TypeError("accepted_boundary must be a host bool.")
-        boundary = accepted_boundary and self.accepted
+        transports_accepted = all(
+            _transport_accepted(item) for item in self.motion.rebind.transports
+        )
+        boundary = accepted_boundary and self.accepted and transports_accepted
         if self.execution_group is not None:
             rejected = _synchronize_owner_search_failure(
                 not boundary,
@@ -917,6 +928,43 @@ def _rebind_successor_spec(
     )
 
 
+def _owner_local_fe_carrier(
+    view: OwnerLocalCellGeometry,
+    plan: FiniteElementPlan,
+    execution_group: ExecutionGroup,
+    name: str,
+    role: str,
+    /,
+) -> tuple[CellMesh, Any]:
+    """Reconstruct a local FE carrier, using an authorized empty mesh when zero-resident."""
+    mesh, geometry = view.reconstruct_local_geometry()
+    if mesh is not None and geometry is not None:
+        return mesh, geometry
+    if np.asarray(view.cell_ids).size != 0:
+        raise ValueError(f"Owner-local {role} part {name!r} has no FE mesh.")
+    if view.blocks:
+        block_name = view.blocks[0].name
+        cell_kind = view.blocks[0].cell_kind
+    elif plan.mesh.blocks:
+        block_name = plan.mesh.blocks[0].name
+        cell_kind = plan.mesh.blocks[0].cell_kind
+    else:
+        raise ValueError(f"Owner-local {role} part {name!r} lacks block metadata.")
+    authority = EmptyLocalCellMeshAuthority(
+        view.source_topology_id,
+        view.source_geometry_id,
+        view.distribution_id,
+        execution_group.spec.group_id,
+        view.owner_rank,
+        view.owner_directory_data.part_count,
+        block_name,
+        cell_kind,
+        view.topological_dimension,
+        np.asarray(view.coordinates).shape[1],
+    )
+    return CellMesh.empty_local(authority), None
+
+
 def _prepare_owner_local_moving_poisson_update(
     composition: Composition,
     previous: OversetConnectivity,
@@ -952,18 +1000,6 @@ def _prepare_owner_local_moving_poisson_update(
     _require_owner_local_face_halos(
         names, target_views, execution_group, "moving_overset_poisson_target"
     )
-    if (
-        set(plans) != set(names)
-        or set(source_parts) != set(names)
-        or set(target_parts) != set(names)
-        or successor_assembly.local_rank != previous.assembly.local_rank
-    ):
-        raise ValueError(
-            "Owner-local FE plans and source/successor views must cover every overset part."
-        )
-    if any(not isinstance(plan, FiniteElementPlan) for plan in plans.values()):
-        raise TypeError("Owner-local plans must contain FiniteElementPlan values.")
-
     source_discretizations: dict[str, FiniteElementDiscretization] = {}
     source_coefficients: dict[str, Array] = {}
     field_entries: dict[str, CompositionEntry] = {}
@@ -971,85 +1007,130 @@ def _prepare_owner_local_moving_poisson_update(
     target_discretizations: dict[str, FiniteElementDiscretization] = {}
     target_reconstructions: dict[str, Any] = {}
     coefficient_ids: dict[str, np.ndarray] = {}
-    for name in names:
-        source_view = source_views[name]
-        target_view = target_views[name]
-        source_mesh, source_geometry = source_view.reconstruct_local_geometry()
-        target_mesh, target_geometry = target_view.reconstruct_local_geometry()
-        if source_mesh is None or source_geometry is None:
-            raise ValueError(f"Owner-local source part {name!r} has no FE mesh.")
-        if target_mesh is None or target_geometry is None:
-            raise ValueError(f"Owner-local successor part {name!r} has no FE mesh.")
+    successor_specs: dict[str, OversetPartSpec] = {}
+    preflight_error: Exception | None = None
+    try:
         if (
-            source_view.source_topology_id != target_view.source_topology_id
-            or not np.array_equal(
-                np.asarray(source_view.cell_ids), np.asarray(target_view.cell_ids)
-            )
+            set(plans) != set(names)
+            or set(source_parts) != set(names)
+            or set(target_parts) != set(names)
+            or successor_assembly.local_rank != previous.assembly.local_rank
         ):
             raise ValueError(
-                f"Owner-local Poisson part {name!r} changed topology; transfer its FE state through FiniteElementTopologyTransaction.adapt_owner_local first."
+                "Owner-local FE plans and source/successor views must cover every overset part."
             )
-        plan = plans[name]
-        if (
-            plan.mesh.mesh_id != source_mesh.mesh_id
-            or plan.coordinate_spec.geometry_layout_id
-            != source_geometry.geometry_layout_id
-        ):
-            raise ValueError(f"Accepted local FE plan for {name!r} is stale.")
-        fe_entry = composition.entry(f"fe:{name}")
-        if fe_entry.role != "discretization" or not isinstance(
-            fe_entry.value, FiniteElementDiscretization
-        ):
-            raise TypeError(f"Composition FE entry for {name!r} is malformed.")
-        source_discretization = fe_entry.value
-        if source_discretization.plan_id != plan.plan_id:
-            raise ValueError(f"Composition FE entry for {name!r} binds another plan.")
-        _require_scalar_simplex_p1(plan, source_discretization, field_name, name)
-        state_entry = _state_entry(composition, fe_entry.entry_id, name)
-        coefficients = state_entry.value
-        if not isinstance(coefficients, Array) or coefficients.shape != (
-            source_discretization.dof_maps[0].global_dof_count,
-        ):
-            raise ValueError(
-                f"Accepted local FE state for {name!r} has a stale DOF layout."
-            )
-        target_plan = FiniteElementPlan(
-            target_mesh,
-            plan.fields,
-            precision_policy=plan.precision_policy,
-            coordinate_spec=target_geometry,
-            coefficient_dtype=plan.coefficient_dtype,
-            coordinate_measure=plan.coordinate_measure,
-        )
-        target_discretization = target_plan.prepare(
-            numeric_version=f"owner-local-overset-motion:{target_view.local_view_id}"
-        )
-        _require_scalar_simplex_p1(target_plan, target_discretization, field_name, name)
-        if source_discretization.dof_maps[0].dof_map_id != (
-            target_discretization.dof_maps[0].dof_map_id
-        ):
-            raise ValueError(
-                f"Owner-local Poisson part {name!r} changed FE DOF identity; use adapt_owner_local."
-            )
-        source_discretizations[name] = source_discretization
-        source_coefficients[name] = coefficients
-        field_entries[name] = fe_entry
-        state_entries[name] = state_entry
-        target_discretizations[name] = target_discretization
-        target_reconstructions[name] = _owner_local_reconstruction(
-            target_view, target_discretization, field_name
-        )
-        coefficient_ids[name] = _owner_local_coefficient_ids(
-            target_discretization, field_name
-        )
+        if any(not isinstance(plan, FiniteElementPlan) for plan in plans.values()):
+            raise TypeError("Owner-local plans must contain FiniteElementPlan values.")
 
-    successor_specs = {
-        name: _rebind_successor_spec(
-            next(spec for spec in previous.specs if spec.part_name == name),
-            target_parts[name],
+        for name in names:
+            source_view = source_views[name]
+            target_view = target_views[name]
+            plan = plans[name]
+            source_mesh, source_geometry = _owner_local_fe_carrier(
+                source_view, plan, execution_group, name, "source"
+            )
+            target_mesh, target_geometry = _owner_local_fe_carrier(
+                target_view, plan, execution_group, name, "successor"
+            )
+            if (
+                source_view.source_topology_id != target_view.source_topology_id
+                or not np.array_equal(
+                    np.asarray(source_view.cell_ids), np.asarray(target_view.cell_ids)
+                )
+            ):
+                raise ValueError(
+                    f"Owner-local Poisson part {name!r} changed topology; transfer its FE state through FiniteElementTopologyTransaction.adapt_owner_local first."
+                )
+            if plan.mesh.mesh_id != source_mesh.mesh_id or (
+                source_geometry is not None
+                and plan.coordinate_spec.geometry_layout_id
+                != source_geometry.geometry_layout_id
+            ):
+                raise ValueError(f"Accepted local FE plan for {name!r} is stale.")
+            fe_entry = composition.entry(f"fe:{name}")
+            if fe_entry.role != "discretization" or not isinstance(
+                fe_entry.value, FiniteElementDiscretization
+            ):
+                raise TypeError(f"Composition FE entry for {name!r} is malformed.")
+            source_discretization = fe_entry.value
+            if source_discretization.plan_id != plan.plan_id:
+                raise ValueError(f"Composition FE entry for {name!r} binds another plan.")
+            _require_scalar_simplex_p1(plan, source_discretization, field_name, name)
+            state_entry = _state_entry(composition, fe_entry.entry_id, name)
+            coefficients = state_entry.value
+            if not isinstance(coefficients, Array) or coefficients.shape != (
+                source_discretization.dof_maps[0].global_dof_count,
+            ):
+                raise ValueError(
+                    f"Accepted local FE state for {name!r} has a stale DOF layout."
+                )
+            target_plan = (
+                FiniteElementPlan(
+                    target_mesh,
+                    plan.fields,
+                    precision_policy=plan.precision_policy,
+                    coordinate_spec=target_geometry,
+                    coefficient_dtype=plan.coefficient_dtype,
+                    coordinate_measure=plan.coordinate_measure,
+                )
+                if target_geometry is not None
+                else FiniteElementPlan(
+                    target_mesh,
+                    plan.fields,
+                    precision_policy=plan.precision_policy,
+                    coefficient_dtype=plan.coefficient_dtype,
+                    coordinate_measure=plan.coordinate_measure,
+                )
+            )
+            target_discretization = target_plan.prepare(
+                numeric_version=f"owner-local-overset-motion:{target_view.local_view_id}"
+            )
+            _require_scalar_simplex_p1(
+                target_plan, target_discretization, field_name, name
+            )
+            if source_discretization.dof_maps[0].dof_map_id != (
+                target_discretization.dof_maps[0].dof_map_id
+            ):
+                raise ValueError(
+                    f"Owner-local Poisson part {name!r} changed FE DOF identity; use adapt_owner_local."
+                )
+            source_discretizations[name] = source_discretization
+            source_coefficients[name] = coefficients
+            field_entries[name] = fe_entry
+            state_entries[name] = state_entry
+            target_discretizations[name] = target_discretization
+            if np.asarray(target_view.cell_ids).size > 0:
+                target_reconstructions[name] = _owner_local_reconstruction(
+                    target_view, target_discretization, field_name
+                )
+                coefficient_ids[name] = _owner_local_coefficient_ids(
+                    target_discretization, field_name
+                )
+
+        successor_specs = {
+            name: _rebind_successor_spec(
+                next(spec for spec in previous.specs if spec.part_name == name),
+                target_parts[name],
+            )
+            for name in advances
+        }
+    except Exception as error:
+        preflight_error = error
+    if _synchronize_owner_search_failure(
+        preflight_error is not None,
+        execution_group.devices,
+        "moving_overset_poisson_preflight",
+    ):
+        if isinstance(preflight_error, TypeError):
+            raise preflight_error
+        detail = (
+            str(preflight_error)
+            if preflight_error is not None
+            else "another owner rejected its local FE inputs"
         )
-        for name in advances
-    }
+        raise ValueError(
+            "Owner-local moving Poisson preflight failed collectively: " + detail
+        )
     candidate = previous.moved_from_advances(
         advances,
         successor_specs=successor_specs,
@@ -1192,16 +1273,45 @@ def _prepare_owner_local_moving_poisson_update(
                 successful=jnp.asarray(part.accepted, dtype=jnp.bool_),
             )
         )
-    motion = prepare_overset_motion_rebind(
-        composition,
-        previous,
-        candidate,
-        transports=(*transports, *state_transports),
-        reprepare=(*reprepare, *new_fe_entries),
-        retain=tuple(retain),
-        invalidate=tuple(invalidate),
+    motion: PreparedOversetMotion | None = None
+    rebind_error: Exception | None = None
+    try:
+        motion = prepare_overset_motion_rebind(
+            composition,
+            previous,
+            candidate,
+            transports=(*transports, *state_transports),
+            reprepare=(*reprepare, *new_fe_entries),
+            retain=tuple(retain),
+            invalidate=tuple(invalidate),
+        )
+    except Exception as error:
+        rebind_error = error
+    if _synchronize_owner_search_failure(
+        rebind_error is not None,
+        execution_group.devices,
+        "moving_overset_poisson_rebind",
+    ):
+        if isinstance(rebind_error, TypeError):
+            raise rebind_error
+        detail = (
+            str(rebind_error)
+            if rebind_error is not None
+            else "another owner rejected its composition rebind staging"
+        )
+        raise ValueError(
+            "Owner-local moving Poisson rebind staging failed collectively: " + detail
+        )
+    if motion is None:
+        raise ValueError("Owner-local moving Poisson rebind staging failed collectively.")
+    transports_accepted = all(
+        _transport_accepted(item) for item in motion.rebind.transports
     )
-    local_accepted = candidate.complete and all(part.accepted for part in part_evidence)
+    local_accepted = (
+        candidate.complete
+        and all(part.accepted for part in part_evidence)
+        and transports_accepted
+    )
     globally_rejected = _synchronize_owner_search_failure(
         not local_accepted,
         execution_group.devices,

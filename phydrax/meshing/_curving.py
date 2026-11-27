@@ -1105,6 +1105,7 @@ class _NodeClasses(NamedTuple):
     resolved: np.ndarray
     constrained: np.ndarray
     fixed: np.ndarray
+    occurrence_paths: tuple[tuple[str, ...], ...] = ()
 
 
 def _node_classes(
@@ -1120,11 +1121,18 @@ def _node_classes(
     dims = np.full((count,), -1, dtype=np.int64)
     indices = np.full((count,), -1, dtype=np.int64)
     status = np.full((count,), BRepProjectionStatus.FAILED, dtype=np.int8)
+    occurrence_paths: list[tuple[str, ...]] = [()] * count
     for level, classes in enumerate(levels):
         selected = owner_dims == level
         dims[selected] = classes.dimensions[owner_rows[selected]]
         indices[selected] = classes.indices[owner_rows[selected]]
         status[selected] = classes.status[owner_rows[selected]]
+        selected_rows = np.flatnonzero(selected)
+        owner_selected = owner_rows[selected]
+        for node_row, owner_row in zip(
+            selected_rows.tolist(), owner_selected.tolist(), strict=True
+        ):
+            occurrence_paths[node_row] = classes.occurrence_paths[owner_row]
     constrained = (dims >= 0) & (dims <= 2) & (dims < mesh.ambient_dimension)
     return _NodeClasses(
         dims,
@@ -1132,6 +1140,7 @@ def _node_classes(
         np.isin(status, _RESOLVED_STATUS),
         constrained,
         owner_dims == 0,
+        tuple(occurrence_paths),
     )
 
 
@@ -1451,6 +1460,7 @@ class _NodeProjectionCache:
     rows: np.ndarray | None = None
     dimensions: np.ndarray | None = None
     indices: np.ndarray | None = None
+    occurrence_paths: tuple[tuple[str, ...], ...] | None = None
     queries: np.ndarray | None = None
     feet: np.ndarray | None = None
     residuals: np.ndarray | None = None
@@ -1470,6 +1480,12 @@ def _node_residuals(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Closest points, residuals, unit normals-space projectors of constrained nodes."""
     rows = np.flatnonzero(classes.constrained)
+    node_paths = (
+        classes.occurrence_paths
+        if classes.occurrence_paths
+        else ((),) * coordinates.shape[0]
+    )
+    row_paths = tuple(node_paths[int(row)] for row in rows.tolist())
     ambient = coordinates.shape[1]
     residuals = np.zeros((coordinates.shape[0],))
     query = np.ascontiguousarray(coordinates[rows], dtype=np.float64)
@@ -1484,6 +1500,7 @@ def _node_residuals(
         and cache.indices is not None
         and np.array_equal(cache.dimensions, classes.dimensions[rows])
         and np.array_equal(cache.indices, classes.indices[rows])
+        and cache.occurrence_paths == row_paths
         and cache.queries is not None
         and cache.queries.shape == query.shape
     ):
@@ -1494,60 +1511,111 @@ def _node_residuals(
     projected_residuals = np.empty(rows.size, dtype=np.float64)
     projectors = np.empty((rows.size, ambient, ambient), dtype=np.float64)
     if np.any(same):
-        assert cache is not None and cache.feet is not None
-        assert cache.residuals is not None and cache.projectors is not None
+        if (
+            cache is None
+            or cache.feet is None
+            or cache.residuals is None
+            or cache.projectors is None
+        ):
+            raise RuntimeError(
+                "Node projection cache hit lacks cached projection arrays."
+            )
         feet[same] = cache.feet[same]
         projected_residuals[same] = cache.residuals[same]
         projectors[same] = cache.projectors[same]
     missing = ~same
     if np.any(missing):
-        selected = rows[missing]
-        from ..geometry.brep._projection import NativeBRepProjection
+        missing_positions = np.flatnonzero(missing)
+        selected = rows[missing_positions]
+        identity = np.eye(ambient, dtype=np.float64)
+        resolved_selected = classes.resolved[selected]
+        if not np.all(resolved_selected):
+            unresolved_positions = missing_positions[~resolved_selected]
+            projected_residuals[unresolved_positions] = np.inf
+            feet[unresolved_positions] = query[unresolved_positions]
+            projectors[unresolved_positions] = identity
+        resolved_positions = missing_positions[resolved_selected]
+        if resolved_positions.size:
+            from ..geometry.brep._projection import NativeBRepProjection
 
-        if (
-            cache is not None
-            and cache.projection is projection
-            and cache.classes is classes
-            and isinstance(projection, NativeBRepProjection)
-        ):
-            if cache.preparation is None:
+            use_prepared = (
+                cache is not None
+                and cache.projection is projection
+                and cache.classes is classes
+                and isinstance(projection, NativeBRepProjection)
+            )
+            if use_prepared and cache is not None and cache.preparation is None:
                 cache.preparation = projection._prepare_project()
-            result = projection._project_prepared(
-                query[missing],
-                classes.dimensions[selected],
-                classes.indices[selected],
-                preparation=cache.preparation,
+            resolved_paths = tuple(
+                row_paths[int(position)] for position in resolved_positions.tolist()
             )
-        else:
-            result = projection.project(
-                query[missing], classes.dimensions[selected], classes.indices[selected]
-            )
-        failed = ~np.isin(np.asarray(result.status), _RESOLVED_STATUS)
-        projected_residuals[missing] = np.where(
-            failed, np.inf, np.asarray(result.residuals)
-        )
-        identity = np.eye(ambient)
-        tangents = np.asarray(result.tangents)
-        normals = np.asarray(result.normals)
-        fresh_projectors = np.zeros((selected.size, ambient, ambient))
-        edge = classes.dimensions[selected] == 1
-        face = classes.dimensions[selected] == 2
-        fresh_projectors[edge] = (
-            identity - tangents[edge, 0, :, None] * tangents[edge, 0, None, :]
-        )
-        fresh_projectors[face] = normals[face, :, None] * normals[face, None, :]
-        fresh_projectors[classes.dimensions[selected] == 0] = identity
-        unframed = ~np.all(np.isfinite(fresh_projectors), axis=(1, 2))
-        fresh_projectors[unframed] = identity
-        projectors[missing] = fresh_projectors
-        fresh_feet = np.asarray(result.points)
-        feet[missing] = np.where(np.isfinite(fresh_feet), fresh_feet, query[missing])
+            has_path = np.asarray([bool(path) for path in resolved_paths], dtype=np.bool_)
+            batches: list[tuple[np.ndarray, tuple[tuple[str, ...], ...] | None]] = []
+            if np.any(has_path):
+                with_path_positions = resolved_positions[has_path]
+                batches.append(
+                    (
+                        with_path_positions,
+                        tuple(
+                            row_paths[int(position)]
+                            for position in with_path_positions.tolist()
+                        ),
+                    )
+                )
+            if np.any(~has_path):
+                batches.append((resolved_positions[~has_path], None))
+            for batch_positions, batch_paths in batches:
+                batch_nodes = rows[batch_positions]
+                if (
+                    use_prepared
+                    and cache is not None
+                    and cache.preparation is not None
+                    and isinstance(projection, NativeBRepProjection)
+                ):
+                    result = projection._project_prepared(
+                        query[batch_positions],
+                        classes.dimensions[batch_nodes],
+                        classes.indices[batch_nodes],
+                        occurrence_paths=batch_paths,
+                        preparation=cache.preparation,
+                    )
+                else:
+                    result = projection.project(
+                        query[batch_positions],
+                        classes.dimensions[batch_nodes],
+                        classes.indices[batch_nodes],
+                        occurrence_paths=batch_paths,
+                    )
+                failed = ~np.isin(np.asarray(result.status), _RESOLVED_STATUS)
+                projected_residuals[batch_positions] = np.where(
+                    failed, np.inf, np.asarray(result.residuals)
+                )
+                tangents = np.asarray(result.tangents)
+                normals = np.asarray(result.normals)
+                fresh_projectors = np.zeros(
+                    (batch_nodes.size, ambient, ambient), dtype=np.float64
+                )
+                edge = classes.dimensions[batch_nodes] == 1
+                face = classes.dimensions[batch_nodes] == 2
+                fresh_projectors[edge] = (
+                    identity - tangents[edge, 0, :, None] * tangents[edge, 0, None, :]
+                )
+                fresh_projectors[face] = normals[face, :, None] * normals[face, None, :]
+                fresh_projectors[classes.dimensions[batch_nodes] == 0] = identity
+                unframed = ~np.all(np.isfinite(fresh_projectors), axis=(1, 2))
+                fresh_projectors[unframed] = identity
+                projectors[batch_positions] = fresh_projectors
+                fresh_feet = np.asarray(result.points)
+                feet[batch_positions] = np.where(
+                    np.isfinite(fresh_feet), fresh_feet, query[batch_positions]
+                )
     residuals[rows] = projected_residuals
     residuals[~classes.resolved] = np.inf
     if cache is not None and cache.projection is projection and cache.classes is classes:
         cache.rows = rows.copy()
         cache.dimensions = classes.dimensions[rows].copy()
         cache.indices = classes.indices[rows].copy()
+        cache.occurrence_paths = row_paths
         cache.queries = query
         cache.feet = feet.copy()
         cache.residuals = projected_residuals.copy()
@@ -1905,12 +1973,13 @@ def verify_curved_geometry(
 
 
 class _PeriodicNodes(NamedTuple):
-    """Target nodes and the isometry mapping their paired source nodes onto them."""
+    """Target nodes and topologically ordered isometries from their paired sources."""
 
     sources: np.ndarray
     targets: np.ndarray
     rotations: np.ndarray
     translations: np.ndarray
+    wave_offsets: tuple[int, ...]
 
 
 def _periodic_nodes(
@@ -1923,6 +1992,9 @@ def _periodic_nodes(
 
     A node belongs to a side when every vertex of its owning mesh entity is in
     the side's vertex scope; sides are paired on the straight positions.
+    Multi-axis chains are ordered into topological waves from canonical root
+    sources, and duplicate targets are admitted only when their composed root
+    isometries commute consistently.
     """
     ambient = mesh.ambient_dimension
     if not periodic:
@@ -1932,6 +2004,7 @@ def _periodic_nodes(
             empty,
             np.zeros((0, ambient, ambient), dtype=np.float64),
             np.zeros((0, ambient), dtype=np.float64),
+            (0,),
         )
     owner_dims, owner_rows = _node_owners(mesh, straight)
     coordinates = np.asarray(straight.coordinates, dtype=np.float64)
@@ -1940,7 +2013,7 @@ def _periodic_nodes(
         _incidence_pairs(mesh, 0, dimension)
         for dimension in range(mesh.topological_dimension + 1)
     )
-    sources, targets, rotations, translations = [], [], [], []
+    edges_by_target: dict[int, list[tuple[int, np.ndarray, np.ndarray]]] = {}
     for coupling in periodic:
         if not isinstance(coupling, PeriodicCoupling):
             raise TypeError("periodic must contain PeriodicCoupling values.")
@@ -1966,35 +2039,114 @@ def _periodic_nodes(
         source_rows, target_rows = coupling.match_points(
             coordinates[source_nodes], coordinates[target_nodes]
         )
-        sources.append(source_nodes[source_rows])
-        targets.append(target_nodes[target_rows])
-        rotations.append(
-            np.broadcast_to(
-                np.asarray(coupling.rotation), (target_rows.size, ambient, ambient)
+        rotation = np.asarray(coupling.rotation, dtype=np.float64)
+        translation = np.asarray(coupling.translation, dtype=np.float64)
+        for source_index, target_index in zip(
+            source_nodes[source_rows].tolist(),
+            target_nodes[target_rows].tolist(),
+            strict=True,
+        ):
+            if source_index == target_index:
+                raise ValueError("Periodic couplings cannot contain a cycle.")
+            edges_by_target.setdefault(target_index, []).append(
+                (source_index, rotation, translation)
             )
+    primary = {target: edges[0] for target, edges in edges_by_target.items()}
+    identity_rotation = np.eye(ambient, dtype=np.float64)
+    zero_translation = np.zeros((ambient,), dtype=np.float64)
+    resolved: dict[int, tuple[int, np.ndarray, np.ndarray, int]] = {}
+    visiting: set[int] = set()
+
+    def resolve_root(node: int, /) -> tuple[int, np.ndarray, np.ndarray, int]:
+        if node not in primary:
+            return node, identity_rotation, zero_translation, 0
+        cached = resolved.get(node)
+        if cached is not None:
+            return cached
+        if node in visiting:
+            raise ValueError("Periodic couplings cannot contain a cycle.")
+        visiting.add(node)
+        parent, rot, trans = primary[node]
+        root, parent_rot, parent_trans, parent_depth = resolve_root(parent)
+        visiting.remove(node)
+        entry = (root, rot @ parent_rot, rot @ parent_trans + trans, parent_depth + 1)
+        resolved[node] = entry
+        return entry
+
+    def is_ancestor(candidate: int, node: int, /) -> bool:
+        current = node
+        while current in primary:
+            parent = primary[current][0]
+            if parent == candidate:
+                return True
+            current = parent
+        return False
+
+    by_depth: dict[int, list[tuple[int, int, np.ndarray, np.ndarray]]] = {}
+    for target in sorted(edges_by_target):
+        root0, rot0, trans0, depth0 = resolve_root(target)
+        for source_index, rot, trans in edges_by_target[target][1:]:
+            if is_ancestor(target, source_index):
+                raise ValueError("Periodic couplings cannot contain a cycle.")
+            src_root, src_rot, src_trans, _ = resolve_root(source_index)
+            composed_rot = rot @ src_rot
+            composed_trans = rot @ src_trans + trans
+            if (
+                src_root != root0
+                or not np.allclose(composed_rot, rot0, atol=1.0e-11, rtol=1.0e-11)
+                or not np.allclose(composed_trans, trans0, atol=1.0e-11, rtol=1.0e-11)
+            ):
+                raise ValueError(
+                    "Periodic couplings must not share target nodes with conflicting transforms."
+                )
+        parent, rot, trans = primary[target]
+        by_depth.setdefault(depth0, []).append((parent, target, rot, trans))
+
+    if not by_depth:
+        empty = np.zeros((0,), dtype=np.int64)
+        return _PeriodicNodes(
+            empty,
+            empty,
+            np.zeros((0, ambient, ambient), dtype=np.float64),
+            np.zeros((0, ambient), dtype=np.float64),
+            (0,),
         )
-        translations.append(
-            np.broadcast_to(np.asarray(coupling.translation), (target_rows.size, ambient))
-        )
-    target = np.concatenate(targets)
-    if np.unique(target).size != target.size:
-        raise ValueError("Periodic couplings must not share target nodes.")
+    ordered_sources: list[int] = []
+    ordered_targets: list[int] = []
+    ordered_rotations: list[np.ndarray] = []
+    ordered_translations: list[np.ndarray] = []
+    wave_offsets: list[int] = [0]
+    for depth in sorted(by_depth):
+        for parent, target, rot, trans in by_depth[depth]:
+            ordered_sources.append(parent)
+            ordered_targets.append(target)
+            ordered_rotations.append(rot)
+            ordered_translations.append(trans)
+        wave_offsets.append(len(ordered_targets))
     return _PeriodicNodes(
-        np.concatenate(sources),
-        target,
-        np.concatenate(rotations),
-        np.concatenate(translations),
+        np.asarray(ordered_sources, dtype=np.int64),
+        np.asarray(ordered_targets, dtype=np.int64),
+        np.stack(ordered_rotations, axis=0),
+        np.stack(ordered_translations, axis=0),
+        tuple(wave_offsets),
     )
 
 
 def _apply_periodic(coordinates: np.ndarray, periodic: _PeriodicNodes, /) -> np.ndarray:
     result = coordinates.copy()
-    result[periodic.targets] = (
-        np.asarray(
-            contract("pij,pj->pi", periodic.rotations, coordinates[periodic.sources])
+    for start, stop in zip(
+        periodic.wave_offsets[:-1], periodic.wave_offsets[1:], strict=True
+    ):
+        result[periodic.targets[start:stop]] = (
+            np.asarray(
+                contract(
+                    "pij,pj->pi",
+                    periodic.rotations[start:stop],
+                    result[periodic.sources[start:stop]],
+                )
+            )
+            + periodic.translations[start:stop]
         )
-        + periodic.translations
-    )
     return result
 
 

@@ -477,7 +477,8 @@ def test_geometry_domain_contains_and_samples_the_region(region: Any) -> None:
 def test_exact_sdf_enclosure_requires_declared_field_bounds() -> None:
     exact = phx.geometry.exact_signed_distance_certificate(smooth=True)
     assert exact.lipschitz_upper_bound == 1.0
-    assert exact.evaluation_error == 0.0
+    assert exact.evaluation_error is not None
+    assert 0.0 < exact.evaluation_error <= 1.0e-12
     with pytest.raises(ValueError, match="declared"):
         phx.geometry.ExactSDFEnclosureCertificate(replace(exact, evaluation_error=None))
     with pytest.raises(ValueError, match="non-negative"):

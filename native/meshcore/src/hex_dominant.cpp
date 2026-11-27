@@ -852,17 +852,33 @@ std::vector<uint64_t> unique_sorted(std::vector<uint64_t> keys) {
 
 std::vector<uint64_t> dilate(const std::vector<uint64_t>& keys, int64_t radius, int64_t limit) {
   std::vector<uint64_t> out;
-  out.reserve(keys.size() * static_cast<std::size_t>((2 * radius + 1) * (2 * radius + 1) * (2 * radius + 1)));
+  if (keys.empty() || radius < 0 || limit <= 0) return out;
+  constexpr std::size_t kMaxReserve = std::size_t{1} << 20;
+  std::size_t reserve_count = std::min(keys.size(), kMaxReserve);
+  const int64_t side = 2 * radius + 1;
+  if (side > 0 && side <= 16) {
+    const std::size_t cube = static_cast<std::size_t>(side * side * side);
+    if (keys.size() <= kMaxReserve / cube) reserve_count = keys.size() * cube;
+  }
+  out.reserve(reserve_count);
+  const std::size_t compact_threshold = std::max<std::size_t>(kMaxReserve, 8 * keys.size());
   for (const uint64_t key : keys) {
     const auto c = unpack(key);
-    for (int64_t di = -radius; di <= radius; ++di) {
-      for (int64_t dj = -radius; dj <= radius; ++dj) {
-        for (int64_t dk = -radius; dk <= radius; ++dk) {
-          const int64_t i = c[0] + di, j = c[1] + dj, k = c[2] + dk;
-          if (i < 0 || j < 0 || k < 0 || i >= limit || j >= limit || k >= limit) continue;
+    const int64_t i0 = std::max<int64_t>(0, c[0] - radius);
+    const int64_t i1 = std::min<int64_t>(limit - 1, c[0] + radius);
+    const int64_t j0 = std::max<int64_t>(0, c[1] - radius);
+    const int64_t j1 = std::min<int64_t>(limit - 1, c[1] + radius);
+    const int64_t k0 = std::max<int64_t>(0, c[2] - radius);
+    const int64_t k1 = std::min<int64_t>(limit - 1, c[2] + radius);
+    for (int64_t i = i0; i <= i1; ++i) {
+      for (int64_t j = j0; j <= j1; ++j) {
+        for (int64_t k = k0; k <= k1; ++k) {
           out.push_back(pack(i, j, k));
         }
       }
+    }
+    if (out.size() > compact_threshold) {
+      out = unique_sorted(std::move(out));
     }
   }
   return unique_sorted(std::move(out));
@@ -2791,19 +2807,36 @@ bool polyhedron_certified(const Mesh& mesh, const Topology& t, int64_t c) {
 void Builder::place_split(int64_t row, const std::vector<std::pair<int32_t, Vec>>& by_patch) {
   Split& split = splits[split_of[row]];
   const int32_t layers = levels - 1;
+  const Vec p = point(surface_vertex[row]);
+  auto collapse_to_wall = [&]() {
+    for (const int32_t v : split.grid) set_point(v, p);
+  };
   Vec n[2];
   for (int side = 0; side < 2; ++side) {
     const auto it = std::find_if(by_patch.begin(), by_patch.end(), [&](const auto& e) { return e.first == split.pair[side]; });
-    n[side] = mul(it->second, 1.0 / norm(it->second));
+    if (it == by_patch.end()) {
+      collapse_to_wall();
+      return;
+    }
+    const double len = norm(it->second);
+    if (!(len > 0.0) || !std::isfinite(len)) {
+      collapse_to_wall();
+      return;
+    }
+    n[side] = mul(it->second, 1.0 / len);
   }
   // w[side]: the direction into that side's patch, away from the curve.
   Vec w[2];
   for (int side = 0; side < 2; ++side) {
     const Vec& other = n[1 - side];
     const Vec u = sub(other, mul(n[side], dot(other, n[side])));
-    w[side] = mul(u, -1.0 / norm(u));
+    const double ulen = norm(u);
+    if (!(ulen > 0.0) || !std::isfinite(ulen)) {
+      collapse_to_wall();
+      return;
+    }
+    w[side] = mul(u, -1.0 / ulen);
   }
-  const Vec p = point(surface_vertex[row]);
   double extent = std::numeric_limits<double>::infinity();
   for (const int32_t q : row_pieces[row]) {
     const Piece& piece = pieces[q];
@@ -2816,7 +2849,10 @@ void Builder::place_split(int64_t row, const std::vector<std::pair<int32_t, Vec>
     }
     extent = std::min(extent, far);
   }
-  const double scale = std::min(1.0, 0.9 * extent / layer_total);
+  const double scale =
+      (std::isfinite(extent) && extent > 0.0 && layer_total > 0.0 && std::isfinite(layer_total))
+          ? std::min(1.0, 0.9 * extent / layer_total)
+          : 0.0;
   double height = 0.0;
   for (int32_t k = 1; k <= layers; ++k) {
     height += scale * in.layer_thicknesses[k - 1];
@@ -2923,7 +2959,9 @@ int32_t Builder::place_layers() {
       normals.clear();
       sums.clear();
       for (const auto& [patch, sum] : by_patch) {
-        const Vec n = mul(sum, 1.0 / norm(sum));
+        const double slen = norm(sum);
+        if (!(slen > 0.0) || !std::isfinite(slen)) continue;
+        const Vec n = mul(sum, 1.0 / slen);
         std::size_t g = 0;
         while (g < normals.size() && dot(normals[g], n) <= feature_cos) ++g;
         if (g == normals.size()) {
@@ -2931,19 +2969,35 @@ int32_t Builder::place_layers() {
           sums.push_back(sum);
         } else {
           sums[g] = add(sums[g], sum);
-          normals[g] = mul(sums[g], 1.0 / norm(sums[g]));
+          const double glen = norm(sums[g]);
+          if (glen > 0.0 && std::isfinite(glen)) {
+            normals[g] = mul(sums[g], 1.0 / glen);
+          }
         }
+      }
+      if (normals.empty()) {
+        layer_direction[row] = {0, 0, 0};
+        curve_column[row] = 0;
+        const Vec wall = point(surface_vertex[row]);
+        for (int32_t k = 1; k < levels; ++k) set_point(column[row * (levels + 1) + k], wall);
+        continue;
       }
       // The two most opposed normals: a feature curve, and the fallback of a
       // rank-deficient corner.
-      auto pair = [&]() {
+      auto pair = [&]() -> Vec {
         std::size_t i = 0, j = 1;
         for (std::size_t a = 0; a < normals.size(); ++a) {
           for (std::size_t c = a + 1; c < normals.size(); ++c) {
             if (dot(normals[a], normals[c]) < dot(normals[i], normals[j])) i = a, j = c;
           }
         }
-        return mul(add(normals[i], normals[j]), 1.0 / (1.0 + dot(normals[i], normals[j])));
+        const Vec sum = add(normals[i], normals[j]);
+        const double denom = 1.0 + dot(normals[i], normals[j]);
+        if (!(denom > 1e-6) || !std::isfinite(denom)) {
+          const double slen = norm(sum);
+          return (slen > 0.0 && std::isfinite(slen)) ? mul(sum, 1.0 / slen) : Vec{0, 0, 0};
+        }
+        return mul(sum, 1.0 / denom);
       };
       Vec m = normals[0];
       if (normals.size() == 2) {
@@ -3554,6 +3608,7 @@ int32_t Builder::smooth() {
             }
           }
         }
+        if (!(weight > 0.0) || !std::isfinite(weight)) return;
         target = mul(target, 1.0 / weight);
       } else {
         double weight = 0.0;
@@ -3562,6 +3617,7 @@ int32_t Builder::smooth() {
           target = add(target, mul(face_center[f], area));
           weight += area;
         }
+        if (!(weight > 0.0) || !std::isfinite(weight)) return;
         target = mul(target, 1.0 / weight);
       }
       place_surface(row, add(p, mul(sub(target, p), kRelax)));

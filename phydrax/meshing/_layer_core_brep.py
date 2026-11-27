@@ -30,7 +30,9 @@ from ..geometry._meshing_domain import MeshingDomain
 from ..geometry._surface_source_support import SurfaceSourceCharts
 from ..typing import checked
 from ._contracts import VolumeMeshingSpec
+from ._controls import RegionControl
 from ._result import CellMeshingResult
+from ._scope import MeshingEntityKind, MeshingScope
 from .providers._native_schedules import NativeSurfaceSchedule
 
 
@@ -894,6 +896,108 @@ def brep_layer_core_source(
     )
 
 
+@checked
+def rebind_brep_layer_core_specification(
+    domain: MeshingDomain,
+    layer_source: sources_owner.NativeLayerCoreSource,
+    specification: VolumeMeshingSpec,
+    /,
+) -> VolumeMeshingSpec:
+    """Rebind BRep domain region-control scopes onto the generated layer/core bank."""
+    if not specification.region_controls:
+        return specification
+    layer_set_id = layer_source.scope_entity_set_id(3)
+    domain_set_id = domain.scope_entity_set_id(3)
+    region_rows_by_occurrence = {
+        (region_id, tuple(path)): row
+        for row, (region_id, path) in enumerate(
+            zip(
+                layer_source.region_ids,
+                layer_source.region_occurrence_paths,
+                strict=True,
+            )
+        )
+    }
+    rebound_controls: list[RegionControl] = []
+    changed = False
+    for control in specification.region_controls:
+        scope = control.scope
+        if (
+            scope.entity_kind is MeshingEntityKind.GEOMETRY
+            and scope.entity_dimension == 3
+            and (scope.source_id, scope.source_revision)
+            == (layer_source.source_id, layer_source.source_revision)
+            and scope.entity_set_id == layer_set_id
+        ):
+            rebound_controls.append(control)
+            continue
+        if (
+            scope.entity_kind is not MeshingEntityKind.GEOMETRY
+            or scope.entity_dimension != 3
+            or (scope.source_id, scope.source_revision)
+            != (domain.source_id, domain.source_revision)
+            or scope.entity_set_id != domain_set_id
+        ):
+            raise ValueError(
+                "BRep layer/core region controls must bind the domain's region entity set."
+            )
+        identifiers = np.asarray(scope.entity_ids, dtype=np.int64)
+        if identifiers.size != 1:
+            raise ValueError(
+                "BRep layer/core region controls must select one solid occurrence."
+            )
+        entity_key, occurrence_path = domain.source_entity_key_for_scope(
+            3, int(identifiers[0])
+        )
+        domain_row = domain.resolve_entity_id(
+            3, entity_key, occurrence_path=occurrence_path
+        )
+        target_row = region_rows_by_occurrence.get(
+            (domain.regions[domain_row].name, tuple(occurrence_path))
+        )
+        if target_row is None:
+            raise ValueError(
+                "BRep region control occurrence is absent from the layer/core source."
+            )
+        rebound_scope = MeshingScope(
+            layer_source.source_id,
+            layer_source.source_revision,
+            MeshingEntityKind.GEOMETRY,
+            3,
+            layer_set_id,
+            np.asarray([layer_source.region_entity_ids[target_row]], dtype=np.int64),
+        )
+        rebound_controls.append(
+            RegionControl(
+                rebound_scope,
+                control.region_name,
+                control.material_id,
+                control.role,
+                meshing_enabled=control.meshing_enabled,
+            )
+        )
+        changed = True
+    if not changed:
+        return specification
+    return VolumeMeshingSpec(
+        specification.target,
+        specification.boundary_scope,
+        specification.fill_strategy,
+        size_controls=specification.size_controls,
+        protected_features=specification.protected_features,
+        region_controls=tuple(rebound_controls),
+        patch_controls=specification.patch_controls,
+        region_seeds=specification.region_seeds,
+        hole_seeds=specification.hole_seeds,
+        layer_controls=specification.layer_controls,
+        periodic_constraints=specification.periodic_constraints,
+        size_combination=specification.size_combination,
+        size_compliance=specification.size_compliance,
+        maximum_deviation=specification.maximum_deviation,
+        deterministic=specification.deterministic,
+    )
+
+
 __all__ = [
     "FixedCore",
     "brep_layer_core_source",
@@ -901,4 +1005,5 @@ __all__ = [
     "grown_wall_cells",
     "inward_source_frames",
     "inward_wall_charts",
+    "rebind_brep_layer_core_specification",
 ]

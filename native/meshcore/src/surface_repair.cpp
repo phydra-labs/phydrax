@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "capi_guard.hpp"
+#include "expansion.hpp"
 #include "floating_point_mode.hpp"
 #include "geometry3.hpp"
 #include "phydrax_meshcore.h"
@@ -140,7 +141,64 @@ bool validate_input_mesh(int64_t vertex_count, const double* vertices, int64_t t
   return true;
 }
 
-void compact_mesh(std::vector<Point>& points, std::vector<Triangle>& faces) {
+struct OriginTracker {
+  static constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+  std::vector<Point> original;
+  std::vector<std::size_t> head;
+  std::vector<std::size_t> tail;
+  std::vector<std::size_t> next;
+
+  void init(const std::vector<Point>& pts) {
+    original = pts;
+    const std::size_t n = pts.size();
+    head.resize(n);
+    tail.resize(n);
+    next.assign(n, kNone);
+    for (std::size_t i = 0; i < n; ++i) {
+      head[i] = i;
+      tail[i] = i;
+    }
+  }
+
+  void merge(std::size_t keep, std::size_t drop) {
+    if (keep == drop || drop >= head.size() || keep >= head.size()) return;
+    if (head[drop] == kNone) return;
+    if (head[keep] == kNone) {
+      head[keep] = head[drop];
+      tail[keep] = tail[drop];
+    } else {
+      next[tail[keep]] = head[drop];
+      tail[keep] = tail[drop];
+    }
+    head[drop] = kNone;
+    tail[drop] = kNone;
+  }
+
+  double max_displacement_for(std::size_t v, const Point& pos) const {
+    double worst = 0.0;
+    for (std::size_t o = head[v]; o != kNone; o = next[o]) {
+      worst = std::max(worst, dist3(original[o], pos));
+    }
+    return worst;
+  }
+
+  void compact(const std::vector<int64_t>& remap, std::size_t kept_count) {
+    std::vector<std::size_t> new_head(kept_count, kNone);
+    std::vector<std::size_t> new_tail(kept_count, kNone);
+    for (std::size_t v = 0; v < remap.size(); ++v) {
+      if (remap[v] >= 0) {
+        const auto dst = static_cast<std::size_t>(remap[v]);
+        new_head[dst] = head[v];
+        new_tail[dst] = tail[v];
+      }
+    }
+    head = std::move(new_head);
+    tail = std::move(new_tail);
+  }
+};
+
+void compact_mesh(std::vector<Point>& points, std::vector<Triangle>& faces,
+                  OriginTracker* origins = nullptr) {
   std::vector<int64_t> remap(points.size(), -1);
   std::vector<Point> kept;
   kept.reserve(points.size());
@@ -153,6 +211,9 @@ void compact_mesh(std::vector<Point>& points, std::vector<Triangle>& faces) {
       }
       tri[static_cast<std::size_t>(k)] = remap[v];
     }
+  }
+  if (origins != nullptr) {
+    origins->compact(remap, kept.size());
   }
   points = std::move(kept);
 }
@@ -249,9 +310,9 @@ void bitwise_weld_vertices(std::vector<Point>& points, std::vector<Triangle>& fa
 }
 
 void tolerance_weld_vertices(std::vector<Point>& points, std::vector<Triangle>& faces,
-                             double tolerance, bool preserve_embedding, int64_t& welded_count,
-                             int64_t& rejected_fold_welds, int64_t& dropped_degenerate,
-                             double& max_displacement) {
+                             OriginTracker& origins, double tolerance, bool preserve_embedding,
+                             int64_t& welded_count, int64_t& rejected_fold_welds,
+                             int64_t& dropped_degenerate, double& max_displacement) {
   if (tolerance <= 0.0 || points.size() <= 1) return;
   const std::size_t v_count = points.size();
   const double tol2 = tolerance * tolerance;
@@ -392,6 +453,7 @@ void tolerance_weld_vertices(std::vector<Point>& points, std::vector<Triangle>& 
     parent[static_cast<std::size_t>(drop)] = keep;
     next_member[static_cast<std::size_t>(tail_member[static_cast<std::size_t>(keep)])] = drop;
     tail_member[static_cast<std::size_t>(keep)] = tail_member[static_cast<std::size_t>(drop)];
+    origins.merge(static_cast<std::size_t>(keep), static_cast<std::size_t>(drop));
     ++welded_count;
     max_displacement = std::max(max_displacement, worst);
   }
@@ -437,17 +499,40 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
   }
   if (boundary_verts.empty()) return;
 
-  // Spatial hash over boundary vertices for fast lookup around every edge AABB.
-  const double cell_h = std::max(tolerance, 1.0e-12);
-  const double inv_h = 1.0 / cell_h;
+  // Spatial hash over boundary vertices anchored at their local bounding box.
+  double bbox_lo[3] = {points[static_cast<std::size_t>(boundary_verts[0])][0],
+                       points[static_cast<std::size_t>(boundary_verts[0])][1],
+                       points[static_cast<std::size_t>(boundary_verts[0])][2]};
+  double bbox_hi[3] = {bbox_lo[0], bbox_lo[1], bbox_lo[2]};
+  for (std::size_t idx = 1; idx < boundary_verts.size(); ++idx) {
+    const Point& p = points[static_cast<std::size_t>(boundary_verts[idx])];
+    for (int d = 0; d < 3; ++d) {
+      bbox_lo[d] = std::min(bbox_lo[d], p[static_cast<std::size_t>(d)]);
+      bbox_hi[d] = std::max(bbox_hi[d], p[static_cast<std::size_t>(d)]);
+    }
+  }
+  const double max_extent =
+      std::max({bbox_hi[0] - bbox_lo[0], bbox_hi[1] - bbox_lo[1], bbox_hi[2] - bbox_lo[2]});
+  constexpr int64_t kMaxGridCoord = int64_t{1} << 20;
+  const bool grid_usable = std::isfinite(max_extent);
+  const double cell_h =
+      grid_usable
+          ? std::max({tolerance, 1.0e-12, max_extent / static_cast<double>(kMaxGridCoord)})
+          : 1.0;
+  const auto quantize = [&](double x, int axis) -> int64_t {
+    const double q = std::floor((x - bbox_lo[axis]) / cell_h);
+    if (!std::isfinite(q) || q <= 0.0) return 0;
+    if (q >= static_cast<double>(kMaxGridCoord)) return kMaxGridCoord;
+    return static_cast<int64_t>(q);
+  };
   std::unordered_map<GridCell, std::vector<int64_t>, GridCellHash> v_grid;
-  v_grid.reserve(boundary_verts.size());
-  for (const int64_t v : boundary_verts) {
-    const Point& p = points[static_cast<std::size_t>(v)];
-    const GridCell cell{static_cast<int64_t>(std::floor(p[0] * inv_h)),
-                        static_cast<int64_t>(std::floor(p[1] * inv_h)),
-                        static_cast<int64_t>(std::floor(p[2] * inv_h))};
-    v_grid[cell].push_back(v);
+  if (grid_usable) {
+    v_grid.reserve(boundary_verts.size());
+    for (const int64_t v : boundary_verts) {
+      const Point& p = points[static_cast<std::size_t>(v)];
+      const GridCell cell{quantize(p[0], 0), quantize(p[1], 1), quantize(p[2], 2)};
+      v_grid[cell].push_back(v);
+    }
   }
 
   struct EdgeSplitPoint {
@@ -460,19 +545,15 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
     const Point& pb = points[static_cast<std::size_t>(edge.v)];
     const Point ab = sub3(pb, pa);
     const double len2 = norm2_3(ab);
-    if (len2 <= 0.0) continue;
+    if (!(len2 > 0.0) || !std::isfinite(len2)) continue;
     const double lo[3] = {std::min(pa[0], pb[0]) - tolerance, std::min(pa[1], pb[1]) - tolerance,
                           std::min(pa[2], pb[2]) - tolerance};
     const double hi[3] = {std::max(pa[0], pb[0]) + tolerance, std::max(pa[1], pb[1]) + tolerance,
                           std::max(pa[2], pb[2]) + tolerance};
-    // Guard against huge edges spanning millions of tiny tolerance cells.
-    const int64_t c0[3] = {static_cast<int64_t>(std::floor(lo[0] * inv_h)),
-                           static_cast<int64_t>(std::floor(lo[1] * inv_h)),
-                           static_cast<int64_t>(std::floor(lo[2] * inv_h))};
-    const int64_t c1[3] = {static_cast<int64_t>(std::floor(hi[0] * inv_h)),
-                           static_cast<int64_t>(std::floor(hi[1] * inv_h)),
-                           static_cast<int64_t>(std::floor(hi[2] * inv_h))};
-    const int64_t span = (c1[0] - c0[0] + 1) * (c1[1] - c0[1] + 1) * (c1[2] - c0[2] + 1);
+    if (hi[0] < bbox_lo[0] || lo[0] > bbox_hi[0] || hi[1] < bbox_lo[1] || lo[1] > bbox_hi[1] ||
+        hi[2] < bbox_lo[2] || lo[2] > bbox_hi[2]) {
+      continue;
+    }
     std::vector<EdgeSplitPoint> found;
     const auto test_vertex = [&](int64_t v) {
       if (v == edge.u || v == edge.v) return;
@@ -482,13 +563,29 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
         return;
       }
       const double t = dot3(sub3(pv, pa), ab) / len2;
-      if (t <= 1.0e-6 || t >= 1.0 - 1.0e-6) return;
+      if (!(t > 1.0e-6 && t < 1.0 - 1.0e-6)) return;
       const Point proj = add3(pa, scale3(ab, t));
       if (dist2_3(pv, proj) <= tol2) {
         found.push_back({t, v});
       }
     };
-    if (span > 512 || static_cast<std::size_t>(span) > boundary_verts.size()) {
+    bool use_grid = false;
+    int64_t c0[3] = {0, 0, 0};
+    int64_t c1[3] = {0, 0, 0};
+    if (grid_usable) {
+      for (int d = 0; d < 3; ++d) {
+        c0[d] = quantize(std::max(lo[d], bbox_lo[d]), d);
+        c1[d] = quantize(std::min(hi[d], bbox_hi[d]), d);
+      }
+      // Overflow-free span check against min(512, boundary_verts.size()).
+      const uint64_t dx = static_cast<uint64_t>(c1[0] - c0[0]) + 1ULL;
+      const uint64_t dy = static_cast<uint64_t>(c1[1] - c0[1]) + 1ULL;
+      const uint64_t dz = static_cast<uint64_t>(c1[2] - c0[2]) + 1ULL;
+      const uint64_t max_span =
+          std::min<uint64_t>(512ULL, static_cast<uint64_t>(boundary_verts.size()));
+      use_grid = (dx <= max_span) && (dy <= max_span / dx) && (dz <= max_span / (dx * dy));
+    }
+    if (!use_grid) {
       for (const int64_t v : boundary_verts) test_vertex(v);
     } else {
       for (int64_t ix = c0[0]; ix <= c1[0]; ++ix) {
@@ -517,46 +614,60 @@ void split_t_junctions(const std::vector<Point>& points, std::vector<Triangle>& 
     std::vector<Triangle> next;
     next.reserve(current.size() + splits_by_edge.size());
     for (const Triangle& tri : current) {
-      int split_corner = -1;
+      Point n_orig{};
+      const bool has_orig_normal =
+          unit_normal(points[static_cast<std::size_t>(tri[0])],
+                      points[static_cast<std::size_t>(tri[1])],
+                      points[static_cast<std::size_t>(tri[2])], n_orig);
+      bool did_split = false;
       for (int k = 0; k < 3; ++k) {
-        const EdgeKey key =
-            make_edge(tri[static_cast<std::size_t>(k)], tri[static_cast<std::size_t>((k + 1) % 3)]);
-        if (splits_by_edge.find(key) != splits_by_edge.end()) {
-          split_corner = k;
-          break;
+        const int64_t a = tri[static_cast<std::size_t>(k)];
+        const int64_t b = tri[static_cast<std::size_t>((k + 1) % 3)];
+        const int64_t c = tri[static_cast<std::size_t>((k + 2) % 3)];
+        const EdgeKey key = make_edge(a, b);
+        const auto it = splits_by_edge.find(key);
+        if (it == splits_by_edge.end()) continue;
+        const auto& pts = it->second;
+        std::vector<int64_t> chain;
+        chain.reserve(pts.size() + 2);
+        chain.push_back(a);
+        if (a < b) {
+          for (const auto& sp : pts) {
+            if (sp.vertex != c) chain.push_back(sp.vertex);
+          }
+        } else {
+          for (auto rit = pts.rbegin(); rit != pts.rend(); ++rit) {
+            if (rit->vertex != c) chain.push_back(rit->vertex);
+          }
         }
+        chain.push_back(b);
+        if (chain.size() <= 2) continue;
+        // Reject splits that would fold or invert the parent triangle.
+        bool folds = false;
+        if (has_orig_normal) {
+          for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
+            Point n_child{};
+            if (!unit_normal(points[static_cast<std::size_t>(chain[i])],
+                             points[static_cast<std::size_t>(chain[i + 1])],
+                             points[static_cast<std::size_t>(c)], n_child) ||
+                dot3(n_orig, n_child) <= 0.0) {
+              folds = true;
+              break;
+            }
+          }
+        }
+        if (folds) continue;
+        any = true;
+        did_split = true;
+        for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
+          next.push_back({chain[i], chain[i + 1], c});
+        }
+        split_count += static_cast<int64_t>(chain.size() - 2);
+        break;
       }
-      if (split_corner < 0) {
+      if (!did_split) {
         next.push_back(tri);
-        continue;
       }
-      const int64_t a = tri[static_cast<std::size_t>(split_corner)];
-      const int64_t b = tri[static_cast<std::size_t>((split_corner + 1) % 3)];
-      const int64_t c = tri[static_cast<std::size_t>((split_corner + 2) % 3)];
-      const EdgeKey key = make_edge(a, b);
-      const auto& pts = splits_by_edge.at(key);
-      std::vector<int64_t> chain;
-      chain.reserve(pts.size() + 2);
-      chain.push_back(a);
-      if (a < b) {
-        for (const auto& sp : pts) {
-          if (sp.vertex != c) chain.push_back(sp.vertex);
-        }
-      } else {
-        for (auto it = pts.rbegin(); it != pts.rend(); ++it) {
-          if (it->vertex != c) chain.push_back(it->vertex);
-        }
-      }
-      chain.push_back(b);
-      if (chain.size() <= 2) {
-        next.push_back(tri);
-        continue;
-      }
-      any = true;
-      for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
-        next.push_back({chain[i], chain[i + 1], c});
-      }
-      split_count += static_cast<int64_t>(chain.size() - 2);
     }
     current = std::move(next);
     if (!any) break;
@@ -617,10 +728,10 @@ void drop_exact_duplicate_faces(std::vector<Triangle>& faces, int64_t& dropped_d
 }
 
 void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Triangle>& faces,
-                                   double min_edge_length, double min_triangle_area,
-                                   bool drop_degenerate, int64_t& collapsed_edges,
-                                   int64_t& flipped_caps, int64_t& dropped_degenerate,
-                                   double& max_displacement) {
+                                   OriginTracker& origins, double min_edge_length,
+                                   double min_triangle_area, bool drop_degenerate,
+                                   int64_t& collapsed_edges, int64_t& flipped_caps,
+                                   int64_t& dropped_degenerate, double& max_displacement) {
   if (!drop_degenerate && min_edge_length <= 0.0 && min_triangle_area <= 0.0) return;
   const double min_edge2 = min_edge_length * min_edge_length;
 
@@ -645,9 +756,14 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
   }
   if (!any_candidate) return;
 
-  // Bounded topology-preserving passes: flip obtuse caps, link-condition collapse needles.
-  for (int pass = 0; pass < 4; ++pass) {
-    bool changed = false;
+  // Topology-preserving batched passes: flip obtuse caps, then link-condition collapse
+  // short edges (including boundary link check), repeating until convergence.
+  const std::size_t max_passes = std::max<std::size_t>(256, faces.size() + 64);
+  std::size_t consecutive_flip_passes = 0;
+  constexpr std::size_t kMaxConsecutiveFlipPasses = 64;
+  for (std::size_t pass = 0; pass < max_passes; ++pass) {
+    bool flipped_any = false;
+    bool collapsed_any = false;
     std::map<EdgeKey, std::vector<std::size_t>> edge_tris;
     std::vector<std::vector<std::size_t>> vert_tris(points.size());
     for (std::size_t t = 0; t < faces.size(); ++t) {
@@ -660,81 +776,112 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
     }
     std::vector<std::uint8_t> alive(faces.size(), 1);
 
-    // Pass A: try flipping the longest edge of obtuse cap slivers.
-    for (std::size_t t = 0; t < faces.size(); ++t) {
-      if (!alive[t]) continue;
-      const Triangle& tri = faces[t];
-      const Point& p0 = points[static_cast<std::size_t>(tri[0])];
-      const Point& p1 = points[static_cast<std::size_t>(tri[1])];
-      const Point& p2 = points[static_cast<std::size_t>(tri[2])];
-      const bool degen = exact_collinear_3d(p0, p1, p2) ||
-                         (min_triangle_area > 0.0 && tri_area(p0, p1, p2) < min_triangle_area);
-      if (!degen) continue;
-      const double e2[3] = {dist2_3(p0, p1), dist2_3(p1, p2), dist2_3(p2, p0)};
-      int longest = 0;
-      if (e2[1] > e2[longest]) longest = 1;
-      if (e2[2] > e2[longest]) longest = 2;
-      int shortest = 0;
-      if (e2[1] < e2[shortest]) shortest = 1;
-      if (e2[2] < e2[shortest]) shortest = 2;
-      // Only treat as a cap when the shortest edge is not itself tiny.
-      if (min_edge2 > 0.0 && e2[shortest] <= min_edge2) continue;
-      const int64_t u = tri[static_cast<std::size_t>(longest)];
-      const int64_t v = tri[static_cast<std::size_t>((longest + 1) % 3)];
-      const int64_t w = tri[static_cast<std::size_t>((longest + 2) % 3)];
-      const auto it = edge_tris.find(make_edge(u, v));
-      if (it == edge_tris.end() || it->second.size() != 2) continue;
-      const std::size_t other = (it->second[0] == t) ? it->second[1] : it->second[0];
-      if (!alive[other]) continue;
-      const Triangle& ot = faces[other];
-      int64_t x = -1;
-      bool opposite_dir = false;
-      for (int k = 0; k < 3; ++k) {
-        if (ot[static_cast<std::size_t>(k)] == v &&
-            ot[static_cast<std::size_t>((k + 1) % 3)] == u) {
-          x = ot[static_cast<std::size_t>((k + 2) % 3)];
-          opposite_dir = true;
+    // Pass A: batch face-disjoint flips of the longest edge of obtuse cap slivers.
+    if (consecutive_flip_passes < kMaxConsecutiveFlipPasses) {
+      std::vector<std::uint8_t> touched_tri(faces.size(), 0);
+      std::set<EdgeKey> created_edges;
+      for (std::size_t t = 0; t < faces.size(); ++t) {
+        if (!alive[t] || touched_tri[t]) continue;
+        const Triangle& tri = faces[t];
+        const Point& p0 = points[static_cast<std::size_t>(tri[0])];
+        const Point& p1 = points[static_cast<std::size_t>(tri[1])];
+        const Point& p2 = points[static_cast<std::size_t>(tri[2])];
+        const double area_t = tri_area(p0, p1, p2);
+        const bool degen = exact_collinear_3d(p0, p1, p2) ||
+                           (min_triangle_area > 0.0 && area_t < min_triangle_area);
+        if (!degen) continue;
+        const double e2[3] = {dist2_3(p0, p1), dist2_3(p1, p2), dist2_3(p2, p0)};
+        int longest = 0;
+        if (e2[1] > e2[longest]) longest = 1;
+        if (e2[2] > e2[longest]) longest = 2;
+        int shortest = 0;
+        if (e2[1] < e2[shortest]) shortest = 1;
+        if (e2[2] < e2[shortest]) shortest = 2;
+        // Only treat as a cap when the shortest edge is not itself tiny.
+        if (min_edge2 > 0.0 && e2[shortest] <= min_edge2) continue;
+        const int64_t u = tri[static_cast<std::size_t>(longest)];
+        const int64_t v = tri[static_cast<std::size_t>((longest + 1) % 3)];
+        const int64_t w = tri[static_cast<std::size_t>((longest + 2) % 3)];
+        const auto it = edge_tris.find(make_edge(u, v));
+        if (it == edge_tris.end() || it->second.size() != 2) continue;
+        const std::size_t other = (it->second[0] == t) ? it->second[1] : it->second[0];
+        if (!alive[other] || touched_tri[other]) continue;
+        const Triangle& ot = faces[other];
+        int64_t x = -1;
+        bool opposite_dir = false;
+        for (int k = 0; k < 3; ++k) {
+          if (ot[static_cast<std::size_t>(k)] == v &&
+              ot[static_cast<std::size_t>((k + 1) % 3)] == u) {
+            x = ot[static_cast<std::size_t>((k + 2) % 3)];
+            opposite_dir = true;
+          }
+        }
+        if (!opposite_dir || x < 0 || x == w) continue;
+        const EdgeKey diag = make_edge(w, x);
+        if (edge_tris.find(diag) != edge_tris.end() ||
+            created_edges.find(diag) != created_edges.end()) {
+          continue;
+        }
+        Point n_ref{}, n1{}, n2{};
+        const Point& o0 = points[static_cast<std::size_t>(ot[0])];
+        const Point& o1 = points[static_cast<std::size_t>(ot[1])];
+        const Point& o2 = points[static_cast<std::size_t>(ot[2])];
+        if (!unit_normal(o0, o1, o2, n_ref)) continue;
+        const double area_other = tri_area(o0, o1, o2);
+        const Triangle t1{u, x, w};
+        const Triangle t2{x, v, w};
+        const Point& t10 = points[static_cast<std::size_t>(t1[0])];
+        const Point& t11 = points[static_cast<std::size_t>(t1[1])];
+        const Point& t12 = points[static_cast<std::size_t>(t1[2])];
+        const Point& t20 = points[static_cast<std::size_t>(t2[0])];
+        const Point& t21 = points[static_cast<std::size_t>(t2[1])];
+        const Point& t22 = points[static_cast<std::size_t>(t2[2])];
+        if (exact_collinear_3d(t10, t11, t12) || exact_collinear_3d(t20, t21, t22)) {
+          continue;
+        }
+        if (!unit_normal(t10, t11, t12, n1) || !unit_normal(t20, t21, t22, n2)) {
+          continue;
+        }
+        if (dot3(n_ref, n1) <= 0.1 || dot3(n_ref, n2) <= 0.1) continue;
+        // Require strict improvement of minimum pair area to guarantee termination.
+        const double new_min_area = std::min(tri_area(t10, t11, t12), tri_area(t20, t21, t22));
+        if (!(new_min_area > std::min(area_t, area_other))) continue;
+        faces[t] = t1;
+        faces[other] = t2;
+        touched_tri[t] = 1;
+        touched_tri[other] = 1;
+        created_edges.insert(diag);
+        ++flipped_caps;
+        flipped_any = true;
+      }
+      if (flipped_any) {
+        ++consecutive_flip_passes;
+        continue;
+      }
+    }
+
+    // Pass B: batch 1-ring-disjoint link-condition collapses of short edges.
+    if (min_edge_length > 0.0) {
+      std::vector<std::uint8_t> is_boundary_vert(points.size(), 0);
+      for (const auto& [edge, tris] : edge_tris) {
+        if (tris.size() == 1) {
+          is_boundary_vert[static_cast<std::size_t>(edge.u)] = 1;
+          is_boundary_vert[static_cast<std::size_t>(edge.v)] = 1;
         }
       }
-      if (!opposite_dir || x < 0 || x == w) continue;
-      if (edge_tris.find(make_edge(w, x)) != edge_tris.end()) continue;
-      Point n_ref{}, n1{}, n2{};
-      if (!unit_normal(points[static_cast<std::size_t>(ot[0])],
-                       points[static_cast<std::size_t>(ot[1])],
-                       points[static_cast<std::size_t>(ot[2])], n_ref)) {
-        continue;
-      }
-      const Triangle t1{u, x, w};
-      const Triangle t2{x, v, w};
-      if (exact_collinear_3d(points[static_cast<std::size_t>(t1[0])],
-                             points[static_cast<std::size_t>(t1[1])],
-                             points[static_cast<std::size_t>(t1[2])]) ||
-          exact_collinear_3d(points[static_cast<std::size_t>(t2[0])],
-                             points[static_cast<std::size_t>(t2[1])],
-                             points[static_cast<std::size_t>(t2[2])])) {
-        continue;
-      }
-      if (!unit_normal(points[static_cast<std::size_t>(t1[0])],
-                       points[static_cast<std::size_t>(t1[1])],
-                       points[static_cast<std::size_t>(t1[2])], n1) ||
-          !unit_normal(points[static_cast<std::size_t>(t2[0])],
-                       points[static_cast<std::size_t>(t2[1])],
-                       points[static_cast<std::size_t>(t2[2])], n2)) {
-        continue;
-      }
-      if (dot3(n_ref, n1) <= 0.1 || dot3(n_ref, n2) <= 0.1) continue;
-      faces[t] = t1;
-      faces[other] = t2;
-      ++flipped_caps;
-      changed = true;
-      break;
-    }
-    if (changed) continue;
-
-    // Pass B: link-condition collapse of short edges.
-    if (min_edge_length > 0.0) {
+      std::vector<std::uint8_t> locked_vert(points.size(), 0);
       for (const auto& [edge, tris] : edge_tris) {
         if (tris.empty() || tris.size() > 2) continue;
+        if (locked_vert[static_cast<std::size_t>(edge.u)] ||
+            locked_vert[static_cast<std::size_t>(edge.v)]) {
+          continue;
+        }
+        // Boundary link condition: an interior edge connecting two boundary
+        // vertices would pinch the boundary into a non-manifold vertex.
+        if (tris.size() == 2 && is_boundary_vert[static_cast<std::size_t>(edge.u)] &&
+            is_boundary_vert[static_cast<std::size_t>(edge.v)]) {
+          continue;
+        }
         const double d2 =
             dist2_3(points[static_cast<std::size_t>(edge.u)],
                     points[static_cast<std::size_t>(edge.v)]);
@@ -752,13 +899,15 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
             if (cv != edge.u && cv != edge.v) edge_opp.insert(cv);
           }
         }
-        if (!valid_incident) continue;
-        // Link condition: N(u) intersect N(v) == edge_opp.
+        if (!valid_incident || edge_opp.size() != tris.size()) continue;
+        // Link condition: N(u) intersect N(v) == edge_opp, and 1-ring unlocked.
         std::set<int64_t> nu, nv;
+        bool ring_locked = false;
         for (const std::size_t f : vert_tris[static_cast<std::size_t>(edge.u)]) {
           if (!alive[f]) continue;
           for (int k = 0; k < 3; ++k) {
             const int64_t cv = faces[f][static_cast<std::size_t>(k)];
+            if (locked_vert[static_cast<std::size_t>(cv)]) ring_locked = true;
             if (cv != edge.u) nu.insert(cv);
           }
         }
@@ -766,23 +915,33 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
           if (!alive[f]) continue;
           for (int k = 0; k < 3; ++k) {
             const int64_t cv = faces[f][static_cast<std::size_t>(k)];
+            if (locked_vert[static_cast<std::size_t>(cv)]) ring_locked = true;
             if (cv != edge.v) nv.insert(cv);
           }
         }
+        if (ring_locked) continue;
         std::set<int64_t> common;
         for (const int64_t x : nu) {
           if (nv.find(x) != nv.end()) common.insert(x);
         }
         if (common != edge_opp) continue;
-        // Collapse v -> u only if surviving stars around v keep positive normal alignment.
+        // Preserve boundary geometry when one endpoint is on the boundary.
+        int64_t keep_v = edge.u;
+        int64_t drop_v = edge.v;
+        if (tris.size() == 2 && is_boundary_vert[static_cast<std::size_t>(edge.v)] &&
+            !is_boundary_vert[static_cast<std::size_t>(edge.u)]) {
+          keep_v = edge.v;
+          drop_v = edge.u;
+        }
+        // Collapse drop_v -> keep_v only if surviving stars keep positive normal alignment.
         bool flips = false;
-        for (const std::size_t f : vert_tris[static_cast<std::size_t>(edge.v)]) {
+        for (const std::size_t f : vert_tris[static_cast<std::size_t>(drop_v)]) {
           if (!alive[f]) continue;
           const Triangle& tri = faces[f];
-          if (tri[0] == edge.u || tri[1] == edge.u || tri[2] == edge.u) continue;
+          if (tri[0] == keep_v || tri[1] == keep_v || tri[2] == keep_v) continue;
           Triangle repl = tri;
           for (int k = 0; k < 3; ++k) {
-            if (repl[static_cast<std::size_t>(k)] == edge.v) repl[static_cast<std::size_t>(k)] = edge.u;
+            if (repl[static_cast<std::size_t>(k)] == drop_v) repl[static_cast<std::size_t>(k)] = keep_v;
           }
           Point n_old{}, n_new{};
           if (unit_normal(points[static_cast<std::size_t>(tri[0])],
@@ -799,20 +958,24 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
         }
         if (flips) continue;
         for (const std::size_t f : tris) alive[f] = 0;
-        for (const std::size_t f : vert_tris[static_cast<std::size_t>(edge.v)]) {
+        for (const std::size_t f : vert_tris[static_cast<std::size_t>(drop_v)]) {
           if (!alive[f]) continue;
           for (int k = 0; k < 3; ++k) {
-            if (faces[f][static_cast<std::size_t>(k)] == edge.v) {
-              faces[f][static_cast<std::size_t>(k)] = edge.u;
+            if (faces[f][static_cast<std::size_t>(k)] == drop_v) {
+              faces[f][static_cast<std::size_t>(k)] = keep_v;
             }
           }
         }
-        max_displacement = std::max(max_displacement, std::sqrt(d2));
+        origins.merge(static_cast<std::size_t>(keep_v), static_cast<std::size_t>(drop_v));
+        locked_vert[static_cast<std::size_t>(keep_v)] = 1;
+        locked_vert[static_cast<std::size_t>(drop_v)] = 1;
+        for (const int64_t x : nu) locked_vert[static_cast<std::size_t>(x)] = 1;
+        for (const int64_t x : nv) locked_vert[static_cast<std::size_t>(x)] = 1;
         ++collapsed_edges;
-        changed = true;
-        break;
+        collapsed_any = true;
       }
-      if (changed) {
+      if (collapsed_any) {
+        consecutive_flip_passes = 0;
         std::vector<Triangle> compacted;
         compacted.reserve(faces.size());
         for (std::size_t t = 0; t < faces.size(); ++t) {
@@ -826,6 +989,13 @@ void clean_slivers_and_degenerates(std::vector<Point>& points, std::vector<Trian
       }
     }
     break;
+  }
+
+  // Record exact cumulative vertex displacement across all weld and collapse steps.
+  for (std::size_t v = 0; v < points.size(); ++v) {
+    if (origins.head[v] != OriginTracker::kNone) {
+      max_displacement = std::max(max_displacement, origins.max_displacement_for(v, points[v]));
+    }
   }
 
   // Final pass: drop remaining exact collinear or sub-threshold-area triangles.
@@ -1294,6 +1464,116 @@ bool point_in_bounds(const Point& p, const CompBounds& b) {
          p[2] >= b.lo[2] && p[2] <= b.hi[2];
 }
 
+bool bounds_overlap(const CompBounds& a, const CompBounds& b) {
+  return a.lo[0] <= b.hi[0] && b.lo[0] <= a.hi[0] && a.lo[1] <= b.hi[1] && b.lo[1] <= a.hi[1] &&
+         a.lo[2] <= b.hi[2] && b.lo[2] <= a.hi[2];
+}
+
+// Compute 6 * signed volume of a component translated to its first vertex to
+// avoid world-origin catastrophic cancellation, with exact Expansion fallback
+// when floating-point cancellation leaves the sign uncertain.
+double shifted_signed_volume6(const std::vector<Point>& points,
+                              const std::vector<Triangle>& faces,
+                              const std::vector<std::size_t>& comp_faces) {
+  if (comp_faces.empty()) return 0.0;
+  const Point& ref = points[static_cast<std::size_t>(faces[comp_faces.front()][0])];
+  double vol6 = 0.0;
+  double comp = 0.0;
+  double mag_sum = 0.0;
+  for (const std::size_t f : comp_faces) {
+    const Triangle& t = faces[f];
+    const Point p0 = sub3(points[static_cast<std::size_t>(t[0])], ref);
+    const Point p1 = sub3(points[static_cast<std::size_t>(t[1])], ref);
+    const Point p2 = sub3(points[static_cast<std::size_t>(t[2])], ref);
+    const double term = dot3(p0, cross3(p1, p2));
+    const double next = vol6 + term;
+    if (std::fabs(vol6) >= std::fabs(term)) {
+      comp += (vol6 - next) + term;
+    } else {
+      comp += (term - next) + vol6;
+    }
+    vol6 = next;
+    mag_sum += std::fabs(term);
+  }
+  const double approx = vol6 + comp;
+  if (std::isfinite(approx) &&
+      std::fabs(approx) > 64.0 * std::numeric_limits<double>::epsilon() * mag_sum) {
+    return approx;
+  }
+  Expansion exact;
+  for (const std::size_t f : comp_faces) {
+    const Triangle& t = faces[f];
+    const Point& a = points[static_cast<std::size_t>(t[0])];
+    const Point& b = points[static_cast<std::size_t>(t[1])];
+    const Point& c = points[static_cast<std::size_t>(t[2])];
+    Expansion p0[3], p1[3], p2[3];
+    for (int d = 0; d < 3; ++d) {
+      const auto du = static_cast<std::size_t>(d);
+      p0[d] = Expansion::difference(a[du], ref[du]);
+      p1[d] = Expansion::difference(b[du], ref[du]);
+      p2[d] = Expansion::difference(c[du], ref[du]);
+    }
+    const Expansion cx = p1[1] * p2[2] - p1[2] * p2[1];
+    const Expansion cy = p1[2] * p2[0] - p1[0] * p2[2];
+    const Expansion cz = p1[0] * p2[1] - p1[1] * p2[0];
+    exact = exact + (p0[0] * cx + p0[1] * cy + p0[2] * cz);
+  }
+  return exact.estimate();
+}
+
+// Multi-probe inward-offset containment test: returns true when closed
+// outward-oriented component `inner_faces` lies strictly inside `outer_faces`.
+bool component_inside_component(const std::vector<Point>& points,
+                                const std::vector<Triangle>& faces,
+                                const std::vector<std::size_t>& inner_faces,
+                                const CompBounds& inner_bounds,
+                                const std::vector<std::size_t>& outer_faces,
+                                const CompBounds& outer_bounds) {
+  if (inner_faces.empty() || outer_faces.empty()) return false;
+  if (!bounds_overlap(inner_bounds, outer_bounds)) return false;
+  const double min_dim =
+      std::min({inner_bounds.hi[0] - inner_bounds.lo[0], inner_bounds.hi[1] - inner_bounds.lo[1],
+                inner_bounds.hi[2] - inner_bounds.lo[2]});
+  constexpr std::size_t kMaxProbes = 9;
+  const std::size_t probe_count = std::min(inner_faces.size(), kMaxProbes);
+  int clear_in = 0;
+  int clear_out = 0;
+  int weak_in = 0;
+  int weak_out = 0;
+  for (std::size_t k = 0; k < probe_count; ++k) {
+    const std::size_t f = inner_faces[(k * inner_faces.size()) / probe_count];
+    const Triangle& t = faces[f];
+    const Point& p0 = points[static_cast<std::size_t>(t[0])];
+    const Point& p1 = points[static_cast<std::size_t>(t[1])];
+    const Point& p2 = points[static_cast<std::size_t>(t[2])];
+    Point probe = scale3(add3(add3(p0, p1), p2), 1.0 / 3.0);
+    Point nrm{};
+    if (unit_normal(p0, p1, p2, nrm)) {
+      const double edge_min = std::min({dist3(p0, p1), dist3(p1, p2), dist3(p2, p0)});
+      const double eps_in = 1.0e-3 * std::min(min_dim, edge_min);
+      if (eps_in > 0.0 && std::isfinite(eps_in)) {
+        probe = sub3(probe, scale3(nrm, eps_in));
+      }
+    }
+    if (!point_in_bounds(probe, outer_bounds)) {
+      ++clear_out;
+      continue;
+    }
+    const double w = std::fabs(component_winding_at(probe, points, faces, outer_faces));
+    if (w > 0.75) {
+      ++clear_in;
+    } else if (w < 0.25) {
+      ++clear_out;
+    } else if (w > 0.5) {
+      ++weak_in;
+    } else {
+      ++weak_out;
+    }
+  }
+  if (clear_in + clear_out > 0) return clear_in > clear_out;
+  return weak_in > weak_out;
+}
+
 }  // namespace
 }  // namespace phx::mc
 
@@ -1325,6 +1605,8 @@ int32_t phx_mc_surface_weld_and_clean(const phx_mc_surface_clean_request* reques
     std::vector<phx::mc::remesh::Point> original;
     phx::mc::bitwise_weld_vertices(result->points, result->triangles, original,
                                    report->welded_vertices, report->dropped_degenerate_faces);
+    phx::mc::OriginTracker origins;
+    origins.init(result->points);
     if (request->drop_degenerate != 0) {
       // Remove exact zero-area collinear slivers before tolerance welding can perturb
       // one of their corners onto a nearby valid vertex and create a nonzero needle.
@@ -1340,20 +1622,20 @@ int32_t phx_mc_surface_weld_and_clean(const phx_mc_surface_clean_request* reques
         noncollinear.push_back(tri);
       }
       result->triangles = std::move(noncollinear);
-      phx::mc::compact_mesh(result->points, result->triangles);
+      phx::mc::compact_mesh(result->points, result->triangles, &origins);
     }
     phx::mc::tolerance_weld_vertices(
-        result->points, result->triangles, request->weld_tolerance,
+        result->points, result->triangles, origins, request->weld_tolerance,
         request->preserve_embedding != 0, report->welded_vertices, report->rejected_fold_welds,
         report->dropped_degenerate_faces, report->max_vertex_displacement);
-    phx::mc::compact_mesh(result->points, result->triangles);
+    phx::mc::compact_mesh(result->points, result->triangles, &origins);
     phx::mc::split_t_junctions(result->points, result->triangles, request->t_junction_tolerance,
                                report->t_junction_splits);
     phx::mc::drop_exact_duplicate_faces(result->triangles, report->dropped_duplicate_faces);
     phx::mc::clean_slivers_and_degenerates(
-        result->points, result->triangles, request->min_edge_length, request->min_triangle_area,
-        request->drop_degenerate != 0, report->collapsed_edges, report->flipped_caps,
-        report->dropped_degenerate_faces, report->max_vertex_displacement);
+        result->points, result->triangles, origins, request->min_edge_length,
+        request->min_triangle_area, request->drop_degenerate != 0, report->collapsed_edges,
+        report->flipped_caps, report->dropped_degenerate_faces, report->max_vertex_displacement);
     phx::mc::compact_mesh(result->points, result->triangles);
     *out_surface = result.release();
     return PHX_MC_OK;
@@ -1509,7 +1791,9 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
       for (std::size_t k = i + 1; k < j; ++k) unite_comp(f0, edges[k].face);
       if (j - i != 2) {
         face_open_or_nm[f0] = 1;
-      } else if (request->orient_shells != 0 && edges[i + 1].face != f0) {
+      } else if (edges[i + 1].face == f0) {
+        face_open_or_nm[f0] = 1;
+      } else if (request->orient_shells != 0) {
         const std::size_t f1 = edges[i + 1].face;
         const int8_t rel = (edges[i].dir == edges[i + 1].dir) ? -1 : 1;
         if (man_adj[f0].count < 3) {
@@ -1547,6 +1831,7 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
     const std::size_t m = comps.size();
     std::vector<double> comp_area(m, 0.0);
     std::vector<double> comp_volume(m, 0.0);
+    std::vector<std::uint8_t> comp_orientable(m, 1);
     std::vector<int8_t> face_flip(n, 1);
 
     if (request->orient_shells != 0) {
@@ -1565,13 +1850,20 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
             const ManifoldNbrs& nbrs = man_adj[cur];
             for (std::uint8_t idx = 0; idx < nbrs.count; ++idx) {
               const std::size_t nb = nbrs.nb[idx];
+              const int8_t want = static_cast<int8_t>(face_flip[cur] * nbrs.rel[idx]);
               if (!seen[nb]) {
                 seen[nb] = 1;
-                face_flip[nb] = static_cast<int8_t>(face_flip[cur] * nbrs.rel[idx]);
+                face_flip[nb] = want;
                 bfs_queue.push_back(nb);
+              } else if (face_flip[nb] != want) {
+                comp_orientable[c] = 0;
               }
             }
           }
+        }
+        // Leave non-orientable closed surfaces in their input orientation.
+        if (comp_closed[c] && !comp_orientable[c]) {
+          for (const std::size_t f : comps[c]) face_flip[f] = 1;
         }
       }
       for (std::size_t t = 0; t < n; ++t) {
@@ -1579,26 +1871,55 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
       }
     }
 
-    // Compute per-component area and signed volume directly.
+    // Compute per-component area and local-origin-shifted signed volume.
     for (std::size_t c = 0; c < m; ++c) {
       double area = 0.0;
-      double vol6 = 0.0;
       for (const std::size_t f : comps[c]) {
         const auto& t = result->triangles[f];
         const auto& p0 = result->points[static_cast<std::size_t>(t[0])];
         const auto& p1 = result->points[static_cast<std::size_t>(t[1])];
         const auto& p2 = result->points[static_cast<std::size_t>(t[2])];
         area += phx::mc::tri_area(p0, p1, p2);
-        vol6 += phx::mc::dot3(p0, phx::mc::cross3(p1, p2));
       }
       comp_area[c] = area;
-      comp_volume[c] = vol6 / 6.0;
+      comp_volume[c] =
+          (comp_closed[c] && comp_orientable[c])
+              ? phx::mc::shifted_signed_volume6(result->points, result->triangles, comps[c]) / 6.0
+              : 0.0;
+    }
+
+    // Decide debris pruning BEFORE cavity nesting and shell orientation so pruned
+    // components cannot alter surviving cavity parity or orientation reports.
+    std::vector<std::uint8_t> comp_pruned(m, 0);
+    if (request->prune_small != 0) {
+      double total_area = 0.0;
+      double total_abs_vol = 0.0;
+      for (std::size_t c = 0; c < m; ++c) {
+        total_area += comp_area[c];
+        if (comp_closed[c] && comp_orientable[c]) total_abs_vol += std::fabs(comp_volume[c]);
+      }
+      for (std::size_t c = 0; c < m; ++c) {
+        const bool too_few = request->min_component_faces > 0 &&
+                             static_cast<int64_t>(comps[c].size()) < request->min_component_faces;
+        const bool too_small_area =
+            request->min_component_area_fraction > 0.0 && total_area > 0.0 &&
+            (comp_area[c] / total_area) < request->min_component_area_fraction;
+        const bool too_small_vol =
+            request->min_component_volume_fraction > 0.0 && comp_closed[c] && comp_orientable[c] &&
+            total_abs_vol > 0.0 &&
+            (std::fabs(comp_volume[c]) / total_abs_vol) < request->min_component_volume_fraction;
+        if (too_few || too_small_area || too_small_vol) {
+          comp_pruned[c] = 1;
+          ++report->pruned_component_count;
+          report->pruned_face_count += static_cast<int64_t>(comps[c].size());
+        }
+      }
     }
 
     if (request->orient_shells != 0) {
-      // First orient every closed component outward (positive volume).
+      // First orient every surviving closed orientable component outward (positive volume).
       for (std::size_t c = 0; c < m; ++c) {
-        if (comp_closed[c] && comp_volume[c] < 0.0) {
+        if (!comp_pruned[c] && comp_closed[c] && comp_orientable[c] && comp_volume[c] < 0.0) {
           for (const std::size_t f : comps[c]) {
             std::swap(result->triangles[f][1], result->triangles[f][2]);
             face_flip[f] = static_cast<int8_t>(-face_flip[f]);
@@ -1606,33 +1927,30 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
           comp_volume[c] = -comp_volume[c];
         }
       }
-      // Compute bounding boxes and nested containment parity for closed components.
+      // Compute bounding boxes and nested containment parity for surviving closed orientable shells.
       std::vector<phx::mc::CompBounds> bounds(m);
       for (std::size_t c = 0; c < m; ++c) {
+        if (comp_pruned[c]) continue;
         bounds[c] = phx::mc::compute_comp_bounds(result->points, result->triangles, comps[c]);
       }
       std::vector<int> nesting_depth(m, 0);
       for (std::size_t c = 0; c < m; ++c) {
-        if (!comp_closed[c] || comps[c].empty()) continue;
-        const auto& t = result->triangles[comps[c].front()];
-        const phx::mc::remesh::Point probe = phx::mc::scale3(
-            phx::mc::add3(
-                phx::mc::add3(result->points[static_cast<std::size_t>(t[0])],
-                              result->points[static_cast<std::size_t>(t[1])]),
-                result->points[static_cast<std::size_t>(t[2])]),
-            1.0 / 3.0);
+        if (comp_pruned[c] || !comp_closed[c] || !comp_orientable[c] || comps[c].empty()) continue;
         int depth = 0;
         for (std::size_t other = 0; other < m; ++other) {
-          if (other == c || !comp_closed[other]) continue;
-          if (!phx::mc::point_in_bounds(probe, bounds[other])) continue;
-          const double w = phx::mc::component_winding_at(probe, result->points, result->triangles,
-                                                         comps[other]);
-          if (std::fabs(w) > 0.5) ++depth;
+          if (other == c || comp_pruned[other] || !comp_closed[other] || !comp_orientable[other]) {
+            continue;
+          }
+          if (phx::mc::component_inside_component(result->points, result->triangles, comps[c],
+                                                  bounds[c], comps[other], bounds[other])) {
+            ++depth;
+          }
         }
         nesting_depth[c] = depth;
       }
       for (std::size_t c = 0; c < m; ++c) {
-        if (comp_closed[c] && (nesting_depth[c] & 1) != 0) {
+        if (comp_pruned[c]) continue;
+        if (comp_closed[c] && comp_orientable[c] && (nesting_depth[c] & 1) != 0) {
           ++report->cavity_component_count;
           for (const std::size_t f : comps[c]) {
             std::swap(result->triangles[f][1], result->triangles[f][2]);
@@ -1685,34 +2003,19 @@ int32_t phx_mc_surface_orient_and_prune(const phx_mc_surface_orient_request* req
           }
         }
       }
-      for (std::size_t t = 0; t < n; ++t) {
-        if (face_flip[t] < 0) ++report->flipped_face_count;
+      for (std::size_t c = 0; c < m; ++c) {
+        if (comp_pruned[c]) continue;
+        for (const std::size_t f : comps[c]) {
+          if (face_flip[f] < 0) ++report->flipped_face_count;
+        }
       }
     }
 
-    if (request->prune_small != 0) {
-      double total_area = 0.0;
-      double total_abs_vol = 0.0;
-      for (std::size_t c = 0; c < m; ++c) {
-        total_area += comp_area[c];
-        if (comp_closed[c]) total_abs_vol += std::fabs(comp_volume[c]);
-      }
+    if (request->prune_small != 0 && report->pruned_component_count > 0) {
       std::vector<std::uint8_t> keep_face(n, 1);
       for (std::size_t c = 0; c < m; ++c) {
-        const bool too_few = request->min_component_faces > 0 &&
-                             static_cast<int64_t>(comps[c].size()) < request->min_component_faces;
-        const bool too_small_area =
-            request->min_component_area_fraction > 0.0 && total_area > 0.0 &&
-            (comp_area[c] / total_area) < request->min_component_area_fraction;
-        const bool too_small_vol =
-            request->min_component_volume_fraction > 0.0 && comp_closed[c] &&
-            total_abs_vol > 0.0 &&
-            (std::fabs(comp_volume[c]) / total_abs_vol) < request->min_component_volume_fraction;
-        if (too_few || too_small_area || too_small_vol) {
-          ++report->pruned_component_count;
-          report->pruned_face_count += static_cast<int64_t>(comps[c].size());
-          for (const std::size_t f : comps[c]) keep_face[f] = 0;
-        }
+        if (!comp_pruned[c]) continue;
+        for (const std::size_t f : comps[c]) keep_face[f] = 0;
       }
       std::vector<phx::mc::remesh::Triangle> kept;
       kept.reserve(n);
@@ -1752,7 +2055,6 @@ int32_t phx_mc_surface_closure_audit(int64_t vertex_count, const double* vertice
     const auto n = static_cast<std::size_t>(triangle_count);
     report->triangle_count = triangle_count;
 
-    double vol6 = 0.0;
     struct ClosureEdge {
       int64_t u;
       int64_t v;
@@ -1763,17 +2065,7 @@ int32_t phx_mc_surface_closure_audit(int64_t vertex_count, const double* vertice
     std::vector<ClosureEdge> edges;
     edges.reserve(3 * n);
     for (std::size_t t = 0; t < n; ++t) {
-      const int64_t i0 = triangles[3 * t];
-      const int64_t i1 = triangles[3 * t + 1];
-      const int64_t i2 = triangles[3 * t + 2];
-      const double* p0 = vertices + 3 * i0;
-      const double* p1 = vertices + 3 * i1;
-      const double* p2 = vertices + 3 * i2;
-      const double cx = p1[1] * p2[2] - p1[2] * p2[1];
-      const double cy = p1[2] * p2[0] - p1[0] * p2[2];
-      const double cz = p1[0] * p2[1] - p1[1] * p2[0];
-      vol6 += p0[0] * cx + p0[1] * cy + p0[2] * cz;
-      const int64_t tri[3] = {i0, i1, i2};
+      const int64_t tri[3] = {triangles[3 * t], triangles[3 * t + 1], triangles[3 * t + 2]};
       for (int k = 0; k < 3; ++k) {
         const int64_t a = tri[k];
         const int64_t b = tri[(k + 1) % 3];
@@ -1782,7 +2074,6 @@ int32_t phx_mc_surface_closure_audit(int64_t vertex_count, const double* vertice
                          static_cast<int8_t>(a < b ? 1 : -1)});
       }
     }
-    report->signed_volume = vol6 / 6.0;
 
     std::sort(edges.begin(), edges.end(), [](const ClosureEdge& x, const ClosureEdge& y) {
       if (x.u != y.u) return x.u < y.u;
@@ -1828,13 +2119,33 @@ int32_t phx_mc_surface_closure_audit(int64_t vertex_count, const double* vertice
       i = j;
     }
 
-    int64_t components = 0;
+    // Group faces by component and accumulate local-origin-shifted signed volume.
+    std::vector<int64_t> root_to_comp(n, -1);
+    std::vector<std::vector<std::size_t>> comps;
     for (std::size_t t = 0; t < n; ++t) {
-      if (phx::mc::topology::find_root(face_parent, static_cast<int64_t>(t)) ==
-          static_cast<int64_t>(t)) {
-        ++components;
+      const auto root = static_cast<std::size_t>(
+          phx::mc::topology::find_root(face_parent, static_cast<int64_t>(t)));
+      if (root_to_comp[root] < 0) {
+        root_to_comp[root] = static_cast<int64_t>(comps.size());
+        comps.emplace_back();
       }
+      comps[static_cast<std::size_t>(root_to_comp[root])].push_back(t);
     }
+    std::vector<phx::mc::remesh::Point> pts(static_cast<std::size_t>(vertex_count));
+    for (int64_t v = 0; v < vertex_count; ++v) {
+      pts[static_cast<std::size_t>(v)] = {vertices[3 * v], vertices[3 * v + 1],
+                                          vertices[3 * v + 2]};
+    }
+    std::vector<phx::mc::remesh::Triangle> tris(n);
+    for (std::size_t t = 0; t < n; ++t) {
+      tris[t] = {triangles[3 * t], triangles[3 * t + 1], triangles[3 * t + 2]};
+    }
+    double total_vol6 = 0.0;
+    for (const auto& comp_faces : comps) {
+      total_vol6 += phx::mc::shifted_signed_volume6(pts, tris, comp_faces);
+    }
+    report->signed_volume = total_vol6 / 6.0;
+    const int64_t components = static_cast<int64_t>(comps.size());
 
     std::vector<int64_t> first_root(static_cast<std::size_t>(vertex_count), -1);
     int64_t nonmanifold_vertices = 0;

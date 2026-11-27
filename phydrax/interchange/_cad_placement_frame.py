@@ -66,6 +66,7 @@ def source_frame(
     /,
     *,
     second_axis: np.ndarray | None = None,
+    translation_scale: Fraction | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Enclose the proper frame defined by source direction projection."""
     values = (first_axis, third_axis, translation)
@@ -74,6 +75,12 @@ def source_frame(
             "malformed",
             label,
             "Placement directions and origin must be finite three-vectors; got invalid values.",
+        )
+    if translation_scale is not None and translation_scale <= 0:
+        raise refuse(
+            "units",
+            label,
+            "Placement translation scale must be strictly positive.",
         )
     first, third = rational_vector(first_axis), rational_vector(third_axis)
     transverse = rational_cross(third, first)
@@ -100,13 +107,25 @@ def source_frame(
         y.append((positive[0] - negative[1], positive[1] - negative[0]))
     envelope = np.empty((2, 3, 4), dtype=np.float64)
     matrix = np.empty((3, 4), dtype=np.float64)
+    scale = Fraction(1) if translation_scale is None else translation_scale
     for row in range(3):
         for column, interval in enumerate((x[row], y[row], z[row])):
             envelope[0, row, column] = fraction_down(interval[0])
             envelope[1, row, column] = fraction_up(interval[1])
             matrix[row, column] = float(sum(interval, Fraction(0)) / 2)
-        matrix[row, 3] = translation[row]
-        envelope[:, row, 3] = translation[row]
+        exact_translation = Fraction(float(translation[row])) * scale
+        lo = fraction_down(exact_translation)
+        hi = fraction_up(exact_translation)
+        represented = float(exact_translation)
+        if not (np.isfinite(lo) and np.isfinite(hi) and np.isfinite(represented)):
+            raise refuse(
+                "malformed",
+                label,
+                "Scaled placement origin must remain finite in binary64.",
+            )
+        matrix[row, 3] = represented
+        envelope[0, row, 3] = lo
+        envelope[1, row, 3] = hi
     return matrix, envelope
 
 

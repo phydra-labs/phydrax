@@ -325,5 +325,18 @@ int main() {
     return 1;
   }
   phx_mc_metric_adapt_2d_free(handle);
+
+  // 6. High-aspect-ratio domain with huge lx * min_rate (> 2^64) must decline
+  // cleanly without float-to-size_t UB in round_even.
+  GridMesh2D thin = make_square_grid(2, [](double, double) { return 1.0e4; });
+  for (std::size_t v = 0; v < thin.vertex_ids.size(); ++v) {
+    thin.points[2 * v] *= 1.0e20;
+    thin.points[2 * v + 1] *= 1.0e-24;
+  }
+  Adapt2DBoxOutput thin_out;
+  if (!require(adapt_metric_2d_box(as_input(thin), thin_out) == Adapt2DBoxOutcome::kDeclined,
+               "extreme high-aspect-ratio domain must decline cleanly without UB")) {
+    return 1;
+  }
   return 0;
 }

@@ -39,7 +39,7 @@ from .._organization import (
 from .._scope import MeshingEntityKind, MeshingScope
 from .._trace import MeshingStageKind
 from ._gmsh_elements import _curve_corner_rows, _ElementRows, _local_connectivity
-from ._gmsh_import import _CadEntityMap, _scope_indices, _source_entity_ids
+from ._gmsh_import import _CadEntityMap, _scope_indices, _source_entity_bindings
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +80,7 @@ def _boundary_association(
     )
     resolved = residuals <= tolerance
     target_set = boundary.entity_set(2)
-    source_ids = _source_entity_ids(source, 2, source_faces)
+    source_ids, source_paths = _source_entity_bindings(source, 2, source_faces)
     association = GeometryAssociation(
         GeometryAssociationKind.BREP,
         source.report.source_id,
@@ -93,6 +93,7 @@ def _boundary_association(
         exact=False,
         source_dimensions=np.full(source_faces.shape, 2, dtype=np.int8),
         source_indices=source_faces,
+        source_occurrence_paths=source_paths,
     )
     if not association.complete:
         failed = tuple(np.asarray(target_set.entity_ids)[~resolved])
@@ -296,31 +297,37 @@ def _planar_surface_evidence(
             stage=MeshingStageKind.CANONICALIZATION.value,
         )
 
+    face_source_ids, face_source_paths = _source_entity_bindings(source, 2, cell_face_ids)
     face_association = GeometryAssociation(
         GeometryAssociationKind.BREP,
         source.report.source_id,
         source.source_revision,
         cell_entity_set.entity_set_id,
         cell_ids,
-        _source_entity_ids(source, 2, cell_face_ids),
+        face_source_ids,
         np.zeros(cell_ids.shape, dtype=np.float64),
         exact=True,
         source_dimensions=np.full(cell_ids.shape, 2, dtype=np.int8),
         source_indices=np.asarray(cell_face_ids, dtype=np.int64),
+        source_occurrence_paths=face_source_paths,
     )
     edge_entity_set = mesh.entity_set(1)
     edge_ids = np.asarray(edge_entity_set.entity_ids, dtype=np.int64)
+    edge_source_ids, edge_source_paths = _source_entity_bindings(
+        source, 1, mesh_edge_source[mapped]
+    )
     edge_association = GeometryAssociation(
         GeometryAssociationKind.BREP,
         source.report.source_id,
         source.source_revision,
         edge_entity_set.entity_set_id,
         edge_ids[mapped],
-        _source_entity_ids(source, 1, mesh_edge_source[mapped]),
+        edge_source_ids,
         np.zeros(mapped.shape, dtype=np.float64),
         exact=True,
         source_dimensions=np.full(mapped.shape, 1, dtype=np.int8),
         source_indices=np.asarray(mesh_edge_source[mapped], dtype=np.int64),
+        source_occurrence_paths=edge_source_paths,
     )
 
     face_regions = np.empty((source.report.num_faces,), dtype=object)
@@ -697,17 +704,21 @@ def _semantic_surface_evidence(
         repair_orientation=True,
         orient_closed_outward=True,
     )
+    face_source_ids, face_source_paths = _source_entity_bindings(
+        source, 2, face_source[mapped]
+    )
     association = GeometryAssociation(
         GeometryAssociationKind.BREP,
         source.report.source_id,
         source.source_revision,
         face_entity_set.entity_set_id,
         face_ids[mapped],
-        _source_entity_ids(source, 2, face_source[mapped]),
+        face_source_ids,
         np.zeros((mapped.size,), dtype=np.float64),
         exact=True,
         source_dimensions=np.full((mapped.size,), 2, dtype=np.int8),
         source_indices=np.asarray(face_source[mapped], dtype=np.int64),
+        source_occurrence_paths=face_source_paths,
     )
     zones = []
     for source_face in np.unique(face_source[exterior]):

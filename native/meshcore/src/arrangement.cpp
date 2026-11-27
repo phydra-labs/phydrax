@@ -3020,7 +3020,12 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
 
   if (!exact_succeeded) {
     report.used_generalized_winding = 1;
-    // Compute global bounding box scale for safe interior offset queries.
+    // Group all bounding half-faces per arrangement cell so we pick a
+    // non-degenerate representative and clamp the inward probe inside the cell.
+    std::vector<std::vector<std::int64_t>> cell_hfs(static_cast<std::size_t>(cell_count));
+    for (std::size_t hf = 0; hf < 2 * u_count; ++hf) {
+      cell_hfs[static_cast<std::size_t>(cell_of[hf])].push_back(static_cast<std::int64_t>(hf));
+    }
     double lo[3] = {arr.vertices[0], arr.vertices[1], arr.vertices[2]};
     double hi[3] = {arr.vertices[0], arr.vertices[1], arr.vertices[2]};
     const std::size_t v_count = arr.vertices.size() / 3;
@@ -3034,24 +3039,124 @@ int32_t extract_solid_from_arrangement(const phx_mc_arrangement& arr, std::int32
                                   (hi[1] - lo[1]) * (hi[1] - lo[1]) +
                                   (hi[2] - lo[2]) * (hi[2] - lo[2]));
     const double base_eps = std::max(1.0e-7 * diag, 1.0e-12);
+    const auto ray_hit_distance = [&](const double o[3], const double dir[3],
+                                      const double* a, const double* b,
+                                      const double* cv) -> double {
+      const double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+      const double e2[3] = {cv[0] - a[0], cv[1] - a[1], cv[2] - a[2]};
+      const double pvec[3] = {dir[1] * e2[2] - dir[2] * e2[1], dir[2] * e2[0] - dir[0] * e2[2],
+                              dir[0] * e2[1] - dir[1] * e2[0]};
+      const double det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
+      if (!(std::fabs(det) > 0.0)) return std::numeric_limits<double>::infinity();
+      const double inv_det = 1.0 / det;
+      const double tvec[3] = {o[0] - a[0], o[1] - a[1], o[2] - a[2]};
+      const double u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
+      constexpr double kBaryTol = 1.0e-9;
+      if (u < -kBaryTol || u > 1.0 + kBaryTol) return std::numeric_limits<double>::infinity();
+      const double qvec[3] = {tvec[1] * e1[2] - tvec[2] * e1[1],
+                              tvec[2] * e1[0] - tvec[0] * e1[2],
+                              tvec[0] * e1[1] - tvec[1] * e1[0]};
+      const double v = (dir[0] * qvec[0] + dir[1] * qvec[1] + dir[2] * qvec[2]) * inv_det;
+      if (v < -kBaryTol || u + v > 1.0 + kBaryTol) return std::numeric_limits<double>::infinity();
+      const double s = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * inv_det;
+      return (s > 0.0 && std::isfinite(s)) ? s : std::numeric_limits<double>::infinity();
+    };
+
     for (std::int64_t c = 0; c < cell_count; ++c) {
-      const std::int64_t hf = cell_rep_hf[static_cast<std::size_t>(c)];
-      const std::size_t t = static_cast<std::size_t>(hf / 2);
-      const bool is_front = (hf % 2 == 0);
+      const auto& hfs = cell_hfs[static_cast<std::size_t>(c)];
+      if (hfs.empty()) continue;
+      // Pick the largest-area non-degenerate half-face of cell c, and compute cell bbox.
+      double clo[3] = {std::numeric_limits<double>::infinity(),
+                       std::numeric_limits<double>::infinity(),
+                       std::numeric_limits<double>::infinity()};
+      double chi[3] = {-std::numeric_limits<double>::infinity(),
+                       -std::numeric_limits<double>::infinity(),
+                       -std::numeric_limits<double>::infinity()};
+      std::int64_t best_hf = -1;
+      double best_nlen = 0.0;
+      double best_n[3] = {0.0, 0.0, 0.0};
+      for (const std::int64_t hf : hfs) {
+        const auto& p = patches[static_cast<std::size_t>(hf / 2)];
+        const double* a = arr.vertices.data() + 3 * p.verts[0];
+        const double* b = arr.vertices.data() + 3 * p.verts[1];
+        const double* cv = arr.vertices.data() + 3 * p.verts[2];
+        for (const double* vtx : {a, b, cv}) {
+          for (int d = 0; d < 3; ++d) {
+            clo[d] = std::min(clo[d], vtx[d]);
+            chi[d] = std::max(chi[d], vtx[d]);
+          }
+        }
+        const double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+        const double e2[3] = {cv[0] - a[0], cv[1] - a[1], cv[2] - a[2]};
+        const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+                             e1[0] * e2[1] - e1[1] * e2[0]};
+        const double nlen = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (nlen > best_nlen) {
+          best_nlen = nlen;
+          best_hf = hf;
+          best_n[0] = n[0];
+          best_n[1] = n[1];
+          best_n[2] = n[2];
+        }
+      }
+      // Fallback to parent input-face normal if all rounded fragments of cell c collapsed.
+      if (best_hf < 0) {
+        for (const std::int64_t hf : hfs) {
+          const auto& p = patches[static_cast<std::size_t>(hf / 2)];
+          const std::int64_t* fv = arr.input_triangles.data() + 3 * p.parent_face;
+          const double* a = arr.input_vertices.data() + 3 * fv[0];
+          const double* b = arr.input_vertices.data() + 3 * fv[1];
+          const double* cv = arr.input_vertices.data() + 3 * fv[2];
+          const double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+          const double e2[3] = {cv[0] - a[0], cv[1] - a[1], cv[2] - a[2]};
+          const double sign = static_cast<double>(p.plane_sign);
+          const double n[3] = {sign * (e1[1] * e2[2] - e1[2] * e2[1]),
+                               sign * (e1[2] * e2[0] - e1[0] * e2[2]),
+                               sign * (e1[0] * e2[1] - e1[1] * e2[0])};
+          const double nlen = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+          if (nlen > best_nlen) {
+            best_nlen = nlen;
+            best_hf = hf;
+            best_n[0] = n[0];
+            best_n[1] = n[1];
+            best_n[2] = n[2];
+          }
+        }
+      }
+      if (best_hf < 0 || !(best_nlen > 0.0)) continue;
+      const std::size_t t = static_cast<std::size_t>(best_hf / 2);
+      const bool is_front = (best_hf % 2 == 0);
       const auto& p = patches[t];
       const double* a = arr.vertices.data() + 3 * p.verts[0];
       const double* b = arr.vertices.data() + 3 * p.verts[1];
       const double* cv = arr.vertices.data() + 3 * p.verts[2];
-      const double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
-      const double e2[3] = {cv[0] - a[0], cv[1] - a[1], cv[2] - a[2]};
-      double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
-                     e1[0] * e2[1] - e1[1] * e2[0]};
-      const double nlen = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-      if (nlen == 0.0) continue;
-      const double dir = is_front ? (base_eps / nlen) : (-base_eps / nlen);
-      const double q[3] = {(a[0] + b[0] + cv[0]) / 3.0 + dir * n[0],
-                           (a[1] + b[1] + cv[1]) / 3.0 + dir * n[1],
-                           (a[2] + b[2] + cv[2]) / 3.0 + dir * n[2]};
+      const double o[3] = {(a[0] + b[0] + cv[0]) / 3.0, (a[1] + b[1] + cv[1]) / 3.0,
+                           (a[2] + b[2] + cv[2]) / 3.0};
+      const double inv_nlen = is_front ? (1.0 / best_nlen) : (-1.0 / best_nlen);
+      const double dir[3] = {best_n[0] * inv_nlen, best_n[1] * inv_nlen, best_n[2] * inv_nlen};
+      // Clamp the inward offset to stay strictly inside thin cells by tracing
+      // the inward ray against the cell's own bounding half-faces (O(u_count) total).
+      double min_hit = std::numeric_limits<double>::infinity();
+      for (const std::int64_t hf2 : hfs) {
+        if (hf2 / 2 == best_hf / 2) continue;
+        const auto& p2 = patches[static_cast<std::size_t>(hf2 / 2)];
+        const double* a2 = arr.vertices.data() + 3 * p2.verts[0];
+        const double* b2 = arr.vertices.data() + 3 * p2.verts[1];
+        const double* c2 = arr.vertices.data() + 3 * p2.verts[2];
+        const double hit = ray_hit_distance(o, dir, a2, b2, c2);
+        if (hit < min_hit) min_hit = hit;
+      }
+      const double cell_diag = std::sqrt((chi[0] - clo[0]) * (chi[0] - clo[0]) +
+                                         (chi[1] - clo[1]) * (chi[1] - clo[1]) +
+                                         (chi[2] - clo[2]) * (chi[2] - clo[2]));
+      double eps = base_eps;
+      if (cell_diag > 0.0 && std::isfinite(cell_diag)) {
+        eps = std::min(eps, 0.1 * cell_diag);
+      }
+      if (std::isfinite(min_hit) && min_hit > 0.0) {
+        eps = std::min(eps, 0.5 * min_hit);
+      }
+      const double q[3] = {o[0] + eps * dir[0], o[1] + eps * dir[1], o[2] + eps * dir[2]};
       const double w = generalized_winding_exact_point(q, arr.input_vertices, arr.input_triangles);
       cell_inside[static_cast<std::size_t>(c)] = generalized_is_inside(w, winding_rule) ? 1 : 0;
     }

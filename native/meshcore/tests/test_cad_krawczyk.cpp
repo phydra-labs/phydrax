@@ -32,6 +32,17 @@ struct ModelBuilder {
   std::vector<int64_t> loop_use_offsets{0};
   std::vector<int64_t> region_surface_offsets{0};
 
+  int32_t add_node(int32_t kind, std::initializer_list<int64_t> ivals,
+                   const std::vector<double>& rvals) {
+    const auto id = static_cast<int32_t>(node_kinds.size());
+    node_kinds.push_back(kind);
+    for (int64_t v : ivals) ints.push_back(v);
+    int_offsets.push_back(static_cast<int64_t>(ints.size()));
+    for (double v : rvals) reals.push_back(v);
+    real_offsets.push_back(static_cast<int64_t>(reals.size()));
+    return id;
+  }
+
   int32_t add_template(const char* name, std::initializer_list<double> coeffs) {
     const int32_t tid = template_index(name);
     PHX_CHECK(tid >= 0);
@@ -676,6 +687,111 @@ void test_parallel_bit_identity() {
   }
 }
 
+void test_interval_nan_and_singularity_soundness() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Interval sq_nan = interval_sq(Interval{-1.0, nan});
+  PHX_CHECK(std::isnan(sq_nan.lower) && std::isnan(sq_nan.upper));
+  const Interval hull_nan = interval_hull(Interval{0.0, 1.0}, Interval{nan, 2.0});
+  PHX_CHECK(std::isnan(hull_nan.lower) && std::isnan(hull_nan.upper));
+  Interval inter_out{};
+  PHX_CHECK(!interval_intersect(Interval{0.0, 1.0}, Interval{nan, 2.0}, inter_out));
+  PHX_CHECK_NEAR(interval_midpoint(Interval{-1.0e308, 1.0e308}), 0.0, 1.0e-12);
+
+  ModelBuilder mb;
+  // 1. Disjoint spheres separated by 1e-10 (and by 1e-15) must never certify tangency.
+  const int32_t sph_lo =
+      mb.add_sphere(0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+  const int32_t sph_gap10 =
+      mb.add_sphere(0.0, 0.0, 1.0 + 1e-10, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+  const int32_t sph_gap15 =
+      mb.add_sphere(0.0, 0.0, 1.0 + 1e-15, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+  const int32_t sph_exact =
+      mb.add_sphere(0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+
+  // 2. Two quadratic B-spline paraboloids separated by 1e-10 in z: normals align at (0,0),
+  //    but surfaces do not touch -> must refute as kNone.
+  auto add_quad_paraboloid = [&](double z0, double a_coeff, double b_coeff) -> int32_t {
+    // Bezier quadratic patch on [-1, 1]^2: x = u, y = v, z = z0 + a*u^2 + b*v^2.
+    // 1D Bezier basis on [-1, 1] for s^2 has control values (1, -1, 1).
+    std::vector<double> data = {-1.0, -1.0, -1.0, 1.0, 1.0, 1.0,
+                                -1.0, -1.0, -1.0, 1.0, 1.0, 1.0};
+    const double u_ctrl[3] = {-1.0, 0.0, 1.0};
+    const double sq_ctrl[3] = {1.0, -1.0, 1.0};
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        data.push_back(u_ctrl[i]);
+        data.push_back(u_ctrl[j]);
+        data.push_back(z0 + a_coeff * sq_ctrl[i] + b_coeff * sq_ctrl[j]);
+      }
+    }
+    data.insert(data.end(), 9, 1.0);
+    return mb.add_node(PHX_MC_CAD_NODE_BSPLINE_SURFACE, {2, 2, 3, 3}, data);
+  };
+  const int32_t bsp_down = add_quad_paraboloid(0.0, -0.5, -0.5);
+  const int32_t bsp_up_gap = add_quad_paraboloid(1e-10, 0.5, 0.5);
+  // 3. Near-parabolic B-spline pair: z1 = 0, z2 = 0.5*u^2 + 1e-12*v^2 -> elliptic (det = 2e-12),
+  //    must NOT falsely certify kParabolic!
+  const int32_t bsp_flat = add_quad_paraboloid(0.0, 0.0, 0.0);
+  const int32_t bsp_near_parab = add_quad_paraboloid(0.0, 0.5, 1e-12);
+
+  CadGeometry geom;
+  PHX_CHECK(geom.bind(mb.view()) == PHX_MC_OK);
+  const int64_t nreals = static_cast<int64_t>(mb.reals.size());
+  const double q0[4] = {0.0, 0.0, 0.0, 0.0};
+  const double blo[4] = {-0.5, -0.5, -0.5, -0.5};
+  const double bhi[4] = {0.5, 0.5, 0.5, 0.5};
+
+  // Disjoint spheres (1e-10 and 1e-15 gaps) refuted as kNone.
+  for (int32_t sp : {sph_gap10, sph_gap15}) {
+    SsiSingularity sing;
+    PHX_CHECK(deflate_ssi_singularity(geom, sph_lo, sp, q0, blo, bhi, mb.reals.data(),
+                                      mb.reals.data(), nreals, sing) == PHX_MC_OK);
+    PHX_CHECK(sing.kind == SingularityKind::kNone);
+    PHX_CHECK(sing.certified);
+  }
+
+  // Disjoint B-spline paraboloids (1e-10 gap) refuted as kNone (never falsely certified elliptic).
+  {
+    SsiSingularity sing;
+    PHX_CHECK(deflate_ssi_singularity(geom, bsp_down, bsp_up_gap, q0, blo, bhi, mb.reals.data(),
+                                      mb.reals.data(), nreals, sing) == PHX_MC_OK);
+    PHX_CHECK(sing.kind == SingularityKind::kNone);
+    PHX_CHECK(sing.certified);
+  }
+
+  // Near-parabolic elliptic B-spline pair (det = 2e-12): never falsely certified kParabolic.
+  {
+    SsiSingularity sing;
+    PHX_CHECK(deflate_ssi_singularity(geom, bsp_flat, bsp_near_parab, q0, blo, bhi, mb.reals.data(),
+                                      mb.reals.data(), nreals, sing) == PHX_MC_OK);
+    PHX_CHECK(!(sing.certified && sing.kind == SingularityKind::kParabolic));
+  }
+
+  // Uncertain coefficient enclosure (coeff_lo < coeff_hi) must not certify tangency.
+  {
+    std::vector<double> clo = mb.reals, chi = mb.reals;
+    for (std::size_t i = 0; i < clo.size(); ++i) {
+      clo[i] -= 1e-12;
+      chi[i] += 1e-12;
+    }
+    SsiSingularity sing;
+    PHX_CHECK(deflate_ssi_singularity(geom, sph_lo, sph_exact, q0, blo, bhi, clo.data(), chi.data(),
+                                      nreals, sing) == PHX_MC_OK);
+    PHX_CHECK(!sing.certified);
+  }
+
+  // Root strictly outside [box_lo, box_hi] must not be certified.
+  {
+    const double q_out[4] = {0.2, 0.2, 0.2, 0.2};
+    const double out_lo[4] = {0.1, 0.1, 0.1, 0.1};
+    const double out_hi[4] = {0.5, 0.5, 0.5, 0.5};
+    SsiSingularity sing;
+    PHX_CHECK(deflate_ssi_singularity(geom, sph_lo, sph_exact, q_out, out_lo, out_hi,
+                                      mb.reals.data(), mb.reals.data(), nreals, sing) == PHX_MC_OK);
+    PHX_CHECK(!sing.certified || sing.kind == SingularityKind::kNone);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -685,5 +801,6 @@ int main() {
   test_singularity_deflation();
   test_certified_ssi_marching();
   test_parallel_bit_identity();
+  test_interval_nan_and_singularity_soundness();
   return phx::mc::test::finish("test_cad_krawczyk");
 }

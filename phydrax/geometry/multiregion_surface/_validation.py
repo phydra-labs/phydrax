@@ -30,6 +30,7 @@ Four independent certificates are combined:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 import scipy.sparse as sp
@@ -43,6 +44,7 @@ from ..._geometry_predicates import (
     PredicateMode,
     resolve_host_predicate_mode,
 )
+from .._rational import rational_cross, rational_dot
 from ._contracts import (
     DRY_FOAM_EDGE_VALENCE,
     DRY_FOAM_VERTEX_REGIONS,
@@ -529,6 +531,214 @@ class _Connectivity:
     completeness_required: bool
     disconnected_finite_regions: int
     component_counts: tuple[int, ...]
+    face_side_components: np.ndarray
+
+
+type _ExactVec3 = tuple[Fraction, Fraction, Fraction]
+
+
+def _exact_point(row: np.ndarray, /) -> _ExactVec3:
+    return (
+        Fraction(float(row[0])),
+        Fraction(float(row[1])),
+        Fraction(float(row[2])),
+    )
+
+
+def _exact_sub(first: _ExactVec3, second: _ExactVec3, /) -> _ExactVec3:
+    return (first[0] - second[0], first[1] - second[1], first[2] - second[2])
+
+
+def _ray_candidate_faces(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    face_min: np.ndarray,
+    face_max: np.ndarray,
+    pad: float,
+    /,
+) -> np.ndarray:
+    """Conservative AABB filter for triangles that may meet the open ray."""
+    count = face_min.shape[0]
+    may_hit = np.ones((count,), dtype=np.bool_)
+    t_low = np.zeros((count,), dtype=np.float64)
+    t_high = np.full((count,), np.inf, dtype=np.float64)
+    for axis in range(3):
+        slope = float(direction[axis])
+        low = face_min[:, axis] - pad
+        high = face_max[:, axis] + pad
+        if slope == 0.0:
+            may_hit &= (low <= origin[axis]) & (origin[axis] <= high)
+        else:
+            t0 = (low - origin[axis]) / slope
+            t1 = (high - origin[axis]) / slope
+            t_low = np.maximum(t_low, np.minimum(t0, t1))
+            t_high = np.minimum(t_high, np.maximum(t0, t1))
+    slack = 1.0e-6 * (
+        1.0 + np.abs(t_low) + np.where(np.isfinite(t_high), np.abs(t_high), 0.0)
+    )
+    return np.flatnonzero(may_hit & (t_high >= -slack) & (t_low <= t_high + slack))
+
+
+def _exact_ray_windings(
+    origin: _ExactVec3,
+    direction: _ExactVec3,
+    face_index: int,
+    candidates: np.ndarray,
+    exact_points: list[_ExactVec3],
+    faces: np.ndarray,
+    labels: np.ndarray,
+    region_count: int,
+    /,
+) -> list[int] | None:
+    """Exact signed region-cycle crossings along ``origin + t * direction`` (``t > 0``).
+
+    Returns ``None`` if the ray touches any triangle edge, vertex, or coplanar
+    plane so the caller selects the next moment-curve direction.
+    """
+    windings = [0] * region_count
+    for other in candidates.tolist():
+        if other == face_index:
+            continue
+        i0, i1, i2 = int(faces[other, 0]), int(faces[other, 1]), int(faces[other, 2])
+        p0, p1, p2 = exact_points[i0], exact_points[i1], exact_points[i2]
+        e01 = _exact_sub(p1, p0)
+        e02 = _exact_sub(p2, p0)
+        normal = rational_cross(e01, e02)
+        denom = rational_dot(direction, normal)
+        numer = rational_dot(_exact_sub(p0, origin), normal)
+        if denom == 0:
+            if numer == 0:
+                return None
+            continue
+        parameter = numer / denom
+        if parameter <= 0:
+            continue
+        hit: _ExactVec3 = (
+            origin[0] + parameter * direction[0],
+            origin[1] + parameter * direction[1],
+            origin[2] + parameter * direction[2],
+        )
+        s0 = rational_dot(rational_cross(e01, _exact_sub(hit, p0)), normal)
+        if s0 < 0:
+            continue
+        s1 = rational_dot(rational_cross(_exact_sub(p2, p1), _exact_sub(hit, p1)), normal)
+        if s1 < 0:
+            continue
+        s2 = rational_dot(rational_cross(_exact_sub(p0, p2), _exact_sub(hit, p2)), normal)
+        if s2 < 0:
+            continue
+        if s0 == 0 or s1 == 0 or s2 == 0:
+            return None
+        crossing = 1 if denom > 0 else -1
+        windings[int(labels[other, 0])] += crossing
+        windings[int(labels[other, 1])] -= crossing
+    return windings
+
+
+def _shell_nesting_consistent(
+    topology: MultiRegionSurfaceTopology,
+    points: np.ndarray,
+    faces: np.ndarray,
+    labels: np.ndarray,
+    component: np.ndarray,
+    /,
+) -> bool:
+    """Verify every face-side component's region label against exact 3D nesting.
+
+    For a closed, non-degenerate, non-self-intersecting multiregion complex,
+    each finite region bounds a closed oriented 2-cycle whose exact winding
+    number is constant on every chamber of ``R^3 \\ M``. On the chamber facing
+    a component labeled ``r``, the winding number must be 1 for ``r`` (when
+    ``r`` is finite) and 0 for every other finite region.
+    """
+    finite_mask = np.asarray(
+        topology.region_finite[: topology.region_count], dtype=np.bool_
+    )
+    finite_indices = np.flatnonzero(finite_mask).tolist()
+    if not finite_indices:
+        return True
+    triangles = points[faces]
+    face_min = np.min(triangles, axis=1)
+    face_max = np.max(triangles, axis=1)
+    scale = max(1.0, float(np.max(np.abs(points))))
+    pad = 1.0e-6 * scale
+    exact_points = [_exact_point(points[row]) for row in range(points.shape[0])]
+    component_count = int(np.max(component)) + 1
+    first_side = np.full((component_count,), -1, dtype=np.int64)
+    for side_index, comp_id in enumerate(component.tolist()):
+        if first_side[comp_id] < 0:
+            first_side[comp_id] = side_index
+    max_directions = 2 * (topology.edge_count + topology.face_count) + 16
+    for comp_id in range(component_count):
+        side_index = int(first_side[comp_id])
+        if side_index < 0:
+            continue
+        face_index = side_index // 2
+        side = side_index % 2
+        owner = int(labels[face_index, side])
+        i0, i1, i2 = (
+            int(faces[face_index, 0]),
+            int(faces[face_index, 1]),
+            int(faces[face_index, 2]),
+        )
+        a, b, c = exact_points[i0], exact_points[i1], exact_points[i2]
+        origin: _ExactVec3 = (
+            (a[0] + b[0] + c[0]) / 3,
+            (a[1] + b[1] + c[1]) / 3,
+            (a[2] + b[2] + c[2]) / 3,
+        )
+        origin_float = np.asarray(
+            (float(origin[0]), float(origin[1]), float(origin[2])), dtype=np.float64
+        )
+        face_normal = rational_cross(_exact_sub(b, a), _exact_sub(c, a))
+        side_normal: _ExactVec3 = (
+            (-face_normal[0], -face_normal[1], -face_normal[2])
+            if side == 0
+            else face_normal
+        )
+        resolved = False
+        for step in range(max_directions):
+            if step == 0:
+                raw: _ExactVec3 = (Fraction(1), Fraction(0), Fraction(0))
+            elif step == 1:
+                raw = (Fraction(0), Fraction(1), Fraction(0))
+            elif step == 2:
+                raw = (Fraction(0), Fraction(0), Fraction(1))
+            else:
+                k = step - 2
+                raw = (Fraction(1), Fraction(k), Fraction(k * k))
+            alignment = rational_dot(raw, side_normal)
+            if alignment == 0:
+                continue
+            direction: _ExactVec3 = (-raw[0], -raw[1], -raw[2]) if alignment < 0 else raw
+            direction_float = np.asarray(
+                (float(direction[0]), float(direction[1]), float(direction[2])),
+                dtype=np.float64,
+            )
+            candidates = _ray_candidate_faces(
+                origin_float, direction_float, face_min, face_max, pad
+            )
+            windings = _exact_ray_windings(
+                origin,
+                direction,
+                face_index,
+                candidates,
+                exact_points,
+                faces,
+                labels,
+                topology.region_count,
+            )
+            if windings is None:
+                continue
+            for region_index in finite_indices:
+                expected = 1 if region_index == owner else 0
+                if windings[region_index] != expected:
+                    return False
+            resolved = True
+            break
+        if not resolved:
+            return False
+    return True
 
 
 def _connectivity(
@@ -566,6 +776,7 @@ def _connectivity(
         completeness_required=required,
         disconnected_finite_regions=int(np.count_nonzero(finite & (pieces > 1))),
         component_counts=tuple(int(value) for value in counts),
+        face_side_components=component,
     )
 
 
@@ -704,13 +915,22 @@ def validate_multiregion_surface(
         intersections,
         uncertain,
     )
+    nesting_consistent = True
+    if status is MultiRegionSurfaceStatus.ACCEPTED:
+        nesting_consistent = _shell_nesting_consistent(
+            topology, points, faces, labels, connectivity.face_side_components
+        )
+        if not nesting_consistent:
+            status = MultiRegionSurfaceStatus.LABEL_ORIENTATION_INCONSISTENT
     geometry_id = _geometry_id(topology, points)
     euler = _euler_characteristics(faces, labels, face_edges, finite_indices)
     return MultiRegionSurfaceEvidence(
         status=status,
         accepted=status is MultiRegionSurfaceStatus.ACCEPTED,
         profile=policy_.profile,
-        label_orientation_consistent=combinatorial.consistent and wedges.consistent,
+        label_orientation_consistent=(
+            combinatorial.consistent and wedges.consistent and nesting_consistent
+        ),
         inconsistent_edge_count=max(
             combinatorial.inconsistent_edges, wedges.inconsistent_edges
         ),

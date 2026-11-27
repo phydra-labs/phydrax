@@ -422,10 +422,11 @@ def _verify_pair_graph(
 
 
 def _graph_tokens(graph: FaceArrangementCells) -> set[str]:
-    tokens = {edge[0] for edge in graph.covered_halfedges}
-    tokens.update(
-        token for sources in graph.quotient_sources.values() for token in sources
-    )
+    covered = {edge[0] for edge in graph.covered_halfedges}
+    tokens = set(covered)
+    for (representative, _, _), sources in graph.quotient_sources.items():
+        if representative in covered:
+            tokens.update(sources)
     return tokens
 
 
@@ -474,6 +475,27 @@ def _verify_source_adjacency_graph(
                 )
 
 
+def _arc_covered(
+    graph: FaceArrangementCells, tokens: set[str], arc_token: str, /
+) -> bool:
+    covered_edges = {edge[0] for edge in graph.covered_halfedges}
+    retained_atoms = tuple(
+        atom_token
+        for atom_token, parent in graph.parent_tokens.items()
+        if parent == arc_token
+    )
+    quotient_reps = tuple(
+        representative
+        for (representative, _, _), sources in graph.quotient_sources.items()
+        if arc_token in sources
+    )
+    if retained_atoms or quotient_reps:
+        return all(atom_token in tokens for atom_token in retained_atoms) and all(
+            representative in covered_edges for representative in quotient_reps
+        )
+    return arc_token in tokens
+
+
 def _verify_branch_graph(
     state: Arrangement,
     pair: FacePair,
@@ -490,12 +512,7 @@ def _verify_branch_graph(
                 if arc.branch is not None and arc.branch.branch_id == curve.branch_id
             )
             if arcs:
-                covered_parents = {
-                    graph.parent_tokens.get(token, token) for token in tokens
-                }
-                covered = all(
-                    arc.token in tokens or arc.token in covered_parents for arc in arcs
-                )
+                covered = all(_arc_covered(graph, tokens, arc.token) for arc in arcs)
             else:
                 # A branch may already be represented by a proved source edge.
                 covered = _source_edge_covered(

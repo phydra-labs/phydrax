@@ -582,6 +582,31 @@ void invalid_input_is_refused() {
   }
 }
 
+void sharp_wedge_layers_stay_finite() {
+  // Sharp wedge (acute knife edge along x = 1 between bottom and sloped top faces)
+  // exercises the 1 + dot(n_i, n_j) and zero-norm guards in place_layers / smoothing.
+  // coarse_size / fine_size must be a power of two (0.16 / 0.04 = 4).
+  Surface s;
+  s.x = {
+      0.0, 0.0, 0.0,
+      1.0, 0.0, 0.0,
+      0.0, 1.0, 0.0,
+      1.0, 1.0, 0.0,
+      0.0, 0.0, 0.12,
+      0.0, 1.0, 0.12,
+  };
+  s.f = {
+      0, 2, 1,  1, 2, 3,  // bottom z = 0
+      4, 1, 5,  1, 3, 5,  // sloped top meeting bottom at sharp knife edge (1, 3)
+      0, 4, 5,  0, 5, 2,  // back x = 0
+      0, 1, 4,            // side y = 0
+      2, 5, 3,            // side y = 1
+  };
+  const Result r = mesh(s, 0.16, 0.04, {0.002, 0.003});
+  PHX_CHECK(r.status == PHX_MC_OK || r.status == PHX_MC_UNRESOLVED);
+  for (const double v : r.points) PHX_CHECK(std::isfinite(v));
+}
+
 }  // namespace
 
 int main() {
@@ -595,5 +620,6 @@ int main() {
   convex_curve_split_is_scale_free();
   deferred_proof_preserves_the_layered_mesh();
   invalid_input_is_refused();
+  sharp_wedge_layers_stay_finite();
   return phx::mc::test::finish("test_hex_dominant");
 }

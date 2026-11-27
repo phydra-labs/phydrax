@@ -284,6 +284,68 @@ def _triangle_diameter_upper(triangles: np.ndarray, /) -> np.ndarray:
     return np.max(binary64_norm_upper(edges), axis=1)
 
 
+def _select_torus_interior_witness(
+    center: np.ndarray,
+    major: float,
+    radius: float,
+    field_bounds: _AnalyticFieldBounds,
+    /,
+) -> tuple[np.ndarray, float]:
+    """Choose a binary64 centerline witness and certify its interior margin.
+
+    Rounding ``center[0] + major`` can move the witness out of the torus tube
+    when ``center[0]`` is large relative to ``major``. Axis-aligned directions
+    are scored exactly in rational arithmetic and cross-checked against the
+    outward interval field evaluator; diagonal centerline candidates provide a
+    fallback when both ``x`` and ``y`` centers are large.
+    """
+    exact_radius = Fraction(radius)
+    exact_major = Fraction(major)
+    best_witness: np.ndarray | None = None
+    best_margin = 0.0
+    for axis, sign in ((0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)):
+        candidate = center.copy()
+        candidate[axis] += sign * major
+        if not np.all(np.isfinite(candidate)):
+            continue
+        exact_offset = abs(
+            Fraction(float(candidate[axis])) - Fraction(float(center[axis]))
+        )
+        exact_margin = exact_radius - abs(exact_offset - exact_major)
+        if exact_margin <= 0:
+            continue
+        _, value_upper = field_bounds.point_values(candidate[None, :])
+        upper = float(value_upper[0])
+        if not math.isfinite(upper) or upper >= 0.0:
+            continue
+        margin_lower = _lower_fraction(exact_margin)
+        if exact_margin == exact_radius and margin_lower > 0.0:
+            return candidate, margin_lower
+        if margin_lower > best_margin:
+            best_witness = candidate
+            best_margin = margin_lower
+    if best_witness is None:
+        diagonal = major / math.sqrt(2.0)
+        for sign_x, sign_y in ((1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)):
+            candidate = center.copy()
+            candidate[0] += sign_x * diagonal
+            candidate[1] += sign_y * diagonal
+            if not np.all(np.isfinite(candidate)):
+                continue
+            _, value_upper = field_bounds.point_values(candidate[None, :])
+            upper = float(value_upper[0])
+            if math.isfinite(upper) and upper < 0.0:
+                candidate_margin = float(-upper)
+                if candidate_margin > best_margin:
+                    best_witness = candidate
+                    best_margin = candidate_margin
+    if best_witness is None or not math.isfinite(best_margin) or best_margin <= 0.0:
+        raise ValueError(
+            "The nominal interior witness must have positive finite separation from the boundary."
+        )
+    return best_witness, best_margin
+
+
 @final
 class AnalyticImplicitProfile(StrictModule, NonTrainableState):
     """Established topology, reach and certified distance queries for spheres and ring tori.
@@ -363,7 +425,6 @@ class AnalyticImplicitProfile(StrictModule, NonTrainableState):
             outer = Fraction(major) + Fraction(radius)
             genus = 1
             witness = center.copy()
-            witness[0] += major
             represented = kernel.source_id
             binding_ids = (kernel.center, kernel.major, kernel.minor, kernel.angle)
         else:
@@ -458,7 +519,13 @@ class AnalyticImplicitProfile(StrictModule, NonTrainableState):
         )
         if source_revision is not None:
             revision = canonical_identifier(source_revision, "source_revision")
-        margin = radius
+        field_bounds = _AnalyticFieldBounds(geometry)
+        if family == "ring-torus":
+            witness, margin = _select_torus_interior_witness(
+                center, major, radius, field_bounds
+            )
+        else:
+            margin = radius
         if not math.isfinite(margin) or margin <= 0.0:
             raise ValueError(
                 "The nominal interior witness must have positive finite separation from the boundary."
@@ -510,7 +577,7 @@ class AnalyticImplicitProfile(StrictModule, NonTrainableState):
         self.schema_id = schema_id
         self.kernel_id = kernel_id
         self.profile_id = profile_id
-        self.field_bounds = _AnalyticFieldBounds(geometry)
+        self.field_bounds = field_bounds
         scope_banks = _implicit_scope_banks(source, revision)
         self.scope_entity_id_banks = tuple(bank[0] for bank in scope_banks)
         self.scope_entity_key_banks = tuple(bank[1] for bank in scope_banks)

@@ -70,14 +70,16 @@ class TriangleMesh(StrictModule):
         source_id: str | None = None,
     ) -> None:
         vertices_host = np.asarray(vertices, dtype=np.float64)
-        faces_host = np.asarray(faces, dtype=np.int32)
+        raw_faces = np.asarray(faces)
         if vertices_host.ndim != 2 or vertices_host.shape[1] != 3:
             raise ValueError("vertices must have shape (num_vertices, 3).")
-        if faces_host.ndim != 2 or faces_host.shape[1] != 3:
+        if raw_faces.ndim != 2 or raw_faces.shape[1] != 3:
             raise ValueError("faces must have shape (num_faces, 3).")
+        if raw_faces.dtype.kind not in "iu":
+            raise TypeError("faces must contain integer vertex indices.")
         if vertices_host.shape[0] == 0:
             raise ValueError("TriangleMesh requires at least one vertex.")
-        if faces_host.shape[0] == 0:
+        if raw_faces.shape[0] == 0:
             raise ValueError("TriangleMesh requires at least one face.")
         # Keep validation temporary storage bounded without changing the
         # precedence of the original whole-mesh checks.
@@ -86,10 +88,14 @@ class TriangleMesh(StrictModule):
                 np.isfinite(vertices_host[start : start + _VALIDATION_BATCH_SIZE])
             ):
                 raise ValueError("vertices must contain only finite values.")
-        for start in range(0, len(faces_host), _VALIDATION_BATCH_SIZE):
-            batch = faces_host[start : start + _VALIDATION_BATCH_SIZE]
-            if np.any(batch < 0) or np.any(batch >= vertices_host.shape[0]):
+        max_vertex = min(vertices_host.shape[0] - 1, int(np.iinfo(np.int32).max))
+        for start in range(0, len(raw_faces), _VALIDATION_BATCH_SIZE):
+            batch = raw_faces[start : start + _VALIDATION_BATCH_SIZE]
+            if (batch.dtype.kind == "i" and np.any(batch < 0)) or np.any(
+                batch > max_vertex
+            ):
                 raise ValueError("faces contain out-of-range vertex indices.")
+        faces_host = raw_faces.astype(np.int32, copy=False)
         for start in range(0, len(faces_host), _VALIDATION_BATCH_SIZE):
             batch = faces_host[start : start + _VALIDATION_BATCH_SIZE]
             if np.any(

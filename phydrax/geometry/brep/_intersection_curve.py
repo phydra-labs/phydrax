@@ -2974,6 +2974,35 @@ def _solve_chart_free_dynamic(
     )
 
 
+def _solve_ift_tangent(
+    jac_free: Array,
+    d_residual: Array,
+    preconditioner: Array,
+    solved: Array,
+    residual: Array,
+    box_lower: Array,
+    box_upper: Array,
+    d_box_lower: Array,
+    d_box_upper: Array,
+) -> Array:
+    """Solve the implicit-function tangent system, respecting active box clamps."""
+    step = solved - preconditioner @ residual
+    clamped_low = step < box_lower
+    clamped_high = step > box_upper
+    clamped = clamped_low | clamped_high
+    any_clamped = jnp.any(clamped)
+    projected_matrix = jnp.where(
+        clamped[:, None],
+        jnp.eye(3, dtype=jac_free.dtype),
+        preconditioner @ jac_free,
+    )
+    clamped_rhs = jnp.where(clamped_low, d_box_lower, d_box_upper)
+    projected_rhs = jnp.where(clamped, clamped_rhs, -(preconditioner @ d_residual))
+    matrix = jnp.where(any_clamped, projected_matrix, jac_free)
+    rhs = jnp.where(any_clamped, projected_rhs, -d_residual)
+    return jnp.linalg.solve(matrix, rhs)
+
+
 @_solve_chart_free_dynamic.defjvp
 def _solve_chart_free_dynamic_jvp(
     primals: tuple[
@@ -3017,11 +3046,11 @@ def _solve_chart_free_dynamic_jvp(
         _d_free,
         d_axis_value,
         _d_free_initial,
-        _d_box_lower,
-        _d_box_upper,
+        d_box_lower,
+        d_box_upper,
         _d_preconditioner,
     ) = tangents
-    solved = _solve_free_dynamic_primal(
+    solved = _solve_chart_free_dynamic(
         first_patch,
         second_patch,
         axis,
@@ -3032,34 +3061,31 @@ def _solve_chart_free_dynamic_jvp(
         box_upper,
         preconditioner,
     )
-    solved_fixed = jax.lax.stop_gradient(solved)
 
     def _residual_given_params(
         p1: AbstractSurfacePatch, p2: AbstractSurfacePatch, ax_val: Array
     ) -> Array:
-        q = (
-            jnp.zeros((4,), dtype=jnp.float64)
-            .at[axis]
-            .set(ax_val)
-            .at[free]
-            .set(solved_fixed)
-        )
+        q = jnp.zeros((4,), dtype=jnp.float64).at[axis].set(ax_val).at[free].set(solved)
         return _curve_residual(p1, p2, q)
 
-    _, d_residual = jax.jvp(
+    residual, d_residual = jax.jvp(
         _residual_given_params,
         (first_patch, second_patch, axis_value),
         (d_first_patch, d_second_patch, d_axis_value),
     )
-    q = (
-        jnp.zeros((4,), dtype=jnp.float64)
-        .at[axis]
-        .set(axis_value)
-        .at[free]
-        .set(solved_fixed)
-    )
+    q = jnp.zeros((4,), dtype=jnp.float64).at[axis].set(axis_value).at[free].set(solved)
     jac_free = _curve_jacobian(first_patch, second_patch, q)[:, free]
-    d_solved = -jnp.linalg.solve(jac_free, d_residual)
+    d_solved = _solve_ift_tangent(
+        jac_free,
+        d_residual,
+        preconditioner,
+        solved,
+        residual,
+        box_lower,
+        box_upper,
+        d_box_lower,
+        d_box_upper,
+    )
     return solved, d_solved
 
 
@@ -3150,11 +3176,11 @@ def _solve_chart_free_static_jvp(
         d_second_patch,
         d_axis_value,
         _d_free_initial,
-        _d_box_lower,
-        _d_box_upper,
+        d_box_lower,
+        d_box_upper,
         _d_preconditioner,
     ) = tangents
-    solved = _solve_free_static_primal(
+    solved = _solve_chart_free_static(
         first_patch,
         second_patch,
         axis,
@@ -3165,7 +3191,6 @@ def _solve_chart_free_static_jvp(
         box_upper,
         preconditioner,
     )
-    solved_fixed = jax.lax.stop_gradient(solved)
 
     def _assemble(ax_val: Array, f_val: Array) -> Array:
         return jnp.stack(
@@ -3175,16 +3200,26 @@ def _solve_chart_free_static_jvp(
     def _residual_given_params(
         p1: AbstractSurfacePatch, p2: AbstractSurfacePatch, ax_val: Array
     ) -> Array:
-        return _curve_residual(p1, p2, _assemble(ax_val, solved_fixed))
+        return _curve_residual(p1, p2, _assemble(ax_val, solved))
 
-    _, d_residual = jax.jvp(
+    residual, d_residual = jax.jvp(
         _residual_given_params,
         (first_patch, second_patch, axis_value),
         (d_first_patch, d_second_patch, d_axis_value),
     )
-    q = _assemble(axis_value, solved_fixed)
+    q = _assemble(axis_value, solved)
     jac_free = _curve_jacobian(first_patch, second_patch, q)[:, free]
-    d_solved = -jnp.linalg.solve(jac_free, d_residual)
+    d_solved = _solve_ift_tangent(
+        jac_free,
+        d_residual,
+        preconditioner,
+        solved,
+        residual,
+        box_lower,
+        box_upper,
+        d_box_lower,
+        d_box_upper,
+    )
     return solved, d_solved
 
 
@@ -3215,8 +3250,9 @@ def _evaluate_curve_point_on_chart_impl(
         preconditioner,
     )
     q = jnp.zeros((4,), dtype=jnp.float64).at[axis].set(axis_value).at[free].set(solved)
-    jacobian = _curve_jacobian(curve.first.patch, curve.second.patch, q)[:, free]
-    axis_column = _curve_jacobian(curve.first.patch, curve.second.patch, q)[:, axis]
+    full_jacobian = _curve_jacobian(curve.first.patch, curve.second.patch, q)
+    jacobian = full_jacobian[:, free]
+    axis_column = full_jacobian[:, axis]
     dq_free = -jnp.linalg.solve(jacobian, axis_column) * (end[axis] - start[axis])
     dq = (
         jnp.zeros((4,), dtype=jnp.float64)
@@ -4423,9 +4459,22 @@ class IntersectionPCurve(AbstractCurve):
                     return parameters[:2] if self.side == "first" else parameters[2:]
 
                 return evaluate
+        if isinstance(self.curve.chart_axes, Tracer):
+            chart_array = jnp.asarray(chart, dtype=jnp.int32)
+
+            def evaluate_traced(parameter: Array, period: Array, /) -> Array:
+                del period
+                carrier = (
+                    self.first + self.last - parameter if self.reversed else parameter
+                )
+                result = _evaluate_curve_point_on_chart(self.curve, chart_array, carrier)
+                return result[1] if self.side == "first" else result[2]
+
+            return evaluate_traced
         axis = int(np.asarray(self.curve.chart_axes, dtype=np.int64)[chart])
 
         def evaluate(parameter: Array, period: Array, /) -> Array:
+            del period
             carrier = self.first + self.last - parameter if self.reversed else parameter
             result = _evaluate_curve_point_on_fixed_chart(
                 self.curve, chart, axis, carrier
@@ -4581,7 +4630,10 @@ class IntersectionPCurve(AbstractCurve):
                 ) * (theta_end - theta_start)
                 theta_lower = fraction_down(min(exact_theta_first, exact_theta_last))
                 theta_upper = fraction_up(max(exact_theta_first, exact_theta_last))
-                assert branch_sign is not None
+                if branch_sign is None:
+                    raise ValueError(
+                        "IntersectionPCurve derivative bounds require a proved cylinder branch sign."
+                    )
                 key = (float(theta_lower).hex(), float(theta_upper).hex(), branch_sign)
                 parameters = ("derivative", theta_lower, theta_upper, branch_sign)
                 recorded = (

@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
-from math import isqrt, pi
+from math import isqrt, pi, sqrt
 from typing import assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
@@ -91,8 +91,15 @@ BRepDefeatureOperation: TypeAlias = Literal[
 ]
 BRepDefeatureVolumeKind: TypeAlias = Literal["exact", "enclosed", "absent"]
 BRepDefeatureIntersectionKind: TypeAlias = Literal["none", "line", "circle"]
+_HoleWallFamily: TypeAlias = Literal[
+    "cylinder", "cone", "revolved-cylinder", "revolved-cone"
+]
 type _Vector3 = tuple[Fraction, Fraction, Fraction]
 type _Vector = _Vector3
+
+
+def _model_entity_ids(model: BRepModel, /) -> tuple[BRepEntityId, ...]:
+    return (*model.solid_ids, *model.face_ids, *model.edge_ids, *model.vertex_ids)
 
 
 def _fraction_vector3(value: object, /) -> _Vector3 | None:
@@ -206,7 +213,7 @@ class _HoleWallData:
     reference_radius: Fraction
     height_range: tuple[Fraction, Fraction]
     slope: Fraction
-    family: Literal["cylinder", "cone", "revolved-cylinder", "revolved-cone"]
+    family: _HoleWallFamily
     orientation_sign: int
 
 
@@ -376,11 +383,7 @@ class BRepDefeatureResult(StrictModule):
                 "A refused defeature result cannot publish target entity IDs."
             )
         if model is not None:
-            target_entities = {
-                entity
-                for kind in ("solid", "face", "edge", "vertex")
-                for entity in getattr(model, f"{kind}_ids")
-            }
+            target_entities = set(_model_entity_ids(model))
             created_entities = {target_id for target_id, _ in created_entity_sources}
             if (
                 not created_entities <= target_entities
@@ -637,8 +640,12 @@ def brep_defeature(
     }
     created_entity_sources = tuple(
         (target_id, support_ids)
-        for kind in ("face", "edge", "vertex", "solid")
-        for target_id in getattr(target, f"{kind}_ids")
+        for target_id in (
+            *target.face_ids,
+            *target.edge_ids,
+            *target.vertex_ids,
+            *target.solid_ids,
+        )
         if target_id not in mapped_target_ids
     )
     association_graph = _association_graph_for_images(
@@ -2407,9 +2414,7 @@ def _hole_wall_data(model: BRepModel, face: int, /) -> _HoleWallData | None:
     first_axis, second_axis, axis = _frame(patch)
     if isinstance(patch, CylinderPatch):
         radius = Fraction(float(patch.radius))
-        family: Literal["cylinder", "cone", "revolved-cylinder", "revolved-cone"] = (
-            "cylinder"
-        )
+        family: _HoleWallFamily = "cylinder"
         slope = Fraction(0)
     else:
         radius = Fraction(float(patch.reference_radius))
@@ -3802,6 +3807,13 @@ def _face_exact_vertices(model: BRepModel, face: int, /) -> tuple[_Vector, ...]:
     return tuple(_exact_vertex(geometry, v) for v in indices)
 
 
+def _wall_max_radius(wall: _HoleWallData, /) -> Fraction:
+    return max(
+        wall.reference_radius + wall.slope * wall.height_range[0],
+        wall.reference_radius + wall.slope * wall.height_range[1],
+    )
+
+
 def _detect_boss_or_rib_cluster(model: BRepModel, seeds: set[int], /) -> set[int]:
     """Detect protruding boss (cylindrical or polygonal) or rib faces from seed(s)."""
     # 1. Cylindrical/conical outward boss: coaxial outward wall(s) + top cap disk.
@@ -3821,8 +3833,13 @@ def _detect_boss_or_rib_cluster(model: BRepModel, seeds: set[int], /) -> set[int
                     seed_wall = outward_walls[only]
                     break
     if seed_wall is not None:
-        coaxial_out = {
-            f for f, d in outward_walls.items() if _walls_coaxial(seed_wall, d)
+        seed_max_r = _wall_max_radius(seed_wall)
+        # Restrict coaxial expansion to outward walls whose radius does not exceed
+        # the seed boss radius, so a stepped coaxial base cylinder is never swallowed.
+        coaxial_boss = {
+            f
+            for f, d in outward_walls.items()
+            if _walls_coaxial(seed_wall, d) and _wall_max_radius(d) <= seed_max_r
         }
         cluster = set(seeds)
         queue: deque[int] = deque(sorted(cluster))
@@ -3831,9 +3848,7 @@ def _detect_boss_or_rib_cluster(model: BRepModel, seeds: set[int], /) -> set[int
             for nb in sorted(_non_seam_neighbors(model, cur)):
                 if nb in cluster:
                     continue
-                if nb in coaxial_out:
-                    # Only include coaxial wall if it connects through an internal
-                    # shoulder or directly to the seed boss (not the outer base wall).
+                if nb in coaxial_boss:
                     cluster.add(nb)
                     queue.append(nb)
                     continue
@@ -3844,11 +3859,12 @@ def _detect_boss_or_rib_cluster(model: BRepModel, seeds: set[int], /) -> set[int
                 if any(rational_cross(_normal(plane), seed_wall.axis)):
                     continue
                 nb_neighbors = _non_seam_neighbors(model, nb)
-                if nb_neighbors and nb_neighbors <= (coaxial_out | cluster):
+                # Only absorb an end-cap or internal step shoulder whose neighbors
+                # all belong to the boss (never the step shoulder bordering a wider base).
+                if nb_neighbors and nb_neighbors <= (coaxial_boss | cluster):
                     cluster.add(nb)
                     queue.append(nb)
         if len(cluster) < len(model.patches):
-            # Verify the boundary sits on a planar host face (not the whole cylinder).
             surviving = set(range(len(model.patches))) - cluster
             if surviving and len(cluster) >= 2:
                 return cluster
@@ -3917,20 +3933,90 @@ def _detect_boss_or_rib_cluster(model: BRepModel, seeds: set[int], /) -> set[int
 
 
 def _detect_pocket_cluster(model: BRepModel, seeds: set[int], /) -> set[int]:
-    """Detect recessed pocket faces via BFS across concave interior edges."""
+    """Detect recessed pocket faces bounded by planar host plane(s), including filleted floors."""
     classifications = brep_edge_classification(model, model.geometry)
-    cluster: set[int] = set(seeds)
-    queue: deque[int] = deque(sorted(seeds))
-    while queue:
-        cur = queue.popleft()
-        for edge in model.topology.face_edges[cur]:
-            if classifications[edge].status != "concave":
+    geometry = model.geometry
+    face_verts_cache = {
+        f: _face_exact_vertices(model, f) for f in range(len(model.patches))
+    }
+    seed_verts = [v for f in sorted(seeds) for v in face_verts_cache[f]]
+    candidate_planes: list[tuple[_Vector, Fraction]] = []
+    seen_planes: set[tuple[_Vector, Fraction]] = set()
+    for f in range(len(model.patches)):
+        if f in seeds:
+            continue
+        try:
+            n_h, d_h = _plane_outward_halfspace(model, f)
+        except _Refusal:
+            continue
+        if (n_h, d_h) in seen_planes:
+            continue
+        seen_planes.add((n_h, d_h))
+        vals = [_dot(n_h, v) - d_h for v in seed_verts]
+        if vals and max(vals) <= 0 and min(vals) < 0:
+            candidate_planes.append((n_h, d_h))
+
+    best_cluster: set[int] | None = None
+    for n_h, d_h in candidate_planes:
+        recessed = {
+            f
+            for f, verts in face_verts_cache.items()
+            if verts
+            and max(_dot(n_h, v) - d_h for v in verts) <= 0
+            and min(_dot(n_h, v) - d_h for v in verts) < 0
+        }
+        if not seeds <= recessed or len(recessed) >= len(model.patches):
+            continue
+        # Allow concave and tangent/smooth internal pocket edges (e.g. filleted floors),
+        # never crossing convex edges or leaving the recessed half-space.
+        comp: set[int] = set(seeds)
+        q: deque[int] = deque(sorted(seeds))
+        while q:
+            cur = q.popleft()
+            for edge in model.topology.face_edges[cur]:
+                if classifications[edge].status == "convex":
+                    continue
+                for nb in model.topology.edge_faces[edge]:
+                    if nb != cur and nb in recessed and nb not in comp:
+                        comp.add(nb)
+                        q.append(nb)
+        if len(comp) >= len(model.patches):
+            continue
+        # Verify every boundary edge between comp and surviving faces lies on the
+        # host plane (n_h, d_h) (blind pocket) or on a parallel opposite host plane
+        # (through-pocket), preventing flood across concave L-block bends.
+        bnd_ok = True
+        for e, owners in enumerate(model.topology.edge_faces):
+            in_c = [f for f in owners if f in comp]
+            out_c = [f for f in owners if f not in comp]
+            if not (in_c and out_c):
                 continue
-            for nb in model.topology.edge_faces[edge]:
-                if nb != cur and nb not in cluster:
-                    cluster.add(nb)
-                    queue.append(nb)
-    return cluster
+            v0, v1 = geometry.edge_vertices[e]
+            p0 = _exact_vertex(geometry, v0)
+            p1 = _exact_vertex(geometry, v1)
+            on_primary = _dot(n_h, p0) == d_h and _dot(n_h, p1) == d_h
+            if on_primary:
+                continue
+            on_opposite = False
+            for host_f in out_c:
+                try:
+                    n_o, d_o = _plane_outward_halfspace(model, host_f)
+                except _Refusal:
+                    continue
+                if (
+                    not any(rational_cross(n_o, n_h))
+                    and _dot(n_o, n_h) < 0
+                    and _dot(n_o, p0) == d_o
+                    and _dot(n_o, p1) == d_o
+                ):
+                    on_opposite = True
+                    break
+            if not on_opposite:
+                bnd_ok = False
+                break
+        if bnd_ok and (best_cluster is None or len(comp) < len(best_cluster)):
+            best_cluster = comp
+    return best_cluster if best_cluster is not None else set(seeds)
 
 
 def _reparameterize_revolved_cap_for_edges(
@@ -4128,6 +4214,56 @@ def _feature_hausdorff_bound(
     return (0.0, square_root_interval(_dot(diagonal, diagonal))[1])
 
 
+def _volume_margin_from_gap(
+    model: BRepModel, removed_faces: set[int], gap_margin: Fraction, /
+) -> float:
+    """Convert a linear geometric gap bound (L) into a sound 3D volume margin (L^3)."""
+    if gap_margin <= 0:
+        return 0.0
+    area_ub = Fraction(0)
+    edge_len_ub = Fraction(0)
+    for face in sorted(removed_faces):
+        box = _source_surface_box(model, face)
+        dx = max(
+            Fraction(0),
+            Fraction.from_float(float(box[1, 0])) - Fraction.from_float(float(box[0, 0])),
+        )
+        dy = max(
+            Fraction(0),
+            Fraction.from_float(float(box[1, 1])) - Fraction.from_float(float(box[0, 1])),
+        )
+        dz = max(
+            Fraction(0),
+            Fraction.from_float(float(box[1, 2])) - Fraction.from_float(float(box[0, 2])),
+        )
+        area_ub += 2 * (dx * dy + dy * dz + dz * dx)
+        edge_len_ub += dx + dy + dz
+    pts = np.asarray(model.geometry.vertex_points, dtype=np.float64)
+    if pts.size > 0:
+        lo = np.min(pts, axis=0)
+        hi = np.max(pts, axis=0)
+        sx = max(
+            Fraction(0),
+            Fraction.from_float(float(hi[0])) - Fraction.from_float(float(lo[0])),
+        )
+        sy = max(
+            Fraction(0),
+            Fraction.from_float(float(hi[1])) - Fraction.from_float(float(lo[1])),
+        )
+        sz = max(
+            Fraction(0),
+            Fraction.from_float(float(hi[2])) - Fraction.from_float(float(lo[2])),
+        )
+        area_ub = max(area_ub, 2 * (sx * sy + sy * sz + sz * sx))
+        edge_len_ub = max(edge_len_ub, sx + sy + sz)
+    vol_m = (
+        area_ub * gap_margin
+        + 4 * edge_len_ub * gap_margin * gap_margin
+        + 8 * gap_margin * gap_margin * gap_margin
+    )
+    return fraction_up(vol_m)
+
+
 def _publish_general_defeature(
     model: BRepModel,
     target: BRepModel,
@@ -4145,13 +4281,16 @@ def _publish_general_defeature(
     recipe_names: RecipeEntityNames | None,
     volume_relative_tolerance: float,
     reason: str,
+    g1_edges: tuple[BRepEntityId, ...] = (),
+    g1_angle_bounds: Array | None = None,
 ) -> BRepDefeatureResult:
     source_gap = _gap_upper(model.geometry)
     target_gap = _gap_upper(target.geometry)
     rounding = vertex_rounding_bounds(points)
-    margin = fraction_up(
+    margin_frac = (
         Fraction(max(rounding, default=0.0)) + Fraction(source_gap) + Fraction(target_gap)
     )
+    margin = fraction_up(margin_frac)
     target_mass = brep_mass_properties(
         target, relative_tolerance=volume_relative_tolerance
     )
@@ -4180,10 +4319,11 @@ def _publish_general_defeature(
             # Source carries IntersectionPCurve on the deleted feature; target is
             # certified and exact analytic feature volume coefficients were proven.
             poly_lo, poly_hi = _polynomial_bounds(coefficients)
+            vol_margin = _volume_margin_from_gap(model, removed_faces, margin_frac)
             coefficients = None
             enclosure = (
-                float(np.nextafter(poly_lo - margin, -np.inf)),
-                float(np.nextafter(poly_hi + margin, np.inf)),
+                float(np.nextafter(poly_lo - vol_margin, -np.inf)),
+                float(np.nextafter(poly_hi + vol_margin, np.inf)),
             )
         else:
             raise _Unresolved(
@@ -4211,8 +4351,12 @@ def _publish_general_defeature(
     }
     created_entity_sources = tuple(
         (target_id, support_ids)
-        for kind in ("face", "edge", "vertex", "solid")
-        for target_id in getattr(target, f"{kind}_ids")
+        for target_id in (
+            *target.face_ids,
+            *target.edge_ids,
+            *target.vertex_ids,
+            *target.solid_ids,
+        )
         if target_id not in mapped_target_ids
     )
     association_graph = _association_graph_for_images(
@@ -4241,8 +4385,12 @@ def _publish_general_defeature(
         intersection_kind=intersection_kind,
         carrier_intent_points=points,
         intersection_rounding_bounds=rounding,
-        g1_angle_bounds=jnp.empty((0, 2), dtype=jnp.float64),
-        g1_edges=(),
+        g1_angle_bounds=(
+            jnp.empty((0, 2), dtype=jnp.float64)
+            if g1_angle_bounds is None
+            else g1_angle_bounds
+        ),
+        g1_edges=g1_edges,
         face_images=face_images,
         edge_images=edge_images,
         vertex_images=vertex_images,
@@ -4251,6 +4399,657 @@ def _publish_general_defeature(
         association_graph=association_graph,
         recipe_names=names,
     )
+
+
+def _point_on_loop_2d(pt: Point, loop: tuple[Point, ...], /) -> bool:
+    return any(
+        on_segment(pt, (a, b)) for a, b in zip(loop, (*loop[1:], loop[0]), strict=True)
+    )
+
+
+def _strict_inside_loop_2d(pt: Point, loop: tuple[Point, ...], /) -> bool:
+    return inside_loop(pt, loop) and not _point_on_loop_2d(pt, loop)
+
+
+def _closed_inside_loop_2d(pt: Point, loop: tuple[Point, ...], /) -> bool:
+    return inside_loop(pt, loop) or _point_on_loop_2d(pt, loop)
+
+
+def _strict_inside_region_2d(pt: Point, loops: tuple[tuple[Point, ...], ...], /) -> bool:
+    return _strict_inside_loop_2d(pt, loops[0]) and not any(
+        _closed_inside_loop_2d(pt, hole) for hole in loops[1:]
+    )
+
+
+def _ear_centroids_2d(poly: tuple[Point, ...], /) -> tuple[Point, ...]:
+    """Return exact interior triangle centroids via ear clipping on a simple 2D polygon."""
+    ring = list(poly if _polygon_area(poly) > 0 else reversed(poly))
+    if len(ring) < 3:
+        return ()
+    centroids: list[Point] = []
+    guard = len(ring) * len(ring) + 8
+    while len(ring) > 3 and guard > 0:
+        guard -= 1
+        clipped = False
+        m = len(ring)
+        for i in range(m):
+            a, b, c = ring[(i - 1) % m], ring[i], ring[(i + 1) % m]
+            cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+            if cross <= 0:
+                continue
+            tri = (a, b, c)
+            if any(
+                ring[j] not in tri and _closed_inside_loop_2d(ring[j], tri)
+                for j in range(m)
+                if j not in ((i - 1) % m, i, (i + 1) % m)
+            ):
+                continue
+            centroids.append(((a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3))
+            ring.pop(i)
+            clipped = True
+            break
+        if not clipped:
+            break
+    if len(ring) == 3:
+        a, b, c = ring
+        centroids.append(((a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3))
+    return tuple(centroids)
+
+
+def _seg_param_2d(a: Point, b: Point, pt: Point, /) -> Fraction:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    if dx != 0:
+        return (pt[0] - a[0]) / dx
+    if dy != 0:
+        return (pt[1] - a[1]) / dy
+    return Fraction(0)
+
+
+def _polygons_overlap_interior_2d(
+    poly_a: tuple[Point, ...], loops_b: tuple[tuple[Point, ...], ...], /
+) -> bool:
+    """Exact decision procedure for non-empty open interior overlap int(A) cap int(B)."""
+    if len(poly_a) < 3 or not loops_b or len(loops_b[0]) < 3:
+        return False
+    ring_a = poly_a if _polygon_area(poly_a) > 0 else tuple(reversed(poly_a))
+    # 1. Vertices and edge midpoints of A strictly inside region B.
+    segs_a = tuple(zip(ring_a, (*ring_a[1:], ring_a[0]), strict=True))
+    for a, b in segs_a:
+        if _strict_inside_region_2d(a, loops_b):
+            return True
+        mid = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+        if _strict_inside_region_2d(mid, loops_b):
+            return True
+    # 2. Vertices and edge midpoints of all loops of B strictly inside A.
+    segs_b_all: list[tuple[Point, Point]] = []
+    for loop_b in loops_b:
+        for a, b in zip(loop_b, (*loop_b[1:], loop_b[0]), strict=True):
+            segs_b_all.append((a, b))
+            if _strict_inside_loop_2d(a, ring_a):
+                return True
+            mid = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            if _strict_inside_loop_2d(mid, ring_a):
+                return True
+    # 3. Edge-edge crossings and split sub-segment midpoints.
+    splits_a: list[list[Point]] = [[a, b] for a, b in segs_a]
+    splits_b: list[list[Point]] = [[a, b] for a, b in segs_b_all]
+    for i, seg_a in enumerate(segs_a):
+        for j, seg_b in enumerate(segs_b_all):
+            hits = intersections(seg_a, seg_b)
+            if not hits:
+                continue
+            for pt in hits:
+                splits_a[i].append(pt)
+                splits_b[j].append(pt)
+                if (
+                    pt != seg_a[0]
+                    and pt != seg_a[1]
+                    and pt != seg_b[0]
+                    and pt != seg_b[1]
+                ):
+                    return True
+    for i, (a, b) in enumerate(segs_a):
+        pts_sorted = sorted(set(splits_a[i]), key=lambda p: _seg_param_2d(a, b, p))
+        for p0, p1 in zip(pts_sorted, pts_sorted[1:], strict=False):
+            mid = ((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2)
+            if _strict_inside_region_2d(mid, loops_b):
+                return True
+    for j, (a, b) in enumerate(segs_b_all):
+        pts_sorted = sorted(set(splits_b[j]), key=lambda p: _seg_param_2d(a, b, p))
+        for p0, p1 in zip(pts_sorted, pts_sorted[1:], strict=False):
+            mid = ((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2)
+            if _strict_inside_loop_2d(mid, ring_a):
+                return True
+    # 4. Ear-triangulation centroids of A inside B (handles identical or hole-split faces).
+    return any(
+        _strict_inside_region_2d(centroid, loops_b)
+        for centroid in _ear_centroids_2d(ring_a)
+    )
+
+
+def _curved_face_hits_planar_cap(
+    model: BRepModel,
+    other_f: int,
+    cap_patch: PlanePatch,
+    cap_normal: _Vector,
+    cap_origin: _Vector,
+    cap_uv: tuple[Point, ...],
+    cap_box_lo: np.ndarray,
+    cap_box_hi: np.ndarray,
+    shared_edge_pairs: set[tuple[_Vector, _Vector]],
+    /,
+) -> bool:
+    """Return True if a curved or non-linear surviving face intersects/cannot clear a planar cap."""
+    other_patch = model.patches[other_f]
+    n_f64 = _vec3_to_np(cap_normal)
+    n_norm = float(np.linalg.norm(n_f64))
+    if n_norm <= 0.0:
+        return True
+    n_u = n_f64 / n_norm
+    p0_f64 = _vec3_to_np(cap_origin)
+    d0 = float(np.dot(n_u, p0_f64))
+    other_box = _source_surface_box(model, other_f)
+    corners_f = np.asarray(
+        [
+            (other_box[sx, 0], other_box[sy, 1], other_box[sz, 2])
+            for sx, sy, sz in product((0, 1), repeat=3)
+        ],
+        dtype=np.float64,
+    )
+    dists = corners_f @ n_u - d0
+    plane_tol = 1.0e-11 * max(1.0, abs(d0), float(np.max(other_box[1] - other_box[0])))
+    if float(np.min(dists)) > plane_tol or float(np.max(dists)) < -plane_tol:
+        return False
+    # If other_f is a parallel planar face with non-linear loops on a different plane, it is separate.
+    other_plane = planar_carrier(other_patch)
+    if other_plane is not None and not any(
+        rational_cross(_normal(other_plane), cap_normal)
+    ):
+        other_o = _fraction_vector3(rational_vector(np.asarray(other_plane.origin)))
+        if other_o is not None and _dot(cap_normal, _vec3_sub(other_o, cap_origin)) != 0:
+            return False
+    # Analytic check for cylinders coaxial with the cap normal (e.g. vertical boss/hole cylinder).
+    if isinstance(other_patch, CylinderPatch):
+        cyl_ax = _fraction_vector3(rational_vector(np.asarray(other_patch.axis)))
+        cyl_o = _fraction_vector3(rational_vector(np.asarray(other_patch.origin)))
+        if (
+            cyl_ax is not None
+            and cyl_o is not None
+            and not any(rational_cross(cyl_ax, cap_normal))
+        ):
+            r_cyl = float(np.asarray(other_patch.radius, dtype=np.float64))
+            # Project cylinder axis point onto cap plane.
+            t_hit = _dot(cap_normal, _vec3_sub(cap_origin, cyl_o)) / _dot(
+                cap_normal, cyl_ax
+            )
+            c3 = _vector3_affine(cyl_o, t_hit, cyl_ax)
+            c_uv = _coordinate(cap_patch, c3)
+            if _closed_inside_loop_2d(c_uv, cap_uv):
+                return True
+            u_f = _vec3_to_np(
+                _fraction_vector3(rational_vector(np.asarray(cap_patch.first_axis)))
+                or (Fraction(1), Fraction(0), Fraction(0))
+            )
+            v_f = _vec3_to_np(
+                _fraction_vector3(rational_vector(np.asarray(cap_patch.second_axis)))
+                or (Fraction(0), Fraction(1), Fraction(0))
+            )
+            c_world = p0_f64 + float(c_uv[0]) * u_f + float(c_uv[1]) * v_f
+            min_d = float("inf")
+            for a_uv, b_uv in zip(cap_uv, (*cap_uv[1:], cap_uv[0]), strict=True):
+                pa = p0_f64 + float(a_uv[0]) * u_f + float(a_uv[1]) * v_f
+                pb = p0_f64 + float(b_uv[0]) * u_f + float(b_uv[1]) * v_f
+                ab = pb - pa
+                ab_sq = float(np.dot(ab, ab))
+                t = (
+                    0.0
+                    if ab_sq <= 0.0
+                    else float(np.clip(np.dot(c_world - pa, ab) / ab_sq, 0.0, 1.0))
+                )
+                min_d = min(min_d, float(np.linalg.norm(c_world - (pa + t * ab))))
+            return min_d <= r_cyl - 1.0e-10
+    # General curved face: subdivide parameter box into 4x4 interval tiles to check
+    # whether any tile straddles the cap plane inside the cap's 2D extent.
+    pbox = np.asarray(model.parameter_bounds[other_f], dtype=np.float64)
+    try:
+        prepared = prepare_interval_function(
+            other_patch.evaluate,
+            2,
+            batch_capacity=16,
+            constant_bounds=child_coefficient_enclosures(other_patch),
+        )
+    except (NotImplementedError, ValueError):
+        return True
+    us = np.linspace(float(pbox[0, 0]), float(pbox[1, 0]), 5, dtype=np.float64)
+    vs = np.linspace(float(pbox[0, 1]), float(pbox[1, 1]), 5, dtype=np.float64)
+    lo_in = np.asarray(
+        [(us[i], vs[j]) for i in range(4) for j in range(4)], dtype=np.float64
+    )
+    hi_in = np.asarray(
+        [(us[i + 1], vs[j + 1]) for i in range(4) for j in range(4)], dtype=np.float64
+    )
+    t_lo, t_hi = prepared.evaluate(lo_in, hi_in)
+    t_lo_a = np.asarray(t_lo, dtype=np.float64)
+    t_hi_a = np.asarray(t_hi, dtype=np.float64)
+    # Build cap 2D UV bounding box in float64.
+    cap_u_lo = min(float(pt[0]) for pt in cap_uv)
+    cap_u_hi = max(float(pt[0]) for pt in cap_uv)
+    cap_v_lo = min(float(pt[1]) for pt in cap_uv)
+    cap_v_hi = max(float(pt[1]) for pt in cap_uv)
+    # If other_f shares no boundary edge with the cap, any overlapping tile on the
+    # cap plane is a collision/unresolved overlap.
+    shared_vertices = {pt for pair in shared_edge_pairs for pt in pair}
+    shared_f = [_vec3_to_np(pt) for pt in shared_vertices]
+    for k in range(16):
+        if np.any(t_hi_a[k] + 1.0e-11 < cap_box_lo) or np.any(
+            t_lo_a[k] - 1.0e-11 > cap_box_hi
+        ):
+            continue
+        tc = np.asarray(
+            [
+                (
+                    t_lo_a[k, 0] if sx == 0 else t_hi_a[k, 0],
+                    t_lo_a[k, 1] if sy == 0 else t_hi_a[k, 1],
+                    t_lo_a[k, 2] if sz == 0 else t_hi_a[k, 2],
+                )
+                for sx, sy, sz in product((0, 1), repeat=3)
+            ],
+            dtype=np.float64,
+        )
+        td = tc @ n_u - d0
+        if float(np.min(td)) > plane_tol or float(np.max(td)) < -plane_tol:
+            continue
+        # Evaluate tile midpoint in 3D and project to cap plane.
+        mid_uv_param = 0.5 * (lo_in[k] + hi_in[k])
+        mid_pt = np.asarray(
+            other_patch.evaluate(jnp.asarray(mid_uv_param, dtype=jnp.float64)),
+            dtype=np.float64,
+        )
+        if (
+            shared_f
+            and min(float(np.linalg.norm(mid_pt - sv)) for sv in shared_f) <= 1.0e-9
+        ):
+            continue
+        mid_frac: _Vector = (
+            Fraction.from_float(float(mid_pt[0])),
+            Fraction.from_float(float(mid_pt[1])),
+            Fraction.from_float(float(mid_pt[2])),
+        )
+        proj = _coordinate(cap_patch, mid_frac)
+        if (
+            float(proj[0]) >= cap_u_lo - 1.0e-9
+            and float(proj[0]) <= cap_u_hi + 1.0e-9
+            and float(proj[1]) >= cap_v_lo - 1.0e-9
+            and float(proj[1]) <= cap_v_hi + 1.0e-9
+        ):
+            return True
+    return False
+
+
+def _check_planar_cap_clearance(
+    model: BRepModel,
+    removed_faces: set[int],
+    skip_faces: set[int],
+    cycle_edges: set[int],
+    cap_patch: PlanePatch,
+    cap_normal: _Vector,
+    cap_origin: _Vector,
+    cap_pts_3d: tuple[_Vector, ...],
+    cap_uv: tuple[Point, ...],
+    /,
+) -> None:
+    """Certify that a planar closure/restored cap does not intersect any surviving face."""
+    geometry = model.geometry
+    cap_box_lo = np.asarray(
+        [min(float(pt[a]) for pt in cap_pts_3d) for a in range(3)], dtype=np.float64
+    )
+    cap_box_hi = np.asarray(
+        [max(float(pt[a]) for pt in cap_pts_3d) for a in range(3)], dtype=np.float64
+    )
+    shared_edge_pairs: set[tuple[_Vector, _Vector]] = set()
+    for e in cycle_edges:
+        va, vb = geometry.edge_vertices[e]
+        pa, pb = _exact_vertex(geometry, va), _exact_vertex(geometry, vb)
+        shared_edge_pairs.add((pa, pb))
+        shared_edge_pairs.add((pb, pa))
+    cap_edges_3d = tuple(zip(cap_pts_3d, (*cap_pts_3d[1:], cap_pts_3d[0]), strict=True))
+    cap_segs_2d = tuple(zip(cap_uv, (*cap_uv[1:], cap_uv[0]), strict=True))
+
+    for other_f, other_patch in enumerate(model.patches):
+        if other_f in removed_faces or other_f in skip_faces:
+            continue
+        other_box = _source_surface_box(model, other_f)
+        if np.any(cap_box_hi + 1.0e-12 < other_box[0]) or np.any(
+            cap_box_lo - 1.0e-12 > other_box[1]
+        ):
+            continue
+        other_plane = planar_carrier(other_patch)
+        other_loops: tuple[tuple[_Vector, ...], ...] | None = None
+        if other_plane is not None:
+            try:
+                other_loops = _literal_face_loops(model, other_f)
+            except _Refusal:
+                other_loops = None
+        if other_plane is None or other_loops is None:
+            if _curved_face_hits_planar_cap(
+                model,
+                other_f,
+                cap_patch,
+                cap_normal,
+                cap_origin,
+                cap_uv,
+                cap_box_lo,
+                cap_box_hi,
+                shared_edge_pairs,
+            ):
+                raise _Collision(
+                    "brep_defeature.closure cap intersects a surviving curved face."
+                )
+            continue
+
+        other_n = _normal(other_plane)
+        other_o = _fraction_vector3(rational_vector(np.asarray(other_plane.origin)))
+        if other_o is None:
+            raise _Unresolved(
+                "brep_defeature.closure requires rational surviving planar origins."
+            )
+        if not any(rational_cross(other_n, cap_normal)):
+            if _dot(cap_normal, _vec3_sub(other_o, cap_origin)) != 0:
+                continue
+            proj_other = _project_loops(cap_patch, other_loops)
+            if _polygons_overlap_interior_2d(cap_uv, proj_other):
+                raise _Collision(
+                    "brep_defeature.closure cap overlaps an existing coplanar face."
+                )
+            continue
+
+        # Non-parallel planar face: exact 3D edge-piercing and intersection-line overlap test.
+        proj_other_own = _project_loops(other_plane, other_loops)
+        line_dir = rational_cross(cap_normal, other_n)
+        line_hits: list[_Vector] = []
+        for loop in other_loops:
+            for a, b in zip(loop, (*loop[1:], loop[0]), strict=True):
+                if (a, b) in shared_edge_pairs:
+                    line_hits.extend((a, b))
+                    continue
+                da = _dot(cap_normal, _vec3_sub(a, cap_origin))
+                db = _dot(cap_normal, _vec3_sub(b, cap_origin))
+                if da * db < 0:
+                    hit = _vector3_affine(a, da / (da - db), _vec3_sub(b, a))
+                    hit_uv = _coordinate(cap_patch, hit)
+                    if _closed_inside_loop_2d(hit_uv, cap_uv):
+                        raise _Collision(
+                            "brep_defeature.closure cap is pierced by a surviving planar face."
+                        )
+                    line_hits.append(hit)
+                elif da == 0 and db == 0:
+                    a_uv = _coordinate(cap_patch, a)
+                    b_uv = _coordinate(cap_patch, b)
+                    mid_uv = ((a_uv[0] + b_uv[0]) / 2, (a_uv[1] + b_uv[1]) / 2)
+                    if (
+                        _strict_inside_loop_2d(a_uv, cap_uv)
+                        or _strict_inside_loop_2d(b_uv, cap_uv)
+                        or _strict_inside_loop_2d(mid_uv, cap_uv)
+                    ):
+                        raise _Collision(
+                            "brep_defeature.closure cap intersects an edge of a surviving planar face."
+                        )
+                    for seg_c in cap_segs_2d:
+                        for pt in intersections((a_uv, b_uv), seg_c):
+                            if (
+                                pt != a_uv
+                                and pt != b_uv
+                                and pt != seg_c[0]
+                                and pt != seg_c[1]
+                            ):
+                                raise _Collision(
+                                    "brep_defeature.closure cap edge crosses a surviving planar edge."
+                                )
+                    line_hits.extend((a, b))
+                else:
+                    if da == 0:
+                        if _strict_inside_loop_2d(_coordinate(cap_patch, a), cap_uv):
+                            raise _Collision(
+                                "brep_defeature.closure cap touches an interior vertex of a surviving face."
+                            )
+                        line_hits.append(a)
+                    if db == 0:
+                        if _strict_inside_loop_2d(_coordinate(cap_patch, b), cap_uv):
+                            raise _Collision(
+                                "brep_defeature.closure cap touches an interior vertex of a surviving face."
+                            )
+                        line_hits.append(b)
+
+        for a, b in cap_edges_3d:
+            da = _dot(other_n, _vec3_sub(a, other_o))
+            db = _dot(other_n, _vec3_sub(b, other_o))
+            if da * db < 0:
+                hit = _vector3_affine(a, da / (da - db), _vec3_sub(b, a))
+                if _strict_inside_region_2d(
+                    _coordinate(other_plane, hit), proj_other_own
+                ):
+                    raise _Collision(
+                        "brep_defeature.closure cap pierces a surviving planar face."
+                    )
+                line_hits.append(hit)
+            elif da == 0 and db == 0:
+                line_hits.extend((a, b))
+            else:
+                if da == 0:
+                    line_hits.append(a)
+                if db == 0:
+                    line_hits.append(b)
+
+        if len(line_hits) >= 2:
+            unique_hits = sorted(
+                set(line_hits),
+                key=lambda pt: _dot(_vec3_sub(pt, cap_origin), line_dir),
+            )
+            for h0, h1 in zip(unique_hits, unique_hits[1:], strict=False):
+                mid3 = (
+                    (h0[0] + h1[0]) / 2,
+                    (h0[1] + h1[1]) / 2,
+                    (h0[2] + h1[2]) / 2,
+                )
+                if _strict_inside_loop_2d(
+                    _coordinate(cap_patch, mid3), cap_uv
+                ) and _strict_inside_region_2d(
+                    _coordinate(other_plane, mid3), proj_other_own
+                ):
+                    raise _Collision(
+                        "brep_defeature.closure cap intersects a surviving planar face."
+                    )
+
+
+def _check_inner_loop_removal_clearance(
+    model: BRepModel,
+    removed_faces: set[int],
+    host_faces: set[int],
+    dropped_loops: list[tuple[int, tuple[int, ...]]],
+    /,
+) -> None:
+    """Verify inner-loop removal does not collide with surviving faces."""
+    geometry = model.geometry
+    # 1. Check every dropped polygonal inner loop on a planar host face.
+    for host_f, loop in dropped_loops:
+        host_plane = planar_carrier(model.patches[host_f])
+        if host_plane is None:
+            continue
+        loop_edges = [geometry.coedge_edges[c] for c in loop]
+        if (
+            all(
+                geometry.edge_curves[e] >= 0
+                and _affine_edge(geometry.curves[geometry.edge_curves[e]]) is not None
+                for e in loop_edges
+            )
+            and len(loop) >= 3
+        ):
+            pts3 = tuple(
+                _exact_vertex(
+                    geometry,
+                    geometry.edge_vertices[geometry.coedge_edges[c]][
+                        0 if geometry.coedge_senses[c] > 0 else 1
+                    ],
+                )
+                for c in loop
+            )
+            uv_ring = tuple(_coordinate(host_plane, pt) for pt in pts3)
+            if _polygon_area(uv_ring) < 0:
+                pts3 = tuple(reversed(pts3))
+                uv_ring = tuple(reversed(uv_ring))
+            host_n = _normal(host_plane)
+            host_o = _fraction_vector3(rational_vector(np.asarray(host_plane.origin)))
+            if host_o is not None:
+                _check_planar_cap_clearance(
+                    model,
+                    removed_faces,
+                    {host_f},
+                    set(loop_edges),
+                    host_plane,
+                    host_n,
+                    host_o,
+                    pts3,
+                    uv_ring,
+                )
+        elif len(loop) == 1:
+            e = loop_edges[0]
+            c_idx = geometry.edge_curves[e]
+            if c_idx >= 0 and isinstance(circle := geometry.curves[c_idx], CircleCurve):
+                # Verify no non-host surviving face intersects the restored circular disk.
+                c_orig = _fraction_vector3(rational_vector(np.asarray(circle.center)))
+                r_f = float(np.asarray(circle.radius, dtype=np.float64))
+                host_n = _normal(host_plane)
+                if c_orig is not None and r_f > 0.0:
+                    c_np = _vec3_to_np(c_orig)
+                    n_np = _vec3_to_np(host_n)
+                    n_u = n_np / float(np.linalg.norm(n_np))
+                    d0 = float(np.dot(n_u, c_np))
+                    d_lo = c_np - r_f
+                    d_hi = c_np + r_f
+                    for other_f, other_patch in enumerate(model.patches):
+                        if other_f in removed_faces or other_f == host_f:
+                            continue
+                        other_box = _source_surface_box(model, other_f)
+                        if np.any(d_hi + 1.0e-11 < other_box[0]) or np.any(
+                            d_lo - 1.0e-11 > other_box[1]
+                        ):
+                            continue
+                        corners = np.asarray(
+                            [
+                                (other_box[sx, 0], other_box[sy, 1], other_box[sz, 2])
+                                for sx, sy, sz in product((0, 1), repeat=3)
+                            ],
+                            dtype=np.float64,
+                        )
+                        ds = corners @ n_u - d0
+                        tol = 1.0e-11 * max(1.0, abs(d0), r_f)
+                        if float(np.min(ds)) > tol or float(np.max(ds)) < -tol:
+                            continue
+                        other_plane = planar_carrier(other_patch)
+                        if other_plane is not None:
+                            other_n = _normal(other_plane)
+                            other_o = _fraction_vector3(
+                                rational_vector(np.asarray(other_plane.origin))
+                            )
+                            if other_o is not None and not any(
+                                rational_cross(other_n, host_n)
+                            ):
+                                if _dot(host_n, _vec3_sub(other_o, c_orig)) != 0:
+                                    continue
+                            # Check exact distance from circle center to surviving plane.
+                            if other_o is not None:
+                                on_f = _vec3_to_np(other_n)
+                                on_u = on_f / float(np.linalg.norm(on_f))
+                                dist_plane = abs(
+                                    float(np.dot(on_u, c_np - _vec3_to_np(other_o)))
+                                )
+                                sin_ang = float(np.linalg.norm(np.cross(on_u, n_u)))
+                                if (
+                                    sin_ang > 1.0e-12
+                                    and dist_plane >= r_f * sin_ang + 1.0e-10
+                                ):
+                                    continue
+                            raise _Collision(
+                                "brep_defeature.inner_loop restored circular cap collides with a surviving face."
+                            )
+
+    # 2. Check inward cylindrical/conical hole walls in removed_faces against unrelated surviving faces.
+    for w_face in sorted(removed_faces):
+        wall = _hole_wall_data(model, w_face)
+        if wall is None or not _wall_is_inward_hole(model, w_face, wall):
+            continue
+        h_lo = min(wall.height_range[0], wall.height_range[1])
+        h_hi = max(wall.height_range[0], wall.height_range[1])
+        heights = (h_lo, h_hi)
+        radial_upper = max(
+            wall.reference_radius + h_lo * wall.slope,
+            wall.reference_radius + h_hi * wall.slope,
+        )
+        corners = tuple(
+            (
+                wall.origin[0]
+                + h * wall.axis[0]
+                + s1 * radial_upper * wall.first_axis[0]
+                + s2 * radial_upper * wall.second_axis[0],
+                wall.origin[1]
+                + h * wall.axis[1]
+                + s1 * radial_upper * wall.first_axis[1]
+                + s2 * radial_upper * wall.second_axis[1],
+                wall.origin[2]
+                + h * wall.axis[2]
+                + s1 * radial_upper * wall.first_axis[2]
+                + s2 * radial_upper * wall.second_axis[2],
+            )
+            for h in heights
+            for s1 in (Fraction(-1), Fraction(1))
+            for s2 in (Fraction(-1), Fraction(1))
+        )
+        ax_np = _vec3_to_np(wall.axis)
+        ax_u = ax_np / float(np.linalg.norm(ax_np))
+        o_np = _vec3_to_np(wall.origin)
+        p_lo_ax = o_np + float(heights[0]) * ax_u
+        p_hi_ax = o_np + float(heights[1]) * ax_u
+        r_max_f = float(radial_upper)
+        for other_f, other_patch in enumerate(model.patches):
+            if other_f in removed_faces or other_f in host_faces:
+                continue
+            if _axial_plane_separate(other_patch, wall.axis, wall.origin, heights):
+                continue
+            bounds = _source_surface_box(model, other_f)
+            if _boxes_separate(corners, bounds[0], bounds[1]):
+                continue
+            other_wall = _hole_wall_data(model, other_f)
+            if _coaxial_cylinder_separate(
+                other_patch, wall.origin, wall.axis, radial_upper, heights, other_wall
+            ):
+                continue
+            # Check exact separating plane if other_f is planar (avoids false positives on box outer walls).
+            other_plane = planar_carrier(other_patch)
+            if other_plane is not None:
+                on_f = _vec3_to_np(_normal(other_plane))
+                on_len = float(np.linalg.norm(on_f))
+                if on_len > 0.0:
+                    on_u = on_f / on_len
+                    oo_np = np.asarray(other_plane.origin, dtype=np.float64)
+                    d_p = float(np.dot(on_u, oo_np))
+                    d0_c = float(np.dot(on_u, p_lo_ax)) - d_p
+                    d1_c = float(np.dot(on_u, p_hi_ax)) - d_p
+                    sin_theta = sqrt(max(0.0, 1.0 - float(np.dot(on_u, ax_u)) ** 2))
+                    rad_proj = r_max_f * sin_theta
+                    if min(d0_c, d1_c) > rad_proj + 1.0e-10 or max(d0_c, d1_c) < -(
+                        rad_proj + 1.0e-10
+                    ):
+                        continue
+            candidate = _box_corners(bounds)
+            if _box_inside_cylindrical_fill(
+                model.patches[w_face], candidate, wall.origin, wall.axis, heights
+            ):
+                raise _Collision(
+                    "brep_defeature.inner_loop must avoid unrelated faces; got a face enclosed by the removed cavity"
+                )
+            raise _Collision(
+                "brep_defeature.inner_loop collides with an overlapping surviving face."
+            )
 
 
 def _try_inner_loop_removal(
@@ -4305,6 +5104,7 @@ def _try_inner_loop_removal(
                     cap_seams.add((host, edge))
 
     retained: list[tuple[int, tuple[tuple[int, ...], ...]]] = []
+    dropped_loops: list[tuple[int, tuple[int, ...]]] = []
     for source, loops in enumerate(geometry.face_loops):
         if source in removed_faces:
             continue
@@ -4323,14 +5123,20 @@ def _try_inner_loop_removal(
                 return None
             retained.append((source, tuple(retained_loops)))
             continue
-        # For non-revolved host faces, every loop touching removed_edges must be
-        # dropped completely (i.e., an inner hole/boss loop, NOT a partial outer loop!).
+        # For non-revolved host faces, NEVER delete loops[0] (the outer boundary).
+        # Every inner loop (loop_idx > 0) touching removed_edges must be dropped completely.
         kept_loops: list[tuple[int, ...]] = []
-        for original in loops:
+        for loop_idx, original in enumerate(loops):
             touches = [
                 geometry.coedge_edges[coedge] in removed_edges for coedge in original
             ]
+            if loop_idx == 0:
+                if any(touches):
+                    return None
+                kept_loops.append(original)
+                continue
             if all(touches):
+                dropped_loops.append((source, original))
                 continue
             if any(touches):
                 return None
@@ -4338,6 +5144,10 @@ def _try_inner_loop_removal(
         if not kept_loops:
             return None
         retained.append((source, tuple(kept_loops)))
+
+    if not dropped_loops and not revolved_hosts:
+        return None
+    _check_inner_loop_removal_clearance(model, removed_faces, host_faces, dropped_loops)
 
     builder, edge_images = _copy_retained(model, tuple(retained))
     face_images = tuple((source, target) for target, (source, _) in enumerate(retained))
@@ -4597,45 +5407,19 @@ def _try_planar_boundary_closure(
                     raise _Collision(
                         "brep_defeature.closure boundary loop self-intersects."
                     )
-        # Collision check against unrelated non-bordering surviving faces.
-        cap_box_lo = np.asarray(
-            [min(float(pt[a]) for pt in pts) for a in range(3)], dtype=np.float64
-        )
-        cap_box_hi = np.asarray(
-            [max(float(pt[a]) for pt in pts) for a in range(3)], dtype=np.float64
-        )
+        # Full 3D collision check against all surviving faces (coplanar, angled, and curved).
         cycle_edges = {item[2] for item in cycle}
-        for other_f, other_patch in enumerate(model.patches):
-            if other_f in removed_faces:
-                continue
-            other_edges = set(model.topology.face_edges[other_f])
-            if other_edges & cycle_edges:
-                continue
-            other_box = _source_surface_box(model, other_f)
-            if np.any(cap_box_hi < other_box[0]) or np.any(cap_box_lo > other_box[1]):
-                continue
-            other_plane = planar_carrier(other_patch)
-            if other_plane is not None:
-                other_loops = _literal_face_loops(model, other_f)
-                # Strict interior contact check (shared corner vertices are fine).
-                other_n = _normal(other_plane)
-                if not any(rational_cross(other_n, newell)):
-                    other_o = _fraction_vector3(
-                        rational_vector(np.asarray(other_plane.origin))
-                    )
-                    if other_o is not None and _dot(newell, _vec3_sub(other_o, p0)) == 0:
-                        proj_other = _project_loops(cap_patch, other_loops)
-                        # Check if centroid/interior overlaps.
-                        centroid = (
-                            sum((pt[0] for pt in uv_ring), Fraction(0)) / len(uv_ring),
-                            sum((pt[1] for pt in uv_ring), Fraction(0)) / len(uv_ring),
-                        )
-                        if inside_loop(centroid, proj_other[0]) and not any(
-                            inside_loop(centroid, hole) for hole in proj_other[1:]
-                        ):
-                            raise _Collision(
-                                "brep_defeature.closure cap overlaps an existing coplanar face."
-                            )
+        _check_planar_cap_clearance(
+            model,
+            removed_faces,
+            set(),
+            cycle_edges,
+            cap_patch,
+            newell,
+            p0,
+            pts,
+            uv_ring,
+        )
         cap_specs.append((cap_patch, cycle, uv_ring))
 
     # Build the target model: copy all surviving faces verbatim, then append new cap faces!
@@ -4719,10 +5503,23 @@ def _clip_polyhedron_by_halfspace(
     """Exact rational Sutherland-Hodgman 3D polyhedron clipping by dot(normal, x) <= offset."""
     next_faces: dict[int, list[_Vector]] = {}
     cut_segments: list[tuple[_Vector, _Vector]] = []
+    coplanar_exists = False
     for fid, ring in faces.items():
         dists = [_dot(normal, pt) - offset for pt in ring]
+        if all(d == 0 for d in dists):
+            coplanar_exists = True
+            next_faces[fid] = ring
+            continue
         if all(d <= 0 for d in dists):
             next_faces[fid] = ring
+            # Record any boundary-coincident edge (da == 0 and db == 0) in reverse
+            # orientation so the new cap face closes cleanly along shared edges.
+            count = len(ring)
+            for i in range(count):
+                if dists[i] == 0 and dists[(i + 1) % count] == 0:
+                    a, b = ring[i], ring[(i + 1) % count]
+                    if a != b:
+                        cut_segments.append((b, a))
             continue
         if all(d >= 0 for d in dists):
             continue
@@ -4761,36 +5558,48 @@ def _clip_polyhedron_by_halfspace(
             # from enter_pt to exit_pt (opposite to the clipped face's boundary).
             cut_segments.append((enter_pt, exit_pt))
 
-    if cut_segments:
-        # Chain cut segments into the new cap face polygon.
-        adj: dict[_Vector, _Vector] = {}
+    if cut_segments and not coplanar_exists:
+        # Cancel opposite coincident segments (e.g. a ridge touching the plane) before chaining.
+        seg_counts: dict[tuple[_Vector, _Vector], int] = {}
         for start, end in cut_segments:
-            adj[start] = end
-        start_pt = min(adj)
-        cap_ring: list[_Vector] = []
-        cur = start_pt
-        visited: set[_Vector] = set()
-        while cur not in visited:
-            visited.add(cur)
-            cap_ring.append(cur)
-            if cur not in adj:
-                break
-            cur = adj[cur]
-        if len(cap_ring) >= 3 and cur == start_pt:
-            # Orient cap_ring CCW when viewed from +normal.
-            p0 = cap_ring[0]
-            newell: _Vector = (Fraction(0), Fraction(0), Fraction(0))
-            for idx in range(1, len(cap_ring) - 1):
-                newell = _vec3_add(
-                    newell,
-                    rational_cross(
-                        _vec3_sub(cap_ring[idx], p0),
-                        _vec3_sub(cap_ring[idx + 1], p0),
-                    ),
-                )
-            if _dot(newell, normal) < 0:
-                cap_ring.reverse()
-            next_faces[plane_id] = cap_ring
+            rev = (end, start)
+            if seg_counts.get(rev, 0) > 0:
+                seg_counts[rev] -= 1
+                if seg_counts[rev] == 0:
+                    del seg_counts[rev]
+            else:
+                seg_counts[(start, end)] = seg_counts.get((start, end), 0) + 1
+        adj: dict[_Vector, _Vector] = {}
+        for (start, end), cnt in seg_counts.items():
+            if cnt == 1:
+                adj[start] = end
+        if len(adj) >= 3:
+            start_pt = min(adj)
+            cap_ring: list[_Vector] = []
+            cur = start_pt
+            visited: set[_Vector] = set()
+            while cur not in visited:
+                visited.add(cur)
+                cap_ring.append(cur)
+                if cur not in adj:
+                    break
+                cur = adj[cur]
+            if len(cap_ring) >= 3 and cur == start_pt:
+                # Orient cap_ring CCW when viewed from +normal.
+                p0 = cap_ring[0]
+                newell: _Vector = (Fraction(0), Fraction(0), Fraction(0))
+                for idx in range(1, len(cap_ring) - 1):
+                    newell = _vec3_add(
+                        newell,
+                        rational_cross(
+                            _vec3_sub(cap_ring[idx], p0),
+                            _vec3_sub(cap_ring[idx + 1], p0),
+                        ),
+                    )
+                if newell != (Fraction(0), Fraction(0), Fraction(0)):
+                    if _dot(newell, normal) < 0:
+                        cap_ring.reverse()
+                    next_faces[plane_id] = cap_ring
     return next_faces
 
 
@@ -5009,6 +5818,9 @@ def _try_multi_blend_removal(
     cur_vertex_map = {i: i for i in range(model.geometry.topology.num_vertices)}
     remaining_src = set(removed_faces)
     all_points: list[_Vector] = []
+    seen_kinds: set[BRepDefeatureIntersectionKind] = set()
+    # Map current-model edge index -> (lo, hi) G1 angle bound accumulated during peeling.
+    g1_by_cur_edge: dict[int, tuple[float, float]] = {}
     peeled_any = False
 
     while remaining_src:
@@ -5018,9 +5830,17 @@ def _try_multi_blend_removal(
             if cur_face is None:
                 continue
             patch = cur_model.patches[cur_face]
-            step_op: BRepDefeatureOperation = (
-                "fillet" if isinstance(patch, (CylinderPatch, TorusPatch)) else "chamfer"
-            )
+            is_curved_blend = isinstance(patch, (CylinderPatch, TorusPatch))
+            if operation == "fillet":
+                if not is_curved_blend:
+                    continue
+                step_op: BRepDefeatureOperation = "fillet"
+            elif operation == "chamfer":
+                if is_curved_blend:
+                    continue
+                step_op = "chamfer"
+            else:
+                step_op = "fillet" if is_curved_blend else "chamfer"
             step = brep_defeature(
                 cur_model,
                 cur_model.face_ids[cur_face],
@@ -5045,6 +5865,20 @@ def _try_multi_blend_removal(
             cur_vertex_map = {
                 orig: step_v[mid] for orig, mid in cur_vertex_map.items() if mid in step_v
             }
+            next_g1: dict[int, tuple[float, float]] = {
+                step_e[old_e]: bnd
+                for old_e, bnd in g1_by_cur_edge.items()
+                if old_e in step_e
+            }
+            step_g1_arr = np.asarray(step.g1_angle_bounds, dtype=np.float64)
+            for row_i, g1_eid in enumerate(step.g1_edges):
+                next_g1[g1_eid.index] = (
+                    float(step_g1_arr[row_i, 0]),
+                    float(step_g1_arr[row_i, 1]),
+                )
+            g1_by_cur_edge = next_g1
+            if step.intersection_kind != "none":
+                seen_kinds.add(step.intersection_kind)
             all_points.extend(step.carrier_intent_points)
             cur_model = step.model
             remaining_src.remove(src_face)
@@ -5069,6 +5903,22 @@ def _try_multi_blend_removal(
                 trim_domains=cur_model.trim_domains,
             )
         distance = _feature_hausdorff_bound(model, removed_faces)
+        final_kind: BRepDefeatureIntersectionKind = (
+            "circle"
+            if seen_kinds == {"circle"}
+            else "line"
+            if "line" in seen_kinds
+            else "circle"
+            if "circle" in seen_kinds
+            else "none"
+        )
+        g1_indices = sorted(g1_by_cur_edge)
+        g1_edge_ids = tuple(target.edge_ids[e_i] for e_i in g1_indices)
+        g1_bounds_arr = (
+            jnp.asarray([g1_by_cur_edge[e_i] for e_i in g1_indices], dtype=jnp.float64)
+            if g1_indices
+            else jnp.empty((0, 2), dtype=jnp.float64)
+        )
         return _publish_general_defeature(
             model,
             target,
@@ -5080,15 +5930,25 @@ def _try_multi_blend_removal(
             operation,
             coefficients=None,
             distance=distance,
-            intersection_kind="line",
+            intersection_kind=final_kind,
             points=tuple(all_points),
             recipe_names=recipe_names,
             volume_relative_tolerance=volume_relative_tolerance,
             reason="native multi-face blend chain removal with exact lineage",
+            g1_edges=g1_edge_ids,
+            g1_angle_bounds=g1_bounds_arr,
         )
 
     # Phase 2: touching N-edge corner / multi-blend support-plane extension!
     rem_in_cur = {cur_face_map[f] for f in remaining_src if f in cur_face_map}
+    if operation == "chamfer" and any(
+        isinstance(cur_model.patches[f], (CylinderPatch, TorusPatch)) for f in rem_in_cur
+    ):
+        return None
+    if operation == "fillet" and all(
+        planar_carrier(cur_model.patches[f]) is not None for f in rem_in_cur
+    ):
+        return None
     corner_result = _try_halfspace_corner_blend_removal(
         cur_model,
         rem_in_cur,
@@ -5195,7 +6055,27 @@ def _defeature_face_set(
                     tessellation=tessellation,
                     source_id=source_id,
                 )
-            case "boss" | "pocket" | "rib" | "feature_faces":
+            case "boss" | "pocket" | "rib":
+                result = _try_inner_loop_removal(
+                    model,
+                    removed_faces,
+                    operation,
+                    recipe_names=recipe_names,
+                    volume_relative_tolerance=volume_relative_tolerance,
+                    tessellation=tessellation,
+                    source_id=source_id,
+                )
+                if result is None:
+                    result = _try_planar_boundary_closure(
+                        model,
+                        removed_faces,
+                        operation,
+                        recipe_names=recipe_names,
+                        volume_relative_tolerance=volume_relative_tolerance,
+                        tessellation=tessellation,
+                        source_id=source_id,
+                    )
+            case "feature_faces":
                 result = _try_inner_loop_removal(
                     model,
                     removed_faces,

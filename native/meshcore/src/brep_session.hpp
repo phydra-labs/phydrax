@@ -10,6 +10,10 @@
 
 #include "phydrax_meshcore.h"
 
+namespace phx::mc::cad {
+class CadGeometry;
+}  // namespace phx::mc::cad
+
 namespace phx::mc::brep {
 
 struct FacePair {
@@ -338,7 +342,22 @@ class BrepSession final {
     return face_triangles_;
   }
 
-  // Compute an interior 3D sample point on face `face_id` (uses cached face triangles).
+  // Cached per-face 3D triangle coordinates (populated by commit() for all triangulatable
+  // faces including <3-coedge loops, bowed planar trims, and curved faces with cad_nodes).
+  const std::vector<int64_t>& face_tri_coord_offsets() const noexcept {
+    return face_tri_coord_offsets_;
+  }
+  const std::vector<std::array<double, 9>>& face_tri_coords() const noexcept {
+    return face_tri_coords_;
+  }
+
+  // Optional vertex provenance IDs (e.g. surviving source vertex IDs after healing compaction).
+  const std::vector<int32_t>& vertex_source_ids() const noexcept { return vertex_source_ids_; }
+  void set_vertex_source_ids(std::vector<int32_t> source_ids) {
+    vertex_source_ids_ = std::move(source_ids);
+  }
+
+  // Compute an interior 3D sample point on face `face_id` (uses cached face triangles / carrier).
   bool face_interior_sample(int32_t face_id, double out_point[3]) const noexcept;
 
  private:
@@ -418,9 +437,21 @@ class BrepSession final {
   FlatBvh3D edge_bvh_;
   std::vector<int64_t> face_triangle_offsets_;
   std::vector<std::array<int32_t, 3>> face_triangles_;
+  std::vector<int64_t> face_tri_coord_offsets_;
+  std::vector<std::array<double, 9>> face_tri_coords_;
+  std::vector<double> face_sample_points_;
+  std::vector<uint8_t> face_has_sample_;
+  std::vector<int32_t> vertex_source_ids_;
   std::vector<int64_t> face_solid_use_offsets_;
   std::vector<FaceSolidUse> face_solid_uses_;
 };
+
+// Trimmed curved face signed volume contribution (1/3 * int_D (S - ref) . (eff_s * Su x Sv) du dv)
+// integrated over the UV trim polygon(s) defined by `face_id`'s loops.
+// Returns false if the face has no valid UV trim loops or if surface evaluation fails.
+bool curved_face_trimmed_signed_volume(const BrepSession& session, int32_t face_id,
+                                       int8_t half_face_orientation, const double ref[3],
+                                       const cad::CadGeometry& geom, double& out_vol);
 
 // Standalone shell reconstruction & cavity nesting over an existing session's
 // oriented faces (using exact radial half-face sorting and BVH ray-parity nesting).

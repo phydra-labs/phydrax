@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 
 import jax
 import jax.numpy as jnp
@@ -32,7 +33,17 @@ from numpy.typing import NDArray
 
 from ..discretization.fem import FiniteElementDiscretization
 from ..geometry._overset_interfaces import AtomicEdge, partition_overset_interfaces
-from ..geometry._overset_partition import OversetPartition
+from ..geometry._overset_partition import _subtract, CellArea, OversetPartition
+from ..geometry._planar_primitives import (
+    area2,
+    box_overlap_pairs,
+    cross,
+    interiors_separated,
+    oriented_polygon,
+    Point,
+    Polygon,
+    polygon_boxes,
+)
 from ..linalg import (
     ArraySpace,
     DifferentiationPolicy,
@@ -76,6 +87,141 @@ def _values(
     return values
 
 
+def _point_in_closed_triangle(point: Point, triangle: Polygon, /) -> bool:
+    return (
+        cross(triangle[0], triangle[1], point) >= 0
+        and cross(triangle[1], triangle[2], point) >= 0
+        and cross(triangle[2], triangle[0], point) >= 0
+    )
+
+
+def _require_partition_geometry(
+    partition: OversetPartition,
+    interfaces: tuple[AtomicEdge, ...],
+    cell_triangles: Mapping[tuple[str, int], Polygon],
+    part_cell_counts: Mapping[str, int],
+    /,
+) -> None:
+    """Verify that the cut partition and interfaces bind the exact FE triangle geometry."""
+    if not partition.cells:
+        raise ValueError("Overset partition lacks per-cell area accounting.")
+    partition_part_index: dict[str, int] = {}
+    seen_cells: dict[str, set[int]] = {name: set() for name in part_cell_counts}
+    cell_records: dict[tuple[str, int], CellArea] = {}
+    for record in partition.cells:
+        key = (record.part_name, record.cell_index)
+        if key not in cell_triangles:
+            raise ValueError("Partition cell does not match the supplied FE spaces.")
+        previous_priority = partition_part_index.setdefault(
+            record.part_name, record.part_index
+        )
+        if previous_priority != record.part_index or key in cell_records:
+            raise ValueError("Partition cell accounting is duplicated or inconsistent.")
+        seen_cells[record.part_name].add(record.cell_index)
+        cell_records[key] = record
+        triangle = cell_triangles[key]
+        if area2(triangle) != 2 * record.source_area:
+            raise ValueError(
+                "Partition source-cell geometry does not match the supplied FE spaces."
+            )
+    if set(partition_part_index) != set(part_cell_counts) or any(
+        seen_cells[name] != set(range(count)) for name, count in part_cell_counts.items()
+    ):
+        raise ValueError(
+            "Partition cell inventory does not match the supplied FE spaces."
+        )
+    piece_area_by_cell: dict[tuple[str, int], Fraction] = {}
+    for piece in partition.pieces:
+        key = (piece.part_name, piece.cell_index)
+        if key not in cell_records:
+            raise ValueError("Partition cell does not match the supplied FE spaces.")
+        if piece.part_index != partition_part_index[piece.part_name]:
+            raise ValueError(
+                "Partition piece priority disagrees with per-cell accounting."
+            )
+        triangle = cell_triangles[key]
+        if area2(piece.vertices) != 2 * piece.area or any(
+            not _point_in_closed_triangle(vertex, triangle) for vertex in piece.vertices
+        ):
+            raise ValueError(
+                "Partition cut polygon does not lie inside its FE source triangle."
+            )
+        piece_area_by_cell[key] = piece_area_by_cell.get(key, Fraction(0)) + piece.area
+    for key, record in cell_records.items():
+        if piece_area_by_cell.get(key, Fraction(0)) != record.owned_area:
+            raise ValueError(
+                "Partition piece areas disagree with the declared owned cell area."
+            )
+    # Higher-priority FE triangles cannot overlap lower-priority owned pieces, and
+    # a non-cavity fully covered cell must remain covered by higher-priority cells.
+    ordered_keys = tuple(cell_records)
+    ordered_triangles = [cell_triangles[key] for key in ordered_keys]
+    ordered_priorities = [cell_records[key].part_index for key in ordered_keys]
+    triangle_boxes = polygon_boxes(ordered_triangles)
+    piece_polygons = [piece.vertices for piece in partition.pieces]
+    piece_boxes = polygon_boxes(piece_polygons)
+    for piece_row, tri_row in box_overlap_pairs(
+        len(piece_polygons),
+        len(ordered_triangles),
+        piece_boxes,
+        triangle_boxes,
+        self_pairs=False,
+    ):
+        piece_obj = partition.pieces[int(piece_row)]
+        if ordered_priorities[int(tri_row)] >= piece_obj.part_index:
+            continue
+        if not interiors_separated(piece_obj.vertices, ordered_triangles[int(tri_row)]):
+            raise ValueError(
+                "Partition pieces overlap a higher-priority FE triangle; "
+                "recompute the partition for the current FE geometry."
+            )
+    covered_rows = [
+        row
+        for row, key in enumerate(ordered_keys)
+        if cell_records[key].cavity_area == 0 and cell_records[key].owned_area == 0
+    ]
+    if covered_rows:
+        higher_by_row: dict[int, list[Polygon]] = {row: [] for row in covered_rows}
+        covered_boxes = polygon_boxes([ordered_triangles[row] for row in covered_rows])
+        for local_row, tri_row in box_overlap_pairs(
+            len(covered_rows),
+            len(ordered_triangles),
+            covered_boxes,
+            triangle_boxes,
+            self_pairs=False,
+        ):
+            target_row = covered_rows[int(local_row)]
+            if ordered_priorities[int(tri_row)] < ordered_priorities[target_row]:
+                higher_by_row[target_row].append(ordered_triangles[int(tri_row)])
+        for target_row in covered_rows:
+            remainder: tuple[Polygon, ...] = (ordered_triangles[target_row],)
+            for obstacle in higher_by_row[target_row]:
+                remainder = tuple(
+                    sub for polygon in remainder for sub in _subtract(polygon, obstacle)
+                )
+                if not remainder:
+                    break
+            if remainder:
+                raise ValueError(
+                    "Partition marks a cell fully covered, but the supplied FE "
+                    "triangle is not covered by higher-priority parts."
+                )
+    for edge in interfaces:
+        if edge.kind not in ("physical_boundary", "inter_part"):
+            continue
+        for owner in edge.owners:
+            key = (owner.part_name, owner.cell_index)
+            if key not in cell_triangles:
+                raise ValueError("Interface owner does not match the supplied FE spaces.")
+            triangle = cell_triangles[key]
+            if not _point_in_closed_triangle(
+                edge.start, triangle
+            ) or not _point_in_closed_triangle(edge.end, triangle):
+                raise ValueError(
+                    "Interface edge does not lie inside its FE source triangle."
+                )
+
+
 def solve_composite_poisson(
     partition: OversetPartition,
     discretizations: Mapping[str, FiniteElementDiscretization],
@@ -115,6 +261,8 @@ def solve_composite_poisson(
             tuple[int, int, int],
         ],
     ] = {}
+    cell_triangles: dict[tuple[str, int], Polygon] = {}
+    part_cell_counts: dict[str, int] = {}
     offsets = {}
     size = 0
     for name, disc in discretizations.items():
@@ -162,7 +310,14 @@ def solve_composite_poisson(
                     gradients,
                     (cell_dofs[0], cell_dofs[1], cell_dofs[2]),
                 )
+                cell_triangles[name, cell_index] = oriented_polygon(
+                    tuple(
+                        (Fraction.from_float(float(x)), Fraction.from_float(float(y)))
+                        for x, y in points
+                    )
+                )
                 cell_index += 1
+        part_cell_counts[name] = cell_index
     areas = {}
     active = set()
     for piece in partition.pieces:
@@ -177,6 +332,7 @@ def solve_composite_poisson(
     route = {int(dof): i for i, dof in enumerate(active)}
     if interfaces is None:
         interfaces = partition_overset_interfaces(partition)
+    _require_partition_geometry(partition, interfaces, cell_triangles, part_cell_counts)
     perimeter = {key: 0.0 for key in areas}
     for edge in interfaces:
         if edge.kind in ("physical_boundary", "inter_part"):

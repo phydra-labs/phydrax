@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -181,6 +182,18 @@ def _orientation_solution(
     return signs, components, records
 
 
+def _localized_signed_volume(triangles: np.ndarray, /) -> float:
+    """Signed enclosed volume of a closed component shifted to a local origin."""
+    if triangles.shape[0] == 0:
+        return 0.0
+    shifted = triangles - triangles[0, 0]
+    triple = np.sum(
+        shifted[:, 0] * np.cross(shifted[:, 1], shifted[:, 2]),
+        axis=1,
+    )
+    return float(math.fsum(triple.tolist()) / 6.0)
+
+
 def _repair_orientations(
     points: np.ndarray,
     faces: np.ndarray,
@@ -205,15 +218,7 @@ def _repair_orientations(
             if not closed:
                 continue
             triangles = points[repaired[component_faces]]
-            signed_volume = float(
-                np.sum(
-                    np.sum(
-                        triangles[:, 0] * np.cross(triangles[:, 1], triangles[:, 2]),
-                        axis=1,
-                    )
-                )
-                / 6.0
-            )
+            signed_volume = _localized_signed_volume(triangles)
             if signed_volume < 0.0:
                 repaired[component_faces] = repaired[component_faces][:, [0, 2, 1]]
                 signs[component_faces] *= -1
@@ -262,12 +267,13 @@ def _validate_triangle_arrays(
             SurfacePreparationStatus.INVALID_INPUT,
             "Surface triangle indices must be integers.",
         )
-    faces = faces.astype(np.int32, copy=False)
-    if np.any(faces < 0) or np.any(faces >= points.shape[0]):
+    max_vertex = min(points.shape[0] - 1, int(np.iinfo(np.int32).max))
+    if (faces.dtype.kind == "i" and np.any(faces < 0)) or np.any(faces > max_vertex):
         raise SurfacePreparationError(
             SurfacePreparationStatus.INVALID_INPUT,
             "Surface triangles index undeclared vertices.",
         )
+    faces = faces.astype(np.int32, copy=False)
     if np.any(np.diff(np.sort(faces, axis=1), axis=1) == 0):
         raise SurfacePreparationError(
             SurfacePreparationStatus.INVALID_INPUT,
@@ -292,8 +298,15 @@ def _validated_global_ids(
             SurfacePreparationStatus.INVALID_INPUT,
             f"{name} must be one integer ID per source entity.",
         )
+    if (identifiers.dtype.kind == "i" and np.any(identifiers < 0)) or (
+        identifiers.dtype.kind == "u" and np.any(identifiers > np.iinfo(np.int64).max)
+    ):
+        raise SurfacePreparationError(
+            SurfacePreparationStatus.INVALID_INPUT,
+            f"{name} must contain unique non-negative IDs.",
+        )
     identifiers = identifiers.astype(np.int64, copy=False)
-    if np.any(identifiers < 0) or np.unique(identifiers).size != count:
+    if np.unique(identifiers).size != count:
         raise SurfacePreparationError(
             SurfacePreparationStatus.INVALID_INPUT,
             f"{name} must contain unique non-negative IDs.",
@@ -382,17 +395,10 @@ def _surface_audit(
             for face, _ in incidents:
                 component_closed[components[face]] = False
     component_volumes = np.zeros((component_count,), dtype=np.float64)
-    signed_face_volumes = (
-        np.sum(
-            triangles[:, 0] * np.cross(triangles[:, 1], triangles[:, 2]),
-            axis=1,
-        )
-        / 6.0
-    )
     for component in range(component_count):
         if component_closed[component]:
-            component_volumes[component] = float(
-                np.sum(signed_face_volumes[components == component])
+            component_volumes[component] = _localized_signed_volume(
+                triangles[components == component]
             )
     volume_valid = bool(
         np.all(

@@ -61,6 +61,7 @@ struct Block {
 };
 
 struct Registration {
+  std::string session_id;
   std::int64_t registration = 0;
   std::int64_t state = 0;
   std::vector<std::int64_t> part_nodes, part_cells;
@@ -107,6 +108,7 @@ void require_finite(exchange::Array const& coordinates) {
 
 // Validated registration request, identical on every rank.
 struct Layout {
+  std::string session_id;
   std::int64_t parts = 0;
   int fringe = 1;
   int exclusion = 0;
@@ -117,6 +119,9 @@ struct Layout {
 Layout validate_registration(exchange::Input const& input, Value const& parameters,
                              int ranks) {
   Layout layout;
+  layout.session_id = parameters.at("session_id").as_string();
+  if (layout.session_id.empty())
+    throw std::invalid_argument("TIOGA parameter session_id must be nonempty");
   layout.fringe = static_cast<int>(integer_parameter(parameters, "fringe_layers", 1, int32_max));
   layout.exclusion =
       static_cast<int>(integer_parameter(parameters, "exclusion_layers", 0, int32_max));
@@ -386,6 +391,7 @@ Value register_parts(worker::Request const& request, std::unique_ptr<Registratio
   worker::agreed(world.comm, [&] {
     resident.reset();
     working = std::make_unique<Registration>();
+    working->session_id = layout.session_id;
     working->registration = request.sequence;
     working->part_nodes = layout.part_nodes;
     working->part_cells = layout.part_cells;
@@ -406,12 +412,16 @@ Value register_parts(worker::Request const& request, std::unique_ptr<Registratio
 
 Value move_parts(worker::Request const& request, std::unique_ptr<Registration>& resident,
                  Communicator const& world) {
+  std::string const session_id = request.parameters.at("session_id").as_string();
   std::int64_t const registration = request.parameters.at("registration").as_int();
   std::int64_t const state = request.parameters.at("state").as_int();
   std::vector<std::int64_t> starts;
   std::vector<double> moved_coordinates;
   worker::agreed(world.comm, [&] {
-    if (!resident || resident->registration != registration)
+    if (session_id.empty())
+      throw std::invalid_argument("TIOGA parameter session_id must be nonempty");
+    if (!resident || resident->session_id != session_id ||
+        resident->registration != registration)
       throw worker::Failure(
           "invalid_request",
           "The TIOGA registration is not resident in this worker session");

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 #include "directed_norm.hpp"
 #include "elementary.hpp"
@@ -31,42 +32,72 @@ inline bool finite(const Interval& value) {
   return std::isfinite(value.lower) && std::isfinite(value.upper) && value.lower <= value.upper;
 }
 inline Interval point(double value) { return {value, value}; }
-// The first smallest (largest) of the values in order, the element std::min
-// (std::max) of a list selects. Spelled out: the list overloads are
-// out-of-line library calls on some toolchains, and these run per interval
-// product.
+// The smallest (largest) of the values in order, propagating NaN from any
+// operand so non-finite interval endpoints never disappear behind a finite one.
 template <class... Rest>
 double least(double first, Rest... rest) {
   double result = first;
-  ((result = rest < result ? rest : result), ...);
+  ((result = std::isnan(result) ? result
+             : (std::isnan(rest) ? rest : (rest < result ? rest : result))),
+   ...);
   return result;
 }
 template <class... Rest>
 double greatest(double first, Rest... rest) {
   double result = first;
-  ((result = result < rest ? rest : result), ...);
+  ((result = std::isnan(result) ? result
+             : (std::isnan(rest) ? rest : (result < rest ? rest : result))),
+   ...);
   return result;
 }
 inline Interval add(const Interval& a, const Interval& b) {
-  return {geometry::next_down(a.lower + b.lower), geometry::next_up(a.upper + b.upper)};
+  if (std::isnan(a.lower) || std::isnan(a.upper) || std::isnan(b.lower) || std::isnan(b.upper)) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    return {nan, nan};
+  }
+  const double lo = a.lower + b.lower;
+  const double hi = a.upper + b.upper;
+  if (std::isnan(lo) || std::isnan(hi)) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    return {nan, nan};
+  }
+  return {geometry::next_down(lo), geometry::next_up(hi)};
 }
 inline Interval subtract(const Interval& a, const Interval& b) {
-  return {geometry::next_down(a.lower - b.upper), geometry::next_up(a.upper - b.lower)};
+  if (std::isnan(a.lower) || std::isnan(a.upper) || std::isnan(b.lower) || std::isnan(b.upper)) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    return {nan, nan};
+  }
+  const double lo = a.lower - b.upper;
+  const double hi = a.upper - b.lower;
+  if (std::isnan(lo) || std::isnan(hi)) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    return {nan, nan};
+  }
+  return {geometry::next_down(lo), geometry::next_up(hi)};
 }
 inline Interval multiply(const Interval& a, const Interval& b) {
   const double p[4] = {a.lower * b.lower, a.lower * b.upper, a.upper * b.lower,
                        a.upper * b.upper};
-  return {geometry::next_down(least(p[0], p[1], p[2], p[3])),
-          geometry::next_up(greatest(p[0], p[1], p[2], p[3]))};
+  const double lo = least(p[0], p[1], p[2], p[3]);
+  const double hi = greatest(p[0], p[1], p[2], p[3]);
+  if (std::isnan(lo) || std::isnan(hi)) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    return {nan, nan};
+  }
+  return {geometry::next_down(lo), geometry::next_up(hi)};
 }
-// Smallest magnitude in the interval (0 when it contains zero).
+// Smallest magnitude in the interval (0 when it contains zero; NaN if malformed).
 inline double mignitude(const Interval& value) {
+  if (std::isnan(value.lower) || std::isnan(value.upper)) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
   if (value.lower > 0) return value.lower;
   if (value.upper < 0) return -value.upper;
   return 0;
 }
 inline double magnitude(const Interval& value) {
-  return std::max(std::fabs(value.lower), std::fabs(value.upper));
+  return greatest(std::fabs(value.lower), std::fabs(value.upper));
 }
 
 using IntervalVector = std::array<Interval, 3>;
@@ -113,15 +144,26 @@ inline double angle_upper(const IntervalVector& first, const IntervalVector& sec
   }
   const IntervalVector normal = cross(first, second);
   const Interval along = dot(first, second);
+  if (std::isnan(along.lower) || std::isnan(along.upper) || std::isnan(normal[0].lower) ||
+      std::isnan(normal[0].upper) || std::isnan(normal[1].lower) ||
+      std::isnan(normal[1].upper) || std::isnan(normal[2].lower) || std::isnan(normal[2].upper)) {
+    return kPiUpper;
+  }
   // Acute: atan(|u x v| / (u . v)) with the quotient at its largest.
-  if (along.lower > 0) return atan_upper(geometry::next_up(norm_upper(normal) / along.lower));
+  if (along.lower > 0) {
+    const double num = norm_upper(normal);
+    if (!std::isfinite(num) || !std::isfinite(along.lower)) return kPiUpper;
+    return atan_upper(geometry::next_up(num / along.lower));
+  }
   const double sine = norm_lower(normal);
-  if (!(sine > 0)) return kPiUpper;
+  if (!(sine > 0) || !std::isfinite(sine)) return kPiUpper;
   // Obtuse: pi - atan(|u x v| / |u . v|) with the quotient at its smallest.
   if (along.upper < 0) {
+    if (!std::isfinite(along.lower)) return kPiUpper;
     return geometry::next_up(kPiUpper - atan_lower(geometry::next_down(sine / -along.lower)));
   }
   // Either: pi / 2 + atan(-(u . v) / |u x v|) with the quotient at its largest.
+  if (!std::isfinite(along.lower)) return kPiUpper;
   return geometry::next_up(kHalfPiUpper + atan_upper(geometry::next_up(-along.lower / sine)));
 }
 

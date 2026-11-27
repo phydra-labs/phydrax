@@ -3,6 +3,7 @@
 #
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -12,11 +13,16 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
-from ..._external_runtime import NativeWorkerCall, NativeWorkerIdentity
+from ..._external_runtime import (
+    NativeWorkerCall,
+    NativeWorkerIdentity,
+    NativeWorkerPolicy,
+)
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._identity import SemanticProvenance
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...discretization import CellMesh
 from ...typing import checked
 from .._assembly import MeshAssembly, MeshPart
 from .._canonical import certify_cell_mesh
@@ -31,14 +37,19 @@ from .._contracts import (
     MeshingSourceKind,
 )
 from .._coupling import OversetCoupling
+from .._organization import MeshAttribute, MeshLabel, MeshPatch, MeshZone
 from .._result import CellMeshingResult, MeshingRuntimeInfo
-from .._scope import MeshingScope
+from .._scope import MeshingEntityKind, MeshingScope
 from ._worker import ProviderWorker
 
 
 _CELL_KINDS = ("tetrahedron", "pyramid", "prism", "hexahedron")
 _STENCIL_WIDTHS = (4, 5, 6, 8)
 _MAXIMUM_STENCIL = 8
+# Hard ceilings enforced by native/providers/tioga/worker.cpp.
+_HARD_MAX_VERTICES = 10_000_000
+_HARD_MAX_CELLS = 20_000_000
+_HARD_MAX_CONNECTIVITY = 500_000_000
 _RANK_ARRAYS = {
     "parts": np.dtype(np.int64),
     "node_iblank": np.dtype(np.int32),
@@ -719,9 +730,11 @@ def _assembly_outputs(
         registration.overset_node_ids,
         strict=True,
     ):
-        if np.any(values[_rows(table.vertex_ids, np.asarray(overset))] == 1):
+        overset_rows = _rows(table.vertex_ids, np.asarray(overset))
+        if np.any(values[overset_rows] >= 0):
             raise _conversion(
-                f"TIOGA left orphan overset boundary receptors in {part.name!r}."
+                f"TIOGA left mandatory overset boundary nodes without donor "
+                f"interpolation in {part.name!r}."
             )
         if np.any(values[_rows(table.vertex_ids, np.asarray(walls))] == 0):
             raise _conversion(f"TIOGA blanked solid wall nodes in {part.name!r}.")
@@ -789,13 +802,28 @@ def _provider_info(identity: NativeWorkerIdentity, ranks: int, /) -> MeshingProv
     )
 
 
+def _rebind_scope(mesh: CellMesh, scope: MeshingScope, /) -> MeshingScope:
+    """Rebind a mesh-owned scope onto the moved coordinate revision by entity IDs."""
+    dimension = scope.entity_dimension
+    entity_set = mesh.entity_set(dimension)
+    return MeshingScope(
+        mesh.mesh_id,
+        mesh.numeric_version,
+        MeshingEntityKind.MESH,
+        dimension,
+        entity_set.entity_set_id,
+        scope.entity_ids,
+    )
+
+
 def _moved_part(part: MeshPart, coordinates: ArrayLike, /) -> MeshPart:
     carrier = part.carrier
+    if not isinstance(carrier, CellMeshingResult):
+        raise TypeError("TIOGA motion requires cell mesh parts.")
     points = np.asarray(coordinates)
     if points.dtype.kind not in "iuf":
         raise TypeError("TIOGA motion coordinates must be real arrays.")
     points = points.astype(np.float64)
-    # ty: ignore[unresolved-attribute]
     current = np.asarray(carrier.mesh.coordinates, dtype=np.float64)
     if points.shape != current.shape or not np.all(np.isfinite(points)):
         raise ValueError(
@@ -803,39 +831,87 @@ def _moved_part(part: MeshPart, coordinates: ArrayLike, /) -> MeshPart:
         )
     if np.array_equal(points, current):
         return part
-    # ty: ignore[unresolved-attribute]
     if carrier.boundary is not None or carrier.associations:
         raise MeshingFailure(
             MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
             f"TIOGA motion cannot carry the geometry-bound boundary or associations of {part.name!r}.",
         )
-    # ty: ignore[unresolved-attribute]
     mesh = carrier.mesh.with_coordinates(
         points,
         numeric_version=canonical_fingerprint(
             {
                 "kind": "tioga-motion",
-                # ty: ignore[unresolved-attribute]
                 "mesh": carrier.mesh.mesh_id,
                 "coordinates": array_tree_fingerprint(points),
             }
         ),
+    )
+    zones: list[MeshZone] = []
+    zone_ids: dict[str, str] = {}
+    for zone in carrier.zones:
+        rebound = MeshZone(
+            zone.name,
+            zone.role,
+            _rebind_scope(mesh, zone.scope),
+            material_id=zone.material_id,
+            region_role=zone.region_role,
+        )
+        zones.append(rebound)
+        zone_ids[zone.zone_id] = rebound.zone_id
+    patches = tuple(
+        MeshPatch(
+            patch.name,
+            _rebind_scope(mesh, patch.scope),
+            connected=patch.connected,
+            adjacent_zone_ids=tuple(
+                zone_ids[identifier] for identifier in patch.adjacent_zone_ids
+            ),
+            source_adjacent_region_ids=patch.source_adjacent_region_ids,
+            source_adjacent_region_occurrence_paths=(
+                patch.source_adjacent_region_occurrence_paths
+            ),
+        )
+        for patch in carrier.patches
+    )
+    labels = tuple(
+        MeshLabel(label.name, _rebind_scope(mesh, label.scope))
+        for label in carrier.labels
+    )
+    attributes = tuple(
+        MeshAttribute(
+            attribute.name,
+            attribute.role,
+            _rebind_scope(mesh, attribute.scope),
+            attribute.values,
+            unit=attribute.unit,
+        )
+        for attribute in carrier.attributes
     )
     return MeshPart(
         part.name,
         certify_cell_mesh(
             mesh,
             part.coordinate_contract,
-            # ty: ignore[unresolved-attribute]
-            patches=carrier.patches,
-            # ty: ignore[unresolved-attribute]
-            zones=carrier.zones,
-            # ty: ignore[unresolved-attribute]
-            labels=carrier.labels,
-            # ty: ignore[unresolved-attribute]
-            attributes=carrier.attributes,
+            patches=patches,
+            zones=tuple(zones),
+            labels=labels,
+            attributes=attributes,
         ),
     )
+
+
+def _registration_limits(policy: NativeWorkerPolicy, /) -> dict[str, int]:
+    """Entity and connectivity limits matching native/providers/tioga/worker.cpp."""
+    exchange_bytes = max(
+        policy.maximum_input_exchange_bytes, policy.maximum_output_exchange_bytes
+    )
+    return {
+        "maximum_vertices": min(_HARD_MAX_VERTICES, max(1, exchange_bytes // 24)),
+        "maximum_cells": min(_HARD_MAX_CELLS, max(1, exchange_bytes // 16)),
+        "maximum_connectivity_entries": min(
+            _HARD_MAX_CONNECTIVITY, max(1, exchange_bytes // 4)
+        ),
+    }
 
 
 class TiogaProvider:
@@ -846,7 +922,12 @@ class TiogaProvider:
     place, so only a result produced by the live session can be moved.
     """
 
-    def __init__(self, options: TiogaOptions | None = None) -> None:
+    def __init__(
+        self,
+        options: TiogaOptions | None = None,
+        *,
+        policy: NativeWorkerPolicy | None = None,
+    ) -> None:
         self.options = TiogaOptions() if options is None else options
         if not isinstance(self.options, TiogaOptions):
             raise TypeError("options must be TiogaOptions.")
@@ -860,6 +941,7 @@ class TiogaProvider:
             if self.options.ranks > 1
             else ()
         )
+        self._lock = threading.RLock()
         self.worker = ProviderWorker(
             "tioga",
             executable=self.options.executable,
@@ -870,19 +952,42 @@ class TiogaProvider:
                 "TiogaOptions.executable."
             ),
             launcher=launcher,
+            policy=policy,
         )
 
     def info(self) -> MeshingProviderInfo:
         return _provider_info(self.worker.identity, self.options.ranks)
 
     def close(self) -> None:
-        self.worker.close()
+        with self._lock:
+            self.worker.close()
 
     def __enter__(self) -> TiogaProvider:
         return self
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+    def _require_live_session(
+        self, registration: TiogaRegistration, /
+    ) -> tuple[NativeWorkerIdentity, MeshingProviderInfo]:
+        """Verify under the worker lock that ``registration``'s session is still active."""
+        live = self.worker._worker
+        if (
+            live is None
+            or live.closed
+            or live.exhausted
+            or live.identity.session_id != registration.session_id
+            or live.identity.identity_id != registration.identity_id
+        ):
+            raise MeshingFailure(
+                MeshingFailureCategory.INVALID_SPECIFICATION,
+                "The TIOGA registration belongs to a worker session that is no longer "
+                "active; execute the assembly again instead of moving it.",
+                stage="move",
+            )
+        identity = live.identity
+        return identity, _provider_info(identity, self.options.ranks)
 
     @checked
     def execute(
@@ -914,21 +1019,26 @@ class TiogaProvider:
             raise ValueError("Wall and overset boundary node scopes must be disjoint.")
         tables = tuple(_tables(part) for part in assembly.parts)
         arrays = _registration_arrays(assembly, tables, walls, overset)
-        provider = self.info()
-        call = self.worker.call(
-            "register",
-            {
-                "fringe_layers": self.options.fringe_layers,
-                "exclusion_layers": self.options.exclusion_layers,
-            },
-            arrays,
-        )
+        with self._lock, self.worker._lock:
+            identity = self.worker.session().identity
+            provider = _provider_info(identity, self.options.ranks)
+            call = self.worker.call(
+                "register",
+                {
+                    "fringe_layers": self.options.fringe_layers,
+                    "exclusion_layers": self.options.exclusion_layers,
+                    **_registration_limits(self.worker.policy),
+                    "session_id": identity.session_id,
+                },
+                arrays,
+            )
         return self._result(
             assembly.parts,
             assembly.couplings,
             walls,
             overset,
             call,
+            identity,
             provider,
             {"operation": "register", "source_assembly": assembly.assembly_id},
         )
@@ -972,18 +1082,8 @@ class TiogaProvider:
             raise ValueError(
                 "Non-overset overlays of moved parts cannot follow a TIOGA motion."
             )
-        identity = self.worker.identity
-        if (
-            identity.session_id != registration.session_id
-            or identity.identity_id != registration.identity_id
-        ):
-            raise MeshingFailure(
-                MeshingFailureCategory.INVALID_SPECIFICATION,
-                "The TIOGA registration belongs to a worker session that is no longer "
-                "active; execute the assembly again instead of moving it.",
-                stage="move",
-            )
-        provider = _provider_info(identity, self.options.ranks)
+        with self._lock, self.worker._lock:
+            self._require_live_session(registration)
         parts = tuple(
             _moved_part(part, coordinates[part.name])
             if part.name in coordinates
@@ -1002,17 +1102,24 @@ class TiogaProvider:
             "moved_parts": moved,
             "coordinates": np.concatenate(moved_coordinates),
         }
-        call = self.worker.call(
-            "move",
-            {"registration": registration.registration, "state": registration.state},
-            arrays,
-        )
+        with self._lock, self.worker._lock:
+            identity, provider = self._require_live_session(registration)
+            call = self.worker.call(
+                "move",
+                {
+                    "session_id": registration.session_id,
+                    "registration": registration.registration,
+                    "state": registration.state,
+                },
+                arrays,
+            )
         return self._result(
             parts,
             retained,
             tuple(np.asarray(values) for values in registration.wall_node_ids),
             tuple(np.asarray(values) for values in registration.overset_node_ids),
             call,
+            identity,
             provider,
             {
                 "operation": "move",
@@ -1028,11 +1135,13 @@ class TiogaProvider:
         walls: tuple[np.ndarray, ...],
         overset: tuple[np.ndarray, ...],
         call: NativeWorkerCall,
+        identity: NativeWorkerIdentity,
         provider: MeshingProviderInfo,
         content: dict,
         /,
     ) -> TiogaAssemblyResult:
-        identity = self.worker.identity
+        if call.evidence.get("session_id") != identity.session_id:
+            raise _conversion("TIOGA call evidence does not match its executing session.")
         result = call.result
         if (
             set(result) != {"registration", "state"}

@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
+from decimal import Decimal
 from fractions import Fraction
-from typing import final, Literal, TypeAlias
+from numbers import Real
+from typing import final, Literal, SupportsFloat, TypeAlias, TypeGuard
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -162,11 +165,20 @@ def _refusal(
     )
 
 
+def _is_real_scalar(value: object, /) -> TypeGuard[SupportsFloat]:
+    """Return True for finite-convertible real scalars, excluding booleans and complex numbers."""
+    if isinstance(value, (bool, np.bool_)):
+        return False
+    if isinstance(value, (Real, np.number, Decimal)):
+        return not isinstance(value, (complex, np.complexfloating))
+    return False
+
+
 @checked
 def brep_fillet(
     model: BRepModel,
     edges: Sequence[BRepEntityId],
-    radius: float | Sequence[float] | None = None,
+    radius: SupportsFloat | Sequence[SupportsFloat] | None = None,
     /,
     *,
     tessellation: BRepTessellationPolicy | None = None,
@@ -189,11 +201,17 @@ def brep_fillet(
     try:
         parsed_profile = parse(profile, BlendProfileMode, "profile")
         parsed_corner = parse(corner_strategy, CornerBlendStrategy, "corner_strategy")
-        is_scalar_radius = isinstance(radius, (int, float)) and not isinstance(
-            radius, bool
-        )
+        if not isinstance(include_parameter_range, bool):
+            raise TypeError("brep_fillet.include_parameter_range must be a boolean.")
+        if not isinstance(propagate_tangent_chain, bool):
+            raise TypeError("brep_fillet.propagate_tangent_chain must be a boolean.")
+        if parsed_profile in ("chamfer_two_distance", "chamfer_distance_angle"):
+            raise ValueError(
+                "brep_fillet does not accept chamfer profiles; use brep_chamfer."
+            )
+        is_scalar_radius = _is_real_scalar(radius)
         is_seq_radius = isinstance(radius, Sequence) and not isinstance(
-            radius, (str, bytes)
+            radius, (str, bytes, bytearray)
         )
         if radius is not None and not is_scalar_radius and not is_seq_radius:
             raise TypeError(
@@ -203,25 +221,40 @@ def brep_fillet(
             raise ValueError(
                 "brep_fillet requires a positive radius or a BlendRadiusLaw."
             )
+        if radius is not None and radius_law is not None:
+            raise ValueError("brep_fillet accepts either radius or radius_law, not both.")
+        radius_normalized: float | tuple[float, ...] | None = None
+        if is_scalar_radius and radius is not None:
+            radius_normalized = positive_finite_float(float(radius), "radius")
+        elif is_seq_radius and isinstance(radius, Sequence):
+            seq_vals: list[float] = []
+            for item in radius:
+                if not _is_real_scalar(item):
+                    raise TypeError(
+                        "brep_fillet.radius sequence elements must be real scalars."
+                    )
+                seq_vals.append(positive_finite_float(float(item), "radius"))
+            radius_normalized = tuple(seq_vals)
         tier2_requested = (
             radius_law is not None
             or parsed_profile != "circular_g1"
+            or parsed_corner != "setback_biquintic_g1"
             or propagate_tangent_chain
             or is_seq_radius
         )
         if approximation_policy is None:
             if tier2_requested:
                 raise ValueError(
-                    "Variable-radius laws, non-circular profiles, per-edge radii, and "
-                    "tangent-chain propagation require an explicit CertifiedApproximationPolicy."
+                    "Variable-radius laws, non-circular profiles, non-default corner "
+                    "strategies, per-edge radii, and tangent-chain propagation require "
+                    "an explicit CertifiedApproximationPolicy."
                 )
-            if not is_scalar_radius:
+            if not isinstance(radius_normalized, float):
                 raise ValueError("brep_fillet requires a positive scalar radius.")
-            radius_ = positive_finite_float(float(radius), "radius")
             return _blend(
                 model,
                 tuple(edges),
-                radius_,
+                radius_normalized,
                 None,
                 tessellation=tessellation,
                 source_id=source_id,
@@ -248,13 +281,12 @@ def brep_fillet(
                     parameter="radius",
                     approximation_evidence=refusal_ev,
                 )
-            if not is_scalar_radius:
+            if not isinstance(radius_normalized, float):
                 raise ValueError("brep_fillet requires a positive scalar radius.")
-            radius_ = positive_finite_float(float(radius), "radius")
             return _blend(
                 model,
                 tuple(edges),
-                radius_,
+                radius_normalized,
                 None,
                 tessellation=tessellation,
                 source_id=source_id,
@@ -263,7 +295,7 @@ def brep_fillet(
         return brep_rolling_ball_blend(
             model,
             edges,
-            radius,
+            radius_normalized,
             radius_law=radius_law,
             profile=parsed_profile,
             propagate_tangent_chain=propagate_tangent_chain,
@@ -271,6 +303,7 @@ def brep_fillet(
             approximation_policy=approximation_policy,
             tessellation=tessellation,
             source_id=source_id,
+            include_parameter_range=include_parameter_range,
         )
     except ValueError as error:
         if "parameter_range" not in error.__dict__:
@@ -282,7 +315,7 @@ def brep_fillet(
 def brep_chamfer(
     model: BRepModel,
     edges: Sequence[BRepEntityId],
-    setbacks: tuple[float, float],
+    setbacks: Sequence[SupportsFloat],
     /,
     *,
     tessellation: BRepTessellationPolicy | None = None,
@@ -291,7 +324,7 @@ def brep_chamfer(
     approximation_policy: CertifiedApproximationPolicy | None = None,
     propagate_tangent_chain: bool = False,
     corner_strategy: CornerBlendStrategy = "setback_biquintic_g1",
-    chamfer_angle: float | None = None,
+    chamfer_angle: SupportsFloat | None = None,
 ) -> BRepBlendResult:
     """Replace selected edges by analytic or opt-in Tier-2 curved chamfer faces.
 
@@ -300,23 +333,66 @@ def brep_chamfer(
     """
     try:
         parsed_corner = parse(corner_strategy, CornerBlendStrategy, "corner_strategy")
-        if len(setbacks) != 2:
-            raise ValueError(
-                "brep_chamfer.setbacks must contain two face distances; got a different count"
+        if not isinstance(include_parameter_range, bool):
+            raise TypeError("brep_chamfer.include_parameter_range must be a boolean.")
+        if not isinstance(propagate_tangent_chain, bool):
+            raise TypeError("brep_chamfer.propagate_tangent_chain must be a boolean.")
+        if not isinstance(setbacks, Sequence) or isinstance(
+            setbacks, (str, bytes, bytearray)
+        ):
+            raise TypeError("brep_chamfer.setbacks must be a sequence of real distances.")
+        chamfer_angle_: float | None = None
+        if chamfer_angle is not None:
+            if not _is_real_scalar(chamfer_angle):
+                raise TypeError("brep_chamfer.chamfer_angle must be a real scalar.")
+            chamfer_angle_ = positive_finite_float(float(chamfer_angle), "chamfer_angle")
+        if chamfer_angle_ is None:
+            if len(setbacks) != 2:
+                raise ValueError(
+                    "brep_chamfer.setbacks must contain two face distances; got a different count"
+                )
+        else:
+            if len(setbacks) not in (1, 2):
+                raise ValueError(
+                    "brep_chamfer.setbacks must contain one distance (or equal pair) when chamfer_angle is set."
+                )
+        parsed_setbacks: list[float] = []
+        for value in setbacks:
+            if not _is_real_scalar(value):
+                raise TypeError("brep_chamfer.setbacks entries must be real scalars.")
+            parsed_setbacks.append(positive_finite_float(float(value), "setback"))
+        if (
+            chamfer_angle_ is not None
+            and len(parsed_setbacks) == 2
+            and not math.isclose(
+                parsed_setbacks[0], parsed_setbacks[1], rel_tol=1.0e-12, abs_tol=1.0e-12
             )
-        setbacks_ = tuple(positive_finite_float(value, "setback") for value in setbacks)
-        tier2_requested = chamfer_angle is not None or propagate_tangent_chain
+        ):
+            raise ValueError(
+                "brep_chamfer with chamfer_angle does not accept a second distinct "
+                "setback distance; pass (d1,) or equal (d1, d1)."
+            )
+        setbacks_pair = (
+            (parsed_setbacks[0], parsed_setbacks[0])
+            if len(parsed_setbacks) == 1
+            else (parsed_setbacks[0], parsed_setbacks[1])
+        )
+        tier2_requested = (
+            chamfer_angle_ is not None
+            or propagate_tangent_chain
+            or parsed_corner != "setback_biquintic_g1"
+        )
         if approximation_policy is None:
             if tier2_requested:
                 raise ValueError(
-                    "Distance-angle chamfers and tangent-chain propagation require an "
-                    "explicit CertifiedApproximationPolicy."
+                    "Distance-angle chamfers, non-default corner strategies, and "
+                    "tangent-chain propagation require an explicit CertifiedApproximationPolicy."
                 )
             return _blend(
                 model,
                 tuple(edges),
                 None,
-                (setbacks_[0], setbacks_[1]),
+                setbacks_pair,
                 tessellation=tessellation,
                 source_id=source_id,
                 include_parameter_range=include_parameter_range,
@@ -346,14 +422,14 @@ def brep_chamfer(
                 model,
                 tuple(edges),
                 None,
-                (setbacks_[0], setbacks_[1]),
+                setbacks_pair,
                 tessellation=tessellation,
                 source_id=source_id,
                 include_parameter_range=include_parameter_range,
             )
         chamfer_profile: BlendProfileMode = (
             "chamfer_distance_angle"
-            if chamfer_angle is not None
+            if chamfer_angle_ is not None
             else "chamfer_two_distance"
         )
         return brep_rolling_ball_blend(
@@ -361,13 +437,14 @@ def brep_chamfer(
             edges,
             None,
             profile=chamfer_profile,
-            chamfer_setbacks=(setbacks_[0], setbacks_[1]),
-            chamfer_angle=chamfer_angle,
+            chamfer_setbacks=setbacks_pair,
+            chamfer_angle=chamfer_angle_,
             propagate_tangent_chain=propagate_tangent_chain,
             corner_strategy=parsed_corner,
             approximation_policy=approximation_policy,
             tessellation=tessellation,
             source_id=source_id,
+            include_parameter_range=include_parameter_range,
         )
     except ValueError as error:
         if "parameter_range" not in error.__dict__:

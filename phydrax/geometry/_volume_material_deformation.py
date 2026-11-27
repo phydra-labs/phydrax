@@ -256,6 +256,7 @@ class MaterialReferenceDeclaration(StrictModule, NonTrainableState):
             root_geometry,
             source_map,
             regions,
+            paths,
             root_coverage,
             "reference",
             chart_parent=chart_parent,

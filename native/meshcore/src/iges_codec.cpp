@@ -8,10 +8,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 #if defined(__APPLE__)
 #include <xlocale.h>
+#else
+#include <locale.h>
 #endif
 
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L && \
@@ -110,7 +113,7 @@ bool parse_uint32_digits(std::string_view field, uint32_t& out) noexcept {
   return true;
 }
 
-bool parse_double_fallback(const char* first, const char* last, double& out) noexcept {
+bool parse_double_fallback(const char* first, const char* last, double& out) {
   const std::size_t len = static_cast<std::size_t>(last - first);
   if (len == 0) {
     return false;
@@ -128,8 +131,12 @@ bool parse_double_fallback(const char* first, const char* last, double& out) noe
   }
   char* end = nullptr;
   errno = 0;
-#if defined(__APPLE__)
-  static const locale_t c_loc = newlocale(LC_ALL_MASK, "C", nullptr);
+#if defined(_WIN32)
+  static const _locale_t c_loc = _create_locale(LC_NUMERIC, "C");
+  const double value = (c_loc != nullptr) ? _strtod_l(cstr, &end, c_loc)
+                                          : std::strtod(cstr, &end);
+#elif defined(__APPLE__) || defined(__unix__) || defined(__linux__) || defined(_POSIX_VERSION)
+  static const locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(0));
   const double value = (c_loc != nullptr) ? strtod_l(cstr, &end, c_loc)
                                           : std::strtod(cstr, &end);
 #else
@@ -219,7 +226,7 @@ bool try_parse_double_clinger(const char* first, const char* last, double& out) 
   return true;
 }
 
-bool parse_double_normalized(const char* first, const char* last, double& out) noexcept {
+bool parse_double_normalized(const char* first, const char* last, double& out) {
   if (first >= last) {
     return false;
   }
@@ -533,7 +540,7 @@ uint32_t de_to_row(const IgesDocument& doc, int32_t de_pointer) noexcept {
 
 void push_unique_de(const IgesDocument& doc, uint32_t gen,
                     std::vector<uint32_t>& seen_gen,
-                    std::vector<int32_t>& dangling_seen,
+                    std::unordered_set<int32_t>& dangling_seen,
                     std::vector<uint32_t>& out_rows,
                     std::vector<int32_t>& out_des, int64_t ptr) {
   int32_t de = -1;
@@ -548,25 +555,24 @@ void push_unique_de(const IgesDocument& doc, uint32_t gen,
       out_rows.push_back(target_row);
       out_des.push_back(de);
     }
-  } else if (std::find(dangling_seen.begin(), dangling_seen.end(), de) ==
-             dangling_seen.end()) {
-    dangling_seen.push_back(de);
+  } else if (dangling_seen.insert(de).second) {
     out_rows.push_back(kIgesInvalidRow);
     out_des.push_back(de);
   }
 }
 
 // Collect all outgoing DE pointer references for one IGES entry (DE header
-// transform/structure pointers + entity-type-specific PD pointers) in O(1)
-// deduplication per valid reference.
+// transform/structure/color pointers + entity-type-specific PD pointers) in
+// O(1) deduplication per valid or dangling reference.
 bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
                         uint32_t gen, std::vector<uint32_t>& seen_gen,
-                        std::vector<int32_t>& dangling_seen,
+                        std::unordered_set<int32_t>& dangling_seen,
                         std::vector<uint32_t>& out_rows,
                         std::vector<int32_t>& out_des, IgesParseError& error) {
   dangling_seen.clear();
 
-  // DE header pointers: transformation matrix and negated structure pointer.
+  // DE header pointers: transformation matrix, negated structure pointer, and
+  // negated color number (Type 314 Color Definition DE pointer).
   if (entry.transform_ptr != 0) {
     push_unique_de(doc, gen, seen_gen, dangling_seen, out_rows, out_des,
                    entry.transform_ptr);
@@ -575,8 +581,28 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
     const int64_t target = -static_cast<int64_t>(entry.structure_ptr);
     push_unique_de(doc, gen, seen_gen, dangling_seen, out_rows, out_des, target);
   }
+  if (entry.color_number < 0) {
+    const int64_t target = -static_cast<int64_t>(entry.color_number);
+    push_unique_de(doc, gen, seen_gen, dangling_seen, out_rows, out_des, target);
+  }
 
-  auto add_req_ptr = [&](uint32_t idx) -> bool {
+  auto checked_idx = [&](uint64_t idx, uint32_t& out_idx) -> bool {
+    if (idx >= static_cast<uint64_t>(entry.param_count)) {
+      error.kind = IgesErrorKind::kMalformedParameterData;
+      error.de_pointer = entry.de_pointer;
+      error.message = "Missing required integer parameter in IGES entity D" +
+                      std::to_string(entry.de_pointer) + ".";
+      return false;
+    }
+    out_idx = static_cast<uint32_t>(idx);
+    return true;
+  };
+
+  auto add_req_ptr = [&](uint64_t idx64) -> bool {
+    uint32_t idx = 0U;
+    if (!checked_idx(idx64, idx)) {
+      return false;
+    }
     int64_t ptr = 0;
     if (!get_param_int(doc, entry, idx, ptr, false, 0, error)) {
       return false;
@@ -585,9 +611,12 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
     return true;
   };
 
-  auto add_opt_ptr = [&](uint32_t idx) -> bool {
+  auto add_opt_ptr = [&](uint64_t idx64) -> bool {
+    if (idx64 >= static_cast<uint64_t>(entry.param_count)) {
+      return true;
+    }
     int64_t ptr = 0;
-    if (!get_param_int(doc, entry, idx, ptr, true, 0, error)) {
+    if (!get_param_int(doc, entry, static_cast<uint32_t>(idx64), ptr, true, 0, error)) {
       return false;
     }
     if (ptr != 0) {
@@ -596,14 +625,22 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
     return true;
   };
 
+  auto get_count64 = [&](uint64_t idx64, uint32_t& out_count) -> bool {
+    uint32_t idx = 0U;
+    if (!checked_idx(idx64, idx)) {
+      return false;
+    }
+    return get_param_count(doc, entry, idx, out_count, error);
+  };
+
   switch (entry.entity_type) {
     case 102: {  // Composite Curve: P0 = N, P1..PN = curve DEs
       uint32_t n = 0;
-      if (!get_param_count(doc, entry, 0, n, error)) {
+      if (!get_count64(0U, n)) {
         return false;
       }
-      for (uint32_t k = 0; k < n; ++k) {
-        if (!add_req_ptr(1U + k)) {
+      for (uint64_t k = 0; k < n; ++k) {
+        if (!add_req_ptr(1ULL + k)) {
           return false;
         }
       }
@@ -611,6 +648,12 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
     }
     case 108: {  // Plane: P4 = optional bounding curve DE
       if (entry.param_count > 4U && !add_opt_ptr(4U)) {
+        return false;
+      }
+      break;
+    }
+    case 118: {  // Ruled Surface: P0 = curve 1 DE, P1 = curve 2 DE
+      if (!add_req_ptr(0U) || !add_req_ptr(1U)) {
         return false;
       }
       break;
@@ -627,6 +670,21 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
       }
       break;
     }
+    case 130: {  // Offset Curve: P0 = base curve DE, P1 = flag, P2 = function curve DE (flag 2/3)
+      if (!add_req_ptr(0U)) {
+        return false;
+      }
+      int64_t flag = 0;
+      if (!get_param_int(doc, entry, 1U, flag, false, 0, error)) {
+        return false;
+      }
+      if (flag == 2 || flag == 3) {
+        if (!add_req_ptr(2U)) {
+          return false;
+        }
+      }
+      break;
+    }
     case 140: {  // Offset Surface: P4 = base surface DE
       if (!add_req_ptr(4U)) {
         return false;
@@ -638,24 +696,24 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
         return false;
       }
       uint32_t n = 0;
-      if (!get_param_count(doc, entry, 3U, n, error)) {
+      if (!get_count64(3U, n)) {
         return false;
       }
-      uint32_t pos = 4U;
+      uint64_t pos = 4ULL;
       for (uint32_t i = 0; i < n; ++i) {
         if (!add_req_ptr(pos)) {
           return false;
         }
         uint32_t k = 0;
-        if (!get_param_count(doc, entry, pos + 2U, k, error)) {
+        if (!get_count64(pos + 2ULL, k)) {
           return false;
         }
-        for (uint32_t j = 0; j < k; ++j) {
-          if (!add_req_ptr(pos + 3U + j)) {
+        for (uint64_t j = 0; j < k; ++j) {
+          if (!add_req_ptr(pos + 3ULL + j)) {
             return false;
           }
         }
-        pos += 3U + k;
+        pos += 3ULL + static_cast<uint64_t>(k);
       }
       break;
     }
@@ -670,11 +728,11 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
         return false;
       }
       uint32_t n = 0;
-      if (!get_param_count(doc, entry, 2U, n, error)) {
+      if (!get_count64(2U, n)) {
         return false;
       }
-      for (uint32_t k = 0; k < n; ++k) {
-        if (!add_req_ptr(3U + k)) {
+      for (uint64_t k = 0; k < n; ++k) {
+        if (!add_req_ptr(3ULL + k)) {
           return false;
         }
       }
@@ -689,7 +747,7 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
         return false;
       }
       uint32_t n2 = 0;
-      if (!get_param_count(doc, entry, 2U, n2, error)) {
+      if (!get_count64(2U, n2)) {
         return false;
       }
       if (n1 != 0) {
@@ -697,8 +755,8 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
           return false;
         }
       }
-      for (uint32_t k = 0; k < n2; ++k) {
-        if (!add_req_ptr(4U + k)) {
+      for (uint64_t k = 0; k < n2; ++k) {
+        if (!add_req_ptr(4ULL + k)) {
           return false;
         }
       }
@@ -709,54 +767,94 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
         return false;
       }
       uint32_t voids = 0;
-      if (!get_param_count(doc, entry, 2U, voids, error)) {
+      if (!get_count64(2U, voids)) {
         return false;
       }
-      for (uint32_t k = 0; k < voids; ++k) {
-        if (!add_req_ptr(3U + 2U * k)) {
+      for (uint64_t k = 0; k < voids; ++k) {
+        if (!add_req_ptr(3ULL + 2ULL * k)) {
           return false;
         }
       }
       break;
     }
-    case 190: {  // Plane Surface: P0 = point, P1 = normal dir, P2 = optional ref dir
-      if (!add_req_ptr(0U) || !add_req_ptr(1U) || !add_opt_ptr(2U)) {
+    case 190: {  // Plane Surface: P0 = point, P1 = normal dir; Form 1 adds P2 = ref dir
+      if (!add_req_ptr(0U) || !add_req_ptr(1U)) {
+        return false;
+      }
+      if (entry.form == 1 && !add_opt_ptr(2U)) {
         return false;
       }
       break;
     }
-    case 192: {  // Right Circular Cylindrical Surface: P0 = pt, P1 = axis, P3 = opt ref dir
-      if (!add_req_ptr(0U) || !add_req_ptr(1U) || !add_opt_ptr(3U)) {
+    case 192: {  // Right Circular Cylindrical Surface: P0 = pt, P1 = axis; Form 1 adds P3 = ref dir
+      if (!add_req_ptr(0U) || !add_req_ptr(1U)) {
+        return false;
+      }
+      if (entry.form == 1 && !add_opt_ptr(3U)) {
         return false;
       }
       break;
     }
-    case 194: {  // Right Circular Conical Surface: P0 = pt, P1 = axis, P4 = opt ref dir
-      if (!add_req_ptr(0U) || !add_req_ptr(1U) || !add_opt_ptr(4U)) {
+    case 194: {  // Right Circular Conical Surface: P0 = pt, P1 = axis; Form 1 adds P4 = ref dir
+      if (!add_req_ptr(0U) || !add_req_ptr(1U)) {
+        return false;
+      }
+      if (entry.form == 1 && !add_opt_ptr(4U)) {
         return false;
       }
       break;
     }
-    case 196: {  // Spherical Surface: P0 = center pt, P2 = opt axis dir, P3 = opt ref dir
-      if (!add_req_ptr(0U) || !add_opt_ptr(2U) || !add_opt_ptr(3U)) {
+    case 196: {  // Spherical Surface: P0 = center pt; Form 1 adds P2 = axis dir, P3 = ref dir
+      if (!add_req_ptr(0U)) {
+        return false;
+      }
+      if (entry.form == 1 && (!add_opt_ptr(2U) || !add_opt_ptr(3U))) {
         return false;
       }
       break;
     }
-    case 198: {  // Toroidal Surface: P0 = center pt, P1 = axis dir, P4 = opt ref dir
-      if (!add_req_ptr(0U) || !add_req_ptr(1U) || !add_opt_ptr(4U)) {
+    case 198: {  // Toroidal Surface: P0 = center pt, P1 = axis dir; Form 1 adds P4 = ref dir
+      if (!add_req_ptr(0U) || !add_req_ptr(1U)) {
+        return false;
+      }
+      if (entry.form == 1 && !add_opt_ptr(4U)) {
         return false;
       }
       break;
     }
     case 308: {  // Subfigure Definition: P2 = N, P3.. = child DEs
       uint32_t n = 0;
-      if (!get_param_count(doc, entry, 2U, n, error)) {
+      if (!get_count64(2U, n)) {
         return false;
       }
-      for (uint32_t k = 0; k < n; ++k) {
-        if (!add_req_ptr(3U + k)) {
+      for (uint64_t k = 0; k < n; ++k) {
+        if (!add_req_ptr(3ULL + k)) {
           return false;
+        }
+      }
+      break;
+    }
+    case 402: {  // Associativity Instance: Forms 1/7/14/15 (Groups): P0 = N, P1..PN = member DEs
+      if (entry.form == 1 || entry.form == 7 || entry.form == 14 || entry.form == 15) {
+        uint32_t n = 0;
+        if (!get_count64(0U, n)) {
+          return false;
+        }
+        for (uint64_t k = 0; k < n; ++k) {
+          if (!add_req_ptr(1ULL + k)) {
+            return false;
+          }
+        }
+      } else if (entry.form == 9) {  // Single Parent: P0 = NP (1), P1 = NC, P2 = parent, P3.. = children
+        uint32_t np = 0;
+        uint32_t nc = 0;
+        if (!get_count64(0U, np) || !get_count64(1U, nc)) {
+          return false;
+        }
+        for (uint64_t k = 0; k < static_cast<uint64_t>(np) + static_cast<uint64_t>(nc); ++k) {
+          if (!add_req_ptr(2ULL + k)) {
+            return false;
+          }
         }
       }
       break;
@@ -769,12 +867,12 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
     }
     case 504: {  // Edge List: P0 = N, per edge: (curve DE, start 502 DE, idx, end 502 DE, idx)
       uint32_t n = 0;
-      if (!get_param_count(doc, entry, 0U, n, error)) {
+      if (!get_count64(0U, n)) {
         return false;
       }
-      for (uint32_t k = 0; k < n; ++k) {
-        const uint32_t base = 1U + 5U * k;
-        if (!add_req_ptr(base) || !add_req_ptr(base + 1U) || !add_req_ptr(base + 3U)) {
+      for (uint64_t k = 0; k < n; ++k) {
+        const uint64_t base = 1ULL + 5ULL * k;
+        if (!add_req_ptr(base) || !add_req_ptr(base + 1ULL) || !add_req_ptr(base + 3ULL)) {
           return false;
         }
       }
@@ -782,24 +880,24 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
     }
     case 508: {  // Loop: P0 = N, per tuple: (kind, list DE, idx, orient, K, [iso, pcurve DE]...)
       uint32_t n = 0;
-      if (!get_param_count(doc, entry, 0U, n, error)) {
+      if (!get_count64(0U, n)) {
         return false;
       }
-      uint32_t pos = 1U;
+      uint64_t pos = 1ULL;
       for (uint32_t k = 0; k < n; ++k) {
-        if (!add_req_ptr(pos + 1U)) {
+        if (!add_req_ptr(pos + 1ULL)) {
           return false;
         }
         uint32_t curves = 0;
-        if (!get_param_count(doc, entry, pos + 4U, curves, error)) {
+        if (!get_count64(pos + 4ULL, curves)) {
           return false;
         }
-        for (uint32_t c = 0; c < curves; ++c) {
-          if (!add_req_ptr(pos + 6U + 2U * c)) {
+        for (uint64_t c = 0; c < curves; ++c) {
+          if (!add_req_ptr(pos + 6ULL + 2ULL * c)) {
             return false;
           }
         }
-        pos += 5U + 2U * curves;
+        pos += 5ULL + 2ULL * static_cast<uint64_t>(curves);
       }
       break;
     }
@@ -808,11 +906,11 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
         return false;
       }
       uint32_t n = 0;
-      if (!get_param_count(doc, entry, 1U, n, error)) {
+      if (!get_count64(1U, n)) {
         return false;
       }
-      for (uint32_t k = 0; k < n; ++k) {
-        if (!add_req_ptr(3U + k)) {
+      for (uint64_t k = 0; k < n; ++k) {
+        if (!add_req_ptr(3ULL + k)) {
           return false;
         }
       }
@@ -820,11 +918,11 @@ bool collect_entry_refs(const IgesDocument& doc, const IgesEntry& entry,
     }
     case 514: {  // Shell: P0 = N faces, P1+2k = face 510 DE
       uint32_t n = 0;
-      if (!get_param_count(doc, entry, 0U, n, error)) {
+      if (!get_count64(0U, n)) {
         return false;
       }
-      for (uint32_t k = 0; k < n; ++k) {
-        if (!add_req_ptr(1U + 2U * k)) {
+      for (uint64_t k = 0; k < n; ++k) {
+        if (!add_req_ptr(1ULL + 2ULL * k)) {
           return false;
         }
       }
@@ -846,7 +944,7 @@ bool validate_iges_graph(IgesDocument& doc, IgesParseError& error) {
   std::vector<int32_t> all_target_des;
   all_target_des.reserve(static_cast<std::size_t>(n) * 2U);
   std::vector<uint32_t> seen_gen(n, 0U);
-  std::vector<int32_t> dangling_seen;
+  std::unordered_set<int32_t> dangling_seen;
 
   for (uint32_t row = 0; row < n; ++row) {
     doc.ref_offsets[row] = static_cast<uint32_t>(doc.ref_target_rows.size());
@@ -1116,9 +1214,32 @@ bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseEr
   uint32_t g_pos = 0;
   const char* g_text = out.param_arena.data() + g_base;
 
-  if (g_len >= 3U && g_text[0] == '1' && g_text[1] == 'H') {
-    param_delim = g_text[2];
-    g_pos = 3U;
+  auto is_valid_iges_delimiter = [](char c) noexcept -> bool {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    if (uc <= 0x20U || uc >= 0x7FU) {
+      return false;
+    }
+    if (is_ascii_digit(uc)) {
+      return false;
+    }
+    return c != 'H' && c != '+' && c != '-' && c != '.' && c != 'D' && c != 'E' && c != 'd' &&
+           c != 'e';
+  };
+
+  while (g_pos < g_len && g_text[g_pos] == ' ') {
+    ++g_pos;
+  }
+  if (g_pos + 3U <= g_len && g_text[g_pos] == '1' && g_text[g_pos + 1U] == 'H') {
+    param_delim = g_text[g_pos + 2U];
+    g_pos += 3U;
+    while (g_pos < g_len && g_text[g_pos] == ' ') {
+      ++g_pos;
+    }
+  }
+  if (!is_valid_iges_delimiter(param_delim)) {
+    error.kind = IgesErrorKind::kMalformedGlobal;
+    error.message = "IGES Global G1 parameter delimiter is a forbidden character.";
+    return false;
   }
   if (g_pos >= g_len || g_text[g_pos] != param_delim) {
     error.kind = IgesErrorKind::kMalformedGlobal;
@@ -1127,9 +1248,20 @@ bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseEr
   }
   ++g_pos;
 
+  while (g_pos < g_len && g_text[g_pos] == ' ') {
+    ++g_pos;
+  }
   if (g_pos + 3U <= g_len && g_text[g_pos] == '1' && g_text[g_pos + 1U] == 'H') {
     record_delim = g_text[g_pos + 2U];
     g_pos += 3U;
+    while (g_pos < g_len && g_text[g_pos] == ' ') {
+      ++g_pos;
+    }
+  }
+  if (!is_valid_iges_delimiter(record_delim)) {
+    error.kind = IgesErrorKind::kMalformedGlobal;
+    error.message = "IGES Global G2 record delimiter is a forbidden character.";
+    return false;
   }
   if (g_pos >= g_len || g_text[g_pos] != param_delim) {
     error.kind = IgesErrorKind::kMalformedGlobal;
@@ -1241,6 +1373,7 @@ bool parse_iges(const char* data, int64_t length, IgesDocument& out, IgesParseEr
         !parse_int32_field(std::string_view(l1 + 16, 8), entry.structure_ptr, true, 0) ||
         !parse_int32_field(std::string_view(l1 + 48, 8), entry.transform_ptr, true, 0) ||
         !parse_int32_field(std::string_view(l1 + 64, 8), entry.status_number, true, 0) ||
+        !parse_int32_field(std::string_view(l2 + 16, 8), entry.color_number, true, 0) ||
         !parse_int32_field(std::string_view(l2 + 24, 8), entry.param_line_count, false, 0) ||
         !parse_int32_field(std::string_view(l2 + 32, 8), entry.form, true, 0) ||
         !parse_int32_field(std::string_view(l2 + 64, 8), entry.subscript, true, 0)) {
@@ -1363,7 +1496,7 @@ IgesCsrGraph extract_reference_graph(const IgesDocument& doc) {
 
   graph.offsets.assign(static_cast<std::size_t>(n) + 1U, 0U);
   std::vector<uint32_t> seen_gen(n, 0U);
-  std::vector<int32_t> dangling_seen;
+  std::unordered_set<int32_t> dangling_seen;
   IgesParseError dummy_err{};
   for (uint32_t row = 0; row < n; ++row) {
     graph.offsets[row] = static_cast<uint32_t>(graph.target_de_pointers.size());

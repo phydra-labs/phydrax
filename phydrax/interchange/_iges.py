@@ -102,6 +102,7 @@ from ._cad import (
     refuse,
     StagedCoedge,
     transform_pcurve,
+    validate_cad_export_exact_splines,
 )
 from ._cad_carriers import (
     orthonormal_frame,
@@ -128,6 +129,8 @@ from ._step_repair import (
 
 
 _FORMAT = "iges"
+_MAX_OFFSET_SURFACE_DEPTH = 512
+_MAX_COMPOSITE_SEGMENTS = 65_536
 _SCHEMA = "iges-5.3"
 
 # IGES global unit flags: (standard name, rational meters per unit).
@@ -351,6 +354,32 @@ def _decode(data: bytes | mmap.mmap) -> _File:
     p_offs = params_arr["raw_offset"]
     p_lens = params_arr["raw_length"]
 
+    def _is_hollerith_span(offset: int, length: int) -> bool:
+        if offset < 2 or arena[offset - 1 : offset] != b"H":
+            return False
+        digit_end = offset - 1
+        digit_start = digit_end
+        while digit_start > 0 and 48 <= arena[digit_start - 1] <= 57:
+            digit_start -= 1
+        if digit_start == digit_end:
+            return False
+        if digit_start > 0 and arena[digit_start - 1 : digit_start] not in (
+            b" ",
+            b",",
+            b";",
+            b"\n",
+            b"\r",
+        ):
+            # Also allow custom global delimiters by accepting non-alphanumeric separators.
+            prev = arena[digit_start - 1]
+            if (65 <= prev <= 90) or (97 <= prev <= 122) or (48 <= prev <= 57):
+                return False
+        try:
+            declared = int(arena[digit_start:digit_end].decode("ascii"))
+        except ValueError:
+            return False
+        return declared == length
+
     def _materialize_param(idx: int) -> _Parameter:
         k = int(p_kinds[idx])
         if k == 0:
@@ -358,7 +387,7 @@ def _decode(data: bytes | mmap.mmap) -> _File:
         off = int(p_offs[idx])
         ln = int(p_lens[idx])
         text = arena[off : off + ln].decode("ascii")
-        if k == 3:
+        if k == 3 and _is_hollerith_span(off, ln):
             return _Hollerith(text)
         return text
 
@@ -835,15 +864,75 @@ class _Resolver:
         return self.placement(entry, chain).point(self.point(entry, 0))
 
     def surface(self, pointer: int, chain: tuple[str, ...]) -> AbstractSurfacePatch:
-        entry = self.entry(
-            pointer, chain, (108, 120, 122, 128, 140, 190, 192, 194, 196, 198)
-        )
-        chain = (*chain, entry.name)
-        self.active.append(pointer)
-        placement = self.placement(entry, chain)
-        patch = self._surface(entry, chain)
-        self.active.pop()
-        return place_surface(patch, placement, entry.name)
+        offsets: list[tuple[int, _Entry, RigidPlacement, float]] = []
+        seen_offsets: set[int] = set()
+        current_ptr = pointer
+        current_chain = chain
+        while True:
+            entry = self.entry(
+                current_ptr,
+                current_chain,
+                (108, 120, 122, 128, 140, 190, 192, 194, 196, 198),
+            )
+            current_chain = (*current_chain, entry.name)
+            if entry.entity_type != 140:
+                self.active.append(current_ptr)
+                try:
+                    placement = self.placement(entry, current_chain)
+                    patch = self._surface(entry, current_chain)
+                finally:
+                    self.active.pop()
+                patch = place_surface(patch, placement, entry.name)
+                break
+            if current_ptr in seen_offsets:
+                raise refuse(
+                    "cyclic-reference",
+                    entry.name,
+                    "iges.offset_surface.graph must be acyclic; got a repeated offset surface",
+                    current_chain,
+                )
+            if len(offsets) >= _MAX_OFFSET_SURFACE_DEPTH:
+                raise refuse(
+                    "limit",
+                    entry.name,
+                    f"iges.offset_surface chain depth exceeds limit {_MAX_OFFSET_SURFACE_DEPTH}.",
+                    current_chain,
+                )
+            if entry.form != 0:
+                raise refuse(
+                    "unsupported-entity",
+                    entry.name,
+                    f"iges.offset_surface.form must equal 0; got {entry.form}",
+                    current_chain,
+                )
+            seen_offsets.add(current_ptr)
+            self.active.append(current_ptr)
+            try:
+                placement = self.placement(entry, current_chain)
+                # IGES 5.3 section 4.30 defines the indicator as advisory; it
+                # does not participate in S + d (S_u cross S_v)/|S_u cross S_v|.
+                self.reals(entry, 0, 3)
+                distance = self.real(entry, 3) * self.factor
+                if distance == 0.0:
+                    raise refuse(
+                        "malformed",
+                        entry.name,
+                        "iges.offset_surface.distance must be nonzero; got zero",
+                        current_chain,
+                    )
+                next_ptr = self.integer(entry, 4)
+            except BaseException:
+                self.active.pop()
+                for _ptr, _ent, _pl, _dist in reversed(offsets):
+                    self.active.pop()
+                raise
+            offsets.append((current_ptr, entry, placement, distance))
+            current_ptr = next_ptr
+
+        for _ptr, entry, placement, distance in reversed(offsets):
+            self.active.pop()
+            patch = place_surface(OffsetSurface(patch, distance), placement, entry.name)
+        return patch
 
     def _frame(
         self,
@@ -877,42 +966,82 @@ class _Resolver:
                 first, second = self._frame(entry, axis, None, chain)
                 return PlanePatch(origin, first, second)
             case 190:
+                if entry.form not in (0, 1):
+                    raise refuse(
+                        "unsupported-entity",
+                        entry.name,
+                        f"iges.plane_surface.form must be 0 or 1; got {entry.form}",
+                        chain,
+                    )
                 origin = self.location(self.integer(entry, 0), chain)
                 axis = self.direction(self.integer(entry, 1), chain)
-                first, second = self._frame(entry, axis, self.integer(entry, 2, 0), chain)
+                ref_ptr = self.integer(entry, 2, 0) if entry.form == 1 else 0
+                first, second = self._frame(entry, axis, ref_ptr, chain)
                 return PlanePatch(origin, first, second)
             case 192:
+                if entry.form not in (0, 1):
+                    raise refuse(
+                        "unsupported-entity",
+                        entry.name,
+                        f"iges.cylinder_surface.form must be 0 or 1; got {entry.form}",
+                        chain,
+                    )
                 origin = self.location(self.integer(entry, 0), chain)
                 axis = self.direction(self.integer(entry, 1), chain)
                 radius = self.real(entry, 2) * self.factor
-                first, second = self._frame(entry, axis, self.integer(entry, 3, 0), chain)
+                ref_ptr = self.integer(entry, 3, 0) if entry.form == 1 else 0
+                first, second = self._frame(entry, axis, ref_ptr, chain)
                 return CylinderPatch(origin, first, second, axis, radius)
             case 194:
+                if entry.form not in (0, 1):
+                    raise refuse(
+                        "unsupported-entity",
+                        entry.name,
+                        f"iges.cone_surface.form must be 0 or 1; got {entry.form}",
+                        chain,
+                    )
                 origin = self.location(self.integer(entry, 0), chain)
                 axis = self.direction(self.integer(entry, 1), chain)
                 radius = self.real(entry, 2) * self.factor
                 angle = radians(self.real(entry, 3))
-                first, second = self._frame(entry, axis, self.integer(entry, 4, 0), chain)
+                ref_ptr = self.integer(entry, 4, 0) if entry.form == 1 else 0
+                first, second = self._frame(entry, axis, ref_ptr, chain)
                 return ConePatch(origin, first, second, axis, radius, angle)
             case 196:
+                if entry.form not in (0, 1):
+                    raise refuse(
+                        "unsupported-entity",
+                        entry.name,
+                        f"iges.sphere_surface.form must be 0 or 1; got {entry.form}",
+                        chain,
+                    )
                 center = self.location(self.integer(entry, 0), chain)
                 radius = self.real(entry, 1) * self.factor
-                axis_pointer = self.integer(entry, 2, 0)
+                axis_pointer = self.integer(entry, 2, 0) if entry.form == 1 else 0
                 axis = (
                     self.direction(axis_pointer, chain)
                     if axis_pointer
                     else np.asarray((0.0, 0.0, 1.0))
                 )
-                first, second = self._frame(entry, axis, self.integer(entry, 3, 0), chain)
+                ref_ptr = self.integer(entry, 3, 0) if entry.form == 1 else 0
+                first, second = self._frame(entry, axis, ref_ptr, chain)
                 return SpherePatch(center, first, second, axis, radius)
             case 198:
+                if entry.form not in (0, 1):
+                    raise refuse(
+                        "unsupported-entity",
+                        entry.name,
+                        f"iges.torus_surface.form must be 0 or 1; got {entry.form}",
+                        chain,
+                    )
                 center = self.location(self.integer(entry, 0), chain)
                 axis = self.direction(self.integer(entry, 1), chain)
                 major, minor = (
                     self.real(entry, 2) * self.factor,
                     self.real(entry, 3) * self.factor,
                 )
-                first, second = self._frame(entry, axis, self.integer(entry, 4, 0), chain)
+                ref_ptr = self.integer(entry, 4, 0) if entry.form == 1 else 0
+                first, second = self._frame(entry, axis, ref_ptr, chain)
                 return TorusPatch(center, first, second, axis, major, minor)
             case 120:
                 axis = self.curve(self.integer(entry, 0), chain)
@@ -939,7 +1068,11 @@ class _Resolver:
                 directrix_pointer = self.integer(entry, 0)
                 directrix = self.curve(directrix_pointer, chain)
                 end = self.point(entry, 1)
-                start = self._curve_start(directrix)
+                first_param = self._range(self.file.entries[directrix_pointer], chain)[0]
+                start = np.asarray(
+                    directrix.evaluate(jnp.asarray(first_param, dtype=jnp.float64)),
+                    dtype=np.float64,
+                )
                 return ExtrusionSurface(directrix, end - start)
             case 128:
                 try:
@@ -953,49 +1086,9 @@ class _Resolver:
                     ) from error
                 except (ValueError, TypeError) as error:
                     raise refuse("malformed", entry.name, str(error), chain) from error
-            case 140:
-                if entry.form != 0:
-                    raise refuse(
-                        "unsupported-entity",
-                        entry.name,
-                        f"iges.offset_surface.form must equal 0; got {entry.form}",
-                        chain,
-                    )
-                # IGES5.3 section4.30 defines the indicator as advisory; it
-                # does not participate in S + d (S_u cross S_v)/|S_u cross S_v|.
-                self.reals(entry, 0, 3)
-                distance = self.real(entry, 3) * self.factor
-                if distance == 0.0:
-                    raise refuse(
-                        "malformed",
-                        entry.name,
-                        "iges.offset_surface.distance must be nonzero; got zero",
-                        chain,
-                    )
-                return OffsetSurface(
-                    self.surface(self.integer(entry, 4), chain), distance
-                )
             case _:
                 raise RuntimeError(
                     f"iges.surface.entity_type must name a supported surface; got {entry.entity_type}"
-                )
-
-    @staticmethod
-    def _curve_start(curve: AbstractCurve) -> np.ndarray:
-        match curve:
-            case LineCurve():
-                return np.asarray(curve.origin)
-            case BSplineCurve():
-                domain = curve.parameter_domain
-                first = 0.0 if domain is None else domain[0]
-                return np.asarray(
-                    curve.evaluate(jnp.asarray(first, dtype=jnp.float64)),
-                    dtype=np.float64,
-                )
-            case _:
-                return np.asarray(
-                    curve.evaluate(jnp.asarray(0.0, dtype=jnp.float64)),
-                    dtype=np.float64,
                 )
 
     def _spline_surface(self, entry: _Entry) -> BSplineSurfacePatch:
@@ -1178,7 +1271,12 @@ class _Resolver:
             case RevolutionSurface():
                 factors = (-1.0, 1.0)
             case ExtrusionSurface():
-                factors = (1.0, factor)
+                u_factor = (
+                    factor
+                    if isinstance(explicit_carrier(patch.curve), LineCurve)
+                    else 1.0
+                )
+                factors = (u_factor, 1.0)
             case _:
                 factors = (1.0, 1.0)
         revolution = isinstance(patch, RevolutionSurface)
@@ -1360,7 +1458,8 @@ class _Resolver:
             else:
                 edge = self.edge(list_pointer, index, chain)
                 if pcurve is not None:
-                    assert domain is not None
+                    if domain is None:
+                        raise RuntimeError("IGES loop parameter curve lost its domain.")
                     pcurve = self.align_parameter_curve(pcurve, domain, edge, patch)
             coedges.append(
                 StagedCoedge(
@@ -1519,7 +1618,15 @@ class _Resolver:
                 key=lambda entry: entry.number,
             )
         )
-        if not definition_entries and not instance_entries:
+        if (
+            not definition_entries
+            and not instance_entries
+            and all(
+                entry.transform == 0
+                for entry in self.file.entries.values()
+                if entry.entity_type == 186
+            )
+        ):
             graph = BRepAssemblyGraph.single_solids(len(self.stage.solids))
             self.stage.assembly_graph = graph
             return graph
@@ -1789,7 +1896,7 @@ class _Resolver:
             for k in range(self.count(entry, 2))
         )
         self.active.pop()
-        self.stage.face(
+        face = self.stage.face(
             patch,
             loops,
             1,
@@ -1798,6 +1905,7 @@ class _Resolver:
             outer_known=True,
             loops_by_containment=True,
         )
+        self.place_faces([face], self.placement(entry, chain), entry.name)
 
     def boundary(
         self, pointer: int, patch: AbstractSurfacePatch, chain: tuple[str, ...]
@@ -1925,19 +2033,31 @@ class _Resolver:
         return coedges
 
     def _admit_composite(self, pointer: int, chain: tuple[str, ...]) -> None:
-        """Reject cyclic composite-curve references with an iterative DFS."""
+        """Reject cyclic or exponentially expanding composite-curve DAGs."""
         active: set[int] = set()
-        complete: set[int] = set()
+        leaf_counts: dict[int, int] = {}
+        child_lists: dict[int, tuple[int, ...]] = {}
         pending: list[tuple[int, tuple[str, ...], bool]] = [(pointer, chain, False)]
         allowed = (100, 102, 104, 110, 126)
         while pending:
             current, current_chain, exiting = pending.pop()
             entry = self.entry(current, current_chain, allowed)
             if entry.entity_type != 102:
+                leaf_counts[current] = 1
                 continue
             if exiting:
                 active.remove(current)
-                complete.add(current)
+                total = 0
+                for child in child_lists[current]:
+                    total += leaf_counts[child]
+                    if total > _MAX_COMPOSITE_SEGMENTS:
+                        raise refuse(
+                            "limit",
+                            entry.name,
+                            f"iges.composite_curve expansion exceeds maximum segment budget ({_MAX_COMPOSITE_SEGMENTS}).",
+                            current_chain,
+                        )
+                leaf_counts[current] = total
                 continue
             if current in active:
                 raise refuse(
@@ -1946,14 +2066,15 @@ class _Resolver:
                     "iges.composite_curve references must be acyclic.",
                     current_chain,
                 )
-            if current in complete:
+            if current in leaf_counts:
                 continue
             active.add(current)
             pending.append((current, current_chain, True))
             child_chain = (*current_chain, entry.name)
-            children = [
+            children = tuple(
                 self.integer(entry, 1 + index) for index in range(self.count(entry, 0))
-            ]
+            )
+            child_lists[current] = children
             pending.extend((child, child_chain, False) for child in reversed(children))
 
     def parameter_segments(
@@ -1961,12 +2082,24 @@ class _Resolver:
     ) -> list[tuple[AbstractCurve, tuple[float, float]]]:
         self._admit_composite(pointer, chain)
         result: list[tuple[AbstractCurve, tuple[float, float]]] = []
+        leaf_cache: dict[int, tuple[AbstractCurve, tuple[float, float]]] = {}
         pending = [(pointer, chain)]
         while pending:
             current, current_chain = pending.pop()
             entry = self.entry(current, current_chain, (100, 102, 104, 110, 126))
             if entry.entity_type != 102:
-                result.append(self.parameter_curve(current, patch, current_chain))
+                if len(result) >= _MAX_COMPOSITE_SEGMENTS:
+                    raise refuse(
+                        "limit",
+                        entry.name,
+                        f"iges.composite_curve expansion exceeds maximum segment budget ({_MAX_COMPOSITE_SEGMENTS}).",
+                        current_chain,
+                    )
+                cached = leaf_cache.get(current)
+                if cached is None:
+                    cached = self.parameter_curve(current, patch, current_chain)
+                    leaf_cache[current] = cached
+                result.append(cached)
                 continue
             next_chain = (*current_chain, entry.name)
             if entry.transform:
@@ -1987,13 +2120,25 @@ class _Resolver:
     ) -> list[tuple[AbstractCurve, float, float]]:
         self._admit_composite(pointer, chain)
         result: list[tuple[AbstractCurve, float, float]] = []
+        leaf_cache: dict[int, tuple[AbstractCurve, float, float]] = {}
         pending = [(pointer, chain)]
         while pending:
             current, current_chain = pending.pop()
             entry = self.entry(current, current_chain, (100, 102, 104, 110, 126))
             if entry.entity_type != 102:
-                curve = self.curve(current, current_chain)
-                result.append((curve, *self._range(entry, current_chain)))
+                if len(result) >= _MAX_COMPOSITE_SEGMENTS:
+                    raise refuse(
+                        "limit",
+                        entry.name,
+                        f"iges.composite_curve expansion exceeds maximum segment budget ({_MAX_COMPOSITE_SEGMENTS}).",
+                        current_chain,
+                    )
+                cached = leaf_cache.get(current)
+                if cached is None:
+                    curve = self.curve(current, current_chain)
+                    cached = (curve, *self._range(entry, current_chain))
+                    leaf_cache[current] = cached
+                result.append(cached)
                 continue
             next_chain = (*current_chain, entry.name)
             if not self.placement(entry, next_chain).is_identity:
@@ -2370,6 +2515,7 @@ def decode_iges_resource(
         ValueError,
         TypeError,
         OverflowError,
+        RecursionError,
         np.linalg.LinAlgError,
     ) as error:
         failure = refuse("malformed", "file", str(error), ("file",))
@@ -2541,6 +2687,7 @@ class _IgesWriter:
         self.surface_carriers, self.surface_losses = prepare_cad_export_surfaces(
             self.model.patches, "IGES"
         )
+        validate_cad_export_exact_splines(self.model, self.surface_carriers, "IGES")
 
     def add(
         self,
@@ -2791,22 +2938,8 @@ class _IgesWriter:
                 first, last = float(box[0, 0]), float(box[1, 0])
                 curve = explicit_carrier(patch.curve)
                 directrix = self.curve(curve, first, last, label)
-                match curve:
-                    case LineCurve():
-                        start_parameter = first
-                    case BSplineCurve():
-                        domain = curve.parameter_domain
-                        if domain is None:
-                            raise refuse(
-                                "inexact-export",
-                                label,
-                                "iges.export.directrix_domain must be finite; got an unbounded spline domain",
-                            )
-                        start_parameter = domain[0]
-                    case _:
-                        start_parameter = 0.0
                 end = np.asarray(
-                    curve.evaluate(jnp.asarray(start_parameter, dtype=jnp.float64)),
+                    curve.evaluate(jnp.asarray(first, dtype=jnp.float64)),
                     dtype=np.float64,
                 ) + np.asarray(patch.direction)
                 return self.add(122, [str(directrix), *self.reals(end)])
@@ -2826,7 +2959,7 @@ class _IgesWriter:
                 )
                 frame = np.asarray(
                     surface_differential(
-                        patch.base, np.asarray(midpoint, dtype=np.float64)
+                        patch.base, jnp.asarray(midpoint, dtype=np.float64)
                     ),
                     dtype=np.float64,
                 )
@@ -2899,13 +3032,15 @@ class _IgesWriter:
             case RevolutionSurface():
                 # IGES orders the generatrix parameter before the angle.
                 # Reversing the angle preserves the native surface normal.
-                scale = (
-                    1.0 / float(box[1, 1] - box[0, 1])
-                    if isinstance(patch.curve, LineCurve)
-                    else 1.0
-                )
-                matrix = np.asarray(((0.0, scale), (-1.0, 0.0)))
-                shift = np.asarray((-float(box[0, 1]) * scale, 2.0 * np.pi))
+                # Only a LineCurve generatrix is rewritten onto [0, 1];
+                # splines and conics retain their authored parameterization.
+                if isinstance(explicit_carrier(patch.curve), LineCurve):
+                    scale = 1.0 / float(box[1, 1] - box[0, 1])
+                    matrix = np.asarray(((0.0, scale), (-1.0, 0.0)))
+                    shift = np.asarray((-float(box[0, 1]) * scale, 2.0 * np.pi))
+                else:
+                    matrix = np.asarray(((0.0, 1.0), (-1.0, 0.0)))
+                    shift = np.asarray((0.0, 2.0 * np.pi))
             case _:
                 pass
         return _ParameterFrame(matrix, shift)
@@ -3217,6 +3352,32 @@ class _IgesWriter:
     def _mark_free_roots(
         self, geometry: BRepGeometry, faces: _FaceEntities, roots: _RootEntities
     ) -> None:
+        bound_edges = set(geometry.coedge_edges)
+        loose_edges = [
+            index
+            for index in range(len(geometry.edge_curves))
+            if index not in bound_edges
+        ]
+        if loose_edges:
+            raise refuse(
+                "inexact-export",
+                f"edge:{loose_edges[0]}",
+                "IGES B-Rep export cannot preserve loose edges outside face boundaries.",
+            )
+        bound_vertices = {
+            vertex for edge in bound_edges for vertex in geometry.edge_vertices[edge]
+        }
+        loose_vertices = [
+            index
+            for index in range(len(geometry.vertex_points))
+            if index not in bound_vertices
+        ]
+        if loose_vertices:
+            raise refuse(
+                "inexact-export",
+                f"vertex:{loose_vertices[0]}",
+                "IGES B-Rep export cannot preserve loose vertices outside face boundaries.",
+            )
         in_solid = {shell for group in geometry.solid_shells for shell in group}
         for index, shell in enumerate(roots.shells):
             if index not in in_solid:
@@ -3316,6 +3477,29 @@ class _IgesWriter:
         definitions = {
             definition.definition_id: definition for definition in graph.definitions
         }
+        reachable: set[str] = set()
+        pending_defs = [
+            use.definition_id
+            for use in reversed(graph.roots)
+            if use.definition_id is not None
+        ]
+        while pending_defs:
+            definition_id = pending_defs.pop()
+            if definition_id in reachable:
+                continue
+            reachable.add(definition_id)
+            definition = definitions[definition_id]
+            pending_defs.extend(
+                use.definition_id
+                for use in reversed(definition.uses)
+                if use.definition_id is not None
+            )
+        if reachable != set(definitions):
+            raise refuse(
+                "inexact-export",
+                "assembly",
+                "IGES cannot preserve unreferenced assembly definitions.",
+            )
         depths: dict[str, int] = {}
         state: dict[str, int] = {}
         for root in definitions:

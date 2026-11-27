@@ -760,6 +760,7 @@ int32_t repair_curve_sag(const CadGeometry& geometry, const CurveControls& contr
 
 int32_t discretize_curves(const CadGeometry& geometry, const CurveControls& controls,
                           CurveDiscretization& result) {
+  result = CurveDiscretization{};
   const auto& m=geometry.model();
   if ((m.surface_count && (!controls.face_sizes || !controls.face_tolerances)) ||
       (m.curve_count && !controls.curve_tolerances) ||
@@ -778,6 +779,13 @@ int32_t discretize_curves(const CadGeometry& geometry, const CurveControls& cont
       if (m.use_kinds[u]==0) uses[m.use_entities[u]].push_back({static_cast<int32_t>(u),m.loop_surfaces[l]});
   CurveDiscretization output; output.offsets.push_back(0);
   output.statistics.sag_splits_per_curve.resize(static_cast<std::size_t>(m.curve_count),0);
+  auto preserve_unresolved = [&](int32_t status) -> int32_t {
+    if (status == PHX_MC_UNRESOLVED) {
+      output.statistics.sag_splits_per_curve.clear();
+      result.statistics = std::move(output.statistics);
+    }
+    return status;
+  };
   std::vector<std::vector<double>> all_points(static_cast<std::size_t>(m.curve_count));
   // A corner's first segments share one size: the smallest end size of the
   // curves meeting there, graded into each curve. Unequal first segments
@@ -790,7 +798,7 @@ int32_t discretize_curves(const CadGeometry& geometry, const CurveControls& cont
     Context c{geometry,controls,output.statistics,e,uses[e]};
     for (int k=0;k<2;++k) {
       const Sample end=c.sample(k);
-      if (c.failed) return c.failure_status;
+      if (c.failed) return preserve_unresolved(c.failure_status);
       double& size=corner_sizes[static_cast<std::size_t>(m.curve_corners[2*e+k])];
       size=std::min(size,end.corner);
     }
@@ -798,7 +806,7 @@ int32_t discretize_curves(const CadGeometry& geometry, const CurveControls& cont
   for (int32_t e=0;e<m.curve_count;++e) {
     Context c{geometry,controls,output.statistics,e,uses[e]};
     c.corner_sizes=&corner_sizes;
-    if (!discretize(c,all_points[e])) return c.failure_status;
+    if (!discretize(c,all_points[e])) return preserve_unresolved(c.failure_status);
   }
   std::vector<double> limits(static_cast<std::size_t>(m.curve_count),std::numeric_limits<double>::infinity());
   if (!feature_sizes(geometry,controls,all_points,uses,output.statistics,limits))
@@ -810,7 +818,7 @@ int32_t discretize_curves(const CadGeometry& geometry, const CurveControls& cont
     if (std::isfinite(limits[e])) {
       c.feature_size=limits[e];
       ++output.statistics.small_feature_resamples;
-      if (!discretize(c,points)) return c.failure_status;
+      if (!discretize(c,points)) return preserve_unresolved(c.failure_status);
     }
     std::vector<double> repaired;
     const int32_t status=repair_curve_sag(geometry,controls,e,points,repaired,output.statistics);

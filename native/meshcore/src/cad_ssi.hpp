@@ -50,8 +50,13 @@ struct SsiBranchResult {
 
 struct SsiOverlapCertificate {
   bool coincident = false;
+  bool partial = false;
   int8_t normal_sign = 0;
   double max_residual_upper = std::numeric_limits<double>::infinity();
+  double overlap_b1_lo[2]{};
+  double overlap_b1_hi[2]{};
+  double overlap_b2_lo[2]{};
+  double overlap_b2_hi[2]{};
 };
 
 struct SsiOptions {

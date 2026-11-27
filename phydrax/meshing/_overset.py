@@ -11,7 +11,7 @@ physical overlap remapping remains a separate conservative route.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import IntEnum
 from fractions import Fraction
 from typing import Any, assert_never, final, Literal, TYPE_CHECKING
@@ -45,7 +45,7 @@ from ..discretization._cell_locator import (
     CellLocationRefusalError,
     CellLocationStatus,
 )
-from ..discretization._cell_mesh import SimplicialConnectivity
+from ..discretization._cell_mesh import CellMesh, SimplicialConnectivity
 from ..discretization._field_query import PreparedFieldQuery
 from ..discretization._hexahedral import HexahedralConnectivity
 from ..discretization._mapped_locator import (
@@ -1768,8 +1768,8 @@ def _owner_local_wall_membership(
                     continue
                 source_point = _to_source(
                     np.asarray(point, dtype=np.float64)[None, :],
-                    target_spec,
                     source_spec,
+                    target_spec,
                 )
                 inside, touching = _source_solid_membership(
                     source_spec.solid_query,
@@ -1802,8 +1802,8 @@ def _owner_local_wall_membership(
                     )
                 source_points = _to_source(
                     np.asarray(point, dtype=np.float64)[None, :],
-                    target_spec,
                     source_spec,
+                    target_spec,
                 )
                 inside, touching = _classify_facets(source_points, facets, dimension)
                 row = (
@@ -2100,7 +2100,7 @@ def _owner_local_cut_cells(
                         dtype=np.float64,
                     )
                     source_corners = _to_source(
-                        corners, spec_by_name[part.name], source_spec
+                        corners, source_spec, spec_by_name[part.name]
                     )
                     local_solid_cut[key] |= bool(
                         np.all(np.max(source_corners, axis=0) >= lower)
@@ -2240,7 +2240,7 @@ def _owner_local_cut_cells(
                         ],
                         dtype=np.float64,
                     )
-                    source_corners = _to_source(corners, target_spec, source_spec)
+                    source_corners = _to_source(corners, source_spec, target_spec)
                     target_boxes[slot, 0] = np.min(source_corners, axis=0)
                     target_boxes[slot, 1] = np.max(source_corners, axis=0)
                 cell_bvh = prepare_bvh(
@@ -3119,7 +3119,7 @@ def _blank_part(
         if other == index or source_spec.wall is None:
             continue
         if source_spec.solid_query is not None:
-            query_points = _to_source(points, spec, source_spec)
+            query_points = _to_source(points, source_spec, spec)
             inside, touching = _source_solid_membership(
                 source_spec.solid_query,
                 query_points,
@@ -3132,7 +3132,7 @@ def _blank_part(
                     "Overset wall membership requires its exact facets or an authoritative solid query."
                 )
             wall = np.asarray(wall_geometry.wall_facets)
-            source_frame = _to_source(points, spec, source_spec)
+            source_frame = _to_source(points, source_spec, spec)
             inside, touching = _classify_facets(
                 source_frame, wall, mesh.ambient_dimension
             )
@@ -3273,7 +3273,7 @@ def _resolve_donors(
         if geometry.cell_measures is None:
             raise ValueError("Python overset donors require prepared cell measures.")
         donor_measures = np.asarray(geometry.cell_measures, dtype=np.float64)
-        donor_points = _to_source(sites, specs[receptor_index], spec)
+        donor_points = _to_source(sites, spec, specs[receptor_index])
         cell_status = np.asarray(blanking[donor].cell_status)
         ambiguous = np.asarray(blanking[donor].ambiguous_cells, dtype=np.bool_)
         # Tier 0: active cells; tier 1: fringe cells when the policy admits them.
@@ -3549,7 +3549,7 @@ def _receptor_records(
                 slots = slots[np.argsort(vertex_ids[rows[slots]], kind="stable")]
                 target_site = target_points[slots]
                 query_site = _to_source(
-                    target_site, specs[target_index], specs[donor_index]
+                    target_site, specs[donor_index], specs[target_index]
                 )
                 start = geometry.block_offsets[block_index]
                 packet = OversetDonorPacket(
@@ -5461,6 +5461,82 @@ def prepare_overset_connectivity(
     )
 
 
+def _serial_locator_cell_ids(locator: Any, mesh: CellMesh, /) -> np.ndarray:
+    """Stable global cell IDs aligned with a serial cell locator's row indices."""
+    from ..discretization.fem._cell_map import PreparedFiniteElementCellMap
+
+    cell_map = locator.cell_map
+    if isinstance(cell_map, PreparedPolyhedralCellMap):
+        return np.asarray(cell_map.cell_global_ids, dtype=np.int64)
+    if isinstance(cell_map, PreparedMappedCellMap):
+        return np.asarray(mesh.blocks[cell_map.block_index].global_ids, dtype=np.int64)
+    if isinstance(cell_map, PreparedFiniteElementCellMap):
+        if cell_map.block_index is None:
+            return np.concatenate(
+                tuple(
+                    np.asarray(block.global_ids, dtype=np.int64) for block in mesh.blocks
+                )
+            )
+        return np.asarray(mesh.blocks[cell_map.block_index].global_ids, dtype=np.int64)
+    raise TypeError("Overset prepared reconstruction has no canonical CellMesh locator.")
+
+
+def _conflict_free_cell_groups(
+    selected_rows: np.ndarray, containing: np.ndarray, /
+) -> list[list[int]]:
+    """Partition receptor slots into groups whose side cell masks stay unambiguous."""
+    groups: list[list[int]] = []
+    group_selected: list[set[int]] = []
+    group_conflicts: list[set[int]] = []
+    for slot, chosen in enumerate(selected_rows.tolist()):
+        candidates = {int(cell) for cell in containing[slot].tolist() if int(cell) >= 0}
+        other_candidates = candidates - {int(chosen)}
+        placed = False
+        for group, chosen_set, conflict_set in zip(
+            groups, group_selected, group_conflicts, strict=True
+        ):
+            if int(chosen) in conflict_set or not other_candidates.isdisjoint(chosen_set):
+                continue
+            group.append(slot)
+            chosen_set.add(int(chosen))
+            conflict_set.update(other_candidates)
+            placed = True
+            break
+        if not placed:
+            groups.append([slot])
+            group_selected.append({int(chosen)})
+            group_conflicts.append(set(other_candidates))
+    return groups
+
+
+def _slice_donor_packet(
+    packet: OversetDonorPacket,
+    donor: MeshPart,
+    receptor: MeshPart,
+    donor_spec: OversetPartSpec,
+    receptor_spec: OversetPartSpec,
+    indices: Sequence[int],
+    /,
+) -> OversetDonorPacket:
+    selection = np.asarray(indices, dtype=np.int64)
+    return OversetDonorPacket(
+        donor,
+        receptor,
+        donor_spec,
+        receptor_spec,
+        np.asarray(packet.receptor_ids, dtype=np.int64)[selection],
+        np.asarray(packet.receptor_slots, dtype=np.int32)[selection],
+        np.asarray(packet.query_points, dtype=np.float64)[selection],
+        np.asarray(packet.target_points, dtype=np.float64)[selection],
+        np.asarray(packet.donor_cells, dtype=np.int64)[selection],
+        np.asarray(packet.donor_cell_rows, dtype=np.int32)[selection],
+        np.asarray(packet.reference_coordinates, dtype=np.float64)[selection],
+        donor_block=packet.donor_block,
+        donor_rank=packet.donor_rank,
+        receptor_rank=packet.receptor_rank,
+    )
+
+
 class _PacketRoute(StrictModule, NonTrainableState):
     packet: OversetDonorPacket
     query: PreparedFieldQuery
@@ -5586,6 +5662,12 @@ class PreparedOversetFieldTransfer(StrictModule, NonTrainableState):
                 }
             )
             return
+        if (
+            not isinstance(field_name, str)
+            or not field_name
+            or field_name.strip() != field_name
+        ):
+            raise ValueError("Overset field_name must be a non-empty exact identifier.")
         connectivity.require_complete()
         self.owner_local = False
         donor_names = tuple(
@@ -5672,6 +5754,11 @@ class PreparedOversetFieldTransfer(StrictModule, NonTrainableState):
                     raise ValueError(
                         "Prepared overset reconstruction must bind the current donor mesh and geometry."
                     )
+                if binding.value_port.semantic_id != field_name:
+                    raise ValueError(
+                        "Prepared overset field reconstruction has a different field identity "
+                        f"({binding.value_port.semantic_id!r} != {field_name!r})."
+                    )
                 layouts[name] = binding
                 for packet in connectivity.packets:
                     if packet.donor_part == name:
@@ -5691,34 +5778,104 @@ class PreparedOversetFieldTransfer(StrictModule, NonTrainableState):
                 "Image-bound overset fields require an explicit value_action."
             )
         action = "invariant" if requested_action is None else requested_action
+        specs_by_name = {spec.part_name: spec for spec in connectivity.specs}
         routes = []
         couplings = []
         for packet in connectivity.packets:
             reconstruction = block_reconstructions[packet.donor_part, packet.donor_block]
-            query = reconstruction.prepare_query(packet.query_points)
             donor = connectivity.assembly.part(packet.donor_part)
             receptor = connectivity.assembly.part(packet.receptor_part)
-            support = donor.scope(
-                donor.intrinsic_dimension, np.unique(np.asarray(packet.donor_cells))
-            )
-            target_scope = receptor.scope(0, packet.receptor_ids)
             hole_ids = connectivity.blanking_of(receptor.name).vertex_ids_with(
                 OversetVertexStatus.HOLE
             )
             hole_scope = receptor.scope(0, hole_ids) if hole_ids.size else None
-            coupling = OversetCoupling.from_field_query(
-                donor,
-                receptor,
-                support,
-                target_scope,
-                query,
-                hole_scope=hole_scope,
-                rotation=packet.rotation,
-                translation=packet.translation,
-                value_action=action,
-            )
-            routes.append(_PacketRoute(packet, query, coupling))
-            couplings.append(coupling)
+            if reconstruction.trace_policy.kind == "cell-sided":
+                donor_mesh = _cell_result(donor).mesh
+                locator = getattr(reconstruction.kernel, "locator", None)
+                if locator is None:
+                    raise TypeError(
+                        "Cell-sided overset reconstruction requires a canonical cell locator."
+                    )
+                locator_ids = _serial_locator_cell_ids(locator, donor_mesh)
+                row_by_id = {
+                    int(identifier): row
+                    for row, identifier in enumerate(locator_ids.tolist())
+                }
+                packet_cells = np.asarray(packet.donor_cells, dtype=np.int64)
+                try:
+                    selected_rows = np.asarray(
+                        [row_by_id[int(cid)] for cid in packet_cells.tolist()],
+                        dtype=np.int32,
+                    )
+                except KeyError as error:
+                    raise ValueError(
+                        "Selected donor cell is absent from the prepared reconstruction locator."
+                    ) from error
+                located = locator.locate(packet.query_points)
+                groups = _conflict_free_cell_groups(
+                    selected_rows, np.asarray(located.candidate_cells, dtype=np.int64)
+                )
+                sub_items = (
+                    ((packet, selected_rows),)
+                    if len(groups) == 1
+                    else tuple(
+                        (
+                            _slice_donor_packet(
+                                packet,
+                                donor,
+                                receptor,
+                                specs_by_name[packet.donor_part],
+                                specs_by_name[packet.receptor_part],
+                                group,
+                            ),
+                            selected_rows[np.asarray(group, dtype=np.int64)],
+                        )
+                        for group in groups
+                    )
+                )
+                for sub_packet, sub_rows in sub_items:
+                    query = reconstruction.prepare_query(
+                        sub_packet.query_points,
+                        side="owner",
+                        cell_ids=sub_rows,
+                    )
+                    support = donor.scope(
+                        donor.intrinsic_dimension,
+                        np.unique(np.asarray(sub_packet.donor_cells)),
+                    )
+                    target_scope = receptor.scope(0, sub_packet.receptor_ids)
+                    coupling = OversetCoupling.from_field_query(
+                        donor,
+                        receptor,
+                        support,
+                        target_scope,
+                        query,
+                        hole_scope=hole_scope,
+                        rotation=sub_packet.rotation,
+                        translation=sub_packet.translation,
+                        value_action=action,
+                    )
+                    routes.append(_PacketRoute(sub_packet, query, coupling))
+                    couplings.append(coupling)
+            else:
+                query = reconstruction.prepare_query(packet.query_points)
+                support = donor.scope(
+                    donor.intrinsic_dimension, np.unique(np.asarray(packet.donor_cells))
+                )
+                target_scope = receptor.scope(0, packet.receptor_ids)
+                coupling = OversetCoupling.from_field_query(
+                    donor,
+                    receptor,
+                    support,
+                    target_scope,
+                    query,
+                    hole_scope=hole_scope,
+                    rotation=packet.rotation,
+                    translation=packet.translation,
+                    value_action=action,
+                )
+                routes.append(_PacketRoute(packet, query, coupling))
+                couplings.append(coupling)
         retained = tuple(
             link
             for link in connectivity.assembly.couplings
@@ -5930,6 +6087,10 @@ class PreparedOversetConservativeRemap(StrictModule, NonTrainableState):
         integration_evidence: CurvedOverlapIntegrationEvidence | None,
     ) -> None:
         source_result, target_result = _cell_result(source), _cell_result(target)
+        if source.coordinate_contract.spatial_id != target.coordinate_contract.spatial_id:
+            raise ValueError(
+                "Conservative overset transfer requires compatible coordinate contracts."
+            )
         if not isinstance(refinement, PreparedCommonRefinement):
             raise TypeError("refinement must be a PreparedCommonRefinement.")
         if (
@@ -6047,6 +6208,10 @@ def prepare_overset_conservative_remap(
     integration_policy: CurvedOverlapIntegrationPolicy | None = None,
 ) -> PreparedOversetConservativeRemap:
     source_result, target_result = _cell_result(source), _cell_result(target)
+    if source.coordinate_contract.spatial_id != target.coordinate_contract.spatial_id:
+        raise ValueError(
+            "Conservative overset transfer requires compatible coordinate contracts."
+        )
     policy_ = (
         CommonRefinementPolicy(coverage=CommonRefinementCoverage.COMPLETE)
         if policy is None

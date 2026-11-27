@@ -26,18 +26,21 @@ V3's, in the certificate.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ..._meshcore import (
     cad_geometry_evaluate,
+    cad_mesh,
     cad_mesh_solid,
     CadEntityKind,
     CadGeometryQuantity,
     CadModel,
     CadProximityControl,
     CadSolidResult,
+    CadSurfaceResult,
     exact_orient3d,
     MeshcoreStatus,
 )
@@ -47,6 +50,7 @@ from ...discretization._reference_cell import reference_cell_topology
 from ...discretization._topology import sorted_unique_rows
 from ...discretization.fem._reference import (
     cubic_tetrahedron_geometry_element,
+    FiniteElementSpec,
     lagrange_element,
 )
 from .._association import GeometryAssociation
@@ -73,7 +77,7 @@ from .._sizing import (
     triangle_circumradii,
     UniformSizeControl,
 )
-from .._volume_generation import _shape_targets_gated
+from .._volume_generation import _shape_targets_gated, PLC_SEARCH_BUDGET
 from ._native_cad_bundle import cad_bundle_support_issues, cad_geometry_bundle
 from ._native_cad_volume import (
     _domain_scope_rows,
@@ -102,6 +106,11 @@ def cad_solid_support_issues(
     specification = prepared.specification
     if specification.layer_controls:
         issues.append("layer controls take the layer/core route")
+    schedule = prepared.options.volume_schedule
+    if schedule is not None and schedule.plc_search_budget != PLC_SEARCH_BUDGET:
+        issues.append(
+            "nondefault PLC search budget requires the PLC volume recovery route"
+        )
     tolerance = specification.maximum_deviation
     if specification.protected_features and (
         tolerance is None
@@ -219,20 +228,31 @@ def _size_compliance(
                 measures, statistic, control.target_size, policy
             ):
                 issues.append(key)
-        if control.maximum_size is not None:
+        if control.minimum_size is not None or control.maximum_size is not None:
             edges = sorted_unique_rows(
                 np.sort(faces[:, ((0, 1), (1, 2), (2, 0))], axis=2).reshape((-1, 2))
             )
             lengths = np.linalg.norm(points[edges[:, 1]] - points[edges[:, 0]], axis=1)
-            maximum = float(np.max(lengths))
-            key = f"size:{control.control_id}:maximum"
-            requested.append((key, control.maximum_size))
-            achieved.append((key, maximum))
-            if (
-                control.strength is SizeControlStrength.HARD
-                and maximum > control.maximum_size
-            ):
-                issues.append(key)
+            if control.minimum_size is not None:
+                minimum = float(np.min(lengths))
+                key = f"size:{control.control_id}:minimum"
+                requested.append((key, control.minimum_size))
+                achieved.append((key, minimum))
+                if (
+                    control.strength is SizeControlStrength.HARD
+                    and minimum < control.minimum_size
+                ):
+                    issues.append(key)
+            if control.maximum_size is not None:
+                maximum = float(np.max(lengths))
+                key = f"size:{control.control_id}:maximum"
+                requested.append((key, control.maximum_size))
+                achieved.append((key, maximum))
+                if (
+                    control.strength is SizeControlStrength.HARD
+                    and maximum > control.maximum_size
+                ):
+                    issues.append(key)
 
 
 def _triangle_distances(
@@ -290,8 +310,12 @@ def _triangle_normals(points: np.ndarray, triangles: np.ndarray, /) -> np.ndarra
     return np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
 
 
-def _proxy_deviations(
-    model: CadModel, solid: CadSolidResult, tolerance: float, /
+def _surface_proxy_deviations(
+    model: CadModel,
+    points: np.ndarray,
+    surface: CadSurfaceResult,
+    tolerance: float,
+    /,
 ) -> np.ndarray:
     """Each boundary triangle's deviation bound from its face.
 
@@ -300,13 +324,11 @@ def _proxy_deviations(
     kappa R^2 / (1 + sqrt(1 - kappa^2 R^2)), at most the tolerance
     (cad_proximity.hpp, proxy_deviation): the native field's own bound.
     """
-    surface = solid.surface
-    points = np.asarray(solid.volume.points, dtype=np.float64)
     triangles = np.asarray(surface.triangles, dtype=np.int64)
     patches = np.asarray(surface.triangle_patches, dtype=np.int64)
     uv = np.asarray(surface.triangle_uv, dtype=np.float64).reshape((-1, 3, 2))
     kappa = np.zeros((triangles.shape[0],), dtype=np.float64)
-    defined = np.zeros((triangles.shape[0],), dtype=bool)
+    defined = np.zeros((triangles.shape[0],), dtype=np.bool_)
     for face in np.unique(patches):
         rows = np.flatnonzero(patches == face)
         corners = uv[rows].reshape((-1, 2))
@@ -341,6 +363,17 @@ def _proxy_deviations(
     with np.errstate(invalid="ignore"):
         sag = kappa * radius**2 / (1.0 + np.sqrt(1.0 - kr**2))
     return np.where(defined & (kr < 1.0), np.minimum(sag, tolerance), tolerance)
+
+
+def _proxy_deviations(
+    model: CadModel, solid: CadSolidResult, tolerance: float, /
+) -> np.ndarray:
+    return _surface_proxy_deviations(
+        model,
+        np.asarray(solid.volume.points, dtype=np.float64),
+        solid.surface,
+        tolerance,
+    )
 
 
 def _face_corners(model: CadModel, rows: np.ndarray, /) -> set[int]:
@@ -439,69 +472,111 @@ def _proximity_compliance(
         ):
             if bound is not None:
                 requested.append((f"{key}:{name}", bound))
-        gaps, ratios = [], []
+        gaps_eligible: list[np.ndarray] = []
+        ratios_eligible: list[np.ndarray] = []
+        elements_per_gap_eligible: list[np.ndarray] = []
         for own, other in (
             (native.source_faces, native.target_faces),
             (native.target_faces, native.source_faces),
         ):
             mine = np.flatnonzero(np.isin(patches, own))
             theirs = np.flatnonzero(np.isin(patches, other))
+            if mine.size == 0 or theirs.size == 0:
+                continue
             centroids = points[triangles[mine]].mean(axis=1)
             distance, nearest = _triangle_distances(centroids, points[triangles[theirs]])
             gap = np.maximum(0.0, distance - deviations[theirs[nearest]])
             if control.opposite_normals_only:
                 facing = np.sum(normals[mine] * normals[theirs[nearest]], axis=1) < 0.0
-                gap = np.where(facing, gap, np.inf)
+                eligible = facing & np.isfinite(gap)
+            else:
+                eligible = np.isfinite(gap)
+            if not np.any(eligible):
+                continue
+            gap_e = gap[eligible]
+            radii_e = radii[mine[eligible]]
             size = np.clip(
-                gap / control.elements_per_gap,
+                gap_e / control.elements_per_gap,
                 0.0 if control.minimum_size is None else control.minimum_size,
                 np.inf if control.maximum_size is None else control.maximum_size,
             )
             with np.errstate(divide="ignore", invalid="ignore"):
-                ratios.append(radii[mine] / (factor * size))
-            gaps.append(gap)
-        gap = np.concatenate(gaps)
-        ratio = np.concatenate(ratios)
-        largest = float(np.nanmax(ratio)) if ratio.size else 0.0
+                ratios_eligible.append(radii_e / (factor * size))
+                # Measure achieved elements per gap from the unclamped physical
+                # gap and each triangle's realized size (R / factor).
+                elements_per_gap_eligible.append((factor * gap_e) / radii_e)
+            gaps_eligible.append(gap_e)
+        eligible_count = sum(values.size for values in gaps_eligible)
+        achieved.append((f"{key}:eligible_pairs", float(eligible_count)))
+        if eligible_count == 0:
+            continue
+        gap = np.concatenate(gaps_eligible)
+        ratio = np.concatenate(ratios_eligible)
+        epg = np.concatenate(elements_per_gap_eligible)
+        finite_ratio = ratio[np.isfinite(ratio)]
+        largest = float(np.max(finite_ratio)) if finite_ratio.size else 0.0
         achieved.extend(
             (
-                (f"{key}:gap_estimate", float(gap.min())),
+                (f"{key}:gap_estimate", float(np.min(gap))),
                 (f"{key}:maximum_circumradius_ratio", largest),
-                (
-                    f"{key}:minimum_elements_per_gap",
-                    control.elements_per_gap / largest if largest > 0 else np.inf,
-                ),
             )
         )
+        finite_epg = epg[np.isfinite(epg)]
+        if finite_epg.size:
+            achieved.append(
+                (f"{key}:minimum_elements_per_gap", float(np.min(finite_epg)))
+            )
 
 
 def _cell_quality(points: np.ndarray, cells: np.ndarray, /) -> tuple[np.ndarray, ...]:
     """Per cell: the smallest dihedral angle (degrees) and the radius-edge ratio."""
     corners = points[cells]
-    smallest = np.full((cells.shape[0],), np.inf)
+    smallest = np.full((cells.shape[0],), np.inf, dtype=np.float64)
     for i, j in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)):
         k, m = (x for x in range(4) if x not in (i, j))
         e = corners[:, j] - corners[:, i]
-        e /= np.linalg.norm(e, axis=1, keepdims=True)
-        u = corners[:, k] - corners[:, i]
-        v = corners[:, m] - corners[:, i]
-        u -= np.sum(u * e, axis=1, keepdims=True) * e
-        v -= np.sum(v * e, axis=1, keepdims=True) * e
-        cosine = np.sum(u * v, axis=1) / (
-            np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1)
+        e_norm = np.linalg.norm(e, axis=1, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            e = e / e_norm
+            u = corners[:, k] - corners[:, i]
+            v = corners[:, m] - corners[:, i]
+            u -= np.sum(u * e, axis=1, keepdims=True) * e
+            v -= np.sum(v * e, axis=1, keepdims=True) * e
+            denom = np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1)
+            cosine = np.sum(u * v, axis=1) / denom
+        angle = np.where(
+            np.isfinite(cosine),
+            np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0))),
+            0.0,
         )
-        smallest = np.minimum(smallest, np.degrees(np.arccos(np.clip(cosine, -1, 1))))
+        smallest = np.minimum(smallest, angle)
     edges = corners[:, 1:] - corners[:, :1]
     rhs = 0.5 * np.sum(edges**2, axis=2)
-    center = np.linalg.solve(edges, rhs[..., None])[..., 0]
-    radius = np.linalg.norm(center, axis=1)
+    det = np.linalg.det(edges)
+    nonsingular = np.isfinite(det) & (np.abs(det) > 0.0)
+    radius = np.full((cells.shape[0],), np.inf, dtype=np.float64)
+    if np.any(nonsingular):
+        try:
+            center = np.linalg.solve(edges[nonsingular], rhs[nonsingular, :, None])[
+                ..., 0
+            ]
+            radius[nonsingular] = np.linalg.norm(center, axis=1)
+        except np.linalg.LinAlgError:
+            for row in np.flatnonzero(nonsingular):
+                try:
+                    center_row = np.linalg.solve(edges[row], rhs[row])
+                    radius[row] = float(np.linalg.norm(center_row))
+                except np.linalg.LinAlgError:
+                    radius[row] = np.inf
     shortest = np.min(
         np.linalg.norm(
             corners[:, (0, 0, 0, 1, 1, 2)] - corners[:, (1, 2, 3, 2, 3, 3)], axis=2
         ),
         axis=1,
     )
-    return smallest, radius / shortest
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(shortest > 0.0, radius / shortest, np.inf)
+    return smallest, ratio
 
 
 def _thin_region_findings(
@@ -596,6 +671,60 @@ def _thin_region_findings(
     return findings
 
 
+def _has_zero_proximity_gap(
+    model: CadModel,
+    sizes: np.ndarray,
+    deviation: float,
+    proximity: tuple[tuple[ProximitySizeControl, CadProximityControl], ...],
+    /,
+) -> bool:
+    """Confirm whether an unclamped proximity control reaches a zero gap bound."""
+    unclamped = tuple(
+        (control, native) for control, native in proximity if control.minimum_size is None
+    )
+    if not unclamped:
+        return False
+    try:
+        proxy = cad_mesh(
+            model,
+            sizes,
+            np.full(sizes.shape, deviation, dtype=np.float64),
+            np.full((model.curve_nodes.size,), deviation, dtype=np.float64),
+        )
+    except ValueError:
+        return False
+    points = np.asarray(proxy.points, dtype=np.float64)
+    triangles = np.asarray(proxy.triangles, dtype=np.int64)
+    if triangles.shape[0] == 0:
+        return False
+    patches = np.asarray(proxy.triangle_patches, dtype=np.int64)
+    normals = _triangle_normals(points, triangles)
+    deviations = _surface_proxy_deviations(model, points, proxy, float(deviation))
+    for control, native in unclamped:
+        for own, other in (
+            (native.source_faces, native.target_faces),
+            (native.target_faces, native.source_faces),
+        ):
+            mine = np.flatnonzero(np.isin(patches, own))
+            theirs = np.flatnonzero(np.isin(patches, other))
+            if mine.size == 0 or theirs.size == 0:
+                continue
+            own_vertices = np.unique(triangles[mine].reshape(-1))
+            vertex_dist, vertex_near = _triangle_distances(
+                points[own_vertices], points[triangles[theirs]]
+            )
+            if np.any(vertex_dist - deviations[theirs[vertex_near]] <= 0.0):
+                if not control.opposite_normals_only:
+                    return True
+                for v_idx, t_row in zip(
+                    own_vertices.tolist(), theirs[vertex_near].tolist(), strict=True
+                ):
+                    incident = mine[np.any(triangles[mine] == v_idx, axis=1)]
+                    if np.any(np.sum(normals[incident] * normals[t_row], axis=1) < 0.0):
+                        return True
+    return False
+
+
 def construct_cad_solid(prepared: _PreparedDirectBRepCadVolume, /) -> CadSolidResult:
     """One native ``cad_mesh_solid`` call for the prepared CAD volume.
 
@@ -637,7 +766,7 @@ def construct_cad_solid(prepared: _PreparedDirectBRepCadVolume, /) -> CadSolidRe
             maximum_dihedral_degrees=prepared.options.cad_maximum_dihedral_degrees,
         )
     except ValueError as error:
-        if not proximity:
+        if not _has_zero_proximity_gap(model, sizes, float(deviation), proximity):
             raise
         # The native field refuses a zero size: a gap lower bound reaching
         # zero (the scopes within the deviation of each other) without a
@@ -651,16 +780,267 @@ def construct_cad_solid(prepared: _PreparedDirectBRepCadVolume, /) -> CadSolidRe
         ) from error
 
 
-def _seed_regions(solid: CadSolidResult, seeds: np.ndarray, /) -> np.ndarray:
+def _lagrange_to_bernstein_matrix(
+    degree: int, reference_nodes: np.ndarray, /
+) -> np.ndarray:
+    """Convert tetrahedron nodal coordinates to Bernstein-Bezier control points."""
+    bary = np.column_stack(
+        (
+            1.0 - np.sum(reference_nodes, axis=1),
+            reference_nodes[:, 0],
+            reference_nodes[:, 1],
+            reference_nodes[:, 2],
+        )
+    )
+    multi_indices = [
+        (a0, a1, a2, degree - a0 - a1 - a2)
+        for a0 in range(degree + 1)
+        for a1 in range(degree + 1 - a0)
+        for a2 in range(degree + 1 - a0 - a1)
+    ]
+    fact_p = math.factorial(degree)
+    vandermonde = np.empty((bary.shape[0], len(multi_indices)), dtype=np.float64)
+    for col, (a0, a1, a2, a3) in enumerate(multi_indices):
+        coeff = fact_p / (
+            math.factorial(a0)
+            * math.factorial(a1)
+            * math.factorial(a2)
+            * math.factorial(a3)
+        )
+        vandermonde[:, col] = (
+            coeff
+            * (bary[:, 0] ** a0)
+            * (bary[:, 1] ** a1)
+            * (bary[:, 2] ** a2)
+            * (bary[:, 3] ** a3)
+        )
+    return np.linalg.inv(vandermonde)
+
+
+def _reference_simplex_lattice(divisions: int, /) -> np.ndarray:
+    points = [
+        (i / divisions, j / divisions, k / divisions)
+        for i in range(divisions + 1)
+        for j in range(divisions + 1 - i)
+        for k in range(divisions + 1 - i - j)
+    ]
+    return np.asarray(points, dtype=np.float64)
+
+
+def _invert_curved_tetrahedron(
+    element: FiniteElementSpec,
+    cell_nodes: np.ndarray,
+    seed: np.ndarray,
+    lattice_ref: np.ndarray,
+    lattice_basis: np.ndarray,
+    /,
+) -> np.ndarray | None:
+    """Return reference coordinates xi where F(xi) == seed, or None if not solved."""
+    corners = cell_nodes[:4]
+    scale = float(np.max(np.linalg.norm(cell_nodes - corners[0], axis=1)))
+    if not math.isfinite(scale) or scale <= 0.0:
+        return None
+    starts: list[np.ndarray] = []
+    # 1. Affine inverse clamped into the reference tetrahedron.
+    affine_edges = (corners[1:] - corners[0]).T
+    try:
+        affine_xi = np.linalg.solve(affine_edges, seed - corners[0])
+        if np.all(np.isfinite(affine_xi)):
+            starts.append(np.clip(affine_xi, 0.0, 1.0))
+    except np.linalg.LinAlgError:
+        pass
+    # 2. Closest point on a dense reference simplex lattice.
+    sampled = lattice_basis @ cell_nodes
+    closest = int(np.argmin(np.sum((sampled - seed) ** 2, axis=1)))
+    starts.append(lattice_ref[closest].copy())
+    residual_tol = 1e-11 * scale
+    for initial in starts:
+        xi = initial.copy()
+        for _ in range(25):
+            values, grads = element.tabulate(xi[None, :])
+            pos = np.asarray(values, dtype=np.float64)[0] @ cell_nodes
+            diff = seed - pos
+            err = float(np.linalg.norm(diff))
+            if err <= residual_tol:
+                return xi
+            jac = cell_nodes.T @ np.asarray(grads, dtype=np.float64)[0]
+            try:
+                step = np.linalg.solve(jac, diff)
+            except np.linalg.LinAlgError:
+                break
+            if not np.all(np.isfinite(step)):
+                break
+            alpha = 1.0
+            improved = False
+            while alpha >= 1.0 / 64.0:
+                trial = xi + alpha * step
+                if float(np.max(np.abs(trial))) > 8.0:
+                    alpha *= 0.5
+                    continue
+                t_val, _ = element.tabulate(trial[None, :])
+                t_pos = np.asarray(t_val, dtype=np.float64)[0] @ cell_nodes
+                if float(np.linalg.norm(seed - t_pos)) < err:
+                    xi = trial
+                    improved = True
+                    break
+                alpha *= 0.5
+            if not improved:
+                break
+        values, _ = element.tabulate(xi[None, :])
+        pos = np.asarray(values, dtype=np.float64)[0] @ cell_nodes
+        if float(np.linalg.norm(seed - pos)) <= residual_tol:
+            return xi
+    return None
+
+
+def _curved_seed_regions(
+    solid: CadSolidResult,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    seeds: np.ndarray,
+    /,
+) -> np.ndarray:
+    """Classify seeds against the emitted high-order (P2/P3) curved tetrahedra."""
+    elements, routes, coordinates = geometry.resolve(mesh)
+    element = elements[0]
+    if not isinstance(element, FiniteElementSpec):
+        raise TypeError("Curved CAD seed classification requires FiniteElementSpec.")
+    route = np.asarray(routes[0], dtype=np.int64)
+    coords = np.asarray(coordinates, dtype=np.float64)
+    volume = solid.volume
+    cells = np.asarray(volume.tetrahedra, dtype=np.int64)
+    regions = np.asarray(volume.tetrahedron_regions, dtype=np.int64)
+    surface = {
+        tuple(sorted(triangle))
+        for triangle in np.asarray(solid.surface.triangles, dtype=np.int64).tolist()
+    }
+    faces = ((1, 2, 3), (0, 2, 3), (0, 1, 3), (0, 1, 2))
+    cell_nodes = coords[route]
+    ref_nodes = np.asarray(element.reference_nodes, dtype=np.float64)
+    bary_ref = np.column_stack(
+        (
+            1.0 - np.sum(ref_nodes, axis=1),
+            ref_nodes[:, 0],
+            ref_nodes[:, 1],
+            ref_nodes[:, 2],
+        )
+    )
+    linear_nodes = np.transpose(
+        np.transpose(cell_nodes[:, :4], (0, 2, 1)) @ bary_ref.T, (0, 2, 1)
+    )
+    is_curved = np.max(np.abs(cell_nodes - linear_nodes), axis=(1, 2)) > 0.0
+    affine_rows = np.flatnonzero(~is_curved)
+    curved_rows = np.flatnonzero(is_curved)
+    affine_points = np.asarray(volume.points, dtype=np.float64)
+    affine_cells = cells[affine_rows]
+    affine_corners = [affine_points[affine_cells[:, list(face)]] for face in faces]
+    affine_expected = [
+        exact_orient3d(
+            corner[:, 0], corner[:, 1], corner[:, 2], affine_points[affine_cells[:, slot]]
+        ).astype(np.int64)
+        for slot, corner in enumerate(affine_corners)
+    ]
+    transform = _lagrange_to_bernstein_matrix(element.degree, ref_nodes)
+    curved_nodes = cell_nodes[curved_rows]
+    bezier = np.transpose(np.transpose(curved_nodes, (0, 2, 1)) @ transform.T, (0, 2, 1))
+    box_min = np.min(bezier, axis=1) if curved_rows.size else np.zeros((0, 3))
+    box_max = np.max(bezier, axis=1) if curved_rows.size else np.zeros((0, 3))
+    margin = (
+        1e-9 * np.maximum(1.0, np.max(box_max - box_min, axis=1, keepdims=True))
+        if curved_rows.size
+        else np.zeros((0, 1))
+    )
+    lattice_ref = _reference_simplex_lattice(4)
+    lattice_basis = np.asarray(element.tabulate(lattice_ref)[0], dtype=np.float64)
+    bary_tol = 1e-9
+    result = np.full((seeds.shape[0],), -1, dtype=np.int64)
+    for row, seed in enumerate(seeds):
+        holders: list[int] = []
+        on_surface = False
+        if affine_rows.size:
+            point = np.broadcast_to(seed, (affine_cells.shape[0], 3))
+            signs = np.stack(
+                [
+                    exact_orient3d(
+                        corner[:, 0], corner[:, 1], corner[:, 2], point
+                    ).astype(np.int64)
+                    * sign
+                    for corner, sign in zip(affine_corners, affine_expected, strict=True)
+                ],
+                axis=1,
+            )
+            local_holders = np.flatnonzero(np.all(signs >= 0, axis=1))
+            for local in local_holders.tolist():
+                cell_idx = int(affine_rows[local])
+                holders.append(cell_idx)
+                for slot in np.flatnonzero(signs[local] == 0).tolist():
+                    if (
+                        tuple(sorted(cells[cell_idx, list(faces[slot])].tolist()))
+                        in surface
+                    ):
+                        on_surface = True
+        if curved_rows.size:
+            in_box = np.all(
+                (seed >= box_min - margin) & (seed <= box_max + margin), axis=1
+            )
+            for local in np.flatnonzero(in_box).tolist():
+                xi = _invert_curved_tetrahedron(
+                    element, curved_nodes[local], seed, lattice_ref, lattice_basis
+                )
+                if xi is None:
+                    continue
+                bary = np.asarray(
+                    (1.0 - xi[0] - xi[1] - xi[2], xi[0], xi[1], xi[2]),
+                    dtype=np.float64,
+                )
+                if not np.all(bary >= -bary_tol):
+                    continue
+                cell_idx = int(curved_rows[local])
+                holders.append(cell_idx)
+                for slot in np.flatnonzero(bary <= bary_tol).tolist():
+                    if (
+                        tuple(sorted(cells[cell_idx, list(faces[slot])].tolist()))
+                        in surface
+                    ):
+                        on_surface = True
+        if not holders:
+            continue
+        if on_surface or np.unique(regions[holders]).size != 1:
+            raise MeshingFailure(
+                MeshingFailureCategory.REGION_RESOLUTION_FAILED,
+                f"Native CAD seed {seed.tolist()!r} lies on the certified surface.",
+                provider_code="plc_source_invalid_seed",
+                stage="volume_meshing",
+            )
+        result[row] = int(regions[holders[0]])
+    return result
+
+
+def _seed_regions(
+    solid: CadSolidResult,
+    seeds: np.ndarray,
+    /,
+    *,
+    mesh: CellMesh | None = None,
+    geometry: CellGeometrySpec | None = None,
+) -> np.ndarray:
     """Source region row holding each seed point, -1 outside the solid.
 
-    The tetrahedra fill exactly the shell of the certified surface
-    triangles, so exact orientation predicates against their closed cells
-    classify each seed; a seed on a surface triangle has no unambiguous
+    For affine solids, exact orientation predicates against the closed corner
+    tetrahedra classify each seed. For curved (P2/P3) solids, seeds are
+    classified against the emitted curved tetrahedron maps (Bernstein hull
+    culling and map inversion). A seed on a surface triangle has no unambiguous
     side and is refused (as the PLC recovery refuses a seed on a constrained
     face).
     """
     volume = solid.volume
+    has_curved = volume.nodes.size > 0 or volume.cubic_nodes.size > 0
+    if has_curved:
+        if mesh is None or geometry is None:
+            raise ValueError(
+                "High-order CAD seed classification requires the emitted mesh and curved geometry."
+            )
+        return _curved_seed_regions(solid, mesh, geometry, seeds)
     coordinates = np.asarray(volume.points, dtype=np.float64)
     cells = np.asarray(volume.tetrahedra, dtype=np.int64)
     regions = np.asarray(volume.tetrahedron_regions, dtype=np.int64)
@@ -712,7 +1092,11 @@ def _seed_regions(solid: CadSolidResult, seeds: np.ndarray, /) -> np.ndarray:
 
 
 def _check_seeds(
-    prepared: _PreparedDirectBRepCadVolume, solid: CadSolidResult, /
+    prepared: _PreparedDirectBRepCadVolume,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    solid: CadSolidResult,
+    /,
 ) -> None:
     """Region seeds must lie in their region and hole seeds outside the solid.
 
@@ -735,7 +1119,7 @@ def _check_seeds(
         return
     if any(point.shape != (3,) for point in points):
         raise ValueError("CAD volume seeds must be three-dimensional points.")
-    found = _seed_regions(solid, np.stack(points))
+    found = _seed_regions(solid, np.stack(points), mesh=mesh, geometry=geometry)
     expected = [
         _region_row(domain, seed.region_name) for seed in specification.region_seeds
     ] + [-1] * len(specification.hole_seeds)
@@ -763,6 +1147,7 @@ def _check_seeds(
 def _organization(
     prepared: _PreparedDirectBRepCadVolume,
     mesh: CellMesh,
+    geometry: CellGeometrySpec,
     solid: CadSolidResult,
     associations: tuple[GeometryAssociation, ...],
     /,
@@ -775,7 +1160,7 @@ def _organization(
     """
     domain = prepared.domain
     specification = prepared.specification
-    _check_seeds(prepared, solid)
+    _check_seeds(prepared, mesh, geometry, solid)
     facet_regions = cad_facet_regions(domain)
     surface = solid.surface
     patches, zones, labels, evidence = source_organization(
@@ -889,7 +1274,10 @@ def execute_cad_solid(
     schedule = prepared.options.volume_schedule
     deviation = specification.maximum_deviation
     boundary = prepared.boundary_request
-    assert schedule is not None and deviation is not None
+    if schedule is None or deviation is None:
+        raise ValueError(
+            "Native CAD solid execution requires an explicit volume schedule and maximum_deviation."
+        )
     if not all(control.meshing_enabled for control in specification.region_controls):
         raise MeshingFailure(
             MeshingFailureCategory.UNSUPPORTED_COMBINATION,
@@ -944,6 +1332,10 @@ def execute_cad_solid(
     # unforced ones are an issue.
     forced = int(stats["unmet_forced_cells"])
     unforced = int(stats["unmet_unforced_cells"])
+    quadratic = stats["quadratic"]
+    quadratic_unresolved = int(quadratic["final_invalid"]) + int(
+        quadratic["final_unresolved"]
+    )
     issues: list[str] = []
     gated = _shape_targets_gated(schedule)
     mapped_shape = (
@@ -959,8 +1351,21 @@ def execute_cad_solid(
         ),
     )
     mapped_miss = any(int(stats[count]) for _, _, count in mapped_shape)
-    affine_unresolved = solid.status is MeshcoreStatus.UNRESOLVED and (
-        unforced > 0 or not mapped_miss
+    affine_unresolved = unforced > 0 or (
+        order == 1 and solid.status is MeshcoreStatus.UNRESOLVED and not mapped_miss
+    )
+    cubic_unresolved = (
+        order == 3
+        and solid.status is MeshcoreStatus.UNRESOLVED
+        and unforced == 0
+        and not mapped_miss
+    )
+    quadratic_status_unresolved = (
+        order == 2
+        and solid.status is MeshcoreStatus.UNRESOLVED
+        and unforced == 0
+        and not mapped_miss
+        and quadratic_unresolved == 0
     )
     deviations = (
         _proxy_deviations(model, solid, float(deviation))
@@ -1023,7 +1428,8 @@ def execute_cad_solid(
             # Input finding: unmet cells where the solid is thinner than the
             # targets allow at its boundary size (_thin_region_findings); the
             # request's size is kept, a ProximitySizeControl is the remedy.
-            assert deviations is not None
+            if deviations is None:
+                raise RuntimeError("Thin-region diagnostics require proxy deviations.")
             issues.extend(
                 _thin_region_findings(
                     model,
@@ -1036,21 +1442,24 @@ def execute_cad_solid(
             )
     else:
         # A soft schedule publishes unmet shape rows; validity, determinant,
-        # construction and P2 rows of unforced cells stay hard (as the Python
-        # route). A forced cell is never an issue (cad_mesh.cpp).
+        # construction and high-order curving rows of unforced cells stay hard
+        # (as the Python route). A forced cell is never an issue (cad_mesh.cpp).
         hard = int(stats["unmet_hard_cells"])
-        quadratic = stats["quadratic"]
-        curved = int(quadratic["final_invalid"]) + int(quadratic["final_unresolved"])
         if hard:
             issues.append(f"native_unmet_quality_cells:{hard}")
-        if curved:
-            issues.append(f"native_unresolved_quadratic_cells:{curved}")
         achieved.append(
             ("soft_shape_target_unmet_count", float(stats["unmet_shape_rows"]))
         )
+    if quadratic_unresolved:
+        issues.append(f"native_unresolved_quadratic_cells:{quadratic_unresolved}")
+    elif quadratic_status_unresolved:
+        issues.append("native_unresolved_quadratic_cells")
+    if cubic_unresolved:
+        issues.append("native_unresolved_cubic_cells")
     _size_compliance(prepared, solid, issues, requested, achieved)
     if proximity:
-        assert deviations is not None
+        if deviations is None:
+            raise RuntimeError("Proximity compliance requires proxy deviations.")
         _proximity_compliance(solid, proximity, deviations, requested, achieved)
     # The achieved protected bounds are published by acceptance after V3,
     # never inferred from the numeric construction controls.
@@ -1093,7 +1502,7 @@ def execute_cad_solid(
         compliance,
         certification,
         geometry=geometry,
-        organization=_organization(prepared, mesh, solid, associations),
+        organization=_organization(prepared, mesh, geometry, solid, associations),
     )
 
 

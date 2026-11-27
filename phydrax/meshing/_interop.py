@@ -62,6 +62,19 @@ if TYPE_CHECKING:
 
 _POINT_IDS = "phydrax_point_global_ids"
 _CELL_IDS = "phydrax_cell_global_ids"
+_QUALIFIED_MESHIO_CELL_KINDS = {
+    "simplex:1": "interval",
+    "simplex:2": "triangle",
+    "simplex:3": "tetrahedron",
+    "tensor:1": "interval",
+    "tensor:2": "quadrilateral",
+    "tensor:3": "hexahedron",
+}
+
+
+def _meshio_cell_kind(cell_kind: str, /) -> str:
+    """Resolve dimension-qualified scientific kinds to meshio reference kinds."""
+    return _QUALIFIED_MESHIO_CELL_KINDS.get(cell_kind, cell_kind)
 
 
 @dataclass(frozen=True, slots=True)
@@ -451,9 +464,9 @@ def import_cell_mesh(
                 f"Unsupported native source cell type {block.source_cell_type!r}."
             )
         kind, order, count = MESHIO_CELL_TYPES[block.source_cell_type]
-        if (kind, order) != (block.cell_kind, block.geometry_order):
+        if (kind, order) != (_meshio_cell_kind(block.cell_kind), block.geometry_order):
             raise ValueError("Native cell kind/order contradicts its source cell type.")
-        element = lagrange_element(kind, order)
+        element = lagrange_element(block.cell_kind, order)
         permutation = reference_node_permutation(
             block.source_cell_type, element.reference_nodes
         )
@@ -657,7 +670,7 @@ def export_mesh_array_artifact(
             raise TypeError(
                 "Mesh export requires FiniteElementSpec coordinate elements with a supported meshio ordering."
             )
-        key = (block.cell_kind, element.degree)
+        key = (_meshio_cell_kind(block.cell_kind), element.degree)
         if key not in reverse_types:
             raise ValueError(f"No meshio cell ordering for geometry tuple {key!r}.")
         source_type = reverse_types[key]
@@ -694,6 +707,30 @@ def export_mesh_array_artifact(
             raise ValueError("Geometry does not identify isolated mesh vertices.")
         vertex_nodes[missing] = missing
     losses = []
+    if mesh.periodic_topology is not None:
+        losses.append(
+            _loss(
+                "periodic_topology",
+                "export",
+                "MeshArrayArtifact stores lifted mesh rows and does not encode periodic quotients, representatives, or shifts.",
+            )
+        )
+    if geometry.exact_coordinate_bank is not None or geometry.source_map is not None:
+        losses.append(
+            _loss(
+                "geometry.exact_coordinate_bank",
+                "export",
+                "MeshArrayArtifact stores binary64 execution coordinates and does not preserve exact rational coordinate banks or source maps.",
+            )
+        )
+    if geometry.restriction_source is not None:
+        losses.append(
+            _loss(
+                "geometry.restriction_source",
+                "export",
+                "MeshArrayArtifact does not encode cell geometry restriction ancestry.",
+            )
+        )
     if point_global_ids is None:
         point_ids = np.full(points.shape[0], -1, dtype=np.int64)
         point_ids[vertex_nodes] = np.asarray(mesh.vertex_global_ids)
@@ -746,6 +783,18 @@ def export_mesh_array_artifact(
         raise TypeError("patches must contain MeshPatch values.")
     for value in (*zones, *labels, *patches):
         _validate_scope(value.scope, mesh)
+    for patch in patches:
+        if (
+            patch.source_adjacent_region_ids is not None
+            or patch.source_adjacent_region_occurrence_paths is not None
+        ):
+            losses.append(
+                _loss(
+                    f"patches.{patch.name}.source_adjacent_regions",
+                    "export",
+                    "MeshArraySelection does not encode ordered source-region sides or occurrence paths.",
+                )
+            )
 
     def zone_selection(value: MeshZone) -> MeshArraySelection:
         return MeshArraySelection(
@@ -1037,6 +1086,15 @@ def export_cell_mesh(
             ),
         )
     )
+    for block in artifact.blocks:
+        if _meshio_cell_kind(block.cell_kind) != block.cell_kind:
+            losses.append(
+                _loss(
+                    f"blocks.{block.name}.cell_kind",
+                    "export",
+                    f"meshio writes {block.source_cell_type!r} and does not encode dimension-qualified cell kind {block.cell_kind!r}.",
+                )
+            )
     for dimension, _ in artifact.entity_global_ids:
         if dimension not in (0, mesh.topological_dimension):
             losses.append(

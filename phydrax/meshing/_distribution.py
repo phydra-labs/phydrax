@@ -4921,7 +4921,7 @@ def _transition_owners(
     policy: MeshPartitionPolicy,
     ownership: ArrayLike | None,
     /,
-) -> tuple[np.ndarray, bool, str]:
+) -> tuple[np.ndarray, bool, str, bool]:
     """Carry inherited ownership on the lifted or periodic quotient complex."""
     parts = policy.part_count
     source_mesh = _periodic_mesh(source.part)
@@ -4937,8 +4937,10 @@ def _transition_owners(
             "Distribution transitions cannot change periodic quotient topology."
         )
     if policy.kind is MeshPartitionKind.PROVIDER:
-        owner, provenance, _ = _partition_owners(target_part, weights, policy, ownership)
-        return owner, True, f"transition-{provenance}"
+        owner, provenance, feasible = _partition_owners(
+            target_part, weights, policy, ownership
+        )
+        return owner, True, f"transition-{provenance}", feasible
     if source_layout is None or target_layout is None:
         inherited, _ = inherit_cell_owners(
             np.asarray(source.partition.cell_owner), routes[0], routes[1], weights.size
@@ -4951,10 +4953,12 @@ def _transition_owners(
                 and np.max(part_weights) / np.mean(part_weights)
                 <= policy.maximum_imbalance
             ):
-                return grown, False, "transition-inherited"
-        fresh, provenance, _ = _partition_owners(target_part, weights, policy, ownership)
+                return grown, False, "transition-inherited", True
+        fresh, provenance, feasible = _partition_owners(
+            target_part, weights, policy, ownership
+        )
         relabeled = _relabel_to_inherited(fresh, inherited, weights, parts)
-        return relabeled, True, f"transition-rebalanced:{provenance}"
+        return relabeled, True, f"transition-rebalanced:{provenance}", feasible
     source_owner = _periodic_collapse_owners(
         np.asarray(source.partition.cell_owner), source_layout
     )
@@ -4979,14 +4983,18 @@ def _transition_owners(
                 _periodic_expand_owners(grown, target_layout),
                 False,
                 "transition-inherited",
+                True,
             )
-    fresh, provenance, _ = _partition_owners(target_part, weights, policy, ownership)
+    fresh, provenance, feasible = _partition_owners(
+        target_part, weights, policy, ownership
+    )
     fresh_quotient = _periodic_collapse_owners(fresh, target_layout)
     relabeled = _relabel_to_inherited(fresh_quotient, inherited, quotient_weights, parts)
     return (
         _periodic_expand_owners(relabeled, target_layout),
         True,
         f"transition-rebalanced:{provenance}",
+        feasible,
     )
 
 
@@ -5192,7 +5200,27 @@ class MeshDistributionTransition(StrictModule, NonTrainableState):
         if staged.shape != image.shape or staged.dtype != image.dtype:
             raise ValueError("Staged target does not match the migrated row layout.")
         eps = jnp.finfo(jnp.real(image).dtype).eps
-        exact = jnp.abs(staged - image) <= 100 * eps * jnp.max(jnp.abs(image))
+        contributors = jnp.asarray(
+            np.bincount(
+                np.asarray(self.receive.target_indices, dtype=np.int64),
+                minlength=self.receive.target_size,
+            ),
+            dtype=jnp.int64,
+        )
+        abs_image = route_reduce(
+            self.receive,
+            gather_routes(self.send, jnp.abs(values)),
+            reduction="sum",
+        )
+        row_factors = (
+            jnp.maximum(contributors - 1, 0)
+            .astype(abs_image.dtype)
+            .reshape((self.receive.target_size,) + (1,) * (values.ndim - 1))
+        )
+        # 1-to-1 copies require exact equality (row_factors == 0); merges bound
+        # roundoff strictly from the contributors to that target row and component.
+        row_tolerance = 4 * row_factors * eps * abs_image
+        exact = jnp.abs(staged - image) <= row_tolerance
         finite = jnp.all(jnp.isfinite(image)) & jnp.all(jnp.isfinite(staged))
         # Both sums carry at most (rows - 1) eps sum|v| recursive-summation error.
         tolerance = 2 * values.shape[0] * eps * jnp.sum(jnp.abs(values), axis=0)
@@ -5236,7 +5264,7 @@ def prepare_distribution_transition(
     if policy.part_count != source.partition.part_count:
         raise ValueError("Distribution transitions keep the source part count.")
     weights = _cell_weights(cell_weights, _native_cell_ids(target_part).size)
-    owner, rebalanced, provenance = _transition_owners(
+    owner, rebalanced, provenance, feasible = _transition_owners(
         source, target_part, routes, weights, policy, ownership
     )
     target = MeshDistribution(
@@ -5246,6 +5274,7 @@ def prepare_distribution_transition(
         cell_weights=weights,
         partition_kind=policy.kind,
         partition_provenance=provenance,
+        partition_feasible=feasible,
     )
     return MeshDistributionTransition(
         source, target, routes[0], routes[1], lineage, rebalanced=rebalanced

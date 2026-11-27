@@ -28,8 +28,9 @@ from ..._external_resource import (
     read_bounded_resource,
     ResourceLimits,
 )
-from ..._physical import SpatialCoordinateContract
+from ..._physical import LengthCoordinateKind, SpatialCoordinateContract
 from ..._publication import publish_bytes
+from ...typing import parse
 from ...units import (
     CENTIMETER,
     conversion_factor,
@@ -152,6 +153,8 @@ _TAG_PREFIX = "phydrax_cell_tag__"
 _META_SOURCE = "phydrax_meta_source__"
 _META_REVISION = "phydrax_meta_revision__"
 _META_COORDINATES = "phydrax_meta_coordinates__"
+_META_REFERENCE_FRAME = "phydrax_meta_reference_frame__"
+_META_COORDINATE_KIND = "phydrax_meta_coordinate_kind__"
 _META_PROVENANCE = "phydrax_meta_provenance_"
 _UNIT_PREFIX = "phydrax_length_unit__"
 _RESERVED_EXACT = frozenset((_VERTEX_ID, _CELL_ID))
@@ -160,6 +163,8 @@ _RESERVED_PREFIXES = (
     _META_SOURCE,
     _META_REVISION,
     _META_COORDINATES,
+    _META_REFERENCE_FRAME,
+    _META_COORDINATE_KIND,
     _META_PROVENANCE,
     _UNIT_PREFIX,
 )
@@ -644,6 +649,40 @@ def _loss_permission(losses: Sequence[str], allowed: bool, /) -> tuple[str, ...]
     return normalized
 
 
+def _has_inconsistent_adjacent_orientation(faces: np.ndarray, /) -> bool:
+    if faces.shape[0] == 0:
+        return False
+    directed = np.concatenate(
+        (faces[:, (0, 1)], faces[:, (1, 2)], faces[:, (2, 0)]), axis=0
+    )
+    _, counts = np.unique(directed, axis=0, return_counts=True)
+    return bool(np.any(counts > 1))
+
+
+def _repair_changed_orientation(
+    input_points: np.ndarray,
+    input_faces: np.ndarray,
+    repair_evidence: SurfaceRepairEvidence,
+    repair_policy: SurfaceRepairPolicy,
+    /,
+) -> bool:
+    if repair_evidence.flipped_face_count > 0:
+        return True
+    if not repair_policy.extract_solid:
+        return False
+    if _has_inconsistent_adjacent_orientation(input_faces):
+        return True
+    if input_faces.shape[0] == 0:
+        return False
+    tris = input_points[input_faces]
+    shifted = tris - tris[0, 0]
+    input_volume = float(
+        np.sum(np.sum(shifted[:, 0] * np.cross(shifted[:, 1], shifted[:, 2]), axis=1))
+        / 6.0
+    )
+    return input_volume * repair_evidence.closure.signed_volume < 0.0
+
+
 def _import_meshio_surface(
     source: Path,
     file_format: SurfaceFileFormat,
@@ -689,12 +728,34 @@ def _import_meshio_surface(
     coordinates_marker = _decode_single_marker(
         mesh.point_data, _META_COORDINATES, point_count
     )
+    reference_frame_marker = _decode_single_marker(
+        mesh.point_data, _META_REFERENCE_FRAME, point_count
+    )
+    coordinate_kind_marker = _decode_single_marker(
+        mesh.point_data, _META_COORDINATE_KIND, point_count
+    )
     provenance_marker = _decode_provenance(mesh.point_data, point_count)
     metadata_preserved = (
         source_marker is not None
         and revision_marker is not None
         and coordinates_marker is not None
+        and reference_frame_marker is not None
+        and coordinate_kind_marker is not None
         and bool(provenance_marker)
+    )
+    if coordinate_kind_marker is None:
+        coordinate_kind: LengthCoordinateKind = "physical"
+    else:
+        try:
+            coordinate_kind = parse(
+                coordinate_kind_marker, LengthCoordinateKind, "length_coordinate_kind"
+            )
+        except ValueError as error:
+            raise SurfaceDataCorruptionError(
+                f"Invalid encoded coordinate kind marker {coordinate_kind_marker!r}."
+            ) from error
+    reference_frame = (
+        "world" if reference_frame_marker is None else reference_frame_marker
     )
 
     losses = []
@@ -717,8 +778,6 @@ def _import_meshio_surface(
         losses.append("generated_source_metadata")
     if file_format in (SurfaceFileFormat.STL, SurfaceFileFormat.OBJ):
         losses.append(f"{file_format.value}_cannot_retain_ids_tags_or_fields")
-    losses_ = _loss_permission(losses, policy.allow_lossy)
-
     fields = _portable_fields(
         mesh,
         block_indices,
@@ -726,6 +785,16 @@ def _import_meshio_surface(
         cell_count,
         policy.maximum_fields,
     )
+    if policy.repair_policy is not None:
+        losses.append("surface_repair_replaces_source_topology")
+        if vertex_data is not None or cell_data is not None:
+            losses.append("repair_discards_source_global_ids")
+        if tags_preserved:
+            losses.append("repair_discards_cell_tags")
+        if fields:
+            losses.append("repair_discards_portable_fields")
+    losses_ = _loss_permission(losses, policy.allow_lossy)
+
     source_id = source_identity if source_marker is None else source_marker
     source_revision = artifact_digest if revision_marker is None else revision_marker
     coordinate_system = "cartesian" if coordinates_marker is None else coordinates_marker
@@ -740,7 +809,9 @@ def _import_meshio_surface(
         source_revision=source_revision,
         coordinate_contract=SpatialCoordinateContract(
             METER,
+            length_coordinate_kind=coordinate_kind,
             coordinate_system=coordinate_system,
+            reference_frame=reference_frame,
         ),
         provenance=(
             *provenance,
@@ -751,14 +822,20 @@ def _import_meshio_surface(
     )
     repair_evidence: SurfaceRepairEvidence | None = None
     if policy.repair_policy is not None:
+        scaled_points = np.asarray(points, dtype=np.float64) * scale
         repaired = repair_surface_mesh(
-            (np.asarray(points, dtype=np.float64) * scale, faces),
+            (scaled_points, faces),
             policy=policy.repair_policy,
             metadata=metadata,
         )
         model = repaired.surface
         repair_evidence = repaired.evidence
-        orientation_changed = repair_evidence.flipped_face_count > 0
+        orientation_changed = _repair_changed_orientation(
+            scaled_points,
+            np.asarray(faces, dtype=np.int64),
+            repair_evidence,
+            policy.repair_policy,
+        )
         point_count = repair_evidence.output_vertex_count
         cell_count = repair_evidence.output_triangle_count
         fields = ()
@@ -847,18 +924,16 @@ def _import_cad_surface(
         raise SurfaceResourceLimitError("CAD tessellation exceeds decoded data capacity.")
     # The codec's own import losses (dropped records, synthesized boundaries,
     # chart-closure repairs, source tolerances) stay visible on this boundary.
-    losses = _loss_permission(
-        (
-            "cad_exact_geometry_tessellated_for_authoritative_cell_mesh",
-            "generated_tessellation_global_ids",
-            "source_entity_names_and_presentation_metadata_not_carried_by_cell_mesh",
-            *(
-                f"cad_import:{loss.category}:{loss.path}"
-                for loss in cad_result.report.losses
-            ),
-        ),
-        policy.allow_lossy,
-    )
+    loss_candidates = [
+        "cad_exact_geometry_tessellated_for_authoritative_cell_mesh",
+        "generated_tessellation_global_ids",
+        "source_entity_names_and_presentation_metadata_not_carried_by_cell_mesh",
+        *(f"cad_import:{loss.category}:{loss.path}" for loss in cad_result.report.losses),
+    ]
+    if policy.repair_policy is not None:
+        loss_candidates.append("surface_repair_replaces_source_topology")
+        loss_candidates.append("repair_discards_cell_tags")
+    losses = _loss_permission(loss_candidates, policy.allow_lossy)
     face_ids = np.asarray(tessellation.face_ids, dtype=np.int32)
     tags = tuple(cad_model.physical_tags[int(index)] for index in face_ids)
     scale = float(conversion_factor(policy.source_length_unit, METER))
@@ -879,14 +954,20 @@ def _import_cad_surface(
     )
     repair_evidence: SurfaceRepairEvidence | None = None
     if policy.repair_policy is not None:
+        scaled_points = points * scale
         repaired = repair_surface_mesh(
-            (points * scale, faces),
+            (scaled_points, faces),
             policy=policy.repair_policy,
             metadata=metadata,
         )
         model = repaired.surface
         repair_evidence = repaired.evidence
-        orientation_changed = repair_evidence.flipped_face_count > 0
+        orientation_changed = _repair_changed_orientation(
+            scaled_points,
+            np.asarray(faces, dtype=np.int64),
+            repair_evidence,
+            policy.repair_policy,
+        )
         out_vertices = repair_evidence.output_vertex_count
         out_cells = repair_evidence.output_triangle_count
     else:
@@ -1006,11 +1087,13 @@ def _metadata_point_data(
     /,
 ) -> dict[str, np.ndarray]:
     marker = np.zeros((point_count,), dtype=np.uint8)
+    contract = model.metadata.coordinate_contract
     data = {
         _META_SOURCE + _encode_text(model.metadata.source_id): marker,
         _META_REVISION + _encode_text(model.metadata.source_revision): marker,
-        _META_COORDINATES
-        + _encode_text(model.metadata.coordinate_contract.coordinate_system): marker,
+        _META_COORDINATES + _encode_text(contract.coordinate_system): marker,
+        _META_REFERENCE_FRAME + _encode_text(contract.reference_frame): marker,
+        _META_COORDINATE_KIND + _encode_text(contract.length_coordinate_kind): marker,
         _UNIT_PREFIX + _encode_text(unit.symbol): marker,
     }
     for index, entry in enumerate(model.metadata.provenance):
@@ -1120,10 +1203,13 @@ def _three_mf_metadata(
     model: SurfaceModel, unit: UnitDefinition, /
 ) -> list[tuple[str, str]]:
     metadata = model.metadata
+    contract = metadata.coordinate_contract
     entries = [
         ("source_id", metadata.source_id),
         ("source_revision", metadata.source_revision),
-        ("coordinate_system", metadata.coordinate_contract.coordinate_system),
+        ("coordinate_system", contract.coordinate_system),
+        ("reference_frame", contract.reference_frame),
+        ("length_coordinate_kind", contract.length_coordinate_kind),
         ("length_unit", unit.symbol),
         ("model_id", model.model_id),
     ]
@@ -1286,6 +1372,10 @@ def _export_three_mf(
         or not np.array_equal(decoded_faces, faces)
         or decoded_unit != unit_name
         or decoded_metadata.get("phydrax:certificate_id") != certificate.certificate_id
+        or decoded_metadata.get("phydrax:reference_frame")
+        != model.metadata.coordinate_contract.reference_frame
+        or decoded_metadata.get("phydrax:length_coordinate_kind")
+        != model.metadata.coordinate_contract.length_coordinate_kind
     ):
         raise SurfaceDataCorruptionError(
             "3MF codec changed coordinates, triangles, unit or metadata."

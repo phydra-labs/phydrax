@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
@@ -31,7 +32,7 @@ from .._interval_enclosure import (
     prepare_interval_function,
     PreparedIntervalFunction,
 )
-from .._rational import binary64_norm_upper
+from .._rational import binary64_difference_magnitude, binary64_norm_upper
 from .._source_boundary_records import (
     _SOURCE_BOUNDARY_SAMPLES_OWNERSHIP,
     SourceBoundaryDistance,
@@ -244,7 +245,19 @@ class _FieldEnclosures:
                 raise ValueError(
                     "Lipschitz discovery requires declared field Lipschitz and evaluation-error bounds."
                 )
-            self._values = self._gradients = None
+            kernel, state = geometry.kernel, geometry.state
+
+            def lipschitz_value_function(points: jax.Array) -> jax.Array:
+                return kernel.boundary_field(state, points)
+
+            self._values = None
+            try:
+                self._values = prepare_interval_function(
+                    lipschitz_value_function, _DIMENSION
+                )
+            except IntervalExtensionError:
+                self._values = None
+            self._gradients = None
         else:
             self._values = self._gradients = None
 
@@ -302,8 +315,8 @@ class _FieldEnclosures:
             return np.asarray(lower, dtype=np.float64).reshape((-1,)), np.asarray(
                 upper, dtype=np.float64
             ).reshape((-1,))
-        sampled = self.field_values(values)
         if self.selector == "sampled":
+            sampled = self.field_values(values)
             return sampled, sampled
         error_bound = self.error
         if error_bound is None:
@@ -311,6 +324,17 @@ class _FieldEnclosures:
                 "Lipschitz discovery requires declared field Lipschitz and evaluation-error bounds."
             )
         error = float(error_bound)
+        if program is not None:
+            lower, upper = _evaluate_interval_points(program, values)
+            lower_array = np.asarray(lower, dtype=np.float64).reshape((-1,))
+            upper_array = np.asarray(upper, dtype=np.float64).reshape((-1,))
+            if self.certificate.zero_set_accuracy is ZeroSetAccuracy.EXACT:
+                return lower_array, upper_array
+            return (
+                np.nextafter(lower_array - error, -np.inf),
+                np.nextafter(upper_array + error, np.inf),
+            )
+        sampled = self.field_values(values)
         return (
             np.nextafter(sampled - error, -np.inf),
             np.nextafter(sampled + error, np.inf),
@@ -361,9 +385,12 @@ class _FieldEnclosures:
                 np.asarray(gradient_lower, dtype=np.float64).reshape((-1, 3)),
                 np.asarray(gradient_upper, dtype=np.float64).reshape((-1, 3)),
             )
-        centers = low + 0.5 * (high - low)
-        samples = [self.field_values(centers)]
+        half_span = 0.5 * (high - low)
+        centers = np.where(
+            np.isfinite(half_span), low + half_span, 0.5 * low + 0.5 * high
+        )
         if self.selector == "sampled":
+            samples = [self.field_values(centers)]
             for corner in _CORNER_OFFSETS:
                 point = np.where(corner[None, :] == 0, low, high)
                 samples.append(self.field_values(point))
@@ -374,12 +401,10 @@ class _FieldEnclosures:
                 np.full((low.shape[0], 3), -np.inf, dtype=np.float64),
                 np.full((low.shape[0], 3), np.inf, dtype=np.float64),
             )
-        displacement = np.nextafter(0.5 * (high - low), np.inf)
-        squared = np.nextafter(displacement * displacement, np.inf)
-        sum_upper = np.zeros((low.shape[0],), dtype=np.float64)
-        for axis in range(3):
-            sum_upper = np.nextafter(sum_upper + squared[:, axis], np.inf)
-        radius = np.nextafter(np.sqrt(np.nextafter(sum_upper, np.inf)), np.inf)
+        _, low_delta = binary64_difference_magnitude(centers, low)
+        _, high_delta = binary64_difference_magnitude(high, centers)
+        displacement = np.maximum(low_delta, high_delta)
+        radius = binary64_norm_upper(displacement)
         lipschitz = self.lipschitz
         error_bound = self.error
         if lipschitz is None or error_bound is None:
@@ -387,15 +412,10 @@ class _FieldEnclosures:
                 "Lipschitz discovery requires declared field Lipschitz and evaluation-error bounds."
             )
         lipschitz_value = float(lipschitz)
-        error_value = float(error_bound)
         variation = np.nextafter(lipschitz_value * radius, np.inf)
-        sampled = samples[0]
-        lower_values = np.nextafter(
-            np.nextafter(sampled - variation, -np.inf) - error_value, -np.inf
-        )
-        upper_values = np.nextafter(
-            np.nextafter(sampled + variation, np.inf) + error_value, np.inf
-        )
+        point_lower, point_upper = self._point_values(centers, self._values)
+        lower_values = np.nextafter(point_lower - variation, -np.inf)
+        upper_values = np.nextafter(point_upper + variation, np.inf)
         gradient_lower = np.full((low.shape[0], 3), -lipschitz_value, dtype=np.float64)
         gradient_upper = np.full((low.shape[0], 3), lipschitz_value, dtype=np.float64)
         return _BoxBounds(lower_values, upper_values, gradient_lower, gradient_upper)
@@ -421,6 +441,22 @@ class _RootPointEnclosures:
 
 _PACKED_OWNERSHIP = object()
 _IMMUTABLE_ARCHIVE_OWNERSHIP = object()
+_AUTHENTICATED_COVERS: dict[int, weakref.ref[AdaptiveImplicitCover]] = {}
+
+
+def _register_authenticated_cover(cover: AdaptiveImplicitCover, /) -> None:
+    key = id(cover)
+
+    def _drop(ref: weakref.ref[AdaptiveImplicitCover], /, _key: int = key) -> None:
+        if _AUTHENTICATED_COVERS.get(_key) is ref:
+            _AUTHENTICATED_COVERS.pop(_key, None)
+
+    _AUTHENTICATED_COVERS[key] = weakref.ref(cover, _drop)
+
+
+def _is_authenticated_cover(cover: AdaptiveImplicitCover, /) -> bool:
+    ref = _AUTHENTICATED_COVERS.get(id(cover))
+    return ref is not None and ref() is cover
 
 
 def _immutable_archive_array(values: object) -> bool:
@@ -548,6 +584,8 @@ class AdaptiveImplicitCover(StrictModule, NonTrainableState):
         self.complete = bool(complete)
         self.certified = bool(certified)
         self.cover_id = cover_id
+        if _ownership is _PACKED_OWNERSHIP and self.certified:
+            _register_authenticated_cover(self)
 
     @property
     def established(self) -> bool:
@@ -572,8 +610,10 @@ class AdaptiveImplicitCover(StrictModule, NonTrainableState):
         value enclosure lie inside and positive ones outside; every other leaf
         is unresolved volume. The result is independent of any mesh.
         """
-        if not self.certified:
-            raise ValueError("A volume enclosure needs a value-rigorous discovery cover.")
+        if not self.certified or not _is_authenticated_cover(self):
+            raise ValueError(
+                "A volume enclosure needs a producer- or replay-certified discovery cover."
+            )
         inner_lower = np.nextafter(self.boxes[:, 0], np.inf)
         inner_upper = np.nextafter(self.boxes[:, 1], -np.inf)
         widths = np.maximum(np.nextafter(inner_upper - inner_lower, -np.inf), 0.0)
@@ -2911,26 +2951,33 @@ def _root_on_edges(
 
     while np.any(active):
         rows = np.flatnonzero(active)
-        half_lengths = _norm_upper_rows(0.5 * (high[rows] - low[rows]))
-        complete = half_lengths <= tolerance
+        span = high[rows] - low[rows]
+        midpoints = np.where(
+            np.isfinite(span),
+            low[rows] + 0.5 * span,
+            0.5 * low[rows] + 0.5 * high[rows],
+        )
+        _, low_delta = binary64_difference_magnitude(midpoints, low[rows])
+        _, high_delta = binary64_difference_magnitude(high[rows], midpoints)
+        errors = np.maximum(
+            binary64_norm_upper(low_delta), binary64_norm_upper(high_delta)
+        )
+        complete = errors <= tolerance
         completed_rows = rows[complete]
         if completed_rows.size:
-            midpoint = low[completed_rows] + 0.5 * (
-                high[completed_rows] - low[completed_rows]
-            )
             record(
                 completed_rows,
-                midpoint,
-                half_lengths[complete],
+                midpoints[complete],
+                errors[complete],
                 0,
             )
             active[completed_rows] = False
         rows = rows[~complete]
-        half_lengths = half_lengths[~complete]
+        errors = errors[~complete]
+        midpoints = midpoints[~complete]
         if not rows.size:
             continue
 
-        midpoints = low[rows] + 0.5 * (high[rows] - low[rows])
         unrepresentable = np.all(midpoints == low[rows], axis=1) | np.all(
             midpoints == high[rows], axis=1
         )
@@ -2939,12 +2986,12 @@ def _root_on_edges(
             record(
                 unrepresentable_rows,
                 midpoints[unrepresentable],
-                half_lengths[unrepresentable],
+                errors[unrepresentable],
                 int(AdaptiveImplicitBoxIssue.REPRESENTABILITY),
             )
             active[unrepresentable_rows] = False
         rows = rows[~unrepresentable]
-        half_lengths = half_lengths[~unrepresentable]
+        errors = errors[~unrepresentable]
         midpoints = midpoints[~unrepresentable]
         if not rows.size:
             continue
@@ -2991,7 +3038,7 @@ def _root_on_edges(
             record(
                 unresolved_rows,
                 midpoints[~resolved],
-                half_lengths[~resolved],
+                errors[~resolved],
                 int(AdaptiveImplicitBoxIssue.PHYSICAL_RESOLUTION),
             )
             active[unresolved_rows] = False
@@ -4319,6 +4366,8 @@ def restore_adaptive_implicit_surface(
     _check_discovery_metadata(surface, bounds)
     if not replay_polygon(surface, bounds) or not verify_discovery_history(surface):
         raise ValueError("Adaptive discovery archive failed independent replay.")
+    if cover.certified:
+        _register_authenticated_cover(cover)
     return surface
 
 
