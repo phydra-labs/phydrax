@@ -755,8 +755,26 @@ def _discover_all_source_pairs(
         owner: region.patch.bounding_box(region.parameter_box)
         for owner, region in regions.items()
     }
+    owners = tuple(regions)
+    if len(owners) >= 8:
+        from ..._meshcore import NativeBrepSession
+
+        bbox_rows = np.empty((len(owners), 6), dtype=np.float64)
+        for idx, owner in enumerate(owners):
+            lower, upper = boxes[owner]
+            bbox_rows[idx, :3] = np.asarray(lower, dtype=np.float64)
+            bbox_rows[idx, 3:] = np.asarray(upper, dtype=np.float64)
+        with NativeBrepSession.from_face_bboxes(bbox_rows) as bvh_session:
+            pair_indices = bvh_session.broad_phase_pairs(tolerance=1e-9)
+        candidate_pairs = [(owners[int(i)], owners[int(j)]) for i, j in pair_indices]
+    else:
+        candidate_pairs = [
+            pair
+            for pair in combinations(owners, 2)
+            if overlap(boxes[pair[0]], boxes[pair[1]])
+        ]
     candidates = []
-    for pair in combinations(tuple(regions), 2):
+    for pair in candidate_pairs:
         if _represented_source_adjacency(state, pair):
             continue
         if not overlap(boxes[pair[0]], boxes[pair[1]]):

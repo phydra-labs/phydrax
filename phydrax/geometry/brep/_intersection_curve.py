@@ -2923,6 +2923,271 @@ def _implicit_chart_derivative_bounds(
     return lower, upper
 
 
+def _solve_free_dynamic_primal(
+    first_patch: AbstractSurfacePatch,
+    second_patch: AbstractSurfacePatch,
+    axis: Array,
+    free: Array,
+    axis_value: Array,
+    free_initial: Array,
+    box_lower: Array,
+    box_upper: Array,
+    preconditioner: Array,
+) -> Array:
+    def iteration(_: int, values: Array) -> Array:
+        q = (
+            jnp.zeros((4,), dtype=jnp.float64)
+            .at[axis]
+            .set(axis_value)
+            .at[free]
+            .set(values)
+        )
+        residual = _curve_residual(first_patch, second_patch, q)
+        correction = preconditioner @ residual
+        return jnp.clip(values - correction, box_lower, box_upper)
+
+    return jax.lax.fori_loop(0, 64, iteration, free_initial)
+
+
+@jax.custom_jvp
+def _solve_chart_free_dynamic(
+    first_patch: AbstractSurfacePatch,
+    second_patch: AbstractSurfacePatch,
+    axis: Array,
+    free: Array,
+    axis_value: Array,
+    free_initial: Array,
+    box_lower: Array,
+    box_upper: Array,
+    preconditioner: Array,
+) -> Array:
+    return _solve_free_dynamic_primal(
+        first_patch,
+        second_patch,
+        axis,
+        free,
+        axis_value,
+        free_initial,
+        box_lower,
+        box_upper,
+        preconditioner,
+    )
+
+
+@_solve_chart_free_dynamic.defjvp
+def _solve_chart_free_dynamic_jvp(
+    primals: tuple[
+        AbstractSurfacePatch,
+        AbstractSurfacePatch,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+    ],
+    tangents: tuple[
+        AbstractSurfacePatch,
+        AbstractSurfacePatch,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+    ],
+) -> tuple[Array, Array]:
+    (
+        first_patch,
+        second_patch,
+        axis,
+        free,
+        axis_value,
+        free_initial,
+        box_lower,
+        box_upper,
+        preconditioner,
+    ) = primals
+    (
+        d_first_patch,
+        d_second_patch,
+        _d_axis,
+        _d_free,
+        d_axis_value,
+        _d_free_initial,
+        _d_box_lower,
+        _d_box_upper,
+        _d_preconditioner,
+    ) = tangents
+    solved = _solve_free_dynamic_primal(
+        first_patch,
+        second_patch,
+        axis,
+        free,
+        axis_value,
+        free_initial,
+        box_lower,
+        box_upper,
+        preconditioner,
+    )
+    solved_fixed = jax.lax.stop_gradient(solved)
+
+    def _residual_given_params(
+        p1: AbstractSurfacePatch, p2: AbstractSurfacePatch, ax_val: Array
+    ) -> Array:
+        q = (
+            jnp.zeros((4,), dtype=jnp.float64)
+            .at[axis]
+            .set(ax_val)
+            .at[free]
+            .set(solved_fixed)
+        )
+        return _curve_residual(p1, p2, q)
+
+    _, d_residual = jax.jvp(
+        _residual_given_params,
+        (first_patch, second_patch, axis_value),
+        (d_first_patch, d_second_patch, d_axis_value),
+    )
+    q = (
+        jnp.zeros((4,), dtype=jnp.float64)
+        .at[axis]
+        .set(axis_value)
+        .at[free]
+        .set(solved_fixed)
+    )
+    jac_free = _curve_jacobian(first_patch, second_patch, q)[:, free]
+    d_solved = -jnp.linalg.solve(jac_free, d_residual)
+    return solved, d_solved
+
+
+def _solve_free_static_primal(
+    first_patch: AbstractSurfacePatch,
+    second_patch: AbstractSurfacePatch,
+    axis: int,
+    free: tuple[int, int, int],
+    axis_value: Array,
+    free_initial: Array,
+    box_lower: Array,
+    box_upper: Array,
+    preconditioner: Array,
+) -> Array:
+    def _assemble(ax_val: Array, f_val: Array) -> Array:
+        return jnp.stack(
+            tuple(ax_val if idx == axis else f_val[free.index(idx)] for idx in range(4))
+        )
+
+    def iteration(_: int, values: Array) -> Array:
+        q = _assemble(axis_value, values)
+        residual = _curve_residual(first_patch, second_patch, q)
+        correction = preconditioner @ residual
+        return jnp.clip(values - correction, box_lower, box_upper)
+
+    return jax.lax.fori_loop(0, 64, iteration, free_initial)
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(2, 3))
+def _solve_chart_free_static(
+    first_patch: AbstractSurfacePatch,
+    second_patch: AbstractSurfacePatch,
+    axis: int,
+    free: tuple[int, int, int],
+    axis_value: Array,
+    free_initial: Array,
+    box_lower: Array,
+    box_upper: Array,
+    preconditioner: Array,
+) -> Array:
+    return _solve_free_static_primal(
+        first_patch,
+        second_patch,
+        axis,
+        free,
+        axis_value,
+        free_initial,
+        box_lower,
+        box_upper,
+        preconditioner,
+    )
+
+
+@_solve_chart_free_static.defjvp
+def _solve_chart_free_static_jvp(
+    axis: int,
+    free: tuple[int, int, int],
+    primals: tuple[
+        AbstractSurfacePatch,
+        AbstractSurfacePatch,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+    ],
+    tangents: tuple[
+        AbstractSurfacePatch,
+        AbstractSurfacePatch,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+    ],
+) -> tuple[Array, Array]:
+    (
+        first_patch,
+        second_patch,
+        axis_value,
+        free_initial,
+        box_lower,
+        box_upper,
+        preconditioner,
+    ) = primals
+    (
+        d_first_patch,
+        d_second_patch,
+        d_axis_value,
+        _d_free_initial,
+        _d_box_lower,
+        _d_box_upper,
+        _d_preconditioner,
+    ) = tangents
+    solved = _solve_free_static_primal(
+        first_patch,
+        second_patch,
+        axis,
+        free,
+        axis_value,
+        free_initial,
+        box_lower,
+        box_upper,
+        preconditioner,
+    )
+    solved_fixed = jax.lax.stop_gradient(solved)
+
+    def _assemble(ax_val: Array, f_val: Array) -> Array:
+        return jnp.stack(
+            tuple(ax_val if idx == axis else f_val[free.index(idx)] for idx in range(4))
+        )
+
+    def _residual_given_params(
+        p1: AbstractSurfacePatch, p2: AbstractSurfacePatch, ax_val: Array
+    ) -> Array:
+        return _curve_residual(p1, p2, _assemble(ax_val, solved_fixed))
+
+    _, d_residual = jax.jvp(
+        _residual_given_params,
+        (first_patch, second_patch, axis_value),
+        (d_first_patch, d_second_patch, d_axis_value),
+    )
+    q = _assemble(axis_value, solved_fixed)
+    jac_free = _curve_jacobian(first_patch, second_patch, q)[:, free]
+    d_solved = -jnp.linalg.solve(jac_free, d_residual)
+    return solved, d_solved
+
+
 def _evaluate_curve_point_on_chart_impl(
     curve: IntersectionCurve, chart: Array, parameter: Array
 ) -> tuple[Array, ...]:
@@ -2938,19 +3203,17 @@ def _evaluate_curve_point_on_chart_impl(
     box_upper = curve.chart_upper[chart, free]
     preconditioner = curve.preconditioners[chart]
 
-    def iteration(_: int, values: Array) -> Array:
-        q = (
-            jnp.zeros((4,), dtype=jnp.float64)
-            .at[axis]
-            .set(axis_value)
-            .at[free]
-            .set(values)
-        )
-        residual = _curve_residual(curve.first.patch, curve.second.patch, q)
-        correction = preconditioner @ residual
-        return jnp.clip(values - correction, box_lower, box_upper)
-
-    solved = jax.lax.fori_loop(0, 64, iteration, free_values)
+    solved = _solve_chart_free_dynamic(
+        curve.first.patch,
+        curve.second.patch,
+        axis,
+        free,
+        axis_value,
+        free_values,
+        box_lower,
+        box_upper,
+        preconditioner,
+    )
     q = jnp.zeros((4,), dtype=jnp.float64).at[axis].set(axis_value).at[free].set(solved)
     jacobian = _curve_jacobian(curve.first.patch, curve.second.patch, q)[:, free]
     axis_column = _curve_jacobian(curve.first.patch, curve.second.patch, q)[:, axis]
@@ -2997,7 +3260,8 @@ def _evaluate_curve_point_on_fixed_chart(
     curve: IntersectionCurve, chart: int, axis: int, parameter: Array
 ) -> tuple[Array, ...]:
     """Evaluate one fixed source chart without dynamic parameter indexing."""
-    free = tuple(index for index in range(4) if index != axis)
+    free_tuple = tuple(index for index in range(4) if index != axis)
+    free = (free_tuple[0], free_tuple[1], free_tuple[2])
     start, end = curve.chart_start[chart], curve.chart_end[chart]
     fraction = parameter - chart
     initial = start + fraction * (end - start)
@@ -3015,13 +3279,17 @@ def _evaluate_curve_point_on_fixed_chart(
             )
         )
 
-    def iteration(_: int, values: Array) -> Array:
-        q = coordinates(axis_value, values)
-        residual = _curve_residual(curve.first.patch, curve.second.patch, q)
-        correction = preconditioner @ residual
-        return jnp.clip(values - correction, box_lower, box_upper)
-
-    solved = jax.lax.fori_loop(0, 64, iteration, free_values)
+    solved = _solve_chart_free_static(
+        curve.first.patch,
+        curve.second.patch,
+        axis,
+        free,
+        axis_value,
+        free_values,
+        box_lower,
+        box_upper,
+        preconditioner,
+    )
     q = coordinates(axis_value, solved)
     full_jacobian = _curve_jacobian(curve.first.patch, curve.second.patch, q)
     jacobian = full_jacobian[:, free]

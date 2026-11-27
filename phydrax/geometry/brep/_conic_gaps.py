@@ -658,16 +658,25 @@ def _revolution_circle_gap_squared(
     profile = patch.curve if isinstance(patch, RevolutionSurface) else None
     if (
         not isinstance(patch, RevolutionSurface)
-        or not isinstance(profile, CircleCurve)
+        or profile is None
         or profile.ambient_dimension != 3
-        or not profile.native_period_symbol() == "two_pi"
-        or patch.native_period_symbols() != ("two_pi", "two_pi")
         or curve.ambient_dimension != 3
         or curve.native_period_symbol() != "two_pi"
         or not np.isfinite(first)
         or not np.isfinite(last)
         or first > last
     ):
+        return None
+    profile_affine = _affine_coefficients(profile)
+    is_circle_profile = (
+        isinstance(profile, CircleCurve)
+        and profile.native_period_symbol() == "two_pi"
+        and patch.native_period_symbols() == ("two_pi", "two_pi")
+    )
+    is_affine_profile = (
+        profile_affine is not None and patch.native_period_symbols()[0] == "two_pi"
+    )
+    if not is_circle_profile and not is_affine_profile:
         return None
     source_domain = curve.parameter_domain
     if source_domain is not None and (
@@ -688,18 +697,12 @@ def _revolution_circle_gap_squared(
         return None
 
     profile_parameter = origin[1]
-    profile_lower = fraction_down(profile_parameter)
-    profile_upper = fraction_up(profile_parameter)
-    cosine_raw = interval_cos((np.asarray(profile_lower), np.asarray(profile_upper)))
-    sine_raw = interval_sin((np.asarray(profile_lower), np.asarray(profile_upper)))
-    cosine = (
-        Fraction.from_float(float(cosine_raw[0])),
-        Fraction.from_float(float(cosine_raw[1])),
-    )
-    sine = (
-        Fraction.from_float(float(sine_raw[0])),
-        Fraction.from_float(float(sine_raw[1])),
-    )
+    profile_domain = profile.parameter_domain
+    if profile_domain is not None and (
+        profile_parameter < Fraction.from_float(float(profile_domain[0]))
+        or profile_parameter > Fraction.from_float(float(profile_domain[1]))
+    ):
+        return None
 
     def add(
         left: tuple[Fraction, Fraction], right: tuple[Fraction, Fraction], /
@@ -719,21 +722,44 @@ def _revolution_circle_gap_squared(
         or sum((value * value for value in axis), Fraction(0)) != 1
     ):
         return None
-    profile_point = tuple(
-        add(
-            add(
-                coefficient_interval(profile.center_exact[index]),
-                _scaled_interval(
-                    profile.radius_exact * profile.first_axis_exact[index],
-                    cosine,
-                ),
-            ),
-            _scaled_interval(
-                profile.radius_exact * profile.second_axis_exact[index], sine
-            ),
+    if is_circle_profile and isinstance(profile, CircleCurve):
+        profile_lower = fraction_down(profile_parameter)
+        profile_upper = fraction_up(profile_parameter)
+        cosine_raw = interval_cos((np.asarray(profile_lower), np.asarray(profile_upper)))
+        sine_raw = interval_sin((np.asarray(profile_lower), np.asarray(profile_upper)))
+        cosine = (
+            Fraction.from_float(float(cosine_raw[0])),
+            Fraction.from_float(float(cosine_raw[1])),
         )
-        for index in range(3)
-    )
+        sine = (
+            Fraction.from_float(float(sine_raw[0])),
+            Fraction.from_float(float(sine_raw[1])),
+        )
+        profile_point = tuple(
+            add(
+                add(
+                    coefficient_interval(profile.center_exact[index]),
+                    _scaled_interval(
+                        profile.radius_exact * profile.first_axis_exact[index],
+                        cosine,
+                    ),
+                ),
+                _scaled_interval(
+                    profile.radius_exact * profile.second_axis_exact[index], sine
+                ),
+            )
+            for index in range(3)
+        )
+    elif profile_affine is not None:
+        profile_origin, profile_direction = profile_affine
+        profile_point = tuple(
+            coefficient_interval(
+                profile_origin[index] + profile_parameter * profile_direction[index]
+            )
+            for index in range(3)
+        )
+    else:
+        return None
     relative = tuple(
         subtract(profile_point[index], (axis_origin[index], axis_origin[index]))
         for index in range(3)

@@ -113,12 +113,18 @@ from ._report import (
     AdapterLoss,
     AdapterReport,
     AdapterStatus,
+    AdapterWaiver,
 )
 from ._step_metadata import StepEntityLabels, StepEntityMetadata
 from ._step_repair import (
     add_cylinder_seam,
     audit_shells,
+    BRepHealingDefect,
+    BRepHealingEvidence,
+    BRepHealingFailure,
+    heal_cad_stage,
     repair_record,
+    StepHealingPolicy,
     StepRepairPolicy,
     supporting_plane_sense,
 )
@@ -354,23 +360,6 @@ class _Derived:
 
 _DERIVED = _Derived()
 
-_TOKEN = re.compile(
-    rb"""
-    (?P<space>\s+|/\*.*?\*/)
-    |(?P<ref>\#[0-9]+)
-    |(?P<real>[+-]?[0-9]+\.[0-9]*(?:[Ee][+-]?[0-9]+)?)
-    |(?P<int>[+-]?[0-9]+)
-    |(?P<string>'(?:[^']|'')*')
-    |(?P<binary>"[0-9A-Fa-f]*")
-    |(?P<enum>\.[A-Za-z_][A-Za-z0-9_]*\.)
-    |(?P<keyword>!?[A-Za-z_][A-Za-z0-9_\-]*)
-    |(?P<punct>[(),;=$*])
-    """,
-    re.VERBOSE | re.DOTALL,
-)
-
-type _Token = tuple[str, str, int]
-
 _PAGE_ESCAPE = re.compile(r"\\P[A-I]\\")
 
 
@@ -418,236 +407,6 @@ def _decode_string(raw: str, position: int, /) -> str:
         else:
             raise refuse("malformed", f"offset {position}", "Invalid string escape.")
     return "".join(result)
-
-
-def _tokens(data: bytes | mmap.mmap, /) -> list[_Token]:
-    """Index tokens from the caller-owned buffer without copying it whole."""
-    tokens: list[_Token] = []
-    position = 0
-    while position < len(data):
-        match = _TOKEN.match(data, position)
-        if match is None:
-            raise refuse(
-                "malformed",
-                f"offset {position}",
-                "Unrecognized Part 21 token or unterminated literal.",
-            )
-        kind = match.lastgroup
-        if kind is None:
-            raise CadCodecInvariantError(
-                "STEP.token.kind must name an alternative; got None"
-            )
-        if kind != "space":
-            try:
-                text = match.group().decode("ascii")
-            except UnicodeDecodeError as error:
-                raise refuse(
-                    "malformed",
-                    f"offset {position}",
-                    "STEP tokens must use the Part 21 ASCII character repertoire.",
-                ) from error
-            tokens.append((kind, text, position))
-        position = match.end()
-    return tokens
-
-
-@dataclass(frozen=True, slots=True)
-class _Record:
-    name: str
-    params: tuple[Any, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _Instance:
-    id: int
-    records: tuple[_Record, ...]
-    complex: bool
-
-    @property
-    def names(self) -> frozenset[str]:
-        return frozenset(record.name for record in self.records)
-
-    @property
-    def label(self) -> str:
-        return f"#{self.id} " + "+".join(record.name for record in self.records)
-
-    def record(self, name: str, /) -> _Record:
-        for record in self.records:
-            if record.name == name:
-                return record
-        raise refuse(
-            "malformed", self.label, f"Instance lacks the {name} partial entity."
-        )
-
-
-class _Parser:
-    """Iterative value parser and indexed Part 21 instance graph builder."""
-
-    def __init__(self, tokens: list[_Token]) -> None:
-        self.tokens = tokens
-        self.index = 0
-
-    def _peek(self) -> _Token:
-        if self.index >= len(self.tokens):
-            raise refuse(
-                "malformed", "end of file", "Unexpected end of the exchange structure."
-            )
-        return self.tokens[self.index]
-
-    def _take(self, value: str | None = None, kind: str | None = None) -> _Token:
-        token = self._peek()
-        if (value is not None and token[1] != value) or (
-            kind is not None and token[0] != kind
-        ):
-            raise refuse(
-                "malformed",
-                f"offset {token[2]}",
-                f"Expected {value or kind!s} but found {token[1]!r}.",
-            )
-        self.index += 1
-        return token
-
-    def _value(self) -> Any:
-        frames: list[tuple[str, str | None, list[Any] | None]] = []
-        need_value = True
-        value: Any = None
-        while True:
-            if need_value:
-                kind, text, position = self._peek()
-                match kind:
-                    case "punct" if text == "(":
-                        self.index += 1
-                        if self._peek()[1] == ")":
-                            self.index += 1
-                            value = ()
-                            need_value = False
-                        else:
-                            frames.append(("list", None, []))
-                        continue
-                    case "punct" if text == "$":
-                        self.index += 1
-                        value = None
-                    case "punct" if text == "*":
-                        self.index += 1
-                        value = _DERIVED
-                    case "ref":
-                        self.index += 1
-                        value = _Ref(int(text[1:]))
-                    case "real":
-                        self.index += 1
-                        value = float(text)
-                    case "int":
-                        self.index += 1
-                        value = int(text)
-                    case "string":
-                        self.index += 1
-                        value = _decode_string(text, position)
-                    case "binary":
-                        self.index += 1
-                        value = _Binary(text[1:-1])
-                    case "enum":
-                        self.index += 1
-                        value = _Enum(text[1:-1].upper())
-                    case "keyword":
-                        self.index += 1
-                        self._take("(")
-                        frames.append(("typed", text.upper(), None))
-                        continue
-                    case _:
-                        raise refuse(
-                            "malformed",
-                            f"offset {position}",
-                            f"Unexpected token {text!r}.",
-                        )
-                need_value = False
-                continue
-            if not frames:
-                return value
-            frame_kind, frame_name, frame_values = frames[-1]
-            if frame_kind == "typed":
-                self._take(")")
-                frames.pop()
-                if frame_name is None:
-                    raise CadCodecInvariantError("STEP.typed.name cannot be absent.")
-                value = _Typed(frame_name, value)
-                continue
-            if frame_values is None:
-                raise CadCodecInvariantError("STEP.list.values cannot be absent.")
-            frame_values.append(value)
-            if self._peek()[1] == ",":
-                self.index += 1
-                need_value = True
-                continue
-            self._take(")")
-            frames.pop()
-            value = tuple(frame_values)
-
-    def _list(self) -> tuple[Any, ...]:
-        value = self._value()
-        if not isinstance(value, tuple):
-            raise CadCodecInvariantError("STEP.record.parameters must be a list.")
-        return value
-
-    def _record(self) -> _Record:
-        name = self._take(kind="keyword")[1].upper()
-        return _Record(name, self._list())
-
-    def parse(self) -> tuple[list[_Record], dict[int, _Instance]]:
-        self._take("ISO-10303-21")
-        self._take(";")
-        self._take("HEADER")
-        self._take(";")
-        header: list[_Record] = []
-        while self._peek()[1] != "ENDSEC":
-            header.append(self._record())
-            self._take(";")
-        self._take("ENDSEC")
-        self._take(";")
-        self._take("DATA")
-        if self._peek()[1] == "(":
-            self._list()
-        self._take(";")
-        instances: dict[int, _Instance] = {}
-        while self._peek()[1] != "ENDSEC":
-            reference = self._take(kind="ref")
-            identifier = int(reference[1][1:])
-            if identifier in instances:
-                raise refuse("malformed", reference[1], "Duplicate instance name.")
-            self._take("=")
-            if self._peek()[1] == "(":
-                self._take("(")
-                records = []
-                while self._peek()[1] != ")":
-                    records.append(self._record())
-                self._take(")")
-                if not records:
-                    raise refuse("malformed", reference[1], "Empty complex instance.")
-                names: set[str] = set()
-                repeated: set[str] = set()
-                for record in records:
-                    (repeated if record.name in names else names).add(record.name)
-                if repeated:
-                    raise refuse(
-                        "malformed",
-                        reference[1],
-                        f"STEP.complex_instance.partials must name each entity once; got repeated {sorted(repeated)}.",
-                    )
-                instance = _Instance(identifier, tuple(records), True)
-            else:
-                instance = _Instance(identifier, (self._record(),), False)
-            self._take(";")
-            instances[identifier] = instance
-        self._take("ENDSEC")
-        self._take(";")
-        if self._peek()[1] == "DATA":
-            raise refuse(
-                "unsupported-entity", "DATA", "Multiple data sections are not supported."
-            )
-        self._take("END-ISO-10303-21")
-        self._take(";")
-        if self.index != len(self.tokens):
-            raise refuse("malformed", "trailer", "Content follows END-ISO-10303-21.")
-        return header, instances
 
 
 def _references(value: Any, /) -> Iterator[int]:
@@ -820,10 +579,13 @@ class _Decoder:
         instances: dict[int, _Instance],
         policy: CadImportPolicy,
         repair_policy: StepRepairPolicy,
+        *,
+        healing_policy: StepHealingPolicy | None = None,
     ) -> None:
         self.instances = instances
         self.policy = policy
         self.repair_policy = repair_policy
+        self.healing_policy = healing_policy
         self.repairs: list[AdapterLoss] = []
         self.shell_labels: list[str] = []
         self.orientation_assumptions: tuple[str, ...] = ()
@@ -1697,6 +1459,7 @@ class _Decoder:
         stage = self._stage()
         try:
             directed = (start, end) if same_sense else (end, start)
+            admitted_tolerance = stage.staging_tolerance
             parameter_range = None
             if trim is not None:
                 lower, upper = trim[0]
@@ -1706,14 +1469,14 @@ class _Decoder:
                 )
                 vertices = np.asarray([stage.vertices[index] for index in directed])
                 gaps = np.linalg.norm(endpoints - vertices, axis=1)
-                if np.all(gaps <= stage.tolerance):
+                if np.all(gaps <= admitted_tolerance):
                     parameter_range = (lower, upper)
                 else:
                     first, first_gap = curve_parameter(curve, vertices[0])
                     last, last_gap = curve_parameter(curve, vertices[1])
-                    if max(first_gap, last_gap) > stage.tolerance:
+                    if max(first_gap, last_gap) > admitted_tolerance:
                         raise ValueError(
-                            f"STEP.edge.vertex_gap must not exceed {stage.tolerance}; got {max(first_gap, last_gap)}"
+                            f"STEP.edge.vertex_gap must not exceed {admitted_tolerance}; got {max(first_gap, last_gap)}"
                         )
                     period = curve.period
                     if period is not None:
@@ -1721,9 +1484,9 @@ class _Decoder:
                         last = lower + (last - lower) % period
                         if last <= first:
                             last += period
-                    if gaps[0] <= stage.tolerance:
+                    if gaps[0] <= admitted_tolerance:
                         first = lower
-                    if gaps[1] <= stage.tolerance:
+                    if gaps[1] <= admitted_tolerance:
                         last = upper
                     if first < lower or last > upper or last <= first:
                         raise ValueError(
@@ -1756,6 +1519,21 @@ class _Decoder:
         except CadInterchangeError:
             raise
         except ValueError as error:
+            if self.healing_policy is not None:
+                defect = BRepHealingDefect(
+                    instance.label,
+                    "vertex-gap",
+                    float("inf"),
+                    self.healing_policy.max_healing_tolerance,
+                    str(error),
+                )
+                raise BRepHealingFailure(
+                    str(error),
+                    defects=(defect,),
+                    entity=instance.label,
+                    chain=tuple(self.chain),
+                    stage=stage,
+                ) from error
             raise self._refuse("inconsistent-geometry", instance, str(error)) from error
         self._leave()
         edge = _Edge(
@@ -1830,7 +1608,16 @@ class _Decoder:
             )
             self._leave()
         self._leave()
-        if not coedges and not self.repair_policy.add_missing_seams:
+        if not coedges and not (
+            self.repair_policy.add_missing_seams
+            or (
+                self.healing_policy is not None
+                and (
+                    self.healing_policy.add_missing_seams
+                    or self.healing_policy.normalize_periodic_seams
+                )
+            )
+        ):
             raise self._refuse("malformed", instance, "An edge loop requires edges.")
         return coedges
 
@@ -1841,6 +1628,8 @@ class _Decoder:
         same_sense: bool,
         instance: _Instance,
     ) -> bool:
+        if self.healing_policy is not None and self.healing_policy.orient_general_shells:
+            return same_sense
         if not self.repair_policy.orient_face_senses:
             return same_sense
         if not isinstance(patch, PlanePatch):
@@ -1869,6 +1658,11 @@ class _Decoder:
         outer_known: bool,
         instance: _Instance,
     ) -> tuple[list[list[StagedCoedge]], bool]:
+        if self.healing_policy is not None and (
+            self.healing_policy.normalize_periodic_seams
+            or self.healing_policy.add_missing_seams
+        ):
+            return loops, outer_known
         if not self.repair_policy.add_missing_seams:
             return loops, outer_known
         stage = self._stage()
@@ -2019,7 +1813,9 @@ class _Decoder:
                 instance,
                 f"Shell entity {record.name} is not supported.",
             )
-        if self.repair_policy.orient_face_senses:
+        if self.repair_policy.orient_face_senses and not (
+            self.healing_policy is not None and self.healing_policy.orient_general_shells
+        ):
             reachable = {instance.id}
             pending = [instance.id]
             while pending:
@@ -2092,7 +1888,14 @@ class _Decoder:
         self._enter(instance)
         self._check_units(instance)
         record = self._simple(instance)
-        if self.repair_policy.orient_face_senses and record.name == "BREP_WITH_VOIDS":
+        if (
+            self.repair_policy.orient_face_senses
+            and record.name == "BREP_WITH_VOIDS"
+            and not (
+                self.healing_policy is not None
+                and self.healing_policy.orient_general_shells
+            )
+        ):
             raise self._refuse(
                 "unsupported-entity",
                 instance,
@@ -2682,6 +2485,161 @@ class _DecodedStep(StrictModule):
     schema: StepSchema = eqx.field(static=True)
     units: _Units = eqx.field(static=True)
     decoder: _Decoder = eqx.field(static=True)
+    healing_evidence: BRepHealingEvidence | None = eqx.field(static=True, default=None)
+
+
+def _parse_step_native(
+    data: bytes | mmap.mmap, /
+) -> tuple[list[_Record], dict[int, _Instance], dict[int, tuple[int, ...]]]:
+    """Parse and graph-validate Part-21 bytes via the native C++20 streaming codec."""
+    from .._meshcore import step_parse_native
+
+    ast = step_parse_native(memoryview(data), validate_graph=True)
+    if not ast.ok:
+        chain = tuple(f"#{eid}" for eid in ast.error_chain)
+        entity = (
+            f"#{ast.error_entity_id}"
+            if ast.error_entity_id > 0
+            else f"offset {ast.error_byte_offset}"
+        )
+        # StepErrorKind: 10=kDanglingReference, 11=kCyclicReference, 12=kUnsupportedMultipleDataSections
+        if ast.error_kind == 10:
+            raise refuse("dangling-reference", entity, ast.error_message, chain)
+        if ast.error_kind == 11:
+            raise refuse("cyclic-reference", entity, ast.error_message, chain)
+        if ast.error_kind == 12:
+            raise refuse("unsupported-entity", "DATA", ast.error_message, chain)
+        raise refuse("malformed", entity, ast.error_message, chain)
+
+    raw_view = memoryview(data)
+    type_names = ast.type_names
+    values_arr = ast.values
+    n_values = len(values_arr)
+    hydrated: list[Any] = [None] * n_values
+
+    # Hydrate flat value arena bottom-up (children precede parents? No: parents may
+    # precede or follow children; hydrate via explicit iterative 2-pass stack!).
+    # StepValueKind: 0=Null, 1=Derived, 2=Int, 3=Real, 4=String, 5=Enum, 6=Ref, 7=List, 8=Typed, 9=Binary
+    kinds = values_arr["kind"]
+    int_vals = values_arr["int_val"]
+    real_vals = values_arr["real_val"]
+    raw_offs = values_arr["raw_offset"]
+    raw_lens = values_arr["raw_length"]
+    child_offs = values_arr["child_offset"]
+    child_cnts = values_arr["child_count"]
+    type_ids = values_arr["type_name_id"]
+
+    # Pass 1: hydrate all scalar leaf values.
+    for idx in range(n_values):
+        k = int(kinds[idx])
+        if k == 0:
+            hydrated[idx] = None
+        elif k == 1:
+            hydrated[idx] = _DERIVED
+        elif k == 2:
+            hydrated[idx] = int(int_vals[idx])
+        elif k == 3:
+            hydrated[idx] = float(real_vals[idx])
+        elif k == 4:
+            off = int(raw_offs[idx])
+            ln = int(raw_lens[idx])
+            raw_str = bytes(raw_view[off : off + ln]).decode("ascii")
+            hydrated[idx] = _decode_string(raw_str, off)
+        elif k == 5:
+            hydrated[idx] = _Enum(type_names[int(type_ids[idx])])
+        elif k == 6:
+            hydrated[idx] = _Ref(int(int_vals[idx]))
+        elif k == 9:
+            off = int(raw_offs[idx])
+            ln = int(raw_lens[idx])
+            raw_bin = bytes(raw_view[off : off + ln]).decode("ascii")
+            hydrated[idx] = _Binary(raw_bin[1:-1])
+
+    # Pass 2: hydrate composite kList (7) and kTyped (8) values iteratively.
+    done = [int(kinds[idx]) not in (7, 8) for idx in range(n_values)]
+    for root in range(n_values):
+        if done[root]:
+            continue
+        stack: list[tuple[int, bool]] = [(root, False)]
+        while stack:
+            idx, expanded = stack.pop()
+            if done[idx]:
+                continue
+            k = int(kinds[idx])
+            c_off = int(child_offs[idx])
+            c_cnt = int(child_cnts[idx])
+            if not expanded:
+                stack.append((idx, True))
+                if k == 7:
+                    for j in range(c_off, c_off + c_cnt):
+                        if not done[j]:
+                            stack.append((j, False))
+                else:
+                    if not done[c_off]:
+                        stack.append((c_off, False))
+                continue
+            if k == 7:
+                hydrated[idx] = tuple(hydrated[c_off : c_off + c_cnt])
+            else:
+                hydrated[idx] = _Typed(type_names[int(type_ids[idx])], hydrated[c_off])
+            done[idx] = True
+
+    header: list[_Record] = []
+    for row in ast.header_records:
+        off = int(row["arg_offset"])
+        cnt = int(row["arg_count"])
+        header.append(
+            _Record(
+                type_names[int(row["type_name_id"])], tuple(hydrated[off : off + cnt])
+            )
+        )
+
+    parts_arr = ast.parts
+    instances: dict[int, _Instance] = {}
+    children: dict[int, tuple[int, ...]] = {}
+    for erow in ast.entities:
+        eid = int(erow["id"])
+        p_off = int(erow["part_offset"])
+        p_cnt = int(erow["part_count"])
+        is_c = bool(erow["is_complex"])
+        recs = tuple(
+            _Record(
+                type_names[int(parts_arr[p]["type_name_id"])],
+                tuple(
+                    hydrated[
+                        int(parts_arr[p]["arg_offset"]) : int(parts_arr[p]["arg_offset"])
+                        + int(parts_arr[p]["arg_count"])
+                    ]
+                ),
+            )
+            for p in range(p_off, p_off + p_cnt)
+        )
+        inst = _Instance(eid, recs, is_c)
+        instances[eid] = inst
+        children[eid] = tuple(
+            dict.fromkeys(child for rec in recs for child in _references(rec.params))
+        )
+    return header, instances, children
+
+
+def _resolve_step_healing_policy(
+    policy: CadImportPolicy,
+    healing_policy: StepHealingPolicy | None,
+    /,
+) -> StepHealingPolicy | None:
+    if healing_policy is not None and not isinstance(healing_policy, StepHealingPolicy):
+        raise TypeError(
+            f"healing_policy must be StepHealingPolicy or None; got {type(healing_policy).__name__}"
+        )
+    if (
+        healing_policy is not None
+        and policy.healing_policy is not None
+        and healing_policy.policy_id != policy.healing_policy.policy_id
+    ):
+        raise ValueError(
+            "Conflicting StepHealingPolicy values supplied via CadImportPolicy.healing_policy and healing_policy."
+        )
+    return healing_policy if healing_policy is not None else policy.healing_policy
 
 
 def _decode(
@@ -2690,12 +2648,28 @@ def _decode(
     /,
     *,
     repair_policy: StepRepairPolicy,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> _DecodedStep:
-    parser = _Parser(_tokens(resource.data))
-    header, instances = parser.parse()
+    header, instances, children = _parse_step_native(resource.data)
     schema = _schema(header)
-    _, children = _check_graph(instances)
-    decoder = _Decoder(instances, policy, repair_policy)
+    active_healing = _resolve_step_healing_policy(policy, healing_policy)
+    effective_repair = (
+        repair_policy
+        if active_healing is None
+        else StepRepairPolicy(
+            add_missing_seams=(
+                repair_policy.add_missing_seams or active_healing.add_missing_seams
+            ),
+            reverse_inverted_shells=(
+                repair_policy.reverse_inverted_shells
+                or active_healing.reverse_inverted_shells
+            ),
+            orient_face_senses=(
+                repair_policy.orient_face_senses or active_healing.orient_face_senses
+            ),
+        )
+    )
+    decoder = _Decoder(instances, policy, effective_repair, healing_policy=active_healing)
     decoder.children = children
     for uncertainty in _instances_named(instances, "UNCERTAINTY_MEASURE_WITH_UNIT"):
         decoder._record_uncertainty(_Ref(uncertainty.id))
@@ -2743,6 +2717,9 @@ def _decode(
         max(1.0, extent * max(factors)),
         policy.pcurve_fit,
         relative_geometric_tolerance=policy.relative_geometric_tolerance,
+        healing_tolerance=(
+            0.0 if active_healing is None else active_healing.max_healing_tolerance
+        ),
     )
     decoder.stage = stage
     for representation in representations:
@@ -2773,28 +2750,55 @@ def _decode(
     units = decoder._context_units(decoder._items_context(representations[0].id))
     digest = resource.digest
     identity = resource.source_identity("step")
+    healing_evidence: BRepHealingEvidence | None = None
     try:
-        model = stage.publish(
-            coordinate_contract=policy.coordinate_contract,
-            source_id=identity,
-            source_format="step",
-            source_digest=digest,
-            import_policy_id=policy.policy_id,
-            tessellation=(
-                None if policy.maximum_placement_deviation > 0.0 else policy.tessellation
-            ),
-        )
-        model, repairs, decoder.orientation_assumptions = audit_shells(
-            model, repair_policy, tuple(decoder.shell_labels)
-        )
-        decoder.repairs.extend(repairs)
+        if active_healing is not None:
+            model, healing_evidence, healing_losses = heal_cad_stage(
+                stage,
+                active_healing,
+                coordinate_contract=policy.coordinate_contract,
+                source_id=identity,
+                source_format="step",
+                source_digest=digest,
+                import_policy_id=policy.policy_id,
+                tessellation=(
+                    None
+                    if policy.maximum_placement_deviation > 0.0
+                    else policy.tessellation
+                ),
+                shell_labels=tuple(decoder.shell_labels),
+            )
+            decoder.repairs.extend(healing_losses)
+        else:
+            model = stage.publish(
+                coordinate_contract=policy.coordinate_contract,
+                source_id=identity,
+                source_format="step",
+                source_digest=digest,
+                import_policy_id=policy.policy_id,
+                tessellation=(
+                    None
+                    if policy.maximum_placement_deviation > 0.0
+                    else policy.tessellation
+                ),
+            )
+            model, repairs, decoder.orientation_assumptions = audit_shells(
+                model, repair_policy, tuple(decoder.shell_labels)
+            )
+            decoder.repairs.extend(repairs)
         if policy.maximum_placement_deviation > 0.0:
             model = certify_placed_model(model, policy)
     except CadInterchangeError:
         raise
     except ValueError as error:
         raise refuse("inconsistent-geometry", "DATA", str(error)) from error
-    return _DecodedStep(model=model, schema=schema, units=units, decoder=decoder)
+    return _DecodedStep(
+        model=model,
+        schema=schema,
+        units=units,
+        decoder=decoder,
+        healing_evidence=healing_evidence,
+    )
 
 
 def _numbers(value: Any, /) -> Iterator[float]:
@@ -2929,7 +2933,7 @@ def _metadata_product_names(decoder: _Decoder, names: dict[int, list[str]], /) -
         for representation in representations:
             solids = decoder.representations.get(representation, [])
             for key, index in decoder.solids.items():
-                if index in solids and name:
+                if index in solids and name and key in names:
                     names[key].append(name)
 
 
@@ -2978,10 +2982,26 @@ def _metadata_layers(decoder: _Decoder, layers: dict[int, list[str]], /) -> None
 def _entity_metadata(model: BRepModel, decoder: _Decoder, /) -> StepEntityMetadata:
     """Bind presentation only through explicit source entity relationships."""
     targets = {
-        **{key: model.vertex_ids[index] for key, index in decoder.vertices.items()},
-        **{key: model.edge_ids[edge.index] for key, edge in decoder.edges.items()},
-        **{key: model.face_ids[index] for key, (index, _) in decoder.faces.items()},
-        **{key: model.solid_ids[index] for key, index in decoder.solids.items()},
+        **{
+            key: model.vertex_ids[index]
+            for key, index in decoder.vertices.items()
+            if 0 <= index < len(model.vertex_ids)
+        },
+        **{
+            key: model.edge_ids[edge.index]
+            for key, edge in decoder.edges.items()
+            if 0 <= edge.index < len(model.edge_ids)
+        },
+        **{
+            key: model.face_ids[index]
+            for key, (index, _) in decoder.faces.items()
+            if 0 <= index < len(model.face_ids)
+        },
+        **{
+            key: model.solid_ids[index]
+            for key, index in decoder.solids.items()
+            if 0 <= index < len(model.solid_ids)
+        },
     }
     names: dict[int, list[str]] = {key: [] for key in targets}
     colors: dict[int, list[tuple[float, float, float]]] = {key: [] for key in targets}
@@ -3075,6 +3095,15 @@ def _import_report(
             separators=(",", ":"),
         ),
     }
+    waivers = tuple(
+        AdapterWaiver(
+            loss,
+            f"Explicit STEP import under StepHealingPolicy {decoder.healing_policy.policy_id} "
+            "accepts this audited geometry-healing transformation.",
+        )
+        for loss in losses
+        if loss.changes_interpretation and decoder.healing_policy is not None
+    )
     return AdapterReport(
         AdapterStatus.DECLARED_LOSS if losses else AdapterStatus.LOSSLESS,
         "step",
@@ -3106,6 +3135,7 @@ def _import_report(
         assumptions=("external instance numbers are provenance only",)
         + decoder.orientation_assumptions,
         losses=losses,
+        waivers=waivers,
     )
 
 
@@ -3116,11 +3146,17 @@ def decode_step_resource(
     /,
     *,
     repair_policy: StepRepairPolicy | None = None,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
     """Decode one caller-owned or mapped STEP Part 21 source."""
     repair_policy = StepRepairPolicy() if repair_policy is None else repair_policy
     try:
-        decoded = _decode(resource, policy, repair_policy=repair_policy)
+        decoded = _decode(
+            resource,
+            policy,
+            repair_policy=repair_policy,
+            healing_policy=healing_policy,
+        )
     except CadInterchangeError:
         raise
     except (
@@ -3183,6 +3219,7 @@ def decode_step_resource(
         source_tolerance=max(decoder.source_uncertainties.values(), default=None),
         source_tolerances=tuple(sorted(decoder.raw_source_uncertainties.items())),
         tolerance_evidence=tolerance_evidence,
+        healing_evidence=decoded.healing_evidence,
     )
 
 
@@ -3194,6 +3231,7 @@ def decode_step_bytes(
     *,
     source_path: str | None = None,
     repair_policy: StepRepairPolicy | None = None,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
     """Decode caller-owned STEP bytes."""
     return decode_cad_bytes(
@@ -3202,6 +3240,7 @@ def decode_step_bytes(
         decoder=partial(
             decode_step_resource,
             repair_policy=repair_policy,
+            healing_policy=healing_policy,
         ),
         source_path=source_path,
     )
@@ -3215,6 +3254,7 @@ def read_step(
     *,
     trusted_root: str | os.PathLike[str],
     repair_policy: StepRepairPolicy | None = None,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
     """Decode one descriptor-owned local STEP source."""
     return read_cad_file(
@@ -3223,6 +3263,7 @@ def read_step(
         decoder=partial(
             decode_step_resource,
             repair_policy=repair_policy,
+            healing_policy=healing_policy,
         ),
         trusted_root=trusted_root,
     )

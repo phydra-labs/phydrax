@@ -44,6 +44,7 @@ import mmap
 import os
 from dataclasses import dataclass, field
 from fractions import Fraction
+from functools import partial
 from math import cos, degrees, isfinite, radians, sin
 from pathlib import Path
 from typing import assert_never, final
@@ -110,12 +111,24 @@ from ._cad_carriers import (
     surface_tag,
 )
 from ._cad_io import CadResource, decode_cad_bytes, read_cad_file
-from ._report import AdapterFormatProfile, AdapterLoss, AdapterReport, AdapterStatus
+from ._report import (
+    AdapterFormatProfile,
+    AdapterLoss,
+    AdapterReport,
+    AdapterStatus,
+    AdapterWaiver,
+)
+from ._step_repair import (
+    BRepHealingDefect,
+    BRepHealingEvidence,
+    BRepHealingFailure,
+    heal_cad_stage,
+    StepHealingPolicy,
+)
 
 
 _FORMAT = "iges"
 _SCHEMA = "iges-5.3"
-_SECTIONS = "SGDPT"
 
 # IGES global unit flags: (standard name, rational meters per unit).
 _UNITS: dict[int, tuple[str, Fraction]] = {
@@ -213,60 +226,6 @@ class _Entry:
         return f"D{self.number} E{self.entity_type}"
 
 
-def _split_parameters(
-    text: str, parameter_delimiter: str, record_delimiter: str, label: str, /
-) -> tuple[list[_Parameter], int]:
-    """Parse free-format parameters, with Hollerith extents checked against input."""
-    values: list[_Parameter] = []
-    position = 0
-    length = len(text)
-    while True:
-        while position < length and text[position] == " ":
-            position += 1
-        start = position
-        while position < length and text[position].isdigit():
-            position += 1
-        if position < length and position > start and text[position] == "H":
-            count = int(text[start:position])
-            value_start = position + 1
-            if count > length - value_start:
-                raise refuse(
-                    "malformed",
-                    label,
-                    "iges.parameters.string must fit its declared length; got truncated text",
-                )
-            value = _Hollerith(text[value_start : value_start + count])
-            position = value_start + count
-            while position < length and text[position] == " ":
-                position += 1
-        else:
-            position = start
-            while position < length and text[position] not in (
-                parameter_delimiter,
-                record_delimiter,
-            ):
-                position += 1
-            token = text[start:position].strip()
-            value = token if token else None
-        values.append(value)
-        if position >= length:
-            raise refuse(
-                "malformed",
-                label,
-                "iges.parameters.record must end with a record delimiter; got unterminated text",
-            )
-        delimiter = text[position]
-        position += 1
-        if delimiter == record_delimiter:
-            return values, position
-        if delimiter != parameter_delimiter:
-            raise refuse(
-                "malformed",
-                label,
-                f"iges.parameters.delimiter must match the declared delimiters; got {delimiter!r}",
-            )
-
-
 def _integer(value: _Parameter, label: str, default: int | None = None) -> int:
     if value is None:
         if default is None:
@@ -334,119 +293,6 @@ class _File:
     minimum_resolution: _Parameter
 
 
-def _lines(data: bytes | mmap.mmap, label: str) -> dict[str, list[str]]:
-    sections: dict[str, list[str]] = {letter: [] for letter in _SECTIONS}
-    order = ""
-    offset = 0
-    index = 0
-    length = len(data)
-    while offset < length:
-        end = data.find(b"\n", offset)
-        next_offset = length if end < 0 else end + 1
-        raw_bytes = data[offset : length if end < 0 else end]
-        offset = next_offset
-        index += 1
-        if raw_bytes.endswith(b"\r"):
-            raw_bytes = raw_bytes[:-1]
-        try:
-            raw = raw_bytes.decode("ascii")
-        except UnicodeDecodeError as error:
-            raise refuse(
-                "malformed",
-                f"line {index}",
-                "iges.file.encoding must be ASCII; got non-ASCII bytes",
-            ) from error
-        if not raw.strip():
-            continue
-        if len(raw) != 80:
-            raise refuse(
-                "malformed",
-                f"line {index}",
-                f"iges.file.record must contain exactly 80 columns; got {len(raw)}",
-            )
-        line = raw
-        letter = line[72]
-        if letter in ("B", "C"):
-            raise refuse(
-                "unsupported-entity",
-                f"line {index}",
-                f"iges.file.section must use uncompressed ASCII records; got {letter!r}",
-            )
-        if letter not in sections:
-            raise refuse(
-                "malformed",
-                f"line {index}",
-                f"iges.file.section must name an S/G/D/P/T section; got {letter!r}",
-            )
-        if not order or order[-1] != letter:
-            if letter in order or (
-                order and _SECTIONS.index(letter) < _SECTIONS.index(order[-1])
-            ):
-                raise refuse(
-                    "malformed",
-                    f"line {index}",
-                    f"iges.file.sections must follow S/G/D/P/T order; got {order + letter!r}",
-                )
-            order += letter
-        sequence = line[73:80].strip()
-        if not sequence.isdigit() or int(sequence) != len(sections[letter]) + 1:
-            raise refuse(
-                "malformed",
-                f"line {index}",
-                f"iges.file.sequence must be consecutive within section {letter}; got {sequence!r}",
-            )
-        sections[letter].append(line)
-    if order[:1] != "S" or "G" not in order or "D" not in order or "P" not in order:
-        raise refuse(
-            "malformed", label, f"iges.file.sections must include S/G/D/P; got {order!r}"
-        )
-    if order[-1] != "T" or len(sections["T"]) != 1:
-        raise refuse(
-            "malformed",
-            label,
-            "iges.file.termination must contain one final T record; got missing or repeated termination",
-        )
-    terminate = sections["T"][0]
-    counts = [terminate[8 * i + 1 : 8 * i + 8].strip() for i in range(4)]
-    expected = [len(sections[letter]) for letter in "SGDP"]
-    if [int(value) if value.isdigit() else -1 for value in counts] != expected:
-        raise refuse(
-            "malformed",
-            "T",
-            f"iges.file.termination_counts must match {expected!r}; got {counts!r}",
-        )
-    return sections
-
-
-def _global(lines: list[str]) -> tuple[str, str, list[_Parameter]]:
-    text = "".join(line[:72] for line in lines)
-    parameter_delimiter, record_delimiter = ",", ";"
-    position = 0
-    if text.startswith("1H"):
-        parameter_delimiter = text[2]
-        position = 3
-    if text[position : position + 1] != parameter_delimiter:
-        raise refuse(
-            "malformed",
-            "G",
-            "iges.global.parameter_delimiter must separate its declaration; got malformed delimiter text",
-        )
-    position += 1
-    if text.startswith("1H", position):
-        record_delimiter = text[position + 2]
-        position += 3
-    if text[position : position + 1] != parameter_delimiter:
-        raise refuse(
-            "malformed",
-            "G",
-            "iges.global.record_delimiter must have a separated declaration; got malformed delimiter text",
-        )
-    values, _ = _split_parameters(
-        text[position + 1 :], parameter_delimiter, record_delimiter, "G"
-    )
-    return parameter_delimiter, record_delimiter, [None, None, *values]
-
-
 def _units(values: list[_Parameter]) -> tuple[int, Fraction]:
     padded = values + [None] * max(0, 16 - len(values))
     scale = _real(padded[12], "G13", 1.0)
@@ -480,68 +326,62 @@ def _units(values: list[_Parameter]) -> tuple[int, Fraction]:
 
 
 def _decode(data: bytes | mmap.mmap) -> _File:
-    sections = _lines(data, "file")
-    parameter_delimiter, record_delimiter, global_values = _global(sections["G"])
+    from .._meshcore import iges_parse_native
+
+    ast = iges_parse_native(memoryview(data), validate_graph=False)
+    if not ast.ok:
+        label = (
+            f"D{ast.error_de_pointer}"
+            if ast.error_de_pointer > 0
+            else f"line {ast.error_line_number}"
+        )
+        chain = tuple(f"D{p}" for p in ast.error_chain)
+        # IgesErrorKind: 4=kUnsupportedFormat, 20=kDanglingReference, 21=kCyclicReference
+        if ast.error_kind == 4:
+            raise refuse("unsupported-entity", label, ast.error_message, chain)
+        if ast.error_kind == 20:
+            raise refuse("dangling-reference", label, ast.error_message, chain)
+        if ast.error_kind == 21:
+            raise refuse("cyclic-reference", label, ast.error_message, chain)
+        raise refuse("malformed", label, ast.error_message, chain)
+
+    arena = ast.arena
+    params_arr = ast.params
+    p_kinds = params_arr["kind"]
+    p_offs = params_arr["raw_offset"]
+    p_lens = params_arr["raw_length"]
+
+    def _materialize_param(idx: int) -> _Parameter:
+        k = int(p_kinds[idx])
+        if k == 0:
+            return None
+        off = int(p_offs[idx])
+        ln = int(p_lens[idx])
+        text = arena[off : off + ln].decode("ascii")
+        if k == 3:
+            return _Hollerith(text)
+        return text
+
+    g_off = ast.global_param_offset
+    g_cnt = ast.global_param_count
+    global_values: list[_Parameter] = [
+        _materialize_param(i) for i in range(g_off, g_off + g_cnt)
+    ]
     unit_flag, unit_meters = _units(global_values)
-    directory = sections["D"]
-    if len(directory) % 2:
-        raise refuse(
-            "malformed",
-            "D",
-            f"iges.directory.records must occur in pairs; got {len(directory)} records",
-        )
-    parameters = sections["P"]
+
     entries: dict[int, _Entry] = {}
-    for index in range(0, len(directory), 2):
-        number = index + 1
-        label = f"D{number}"
-        first = [directory[index][8 * k : 8 * k + 8].strip() for k in range(9)]
-        second = [directory[index + 1][8 * k : 8 * k + 8] for k in range(9)]
-        entity_type = _integer(first[0] or None, label)
-        if _integer(second[0].strip() or None, label) != entity_type:
-            raise refuse(
-                "malformed",
-                label,
-                "iges.directory.entity_type must agree across its two records; got conflicting type fields",
-            )
-        pointer = _integer(first[1] or None, label)
-        count = _integer(second[3].strip() or None, label)
-        if pointer < 1 or count < 1 or pointer + count - 1 > len(parameters):
-            raise refuse(
-                "dangling-reference",
-                label,
-                f"iges.directory.parameter_range must lie within the P section; got pointer {pointer}, count {count}",
-            )
-        records = parameters[pointer - 1 : pointer - 1 + count]
-        if any(
-            not record[64:72].strip().isdigit() or int(record[64:72]) != number
-            for record in records
-        ):
-            raise refuse(
-                "malformed",
-                label,
-                "iges.parameters.directory_pointer must reference its directory entry; got a conflicting pointer",
-            )
-        text = "".join(record[:64] for record in records)
-        values, _ = _split_parameters(
-            text,
-            parameter_delimiter,
-            record_delimiter,
-            label,
-        )
-        if not values or _integer(values[0], label) != entity_type:
-            raise refuse(
-                "malformed",
-                label,
-                "iges.parameters.entity_type must match its directory entry; got a conflicting type",
-            )
-        entries[number] = _Entry(
-            number,
-            entity_type,
-            _integer(first[6] or None, label, 0),
-            _integer(second[4].strip() or None, label, 0),
-            tuple(values[1:]),
-            second[7].strip(),
+    for row in ast.entries:
+        de_ptr = int(row["de_pointer"])
+        off = int(row["param_offset"])
+        cnt = int(row["param_count"])
+        label_bytes = bytes(row["label"]).split(b"\x00", 1)[0]
+        entries[de_ptr] = _Entry(
+            de_ptr,
+            int(row["entity_type"]),
+            int(row["transform_ptr"]),
+            int(row["form"]),
+            tuple(_materialize_param(i) for i in range(off, off + cnt)),
+            label_bytes.decode("ascii").strip(),
         )
     return _File(
         unit_flag,
@@ -557,14 +397,25 @@ def _decode(data: bytes | mmap.mmap) -> _File:
 class _Resolver:
     """Lower the IGES entity graph to one native stage."""
 
-    def __init__(self, file: _File, policy: CadImportPolicy, factor: float) -> None:
+    def __init__(
+        self,
+        file: _File,
+        policy: CadImportPolicy,
+        factor: float,
+        *,
+        healing_policy: StepHealingPolicy | None = None,
+    ) -> None:
         self.file = file
         self.policy = policy
         self.factor = factor
+        self.healing_policy = healing_policy
         self.stage = CadStage(
             1.0,
             policy.pcurve_fit,
             relative_geometric_tolerance=policy.relative_geometric_tolerance,
+            healing_tolerance=(
+                0.0 if healing_policy is None else healing_policy.max_healing_tolerance
+            ),
         )
         self.active: list[int] = []
         self.used: set[int] = set()
@@ -1989,7 +1840,7 @@ class _Resolver:
                 dtype=np.float64,
             )
             points.append(ends)
-        tolerance = self.stage.tolerance
+        tolerance = self.stage.staging_tolerance
         vertices = []
         for index, ends in enumerate(points):
             start = vertices[-1] if vertices else self.stage.vertex(ends[0], entry.name)
@@ -1997,7 +1848,23 @@ class _Resolver:
             if closing:
                 end = vertices[0] if vertices else start
                 reference = points[0][0]
-                if np.linalg.norm(ends[1] - reference) > tolerance:
+                gap = float(np.linalg.norm(ends[1] - reference))
+                if gap > tolerance:
+                    if self.healing_policy is not None:
+                        defect = BRepHealingDefect(
+                            entry.name,
+                            "vertex-gap",
+                            gap,
+                            tolerance,
+                            f"IGES boundary closing gap {gap:.3e} exceeds tolerance {tolerance:.3e}.",
+                        )
+                        raise BRepHealingFailure(
+                            defect.message,
+                            defects=(defect,),
+                            entity=entry.name,
+                            chain=chain,
+                            stage=self.stage,
+                        )
                     raise refuse(
                         "inconsistent-geometry",
                         entry.name,
@@ -2005,7 +1872,23 @@ class _Resolver:
                         chain,
                     )
             else:
-                if np.linalg.norm(ends[1] - points[index + 1][0]) > tolerance:
+                gap = float(np.linalg.norm(ends[1] - points[index + 1][0]))
+                if gap > tolerance:
+                    if self.healing_policy is not None:
+                        defect = BRepHealingDefect(
+                            entry.name,
+                            "vertex-gap",
+                            gap,
+                            tolerance,
+                            f"IGES boundary segment gap {gap:.3e} exceeds tolerance {tolerance:.3e}.",
+                        )
+                        raise BRepHealingFailure(
+                            defect.message,
+                            defects=(defect,),
+                            entity=entry.name,
+                            chain=chain,
+                            stage=self.stage,
+                        )
                     raise refuse(
                         "inconsistent-geometry",
                         entry.name,
@@ -2265,10 +2148,37 @@ class _Resolver:
 # ------------------------------------------------------------------ reader
 
 
-def _import(resource: CadResource, policy: CadImportPolicy, /) -> CadImportResult:
+def _resolve_iges_healing_policy(
+    policy: CadImportPolicy,
+    healing_policy: StepHealingPolicy | None,
+    /,
+) -> StepHealingPolicy | None:
+    if healing_policy is not None and not isinstance(healing_policy, StepHealingPolicy):
+        raise TypeError(
+            f"healing_policy must be StepHealingPolicy or None; got {type(healing_policy).__name__}"
+        )
+    if (
+        healing_policy is not None
+        and policy.healing_policy is not None
+        and healing_policy.policy_id != policy.healing_policy.policy_id
+    ):
+        raise ValueError(
+            "Conflicting StepHealingPolicy values supplied via CadImportPolicy.healing_policy and healing_policy."
+        )
+    return healing_policy if healing_policy is not None else policy.healing_policy
+
+
+def _import(
+    resource: CadResource,
+    policy: CadImportPolicy,
+    /,
+    *,
+    healing_policy: StepHealingPolicy | None = None,
+) -> CadImportResult:
+    active_healing = _resolve_iges_healing_policy(policy, healing_policy)
     file = _decode(resource.data)
     factor = length_factor(file.unit_meters, policy.coordinate_contract)
-    resolver = _Resolver(file, policy, factor)
+    resolver = _Resolver(file, policy, factor, healing_policy=active_healing)
     vertex_lists = [e for e in file.entries.values() if e.entity_type == 502]
     points = [
         resolver.reals(e, 1 + 3 * k, 3) * factor
@@ -2326,14 +2236,31 @@ def _import(resource: CadResource, policy: CadImportPolicy, /) -> CadImportResul
     digest = resource.digest
     identity = resource.source_identity("iges")
     resolver.compact_placed_topology()
-    model = resolver.stage.publish(
-        coordinate_contract=policy.coordinate_contract,
-        source_id=identity,
-        source_format=_FORMAT,
-        source_digest=digest,
-        import_policy_id=policy.policy_id,
-        tessellation=policy.tessellation,
-    )
+    healing_evidence: BRepHealingEvidence | None = None
+    healing_losses: tuple[AdapterLoss, ...] = ()
+    if active_healing is not None:
+        model, healing_evidence, healing_losses = heal_cad_stage(
+            resolver.stage,
+            active_healing,
+            coordinate_contract=policy.coordinate_contract,
+            source_id=identity,
+            source_format=_FORMAT,
+            source_digest=digest,
+            import_policy_id=policy.policy_id,
+            tessellation=policy.tessellation,
+            shell_labels=tuple(
+                f"shell:{idx}" for idx in range(len(resolver.stage.shells))
+            ),
+        )
+    else:
+        model = resolver.stage.publish(
+            coordinate_contract=policy.coordinate_contract,
+            source_id=identity,
+            source_format=_FORMAT,
+            source_digest=digest,
+            import_policy_id=policy.policy_id,
+            tessellation=policy.tessellation,
+        )
     stage = resolver.stage
     losses = [
         AdapterLoss(
@@ -2346,6 +2273,7 @@ def _import(resource: CadResource, policy: CadImportPolicy, /) -> CadImportResul
         )
         for entity_type, count in sorted(dropped.items())
     ]
+    losses.extend(healing_losses)
     losses.extend(cad_import_stage_losses(stage))
     unit_name = _UNITS[file.unit_flag][0]
     resolution_qualifiers: dict[str, str] = {}
@@ -2361,6 +2289,15 @@ def _import(resource: CadResource, policy: CadImportPolicy, /) -> CadImportResul
                 resolution * factor, ".17g"
             ),
         }
+    waivers = tuple(
+        AdapterWaiver(
+            loss,
+            f"Explicit IGES import under StepHealingPolicy {active_healing.policy_id} "
+            "accepts this audited geometry-healing transformation.",
+        )
+        for loss in losses
+        if loss.changes_interpretation and active_healing is not None
+    )
     report = AdapterReport(
         AdapterStatus.DECLARED_LOSS if losses else AdapterStatus.LOSSLESS,
         _FORMAT,
@@ -2391,6 +2328,7 @@ def _import(resource: CadResource, policy: CadImportPolicy, /) -> CadImportResul
             "supplied p-curves retained; absent p-curves require an exact algebraic source map or import refuses",
         ),
         losses=losses,
+        waivers=waivers,
     )
     return CadImportResult(
         model=model,
@@ -2411,16 +2349,21 @@ def _import(resource: CadResource, policy: CadImportPolicy, /) -> CadImportResul
         # IGES declares no gap tolerance (G19 is coordinate discernibility), so
         # the evidence is the model's certified gaps against its own limit.
         tolerance_evidence=build_cad_import_tolerance_evidence(model, ()),
+        healing_evidence=healing_evidence,
     )
 
 
 @checked
 def decode_iges_resource(
-    resource: CadResource, policy: CadImportPolicy, /
+    resource: CadResource,
+    policy: CadImportPolicy,
+    /,
+    *,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
     """Decode one mapped or caller-owned IGES 5.3 resource."""
     try:
-        return _import(resource, policy)
+        return _import(resource, policy, healing_policy=healing_policy)
     except CadInterchangeError:
         raise
     except (
@@ -2435,13 +2378,18 @@ def decode_iges_resource(
 
 @checked
 def decode_iges_bytes(
-    data: bytes, policy: CadImportPolicy, /, *, source_path: str | None = None
+    data: bytes,
+    policy: CadImportPolicy,
+    /,
+    *,
+    source_path: str | None = None,
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
     """Decode caller-owned IGES bytes."""
     return decode_cad_bytes(
         data,
         policy,
-        decoder=decode_iges_resource,
+        decoder=partial(decode_iges_resource, healing_policy=healing_policy),
         source_path=source_path,
     )
 
@@ -2453,12 +2401,13 @@ def read_iges(
     /,
     *,
     trusted_root: str | os.PathLike[str],
+    healing_policy: StepHealingPolicy | None = None,
 ) -> CadImportResult:
     """Decode one descriptor-owned, indexed local IGES file."""
     return read_cad_file(
         path,
         policy,
-        decoder=decode_iges_resource,
+        decoder=partial(decode_iges_resource, healing_policy=healing_policy),
         trusted_root=trusted_root,
     )
 

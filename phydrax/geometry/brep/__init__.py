@@ -27,6 +27,18 @@ _DEFERRED_EXPORTS = {
     "BRepBlendStatus": "._fillet",
     "BRepBlendUnresolved": "._fillet",
     "BRepBlendUnsupported": "._fillet",
+    "BlendProfileMode": "._rolling_ball",
+    "BlendRadiusLaw": "._rolling_ball",
+    "BlendRadiusLawKind": "._rolling_ball",
+    "CornerBlendStrategy": "._rolling_ball",
+    "RollingBallBlendParameterMap": "._fillet_radius_map",
+    "RollingBallRibbonResult": "._rolling_ball",
+    "RollingBallRibbonStatus": "._rolling_ball",
+    "CertifiedApproximationContinuity": "._certified_approximation",
+    "CertifiedApproximationEvidence": "._certified_approximation",
+    "CertifiedApproximationMode": "._certified_approximation",
+    "CertifiedApproximationPolicy": "._certified_approximation",
+    "CertifiedApproximationStatus": "._certified_approximation",
     "BRepSurfaceBridgeEvidence": "._surface_bridge",
     "BRepSurfaceBridgeResult": "._surface_bridge",
     "BridgeSeparation": "._bridge_embedding_proof",
@@ -38,6 +50,38 @@ _DEFERRED_EXPORTS = {
     "BRepDefeatureResult": "._defeature",
     "BRepDefeatureStatus": "._defeature",
     "BRepDefeatureOperation": "._defeature",
+    "BRepDirectEditResult": "._direct_modeling",
+    "DirectModelingStatus": "._direct_modeling",
+    "DirectMoveConstraint": "._direct_modeling",
+    "BRepDraftResult": "._draft",
+    "BRepDraftSpec": "._draft",
+    "DraftNeutralKind": "._draft",
+    "DraftNeutralPlane": "._draft",
+    "DraftStatus": "._draft",
+    "DraftSteppedParting": "._draft",
+    "BRepLoftResult": "._loft_sweep",
+    "BRepLoftSpec": "._loft_sweep",
+    "BRepSweepResult": "._loft_sweep",
+    "BRepSweepSpec": "._loft_sweep",
+    "LoftContinuity": "._loft_sweep",
+    "LoftParameterization": "._loft_sweep",
+    "LoftSweepStatus": "._loft_sweep",
+    "SweepCornerMode": "._loft_sweep",
+    "SweepFrameMode": "._loft_sweep",
+    "BRepShellResult": "._shell_thicken",
+    "BRepThickenResult": "._shell_thicken",
+    "ShellCornerMode": "._shell_thicken",
+    "ShellDirection": "._shell_thicken",
+    "ShellThickenStatus": "._shell_thicken",
+    "SheetMetalBendAllowanceMode": "._sheet_metal",
+    "SheetMetalBendDirection": "._sheet_metal",
+    "SheetMetalBendLine": "._sheet_metal",
+    "SheetMetalBendSpec": "._sheet_metal",
+    "SheetMetalFlangeResult": "._sheet_metal",
+    "SheetMetalReliefKind": "._sheet_metal",
+    "SheetMetalUnfoldResult": "._sheet_metal",
+    "FittedIntersectionBranch": "._native_ssi",
+    "BRepRepairPolicy": "._source_repair",
     "BRepEdgeClassification": "._edge_classification",
     "BRepEntityDimension": "._projection_contracts",
     "BRepEntityId": "._model",
@@ -123,9 +167,29 @@ _DEFERRED_EXPORTS = {
     "brep_cone": "._constructors",
     "brep_cylinder": "._constructors",
     "brep_defeature": "._defeature",
+    "brep_defeature_faces": "._defeature",
+    "brep_draft": "._draft",
     "brep_edge_classification": "._edge_classification",
     "brep_extrusion": "._constructors",
     "brep_fillet": "._fillet",
+    "brep_fillet_chain": "._rolling_ball",
+    "brep_corner_blend": "._rolling_ball",
+    "brep_rolling_ball_blend": "._rolling_ball",
+    "propagate_g1_edge_chain": "._rolling_ball",
+    "trace_certified_blend_ribbon": "._rolling_ball",
+    "brep_loft": "._loft_sweep",
+    "brep_sweep": "._loft_sweep",
+    "certify_surface_regularity": "._loft_sweep",
+    "unify_bspline_curves": "._loft_sweep",
+    "brep_move_faces": "._direct_modeling",
+    "brep_offset_faces": "._direct_modeling",
+    "brep_shell": "._shell_thicken",
+    "brep_thicken": "._shell_thicken",
+    "brep_sheet_flange": "._sheet_metal",
+    "brep_unfold": "._sheet_metal",
+    "fit_intersection_branches": "._native_ssi",
+    "intersect_surfaces_native": "._native_ssi",
+    "heal_brep_model": "._source_repair",
     "brep_surface_bridge": "._surface_bridge",
     "brep_planar_face": "._constructors",
     "brep_revolution": "._constructors",
@@ -167,6 +231,13 @@ if TYPE_CHECKING:
         BRepBooleanResult as BRepBooleanResult,
     )
     from ._bridge_embedding_proof import BridgeSeparation as BridgeSeparation
+    from ._certified_approximation import (
+        CertifiedApproximationContinuity as CertifiedApproximationContinuity,
+        CertifiedApproximationEvidence as CertifiedApproximationEvidence,
+        CertifiedApproximationMode as CertifiedApproximationMode,
+        CertifiedApproximationPolicy as CertifiedApproximationPolicy,
+        CertifiedApproximationStatus as CertifiedApproximationStatus,
+    )
     from ._constructors import (
         assemble_brep_model as assemble_brep_model,
         brep_box as brep_box,
@@ -189,6 +260,7 @@ if TYPE_CHECKING:
     )
     from ._defeature import (
         brep_defeature as brep_defeature,
+        brep_defeature_faces as brep_defeature_faces,
         BRepDefeatureOperation as BRepDefeatureOperation,
         BRepDefeatureResult as BRepDefeatureResult,
         BRepDefeatureStatus as BRepDefeatureStatus,
@@ -200,6 +272,22 @@ if TYPE_CHECKING:
         evaluate_fixed_topology_mesh as evaluate_fixed_topology_mesh,
         FixedTopologyBRepRealization as FixedTopologyBRepRealization,
         FixedTopologyBRepSource as FixedTopologyBRepSource,
+    )
+    from ._direct_modeling import (
+        brep_move_faces as brep_move_faces,
+        brep_offset_faces as brep_offset_faces,
+        BRepDirectEditResult as BRepDirectEditResult,
+        DirectModelingStatus as DirectModelingStatus,
+        DirectMoveConstraint as DirectMoveConstraint,
+    )
+    from ._draft import (
+        brep_draft as brep_draft,
+        BRepDraftResult as BRepDraftResult,
+        BRepDraftSpec as BRepDraftSpec,
+        DraftNeutralKind as DraftNeutralKind,
+        DraftNeutralPlane as DraftNeutralPlane,
+        DraftStatus as DraftStatus,
+        DraftSteppedParting as DraftSteppedParting,
     )
     from ._edge_classification import (
         brep_edge_classification as brep_edge_classification,
@@ -213,6 +301,24 @@ if TYPE_CHECKING:
         BRepBlendStatus as BRepBlendStatus,
         BRepBlendUnresolved as BRepBlendUnresolved,
         BRepBlendUnsupported as BRepBlendUnsupported,
+    )
+    from ._fillet_radius_map import (
+        RollingBallBlendParameterMap as RollingBallBlendParameterMap,
+    )
+    from ._loft_sweep import (
+        brep_loft as brep_loft,
+        brep_sweep as brep_sweep,
+        BRepLoftResult as BRepLoftResult,
+        BRepLoftSpec as BRepLoftSpec,
+        BRepSweepResult as BRepSweepResult,
+        BRepSweepSpec as BRepSweepSpec,
+        certify_surface_regularity as certify_surface_regularity,
+        LoftContinuity as LoftContinuity,
+        LoftParameterization as LoftParameterization,
+        LoftSweepStatus as LoftSweepStatus,
+        SweepCornerMode as SweepCornerMode,
+        SweepFrameMode as SweepFrameMode,
+        unify_bspline_curves as unify_bspline_curves,
     )
     from ._measure import (
         brep_mass_properties as brep_mass_properties,
@@ -230,6 +336,11 @@ if TYPE_CHECKING:
         BRepQualifiedIncidence as BRepQualifiedIncidence,
         BRepTessellation as BRepTessellation,
         BRepTopology as BRepTopology,
+    )
+    from ._native_ssi import (
+        fit_intersection_branches as fit_intersection_branches,
+        FittedIntersectionBranch as FittedIntersectionBranch,
+        intersect_surfaces_native as intersect_surfaces_native,
     )
     from ._normal_range import (
         brep_normal_ranges as brep_normal_ranges,
@@ -299,6 +410,19 @@ if TYPE_CHECKING:
         BRepProjectionResult as BRepProjectionResult,
         BRepProjectionStatus as BRepProjectionStatus,
     )
+    from ._rolling_ball import (
+        BlendProfileMode as BlendProfileMode,
+        BlendRadiusLaw as BlendRadiusLaw,
+        BlendRadiusLawKind as BlendRadiusLawKind,
+        brep_corner_blend as brep_corner_blend,
+        brep_fillet_chain as brep_fillet_chain,
+        brep_rolling_ball_blend as brep_rolling_ball_blend,
+        CornerBlendStrategy as CornerBlendStrategy,
+        propagate_g1_edge_chain as propagate_g1_edge_chain,
+        RollingBallRibbonResult as RollingBallRibbonResult,
+        RollingBallRibbonStatus as RollingBallRibbonStatus,
+        trace_certified_blend_ribbon as trace_certified_blend_ribbon,
+    )
     from ._sewing import (
         BRepSewingContact as BRepSewingContact,
         BRepSewingContactRelation as BRepSewingContactRelation,
@@ -309,12 +433,34 @@ if TYPE_CHECKING:
         BRepSewingResult as BRepSewingResult,
         sew_brep as sew_brep,
     )
+    from ._sheet_metal import (
+        brep_sheet_flange as brep_sheet_flange,
+        brep_unfold as brep_unfold,
+        SheetMetalBendAllowanceMode as SheetMetalBendAllowanceMode,
+        SheetMetalBendDirection as SheetMetalBendDirection,
+        SheetMetalBendLine as SheetMetalBendLine,
+        SheetMetalBendSpec as SheetMetalBendSpec,
+        SheetMetalFlangeResult as SheetMetalFlangeResult,
+        SheetMetalReliefKind as SheetMetalReliefKind,
+        SheetMetalUnfoldResult as SheetMetalUnfoldResult,
+    )
+    from ._shell_thicken import (
+        brep_shell as brep_shell,
+        brep_thicken as brep_thicken,
+        BRepShellResult as BRepShellResult,
+        BRepThickenResult as BRepThickenResult,
+        ShellCornerMode as ShellCornerMode,
+        ShellDirection as ShellDirection,
+        ShellThickenStatus as ShellThickenStatus,
+    )
     from ._source import (
         BRepSource as BRepSource,
         BRepSourceDerivativeError as BRepSourceDerivativeError,
     )
     from ._source_repair import (
+        BRepRepairPolicy as BRepRepairPolicy,
         BRepSourceRepairResult as BRepSourceRepairResult,
+        heal_brep_model as heal_brep_model,
         repair_brep_source as repair_brep_source,
     )
     from ._surface_bridge import (

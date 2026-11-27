@@ -21,6 +21,10 @@ from ...typing import checked, parse
 from .._interval_enclosure import interval_asin, interval_divide, interval_multiply
 from .._rational import binary64_norm_upper, rational_vector
 from ._assembly import BRepAffinePlacement
+from ._certified_approximation import (
+    CertifiedApproximationEvidence,
+    CertifiedApproximationPolicy,
+)
 from ._constructors import BRepTessellationPolicy
 from ._differentiable import FixedTopologyBRepSource
 from ._edge_classification import brep_edge_classification
@@ -39,6 +43,12 @@ from ._patches import (
     RevolutionQuadricWitness,
     RevolutionSurface,
     SpherePatch,
+)
+from ._rolling_ball import (
+    BlendProfileMode,
+    BlendRadiusLaw,
+    brep_rolling_ball_blend,
+    CornerBlendStrategy,
 )
 
 
@@ -81,6 +91,7 @@ class BRepBlendResult(StrictModule):
     sensitivity_status: BRepBlendSensitivityStatus = eqx.field(static=True)
     sensitivity_reason: str = eqx.field(static=True)
     parameter_range: CertifiedParameterRange | None = eqx.field(static=True)
+    approximation_evidence: CertifiedApproximationEvidence | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -95,11 +106,18 @@ class BRepBlendResult(StrictModule):
         sensitivity_status: BRepBlendSensitivityStatus = "not_applicable",
         sensitivity_reason: str = "",
         parameter_range: CertifiedParameterRange | None = None,
+        approximation_evidence: CertifiedApproximationEvidence | None = None,
     ) -> None:
         self.status = parse(status, BRepBlendStatus, "blend.status")
         if (self.status == "certified") != (model is not None):
             raise ValueError(
                 "BRepBlendResult.model must be present only for a certified result; got inconsistent status and model"
+            )
+        if approximation_evidence is not None and not isinstance(
+            approximation_evidence, CertifiedApproximationEvidence
+        ):
+            raise TypeError(
+                "BRepBlendResult.approximation_evidence must be a CertifiedApproximationEvidence or None."
             )
         self.reason = reason
         self.source_model_id = source_model_id
@@ -118,6 +136,7 @@ class BRepBlendResult(StrictModule):
             )
         self.sensitivity_reason = sensitivity_reason
         self.parameter_range = parameter_range
+        self.approximation_evidence = approximation_evidence
 
 
 def _refusal(
@@ -129,6 +148,7 @@ def _refusal(
     *,
     parameter: str,
     parameter_range: CertifiedParameterRange | None = None,
+    approximation_evidence: CertifiedApproximationEvidence | None = None,
 ) -> BRepBlendResult:
     return BRepBlendResult(
         status=status,
@@ -138,6 +158,7 @@ def _refusal(
         model=None,
         g1_angle_bounds=jnp.empty((0, 2), dtype=jnp.float64),
         parameter_range=parameter_range or unknown_parameter_range(parameter, reason),
+        approximation_evidence=approximation_evidence,
     )
 
 
@@ -145,29 +166,111 @@ def _refusal(
 def brep_fillet(
     model: BRepModel,
     edges: Sequence[BRepEntityId],
-    radius: float,
+    radius: float | Sequence[float] | None = None,
     /,
     *,
     tessellation: BRepTessellationPolicy | None = None,
     source_id: str = "native-fillet",
     include_parameter_range: bool = False,
+    approximation_policy: CertifiedApproximationPolicy | None = None,
+    radius_law: BlendRadiusLaw | None = None,
+    profile: BlendProfileMode = "circular_g1",
+    propagate_tangent_chain: bool = False,
+    corner_strategy: CornerBlendStrategy = "setback_biquintic_g1",
 ) -> BRepBlendResult:
-    """Blend selected analytic edges with a constant positive rolling radius.
+    """Blend selected edges with an exact analytic fillet or opt-in Tier-2 rolling-ball blend.
 
-    The side is selected by the whole-edge BX-11 certificate. A corner requiring
-    multiple blended incident edges refuses rather than inventing a vertex patch.
-    Requested ranges certify an open radius interval; all refusals retain evidence.
+    When ``approximation_policy`` is ``None`` and only a constant circular G1 radius is
+    requested, the exact Tier-1 analytic path runs unchanged and refuses corners or
+    non-analytic adjacencies. Variable-radius laws, G2 quintic profiles, tangent chain
+    propagation, freeform faces, and multi-edge corners require an explicit
+    ``CertifiedApproximationPolicy``.
     """
     try:
-        radius_ = positive_finite_float(radius, "radius")
-        return _blend(
+        parsed_profile = parse(profile, BlendProfileMode, "profile")
+        parsed_corner = parse(corner_strategy, CornerBlendStrategy, "corner_strategy")
+        is_scalar_radius = isinstance(radius, (int, float)) and not isinstance(
+            radius, bool
+        )
+        is_seq_radius = isinstance(radius, Sequence) and not isinstance(
+            radius, (str, bytes)
+        )
+        if radius is not None and not is_scalar_radius and not is_seq_radius:
+            raise TypeError(
+                "brep_fillet.radius must be a finite real scalar or sequence of radii."
+            )
+        if radius is None and radius_law is None:
+            raise ValueError(
+                "brep_fillet requires a positive radius or a BlendRadiusLaw."
+            )
+        tier2_requested = (
+            radius_law is not None
+            or parsed_profile != "circular_g1"
+            or propagate_tangent_chain
+            or is_seq_radius
+        )
+        if approximation_policy is None:
+            if tier2_requested:
+                raise ValueError(
+                    "Variable-radius laws, non-circular profiles, per-edge radii, and "
+                    "tangent-chain propagation require an explicit CertifiedApproximationPolicy."
+                )
+            if not is_scalar_radius:
+                raise ValueError("brep_fillet requires a positive scalar radius.")
+            radius_ = positive_finite_float(float(radius), "radius")
+            return _blend(
+                model,
+                tuple(edges),
+                radius_,
+                None,
+                tessellation=tessellation,
+                source_id=source_id,
+                include_parameter_range=include_parameter_range,
+            )
+        if approximation_policy.mode == "exact_only":
+            if tier2_requested:
+                refusal_ev = CertifiedApproximationEvidence(
+                    status="refused",
+                    operation="brep_fillet",
+                    source_revisions=(model.source_revision,),
+                    target_revision="",
+                    policy_id=approximation_policy.policy_id,
+                    position_bound=0.0,
+                    angular_bound=0.0,
+                    regularity_certified=False,
+                    reason="Policy mode 'exact_only' refuses Tier-2 rolling-ball fillet options.",
+                )
+                return _refusal(
+                    model,
+                    tuple(edges),
+                    "unsupported",
+                    refusal_ev.reason,
+                    parameter="radius",
+                    approximation_evidence=refusal_ev,
+                )
+            if not is_scalar_radius:
+                raise ValueError("brep_fillet requires a positive scalar radius.")
+            radius_ = positive_finite_float(float(radius), "radius")
+            return _blend(
+                model,
+                tuple(edges),
+                radius_,
+                None,
+                tessellation=tessellation,
+                source_id=source_id,
+                include_parameter_range=include_parameter_range,
+            )
+        return brep_rolling_ball_blend(
             model,
-            tuple(edges),
-            radius_,
-            None,
+            edges,
+            radius,
+            radius_law=radius_law,
+            profile=parsed_profile,
+            propagate_tangent_chain=propagate_tangent_chain,
+            corner_strategy=parsed_corner,
+            approximation_policy=approximation_policy,
             tessellation=tessellation,
             source_id=source_id,
-            include_parameter_range=include_parameter_range,
         )
     except ValueError as error:
         if "parameter_range" not in error.__dict__:
@@ -185,27 +288,86 @@ def brep_chamfer(
     tessellation: BRepTessellationPolicy | None = None,
     source_id: str = "native-chamfer",
     include_parameter_range: bool = False,
+    approximation_policy: CertifiedApproximationPolicy | None = None,
+    propagate_tangent_chain: bool = False,
+    corner_strategy: CornerBlendStrategy = "setback_biquintic_g1",
+    chamfer_angle: float | None = None,
 ) -> BRepBlendResult:
-    """Replace an edge by an analytic face with two explicit face setback distances.
+    """Replace selected edges by analytic or opt-in Tier-2 curved chamfer faces.
 
-    A requested ``setback_scale`` range multiplies both authored distances by one
-    positive scale, keeping their ratio fixed; this request is at scale one.
-    All refusals retain range evidence, even when no success range is requested.
+    When ``approximation_policy`` is ``None`` and neither ``chamfer_angle`` nor
+    ``propagate_tangent_chain`` is set, the exact Tier-1 analytic path runs unchanged.
     """
     try:
+        parsed_corner = parse(corner_strategy, CornerBlendStrategy, "corner_strategy")
         if len(setbacks) != 2:
             raise ValueError(
                 "brep_chamfer.setbacks must contain two face distances; got a different count"
             )
         setbacks_ = tuple(positive_finite_float(value, "setback") for value in setbacks)
-        return _blend(
+        tier2_requested = chamfer_angle is not None or propagate_tangent_chain
+        if approximation_policy is None:
+            if tier2_requested:
+                raise ValueError(
+                    "Distance-angle chamfers and tangent-chain propagation require an "
+                    "explicit CertifiedApproximationPolicy."
+                )
+            return _blend(
+                model,
+                tuple(edges),
+                None,
+                (setbacks_[0], setbacks_[1]),
+                tessellation=tessellation,
+                source_id=source_id,
+                include_parameter_range=include_parameter_range,
+            )
+        if approximation_policy.mode == "exact_only":
+            if tier2_requested:
+                refusal_ev = CertifiedApproximationEvidence(
+                    status="refused",
+                    operation="brep_chamfer",
+                    source_revisions=(model.source_revision,),
+                    target_revision="",
+                    policy_id=approximation_policy.policy_id,
+                    position_bound=0.0,
+                    angular_bound=0.0,
+                    regularity_certified=False,
+                    reason="Policy mode 'exact_only' refuses Tier-2 chamfer options.",
+                )
+                return _refusal(
+                    model,
+                    tuple(edges),
+                    "unsupported",
+                    refusal_ev.reason,
+                    parameter="setback_scale",
+                    approximation_evidence=refusal_ev,
+                )
+            return _blend(
+                model,
+                tuple(edges),
+                None,
+                (setbacks_[0], setbacks_[1]),
+                tessellation=tessellation,
+                source_id=source_id,
+                include_parameter_range=include_parameter_range,
+            )
+        chamfer_profile: BlendProfileMode = (
+            "chamfer_distance_angle"
+            if chamfer_angle is not None
+            else "chamfer_two_distance"
+        )
+        return brep_rolling_ball_blend(
             model,
-            tuple(edges),
+            edges,
             None,
-            (setbacks_[0], setbacks_[1]),
+            profile=chamfer_profile,
+            chamfer_setbacks=(setbacks_[0], setbacks_[1]),
+            chamfer_angle=chamfer_angle,
+            propagate_tangent_chain=propagate_tangent_chain,
+            corner_strategy=parsed_corner,
+            approximation_policy=approximation_policy,
             tessellation=tessellation,
             source_id=source_id,
-            include_parameter_range=include_parameter_range,
         )
     except ValueError as error:
         if "parameter_range" not in error.__dict__:

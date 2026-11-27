@@ -490,7 +490,12 @@ def _verify_branch_graph(
                 if arc.branch is not None and arc.branch.branch_id == curve.branch_id
             )
             if arcs:
-                covered = all(arc.token in tokens for arc in arcs)
+                covered_parents = {
+                    graph.parent_tokens.get(token, token) for token in tokens
+                }
+                covered = all(
+                    arc.token in tokens or arc.token in covered_parents for arc in arcs
+                )
             else:
                 # A branch may already be represented by a proved source edge.
                 covered = _source_edge_covered(

@@ -150,6 +150,19 @@ set(PHX_MC_SOURCES
   src/cad_curving.cpp
   src/cad_quadratic_shape.cpp
   src/cad_cubic_shape.cpp
+  src/cad_krawczyk.cpp
+  src/cad_subdivide.cpp
+  src/brep_session.cpp
+  src/brep_trim_arrange.cpp
+  src/brep_boolean.cpp
+  src/brep_session_capi.cpp
+  src/step_codec.cpp
+  src/iges_codec.cpp
+  src/cad_codec_capi.cpp
+  src/cad_ssi.cpp
+  src/cad_blend.cpp
+  src/cad_pcurve_recover.cpp
+  src/cad_advanced_capi.cpp
 )
 set(PHX_MC_HEADERS
   include/phydrax_meshcore.h
@@ -237,6 +250,16 @@ set(PHX_MC_HEADERS
   src/cad_quadratic_shape.hpp
   src/cad_cubic_shape.hpp
   src/quadratic_validity_screen.hpp
+  src/cad_krawczyk.hpp
+  src/cad_subdivide.hpp
+  src/brep_session.hpp
+  src/brep_trim_arrange.hpp
+  src/brep_boolean.hpp
+  src/step_codec.hpp
+  src/iges_codec.hpp
+  src/cad_ssi.hpp
+  src/cad_blend.hpp
+  src/cad_pcurve_recover.hpp
 )
 
 # Content identity of the library sources; CMake re-configures when any listed
@@ -399,4 +422,10 @@ if(PHX_MC_BUILD_TESTS)
   phx_mc_add_test(test_cad_mesh)
   phx_mc_add_test(test_cad_curving)
   phx_mc_add_test(test_cad_volume)
+  phx_mc_add_test(test_cad_krawczyk)
+  phx_mc_add_test(test_brep_session)
+  phx_mc_add_test(test_cad_codecs)
+  phx_mc_add_test(test_cad_ssi)
+  phx_mc_add_test(test_cad_blend)
+  phx_mc_add_test(test_cad_pcurve_recover)
 endif()

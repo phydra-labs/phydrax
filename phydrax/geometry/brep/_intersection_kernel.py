@@ -167,13 +167,18 @@ def interval_magnitude(lower: np.ndarray, upper: np.ndarray, /) -> np.ndarray:
 
 
 def approximate_inverses(matrices: np.ndarray, /) -> np.ndarray:
-    """Compute floating Krawczyk preconditioners in stable compiled row batches."""
+    """Compute floating Krawczyk preconditioners using native meshcore (dim <= 6)."""
     matrices = np.asarray(matrices, dtype=np.float64)
     if matrices.ndim != 3 or matrices.shape[1] != matrices.shape[2]:
         raise ValueError("Preconditioner matrices must have shape (count, n, n).")
     count, dimension = matrices.shape[0], matrices.shape[-1]
     if count == 0:
         return np.zeros_like(matrices)
+    if 1 <= dimension <= 6:
+        from ..._meshcore import invert_small_matrices
+
+        inverses = invert_small_matrices(matrices)
+        return np.where(np.isfinite(inverses), inverses, 0.0)
     kernel = _small_preconditioners if dimension <= 4 else _dense_preconditioners
     identity = np.eye(dimension, dtype=np.float64)
     inverses = np.empty_like(matrices)

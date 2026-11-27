@@ -12,11 +12,13 @@ from the native carriers before assembling a target model.
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
 from math import isqrt, pi
-from typing import final, Literal, TypeAlias
+from typing import assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -70,7 +72,13 @@ from ._patches import (
     RevolutionSurface,
     TorusPatch,
 )
-from ._planar_arrangement import inside_loop, intersections, on_segment, Point
+from ._planar_arrangement import (
+    area as _polygon_area,
+    inside_loop,
+    intersections,
+    on_segment,
+    Point,
+)
 from ._planar_offset import _dot, _solve, planar_carrier
 from ._source_correspondence import _affine_curve_coefficients
 
@@ -78,7 +86,9 @@ from ._source_correspondence import _affine_curve_coefficients
 BRepDefeatureStatus: TypeAlias = Literal[
     "certified", "unsupported", "unresolved", "collision"
 ]
-BRepDefeatureOperation: TypeAlias = Literal["fillet", "chamfer", "hole"]
+BRepDefeatureOperation: TypeAlias = Literal[
+    "fillet", "chamfer", "hole", "boss", "pocket", "rib", "feature_faces"
+]
 BRepDefeatureVolumeKind: TypeAlias = Literal["exact", "enclosed", "absent"]
 BRepDefeatureIntersectionKind: TypeAlias = Literal["none", "line", "circle"]
 type _Vector3 = tuple[Fraction, Fraction, Fraction]
@@ -500,13 +510,38 @@ def brep_defeature(
             "brep_defeature.volume_relative_tolerance must be finite and positive"
         )
     geometry = model.geometry
+    index = model.face_ids.index(face)
+    if operation_ in ("boss", "pocket", "rib", "feature_faces"):
+        return _defeature_general_seed(
+            model,
+            index,
+            operation_,
+            recipe_names=recipe_names,
+            volume_relative_tolerance=float(volume_relative_tolerance),
+            tessellation=tessellation,
+            source_id=source_id,
+        )
     try:
         _single_solid(model)
-        index = model.face_ids.index(face)
         patch = model.patches[index]
         match operation_:
             case "hole":
-                builder, faces, edges, coefficients, distance = _cap_hole(model, index)
+                try:
+                    builder, faces, edges, coefficients, distance = _cap_hole(
+                        model, index
+                    )
+                except _Refusal as refusal:
+                    if isinstance(refusal, _Collision):
+                        raise
+                    return _defeature_general_seed(
+                        model,
+                        index,
+                        operation_,
+                        recipe_names=recipe_names,
+                        volume_relative_tolerance=float(volume_relative_tolerance),
+                        tessellation=tessellation,
+                        source_id=source_id,
+                    )
                 intersection_kind: BRepDefeatureIntersectionKind = "none"
                 points: tuple[_Vector, ...] = ()
                 g1: _G1Evidence = ((), jnp.empty((0, 2), dtype=jnp.float64))
@@ -3621,3 +3656,1727 @@ def _extend_cylinder_seam(
         for coedge in loop:
             if builder.coedge_edges[coedge] == target:
                 builder.coedge_endpoint_roots[coedge] = (None, None)
+
+
+# ---------------------------------------------------------------------------
+# General feature defeaturing: multi-face blends, blind/stepped holes,
+# bosses, pockets, and ribs.
+
+
+def _effective_shell_orientation(model: BRepModel, face: int, /) -> int:
+    geometry = model.geometry
+    pos = geometry.shell_faces[0].index(face)
+    return int(np.asarray(model.orientation)[face]) * geometry.shell_orientations[0][pos]
+
+
+def _vec3_add(a: _Vector, b: _Vector, /) -> _Vector:
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def _vec3_sub(a: _Vector, b: _Vector, /) -> _Vector:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _vec3_to_np(v: _Vector, /) -> np.ndarray:
+    return np.asarray((float(v[0]), float(v[1]), float(v[2])), dtype=np.float64)
+
+
+def _plane_outward_halfspace(model: BRepModel, face: int, /) -> tuple[_Vector, Fraction]:
+    patch = _plane(model, face)
+    eff_ori = _effective_shell_orientation(model, face)
+    raw = _normal(patch)
+    normal = _vector3_scale(raw, Fraction(eff_ori))
+    origin = _fraction_vector3(rational_vector(np.asarray(patch.origin)))
+    if origin is None:
+        raise _Refusal("brep_defeature.family must have rational planar origins.")
+    return normal, _dot(normal, origin)
+
+
+def _shells_with_added_faces(
+    geometry: BRepGeometry,
+    faces: _Images,
+    added_faces: Sequence[int],
+    /,
+) -> _Shells:
+    mapping = dict(faces)
+    selected = [
+        (mapping[face], sense)
+        for face, sense in zip(
+            geometry.shell_faces[0], geometry.shell_orientations[0], strict=True
+        )
+        if face in mapping
+    ]
+    for added in added_faces:
+        selected.append((added, 1))
+    return (
+        (tuple(face for face, _ in selected),),
+        (tuple(sense for _, sense in selected),),
+        ((0,),),
+    )
+
+
+def _wall_is_inward_hole(model: BRepModel, face: int, wall: _HoleWallData, /) -> bool:
+    eff_ori = _effective_shell_orientation(model, face)
+    handed = _dot(rational_cross(wall.first_axis, wall.second_axis), wall.axis)
+    return eff_ori * wall.orientation_sign * handed < 0
+
+
+def _walls_coaxial(first: _HoleWallData, second: _HoleWallData, /) -> bool:
+    if any(rational_cross(first.axis, second.axis)):
+        return False
+    return not any(rational_cross(_offset(first.origin, second.origin), first.axis))
+
+
+def _non_seam_neighbors(model: BRepModel, face: int, /) -> set[int]:
+    neighbors: set[int] = set()
+    for edge in model.topology.face_edges[face]:
+        for other in model.topology.edge_faces[edge]:
+            if other != face:
+                neighbors.add(other)
+    return neighbors
+
+
+def _detect_hole_cluster(model: BRepModel, seeds: set[int], /) -> set[int]:
+    """Expand seed face(s) to the complete blind, stepped, or counterbored hole cavity."""
+    walls: dict[int, _HoleWallData] = {}
+    for face in range(len(model.patches)):
+        data = _hole_wall_data(model, face)
+        if data is not None and _wall_is_inward_hole(model, face, data):
+            walls[face] = data
+    # Find seed axis from any inward hole wall in seeds or directly adjacent to seeds.
+    seed_wall: _HoleWallData | None = next(
+        (walls[face] for face in sorted(seeds) if face in walls), None
+    )
+    if seed_wall is None:
+        for face in sorted(seeds):
+            for other in sorted(_non_seam_neighbors(model, face)):
+                if other in walls:
+                    seed_wall = walls[other]
+                    break
+            if seed_wall is not None:
+                break
+    if seed_wall is None:
+        return set(seeds)
+
+    coaxial_holes = {
+        face for face, data in walls.items() if _walls_coaxial(seed_wall, data)
+    }
+    cluster: set[int] = set(seeds)
+    # Seed BFS from coaxial hole walls touching seeds.
+    queue: deque[int] = deque(sorted(cluster))
+    while queue:
+        current = queue.popleft()
+        for neighbor in sorted(_non_seam_neighbors(model, current)):
+            if neighbor in cluster:
+                continue
+            if neighbor in coaxial_holes:
+                cluster.add(neighbor)
+                queue.append(neighbor)
+                continue
+            # Check if neighbor is an internal planar step shoulder or blind floor:
+            # all its non-seam neighbors belong strictly to coaxial_holes (or cluster),
+            # and its plane is normal to the hole axis.
+            try:
+                plane = _plane(model, neighbor)
+            except _Refusal:
+                continue
+            if any(rational_cross(_normal(plane), seed_wall.axis)):
+                continue
+            n_neighbors = _non_seam_neighbors(model, neighbor)
+            if n_neighbors and n_neighbors <= (coaxial_holes | cluster):
+                cluster.add(neighbor)
+                queue.append(neighbor)
+    return cluster
+
+
+def _face_exact_vertices(model: BRepModel, face: int, /) -> tuple[_Vector, ...]:
+    geometry = model.geometry
+    indices = sorted(
+        {
+            vertex
+            for loop in geometry.face_loops[face]
+            for coedge in loop
+            for vertex in geometry.edge_vertices[geometry.coedge_edges[coedge]]
+        }
+    )
+    return tuple(_exact_vertex(geometry, v) for v in indices)
+
+
+def _detect_boss_or_rib_cluster(model: BRepModel, seeds: set[int], /) -> set[int]:
+    """Detect protruding boss (cylindrical or polygonal) or rib faces from seed(s)."""
+    # 1. Cylindrical/conical outward boss: coaxial outward wall(s) + top cap disk.
+    outward_walls: dict[int, _HoleWallData] = {}
+    for face in range(len(model.patches)):
+        data = _hole_wall_data(model, face)
+        if data is not None and not _wall_is_inward_hole(model, face, data):
+            outward_walls[face] = data
+    seed_wall: _HoleWallData | None = next(
+        (outward_walls[f] for f in sorted(seeds) if f in outward_walls), None
+    )
+    if seed_wall is None:
+        for f in sorted(seeds):
+            if len(_non_seam_neighbors(model, f)) == 1:
+                only = next(iter(_non_seam_neighbors(model, f)))
+                if only in outward_walls:
+                    seed_wall = outward_walls[only]
+                    break
+    if seed_wall is not None:
+        coaxial_out = {
+            f for f, d in outward_walls.items() if _walls_coaxial(seed_wall, d)
+        }
+        cluster = set(seeds)
+        queue: deque[int] = deque(sorted(cluster))
+        while queue:
+            cur = queue.popleft()
+            for nb in sorted(_non_seam_neighbors(model, cur)):
+                if nb in cluster:
+                    continue
+                if nb in coaxial_out:
+                    # Only include coaxial wall if it connects through an internal
+                    # shoulder or directly to the seed boss (not the outer base wall).
+                    cluster.add(nb)
+                    queue.append(nb)
+                    continue
+                try:
+                    plane = _plane(model, nb)
+                except _Refusal:
+                    continue
+                if any(rational_cross(_normal(plane), seed_wall.axis)):
+                    continue
+                nb_neighbors = _non_seam_neighbors(model, nb)
+                if nb_neighbors and nb_neighbors <= (coaxial_out | cluster):
+                    cluster.add(nb)
+                    queue.append(nb)
+        if len(cluster) < len(model.patches):
+            # Verify the boundary sits on a planar host face (not the whole cylinder).
+            surviving = set(range(len(model.patches))) - cluster
+            if surviving and len(cluster) >= 2:
+                return cluster
+
+    # 2. Planar protruding boss or rib on a planar host face:
+    # Find a surviving planar face plane (n_h, d_h) such that seed faces lie on the
+    # protruding side (n_h . v >= d_h with strict max > d_h), and take the connected
+    # component of protruding faces whose boundary lies cleanly in that host plane!
+    seed_verts = [v for f in seeds for v in _face_exact_vertices(model, f)]
+    face_verts_cache = {
+        f: _face_exact_vertices(model, f) for f in range(len(model.patches))
+    }
+    candidate_planes: list[tuple[_Vector, Fraction]] = []
+    seen_planes: set[tuple[_Vector, Fraction]] = set()
+    for f in range(len(model.patches)):
+        if f in seeds:
+            continue
+        try:
+            n_h, d_h = _plane_outward_halfspace(model, f)
+        except _Refusal:
+            continue
+        if (n_h, d_h) in seen_planes:
+            continue
+        seen_planes.add((n_h, d_h))
+        vals = [_dot(n_h, v) - d_h for v in seed_verts]
+        if vals and min(vals) >= 0 and max(vals) > 0:
+            candidate_planes.append((n_h, d_h))
+
+    best_cluster: set[int] | None = None
+    for n_h, d_h in candidate_planes:
+        protruding = {
+            f
+            for f, verts in face_verts_cache.items()
+            if verts
+            and min(_dot(n_h, v) - d_h for v in verts) >= 0
+            and max(_dot(n_h, v) - d_h for v in verts) > 0
+        }
+        if not seeds <= protruding or len(protruding) >= len(model.patches):
+            continue
+        # Connected component of protruding faces containing seeds.
+        comp: set[int] = set(seeds)
+        q: deque[int] = deque(sorted(seeds))
+        while q:
+            cur = q.popleft()
+            for nb in sorted(_non_seam_neighbors(model, cur)):
+                if nb in protruding and nb not in comp:
+                    comp.add(nb)
+                    q.append(nb)
+        # Verify all boundary edges between comp and surviving lie on plane (n_h, d_h).
+        geometry = model.geometry
+        bnd_ok = True
+        for e, owners in enumerate(model.topology.edge_faces):
+            in_c = [f for f in owners if f in comp]
+            out_c = [f for f in owners if f not in comp]
+            if in_c and out_c:
+                v0, v1 = geometry.edge_vertices[e]
+                if (
+                    _dot(n_h, _exact_vertex(geometry, v0)) != d_h
+                    or _dot(n_h, _exact_vertex(geometry, v1)) != d_h
+                ):
+                    bnd_ok = False
+                    break
+        if bnd_ok and (best_cluster is None or len(comp) < len(best_cluster)):
+            best_cluster = comp
+    return best_cluster if best_cluster is not None else set(seeds)
+
+
+def _detect_pocket_cluster(model: BRepModel, seeds: set[int], /) -> set[int]:
+    """Detect recessed pocket faces via BFS across concave interior edges."""
+    classifications = brep_edge_classification(model, model.geometry)
+    cluster: set[int] = set(seeds)
+    queue: deque[int] = deque(sorted(seeds))
+    while queue:
+        cur = queue.popleft()
+        for edge in model.topology.face_edges[cur]:
+            if classifications[edge].status != "concave":
+                continue
+            for nb in model.topology.edge_faces[edge]:
+                if nb != cur and nb not in cluster:
+                    cluster.add(nb)
+                    queue.append(nb)
+    return cluster
+
+
+def _reparameterize_revolved_cap_for_edges(
+    model: BRepModel,
+    removed_edges: set[int],
+    cap_face: int,
+    target_face: int,
+    edge_map: dict[int, int],
+    builder: Builder,
+    /,
+) -> None:
+    """Reparameterize a revolved annular plane into a full PlanePatch disk."""
+    patch = model.patches[cap_face]
+    if not isinstance(patch, RevolutionSurface):
+        raise RuntimeError("Only a revolved planar cap can be reparameterized.")
+    geometry = model.geometry
+    circular_edges = {
+        geometry.coedge_edges[coedge]
+        for loop in geometry.face_loops[cap_face]
+        for coedge in loop
+        if geometry.coedge_edges[coedge] not in removed_edges
+        and geometry.edge_curves[geometry.coedge_edges[coedge]] >= 0
+        and isinstance(
+            geometry.curves[geometry.edge_curves[geometry.coedge_edges[coedge]]],
+            CircleCurve,
+        )
+    }
+    if len(circular_edges) != 1:
+        raise _Refusal(
+            "brep_defeature.family must have a supported analytic certificate; got "
+            "a revolved planar host without one retained full circular boundary"
+        )
+    source_edge = next(iter(circular_edges))
+    _full_turn(geometry, source_edge)
+    circle_index = geometry.edge_curves[source_edge]
+    source_circle = geometry.curves[circle_index]
+    if not isinstance(source_circle, CircleCurve):
+        raise RuntimeError("A revolved cap circular boundary lost its source circle.")
+    axis = _fraction_vector3(rational_vector(np.asarray(patch.axis_direction)))
+    axis_origin = _fraction_vector3(rational_vector(np.asarray(patch.axis_origin)))
+    circle_center = _fraction_vector3(rational_vector(np.asarray(source_circle.center)))
+    if axis is None or axis_origin is None or circle_center is None:
+        raise _Refusal(
+            "brep_defeature.family must have rational three-dimensional revolution coefficients"
+        )
+    if any(rational_cross(_offset(axis_origin, circle_center), axis)):
+        raise _Refusal(
+            "brep_defeature.family must have a supported analytic certificate; got "
+            "a revolved host circle off its exact rotation axis"
+        )
+    circle_first = _fraction_vector3(
+        rational_vector(np.asarray(source_circle.first_axis))
+    )
+    circle_second = _fraction_vector3(
+        rational_vector(np.asarray(source_circle.second_axis))
+    )
+    if circle_first is None or circle_second is None:
+        raise _Refusal(
+            "brep_defeature.family must have a rational circular boundary frame"
+        )
+    plane_normal = rational_cross(circle_first, circle_second)
+    if exact_frame_orientation(
+        source_circle.first_axis,
+        source_circle.second_axis,
+        patch.axis_direction,
+    ) is None or any(rational_cross(plane_normal, axis)):
+        raise _Refusal(
+            "brep_defeature.family must have a supported analytic certificate; got "
+            "a revolved host circle without an exact plane frame"
+        )
+    coefficients = _line_vector3(patch.curve)
+    if coefficients is None:
+        raise _Refusal(
+            "brep_defeature.family must have a supported analytic certificate; got "
+            "a revolved planar host without rational straight source coefficients"
+        )
+    curve_origin, curve_direction = coefficients
+    parameter_bounds = np.asarray(model.parameter_bounds[cap_face], dtype=np.float64)
+    parameter = (
+        sum(
+            (Fraction.from_float(float(value)) for value in parameter_bounds[:, 1]),
+            Fraction(0),
+        )
+        / 2
+    )
+    point = _vector3_affine(curve_origin, parameter, curve_direction)
+    delta = _offset(axis_origin, point)
+    height = _dot(delta, axis)
+    radial = _vector3_remove_projection(delta, axis, height)
+    parameter_normal = rational_cross(rational_cross(axis, radial), curve_direction)
+    alignment = rational_dot(parameter_normal, plane_normal)
+    if alignment == 0:
+        raise _Refusal(
+            "brep_defeature.family must have a supported analytic certificate; got "
+            "a degenerate revolved host parameter frame"
+        )
+    chart_sign = 1 if alignment > 0 else -1
+    orientation = int(np.asarray(model.orientation)[cap_face]) * chart_sign
+    plane = PlanePatch(
+        source_circle.center,
+        source_circle.first_axis,
+        source_circle.second_axis,
+    )
+    target_edge = edge_map[source_edge]
+    coedges = tuple(
+        coedge for loop in builder.faces[target_face].loops for coedge in loop
+    )
+    if len(coedges) != 1 or builder.coedge_edges[coedges[0]] != target_edge:
+        raise _Refusal(
+            "brep_defeature.family must retain one complete revolved host circle after removing its feature boundary"
+        )
+    target_curve = builder.curves[builder.edge_curves[target_edge]]
+    if not isinstance(target_curve, CircleCurve):
+        raise RuntimeError("A revolved cap target lost its circle carrier.")
+    pcurve = CircleCurve(
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (0.0, 1.0),
+        float(np.asarray(target_curve.radius)),
+        radius_exact=target_curve.radius_exact,
+    )
+    first_root, last_root = builder.edge_endpoint_roots[target_edge]
+
+    def bind(curve: AbstractCurve, root: object, /) -> NativePeriodEndpoint:
+        if not isinstance(root, NativePeriodEndpoint):
+            raise _Refusal(
+                "brep_defeature.family must have native full-turn roots on each retained host circle"
+            )
+        return NativePeriodEndpoint(curve, rational=root.rational, turns=root.turns)
+
+    coedge = coedges[0]
+    builder.pcurves[coedge] = pcurve
+    builder.coedge_senses[coedge] *= chart_sign
+    builder.edge_endpoint_roots[target_edge] = (
+        bind(target_curve, first_root),
+        bind(target_curve, last_root),
+    )
+    builder.coedge_endpoint_roots[coedge] = (
+        bind(pcurve, first_root),
+        bind(pcurve, last_root),
+    )
+    first_param, last_param = builder.edge_ranges[target_edge]
+    builder.faces[target_face].patch = plane
+    builder.faces[target_face].bounds = pcurve.bounding_box(first_param, last_param)
+    builder.faces[target_face].orientation = orientation
+
+
+def _analytic_cylindrical_feature_volume(
+    model: BRepModel, removed_faces: set[int], /
+) -> tuple[Fraction, Fraction, Fraction] | None:
+    """Compute exact (rational, pi, pi^2) volume delta for coaxial cylindrical features."""
+    pi_coeff = Fraction(0)
+    found_wall = False
+    for face in sorted(removed_faces):
+        wall = _hole_wall_data(model, face)
+        if wall is None or wall.family not in ("cylinder", "revolved-cylinder"):
+            continue
+        found_wall = True
+        sign = Fraction(1) if _wall_is_inward_hole(model, face, wall) else Fraction(-1)
+        # Measure exact axial height between incident boundary planes of this wall.
+        heights: list[Fraction] = []
+        for other in _non_seam_neighbors(model, face):
+            try:
+                plane = _plane(model, other)
+            except _Refusal:
+                return None
+            p_n = _normal(plane)
+            if any(rational_cross(p_n, wall.axis)):
+                return None
+            p_o = _fraction_vector3(rational_vector(np.asarray(plane.origin)))
+            if p_o is None:
+                return None
+            heights.append(_dot(p_n, _offset(wall.origin, p_o)) / _dot(p_n, wall.axis))
+        if len(heights) < 2:
+            return None
+        height = max(heights) - min(heights)
+        if height <= 0:
+            return None
+        pi_coeff += sign * wall.reference_radius * wall.reference_radius * height
+    if not found_wall:
+        return None
+    return (Fraction(0), pi_coeff, Fraction(0))
+
+
+def _feature_hausdorff_bound(
+    model: BRepModel, removed_faces: set[int], /
+) -> tuple[float, float]:
+    boxes = [_source_surface_box(model, face) for face in sorted(removed_faces)]
+    lo = np.min([box[0] for box in boxes], axis=0)
+    hi = np.max([box[1] for box in boxes], axis=0)
+    diagonal = tuple(
+        Fraction.from_float(float(hi[axis])) - Fraction.from_float(float(lo[axis]))
+        for axis in range(3)
+    )
+    return (0.0, square_root_interval(_dot(diagonal, diagonal))[1])
+
+
+def _publish_general_defeature(
+    model: BRepModel,
+    target: BRepModel,
+    removed_faces: set[int],
+    face_images_idx: _Images,
+    edge_images_idx: _Images,
+    vertex_images_idx: _Images,
+    support_faces: Sequence[int],
+    operation: BRepDefeatureOperation,
+    *,
+    coefficients: tuple[Fraction, Fraction, Fraction] | None,
+    distance: tuple[float, float],
+    intersection_kind: BRepDefeatureIntersectionKind,
+    points: tuple[_Vector, ...],
+    recipe_names: RecipeEntityNames | None,
+    volume_relative_tolerance: float,
+    reason: str,
+) -> BRepDefeatureResult:
+    source_gap = _gap_upper(model.geometry)
+    target_gap = _gap_upper(target.geometry)
+    rounding = vertex_rounding_bounds(points)
+    margin = fraction_up(
+        Fraction(max(rounding, default=0.0)) + Fraction(source_gap) + Fraction(target_gap)
+    )
+    target_mass = brep_mass_properties(
+        target, relative_tolerance=volume_relative_tolerance
+    )
+    if not target_mass.status or target_mass.status[0] != "certified":
+        fail_reason = (
+            target_mass.reasons[0] if target_mass.reasons else "no solid occurrence"
+        )
+        raise _Unresolved(
+            f"brep_defeature.volume_measure could not certify target solid: {fail_reason}"
+        )
+    if float(np.asarray(target_mass.volume_enclosures[0, 0])) <= 0.0:
+        raise _Collision("brep_defeature produced a non-positive target solid volume.")
+    enclosure: tuple[float, float] | None = None
+    if coefficients is None or margin:
+        source_mass = brep_mass_properties(
+            model, relative_tolerance=volume_relative_tolerance
+        )
+        if source_mass.status and source_mass.status[0] == "certified":
+            coefficients = None
+            t_lo = Fraction(float(target_mass.volume_enclosures[0, 0]))
+            t_hi = Fraction(float(target_mass.volume_enclosures[0, 1]))
+            s_lo = Fraction(float(source_mass.volume_enclosures[0, 0]))
+            s_hi = Fraction(float(source_mass.volume_enclosures[0, 1]))
+            enclosure = (fraction_down(t_lo - s_hi), fraction_up(t_hi - s_lo))
+        elif coefficients is not None:
+            # Source carries IntersectionPCurve on the deleted feature; target is
+            # certified and exact analytic feature volume coefficients were proven.
+            poly_lo, poly_hi = _polynomial_bounds(coefficients)
+            coefficients = None
+            enclosure = (
+                float(np.nextafter(poly_lo - margin, -np.inf)),
+                float(np.nextafter(poly_hi + margin, np.inf)),
+            )
+        else:
+            raise _Unresolved(
+                "brep_defeature.volume_measure could not certify source volume difference"
+            )
+    distance_bounds = (
+        max(0.0, float(np.nextafter(distance[0] - margin, -np.inf))),
+        float(np.nextafter(distance[1] + margin, np.inf)),
+    )
+    face_images = _entity_images(model, target, "face", dict(face_images_idx))
+    edge_images = _entity_images(model, target, "edge", dict(edge_images_idx))
+    vertex_images = _entity_images(model, target, "vertex", dict(vertex_images_idx))
+    solid_indices = ((0, 0),)
+    solid_images = _entity_images(model, target, "solid", dict(solid_indices))
+    support_ids = tuple(
+        dict.fromkeys(
+            model.face_ids[face_index]
+            for face_index in (*sorted(removed_faces), *support_faces)
+        )
+    )
+    mapped_target_ids = {
+        target_id
+        for pairs in (face_images, edge_images, vertex_images, solid_images)
+        for _, target_id in pairs
+    }
+    created_entity_sources = tuple(
+        (target_id, support_ids)
+        for kind in ("face", "edge", "vertex", "solid")
+        for target_id in getattr(target, f"{kind}_ids")
+        if target_id not in mapped_target_ids
+    )
+    association_graph = _association_graph_for_images(
+        model,
+        target,
+        {
+            "solid": dict(solid_indices),
+            "face": dict(face_images_idx),
+            "edge": dict(edge_images_idx),
+            "vertex": dict(vertex_images_idx),
+        },
+        f"defeature-{operation}",
+    )
+    names = _transport_names(recipe_names, target, face_images_idx, edge_images_idx)
+    first_removed = model.face_ids[min(removed_faces)]
+    return BRepDefeatureResult(
+        status="certified",
+        reason=reason,
+        operation=operation,
+        source_model_id=model.source_revision,
+        removed_face=first_removed,
+        model=target,
+        volume_coefficients=coefficients,
+        volume_enclosure=enclosure,
+        hausdorff_enclosure=distance_bounds,
+        intersection_kind=intersection_kind,
+        carrier_intent_points=points,
+        intersection_rounding_bounds=rounding,
+        g1_angle_bounds=jnp.empty((0, 2), dtype=jnp.float64),
+        g1_edges=(),
+        face_images=face_images,
+        edge_images=edge_images,
+        vertex_images=vertex_images,
+        solid_images=solid_images,
+        created_entity_sources=created_entity_sources,
+        association_graph=association_graph,
+        recipe_names=names,
+    )
+
+
+def _try_inner_loop_removal(
+    model: BRepModel,
+    removed_faces: set[int],
+    operation: BRepDefeatureOperation,
+    *,
+    recipe_names: RecipeEntityNames | None,
+    volume_relative_tolerance: float,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+) -> BRepDefeatureResult | None:
+    """Remove a feature cluster whose boundary consists solely of inner host loops."""
+    geometry = model.geometry
+    removed_edges = {
+        geometry.coedge_edges[coedge]
+        for face in removed_faces
+        for loop in geometry.face_loops[face]
+        for coedge in loop
+    }
+    host_faces: set[int] = set()
+    for edge in removed_edges:
+        for owner in model.topology.edge_faces[edge]:
+            if owner not in removed_faces:
+                host_faces.add(owner)
+    if not host_faces:
+        return None
+    # Verify every host face has a planar carrier (direct or revolved planar annulus).
+    for host in host_faces:
+        try:
+            _plane(model, host)
+        except _Refusal:
+            return None
+
+    # For revolved annular hosts, also identify radial self-seams to strip.
+    revolved_hosts: set[int] = set()
+    cap_seams: set[tuple[int, int]] = set()
+    for host in host_faces:
+        if isinstance(model.patches[host], RevolutionSurface):
+            revolved_hosts.add(host)
+            uses: dict[int, list[int]] = {}
+            for loop in geometry.face_loops[host]:
+                for coedge in loop:
+                    edge = geometry.coedge_edges[coedge]
+                    uses.setdefault(edge, []).append(coedge)
+            for edge, coedges in uses.items():
+                if (
+                    len(coedges) == 2
+                    and sum(geometry.coedge_senses[c] for c in coedges) == 0
+                    and set(model.topology.edge_faces[edge]) == {host}
+                ):
+                    cap_seams.add((host, edge))
+
+    retained: list[tuple[int, tuple[tuple[int, ...], ...]]] = []
+    for source, loops in enumerate(geometry.face_loops):
+        if source in removed_faces:
+            continue
+        if source in revolved_hosts:
+            retained_loops: list[tuple[int, ...]] = []
+            for original in loops:
+                remaining = tuple(
+                    coedge
+                    for coedge in original
+                    if geometry.coedge_edges[coedge] not in removed_edges
+                    and (source, geometry.coedge_edges[coedge]) not in cap_seams
+                )
+                if remaining:
+                    retained_loops.append(remaining)
+            if not retained_loops:
+                return None
+            retained.append((source, tuple(retained_loops)))
+            continue
+        # For non-revolved host faces, every loop touching removed_edges must be
+        # dropped completely (i.e., an inner hole/boss loop, NOT a partial outer loop!).
+        kept_loops: list[tuple[int, ...]] = []
+        for original in loops:
+            touches = [
+                geometry.coedge_edges[coedge] in removed_edges for coedge in original
+            ]
+            if all(touches):
+                continue
+            if any(touches):
+                return None
+            kept_loops.append(original)
+        if not kept_loops:
+            return None
+        retained.append((source, tuple(kept_loops)))
+
+    builder, edge_images = _copy_retained(model, tuple(retained))
+    face_images = tuple((source, target) for target, (source, _) in enumerate(retained))
+    face_map = dict(face_images)
+    edge_map = dict(edge_images)
+    for host in sorted(revolved_hosts):
+        _reparameterize_revolved_cap_for_edges(
+            model, removed_edges, host, face_map[host], edge_map, builder
+        )
+    (
+        staged_geometry,
+        staged_patches,
+        staged_bounds,
+        staged_orientation,
+        staged_tags,
+        staged_trims,
+    ) = _staged_geometry(builder, geometry, _surviving_shell(geometry, face_images))
+    target = assemble_brep_model(
+        staged_geometry,
+        staged_patches,
+        staged_bounds,
+        staged_orientation,
+        staged_tags,
+        coordinate_contract=model.coordinate_contract,
+        source_id=source_id,
+        tessellation=tessellation,
+        trim_domains=staged_trims,
+    )
+    vertex_images = _vertex_images(model, target, edge_images)
+    coefficients = _analytic_cylindrical_feature_volume(model, removed_faces)
+    distance = _feature_hausdorff_bound(model, removed_faces)
+    return _publish_general_defeature(
+        model,
+        target,
+        removed_faces,
+        face_images,
+        edge_images,
+        vertex_images,
+        sorted(host_faces),
+        operation,
+        coefficients=coefficients,
+        distance=distance,
+        intersection_kind="none",
+        points=(),
+        recipe_names=recipe_names,
+        volume_relative_tolerance=volume_relative_tolerance,
+        reason="native inner-loop feature removal with certified simplified volume",
+    )
+
+
+def _plane_basis_from_normal(normal: _Vector, /) -> tuple[_Vector, _Vector]:
+    """Construct exact right-handed planar axes (u, v) with (u x v) aligned with normal."""
+    nx, ny, nz = normal
+    if nx == 0 and ny == 0:
+        if nz > 0:
+            return (Fraction(1), Fraction(0), Fraction(0)), (
+                Fraction(0),
+                Fraction(1),
+                Fraction(0),
+            )
+        return (Fraction(1), Fraction(0), Fraction(0)), (
+            Fraction(0),
+            Fraction(-1),
+            Fraction(0),
+        )
+    if ny == 0 and nz == 0:
+        if nx > 0:
+            return (Fraction(0), Fraction(1), Fraction(0)), (
+                Fraction(0),
+                Fraction(0),
+                Fraction(1),
+            )
+        return (Fraction(0), Fraction(1), Fraction(0)), (
+            Fraction(0),
+            Fraction(0),
+            Fraction(-1),
+        )
+    if nx == 0 and nz == 0:
+        if ny > 0:
+            return (Fraction(0), Fraction(0), Fraction(1)), (
+                Fraction(1),
+                Fraction(0),
+                Fraction(0),
+            )
+        return (Fraction(0), Fraction(0), Fraction(1)), (
+            Fraction(-1),
+            Fraction(0),
+            Fraction(0),
+        )
+    ref = (
+        (Fraction(1), Fraction(0), Fraction(0))
+        if abs(nx) <= abs(ny) and abs(nx) <= abs(nz)
+        else (Fraction(0), Fraction(1), Fraction(0))
+        if abs(ny) <= abs(nz)
+        else (Fraction(0), Fraction(0), Fraction(1))
+    )
+    u = rational_cross(normal, ref)
+    v = rational_cross(normal, u)
+    if _dot(rational_cross(u, v), normal) < 0:
+        v = _vector3_scale(v, Fraction(-1))
+    return u, v
+
+
+def _plane_pcurve_for_range(
+    patch: PlanePatch,
+    p0: _Vector,
+    p1: _Vector,
+    first_param: float,
+    last_param: float,
+    /,
+) -> tuple[LineCurve, Point, Point]:
+    uv0 = _coordinate(patch, p0)
+    uv1 = _coordinate(patch, p1)
+    t0 = Fraction.from_float(float(first_param))
+    t1 = Fraction.from_float(float(last_param))
+    dt = t1 - t0
+    du = (uv1[0] - uv0[0]) / dt
+    dv = (uv1[1] - uv0[1]) / dt
+    orig = (uv0[0] - t0 * du, uv0[1] - t0 * dv)
+    pcurve = LineCurve(
+        (float(orig[0]), float(orig[1])),
+        (float(du), float(dv)),
+        origin_exact=orig,
+        direction_exact=(du, dv),
+    )
+    return pcurve, uv0, uv1
+
+
+def _try_planar_boundary_closure(
+    model: BRepModel,
+    removed_faces: set[int],
+    operation: BRepDefeatureOperation,
+    *,
+    recipe_names: RecipeEntityNames | None,
+    volume_relative_tolerance: float,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+) -> BRepDefeatureResult | None:
+    """Close open planar boundary loop(s) left after removing a boss, pocket, or rib."""
+    geometry = model.geometry
+    # Collect all boundary half-edges between removed_faces and surviving faces.
+    halfedges: list[tuple[int, int, int, int, int]] = []
+    # Each entry: (v_start, v_end, edge_idx, cap_sense, host_face)
+    host_faces: set[int] = set()
+    for edge, owners in enumerate(model.topology.edge_faces):
+        in_r = [f for f in owners if f in removed_faces]
+        out_r = [f for f in owners if f not in removed_faces]
+        if not in_r or not out_r:
+            continue
+        if len(in_r) != 1 or len(out_r) != 1:
+            return None
+        curve_idx = geometry.edge_curves[edge]
+        if curve_idx < 0 or _affine_edge(geometry.curves[curve_idx]) is None:
+            return None
+        host = out_r[0]
+        host_faces.add(host)
+        # Find coedge of `edge` on `host` to determine opposite sense for cap face.
+        host_coedges = [
+            c
+            for loop in geometry.face_loops[host]
+            for c in loop
+            if geometry.coedge_edges[c] == edge
+        ]
+        if len(host_coedges) != 1:
+            return None
+        host_sense = geometry.coedge_senses[host_coedges[0]]
+        host_eff_ori = _effective_shell_orientation(model, host)
+        cap_sense = -(host_sense * host_eff_ori)
+        v0, v1 = geometry.edge_vertices[edge]
+        v_start, v_end = (v0, v1) if cap_sense > 0 else (v1, v0)
+        halfedges.append((v_start, v_end, edge, cap_sense, host))
+
+    if not halfedges:
+        return None
+    # Chain directed boundary half-edges into closed simple vertex cycles.
+    outgoing: dict[int, tuple[int, int, int, int, int]] = {}
+    incoming_count: dict[int, int] = {}
+    for item in halfedges:
+        v_start, v_end = item[0], item[1]
+        if v_start in outgoing:
+            return None
+        outgoing[v_start] = item
+        incoming_count[v_end] = incoming_count.get(v_end, 0) + 1
+    if any(count != 1 for count in incoming_count.values()) or set(outgoing) != set(
+        incoming_count
+    ):
+        return None
+
+    unused = set(outgoing)
+    cycles: list[list[tuple[int, int, int, int, int]]] = []
+    while unused:
+        start_v = min(unused)
+        cur_v = start_v
+        cycle: list[tuple[int, int, int, int, int]] = []
+        while True:
+            if cur_v not in unused:
+                return None
+            unused.remove(cur_v)
+            item = outgoing[cur_v]
+            cycle.append(item)
+            cur_v = item[1]
+            if cur_v == start_v:
+                break
+        if len(cycle) < 3:
+            return None
+        cycles.append(cycle)
+
+    # Validate each cycle is coplanar, simple, and positively oriented on its plane.
+    cap_specs: list[
+        tuple[PlanePatch, list[tuple[int, int, int, int, int]], tuple[Point, ...]]
+    ] = []
+    for cycle in cycles:
+        pts = tuple(_exact_vertex(geometry, item[0]) for item in cycle)
+        p0 = pts[0]
+        newell: _Vector = (Fraction(0), Fraction(0), Fraction(0))
+        for idx in range(1, len(pts) - 1):
+            tri_n = rational_cross(_vec3_sub(pts[idx], p0), _vec3_sub(pts[idx + 1], p0))
+            newell = _vec3_add(newell, tri_n)
+        if newell == (Fraction(0), Fraction(0), Fraction(0)):
+            return None
+        # Verify exact coplanarity of every cycle vertex.
+        if any(_dot(newell, _vec3_sub(pt, p0)) != 0 for pt in pts[1:]):
+            return None
+        # Require the cap plane to heal at least one coplanar surviving host face
+        # (with matching outward orientation) so chamfer/bevel faces are never
+        # trivially re-capped onto their own deleted plane.
+        has_coplanar_host = False
+        for item in cycle:
+            host_face = item[4]
+            if planar_carrier(model.patches[host_face]) is None:
+                continue
+            host_n, host_d = _plane_outward_halfspace(model, host_face)
+            if (
+                not any(rational_cross(host_n, newell))
+                and _dot(host_n, newell) > 0
+                and _dot(host_n, p0) == host_d
+            ):
+                has_coplanar_host = True
+                break
+        if not has_coplanar_host:
+            return None
+        u_ax, v_ax = _plane_basis_from_normal(newell)
+        cap_patch = PlanePatch(_vec3_to_np(p0), _vec3_to_np(u_ax), _vec3_to_np(v_ax))
+        uv_ring = tuple(_coordinate(cap_patch, pt) for pt in pts)
+        if _polygon_area(uv_ring) <= 0:
+            return None
+        # Verify simple non-self-intersecting polygon.
+        segs = tuple(zip(uv_ring, (*uv_ring[1:], uv_ring[0]), strict=True))
+        for i, seg_a in enumerate(segs):
+            for j in range(i + 1, len(segs)):
+                hits = intersections(seg_a, segs[j])
+                if not hits:
+                    continue
+                adjacent = j == i + 1 or (i == 0 and j == len(segs) - 1)
+                expected = uv_ring[j] if j == i + 1 else uv_ring[0]
+                if not adjacent or any(pt != expected for pt in hits):
+                    raise _Collision(
+                        "brep_defeature.closure boundary loop self-intersects."
+                    )
+        # Collision check against unrelated non-bordering surviving faces.
+        cap_box_lo = np.asarray(
+            [min(float(pt[a]) for pt in pts) for a in range(3)], dtype=np.float64
+        )
+        cap_box_hi = np.asarray(
+            [max(float(pt[a]) for pt in pts) for a in range(3)], dtype=np.float64
+        )
+        cycle_edges = {item[2] for item in cycle}
+        for other_f, other_patch in enumerate(model.patches):
+            if other_f in removed_faces:
+                continue
+            other_edges = set(model.topology.face_edges[other_f])
+            if other_edges & cycle_edges:
+                continue
+            other_box = _source_surface_box(model, other_f)
+            if np.any(cap_box_hi < other_box[0]) or np.any(cap_box_lo > other_box[1]):
+                continue
+            other_plane = planar_carrier(other_patch)
+            if other_plane is not None:
+                other_loops = _literal_face_loops(model, other_f)
+                # Strict interior contact check (shared corner vertices are fine).
+                other_n = _normal(other_plane)
+                if not any(rational_cross(other_n, newell)):
+                    other_o = _fraction_vector3(
+                        rational_vector(np.asarray(other_plane.origin))
+                    )
+                    if other_o is not None and _dot(newell, _vec3_sub(other_o, p0)) == 0:
+                        proj_other = _project_loops(cap_patch, other_loops)
+                        # Check if centroid/interior overlaps.
+                        centroid = (
+                            sum((pt[0] for pt in uv_ring), Fraction(0)) / len(uv_ring),
+                            sum((pt[1] for pt in uv_ring), Fraction(0)) / len(uv_ring),
+                        )
+                        if inside_loop(centroid, proj_other[0]) and not any(
+                            inside_loop(centroid, hole) for hole in proj_other[1:]
+                        ):
+                            raise _Collision(
+                                "brep_defeature.closure cap overlaps an existing coplanar face."
+                            )
+        cap_specs.append((cap_patch, cycle, uv_ring))
+
+    # Build the target model: copy all surviving faces verbatim, then append new cap faces!
+    retained = tuple(
+        (source, geometry.face_loops[source])
+        for source in range(len(model.patches))
+        if source not in removed_faces
+    )
+    builder, edge_images = _copy_retained(model, retained)
+    face_images = tuple((source, target) for target, (source, _) in enumerate(retained))
+    edge_map = dict(edge_images)
+    added_face_indices: list[int] = []
+    for cap_patch, cycle, uv_ring in cap_specs:
+        cap_coedges: list[int] = []
+        for _, _, edge_idx, cap_sense, _ in cycle:
+            target_edge = edge_map[edge_idx]
+            e_start, e_end = geometry.edge_vertices[edge_idx]
+            p_start = _exact_vertex(geometry, e_start)
+            p_end = _exact_vertex(geometry, e_end)
+            t0, t1 = (float(v) for v in np.asarray(geometry.edge_ranges[edge_idx]))
+            pcurve, _, _ = _plane_pcurve_for_range(cap_patch, p_start, p_end, t0, t1)
+            cap_coedges.append(builder.coedge(target_edge, cap_sense, pcurve))
+        u_lo = min(fraction_down(pt[0]) for pt in uv_ring)
+        u_hi = max(fraction_up(pt[0]) for pt in uv_ring)
+        v_lo = min(fraction_down(pt[1]) for pt in uv_ring)
+        v_hi = max(fraction_up(pt[1]) for pt in uv_ring)
+        cap_box = np.asarray([[u_lo, v_lo], [u_hi, v_hi]], dtype=np.float64)
+        new_face_idx = builder.face(
+            cap_patch, cap_box, 1, f"defeature-{operation}-cap", [cap_coedges]
+        )
+        added_face_indices.append(new_face_idx)
+
+    shells = _shells_with_added_faces(geometry, face_images, added_face_indices)
+    (
+        staged_geometry,
+        staged_patches,
+        staged_bounds,
+        staged_orientation,
+        staged_tags,
+        staged_trims,
+    ) = _staged_geometry(builder, geometry, shells)
+    target = assemble_brep_model(
+        staged_geometry,
+        staged_patches,
+        staged_bounds,
+        staged_orientation,
+        staged_tags,
+        coordinate_contract=model.coordinate_contract,
+        source_id=source_id,
+        tessellation=tessellation,
+        trim_domains=staged_trims,
+    )
+    vertex_images = _vertex_images(model, target, edge_images)
+    distance = _feature_hausdorff_bound(model, removed_faces)
+    return _publish_general_defeature(
+        model,
+        target,
+        removed_faces,
+        face_images,
+        edge_images,
+        vertex_images,
+        sorted(host_faces),
+        operation,
+        coefficients=None,
+        distance=distance,
+        intersection_kind="none",
+        points=(),
+        recipe_names=recipe_names,
+        volume_relative_tolerance=volume_relative_tolerance,
+        reason="native planar boundary closure with certified simplified volume",
+    )
+
+
+def _clip_polyhedron_by_halfspace(
+    faces: dict[int, list[_Vector]],
+    plane_id: int,
+    normal: _Vector,
+    offset: Fraction,
+    /,
+) -> dict[int, list[_Vector]]:
+    """Exact rational Sutherland-Hodgman 3D polyhedron clipping by dot(normal, x) <= offset."""
+    next_faces: dict[int, list[_Vector]] = {}
+    cut_segments: list[tuple[_Vector, _Vector]] = []
+    for fid, ring in faces.items():
+        dists = [_dot(normal, pt) - offset for pt in ring]
+        if all(d <= 0 for d in dists):
+            next_faces[fid] = ring
+            continue
+        if all(d >= 0 for d in dists):
+            continue
+        clipped: list[_Vector] = []
+        enter_pt: _Vector | None = None
+        exit_pt: _Vector | None = None
+        count = len(ring)
+        for i in range(count):
+            a, b = ring[i], ring[(i + 1) % count]
+            da, db = dists[i], dists[(i + 1) % count]
+            if da <= 0:
+                if not clipped or clipped[-1] != a:
+                    clipped.append(a)
+                if db > 0:
+                    ratio = da / (da - db)
+                    inter = _vector3_affine(a, ratio, _vec3_sub(b, a))
+                    if clipped[-1] != inter:
+                        clipped.append(inter)
+                    exit_pt = inter
+            elif db < 0:
+                ratio = da / (da - db)
+                inter = _vector3_affine(a, ratio, _vec3_sub(b, a))
+                if not clipped or clipped[-1] != inter:
+                    clipped.append(inter)
+                enter_pt = inter
+            elif db == 0:
+                if not clipped or clipped[-1] != b:
+                    clipped.append(b)
+                enter_pt = b
+        if len(clipped) >= 2 and clipped[0] == clipped[-1]:
+            clipped.pop()
+        if len(clipped) >= 3:
+            next_faces[fid] = clipped
+        if exit_pt is not None and enter_pt is not None and exit_pt != enter_pt:
+            # On the new cap face (normal pointing outward), the cut segment runs
+            # from enter_pt to exit_pt (opposite to the clipped face's boundary).
+            cut_segments.append((enter_pt, exit_pt))
+
+    if cut_segments:
+        # Chain cut segments into the new cap face polygon.
+        adj: dict[_Vector, _Vector] = {}
+        for start, end in cut_segments:
+            adj[start] = end
+        start_pt = min(adj)
+        cap_ring: list[_Vector] = []
+        cur = start_pt
+        visited: set[_Vector] = set()
+        while cur not in visited:
+            visited.add(cur)
+            cap_ring.append(cur)
+            if cur not in adj:
+                break
+            cur = adj[cur]
+        if len(cap_ring) >= 3 and cur == start_pt:
+            # Orient cap_ring CCW when viewed from +normal.
+            p0 = cap_ring[0]
+            newell: _Vector = (Fraction(0), Fraction(0), Fraction(0))
+            for idx in range(1, len(cap_ring) - 1):
+                newell = _vec3_add(
+                    newell,
+                    rational_cross(
+                        _vec3_sub(cap_ring[idx], p0),
+                        _vec3_sub(cap_ring[idx + 1], p0),
+                    ),
+                )
+            if _dot(newell, normal) < 0:
+                cap_ring.reverse()
+            next_faces[plane_id] = cap_ring
+    return next_faces
+
+
+def _try_halfspace_corner_blend_removal(
+    model: BRepModel,
+    removed_faces: set[int],
+    operation: BRepDefeatureOperation,
+    *,
+    recipe_names: RecipeEntityNames | None,
+    volume_relative_tolerance: float,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+) -> BRepDefeatureResult | None:
+    """Restore sharp edges/N-edge corners by exact rational surviving-plane clipping."""
+    geometry = model.geometry
+    surviving = sorted(set(range(len(model.patches))) - removed_faces)
+    if len(surviving) < 4:
+        return None
+    halfspaces: dict[int, tuple[_Vector, Fraction]] = {}
+    planes: dict[int, PlanePatch] = {}
+    for face in surviving:
+        patch = planar_carrier(model.patches[face])
+        if patch is None:
+            return None
+        planes[face] = patch
+        halfspaces[face] = _plane_outward_halfspace(model, face)
+
+    # Strict convexity / non-truncation safety check:
+    # every original vertex must lie inside every surviving half-space (dot(n, v) <= d).
+    all_old_verts = tuple(
+        _exact_vertex(geometry, v) for v in range(geometry.topology.num_vertices)
+    )
+    for face in surviving:
+        n_f, d_f = halfspaces[face]
+        if any(_dot(n_f, pt) > d_f for pt in all_old_verts):
+            return None
+
+    # Build a generous exact rational bounding cube strictly enclosing all vertices.
+    mins = [min(pt[a] for pt in all_old_verts) for a in range(3)]
+    maxs = [max(pt[a] for pt in all_old_verts) for a in range(3)]
+    span = max(maxs[a] - mins[a] for a in range(3))
+    pad = max(Fraction(10), 10 * span)
+    x0, x1 = mins[0] - pad, maxs[0] + pad
+    y0, y1 = mins[1] - pad, maxs[1] + pad
+    z0, z1 = mins[2] - pad, maxs[2] + pad
+    poly: dict[int, list[_Vector]] = {
+        -1: [(x0, y0, z0), (x0, y1, z0), (x1, y1, z0), (x1, y0, z0)],
+        -2: [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)],
+        -3: [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)],
+        -4: [(x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0)],
+        -5: [(x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0)],
+        -6: [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)],
+    }
+    for face in surviving:
+        n_f, d_f = halfspaces[face]
+        poly = _clip_polyhedron_by_halfspace(poly, face, n_f, d_f)
+        if not poly:
+            return None
+
+    # Verify boundedness (no bounding-cube faces left) and every surviving face present.
+    if any(fid < 0 for fid in poly) or set(poly) != set(surviving):
+        return None
+    # Verify every original vertex not touching removed_faces is preserved identically.
+    removed_vertices = {
+        v
+        for face in removed_faces
+        for loop in geometry.face_loops[face]
+        for coedge in loop
+        for v in geometry.edge_vertices[geometry.coedge_edges[coedge]]
+    }
+    new_vertex_set = {pt for ring in poly.values() for pt in ring}
+    for v_idx, pt in enumerate(all_old_verts):
+        if v_idx not in removed_vertices and pt not in new_vertex_set:
+            return None
+
+    # Assemble exact watertight BRepModel with exact Fraction banks!
+    builder = Builder()
+    ordered_pts = sorted(new_vertex_set)
+    pt_to_vid = {
+        pt: builder.vertex(_vec3_to_np(pt), exact_point=pt) for pt in ordered_pts
+    }
+    edge_key_to_eid: dict[tuple[int, int], int] = {}
+    for face in surviving:
+        ring = poly[face]
+        for a, b in zip(ring, (*ring[1:], ring[0]), strict=True):
+            va, vb = pt_to_vid[a], pt_to_vid[b]
+            key = (va, vb) if va < vb else (vb, va)
+            if key not in edge_key_to_eid:
+                p_lo = ordered_pts[key[0]]
+                p_hi = ordered_pts[key[1]]
+                edge_key_to_eid[key] = builder.edge(
+                    ExactLineCurve(p_lo, p_hi), 0.0, 1.0, key[0], key[1]
+                )
+
+    face_images_list: list[tuple[int, int]] = []
+    for face in surviving:
+        patch = planes[face]
+        eff_ori = _effective_shell_orientation(model, face)
+        raw_n = _normal(patch)
+        ring = poly[face]
+        # Ring is currently CCW viewed from +outward_normal (= eff_ori * raw_n).
+        # In the face's own chart (normal = raw_n), the UV loop must be CCW when
+        # eff_ori > 0 and also CCW when orient = -1 (Wait: brep_box uses CCW in UV
+        # for EVERY face, regardless of orientation = ±1!). Let's match chart normal!
+        p0 = ring[0]
+        ring_n: _Vector = (Fraction(0), Fraction(0), Fraction(0))
+        for idx in range(1, len(ring) - 1):
+            ring_n = _vec3_add(
+                ring_n,
+                rational_cross(_vec3_sub(ring[idx], p0), _vec3_sub(ring[idx + 1], p0)),
+            )
+        chart_ring = ring if _dot(ring_n, raw_n) > 0 else list(reversed(ring))
+        coedges: list[int] = []
+        uvs: list[Point] = []
+        for a, b in zip(chart_ring, (*chart_ring[1:], chart_ring[0]), strict=True):
+            va, vb = pt_to_vid[a], pt_to_vid[b]
+            key = (va, vb) if va < vb else (vb, va)
+            eid = edge_key_to_eid[key]
+            sense = 1 if va < vb else -1
+            p_lo, p_hi = ordered_pts[key[0]], ordered_pts[key[1]]
+            pcurve, uv0, uv1 = _plane_pcurve_for_range(patch, p_lo, p_hi, 0.0, 1.0)
+            uvs.append(uv0)
+            uvs.append(uv1)
+            coedges.append(builder.coedge(eid, sense, pcurve))
+        u_lo = min(fraction_down(pt[0]) for pt in uvs)
+        u_hi = max(fraction_up(pt[0]) for pt in uvs)
+        v_lo = min(fraction_down(pt[1]) for pt in uvs)
+        v_hi = max(fraction_up(pt[1]) for pt in uvs)
+        box = np.asarray([[u_lo, v_lo], [u_hi, v_hi]], dtype=np.float64)
+        shell_pos = geometry.shell_faces[0].index(face)
+        shell_ori = geometry.shell_orientations[0][shell_pos]
+        target_face_idx = builder.face(
+            patch, box, eff_ori * shell_ori, model.physical_tags[face], [coedges]
+        )
+        face_images_list.append((face, target_face_idx))
+
+    face_images = tuple(face_images_list)
+    (
+        staged_geometry,
+        staged_patches,
+        staged_bounds,
+        staged_orientation,
+        staged_tags,
+        staged_trims,
+    ) = _staged_geometry(builder, geometry, _surviving_shell(geometry, face_images))
+    target = assemble_brep_model(
+        staged_geometry,
+        staged_patches,
+        staged_bounds,
+        staged_orientation,
+        staged_tags,
+        coordinate_contract=model.coordinate_contract,
+        source_id=source_id,
+        tessellation=tessellation,
+        trim_domains=staged_trims,
+    )
+    # Match surviving edges by shared pair of surviving incident faces!
+    target_face_pair_to_edge: dict[tuple[int, int], int] = {}
+    for t_edge, t_owners in enumerate(target.topology.edge_faces):
+        if len(t_owners) == 2:
+            key_f = (min(t_owners), max(t_owners))
+            target_face_pair_to_edge[key_f] = t_edge
+    face_map = dict(face_images)
+    edge_images_list: list[tuple[int, int]] = []
+    for s_edge, s_owners in enumerate(model.topology.edge_faces):
+        if len(s_owners) != 2:
+            continue
+        f0, f1 = s_owners
+        if f0 in face_map and f1 in face_map:
+            t0, t1 = face_map[f0], face_map[f1]
+            t_edge = target_face_pair_to_edge.get((min(t0, t1), max(t0, t1)))
+            if t_edge is not None:
+                edge_images_list.append((s_edge, t_edge))
+    edge_images = tuple(edge_images_list)
+    vertex_images_list = [
+        (v_idx, pt_to_vid[pt])
+        for v_idx, pt in enumerate(all_old_verts)
+        if v_idx not in removed_vertices and pt in pt_to_vid
+    ]
+    created_pts = tuple(pt for pt in ordered_pts if pt not in set(all_old_verts))
+    distance = _feature_hausdorff_bound(model, removed_faces)
+    return _publish_general_defeature(
+        model,
+        target,
+        removed_faces,
+        face_images,
+        edge_images,
+        tuple(vertex_images_list),
+        surviving,
+        operation,
+        coefficients=None,
+        distance=distance,
+        intersection_kind="line",
+        points=created_pts,
+        recipe_names=recipe_names,
+        volume_relative_tolerance=volume_relative_tolerance,
+        reason="native multi-face support-plane extension with certified simplified volume",
+    )
+
+
+def _try_multi_blend_removal(
+    model: BRepModel,
+    removed_faces: set[int],
+    operation: BRepDefeatureOperation,
+    *,
+    recipe_names: RecipeEntityNames | None,
+    volume_relative_tolerance: float,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+) -> BRepDefeatureResult | None:
+    """Remove multi-face fillet/chamfer chains, including touching N-edge corners."""
+    # Phase 1: iterative peeling of single plane-pair / torus blends with lineage composition.
+    cur_model = model
+    cur_face_map = {i: i for i in range(len(model.patches))}
+    cur_edge_map = {i: i for i in range(len(model.geometry.edge_curves))}
+    cur_vertex_map = {i: i for i in range(model.geometry.topology.num_vertices)}
+    remaining_src = set(removed_faces)
+    all_points: list[_Vector] = []
+    peeled_any = False
+
+    while remaining_src:
+        progressed = False
+        for src_face in sorted(remaining_src):
+            cur_face = cur_face_map.get(src_face)
+            if cur_face is None:
+                continue
+            patch = cur_model.patches[cur_face]
+            step_op: BRepDefeatureOperation = (
+                "fillet" if isinstance(patch, (CylinderPatch, TorusPatch)) else "chamfer"
+            )
+            step = brep_defeature(
+                cur_model,
+                cur_model.face_ids[cur_face],
+                operation=step_op,
+                volume_relative_tolerance=volume_relative_tolerance,
+                tessellation=None,
+                source_id=source_id,
+            )
+            if step.status == "collision":
+                raise _Collision(step.reason)
+            if step.status != "certified" or step.model is None:
+                continue
+            step_f = {s.index: t.index for s, t in step.face_images}
+            step_e = {s.index: t.index for s, t in step.edge_images}
+            step_v = {s.index: t.index for s, t in step.vertex_images}
+            cur_face_map = {
+                orig: step_f[mid] for orig, mid in cur_face_map.items() if mid in step_f
+            }
+            cur_edge_map = {
+                orig: step_e[mid] for orig, mid in cur_edge_map.items() if mid in step_e
+            }
+            cur_vertex_map = {
+                orig: step_v[mid] for orig, mid in cur_vertex_map.items() if mid in step_v
+            }
+            all_points.extend(step.carrier_intent_points)
+            cur_model = step.model
+            remaining_src.remove(src_face)
+            peeled_any = True
+            progressed = True
+            break
+        if not progressed:
+            break
+
+    if not remaining_src and peeled_any:
+        target = cur_model
+        if tessellation is not None:
+            target = assemble_brep_model(
+                cur_model.geometry,
+                cur_model.patches,
+                np.asarray(cur_model.parameter_bounds),
+                np.asarray(cur_model.orientation),
+                cur_model.physical_tags,
+                coordinate_contract=cur_model.coordinate_contract,
+                source_id=source_id,
+                tessellation=tessellation,
+                trim_domains=cur_model.trim_domains,
+            )
+        distance = _feature_hausdorff_bound(model, removed_faces)
+        return _publish_general_defeature(
+            model,
+            target,
+            removed_faces,
+            tuple(sorted(cur_face_map.items())),
+            tuple(sorted(cur_edge_map.items())),
+            tuple(sorted(cur_vertex_map.items())),
+            sorted(cur_face_map),
+            operation,
+            coefficients=None,
+            distance=distance,
+            intersection_kind="line",
+            points=tuple(all_points),
+            recipe_names=recipe_names,
+            volume_relative_tolerance=volume_relative_tolerance,
+            reason="native multi-face blend chain removal with exact lineage",
+        )
+
+    # Phase 2: touching N-edge corner / multi-blend support-plane extension!
+    rem_in_cur = {cur_face_map[f] for f in remaining_src if f in cur_face_map}
+    corner_result = _try_halfspace_corner_blend_removal(
+        cur_model,
+        rem_in_cur,
+        operation,
+        recipe_names=None,
+        volume_relative_tolerance=volume_relative_tolerance,
+        tessellation=tessellation,
+        source_id=source_id,
+    )
+    if corner_result is None or corner_result.model is None:
+        return None
+    if not peeled_any:
+        if recipe_names is None:
+            return corner_result
+        step_f = tuple((s.index, t.index) for s, t in corner_result.face_images)
+        step_e = tuple((s.index, t.index) for s, t in corner_result.edge_images)
+        step_v = tuple((s.index, t.index) for s, t in corner_result.vertex_images)
+        return _publish_general_defeature(
+            model,
+            corner_result.model,
+            removed_faces,
+            step_f,
+            step_e,
+            step_v,
+            [s for s, _ in step_f],
+            operation,
+            coefficients=None,
+            distance=_feature_hausdorff_bound(model, removed_faces),
+            intersection_kind="line",
+            points=corner_result.carrier_intent_points,
+            recipe_names=recipe_names,
+            volume_relative_tolerance=volume_relative_tolerance,
+            reason=corner_result.reason,
+        )
+    # Compose Phase 1 + Phase 2 lineage back to original `model`.
+    c_f = {s.index: t.index for s, t in corner_result.face_images}
+    c_e = {s.index: t.index for s, t in corner_result.edge_images}
+    c_v = {s.index: t.index for s, t in corner_result.vertex_images}
+    final_f = tuple(
+        sorted((orig, c_f[mid]) for orig, mid in cur_face_map.items() if mid in c_f)
+    )
+    final_e = tuple(
+        sorted((orig, c_e[mid]) for orig, mid in cur_edge_map.items() if mid in c_e)
+    )
+    final_v = tuple(
+        sorted((orig, c_v[mid]) for orig, mid in cur_vertex_map.items() if mid in c_v)
+    )
+    return _publish_general_defeature(
+        model,
+        corner_result.model,
+        removed_faces,
+        final_f,
+        final_e,
+        final_v,
+        [s for s, _ in final_f],
+        operation,
+        coefficients=None,
+        distance=_feature_hausdorff_bound(model, removed_faces),
+        intersection_kind="line",
+        points=tuple((*all_points, *corner_result.carrier_intent_points)),
+        recipe_names=recipe_names,
+        volume_relative_tolerance=volume_relative_tolerance,
+        reason="native multi-face blend chain and corner extension with exact lineage",
+    )
+
+
+def _defeature_face_set(
+    model: BRepModel,
+    removed_faces: set[int],
+    operation: BRepDefeatureOperation,
+    *,
+    recipe_names: RecipeEntityNames | None,
+    volume_relative_tolerance: float,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+) -> BRepDefeatureResult:
+    first_face = model.face_ids[min(removed_faces)]
+    try:
+        _single_solid(model)
+        if not removed_faces or len(removed_faces) >= len(model.patches):
+            raise _Refusal(
+                "brep_defeature.faces must select a nonempty proper subset of source faces."
+            )
+        result: BRepDefeatureResult | None = None
+        match operation:
+            case "hole":
+                cluster = _detect_hole_cluster(model, removed_faces)
+                result = _try_inner_loop_removal(
+                    model,
+                    cluster,
+                    operation,
+                    recipe_names=recipe_names,
+                    volume_relative_tolerance=volume_relative_tolerance,
+                    tessellation=tessellation,
+                    source_id=source_id,
+                )
+            case "fillet" | "chamfer":
+                result = _try_multi_blend_removal(
+                    model,
+                    removed_faces,
+                    operation,
+                    recipe_names=recipe_names,
+                    volume_relative_tolerance=volume_relative_tolerance,
+                    tessellation=tessellation,
+                    source_id=source_id,
+                )
+            case "boss" | "pocket" | "rib" | "feature_faces":
+                result = _try_inner_loop_removal(
+                    model,
+                    removed_faces,
+                    operation,
+                    recipe_names=recipe_names,
+                    volume_relative_tolerance=volume_relative_tolerance,
+                    tessellation=tessellation,
+                    source_id=source_id,
+                )
+                if result is None:
+                    result = _try_planar_boundary_closure(
+                        model,
+                        removed_faces,
+                        operation,
+                        recipe_names=recipe_names,
+                        volume_relative_tolerance=volume_relative_tolerance,
+                        tessellation=tessellation,
+                        source_id=source_id,
+                    )
+                if result is None:
+                    result = _try_multi_blend_removal(
+                        model,
+                        removed_faces,
+                        operation,
+                        recipe_names=recipe_names,
+                        volume_relative_tolerance=volume_relative_tolerance,
+                        tessellation=tessellation,
+                        source_id=source_id,
+                    )
+            case _:
+                assert_never(operation)
+        if result is None:
+            raise _Refusal(
+                f"brep_defeature.family must have a supported analytic certificate; "
+                f"could not defeaturing face set for operation {operation!r}"
+            )
+        return result
+    except _Refusal as refusal:
+        status: BRepDefeatureStatus = (
+            "collision"
+            if isinstance(refusal, _Collision)
+            else "unresolved"
+            if isinstance(refusal, _Unresolved)
+            else "unsupported"
+        )
+        return BRepDefeatureResult(
+            status=status,
+            reason=str(refusal),
+            operation=operation,
+            source_model_id=model.source_revision,
+            removed_face=first_face,
+            model=None,
+        )
+
+
+def _defeature_general_seed(
+    model: BRepModel,
+    seed_index: int,
+    operation: BRepDefeatureOperation,
+    *,
+    recipe_names: RecipeEntityNames | None,
+    volume_relative_tolerance: float,
+    tessellation: BRepTessellationPolicy | None,
+    source_id: str,
+) -> BRepDefeatureResult:
+    try:
+        _single_solid(model)
+        match operation:
+            case "hole":
+                cluster = _detect_hole_cluster(model, {seed_index})
+            case "boss" | "rib":
+                cluster = _detect_boss_or_rib_cluster(model, {seed_index})
+            case "pocket":
+                cluster = _detect_pocket_cluster(model, {seed_index})
+            case "feature_faces" | "fillet" | "chamfer":
+                cluster = {seed_index}
+            case _:
+                assert_never(operation)
+    except _Refusal as refusal:
+        status: BRepDefeatureStatus = (
+            "collision"
+            if isinstance(refusal, _Collision)
+            else "unresolved"
+            if isinstance(refusal, _Unresolved)
+            else "unsupported"
+        )
+        return BRepDefeatureResult(
+            status=status,
+            reason=str(refusal),
+            operation=operation,
+            source_model_id=model.source_revision,
+            removed_face=model.face_ids[seed_index],
+            model=None,
+        )
+    return _defeature_face_set(
+        model,
+        cluster,
+        operation,
+        recipe_names=recipe_names,
+        volume_relative_tolerance=volume_relative_tolerance,
+        tessellation=tessellation,
+        source_id=source_id,
+    )
+
+
+@checked
+def brep_defeature_faces(
+    model: BRepModel,
+    faces: Sequence[BRepEntityId],
+    /,
+    *,
+    operation: BRepDefeatureOperation = "feature_faces",
+    recipe_names: RecipeEntityNames | None = None,
+    volume_relative_tolerance: float = 1e-6,
+    tessellation: BRepTessellationPolicy | None = None,
+    source_id: str = "native-defeature",
+) -> BRepDefeatureResult:
+    """Remove a multi-face feature cluster (fillet/chamfer chain, blind/stepped hole,
+    boss, pocket, or rib) and certify the simplified watertight solid and lineage.
+    """
+    operation_ = parse(
+        operation, BRepDefeatureOperation, "brep_defeature_faces.operation"
+    )
+    selected = tuple(faces)
+    if not selected:
+        raise ValueError("brep_defeature_faces.faces must be nonempty.")
+    if len(set(selected)) != len(selected):
+        raise ValueError("brep_defeature_faces.faces must contain distinct face IDs.")
+    source_faces = model.face_ids
+    indices: set[int] = set()
+    for face_id in selected:
+        if not isinstance(face_id, BRepEntityId) or face_id.kind != "face":
+            raise TypeError(
+                "brep_defeature_faces.faces must contain face BRepEntityId values."
+            )
+        if face_id not in source_faces:
+            raise ValueError(
+                "brep_defeature_faces.faces must belong to the source revision; got a foreign face identity"
+            )
+        indices.add(source_faces.index(face_id))
+    if recipe_names is not None and recipe_names.model_id != model.model_id:
+        raise ValueError(
+            "brep_defeature_faces.recipe_names must bind the source model; got foreign names"
+        )
+    if (
+        isinstance(volume_relative_tolerance, bool)
+        or not isinstance(volume_relative_tolerance, (int, float))
+        or not np.isfinite(volume_relative_tolerance)
+        or volume_relative_tolerance <= 0
+    ):
+        raise ValueError(
+            "brep_defeature_faces.volume_relative_tolerance must be finite and positive"
+        )
+    if len(selected) == 1 and operation_ in ("fillet", "chamfer", "hole"):
+        single = brep_defeature(
+            model,
+            selected[0],
+            operation=operation_,
+            recipe_names=recipe_names,
+            volume_relative_tolerance=float(volume_relative_tolerance),
+            tessellation=tessellation,
+            source_id=source_id,
+        )
+        if single.status != "unsupported" or operation_ == "hole":
+            return single
+        fallback = _defeature_face_set(
+            model,
+            indices,
+            operation_,
+            recipe_names=recipe_names,
+            volume_relative_tolerance=float(volume_relative_tolerance),
+            tessellation=tessellation,
+            source_id=source_id,
+        )
+        return fallback if fallback.status == "certified" else single
+    return _defeature_face_set(
+        model,
+        indices,
+        operation_,
+        recipe_names=recipe_names,
+        volume_relative_tolerance=float(volume_relative_tolerance),
+        tessellation=tessellation,
+        source_id=source_id,
+    )

@@ -10335,6 +10335,32 @@ def _coaxial_radial_separation(first: object, second: object, /) -> bool:
     return upper < other_lower or other_upper < lower
 
 
+def _is_continuation_refusal(result: SurfaceIntersectionResult, /) -> bool:
+    return (
+        not result.complete
+        and not result.curves
+        and not result.points
+        and not result.coincident
+        and bool(result.unresolved)
+        and all(region.reason == "continuation" for region in result.unresolved)
+    )
+
+
+def _try_native_surface_intersection(
+    first: SurfaceRegion,
+    second: SurfaceRegion,
+    policy: ParametricIntersectionPolicy,
+    /,
+) -> SurfaceIntersectionResult | None:
+    from ..._meshcore import meshcore_available
+
+    if not meshcore_available():
+        return None
+    from ._native_ssi import intersect_surfaces_native
+
+    return intersect_surfaces_native(first, second, policy=policy)
+
+
 def intersect_surface_regions(
     first: SurfaceRegion,
     second: SurfaceRegion,
@@ -10349,6 +10375,9 @@ def intersect_surface_regions(
 
     if isinstance(first.patch, PlacedSurface) and isinstance(second.patch, PlacedSurface):
         if not same_source_pose(first.patch, second.patch):
+            native = _try_native_surface_intersection(first, second, selected)
+            if native is not None:
+                return native
             return _unresolved_surface(first, second, "continuation")
         source_result = intersect_surface_regions(
             SurfaceRegion(first.patch.definition, first.parameter_box),
@@ -10357,6 +10386,9 @@ def intersect_surface_regions(
         )
         return _placed_surface_result(source_result, first.patch, second.patch)
     if isinstance(first.patch, PlacedSurface) or isinstance(second.patch, PlacedSurface):
+        native = _try_native_surface_intersection(first, second, selected)
+        if native is not None:
+            return native
         return _unresolved_surface(first, second, "continuation")
     if _coaxial_radial_separation(first.patch, second.patch):
         return SurfaceIntersectionResult()
@@ -10393,7 +10425,13 @@ def intersect_surface_regions(
             return revolution_cylinders
         # A partially trimmed pair is traced over a revolution angle instead.
         traced = trace_revolution_quadric_pair(first, second, selected)
-        return traced if traced is not None and traced.complete else revolution_cylinders
+        if traced is not None and traced.complete:
+            return traced
+        if _is_continuation_refusal(revolution_cylinders):
+            native = _try_native_surface_intersection(first, second, selected)
+            if native is not None:
+                return native
+        return revolution_cylinders
     revolutions = _coaxial_revolution_line_intersection(first, second, selected)
     if revolutions is not None:
         return revolutions
@@ -10417,9 +10455,17 @@ def intersect_surface_regions(
         return torus_planes
     cylinders = _orthogonal_cylinder_intersection(first, second, selected)
     if cylinders is not None:
+        if _is_continuation_refusal(cylinders):
+            native = _try_native_surface_intersection(first, second, selected)
+            if native is not None:
+                return native
         return cylinders
     traced = trace_revolution_quadric_pair(first, second, selected)
     if traced is not None:
+        if _is_continuation_refusal(traced):
+            native = _try_native_surface_intersection(first, second, selected)
+            if native is not None:
+                return native
         return traced
     from ._tspline import TSplineSurfacePatch
 
@@ -10453,6 +10499,9 @@ def intersect_surface_regions(
             and np.any((first_box[1] < second_box[0]) | (second_box[1] < first_box[0]))
         ):
             return SurfaceIntersectionResult()
+    native = _try_native_surface_intersection(first, second, selected)
+    if native is not None:
+        return native
     return _unresolved_surface(first, second)
 
 

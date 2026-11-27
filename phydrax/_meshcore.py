@@ -1614,6 +1614,98 @@ _SIGNATURES: dict[str, tuple[object, tuple[object, ...]]] = {
     "phx_mc_cad_tetrahedralize_solid": (_I32, (_P, _P, _P, _P, _I32)),
     "phx_mc_cad_volume_bank_sizes": (_I32, (_P, _P)),
     "phx_mc_cad_export_tetrahedron_banks": (_I32, (_P, _P)),
+    "phx_mc_step_parse": (_I32, (_P, _I64, _I32, _P, _P)),
+    "phx_mc_step_error_detail": (_I32, (_P, _I64, _P, _I64, _P)),
+    "phx_mc_step_export_type_names": (_I32, (_P, _I64, _P, _I64, _P, _P)),
+    "phx_mc_step_export_ast": (_I32, (_P, _I64, _P, _I64, _P, _I64, _P, _I64, _P)),
+    "phx_mc_step_packed_counts": (_I32, (_P, _P)),
+    "phx_mc_step_free": (None, (_P,)),
+    "phx_mc_iges_parse": (_I32, (_P, _I64, _I32, _P, _P)),
+    "phx_mc_iges_error_detail": (_I32, (_P, _I64, _P, _I64, _P)),
+    "phx_mc_iges_export_ast": (_I32, (_P, _I64, _P, _I64, _P, _I64, _P)),
+    "phx_mc_iges_free": (None, (_P,)),
+    "phx_mc_brep_session_create": (_I32, (_P, _P)),
+    "phx_mc_brep_session_free": (None, (_P,)),
+    "phx_mc_brep_session_generation": (_I32, (_P, _P)),
+    "phx_mc_brep_session_counts": (_I32, (_P, _P)),
+    "phx_mc_brep_session_broad_phase_pairs": (
+        _I32,
+        (_P, _P, _F64, _I32, _I64, _P, _P),
+    ),
+    "phx_mc_brep_session_locate_points": (
+        _I32,
+        (_P, _I64, _P, _F64, _I32, _P, _P, _P),
+    ),
+    "phx_mc_brep_session_boolean": (
+        _I32,
+        (_P, _P, _I32, _F64, _I32, _P, _P, _P, _P),
+    ),
+    "phx_mc_brep_session_total_volume": (_I32, (_P, _P)),
+    "phx_mc_invert_small_matrices": (_I32, (_I64, _I32, _P, _P)),
+    "phx_mc_cad_isolate_curve_surface": (
+        _I32,
+        (
+            _P,
+            _I32,
+            _F64,
+            _F64,
+            _I32,
+            _P,
+            _P,
+            _P,
+            _P,
+            _I64,
+            _I32,
+            _I32,
+            _F64,
+            _I32,
+            _I64,
+            _P,
+            _P,
+            _P,
+        ),
+    ),
+    "phx_mc_cad_march_ssi_branch": (
+        _I32,
+        (
+            _P,
+            _I32,
+            _P,
+            _P,
+            _I32,
+            _P,
+            _P,
+            _P,
+            _P,
+            _I64,
+            _P,
+            _I32,
+            _F64,
+            _I32,
+            _I64,
+            _P,
+            _P,
+            _P,
+            _P,
+        ),
+    ),
+    "phx_mc_cad_intersect_surfaces": (_I32, (_P, _P, _P)),
+    "phx_mc_cad_ssi_export": (
+        _I32,
+        (_P, _I64, _P, _I64, _P, _I64, _P, _I64, _P, _P, _P, _I64, _P, _I64, _P),
+    ),
+    "phx_mc_cad_ssi_free": (None, (_P,)),
+    "phx_mc_cad_trace_blend_ribbon": (_I32, (_P, _P, _P)),
+    "phx_mc_cad_blend_export": (_I32, (_P, _P)),
+    "phx_mc_cad_blend_free": (None, (_P,)),
+    "phx_mc_cad_recover_pcurve": (_I32, (_P, _P, _P)),
+    "phx_mc_cad_pcurve_export": (_I32, (_P, _I64, _P, _I64, _P)),
+    "phx_mc_cad_pcurve_free": (None, (_P,)),
+    "phx_mc_brep_session_heal": (_I32, (_P, _P, _P, _P, _P)),
+    "phx_mc_brep_heal_report_export": (_I32, (_P, _I64, _P, _P, _I64, _P, _I64, _P)),
+    "phx_mc_brep_heal_report_free": (None, (_P,)),
+    "phx_mc_brep_session_export_sizes": (_I32, (_P, _P)),
+    "phx_mc_brep_session_export_topology": (_I32, (_P, _P)),
     "phx_mc_implicit_restricted_delaunay": (
         _I32,
         (
@@ -17071,3 +17163,1787 @@ def _cad_mesh(
         return surface, _cad_volume_export(library, handle, int(model.curve_nodes.size))
     finally:
         library["phx_mc_cad_surface_result_free"](handle)
+
+
+# ------------------------------------------- Phase 1: Native STEP/IGES & B-Rep
+
+
+class _StepSummary(ctypes.Structure):
+    _fields_ = [
+        ("schema", _I32),
+        ("error_kind", _I32),
+        ("error_entity_id", _I64),
+        ("error_byte_offset", ctypes.c_uint32),
+        ("max_ref_depth", ctypes.c_uint32),
+        ("entity_count", _I64),
+        ("part_count", _I64),
+        ("header_record_count", _I64),
+        ("value_count", _I64),
+        ("type_name_count", _I64),
+        ("ref_edge_count", _I64),
+        ("error_chain_length", _I64),
+        ("error_message_length", _I64),
+    ]
+
+
+_STEP_ENTITY_DTYPE = np.dtype(
+    [
+        ("id", np.int64),
+        ("part_offset", np.uint32),
+        ("part_count", np.uint32),
+        ("is_complex", np.uint32),
+        ("byte_offset", np.uint32),
+    ],
+    align=True,
+)
+_STEP_PART_DTYPE = np.dtype(
+    [
+        ("type_name_id", np.uint32),
+        ("arg_offset", np.uint32),
+        ("arg_count", np.uint32),
+    ],
+    align=True,
+)
+_STEP_VALUE_DTYPE = np.dtype(
+    [
+        ("int_val", np.int64),
+        ("real_val", np.float64),
+        ("raw_offset", np.uint32),
+        ("raw_length", np.uint32),
+        ("child_offset", np.uint32),
+        ("child_count", np.uint32),
+        ("type_name_id", np.uint32),
+        ("kind", np.uint8),
+        ("reserved", np.uint8, (3,)),
+    ],
+    align=True,
+)
+
+
+class _IgesSummary(ctypes.Structure):
+    _fields_ = [
+        ("error_kind", _I32),
+        ("error_de_pointer", _I32),
+        ("error_line_number", ctypes.c_uint32),
+        ("unit_flag", _I32),
+        ("model_scale", _F64),
+        ("min_resolution", _F64),
+        ("has_min_resolution", _I32),
+        ("param_delimiter", ctypes.c_uint8),
+        ("record_delimiter", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 2),
+        ("entry_count", _I64),
+        ("param_count", _I64),
+        ("arena_bytes", _I64),
+        ("global_param_offset", _I64),
+        ("global_param_count", _I64),
+        ("ref_edge_count", _I64),
+        ("error_chain_length", _I64),
+        ("error_message_length", _I64),
+    ]
+
+
+_IGES_ENTRY_DTYPE = np.dtype(
+    [
+        ("de_pointer", np.int32),
+        ("entity_type", np.int32),
+        ("param_data_ptr", np.int32),
+        ("structure_ptr", np.int32),
+        ("transform_ptr", np.int32),
+        ("form", np.int32),
+        ("param_line_count", np.int32),
+        ("status_number", np.int32),
+        ("param_offset", np.uint32),
+        ("param_count", np.uint32),
+        ("subscript", np.int32),
+        ("label", "S9"),
+        ("reserved", "S3"),
+    ],
+    align=True,
+)
+_IGES_PARAM_DTYPE = np.dtype(
+    [
+        ("int_val", np.int64),
+        ("real_val", np.float64),
+        ("raw_offset", np.uint32),
+        ("raw_length", np.uint32),
+        ("kind", np.uint8),
+        ("reserved", np.uint8, (3,)),
+    ],
+    align=True,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class NativeStepAst:
+    ok: bool
+    schema: int
+    error_kind: int
+    error_entity_id: int
+    error_byte_offset: int
+    error_chain: tuple[int, ...]
+    error_message: str
+    max_ref_depth: int
+    type_names: tuple[str, ...]
+    entities: np.ndarray
+    parts: np.ndarray
+    header_records: np.ndarray
+    values: np.ndarray
+    packed_counts: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class NativeIgesAst:
+    ok: bool
+    error_kind: int
+    error_de_pointer: int
+    error_line_number: int
+    error_chain: tuple[int, ...]
+    error_message: str
+    unit_flag: int
+    model_scale: float
+    min_resolution: float
+    has_min_resolution: bool
+    param_delimiter: str
+    record_delimiter: str
+    global_param_offset: int
+    global_param_count: int
+    entries: np.ndarray
+    params: np.ndarray
+    arena: bytes
+
+
+def step_parse_native(
+    data: bytes | bytearray | memoryview, /, *, validate_graph: bool = True
+) -> NativeStepAst:
+    """Parse and graph-validate a STEP Part-21 buffer via native meshcore."""
+    buf = np.frombuffer(data, dtype=np.uint8)
+    library = load_meshcore()
+    handle = _P()
+    summary = _StepSummary()
+    status = library["phx_mc_step_parse"](
+        buf.ctypes.data if buf.size > 0 else 0,
+        buf.size,
+        1 if validate_graph else 0,
+        ctypes.byref(handle),
+        ctypes.byref(summary),
+    )
+    try:
+        if status not in (MeshcoreStatus.OK, MeshcoreStatus.INVALID_INPUT):
+            _raise_for_call(status, "step_parse")
+        if status != MeshcoreStatus.OK:
+            chain_arr = np.empty((summary.error_chain_length,), dtype=np.int64)
+            msg_buf = ctypes.create_string_buffer(max(1, summary.error_message_length))
+            if handle.value:
+                _raise_for_call(
+                    library["phx_mc_step_error_detail"](
+                        handle,
+                        summary.error_chain_length,
+                        chain_arr.ctypes.data if chain_arr.size else 0,
+                        summary.error_message_length,
+                        ctypes.addressof(msg_buf)
+                        if summary.error_message_length > 0
+                        else 0,
+                    ),
+                    "step_error_detail",
+                )
+            msg = msg_buf.raw[: summary.error_message_length].decode(
+                "utf-8", errors="replace"
+            )
+            return NativeStepAst(
+                ok=False,
+                schema=int(summary.schema),
+                error_kind=int(summary.error_kind),
+                error_entity_id=int(summary.error_entity_id),
+                error_byte_offset=int(summary.error_byte_offset),
+                error_chain=tuple(int(v) for v in chain_arr),
+                error_message=msg,
+                max_ref_depth=0,
+                type_names=(),
+                entities=np.empty((0,), dtype=_STEP_ENTITY_DTYPE),
+                parts=np.empty((0,), dtype=_STEP_PART_DTYPE),
+                header_records=np.empty((0,), dtype=_STEP_PART_DTYPE),
+                values=np.empty((0,), dtype=_STEP_VALUE_DTYPE),
+                packed_counts=np.zeros((10,), dtype=np.int64),
+            )
+        total_bytes = ctypes.c_int64()
+        _raise_for_call(
+            library["phx_mc_step_export_type_names"](
+                handle, 0, 0, 0, 0, ctypes.byref(total_bytes)
+            ),
+            "step_export_type_names",
+        )
+        name_offsets = np.empty((summary.type_name_count + 1,), dtype=np.int64)
+        name_bytes = ctypes.create_string_buffer(max(1, total_bytes.value))
+        _raise_for_call(
+            library["phx_mc_step_export_type_names"](
+                handle,
+                name_offsets.size,
+                name_offsets.ctypes.data,
+                total_bytes.value,
+                ctypes.addressof(name_bytes) if total_bytes.value > 0 else 0,
+                ctypes.byref(total_bytes),
+            ),
+            "step_export_type_names",
+        )
+        raw_names = name_bytes.raw[: total_bytes.value]
+        type_names = tuple(
+            raw_names[int(name_offsets[i]) : int(name_offsets[i + 1])].decode("ascii")
+            for i in range(summary.type_name_count)
+        )
+        entities = np.empty((summary.entity_count,), dtype=_STEP_ENTITY_DTYPE)
+        parts = np.empty((summary.part_count,), dtype=_STEP_PART_DTYPE)
+        header_records = np.empty((summary.header_record_count,), dtype=_STEP_PART_DTYPE)
+        values = np.empty((summary.value_count,), dtype=_STEP_VALUE_DTYPE)
+        _raise_for_call(
+            library["phx_mc_step_export_ast"](
+                handle,
+                entities.size,
+                entities.ctypes.data if entities.size else 0,
+                parts.size,
+                parts.ctypes.data if parts.size else 0,
+                header_records.size,
+                header_records.ctypes.data if header_records.size else 0,
+                values.size,
+                values.ctypes.data if values.size else 0,
+            ),
+            "step_export_ast",
+        )
+        packed_counts = np.zeros((10,), dtype=np.int64)
+        library["phx_mc_step_packed_counts"](handle, packed_counts.ctypes.data)
+        return NativeStepAst(
+            ok=True,
+            schema=int(summary.schema),
+            error_kind=0,
+            error_entity_id=0,
+            error_byte_offset=0,
+            error_chain=(),
+            error_message="",
+            max_ref_depth=int(summary.max_ref_depth),
+            type_names=type_names,
+            entities=entities,
+            parts=parts,
+            header_records=header_records,
+            values=values,
+            packed_counts=packed_counts,
+        )
+    finally:
+        if handle.value:
+            library["phx_mc_step_free"](handle)
+
+
+def iges_parse_native(
+    data: bytes | bytearray | memoryview, /, *, validate_graph: bool = True
+) -> NativeIgesAst:
+    """Parse and graph-validate an IGES 5.3 buffer via native meshcore."""
+    buf = np.frombuffer(data, dtype=np.uint8)
+    library = load_meshcore()
+    handle = _P()
+    summary = _IgesSummary()
+    status = library["phx_mc_iges_parse"](
+        buf.ctypes.data if buf.size > 0 else 0,
+        buf.size,
+        1 if validate_graph else 0,
+        ctypes.byref(handle),
+        ctypes.byref(summary),
+    )
+    try:
+        if status not in (MeshcoreStatus.OK, MeshcoreStatus.INVALID_INPUT):
+            _raise_for_call(status, "iges_parse")
+        if status != MeshcoreStatus.OK:
+            chain_arr = np.empty((summary.error_chain_length,), dtype=np.int32)
+            msg_buf = ctypes.create_string_buffer(max(1, summary.error_message_length))
+            if handle.value:
+                _raise_for_call(
+                    library["phx_mc_iges_error_detail"](
+                        handle,
+                        summary.error_chain_length,
+                        chain_arr.ctypes.data if chain_arr.size else 0,
+                        summary.error_message_length,
+                        ctypes.addressof(msg_buf)
+                        if summary.error_message_length > 0
+                        else 0,
+                    ),
+                    "iges_error_detail",
+                )
+            msg = msg_buf.raw[: summary.error_message_length].decode(
+                "utf-8", errors="replace"
+            )
+            return NativeIgesAst(
+                ok=False,
+                error_kind=int(summary.error_kind),
+                error_de_pointer=int(summary.error_de_pointer),
+                error_line_number=int(summary.error_line_number),
+                error_chain=tuple(int(v) for v in chain_arr),
+                error_message=msg,
+                unit_flag=int(summary.unit_flag),
+                model_scale=float(summary.model_scale),
+                min_resolution=float(summary.min_resolution),
+                has_min_resolution=bool(summary.has_min_resolution),
+                param_delimiter=",",
+                record_delimiter=";",
+                global_param_offset=0,
+                global_param_count=0,
+                entries=np.empty((0,), dtype=_IGES_ENTRY_DTYPE),
+                params=np.empty((0,), dtype=_IGES_PARAM_DTYPE),
+                arena=b"",
+            )
+        entries = np.empty((summary.entry_count,), dtype=_IGES_ENTRY_DTYPE)
+        params = np.empty((summary.param_count,), dtype=_IGES_PARAM_DTYPE)
+        arena_buf = ctypes.create_string_buffer(max(1, summary.arena_bytes))
+        _raise_for_call(
+            library["phx_mc_iges_export_ast"](
+                handle,
+                entries.size,
+                entries.ctypes.data if entries.size else 0,
+                params.size,
+                params.ctypes.data if params.size else 0,
+                summary.arena_bytes,
+                ctypes.addressof(arena_buf) if summary.arena_bytes > 0 else 0,
+            ),
+            "iges_export_ast",
+        )
+        return NativeIgesAst(
+            ok=True,
+            error_kind=0,
+            error_de_pointer=0,
+            error_line_number=0,
+            error_chain=(),
+            error_message="",
+            unit_flag=int(summary.unit_flag),
+            model_scale=float(summary.model_scale),
+            min_resolution=float(summary.min_resolution),
+            has_min_resolution=bool(summary.has_min_resolution),
+            param_delimiter=chr(summary.param_delimiter),
+            record_delimiter=chr(summary.record_delimiter),
+            global_param_offset=int(summary.global_param_offset),
+            global_param_count=int(summary.global_param_count),
+            entries=entries,
+            params=params,
+            arena=arena_buf.raw[: summary.arena_bytes],
+        )
+    finally:
+        if handle.value:
+            library["phx_mc_iges_free"](handle)
+
+
+def invert_small_matrices(matrices: np.ndarray, /) -> np.ndarray:
+    """Compute binary64 partial-pivoting inverses for (count, d, d), 1 <= d <= 6."""
+    arr = np.ascontiguousarray(matrices, dtype=np.float64)
+    if arr.ndim != 3 or arr.shape[1] != arr.shape[2]:
+        raise ValueError("matrices must have shape (count, dim, dim).")
+    count, dim = arr.shape[0], arr.shape[1]
+    if dim < 1 or dim > 6:
+        raise ValueError(f"invert_small_matrices supports 1 <= dim <= 6; got {dim}.")
+    out = np.empty_like(arr)
+    if count == 0:
+        return out
+    library = load_meshcore()
+    _raise_for_call(
+        library["phx_mc_invert_small_matrices"](
+            count, dim, arr.ctypes.data, out.ctypes.data
+        ),
+        "invert_small_matrices",
+    )
+    return out
+
+
+class _BrepSessionCreateRequest(ctypes.Structure):
+    _fields_ = [
+        ("vertex_count", _I64),
+        ("vertex_points", _P),
+        ("vertex_tolerances", _P),
+        ("edge_count", _I64),
+        ("edge_vertices", _P),
+        ("edge_curve_nodes", _P),
+        ("edge_ranges", _P),
+        ("edge_degenerate", _P),
+        ("coedge_count", _I64),
+        ("coedge_edges", _P),
+        ("coedge_senses", _P),
+        ("coedge_uv_offsets", _P),
+        ("coedge_uv_points", _P),
+        ("loop_count", _I64),
+        ("loop_faces", _P),
+        ("loop_coedge_offsets", _P),
+        ("loop_is_outer", _P),
+        ("face_count", _I64),
+        ("face_surface_nodes", _P),
+        ("face_orientations", _P),
+        ("face_periods", _P),
+        ("face_uv_domains", _P),
+        ("face_loop_offsets", _P),
+        ("face_is_planar", _P),
+        ("face_plane_normals", _P),
+        ("face_plane_offsets", _P),
+        ("face_bboxes", _P),
+        ("reconstruct_shells", _I32),
+        ("parallelism", _I32),
+    ]
+
+
+@final
+class NativeBrepSession:
+    """Managed opaque handle to a committed native phx_mc_brep_session."""
+
+    def __init__(self, handle: _P, library: MeshcoreLibrary) -> None:
+        self._handle = handle
+        self._library = library
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @classmethod
+    def from_face_bboxes(
+        cls,
+        face_bboxes: np.ndarray,
+        /,
+        *,
+        face_orientations: np.ndarray | None = None,
+        parallelism: int | None = None,
+    ) -> NativeBrepSession:
+        """Create a lightweight BVH-indexed session from (F, 6) face AABBs."""
+        boxes = np.ascontiguousarray(face_bboxes, dtype=np.float64)
+        if boxes.ndim != 2 or boxes.shape[1] != 6:
+            raise ValueError("face_bboxes must have shape (F, 6).")
+        n = boxes.shape[0]
+        orients = (
+            np.ones((n,), dtype=np.int8)
+            if face_orientations is None
+            else np.ascontiguousarray(face_orientations, dtype=np.int8)
+        )
+        loop_offsets = np.zeros((n + 1,), dtype=np.int64)
+        req = _BrepSessionCreateRequest()
+        req.face_count = n
+        req.face_orientations = orients.ctypes.data if n else 0
+        req.face_loop_offsets = loop_offsets.ctypes.data
+        req.face_bboxes = boxes.ctypes.data if n else 0
+        req.reconstruct_shells = 0
+        from ._exact_kernels import exact_kernel_parallelism
+
+        req.parallelism = (
+            exact_kernel_parallelism() if parallelism is None else parallelism
+        )
+        library = load_meshcore()
+        handle = _P()
+        _raise_for_call(
+            library["phx_mc_brep_session_create"](
+                ctypes.byref(req), ctypes.byref(handle)
+            ),
+            "brep_session_create",
+        )
+        return cls(handle, library)
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed and self._handle.value:
+                self._library["phx_mc_brep_session_free"](self._handle)
+                self._handle = _P()
+            self._closed = True
+
+    def __enter__(self) -> NativeBrepSession:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            if not getattr(self, "_closed", True):
+                self.close()
+        except BaseException:
+            pass
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            if self._closed or not self._handle.value:
+                raise MeshcoreError(
+                    MeshcoreStatus.STALE_GENERATION, "BrepSession is closed."
+                )
+            gen = _U64()
+            _raise_for_call(
+                self._library["phx_mc_brep_session_generation"](
+                    self._handle, ctypes.byref(gen)
+                ),
+                "brep_session_generation",
+            )
+            return int(gen.value)
+
+    def broad_phase_pairs(
+        self,
+        other: NativeBrepSession | None = None,
+        /,
+        *,
+        tolerance: float = 0.0,
+        parallelism: int | None = None,
+    ) -> np.ndarray:
+        """Return canonically sorted (K, 2) int32 overlapping face pairs."""
+        from ._exact_kernels import exact_kernel_parallelism
+
+        workers = exact_kernel_parallelism() if parallelism is None else parallelism
+        with self._lock:
+            if self._closed or not self._handle.value:
+                raise MeshcoreError(
+                    MeshcoreStatus.STALE_GENERATION, "BrepSession is closed."
+                )
+            other_handle = _P(0) if other is None else other._handle
+            count = ctypes.c_int64()
+            _raise_for_call(
+                self._library["phx_mc_brep_session_broad_phase_pairs"](
+                    self._handle,
+                    other_handle,
+                    float(tolerance),
+                    workers,
+                    0,
+                    0,
+                    ctypes.byref(count),
+                ),
+                "brep_session_broad_phase_pairs",
+            )
+            pairs = np.empty((count.value, 2), dtype=np.int32)
+            if count.value > 0:
+                _raise_for_call(
+                    self._library["phx_mc_brep_session_broad_phase_pairs"](
+                        self._handle,
+                        other_handle,
+                        float(tolerance),
+                        workers,
+                        count.value,
+                        pairs.ctypes.data,
+                        ctypes.byref(count),
+                    ),
+                    "brep_session_broad_phase_pairs",
+                )
+            return pairs
+
+    def locate_points(
+        self,
+        points: np.ndarray,
+        /,
+        *,
+        boundary_tolerance: float = 1e-9,
+        parallelism: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Classify (N, 3) points against solids via BVH ray parity."""
+        pts = np.ascontiguousarray(points, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[1] != 3:
+            raise ValueError("points must have shape (N, 3).")
+        n = pts.shape[0]
+        from ._exact_kernels import exact_kernel_parallelism
+
+        workers = exact_kernel_parallelism() if parallelism is None else parallelism
+        solid_ids = np.empty((n,), dtype=np.int32)
+        face_ids = np.empty((n,), dtype=np.int32)
+        statuses = np.empty((n,), dtype=np.int8)
+        with self._lock:
+            if self._closed or not self._handle.value:
+                raise MeshcoreError(
+                    MeshcoreStatus.STALE_GENERATION, "BrepSession is closed."
+                )
+            _raise_for_call(
+                self._library["phx_mc_brep_session_locate_points"](
+                    self._handle,
+                    n,
+                    pts.ctypes.data if n else 0,
+                    float(boundary_tolerance),
+                    workers,
+                    solid_ids.ctypes.data if n else 0,
+                    face_ids.ctypes.data if n else 0,
+                    statuses.ctypes.data if n else 0,
+                ),
+                "brep_session_locate_points",
+            )
+        return solid_ids, face_ids, statuses
+
+    @classmethod
+    def from_topology(
+        cls,
+        *,
+        vertex_points: np.ndarray,
+        edge_vertices: np.ndarray,
+        coedge_edges: np.ndarray,
+        coedge_senses: np.ndarray,
+        loop_faces: np.ndarray,
+        loop_coedge_offsets: np.ndarray,
+        loop_is_outer: np.ndarray,
+        face_orientations: np.ndarray,
+        face_loop_offsets: np.ndarray,
+        vertex_tolerances: np.ndarray | None = None,
+        edge_curve_nodes: np.ndarray | None = None,
+        edge_ranges: np.ndarray | None = None,
+        edge_degenerate: np.ndarray | None = None,
+        coedge_uv_offsets: np.ndarray | None = None,
+        coedge_uv_points: np.ndarray | None = None,
+        face_surface_nodes: np.ndarray | None = None,
+        face_periods: np.ndarray | None = None,
+        face_uv_domains: np.ndarray | None = None,
+        face_is_planar: np.ndarray | None = None,
+        face_plane_normals: np.ndarray | None = None,
+        face_plane_offsets: np.ndarray | None = None,
+        face_bboxes: np.ndarray | None = None,
+        reconstruct_shells: bool = True,
+        parallelism: int | None = None,
+    ) -> NativeBrepSession:
+        """Create a committed native B-Rep session from full SoA topology banks."""
+        vp = np.ascontiguousarray(vertex_points, dtype=np.float64)
+        ev = np.ascontiguousarray(edge_vertices, dtype=np.int32)
+        ce_e = np.ascontiguousarray(coedge_edges, dtype=np.int32)
+        ce_s = np.ascontiguousarray(coedge_senses, dtype=np.int8)
+        lf = np.ascontiguousarray(loop_faces, dtype=np.int32)
+        lco = np.ascontiguousarray(loop_coedge_offsets, dtype=np.int64)
+        lio = np.ascontiguousarray(loop_is_outer, dtype=np.uint8)
+        fo = np.ascontiguousarray(face_orientations, dtype=np.int8)
+        flo = np.ascontiguousarray(face_loop_offsets, dtype=np.int64)
+
+        vt = (
+            None
+            if vertex_tolerances is None
+            else np.ascontiguousarray(vertex_tolerances, dtype=np.float64)
+        )
+        ecn = (
+            None
+            if edge_curve_nodes is None
+            else np.ascontiguousarray(edge_curve_nodes, dtype=np.int32)
+        )
+        er = (
+            None
+            if edge_ranges is None
+            else np.ascontiguousarray(edge_ranges, dtype=np.float64)
+        )
+        ed = (
+            None
+            if edge_degenerate is None
+            else np.ascontiguousarray(edge_degenerate, dtype=np.uint8)
+        )
+        cuo = (
+            None
+            if coedge_uv_offsets is None
+            else np.ascontiguousarray(coedge_uv_offsets, dtype=np.int64)
+        )
+        cup = (
+            None
+            if coedge_uv_points is None
+            else np.ascontiguousarray(coedge_uv_points, dtype=np.float64)
+        )
+        fsn = (
+            None
+            if face_surface_nodes is None
+            else np.ascontiguousarray(face_surface_nodes, dtype=np.int32)
+        )
+        fp = (
+            None
+            if face_periods is None
+            else np.ascontiguousarray(face_periods, dtype=np.float64)
+        )
+        fud = (
+            None
+            if face_uv_domains is None
+            else np.ascontiguousarray(face_uv_domains, dtype=np.float64)
+        )
+        fip = (
+            None
+            if face_is_planar is None
+            else np.ascontiguousarray(face_is_planar, dtype=np.uint8)
+        )
+        fpn = (
+            None
+            if face_plane_normals is None
+            else np.ascontiguousarray(face_plane_normals, dtype=np.float64)
+        )
+        fpo = (
+            None
+            if face_plane_offsets is None
+            else np.ascontiguousarray(face_plane_offsets, dtype=np.float64)
+        )
+        fbb = (
+            None
+            if face_bboxes is None
+            else np.ascontiguousarray(face_bboxes, dtype=np.float64)
+        )
+
+        from ._exact_kernels import exact_kernel_parallelism
+
+        workers = exact_kernel_parallelism() if parallelism is None else parallelism
+        req = _BrepSessionCreateRequest()
+        req.vertex_count = vp.shape[0]
+        req.vertex_points = vp.ctypes.data if vp.size else 0
+        req.vertex_tolerances = vt.ctypes.data if vt is not None and vt.size else 0
+        req.edge_count = ev.shape[0]
+        req.edge_vertices = ev.ctypes.data if ev.size else 0
+        req.edge_curve_nodes = ecn.ctypes.data if ecn is not None and ecn.size else 0
+        req.edge_ranges = er.ctypes.data if er is not None and er.size else 0
+        req.edge_degenerate = ed.ctypes.data if ed is not None and ed.size else 0
+        req.coedge_count = ce_e.shape[0]
+        req.coedge_edges = ce_e.ctypes.data if ce_e.size else 0
+        req.coedge_senses = ce_s.ctypes.data if ce_s.size else 0
+        req.coedge_uv_offsets = cuo.ctypes.data if cuo is not None and cuo.size else 0
+        req.coedge_uv_points = cup.ctypes.data if cup is not None and cup.size else 0
+        req.loop_count = lf.shape[0]
+        req.loop_faces = lf.ctypes.data if lf.size else 0
+        req.loop_coedge_offsets = lco.ctypes.data if lco.size else 0
+        req.loop_is_outer = lio.ctypes.data if lio.size else 0
+        req.face_count = fo.shape[0]
+        req.face_surface_nodes = fsn.ctypes.data if fsn is not None and fsn.size else 0
+        req.face_orientations = fo.ctypes.data if fo.size else 0
+        req.face_periods = fp.ctypes.data if fp is not None and fp.size else 0
+        req.face_uv_domains = fud.ctypes.data if fud is not None and fud.size else 0
+        req.face_loop_offsets = flo.ctypes.data if flo.size else 0
+        req.face_is_planar = fip.ctypes.data if fip is not None and fip.size else 0
+        req.face_plane_normals = fpn.ctypes.data if fpn is not None and fpn.size else 0
+        req.face_plane_offsets = fpo.ctypes.data if fpo is not None and fpo.size else 0
+        req.face_bboxes = fbb.ctypes.data if fbb is not None and fbb.size else 0
+        req.reconstruct_shells = 1 if reconstruct_shells else 0
+        req.parallelism = workers
+
+        library = load_meshcore()
+        handle = _P()
+        _raise_for_call(
+            library["phx_mc_brep_session_create"](
+                ctypes.byref(req), ctypes.byref(handle)
+            ),
+            "brep_session_create",
+        )
+        return cls(handle, library)
+
+    def export_topology(self) -> NativeBrepTopology:
+        """Export committed topology arrays from this native B-Rep session."""
+        with self._lock:
+            if self._closed or not self._handle.value:
+                raise MeshcoreError(
+                    MeshcoreStatus.STALE_GENERATION, "BrepSession is closed."
+                )
+            sizes = np.zeros((10,), dtype=np.int64)
+            _raise_for_call(
+                self._library["phx_mc_brep_session_export_sizes"](
+                    self._handle, sizes.ctypes.data
+                ),
+                "brep_session_export_sizes",
+            )
+            nv, ne, nce, nl, nf, nsh, nso, nuv, nsf, nss = (int(v) for v in sizes)
+            vp = np.empty((nv, 3), dtype=np.float64)
+            ev = np.empty((ne, 2), dtype=np.int32)
+            ecn = np.empty((ne,), dtype=np.int32)
+            er = np.empty((ne, 2), dtype=np.float64)
+            ed = np.empty((ne,), dtype=np.uint8)
+            ce_e = np.empty((nce,), dtype=np.int32)
+            ce_s = np.empty((nce,), dtype=np.int8)
+            cuo = np.zeros((nce + 1,), dtype=np.int64)
+            cup = np.empty((nuv, 2), dtype=np.float64)
+            lf = np.empty((nl,), dtype=np.int32)
+            lco = np.zeros((nl + 1,), dtype=np.int64)
+            lio = np.empty((nl,), dtype=np.uint8)
+            fsn = np.empty((nf,), dtype=np.int32)
+            fo = np.empty((nf,), dtype=np.int8)
+            flo = np.zeros((nf + 1,), dtype=np.int64)
+            sfo = np.zeros((nsh + 1,), dtype=np.int64)
+            sic = np.empty((nsh,), dtype=np.uint8)
+            svs = np.empty((nsh,), dtype=np.int8)
+            sf = np.empty((nsf,), dtype=np.int32)
+            sf_o = np.empty((nsf,), dtype=np.int8)
+            sso = np.zeros((nso + 1,), dtype=np.int64)
+            ss = np.empty((nss,), dtype=np.int32)
+
+            arr = _BrepSessionExportArrays(
+                vertex_capacity=nv,
+                vertex_points=vp.ctypes.data if nv else 0,
+                edge_capacity=ne,
+                edge_vertices=ev.ctypes.data if ne else 0,
+                edge_curve_nodes=ecn.ctypes.data if ne else 0,
+                edge_ranges=er.ctypes.data if ne else 0,
+                edge_degenerate=ed.ctypes.data if ne else 0,
+                coedge_capacity=nce,
+                coedge_edges=ce_e.ctypes.data if nce else 0,
+                coedge_senses=ce_s.ctypes.data if nce else 0,
+                coedge_uv_offsets=cuo.ctypes.data,
+                uv_point_capacity=nuv,
+                coedge_uv_points=cup.ctypes.data if nuv else 0,
+                loop_capacity=nl,
+                loop_faces=lf.ctypes.data if nl else 0,
+                loop_coedge_offsets=lco.ctypes.data,
+                loop_is_outer=lio.ctypes.data if nl else 0,
+                face_capacity=nf,
+                face_surface_nodes=fsn.ctypes.data if nf else 0,
+                face_orientations=fo.ctypes.data if nf else 0,
+                face_loop_offsets=flo.ctypes.data,
+                shell_capacity=nsh,
+                shell_face_offsets=sfo.ctypes.data,
+                shell_is_closed=sic.ctypes.data if nsh else 0,
+                shell_volume_signs=svs.ctypes.data if nsh else 0,
+                shell_face_capacity=nsf,
+                shell_faces=sf.ctypes.data if nsf else 0,
+                shell_face_orientations=sf_o.ctypes.data if nsf else 0,
+                solid_capacity=nso,
+                solid_shell_offsets=sso.ctypes.data,
+                solid_shell_capacity=nss,
+                solid_shells=ss.ctypes.data if nss else 0,
+            )
+            _raise_for_call(
+                self._library["phx_mc_brep_session_export_topology"](
+                    self._handle, ctypes.byref(arr)
+                ),
+                "brep_session_export_topology",
+            )
+            return NativeBrepTopology(
+                vertex_points=vp,
+                edge_vertices=ev,
+                edge_curve_nodes=ecn,
+                edge_ranges=er,
+                edge_degenerate=ed,
+                coedge_edges=ce_e,
+                coedge_senses=ce_s,
+                coedge_uv_offsets=cuo,
+                coedge_uv_points=cup,
+                loop_faces=lf,
+                loop_coedge_offsets=lco,
+                loop_is_outer=lio,
+                face_surface_nodes=fsn,
+                face_orientations=fo,
+                face_loop_offsets=flo,
+                shell_face_offsets=sfo,
+                shell_is_closed=sic,
+                shell_volume_signs=svs,
+                shell_faces=sf,
+                shell_face_orientations=sf_o,
+                solid_shell_offsets=sso,
+                solid_shells=ss,
+            )
+
+    def heal(
+        self,
+        *,
+        max_healing_tolerance: float = 0.0,
+        min_edge_length: float = 0.0,
+        stitch_gaps: bool = False,
+        collapse_micro_edges: bool = False,
+        remove_sliver_faces: bool = False,
+        normalize_periodic_seams: bool = False,
+        orient_shells: bool = False,
+        parallelism: int | None = None,
+    ) -> NativeBrepHealResult:
+        """Run displacement-bounded native topology healing passes on this session."""
+        from ._exact_kernels import exact_kernel_parallelism
+
+        workers = exact_kernel_parallelism() if parallelism is None else parallelism
+        req = _BrepHealRequest(
+            max_healing_tolerance=float(max_healing_tolerance),
+            min_edge_length=float(min_edge_length),
+            stitch_gaps=1 if stitch_gaps else 0,
+            collapse_micro_edges=1 if collapse_micro_edges else 0,
+            remove_sliver_faces=1 if remove_sliver_faces else 0,
+            normalize_periodic_seams=1 if normalize_periodic_seams else 0,
+            orient_shells=1 if orient_shells else 0,
+            parallelism=workers,
+        )
+        out_handle = _P()
+        report_handle = _P()
+        summary = _BrepHealSummary()
+        with self._lock:
+            if self._closed or not self._handle.value:
+                raise MeshcoreError(
+                    MeshcoreStatus.STALE_GENERATION, "BrepSession is closed."
+                )
+            status = self._library["phx_mc_brep_session_heal"](
+                self._handle,
+                ctypes.byref(req),
+                ctypes.byref(out_handle),
+                ctypes.byref(report_handle),
+                ctypes.byref(summary),
+            )
+            library = self._library
+        try:
+            if status not in (MeshcoreStatus.OK, MeshcoreStatus.UNRESOLVED):
+                if out_handle.value:
+                    library["phx_mc_brep_session_free"](out_handle)
+                _raise_for_call(status, "brep_session_heal")
+            nd = int(summary.vertex_displacement_count)
+            no = int(summary.unhealed_open_edge_count)
+            nr = int(summary.reason_length)
+            disp_ids = np.empty((nd,), dtype=np.int32)
+            disp_vals = np.empty((nd,), dtype=np.float64)
+            open_edges = np.empty((no,), dtype=np.int32)
+            reason_buf = ctypes.create_string_buffer(max(1, nr))
+            if report_handle.value:
+                _raise_for_call(
+                    library["phx_mc_brep_heal_report_export"](
+                        report_handle,
+                        nd,
+                        disp_ids.ctypes.data if nd else 0,
+                        disp_vals.ctypes.data if nd else 0,
+                        no,
+                        open_edges.ctypes.data if no else 0,
+                        nr,
+                        ctypes.addressof(reason_buf) if nr else 0,
+                    ),
+                    "brep_heal_report_export",
+                )
+            healed_session = (
+                NativeBrepSession(out_handle, library) if out_handle.value else None
+            )
+            return NativeBrepHealResult(
+                succeeded=bool(summary.succeeded),
+                reason=reason_buf.raw[:nr].decode("utf-8", errors="replace"),
+                session=healed_session,
+                max_vertex_displacement=float(summary.max_vertex_displacement),
+                max_edge_displacement=float(summary.max_edge_displacement),
+                vertices_merged=int(summary.vertices_merged),
+                edges_stitched=int(summary.edges_stitched),
+                micro_edges_collapsed=int(summary.micro_edges_collapsed),
+                sliver_faces_removed=int(summary.sliver_faces_removed),
+                seams_normalized=int(summary.seams_normalized),
+                shells_flipped=int(summary.shells_flipped),
+                vertex_displacement_ids=disp_ids,
+                vertex_displacement_values=disp_vals,
+                unhealed_open_edges=open_edges,
+            )
+        finally:
+            if report_handle.value:
+                library["phx_mc_brep_heal_report_free"](report_handle)
+
+
+# ------------------------------------------- Phase 2 / 3 / 5 Native CAD Bindings
+
+
+class _CadSsiRequest(ctypes.Structure):
+    _fields_ = [
+        ("model", _P),
+        ("surf1", _I32),
+        ("surf2", _I32),
+        ("b1_lo", _F64 * 2),
+        ("b1_hi", _F64 * 2),
+        ("p1", _F64 * 2),
+        ("b2_lo", _F64 * 2),
+        ("b2_hi", _F64 * 2),
+        ("p2", _F64 * 2),
+        ("coeff_lo", _P),
+        ("coeff_hi", _P),
+        ("coeff_count", _I64),
+        ("step_size", _F64),
+        ("max_steps", _I32),
+        ("max_depth", _I32),
+        ("max_boxes", _I32),
+        ("fit_splines", _I32),
+        ("fit_position_tolerance", _F64),
+        ("fit_angular_tolerance", _F64),
+        ("parallelism", _I32),
+    ]
+
+
+class _CadSsiSummary(ctypes.Structure):
+    _fields_ = [
+        ("status", _I32),
+        ("overlap_coincident", _I32),
+        ("overlap_normal_sign", ctypes.c_int8),
+        ("reserved", ctypes.c_int8 * 7),
+        ("overlap_max_residual_upper", _F64),
+        ("branch_count", _I64),
+        ("total_chart_count", _I64),
+        ("total_knot_count", _I64),
+        ("total_ctrl_count", _I64),
+        ("singularity_count", _I64),
+        ("unresolved_count", _I64),
+    ]
+
+
+_SSI_CHART_DTYPE = np.dtype(
+    [
+        ("axis", np.int32),
+        ("reserved", np.int32),
+        ("start", np.float64, (4,)),
+        ("end", np.float64, (4,)),
+        ("lower", np.float64, (4,)),
+        ("upper", np.float64, (4,)),
+        ("preconditioner", np.float64, (9,)),
+        ("contraction", np.float64),
+    ],
+    align=True,
+)
+_SSI_BRANCH_DTYPE = np.dtype(
+    [
+        ("chart_offset", np.int64),
+        ("chart_count", np.int64),
+        ("closed", np.int32),
+        ("complete", np.int32),
+        ("start_singularity", np.int32),
+        ("end_singularity", np.int32),
+        ("has_fitted", np.int32),
+        ("fitted_degree", np.int32),
+        ("fitted_certified", np.int32),
+        ("reserved", np.int32),
+        ("knot_offset", np.int64),
+        ("knot_count", np.int64),
+        ("ctrl_offset", np.int64),
+        ("ctrl_count", np.int64),
+        ("certified_position_bound", np.float64),
+        ("certified_angular_bound", np.float64),
+    ],
+    align=True,
+)
+_SSI_SINGULARITY_DTYPE = np.dtype(
+    [
+        ("kind", np.int32),
+        ("certified", np.int32),
+        ("q", np.float64, (4,)),
+        ("point", np.float64, (3,)),
+        ("normal", np.float64, (3,)),
+        ("branch_tangents", np.float64, (8,)),
+    ],
+    align=True,
+)
+_SSI_UNRESOLVED_DTYPE = np.dtype(
+    [
+        ("lo", np.float64, (4,)),
+        ("hi", np.float64, (4,)),
+        ("depth", np.int32),
+        ("loop_free", np.int32),
+    ],
+    align=True,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class NativeSsiResult:
+    status: int
+    overlap_coincident: bool
+    overlap_normal_sign: int
+    overlap_max_residual_upper: float
+    branches: np.ndarray
+    charts: np.ndarray
+    knots: np.ndarray
+    ctrl_3d: np.ndarray
+    ctrl_uv1: np.ndarray
+    ctrl_uv2: np.ndarray
+    singularities: np.ndarray
+    unresolved: np.ndarray
+
+
+def cad_intersect_surfaces(
+    model: CadModel,
+    surf1: int,
+    b1_lo: tuple[float, float],
+    b1_hi: tuple[float, float],
+    p1: tuple[float, float],
+    surf2: int,
+    b2_lo: tuple[float, float],
+    b2_hi: tuple[float, float],
+    p2: tuple[float, float],
+    /,
+    *,
+    coeff_lo: np.ndarray | None = None,
+    coeff_hi: np.ndarray | None = None,
+    step_size: float = 0.05,
+    max_steps: int = 4096,
+    max_depth: int = 14,
+    max_boxes: int = 4096,
+    fit_splines: bool = False,
+    fit_position_tolerance: float = 1e-6,
+    fit_angular_tolerance: float = 1e-4,
+    parallelism: int | None = None,
+) -> NativeSsiResult:
+    """Invoke the native C++20 certified surface-surface intersection engine."""
+    from ._exact_kernels import exact_kernel_parallelism
+
+    workers = exact_kernel_parallelism() if parallelism is None else parallelism
+    structure, _keep = _cad_model_structure(model)
+    clo = None if coeff_lo is None else np.ascontiguousarray(coeff_lo, dtype=np.float64)
+    chi = None if coeff_hi is None else np.ascontiguousarray(coeff_hi, dtype=np.float64)
+    ccount = 0 if clo is None or chi is None else min(clo.size, chi.size)
+    req = _CadSsiRequest(
+        model=ctypes.addressof(structure),
+        surf1=int(surf1),
+        surf2=int(surf2),
+        b1_lo=(_F64 * 2)(float(b1_lo[0]), float(b1_lo[1])),
+        b1_hi=(_F64 * 2)(float(b1_hi[0]), float(b1_hi[1])),
+        p1=(_F64 * 2)(float(p1[0]), float(p1[1])),
+        b2_lo=(_F64 * 2)(float(b2_lo[0]), float(b2_lo[1])),
+        b2_hi=(_F64 * 2)(float(b2_hi[0]), float(b2_hi[1])),
+        p2=(_F64 * 2)(float(p2[0]), float(p2[1])),
+        coeff_lo=clo.ctypes.data if clo is not None and ccount else 0,
+        coeff_hi=chi.ctypes.data if chi is not None and ccount else 0,
+        coeff_count=ccount,
+        step_size=float(step_size),
+        max_steps=int(max_steps),
+        max_depth=int(max_depth),
+        max_boxes=int(max_boxes),
+        fit_splines=1 if fit_splines else 0,
+        fit_position_tolerance=float(fit_position_tolerance),
+        fit_angular_tolerance=float(fit_angular_tolerance),
+        parallelism=workers,
+    )
+    library = load_meshcore()
+    handle = _P()
+    summary = _CadSsiSummary()
+    status = library["phx_mc_cad_intersect_surfaces"](
+        ctypes.byref(req), ctypes.byref(handle), ctypes.byref(summary)
+    )
+    try:
+        if status not in (MeshcoreStatus.OK, MeshcoreStatus.UNRESOLVED):
+            _raise_for_call(status, "cad_intersect_surfaces")
+        nb = int(summary.branch_count)
+        nc = int(summary.total_chart_count)
+        nk = int(summary.total_knot_count)
+        np_ = int(summary.total_ctrl_count)
+        ns = int(summary.singularity_count)
+        nu = int(summary.unresolved_count)
+        branches = np.empty((nb,), dtype=_SSI_BRANCH_DTYPE)
+        charts = np.empty((nc,), dtype=_SSI_CHART_DTYPE)
+        knots = np.empty((nk,), dtype=np.float64)
+        ctrl_3d = np.empty((np_, 3), dtype=np.float64)
+        ctrl_uv1 = np.empty((np_, 2), dtype=np.float64)
+        ctrl_uv2 = np.empty((np_, 2), dtype=np.float64)
+        singularities = np.empty((ns,), dtype=_SSI_SINGULARITY_DTYPE)
+        unresolved = np.empty((nu,), dtype=_SSI_UNRESOLVED_DTYPE)
+        if handle.value:
+            _raise_for_call(
+                library["phx_mc_cad_ssi_export"](
+                    handle,
+                    nb,
+                    branches.ctypes.data if nb else 0,
+                    nc,
+                    charts.ctypes.data if nc else 0,
+                    nk,
+                    knots.ctypes.data if nk else 0,
+                    np_,
+                    ctrl_3d.ctypes.data if np_ else 0,
+                    ctrl_uv1.ctypes.data if np_ else 0,
+                    ctrl_uv2.ctypes.data if np_ else 0,
+                    ns,
+                    singularities.ctypes.data if ns else 0,
+                    nu,
+                    unresolved.ctypes.data if nu else 0,
+                ),
+                "cad_ssi_export",
+            )
+        return NativeSsiResult(
+            status=int(summary.status),
+            overlap_coincident=bool(summary.overlap_coincident),
+            overlap_normal_sign=int(summary.overlap_normal_sign),
+            overlap_max_residual_upper=float(summary.overlap_max_residual_upper),
+            branches=branches,
+            charts=charts,
+            knots=knots,
+            ctrl_3d=ctrl_3d,
+            ctrl_uv1=ctrl_uv1,
+            ctrl_uv2=ctrl_uv2,
+            singularities=singularities,
+            unresolved=unresolved,
+        )
+    finally:
+        if handle.value:
+            library["phx_mc_cad_ssi_free"](handle)
+
+
+class _CadBlendRequest(ctypes.Structure):
+    _fields_ = [
+        ("model", _P),
+        ("surf1", _I32),
+        ("surf2", _I32),
+        ("edge_node", _I32),
+        ("edge_t0", _F64),
+        ("edge_t1", _F64),
+        ("domain1_lo", _F64 * 2),
+        ("domain1_hi", _F64 * 2),
+        ("domain2_lo", _F64 * 2),
+        ("domain2_hi", _F64 * 2),
+        ("has_seed_start", _I32),
+        ("has_seed_end", _I32),
+        ("seed_uv1_start", _F64 * 2),
+        ("seed_uv2_start", _F64 * 2),
+        ("seed_uv1_end", _F64 * 2),
+        ("seed_uv2_end", _F64 * 2),
+        ("profile_kind", _I32),
+        ("radius_law_kind", _I32),
+        ("r0", _F64),
+        ("r1", _F64),
+        ("dr0", _F64),
+        ("dr1", _F64),
+        ("radius_degree", _I32),
+        ("radius_knot_count", _I64),
+        ("radius_knots", _P),
+        ("radius_ctrl_count", _I64),
+        ("radius_ctrl_values", _P),
+        ("chamfer_d1", _F64),
+        ("chamfer_d2", _F64),
+        ("chamfer_angle", _F64),
+        ("sign1", ctypes.c_int8),
+        ("sign2", ctypes.c_int8),
+        ("reserved", ctypes.c_int8 * 6),
+        ("min_samples", _I32),
+        ("max_samples", _I32),
+        ("position_tolerance", _F64),
+        ("angular_tolerance", _F64),
+        ("curvature_safety_factor", _F64),
+        ("parallelism", _I32),
+        ("coeff_lo", _P),
+        ("coeff_hi", _P),
+        ("coeff_count", _I64),
+    ]
+
+
+class _CadBlendSummary(ctypes.Structure):
+    _fields_ = [
+        ("status", _I32),
+        ("regularity_certified", _I32),
+        ("non_self_intersection_certified", _I32),
+        ("u_degree", _I32),
+        ("v_degree", _I32),
+        ("num_u", _I32),
+        ("num_v", _I32),
+        ("rail1_degree", _I32),
+        ("rail2_degree", _I32),
+        ("spine_degree", _I32),
+        ("u_knot_count", _I64),
+        ("v_knot_count", _I64),
+        ("rail1_knot_count", _I64),
+        ("rail1_ctrl_count", _I64),
+        ("rail2_knot_count", _I64),
+        ("rail2_ctrl_count", _I64),
+        ("spine_knot_count", _I64),
+        ("spine_ctrl_count", _I64),
+        ("sample_count", _I64),
+        ("reason_length", _I64),
+        ("failure_s", _F64),
+        ("certified_position_bound", _F64),
+        ("certified_g1_angle_bound", _F64),
+        ("certified_g2_curvature_bound", _F64),
+        ("max_radius_curvature_product", _F64),
+        ("minimum_jacobian_lower_bound", _F64),
+    ]
+
+
+_BLEND_SAMPLE_DTYPE = np.dtype(
+    [
+        ("s", np.float64),
+        ("spine", np.float64, (3,)),
+        ("p1", np.float64, (3,)),
+        ("p2", np.float64, (3,)),
+        ("uv1", np.float64, (2,)),
+        ("uv2", np.float64, (2,)),
+        ("n1", np.float64, (3,)),
+        ("n2", np.float64, (3,)),
+        ("radius", np.float64),
+        ("kappa1_max", np.float64),
+        ("kappa2_max", np.float64),
+        ("krawczyk_certified", np.int32),
+        ("reserved", np.int32),
+    ],
+    align=True,
+)
+
+
+class _CadBlendExportArrays(ctypes.Structure):
+    _fields_ = [
+        ("u_knot_capacity", _I64),
+        ("u_knots", _P),
+        ("v_knot_capacity", _I64),
+        ("v_knots", _P),
+        ("ctrl_capacity", _I64),
+        ("control_points", _P),
+        ("weights", _P),
+        ("rail1_knot_capacity", _I64),
+        ("rail1_knots", _P),
+        ("rail1_ctrl_capacity", _I64),
+        ("rail1_ctrl_3d", _P),
+        ("rail1_ctrl_uv", _P),
+        ("rail2_knot_capacity", _I64),
+        ("rail2_knots", _P),
+        ("rail2_ctrl_capacity", _I64),
+        ("rail2_ctrl_3d", _P),
+        ("rail2_ctrl_uv", _P),
+        ("spine_knot_capacity", _I64),
+        ("spine_knots", _P),
+        ("spine_ctrl_capacity", _I64),
+        ("spine_ctrl_3d", _P),
+        ("sample_capacity", _I64),
+        ("samples", _P),
+        ("reason_capacity", _I64),
+        ("reason", _P),
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class NativeBlendResult:
+    status: int
+    reason: str
+    failure_s: float
+    regularity_certified: bool
+    non_self_intersection_certified: bool
+    u_degree: int
+    v_degree: int
+    num_u: int
+    num_v: int
+    u_knots: np.ndarray
+    v_knots: np.ndarray
+    control_points: np.ndarray
+    weights: np.ndarray
+    rail1_degree: int
+    rail1_knots: np.ndarray
+    rail1_ctrl_3d: np.ndarray
+    rail1_ctrl_uv: np.ndarray
+    rail2_degree: int
+    rail2_knots: np.ndarray
+    rail2_ctrl_3d: np.ndarray
+    rail2_ctrl_uv: np.ndarray
+    spine_degree: int
+    spine_knots: np.ndarray
+    spine_ctrl_3d: np.ndarray
+    samples: np.ndarray
+    certified_position_bound: float
+    certified_g1_angle_bound: float
+    certified_g2_curvature_bound: float
+    max_radius_curvature_product: float
+    minimum_jacobian_lower_bound: float
+
+
+def cad_trace_blend_ribbon(
+    model: CadModel,
+    surf1: int,
+    surf2: int,
+    /,
+    *,
+    edge_node: int = -1,
+    edge_t0: float = 0.0,
+    edge_t1: float = 1.0,
+    domain1_lo: tuple[float, float] = (-1e6, -1e6),
+    domain1_hi: tuple[float, float] = (1e6, 1e6),
+    domain2_lo: tuple[float, float] = (-1e6, -1e6),
+    domain2_hi: tuple[float, float] = (1e6, 1e6),
+    seed_uv1_start: tuple[float, float] | None = None,
+    seed_uv2_start: tuple[float, float] | None = None,
+    seed_uv1_end: tuple[float, float] | None = None,
+    seed_uv2_end: tuple[float, float] | None = None,
+    profile_kind: int = 0,
+    radius_law_kind: int = 0,
+    r0: float = 0.0,
+    r1: float = 0.0,
+    dr0: float = 0.0,
+    dr1: float = 0.0,
+    radius_degree: int = 3,
+    radius_knots: np.ndarray | None = None,
+    radius_ctrl_values: np.ndarray | None = None,
+    chamfer_d1: float = 0.0,
+    chamfer_d2: float = 0.0,
+    chamfer_angle: float = 0.0,
+    sign1: int = 1,
+    sign2: int = 1,
+    min_samples: int = 17,
+    max_samples: int = 129,
+    position_tolerance: float = 1e-6,
+    angular_tolerance: float = 1e-4,
+    curvature_safety_factor: float = 0.99,
+    coeff_lo: np.ndarray | None = None,
+    coeff_hi: np.ndarray | None = None,
+    parallelism: int | None = None,
+) -> NativeBlendResult:
+    """Trace and continuously certify a rolling-ball/variable-radius/chamfer blend ribbon."""
+    from ._exact_kernels import exact_kernel_parallelism
+
+    workers = exact_kernel_parallelism() if parallelism is None else parallelism
+    structure, _keep = _cad_model_structure(model)
+    rk = (
+        None
+        if radius_knots is None
+        else np.ascontiguousarray(radius_knots, dtype=np.float64)
+    )
+    rc = (
+        None
+        if radius_ctrl_values is None
+        else np.ascontiguousarray(radius_ctrl_values, dtype=np.float64)
+    )
+    clo = None if coeff_lo is None else np.ascontiguousarray(coeff_lo, dtype=np.float64)
+    chi = None if coeff_hi is None else np.ascontiguousarray(coeff_hi, dtype=np.float64)
+    ccount = 0 if clo is None or chi is None else min(clo.size, chi.size)
+
+    has_start = seed_uv1_start is not None and seed_uv2_start is not None
+    has_end = seed_uv1_end is not None and seed_uv2_end is not None
+    req = _CadBlendRequest(
+        model=ctypes.addressof(structure),
+        surf1=int(surf1),
+        surf2=int(surf2),
+        edge_node=int(edge_node),
+        edge_t0=float(edge_t0),
+        edge_t1=float(edge_t1),
+        domain1_lo=(_F64 * 2)(float(domain1_lo[0]), float(domain1_lo[1])),
+        domain1_hi=(_F64 * 2)(float(domain1_hi[0]), float(domain1_hi[1])),
+        domain2_lo=(_F64 * 2)(float(domain2_lo[0]), float(domain2_lo[1])),
+        domain2_hi=(_F64 * 2)(float(domain2_hi[0]), float(domain2_hi[1])),
+        has_seed_start=1 if has_start else 0,
+        has_seed_end=1 if has_end else 0,
+        seed_uv1_start=(_F64 * 2)(float(seed_uv1_start[0]), float(seed_uv1_start[1]))
+        if has_start and seed_uv1_start is not None
+        else (_F64 * 2)(0.0, 0.0),
+        seed_uv2_start=(_F64 * 2)(float(seed_uv2_start[0]), float(seed_uv2_start[1]))
+        if has_start and seed_uv2_start is not None
+        else (_F64 * 2)(0.0, 0.0),
+        seed_uv1_end=(_F64 * 2)(float(seed_uv1_end[0]), float(seed_uv1_end[1]))
+        if has_end and seed_uv1_end is not None
+        else (_F64 * 2)(0.0, 0.0),
+        seed_uv2_end=(_F64 * 2)(float(seed_uv2_end[0]), float(seed_uv2_end[1]))
+        if has_end and seed_uv2_end is not None
+        else (_F64 * 2)(0.0, 0.0),
+        profile_kind=int(profile_kind),
+        radius_law_kind=int(radius_law_kind),
+        r0=float(r0),
+        r1=float(r1),
+        dr0=float(dr0),
+        dr1=float(dr1),
+        radius_degree=int(radius_degree),
+        radius_knot_count=0 if rk is None else rk.size,
+        radius_knots=rk.ctypes.data if rk is not None and rk.size else 0,
+        radius_ctrl_count=0 if rc is None else rc.size,
+        radius_ctrl_values=rc.ctypes.data if rc is not None and rc.size else 0,
+        chamfer_d1=float(chamfer_d1),
+        chamfer_d2=float(chamfer_d2),
+        chamfer_angle=float(chamfer_angle),
+        sign1=int(sign1),
+        sign2=int(sign2),
+        min_samples=int(min_samples),
+        max_samples=int(max_samples),
+        position_tolerance=float(position_tolerance),
+        angular_tolerance=float(angular_tolerance),
+        curvature_safety_factor=float(curvature_safety_factor),
+        parallelism=workers,
+        coeff_lo=clo.ctypes.data if clo is not None and ccount else 0,
+        coeff_hi=chi.ctypes.data if chi is not None and ccount else 0,
+        coeff_count=ccount,
+    )
+    library = load_meshcore()
+    handle = _P()
+    summary = _CadBlendSummary()
+    _raise_for_call(
+        library["phx_mc_cad_trace_blend_ribbon"](
+            ctypes.byref(req), ctypes.byref(handle), ctypes.byref(summary)
+        ),
+        "cad_trace_blend_ribbon",
+    )
+    try:
+        nu = int(summary.num_u)
+        nv = int(summary.num_v)
+        nctrl = nu * nv
+        u_knots = np.empty((int(summary.u_knot_count),), dtype=np.float64)
+        v_knots = np.empty((int(summary.v_knot_count),), dtype=np.float64)
+        ctrl_pts = np.empty((nu, nv, 3), dtype=np.float64)
+        weights = np.empty((nu, nv), dtype=np.float64)
+        r1k = np.empty((int(summary.rail1_knot_count),), dtype=np.float64)
+        r1c = int(summary.rail1_ctrl_count)
+        r1_3d = np.empty((r1c, 3), dtype=np.float64)
+        r1_uv = np.empty((r1c, 2), dtype=np.float64)
+        r2k = np.empty((int(summary.rail2_knot_count),), dtype=np.float64)
+        r2c = int(summary.rail2_ctrl_count)
+        r2_3d = np.empty((r2c, 3), dtype=np.float64)
+        r2_uv = np.empty((r2c, 2), dtype=np.float64)
+        spk = np.empty((int(summary.spine_knot_count),), dtype=np.float64)
+        spc = int(summary.spine_ctrl_count)
+        sp_3d = np.empty((spc, 3), dtype=np.float64)
+        nsamp = int(summary.sample_count)
+        samples = np.empty((nsamp,), dtype=_BLEND_SAMPLE_DTYPE)
+        rlen = int(summary.reason_length)
+        reason_buf = ctypes.create_string_buffer(max(1, rlen))
+        arr = _CadBlendExportArrays(
+            u_knot_capacity=u_knots.size,
+            u_knots=u_knots.ctypes.data if u_knots.size else 0,
+            v_knot_capacity=v_knots.size,
+            v_knots=v_knots.ctypes.data if v_knots.size else 0,
+            ctrl_capacity=nctrl,
+            control_points=ctrl_pts.ctypes.data if nctrl else 0,
+            weights=weights.ctypes.data if nctrl else 0,
+            rail1_knot_capacity=r1k.size,
+            rail1_knots=r1k.ctypes.data if r1k.size else 0,
+            rail1_ctrl_capacity=r1c,
+            rail1_ctrl_3d=r1_3d.ctypes.data if r1c else 0,
+            rail1_ctrl_uv=r1_uv.ctypes.data if r1c else 0,
+            rail2_knot_capacity=r2k.size,
+            rail2_knots=r2k.ctypes.data if r2k.size else 0,
+            rail2_ctrl_capacity=r2c,
+            rail2_ctrl_3d=r2_3d.ctypes.data if r2c else 0,
+            rail2_ctrl_uv=r2_uv.ctypes.data if r2c else 0,
+            spine_knot_capacity=spk.size,
+            spine_knots=spk.ctypes.data if spk.size else 0,
+            spine_ctrl_capacity=spc,
+            spine_ctrl_3d=sp_3d.ctypes.data if spc else 0,
+            sample_capacity=nsamp,
+            samples=samples.ctypes.data if nsamp else 0,
+            reason_capacity=rlen,
+            reason=ctypes.addressof(reason_buf) if rlen else 0,
+        )
+        _raise_for_call(
+            library["phx_mc_cad_blend_export"](handle, ctypes.byref(arr)),
+            "cad_blend_export",
+        )
+        return NativeBlendResult(
+            status=int(summary.status),
+            reason=reason_buf.raw[:rlen].decode("utf-8", errors="replace"),
+            failure_s=float(summary.failure_s),
+            regularity_certified=bool(summary.regularity_certified),
+            non_self_intersection_certified=bool(summary.non_self_intersection_certified),
+            u_degree=int(summary.u_degree),
+            v_degree=int(summary.v_degree),
+            num_u=nu,
+            num_v=nv,
+            u_knots=u_knots,
+            v_knots=v_knots,
+            control_points=ctrl_pts,
+            weights=weights,
+            rail1_degree=int(summary.rail1_degree),
+            rail1_knots=r1k,
+            rail1_ctrl_3d=r1_3d,
+            rail1_ctrl_uv=r1_uv,
+            rail2_degree=int(summary.rail2_degree),
+            rail2_knots=r2k,
+            rail2_ctrl_3d=r2_3d,
+            rail2_ctrl_uv=r2_uv,
+            spine_degree=int(summary.spine_degree),
+            spine_knots=spk,
+            spine_ctrl_3d=sp_3d,
+            samples=samples,
+            certified_position_bound=float(summary.certified_position_bound),
+            certified_g1_angle_bound=float(summary.certified_g1_angle_bound),
+            certified_g2_curvature_bound=float(summary.certified_g2_curvature_bound),
+            max_radius_curvature_product=float(summary.max_radius_curvature_product),
+            minimum_jacobian_lower_bound=float(summary.minimum_jacobian_lower_bound),
+        )
+    finally:
+        if handle.value:
+            library["phx_mc_cad_blend_free"](handle)
+
+
+class _CadPcurveRequest(ctypes.Structure):
+    _fields_ = [
+        ("model", _P),
+        ("curve_node", _I32),
+        ("surface_node", _I32),
+        ("t0", _F64),
+        ("t1", _F64),
+        ("uv_lo", _F64 * 2),
+        ("uv_hi", _F64 * 2),
+        ("periods", _F64 * 2),
+        ("coeff_lo", _P),
+        ("coeff_hi", _P),
+        ("coeff_count", _I64),
+        ("max_healing_tolerance", _F64),
+        ("min_samples", _I32),
+        ("max_samples", _I32),
+        ("degree", _I32),
+        ("cert_max_depth", _I32),
+        ("parallelism", _I32),
+    ]
+
+
+class _CadPcurveSummary(ctypes.Structure):
+    _fields_ = [
+        ("status", _I32),
+        ("degree", _I32),
+        ("knot_count", _I64),
+        ("ctrl_count", _I64),
+        ("certified_max_gap", _F64),
+        ("crosses_seam", _I32),
+        ("touches_pole", _I32),
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class NativePcurveResult:
+    status: int
+    degree: int
+    knots: np.ndarray
+    ctrl_uv: np.ndarray
+    certified_max_gap: float
+    crosses_seam: bool
+    touches_pole: bool
+
+
+def cad_recover_pcurve(
+    model: CadModel,
+    curve_node: int,
+    t0: float,
+    t1: float,
+    surface_node: int,
+    uv_lo: tuple[float, float],
+    uv_hi: tuple[float, float],
+    periods: tuple[float, float],
+    /,
+    *,
+    max_healing_tolerance: float = 1e-6,
+    min_samples: int = 17,
+    max_samples: int = 257,
+    degree: int = 3,
+    cert_max_depth: int = 10,
+    coeff_lo: np.ndarray | None = None,
+    coeff_hi: np.ndarray | None = None,
+    parallelism: int | None = None,
+) -> NativePcurveResult:
+    """Recover an interval-certified 2D B-spline p-curve lifting C_3d onto S(u,v)."""
+    from ._exact_kernels import exact_kernel_parallelism
+
+    workers = exact_kernel_parallelism() if parallelism is None else parallelism
+    structure, _keep = _cad_model_structure(model)
+    clo = None if coeff_lo is None else np.ascontiguousarray(coeff_lo, dtype=np.float64)
+    chi = None if coeff_hi is None else np.ascontiguousarray(coeff_hi, dtype=np.float64)
+    ccount = 0 if clo is None or chi is None else min(clo.size, chi.size)
+    req = _CadPcurveRequest(
+        model=ctypes.addressof(structure),
+        curve_node=int(curve_node),
+        surface_node=int(surface_node),
+        t0=float(t0),
+        t1=float(t1),
+        uv_lo=(_F64 * 2)(float(uv_lo[0]), float(uv_lo[1])),
+        uv_hi=(_F64 * 2)(float(uv_hi[0]), float(uv_hi[1])),
+        periods=(_F64 * 2)(float(periods[0]), float(periods[1])),
+        coeff_lo=clo.ctypes.data if clo is not None and ccount else 0,
+        coeff_hi=chi.ctypes.data if chi is not None and ccount else 0,
+        coeff_count=ccount,
+        max_healing_tolerance=float(max_healing_tolerance),
+        min_samples=int(min_samples),
+        max_samples=int(max_samples),
+        degree=int(degree),
+        cert_max_depth=int(cert_max_depth),
+        parallelism=workers,
+    )
+    library = load_meshcore()
+    handle = _P()
+    summary = _CadPcurveSummary()
+    _raise_for_call(
+        library["phx_mc_cad_recover_pcurve"](
+            ctypes.byref(req), ctypes.byref(handle), ctypes.byref(summary)
+        ),
+        "cad_recover_pcurve",
+    )
+    try:
+        nk = int(summary.knot_count)
+        np_ = int(summary.ctrl_count)
+        knots = np.empty((nk,), dtype=np.float64)
+        ctrl_uv = np.empty((np_, 2), dtype=np.float64)
+        if handle.value:
+            _raise_for_call(
+                library["phx_mc_cad_pcurve_export"](
+                    handle,
+                    nk,
+                    knots.ctypes.data if nk else 0,
+                    np_,
+                    ctrl_uv.ctypes.data if np_ else 0,
+                ),
+                "cad_pcurve_export",
+            )
+        return NativePcurveResult(
+            status=int(summary.status),
+            degree=int(summary.degree),
+            knots=knots,
+            ctrl_uv=ctrl_uv,
+            certified_max_gap=float(summary.certified_max_gap),
+            crosses_seam=bool(summary.crosses_seam),
+            touches_pole=bool(summary.touches_pole),
+        )
+    finally:
+        if handle.value:
+            library["phx_mc_cad_pcurve_free"](handle)
+
+
+class _BrepHealRequest(ctypes.Structure):
+    _fields_ = [
+        ("max_healing_tolerance", _F64),
+        ("min_edge_length", _F64),
+        ("stitch_gaps", _I32),
+        ("collapse_micro_edges", _I32),
+        ("remove_sliver_faces", _I32),
+        ("normalize_periodic_seams", _I32),
+        ("orient_shells", _I32),
+        ("parallelism", _I32),
+    ]
+
+
+class _BrepHealSummary(ctypes.Structure):
+    _fields_ = [
+        ("succeeded", _I32),
+        ("reserved", _I32),
+        ("max_vertex_displacement", _F64),
+        ("max_edge_displacement", _F64),
+        ("vertices_merged", _I64),
+        ("edges_stitched", _I64),
+        ("micro_edges_collapsed", _I64),
+        ("sliver_faces_removed", _I64),
+        ("seams_normalized", _I64),
+        ("shells_flipped", _I64),
+        ("vertex_displacement_count", _I64),
+        ("unhealed_open_edge_count", _I64),
+        ("reason_length", _I64),
+    ]
+
+
+class _BrepSessionExportArrays(ctypes.Structure):
+    _fields_ = [
+        ("vertex_capacity", _I64),
+        ("vertex_points", _P),
+        ("edge_capacity", _I64),
+        ("edge_vertices", _P),
+        ("edge_curve_nodes", _P),
+        ("edge_ranges", _P),
+        ("edge_degenerate", _P),
+        ("coedge_capacity", _I64),
+        ("coedge_edges", _P),
+        ("coedge_senses", _P),
+        ("coedge_uv_offsets", _P),
+        ("uv_point_capacity", _I64),
+        ("coedge_uv_points", _P),
+        ("loop_capacity", _I64),
+        ("loop_faces", _P),
+        ("loop_coedge_offsets", _P),
+        ("loop_is_outer", _P),
+        ("face_capacity", _I64),
+        ("face_surface_nodes", _P),
+        ("face_orientations", _P),
+        ("face_loop_offsets", _P),
+        ("shell_capacity", _I64),
+        ("shell_face_offsets", _P),
+        ("shell_is_closed", _P),
+        ("shell_volume_signs", _P),
+        ("shell_face_capacity", _I64),
+        ("shell_faces", _P),
+        ("shell_face_orientations", _P),
+        ("solid_capacity", _I64),
+        ("solid_shell_offsets", _P),
+        ("solid_shell_capacity", _I64),
+        ("solid_shells", _P),
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class NativeBrepTopology:
+    vertex_points: np.ndarray
+    edge_vertices: np.ndarray
+    edge_curve_nodes: np.ndarray
+    edge_ranges: np.ndarray
+    edge_degenerate: np.ndarray
+    coedge_edges: np.ndarray
+    coedge_senses: np.ndarray
+    coedge_uv_offsets: np.ndarray
+    coedge_uv_points: np.ndarray
+    loop_faces: np.ndarray
+    loop_coedge_offsets: np.ndarray
+    loop_is_outer: np.ndarray
+    face_surface_nodes: np.ndarray
+    face_orientations: np.ndarray
+    face_loop_offsets: np.ndarray
+    shell_face_offsets: np.ndarray
+    shell_is_closed: np.ndarray
+    shell_volume_signs: np.ndarray
+    shell_faces: np.ndarray
+    shell_face_orientations: np.ndarray
+    solid_shell_offsets: np.ndarray
+    solid_shells: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class NativeBrepHealResult:
+    succeeded: bool
+    reason: str
+    session: NativeBrepSession | None
+    max_vertex_displacement: float
+    max_edge_displacement: float
+    vertices_merged: int
+    edges_stitched: int
+    micro_edges_collapsed: int
+    sliver_faces_removed: int
+    seams_normalized: int
+    shells_flipped: int
+    vertex_displacement_ids: np.ndarray
+    vertex_displacement_values: np.ndarray
+    unhealed_open_edges: np.ndarray

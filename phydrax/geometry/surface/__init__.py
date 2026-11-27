@@ -50,6 +50,10 @@ _EXPORT_GROUPS = (
         (
             "BiquinticGluingBasis",
             "BiquinticGluingConstraints",
+            "ExtraordinaryCornerBoundary",
+            "ExtraordinaryCornerCapResult",
+            "ExtraordinaryCornerContinuity",
+            "ExtraordinaryCornerSeamEvidence",
             "G1PatchStatus",
             "GluingContinuity",
             "PatchEdge",
@@ -59,6 +63,8 @@ _EXPORT_GROUPS = (
             "ProjectedBiquinticCoefficients",
             "SeamContinuityEvidence",
             "UnsupportedG1TopologyError",
+            "biquintic_patches_from_coefficients",
+            "synthesize_extraordinary_corner_cap",
         ),
     ),
     (

@@ -394,7 +394,6 @@ class OmegaHFieldEvidence(StrictModule, NonTrainableState):
     field_id: str = eqx.field(static=True)
     evidence_id: str = eqx.field(static=True)
 
-    @checked
     def __init__(
         self,
         name: str,

@@ -501,6 +501,106 @@ def _exact_line_extrusion_box(
     return np.asarray((lower_values, upper_values), dtype=np.float64)
 
 
+def _exact_line_revolution_box(
+    patch: AbstractSurfacePatch, lower: np.ndarray, upper: np.ndarray, /
+) -> np.ndarray | None:
+    """Enclose a revolved exact line via exact rational decomposition in ``v``."""
+    from .._rational import fraction_down, fraction_up, rational_vector
+    from ._patches import ExactLineCurve, LineCurve, RevolutionSurface
+
+    if not isinstance(patch, RevolutionSurface):
+        return None
+    curve = patch.curve
+    if isinstance(curve, LineCurve):
+        origin, direction = curve.origin_exact, curve.direction_exact
+    elif isinstance(curve, ExactLineCurve):
+        origin = curve.first_exact
+        direction = tuple(
+            last - first
+            for first, last in zip(curve.first_exact, curve.last_exact, strict=True)
+        )
+    else:
+        return None
+    if len(origin) != 3 or len(direction) != 3:
+        return None
+    axis_origin = rational_vector(np.asarray(patch.axis_origin, dtype=np.float64))
+    axis = rational_vector(np.asarray(patch.axis_direction, dtype=np.float64))
+    if len(axis_origin) != 3 or len(axis) != 3:
+        return None
+
+    trig_lower, trig_upper = _cylinder_trigonometric_program().evaluate(
+        np.asarray(lower[:1], dtype=np.float64)[None],
+        np.asarray(upper[:1], dtype=np.float64)[None],
+    )
+    cosine = (
+        Fraction.from_float(float(trig_lower[0, 0, 0])),
+        Fraction.from_float(float(trig_upper[0, 0, 0])),
+    )
+    sine = (
+        Fraction.from_float(float(trig_lower[0, 1, 0])),
+        Fraction.from_float(float(trig_upper[0, 1, 0])),
+    )
+    v_lo = Fraction.from_float(float(lower[1]))
+    v_hi = Fraction.from_float(float(upper[1]))
+
+    def add(
+        first: tuple[Fraction, Fraction],
+        second: tuple[Fraction, Fraction],
+        /,
+    ) -> tuple[Fraction, Fraction]:
+        return first[0] + second[0], first[1] + second[1]
+
+    def multiply(
+        first: tuple[Fraction, Fraction],
+        second: tuple[Fraction, Fraction],
+        /,
+    ) -> tuple[Fraction, Fraction]:
+        products = tuple(a * b for a in first for b in second)
+        return min(products), max(products)
+
+    def affine_interval(
+        base: ExactScalar, slope: ExactScalar, /
+    ) -> tuple[Fraction, Fraction]:
+        lo_a, hi_a = coefficient_interval(base + v_lo * slope, bits=160)
+        lo_b, hi_b = coefficient_interval(base + v_hi * slope, bits=160)
+        return min(lo_a, lo_b), max(hi_a, hi_b)
+
+    rel0 = (
+        origin[0] - axis_origin[0],
+        origin[1] - axis_origin[1],
+        origin[2] - axis_origin[2],
+    )
+    axial0 = axis[0] * rel0[0] + axis[1] * rel0[1] + axis[2] * rel0[2]
+    axial1 = axis[0] * direction[0] + axis[1] * direction[1] + axis[2] * direction[2]
+    center0 = tuple(axis_origin[i] + axial0 * axis[i] for i in range(3))
+    center1 = tuple(axial1 * axis[i] for i in range(3))
+    radial0 = tuple(rel0[i] - axial0 * axis[i] for i in range(3))
+    radial1 = tuple(direction[i] - axial1 * axis[i] for i in range(3))
+    angular0 = (
+        axis[1] * radial0[2] - axis[2] * radial0[1],
+        axis[2] * radial0[0] - axis[0] * radial0[2],
+        axis[0] * radial0[1] - axis[1] * radial0[0],
+    )
+    angular1 = (
+        axis[1] * radial1[2] - axis[2] * radial1[1],
+        axis[2] * radial1[0] - axis[0] * radial1[2],
+        axis[0] * radial1[1] - axis[1] * radial1[0],
+    )
+    lower_values: list[float] = []
+    upper_values: list[float] = []
+    for index in range(3):
+        center_iv = affine_interval(center0[index], center1[index])
+        radial_iv = affine_interval(radial0[index], radial1[index])
+        angular_iv = affine_interval(angular0[index], angular1[index])
+        enclosure = add(
+            add(center_iv, multiply(radial_iv, cosine)),
+            multiply(angular_iv, sine),
+        )
+        lower_values.append(fraction_down(enclosure[0]))
+        upper_values.append(fraction_up(enclosure[1]))
+    return np.asarray((lower_values, upper_values), dtype=np.float64)
+
+
 def _patch_box(
     patch: AbstractSurfacePatch,
     lower: np.ndarray,
@@ -562,6 +662,12 @@ def _patch_box(
         linear_box = _exact_line_extrusion_box(patch, lower, upper)
         if linear_box is not None:
             return linear_box
+    if isinstance(patch, RevolutionSurface) and not _source_coefficients_are_binary(
+        patch
+    ):
+        linear_rev_box = _exact_line_revolution_box(patch, lower, upper)
+        if linear_rev_box is not None:
+            return linear_rev_box
     from ._model import _bspline_revolution_box
 
     source_box = _bspline_revolution_box(

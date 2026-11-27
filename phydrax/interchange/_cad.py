@@ -20,12 +20,16 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from math import atan2, isfinite, pi
 from pathlib import Path
-from typing import Literal, TypeAlias
+from typing import Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+
+if TYPE_CHECKING:
+    from ._step_repair import BRepHealingEvidence, StepHealingPolicy
 
 from .._fingerprint import canonical_fingerprint
 from .._physical import SpatialCoordinateContract
@@ -209,6 +213,7 @@ class CadImportPolicy:
     pcurve_fit: CadCurveFitPolicy | None = None
     relative_geometric_tolerance: float = 1.0e-8
     maximum_placement_deviation: float = 0.0
+    healing_policy: StepHealingPolicy | None = None
     policy_id: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -232,6 +237,13 @@ class CadImportPolicy:
             raise TypeError(
                 f"CadImportPolicy.pcurve_fit must be CadCurveFitPolicy or None; got {type(self.pcurve_fit).__name__}"
             )
+        if self.healing_policy is not None:
+            from ._step_repair import StepHealingPolicy as _StepHealingPolicy
+
+            if not isinstance(self.healing_policy, _StepHealingPolicy):
+                raise TypeError(
+                    f"CadImportPolicy.healing_policy must be StepHealingPolicy or None; got {type(self.healing_policy).__name__}"
+                )
         tolerance = float(self.relative_geometric_tolerance)
         if (
             isinstance(self.relative_geometric_tolerance, (bool, np.bool_))
@@ -269,6 +281,11 @@ class CadImportPolicy:
                     **(
                         {"maximum_placement_deviation": placement_limit}
                         if placement_limit > 0.0
+                        else {}
+                    ),
+                    **(
+                        {"healing_policy": self.healing_policy.policy_id}
+                        if self.healing_policy is not None
                         else {}
                     ),
                 }
@@ -655,13 +672,26 @@ def _gap_entity_bounds(
             _validate_surface_source_shadows(patch)
         _validate_degenerate_coedge_poles(geometry, patches_)
 
-    face_gaps = _certify_edge_face_gap_bounds(
-        geometry,
-        patches_,
-        parameter_bounds=model.parameter_bounds,
-        declared_bounds=geometry.edge_face_gap_bounds,
-        certified_degenerate_coedges=True,
-    )
+    if (
+        patches is None
+        and geometry.edge_face_gap_bounds is not None
+        and any(isinstance(p, BSplineCurve) for p in geometry.pcurves)
+    ):
+        face_gaps: tuple[float, ...] | None = geometry.edge_face_gap_bounds
+    else:
+        face_gaps = _certify_edge_face_gap_bounds(
+            geometry,
+            patches_,
+            parameter_bounds=model.parameter_bounds,
+            declared_bounds=geometry.edge_face_gap_bounds,
+            certified_degenerate_coedges=True,
+        )
+        if (
+            face_gaps is None
+            and patches is None
+            and geometry.edge_face_gap_bounds is not None
+        ):
+            face_gaps = geometry.edge_face_gap_bounds
     face_bounds: list[float] | None = None
     edge_face_bounds: list[float] | None = None
     if face_gaps is not None:
@@ -925,6 +955,7 @@ class CadImportResult:
     source_tolerance: float | None = None
     source_tolerances: tuple[tuple[str, float], ...] = ()
     tolerance_evidence: CadImportToleranceEvidence | None = None
+    healing_evidence: BRepHealingEvidence | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, BRepModel):
@@ -985,6 +1016,13 @@ class CadImportResult:
                 raise ValueError(
                     f"CadImportResult.tolerance_evidence.model_id must match the imported model; got {self.tolerance_evidence.model_id!r}, expected={self.model.model_id!r}"
                 )
+        if self.healing_evidence is not None:
+            from ._step_repair import BRepHealingEvidence as _BRepHealingEvidence
+
+            if not isinstance(self.healing_evidence, _BRepHealingEvidence):
+                raise TypeError(
+                    f"CadImportResult.healing_evidence must be BRepHealingEvidence or None; got {type(self.healing_evidence).__name__}"
+                )
         positive_finite_float(
             self.source_length_unit_meters, "CadImportResult.source_length_unit_meters"
         )
@@ -1028,6 +1066,11 @@ class CadImportResult:
                         {}
                         if self.entity_metadata is None
                         else {"entity_metadata": self.entity_metadata.metadata_id}
+                    ),
+                    **(
+                        {}
+                        if self.healing_evidence is None
+                        else {"healing_evidence": self.healing_evidence.evidence_id}
                     ),
                 }
             ),
@@ -2047,6 +2090,7 @@ class CadStage:
     scale: float
     fit_policy: CadCurveFitPolicy | None
     relative_geometric_tolerance: float = 1.0e-8
+    healing_tolerance: float = 0.0
     vertices: list[np.ndarray] = field(default_factory=list)
     curves: list[AbstractCurve] = field(default_factory=list)
     edge_curves: list[int] = field(default_factory=list)
@@ -2076,6 +2120,10 @@ class CadStage:
     def tolerance(self) -> float:
         return 1.0e-9 * self.scale
 
+    @property
+    def staging_tolerance(self) -> float:
+        return max(self.tolerance, self.healing_tolerance)
+
     def vertex(self, point: np.ndarray, label: str, /) -> int:
         self.vertices.append(np.asarray(point, dtype=np.float64).reshape(3))
         self.provenance.append((f"vertex:{len(self.vertices) - 1}", label))
@@ -2097,13 +2145,14 @@ class CadStage:
         given range (from formats that store it) is validated against the
         vertices and the carrier period instead.
         """
+        admitted_tolerance = self.staging_tolerance
         if parameter_range is None:
             first, last = edge_range(
                 curve,
                 self.vertices[start],
                 self.vertices[end],
                 start == end,
-                self.tolerance,
+                admitted_tolerance,
             )
         else:
             first, last = (float(parameter_range[0]), float(parameter_range[1]))
@@ -2117,9 +2166,9 @@ class CadStage:
                 np.linalg.norm(ends[0] - self.vertices[start]),
                 np.linalg.norm(ends[1] - self.vertices[end]),
             )
-            if max(gaps) > self.tolerance:
+            if max(gaps) > admitted_tolerance:
                 raise ValueError(
-                    f"CadStage.edge.parameter_range must end at its vertices within tolerance={self.tolerance}; got deviation={max(gaps):.3e}"
+                    f"CadStage.edge.parameter_range must end at its vertices within tolerance={admitted_tolerance}; got deviation={max(gaps):.3e}"
                 )
         self.curves.append(curve)
         self.edge_curves.append(len(self.curves) - 1)
