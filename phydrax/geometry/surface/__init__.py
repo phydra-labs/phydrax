@@ -108,6 +108,24 @@ _EXPORT_GROUPS = (
         ),
     ),
     (
+        "._gltf",
+        (
+            "GltfMaterial",
+            "GltfSceneNode",
+            "export_gltf_scene",
+        ),
+    ),
+    (
+        "._three_mf",
+        (
+            "ThreeMfAssemblyExportResult",
+            "ThreeMfAssemblyImportResult",
+            "ThreeMfObject",
+            "export_three_mf_assembly",
+            "import_three_mf_assembly",
+        ),
+    ),
+    (
         "._repair",
         (
             "repair_surface_arrays",

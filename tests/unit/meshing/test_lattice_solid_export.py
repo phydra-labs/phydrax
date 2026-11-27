@@ -31,6 +31,7 @@ from phydrax.geometry.surface import (
     SurfaceSolidCertificateError,
     SurfaceUnsupportedFormatError,
 )
+from phydrax.interchange._mesh_table import read_native_mesh_file
 from phydrax.meshing import (
     export_lattice_solid,
     lattice_solid_surface,
@@ -206,7 +207,6 @@ def test_3mf_refuses_surfaces_without_a_closed_oriented_manifold_certificate(
 def test_lattice_stl_is_declared_lossy_with_respect_to_the_source(
     tmp_path: Path,
 ) -> None:
-    meshio = pytest.importorskip("meshio")
     volume = _schwarz_p_cell()
     with pytest.raises(SurfaceLossyOperationError, match="lossy_with_respect_to_source"):
         export_lattice_solid(tmp_path / "cell.stl", volume, SurfaceExportPolicy(METER))
@@ -217,6 +217,8 @@ def test_lattice_stl_is_declared_lossy_with_respect_to_the_source(
     assert exported.source_losses == ("stl_lossy_with_respect_to_source",)
     assert "stl_cannot_retain_units_or_provenance" in exported.export.report.losses
     model, _ = lattice_solid_surface(volume)
-    decoded = meshio.read(tmp_path / "cell.stl")
+    decoded = read_native_mesh_file(tmp_path / "cell.stl")
+    assert decoded.cells[0].cell_type == "triangle"
+    assert decoded.cells[0].data.shape == np.asarray(model.mesh.blocks[0].vertices).shape
     # ASCII STL keeps every binary64 coordinate; the source evidence is gone.
     np.testing.assert_array_equal(decoded.points, np.asarray(model.mesh.coordinates))

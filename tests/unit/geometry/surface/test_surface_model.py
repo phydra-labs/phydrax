@@ -6,7 +6,6 @@
 import hashlib
 from typing import Any
 
-import meshio
 import numpy as np
 import pytest
 
@@ -29,6 +28,11 @@ from phydrax.geometry.surface._contracts import (
     SurfacePreparationStatus,
 )
 from phydrax.geometry.surface._model import SurfaceModel
+from phydrax.interchange._mesh_table import (
+    NativeCellBlock,
+    NativeMeshData,
+    write_native_mesh_file,
+)
 from phydrax.units import METER
 
 
@@ -214,11 +218,16 @@ def test_selections_interfaces_and_refresh_remain_exactly_topology_bound() -> No
 def test_bounded_surface_interop_preserves_source_identity_and_noop_repair(
     tmp_path: Any,
 ) -> None:
-    points = np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
+    points = np.asarray(
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), dtype=np.float64
+    )
     faces = np.asarray(((0, 1, 2),), dtype=np.int32)
     source = tmp_path / "source.vtu"
-    # ty: ignore[invalid-argument-type]
-    meshio.write(source, meshio.Mesh(points, (("triangle", faces),)))
+    write_native_mesh_file(
+        source,
+        NativeMeshData(points, (NativeCellBlock("triangle", faces),)),
+        file_profile="vtu",
+    )
     imported = import_surface(
         source,
         SurfaceImportPolicy(
@@ -258,9 +267,9 @@ def test_bounded_surface_interop_preserves_source_identity_and_noop_repair(
 
 
 @pytest.mark.parametrize(
-    ("extension", "writer", "prefix"),
+    ("extension", "profile", "prefix"),
     (
-        ("msh", "gmsh22", "gmsh"),
+        ("msh", "gmsh", "gmsh"),
         ("vtk", "vtk", "vtk"),
         ("vtu", "vtu", "vtu"),
         ("stl", "stl", "stl"),
@@ -268,7 +277,7 @@ def test_bounded_surface_interop_preserves_source_identity_and_noop_repair(
     ),
 )
 def test_surface_file_identity_is_location_independent(
-    tmp_path: Any, extension: str, writer: str, prefix: str
+    tmp_path: Any, extension: str, profile: str, prefix: str
 ) -> None:
     left = tmp_path / "left"
     right = tmp_path / "right"
@@ -277,7 +286,11 @@ def test_surface_file_identity_is_location_independent(
     a = left / f"first.{extension}"
     b = right / f"second.{extension}"
     points, faces = _tetrahedron()
-    meshio.write(a, meshio.Mesh(points, [("triangle", faces)]), file_format=writer)
+    write_native_mesh_file(
+        a,
+        NativeMeshData(points, (NativeCellBlock("triangle", faces),)),
+        file_profile=profile,
+    )
     b.write_bytes(a.read_bytes())
     policy = SurfaceImportPolicy(METER, allow_lossy=True)
     first = import_surface(a, policy)
@@ -289,7 +302,11 @@ def test_surface_file_identity_is_location_independent(
     assert first.model.model_id == second.model.model_id
     assert first.report.source_path == str(a.absolute())
     assert second.report.source_path == str(b.absolute())
-    meshio.write(b, meshio.Mesh(points * 2.0, [("triangle", faces)]), file_format=writer)
+    write_native_mesh_file(
+        b,
+        NativeMeshData(points * 2.0, (NativeCellBlock("triangle", faces),)),
+        file_profile=profile,
+    )
     changed = import_surface(b, policy)
     assert changed.model.metadata.source_id != first.model.metadata.source_id
     assert changed.model.model_id != first.model.model_id

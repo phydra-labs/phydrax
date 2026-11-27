@@ -255,9 +255,11 @@ from ._reference import (
     ElementConformity,
     ElementContinuity,
     ElementMapping,
+    equispaced_lagrange_element,
     FiniteElementSpec,
     lagrange_element,
     lagrange_reference_node_data,
+    serendipity_element,
 )
 from ._reference_operator import (
     FiniteElementFacetReference,
@@ -545,6 +547,7 @@ __all__ = [
     "dorfler_mark",
     "dual_weighted_residual_estimate",
     "dual_weighted_residual_indicators",
+    "equispaced_lagrange_element",
     "evaluate_finite_element_field",
     "finite_element_geometry_quality",
     "finite_element_hp_balance_error",
@@ -606,6 +609,7 @@ __all__ = [
     "refresh_l2_projection_target",
     "residual_jump_estimate",
     "resize_hp_forest",
+    "serendipity_element",
     "serial_finite_element_mortar_plan",
     "smoothing",
     "tensor_bisection_template",

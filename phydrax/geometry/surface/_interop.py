@@ -6,19 +6,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import io
-import zipfile
-from collections.abc import Sequence
+import struct
+import xml.etree.ElementTree as ET
+import zlib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from importlib import import_module
-from importlib.util import find_spec
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from types import ModuleType
 from typing import Any
-from xml.etree import ElementTree
-from xml.sax.saxutils import escape
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -30,6 +25,12 @@ from ..._external_resource import (
 )
 from ..._physical import LengthCoordinateKind, SpatialCoordinateContract
 from ..._publication import publish_bytes
+from ...interchange._mesh_table import (
+    decode_native_mesh_bytes,
+    encode_native_mesh_bytes,
+    NativeCellBlock,
+    NativeMeshData,
+)
 from ...typing import parse
 from ...units import (
     CENTIMETER,
@@ -44,7 +45,6 @@ from ...units import (
     UnitDefinition,
 )
 from ._contracts import (
-    SurfaceAuditPolicy,
     SurfaceAuditReport,
     SurfaceMetadata,
     SurfaceValidityCertificate,
@@ -68,6 +68,8 @@ class SurfaceFileFormat(str, Enum):
     STEP = "step"
     IGES = "iges"
     THREE_MF = "3mf"
+    GLTF = "gltf"
+    GLB = "glb"
 
 
 class SurfaceFieldAssociation(str, Enum):
@@ -146,6 +148,8 @@ _EXTENSION_FORMAT = {
     ".iges": SurfaceFileFormat.IGES,
     ".igs": SurfaceFileFormat.IGES,
     ".3mf": SurfaceFileFormat.THREE_MF,
+    ".gltf": SurfaceFileFormat.GLTF,
+    ".glb": SurfaceFileFormat.GLB,
 }
 _VERTEX_ID = "phydrax_vertex_global_id"
 _CELL_ID = "phydrax_cell_global_id"
@@ -428,52 +432,81 @@ def _resolve_format(
     return _EXTENSION_FORMAT[suffix]
 
 
-def _require_module(module: str, purpose: str, /) -> ModuleType:
-    if find_spec(module) is None:
-        raise SurfaceProviderUnavailableError(
-            f"{purpose} requires installed provider module {module!r}."
-        )
-    return import_module(module)
+_DECODE_ERRORS = (
+    ValueError,
+    KeyError,
+    IndexError,
+    struct.error,
+    zlib.error,
+    ET.ParseError,
+    UnicodeDecodeError,
+)
+_TWO_DIMENSIONAL_CELL_TYPES: frozenset[str] = frozenset(
+    {
+        "triangle",
+        "triangle6",
+        "triangle7",
+        "triangle10",
+        "triangle15",
+        "quad",
+        "quad6",
+        "quad8",
+        "quad9",
+        "quad16",
+        "quad25",
+        "pixel",
+        "polygon",
+        "VTK_LAGRANGE_TRIANGLE",
+        "VTK_LAGRANGE_QUADRILATERAL",
+        "VTK_BEZIER_TRIANGLE",
+        "VTK_BEZIER_QUADRILATERAL",
+    }
+)
 
 
-def _preflight_file(path: Path, maximum_file_bytes: int, /) -> int:
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    size = path.stat().st_size
-    if size > maximum_file_bytes:
-        raise SurfaceResourceLimitError(
-            f"Surface file has {size} bytes, exceeding limit {maximum_file_bytes}."
-        )
-    return size
+def _is_two_dimensional_cell_type(cell_type: str, /) -> bool:
+    if cell_type in _TWO_DIMENSIONAL_CELL_TYPES:
+        return True
+    return cell_type.startswith(("triangle", "quad", "polygon"))
 
 
-def _artifact_digest(path: Path, /) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _native_profile_id(file_format: SurfaceFileFormat, /) -> str:
+    match file_format:
+        case SurfaceFileFormat.GMSH:
+            return "gmsh"
+        case SurfaceFileFormat.VTK:
+            return "vtk"
+        case SurfaceFileFormat.VTU:
+            return "vtu"
+        case SurfaceFileFormat.STL:
+            return "stl"
+        case SurfaceFileFormat.OBJ:
+            return "obj"
+        case _:
+            raise SurfaceUnsupportedFormatError(
+                f"{file_format.value} has no native surface mesh codec."
+            )
 
 
-def _meshio_file_format(file_format: SurfaceFileFormat, path: Path, /) -> str:
-    if file_format is SurfaceFileFormat.GMSH:
-        return "gmsh"
-    if file_format in (SurfaceFileFormat.VTK, SurfaceFileFormat.VTU):
-        return file_format.value
-    return file_format.value
-
-
-def _array_payload_bytes(mesh: Any, /) -> int:
+def _array_payload_bytes(mesh: NativeMeshData, /) -> int:
     total = np.asarray(mesh.points).nbytes
-    total += sum(np.asarray(block.data).nbytes for block in mesh.cells)
+    for block in mesh.cells:
+        for array in (block.data, block.offsets, block.faces, block.face_offsets):
+            if array is not None:
+                total += np.asarray(array).nbytes
     total += sum(np.asarray(value).nbytes for value in mesh.point_data.values())
     total += sum(
         np.asarray(value).nbytes for values in mesh.cell_data.values() for value in values
     )
-    return int(total)
+    return total
 
 
-def _triangle_blocks(mesh: Any, /) -> tuple[tuple[int, ...], np.ndarray]:
+def _triangle_blocks(mesh: NativeMeshData, /) -> tuple[tuple[int, ...], np.ndarray]:
     unsupported = tuple(
-        block.type
+        block.cell_type
         for block in mesh.cells
-        if int(block.dim) == 2 and block.type != "triangle"
+        if _is_two_dimensional_cell_type(block.cell_type)
+        and block.cell_type != "triangle"
     )
     if unsupported:
         names = ", ".join(unsupported)
@@ -481,7 +514,7 @@ def _triangle_blocks(mesh: Any, /) -> tuple[tuple[int, ...], np.ndarray]:
             f"Surface import refuses implicit linearization or triangulation of two-dimensional cell types: {names}."
         )
     indices = tuple(
-        index for index, block in enumerate(mesh.cells) if block.type == "triangle"
+        index for index, block in enumerate(mesh.cells) if block.cell_type == "triangle"
     )
     if not indices:
         raise SurfaceDataCorruptionError(
@@ -510,7 +543,7 @@ def _integer_ids(value: ArrayLike, count: int, name: str, /) -> np.ndarray:
 
 
 def _cell_data(
-    mesh: Any, name: str, block_indices: Sequence[int], /
+    mesh: NativeMeshData, name: str, block_indices: Sequence[int], /
 ) -> np.ndarray | None:
     if name not in mesh.cell_data:
         return None
@@ -526,7 +559,7 @@ def _marker_values_valid(value: ArrayLike, count: int, /) -> bool:
 
 
 def _decode_single_marker(
-    point_data: dict[str, Any], prefix: str, point_count: int, /
+    point_data: Mapping[str, np.ndarray], prefix: str, point_count: int, /
 ) -> str | None:
     matches = tuple(name for name in point_data if name.startswith(prefix))
     if not matches:
@@ -539,7 +572,7 @@ def _decode_single_marker(
 
 
 def _decode_provenance(
-    point_data: dict[str, Any], point_count: int, /
+    point_data: Mapping[str, np.ndarray], point_count: int, /
 ) -> tuple[str, ...]:
     matches = sorted(name for name in point_data if name.startswith(_META_PROVENANCE))
     result = []
@@ -555,7 +588,7 @@ def _decode_provenance(
 
 
 def _decode_tags(
-    mesh: Any, block_indices: Sequence[int], cell_count: int, /
+    mesh: NativeMeshData, block_indices: Sequence[int], cell_count: int, /
 ) -> tuple[tuple[str, ...], bool]:
     markers = tuple(name for name in mesh.cell_data if name.startswith(_TAG_PREFIX))
     if markers:
@@ -567,7 +600,7 @@ def _decode_tags(
                 raise SurfaceDataCorruptionError("Cell tag marker is not cell-aligned.")
             if not np.all((values == 0) | (values == 1)):
                 raise SurfaceDataCorruptionError("Cell tag markers must be zero or one.")
-            active[row] = values.astype("bool")
+            active[row] = values.astype(np.bool_)
             decoded.append(_decode_text(name[len(_TAG_PREFIX) :]))
         if not np.all(np.sum(active, axis=0) == 1):
             raise SurfaceDataCorruptionError(
@@ -604,7 +637,7 @@ def _field_records(
 
 
 def _portable_fields(
-    mesh: Any,
+    mesh: NativeMeshData,
     block_indices: Sequence[int],
     point_count: int,
     cell_count: int,
@@ -683,39 +716,21 @@ def _repair_changed_orientation(
     return input_volume * repair_evidence.closure.signed_volume < 0.0
 
 
-def _import_meshio_surface(
-    source: Path,
-    file_format: SurfaceFileFormat,
+def _decode_surface_metadata(
+    point_data: Mapping[str, np.ndarray],
+    point_count: int,
     policy: SurfaceImportPolicy,
-    artifact_digest: str,
-    source_identity: str,
-    source_path: str,
     /,
-) -> SurfaceImportResult:
-    meshio = _require_module("meshio", f"{file_format.value} surface import")
-    try:
-        mesh = meshio.read(source, file_format=_meshio_file_format(file_format, source))
-    except meshio.ReadError as error:
-        raise SurfaceDataCorruptionError(
-            f"Provider could not parse {file_format.value} surface artifact {source}."
-        ) from error
-    points = np.asarray(mesh.points)
-    if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
-        raise SurfaceDataCorruptionError("Surface points must have shape (vertices, 3).")
-    block_indices, faces = _triangle_blocks(mesh)
-    point_count = points.shape[0]
-    cell_count = faces.shape[0]
-    if point_count > policy.maximum_vertices or cell_count > policy.maximum_cells:
-        raise SurfaceResourceLimitError(
-            "Surface entity counts exceed the import policy capacities."
-        )
-    payload_bytes = _array_payload_bytes(mesh)
-    if payload_bytes > policy.maximum_data_bytes:
-        raise SurfaceResourceLimitError(
-            f"Decoded surface payload has {payload_bytes} bytes, exceeding limit {policy.maximum_data_bytes}."
-        )
-
-    embedded_unit = _decode_single_marker(mesh.point_data, _UNIT_PREFIX, point_count)
+) -> tuple[
+    str | None,
+    str | None,
+    str | None,
+    str,
+    LengthCoordinateKind,
+    tuple[str, ...],
+    bool,
+]:
+    embedded_unit = _decode_single_marker(point_data, _UNIT_PREFIX, point_count)
     if (
         embedded_unit is not None
         and _unit_from_symbol(embedded_unit).unit_id != policy.source_length_unit.unit_id
@@ -723,18 +738,16 @@ def _import_meshio_surface(
         raise SurfaceDataCorruptionError(
             "Explicit source_length_unit contradicts the artifact unit marker."
         )
-    source_marker = _decode_single_marker(mesh.point_data, _META_SOURCE, point_count)
-    revision_marker = _decode_single_marker(mesh.point_data, _META_REVISION, point_count)
-    coordinates_marker = _decode_single_marker(
-        mesh.point_data, _META_COORDINATES, point_count
-    )
+    source_marker = _decode_single_marker(point_data, _META_SOURCE, point_count)
+    revision_marker = _decode_single_marker(point_data, _META_REVISION, point_count)
+    coordinates_marker = _decode_single_marker(point_data, _META_COORDINATES, point_count)
     reference_frame_marker = _decode_single_marker(
-        mesh.point_data, _META_REFERENCE_FRAME, point_count
+        point_data, _META_REFERENCE_FRAME, point_count
     )
     coordinate_kind_marker = _decode_single_marker(
-        mesh.point_data, _META_COORDINATE_KIND, point_count
+        point_data, _META_COORDINATE_KIND, point_count
     )
-    provenance_marker = _decode_provenance(mesh.point_data, point_count)
+    provenance_marker = _decode_provenance(point_data, point_count)
     metadata_preserved = (
         source_marker is not None
         and revision_marker is not None
@@ -757,8 +770,117 @@ def _import_meshio_surface(
     reference_frame = (
         "world" if reference_frame_marker is None else reference_frame_marker
     )
+    return (
+        source_marker,
+        revision_marker,
+        coordinates_marker,
+        reference_frame,
+        coordinate_kind,
+        provenance_marker,
+        metadata_preserved,
+    )
 
-    losses = []
+
+def _build_imported_surface_model(
+    points: np.ndarray,
+    faces: np.ndarray,
+    metadata: SurfaceMetadata,
+    vertex_ids: np.ndarray,
+    cell_ids: np.ndarray,
+    fields: tuple[PortableSurfaceField, ...],
+    policy: SurfaceImportPolicy,
+    artifact_digest: str,
+    scale: float,
+    /,
+) -> tuple[
+    SurfaceModel,
+    SurfaceRepairEvidence | None,
+    bool,
+    int,
+    int,
+    tuple[PortableSurfaceField, ...],
+]:
+    if policy.repair_policy is not None:
+        scaled_points = np.asarray(points, dtype=np.float64) * scale
+        repaired = repair_surface_mesh(
+            (scaled_points, faces),
+            policy=policy.repair_policy,
+            metadata=metadata,
+        )
+        repair_evidence = repaired.evidence
+        orientation_changed = _repair_changed_orientation(
+            scaled_points,
+            np.asarray(faces, dtype=np.int64),
+            repair_evidence,
+            policy.repair_policy,
+        )
+        return (
+            repaired.surface,
+            repair_evidence,
+            orientation_changed,
+            repair_evidence.output_vertex_count,
+            repair_evidence.output_triangle_count,
+            (),
+        )
+    model = SurfaceModel.from_triangles(
+        np.asarray(points, dtype=np.float64) * scale,
+        faces,
+        metadata,
+        vertex_global_ids=vertex_ids,
+        cell_global_ids=cell_ids,
+        numeric_version=f"import-{artifact_digest[:16]}",
+        repair_orientation=(
+            policy.orientation is SurfaceOrientationPolicy.REPAIR_WITH_EVIDENCE
+        ),
+    )
+    orientation_changed = model.orientation_repair is not None and bool(
+        np.any(np.asarray(model.orientation_repair.orientation_signs) < 0)
+    )
+    return model, None, orientation_changed, points.shape[0], faces.shape[0], fields
+
+
+def _import_native_surface(
+    raw_data: bytes,
+    file_format: SurfaceFileFormat,
+    policy: SurfaceImportPolicy,
+    artifact_digest: str,
+    source_identity: str,
+    source_path: str,
+    /,
+) -> SurfaceImportResult:
+    profile_id = _native_profile_id(file_format)
+    try:
+        mesh = decode_native_mesh_bytes(raw_data, profile_id)
+    except _DECODE_ERRORS as error:
+        raise SurfaceDataCorruptionError(
+            f"Provider could not parse {file_format.value} surface artifact {source_path}."
+        ) from error
+    points = np.asarray(mesh.points)
+    if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
+        raise SurfaceDataCorruptionError("Surface points must have shape (vertices, 3).")
+    block_indices, faces = _triangle_blocks(mesh)
+    point_count = points.shape[0]
+    cell_count = faces.shape[0]
+    if point_count > policy.maximum_vertices or cell_count > policy.maximum_cells:
+        raise SurfaceResourceLimitError(
+            "Surface entity counts exceed the import policy capacities."
+        )
+    payload_bytes = _array_payload_bytes(mesh)
+    if payload_bytes > policy.maximum_data_bytes:
+        raise SurfaceResourceLimitError(
+            f"Decoded surface payload has {payload_bytes} bytes, exceeding limit {policy.maximum_data_bytes}."
+        )
+    (
+        source_marker,
+        revision_marker,
+        coordinates_marker,
+        reference_frame,
+        coordinate_kind,
+        provenance_marker,
+        metadata_preserved,
+    ) = _decode_surface_metadata(mesh.point_data, point_count, policy)
+
+    losses: list[str] = []
     vertex_data = mesh.point_data.get(_VERTEX_ID)
     if vertex_data is None:
         vertex_ids = np.arange(point_count, dtype=np.int64)
@@ -779,11 +901,7 @@ def _import_meshio_surface(
     if file_format in (SurfaceFileFormat.STL, SurfaceFileFormat.OBJ):
         losses.append(f"{file_format.value}_cannot_retain_ids_tags_or_fields")
     fields = _portable_fields(
-        mesh,
-        block_indices,
-        point_count,
-        cell_count,
-        policy.maximum_fields,
+        mesh, block_indices, point_count, cell_count, policy.maximum_fields
     )
     if policy.repair_policy is not None:
         losses.append("surface_repair_replaces_source_topology")
@@ -820,52 +938,36 @@ def _import_meshio_surface(
         ),
         cell_tags=tags,
     )
-    repair_evidence: SurfaceRepairEvidence | None = None
-    if policy.repair_policy is not None:
-        scaled_points = np.asarray(points, dtype=np.float64) * scale
-        repaired = repair_surface_mesh(
-            (scaled_points, faces),
-            policy=policy.repair_policy,
-            metadata=metadata,
-        )
-        model = repaired.surface
-        repair_evidence = repaired.evidence
-        orientation_changed = _repair_changed_orientation(
-            scaled_points,
-            np.asarray(faces, dtype=np.int64),
-            repair_evidence,
-            policy.repair_policy,
-        )
-        point_count = repair_evidence.output_vertex_count
-        cell_count = repair_evidence.output_triangle_count
-        fields = ()
-    else:
-        model = SurfaceModel.from_triangles(
-            np.asarray(points, dtype=np.float64) * scale,
-            faces,
-            metadata,
-            vertex_global_ids=vertex_ids,
-            cell_global_ids=cell_ids,
-            numeric_version=f"import-{artifact_digest[:16]}",
-            repair_orientation=(
-                policy.orientation is SurfaceOrientationPolicy.REPAIR_WITH_EVIDENCE
-            ),
-        )
-        orientation_changed = model.orientation_repair is not None and bool(
-            np.any(np.asarray(model.orientation_repair.orientation_signs) < 0)
-        )
+    (
+        model,
+        repair_evidence,
+        orientation_changed,
+        out_points,
+        out_cells,
+        out_fields,
+    ) = _build_imported_surface_model(
+        points,
+        faces,
+        metadata,
+        vertex_ids,
+        cell_ids,
+        fields,
+        policy,
+        artifact_digest,
+        scale,
+    )
     report = SurfaceInteropReport(
         operation="import",
         file_format=file_format,
-        provider="meshio",
+        provider="phydrax-native",
         source_length_unit=policy.source_length_unit,
         target_length_unit=METER,
         coordinate_scale=scale,
         source_id=source_id,
         source_revision=source_revision,
         artifact_digest=artifact_digest,
-        vertex_count=point_count,
-        cell_count=cell_count,
+        vertex_count=out_points,
+        cell_count=out_cells,
         source_ids_preserved=(
             repair_evidence is None and vertex_data is not None and cell_data is not None
         ),
@@ -874,10 +976,10 @@ def _import_meshio_surface(
         orientation_changed=orientation_changed,
         lossy=bool(losses_) or repair_evidence is not None,
         losses=losses_,
-        fields=_field_records(fields),
+        fields=_field_records(out_fields),
         source_path=source_path,
     )
-    return SurfaceImportResult(model, fields, report, None, repair_evidence)
+    return SurfaceImportResult(model, out_fields, report, None, repair_evidence)
 
 
 def _import_cad_surface(
@@ -1025,10 +1127,13 @@ def import_surface(
     if format_ in (SurfaceFileFormat.STEP, SurfaceFileFormat.IGES):
         return _import_cad_surface(source, format_, policy)
     if format_ is SurfaceFileFormat.THREE_MF:
-        raise SurfaceUnsupportedFormatError(
-            "3MF is a write-only solid export; no 3MF surface importer exists."
-        )
-    _require_module("meshio", f"{format_.value} surface import")
+        from ._three_mf import _import_three_mf
+
+        return _import_three_mf(source, policy)
+    if format_ in (SurfaceFileFormat.GLTF, SurfaceFileFormat.GLB):
+        from ._gltf import _import_gltf
+
+        return _import_gltf(source, format_, policy)
     resource = read_bounded_resource(
         source.name,
         trusted_root=source.parent,
@@ -1040,17 +1145,14 @@ def import_surface(
             1024,
         ),
     )
-    with TemporaryDirectory(prefix="phydrax-surface-read-") as temporary:
-        staged = Path(temporary) / source.name
-        staged.write_bytes(resource.data)
-        return _import_meshio_surface(
-            staged,
-            format_,
-            policy,
-            resource.manifest.content_sha256,
-            content_source_identity(format_.value, resource.manifest.content_sha256),
-            str(source),
-        )
+    return _import_native_surface(
+        resource.data,
+        format_,
+        policy,
+        resource.manifest.content_sha256,
+        content_source_identity(format_.value, resource.manifest.content_sha256),
+        str(source),
+    )
 
 
 def _validate_export_fields(
@@ -1101,43 +1203,42 @@ def _metadata_point_data(
     return data
 
 
-def _meshio_export_mesh(
-    meshio: Any,
+def _native_export_mesh(
     model: SurfaceModel,
     fields: Sequence[PortableSurfaceField],
     target_unit: UnitDefinition,
     include_metadata: bool,
     /,
-) -> Any:
+) -> NativeMeshData:
     source_unit = model.metadata.coordinate_contract.length_unit
     scale = float(conversion_factor(source_unit, target_unit))
     points = np.asarray(model.mesh.coordinates, dtype=np.float64) * scale
     faces = np.asarray(_surface_connectivity(model.mesh).cell_vertices, dtype=np.int32)[
         :, :3
     ]
-    point_data = {}
-    cell_data = {}
-    field_data = {}
+    point_data: dict[str, np.ndarray] = {}
+    cell_data: dict[str, tuple[np.ndarray, ...]] = {}
+    field_data: dict[str, np.ndarray] = {}
     if include_metadata:
         point_data.update(_metadata_point_data(model, points.shape[0], target_unit))
         point_data[_VERTEX_ID] = np.asarray(model.mesh.vertex_global_ids, dtype=np.int64)
-        cell_data[_CELL_ID] = [
-            np.asarray(model.mesh.entity_set(2).entity_ids, dtype=np.int64)
-        ]
+        cell_data[_CELL_ID] = (
+            np.asarray(model.mesh.entity_set(2).entity_ids, dtype=np.int64),
+        )
         unique_tags = tuple(dict.fromkeys(model.metadata.cell_tags))
         for tag in unique_tags:
-            cell_data[_TAG_PREFIX + _encode_text(tag)] = [
+            cell_data[_TAG_PREFIX + _encode_text(tag)] = (
                 np.asarray(
                     [value == tag for value in model.metadata.cell_tags], dtype=np.uint8
-                )
-            ]
+                ),
+            )
         if unique_tags:
             codes = {tag: index + 1 for index, tag in enumerate(unique_tags)}
             physical = np.asarray(
                 [codes[tag] for tag in model.metadata.cell_tags], dtype=np.int32
             )
-            cell_data["gmsh:physical"] = [physical]
-            cell_data["gmsh:geometrical"] = [physical]
+            cell_data["gmsh:physical"] = (physical,)
+            cell_data["gmsh:geometrical"] = (physical,)
             field_data = {
                 tag: np.asarray((code, 2), dtype=np.int32) for tag, code in codes.items()
             }
@@ -1145,241 +1246,96 @@ def _meshio_export_mesh(
             if field.association is SurfaceFieldAssociation.POINT:
                 point_data[field.name] = np.asarray(field.values)
             else:
-                cell_data[field.name] = [np.asarray(field.values)]
-    return meshio.Mesh(
+                cell_data[field.name] = (np.asarray(field.values),)
+    return NativeMeshData(
         points,
-        [("triangle", faces)],
+        (NativeCellBlock("triangle", faces),),
         point_data=point_data,
         cell_data=cell_data,
         field_data=field_data,
     )
 
 
-_THREE_MF_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
-_THREE_MF_MODEL_TYPE = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
-_THREE_MF_METADATA = "urn:phydrax:3mf:surface"
-_THREE_MF_MODEL_PART = "3D/3dmodel.model"
-# 3MF core units (ST_Unit); kilometers have no 3MF unit.
-_THREE_MF_UNITS = {
-    "um": "micron",
-    "mm": "millimeter",
-    "cm": "centimeter",
-    "in": "inch",
-    "ft": "foot",
-    "m": "meter",
-}
-_THREE_MF_CONTENT_TYPES = (
-    '<?xml version="1.0" encoding="UTF-8"?>\n'
-    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-    '<Default Extension="rels" '
-    'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-    '<Default Extension="model" '
-    'ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
-    "</Types>\n"
-)
-_THREE_MF_RELATIONSHIPS = (
-    '<?xml version="1.0" encoding="UTF-8"?>\n'
-    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-    f'<Relationship Target="/{_THREE_MF_MODEL_PART}" Id="rel0" '
-    f'Type="{_THREE_MF_MODEL_TYPE}"/>'
-    "</Relationships>\n"
-)
-# Fixed member order, timestamp, host system and permissions: equal inputs give
-# byte-identical packages on every platform.
-_THREE_MF_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
-
-
-def _three_mf_unit(unit: UnitDefinition, /) -> str:
-    name = _THREE_MF_UNITS.get(unit.symbol)
-    if name is None or _LENGTH_UNITS.get(unit.symbol) != unit:
-        raise SurfaceUnsupportedFormatError(
-            f"3MF has no model unit for {unit.symbol!r}; choose micron, millimeter, "
-            "centimeter, inch, foot or meter."
-        )
-    return name
-
-
-def _three_mf_metadata(
-    model: SurfaceModel, unit: UnitDefinition, /
-) -> list[tuple[str, str]]:
-    metadata = model.metadata
-    contract = metadata.coordinate_contract
-    entries = [
-        ("source_id", metadata.source_id),
-        ("source_revision", metadata.source_revision),
-        ("coordinate_system", contract.coordinate_system),
-        ("reference_frame", contract.reference_frame),
-        ("length_coordinate_kind", contract.length_coordinate_kind),
-        ("length_unit", unit.symbol),
-        ("model_id", model.model_id),
-    ]
-    entries.extend(
-        (f"provenance_{index:08d}", entry)
-        for index, entry in enumerate(metadata.provenance)
-    )
-    return entries
-
-
-def _encode_three_mf(
-    points: np.ndarray,
-    faces: np.ndarray,
-    unit_name: str,
-    metadata: Sequence[tuple[str, str]],
+def _verify_native_surface_roundtrip(
+    encoded: bytes,
+    profile_id: str,
+    file_format: SurfaceFileFormat,
+    mesh: NativeMeshData,
     /,
-) -> bytes:
-    """Canonical 3MF core package: one closed mesh object and one build item.
-
-    Coordinates are written as shortest round-trip decimal strings, so every
-    binary64 coordinate decodes bit-identically.
-    """
-    rows = [
-        '<?xml version="1.0" encoding="UTF-8"?>\n',
-        f'<model unit="{unit_name}" xml:lang="en-US" xmlns="{_THREE_MF_CORE}" '
-        f'xmlns:phydrax="{_THREE_MF_METADATA}">\n',
-        '<metadata name="Application">phydrax</metadata>\n',
-    ]
-    rows.extend(
-        f'<metadata name="phydrax:{name}" preserve="1">{escape(value)}</metadata>\n'
-        for name, value in metadata
-    )
-    rows.append('<resources>\n<object id="1" type="model">\n<mesh>\n<vertices>\n')
-    rows.extend(
-        f'<vertex x="{x!r}" y="{y!r}" z="{z!r}"/>\n' for x, y, z in points.tolist()
-    )
-    rows.append("</vertices>\n<triangles>\n")
-    rows.extend(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>\n' for a, b, c in faces.tolist())
-    rows.append(
-        '</triangles>\n</mesh>\n</object>\n</resources>\n<build>\n<item objectid="1"/>\n'
-        "</build>\n</model>\n"
-    )
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as package:
-        for name, text in (
-            ("[Content_Types].xml", _THREE_MF_CONTENT_TYPES),
-            ("_rels/.rels", _THREE_MF_RELATIONSHIPS),
-            (_THREE_MF_MODEL_PART, "".join(rows)),
-        ):
-            member = zipfile.ZipInfo(name, date_time=_THREE_MF_TIMESTAMP)
-            member.create_system = 0
-            member.external_attr = 0o644 << 16
-            package.writestr(
-                member,
-                text.encode("utf-8"),
-                compress_type=zipfile.ZIP_DEFLATED,
-                compresslevel=9,
-            )
-    return buffer.getvalue()
-
-
-def _decode_three_mf(
-    payload: bytes, /
-) -> tuple[np.ndarray, np.ndarray, str, dict[str, str]]:
-    """Decode the single-object package written by `_encode_three_mf`."""
-    core = f"{{{_THREE_MF_CORE}}}"
+) -> None:
     try:
-        with zipfile.ZipFile(io.BytesIO(payload)) as package:
-            relationships = ElementTree.fromstring(package.read("_rels/.rels"))
-            targets = [
-                item.get("Target", "")
-                for item in relationships
-                if item.get("Type") == _THREE_MF_MODEL_TYPE
-            ]
-            if len(targets) != 1:
-                raise SurfaceDataCorruptionError("3MF package needs one model part.")
-            root = ElementTree.fromstring(package.read(targets[0].lstrip("/")))
-    except (KeyError, zipfile.BadZipFile, ElementTree.ParseError) as error:
-        raise SurfaceDataCorruptionError("3MF package is malformed.") from error
-    objects = root.findall(f"{core}resources/{core}object")
-    items = root.findall(f"{core}build/{core}item")
-    if (
-        len(objects) != 1
-        or objects[0].get("type", "model") != "model"
-        or [item.get("objectid") for item in items] != [objects[0].get("id")]
-    ):
-        raise SurfaceDataCorruptionError("3MF package must build one model object.")
-    mesh = objects[0].find(f"{core}mesh")
-    if mesh is None:
-        raise SurfaceDataCorruptionError("3MF model object has no mesh.")
-    points = np.asarray(
-        [
-            [float(vertex.get(axis, "nan")) for axis in "xyz"]
-            for vertex in mesh.iterfind(f"{core}vertices/{core}vertex")
-        ],
-        dtype=np.float64,
-    ).reshape((-1, 3))
-    faces = np.asarray(
-        [
-            [int(triangle.get(key, "-1")) for key in ("v1", "v2", "v3")]
-            for triangle in mesh.iterfind(f"{core}triangles/{core}triangle")
-        ],
-        dtype=np.int64,
-    ).reshape((-1, 3))
-    metadata = {
-        str(item.get("name")): item.text or "" for item in root.findall(f"{core}metadata")
-    }
-    return points, faces, str(root.get("unit", "")), metadata
+        decoded = decode_native_mesh_bytes(encoded, profile_id)
+    except _DECODE_ERRORS as error:
+        raise SurfaceDataCorruptionError(
+            f"Surface codec produced unreadable {file_format.value} payload."
+        ) from error
+    _, decoded_faces = _triangle_blocks(decoded)
+    _, expected_faces = _triangle_blocks(mesh)
+    if file_format is SurfaceFileFormat.STL:
+        corrupted = decoded.points.shape != mesh.points.shape or not np.array_equal(
+            np.asarray(decoded.points)[decoded_faces],
+            np.asarray(mesh.points)[expected_faces],
+        )
+    else:
+        corrupted = not np.array_equal(
+            np.asarray(decoded.points), np.asarray(mesh.points)
+        ) or not np.array_equal(decoded_faces, expected_faces)
+    if corrupted:
+        raise SurfaceDataCorruptionError(
+            "Surface codec changed coordinates or triangle connectivity."
+        )
 
 
-def _export_three_mf(
+def _export_native_surface(
     destination: Path,
     model: SurfaceModel,
+    format_: SurfaceFileFormat,
     policy: SurfaceExportPolicy,
-    fields: Sequence[PortableSurfaceField],
+    fields_: tuple[PortableSurfaceField, ...],
+    point_count: int,
+    cell_count: int,
     /,
 ) -> SurfaceExportResult:
-    """Write a 3MF solid, which requires a closed, oriented 2-manifold certificate."""
-    audit = model.audit(
-        SurfaceAuditPolicy(require_closed=True, require_outward_orientation=True)
+    loss_candidates: list[str] = []
+    include_metadata = format_ in (
+        SurfaceFileFormat.GMSH,
+        SurfaceFileFormat.VTK,
+        SurfaceFileFormat.VTU,
     )
-    if not bool(np.asarray(audit.valid)):
-        raise SurfaceSolidCertificateError(audit)
-    certificate = SurfaceValidityCertificate(audit)
-    unit = policy.target_length_unit
-    unit_name = _three_mf_unit(unit)
-    source_unit = model.metadata.coordinate_contract.length_unit
-    scale = float(conversion_factor(source_unit, unit))
-    points = np.asarray(model.mesh.coordinates, dtype=np.float64) * scale
-    faces = np.asarray(_surface_connectivity(model.mesh).cell_vertices, dtype=np.int64)[
-        :, :3
-    ]
-    # The package's vertex and triangle order are the only identities 3MF keeps.
-    vertex_ids = np.asarray(model.mesh.vertex_global_ids, dtype=np.int64)
-    cell_ids = np.asarray(model.mesh.entity_set(2).entity_ids, dtype=np.int64)
-    ids_kept = bool(
-        np.array_equal(vertex_ids, np.arange(vertex_ids.size))
-        and np.array_equal(cell_ids, np.arange(cell_ids.size))
-    )
-    loss_candidates = []
-    if not ids_kept:
-        loss_candidates.append("3mf_cannot_retain_global_ids")
-    if model.metadata.cell_tags:
-        loss_candidates.append("3mf_cannot_retain_cell_tags")
-    if fields:
-        loss_candidates.append("3mf_cannot_retain_portable_fields")
+    if not include_metadata:
+        loss_candidates.extend(
+            (
+                f"{format_.value}_cannot_retain_global_ids",
+                f"{format_.value}_cannot_retain_cell_tags",
+                f"{format_.value}_cannot_retain_units_or_provenance",
+            )
+        )
+        if fields_:
+            loss_candidates.append(f"{format_.value}_cannot_retain_portable_fields")
     losses = _loss_permission(loss_candidates, policy.allow_lossy)
-    if points.nbytes + faces.nbytes > policy.maximum_data_bytes:
-        raise SurfaceResourceLimitError("3MF export payload exceeds its data byte limit.")
-    metadata = _three_mf_metadata(model, unit)
-    metadata.append(("certificate_id", certificate.certificate_id))
-    encoded = _encode_three_mf(points, faces, unit_name, metadata)
+    mesh = _native_export_mesh(
+        model,
+        fields_,
+        policy.target_length_unit,
+        include_metadata,
+    )
+    payload_bytes = _array_payload_bytes(mesh)
+    if payload_bytes > policy.maximum_data_bytes:
+        raise SurfaceResourceLimitError(
+            f"Export payload has {payload_bytes} bytes, exceeding limit {policy.maximum_data_bytes}."
+        )
+    profile_id = _native_profile_id(format_)
+    binary_flag: bool | None = None if format_ is SurfaceFileFormat.OBJ else policy.binary
+    try:
+        encoded = encode_native_mesh_bytes(mesh, profile_id, binary=binary_flag)
+    except (ValueError, TypeError, struct.error) as error:
+        raise SurfaceInteropError(
+            f"Provider could not write {format_.value} surface artifact {destination}."
+        ) from error
     if len(encoded) > policy.maximum_file_bytes:
         raise SurfaceResourceLimitError("Surface export exceeds its file byte limit.")
-    decoded_points, decoded_faces, decoded_unit, decoded_metadata = _decode_three_mf(
-        encoded
-    )
-    if (
-        decoded_points.tobytes() != points.tobytes()
-        or not np.array_equal(decoded_faces, faces)
-        or decoded_unit != unit_name
-        or decoded_metadata.get("phydrax:certificate_id") != certificate.certificate_id
-        or decoded_metadata.get("phydrax:reference_frame")
-        != model.metadata.coordinate_contract.reference_frame
-        or decoded_metadata.get("phydrax:length_coordinate_kind")
-        != model.metadata.coordinate_contract.length_coordinate_kind
-    ):
-        raise SurfaceDataCorruptionError(
-            "3MF codec changed coordinates, triangles, unit or metadata."
-        )
+    _verify_native_surface_roundtrip(encoded, profile_id, format_, mesh)
+    digest = hashlib.sha256(encoded).hexdigest()
     publish_bytes(
         destination,
         encoded,
@@ -1388,25 +1344,30 @@ def _export_three_mf(
     )
     report = SurfaceInteropReport(
         operation="export",
-        file_format=SurfaceFileFormat.THREE_MF,
-        provider="phydrax-3mf",
-        source_length_unit=source_unit,
-        target_length_unit=unit,
-        coordinate_scale=scale,
+        file_format=format_,
+        provider="phydrax-native",
+        source_length_unit=model.metadata.coordinate_contract.length_unit,
+        target_length_unit=policy.target_length_unit,
+        coordinate_scale=float(
+            conversion_factor(
+                model.metadata.coordinate_contract.length_unit,
+                policy.target_length_unit,
+            )
+        ),
         source_id=model.metadata.source_id,
         source_revision=model.metadata.source_revision,
-        artifact_digest=hashlib.sha256(encoded).hexdigest(),
-        vertex_count=points.shape[0],
-        cell_count=faces.shape[0],
-        source_ids_preserved=ids_kept,
-        tags_preserved=not model.metadata.cell_tags,
-        source_metadata_preserved=True,
+        artifact_digest=digest,
+        vertex_count=point_count,
+        cell_count=cell_count,
+        source_ids_preserved=include_metadata,
+        tags_preserved=include_metadata,
+        source_metadata_preserved=include_metadata,
         orientation_changed=False,
         lossy=bool(losses),
         losses=losses,
-        fields=(),
+        fields=_field_records(fields_) if include_metadata else (),
     )
-    return SurfaceExportResult(destination, report, certificate)
+    return SurfaceExportResult(destination, report)
 
 
 def export_surface(
@@ -1449,100 +1410,22 @@ def export_surface(
         policy.maximum_fields,
     )
     if format_ is SurfaceFileFormat.THREE_MF:
+        from ._three_mf import _export_three_mf
+
         return _export_three_mf(destination, model, policy, fields_)
-    meshio = _require_module("meshio", f"{format_.value} surface export")
-    loss_candidates = []
-    include_metadata = format_ in (
-        SurfaceFileFormat.GMSH,
-        SurfaceFileFormat.VTK,
-        SurfaceFileFormat.VTU,
-    )
-    if not include_metadata:
-        loss_candidates.extend(
-            (
-                f"{format_.value}_cannot_retain_global_ids",
-                f"{format_.value}_cannot_retain_cell_tags",
-                f"{format_.value}_cannot_retain_units_or_provenance",
-            )
-        )
-        if fields_:
-            loss_candidates.append(f"{format_.value}_cannot_retain_portable_fields")
-    losses = _loss_permission(loss_candidates, policy.allow_lossy)
-    mesh = _meshio_export_mesh(
-        meshio,
-        model,
-        fields_,
-        policy.target_length_unit,
-        include_metadata,
-    )
-    payload_bytes = _array_payload_bytes(mesh)
-    if payload_bytes > policy.maximum_data_bytes:
-        raise SurfaceResourceLimitError(
-            f"Export payload has {payload_bytes} bytes, exceeding limit {policy.maximum_data_bytes}."
-        )
-    write_format = _meshio_file_format(format_, destination)
-    with TemporaryDirectory(prefix="phydrax-surface-write-") as temporary:
-        staged = Path(temporary) / destination.name
-        try:
-            if format_ is SurfaceFileFormat.GMSH:
-                meshio.write(staged, mesh, file_format="gmsh22", binary=policy.binary)
-            elif format_ in (
-                SurfaceFileFormat.VTK,
-                SurfaceFileFormat.VTU,
-                SurfaceFileFormat.STL,
-            ):
-                meshio.write(staged, mesh, file_format=write_format, binary=policy.binary)
-            else:
-                meshio.write(staged, mesh, file_format=write_format)
-        except meshio.WriteError as error:
-            raise SurfaceInteropError(
-                f"Provider could not write {format_.value} surface artifact {destination}."
-            ) from error
-        if staged.stat().st_size > policy.maximum_file_bytes:
-            raise SurfaceResourceLimitError("Surface export exceeds its file byte limit.")
-        decoded = meshio.read(staged, file_format=write_format)
-        _, decoded_faces = _triangle_blocks(decoded)
-        _, expected_faces = _triangle_blocks(mesh)
-        if not np.array_equal(
-            np.asarray(decoded.points), np.asarray(mesh.points)
-        ) or not np.array_equal(decoded_faces, expected_faces):
-            raise SurfaceDataCorruptionError(
-                "Surface codec changed coordinates or triangle connectivity."
-            )
-        digest = _artifact_digest(staged)
-        encoded = staged.read_bytes()
-    publish_bytes(
+    if format_ in (SurfaceFileFormat.GLTF, SurfaceFileFormat.GLB):
+        from ._gltf import _export_gltf
+
+        return _export_gltf(destination, model, format_, policy, fields_)
+    return _export_native_surface(
         destination,
-        encoded,
-        maximum_bytes=policy.maximum_file_bytes,
-        mode="atomic_replace",
+        model,
+        format_,
+        policy,
+        fields_,
+        point_count,
+        cell_count,
     )
-    report = SurfaceInteropReport(
-        operation="export",
-        file_format=format_,
-        provider="meshio",
-        source_length_unit=model.metadata.coordinate_contract.length_unit,
-        target_length_unit=policy.target_length_unit,
-        coordinate_scale=float(
-            conversion_factor(
-                model.metadata.coordinate_contract.length_unit,
-                policy.target_length_unit,
-            )
-        ),
-        source_id=model.metadata.source_id,
-        source_revision=model.metadata.source_revision,
-        artifact_digest=digest,
-        vertex_count=point_count,
-        cell_count=cell_count,
-        source_ids_preserved=include_metadata,
-        tags_preserved=include_metadata,
-        source_metadata_preserved=include_metadata,
-        orientation_changed=False,
-        lossy=bool(losses),
-        losses=losses,
-        fields=_field_records(fields_) if include_metadata else (),
-    )
-    return SurfaceExportResult(destination, report)
 
 
 __all__ = [

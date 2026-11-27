@@ -17,6 +17,7 @@ import numpy as np
 from jax.typing import ArrayLike
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._mesh_file_profiles import resolve_mesh_file_profile
 from .._precision import PrecisionEvidenceEnvelope
 from .._publication import publish_bytes
 from .._strict import StrictModule
@@ -27,6 +28,11 @@ from ..discretization.finite_volume import (
     FiniteVolumePrecisionPolicy,
     UnstructuredFiniteVolumeDiscretization,
     UnstructuredFiniteVolumeGeometryState,
+)
+from ..interchange._mesh_table import (
+    encode_native_mesh_bytes,
+    NativeCellBlock,
+    NativeMeshData,
 )
 from ..typing import checked
 from ._block_amr_runtime import BlockAMRRuntimeState, PreparedBlockAMRRuntime
@@ -106,7 +112,7 @@ def _accepted_points(
 
 
 class FiniteVolumeOutputPlan(StrictModule, NonTrainableState):
-    """Host-side HDF5/XDMF time series and meshio VTK snapshots."""
+    """Host-side HDF5/XDMF time series and VTK snapshots."""
 
     hdf5_path: str = eqx.field(static=True)
     xdmf_path: str = eqx.field(static=True)
@@ -709,7 +715,7 @@ class FiniteVolumeOutputPlan(StrictModule, NonTrainableState):
         | ArrayLike
         | None = None,
     ) -> Path:
-        """Write one meshio-readable VTK sidecar; never use it for restart."""
+        """Write one VTK/VTU sidecar; never use it for restart."""
 
         self._validate_discretization(discretization)
         content_state = runtime_state.content_state
@@ -720,7 +726,7 @@ class FiniteVolumeOutputPlan(StrictModule, NonTrainableState):
             runtime_state.cell_average(),
             dtype=self.precision.numpy_dtype("output"),
         )
-        blocks: dict[str, Any] = {}
+        blocks: list[NativeCellBlock] = []
         block_counts: list[int] = []
         for name, cells in (
             ("triangle", discretization.triangles),
@@ -729,9 +735,11 @@ class FiniteVolumeOutputPlan(StrictModule, NonTrainableState):
         ):
             values = np.asarray(cells, dtype=np.int32)
             if values.shape[0]:
-                blocks[name] = values
+                blocks.append(NativeCellBlock(name, values))
                 block_counts.append(values.shape[0])
-        cell_data = {component: [] for component in self.component_names}
+        cell_data: dict[str, list[np.ndarray]] = {
+            component: [] for component in self.component_names
+        }
         cell_data["cell_global_id"] = []
         offset = 0
         global_ids = np.asarray(discretization.cell_global_ids, dtype=np.int64)
@@ -747,20 +755,27 @@ class FiniteVolumeOutputPlan(StrictModule, NonTrainableState):
             raise RuntimeError("Unstructured output geometry resolution failed.")
         if points.shape[1] == 2:
             points = np.pad(points, ((0, 0), (0, 1)))
-        meshio = import_module("meshio")
-        mesh = meshio.Mesh(
-            points,
-            blocks,
+        mesh = NativeMeshData(
+            points=points,
+            cells=tuple(blocks),
             point_data={
                 "vertex_global_id": np.asarray(
                     discretization.vertex_global_ids, dtype=np.int64
                 )
             },
-            cell_data=cell_data,
+            cell_data={name: tuple(items) for name, items in cell_data.items()},
         )
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        mesh.write(target)
+        profile = resolve_mesh_file_profile(target, None, direction="write")
+        if profile.profile_id not in {"vtk", "vtu"}:
+            raise ValueError("Finite-volume VTK snapshot requires .vtk or .vtu.")
+        payload = encode_native_mesh_bytes(mesh, profile.profile_id)
+        publish_bytes(
+            target,
+            payload,
+            maximum_bytes=max(len(payload), 1),
+            mode="atomic_replace",
+        )
         return target
 
     def _write_xdmf(self, discretization: OutputDiscretization, /) -> None:

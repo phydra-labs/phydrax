@@ -7,10 +7,8 @@ import hashlib
 from typing import Any
 
 import jax.numpy as jnp
-import meshio
 import numpy as np
 import pytest
-from numpy.typing import ArrayLike
 
 from phydrax.discretization._cell_ordering import meshio_reference_nodes
 from phydrax.discretization._conservation_boundary import ExtrapolationBoundary
@@ -27,21 +25,28 @@ from phydrax.equations._hyperbolic_systems import EulerSystem
 from phydrax.equations.fem._nodal_conservation import (
     NodalDGConservationMethodPlan,
 )
+from phydrax.interchange._mesh_table import (
+    NativeCellBlock,
+    NativeMeshData,
+    write_native_mesh_file,
+)
 
 
 @pytest.mark.parametrize(
-    ("extension", "writer"), (("msh", "gmsh22"), ("vtk", "vtk"), ("vtu", "vtu"))
+    ("extension", "profile"), (("msh", "gmsh"), ("vtk", "vtk"), ("vtu", "vtu"))
 )
 def test_finite_element_file_report_identity_is_location_independent(
-    tmp_path: Any, extension: str, writer: str
+    tmp_path: Any, extension: str, profile: str
 ) -> None:
     left, right = tmp_path / "left", tmp_path / "right"
     left.mkdir()
     right.mkdir()
     first, second = left / f"a.{extension}", right / f"b.{extension}"
-    points = np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
-    cells: dict[str, ArrayLike] = {"triangle": np.asarray(((0, 1, 2),), dtype=np.int32)}
-    meshio.write(first, meshio.Mesh(points, cells), file_format=writer)
+    points = np.asarray(
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), dtype=np.float64
+    )
+    blocks = (NativeCellBlock("triangle", np.asarray(((0, 1, 2),), dtype=np.int32)),)
+    write_native_mesh_file(first, NativeMeshData(points, blocks), file_profile=profile)
     second.write_bytes(first.read_bytes())
     a, b = read_finite_element_mesh(first), read_finite_element_mesh(second)
     assert a.mesh.mesh_id == b.mesh.mesh_id
@@ -52,12 +57,14 @@ def test_finite_element_file_report_identity_is_location_independent(
     )
     assert a.report.source_path == str(first.absolute())
     assert b.report.source_path == str(second.absolute())
-    meshio.write(second, meshio.Mesh(points * 2.0, cells), file_format=writer)
+    write_native_mesh_file(
+        second, NativeMeshData(points * 2.0, blocks), file_profile=profile
+    )
     changed = read_finite_element_mesh(second)
     assert changed.report.report_id != a.report.report_id
 
 
-def test_meshio_quadratic_triangle_preserves_coordinate_dofs(tmp_path: Any) -> None:
+def test_quadratic_triangle_preserves_coordinate_dofs(tmp_path: Any) -> None:
     points = np.asarray(
         (
             (0.0, 0.0, 0.0),
@@ -66,10 +73,18 @@ def test_meshio_quadratic_triangle_preserves_coordinate_dofs(tmp_path: Any) -> N
             (0.5, -0.1, 0.0),
             (0.55, 0.55, 0.0),
             (-0.1, 0.5, 0.0),
-        )
+        ),
+        dtype=np.float64,
     )
     path = tmp_path / "curved-triangle.vtu"
-    meshio.write(path, meshio.Mesh(points, [("triangle6", np.arange(6)[None, :])]))
+    write_native_mesh_file(
+        path,
+        NativeMeshData(
+            points,
+            (NativeCellBlock("triangle6", np.arange(6, dtype=np.int64)[None, :]),),
+        ),
+        file_profile="vtu",
+    )
 
     imported = read_finite_element_mesh(path)
     assert imported.report.curved
@@ -136,13 +151,14 @@ def test_curved_mixed_mortar_uses_both_high_order_coordinate_traces(
             (1.55, 0.5, 0.0),
         )
     )
-    cells = [
-        ("triangle6", np.asarray(((0, 1, 2, 3, 4, 5),), dtype=np.int32)),
-        ("quad9", np.asarray(((1, 6, 7, 2, 8, 9, 10, 4, 11),), dtype=np.int32)),
-    ]
+    blocks = (
+        NativeCellBlock("triangle6", np.asarray(((0, 1, 2, 3, 4, 5),), dtype=np.int32)),
+        NativeCellBlock(
+            "quad9", np.asarray(((1, 6, 7, 2, 8, 9, 10, 4, 11),), dtype=np.int32)
+        ),
+    )
     path = tmp_path / "curved-mixed.vtu"
-    # ty: ignore[invalid-argument-type]
-    meshio.write(path, meshio.Mesh(points, cells))
+    write_native_mesh_file(path, NativeMeshData(points, blocks), file_profile="vtu")
     imported = read_finite_element_mesh(path)
     system = EulerSystem(2)
     discretization = FiniteElementPlan(
@@ -184,15 +200,22 @@ def test_curved_mixed_mortar_uses_both_high_order_coordinate_traces(
 
 
 @pytest.mark.parametrize("cell_type", ("hexahedron27", "wedge18", "pyramid14"))
-def test_meshio_quadratic_hybrid_cells_preserve_all_geometry_nodes(
-    tmp_path: Any, cell_type: Any
+def test_quadratic_hybrid_cells_preserve_all_geometry_nodes(
+    tmp_path: Any, cell_type: str
 ) -> None:
     points = meshio_reference_nodes(cell_type)
     path = tmp_path / f"{cell_type}.msh"
-    meshio.write(
+    write_native_mesh_file(
         path,
-        meshio.Mesh(points, [(cell_type, np.arange(points.shape[0])[None, :])]),
-        file_format="gmsh22",
+        NativeMeshData(
+            points,
+            (
+                NativeCellBlock(
+                    cell_type, np.arange(points.shape[0], dtype=np.int64)[None, :]
+                ),
+            ),
+        ),
+        file_profile="gmsh",
     )
     imported = read_finite_element_mesh(path)
     assert imported.report.geometry_orders == (2,)

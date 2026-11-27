@@ -45,6 +45,7 @@ from ..geometry.brep._patches import (
 from ..typing import checked, parse
 from ._cad_certification import _certified_cad_export_tolerances
 from ._cad_curves import explicit_carrier
+from ._cad_io import compress_step_payload
 from ._cad_policy import (
     assembly_use_label,
     build_cad_export_report,
@@ -55,6 +56,7 @@ from ._cad_policy import (
 )
 from ._cad_stage import (
     _cad_export_gap_surfaces,
+    _exact_affine_plane_surface,
     cad_export_assembly_identifier_losses,
     cad_export_pole_identity_losses,
     prepare_cad_export_geometry,
@@ -63,7 +65,11 @@ from ._cad_stage import (
 )
 from ._report import AdapterFormatProfile, AdapterLoss
 from ._step_codec import _unit, StepSchema
-from ._step_metadata import StepEntityMetadata
+from ._step_metadata import (
+    StepEntityMetadata,
+    StepMaterialAssignment,
+    StepPropertyAssignment,
+)
 
 
 _SCHEMA_IDENTIFIERS: dict[StepSchema, tuple[str, str, str, int]] = {
@@ -474,11 +480,18 @@ class _Writer:
                 )
                 return self.add(f"SURFACE_OF_REVOLUTION('',#{swept},#{axis})"), identity
             case OffsetSurface():
-                basis, matrix = self.surface(patch.base, label)
+                chain: list[OffsetSurface] = []
+                current: AbstractSurfacePatch = patch
+                while isinstance(current, OffsetSurface):
+                    chain.append(current)
+                    current = current.base
+                basis, matrix = self.surface(current, label)
                 sense = -1.0 if float(np.linalg.det(matrix)) < 0.0 else 1.0
-                return self.add(
-                    f"OFFSET_SURFACE('',#{basis},{_real(sense * float(patch.distance))},.U.)"
-                ), matrix
+                for offset in reversed(chain):
+                    basis = self.add(
+                        f"OFFSET_SURFACE('',#{basis},{_real(sense * float(offset.distance))},.U.)"
+                    )
+                return basis, matrix
             case _:
                 raise refuse(
                     "inexact-export",
@@ -823,6 +836,100 @@ class _Writer:
                     f"PRESENTATION_LAYER_ASSIGNMENT({_string(layer)},'',(#{instance}))"
                 )
 
+    def _density_unit(self) -> int:
+        kg = self.add("( MASS_UNIT() NAMED_UNIT(*) SI_UNIT(.KILO.,.GRAM.) )")
+        metre = self.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.) )")
+        mass_elem = self.add(f"DERIVED_UNIT_ELEMENT(#{kg},1.)")
+        len_elem = self.add(f"DERIVED_UNIT_ELEMENT(#{metre},-3.)")
+        return self.add(f"DERIVED_UNIT((#{mass_elem},#{len_elem}))")
+
+    def _property_unit(self, unit_symbol: str | None, /) -> int:
+        exponents = self.add("DIMENSIONAL_EXPONENTS(0.,0.,0.,0.,0.,0.,0.)")
+        label = "" if unit_symbol is None else unit_symbol
+        return self.add(f"CONTEXT_DEPENDENT_UNIT(#{exponents},{_string(label)})")
+
+    def _write_material_assignment(
+        self, assignment: StepMaterialAssignment, context: int, /
+    ) -> None:
+        key = (assignment.entity.kind, assignment.entity.index)
+        if key not in self.entity_instances:
+            raise refuse(
+                "inexact-export",
+                str(key),
+                "Material metadata refers to a nonrepresentable STEP entity.",
+            )
+        instance = self.entity_instances[key]
+        prop_def = self.add(f"PROPERTY_DEFINITION('material property','',#{instance})")
+        self.add(
+            f"MATERIAL_DESIGNATION({_string(assignment.material_name)},(#{prop_def}))"
+        )
+        items: list[int] = []
+        if assignment.density_si is not None:
+            density_unit = self._density_unit()
+            items.append(
+                self.add(
+                    f"MEASURE_REPRESENTATION_ITEM('density',"
+                    f"MASS_DENSITY_MEASURE({_real(assignment.density_si)}),#{density_unit})"
+                )
+            )
+        for prop_name, prop_value, prop_unit in assignment.properties:
+            if isinstance(prop_value, str):
+                items.append(
+                    self.add(
+                        f"DESCRIPTIVE_REPRESENTATION_ITEM({_string(prop_name)},{_string(prop_value)})"
+                    )
+                )
+            else:
+                unit_ref = self._property_unit(prop_unit)
+                items.append(
+                    self.add(
+                        f"MEASURE_REPRESENTATION_ITEM({_string(prop_name)},"
+                        f"REAL({_real(prop_value)}),#{unit_ref})"
+                    )
+                )
+        if items:
+            rep = self.add(
+                f"REPRESENTATION('material properties',{_refs(items)},#{context})"
+            )
+            self.add(f"PROPERTY_DEFINITION_REPRESENTATION(#{prop_def},#{rep})")
+
+    def _write_property_assignment(
+        self, assignment: StepPropertyAssignment, context: int, /
+    ) -> None:
+        key = (assignment.entity.kind, assignment.entity.index)
+        if key not in self.entity_instances:
+            raise refuse(
+                "inexact-export",
+                str(key),
+                "Property metadata refers to a nonrepresentable STEP entity.",
+            )
+        instance = self.entity_instances[key]
+        gen_prop = self.add(f"GENERAL_PROPERTY('',{_string(assignment.name)},'')")
+        prop_def = self.add(
+            f"PROPERTY_DEFINITION({_string(assignment.name)},'',#{instance})"
+        )
+        self.add(f"GENERAL_PROPERTY_ASSOCIATION('','',#{gen_prop},#{prop_def})")
+        if isinstance(assignment.value, str):
+            item = self.add(
+                f"DESCRIPTIVE_REPRESENTATION_ITEM({_string(assignment.name)},{_string(assignment.value)})"
+            )
+        else:
+            unit_ref = self._property_unit(assignment.unit_symbol)
+            item = self.add(
+                f"MEASURE_REPRESENTATION_ITEM({_string(assignment.name)},"
+                f"REAL({_real(assignment.value)}),#{unit_ref})"
+            )
+        rep = self.add(f"REPRESENTATION({_string(assignment.name)},(#{item}),#{context})")
+        self.add(f"PROPERTY_DEFINITION_REPRESENTATION(#{prop_def},#{rep})")
+
+    def _write_material_and_property_metadata(self, context: int, /) -> None:
+        if self.metadata is None:
+            return
+        for assignment in self.metadata.materials:
+            self._write_material_assignment(assignment, context)
+        for assignment in self.metadata.properties:
+            self._write_property_assignment(assignment, context)
+
     def product(
         self,
         name: str,
@@ -870,6 +977,7 @@ class _Writer:
         shapes = self.shapes()
         solids, free = shapes.solids, shapes.free
         context = self.units()
+        self._write_material_and_property_metadata(context)
         application_context = self.add(f"APPLICATION_CONTEXT({_string(application)})")
         self.add(
             f"APPLICATION_PROTOCOL_DEFINITION('international standard',{_string(protocol)},{year},#{application_context})"
@@ -1136,6 +1244,32 @@ class _Writer:
             self.add(f"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relation},#{shape})")
 
 
+def _step_export_gap_surfaces(
+    surface_carriers: tuple[AbstractSurfacePatch, ...], /
+) -> tuple[AbstractSurfacePatch, ...]:
+    resolved: list[AbstractSurfacePatch] = []
+    for patch in surface_carriers:
+        if isinstance(patch, OffsetSurface) and patch.frame_sign == 0:
+            layers: list[OffsetSurface] = []
+            current: AbstractSurfacePatch = patch
+            while isinstance(current, OffsetSurface):
+                layers.append(current)
+                current = current.base
+            exact_base = _exact_affine_plane_surface(current)
+            if exact_base is not None:
+                rebuilt: AbstractSurfacePatch = exact_base
+                for layer in reversed(layers):
+                    rebuilt = OffsetSurface(
+                        rebuilt,
+                        layer.distance_exact,
+                        frame_sign=None if layer.frame_sign == 0 else layer.frame_sign,
+                    )
+                resolved.append(rebuilt)
+                continue
+        resolved.extend(_cad_export_gap_surfaces((patch,)))
+    return tuple(resolved)
+
+
 @checked
 def write_step(
     model: BRepModel,
@@ -1146,9 +1280,17 @@ def write_step(
     policy: CadExportPolicy | None = None,
     metadata: StepEntityMetadata | None = None,
     mode: PublicationMode = "exclusive",
+    compressed: bool | None = None,
 ) -> CadExportResult:
     """Publish exact native carriers or explicitly certified intersection fits."""
     schema_ = parse(schema, StepSchema, "schema")
+    if compressed is not None and not isinstance(compressed, bool):
+        raise TypeError(
+            f"write_step.compressed must be bool or None; got {type(compressed).__name__}"
+        )
+    is_compressed = (
+        Path(path).suffix.lower() == ".stpz" if compressed is None else compressed
+    )
     policy_ = CadExportPolicy() if policy is None else policy
     if metadata is not None and metadata.model_id != model.model_id:
         raise ValueError(
@@ -1166,7 +1308,7 @@ def write_step(
     surface_carriers, surface_losses = prepare_cad_export_surfaces(model.patches, "STEP")
     validate_cad_export_exact_splines(model, surface_carriers, "STEP")
     uncertainty = _certified_cad_export_tolerances(
-        model, _cad_export_gap_surfaces(surface_carriers)
+        model, _step_export_gap_surfaces(surface_carriers)
     ).uncertainty
     writer = _Writer(
         model,
@@ -1179,13 +1321,15 @@ def write_step(
         surface_losses,
     )
     text = writer.encode()
-    data = text.encode("ascii")
+    raw_data = text.encode("ascii")
+    data = compress_step_payload(raw_data) if is_compressed else raw_data
     digest = hashlib.sha256(data).hexdigest()
     publish_bytes(path, data, maximum_bytes=len(data), mode=mode)
     qualifiers = {
         "schema": schema_,
         "length-unit": model.coordinate_contract.length_unit.symbol,
         "plane-angle-unit": "rad",
+        **({"compressed": "gzip"} if is_compressed else {}),
     }
     report = build_cad_export_report(
         model,
@@ -1205,6 +1349,16 @@ def write_step(
         + (
             ("authored names", "RGB colors", "presentation layers")
             if metadata is not None
+            else ()
+        )
+        + (
+            ("material assignments",)
+            if metadata is not None and metadata.materials
+            else ()
+        )
+        + (
+            ("property assignments",)
+            if metadata is not None and metadata.properties
             else ()
         ),
         source_profile=AdapterFormatProfile(

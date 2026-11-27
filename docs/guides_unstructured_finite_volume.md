@@ -267,7 +267,7 @@ stored under its HDF5 geometry epoch and geometry version. Geometry version zero
 the prepared points implicitly; a moved version requires an explicit accepted
 `UnstructuredFiniteVolumeGeometryState` or accepted vertex array. A missing state, or a
 state whose time, version, topology, or geometry-layout identity is stale, is rejected.
-`write_vtk_snapshot()` uses the same accepted-points contract and emits a meshio VTK
+`write_vtk_snapshot()` uses the same accepted-points contract and emits a native VTK/VTU
 sidecar with global IDs; VTK is not a restart format.
 
 ## Fixed-connectivity motion and topology events

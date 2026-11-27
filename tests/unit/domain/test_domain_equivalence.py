@@ -7,7 +7,6 @@ from typing import Any
 
 import equinox as eqx
 import jax.numpy as jnp
-import meshio
 import numpy as np
 import pytest
 
@@ -19,6 +18,7 @@ from phydrax.domain import (
     ProductDomain,
     TimeInterval,
 )
+from phydrax.interchange._mesh_table import NativeCellBlock, NativeMeshData
 
 
 def _permute_mesh(points: np.ndarray, faces: np.ndarray, perm: np.ndarray) -> Any:
@@ -100,11 +100,11 @@ def test_domain_equivalence_scenario_2() -> None:
         dtype="float64",
     )
     faces = np.array([[0, 1, 2]], dtype=np.int64)
-    mesh1 = meshio.Mesh(points=points, cells=[("triangle", faces)])
+    mesh1 = NativeMeshData(points, (NativeCellBlock("triangle", faces),))
 
     perm = np.array([1, 2, 0], dtype=np.int64)
     points2, faces2 = _permute_mesh(points, faces, perm)
-    mesh2 = meshio.Mesh(points=points2, cells=[("triangle", faces2)])
+    mesh2 = NativeMeshData(points2, (NativeCellBlock("triangle", faces2),))
 
     geom1 = phx.domain.GeometryDomain(
         phx.geometry.planar_region_from_source(mesh1, recenter=False).compile()
@@ -116,7 +116,7 @@ def test_domain_equivalence_scenario_2() -> None:
 
     points3 = points.copy()
     points3[0, 0] += 1e-3
-    mesh3 = meshio.Mesh(points=points3, cells=[("triangle", faces)])
+    mesh3 = NativeMeshData(points3, (NativeCellBlock("triangle", faces),))
     geom3 = phx.domain.GeometryDomain(
         phx.geometry.planar_region_from_source(mesh3, recenter=False).compile()
     )
@@ -128,7 +128,7 @@ def test_domain_equivalence_scenario_2() -> None:
             [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0],
         ],
-        dtype="float64",
+        dtype=np.float64,
     )
     faces = np.array(
         [
@@ -139,25 +139,25 @@ def test_domain_equivalence_scenario_2() -> None:
         ],
         dtype=np.int64,
     )
-    mesh1 = (points, faces)
+    tet_mesh1 = (points, faces)
 
     perm = np.array([2, 0, 3, 1], dtype=np.int64)
     points2, faces2 = _permute_mesh(points, faces, perm)
-    mesh2 = (points2, faces2)
+    tet_mesh2 = (points2, faces2)
 
     geom1 = phx.domain.GeometryDomain(
-        phx.geometry.mesh_region_from_source(mesh1, recenter=False).compile()
+        phx.geometry.mesh_region_from_source(tet_mesh1, recenter=False).compile()
     )
     geom2 = phx.domain.GeometryDomain(
-        phx.geometry.mesh_region_from_source(mesh2, recenter=False).compile()
+        phx.geometry.mesh_region_from_source(tet_mesh2, recenter=False).compile()
     )
     assert geom1.same_support(geom2)
 
     points3 = points.copy()
     points3[1, 2] += 1e-3
-    mesh3 = (points3, faces)
+    tet_mesh3 = (points3, faces)
     geom3 = phx.domain.GeometryDomain(
-        phx.geometry.mesh_region_from_source(mesh3, recenter=False).compile()
+        phx.geometry.mesh_region_from_source(tet_mesh3, recenter=False).compile()
     )
     assert not geom1.same_support(geom3)
     a = Interval1d(0.0, 1.0)

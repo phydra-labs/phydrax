@@ -113,7 +113,7 @@ explicitly chooses a relaxed approximate policy.
 - `HPMixedPrecisionPolicy` prevents accidental precision narrowing.
 - `HPWorksetMemoryPlan` computes a bounded workset capacity.
 - adaptive VTK, XDMF, forest output, and full-runtime checkpoints preserve identities;
-- the meshio finite-element importer preserves high-order coordinate DOFs.
+- the native finite-element importer preserves high-order coordinate DOFs.
 
 ## Current boundary
 

@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import os
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -44,6 +46,54 @@ type CadResourceDecoder = Callable[[CadResource, CadImportPolicy], CadImportResu
 _MAX_CAD_RESOURCE_DEPTH = 32
 _MAX_CAD_RESOURCE_BYTES = 512 * 1024 * 1024
 _READ_CHUNK_BYTES = 1024 * 1024
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def compress_step_payload(data: bytes, /) -> bytes:
+    """Compress STEP Part 21 bytes into a deterministic gzip (.stpz) stream."""
+    buffer = io.BytesIO()
+    with gzip.GzipFile(
+        filename="", mode="wb", compresslevel=9, fileobj=buffer, mtime=0
+    ) as stream:
+        stream.write(data)
+    return buffer.getvalue()
+
+
+def decompress_step_payload(
+    data: bytes,
+    /,
+    *,
+    maximum_bytes: int = _MAX_CAD_RESOURCE_BYTES,
+) -> tuple[bytes, bool]:
+    """Stream-decompress gzip STEP (.stpz) bytes with a strict byte cap."""
+    if maximum_bytes <= 0:
+        raise ValueError("maximum_bytes must be positive.")
+    if not data.startswith(_GZIP_MAGIC):
+        return data, False
+    out = bytearray()
+    total = 0
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+            while True:
+                to_read = min(65536, maximum_bytes + 1 - total)
+                chunk = stream.read(to_read)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > maximum_bytes:
+                    raise refuse(
+                        "limit",
+                        "STPZ",
+                        f"Decompressed STEP payload exceeds the configured {maximum_bytes}-byte size limit.",
+                    )
+                out.extend(chunk)
+    except (EOFError, OSError, zlib.error, gzip.BadGzipFile) as error:
+        raise refuse(
+            "malformed",
+            "STPZ",
+            f"Invalid gzip-compressed STEP payload: {error}",
+        ) from error
+    return bytes(out), True
 
 
 @contextmanager
@@ -164,7 +214,7 @@ def read_cad(
         )
     suffix = Path(path).suffix.lower()
     match suffix:
-        case ".step" | ".stp":
+        case ".step" | ".stp" | ".stpz":
             format_name = "step"
         case ".iges" | ".igs":
             format_name = "iges"
@@ -174,7 +224,7 @@ def read_cad(
             raise refuse(
                 "unsupported-entity",
                 suffix or "file",
-                "Native CAD dispatch supports .step/.stp, .iges/.igs and .brep/.brp.",
+                "Native CAD dispatch supports .step/.stp/.stpz, .iges/.igs and .brep/.brp.",
             )
     if format_name != "cad_brep_text" and source_length_unit is not None:
         raise refuse(
@@ -200,7 +250,9 @@ def read_cad(
 __all__ = [
     "CadResource",
     "CadResourceDecoder",
+    "compress_step_payload",
     "decode_cad_bytes",
+    "decompress_step_payload",
     "read_cad_file",
     "read_cad",
 ]

@@ -1028,7 +1028,6 @@ def test_arrangement_stage_does_not_misclassify_system_meshcore_errors(
 def test_surface_interop_preserves_reference_frame_coordinate_kind_and_refuses_lossy_repair(
     tmp_path: Path,
 ) -> None:
-    pytest.importorskip("meshio")
     points = np.asarray(
         ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
         dtype=np.float64,

@@ -1,13 +1,12 @@
 import hashlib
 from typing import Any
 
-import meshio
 import numpy as np
 import pytest
-from numpy.typing import ArrayLike
 
 import phydrax as phx
 from phydrax.discretization._cell_ordering import (
+    is_serendipity_cell_type,
     MESHIO_CELL_TYPES,
     meshio_reference_nodes,
     reference_node_permutation,
@@ -17,6 +16,12 @@ from phydrax.interchange._mesh_arrays import (
     MeshArrayAssociation,
     MeshArrayBlock,
     MeshArrayField,
+)
+from phydrax.interchange._mesh_table import (
+    NativeCellBlock,
+    NativeMeshData,
+    read_native_mesh_file,
+    write_native_mesh_file,
 )
 from phydrax.meshing._interop import export_mesh_array_artifact
 
@@ -49,18 +54,20 @@ def _policy(*, allow_lossy: Any = False) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("extension", "writer"), (("msh", "gmsh22"), ("vtk", "vtk"), ("vtu", "vtu"))
+    ("extension", "profile"), (("msh", "gmsh"), ("vtk", "vtk"), ("vtu", "vtu"))
 )
 def test_mesh_file_identity_is_location_independent(
-    tmp_path: Any, extension: str, writer: str
+    tmp_path: Any, extension: str, profile: str
 ) -> None:
     left, right = tmp_path / "left", tmp_path / "right"
     left.mkdir()
     right.mkdir()
     first, second = left / f"a.{extension}", right / f"b.{extension}"
-    points = np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
-    cells: dict[str, ArrayLike] = {"triangle": np.asarray(((0, 1, 2),), dtype=np.int32)}
-    meshio.write(first, meshio.Mesh(points, cells), file_format=writer)
+    points = np.asarray(
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), dtype=np.float64
+    )
+    blocks = (NativeCellBlock("triangle", np.asarray(((0, 1, 2),), dtype=np.int32)),)
+    write_native_mesh_file(first, NativeMeshData(points, blocks), file_profile=profile)
     second.write_bytes(first.read_bytes())
     a, report_a = phx.meshing.read_mesh_array_artifact(first, _policy(allow_lossy=True))
     b, report_b = phx.meshing.read_mesh_array_artifact(second, _policy(allow_lossy=True))
@@ -73,7 +80,9 @@ def test_mesh_file_identity_is_location_independent(
     assert report_a.report_id == report_b.report_id
     assert a.source_path == str(first.absolute())
     assert b.source_path == str(second.absolute())
-    meshio.write(second, meshio.Mesh(points * 2.0, cells), file_format=writer)
+    write_native_mesh_file(
+        second, NativeMeshData(points * 2.0, blocks), file_profile=profile
+    )
     changed, _ = phx.meshing.read_mesh_array_artifact(second, _policy(allow_lossy=True))
     assert changed.source_id != a.source_id
     assert changed.artifact_id != a.artifact_id
@@ -234,7 +243,12 @@ def test_native_artifact_roundtrip_preserves_cell_type_geometry_and_ids(
         ),
         vertex_global_ids=vertex_ids,
     )
-    element = phx.discretization.lagrange_element(kind, order)
+    if is_serendipity_cell_type(cell_type):
+        element = phx.discretization.serendipity_element(kind, order)
+    elif order >= 3:
+        element = phx.discretization.equispaced_lagrange_element(kind, order)
+    else:
+        element = phx.discretization.lagrange_element(kind, order)
     permutation = reference_node_permutation(cell_type, element.reference_nodes)
     curved_points = points.copy()
     if order > 1:
@@ -385,7 +399,7 @@ def test_partial_attribute_is_preserved_natively_and_reported_externally(
     )
     assert "attribute.selection" in {loss.path for loss in exported.report.losses}
     assert "selection" not in exported.report.preserved_fields
-    assert "selection" not in meshio.read(exported.path).point_data
+    assert "selection" not in read_native_mesh_file(exported.path).point_data
 
 
 def test_external_codec_field_loss_is_reported(tmp_path: Any) -> None:
@@ -405,18 +419,20 @@ def test_import_gmsh_named_regions_require_explicit_loss_permission(
     tmp_path: Any,
 ) -> None:
     path = tmp_path / "regions.msh"
-    meshio.write(
+    write_native_mesh_file(
         path,
-        meshio.Mesh(
-            np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))),
-            [("triangle", np.asarray(((0, 1, 2),)))],
-            field_data={"wall": np.asarray((7, 2))},
+        NativeMeshData(
+            np.asarray(
+                ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), dtype=np.float64
+            ),
+            (NativeCellBlock("triangle", np.asarray(((0, 1, 2),), dtype=np.int32)),),
+            field_data={"wall": np.asarray((7, 2), dtype=np.int32)},
             cell_data={
-                "gmsh:physical": [np.asarray((7,))],
-                "gmsh:geometrical": [np.asarray((1,))],
+                "gmsh:physical": (np.asarray((7,), dtype=np.int32),),
+                "gmsh:geometrical": (np.asarray((1,), dtype=np.int32),),
             },
         ),
-        file_format="gmsh22",
+        file_profile="gmsh",
     )
     with pytest.raises(ValueError, match="field_data"):
         phx.meshing.read_mesh_array_artifact(path, _policy())
@@ -432,13 +448,14 @@ def test_high_order_point_field_projection_is_not_silently_lossless(
 ) -> None:
     path = tmp_path / "high-order.vtu"
     points = meshio_reference_nodes("triangle6")
-    meshio.write(
+    write_native_mesh_file(
         path,
-        meshio.Mesh(
+        NativeMeshData(
             points,
-            [("triangle6", np.arange(6)[None, :])],
-            point_data={"temperature": np.arange(6, dtype="float64")},
+            (NativeCellBlock("triangle6", np.arange(6, dtype=np.int64)[None, :]),),
+            point_data={"temperature": np.arange(6, dtype=np.float64)},
         ),
+        file_profile="vtu",
     )
     with pytest.raises(ValueError, match="nonvertex_values"):
         phx.meshing.import_cell_mesh(path, _policy())
@@ -453,20 +470,29 @@ def test_import_orders_mixed_surface_blocks_without_changing_cell_fields(
     tmp_path: Any,
 ) -> None:
     path = tmp_path / "mixed.vtu"
-    points = np.asarray(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (2.0, 0.0)))
-    meshio.write(
+    points = np.asarray(
+        ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (2.0, 0.0)), dtype=np.float64
+    )
+    write_native_mesh_file(
         path,
-        meshio.Mesh(
+        NativeMeshData(
             points,
-            [
-                ("quad", np.asarray(((0, 1, 2, 3),))),
-                ("triangle", np.asarray(((1, 4, 2),))),
-            ],
+            (
+                NativeCellBlock("quad", np.asarray(((0, 1, 2, 3),), dtype=np.int64)),
+                NativeCellBlock("triangle", np.asarray(((1, 4, 2),), dtype=np.int64)),
+            ),
             cell_data={
-                "value": [np.asarray((7,)), np.asarray((9,))],
-                "phydrax_cell_global_ids": [np.asarray((80,)), np.asarray((20,))],
+                "value": (
+                    np.asarray((7,), dtype=np.int64),
+                    np.asarray((9,), dtype=np.int64),
+                ),
+                "phydrax_cell_global_ids": (
+                    np.asarray((80,), dtype=np.int64),
+                    np.asarray((20,), dtype=np.int64),
+                ),
             },
         ),
+        file_profile="vtu",
     )
     restored = phx.meshing.import_cell_mesh(path, _policy())
     assert [block.cell_kind for block in restored.mesh.blocks] == [

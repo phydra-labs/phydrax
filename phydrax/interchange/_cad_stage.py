@@ -2924,7 +2924,11 @@ def _exact_affine_plane_surface(
         base = _exact_affine_plane_surface(patch.base)
         if base is None:
             return None
-        return OffsetSurface(base, patch.distance_exact, frame_sign=patch.frame_sign)
+        return OffsetSurface(
+            base,
+            patch.distance_exact,
+            frame_sign=None if patch.frame_sign == 0 else patch.frame_sign,
+        )
     if not isinstance(patch, BSplineSurfacePatch):
         return None
     degree_u, degree_v = patch.u_degree, patch.v_degree

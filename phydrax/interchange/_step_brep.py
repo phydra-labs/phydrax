@@ -43,7 +43,12 @@ from ._cad_certification import (
     CadImportToleranceEvidence,
 )
 from ._cad_curves import curve_parameter, eval_curve_host, transform_pcurve
-from ._cad_io import CadResource, decode_cad_bytes, read_cad_file
+from ._cad_io import (
+    CadResource,
+    decode_cad_bytes,
+    decompress_step_payload,
+    read_cad_file,
+)
 from ._cad_placement_evidence import certify_placed_model, source_placement_evidence
 from ._cad_policy import (
     assembly_use_label,
@@ -52,6 +57,7 @@ from ._cad_policy import (
     CadImportResult,
     CadInterchangeError,
     refuse,
+    si_prefix_scale,
     unrepresentable_cad_tolerance_loss,
 )
 from ._cad_stage import cad_import_stage_losses, CadStage, StagedCoedge
@@ -88,11 +94,17 @@ from ._step_codec import (
     _REPRESENTATIONS,
     _reverse,
     _schema,
+    _Typed,
     _Units,
     StepSchema,
 )
 from ._step_geometry import _StepGeometryDecoder
-from ._step_metadata import StepEntityLabels, StepEntityMetadata
+from ._step_metadata import (
+    StepEntityLabels,
+    StepEntityMetadata,
+    StepMaterialAssignment,
+    StepPropertyAssignment,
+)
 from ._step_writer import _edge_sense_plane_conic
 
 
@@ -1207,6 +1219,7 @@ class _DecodedStep(StrictModule):
     representation_units: tuple[tuple[str, _Units], ...] = eqx.field(static=True)
     decoder: _Decoder = eqx.field(static=True)
     healing_evidence: BRepHealingEvidence | None = eqx.field(static=True, default=None)
+    compressed: bool = eqx.field(static=True, default=False)
 
 
 def _resolve_step_healing_policy(
@@ -1236,7 +1249,8 @@ def _decode(
     *,
     healing_policy: BRepHealingPolicy | None = None,
 ) -> _DecodedStep:
-    parsed = _parse_step_native(resource.data)
+    payload, compressed = decompress_step_payload(resource.data)
+    parsed = _parse_step_native(payload)
     header = parsed.header
     instances = parsed.instances
     children = parsed.children
@@ -1394,6 +1408,7 @@ def _decode(
         representation_units=representation_units,
         decoder=decoder,
         healing_evidence=healing_evidence,
+        compressed=compressed,
     )
 
 
@@ -1581,6 +1596,546 @@ def _metadata_layers(decoder: _Decoder, layers: dict[int, list[str]], /) -> None
         decoder.seen.add(instance.id)
 
 
+_SI_UNIT_BASE: dict[str, tuple[float, str, str]] = {
+    "METRE": (1.0, "m", "length"),
+    "GRAM": (1.0e-3, "g", "mass"),
+    "SECOND": (1.0, "s", "time"),
+    "KELVIN": (1.0, "K", "temperature"),
+    "PASCAL": (1.0, "Pa", "pressure"),
+    "NEWTON": (1.0, "N", "force"),
+    "JOULE": (1.0, "J", "energy"),
+    "WATT": (1.0, "W", "power"),
+    "RADIAN": (1.0, "rad", "angle"),
+    "STERADIAN": (1.0, "sr", "solid_angle"),
+    "HERTZ": (1.0, "Hz", "frequency"),
+    "AMPERE": (1.0, "A", "current"),
+    "VOLT": (1.0, "V", "voltage"),
+    "OHM": (1.0, "Ohm", "resistance"),
+    "DEGREE_CELSIUS": (1.0, "degC", "temperature"),
+}
+
+_SI_PREFIX_SYMBOL: dict[str, str] = {
+    "EXA": "E",
+    "PETA": "P",
+    "TERA": "T",
+    "GIGA": "G",
+    "MEGA": "M",
+    "KILO": "k",
+    "HECTO": "h",
+    "DECA": "da",
+    "DECI": "d",
+    "CENTI": "c",
+    "MILLI": "m",
+    "MICRO": "u",
+    "NANO": "n",
+    "PICO": "p",
+    "FEMTO": "f",
+    "ATTO": "a",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedPropertyItem:
+    name: str
+    value: float | str
+    unit_symbol: str | None
+    is_density: bool
+    density_si: float | None
+
+
+def _is_density_dimensions(dims: dict[str, float], /) -> bool:
+    if not dims:
+        return False
+    mass_ok = abs(dims.get("mass", 0.0) - 1.0) <= 1.0e-9
+    length_ok = abs(dims.get("length", 0.0) + 3.0) <= 1.0e-9
+    others_zero = all(
+        abs(exp) <= 1.0e-9 for key, exp in dims.items() if key not in ("mass", "length")
+    )
+    return mass_ok and length_ok and others_zero
+
+
+def _format_derived_unit_symbol(parts: list[tuple[str, float]], /) -> str | None:
+    if not parts:
+        return None
+    numer: list[str] = []
+    denom: list[str] = []
+    for sym, exp in parts:
+        if not sym or exp == 0.0:
+            continue
+        abs_exp = abs(exp)
+        exp_text = (
+            ""
+            if abs_exp == 1.0
+            else f"^{int(abs_exp) if abs_exp.is_integer() else abs_exp:g}"
+        )
+        term = f"{sym}{exp_text}"
+        (numer if exp > 0.0 else denom).append(term)
+    if not numer and not denom:
+        return None
+    top = "*".join(numer) if numer else "1"
+    if not denom:
+        return top
+    bottom = "*".join(denom)
+    return f"{top}/{bottom}"
+
+
+def _decode_si_property_unit(
+    instance: _Instance, /
+) -> tuple[float, str | None, dict[str, float]]:
+    params = instance.record("SI_UNIT").params
+    if len(params) != 2 or not isinstance(params[1], _Enum):
+        return 1.0, None, {}
+    base = _SI_UNIT_BASE.get(params[1].value)
+    if base is None:
+        return 1.0, None, {}
+    base_scale, base_sym, dim_tag = base
+    prefix = params[0].value if isinstance(params[0], _Enum) else None
+    try:
+        prefix_scale = float(si_prefix_scale(prefix))
+    except ValueError:
+        return 1.0, base_sym, {dim_tag: 1.0}
+    prefix_sym = "" if prefix is None else _SI_PREFIX_SYMBOL.get(prefix, "")
+    return prefix_scale * base_scale, f"{prefix_sym}{base_sym}", {dim_tag: 1.0}
+
+
+def _decode_conversion_property_unit(
+    decoder: _Decoder, instance: _Instance, visited: set[int], /
+) -> tuple[float, str | None, dict[str, float]]:
+    params = instance.record("CONVERSION_BASED_UNIT").params
+    label = params[0] if len(params) >= 1 and isinstance(params[0], str) else ""
+    if (
+        len(params) < 2
+        or not isinstance(params[1], _Ref)
+        or params[1].id not in decoder.instances
+    ):
+        return 1.0, (label or None), {}
+    factor_inst = decoder.instances[params[1].id]
+    decoder.seen.add(factor_inst.id)
+    rec = (
+        factor_inst.record("MEASURE_WITH_UNIT")
+        if factor_inst.complex and "MEASURE_WITH_UNIT" in factor_inst.names
+        else factor_inst.records[0]
+    )
+    if len(rec.params) < 2:
+        return 1.0, (label or None), {}
+    raw_mag = rec.params[0].value if isinstance(rec.params[0], _Typed) else rec.params[0]
+    if (
+        isinstance(raw_mag, bool)
+        or not isinstance(raw_mag, (int, float))
+        or not np.isfinite(raw_mag)
+    ):
+        return 1.0, (label or None), {}
+    base_scale, base_sym, base_dims = _decode_property_unit(
+        decoder, rec.params[1], seen_ids=visited
+    )
+    return float(raw_mag) * base_scale, (label or base_sym), base_dims
+
+
+def _decode_derived_property_unit(
+    decoder: _Decoder, instance: _Instance, visited: set[int], /
+) -> tuple[float, str | None, dict[str, float]]:
+    params = instance.record("DERIVED_UNIT").params
+    if len(params) != 1 or not isinstance(params[0], tuple):
+        return 1.0, None, {}
+    scale = 1.0
+    dims: dict[str, float] = {}
+    sym_parts: list[tuple[str, float]] = []
+    for elem_ref in params[0]:
+        if not isinstance(elem_ref, _Ref) or elem_ref.id not in decoder.instances:
+            continue
+        elem = decoder.instances[elem_ref.id]
+        if elem.complex or elem.records[0].name != "DERIVED_UNIT_ELEMENT":
+            continue
+        decoder.seen.add(elem.id)
+        eparams = elem.records[0].params
+        if (
+            len(eparams) != 2
+            or isinstance(eparams[1], bool)
+            or not isinstance(eparams[1], (int, float))
+        ):
+            continue
+        exp = float(eparams[1])
+        u_scale, u_sym, u_dims = _decode_property_unit(
+            decoder, eparams[0], seen_ids=visited
+        )
+        scale *= u_scale**exp
+        for key, val in u_dims.items():
+            dims[key] = dims.get(key, 0.0) + val * exp
+        if u_sym:
+            sym_parts.append((u_sym, exp))
+    return scale, _format_derived_unit_symbol(sym_parts), dims
+
+
+def _decode_property_unit(
+    decoder: _Decoder,
+    reference: Any,
+    /,
+    *,
+    seen_ids: set[int] | None = None,
+) -> tuple[float, str | None, dict[str, float]]:
+    if not isinstance(reference, _Ref) or reference.id not in decoder.instances:
+        return 1.0, None, {}
+    visited = set() if seen_ids is None else seen_ids
+    if reference.id in visited:
+        return 1.0, None, {}
+    visited.add(reference.id)
+    instance = decoder.instances[reference.id]
+    names = instance.names
+    decoder.seen.add(instance.id)
+    if "SI_UNIT" in names:
+        return _decode_si_property_unit(instance)
+    if "CONVERSION_BASED_UNIT" in names:
+        return _decode_conversion_property_unit(decoder, instance, visited)
+    if "DERIVED_UNIT" in names:
+        return _decode_derived_property_unit(decoder, instance, visited)
+    if "CONTEXT_DEPENDENT_UNIT" in names:
+        params = instance.record("CONTEXT_DEPENDENT_UNIT").params
+        if len(params) >= 2 and isinstance(params[1], str):
+            return 1.0, (params[1].strip() or None), {}
+    return 1.0, None, {}
+
+
+def _extract_measure_item(
+    decoder: _Decoder, instance: _Instance, /
+) -> _ParsedPropertyItem | None:
+    if not instance.complex and instance.records[0].name == "MEASURE_REPRESENTATION_ITEM":
+        params = instance.records[0].params
+        if len(params) != 3 or not isinstance(params[0], str):
+            return None
+        item_name, raw_val, unit_ref = params
+    elif (
+        instance.complex
+        and "MEASURE_REPRESENTATION_ITEM" in instance.names
+        and "MEASURE_WITH_UNIT" in instance.names
+        and "REPRESENTATION_ITEM" in instance.names
+    ):
+        rep_params = instance.record("REPRESENTATION_ITEM").params
+        mw_params = instance.record("MEASURE_WITH_UNIT").params
+        if (
+            len(rep_params) < 1
+            or not isinstance(rep_params[0], str)
+            or len(mw_params) < 2
+        ):
+            return None
+        item_name = rep_params[0]
+        raw_val, unit_ref = mw_params[0], mw_params[1]
+    else:
+        return None
+    measure_kind = raw_val.name if isinstance(raw_val, _Typed) else ""
+    scalar = raw_val.value if isinstance(raw_val, _Typed) else raw_val
+    if (
+        isinstance(scalar, bool)
+        or not isinstance(scalar, (int, float))
+        or not np.isfinite(scalar)
+    ):
+        return None
+    numeric = float(scalar)
+    unit_scale, unit_symbol, dims = _decode_property_unit(decoder, unit_ref)
+    decoder.seen.add(instance.id)
+    is_density = (
+        measure_kind == "MASS_DENSITY_MEASURE"
+        or _is_density_dimensions(dims)
+        or item_name.strip().lower() in ("density", "mass density", "mass_density")
+    )
+    density_si = (
+        numeric * unit_scale
+        if is_density and np.isfinite(numeric * unit_scale) and numeric * unit_scale > 0.0
+        else None
+    )
+    return _ParsedPropertyItem(
+        name=item_name.strip(),
+        value=numeric,
+        unit_symbol=unit_symbol,
+        is_density=is_density,
+        density_si=density_si,
+    )
+
+
+def _extract_representation_items(
+    decoder: _Decoder, rep_ref: Any, /
+) -> list[_ParsedPropertyItem]:
+    if not isinstance(rep_ref, _Ref) or rep_ref.id not in decoder.instances:
+        return []
+    rep = decoder.instances[rep_ref.id]
+    if "REPRESENTATION" not in rep.names:
+        return []
+    record = rep.record("REPRESENTATION")
+    if len(record.params) != 3 or not isinstance(record.params[1], tuple):
+        return []
+    decoder.seen.add(rep.id)
+    parsed: list[_ParsedPropertyItem] = []
+    for item_ref in record.params[1]:
+        if not isinstance(item_ref, _Ref) or item_ref.id not in decoder.instances:
+            continue
+        item = decoder.instances[item_ref.id]
+        measure = _extract_measure_item(decoder, item)
+        if measure is not None:
+            parsed.append(measure)
+            continue
+        if not item.complex and item.records[0].name == "DESCRIPTIVE_REPRESENTATION_ITEM":
+            params = item.records[0].params
+            if (
+                len(params) == 2
+                and isinstance(params[0], str)
+                and isinstance(params[1], str)
+            ):
+                decoder.seen.add(item.id)
+                parsed.append(
+                    _ParsedPropertyItem(
+                        name=params[0].strip(),
+                        value=params[1],
+                        unit_symbol=None,
+                        is_density=False,
+                        density_si=None,
+                    )
+                )
+        elif not item.complex and item.records[0].name == "VALUE_REPRESENTATION_ITEM":
+            params = item.records[0].params
+            if len(params) == 2 and isinstance(params[0], str):
+                raw_val = params[1].value if isinstance(params[1], _Typed) else params[1]
+                if (
+                    not isinstance(raw_val, bool)
+                    and isinstance(raw_val, (int, float))
+                    and np.isfinite(raw_val)
+                ):
+                    decoder.seen.add(item.id)
+                    parsed.append(
+                        _ParsedPropertyItem(
+                            name=params[0].strip(),
+                            value=float(raw_val),
+                            unit_symbol=None,
+                            is_density=False,
+                            density_si=None,
+                        )
+                    )
+    return parsed
+
+
+def _product_target_keys(
+    decoder: _Decoder, targets: dict[int, Any], /
+) -> dict[int, list[int]]:
+    assembly = _product_structure(decoder.instances, by_type=decoder.by_type)
+    solid_to_key = {index: key for key, index in decoder.solids.items() if key in targets}
+    mapping: dict[int, list[int]] = {}
+    for product_id, reps in assembly.product_reps.items():
+        keys: list[int] = []
+        for rep_id in _closure(reps, assembly.identity_links):
+            for solid_idx in decoder.representations.get(rep_id, ()):
+                key = solid_to_key.get(solid_idx)
+                if key is not None and key not in keys:
+                    keys.append(key)
+        if keys:
+            mapping[product_id] = keys
+    return mapping
+
+
+def _resolve_characterized_keys(
+    decoder: _Decoder,
+    reference: Any,
+    targets: dict[int, Any],
+    product_targets: dict[int, list[int]],
+    /,
+) -> list[int]:
+    if not isinstance(reference, _Ref):
+        return []
+    found: list[int] = []
+    visited: set[int] = set()
+    pending = [reference.id]
+    solid_to_key = {index: key for key, index in decoder.solids.items() if key in targets}
+    while pending:
+        current = pending.pop()
+        if current in visited or current not in decoder.instances:
+            continue
+        visited.add(current)
+        if current in targets:
+            found.append(current)
+            continue
+        if current in product_targets:
+            found.extend(product_targets[current])
+            continue
+        inst = decoder.instances[current]
+        names = inst.names
+        if "PRODUCT_DEFINITION_SHAPE" in names:
+            params = inst.record("PRODUCT_DEFINITION_SHAPE").params
+            if len(params) >= 3 and isinstance(params[2], _Ref):
+                pending.append(params[2].id)
+        elif "PROPERTY_DEFINITION" in names or "MATERIAL_PROPERTY" in names:
+            rec_name = (
+                "PROPERTY_DEFINITION"
+                if "PROPERTY_DEFINITION" in names
+                else "MATERIAL_PROPERTY"
+            )
+            params = inst.record(rec_name).params
+            if len(params) >= 3 and isinstance(params[2], _Ref):
+                pending.append(params[2].id)
+        elif "SHAPE_ASPECT" in names:
+            params = inst.record("SHAPE_ASPECT").params
+            if len(params) >= 3 and isinstance(params[2], _Ref):
+                pending.append(params[2].id)
+        elif names & _REPRESENTATIONS:
+            for solid_idx in decoder.representations.get(current, ()):
+                key = solid_to_key.get(solid_idx)
+                if key is not None:
+                    found.append(key)
+    return list(dict.fromkeys(found))
+
+
+def _index_general_property_names(decoder: _Decoder, /) -> dict[int, str]:
+    general_prop_names: dict[int, str] = {}
+    for assoc in _instances_named(
+        decoder.instances, "GENERAL_PROPERTY_ASSOCIATION", by_type=decoder.by_type
+    ):
+        params = assoc.records[0].params
+        if (
+            len(params) != 4
+            or not isinstance(params[2], _Ref)
+            or not isinstance(params[3], _Ref)
+        ):
+            continue
+        gp_inst = decoder.instances.get(params[2].id)
+        if (
+            gp_inst is None
+            or gp_inst.complex
+            or gp_inst.records[0].name != "GENERAL_PROPERTY"
+        ):
+            continue
+        gp_params = gp_inst.records[0].params
+        if len(gp_params) == 3 and isinstance(gp_params[1], str) and gp_params[1].strip():
+            general_prop_names[params[3].id] = gp_params[1].strip()
+            decoder.seen.update((assoc.id, gp_inst.id))
+    return general_prop_names
+
+
+def _index_property_representations(
+    decoder: _Decoder, /
+) -> tuple[dict[int, list[_ParsedPropertyItem]], dict[int, tuple[str, Any, bool]]]:
+    prop_items_by_def: dict[int, list[_ParsedPropertyItem]] = {}
+    for pdr_name in (
+        "PROPERTY_DEFINITION_REPRESENTATION",
+        "MATERIAL_PROPERTY_REPRESENTATION",
+    ):
+        for pdr in _instances_named(decoder.instances, pdr_name, by_type=decoder.by_type):
+            params = pdr.records[0].params
+            if len(params) < 2 or not isinstance(params[0], _Ref):
+                continue
+            items = _extract_representation_items(decoder, params[1])
+            if items:
+                prop_items_by_def.setdefault(params[0].id, []).extend(items)
+                decoder.seen.add(pdr.id)
+    prop_def_by_id: dict[int, tuple[str, Any, bool]] = {}
+    for pd_name in ("PROPERTY_DEFINITION", "MATERIAL_PROPERTY"):
+        for inst in _instances_named(decoder.instances, pd_name, by_type=decoder.by_type):
+            params = inst.record(pd_name).params
+            if len(params) == 3 and isinstance(params[0], str):
+                prop_def_by_id[inst.id] = (
+                    params[0].strip(),
+                    params[2],
+                    pd_name == "MATERIAL_PROPERTY",
+                )
+    return prop_items_by_def, prop_def_by_id
+
+
+type _MaterialBucket = tuple[float | None, list[tuple[str, float | str, str | None]]]
+
+
+def _attach_material_items(
+    bucket: _MaterialBucket,
+    items: Sequence[_ParsedPropertyItem],
+    fallback_name: str,
+    /,
+) -> _MaterialBucket:
+    density_si, extra_props = bucket
+    for item in items:
+        if item.is_density and item.density_si is not None:
+            density_si = item.density_si
+        else:
+            eff_name = item.name or fallback_name
+            if eff_name:
+                extra_props.append((eff_name, item.value, item.unit_symbol))
+    return density_si, extra_props
+
+
+def _metadata_materials_and_properties(
+    decoder: _Decoder, targets: dict[int, Any], /
+) -> tuple[tuple[StepMaterialAssignment, ...], tuple[StepPropertyAssignment, ...]]:
+    product_targets = _product_target_keys(decoder, targets)
+    general_prop_names = _index_general_property_names(decoder)
+    prop_items_by_def, prop_def_by_id = _index_property_representations(decoder)
+    consumed_prop_defs: set[int] = set()
+    material_buckets: dict[tuple[Any, str], _MaterialBucket] = {}
+    entity_materials: dict[Any, list[str]] = {}
+    for mat_inst in _instances_named(
+        decoder.instances, "MATERIAL_DESIGNATION", by_type=decoder.by_type
+    ):
+        params = mat_inst.records[0].params
+        if (
+            len(params) != 2
+            or not isinstance(params[0], str)
+            or not params[0].strip()
+            or not isinstance(params[1], tuple)
+        ):
+            continue
+        mat_name = params[0].strip()
+        decoder.seen.add(mat_inst.id)
+        for def_ref in params[1]:
+            if not isinstance(def_ref, _Ref):
+                continue
+            keys = _resolve_characterized_keys(decoder, def_ref, targets, product_targets)
+            items: list[_ParsedPropertyItem] = []
+            if def_ref.id in prop_def_by_id:
+                consumed_prop_defs.add(def_ref.id)
+                decoder.seen.add(def_ref.id)
+                items = prop_items_by_def.get(def_ref.id, [])
+            for key in keys:
+                entity = targets[key]
+                bucket = material_buckets.setdefault((entity, mat_name), (None, []))
+                if mat_name not in entity_materials.setdefault(entity, []):
+                    entity_materials[entity].append(mat_name)
+                material_buckets[(entity, mat_name)] = _attach_material_items(
+                    bucket, items, ""
+                )
+    properties_out: list[StepPropertyAssignment] = []
+    for pd_id, (pd_name, target_ref, is_mat_prop) in prop_def_by_id.items():
+        if pd_id in consumed_prop_defs:
+            continue
+        items = prop_items_by_def.get(pd_id, [])
+        keys = (
+            _resolve_characterized_keys(decoder, target_ref, targets, product_targets)
+            if items
+            else []
+        )
+        if not keys:
+            continue
+        decoder.seen.add(pd_id)
+        fallback_name = general_prop_names.get(pd_id) or pd_name
+        for key in keys:
+            entity = targets[key]
+            mat_names = entity_materials.get(entity, [])
+            if mat_names and (
+                is_mat_prop
+                or pd_name.lower() == "material property"
+                or any(item.is_density for item in items)
+            ):
+                bucket_key = (entity, mat_names[0])
+                material_buckets[bucket_key] = _attach_material_items(
+                    material_buckets[bucket_key], items, fallback_name
+                )
+                continue
+            for item in items:
+                eff_name = item.name or fallback_name
+                if eff_name:
+                    properties_out.append(
+                        StepPropertyAssignment(
+                            entity, eff_name, item.value, item.unit_symbol
+                        )
+                    )
+    materials_out = tuple(
+        StepMaterialAssignment(entity, mat_name, density_si, tuple(extra_props))
+        for (entity, mat_name), (density_si, extra_props) in material_buckets.items()
+    )
+    return materials_out, tuple(properties_out)
+
+
 def _entity_metadata(model: BRepModel, decoder: _Decoder, /) -> StepEntityMetadata:
     """Bind presentation only through explicit source entity relationships."""
     stage = decoder._stage()
@@ -1618,6 +2173,7 @@ def _entity_metadata(model: BRepModel, decoder: _Decoder, /) -> StepEntityMetada
     _metadata_product_names(decoder, names)
     _metadata_colors(decoder, colors)
     _metadata_layers(decoder, layers)
+    materials, properties = _metadata_materials_and_properties(decoder, targets)
     merged_names: dict[Any, list[str]] = {}
     merged_colors: dict[Any, list[tuple[float, float, float]]] = {}
     merged_layers: dict[Any, list[str]] = {}
@@ -1637,6 +2193,8 @@ def _entity_metadata(model: BRepModel, decoder: _Decoder, /) -> StepEntityMetada
             )
             for entity in merged_names
         ),
+        materials=materials,
+        properties=properties,
     )
 
 
@@ -1668,6 +2226,8 @@ def _import_report(
     decoder: _Decoder,
     tolerance_evidence: CadImportToleranceEvidence,
     /,
+    *,
+    compressed: bool = False,
 ) -> AdapterReport:
     losses: tuple[AdapterLoss, ...] = ()
     consumed, ignored, discarded = _coverage_classification(decoder)
@@ -1743,6 +2303,7 @@ def _import_report(
             tuple(sorted(decoder.source_uncertainty_units.items())),
             separators=(",", ":"),
         ),
+        **({"compressed": "gzip"} if compressed else {}),
     }
     waivers = tuple(
         AdapterWaiver(
@@ -1854,6 +2415,7 @@ def decode_step_resource(
         resource.digest,
         decoder,
         tolerance_evidence,
+        compressed=decoded.compressed,
     )
     unique_lengths = {row[1].length_meters for row in rep_units}
     unique_angles = {row[1].angle_radians for row in rep_units}

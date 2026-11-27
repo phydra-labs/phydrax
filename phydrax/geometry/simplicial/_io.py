@@ -5,15 +5,19 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
-import meshio
 import numpy as np
 
 from phydrax import ein
 
 from ..._external_resource import read_bounded_resource, ResourceLimits
+from ..._mesh_file_profiles import resolve_mesh_file_profile
+from ...interchange._mesh_table import (
+    decode_native_mesh_bytes,
+    NativeCellBlock,
+    NativeMeshData,
+)
 from ._mesh import TriangleMesh
 from ._regions import MeshRegion, PlanarMeshRegion
 from ._topology import TriangleTopology
@@ -144,28 +148,52 @@ def _canonical_ring(points: np.ndarray, /, *, counter_clockwise: bool) -> np.nda
     return np.roll(points_, -start, axis=0)
 
 
-def _meshio_triangles(mesh: meshio.Mesh) -> tuple[np.ndarray, np.ndarray]:
-    blocks = [
-        np.asarray(block.data, dtype=np.int32)
-        for block in mesh.cells
-        if block.type == "triangle"
-    ]
+@runtime_checkable
+class _ExternalCellBlock(Protocol):
+    type: str
+    data: Any
+
+
+@runtime_checkable
+class _ExternalMesh(Protocol):
+    points: Any
+    cells: Any
+
+
+def _mesh_triangles(
+    mesh: NativeMeshData | _ExternalMesh,
+) -> tuple[np.ndarray, np.ndarray]:
+    blocks: list[np.ndarray] = []
+    for block in mesh.cells:
+        if isinstance(block, NativeCellBlock):
+            cell_type = block.cell_type
+            data = block.data
+        elif isinstance(block, _ExternalCellBlock):
+            cell_type = block.type
+            data = block.data
+        else:
+            continue
+        if cell_type == "triangle":
+            blocks.append(np.asarray(data, dtype=np.int32))
     if not blocks:
         raise ValueError("Mesh input contains no triangle cells.")
     return np.asarray(mesh.points, dtype=np.float64), np.concatenate(blocks, axis=0)
 
 
 def triangle_arrays(source: Any, /) -> tuple[np.ndarray, np.ndarray]:
-    """Canonicalize native arrays, a TriangleMesh, Meshio data, or a mesh file."""
+    """Canonicalize native arrays, a TriangleMesh, NativeMeshData, or a mesh file."""
 
     if isinstance(source, TriangleMesh):
         return _canonical_triangle_arrays(source.vertices, source.faces)
-    if isinstance(source, meshio.Mesh):
-        return _canonical_triangle_arrays(*_meshio_triangles(source))
+    if isinstance(source, NativeMeshData):
+        return _canonical_triangle_arrays(*_mesh_triangles(source))
     if isinstance(source, tuple) and len(source) == 2:
         return _canonical_triangle_arrays(source[0], source[1])
     if isinstance(source, (str, Path)):
         source_path = Path(source).expanduser().absolute()
+        profile = resolve_mesh_file_profile(source_path, None, direction="read")
+        if profile.carrier != "single-file":
+            raise ValueError("Triangle mesh import requires a single-file profile.")
         resource = read_bounded_resource(
             source_path.name,
             trusted_root=source_path.parent,
@@ -177,12 +205,12 @@ def triangle_arrays(source: Any, /) -> tuple[np.ndarray, np.ndarray]:
                 1024,
             ),
         )
-        with TemporaryDirectory(prefix="phydrax-triangle-read-") as temporary:
-            staged = Path(temporary) / source_path.name
-            staged.write_bytes(resource.data)
-            return _canonical_triangle_arrays(*_meshio_triangles(meshio.read(staged)))
+        decoded = decode_native_mesh_bytes(resource.data, profile.profile_id)
+        return _canonical_triangle_arrays(*_mesh_triangles(decoded))
+    if isinstance(source, _ExternalMesh):
+        return _canonical_triangle_arrays(*_mesh_triangles(source))
     raise TypeError(
-        "Mesh input must be a path, meshio.Mesh, TriangleMesh, or (vertices, faces) pair."
+        "Mesh input must be a path, NativeMeshData, TriangleMesh, or (vertices, faces) pair."
     )
 
 

@@ -23,6 +23,11 @@ from phydrax.geometry.surface import (
     SurfaceRepairError,
     SurfaceRepairPolicy,
 )
+from phydrax.interchange._mesh_table import (
+    NativeCellBlock,
+    NativeMeshData,
+    write_native_mesh_file,
+)
 from phydrax.units import METER
 
 
@@ -402,15 +407,15 @@ def test_certified_polish_remesh_produces_hausdorff_bound() -> None:
 
 
 def test_import_surface_repair_policy_hook_repairs_dirty_stl(tmp_path: Path) -> None:
-    pytest.importorskip("meshio")
-    # Build a valid clean mesh first just to export an STL, then overwrite with a dirty cracked STL.
+    # Build a dirty self-intersecting STL via the native STL codec.
     v1, f1 = _box_mesh((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
     v2, f2 = _box_mesh((0.5, 0.5, 0.5), (1.5, 1.5, 1.5))
     dirty_v, dirty_f = _concat((v1, f1), (v2, f2))
     stl_path = tmp_path / "dirty_overlap.stl"
-    import meshio
-
-    meshio.Mesh(dirty_v, [("triangle", dirty_f)]).write(stl_path)
+    write_native_mesh_file(
+        stl_path,
+        NativeMeshData(dirty_v, (NativeCellBlock("triangle", dirty_f),)),
+    )
 
     imported = import_surface(
         stl_path,

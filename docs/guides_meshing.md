@@ -1950,9 +1950,11 @@ first 16 hexadecimal SHA-256 digits of the exact input file as their source
 identity. Embedded source metadata remains authoritative. The input path is
 available on the import report, not in the model identity. Mesh array imports
 use the same rule and retain their path on the artifact; finite-element imports
-retain it on the report. These mesh readers admit single-file profiles only.
-The surface OBJ reader stages only the OBJ bytes; meshio ignores material-file
-references, so companion material files are not read or included in the digest.
+retain it on the report. Single-file mesh readers admit bounded single-file payloads, while multi-file
+formats such as XDMF, TetGen, and OpenFOAM `polyMesh` admit bounded resource
+sets. The native surface OBJ reader stages only the OBJ bytes and ignores
+material-file references, so companion material files are not read or included
+in the digest.
 
 ### Lattice solid export
 
@@ -1993,25 +1995,27 @@ the producing volume mesh's audit, which `export_lattice_solid` requires.
 
 The formats differ in what they keep:
 
-- **3MF** (`.3mf`, `SurfaceFileFormat.THREE_MF`) is written natively, with no
-  provider dependency. The package is a 3MF core model with one `model` object
-  and one build item. Coordinates are written as shortest round-trip decimals,
-  so they decode bit for bit. The 3MF unit is micron, millimeter, centimeter,
-  inch, foot or meter; other units are refused. Metadata in the
-  `urn:phydrax:3mf:surface` namespace records the source identity and
-  revision, the coordinate system, the length unit, the model identity, the
-  provenance (including the fidelity bounds) and the certificate identity.
-  Packages are deterministic: fixed member order, timestamps, host system and
-  permissions, so equal inputs give equal bytes. Every package is decoded again
-  and compared before it is published. `export_surface` requires the same
-  certificate for any 3MF write. Global IDs (other than `0..n-1`), cell tags and
-  portable fields are declared losses. There is no 3MF importer.
-- **STL** (`.stl`) goes through the meshio profile in ASCII, which keeps
-  binary64 coordinates but no units, identities, provenance, fidelity bounds or
-  certificate. `export_lattice_solid` therefore declares STL lossy with respect
-  to the source (`stl_lossy_with_respect_to_source`), on top of the format's
-  own losses, and requires `allow_lossy=True`. Binary STL stores float32
-  coordinates, so its round-trip comparison refuses it.
+- **3MF** (`.3mf`, `SurfaceFileFormat.THREE_MF`) is read and written natively,
+  with no provider dependency. General surface interchange supports both
+  single-object models and multi-object assemblies with base materials;
+  `export_lattice_solid` writes a 3MF core model with one `model` object and one
+  build item. Coordinates are written as shortest round-trip decimals, so they
+  decode bit for bit. The 3MF unit is micron, millimeter, centimeter, inch, foot
+  or meter; other units are refused. Metadata in the `urn:phydrax:3mf:surface`
+  namespace records the source identity and revision, the coordinate system, the
+  length unit, the model identity, the provenance (including the fidelity
+  bounds) and the certificate identity. Packages are deterministic: fixed member
+  order, timestamps, host system and permissions, so equal inputs give equal
+  bytes. Every package is decoded again and compared before it is published.
+  `export_surface` requires the same certificate for any 3MF write. Global IDs
+  (other than `0..n-1`) and portable fields are declared losses.
+- **STL** (`.stl`) uses Phydrax's native ASCII/binary STL codec; lattice solid
+  export writes ASCII STL, which keeps binary64 coordinates but no units,
+  identities, provenance, fidelity bounds or certificate. `export_lattice_solid`
+  therefore declares STL lossy with respect to the source
+  (`stl_lossy_with_respect_to_source`), on top of the format's own losses, and
+  requires `allow_lossy=True`. Binary STL stores float32 coordinates, so its
+  round-trip comparison refuses it.
 
 ### TPMS qualification and benchmarks
 
@@ -2512,11 +2516,14 @@ block names, per-degree persistent IDs, geometry-node/vertex ordering,
 attributes and units, zones/labels, coordinate contracts, and source revisions.
 Pass explicit geometry-node IDs to preserve non-vertex node identities.
 
-External `export_cell_mesh` uses meshio formats, which cannot encode the full
-native contract. It requires `allow_lossy=True` and enumerates missing metadata
-and any codec-level data losses; numerical fields are checked by reading the
-written representation. A successful file write alone is not a lossless round
-trip.
+External `export_cell_mesh` uses Phydrax's native mesh and surface codecs
+(including OBJ, STL, OFF, PLY, VTU, legacy VTK, VTKHDF, CGNS/HDF5, Exodus II,
+Gmsh MSH 4.1/2.2, OpenFOAM `polyMesh`, XDMF, and TetGen read support, alongside
+native 3MF read/write and glTF 2.0 / GLB read/write for surfaces). Because
+external formats cannot encode the full native contract, `export_cell_mesh`
+requires `allow_lossy=True` and enumerates missing metadata and any codec-level
+data losses; numerical fields are checked by reading the written representation.
+A successful file write alone is not a lossless round trip.
 
 Shared reference-node ordering lives in the discretization layer. External
 connectivity order must be converted there rather than duplicated in solvers.

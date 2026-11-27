@@ -9,13 +9,11 @@ from collections.abc import Mapping
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Any
 
 import equinox as eqx
 import numpy as np
-import numpy.typing as npt
 from jax.typing import ArrayLike
 
 from .._fingerprint import canonical_fingerprint
@@ -23,6 +21,8 @@ from .._publication import publish_bytes
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization.finite_volume import FiniteVolumeDiscretization
+from ..interchange._mesh_table import NativeCellBlock, NativeMeshData
+from ..interchange._mesh_vtk import encode_vtu_bytes
 from ..typing import checked
 
 
@@ -269,11 +269,6 @@ class MarkerFlowOutputPlan(StrictModule, NonTrainableState):
         groups: Mapping[str, Mapping[str, np.ndarray]],
         /,
     ) -> None:
-        if find_spec("meshio") is None:
-            raise ImportError(
-                "VTK marker-flow output requires the optional 'meshio' package."
-            )
-        meshio = import_module("meshio")
         root = Path(self.hdf5_path).with_suffix("")
 
         def points3(value: np.ndarray) -> np.ndarray:
@@ -282,22 +277,24 @@ class MarkerFlowOutputPlan(StrictModule, NonTrainableState):
         def write_cloud(
             name: str, position: np.ndarray, fields: Mapping[str, np.ndarray]
         ) -> None:
-            point_data: dict[str, npt.ArrayLike] = {
+            point_data: dict[str, np.ndarray] = {
                 field_name: value
                 for field_name, value in fields.items()
                 if field_name not in ("position", "connectivity")
                 and value.shape[:1] == position.shape[:1]
             }
             destination = Path(f"{root}-{name}-{step:010d}.vtu")
-            with TemporaryDirectory(prefix="phydrax-marker-vtu-") as temporary:
-                staged = Path(temporary) / destination.name
-                meshio.write_points_cells(
-                    staged,
-                    points3(position),
-                    [("vertex", np.arange(position.shape[0])[:, None])],
-                    point_data=point_data,
-                )
-                payload = staged.read_bytes()
+            mesh = NativeMeshData(
+                points=points3(position),
+                cells=(
+                    NativeCellBlock(
+                        "vertex",
+                        np.arange(position.shape[0], dtype=np.int32)[:, None],
+                    ),
+                ),
+                point_data=point_data,
+            )
+            payload = encode_vtu_bytes(mesh)
             publish_bytes(
                 destination,
                 payload,
