@@ -205,6 +205,7 @@ from phydrax.geometry._source_fidelity_certificate import (
     SourceFidelityCertificate,
     SourceFidelityWitness,
 )
+from phydrax.geometry._source_identity import _SourceEntityScopes
 from phydrax.geometry._surface_source_support import (
     SurfaceSourceCharts,
 )
@@ -359,7 +360,7 @@ from phydrax.meshing._organization import (
 )
 from phydrax.meshing._plc_source import PiecewiseLinearComplex
 from phydrax.meshing._result import CellMeshingResult
-from phydrax.meshing._scope import _SourceEntityScopes, MeshingEntityKind, MeshingScope
+from phydrax.meshing._scope import MeshingEntityKind, MeshingScope
 from phydrax.meshing._surface_envelope import SurfaceEnvelopeSource
 from phydrax.meshing._volume_generation import NativeVolumeSchedule
 from phydrax.meshing.providers._native_implicit import prepare_native_implicit
@@ -5348,7 +5349,7 @@ def _rebuild_continuation_value(
         query.require_current()
         return query
     if isinstance(value, SurfaceSourceChartsArchiveRecipe):
-        from phydrax.geometry._surface_source_archive import restore_surface_source_charts
+        from phydrax.meshing._surface_source_archive import restore_surface_source_charts
 
         return restore_surface_source_charts(value)
     if isinstance(value, NativeImplicitBoundaryQueryArchiveRecipe):
@@ -6202,7 +6203,7 @@ def _rebuild_continuation_value(
         if type(value.source_map) is AffinePlcGeometrySourceArchiveRecipe:
             if not isinstance(source_mesh, CellMesh):
                 raise ValueError("Affine PLC geometry requires its current mesh.")
-            from phydrax.geometry._surface_source_archive import _geometry
+            from phydrax.meshing._surface_source_archive import _geometry
 
             return _geometry(value, source_mesh)
         source_map = value.source_map

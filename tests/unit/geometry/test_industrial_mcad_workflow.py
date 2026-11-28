@@ -49,12 +49,12 @@ from phydrax.geometry.brep import (
     SheetMetalBendSpec,
 )
 from phydrax.geometry.brep._differentiable import _FixedTopologyBRepKernel
+from phydrax.geometry.brep._native_bundle import cad_geometry_bundle
 from phydrax.interchange import (
     CadImportPolicy,
     read_step,
     write_step,
 )
-from phydrax.meshing.providers._native_cad_bundle import cad_geometry_bundle
 
 
 pytestmark = pytest.mark.meshcore

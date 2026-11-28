@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import final, Protocol, runtime_checkable, TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -21,7 +21,7 @@ from .._trainable import NonTrainableState
 from .._validation import nonnegative_integer
 from ..discretization import CellMesh, EntitySelection, EntitySet
 from ..geometry._cad_revision import CADSelector
-from ..geometry._source_identity import source_entity_id
+from ..geometry._source_identity import _SourceEntityScopes, source_entity_id
 from ..geometry.brep._model import BRepModel
 from ..typing import checked, ConvertibleToArray
 
@@ -35,25 +35,6 @@ if TYPE_CHECKING:
         LabelFieldSurfaceExtractionResult,
     )
     from ..geometry.surface import SurfaceModel
-
-
-@runtime_checkable
-class _SourceEntityScopes(Protocol):
-    """An authoritative geometry source's prepared entity-ID projection."""
-
-    @property
-    def source_id(self) -> str: ...
-
-    @property
-    def source_revision(self) -> str: ...
-
-    def scope_entity_ids(self, dimension: int, /) -> np.ndarray: ...
-
-    def scope_entity_set_id(self, dimension: int, /) -> str: ...
-
-    def source_entity_key_for_scope(
-        self, dimension: int, entity_id: int, /
-    ) -> tuple[str, tuple[str, ...]]: ...
 
 
 def _geometry_model(

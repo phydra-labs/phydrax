@@ -15,11 +15,6 @@ import numpy as np
 
 from ..._meshcore import CadModel
 from ..._validation import positive_finite_float
-from ...meshing.providers._native_cad_bundle import (
-    cad_geometry_bundle,
-    CadBundleSupportError,
-    coefficient_bounds,
-)
 from ...typing import checked, parse
 from .._meshing_domain import MeshingDomain
 from ._bspline_ops import (
@@ -41,6 +36,11 @@ from ._model import (
     _certify_edge_face_gap_bounds,
     BRepEntityId,
     BRepModel,
+)
+from ._native_bundle import (
+    cad_geometry_bundle,
+    CadBundleSupportError,
+    coefficient_bounds,
 )
 from ._parameter_range import CertifiedParameterRange, unknown_parameter_range
 from ._patches import (

@@ -8,19 +8,19 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..._model._archive_io import _same_model_content
+from ..._model._archive_registry import (
+    _register_artifact_types,
+    restore_model_archive_value,
+    RestoreContext,
+    TypeRegistrar,
+)
 from ..._model._structure import (
     FiniteVolumeOversetPartSpecArchiveRecipe,
     model_archive_projection,
     NativePlanarMotionSourceArchiveRecipe,
     OversetRegistrationArchiveRecipe,
     PlanarMotionAdvanceArchiveRecipe,
-)
-from ._io import _same_model_content
-from ._registry import (
-    _register_artifact_types,
-    restore_model_archive_value,
-    RestoreContext,
-    TypeRegistrar,
 )
 
 

@@ -39,6 +39,7 @@ from phydrax.geometry.brep._model import (
     BRepEntityId,
     BRepModel,
 )
+from phydrax.geometry.brep._native_bundle import cad_geometry_bundle
 from phydrax.geometry.brep._patches import (
     BSplineCurve,
     BSplineSurfacePatch,
@@ -54,7 +55,6 @@ from phydrax.geometry.brep._rolling_ball import (
     propagate_g1_edge_chain,
     trace_certified_blend_ribbon,
 )
-from phydrax.meshing.providers._native_cad_bundle import cad_geometry_bundle
 
 
 _CONTRACT = SpatialCoordinateContract.si()

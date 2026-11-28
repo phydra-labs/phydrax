@@ -58,7 +58,7 @@ def _build_stage_cad_model_and_maps(
     dict[int, list[int]],
 ]:
     """Build native ``CadModel`` + node maps for all stage surfaces and 3D curves."""
-    from ...meshing.providers._native_cad_bundle import (
+    from ...geometry.brep._native_bundle import (
         _issues,
         _NodeBank,
         _Tables,

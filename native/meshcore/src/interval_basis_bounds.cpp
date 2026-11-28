@@ -10,7 +10,7 @@
 #include "interval_arithmetic.hpp"
 #include "parallel.hpp"
 #include "wide_integer.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 namespace {
 bool overlaps(const double* first, std::size_t first_bytes,

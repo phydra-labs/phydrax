@@ -30,6 +30,10 @@ from phydrax._meshcore import (
     verify_cad_fidelity,
 )
 from phydrax.geometry._meshing_domain import MeshingDomain
+from phydrax.geometry.brep._native_bundle import (
+    cad_geometry_bundle,
+    coefficient_bounds,
+)
 from phydrax.meshing import CellMeshingCandidate
 from phydrax.meshing._contracts import VolumeMeshingSpec
 from phydrax.meshing._organization import (
@@ -41,10 +45,6 @@ from phydrax.meshing._organization import (
 from phydrax.meshing._scope import MeshingScope
 from phydrax.meshing._sizing import ProximitySizeControl
 from phydrax.meshing.providers._native import _PreparedDirectBRepCadVolume
-from phydrax.meshing.providers._native_cad_bundle import (
-    cad_geometry_bundle,
-    coefficient_bounds,
-)
 from tests.unit.meshing.test_native_cad_bundle import _quadric_model
 from tests.unit.meshing.test_native_surface_verifiers import (
     _ChartFailure,

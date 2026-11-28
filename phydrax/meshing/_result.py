@@ -23,6 +23,7 @@ from ..discretization._cell_geometry_validity import cell_geometry_id
 from ..geometry._global_embedding import ValidatedGlobalEmbedding
 from ..geometry._mesh_certificates import _same_tree_content
 from ..geometry._planar_embedding import PlanarEmbedding
+from ..geometry._source_contracts import AbstractCellMeshingResult
 from ..geometry._source_fidelity import ValidatedSourceFidelityWitness
 from ..geometry._surface_source_support import SurfaceSourceCharts
 from ..geometry.surface import SurfaceModel
@@ -467,8 +468,8 @@ def _restored_nested_restriction_premise(
     """
     from ..discretization._cell_geometry_transition_types import CellGeometryTransition
     from ..geometry._nested_restriction_embedding import NestedRestrictionPremise
-    from ..geometry._surface_source_archive import _geometry
     from ._model_codec import _same_model_content, restore_model_archive_value
+    from ._surface_source_archive import _geometry
 
     if type(stored) is not NestedRestrictionPremise:
         raise TypeError("Stored embedding premise must be NestedRestrictionPremise.")
@@ -628,8 +629,8 @@ def _restore_mesh_and_geometry(
     multiregion_surface: MultiRegionSurfaceTopology | None = None,
 ) -> tuple[CellMesh, CellGeometrySpec]:
     from ..discretization._periodic_topology import PeriodicMeshTopology
-    from ..geometry._surface_source_archive import _geometry
     from ._model_codec import _same_model_content
+    from ._surface_source_archive import _geometry
 
     if type(stored_mesh) is not CellMesh:
         raise TypeError("Stored mesh must be CellMesh.")
@@ -833,10 +834,10 @@ def _restore_result_organization(
     value: CellMeshingResult, mesh: CellMesh, /
 ) -> _RestoredResultOrganization:
     from .._model._structure import model_archive_projection
-    from ..geometry._surface_source_archive import restore_surface_source_charts
     from ..interchange._cad_archive import _reconstruct_brep_graph
     from ._association import GeometryAssociationArchiveRecipe
     from ._scope import MeshingScope
+    from ._surface_source_archive import restore_surface_source_charts
 
     def scope(item: MeshingScope) -> MeshingScope:
         return MeshingScope.from_stored_fields(item)
@@ -1429,7 +1430,7 @@ def _reprove_certified_acceptance(
 
 
 @final
-class CellMeshingResult(StrictModule, NonTrainableState):
+class CellMeshingResult(AbstractCellMeshingResult):
     mesh: CellMesh
     geometry: CellGeometrySpec
     coordinate_contract: SpatialCoordinateContract

@@ -29,13 +29,17 @@ from .._trainable import NonTrainableState
 from .._validation import canonical_identifier
 from ..typing import ConvertibleToArray, Dim, HostFloat64, parse, Scope
 from ._embedding_state import MeshCertificateFinding
+from ._source_contracts import (
+    AbstractGeometryAssociation,
+    AbstractPiecewiseLinearComplex,
+    GeometryAssociationKind,
+    GeometrySourceEntityRole,
+)
 
 
 if TYPE_CHECKING:
     from ..discretization._cell_geometry import CellGeometrySpec
     from ..discretization._cell_mesh import CellMesh
-    from ..meshing._association import GeometryAssociation
-    from ..meshing._plc_source import PiecewiseLinearComplex
     from ._meshing_domain import MeshingDomain
     from ._piecewise_linear_boundary import PiecewiseLinearBoundarySource
     from .reconstruction._envelope import (
@@ -824,8 +828,7 @@ def _source_patch_chart_capability(
     domain: MeshingDomain, patch: int, /
 ) -> tuple[str | None, bool]:
     """Prove one patch's plane and affine chart capability for this live source."""
-    from ..meshing.providers._native_cad_volume import _exact_patch_chart
-    from ._domain_boundary import exact_plane_chart
+    from ._domain_boundary import _exact_patch_chart, exact_plane_chart
     from .brep._patches import _exact_cross3
 
     operands, parameters = (domain,), (patch,)
@@ -886,8 +889,8 @@ class SourceBoundaryChartWitness(StrictModule, NonTrainableState):
     orientations: np.ndarray
     implicit_cell_keys: np.ndarray
     implicit_root_edge_keys: np.ndarray
-    cad_plc: PiecewiseLinearComplex | None
-    cad_curve_association: GeometryAssociation | None
+    cad_plc: AbstractPiecewiseLinearComplex | None
+    cad_curve_association: AbstractGeometryAssociation | None
     cad_root_cell_ids: np.ndarray
     witness_id: str
 
@@ -916,8 +919,8 @@ class SourceBoundaryChartWitness(StrictModule, NonTrainableState):
         implicit_cell_keys: ConvertibleToArray | None = None,
         implicit_root_edge_keys: ConvertibleToArray | None = None,
         target_face_vertex_global_ids: ConvertibleToArray | None = None,
-        cad_plc: PiecewiseLinearComplex | None = None,
-        cad_curve_association: GeometryAssociation | None = None,
+        cad_plc: AbstractPiecewiseLinearComplex | None = None,
+        cad_curve_association: AbstractGeometryAssociation | None = None,
         cad_root_cell_ids: ConvertibleToArray | None = None,
     ) -> None:
         identity_values = tuple(
@@ -1039,17 +1042,6 @@ class SourceBoundaryChartWitness(StrictModule, NonTrainableState):
                 )
             root_cells = np.asarray(cell_values, dtype=np.int64)
             root_edges = np.asarray(edge_values, dtype=np.int64)
-        from ..meshing._association import (
-            GeometryAssociation,
-            GeometryAssociationArchiveRecipe,
-            GeometryAssociationKind,
-            GeometrySourceEntityRole,
-        )
-        from ..meshing._plc_source import (
-            _validated_cad_ancestry_digest,
-            PiecewiseLinearComplex,
-        )
-
         if cad_plc is None:
             if cad_curve_association is not None or (
                 cad_root_cell_ids is not None and np.asarray(cad_root_cell_ids).size
@@ -1058,12 +1050,12 @@ class SourceBoundaryChartWitness(StrictModule, NonTrainableState):
             cad_roots = np.empty((0,), dtype=np.int64)
             cad_ancestry_digest = None
         else:
-            if not isinstance(cad_plc, PiecewiseLinearComplex):
+            if not isinstance(cad_plc, AbstractPiecewiseLinearComplex):
                 raise TypeError("cad_plc must be PiecewiseLinearComplex.")
             cad_source_charts = cad_plc.cad_source_charts
             if cad_source_charts is None:
                 raise ValueError("CAD PLC must retain its source charts.")
-            cad_ancestry_digest = _validated_cad_ancestry_digest(cad_plc)
+            cad_ancestry_digest = cad_plc.validated_cad_ancestry_digest()
             cad_source_charts.require_current()
             if (
                 chart_dimension != 2
@@ -1096,11 +1088,9 @@ class SourceBoundaryChartWitness(StrictModule, NonTrainableState):
             ):
                 raise ValueError("CAD PLC curve segments require target curve ancestry.")
             if cad_curve_association is not None:
-                if not isinstance(cad_curve_association, GeometryAssociation):
+                if not isinstance(cad_curve_association, AbstractGeometryAssociation):
                     raise TypeError("cad_curve_association must be GeometryAssociation.")
-                GeometryAssociationArchiveRecipe.from_association(
-                    cad_curve_association
-                ).restore()
+                cad_curve_association.restored_copy()
                 if (
                     cad_curve_association.association_kind
                     is not GeometryAssociationKind.CURVE

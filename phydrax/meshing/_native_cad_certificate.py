@@ -853,8 +853,8 @@ def _native_findings(
     Most lines describe failure evidence, not alternate execution paths.
     """
     from ..geometry._global_embedding import ValidatedGlobalEmbedding
+    from ..geometry.brep._native_bundle import cad_geometry_bundle, coefficient_bounds
     from ._native_cad_shell import certify_native_trim_references, source_shell
-    from .providers._native_cad_bundle import cad_geometry_bundle, coefficient_bounds
 
     requested = (
         *(("protected features",) if unsupported_features else ()),

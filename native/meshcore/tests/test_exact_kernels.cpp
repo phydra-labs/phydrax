@@ -22,7 +22,7 @@
 #include "dyadic.hpp"
 #include "exact_scalar.hpp"
 #include "fp_hazards.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 #include "wide_integer.hpp"
 
 namespace {

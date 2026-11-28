@@ -1,6 +1,6 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
 // Fused exact Bernstein verdict and canonical SHA-256 control identity.
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 #include "capi_guard.hpp"
 #include "parallel.hpp"
 #include <algorithm>

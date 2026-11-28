@@ -819,7 +819,7 @@ def test_face_image_receipt_reopens_and_reproves_in_fresh_process(tmp_path: Path
     code = """
 import sys
 from phydrax.geometry._source_fidelity import validate_source_fidelity_witness
-from phydrax.geometry._surface_source_archive import _geometry
+from phydrax.meshing._surface_source_archive import _geometry
 from phydrax.lifecycle import Composition
 from phydrax.meshing._model_codec import MODEL_ARCHIVE_LIMITS, read_model_artifact, restore_model_archive_value
 

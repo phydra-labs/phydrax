@@ -173,7 +173,7 @@ def _build_shared_pcurve_model(
     curves: Sequence[AbstractCurve],
     /,
 ) -> _SharedPcurveModel | None:
-    from ...meshing.providers._native_cad_bundle import CadBundleSupportError
+    from ...geometry.brep._native_bundle import CadBundleSupportError
 
     if not surfaces or not curves:
         return None

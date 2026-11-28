@@ -30,7 +30,7 @@
 #include <vector>
 
 #include "capi_guard.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 namespace {
 

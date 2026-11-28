@@ -11,6 +11,10 @@ from typing import TYPE_CHECKING
 import jax
 import numpy as np
 
+from .._model._archive_registry import (
+    register_cell_geometry_rebuilder,
+    restore_model_archive_value,
+)
 from .._model._structure import (
     _FiniteElementSpecArchiveProjection,
     MeshingDomainArchiveRecipe,
@@ -29,11 +33,8 @@ from ..discretization._cell_geometry import (
     ScalarCoordinateElement,
     SplineCellGeometryElement,
 )
-from ..interchange._cad_archive import _reconstruct_brep_graph
-from ..meshing._association import GeometryAssociation, GeometryAssociationArchiveRecipe
-from ..typing import parse
-from ._domain_boundary import MeshingDomainBoundarySource
-from ._meshing_domain import (
+from ..geometry._domain_boundary import MeshingDomainBoundarySource
+from ..geometry._meshing_domain import (
     MeshingDomain,
     MeshingDomainCurve,
     MeshingDomainRegion,
@@ -42,15 +43,21 @@ from ._meshing_domain import (
     PatchCurveUse,
     PatchPoleUse,
 )
-from ._surface_source_support import _SplineSurfaceCoordinateMap, SurfaceSourceCharts
-from .brep._model import BRepModel
+from ..geometry._surface_source_support import (
+    _SplineSurfaceCoordinateMap,
+    SurfaceSourceCharts,
+)
+from ..geometry.brep._model import BRepModel
+from ..interchange._cad_archive import _reconstruct_brep_graph
+from ..typing import parse
+from ._association import GeometryAssociation, GeometryAssociationArchiveRecipe
 
 
 if TYPE_CHECKING:
     from ..discretization._exact_power_geometry import ExactPowerCellGeometrySource
     from ..discretization._mapped_power_geometry import MappedPowerCellGeometrySource
-    from ..meshing._hex_cut_generation import _CutCoordinateMap
-    from ._mapped_reference_domain import MappedReferenceDomain
+    from ..geometry._mapped_reference_domain import MappedReferenceDomain
+    from ._hex_cut_generation import _CutCoordinateMap
 
 
 def _archive_array(value: object, /) -> np.ndarray:
@@ -60,7 +67,7 @@ def _archive_array(value: object, /) -> np.ndarray:
 
 
 def _domain(value: MeshingDomainArchiveRecipe, /) -> MeshingDomain:
-    from .reconstruction._core import _ReconstructedTrianglePatch
+    from ..geometry.reconstruction._core import _ReconstructedTrianglePatch
 
     if (
         type(value) is not MeshingDomainArchiveRecipe
@@ -237,9 +244,9 @@ def _element(value: object, /) -> object:
 
 
 def _mapped_reference(value: object, /) -> MappedReferenceDomain:
-    from ..meshing._archive_layer_columns import LayerRecordArchiveRecipe
-    from ._domain_coverage import PiecewiseLinearDomain
-    from ._mapped_reference_domain import MappedReferenceDomain
+    from ..geometry._domain_coverage import PiecewiseLinearDomain
+    from ..geometry._mapped_reference_domain import MappedReferenceDomain
+    from ._archive_layer_columns import LayerRecordArchiveRecipe
 
     if type(value) is not MappedReferenceDomain:
         raise TypeError("Expected a canonical mapped-reference domain.")
@@ -289,9 +296,8 @@ def _power_map(
     from .._model._structure import PiecewiseLinearComplexArchiveRecipe
     from ..discretization._exact_power_geometry import ExactPowerCellGeometrySource
     from ..discretization._mapped_power_geometry import MappedPowerCellGeometrySource
-    from ..meshing._model_codec import restore_model_archive_value
-    from ..meshing._plc_source import PiecewiseLinearComplex
-    from ._mapped_reference_domain import MappedReferenceDomain
+    from ..geometry._mapped_reference_domain import MappedReferenceDomain
+    from ._plc_source import PiecewiseLinearComplex
 
     if type(value) is MappedPowerCellGeometrySource:
         reference = _power_map(value.reference_source, mesh)
@@ -326,12 +332,11 @@ def _power_map(
 def _cut_map(value: object, target: CellMesh, /) -> _CutCoordinateMap:
     from fractions import Fraction
 
-    from ..meshing._hex_cut_generation import _CutCoordinateMap
-    from ..meshing._hex_cut_preparation import BalancedCutGridPlan
-    from ..meshing._hex_frame_records import HexFrameIntegerLayout
-    from ..meshing._hex_schedule import NativeHexGridSchedule
-    from ..meshing._model_codec import restore_model_archive_value
-    from ..meshing._plc_source import PiecewiseLinearComplex
+    from ._hex_cut_generation import _CutCoordinateMap
+    from ._hex_cut_preparation import BalancedCutGridPlan
+    from ._hex_frame_records import HexFrameIntegerLayout
+    from ._hex_schedule import NativeHexGridSchedule
+    from ._plc_source import PiecewiseLinearComplex
 
     if type(value) is not _CutCoordinateMap:
         raise TypeError("Expected a canonical cut-coordinate map.")
@@ -445,14 +450,16 @@ def _geometry(value: CellGeometrySpec, mesh: CellMesh, /) -> CellGeometrySpec:
         from ..discretization._exact_plc_geometry import ExactPlcCellGeometrySource
         from ..discretization._exact_power_geometry import ExactPowerCellGeometrySource
         from ..discretization._mapped_power_geometry import MappedPowerCellGeometrySource
-        from ..meshing._curving import _ExactCoordinateBankMap
-        from ..meshing._dual_extraction import _RestrictedCoordinateMap
-        from ..meshing._hex_cut_generation import _CutCoordinateMap
-        from ..meshing._hex_dominant import _HexDominantCoordinateMap
-        from ..meshing._mixed_adaptation import _RetainedCoordinateBank
-        from ..meshing._model_codec import restore_model_archive_value
-        from ..meshing._polyhedral_adaptation import _PolyhedralExactCoordinateSource
-        from ._affine_plc_geometry import AffinePlcGeometrySource, map_affine_plc_mesh
+        from ..geometry._affine_plc_geometry import (
+            AffinePlcGeometrySource,
+            map_affine_plc_mesh,
+        )
+        from ._curving import _ExactCoordinateBankMap
+        from ._dual_extraction import _RestrictedCoordinateMap
+        from ._hex_cut_generation import _CutCoordinateMap
+        from ._hex_dominant import _HexDominantCoordinateMap
+        from ._mixed_adaptation import _RetainedCoordinateBank
+        from ._polyhedral_adaptation import _PolyhedralExactCoordinateSource
 
         if type(source_map) in (
             AffinePlcGeometrySource,
@@ -590,7 +597,7 @@ def _decode_trim_roots(value: object, /) -> tuple:
     from fractions import Fraction
 
     from .._archive_columns import ExactTensorArchiveRecipe
-    from ._surface_source_support import SurfaceTrimRoot
+    from ..geometry._surface_source_support import SurfaceTrimRoot
 
     if type(value) is not ExactTensorArchiveRecipe or not value.rational:
         raise TypeError("Surface trim roots require a rational exact tensor.")
@@ -631,7 +638,7 @@ def restore_surface_source_charts(
         raise TypeError("Expected a canonical surface-source chart archive recipe.")
     value = restore_row_record_recipes(value)
     domain = _domain(value.domain)
-    from ._mesh_certificates import _same_tree_content
+    from ..geometry._mesh_certificates import _same_tree_content
 
     source = value.boundary_source
     if not _same_tree_content(source.domain, value.domain):
@@ -714,3 +721,6 @@ def restore_surface_source_charts(
     charts.require_root(mesh, geometry)
     charts.require_current()
     return charts
+
+
+register_cell_geometry_rebuilder(_geometry)

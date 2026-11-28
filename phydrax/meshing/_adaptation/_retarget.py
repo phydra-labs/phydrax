@@ -2412,6 +2412,10 @@ def _retarget_cad_curve_association(
 ) -> GeometryAssociation | None:
     """Validate and transfer CAD curve-edge ancestry for CAD PLC chart carriers."""
     cad_curve_association = witness.cad_curve_association
+    if cad_curve_association is not None and not isinstance(
+        cad_curve_association, GeometryAssociation
+    ):
+        raise TypeError("CAD curve association must be GeometryAssociation.")
     if witness.cad_plc is None or cad_curve_association is None:
         return cad_curve_association
     cad_curve_association.validate_target(source.mesh.entity_set(1))

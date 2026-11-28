@@ -13,7 +13,7 @@
 #include "exact_scalar.hpp"
 #include "geometry3.hpp"
 #include "key_map.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 namespace phx::mc {
 namespace {

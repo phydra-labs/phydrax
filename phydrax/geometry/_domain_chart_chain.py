@@ -836,8 +836,8 @@ def _certify_intermediate_parent_chain(
     ):
         return None
     if chart_parent is not None:
+        from .._model._archive_registry import rebuild_stored_cell_geometry
         from ._mesh_certificates import _same_tree_content
-        from ._surface_source_archive import _geometry
 
         try:
             rebuilt_mesh = CellMesh.from_stored_fields(
@@ -846,7 +846,7 @@ def _certify_intermediate_parent_chain(
                 if parent_mesh.periodic_topology is not None
                 else None,
             )
-            rebuilt_geometry = _geometry(parent_geometry, rebuilt_mesh)
+            rebuilt_geometry = rebuild_stored_cell_geometry(parent_geometry, rebuilt_mesh)
         except (TypeError, ValueError, IndexError):
             return None
         if not _same_tree_content(parent_mesh, rebuilt_mesh) or not _same_tree_content(

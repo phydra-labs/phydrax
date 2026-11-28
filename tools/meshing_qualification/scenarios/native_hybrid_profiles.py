@@ -3385,8 +3385,8 @@ def _make_cap_core_source(
         raise ValueError("This source profile did not author a closed fixed core cap.")
     source_id = str(layers.source_wall.mesh_id)
     revision = str(layers.source_wall.numeric_version)
+    from phydrax.geometry._source_identity import _numeric_entity_ids
     from phydrax.meshing._layer_core_topology import closed_fixed_core_source
-    from phydrax.meshing._plc_source import _numeric_entity_ids
 
     return closed_fixed_core_source(
         layers,

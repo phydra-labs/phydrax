@@ -15,7 +15,7 @@
 #include "interval_arithmetic.hpp"
 #include "interval_program.hpp"
 #include "parallel.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 #include "rounding.hpp"
 
 namespace {

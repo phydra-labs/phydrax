@@ -22,7 +22,7 @@ def save_composition_archive(
     """Write a composition and its registered model state."""
     if type(composition) is not Composition:
         raise TypeError("composition must be the canonical Composition type.")
-    from ..meshing._model_codec import write_model_artifact
+    from .._model._archive_io import write_model_artifact
 
     return write_model_artifact(path, composition, limits=ingress_limits)
 
@@ -34,7 +34,8 @@ def load_composition_archive(
     ingress_limits: ArrayArchiveLimits | None = None,
 ) -> Composition:
     """Restore a composition through its owning model constructors."""
-    from ..meshing._model_codec import read_model_artifact, restore_model_archive_value
+    from .._model._archive_io import read_model_artifact
+    from .._model._archive_registry import restore_model_archive_value
 
     return read_model_artifact(
         path,

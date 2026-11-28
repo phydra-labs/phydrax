@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from ..geometry._source_boundary_records import SourceBoundaryQuery
     from ..geometry._source_fidelity import ValidatedSourceFidelityWitness
     from ..geometry._source_fidelity_certificate import SourceFidelityWitness
+    from ..geometry._source_identity import _SourceEntityScopes
     from ..geometry._surface_source_support import SurfaceSourceCharts
     from ..geometry.multiregion_surface import MultiRegionSurfaceTopology
     from ..geometry.surface import SurfaceModel
@@ -55,7 +56,7 @@ if TYPE_CHECKING:
         RegionBoundaryEvidence,
     )
     from ._result import MeshingComplianceReport
-    from ._scope import _SourceEntityScopes, MeshingScope
+    from ._scope import MeshingScope
     from ._trace import MeshingStageReport
     from .providers._native_octree_hex import _DeferredOctreeHexProof
 

@@ -68,12 +68,18 @@ from ._source_boundary_records import (
     SourceBoundaryQuery,
     SourceBoundarySamples,
 )
+from ._source_contracts import (
+    AbstractCellMeshingResult,
+    AbstractGeometryAssociation,
+    AbstractSurfaceChartBoundarySource,
+    AbstractSurfaceSubdivisionBoundarySource,
+    GeometryAssociationKind,
+    GeometrySourceEntityRole,
+)
 
 
 if TYPE_CHECKING:
     from .._interpolation._bspline_extraction import RationalBSplineSurfaceSpan
-    from ..meshing._association import GeometryAssociation
-    from ..meshing._result import CellMeshingResult
     from .brep._patches import AbstractCurve, AbstractSurfacePatch, BSplineSurfacePatch
 Corners = tuple[tuple[Fraction, Fraction], ...]
 type _SurfaceChartToken = tuple[int, int]
@@ -366,7 +372,7 @@ def validate_surface_source_pieces(
     exact_rows = _exact_surface_chart_bank(
         chart_rows, patch_rows.size, exact_charts, cell_kind=cell_kind
     )
-    from ..meshing._plc_source import _numeric_entity_ids
+    from ._source_identity import _numeric_entity_ids
     from .brep._patches import BSplineSurfacePatch
     from .brep._tspline import TSplineSurfacePatch
 
@@ -561,7 +567,7 @@ class SurfaceSourceCharts(StrictModule, NonTrainableState):
     boundary_occurrences: np.ndarray
     trim_roots: tuple[SurfaceTrimRoot, ...] = eqx.field(static=True)
     source_piece_ids: tuple[tuple[int, ...], ...]
-    associations: tuple[GeometryAssociation, ...]
+    associations: tuple[AbstractGeometryAssociation, ...]
     boundary_source: MeshingDomainBoundarySource
     source_id: str
     source_revision: str
@@ -576,7 +582,7 @@ class SurfaceSourceCharts(StrictModule, NonTrainableState):
         coordinate_contract: SpatialCoordinateContract,
         root_parameters: ArrayLike,
         root_patches: ArrayLike,
-        associations: tuple[GeometryAssociation, ...],
+        associations: tuple[AbstractGeometryAssociation, ...],
         boundary_source: MeshingDomainBoundarySource,
         /,
         *,
@@ -686,11 +692,10 @@ class SurfaceSourceCharts(StrictModule, NonTrainableState):
                             "Root boundary occurrence names an absent source coedge."
                         )
         occurrences.setflags(write=False)
-        from ..meshing._association import GeometryAssociation, GeometrySourceEntityRole
-
         association_values = tuple(associations)
         if not association_values or any(
-            not isinstance(value, GeometryAssociation) for value in association_values
+            not isinstance(value, AbstractGeometryAssociation)
+            for value in association_values
         ):
             raise TypeError("associations must be canonical GeometryAssociation values.")
         entity_sets = {
@@ -960,11 +965,6 @@ class SurfaceSourceCharts(StrictModule, NonTrainableState):
         /,
     ) -> None:
         self.require_current()
-        from ..meshing._surface_boundary_sources import (
-            SurfaceChartBoundarySource,
-            SurfaceSubdivisionBoundarySource,
-        )
-
         if isinstance(source, MeshingDomainBoundarySource):
             source.require_current()
             if (
@@ -988,14 +988,14 @@ class SurfaceSourceCharts(StrictModule, NonTrainableState):
                 raise ValueError(
                     "Native restriction query must bind this root scope and target map."
                 )
-        elif isinstance(source, SurfaceChartBoundarySource):
+        elif isinstance(source, AbstractSurfaceChartBoundarySource):
             source.require_target_binding(mesh, geometry)
             support = source.support
             if not _same_tree_content(source.root, self.boundary_source):
                 raise ValueError(
                     "Chart deformation query must retain the exact root boundary source."
                 )
-        elif isinstance(source, SurfaceSubdivisionBoundarySource):
+        elif isinstance(source, AbstractSurfaceSubdivisionBoundarySource):
             source.require_current()
             support = source.support
             if (
@@ -1685,12 +1685,6 @@ def _validate_cad_curve_chains(
     *,
     surface_domain: bool = False,
 ) -> None:
-    from ..meshing._association import (
-        GeometryAssociationArchiveRecipe,
-        GeometryAssociationKind,
-        GeometrySourceEntityRole,
-    )
-
     domain, mesh = charts.domain, charts.mesh
     vertex_set = mesh.entity_set(0)
     kind = (
@@ -1706,7 +1700,7 @@ def _validate_cad_curve_chains(
     )
     if len(matches) != 1:
         raise ValueError("CAD root curves require one source vertex association.")
-    association = GeometryAssociationArchiveRecipe.from_association(matches[0]).restore()
+    association = matches[0].restored_copy()
     association.validate_target(vertex_set)
     target_ids = np.asarray(association.target_global_ids, dtype=np.int64)
     rows = {int(identifier): row for row, identifier in enumerate(target_ids)}
@@ -1903,11 +1897,6 @@ def _validate_surface_vertex_classes(
     /,
 ) -> None:
     """Prove each generic vertex row from exact incident charts and trim chains."""
-    from ..meshing._association import (
-        GeometryAssociationArchiveRecipe,
-        GeometryAssociationKind,
-        GeometrySourceEntityRole,
-    )
     from ._domain_boundary import _line_endpoints
     from .brep._patches import ExactLineCurve, LineCurve
 
@@ -1921,7 +1910,7 @@ def _validate_surface_vertex_classes(
     )
     if len(tables) != 1:
         raise ValueError("Surface root charts require one vertex association.")
-    association = GeometryAssociationArchiveRecipe.from_association(tables[0]).restore()
+    association = tables[0].restored_copy()
     association.validate_target(vertex_set)
     identifiers = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
     target_ids = np.asarray(association.target_global_ids, dtype=np.int64)
@@ -2064,11 +2053,6 @@ def _curve_ancestry(
     continuous interval lenses bind its particular UV realization. A repeated
     source curve in a face needs explicit authored coedge incidence.
     """
-    from ..meshing._association import (
-        GeometryAssociationArchiveRecipe,
-        GeometryAssociationKind,
-        GeometrySourceEntityRole,
-    )
     from ._domain_boundary import _line_endpoints
     from ._meshing_domain import PatchCurveUse, SourcePreparation
     from .brep._patches import ExactLineCurve, LineCurve
@@ -2110,9 +2094,7 @@ def _curve_ancestry(
         return {}
     if len(associations) != 1:
         raise ValueError("CAD root charts need one complete curve-edge association.")
-    association = GeometryAssociationArchiveRecipe.from_association(
-        associations[0]
-    ).restore()
+    association = associations[0].restored_copy()
     association.validate_target(edge_set)
     curve_rows = {
         (int(index), path): row
@@ -2716,7 +2698,7 @@ class PreparedSurfaceSourceSupport(StrictModule, NonTrainableState):
 
     domain: MeshingDomain
     coordinate_contract: SpatialCoordinateContract
-    original: CellMeshingResult | SurfaceSourceRootAtlas
+    original: AbstractCellMeshingResult | SurfaceSourceRootAtlas
     root_boundary_source: MeshingDomainBoundarySource
     root_cell_ids: tuple[int, ...]
     root_parameters: np.ndarray
@@ -2733,7 +2715,7 @@ class PreparedSurfaceSourceSupport(StrictModule, NonTrainableState):
     def __init__(
         self,
         domain: MeshingDomain,
-        root_result: CellMeshingResult | SurfaceSourceRootAtlas,
+        root_result: AbstractCellMeshingResult | SurfaceSourceRootAtlas,
         root_cell_parameters: ArrayLike,
         root_boundary_source: MeshingDomainBoundarySource,
         /,
@@ -2753,7 +2735,7 @@ class PreparedSurfaceSourceSupport(StrictModule, NonTrainableState):
             root_parameters = np.asarray(root_result.root_parameters, dtype=np.float64)
             root_patches = np.asarray(root_result.root_patches, dtype=np.int64)
             root_ids = root_result.root_cell_ids
-            from ..meshing._plc_source import _numeric_entity_ids
+            from ._source_identity import _numeric_entity_ids
 
             patch_keys = domain.stratum_entity_ids(2)
             root_atlas_ids = tuple(
@@ -2786,9 +2768,7 @@ class PreparedSurfaceSourceSupport(StrictModule, NonTrainableState):
             bounds = tuple(map(root_result.root_parameter_chart, range(len(root_ids))))
             coordinate_contract = root_result.coordinate_contract
         else:
-            from ..meshing._result import CellMeshingResult
-
-            if not isinstance(root_result, CellMeshingResult):
+            if not isinstance(root_result, AbstractCellMeshingResult):
                 raise TypeError(
                     "root_result must be CellMeshingResult or SurfaceSourceRootAtlas."
                 )

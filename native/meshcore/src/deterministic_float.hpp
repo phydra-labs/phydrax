@@ -138,6 +138,11 @@ int symmetric_pseudo_solve(int order, const double* matrix, const double* rhs,
 // leading rows of `basis` (3 values each).
 int orthonormal_basis3(int count, const double* vectors, double* basis) noexcept;
 
+// Partial-pivoting Gauss-Jordan binary64 inverse for 1 <= dim <= kMaxSmallMatrixDim.
+// Returns false without writing `inverse` for non-finite or singular inputs.
+inline constexpr int kMaxSmallMatrixDim = 6;
+bool invert_small_matrix(int dim, const double* matrix, double* inverse) noexcept;
+
 // What the self test found: the first assumption that does not hold on this
 // thread, or that a fixed kernel result does not have its expected bits.
 enum class SelfTest : int {

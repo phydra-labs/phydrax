@@ -1444,13 +1444,13 @@ def test_fixed_core_source_cold_authoring(
 def test_closed_inward_cap_only_core_retains_original_wall_charts() -> None:
     from copy import copy
 
+    from phydrax.geometry._source_identity import _numeric_entity_ids
     from phydrax.meshing._boundary_layer import BoundaryLayerMesh
     from phydrax.meshing._layer_core_association import _is_exact_closed_cap_facet
     from phydrax.meshing._layer_core_topology import (
         closed_fixed_core_source,
         validate_staged_layer_domain,
     )
-    from phydrax.meshing._plc_source import _numeric_entity_ids
     from phydrax.meshing.providers import NativeLayerCoreSource
 
     points, triangles = _box((-1.0,) * 3, (1.0,) * 3, 2, outward=False)

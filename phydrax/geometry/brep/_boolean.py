@@ -317,9 +317,9 @@ def _realize_model_under_policy(
     )
     if policy.tessellation is None or not source_model.patches:
         return model
-    from ._tessellation import tessellate_brep_model
+    from ._tessellation_bridge import invoke_brep_tessellator
 
-    realization, tessellation_certificate = tessellate_brep_model(
+    realization, tessellation_certificate = invoke_brep_tessellator(
         model, policy.tessellation
     )
     return BRepModel(

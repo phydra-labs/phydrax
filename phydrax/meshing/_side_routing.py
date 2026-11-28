@@ -16,7 +16,7 @@ from ..discretization.finite_volume._triangle_fv import TriangleFiniteVolumeDisc
 from ..discretization.finite_volume._unstructured import (
     UnstructuredFiniteVolumeDiscretization,
 )
-from ..geometry._source_identity import source_entity_id
+from ..geometry._source_identity import _SourceEntityScopes, source_entity_id
 from ..geometry.brep._differentiable import FixedTopologyBRepSource
 from ..geometry.brep._model import BRepModel
 from ..geometry.brep._partition import _entity_occurrence_id
@@ -28,7 +28,6 @@ from ._result import CellMeshingResult
 from ._scope import (
     _geometry_model,
     _source_scope_owner,
-    _SourceEntityScopes,
     MeshingEntityKind,
     MeshingScope,
 )

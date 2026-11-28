@@ -415,7 +415,7 @@ def _surface_chart_witness_root(
     /,
 ) -> MeshingDomainBoundarySource | None:
     """Return the current domain authority of a surface chart witness source."""
-    from ...meshing._surface_boundary_sources import SurfaceChartBoundarySource
+    from .._source_contracts import AbstractSurfaceChartBoundarySource
     from .._surface_source_support import SurfaceNativeRestrictionBoundarySource
 
     if isinstance(source, MeshingDomainBoundarySource):
@@ -424,7 +424,7 @@ def _surface_chart_witness_root(
     if isinstance(source, SurfaceNativeRestrictionBoundarySource):
         source.require_current()
         return source.root
-    if isinstance(source, SurfaceChartBoundarySource) and isinstance(
+    if isinstance(source, AbstractSurfaceChartBoundarySource) and isinstance(
         source.root, MeshingDomainBoundarySource
     ):
         # A chart-deformation query answers boundary queries through its domain root,
@@ -442,14 +442,17 @@ def _preparation_for_chart_root(
 ) -> SourcePreparation:
     """Reprepare an explicitly retained support domain for its distinct query root."""
     if preparation is not None and preparation.domain is not root.domain:
-        from ...meshing._surface_boundary_sources import SurfaceChartBoundarySource
+        from .._source_contracts import AbstractSurfaceChartBoundarySource
         from .._surface_source_support import SurfaceNativeRestrictionBoundarySource
         from ..reconstruction._boundary import ReconstructedTriangleBoundarySource
 
         if (
             isinstance(
                 source,
-                (SurfaceChartBoundarySource, SurfaceNativeRestrictionBoundarySource),
+                (
+                    AbstractSurfaceChartBoundarySource,
+                    SurfaceNativeRestrictionBoundarySource,
+                ),
             )
             and preparation.domain is source.domain
         ):
@@ -1390,7 +1393,7 @@ def _volume_boundary_facet_lookup(
             and connectivity.dimension != 3
         ):
             raise ValueError("Simplicial volume fidelity requires tetrahedral cells.")
-        from ...meshing.providers._native_plc_geometry import volume_cell_entity_rows
+        from ...discretization._topology import volume_cell_entity_rows
 
         _, local_face_rows = volume_cell_entity_rows(mesh, cell_ids)
         if (
@@ -2074,15 +2077,11 @@ def _face_reference_chart(
 def _is_scoped_internal_core_source(source: object, /) -> bool:
     """Recognize only the independently reconstructed original core authority."""
     from .._mapped_reference_boundary import MappedReferenceBoundarySource
+    from .._source_contracts import AbstractCoreFacetAuthority
 
-    if not isinstance(source, MappedReferenceBoundarySource):
-        return False
-    authority = source.authority
-    if type(authority).__module__ != "phydrax.meshing._layer_core_facet_authority":
-        return False
-    from ...meshing._layer_core_facet_authority import MappedCoreFacetAuthority
-
-    return type(authority) is MappedCoreFacetAuthority
+    return isinstance(source, MappedReferenceBoundarySource) and isinstance(
+        source.authority, AbstractCoreFacetAuthority
+    )
 
 
 def _require_reference_chart_partition(

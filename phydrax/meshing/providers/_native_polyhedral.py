@@ -17,6 +17,7 @@ from phydrax.discretization import CellMesh, PolyhedralConnectivity
 from phydrax.discretization._cell_geometry_validity import cell_geometry_id
 from phydrax.discretization._mapped_power_geometry import MappedPowerCellGeometrySource
 from phydrax.discretization._reference_cell import reference_cell_topology
+from phydrax.discretization._topology import volume_cell_entity_rows
 from phydrax.geometry._mapped_reference_boundary import MappedReferenceBoundarySource
 from phydrax.geometry._planar_primitives import (
     area2,
@@ -70,7 +71,6 @@ from phydrax.meshing.providers._native_options import NativeMeshingOptions
 from phydrax.meshing.providers._native_periodic_constraints import (
     validate_periodic_mesh_constraints,
 )
-from phydrax.meshing.providers._native_plc_geometry import volume_cell_entity_rows
 from phydrax.meshing.providers._native_sources import (
     NativePlcSource,
     NativePolyhedralSource,

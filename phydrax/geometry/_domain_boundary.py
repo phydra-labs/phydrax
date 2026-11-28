@@ -40,6 +40,7 @@ from ._interval_enclosure import (
     PreparedIntervalFunction,
 )
 from ._meshing_domain import (
+    _PlacedSurfacePatch,
     MeshingDomain,
     PatchCurveUse,
     PatchPoleUse,
@@ -65,6 +66,7 @@ from .brep._patches import (
     CircleCurve,
     ExactLineCurve,
     LineCurve,
+    PlanePatch,
 )
 
 
@@ -1095,6 +1097,70 @@ def _constant_line_coordinate(
     if first[axis] != last[axis]:
         return None
     return first[axis]
+
+
+type _ExactPlaneChart = tuple[
+    tuple[Fraction, Fraction, Fraction],
+    tuple[Fraction, Fraction, Fraction],
+    tuple[Fraction, Fraction, Fraction],
+]
+
+
+_LIVE_AFFINE_PATCH_CHARTS: LiveProofLedger[tuple[_ExactPlaneChart | None]] = (
+    LiveProofLedger()
+)
+
+
+def _exact_patch_chart(domain: MeshingDomain, patch: int, /) -> _ExactPlaneChart | None:
+    """Prove the exact affine patch chart for this live source, if one exists."""
+    operands, parameters = (domain,), (patch,)
+    cached = _LIVE_AFFINE_PATCH_CHARTS.find(operands, parameters=parameters)
+    if cached is None:
+        fingerprint = live_content_fingerprint(operands)
+        cached = (_compute_exact_patch_chart(domain, patch),)
+        _LIVE_AFFINE_PATCH_CHARTS.record(
+            operands, fingerprint, cached, parameters=parameters
+        )
+    return cached[0]
+
+
+def _compute_exact_patch_chart(
+    domain: MeshingDomain, patch: int, /
+) -> _ExactPlaneChart | None:
+    """Exact placed ``(origin, first_axis, second_axis)`` of a planar patch chart.
+
+    Only a (placed) ``PlanePatch`` has one; the exact affine placement maps
+    its binary64 origin and axes without rounding.
+    """
+    surface = domain.patches[patch].surface
+    placement = None
+    if isinstance(surface, _PlacedSurfacePatch):
+        surface, placement = surface.source, surface.placement
+    if not isinstance(surface, PlanePatch):
+        return None
+    rows = [
+        tuple(Fraction.from_float(float(value)) for value in np.asarray(vector))
+        for vector in (surface.origin, surface.first_axis, surface.second_axis)
+    ]
+    if placement is not None:
+        matrix = placement.matrix
+        rows = [
+            tuple(
+                sum(
+                    (matrix[axis][column] * row[column] for column in range(3)),
+                    Fraction(0),
+                )
+                + (matrix[axis][3] if index == 0 else Fraction(0))
+                for axis in range(3)
+            )
+            for index, row in enumerate(rows)
+        ]
+    origin, first, second = rows
+    return (
+        (origin[0], origin[1], origin[2]),
+        (first[0], first[1], first[2]),
+        (second[0], second[1], second[2]),
+    )
 
 
 _EXACT_PLANE_CHARTS: LiveProofLedger[tuple[ExactPlaneChart | None]] = LiveProofLedger()

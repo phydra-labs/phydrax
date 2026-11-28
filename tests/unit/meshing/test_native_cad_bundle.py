@@ -44,6 +44,12 @@ from phydrax.geometry.brep._intersection_curve import (
     IntersectionPCurve,
     SurfaceRegion,
 )
+from phydrax.geometry.brep._native_bundle import (
+    cad_bundle_support_issues,
+    cad_entity_model,
+    cad_geometry_bundle,
+    CadBundleSupportError,
+)
 from phydrax.geometry.brep._patches import (
     AbstractCurve,
     AbstractSurfacePatch,
@@ -74,12 +80,6 @@ from phydrax.geometry.brep._patches import (
 )
 from phydrax.geometry.brep._placed import PlacedCurve, PlacedSurface
 from phydrax.geometry.brep._tspline import TSplineSurfacePatch
-from phydrax.meshing.providers._native_cad_bundle import (
-    cad_bundle_support_issues,
-    cad_entity_model,
-    cad_geometry_bundle,
-    CadBundleSupportError,
-)
 from tools.generate_cad_geometry_programs import OUTPUT, render
 
 

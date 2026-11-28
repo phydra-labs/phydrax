@@ -34,6 +34,7 @@ from .._interpolation import (
     TSplineRationalJet,
     TVertex2D,
 )
+from .._model._archive_io import read_model_artifact, write_model_artifact
 from .._model._artifacts import artifact_value_id, register_artifact_value
 from .._physical import SpatialCoordinateContract
 from ..discretization._exact_algebraic_geometry import RadicalElement
@@ -86,7 +87,6 @@ from ..geometry.brep._patches import (
     TorusRootedCirclePCurve,
 )
 from ..geometry.brep._tspline import TSplineSurfacePatch
-from ..meshing._model_codec import read_model_artifact, write_model_artifact
 from ..units._dimension import DimensionSignature
 from ..units._unit import UnitDefinition
 
@@ -229,7 +229,9 @@ def save_brep_archive(
         if isinstance(patch, TSplineSurfacePatch):
             _validate_tspline_patch(patch)
     _register_brep_types()
-    return write_model_artifact(path, model, limits=ingress_limits)
+    return write_model_artifact(
+        path, model, limits=ingress_limits, register_builtin_types=False
+    )
 
 
 def load_brep_archive(
@@ -245,6 +247,7 @@ def load_brep_archive(
         expected_type=BRepModel,
         restore=_reconstruct_brep_graph,
         limits=ingress_limits,
+        register_builtin_types=False,
     )
 
 
@@ -268,6 +271,12 @@ def _register_brep_types() -> None:
         ("phydrax.discretization", RadicalElement),
     ):
         _register_type(namespace, value)
+    from ..discretization._surface_chart_records import (
+        SurfaceChartWitness,
+        SurfaceChartWitnessArchiveRecipe,
+        SurfaceRootMeshCellBinding,
+    )
+    from ..geometry._meshing_domain import _PlacedSurfacePatch
     from ..geometry.brep._boolean_core import AffinePCurve, PeriodicPCurve
     from ..geometry.brep._intersection import (
         BranchRootEndpoint,
@@ -321,10 +330,18 @@ def _register_brep_types() -> None:
         BRepBranchNodeRoots,
         BRepConicVertex,
         BRepAssemblyContainer,
+        BRepQualifiedIncidence,
         AffinePCurve,
         PeriodicPCurve,
     ):
         _register_type("phydrax.geometry.brep", value)
+    for value in (
+        SurfaceChartWitness,
+        SurfaceChartWitnessArchiveRecipe,
+        SurfaceRootMeshCellBinding,
+    ):
+        _register_type("phydrax.discretization", value)
+    _register_type("phydrax.geometry.internal", _PlacedSurfacePatch)
     _register_type("phydrax.interchange", ConicRootLineEndpointWitnessArchiveRecipe)
 
 

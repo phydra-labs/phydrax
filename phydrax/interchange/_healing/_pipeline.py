@@ -236,9 +236,9 @@ def _assemble_healed_model(
     max_gap = float(max(verified_gaps, default=0.0))
     if tessellation is None or not patches:
         return model, max_gap
-    from ...geometry.brep._tessellation import tessellate_brep_model
+    from ...geometry.brep._tessellation_bridge import invoke_brep_tessellator
 
-    realization, certificate = tessellate_brep_model(model, tessellation)
+    realization, certificate = invoke_brep_tessellator(model, tessellation)
     return (
         BRepModel(
             geometry=geometry_certified,

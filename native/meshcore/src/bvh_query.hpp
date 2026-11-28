@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <memory>
 
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 namespace phx::mc::bvh {
 

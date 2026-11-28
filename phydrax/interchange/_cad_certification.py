@@ -87,7 +87,7 @@ def entity_model_with_coefficient_bounds(
 ) -> tuple[CadModel, np.ndarray, np.ndarray, list[int], list[int]]:
     """Build one native ``CadModel`` with exact outward-rounded coefficient bounds."""
     from ..discretization._exact_algebraic_geometry import coefficient_endpoint
-    from ..meshing.providers._native_cad_bundle import (
+    from ..geometry.brep._native_bundle import (
         _coefficient_sources,
         _computed_coefficient_intervals,
         _issues,
@@ -2416,7 +2416,7 @@ def _try_native_batch_coedge_gaps(
     if not meshcore_available():
         return {}
     from .._meshcore import cad_certify_coedge_gaps_batch
-    from ..meshing.providers._native_cad_bundle import CadBundleSupportError
+    from ..geometry.brep._native_bundle import CadBundleSupportError
 
     active_coedges: list[int] = []
     unique_surfaces: dict[int, int] = {}

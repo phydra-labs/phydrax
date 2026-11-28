@@ -301,7 +301,16 @@ def _validate_chart_association(
             for item in charts.associations
             if item.target_entity_set_id == mesh.entity_set(0).entity_set_id
         )
-        if len(root_tables) != 1 or not _same_rows(parent, root_tables[0]):
+        if len(root_tables) != 1:
+            raise ValueError(
+                "Wall rows must retain the independently charted source association."
+            )
+        root_table = root_tables[0]
+        if not isinstance(root_table, GeometryAssociation):
+            raise TypeError(
+                "Surface source charts require canonical GeometryAssociation values."
+            )
+        if not _same_rows(parent, root_table):
             raise ValueError(
                 "Wall rows must retain the independently charted source association."
             )
@@ -367,7 +376,14 @@ def validate_full_boundary_charts(
         )
     charts.require_root(charts.mesh, charts.geometry)
     charts.require_bound(charts.mesh, charts.geometry, source.fidelity_source)
+    chart_associations: list[GeometryAssociation] = []
     for table in charts.associations:
+        if not isinstance(table, GeometryAssociation):
+            raise TypeError(
+                "Surface source charts require canonical GeometryAssociation values."
+            )
+        chart_associations.append(table)
+    for table in chart_associations:
         if (
             table.exact
             or table.provenance is not GeometryAssociationProvenance.PROVIDER
@@ -383,7 +399,7 @@ def validate_full_boundary_charts(
             )
     vertex_tables = tuple(
         item
-        for item in charts.associations
+        for item in chart_associations
         if item.target_entity_set_id == charts.mesh.entity_set(0).entity_set_id
     )
     if len(vertex_tables) != 1:
@@ -413,7 +429,7 @@ def validate_full_boundary_charts(
     root_proof = _validate_chart_association(charts, vertex_tables[0], tolerance, None)
     face_tables = tuple(
         item
-        for item in charts.associations
+        for item in chart_associations
         if item.target_entity_set_id == charts.mesh.entity_set(2).entity_set_id
     )
     face_rows = {}
@@ -470,7 +486,7 @@ def validate_full_boundary_charts(
         )
     curve_tables = tuple(
         table
-        for table in charts.associations
+        for table in chart_associations
         if table.association_kind is GeometryAssociationKind.CURVE
         and table.target_entity_set_id == charts.mesh.entity_set(1).entity_set_id
     )

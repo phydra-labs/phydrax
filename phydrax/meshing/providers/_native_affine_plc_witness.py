@@ -13,6 +13,7 @@ import numpy as np
 from ...discretization import CellGeometrySpec, CellMesh
 from ...discretization._cell_geometry_validity import cell_geometry_id
 from ...discretization._reference_cell import reference_cell_topology
+from ...discretization._topology import simplex_volume_entities, volume_cell_entity_rows
 from ...geometry._affine_plc_boundary import AffinePlcBoundarySource
 from ...geometry._planar_primitives import (
     area2,
@@ -29,7 +30,6 @@ from ...geometry._source_boundary_records import (
     SourceBoundaryChartWitness,
 )
 from .._volume_generation import VolumeConstruction
-from ._native_plc_geometry import simplex_volume_entities, volume_cell_entity_rows
 from ._native_sources import NativePlcSource
 
 

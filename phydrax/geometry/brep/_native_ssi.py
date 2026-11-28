@@ -22,14 +22,6 @@ from ..._meshcore import (
 from ..._strict import StrictModule
 from ...discretization._exact_algebraic_geometry import coefficient_endpoint
 from ...interchange._cad import CadCurveFitPolicy
-from ...meshing.providers._native_cad_bundle import (
-    _coefficient_sources,
-    _computed_coefficient_intervals,
-    _NodeBank,
-    _ragged,
-    cad_entity_model,
-    CadBundleSupportError,
-)
 from ...typing import checked
 from .._rational import fraction_down, fraction_up, rational_cross, rational_dot
 from ._certified_approximation import (
@@ -57,6 +49,14 @@ from ._intersection_curve import (
     orthogonal_cylinder_family,
     SurfacePairSystem,
     SurfaceRegion,
+)
+from ._native_bundle import (
+    _coefficient_sources,
+    _computed_coefficient_intervals,
+    _NodeBank,
+    _ragged,
+    cad_entity_model,
+    CadBundleSupportError,
 )
 from ._patches import (
     AbstractSurfacePatch,

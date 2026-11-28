@@ -50,8 +50,8 @@ from .brep._source_shell_admissibility import _single_shell_topology
 
 
 if TYPE_CHECKING:
-    from ..meshing._result import CellMeshingResult
     from ._source_boundary_records import SourceBoundaryQuery
+    from ._source_contracts import AbstractCellMeshingResult
 
 
 type _Vector = tuple[Fraction, Fraction, Fraction]
@@ -400,7 +400,7 @@ class BRepTorusMaterialMap(StrictModule, NonTrainableState):
     source_chart_id: str = eqx.field(static=True)
 
     def __init__(
-        self, result: CellMeshingResult, source_query: SourceBoundaryQuery, /
+        self, result: AbstractCellMeshingResult, source_query: SourceBoundaryQuery, /
     ) -> None:
         charts = result.surface_source
         if charts is None:

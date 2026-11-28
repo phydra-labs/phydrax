@@ -254,8 +254,7 @@ def _implicit_scope_banks(
     /,
 ) -> tuple[tuple[np.ndarray, tuple[tuple[str, tuple[str, ...]], ...], str], ...]:
     """Reuse the native implicit source's canonical strata and numeric IDs."""
-    from ...meshing._plc_source import _numeric_entity_ids
-    from ...meshing.providers._native_sources import _prepare_source_scope_bank
+    from .._source_identity import _numeric_entity_ids, _prepare_source_scope_bank
 
     entities = (
         (),

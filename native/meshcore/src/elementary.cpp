@@ -44,7 +44,7 @@
 #include "capi_guard.hpp"
 #include "floating_point_mode.hpp"
 #include "parallel.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 #include "rounding.hpp"
 #include "small_trig_table.hpp"
 

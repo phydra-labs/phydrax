@@ -17,7 +17,7 @@
 #include "bvh_query.hpp"
 #include "cad_geometry.hpp"
 #include "check.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_cadcore.h"
 
 namespace {
 

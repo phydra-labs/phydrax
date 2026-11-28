@@ -10,7 +10,7 @@
 
 #include "brep_session.hpp"
 #include "cad_geometry.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_cadcore.h"
 
 namespace phx::mc::cad {
 

@@ -1,6 +1,6 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
 // Checked integer leading principal minors of a symmetric polynomial matrix.
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 #include "capi_guard.hpp"
 #include "parallel.hpp"
 #include "wide_integer.hpp"

@@ -673,7 +673,7 @@ def _cad_rows() -> tuple[_Row, ...]:
     # The row size is h in units of 1e-5.
     import phydrax as phx
     from phydrax.geometry._meshing_domain import MeshingDomain
-    from phydrax.meshing.providers._native_cad_bundle import cad_geometry_bundle
+    from phydrax.geometry.brep._native_bundle import cad_geometry_bundle
 
     contract = phx.SpatialCoordinateContract.si()
     cylinders = (
@@ -834,7 +834,7 @@ def _cad_step_washer_rows() -> tuple[_Row, ...]:
 def _cad_sphere_rows() -> tuple[_Row, ...]:
     import phydrax as phx
     from phydrax.geometry._meshing_domain import MeshingDomain
-    from phydrax.meshing.providers._native_cad_bundle import cad_geometry_bundle
+    from phydrax.geometry.brep._native_bundle import cad_geometry_bundle
 
     solid = phx.geometry.brep.brep_sphere(
         1.0,

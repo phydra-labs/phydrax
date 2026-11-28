@@ -27,6 +27,7 @@ from phydrax.geometry._meshing_domain import (
 )
 from phydrax.geometry._planar_embedding import PlanarEmbedding
 from phydrax.geometry.brep._constructors import brep_box, brep_cylinder, brep_sphere
+from phydrax.geometry.brep._native_bundle import cad_geometry_bundle
 from phydrax.geometry.brep._patches import (
     AbstractSurfacePatch,
     BSplineSurfacePatch,
@@ -73,7 +74,6 @@ from phydrax.meshing._polyhedral_generation import NativePolyhedralSchedule
 from phydrax.meshing._scope import MeshingEntityKind
 from phydrax.meshing._volume_generation import NativeVolumeSchedule, PlcSearchBudget
 from phydrax.meshing.providers import _native_cad_mesh as native_cad_mesh
-from phydrax.meshing.providers._native_cad_bundle import cad_geometry_bundle
 from phydrax.meshing.providers._native_octree_hex import (
     _compliance as octree_compliance,
     _publish as octree_publish,

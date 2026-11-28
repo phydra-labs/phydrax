@@ -13,29 +13,30 @@ from typing import NamedTuple, TYPE_CHECKING
 import jax.numpy as jnp
 import numpy as np
 
-from ...geometry._mesh_certificates import _same_tree_content
-from ...geometry._meshing_domain import MeshingDomain, SourcePreparation
-from ...meshing._contracts import CellFamilyPolicy, CellMeshingTarget, SurfaceMeshingSpec
-from ...meshing._scope import MeshingScope
-from ...meshing._sizing import UniformSizeControl
-from ...meshing.providers._native_options import NativeMeshingOptions
-from ...meshing.providers._native_schedules import (
+from ..geometry._mesh_certificates import _same_tree_content
+from ..geometry._meshing_domain import MeshingDomain, SourcePreparation
+from ..geometry._rational import binary64_matmul
+from ..geometry.brep._assembly import BRepAffinePlacement, BRepAssemblyOccurrence
+from ..geometry.brep._constructors import BRepTessellationPolicy
+from ..geometry.brep._model import BRepModel, BRepTessellation
+from ..geometry.brep._tessellation_bridge import register_brep_tessellator
+from ..typing import checked
+from ._contracts import CellFamilyPolicy, CellMeshingTarget, SurfaceMeshingSpec
+from ._scope import MeshingScope
+from ._sizing import UniformSizeControl
+from .providers._native_options import NativeMeshingOptions
+from .providers._native_schedules import (
     NativeCurveSchedule,
     NativeSurfaceSchedule,
 )
-from ...meshing.providers._native_surface import prepare_native_surface
-from ...typing import checked
-from .._rational import binary64_matmul
-from ._assembly import BRepAffinePlacement, BRepAssemblyOccurrence
-from ._constructors import BRepTessellationPolicy
-from ._model import BRepModel, BRepTessellation
+from .providers._native_surface import prepare_native_surface
 
 
 if TYPE_CHECKING:
-    from ...discretization._surface_chart_records import SurfaceChartWitness
-    from ...geometry._source_fidelity_certificate import SourceFidelityCertificate
-    from ...meshing._native_construction import NativeMeshConstruction
-    from ._patches import AbstractSurfacePatch
+    from ..discretization._surface_chart_records import SurfaceChartWitness
+    from ..geometry._source_fidelity_certificate import SourceFidelityCertificate
+    from ..geometry.brep._patches import AbstractSurfacePatch
+    from ._native_construction import NativeMeshConstruction
 
 
 class _TessellationUnresolved(NotImplementedError):
@@ -149,11 +150,11 @@ def _construction_arrays(
     construction: NativeMeshConstruction,
     /,
 ) -> _TessellationRows:
-    from ...discretization._cell_geometry_validity import cell_geometry_id
-    from ...discretization._surface_chart_records import (
+    from ..discretization._cell_geometry_validity import cell_geometry_id
+    from ..discretization._surface_chart_records import (
         SurfaceRootMeshCellBinding,
     )
-    from ...meshing._association import GeometryAssociationKind
+    from ._association import GeometryAssociationKind
 
     mesh = construction.mesh
     if mesh.topological_dimension != 2 or mesh.ambient_dimension != 3:
@@ -262,7 +263,7 @@ def _construction_arrays(
         face_ids[row] = face
         triangle_occurrences[row] = occurrence_id
 
-    from ...discretization._surface_chart_records import (
+    from ..discretization._surface_chart_records import (
         rational_chart_tokens,
         SurfaceChartWitness,
     )
@@ -393,7 +394,7 @@ def _certify_construction(
     one a ``BRepModel`` binds instead of recomputing it. ``preparation`` is
     the tessellation's source preparation of the construction's domain.
     """
-    from ...geometry._source_fidelity import certify_source_fidelity
+    from ..geometry._source_fidelity import certify_source_fidelity
 
     organization = construction.organization
     surface_source = None if organization is None else organization.surface_source
@@ -679,5 +680,7 @@ def tessellate_brep_model(
             )
         linear_target = tighter
 
+
+register_brep_tessellator(tessellate_brep_model)
 
 __all__ = ["tessellate_brep_model"]

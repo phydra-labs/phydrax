@@ -892,7 +892,7 @@ def _region_seed_points(
             raise ValueError("A world seed has no finite index-space carrier.")
         if affine_source is None:
             raise ValueError("Affine seed inversion requires its categorical authority.")
-        from ._compartments import _compartment_codes
+        from ..geometry._compartments import _compartment_codes
 
         codes, region_ids, _ = _compartment_codes(affine_source)
         if region_ids != complex_.region_ids:

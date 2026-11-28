@@ -536,6 +536,10 @@ def _build_wall_record_context(
     )
     curve_rows: dict[int, tuple[GeometryAssociation, int]] = {}
     for table in curve_tables:
+        if not isinstance(table, GeometryAssociation):
+            raise TypeError(
+                "Surface source charts require canonical GeometryAssociation values."
+            )
         for row, identifier in enumerate(table.target_global_ids):
             if int(identifier) in curve_rows:
                 raise ValueError("Root wall curve edge has duplicate source rows.")
@@ -547,6 +551,10 @@ def _build_wall_record_context(
     )
     root_face_rows: dict[int, tuple[GeometryAssociation, int]] = {}
     for table in face_tables:
+        if not isinstance(table, GeometryAssociation):
+            raise TypeError(
+                "Surface source charts require canonical GeometryAssociation values."
+            )
         for row, identifier in enumerate(table.target_global_ids):
             if int(identifier) in root_face_rows:
                 raise ValueError("Root wall face has duplicate source rows.")

@@ -11,7 +11,7 @@
 #include "bvh_query.hpp"
 #include "capi_guard.hpp"
 #include "floating_point_mode.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 struct phx_mc_affine_tet_locator {
   phx::mc::bvh::LocateTree nodes;

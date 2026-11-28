@@ -2385,9 +2385,9 @@ def assemble_brep_model(
     )
     if tessellation is None or not patches:
         return model
-    from ._tessellation import tessellate_brep_model
+    from ._tessellation_bridge import invoke_brep_tessellator
 
-    realization, certificate = tessellate_brep_model(model, tessellation)
+    realization, certificate = invoke_brep_tessellator(model, tessellation)
     return BRepModel(
         geometry=geometry,
         patches=patches,

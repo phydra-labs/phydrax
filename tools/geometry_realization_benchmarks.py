@@ -41,7 +41,7 @@ from phydrax.geometry.brep import (
     BRepTessellationPolicy,
 )
 from phydrax.geometry.brep._patches import BSplineCurve, BSplineSurfacePatch, LineCurve
-from phydrax.geometry.brep._tessellation import tessellate_brep_model
+from phydrax.meshing import tessellate_brep_model
 from phydrax.operators.integral.layer_potential._galerkin3d import (
     LaplaceSingleLayerDP0GalerkinPolicy3D,
 )

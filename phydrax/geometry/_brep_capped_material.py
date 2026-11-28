@@ -32,8 +32,8 @@ from .brep._trim_helpers import period_scalar_bounds
 
 
 if TYPE_CHECKING:
-    from ..meshing._result import CellMeshingResult
     from ._source_boundary_records import SourceBoundaryQuery
+    from ._source_contracts import AbstractCellMeshingResult
 
 
 def _real(value: ChartScalar, /) -> float:
@@ -114,7 +114,7 @@ class BRepCappedMaterialMap(StrictModule, NonTrainableState):
     binding_identity: tuple[str, ...] = eqx.field(static=True)
 
     def __init__(
-        self, result: CellMeshingResult, source_query: SourceBoundaryQuery, /
+        self, result: AbstractCellMeshingResult, source_query: SourceBoundaryQuery, /
     ) -> None:
         charts = result.surface_source
         if charts is None:

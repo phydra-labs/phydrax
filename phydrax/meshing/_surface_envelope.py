@@ -23,6 +23,7 @@ from .._trainable import NonTrainableState
 from .._validation import canonical_identifier, finite_real_scalar
 from ..discretization import CellGeometrySpec, CellMesh, reference_cell_topology
 from ..discretization._cell_geometry_validity import cell_geometry_id
+from ..discretization._topology import simplex_volume_entities, volume_cell_entity_rows
 from ..geometry._domain_boundary import MeshingDomainBoundarySource
 from ..geometry._domain_coverage import PiecewiseLinearDomain
 from ..geometry._piecewise_linear_boundary import PiecewiseLinearBoundarySource
@@ -33,6 +34,7 @@ from ..geometry._source_boundary_records import (
     SourceBoundaryPointWitness,
     SurfaceEnvelopeDistanceWitness,
 )
+from ..geometry._source_identity import _numeric_entity_ids
 from ..geometry.reconstruction._boundary import ReconstructedTriangleBoundarySource
 from ..geometry.reconstruction._core import ReconstructedGeometrySource
 from ..geometry.reconstruction._envelope import (
@@ -61,16 +63,12 @@ from ._native_construction import (
     NativeMeshOrganization,
 )
 from ._organization import MeshLabel
-from ._plc_source import _numeric_entity_ids, PiecewiseLinearComplex
+from ._plc_source import PiecewiseLinearComplex
 from ._result import MeshingComplianceReport
 from ._scope import MeshingEntityKind
 from ._sizing import UniformSizeControl
 from ._volume_generation import _shape_targets_gated, NativeVolumeSchedule
 from .providers._native_options import NativeMeshingOptions
-from .providers._native_plc_geometry import (
-    simplex_volume_entities,
-    volume_cell_entity_rows,
-)
 from .providers._native_sources import NativePlcSource
 from .providers._native_volume import PreparedPlcVolume, volume_support_issues
 

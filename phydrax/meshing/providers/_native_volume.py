@@ -25,7 +25,12 @@ from ...discretization._cell_mesh import (
     SimplicialConnectivity,
     sorted_tetrahedron_faces,
 )
-from ...discretization._topology import _row_order, row_positions, sorted_unique_rows
+from ...discretization._topology import (
+    _row_order,
+    row_positions,
+    simplex_volume_entities,
+    sorted_unique_rows,
+)
 from ...geometry._affine_plc_boundary import AffinePlcBoundarySource
 from ...geometry._affine_plc_domain import AffinePlcDomain
 from ...geometry._affine_plc_geometry import map_affine_plc_mesh
@@ -34,6 +39,7 @@ from ...geometry._domain_coverage import PiecewiseLinearDomain
 from ...geometry._mapped_reference_boundary import MappedReferenceBoundarySource
 from ...geometry._planar_coverage import PlcSourcePointWitness
 from ...geometry._source_boundary_records import SourceBoundaryChartWitness
+from ...geometry._source_identity import _SourceEntityScopes
 from ...typing import checked
 from .._association import (
     GeometryAssociation,
@@ -61,7 +67,7 @@ from .._organization import (
     RegionBoundaryEvidence,
 )
 from .._result import MeshingComplianceReport
-from .._scope import _SourceEntityScopes, MeshingEntityKind, MeshingScope
+from .._scope import MeshingEntityKind, MeshingScope
 from .._sizing import (
     edge_length_measures,
     S3_BOUNDARY_EDGE_SIZE,
@@ -87,7 +93,6 @@ from ._native_plc_geometry import (
     mapped_plc_reference_map,
     physical_plc_tetrahedra,
     plc_curve_chart_witness,
-    simplex_volume_entities,
 )
 from ._native_sources import NativePlcSource
 

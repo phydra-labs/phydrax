@@ -1,6 +1,6 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
 // Checked ordinary polynomial determinants and exact Bernstein integration.
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 #include "capi_guard.hpp"
 #include "parallel.hpp"
 #include "wide_integer.hpp"

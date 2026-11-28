@@ -20,8 +20,6 @@ from .._fingerprint import (
     compact_array_tree_fingerprint,
 )
 from .._live_proofs import _same_fingerprint, live_content_fingerprint, LiveProofLedger
-from .._strict import StrictModule
-from .._trainable import NonTrainableState
 from .._validation import normalized_identifier
 from ..discretization import CellGeometrySpec
 from ..discretization._cell_geometry_validity import cell_geometry_id
@@ -30,7 +28,9 @@ from ..discretization._surface_chart_records import (
     SurfaceRootMeshCellBinding,
 )
 from ..geometry._global_embedding import GlobalEmbeddingCertificate
+from ..geometry._source_contracts import AbstractPiecewiseLinearComplex
 from ..geometry._source_fidelity_certificate import SourceFidelityCertificate
+from ..geometry._source_identity import _numeric_entity_ids
 from ..geometry._surface_source_support import SurfaceSourceCharts
 from ..typing import (
     checked,
@@ -112,27 +112,6 @@ def _identifier_bank(
     if len(set(zip(identifiers, occurrence_paths, strict=True))) != count:
         raise ValueError(
             f"{name} and occurrence paths must uniquely identify each source entity."
-        )
-    return identifiers
-
-
-def _numeric_entity_ids(
-    kind: str,
-    values: tuple[str, ...],
-    occurrence_paths: tuple[tuple[str, ...], ...],
-    /,
-) -> tuple[int, ...]:
-    identifiers = tuple(
-        int(
-            canonical_fingerprint({"kind": kind, "value": (value, path)})[:16],
-            16,
-        )
-        & ((1 << 63) - 1)
-        for value, path in zip(values, occurrence_paths, strict=True)
-    )
-    if len(set(identifiers)) != len(identifiers):
-        raise ValueError(
-            f"Authored {kind} identity/occurrence pairs collide in the int64 scope projection."
         )
     return identifiers
 
@@ -334,6 +313,7 @@ def _certify_cad_surface(
     ``stored_fidelity`` is a retained certificate being replayed; the
     certification adopts it once the recomputation reproduces it.
     """
+    from ._association import GeometryAssociation
     from ._certification import MeshCertificationReport
     from ._certification_inputs import (
         MeshCertificationInputs,
@@ -386,10 +366,17 @@ def _certify_cad_surface(
         feature_source=domain,
         validated=validated,
     )
+    surface_associations: list[GeometryAssociation] = []
+    for item in surface.associations:
+        if not isinstance(item, GeometryAssociation):
+            raise TypeError(
+                "Surface source charts require canonical GeometryAssociation values."
+            )
+        surface_associations.append(item)
     report = MeshCertificationReport(
         inputs,
         organization=NativeMeshOrganization(
-            associations=surface.associations,
+            associations=tuple(surface_associations),
             multiregion_surface=topology,
         ),
         validated=validated,
@@ -823,7 +810,7 @@ def _declared_facet_planes(
 
 
 @final
-class PiecewiseLinearComplex(StrictModule, NonTrainableState):
+class PiecewiseLinearComplex(AbstractPiecewiseLinearComplex):
     """Oriented three-dimensional piecewise-linear source for solid filling.
 
     ``polygon_facets`` groups polygon loops into source facets. Each row of
@@ -1417,6 +1404,12 @@ class PiecewiseLinearComplex(StrictModule, NonTrainableState):
     @property
     def region_count(self) -> int:
         return len(self.region_ids)
+
+    def rebuild_from_stored(self, /) -> PiecewiseLinearComplex:
+        return PiecewiseLinearComplex.from_stored_fields(self)
+
+    def validated_cad_ancestry_digest(self, /) -> str:
+        return _validated_cad_ancestry_digest(self)
 
 
 __all__ = ["PiecewiseLinearComplex", "PlcBoundaryPolicy"]

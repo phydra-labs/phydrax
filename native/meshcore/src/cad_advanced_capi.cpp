@@ -12,7 +12,7 @@
 #include "cad_ssi.hpp"
 #include "capi_guard.hpp"
 #include "floating_point_mode.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_cadcore.h"
 
 namespace {
 

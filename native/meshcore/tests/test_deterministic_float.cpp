@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "check.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 namespace {
 

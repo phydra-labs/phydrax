@@ -21,7 +21,7 @@
 #include "angle.hpp"
 #include "check.hpp"
 #include "floating_point_mode.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 #include <vector>
 #include "rounding.hpp"

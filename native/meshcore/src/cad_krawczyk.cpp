@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "cad_math.hpp"
+#include "deterministic_float.hpp"
 #include "dyadic.hpp"
 #include "floating_point_mode.hpp"
 
@@ -626,49 +627,8 @@ bool solve_dense_linear(int32_t dim, const double* matrix, const double* rhs,
 }
 
 bool invert_dense_matrix(int32_t dim, const double* matrix, double* inverse) noexcept {
-  if (dim < 1 || dim > kMaxKrawczykDim || matrix == nullptr || inverse == nullptr) return false;
-  double aug[kMaxKrawczykDim][2 * kMaxKrawczykDim];
-  for (int32_t i = 0; i < dim; ++i) {
-    for (int32_t j = 0; j < dim; ++j) {
-      const double v = matrix[i * dim + j];
-      if (!std::isfinite(v)) return false;
-      aug[i][j] = v;
-      aug[i][dim + j] = (i == j) ? 1.0 : 0.0;
-    }
-  }
-  for (int32_t col = 0; col < dim; ++col) {
-    int32_t pivot_row = col;
-    double best = std::fabs(aug[col][col]);
-    for (int32_t row = col + 1; row < dim; ++row) {
-      const double cand = std::fabs(aug[row][col]);
-      if (cand > best) {
-        best = cand;
-        pivot_row = row;
-      }
-    }
-    if (!(best > 0.0) || !std::isfinite(best)) return false;
-    if (pivot_row != col) {
-      for (int32_t j = 0; j < 2 * dim; ++j) std::swap(aug[col][j], aug[pivot_row][j]);
-    }
-    const double inv_pivot = 1.0 / aug[col][col];
-    if (!std::isfinite(inv_pivot)) return false;
-    for (int32_t j = 0; j < 2 * dim; ++j) aug[col][j] *= inv_pivot;
-    aug[col][col] = 1.0;
-    for (int32_t row = 0; row < dim; ++row) {
-      if (row == col) continue;
-      const double factor = aug[row][col];
-      if (factor == 0.0) continue;
-      for (int32_t j = 0; j < 2 * dim; ++j) aug[row][j] -= factor * aug[col][j];
-    }
-  }
-  for (int32_t i = 0; i < dim; ++i) {
-    for (int32_t j = 0; j < dim; ++j) {
-      const double val = aug[i][dim + j];
-      if (!std::isfinite(val)) return false;
-      inverse[i * dim + j] = val;
-    }
-  }
-  return true;
+  static_assert(kMaxKrawczykDim == phx::mc::deterministic::kMaxSmallMatrixDim);
+  return phx::mc::deterministic::invert_small_matrix(dim, matrix, inverse);
 }
 
 void bind_interval_workspace(IntervalEvaluationWorkspace& ws, const double* coeff_lo,

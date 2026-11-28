@@ -11,6 +11,12 @@ import inspect
 from collections.abc import Callable, Mapping
 from typing import Any, NoReturn
 
+from ..._model._archive_io import _same_model_content, _same_restore_content
+from ..._model._archive_registry import (
+    _register_artifact_types,
+    RestoreContext,
+    TypeRegistrar,
+)
 from ..._model._structure import (
     DistributedFiniteElementTransferArchiveRecipe,
     FiniteElementAcceptedStateArchiveRecipe,
@@ -26,8 +32,6 @@ from ..._model._structure import (
     PeriodicFiniteElementTransferArchiveRecipe,
     SparseCoordinateOperatorArchiveRecipe,
 )
-from ._io import _same_model_content, _same_restore_content
-from ._registry import _register_artifact_types, RestoreContext, TypeRegistrar
 
 
 def _hp_epoch_archive_recipe(value: Any, /) -> FiniteElementHPEpochArchiveRecipe:
@@ -884,8 +888,8 @@ def _restore_cell_geometry_transition(item: Any, restore: RestoreContext, /) -> 
         CellGeometryTransition,
         CellGeometryTransitionEvidence,
     )
-    from ...geometry._surface_source_archive import _geometry
     from .._mixed_adaptation import _require_retained_bank_origin
+    from .._surface_source_archive import _geometry
 
     source = restore(item.source_mesh)
     target = restore(item.target_mesh)

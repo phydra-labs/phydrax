@@ -49,11 +49,10 @@ from .._source_boundary_records import (
 from .._source_fidelity_certificate import (
     SourceFidelityWitness,
 )
-from .._source_identity import source_entity_id
+from .._source_identity import _SourceEntityScopes, source_entity_id
 
 
 if TYPE_CHECKING:
-    from ...meshing._scope import _SourceEntityScopes
     from ..implicit._adaptive_discovery import (
         AdaptiveImplicitBoundarySource,
         AdaptiveImplicitSurface,
@@ -1028,8 +1027,6 @@ def validate_source_entity_scope(
     /,
 ) -> None:
     """Require a query to reproduce every authored entity/chart in a feature scope."""
-    from ...meshing._scope import _SourceEntityScopes
-
     if not isinstance(query, SourceBoundaryQuery):
         raise TypeError("query must implement SourceBoundaryQuery.")
     if not isinstance(feature_source, _SourceEntityScopes):

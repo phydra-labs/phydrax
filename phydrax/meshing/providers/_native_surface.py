@@ -91,8 +91,8 @@ from ..._trainable import NonTrainableState
 from ...discretization import CellGeometrySpec
 from ...discretization._cell_geometry_validity import cell_geometry_id
 from ...discretization._reference_cell import reference_cell_topology
+from ...geometry._source_identity import _numeric_entity_ids
 from ...geometry.brep._source_correspondence import _affine_curve_coefficients
-from .._plc_source import _numeric_entity_ids
 from ._native_options import NativeMeshingOptions
 from ._native_schedules import NativeSurfaceSchedule
 from ._native_surface_association import (

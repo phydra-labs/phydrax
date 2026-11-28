@@ -438,7 +438,7 @@ def _cad_surface() -> tuple[MeshingDomain, CellMeshingResult]:
 
 def test_surface_source_currentness_after_rebuild_and_tree_edits() -> None:
     from phydrax._model._structure import model_archive_projection
-    from phydrax.geometry._surface_source_archive import restore_surface_source_charts
+    from phydrax.meshing._surface_source_archive import restore_surface_source_charts
 
     _, surface = _cad_surface()
     source = surface.surface_source
@@ -472,7 +472,7 @@ def test_surface_source_projected_recipe_reconstructs_canonical_owners() -> None
     from phydrax._archive_columns import ExactTensorArchiveRecipe
     from phydrax._model._structure import model_archive_projection
     from phydrax.discretization._cell_geometry_transition_types import cell_geometry_id
-    from phydrax.geometry._surface_source_archive import restore_surface_source_charts
+    from phydrax.meshing._surface_source_archive import restore_surface_source_charts
 
     _, surface = _cad_surface()
     source = surface.surface_source

@@ -2297,7 +2297,7 @@ def _try_native_coedge_gap_batch(
 
     if not meshcore_available():
         return {}
-    from ...meshing.providers._native_cad_bundle import (
+    from ._native_bundle import (
         cad_entity_model,
         CadBundleSupportError,
     )

@@ -33,6 +33,7 @@ from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...discretization import CellGeometrySpec, PreparedTensorGrid
 from ...discretization._cell_geometry_validity import cell_geometry_id
+from ...discretization._topology import simplex_volume_entities, volume_cell_entity_rows
 from ...geometry._contracts import CompiledGeometry
 from ...geometry._interval_enclosure import (
     IntervalExtensionError,
@@ -115,7 +116,6 @@ from .._volume_generation import (
     VolumeConstruction,
 )
 from ._native_options import NativeMeshingOptions
-from ._native_plc_geometry import simplex_volume_entities, volume_cell_entity_rows
 from ._native_sources import NativeImplicitSource, NativePlcSource
 from ._native_volume import (
     _boundary_face_entities,

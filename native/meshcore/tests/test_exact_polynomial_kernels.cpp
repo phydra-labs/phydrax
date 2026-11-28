@@ -1,6 +1,6 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #include "check.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 #include "wide_integer.hpp"
 #include <algorithm>
 #include <array>

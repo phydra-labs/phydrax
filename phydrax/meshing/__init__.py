@@ -112,6 +112,7 @@ _DEFERRED_EXPORTS = {
     "BoundaryLayerMesh": "._boundary_layer",
     "BoundaryLayerPolicy": "._boundary_layer",
     "prepare_boundary_layers": "._boundary_layer",
+    "tessellate_brep_model": "._brep_tessellation",
     "canonicalize_cell_mesh": "._canonical",
     "certify_cell_mesh": "._canonical",
     "CellFamilyPolicy": "._contracts",
@@ -466,6 +467,7 @@ if TYPE_CHECKING:
         BoundaryLayerPolicy,
         prepare_boundary_layers,
     )
+    from ._brep_tessellation import tessellate_brep_model
     from ._canonical import canonicalize_cell_mesh, certify_cell_mesh
     from ._certification import MeshCertificationReport as MeshCertificationReport
     from ._certification_inputs import MeshCertificationInputs as MeshCertificationInputs
@@ -1286,6 +1288,7 @@ __all__ = [
     "resolve_size_controls",
     "size_field_metric",
     "summarize_cell_quality",
+    "tessellate_brep_model",
     "validate_mesh_labels",
     "validate_mesh_zones",
     "verify_curved_geometry",

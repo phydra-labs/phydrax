@@ -127,7 +127,9 @@ def _forged_plc(
                 for i, value in enumerate(associations)
                 if value.association_kind is GeometryAssociationKind.CURVE
             )
-            associations[index] = _changed_interval(associations[index])
+            curve_association = associations[index]
+            assert isinstance(curve_association, GeometryAssociation)
+            associations[index] = _changed_interval(curve_association)
             object.__setattr__(charts, "associations", tuple(associations))
         object.__setattr__(charts, "source_chart_id", charts._identity())
         object.__setattr__(forged, "cad_source_charts", charts)

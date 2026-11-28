@@ -31,7 +31,6 @@ transfer and projection (:func:`rederive_association`).
 from __future__ import annotations
 
 from collections.abc import Callable
-from enum import StrEnum
 from fractions import Fraction
 from functools import partial
 from itertools import chain, repeat
@@ -71,6 +70,12 @@ from ..geometry._source_boundary_records import (
     SourceBoundaryChartWitness,
     SourceBoundaryFaceImageWitness,
     SourceBoundaryImagePullback,
+)
+from ..geometry._source_contracts import (
+    AbstractGeometryAssociation,
+    GeometryAssociationKind,
+    GeometryAssociationProvenance,
+    GeometrySourceEntityRole,
 )
 from ..geometry._source_identity import source_entity_id
 from ..geometry.brep._projection_contracts import (
@@ -878,38 +883,6 @@ def _validate_target_reference_piece_rows(
             raise ValueError("Target face pieces must be unique and in canonical order.")
 
 
-class GeometryAssociationKind(StrEnum):
-    BREP = "brep"
-    SURFACE = "surface"
-    IMPLICIT = "implicit"
-    PIECEWISE_LINEAR = "piecewise_linear"
-    MAPPED_REFERENCE = "mapped_reference"
-    CURVE = "curve"
-
-
-class GeometrySourceEntityRole(StrEnum):
-    """Source stratum role; not inferred from ambient dimension or row position."""
-
-    VERTEX = "vertex"
-    EDGE = "edge"
-    FACET = "facet"
-    REGION = "region"
-
-
-class GeometryAssociationProvenance(StrEnum):
-    """How the rows were established.
-
-    ``PROVIDER``: emitted by the generating mesher. ``LINEAGE``: propagated
-    through an exact topology lineage from ``parent_association_id``.
-    ``CLASSIFICATION``: derived by geometric classification and projection
-    (optionally restricted by classification transfer from the parent).
-    """
-
-    PROVIDER = "provider"
-    LINEAGE = "lineage"
-    CLASSIFICATION = "classification"
-
-
 class AssociationEntityClasses(NamedTuple):
     """Source stratum labels consumed by topology-adaptation constraints."""
 
@@ -1158,7 +1131,7 @@ def _fraction_rows_fingerprint(rows: tuple[tuple[Fraction, ...] | None, ...], /)
 
 
 @final
-class GeometryAssociation(StrictModule, NonTrainableState):
+class GeometryAssociation(AbstractGeometryAssociation):
     """Audited map from exact mesh entities to authoritative geometry entities.
 
     The per-row static banks (source entity IDs, roles, occurrence paths,
@@ -1850,6 +1823,9 @@ class GeometryAssociation(StrictModule, NonTrainableState):
         if not np.array_equal(targets[rows], requested):
             raise ValueError("Geometry association does not classify every requested ID.")
         return rows
+
+    def restored_copy(self, /) -> GeometryAssociation:
+        return GeometryAssociationArchiveRecipe.from_association(self).restore()
 
 
 class GeometryAssociationArchiveRecipe(NamedTuple):

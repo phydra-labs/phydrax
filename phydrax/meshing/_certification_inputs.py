@@ -36,6 +36,7 @@ from ..geometry._source_fidelity import (
     ValidatedSourceFidelityWitness,
 )
 from ..geometry._source_fidelity_certificate import SourceFidelityWitness
+from ..geometry._source_identity import _SourceEntityScopes
 from ..geometry.implicit._analytic_profile import AnalyticImplicitProfile
 from ..geometry.implicit._tubular_projection_coverage import (
     TubularProjectionBoundaryWitness,
@@ -46,7 +47,6 @@ from ._controls import ProtectedFeature
 from ._layer_core_root_geometry import ComputedLayerCoreRoot, LayerCoreRootGeometry
 from ._native_cad_certificate import NativeCadSurfaceWitness
 from ._native_cad_records import NativeCadRecords
-from ._scope import _SourceEntityScopes
 
 
 type ScopedFidelityInput = tuple[SourceBoundaryQuery, SourceFidelityWitness, float]

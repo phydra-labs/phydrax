@@ -33,7 +33,6 @@ from ..._strict import StrictModule
 from ..._validation import positive_finite_float
 from ...discretization._exact_algebraic_geometry import coefficient_endpoint, ExactScalar
 from ...ein import contract
-from ...meshing.providers._native_cad_bundle import cad_entity_model
 from ...typing import checked, parse
 from ..surface._g1_multipatch import ExtraordinaryCornerCapResult
 from ._bspline_ops import (
@@ -57,6 +56,7 @@ from ._certified_approximation import (
 from ._differentiable import _realized_bspline_basis
 from ._edge_classification import brep_edge_classification, BRepEdgeClassification
 from ._model import BRepEntityId, BRepModel
+from ._native_bundle import cad_entity_model
 from ._patches import (
     AbstractCurve,
     AbstractSurfacePatch,

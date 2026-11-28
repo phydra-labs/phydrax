@@ -7,10 +7,11 @@
 #include "capi_guard.hpp"
 #include "deterministic_float.hpp"
 #include "floating_point_mode.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace {
 
@@ -77,6 +78,29 @@ int32_t phx_mc_deterministic_symmetric_eigen3(int64_t count, const double* matri
     }
   }
   return PHX_MC_OK;
+}
+
+int32_t phx_mc_invert_small_matrices(int64_t count, int32_t dim, const double* matrices,
+                                     double* inverses) {
+  return phx::mc::guarded([&]() -> int32_t {
+    if (count < 0 || dim < 1 || dim > phx::mc::deterministic::kMaxSmallMatrixDim) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    if (count > 0 && (matrices == nullptr || inverses == nullptr)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    const phx::mc::GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    const std::size_t stride = static_cast<std::size_t>(dim) * static_cast<std::size_t>(dim);
+    for (int64_t i = 0; i < count; ++i) {
+      const double* m = matrices + static_cast<std::size_t>(i) * stride;
+      double* inv = inverses + static_cast<std::size_t>(i) * stride;
+      if (!phx::mc::deterministic::invert_small_matrix(dim, m, inv)) {
+        std::memset(inv, 0, stride * sizeof(double));
+      }
+    }
+    return PHX_MC_OK;
+  });
 }
 
 }  // extern "C"

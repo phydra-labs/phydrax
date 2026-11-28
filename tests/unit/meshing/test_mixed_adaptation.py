@@ -1181,13 +1181,13 @@ def test_retained_coordinate_bank_rejects_rehashed_foreign_provenance(
     hex_pyramid_mesh: CellMesh,
     tmp_path: Path,
 ) -> None:
-    from phydrax.geometry._surface_source_archive import _geometry
     from phydrax.meshing._curving import _ExactCoordinateBankMap
     from phydrax.meshing._mixed_adaptation import (
         _require_retained_bank_origin,
         _RetainedCoordinateBank,
     )
     from phydrax.meshing._model_codec import _require_layer_endpoint_coordinate_origin
+    from phydrax.meshing._surface_source_archive import _geometry
 
     base = _curved_hex_pyramid_geometry(hex_pyramid_mesh)
     exact = base.source_coordinates()

@@ -18,7 +18,7 @@
 
 #include "cad_jet.hpp"
 #include "interval_program.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_cadcore.h"
 
 namespace phx::mc::cad {
 

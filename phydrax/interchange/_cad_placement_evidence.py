@@ -19,7 +19,7 @@ from ..geometry.brep._assembly import (
 from ..geometry.brep._constructors import BRepTessellationPolicy
 from ..geometry.brep._exact import square_root_interval
 from ..geometry.brep._model import BRepGeometry, BRepModel, BRepTessellation
-from ..geometry.brep._tessellation import tessellate_brep_model
+from ..geometry.brep._tessellation_bridge import invoke_brep_tessellator
 from ._cad import CadImportPolicy, refuse
 from ._cad_carriers import RigidPlacement
 from ._cad_placement_frame import pose_entry_error_bounds
@@ -149,7 +149,7 @@ def _realize_tessellation(
 ) -> BRepModel:
     if policy is None:
         return model
-    tessellation, certificate = tessellate_brep_model(model, policy)
+    tessellation, certificate = invoke_brep_tessellator(model, policy)
     return _model_with_geometry(model, model.geometry, tessellation, certificate)
 
 

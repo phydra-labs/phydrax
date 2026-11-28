@@ -40,7 +40,14 @@ from ...geometry._source_boundary_records import (
     SourceBoundaryQuery,
     SourceBoundaryRationalChartBank,
 )
-from ...geometry._source_identity import source_entity_id
+from ...geometry._source_contracts import AbstractNativePlcSource
+from ...geometry._source_identity import (
+    _numeric_entity_ids,
+    _plc_scope_set_id,
+    _prepare_source_scope_bank,
+    _SourceEntityScopes,
+    source_entity_id,
+)
 from ...geometry._surface_source_support import SurfaceSourceCharts
 from ...geometry.brep._projection import NativeBRepProjection, prepare_brep_projection
 from ...geometry.brep._projection_contracts import BRepProjectionPolicy
@@ -57,8 +64,8 @@ from .._association import (
 from .._boundary_layer import BoundaryLayerMesh, BoundaryLayerPolicy
 from .._controls import BlockInterfaceControl, BoundaryLayerControl
 from .._layer_core_regions import prepare_layer_region_identity
-from .._plc_source import _numeric_entity_ids, PiecewiseLinearComplex
-from .._scope import _SourceEntityScopes, MeshingScope
+from .._plc_source import PiecewiseLinearComplex
+from .._scope import MeshingScope
 from .._structured import TransfiniteBlock
 from .._sweep import SweepControl
 from ._native_schedules import NativeCurveSchedule, NativeSurfaceSchedule
@@ -145,24 +152,6 @@ def _plc_scope_bank(
             zip(names, paths, (int(value) for value in numeric.tolist()), strict=True),
             key=lambda row: row[2],
         )
-    )
-
-
-def _plc_scope_set_id(
-    source_id: str,
-    source_revision: str,
-    dimension: int,
-    bank: tuple[tuple[str, tuple[str, ...], int], ...],
-    /,
-) -> str:
-    return canonical_fingerprint(
-        {
-            "kind": "plc-meshing-entity-set",
-            "source_id": source_id,
-            "source_revision": source_revision,
-            "dimension": dimension,
-            "entities": tuple((name, path) for name, path, _ in bank),
-        }
     )
 
 
@@ -1442,48 +1431,6 @@ def _mapped_plc_root_relation(
     faces = _mapped_plc_face_overlay(inventory)
     edges = _mapped_plc_edge_partition(inventory)
     return _mapped_plc_assemble_relation(inventory, faces, edges)
-
-
-def _prepare_source_scope_bank(
-    source_id: str,
-    source_revision: str,
-    dimension: int,
-    records: tuple[tuple[str, str | int, tuple[str, ...], int], ...],
-    /,
-) -> tuple[np.ndarray, tuple[tuple[str, tuple[str, ...]], ...], str]:
-    bank = tuple(
-        (
-            source_entity_id(
-                source_id,
-                source_revision,
-                kind,
-                entity_id,
-                occurrence_path=path,
-            ),
-            path,
-            int(scope_id),
-        )
-        for kind, entity_id, path, scope_id in records
-    )
-    if (
-        len({scope_id for _, _, scope_id in bank}) != len(bank)
-        or len({(name, path) for name, path, _ in bank}) != len(bank)
-        or any(
-            scope_id < 0 or scope_id > np.iinfo(np.int64).max for _, _, scope_id in bank
-        )
-    ):
-        raise ValueError(
-            "Source scope IDs must bijectively identify declared entity keys."
-        )
-    ordered = tuple(sorted(bank, key=lambda row: row[2]))
-    identifiers = np.asarray([scope_id for _, _, scope_id in ordered], dtype=np.int64)
-    identifiers.setflags(write=False)
-    keys = tuple((name, path) for name, path, _ in ordered)
-    return (
-        identifiers,
-        keys,
-        _plc_scope_set_id(source_id, source_revision, dimension, ordered),
-    )
 
 
 def _prepare_projected_source_scope_bank(
@@ -2974,7 +2921,7 @@ class NativeCurveSource(StrictModule, NonTrainableState):
 
 
 @final
-class NativePlcSource(StrictModule, NonTrainableState):
+class NativePlcSource(AbstractNativePlcSource):
     """Oriented piecewise-linear complex bound to one source revision."""
 
     complex: PiecewiseLinearComplex

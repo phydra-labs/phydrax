@@ -13,7 +13,7 @@ from jax.typing import ArrayLike
 
 from ...._fingerprint import canonical_fingerprint
 from ....discretization._cell_mesh import CellMesh
-from ....meshing._plc_source import _numeric_entity_ids
+from ....geometry._source_identity import _numeric_entity_ids
 from ..._periodic import PeriodicPointOrbits
 from ._source import (
     _OwnerLocalPeriodicMeshAuthority,

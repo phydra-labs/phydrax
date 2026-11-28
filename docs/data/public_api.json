@@ -1,6 +1,6 @@
 {
   "kind": "public-api-manifest",
-  "manifest_id": "adc0325a58da492a159cad560de637ffa1cf49c38b515a56f777cafd75fdaf93",
+  "manifest_id": "59c9f29f58439385dcb3dcafef9335f9ec97310cb94486682c2f3120d9f4eeee",
   "modules": {
     "phydrax": [
       "phydrax.AbstractArrayModel",
@@ -27589,6 +27589,7 @@
       "phydrax.meshing.resolve_size_controls",
       "phydrax.meshing.size_field_metric",
       "phydrax.meshing.summarize_cell_quality",
+      "phydrax.meshing.tessellate_brep_model",
       "phydrax.meshing.validate_mesh_labels",
       "phydrax.meshing.validate_mesh_zones",
       "phydrax.meshing.verify_curved_geometry"

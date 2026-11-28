@@ -18,7 +18,7 @@ from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from .._validation import canonical_identifier
 from ..linalg._exact import determinant_exact
-from ._compartments import CompartmentMeshingSource
+from ._compartments import CompartmentMeshingSource, extract_compartment_lattice
 from ._domain_coverage import PiecewiseLinearDomain
 from ._rational import rational_vector
 
@@ -195,8 +195,6 @@ def _require_compartment_authority(
     """Reconstruct categorical face incidence and require the exact PLC partition."""
     if not isinstance(authority, CompartmentMeshingSource):
         raise TypeError("authority must be a CompartmentMeshingSource.")
-    from ..meshing._compartments import prepare_compartment_plc
-
     if (reference.source_id, revision) != (
         authority.source_id,
         authority.source_revision,
@@ -215,19 +213,19 @@ def _require_compartment_authority(
         )
     ):
         raise ValueError("Affine PLC mapping differs from the categorical image affine.")
-    complex_ = prepare_compartment_plc(authority).complex
+    lattice = extract_compartment_lattice(authority)
     if (
-        not np.array_equal(reference.vertices, complex_.vertices)
-        or reference.region_ids != complex_.region_ids
-        or reference.region_occurrence_paths != complex_.region_occurrence_paths
+        not np.array_equal(reference.vertices, lattice.vertices)
+        or reference.region_ids != lattice.region_ids
+        or reference.region_occurrence_paths != lattice.region_occurrence_paths
     ):
         raise ValueError(
             "Reference PLC vertices or regions differ from the categorical source."
         )
-    offsets = np.asarray(complex_.polygon_offsets, dtype=np.int64)
-    vertices = np.asarray(complex_.polygon_vertices, dtype=np.int64)
-    facets = np.asarray(complex_.polygon_facets, dtype=np.int64)
-    pairs = np.asarray(complex_.facet_regions, dtype=np.int64)
+    offsets = np.asarray(lattice.polygon_offsets, dtype=np.int64)
+    vertices = np.asarray(lattice.polygon_vertices, dtype=np.int64)
+    facets = np.asarray(lattice.polygon_facets, dtype=np.int64)
+    pairs = np.asarray(lattice.facet_regions, dtype=np.int64)
     lookup: dict[tuple[int, ...], tuple[int, ...]] = {}
     loops: list[tuple[int, ...]] = []
     for row, facet in enumerate(facets):

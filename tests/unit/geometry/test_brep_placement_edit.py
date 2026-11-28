@@ -22,8 +22,8 @@ from phydrax.geometry.brep import (
 from phydrax.geometry.brep._constructors import BRepTessellationPolicy
 from phydrax.geometry.brep._partition import _assembly_namespace_occurrence_id
 from phydrax.geometry.brep._placement import entity_occurrence
-from phydrax.geometry.brep._tessellation import tessellate_brep_model
 from phydrax.interchange._cad_archive import save_brep_archive
+from phydrax.meshing import tessellate_brep_model
 from phydrax.meshing._model_codec import read_model_archive, write_model_archive
 
 

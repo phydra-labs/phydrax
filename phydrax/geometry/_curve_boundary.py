@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
-from typing import final, Protocol, runtime_checkable, TYPE_CHECKING
+from typing import final, Protocol, runtime_checkable
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -28,11 +28,9 @@ from ._interval_enclosure import (
 )
 from ._rational import fraction_down, fraction_up
 from ._source_boundary_records import SourceBoundaryDistance, SourceBoundarySamples
+from ._source_identity import _SourceEntityScopes
 from .brep._patches import AbstractCurve, SurfaceMappedCurve
 
-
-if TYPE_CHECKING:
-    from ..meshing._scope import _SourceEntityScopes
 
 type _SourcePointKey = tuple[str, tuple[str, ...]]
 type _EndpointSourcePointKeys = tuple[
@@ -694,8 +692,6 @@ class ParametricCurveBoundarySource(StrictModule, NonTrainableState):
         /,
     ) -> None:
         """Bind requested feature IDs to complete authored curve chart ranges."""
-        from ..meshing._scope import _SourceEntityScopes
-
         if not isinstance(feature_source, _SourceEntityScopes):
             raise TypeError(
                 "feature_source must implement canonical source entity scopes."

@@ -13,11 +13,10 @@ import equinox as eqx
 import numpy as np
 
 from .._fingerprint import canonical_fingerprint
-from .._strict import StrictModule
-from .._trainable import NonTrainableState
 from ..discretization._reference_cell import reference_cell_topology
 from ..geometry._mapped_reference_boundary import MappedReferenceBoundarySource
 from ..geometry._mapped_reference_domain import MappedReferenceDomain
+from ..geometry._source_contracts import AbstractCoreFacetAuthority
 from ..geometry._source_identity import source_entity_id
 from ._layer_core_topology import prepare_identity
 from ._plc_source import PiecewiseLinearComplex
@@ -33,7 +32,7 @@ if TYPE_CHECKING:
 
 
 @final
-class MappedCoreFacetAuthority(StrictModule, NonTrainableState):
+class MappedCoreFacetAuthority(AbstractCoreFacetAuthority):
     """Reconstruct selected original PLC facet charts against the retained roots.
 
     This owner describes source strata, not physical material boundaries. Each

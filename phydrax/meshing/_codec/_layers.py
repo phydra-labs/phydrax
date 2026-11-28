@@ -9,6 +9,14 @@ from __future__ import annotations
 import dataclasses
 from typing import Any
 
+from ..._model._archive_io import _same_model_content
+from ..._model._archive_registry import (
+    _register_artifact_types,
+    _register_model_archive_types,
+    restore_model_archive_value,
+    RestoreContext,
+    TypeRegistrar,
+)
 from ..._model._structure import (
     LayerCoreAcceptedAdaptationArchiveRecipe,
     LayerCoreAcceptedResultArchiveRecipe,
@@ -28,14 +36,6 @@ from ..._model._structure import (
     SurfaceSourceChartsArchiveRecipe,
 )
 from ._adaptation import mixed_adaptation_policy_recipe, restore_mixed_adaptation_policy
-from ._io import _same_model_content
-from ._registry import (
-    _register_artifact_types,
-    _register_model_archive_types,
-    restore_model_archive_value,
-    RestoreContext,
-    TypeRegistrar,
-)
 
 
 def _validate_mapped_layer_authoring_source(
@@ -228,7 +228,6 @@ def restore_boundary_layer_state(
         CellValidityPolicy,
     )
     from ...discretization._cell_mesh import CellMesh
-    from ...geometry._surface_source_archive import _geometry
     from .._association import GeometryAssociation
     from .._boundary_layer import (
         _reprove_retained_boundary_layers,
@@ -237,6 +236,7 @@ def restore_boundary_layer_state(
         BoundaryLayerPolicy,
     )
     from .._controls import BoundaryLayerControl
+    from .._surface_source_archive import _geometry
 
     if type(stored_policy) is not BoundaryLayerPolicy:
         raise TypeError("Stored layer policy has the wrong owner.")
@@ -373,7 +373,7 @@ def _restore_layer_core_boundary_authority(
         MappedPlcRootAuthority,
         MappedReferenceBoundarySource,
     )
-    from ...geometry._surface_source_archive import _domain, _mapped_reference
+    from .._surface_source_archive import _domain, _mapped_reference
     from ..providers._native_sources import NativePlcSource
 
     if mapped:
@@ -580,10 +580,10 @@ def restore_layer_core_authoring(
     recipe: NativeLayerCoreAuthoringArchiveRecipe, /, *, specification: Any | None = None
 ) -> Any:
     """Restore the actual retained layers and their fixed-core source authority."""
-    from ...geometry._surface_source_archive import restore_surface_source_charts
     from .._association import AssociationPropagationPolicy
     from .._layer_core_topology import validate_staged_layer_domain
     from .._scope import MeshingScope
+    from .._surface_source_archive import restore_surface_source_charts
     from ..providers._native_sources import NativeLayerCoreSource
 
     _register_model_archive_types()
@@ -913,9 +913,9 @@ def _restore_layer_core_computed_root(
     """Reconstruct the root and retain its freshly computed operation-local proof."""
     from ...discretization._cell_mesh import CellMesh
     from ...discretization._exact_plc_geometry import ExactPlcCellGeometrySource
-    from ...geometry._surface_source_archive import _geometry
     from .._contracts import VolumeMeshingSpec
     from .._layer_core_root_geometry import ComputedLayerCoreRoot, LayerCoreRootGeometry
+    from .._surface_source_archive import _geometry
 
     _register_model_archive_types()
 
@@ -985,11 +985,11 @@ def _require_layer_endpoint_coordinate_origin(
 def _restore_layer_curving_evidence(stored: Any, source: Any, /) -> Any:
     from ...discretization._cell_mesh import CellMesh
     from ...geometry._source_boundary_records import SourceBoundaryQuery
-    from ...geometry._surface_source_archive import (
+    from .._layer_curving_records import LayerCurvingSourceEvidence
+    from .._surface_source_archive import (
         _geometry,
         restore_surface_source_charts,
     )
-    from .._layer_curving_records import LayerCurvingSourceEvidence
 
     curving = stored.layer_curving_evidence
     if curving is None:

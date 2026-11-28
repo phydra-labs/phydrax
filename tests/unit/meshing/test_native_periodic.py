@@ -1002,12 +1002,12 @@ def test_algebraic_periodic_delaunay_result_restores_from_archive(
     from phydrax.discretization._exact_algebraic_geometry import (
         ExactPeriodicAlgebraicSource,
     )
-    from phydrax.geometry._surface_source_archive import _geometry
     from phydrax.meshing._model_codec import (
         read_model_artifact,
         restore_model_archive_value,
         write_model_artifact,
     )
+    from phydrax.meshing._surface_source_archive import _geometry
 
     result = algebraic_periodic_result
     witness = result.geometry.source_map

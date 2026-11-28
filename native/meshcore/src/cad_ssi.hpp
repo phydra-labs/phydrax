@@ -18,7 +18,7 @@
 #include "cad_geometry.hpp"
 #include "cad_krawczyk.hpp"
 #include "cad_subdivide.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_cadcore.h"
 
 namespace phx::mc::cad {
 

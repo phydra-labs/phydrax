@@ -1408,9 +1408,9 @@ def _restored_material_state(
     """Restore one material-chain endpoint retained only inside the chain."""
     from ..discretization._cell_mesh import CellMesh
     from ..geometry._domain_certification import DomainCoverageCertificate
-    from ..geometry._surface_source_archive import _geometry
     from ._model_codec import restore_model_archive_value
     from ._result import _restored_global_embedding
+    from ._surface_source_archive import _geometry
 
     if type(stored_coverage) is not DomainCoverageCertificate:
         raise TypeError("Stored material state lost its coverage certificate.")

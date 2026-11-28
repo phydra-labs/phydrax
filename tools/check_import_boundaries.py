@@ -9,12 +9,13 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib
+import posixpath
 import re
 import textwrap
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from tools.generate_public_api_manifest import (
     EXPLICIT_PUBLIC_MODULES,
@@ -513,6 +514,432 @@ def configuration_bypass_errors(root: Path, /) -> tuple[str, ...]:
     return tuple(sorted(errors))
 
 
+_CAD_MESHING_BRIDGE_PATH: Final = "phydrax/geometry/brep/_tessellation_bridge.py"
+_CAD_MESHING_BRIDGE_TARGET: Final = "phydrax.meshing._brep_tessellation"
+_INTERCHANGE_LAYER1_GLOBS: Final = (
+    "_cad*.py",
+    "_step*.py",
+    "_iges*.py",
+    "_brep_text*.py",
+)
+_INTERCHANGE_LAYER1_FILES: Final = (
+    "_dxf.py",
+    "_composition_archive.py",
+    "_mesh_table.py",
+    "_mesh_vtk.py",
+    "_mesh_surface_formats.py",
+    "_mesh_arrays.py",
+)
+_CPP_LAYER_LIST_NAMES: Final = (
+    "PHX_GEOM_BASE_SOURCES",
+    "PHX_GEOM_BASE_HEADERS",
+    "PHX_CADCORE_SOURCES",
+    "PHX_CADCORE_HEADERS",
+    "PHX_MESHCORE_SOURCES",
+    "PHX_MESHCORE_HEADERS",
+)
+_CPP_PUBLIC_HEADER_LAYERS: Final = (
+    ("include/phx_geom_base.h", "PHX_GEOM_BASE_HEADERS"),
+    ("include/phx_cadcore.h", "PHX_CADCORE_HEADERS"),
+    ("include/phx_meshcore.h", "PHX_MESHCORE_HEADERS"),
+    ("include/phydrax_meshcore.h", "PHX_MESHCORE_HEADERS"),
+)
+_CPP_PUBLIC_HEADER_REQUIREMENTS: Final = (
+    ("include/phx_cadcore.h", "phx_geom_base.h"),
+    ("include/phx_meshcore.h", "phx_cadcore.h"),
+    ("include/phydrax_meshcore.h", "phx_meshcore.h"),
+)
+_CMAKE_SET_BLOCK: Final = re.compile(
+    r"\bset\s*\(\s*([A-Za-z0-9_]+)\b([^)]*)\)", re.MULTILINE
+)
+_CPP_COMMENT: Final = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+_CPP_INCLUDE: Final = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)')
+
+
+def _cad_layer1_python_paths(root: Path, /) -> tuple[Path, ...]:
+    paths: set[Path] = set()
+    geometry_root = root / "phydrax" / "geometry"
+    if geometry_root.is_dir():
+        paths.update(geometry_root.rglob("*.py"))
+    interchange_root = root / "phydrax" / "interchange"
+    if interchange_root.is_dir():
+        for pattern in _INTERCHANGE_LAYER1_GLOBS:
+            paths.update(
+                path for path in interchange_root.glob(pattern) if path.is_file()
+            )
+        for filename in _INTERCHANGE_LAYER1_FILES:
+            candidate = interchange_root / filename
+            if candidate.is_file():
+                paths.add(candidate)
+        healing_root = interchange_root / "_healing"
+        if healing_root.is_dir():
+            paths.update(healing_root.rglob("*.py"))
+    return tuple(sorted(paths))
+
+
+def _is_meshing_module(target: str, /) -> bool:
+    return target == "phydrax.meshing" or target.startswith("phydrax.meshing.")
+
+
+def _resolve_relative_module(
+    package_parts: tuple[str, ...], level: int, module: str | None, /
+) -> str | None:
+    if level <= 0:
+        return module
+    drop = level - 1
+    if drop > len(package_parts):
+        return None
+    base = package_parts[: len(package_parts) - drop]
+    parts = (*base, *module.split(".")) if module else base
+    return ".".join(parts) if parts else None
+
+
+def _static_string(node: ast.AST, /) -> str | None:
+    match node:
+        case ast.Constant(value=str() as value):
+            return value
+        case ast.BinOp(left=left, op=ast.Add(), right=right):
+            first, second = _static_string(left), _static_string(right)
+            return None if first is None or second is None else first + second
+    return None
+
+
+def _collect_importlib_aliases(
+    tree: ast.Module, /
+) -> tuple[frozenset[str], frozenset[str]]:
+    importlib_names: set[str] = {"importlib"}
+    import_module_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib":
+                    importlib_names.add(alias.asname or "importlib")
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == "importlib"
+        ):
+            for alias in node.names:
+                if alias.name == "import_module":
+                    import_module_names.add(alias.asname or "import_module")
+    return frozenset(importlib_names), frozenset(import_module_names)
+
+
+def _dynamic_import_kind(
+    call: ast.Call,
+    importlib_names: frozenset[str],
+    import_module_names: frozenset[str],
+    /,
+) -> Literal["importlib", "import_module", "dunder"] | None:
+    match call.func:
+        case ast.Attribute(value=ast.Name(id=name), attr="import_module") if (
+            name in importlib_names
+        ):
+            return "importlib"
+        case ast.Name(id=name) if name in import_module_names:
+            return "import_module"
+        case ast.Name(id="__import__"):
+            return "dunder"
+    return None
+
+
+def _call_target_argument(
+    call: ast.Call, package_parts: tuple[str, ...], /
+) -> str | None:
+    name_node: ast.expr | None = call.args[0] if call.args else None
+    package_node: ast.expr | None = call.args[1] if len(call.args) > 1 else None
+    for keyword in call.keywords:
+        if keyword.arg == "name":
+            name_node = keyword.value
+        elif keyword.arg == "package":
+            package_node = keyword.value
+    if name_node is None:
+        return None
+    raw_name = _static_string(name_node)
+    if raw_name is None:
+        return None
+    if not raw_name.startswith("."):
+        return raw_name
+    if package_node is None:
+        return None
+    if isinstance(package_node, ast.Name) and package_node.id == "__package__":
+        pkg_parts = package_parts
+    else:
+        package_text = _static_string(package_node)
+        pkg_parts = tuple(package_text.split(".")) if package_text else ()
+    if not pkg_parts:
+        return None
+    level = len(raw_name) - len(raw_name.lstrip("."))
+    remainder = raw_name[level:] or None
+    return _resolve_relative_module(pkg_parts, level, remainder)
+
+
+def _walk_with_function_context(
+    node: ast.AST, /, *, inside_function: bool = False
+) -> Iterator[tuple[ast.AST, bool]]:
+    yield node, inside_function
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        body_ids = {id(statement) for statement in node.body}
+        for child in ast.iter_child_nodes(node):
+            yield from _walk_with_function_context(
+                child, inside_function=inside_function or id(child) in body_ids
+            )
+        return
+    if isinstance(node, ast.Lambda):
+        for child in ast.iter_child_nodes(node):
+            yield from _walk_with_function_context(
+                child, inside_function=inside_function or child is node.body
+            )
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from _walk_with_function_context(child, inside_function=inside_function)
+
+
+def _static_meshing_targets(
+    node: ast.Import | ast.ImportFrom, package_parts: tuple[str, ...], /
+) -> Iterator[str]:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if _is_meshing_module(alias.name):
+                yield alias.name
+        return
+    resolved = _resolve_relative_module(package_parts, node.level, node.module)
+    if resolved is None:
+        return
+    if _is_meshing_module(resolved):
+        yield resolved
+    elif resolved == "phydrax":
+        for alias in node.names:
+            if alias.name == "meshing":
+                yield "phydrax.meshing"
+
+
+def _file_cad_meshing_python_errors(path: Path, relative: str, /) -> tuple[str, ...]:
+    tree = ast.parse(path.read_text(), filename=str(path))
+    package_parts = Path(relative).parent.parts
+    importlib_names, import_module_names = _collect_importlib_aliases(tree)
+    errors: list[str] = []
+    bridge_hits = 0
+    for node, inside_function in _walk_with_function_context(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for target in _static_meshing_targets(node, package_parts):
+                errors.append(
+                    f"cad-meshing-python-boundary:{relative}:{node.lineno}:{target}"
+                )
+        elif isinstance(node, ast.Call):
+            kind = _dynamic_import_kind(node, importlib_names, import_module_names)
+            if kind is None:
+                continue
+            target = _call_target_argument(node, package_parts)
+            if target is None or not _is_meshing_module(target):
+                continue
+            if (
+                relative == _CAD_MESHING_BRIDGE_PATH
+                and inside_function
+                and kind == "importlib"
+                and target == _CAD_MESHING_BRIDGE_TARGET
+                and bridge_hits == 0
+            ):
+                bridge_hits += 1
+                continue
+            errors.append(
+                f"cad-meshing-python-boundary:{relative}:{node.lineno}:{target}"
+            )
+    return tuple(errors)
+
+
+def cad_meshing_python_boundary_errors(root: Path, /) -> tuple[str, ...]:
+    """Fail closed when Layer 1 CAD/geometry/interchange Python imports meshing."""
+    errors: set[str] = set()
+    for path in _cad_layer1_python_paths(root):
+        relative = path.relative_to(root).as_posix()
+        errors.update(_file_cad_meshing_python_errors(path, relative))
+    return tuple(sorted(errors))
+
+
+def _strip_cmake_comments(text: str, /) -> str:
+    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+
+
+def _parse_cmake_layer_lists(
+    cmake_text: str, /
+) -> tuple[dict[str, tuple[str, ...]], list[str]]:
+    stripped = _strip_cmake_comments(cmake_text)
+    declared: dict[str, tuple[str, ...]] = {}
+    errors: list[str] = []
+    for match in _CMAKE_SET_BLOCK.finditer(stripped):
+        name = match.group(1)
+        if name not in _CPP_LAYER_LIST_NAMES:
+            continue
+        line = stripped.count("\n", 0, match.start()) + 1
+        if name in declared:
+            errors.append(
+                f"cad-meshing-cpp-boundary:native/meshcore/CMakeLists.txt:{line}:duplicate-list:{name}"
+            )
+            continue
+        items = tuple(
+            posixpath.normpath(token.strip('"'))
+            for token in match.group(2).split()
+            if token.strip('"')
+        )
+        declared[name] = items
+
+    for name in _CPP_LAYER_LIST_NAMES:
+        if not declared.get(name):
+            errors.append(
+                f"cad-meshing-cpp-boundary:native/meshcore/CMakeLists.txt:1:missing-or-empty-list:{name}"
+            )
+
+    seen: set[str] = set()
+    for name in _CPP_LAYER_LIST_NAMES:
+        for item in declared.get(name, ()):
+            if item in seen:
+                errors.append(
+                    f"cad-meshing-cpp-boundary:native/meshcore/CMakeLists.txt:1:overlapping-layer-entry:{item}"
+                )
+            else:
+                seen.add(item)
+    return declared, errors
+
+
+def _cpp_includes(path: Path, /) -> tuple[tuple[int, bool, str], ...]:
+    text = _CPP_COMMENT.sub(
+        lambda match: "\n" * match.group().count("\n"), path.read_text()
+    )
+    includes: list[tuple[int, bool, str]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        match = _CPP_INCLUDE.match(line)
+        if match is None:
+            continue
+        quoted, angled = match.group(1), match.group(2)
+        if quoted is not None:
+            includes.append((lineno, True, quoted))
+        elif angled is not None:
+            includes.append((lineno, False, angled))
+    return tuple(includes)
+
+
+def _resolve_cpp_header(
+    source_rel: str, included: str, declared_headers: frozenset[str], /
+) -> str | None:
+    source_dir = posixpath.dirname(source_rel)
+    candidates = (
+        posixpath.normpath(posixpath.join(source_dir, included)),
+        posixpath.normpath(posixpath.join("include", included)),
+        posixpath.normpath(posixpath.join("src", included)),
+    )
+    for candidate in candidates:
+        if candidate in declared_headers:
+            return candidate
+    return None
+
+
+def _check_cpp_layer_includes(
+    meshcore_root: Path,
+    files: Sequence[str],
+    allowed_headers: frozenset[str],
+    all_declared_headers: frozenset[str],
+    /,
+) -> list[str]:
+    errors: list[str] = []
+    for rel in sorted(set(files)):
+        path = meshcore_root / rel
+        repo_rel = f"native/meshcore/{rel}"
+        if not path.is_file():
+            errors.append(f"cad-meshing-cpp-boundary:{repo_rel}:1:missing-file")
+            continue
+        for lineno, is_quoted, included in _cpp_includes(path):
+            resolved = _resolve_cpp_header(rel, included, all_declared_headers)
+            if is_quoted:
+                if resolved is None or resolved not in allowed_headers:
+                    errors.append(
+                        f"cad-meshing-cpp-boundary:{repo_rel}:{lineno}:{included}"
+                    )
+            elif resolved is not None and resolved not in allowed_headers:
+                errors.append(f"cad-meshing-cpp-boundary:{repo_rel}:{lineno}:{included}")
+    return errors
+
+
+def _check_cpp_public_headers(
+    meshcore_root: Path,
+    declared: Mapping[str, tuple[str, ...]],
+    all_declared_headers: frozenset[str],
+    /,
+) -> list[str]:
+    errors: list[str] = []
+    for header_rel, list_name in _CPP_PUBLIC_HEADER_LAYERS:
+        if header_rel not in declared.get(list_name, ()):
+            errors.append(
+                f"cad-meshing-cpp-boundary:native/meshcore/CMakeLists.txt:1:missing-public-header:{header_rel}"
+            )
+        if not (meshcore_root / header_rel).is_file():
+            errors.append(
+                f"cad-meshing-cpp-boundary:native/meshcore/{header_rel}:1:missing-file"
+            )
+
+    for header_rel, required in _CPP_PUBLIC_HEADER_REQUIREMENTS:
+        path = meshcore_root / header_rel
+        if not path.is_file():
+            continue
+        repo_rel = f"native/meshcore/{header_rel}"
+        resolved_quoted = {
+            _resolve_cpp_header(header_rel, included, all_declared_headers)
+            for _, is_quoted, included in _cpp_includes(path)
+            if is_quoted
+        }
+        expected_target = f"include/{required}"
+        if expected_target not in resolved_quoted:
+            errors.append(
+                f"cad-meshing-cpp-boundary:{repo_rel}:1:missing-include:{required}"
+            )
+
+    meshcore_header = meshcore_root / "include/phx_meshcore.h"
+    if meshcore_header.is_file():
+        for lineno, _, included in _cpp_includes(meshcore_header):
+            resolved = _resolve_cpp_header(
+                "include/phx_meshcore.h", included, all_declared_headers
+            )
+            if resolved == "include/phydrax_meshcore.h":
+                errors.append(
+                    f"cad-meshing-cpp-boundary:native/meshcore/include/phx_meshcore.h:{lineno}:{included}"
+                )
+    return errors
+
+
+def cad_meshing_cpp_boundary_errors(root: Path, /) -> tuple[str, ...]:
+    """Verify the native C++20 Layer 0 -> Layer 1 -> Layer 2 include DAG."""
+    meshcore_root = root / "native" / "meshcore"
+    cmake_path = meshcore_root / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return (
+            "cad-meshing-cpp-boundary:native/meshcore/CMakeLists.txt:1:missing-cmake-lists",
+        )
+    declared, errors = _parse_cmake_layer_lists(cmake_path.read_text())
+    l0_headers = frozenset(declared.get("PHX_GEOM_BASE_HEADERS", ()))
+    l1_headers = frozenset(declared.get("PHX_CADCORE_HEADERS", ()))
+    l2_headers = frozenset(declared.get("PHX_MESHCORE_HEADERS", ()))
+    all_headers = l0_headers | l1_headers | l2_headers
+
+    l0_files = (
+        *declared.get("PHX_GEOM_BASE_SOURCES", ()),
+        *declared.get("PHX_GEOM_BASE_HEADERS", ()),
+    )
+    l1_files = (
+        *declared.get("PHX_CADCORE_SOURCES", ()),
+        *declared.get("PHX_CADCORE_HEADERS", ()),
+    )
+    errors.extend(
+        _check_cpp_layer_includes(meshcore_root, l0_files, l0_headers, all_headers)
+    )
+    errors.extend(
+        _check_cpp_layer_includes(
+            meshcore_root, l1_files, l0_headers | l1_headers, all_headers
+        )
+    )
+    errors.extend(_check_cpp_public_headers(meshcore_root, declared, all_headers))
+    return tuple(sorted(set(errors)))
+
+
 def import_boundary_errors(root: Path, /) -> tuple[str, ...]:
     record = public_api_record()
     modules = record["modules"]
@@ -527,6 +954,8 @@ def import_boundary_errors(root: Path, /) -> tuple[str, ...]:
     )
 
     errors = list(configuration_bypass_errors(root))
+    errors.extend(cad_meshing_python_boundary_errors(root))
+    errors.extend(cad_meshing_cpp_boundary_errors(root))
     for module in EXPLICIT_PUBLIC_MODULES:
         if module not in public_modules:
             errors.append(f"missing-explicit-public-module:{module}")

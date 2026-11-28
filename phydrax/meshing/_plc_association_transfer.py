@@ -21,6 +21,7 @@ from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization import CellMesh
 from ..discretization._cell_geometry_transition_types import CellGeometryTransition
+from ..discretization._topology import simplex_volume_entities
 from ..geometry._affine_plc_domain import AffinePlcDomain
 from ..geometry._domain_coverage import PiecewiseLinearDomain
 from ..geometry._planar_coverage import _sqrt_upper, PlcSourcePointWitness
@@ -51,7 +52,6 @@ from ._certification_inputs import ScopedFidelityInput
 from ._lineage import MeshLineage, VertexInterpolationStencil
 from ._result import CellMeshingResult
 from ._topology_edit import key_rows
-from .providers._native_plc_geometry import simplex_volume_entities
 from .providers._native_sources import NativePlcSource
 
 

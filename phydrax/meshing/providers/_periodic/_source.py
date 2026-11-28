@@ -17,7 +17,7 @@ from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
 from ....discretization._cell_mesh import CellMesh
 from ....discretization._periodic_topology import PeriodicMeshTopology
-from ....meshing._plc_source import _numeric_entity_ids
+from ....geometry._source_identity import _numeric_entity_ids
 from ....typing import checked
 from ..._periodic import PeriodicPointOrbits
 

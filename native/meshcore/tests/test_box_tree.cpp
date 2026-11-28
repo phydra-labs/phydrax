@@ -11,7 +11,7 @@
 
 #include "box_tree.hpp"
 #include "check.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 namespace {
 

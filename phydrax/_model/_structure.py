@@ -2184,6 +2184,43 @@ _ROW_RECORD_TYPES = frozenset(
     }
 )
 
+# Exact class names handled by ``phydrax.meshing._archive_layer_columns._COLUMNS``.
+# Gating the lazy import on this closed set keeps pure CAD archives free of
+# meshing imports while preserving exact canonical dispatch for every layer record.
+_LAYER_ARCHIVE_RECORD_NAMES = frozenset(
+    {
+        "LayerColumnProjectionIdentity",
+        "LayerCurvingProjectionTrace",
+        "LayerCurvingImplicitRootTrace",
+        "LayerCurvingMappedChartTrace",
+        "LayerCurvingSourceEvidence",
+        "SourceBoundaryChartWitness",
+        "SourceFidelityCertificate",
+        "DomainCoverageCertificate",
+        "OverlapSourceStencils",
+        "RefinedColumnCertification",
+        "NestedReferenceWitnesses",
+        "ReferenceCellMapWitnesses",
+        "_ExactCoordinateBankMap",
+        "_RetainedCoordinateBank",
+        "ExactPlcCellGeometrySource",
+        "PeriodicSimplexForest",
+        "CellGeometrySpec",
+        "PerCellRestrictedCellGeometryElement",
+        "MeshingScope",
+        "CellValidityCertificate",
+    }
+)
+# Subset of ``_LAYER_ARCHIVE_RECORD_NAMES`` whose fields include an
+# ``exact_bank`` column reconstructed by ``restore_exact_bank_fields``.
+_EXACT_BANK_RECORD_NAMES = frozenset(
+    {
+        "_ExactCoordinateBankMap",
+        "_RetainedCoordinateBank",
+        "CellGeometrySpec",
+    }
+)
+
 
 def model_archive_root_projection(value: Any, /) -> Any:
     """Project an archive root; a row record root keeps its registered type.
@@ -2191,25 +2228,32 @@ def model_archive_root_projection(value: Any, /) -> Any:
     Row-record column recipes replace nested records only. An archive root must
     stay its registered dataclass, so a row-record root projects its fields.
     """
-    from ..meshing._archive_layer_columns import (
-        is_layer_archive_record,
-        layer_record_archive_recipe,
-    )
-
+    value_type = type(value)
     if (
-        type(value).__module__ == "phydrax.geometry._source_fidelity_certificate"
-        and type(value).__name__ == "SourceFidelityCertificate"
+        value_type.__module__ == "phydrax.geometry._source_fidelity_certificate"
+        and value_type.__name__ == "SourceFidelityCertificate"
     ):
+        from ..meshing._archive_layer_columns import layer_record_archive_recipe
+
         row = layer_record_archive_recipe(value)
         if row is None:
             raise TypeError("Source fidelity archive root must use its canonical type.")
         fields = {
             name: model_archive_projection(field) for name, field in row.fields.items()
         }
-        return _restore_dataclass(type(value), fields)
+        return _restore_dataclass(value_type, fields)
 
-    if (type(value).__module__, type(value).__name__) not in _ROW_RECORD_TYPES and not (
-        dataclasses.is_dataclass(value) and is_layer_archive_record(value)
+    is_layer_record = False
+    if (
+        dataclasses.is_dataclass(value)
+        and value_type.__name__ in _LAYER_ARCHIVE_RECORD_NAMES
+    ):
+        from ..meshing._archive_layer_columns import is_layer_archive_record
+
+        is_layer_record = is_layer_archive_record(value)
+
+    if (value_type.__module__, value_type.__name__) not in _ROW_RECORD_TYPES and not (
+        is_layer_record
     ):
         return model_archive_projection(value)
     fields = {
@@ -2221,7 +2265,7 @@ def model_archive_root_projection(value: Any, /) -> Any:
         for field in dataclasses.fields(value)
     ):
         return value
-    return _restore_dataclass(type(value), fields)
+    return _restore_dataclass(value_type, fields)
 
 
 def model_structure_matches_recipe(value: Any, recipe: Mapping[str, Any], /) -> bool:
@@ -2267,11 +2311,12 @@ def model_structure_matches_recipe(value: Any, recipe: Mapping[str, Any], /) -> 
 def _row_record_archive_recipe(value: Any, /) -> object | None:
     """Project records with one static value per mesh entity to column recipes."""
     module, name = type(value).__module__, type(value).__name__
-    from ..meshing._archive_layer_columns import layer_record_archive_recipe
+    if name in _LAYER_ARCHIVE_RECORD_NAMES:
+        from ..meshing._archive_layer_columns import layer_record_archive_recipe
 
-    layer_recipe = layer_record_archive_recipe(value)
-    if layer_recipe is not None:
-        return layer_recipe
+        layer_recipe = layer_record_archive_recipe(value)
+        if layer_recipe is not None:
+            return layer_recipe
     if (
         module == "phydrax.geometry._source_boundary_records"
         and name == "SourceBoundaryImagePullback"
@@ -2337,32 +2382,37 @@ def _row_record_archive_recipe(value: Any, /) -> object | None:
 
 
 def _row_record_recipe_types() -> frozenset[type]:
+    import sys
+
     from ..discretization._surface_chart_records import SurfaceChartWitnessArchiveRecipe
     from ..geometry._embedding_state import MeshEmbeddingWitnessArchiveRecipe
     from ..geometry.design._continuation import SketchContinuationReferenceArchiveRecipe
     from ..geometry.surface._contracts import SurfaceMetadataArchiveRecipe
-    from ..meshing._archive_layer_columns import LayerRecordArchiveRecipe
-    from ..meshing._association import (
-        GeometryAssociationArchiveRecipe,
-        GeometryAssociationBankArchiveRecipe,
-    )
 
-    return frozenset(
-        {
-            CADRevisionArchiveRecipe,
-            CADTransactionArchiveRecipe,
-            CADGraphArchiveRecipe,
+    types: set[type] = {
+        CADRevisionArchiveRecipe,
+        CADTransactionArchiveRecipe,
+        CADGraphArchiveRecipe,
+        MeshEmbeddingWitnessArchiveRecipe,
+        SurfaceChartWitnessArchiveRecipe,
+        SketchContinuationReferenceArchiveRecipe,
+        SourceBoundaryFaceImageWitnessArchiveRecipe,
+        SourceBoundaryImagePullbackArchiveRecipe,
+        SurfaceMetadataArchiveRecipe,
+    }
+    if "phydrax.meshing._archive_layer_columns" in sys.modules:
+        from ..meshing._archive_layer_columns import LayerRecordArchiveRecipe
+
+        types.add(LayerRecordArchiveRecipe)
+    if "phydrax.meshing._association" in sys.modules:
+        from ..meshing._association import (
             GeometryAssociationArchiveRecipe,
             GeometryAssociationBankArchiveRecipe,
-            LayerRecordArchiveRecipe,
-            MeshEmbeddingWitnessArchiveRecipe,
-            SurfaceChartWitnessArchiveRecipe,
-            SketchContinuationReferenceArchiveRecipe,
-            SourceBoundaryFaceImageWitnessArchiveRecipe,
-            SourceBoundaryImagePullbackArchiveRecipe,
-            SurfaceMetadataArchiveRecipe,
-        }
-    )
+        )
+
+        types.add(GeometryAssociationArchiveRecipe)
+        types.add(GeometryAssociationBankArchiveRecipe)
+    return frozenset(types)
 
 
 def restore_row_record_recipes(value: Any, /) -> Any:
@@ -3792,8 +3842,6 @@ def _restore_recipe(recipe: Mapping[str, Any], array_factory: Any, /) -> Any:
                 continue
             pending.append((child, False))
 
-    from ..meshing._archive_layer_columns import restore_exact_bank_fields
-
     restored: dict[int, Any] = {}
     for node in order:
         kind = node["kind"]
@@ -3853,7 +3901,11 @@ def _restore_recipe(recipe: Mapping[str, Any], array_factory: Any, /) -> Any:
         elif kind == "dataclass":
             cls = artifact_value(node["type"])
             fields = {name: restored[id(child)] for name, child in node["fields"].items()}
-            value = _restore_dataclass(cls, restore_exact_bank_fields(cls, fields))
+            if cls.__name__ in _EXACT_BANK_RECORD_NAMES:
+                from ..meshing._archive_layer_columns import restore_exact_bank_fields
+
+                fields = restore_exact_bank_fields(cls, fields)
+            value = _restore_dataclass(cls, fields)
         elif kind in ("tuple", "list", "set", "frozenset"):
             items = [restored[id(child)] for child in node["items"]]
             if kind == "tuple":

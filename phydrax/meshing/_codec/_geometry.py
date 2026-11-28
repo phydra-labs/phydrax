@@ -9,6 +9,12 @@ from __future__ import annotations
 import dataclasses
 from typing import Any, NoReturn
 
+from ..._model._archive_io import _same_model_content, _same_restore_content
+from ..._model._archive_registry import (
+    _register_artifact_types,
+    RestoreContext,
+    TypeRegistrar,
+)
 from ..._model._structure import (
     AdaptiveImplicitBoundarySourceArchiveRecipe,
     AffinePlcBoundarySourceArchiveRecipe,
@@ -54,8 +60,6 @@ from ..._model._structure import (
     SurfaceSourceChartsArchiveRecipe,
     SurfaceSubdivisionBoundarySourceArchiveRecipe,
 )
-from ._io import _same_model_content, _same_restore_content
-from ._registry import _register_artifact_types, RestoreContext, TypeRegistrar
 
 
 def _rebuild_compiled_analytic_geometry(value: object, /) -> Any:
@@ -272,7 +276,7 @@ def _restore_partition_plan(stored: PartitionPlanArchiveRecipe, /) -> Any:
 
 
 def _restore_mapped_reference_domain(item: Any, _restore: RestoreContext, /) -> Any:
-    from ...geometry._surface_source_archive import _mapped_reference
+    from .._surface_source_archive import _mapped_reference
 
     return _mapped_reference(item)
 
@@ -686,8 +690,8 @@ def _restore_compartment_meshing_source_recipe(
     item: Any, restore: RestoreContext, /
 ) -> Any:
     from ...geometry._compartments import CompartmentMeshingSource
-    from ...geometry._surface_source_archive import _geometry
     from ...geometry.surface._model import SurfaceModel
+    from .._surface_source_archive import _geometry
 
     labels = restore(item.labels)
     surface = restore_row_record_recipes(item.outer_surface)
@@ -734,7 +738,7 @@ def _restore_pwl_domain(item: Any, _restore: RestoreContext, /) -> Any:
 def _restore_meshing_domain_recipe(
     item: MeshingDomainArchiveRecipe, _restore: RestoreContext, /
 ) -> Any:
-    from ...geometry._surface_source_archive import _domain
+    from .._surface_source_archive import _domain
 
     return _domain(item)
 
@@ -743,7 +747,7 @@ def _restore_meshing_domain_boundary_source_recipe(
     item: Any, _restore: RestoreContext, /
 ) -> Any:
     from ...geometry._domain_boundary import MeshingDomainBoundarySource
-    from ...geometry._surface_source_archive import _domain
+    from .._surface_source_archive import _domain
 
     domain = _domain(item.domain)
     query = MeshingDomainBoundarySource(
@@ -762,8 +766,8 @@ def _restore_meshing_domain_boundary_source_recipe(
 
 def _restore_surface_source_root_atlas(item: Any, restore: RestoreContext, /) -> Any:
     from ...discretization._cell_mesh import CellMesh
-    from ...geometry._surface_source_archive import _geometry
     from ...geometry._surface_source_support import SurfaceSourceRootAtlas
+    from .._surface_source_archive import _geometry
 
     atlas_domain = restore(item.domain)
     atlas_mesh = CellMesh.from_stored_fields(restore_row_record_recipes(item.mesh))
@@ -810,10 +814,10 @@ def _restore_surface_native_restriction_boundary_source_recipe(
     /,
 ) -> Any:
     from ...discretization._cell_mesh import CellMesh
-    from ...geometry._surface_source_archive import _geometry
     from ...geometry._surface_source_support import (
         SurfaceNativeRestrictionBoundarySource,
     )
+    from .._surface_source_archive import _geometry
 
     root = restore(item.root)
     support = restore(item.support)
@@ -830,7 +834,7 @@ def _restore_surface_native_restriction_boundary_source_recipe(
 
 
 def _restore_native_plc_source_recipe(item: Any, restore: RestoreContext, /) -> Any:
-    from ...geometry._surface_source_archive import _mapped_reference
+    from .._surface_source_archive import _mapped_reference
     from ..providers._native_sources import NativePlcSource
 
     if item.fidelity_source is not None:
@@ -854,7 +858,7 @@ def _restore_native_plc_source_recipe(item: Any, restore: RestoreContext, /) -> 
 def _restore_native_mapped_hex_source_recipe(
     item: Any, restore: RestoreContext, /
 ) -> Any:
-    from ...geometry._surface_source_archive import _mapped_reference
+    from .._surface_source_archive import _mapped_reference
     from ..providers._native_sources import NativeMappedHexSource, NativePlcSource
 
     reference = restore(item.reference)
@@ -1105,7 +1109,7 @@ def _restore_brep_model(item: Any, _restore: RestoreContext, /) -> Any:
 def _restore_surface_source_charts_recipe(
     item: SurfaceSourceChartsArchiveRecipe, _restore: RestoreContext, /
 ) -> Any:
-    from ...geometry._surface_source_archive import restore_surface_source_charts
+    from .._surface_source_archive import restore_surface_source_charts
 
     return restore_surface_source_charts(item)
 
@@ -1117,9 +1121,9 @@ def _restore_plc_recipe(
 
 
 def _restore_plc(item: Any, _restore: RestoreContext, /) -> Any:
-    from ...geometry._surface_source_archive import restore_surface_source_charts
     from ...geometry._surface_source_support import SurfaceSourceCharts
     from .._plc_source import PiecewiseLinearComplex
+    from .._surface_source_archive import restore_surface_source_charts
 
     stored_charts = item.cad_source_charts
     if stored_charts is None:

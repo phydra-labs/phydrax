@@ -647,7 +647,7 @@ def _local_intersections(
     points: np.ndarray, faces: np.ndarray, changed: np.ndarray, others: np.ndarray, /
 ) -> bool:
     """Exact welded intersection of changed faces against the given faces."""
-    from ...meshing._audit_topology import _triangle_pairs_intersect
+    from .._triangle_intersection import _triangle_pairs_intersect
 
     if changed.size == 0 or others.size == 0:
         return False

@@ -40,19 +40,19 @@ import numpy as np
 from ..._meshcore import CadModel
 from ...discretization._coordinate_enclosure import ExactScalar
 from ...discretization._exact_algebraic_geometry import coefficient_endpoint
-from ...geometry._meshing_domain import (
+from .._meshing_domain import (
     _PlacedSurfacePatch,
     MeshingDomain,
     PatchCurveUse,
     PatchPoleUse,
 )
-from ...geometry.brep._boolean_core import AffinePCurve, PeriodicPCurve
-from ...geometry.brep._intersection_curve import (
+from ._boolean_core import AffinePCurve, PeriodicPCurve
+from ._intersection_curve import (
     CurveTrimSegment,
     IntersectionCurve,
     IntersectionPCurve,
 )
-from ...geometry.brep._patches import (
+from ._patches import (
     AbstractCurve,
     AbstractSurfacePatch,
     BSplineCurve,
@@ -79,8 +79,8 @@ from ...geometry.brep._patches import (
     TorusPatch,
     TorusRootedCirclePCurve,
 )
-from ...geometry.brep._placed import PlacedCurve, PlacedSurface
-from ...geometry.brep._tspline import TSplineSurfacePatch
+from ._placed import PlacedCurve, PlacedSurface
+from ._tspline import TSplineSurfacePatch
 
 
 @dataclass(frozen=True, slots=True)
@@ -1116,10 +1116,10 @@ def _computed_coefficient_intervals(
     for kinds without them); transcendental parts use rigorous enclosures.
     The result can bound child nodes that the bundle synthesized.
     """
-    from ...geometry._interval_enclosure import interval_cos, interval_sin
-    from ...geometry.brep._intersection import RootEndpoint
-    from ...geometry.brep._patches import _conic_root_phase_enclosure
-    from ...geometry.brep._trim_helpers import period_offset, period_scalar_bounds
+    from .._interval_enclosure import interval_cos, interval_sin
+    from ._intersection import RootEndpoint
+    from ._patches import _conic_root_phase_enclosure
+    from ._trim_helpers import period_offset, period_scalar_bounds
 
     def same(values: tuple[ExactScalar, ...], /) -> tuple[_ExactInterval, ...]:
         return tuple((value, value) for value in values)
@@ -1483,8 +1483,8 @@ def _bound_symbolic_sphere_poles(
     /,
 ) -> None:
     """Enclose pole tokens according to the source's sphere-pole authority."""
-    from ...geometry.brep._correspondence import exact_sphere_pole
-    from ...geometry.brep._trim_helpers import period_offset, period_scalar_bounds
+    from ._correspondence import exact_sphere_pole
+    from ._trim_helpers import period_offset, period_scalar_bounds
 
     for patch in domain.patches:
         surface = patch.surface

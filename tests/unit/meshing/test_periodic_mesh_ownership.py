@@ -1273,8 +1273,8 @@ def test_periodic_topology_edit_stages_non_binary64_split_roots_with_exact_bank(
     import jax
 
     from phydrax.discretization import CellGeometrySpec
-    from phydrax.geometry._surface_source_archive import _geometry
     from phydrax.meshing._curving import _straight_geometry
+    from phydrax.meshing._surface_source_archive import _geometry
     from phydrax.meshing._topology_edit import _rebind_periodic_topology
 
     retained = staged_topology.exact_coordinate_source

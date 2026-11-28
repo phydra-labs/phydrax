@@ -726,7 +726,7 @@ def _root_banks(
     mesh: CellMesh, segments: tuple[_CurveSegment, ...], /
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Issue canonical root rows from realized original curve chord edges."""
-    from .providers._native_plc_geometry import simplex_volume_entities
+    from ..discretization._topology import simplex_volume_entities
 
     edges, _ = simplex_volume_entities(mesh)
     vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
@@ -926,7 +926,7 @@ def _curve_association(
     curve_splits: tuple[_CurveSplit, ...],
     /,
 ) -> GeometryAssociation | None:
-    from .providers._native_plc_geometry import simplex_volume_entities
+    from ..discretization._topology import simplex_volume_entities
 
     if not original and not current:
         return None
@@ -1441,7 +1441,7 @@ def _native_cad_associations(
     /,
 ) -> tuple[GeometryAssociation, ...]:
     """B-Rep rows tied to the actual chart, source occurrences and material side."""
-    from .providers._native_plc_geometry import simplex_volume_entities
+    from ..discretization._topology import simplex_volume_entities
 
     edges, faces = simplex_volume_entities(mesh)
     if isinstance(boundary, _RegionalSurfaceRows):
@@ -1693,7 +1693,7 @@ def retarget_native_cad_surface(
     source patch-side table. The chart and chord subdivisions are emitted from
     one ordered exact piece bank: that shared order determines witness identity.
     """
-    from .providers._native_plc_geometry import simplex_volume_entities
+    from ..discretization._topology import simplex_volume_entities
 
     witness.require_binding(source)
     weights = _stencil_weights(source, target, stencil)

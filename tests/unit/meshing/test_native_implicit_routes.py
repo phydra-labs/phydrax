@@ -35,6 +35,7 @@ from phydrax.discretization._cell_mesh import (
 )
 from phydrax.discretization._reference_cell import reference_cell_topology
 from phydrax.discretization._tensor_support import PreparedTensorGrid
+from phydrax.discretization._topology import volume_cell_entity_rows
 from phydrax.geometry import Sphere, Torus
 from phydrax.geometry._approximate_source_coverage import (
     _single_sheet_preimages,
@@ -114,7 +115,6 @@ from phydrax.meshing.providers._native_options import (
     NativeMeshingOptions,
     NativeMeshingRoute,
 )
-from phydrax.meshing.providers._native_plc_geometry import volume_cell_entity_rows
 from phydrax.meshing.providers._native_sources import NativeImplicitSource
 from phydrax.typing import PRNGKey
 

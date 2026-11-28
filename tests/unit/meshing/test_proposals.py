@@ -1101,8 +1101,8 @@ def test_implicit_volume_region_facets_remain_free_for_later_epochs(
 def test_reissued_implicit_chart_refuses_wrong_boundary_support(
     _implicit_volume_source: tuple[Any, Any, Any],
 ) -> None:
+    from phydrax.discretization._topology import simplex_volume_entities
     from phydrax.meshing.providers._native_implicit import _implicit_volume_chart_witness
-    from phydrax.meshing.providers._native_volume import simplex_volume_entities
 
     _, source, _ = _implicit_volume_source
     assert source.certification is not None

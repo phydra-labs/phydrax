@@ -34,6 +34,7 @@ from .._physical import SpatialCoordinateContract
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization import CellMesh, reference_cell_topology
+from ..geometry._source_identity import _numeric_entity_ids
 from ..typing import checked
 from ._scope import MeshingEntityKind, MeshingScope
 
@@ -549,7 +550,7 @@ def _closed_boundary_identity_keys(
     if len(wall_faces) != sum(block.cell_count for block in wall.blocks):
         raise ValueError("Wall faces must retain distinct authored cell identities.")
     nonshared = np.flatnonzero(vertex_map < 0)
-    outer_vertex_ids = plc_source_owner._numeric_entity_ids(
+    outer_vertex_ids = _numeric_entity_ids(
         "layer-core-outer-vertex",
         tuple(complex_.vertex_ids[index] for index in nonshared),
         tuple(complex_.vertex_occurrence_paths[index] for index in nonshared),
@@ -560,7 +561,7 @@ def _closed_boundary_identity_keys(
     cap_set = frozenset(int(value) for value in cap_ids)
     outer_polygons = [index for index in range(len(polygons)) if index not in cap_set]
     facet_rows = np.asarray(complex_.polygon_facets, dtype=np.int64)
-    outer_facet_ids = plc_source_owner._numeric_entity_ids(
+    outer_facet_ids = _numeric_entity_ids(
         "layer-core-outer-facet",
         tuple(complex_.facet_ids[int(facet_rows[index])] for index in outer_polygons),
         tuple(

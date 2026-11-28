@@ -509,9 +509,7 @@ def _self_intersections(
     /,
 ) -> tuple[_Intersections, PackedBVH | None]:
     """Exhaustively scan BVH-overlap face pairs with exact narrow predicates."""
-    # The exact welded triangle-pair classifier is owned by the meshing audit;
-    # importing it lazily keeps geometry importable before meshing.
-    from ...meshing._audit_topology import _triangle_pairs_intersect
+    from .._triangle_intersection import _triangle_pairs_intersect
 
     selected = np.flatnonzero(valid)
     if selected.size < 2:

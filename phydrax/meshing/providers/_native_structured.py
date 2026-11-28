@@ -33,7 +33,7 @@ from ...geometry._source_boundary_records import (
     rational_chart_tokens,
     SourceBoundaryChartWitness,
 )
-from ...geometry._source_identity import source_entity_id
+from ...geometry._source_identity import _SourceEntityScopes, source_entity_id
 from ...typing import checked
 from .._association import (
     GeometryAssociation,
@@ -77,7 +77,7 @@ from .._organization import (
     MeshZoneRole,
 )
 from .._result import MeshingComplianceReport
-from .._scope import _SourceEntityScopes, MeshingEntityKind, MeshingScope
+from .._scope import MeshingEntityKind, MeshingScope
 from .._sizing import SizeControlStrength, UniformSizeControl
 from .._structured import (
     generate_structured_block,

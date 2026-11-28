@@ -17,7 +17,7 @@
 #include "elementary.hpp"
 #include "floating_point_mode.hpp"
 #include "interval_program.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 namespace {
 

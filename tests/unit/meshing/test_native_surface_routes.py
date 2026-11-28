@@ -1892,6 +1892,7 @@ def test_surface_curve_ancestry_replays_chart_and_coedge_authority() -> None:
         if value.association_kind is GeometryAssociationKind.SURFACE
         and value.target_entity_set_id == charts.mesh.entity_set(0).entity_set_id
     )
+    assert isinstance(vertex_table, GeometryAssociation)
     parameters = np.asarray(vertex_table.parameters).copy()
     curve_vertex = np.flatnonzero(np.asarray(vertex_table.source_dimensions) == 1)[0]
     parameters[curve_vertex, 0] += 0.01
@@ -1929,6 +1930,7 @@ def test_surface_curve_ancestry_replays_chart_and_coedge_authority() -> None:
         for value in charts.associations
         if value.association_kind is GeometryAssociationKind.CURVE
     )
+    assert isinstance(edge_table, GeometryAssociation)
     intervals = list(edge_table.source_parameter_intervals)
     assert intervals[0] is not None
     first, last = intervals[0]

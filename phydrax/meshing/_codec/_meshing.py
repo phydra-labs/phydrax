@@ -8,9 +8,14 @@ from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
 
+from ..._model._archive_io import _same_model_content
+from ..._model._archive_registry import (
+    _register_artifact_types,
+    register_cell_geometry_rebuilder,
+    RestoreContext,
+    TypeRegistrar,
+)
 from ..._model._structure import restore_row_record_recipes
-from ._io import _same_model_content
-from ._registry import _register_artifact_types, RestoreContext, TypeRegistrar
 
 
 if TYPE_CHECKING:
@@ -56,8 +61,8 @@ def restore_native_cad_association_authority(
 
 def _restore_surface_quad_field_recipe(item: Any, _restore: RestoreContext, /) -> Any:
     from ...discretization._cell_mesh import CellMesh
-    from ...geometry._surface_source_archive import _geometry
     from .._dual_extraction import restore_surface_quad_field_event
+    from .._surface_source_archive import _geometry
 
     item = restore_row_record_recipes(item)
     source = CellMesh.from_stored_fields(item.source)
@@ -113,7 +118,7 @@ def _restore_sweep_root_correspondence(restriction: Any, domain: Any, /) -> Any:
         validate_reference_cell_map_witnesses,
     )
     from ...geometry._mapped_reference_domain import MappedReferenceDomain
-    from ...geometry._surface_source_archive import _geometry
+    from .._surface_source_archive import _geometry
 
     if type(domain) is not MappedReferenceDomain:
         raise TypeError("Sweep root correspondence requires its mapped domain.")
@@ -159,7 +164,7 @@ def _restore_native_sweep_source(item: Any, restore: RestoreContext, /) -> Any:
     from ...discretization._cell_mesh import CellMesh
     from ...geometry._mapped_reference_boundary import MappedReferenceBoundarySource
     from ...geometry._piecewise_linear_boundary import PiecewiseLinearBoundarySource
-    from ...geometry._surface_source_archive import _geometry
+    from .._surface_source_archive import _geometry
     from ..providers._native_sources import NativeSweepSource
 
     profile = CellMesh.from_stored_fields(item.profile)
@@ -751,12 +756,14 @@ def register_restore_handlers(register: TypeRegistrar, /) -> None:
     from .._result import CellMeshingResult
     from .._scope import MeshingScope
     from .._structured import TransfiniteBlock
+    from .._surface_source_archive import _geometry
     from .._sweep import SweepControl
     from .._volume_generation import NativeVolumeSchedule
     from ..providers._native_options import NativeMeshingOptions
     from ..providers._native_schedules import NativeCurveSchedule, NativeSurfaceSchedule
     from ..providers._native_sources import NativeStructuredSource, NativeSweepSource
 
+    register_cell_geometry_rebuilder(_geometry)
     register(SurfaceQuadFieldArchiveRecipe, _restore_surface_quad_field_recipe)
     register(SurfaceCrossField, _restore_surface_cross_field)
     register(SurfaceMeshingSpec, _restore_surface_meshing_spec)

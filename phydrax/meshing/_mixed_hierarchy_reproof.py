@@ -510,7 +510,7 @@ def _returned_root_geometry_id(
     source: CellMeshingResult, hierarchy: MixedAdaptationHierarchy, /
 ) -> str:
     """Bind a fully coarsened endpoint to its retained root reference frame."""
-    from ..geometry._surface_source_archive import _geometry
+    from ._surface_source_archive import _geometry
 
     # Reconstruct cached restriction/layout identities before using the retained
     # label. Matching endpoint labels alone do not authenticate root provenance.

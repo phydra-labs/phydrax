@@ -8,7 +8,6 @@ import equinox as eqx
 import numpy as np
 
 from ..._fingerprint import canonical_fingerprint
-from ..._live_proofs import live_content_fingerprint, LiveProofLedger
 from ..._physical import SpatialCoordinateContract
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -19,21 +18,24 @@ from ...discretization._cell_geometry_validity import cell_geometry_id
 from ...discretization._cell_mesh import SimplicialConnectivity
 from ...discretization._coordinate_enclosure import ExactScalar
 from ...discretization._reference_cell import reference_cell_topology
+from ...discretization._topology import simplex_volume_entities, volume_cell_entity_rows
 from ...geometry._domain_boundary import (
+    _exact_patch_chart,
+    _ExactPlaneChart,
     exact_plane_chart,
     ExactPlaneChart,
     MeshingDomainBoundarySource,
 )
-from ...geometry._meshing_domain import _PlacedSurfacePatch, MeshingDomain, PatchCurveUse
+from ...geometry._meshing_domain import MeshingDomain, PatchCurveUse
 from ...geometry._source_boundary_records import (
     rational_chart_tokens,
     SourceBoundaryChartWitness,
     SourceBoundaryPointWitness,
     SourceBoundaryQuery,
 )
+from ...geometry._source_contracts import AbstractGeometryAssociation
 from ...geometry._surface_source_support import SurfaceSourceCharts
 from ...geometry.brep._model import BRepGeometry, BRepModel
-from ...geometry.brep._patches import PlanePatch
 from ...geometry.brep._projection_contracts import brep_entity_id
 from ...typing import checked, parse
 from .._association import (
@@ -68,11 +70,7 @@ from .._volume_generation import (
     VolumeConstruction,
 )
 from ._native_options import NativeMeshingOptions
-from ._native_plc_geometry import (
-    physical_plc_tetrahedra,
-    simplex_volume_entities,
-    volume_cell_entity_rows,
-)
+from ._native_plc_geometry import physical_plc_tetrahedra
 from ._native_sources import NativePlcSource
 from ._native_volume import (
     _plc_layout,
@@ -201,6 +199,10 @@ def _association_for(
     if not matches:
         return None
     association = matches[0]
+    if not isinstance(association, GeometryAssociation):
+        raise TypeError(
+            "Accepted CAD surface associations must be GeometryAssociation values."
+        )
     identifiers = np.asarray(association.target_global_ids, dtype=np.int64)
     entity_ids = np.asarray(entity_set.entity_ids, dtype=np.int64)
     target_coverage = (
@@ -1562,70 +1564,6 @@ def _cad_uv_triangle_orientation(
     return 1 if area > 0 else -1
 
 
-type _ExactPlaneChart = tuple[
-    tuple[Fraction, Fraction, Fraction],
-    tuple[Fraction, Fraction, Fraction],
-    tuple[Fraction, Fraction, Fraction],
-]
-
-
-_LIVE_AFFINE_PATCH_CHARTS: LiveProofLedger[tuple[_ExactPlaneChart | None]] = (
-    LiveProofLedger()
-)
-
-
-def _exact_patch_chart(domain: MeshingDomain, patch: int, /) -> _ExactPlaneChart | None:
-    """Prove the exact affine patch chart for this live source, if one exists."""
-    operands, parameters = (domain,), (patch,)
-    cached = _LIVE_AFFINE_PATCH_CHARTS.find(operands, parameters=parameters)
-    if cached is None:
-        fingerprint = live_content_fingerprint(operands)
-        cached = (_compute_exact_patch_chart(domain, patch),)
-        _LIVE_AFFINE_PATCH_CHARTS.record(
-            operands, fingerprint, cached, parameters=parameters
-        )
-    return cached[0]
-
-
-def _compute_exact_patch_chart(
-    domain: MeshingDomain, patch: int, /
-) -> _ExactPlaneChart | None:
-    """Exact placed ``(origin, first_axis, second_axis)`` of a planar patch chart.
-
-    Only a (placed) ``PlanePatch`` has one; the exact affine placement maps
-    its binary64 origin and axes without rounding.
-    """
-    surface = domain.patches[patch].surface
-    placement = None
-    if isinstance(surface, _PlacedSurfacePatch):
-        surface, placement = surface.source, surface.placement
-    if not isinstance(surface, PlanePatch):
-        return None
-    rows = [
-        tuple(Fraction.from_float(float(value)) for value in np.asarray(vector))
-        for vector in (surface.origin, surface.first_axis, surface.second_axis)
-    ]
-    if placement is not None:
-        matrix = placement.matrix
-        rows = [
-            tuple(
-                sum(
-                    (matrix[axis][column] * row[column] for column in range(3)),
-                    Fraction(0),
-                )
-                + (matrix[axis][3] if index == 0 else Fraction(0))
-                for axis in range(3)
-            )
-            for index, row in enumerate(rows)
-        ]
-    origin, first, second = rows
-    return (
-        (origin[0], origin[1], origin[2]),
-        (first[0], first[1], first[2]),
-        (second[0], second[1], second[2]),
-    )
-
-
 def _exact_patch_plane(domain: MeshingDomain, patch: int, /) -> np.ndarray | None:
     """Binary64 rows of a patch's exact plane, each component rounded once.
 
@@ -1911,7 +1849,7 @@ def _cad_volume_chart_witness(
     source: NativeCadVolumeSource,
     construction: VolumeConstruction,
     geometry: CellGeometrySpec,
-    curve_association: GeometryAssociation | None,
+    curve_association: AbstractGeometryAssociation | None,
     /,
 ) -> SourceBoundaryChartWitness:
     from ._native_volume import _boundary_face_entities

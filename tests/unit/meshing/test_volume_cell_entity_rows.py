@@ -12,7 +12,7 @@ from phydrax.discretization._cell_complex import TetrahedralConnectivity
 from phydrax.discretization._cell_mesh import SimplicialConnectivity
 from phydrax.discretization._hexahedral import HexahedralConnectivity
 from phydrax.discretization._reference_cell import reference_cell_topology
-from phydrax.meshing.providers._native_plc_geometry import volume_cell_entity_rows
+from phydrax.discretization._topology import volume_cell_entity_rows
 
 
 def _reference_rows(

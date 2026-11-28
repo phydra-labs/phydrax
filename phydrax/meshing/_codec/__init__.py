@@ -6,22 +6,7 @@
 
 from __future__ import annotations
 
-from ._adaptation import (
-    mixed_adaptation_policy_recipe as mixed_adaptation_policy_recipe,
-    restore_mixed_adaptation_policy as restore_mixed_adaptation_policy,
-)
-from ._discretization import (
-    _hp_epoch_archive_recipe as _hp_epoch_archive_recipe,
-    _restore_hp_epoch_archive_recipe as _restore_hp_epoch_archive_recipe,
-    _restore_owner_local_dependencies as _restore_owner_local_dependencies,
-    _restore_periodic_finite_element_transfer_root as _restore_periodic_finite_element_transfer_root,
-    finite_element_field_banks_recipe as finite_element_field_banks_recipe,
-    restore_finite_element_field_banks as restore_finite_element_field_banks,
-)
-from ._geometry import (
-    _rebuild_compiled_analytic_geometry as _rebuild_compiled_analytic_geometry,
-)
-from ._io import (
+from ..._model._archive_io import (
     _model_archive_content_id as _model_archive_content_id,
     _MODEL_ARRAYS as _MODEL_ARRAYS,
     _MODEL_KIND as _MODEL_KIND,
@@ -40,6 +25,29 @@ from ._io import (
     read_model_artifact as read_model_artifact,
     write_model_archive as write_model_archive,
     write_model_artifact as write_model_artifact,
+)
+from ..._model._archive_registry import (
+    _register_model_archive_types as _register_model_archive_types,
+    restore_model_archive_value as restore_model_archive_value,
+    RestoreContext as RestoreContext,
+    RestoreFn as RestoreFn,
+    RestoreHandler as RestoreHandler,
+    TypeRegistrar as TypeRegistrar,
+)
+from ._adaptation import (
+    mixed_adaptation_policy_recipe as mixed_adaptation_policy_recipe,
+    restore_mixed_adaptation_policy as restore_mixed_adaptation_policy,
+)
+from ._discretization import (
+    _hp_epoch_archive_recipe as _hp_epoch_archive_recipe,
+    _restore_hp_epoch_archive_recipe as _restore_hp_epoch_archive_recipe,
+    _restore_owner_local_dependencies as _restore_owner_local_dependencies,
+    _restore_periodic_finite_element_transfer_root as _restore_periodic_finite_element_transfer_root,
+    finite_element_field_banks_recipe as finite_element_field_banks_recipe,
+    restore_finite_element_field_banks as restore_finite_element_field_banks,
+)
+from ._geometry import (
+    _rebuild_compiled_analytic_geometry as _rebuild_compiled_analytic_geometry,
 )
 from ._layers import (
     _layer_core_accepted_lifecycle_recipes as _layer_core_accepted_lifecycle_recipes,
@@ -72,14 +80,6 @@ from ._overset_motion import (
     planar_motion_advance_recipe as planar_motion_advance_recipe,
     restore_overset_registration as restore_overset_registration,
     restore_planar_motion_advance as restore_planar_motion_advance,
-)
-from ._registry import (
-    _register_model_archive_types as _register_model_archive_types,
-    restore_model_archive_value as restore_model_archive_value,
-    RestoreContext as RestoreContext,
-    RestoreFn as RestoreFn,
-    RestoreHandler as RestoreHandler,
-    TypeRegistrar as TypeRegistrar,
 )
 
 

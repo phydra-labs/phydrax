@@ -37,8 +37,8 @@ from phydrax.geometry.brep._patches import (
     RuledSurface,
 )
 from phydrax.geometry.brep._placement import edit_brep_occurrence_placement
-from phydrax.geometry.brep._tessellation import tessellate_brep_model
 from phydrax.geometry.brep._tspline import TSplineSurfacePatch
+from phydrax.meshing import tessellate_brep_model
 
 
 @final

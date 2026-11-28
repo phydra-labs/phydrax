@@ -36,6 +36,10 @@ from phydrax.geometry._meshing_domain import (
 from phydrax.geometry._source_boundary_records import SourceBoundaryChartWitness
 from phydrax.geometry._source_interpolation import certify_domain_surface_charts
 from phydrax.geometry.brep._model import BRepModel
+from phydrax.geometry.brep._native_bundle import (
+    cad_geometry_bundle,
+    coefficient_bounds,
+)
 from phydrax.geometry.brep._patches import (
     AbstractSurfacePatch,
     BSplineSurfacePatch,
@@ -48,10 +52,6 @@ from phydrax.geometry.brep._patches import (
     PlanePatch,
     SpherePatch,
     TorusPatch,
-)
-from phydrax.meshing.providers._native_cad_bundle import (
-    cad_geometry_bundle,
-    coefficient_bounds,
 )
 
 
@@ -1568,15 +1568,15 @@ def test_offset_line_and_rooted_pcurve_enclosures() -> None:
     from decimal import Decimal
 
     from phydrax.geometry.brep._boolean_core import AffinePCurve
+    from phydrax.geometry.brep._native_bundle import (
+        _computed_coefficient_intervals,
+        _NodeBank,
+    )
     from phydrax.geometry.brep._patches import (
         ConicRootLinePCurve,
         ExactLineCurve,
         OffsetCurve,
         TorusRootedCirclePCurve,
-    )
-    from phydrax.meshing.providers._native_cad_bundle import (
-        _computed_coefficient_intervals,
-        _NodeBank,
     )
 
     def interval(entity: object) -> tuple[tuple[Fraction, Fraction], ...]:

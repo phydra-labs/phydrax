@@ -20,9 +20,11 @@ from phydrax._meshcore import (
 )
 from phydrax._strict import reconstruct_strict, register_strict_reconstruction
 from phydrax.discretization._cell_mesh import CellMesh
+from phydrax.discretization._topology import simplex_volume_entities
 from phydrax.geometry._meshing_domain import MeshingDomain
 from phydrax.geometry._surface_source_support import SurfaceSourceCharts
 from phydrax.geometry.brep._model import BRepModel
+from phydrax.geometry.brep._native_bundle import cad_geometry_bundle
 from phydrax.geometry.brep._projection_contracts import brep_entity_id
 from phydrax.geometry.multiregion_surface import MultiRegionSurfaceTopology
 from phydrax.meshing._association import GeometrySourceEntityRole
@@ -50,9 +52,7 @@ from phydrax.meshing._plc_source import (
     PiecewiseLinearComplex,
 )
 from phydrax.meshing._result import CellMeshingResult
-from phydrax.meshing.providers._native_cad_bundle import cad_geometry_bundle
 from phydrax.meshing.providers._native_cad_volume import _cad_plc_data
-from phydrax.meshing.providers._native_plc_geometry import simplex_volume_entities
 from phydrax.meshing.providers._native_volume import _face_order_sign
 
 

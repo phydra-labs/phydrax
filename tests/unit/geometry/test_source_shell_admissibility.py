@@ -672,6 +672,10 @@ def test_exact_split_box_matches_source_regions_through_labeled_coverage() -> No
     from phydrax.geometry.brep._curve_approximation_topology import (
         certify_trim_reference_homotopy,
     )
+    from phydrax.geometry.brep._native_bundle import (
+        cad_geometry_bundle,
+        coefficient_bounds,
+    )
     from phydrax.geometry.brep._source_embedding import (
         certify_brep_trim_sheet,
         certify_reference_trim_sheet,
@@ -682,10 +686,6 @@ def test_exact_split_box_matches_source_regions_through_labeled_coverage() -> No
     )
     from phydrax.meshing._native_cad_records import _native_cad_regional_surface
     from phydrax.meshing._native_cad_shell import _reference_loops
-    from phydrax.meshing.providers._native_cad_bundle import (
-        cad_geometry_bundle,
-        coefficient_bounds,
-    )
 
     source = _partition_region_boxes(
         ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),

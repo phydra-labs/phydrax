@@ -9,10 +9,10 @@ from __future__ import annotations
 import numpy as np
 
 from ..geometry._mapped_reference_boundary import MappedReferenceBoundarySource
-from ..geometry._surface_source_archive import _mapped_reference
 from ._layer_core_mapped import validate_layer_reference_columns
 from ._layer_core_periodic import prepare_core_periodic
 from ._layer_core_topology import prepare_identity
+from ._surface_source_archive import _mapped_reference
 from .providers._native_sources import (
     _mapped_layer_core_facet_relation,
     NativeLayerCoreSource,

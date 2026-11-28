@@ -54,6 +54,10 @@ from ...discretization.fem._reference import (
     FiniteElementSpec,
     lagrange_element,
 )
+from ...geometry.brep._native_bundle import (
+    cad_bundle_support_issues,
+    cad_geometry_bundle,
+)
 from ...typing import checked
 from .._association import GeometryAssociation
 from .._certification_schedule import MeshCertificationSchedule
@@ -81,7 +85,6 @@ from .._sizing import (
 )
 from .._volume_generation import _shape_targets_gated, PLC_SEARCH_BUDGET
 from ._native import _PreparedDirectBRepCadVolume
-from ._native_cad_bundle import cad_bundle_support_issues, cad_geometry_bundle
 from ._native_cad_volume import (
     _domain_scope_rows,
     _region_row,

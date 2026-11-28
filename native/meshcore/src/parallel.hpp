@@ -7,7 +7,7 @@
 #include <memory>
 #include <type_traits>
 
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 
 #if defined(__clang__)
 #define PHX_MC_SIMD _Pragma("clang loop vectorize(enable)")

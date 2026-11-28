@@ -30,9 +30,9 @@ from phydrax.discretization._periodic_exact import (
     reduce_periodic_exponents,
 )
 from phydrax.discretization._periodic_topology import PeriodicMeshTopology
+from phydrax.geometry._source_identity import _numeric_entity_ids
 from phydrax.linalg._exact import solve_exact
 from phydrax.meshing._periodic import PeriodicMeshConstruction, PeriodicPointOrbits
-from phydrax.meshing._plc_source import _numeric_entity_ids
 
 
 if TYPE_CHECKING:

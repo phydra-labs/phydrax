@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import final, TYPE_CHECKING
+from typing import final
 
 import equinox as eqx
 import numpy as np
@@ -18,6 +18,7 @@ from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..linalg._hermitian_spectral import fraction_sqrt_interval
 from ._affine_plc_domain import AffinePlcDomain
+from ._compartments import extract_compartment_lattice
 from ._domain_boundary import _point_triangle_squared
 from ._rational import fraction_endpoint, rational_vector
 from ._source_boundary_records import (
@@ -25,17 +26,14 @@ from ._source_boundary_records import (
     SourceBoundaryChartWitness,
     SourceBoundaryDistance,
 )
-
-
-if TYPE_CHECKING:
-    from ..meshing.providers._native_sources import NativePlcSource
+from ._source_contracts import AbstractNativePlcSource
 
 
 @final
 class AffinePlcBoundarySource(StrictModule, NonTrainableState):
     """Complete triangle query retaining each triangle's original facet key."""
 
-    owner: NativePlcSource
+    owner: AbstractNativePlcSource
     domain: AffinePlcDomain
     facet_rows: np.ndarray
     source_id: str = eqx.field(static=True)
@@ -48,9 +46,10 @@ class AffinePlcBoundarySource(StrictModule, NonTrainableState):
     def __init__(
         self, owner: object, domain: AffinePlcDomain, facet_rows: ArrayLike, /
     ) -> None:
-        from ..meshing.providers._native_sources import NativePlcSource
-
-        if not isinstance(owner, NativePlcSource) or type(domain) is not AffinePlcDomain:
+        if (
+            not isinstance(owner, AbstractNativePlcSource)
+            or type(domain) is not AffinePlcDomain
+        ):
             raise TypeError(
                 "An original native PLC source and affine PLC domain are required."
             )
@@ -61,11 +60,28 @@ class AffinePlcBoundarySource(StrictModule, NonTrainableState):
             raise ValueError("Affine boundary and original PLC source identities differ.")
         complex_ = owner.complex
         if domain.authority is not None:
-            from ..meshing._compartments import prepare_compartment_plc
-
+            lattice = extract_compartment_lattice(domain.authority)
             if (
-                complex_.complex_id
-                != prepare_compartment_plc(domain.authority).complex.complex_id
+                not np.array_equal(complex_.vertices, lattice.vertices)
+                or not np.array_equal(complex_.polygon_offsets, lattice.polygon_offsets)
+                or not np.array_equal(complex_.polygon_vertices, lattice.polygon_vertices)
+                or not np.array_equal(complex_.polygon_facets, lattice.polygon_facets)
+                or not np.array_equal(complex_.facet_regions, lattice.facet_regions)
+                or complex_.segments.shape != (0, 2)
+                or complex_.vertex_ids != lattice.vertex_ids
+                or complex_.vertex_occurrence_paths != lattice.vertex_occurrence_paths
+                or complex_.facet_ids != lattice.facet_ids
+                or complex_.facet_occurrence_paths != lattice.facet_occurrence_paths
+                or complex_.segment_ids != ()
+                or complex_.segment_occurrence_paths != ()
+                or complex_.region_ids != lattice.region_ids
+                or complex_.region_occurrence_paths != lattice.region_occurrence_paths
+                or complex_.boundary != "conforming"
+                or complex_.geometry is not None
+                or complex_.facet_planes is not None
+                or complex_.facet_plane_tolerances is not None
+                or complex_.cad_source_charts is not None
+                or complex_.rebuild_from_stored().complex_id != complex_.complex_id
             ):
                 raise ValueError(
                     "PLC source complex differs from the categorical authority."

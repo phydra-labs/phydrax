@@ -5869,13 +5869,107 @@ def _empty_domain(degree: int, count: int, /) -> Callable[[Array], Array]:
     return lambda knots: knots[degree] >= knots[count]
 
 
+type _CurveSpanRows = tuple[tuple[ExactScalar, ...], ...]
+type _SurfaceSpanRows = tuple[tuple[tuple[ExactScalar, ...], ...], ...]
+type _CurveSpanTuple = tuple[
+    str,
+    int,
+    int,
+    tuple[int, ...],
+    tuple[ExactScalar, ExactScalar],
+    tuple[ExactScalar, ExactScalar],
+    int | None,
+    int | None,
+    _CurveSpanRows,
+    Fraction,
+    _CurveSpanRows,
+    _CurveSpanRows,
+]
+type _SurfaceSpanTuple = tuple[
+    str,
+    tuple[int, int],
+    tuple[int, int],
+    tuple[int, ...],
+    tuple[tuple[ExactScalar, ExactScalar], tuple[ExactScalar, ExactScalar]],
+    _SurfaceSpanRows,
+    Fraction,
+    _SurfaceSpanRows,
+    _SurfaceSpanRows,
+    _SurfaceSpanRows | None,
+    _SurfaceSpanRows | None,
+    _SurfaceSpanRows | None,
+]
+
+
+def _pack_surface_spans(
+    spans: tuple[RationalBSplineSurfaceSpan, ...], /
+) -> tuple[_SurfaceSpanTuple, ...]:
+    """Extract immutable exact surface-span tuples without mutable interval-net caches."""
+    return tuple(
+        (
+            span.source_id,
+            span.span_indices,
+            span.degrees,
+            span.coefficient_rows,
+            span.parameter_bounds,
+            span.homogeneous_bernstein_coefficients,
+            span.positive_denominator_lower_bound,
+            span._du_numerators,
+            span._dv_numerators,
+            span._duu_numerators,
+            span._duv_numerators,
+            span._dvv_numerators,
+        )
+        for span in spans
+    )
+
+
+def _unpack_surface_spans(
+    content_id: str, rows: tuple[_SurfaceSpanTuple, ...], /
+) -> PreparedSourceSpans[RationalBSplineSurfaceSpan]:
+    """Instantiate fresh surface spans with isolated interval-net dictionaries."""
+    return PreparedSourceSpans(
+        content_id, tuple(RationalBSplineSurfaceSpan(*row) for row in rows)
+    )
+
+
+def _pack_curve_spans(
+    spans: tuple[RationalBSplineCurveSpan, ...], /
+) -> tuple[_CurveSpanTuple, ...]:
+    """Extract immutable exact curve-span tuples without mutable interval-net caches."""
+    return tuple(
+        (
+            span.source_id,
+            span.span_index,
+            span.degree,
+            span.coefficient_rows,
+            span.parameter_bounds,
+            span.source_parameter_bounds,
+            span.continuity_at_lower,
+            span.continuity_at_upper,
+            span.homogeneous_bernstein_coefficients,
+            span.positive_denominator_lower_bound,
+            span._first_derivative_numerators,
+            span._second_derivative_numerators,
+        )
+        for span in spans
+    )
+
+
+def _unpack_curve_spans(
+    content_id: str, rows: tuple[_CurveSpanTuple, ...], /
+) -> PreparedSourceSpans[RationalBSplineCurveSpan]:
+    """Instantiate fresh curve spans with isolated interval-net dictionaries."""
+    return PreparedSourceSpans(
+        content_id, tuple(RationalBSplineCurveSpan(*row) for row in rows)
+    )
+
+
+# Bounded LRU caches holding only immutable exact span tuples (never mutable
+# span objects, interval-net dicts, JAX arrays, or patch references).
 _MAX_PREPARED_SPAN_CACHE_SIZE = 256
-_SURFACE_SPAN_CACHE: OrderedDict[str, PreparedSourceSpans[RationalBSplineSurfaceSpan]] = (
-    OrderedDict()
-)
-_CURVE_SPAN_CACHE: OrderedDict[str, PreparedSourceSpans[RationalBSplineCurveSpan]] = (
-    OrderedDict()
-)
+_SURFACE_SPAN_CACHE: OrderedDict[str, tuple[_SurfaceSpanTuple, ...]] = OrderedDict()
+_CURVE_SPAN_CACHE: OrderedDict[str, tuple[_CurveSpanTuple, ...]] = OrderedDict()
 
 
 @final
@@ -6148,27 +6242,24 @@ class BSplineSurfacePatch(AbstractSurfacePatch):
         cached = _SURFACE_SPAN_CACHE.get(content_id)
         if cached is not None:
             _SURFACE_SPAN_CACHE.move_to_end(content_id)
-            return cached
-        prepared = PreparedSourceSpans(
-            content_id,
-            rational_bspline_surface_spans(
-                np.asarray(self.control_points, dtype=np.float64).tolist(),
-                np.asarray(self.weights, dtype=np.float64).tolist(),
-                np.asarray(self.u_knots, dtype=np.float64).tolist(),
-                np.asarray(self.v_knots, dtype=np.float64).tolist(),
-                self.u_degree,
-                self.v_degree,
-                exact_control_points=self.exact_control_points,
-                exact_weights=self.exact_weights,
-                exact_u_knots=self.exact_u_knots,
-                exact_v_knots=self.exact_v_knots,
-                include_hessian=True,
-            ),
+            return _unpack_surface_spans(content_id, cached)
+        spans = rational_bspline_surface_spans(
+            np.asarray(self.control_points, dtype=np.float64).tolist(),
+            np.asarray(self.weights, dtype=np.float64).tolist(),
+            np.asarray(self.u_knots, dtype=np.float64).tolist(),
+            np.asarray(self.v_knots, dtype=np.float64).tolist(),
+            self.u_degree,
+            self.v_degree,
+            exact_control_points=self.exact_control_points,
+            exact_weights=self.exact_weights,
+            exact_u_knots=self.exact_u_knots,
+            exact_v_knots=self.exact_v_knots,
+            include_hessian=True,
         )
-        _SURFACE_SPAN_CACHE[content_id] = prepared
+        _SURFACE_SPAN_CACHE[content_id] = _pack_surface_spans(spans)
         if len(_SURFACE_SPAN_CACHE) > _MAX_PREPARED_SPAN_CACHE_SIZE:
             _SURFACE_SPAN_CACHE.popitem(last=False)
-        return prepared
+        return PreparedSourceSpans(content_id, spans)
 
     def evaluate(self, parameters: Array, /) -> Array:
         values = jnp.asarray(parameters, dtype=self.control_points.dtype)
@@ -6497,23 +6588,20 @@ class BSplineCurve(AbstractCurve):
         cached = _CURVE_SPAN_CACHE.get(content_id)
         if cached is not None:
             _CURVE_SPAN_CACHE.move_to_end(content_id)
-            return cached
-        prepared = PreparedSourceSpans(
-            content_id,
-            rational_bspline_curve_spans(
-                np.asarray(self.control_points).tolist(),
-                np.asarray(self.weights).tolist(),
-                np.asarray(self.knots).tolist(),
-                self.degree,
-                exact_control_points=self.exact_control_points,
-                exact_weights=self.exact_weights,
-                exact_knots=self.exact_knots,
-            ),
+            return _unpack_curve_spans(content_id, cached)
+        spans = rational_bspline_curve_spans(
+            np.asarray(self.control_points).tolist(),
+            np.asarray(self.weights).tolist(),
+            np.asarray(self.knots).tolist(),
+            self.degree,
+            exact_control_points=self.exact_control_points,
+            exact_weights=self.exact_weights,
+            exact_knots=self.exact_knots,
         )
-        _CURVE_SPAN_CACHE[content_id] = prepared
+        _CURVE_SPAN_CACHE[content_id] = _pack_curve_spans(spans)
         if len(_CURVE_SPAN_CACHE) > _MAX_PREPARED_SPAN_CACHE_SIZE:
             _CURVE_SPAN_CACHE.popitem(last=False)
-        return prepared
+        return PreparedSourceSpans(content_id, spans)
 
     def is_c1_on(self, first: float, last: float, /) -> bool:
         if not super().is_c1_on(first, last):

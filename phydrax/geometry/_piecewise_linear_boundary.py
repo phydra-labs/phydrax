@@ -197,7 +197,7 @@ class PiecewiseLinearBoundarySource(StrictModule, NonTrainableState):
         *,
         entity_ids: ArrayLike | None = None,
     ) -> None:
-        from ..meshing._scope import _SourceEntityScopes
+        from ._source_identity import _SourceEntityScopes
 
         if not isinstance(owner, _SourceEntityScopes):
             raise TypeError(

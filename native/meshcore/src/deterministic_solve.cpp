@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <utility>
 
 namespace phx::mc::deterministic {
 namespace {
@@ -124,6 +125,52 @@ int orthonormal_basis3(int count, const double* vectors, double* basis) noexcept
     ++size;
   }
   return size;
+}
+
+bool invert_small_matrix(int dim, const double* matrix, double* inverse) noexcept {
+  if (dim < 1 || dim > kMaxSmallMatrixDim || matrix == nullptr || inverse == nullptr) return false;
+  double aug[kMaxSmallMatrixDim][2 * kMaxSmallMatrixDim];
+  for (int i = 0; i < dim; ++i) {
+    for (int j = 0; j < dim; ++j) {
+      const double v = matrix[i * dim + j];
+      if (!std::isfinite(v)) return false;
+      aug[i][j] = v;
+      aug[i][dim + j] = (i == j) ? 1.0 : 0.0;
+    }
+  }
+  for (int col = 0; col < dim; ++col) {
+    int pivot_row = col;
+    double best = std::fabs(aug[col][col]);
+    for (int row = col + 1; row < dim; ++row) {
+      const double cand = std::fabs(aug[row][col]);
+      if (cand > best) {
+        best = cand;
+        pivot_row = row;
+      }
+    }
+    if (!(best > 0.0) || !std::isfinite(best)) return false;
+    if (pivot_row != col) {
+      for (int j = 0; j < 2 * dim; ++j) std::swap(aug[col][j], aug[pivot_row][j]);
+    }
+    const double inv_pivot = 1.0 / aug[col][col];
+    if (!std::isfinite(inv_pivot)) return false;
+    for (int j = 0; j < 2 * dim; ++j) aug[col][j] *= inv_pivot;
+    aug[col][col] = 1.0;
+    for (int row = 0; row < dim; ++row) {
+      if (row == col) continue;
+      const double factor = aug[row][col];
+      if (factor == 0.0) continue;
+      for (int j = 0; j < 2 * dim; ++j) aug[row][j] -= factor * aug[col][j];
+    }
+  }
+  for (int i = 0; i < dim; ++i) {
+    for (int j = 0; j < dim; ++j) {
+      const double val = aug[i][dim + j];
+      if (!std::isfinite(val)) return false;
+      inverse[i * dim + j] = val;
+    }
+  }
+  return true;
 }
 
 }  // namespace phx::mc::deterministic

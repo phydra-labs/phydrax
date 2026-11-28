@@ -32,6 +32,7 @@ from jax.extend import core as jax_core
 from numpy.typing import NDArray
 
 from phydrax.geometry._interval_native import lower_interval_jaxpr
+from phydrax.geometry.brep._native_bundle import CAD_TEMPLATES, CadTemplate
 from phydrax.geometry.brep._patches import (
     AbstractCurve,
     AbstractSurfacePatch,
@@ -51,7 +52,6 @@ from phydrax.geometry.brep._patches import (
     TorusPatch,
     TorusRootedCirclePCurve,
 )
-from phydrax.meshing.providers._native_cad_bundle import CAD_TEMPLATES, CadTemplate
 
 
 OUTPUT = (

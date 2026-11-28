@@ -1,6 +1,6 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
 // Assemble each Jacobian on a common exact integer coordinate scale.
-#include "phydrax_meshcore.h"
+#include "phx_geom_base.h"
 #include "capi_guard.hpp"
 #include "parallel.hpp"
 #include "wide_integer.hpp"

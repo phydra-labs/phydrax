@@ -7,11 +7,12 @@
 from __future__ import annotations
 
 import dataclasses
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..._array_archive import (
+from .._array_archive import (
     _read_array_archive,
     array_collection_digest,
     array_payload_digest,
@@ -20,9 +21,11 @@ from ..._array_archive import (
     read_array_archive,
     write_array_archive,
 )
-from ..._fingerprint import canonical_fingerprint
-from ..._model._artifacts import artifact_value, artifact_value_id
-from ..._model._structure import (
+from .._fingerprint import canonical_fingerprint
+from .._strict import Strict
+from .._typing_plan import validate_tree
+from ._artifacts import artifact_value, artifact_value_id
+from ._structure import (
     _canonical_recipe_payload,
     _expand_shared_immutable_model_archive_recipe,
     _model_from_shared_immutable_array_recipe,
@@ -44,8 +47,6 @@ from ..._model._structure import (
     restore_row_record_recipes,
     share_model_archive_recipe,
 )
-from ..._strict import Strict
-from ..._typing_plan import validate_tree
 
 
 _MODEL_KIND = "phydrax-native-model-artifact"
@@ -70,13 +71,13 @@ MODEL_ARCHIVE_LIMITS = ArrayArchiveLimits(
 
 def _same_model_content(left: Any, right: Any, /) -> bool:
     """Compare canonical recipes and array payloads, streaming fidelity fields."""
-    from ...geometry._source_fidelity_certificate import SourceFidelityCertificate
+    from ..geometry._source_fidelity_certificate import SourceFidelityCertificate
 
     if (
         type(left) is SourceFidelityCertificate
         and type(right) is SourceFidelityCertificate
     ):
-        from .._archive_layer_columns import _COLUMNS, _encode_column
+        from ..meshing._archive_layer_columns import _COLUMNS, _encode_column
 
         columns = _COLUMNS["SourceFidelityCertificate"]
         for field in dataclasses.fields(left):
@@ -137,8 +138,8 @@ def _same_restore_content(left: Any, right: Any, /) -> bool:
 
 def _same_implicit_archive(left: Any, right: Any, /) -> bool:
     """Compare implicit owner inputs directly, including every stored byte."""
-    from ...geometry._source_boundary_records import SourceBoundaryChartWitness
-    from ...geometry.implicit._adaptive_discovery import (
+    from ..geometry._source_boundary_records import SourceBoundaryChartWitness
+    from ..geometry.implicit._adaptive_discovery import (
         AdaptiveImplicitSurfaceArchiveRecipe,
     )
 
@@ -252,10 +253,17 @@ def _read_model_archive(
     *,
     limits: ArrayArchiveLimits | None,
     immutable_arrays: bool,
+    register_builtin_types: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    from ._registry import _register_model_archive_types
+    from ._archive_registry import (
+        _register_core_archive_types,
+        _register_model_archive_types,
+    )
 
-    _register_model_archive_types()
+    if register_builtin_types:
+        _register_model_archive_types()
+    else:
+        _register_core_archive_types()
     manifest, members = (
         _read_array_archive(path, limits=limits, immutable_arrays=True)
         if immutable_arrays
@@ -296,17 +304,25 @@ def _validate_archive_columns(
     immutable_arrays: bool,
 ) -> None:
     """Admit every column record without rebuilding its enclosing geometry."""
-    from ..._archive_columns import (
+    from .._archive_columns import (
         ExactTensorArchiveRecipe,
         IntegerRowsArchiveRecipe,
         StaticColumnArchiveRecipe,
         TextColumnArchiveRecipe,
         TextRowsArchiveRecipe,
     )
-    from .._archive_layer_columns import (
-        ExactExpressionRowsArchiveRecipe,
-        ImplicitChartRowsArchiveRecipe,
-    )
+
+    layer_column_types: tuple[type[Any], ...] = ()
+    if "phydrax.meshing._archive_layer_columns" in sys.modules:
+        from ..meshing._archive_layer_columns import (
+            ExactExpressionRowsArchiveRecipe,
+            ImplicitChartRowsArchiveRecipe,
+        )
+
+        layer_column_types = (
+            ExactExpressionRowsArchiveRecipe,
+            ImplicitChartRowsArchiveRecipe,
+        )
 
     row_types = _row_record_recipe_types()
     column_types = frozenset(
@@ -316,8 +332,7 @@ def _validate_archive_columns(
             StaticColumnArchiveRecipe,
             TextColumnArchiveRecipe,
             TextRowsArchiveRecipe,
-            ExactExpressionRowsArchiveRecipe,
-            ImplicitChartRowsArchiveRecipe,
+            *layer_column_types,
         )
     )
     restore_arrays = (
@@ -418,7 +433,7 @@ def read_model_archive_fields(
     numerical buffers then remain read-only. Mutable reads retain occurrence
     accounting and independent buffers.
     """
-    from ._registry import _register_model_archive_types
+    from ._archive_registry import _register_model_archive_types
 
     _register_model_archive_types()
     _require_model_type(expected_type)
@@ -508,11 +523,18 @@ def write_model_artifact(
     /,
     *,
     limits: ArrayArchiveLimits | None,
+    register_builtin_types: bool = True,
 ) -> Path:
     """Write one exact registered Strict dataclass and its dynamic array bank."""
-    from ._registry import _register_model_archive_types
+    from ._archive_registry import (
+        _register_core_archive_types,
+        _register_model_archive_types,
+    )
 
-    _register_model_archive_types()
+    if register_builtin_types:
+        _register_model_archive_types()
+    else:
+        _register_core_archive_types()
     _require_model_type(type(model))
     archive_model = model_archive_root_projection(model)
     validate_tree(archive_model)
@@ -542,15 +564,27 @@ def read_model_artifact(
     restore: Callable[[Any], Any],
     limits: ArrayArchiveLimits | None,
     expected_content_id: str | None = None,
+    register_builtin_types: bool = True,
 ) -> Any:
     """Restore a root recipe, then delegate scientific reconstruction to its owner."""
-    from ._registry import _register_model_archive_types
+    from ._archive_registry import (
+        _register_core_archive_types,
+        _register_model_archive_types,
+    )
 
-    _register_model_archive_types()
+    if register_builtin_types:
+        _register_model_archive_types()
+    else:
+        _register_core_archive_types()
     _require_model_type(expected_type)
     if not callable(restore):
         raise TypeError("restore must be the owning model's reconstruction function.")
-    manifest, arrays = _read_model_archive(path, limits=limits, immutable_arrays=True)
+    manifest, arrays = _read_model_archive(
+        path,
+        limits=limits,
+        immutable_arrays=True,
+        register_builtin_types=register_builtin_types,
+    )
     if expected_content_id is not None and (
         not isinstance(expected_content_id, str)
         or _model_archive_content_id(manifest, arrays) != expected_content_id

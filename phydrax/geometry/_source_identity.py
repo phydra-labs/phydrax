@@ -8,9 +8,112 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterable
+from typing import Protocol, runtime_checkable
 
-from .._fingerprint import canonical_json, plain_json_fingerprint
+import numpy as np
+
+from .._fingerprint import canonical_fingerprint, canonical_json, plain_json_fingerprint
 from .._validation import canonical_identifier, nonnegative_integer
+
+
+@runtime_checkable
+class _SourceEntityScopes(Protocol):
+    """An authoritative geometry source's prepared entity-ID projection."""
+
+    @property
+    def source_id(self) -> str: ...
+
+    @property
+    def source_revision(self) -> str: ...
+
+    def scope_entity_ids(self, dimension: int, /) -> np.ndarray: ...
+
+    def scope_entity_set_id(self, dimension: int, /) -> str: ...
+
+    def source_entity_key_for_scope(
+        self, dimension: int, entity_id: int, /
+    ) -> tuple[str, tuple[str, ...]]: ...
+
+
+def _numeric_entity_ids(
+    kind: str,
+    values: tuple[str, ...],
+    occurrence_paths: tuple[tuple[str, ...], ...],
+    /,
+) -> tuple[int, ...]:
+    identifiers = tuple(
+        int(
+            canonical_fingerprint({"kind": kind, "value": (value, path)})[:16],
+            16,
+        )
+        & ((1 << 63) - 1)
+        for value, path in zip(values, occurrence_paths, strict=True)
+    )
+    if len(set(identifiers)) != len(identifiers):
+        raise ValueError(
+            f"Authored {kind} identity/occurrence pairs collide in the int64 scope projection."
+        )
+    return identifiers
+
+
+def _plc_scope_set_id(
+    source_id: str,
+    source_revision: str,
+    dimension: int,
+    bank: tuple[tuple[str, tuple[str, ...], int], ...],
+    /,
+) -> str:
+    return canonical_fingerprint(
+        {
+            "kind": "plc-meshing-entity-set",
+            "source_id": source_id,
+            "source_revision": source_revision,
+            "dimension": dimension,
+            "entities": tuple((name, path) for name, path, _ in bank),
+        }
+    )
+
+
+def _prepare_source_scope_bank(
+    source_id: str,
+    source_revision: str,
+    dimension: int,
+    records: tuple[tuple[str, str | int, tuple[str, ...], int], ...],
+    /,
+) -> tuple[np.ndarray, tuple[tuple[str, tuple[str, ...]], ...], str]:
+    bank = tuple(
+        (
+            source_entity_id(
+                source_id,
+                source_revision,
+                kind,
+                entity_id,
+                occurrence_path=path,
+            ),
+            path,
+            int(scope_id),
+        )
+        for kind, entity_id, path, scope_id in records
+    )
+    if (
+        len({scope_id for _, _, scope_id in bank}) != len(bank)
+        or len({(name, path) for name, path, _ in bank}) != len(bank)
+        or any(
+            scope_id < 0 or scope_id > np.iinfo(np.int64).max for _, _, scope_id in bank
+        )
+    ):
+        raise ValueError(
+            "Source scope IDs must bijectively identify declared entity keys."
+        )
+    ordered = tuple(sorted(bank, key=lambda row: row[2]))
+    identifiers = np.asarray([scope_id for _, _, scope_id in ordered], dtype=np.int64)
+    identifiers.setflags(write=False)
+    keys = tuple((name, path) for name, path, _ in ordered)
+    return (
+        identifiers,
+        keys,
+        _plc_scope_set_id(source_id, source_revision, dimension, ordered),
+    )
 
 
 def source_entity_id(

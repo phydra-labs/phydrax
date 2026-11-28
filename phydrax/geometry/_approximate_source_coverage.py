@@ -1342,17 +1342,14 @@ def _cad_target_root_partition(
 ) -> _CadTargetAncestry:
     """Replay exact target restrictions of the retained CAD root charts."""
     from ..discretization._reference_cell import reference_cell_topology
-    from ..meshing._association import (
-        GeometryAssociationArchiveRecipe,
+    from ..discretization._topology import simplex_volume_entities
+    from ._domain_boundary import _exact_patch_chart, exact_plane_chart
+    from ._meshing_domain import PatchCurveUse, SourcePreparation
+    from ._source_contracts import (
         GeometryAssociationKind,
         GeometryAssociationProvenance,
         GeometrySourceEntityRole,
     )
-    from ..meshing._plc_source import PiecewiseLinearComplex
-    from ..meshing.providers._native_cad_volume import _exact_patch_chart
-    from ..meshing.providers._native_plc_geometry import simplex_volume_entities
-    from ._domain_boundary import exact_plane_chart
-    from ._meshing_domain import PatchCurveUse, SourcePreparation
     from ._surface_source_support import (
         _cad_plane_seam_side,
         _cad_pole_lens_endpoint,
@@ -1365,7 +1362,7 @@ def _cad_target_root_partition(
             "CAD root ancestry is absent.", status="unresolved"
         )
     try:
-        plc = PiecewiseLinearComplex.from_stored_fields(witness.cad_plc)
+        plc = witness.cad_plc.rebuild_from_stored()
         charts = plc.cad_source_charts
         if charts is None or not _same_domain(charts.domain, domain):
             raise ValueError("CAD root charts bind another source.")
@@ -1608,12 +1605,8 @@ def _cad_target_root_partition(
             raise SourceCoverageUnavailable(
                 "CAD target curve lineage is absent.", status="violated"
             )
-        original = GeometryAssociationArchiveRecipe.from_association(
-            curve_associations[0]
-        ).restore()
-        association = GeometryAssociationArchiveRecipe.from_association(
-            association
-        ).restore()
+        original = curve_associations[0].restored_copy()
+        association = association.restored_copy()
         association.validate_target(mesh.entity_set(1))
         if (
             association.provenance is not GeometryAssociationProvenance.LINEAGE

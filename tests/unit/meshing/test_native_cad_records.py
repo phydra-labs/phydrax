@@ -14,6 +14,7 @@ import pytest
 
 import phydrax as phx
 from phydrax._array_archive import ArrayArchiveCorruptionError
+from phydrax.discretization._topology import simplex_volume_entities
 from phydrax.geometry._meshing_domain import MeshingDomain
 from phydrax.geometry.brep import brep_box, brep_entity_id
 from phydrax.meshing._adaptation import (
@@ -27,7 +28,6 @@ from phydrax.meshing._adaptation import (
 from phydrax.meshing._association import GeometryAssociation, GeometryAssociationKind
 from phydrax.meshing._native_cad_records import NativeCadRecords
 from phydrax.meshing._result import CellMeshingResult
-from phydrax.meshing.providers._native_plc_geometry import simplex_volume_entities
 from tests.unit.meshing.test_native_cad_mesh import _cad_volume_plan, _sphere_model
 
 

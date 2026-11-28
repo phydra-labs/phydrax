@@ -42,7 +42,7 @@ _OUTWARD_CHARTS: LiveProofLedger[SurfaceSourceCharts] = LiveProofLedger()
 
 
 def _target_association(
-    associations: tuple[association_owner.GeometryAssociation, ...],
+    associations: tuple[association_owner.AbstractGeometryAssociation, ...],
     entity_set_id: str,
     /,
 ) -> association_owner.GeometryAssociation:
@@ -53,7 +53,12 @@ def _target_association(
         raise ValueError(
             "The accepted boundary must publish one exact association per wall stratum."
         )
-    return matches[0]
+    match = matches[0]
+    if not isinstance(match, association_owner.GeometryAssociation):
+        raise TypeError(
+            "Surface source charts require canonical GeometryAssociation values."
+        )
+    return match
 
 
 def _rebind_association(
@@ -445,6 +450,10 @@ def restrict_wall_charts(
         edge_map[int(parent[0])] = (int(edge_id), 1 if ordered == parent[1] else -1)
     tables: list[association_owner.GeometryAssociation] = []
     for parent in charts.associations:
+        if not isinstance(parent, association_owner.GeometryAssociation):
+            raise TypeError(
+                "Surface source charts require canonical GeometryAssociation values."
+            )
         dimension = target_dimension(charts.mesh, parent)
         parent_ids = np.asarray(parent.target_global_ids, dtype=np.int64)
         target_ids = set(

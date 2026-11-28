@@ -15,7 +15,7 @@
 #include "cad_subdivide.hpp"
 #include "capi_guard.hpp"
 #include "floating_point_mode.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_cadcore.h"
 
 namespace {
 
@@ -452,29 +452,6 @@ int32_t phx_mc_brep_session_total_volume(const phx_mc_brep_session* session, dou
     if (total_volume != nullptr) *total_volume = 0.0;
     if (session == nullptr || total_volume == nullptr) return PHX_MC_INVALID_ARGUMENT;
     *total_volume = session->session.total_volume();
-    return PHX_MC_OK;
-  });
-}
-
-int32_t phx_mc_invert_small_matrices(int64_t count, int32_t dim, const double* matrices,
-                                     double* inverses) {
-  return phx::mc::guarded([&]() -> int32_t {
-    if (count < 0 || dim < 1 || dim > phx::mc::cad::kMaxKrawczykDim) {
-      return PHX_MC_INVALID_ARGUMENT;
-    }
-    if (count > 0 && (matrices == nullptr || inverses == nullptr)) {
-      return PHX_MC_INVALID_ARGUMENT;
-    }
-    const phx::mc::GradualNearestScope mode;
-    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-    const std::size_t stride = static_cast<std::size_t>(dim) * static_cast<std::size_t>(dim);
-    for (int64_t i = 0; i < count; ++i) {
-      const double* m = matrices + static_cast<std::size_t>(i) * stride;
-      double* inv = inverses + static_cast<std::size_t>(i) * stride;
-      if (!phx::mc::cad::invert_dense_matrix(dim, m, inv)) {
-        std::memset(inv, 0, stride * sizeof(double));
-      }
-    }
     return PHX_MC_OK;
   });
 }

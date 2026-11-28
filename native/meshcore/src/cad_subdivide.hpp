@@ -11,7 +11,7 @@
 #include "cad_geometry.hpp"
 #include "cad_krawczyk.hpp"
 #include "directed_interval.hpp"
-#include "phydrax_meshcore.h"
+#include "phx_cadcore.h"
 
 namespace phx::mc::cad {
 

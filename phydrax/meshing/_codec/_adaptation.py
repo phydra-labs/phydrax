@@ -8,17 +8,17 @@ from __future__ import annotations
 
 from typing import Any, NoReturn
 
-from ..._model._structure import (
-    FiniteElementHPEpochArchiveRecipe,
-    MixedAdaptationPolicyArchiveRecipe,
-    restore_row_record_recipes,
-)
-from ._io import _same_model_content
-from ._registry import (
+from ..._model._archive_io import _same_model_content
+from ..._model._archive_registry import (
     _register_artifact_types,
     restore_model_archive_value,
     RestoreContext,
     TypeRegistrar,
+)
+from ..._model._structure import (
+    FiniteElementHPEpochArchiveRecipe,
+    MixedAdaptationPolicyArchiveRecipe,
+    restore_row_record_recipes,
 )
 
 

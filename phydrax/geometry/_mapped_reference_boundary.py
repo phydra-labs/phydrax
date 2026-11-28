@@ -53,6 +53,7 @@ from ._source_boundary_records import (
     SourceBoundaryDistance,
     SourceBoundaryRationalChartBank,
 )
+from ._source_contracts import AbstractCoreFacetAuthority
 
 
 type _ExactPoint3 = tuple[ExactScalar, ExactScalar, ExactScalar]
@@ -714,13 +715,9 @@ class MappedReferenceBoundarySource(StrictModule, NonTrainableState):
         )
         face_selected_rows = tuple(int(face_rows[row]) for row in range(face_rows.size))
         edge_selected_rows = tuple(int(edge_rows[row]) for row in range(edge_rows.size))
-        internal_core = False
-        if type(authority).__module__ == "phydrax.meshing._layer_core_facet_authority":
-            from ..meshing._layer_core_facet_authority import MappedCoreFacetAuthority
-
-            internal_core = type(authority) is MappedCoreFacetAuthority
-            if internal_core:
-                authority.validate_restored()
+        internal_core = isinstance(authority, AbstractCoreFacetAuthority)
+        if internal_core:
+            authority.validate_restored()
         MappedReferenceBoundarySource._validate_root_relation(
             domain,
             polygon_root_face_global_ids,
@@ -1447,15 +1444,7 @@ class MappedReferenceBoundarySource(StrictModule, NonTrainableState):
 
     def require_current(self, /) -> None:
         # The scoped-core constructor below reconstructs and checks this authority.
-        internal_core = False
-        if (
-            type(self.authority).__module__
-            == "phydrax.meshing._layer_core_facet_authority"
-        ):
-            from ..meshing._layer_core_facet_authority import MappedCoreFacetAuthority
-
-            internal_core = type(self.authority) is MappedCoreFacetAuthority
-        if not internal_core:
+        if not isinstance(self.authority, AbstractCoreFacetAuthority):
             self.authority.validate_restored()
         renewed_domain = MappedReferenceDomain(
             self.domain.reference_domain,

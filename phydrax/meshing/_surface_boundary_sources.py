@@ -28,9 +28,11 @@ import phydrax.meshing._result as result_owner
 import phydrax.meshing._surface_boundary_operations as boundary_operations_owner
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
-from .._strict import StrictModule
-from .._trainable import NonTrainableState
 from ..discretization._cell_complex import PolygonalConnectivity
+from ..geometry._source_contracts import (
+    AbstractSurfaceChartBoundarySource,
+    AbstractSurfaceSubdivisionBoundarySource,
+)
 from ..typing import checked
 
 
@@ -456,7 +458,7 @@ def _combined_cover(
 
 
 @final
-class SurfaceSubdivisionBoundarySource(StrictModule, NonTrainableState):
+class SurfaceSubdivisionBoundarySource(AbstractSurfaceSubdivisionBoundarySource):
     """Retain the source boundary through a serial, lineage-proved subdivision."""
 
     root: domain_boundary_owner.MeshingDomainBoundarySource
@@ -762,7 +764,7 @@ def _surface_chart_boundary_identity(
 
 
 @final
-class SurfaceChartBoundarySource(StrictModule, NonTrainableState):
+class SurfaceChartBoundarySource(AbstractSurfaceChartBoundarySource):
     """Bind a prepared whole-domain chart deformation to source boundary queries."""
 
     root: (
