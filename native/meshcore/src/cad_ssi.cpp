@@ -3579,7 +3579,6 @@ bool certify_coincident_surfaces(const CadGeometry& geom, int32_t s1, const doub
                       std::numeric_limits<double>::infinity()};
   double ov2_hi[2] = {-std::numeric_limits<double>::infinity(),
                       -std::numeric_limits<double>::infinity()};
-  double witness_uv1[2]{}, witness_uv2[2]{};
   bool have_witness = false;
   bool all_b1_matched = true;
 
@@ -3667,10 +3666,6 @@ bool certify_coincident_surfaces(const CadGeometry& geom, int32_t s1, const doub
       ov2_hi[1] = std::max(ov2_hi[1], std::clamp(uv2[1], b2_lo[1], b2_hi[1]));
       if (!have_witness && interior_pt) {
         have_witness = true;
-        witness_uv1[0] = u1;
-        witness_uv1[1] = v1;
-        witness_uv2[0] = uv2[0];
-        witness_uv2[1] = uv2[1];
       }
     }
   }

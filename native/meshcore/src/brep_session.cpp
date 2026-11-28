@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <queue>
 #include <utility>
@@ -2809,16 +2810,17 @@ void nest_cavities_into_solids(const BrepSession& session, const std::vector<Raw
     }
   }
 
+  const std::size_t num_pos = pos_shells.size();
   std::vector<int32_t> best_solid_for_neg(neg_shells.size(), -1);
   auto classify_range = [&](std::size_t begin, std::size_t end) {
     std::vector<int32_t> hit_faces;
-    std::vector<int32_t> windings(pos_shells.size(), 0);
+    auto windings = std::make_unique<int32_t[]>(num_pos);
     for (std::size_t ci = begin; ci < end; ++ci) {
       const int32_t cs = neg_shells[ci];
       const RawShell& cav = raw_shells[static_cast<std::size_t>(cs)];
       if (!cav.has_sample) continue;
       session.face_bvh().query_ray_plus_x(cav.sample_point, 0.0, hit_faces);
-      std::fill(windings.begin(), windings.end(), 0);
+      std::fill_n(windings.get(), num_pos, 0);
       for (int32_t f : hit_faces) {
         const auto& owners = face_pos_shells[static_cast<std::size_t>(f)];
         if (owners.empty()) continue;
@@ -2837,7 +2839,7 @@ void nest_cavities_into_solids(const BrepSession& session, const std::vector<Raw
       }
       int32_t best_solid = -1;
       double best_vol = std::numeric_limits<double>::infinity();
-      for (std::size_t pi = 0; pi < pos_shells.size(); ++pi) {
+      for (std::size_t pi = 0; pi < num_pos; ++pi) {
         if (windings[pi] <= 0) continue;
         const RawShell& outer = raw_shells[static_cast<std::size_t>(pos_shells[pi])];
         if (outer.volume > -cav.volume && outer.volume < best_vol) {

@@ -1466,6 +1466,10 @@ def _worker_owner_local_motion_zero_resident() -> dict[str, Any]:
 def test_owner_local_motion_zero_resident_rank_syncs_collectively(
     tmp_path: Path,
 ) -> None:
+    if os.name != "posix":
+        pytest.skip(
+            "Multi-process JAX CPU Gloo collectives require a POSIX host (Linux/macOS)."
+        )
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         port = int(sock.getsockname()[1])

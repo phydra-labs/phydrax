@@ -3647,14 +3647,22 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
               if (std::fabs(ca.t1 - cb.t0) > 1e-9 * t_scale) return false;
               return true;
             };
+            auto append_seam_uv = [](WorkCoedge& ca, const WorkCoedge& cb) {
+              const std::size_t n = cb.uv_points.size();
+              if (n > 1) {
+                ca.uv_points.reserve(ca.uv_points.size() + (n - 1));
+                for (std::size_t pi = 1; pi < n; ++pi) {
+                  ca.uv_points.push_back(cb.uv_points[pi]);
+                }
+              }
+            };
             if (l.coedges.size() >= 2) {
               std::size_t write_idx = 0;
               for (std::size_t read_idx = 1; read_idx < l.coedges.size(); ++read_idx) {
                 if (can_merge_seam(l.coedges[write_idx], l.coedges[read_idx])) {
                   WorkCoedge& ca = l.coedges[write_idx];
                   const WorkCoedge& cb = l.coedges[read_idx];
-                  ca.uv_points.insert(ca.uv_points.end(), cb.uv_points.begin() + 1,
-                                      cb.uv_points.end());
+                  append_seam_uv(ca, cb);
                   ca.t1 = cb.t1;
                   ca.pcurve_node = -1;
                   ++repairs;
@@ -3670,8 +3678,7 @@ int32_t run_normalize_periodic_seams(EditableBrep& brep, const HealingOptions& o
                      can_merge_seam(l.coedges.back(), l.coedges[head])) {
                 WorkCoedge& ca = l.coedges.back();
                 const WorkCoedge& cb = l.coedges[head];
-                ca.uv_points.insert(ca.uv_points.end(), cb.uv_points.begin() + 1,
-                                    cb.uv_points.end());
+                append_seam_uv(ca, cb);
                 ca.t1 = cb.t1;
                 ca.pcurve_node = -1;
                 ++head;

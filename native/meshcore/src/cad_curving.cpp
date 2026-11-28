@@ -394,17 +394,19 @@ class CurvingSource {
       int np = -1;
       for (int m = 0; m < 3; ++m)
         if (pa[m] < 0) np = m;
-      int shared_axis = -1;
-      bool same_axis = true;
-      for (int m = 0; m < 3; ++m) {
-        if (pa[m] >= 0) {
-          corners[m][pa[m]] = corners[np][pa[m]];
-          if (shared_axis < 0) shared_axis = pa[m];
-          else if (shared_axis != pa[m]) same_axis = false;
+      if (np >= 0) {
+        int shared_axis = -1;
+        bool same_axis = true;
+        for (int m = 0; m < 3; ++m) {
+          if (pa[m] >= 0) {
+            corners[m][pa[m]] = corners[np][pa[m]];
+            if (shared_axis < 0) shared_axis = pa[m];
+            else if (shared_axis != pa[m]) same_axis = false;
+          }
         }
+        linear = centroid(corners[0], corners[1], corners[2]);
+        if (same_axis && shared_axis >= 0) linear[shared_axis] = corners[np][shared_axis];
       }
-      linear = centroid(corners[0], corners[1], corners[2]);
-      if (same_axis && shared_axis >= 0) linear[shared_axis] = corners[np][shared_axis];
     }
     return chart_site(patch, corners, {third, third, third}, linear);
   }

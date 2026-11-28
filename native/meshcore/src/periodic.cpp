@@ -3707,7 +3707,8 @@ class PeriodicQuotientOwner final {
         }
       }
       if (crossing < 0) break;
-      const QSides& sides = map_at(edges_, triangle_edge(located, crossing));
+      const QEdge edge = triangle_edge(located, crossing);
+      const QSides& sides = map_at(edges_, edge);
       const QIncidence next = sides[0].cell == seed ? sides[1] : sides[0];
       located = align(located, crossing, cells_[next.cell], next.side);
       seed = next.cell;
@@ -3717,11 +3718,12 @@ class PeriodicQuotientOwner final {
     initial.push_back({seed, located});
     for (int j = 0; j < 3; ++j) {
       if (predicates.orient({located.v[j], located.v[(j + 1) % 3], q}) != 0) continue;
-      if (protected_edges_.contains(triangle_edge(located, j))) {
+      const QEdge edge = triangle_edge(located, j);
+      if (protected_edges_.contains(edge)) {
         candidate.status = PHX_MC_INVALID_INPUT;
         return;
       }
-      const QSides& sides = map_at(edges_, triangle_edge(located, j));
+      const QSides& sides = map_at(edges_, edge);
       const QIncidence next = sides[0].cell == seed ? sides[1] : sides[0];
       initial.push_back({next.cell, align(located, j, cells_[next.cell], next.side)});
     }

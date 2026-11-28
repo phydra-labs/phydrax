@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import sys
 import threading
 import time
@@ -862,12 +863,16 @@ def test_worker_request_limit_schemas_and_exchange_roundtrip(tmp_path: Path) -> 
         np.testing.assert_array_equal(actual, expected)
 
     # Tampering with an exchange payload must fail checksum verification.
-    coords_path = exchange_dir / "coordinates.npy"
+    # Copy to a fresh directory so tampering does not overwrite an open read-only
+    # np.memmap handle (which Windows refuses with EINVAL).
+    tampered_dir = tmp_path / "exchange_schema_tampered"
+    shutil.copytree(exchange_dir, tampered_dir)
+    coords_path = tampered_dir / "coordinates.npy"
     raw = bytearray(coords_path.read_bytes())
     raw[-1] ^= 0xFF
     coords_path.write_bytes(bytes(raw))
     with pytest.raises(ValueError, match="checksum mismatch"):
-        read_exchange(exchange_dir, maximum_bytes=1_000_000)
+        read_exchange(tampered_dir, maximum_bytes=1_000_000)
 
 
 @posix_worker

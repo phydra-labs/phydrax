@@ -97,7 +97,7 @@ def _fake_library(
     functions: dict[str, object],
 ) -> _meshcore.MeshcoreLibrary:
     return _meshcore.MeshcoreLibrary(
-        ctypes.CDLL(None),
+        ctypes.pythonapi,
         functions,  # ty: ignore[invalid-argument-type]
         Path("/fake/libphydrax_meshcore.so"),
         "0.0.0",

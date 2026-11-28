@@ -132,6 +132,10 @@ def _run_multiprocess(
     timeout: float = 120.0,
 ) -> list[dict[str, Any]]:
     """Run ``worker_name`` across ``num_processes`` real JAX distributed processes."""
+    if os.name != "posix":
+        pytest.skip(
+            "Multi-process JAX CPU Gloo collectives require a POSIX host (Linux/macOS)."
+        )
     port = _free_port()
     coordinator = f"127.0.0.1:{port}"
     module_path = Path(__file__).resolve()
