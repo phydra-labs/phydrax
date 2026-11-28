@@ -1,6 +1,6 @@
 {
   "kind": "public-api-manifest",
-  "manifest_id": "59c9f29f58439385dcb3dcafef9335f9ec97310cb94486682c2f3120d9f4eeee",
+  "manifest_id": "350c596e0495aed2751c519519bf63e840c41c1bc51b8b4885d606b900967014",
   "modules": {
     "phydrax": [
       "phydrax.AbstractArrayModel",
@@ -28208,6 +28208,7 @@
       "phydrax.ml.clustering.BiclusterModel",
       "phydrax.ml.clustering.ClusterDiagnostics",
       "phydrax.ml.clustering.ClusterInitialization",
+      "phydrax.ml.clustering.ClusterRevival",
       "phydrax.ml.clustering.ConnectivityClustering",
       "phydrax.ml.clustering.DBSCAN",
       "phydrax.ml.clustering.DensityClusterModel",
@@ -28216,6 +28217,8 @@
       "phydrax.ml.clustering.KMeans",
       "phydrax.ml.clustering.KMedoids",
       "phydrax.ml.clustering.MeanShift",
+      "phydrax.ml.clustering.MiniBatchBatchLaw",
+      "phydrax.ml.clustering.MiniBatchClusterEvidence",
       "phydrax.ml.clustering.MiniBatchKMeans",
       "phydrax.ml.clustering.SoftClusterModel",
       "phydrax.ml.clustering.SoftKMeans",
