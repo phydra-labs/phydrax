@@ -70,61 +70,27 @@ license-files = [
 ]
 
 dependencies = [
-    "blackjax>=1.6.2,<2",
-    "diffrax>=0.7.2,<0.8",
-    "equinox>=0.13.8,<0.14",
-    "jax>=0.12.0,<0.12.1",
-    "jaxtyping>=0.3.11,<0.4",
-    "lineax>=0.1.1,<0.2",
-    "loguru>=0.7.3,<0.8",
-    "mpmath>=1.3.0,<2",
-    "numpy>=2.5.3,<3",
-    "opt-einsum>=3.4.0,<4",
-    "optax>=0.2.8,<0.3",
-    "pyyaml>=6.0.3,<7",
-    "scipy>=1.18.1,<2",
-    "s2fft>=1.5.0,<2",
-    "optimistix>=0.1.0,<0.2",
-    "h5py>=3.16.0,<4",
-    "typing-extensions>=4.16.0,<5",
+  "blackjax>=1.6.2,<2",
+  "diffrax>=0.7.2,<0.8",
+  "equinox>=0.13.8,<0.14",
+  "h5py>=3.16.0,<4",
+  "jax>=0.12.0,<0.12.1",
+  "jaxtyping>=0.3.11,<0.4",
+  "lineax>=0.1.1,<0.2",
+  "loguru>=0.7.3,<0.8",
+  "mpmath>=1.3.0,<2",
+  "numpy>=2.5.3,<3",
+  "opt-einsum>=3.4.0,<4",
+  "optax>=0.2.8,<0.3",
+  "optimistix>=0.1.0,<0.2",
+  "pyyaml>=6.0.3,<7",
+  "s2fft>=1.5.0,<2",
+  "scipy>=1.18.1,<2",
+  "typing-extensions>=4.16.0,<5",
 ]
 
 [project.optional-dependencies]
-geophysical-data = [
-    "xarray>=2026.7.0,<2027",
-    "zarr>=3.4.0,<4",
-    "h5netcdf[h5py]>=1.8.1,<2",
-    "cfgrib>=0.9.15.1,<0.10",
-    "eccodes>=2.48.0,<3",
-]
-atomistic-interop = [
-  "ase>=3.29.0,<4",
-  "MDAnalysis>=2.10.0,<3",
-  "openmm>=8.6.1,<9",
-  "ParmEd>=4.3.1,<5",
-]
-atomistic-data = [
-  "zarr>=3.4.0,<4",
-]
-chemistry-qcschema = [
-  "qcelemental>=0.51.2,<0.52",
-]
-chemistry-qcengine = [
-  "qcelemental>=0.51.2,<0.52",
-  "qcengine>=0.51.0,<0.52",
-]
-chemistry-pyscf = [
-  "pyscf>=2.14.0,<3",
-]
-clarabel = [
-    "clarabel>=0.11.1,<0.12",
-]
-scip = [
-  "pyscipopt>=6.2.1,<7",
-]
-commercial = [
-  "cryptography>=50.0.1,<51",
-]
+# Execution platforms and native acceleration
 cpu = [
   "jax[cpu]>=0.12.0,<0.12.1",
 ]
@@ -156,6 +122,10 @@ cuest = [
 metal = [
   "phydrax-metal==0.2.2",
 ]
+mpi = [
+  "mpi4jax>=0.9.1.post2,<0.10",
+  "mpi4py>=4.1.2,<5",
+]
 oneapi = [
   "jax==0.12.0",
   "jaxlib==0.11.2",
@@ -170,29 +140,74 @@ rocm10 = [
 tpu = [
   "jax[tpu]==0.12.0",
 ]
+
+# CAD and meshing
+meshcore = [
+  "phydrax-meshcore==0.2.2",
+]
+
+# Scientific compute and solver providers
+atomistic-data = [
+  "zarr>=3.4.0,<4",
+]
+atomistic-interop = [
+  "ase>=3.29.0,<4",
+  "MDAnalysis>=2.10.0,<3",
+  "openmm>=8.6.1,<9",
+  "ParmEd>=4.3.1,<5",
+]
+chemistry-pyscf = [
+  "pyscf>=2.14.0,<3",
+]
+chemistry-qcengine = [
+  "qcelemental>=0.51.2,<0.52",
+  "qcengine>=0.51.0,<0.52",
+]
+chemistry-qcschema = [
+  "qcelemental>=0.51.2,<0.52",
+]
+clarabel = [
+  "clarabel>=0.11.1,<0.12",
+]
 fmi = [
   "fmpy>=0.3.32,<0.4",
 ]
-hep-columnar = [
-  "awkward>=2.14.0,<3",
-  "uproot>=5.7.6,<6",
+helics = [
+  "helics>=3.6.1,<4",
 ]
-onnx-export = [
-  "jax2onnx>=0.16.1,<0.17",
+ipopt = [
+  "cyipopt>=1.7.0,<2",
 ]
-onnx-inference = [
-  "onnxruntime>=1.30.0,<2",
+opendss = [
+  "opendssdirect.py>=0.9.4,<0.10",
 ]
-privacy-jax = [
-  "dp-accounting>=0.6.0,<0.7",
-  "jax-privacy>=2.0.0,<3",
+opticstudio = [
+  "zospy>=2.2.0,<3; sys_platform == 'win32'",
 ]
-geospatial-render = [
-  "pygmt>=0.19.0,<0.20",
-  "xarray>=2026.7.0,<2027",
+robotics-mjx = [
+  "mujoco-mjx>=3.12.0,<3.13",
+  "mujoco>=3.12.0,<3.13",
+]
+scip = [
+  "pyscipopt>=6.2.1,<7",
+]
+uq-arviz = [
+  "arviz>=1.3.0,<2",
+]
+
+# Data formats, geoscience and sensors
+e57 = [
+  "pye57>=0.4.19,<0.5",
 ]
 geodesy = [
   "pyproj>=3.8.0,<4",
+]
+geophysical-data = [
+  "cfgrib>=0.9.15.1,<0.10",
+  "eccodes>=2.48.0,<3",
+  "h5netcdf[h5py]>=1.8.1,<2",
+  "xarray>=2026.7.0,<2027",
+  "zarr>=3.4.0,<4",
 ]
 geophysics-io = [
   "georinex>=1.16.2,<2",
@@ -204,15 +219,13 @@ geophysics-io = [
   "xarray>=2026.7.0,<2027",
   "zarr>=3.4.0,<4",
 ]
-helics = [
-  "helics>=3.6.1,<4",
+geospatial-render = [
+  "pygmt>=0.19.0,<0.20",
+  "xarray>=2026.7.0,<2027",
 ]
-opendss = [
-  "opendssdirect.py>=0.9.4,<0.10",
-]
-mpi = [
-  "mpi4jax>=0.9.1.post2,<0.10",
-  "mpi4py>=4.1.2,<5",
+hep-columnar = [
+  "awkward>=2.14.0,<3",
+  "uproot>=5.7.6,<6",
 ]
 imaging-dicom = [
   "pydicom>=3.0.2,<4",
@@ -220,15 +233,21 @@ imaging-dicom = [
 imaging-nifti = [
   "nibabel>=5.4.2,<6",
 ]
+kinetic-interop = [
+  "pyyaml>=6.0.3,<7",
+]
+layout-interop = [
+  "gdstk>=1.0.1,<2",
+]
 lidar-las = [
   "laspy>=2.7.0,<3",
 ]
-e57 = [
-  "pye57>=0.4.19,<0.5",
-]
 radar-cfradial = [
-  "xarray>=2026.7.0,<2027",
   "netcdf4>=1.7.4,<2",
+  "xarray>=2026.7.0,<2027",
+]
+radiation-interop = [
+  "uproot>=5.7.6,<6",
 ]
 rosbag = [
   # APSW 3.54.0 refreshed SQLite source checksums after SQLite reissued its archive.
@@ -238,74 +257,66 @@ rosbag = [
 sonar-xtf = [
   "pyxtf>=1.5.0,<2",
 ]
-ipopt = [
-  "cyipopt>=1.7.0,<2",
+velocimetry-images = [
+  "imageio>=2.37.4,<3",
+]
+velocimetry-xarray = [
+  "xarray>=2026.7.0,<2027",
+]
+
+# Model interchange, deployment and training integrations
+commercial = [
+  "cryptography>=50.0.1,<51",
 ]
 iree = [
   "iree-base-compiler==3.11.0",
   "iree-base-runtime==3.11.0",
 ]
-kinetic-interop = [
-  "PyYAML>=6.0.3,<7",
+onnx-export = [
+  "jax2onnx>=0.16.1,<0.17",
 ]
-layout-interop = [
-  "gdstk>=1.0.1,<2",
+onnx-inference = [
+  "onnxruntime>=1.30.0,<2",
 ]
-meshcore = [
-  "phydrax-meshcore==0.2.2",
+privacy-jax = [
+  "dp-accounting>=0.6.0,<0.7",
+  "jax-privacy==2.0.0",
 ]
-uq-arviz = [
-  "arviz>=1.3.0,<2",
-]
-docs = [
-  "hippogriffe>=0.2.2,<0.3",
-  "griffe>=2.3.0,<3",
-  "mkdocs>=1.6.1,<2",
-  "mkdocs-include-exclude-files>=0.1.0,<0.2",
-  "mkdocs-material>=9.7.7,<10",
-  "mkdocstrings>=1.0.6,<2",
-  "mkdocstrings-python>=2.0.9,<3",
-  "pymdown-extensions>=11.0.2,<12"
-]
-notebooks = [
-    "marimo>=0.25.0,<0.26",
-    "matplotlib>=3.11.2,<4",
-]
-opticstudio = [
-  "zospy>=2.2.0,<3; sys_platform == 'win32'",
-]
-radiation-interop = [
-    "uproot>=5.7.6,<6",
-]
-robotics-mjx = [
-    "mujoco>=3.12.0,<3.13",
-    "mujoco-mjx>=3.12.0,<3.13",
+sklearn-interop = [
+  "scikit-learn>=1.9.1,<1.11",
 ]
 wandb = [
-    "wandb>=0.30.0,<0.31",
+  "wandb>=0.30.0,<0.31",
 ]
-tests = [
-    "PyWavelets>=1.10.0,<2",
-    "hypothesis>=6.168.1,<7",
-    "polars>=1.44.2,<2",
-    "tensorboard>=2.21.0,<3",
-    "trimesh>=5.1.0,<6",
-    "pytest>=9.1.1,<10",
-    "pytest-xdist>=3.8.0,<4",
+
+# Documentation and contributor environments
+docs = [
+  "griffelib>=2.3.0,<3",
+  "mkdocs-material>=9.7.7,<10",
+  "mkdocs>=1.6.1,<2",
+  "mkdocstrings-python>=2.0.9,<3",
+  "mkdocstrings>=1.0.6,<2",
+  "pymdown-extensions>=11.0.2,<12",
 ]
-velocimetry-images = [
-    "imageio>=2.37.4,<3",
-]
-velocimetry-xarray = [
-    "xarray>=2026.7.0,<2027",
+notebooks = [
+  "marimo>=0.25.0,<0.26",
+  "matplotlib>=3.11.2,<4",
 ]
 qa = [
-    "ruff==0.16.9",
-    "scikit-learn>=1.9.1,<2",
-    "ty==0.0.84",
-    "scipy-stubs>=1.18.1.1,<1.19",
-    # Typing the CUDA companion build backend (native/cuda13).
-    "scikit-build-core>=1.1.0,<2",
+  "ruff==0.16.9",
+  # Typing the CUDA companion build backend (native/cuda13).
+  "scikit-build-core>=1.1.0,<2",
+  "scipy-stubs>=1.18.1.1,<1.19",
+  "ty==0.0.84",
+]
+tests = [
+  "hypothesis>=6.168.1,<7",
+  "polars>=1.44.2,<2",
+  "pytest-xdist>=3.8.0,<4",
+  "pytest>=9.1.1,<10",
+  "PyWavelets>=1.10.0,<2",
+  "tensorboard>=2.21.0,<3",
+  "trimesh>=5.1.0,<6",
 ]
 
 

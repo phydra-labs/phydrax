@@ -117,6 +117,11 @@ The catalog is introspection only. It is deliberately not a plugin registry or a
 `load(path)` dispatcher. Ambiguous formats require an explicit profile. In particular,
 `.msh`, `.xml`, `.h5`, and `.json` do not identify one scientific contract.
 
+The dependency hint names the primary provider; a particular codec or engine
+can need a separate install. For example, compressed [LAZ](guides_lidar.md#las-boundary)
+needs a decoder beyond the `lidar-las` extra, and the alternate
+[`netcdf4` engine](guides_geophysical_data.md#optional-dependencies) needs `netCDF4`.
+
 ## Mesh and visualization files
 
 `MeshFileProfile` declares the supported native mesh codecs and their directions.

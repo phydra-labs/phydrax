@@ -303,6 +303,7 @@ def installed_provenance(
     from phydrax.backends import frontend_index_patch_identity
 
     selected = selected_accelerator()
+    expected = selected.distributions
     package = Path(phydrax.__file__).resolve()
     if not package.is_relative_to(venv.resolve()):
         raise RuntimeError(
@@ -314,14 +315,16 @@ def installed_provenance(
         canonicalize_name(str(item.metadata["Name"])) for item in metadata.distributions()
     }
     if selected is Accelerator.ROCM10 and any(
-        name.startswith("jax-rocm") and name not in selected.distributions
-        for name in names
+        name.startswith("jax-rocm") and name not in expected for name in names
     ):
         raise RuntimeError("ROCm qualification refuses unsupported runtime families")
-    for name in sorted(names | {"phydrax", *selected.distributions}):
+    for name in sorted(names | {"phydrax", *expected}):
         distribution = metadata.distribution(name)
-        expected_version = selected.distributions.get(name)
-        if expected_version is not None and distribution.version != expected_version:
+        version = distribution.version
+        if name in expected and (
+            not isinstance(version, str)
+            or not selected.accepts_distribution_version(name, version)
+        ):
             raise RuntimeError(f"{name} version differs from selected upstream stack")
         if not distribution.files:
             raise RuntimeError(f"{name} has no installed RECORD")
@@ -358,7 +361,7 @@ def installed_provenance(
                     )
         canonical = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
         distributions[name] = {
-            "version": distribution.version,
+            "version": version,
             "files": files,
             "installed_sha256": hashlib.sha256(canonical).hexdigest(),
         }

@@ -222,8 +222,9 @@ schema-bound executable; `restored.as_trainable().model_ports()` equals `ports`.
 Artifacts written in an earlier manifest format fail closed rather than being
 reinterpreted.
 
-Selected already-fitted sklearn estimators and saved XGBoost artifacts can instead
-cross the one-time fail-closed conversion boundary. The returned model is native;
+Install `phydrax[sklearn-interop]` to convert selected already-fitted scikit-learn
+estimators. Saved XGBoost artifacts can also cross the one-time fail-closed
+conversion boundary. The returned model is native;
 prediction does not call the source package. ONNX export is available only when the
 native JAX primitives used by that model are representable.
 

@@ -229,7 +229,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="explicit-raster-profile",
-                dependency="geophysical-data",
+                dependency="geophysics-io",
                 capabilities=("raster", "crs", "nodata"),
             ),
             _capability(
@@ -257,7 +257,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="3",
-                dependency="geophysical-data",
+                dependency="geophysics-io",
                 capabilities=("waveforms",),
             ),
             _capability(
@@ -267,7 +267,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="provider-profile",
-                dependency="geophysical-data",
+                dependency="geophysics-io",
                 capabilities=("waveforms",),
             ),
             _capability(
@@ -277,7 +277,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.RESIDENT_FILE,
                 ("read",),
                 revision="fdsn-stationxml",
-                dependency="geophysical-data",
+                dependency="geophysics-io",
                 capabilities=("station-metadata",),
             ),
             _capability(
@@ -296,7 +296,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.SEEKABLE_FILE,
                 ("read",),
                 revision="provider-profile",
-                dependency="geophysical-data",
+                dependency="geophysics-io",
                 capabilities=("observations",),
             ),
             _capability(
@@ -306,7 +306,7 @@ _BASE_CAPABILITIES = tuple(
                 CarrierKind.RESIDENT_FILE,
                 ("read",),
                 revision="explicit-subset",
-                dependency="geophysical-data",
+                dependency="geophysics-io",
                 capabilities=("curves", "depth"),
             ),
             _capability(
@@ -1215,7 +1215,7 @@ _ADDITIONAL_CAPABILITIES = (
         CarrierKind.RESIDENT_FILE,
         ("write",),
         revision="signature-validated-render",
-        dependency="geophysical-data",
+        dependency="geospatial-render",
         capabilities=("rendered-grid",),
     ),
 )

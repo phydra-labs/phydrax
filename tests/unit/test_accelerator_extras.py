@@ -49,12 +49,50 @@ def _metadata() -> Message:
     return message
 
 
+def _tpu_refusal(
+    tag: str,
+    releases: str = "libtpu==0.0.50",
+    *,
+    family_conclusion: bool = True,
+) -> str:
+    # The single-release shape is retained in docs/data/rocm_installation.json.
+    verb = "have" if releases.startswith("all of:") else "has"
+    text = f"""
+  × No solution found when resolving dependencies:
+  ╰─▶ Because {releases} {verb} no wheels with a matching platform tag
+      (e.g., `{tag}`)"""
+    if family_conclusion:
+        available = "\n          ".join(releases.removeprefix("all of: ").split())
+        text += f""" and only the following versions of libtpu are available:
+          libtpu<0.0.50.dev0
+          {available}
+          libtpu>0.0.51.dev0
+      we can conclude that libtpu==0.0.50.* cannot be used.
+      And because """
+    else:
+        text += " and "
+    return (
+        text
+        + """jax[tpu]==0.12.0 depends on libtpu==0.0.50.* and
+      phydrax[tpu]==0.2.2 depends on jax[tpu]==0.12.0, we can conclude that
+      phydrax[tpu]==0.2.2 cannot be used.
+      And because only phydrax[tpu]==0.2.2 is available and you require
+      phydrax[tpu], we can conclude that your requirements are unsatisfiable.
+
+hint: Wheels are available for `libtpu` (v0.0.50) on the following platform:
+      `manylinux_2_31_x86_64`
+"""
+    )
+
+
+@pytest.mark.parametrize("accelerator", (Accelerator.ROCM10, Accelerator.TPU))
 @pytest.mark.parametrize(
     "failure",
     (
         None,
         "failed-baseline",
         "missing-baseline-provider",
+        "wrong-baseline-release",
         "tampered-log",
         "different-wheel",
         "command-target",
@@ -65,22 +103,21 @@ def _metadata() -> Message:
 def test_retained_resolution_assessment_requires_bound_successful_baseline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    accelerator: Accelerator,
     failure: str | None,
 ) -> None:
     wheel = tmp_path / "core.whl"
     wheel.write_bytes(b"metadata parser fixture")
-    cases = (
-        ResolutionCase(
-            "positive", "x86_64-manylinux_2_31", "3.13", Accelerator.ROCM10, True
-        ),
-        ResolutionCase(
-            "negative",
-            "x86_64-manylinux_2_31",
-            "3.13",
-            Accelerator.ROCM10,
-            False,
-            constraint="jax==0.11.2",
-        ),
+    cases = tuple(
+        case
+        for case in resolution_matrix()
+        if case.name
+        in {
+            f"{accelerator}-linux",
+            "tpu-arm"
+            if accelerator is Accelerator.TPU
+            else "rocm10-conflicts-jax-0.11.2",
+        }
     )
     monkeypatch.setattr(extras_tool, "resolution_matrix", Mock(return_value=cases))
     monkeypatch.setattr(extras_tool, "wheel_metadata", Mock(return_value=_metadata()))
@@ -88,21 +125,32 @@ def test_retained_resolution_assessment_requires_bound_successful_baseline(
     monkeypatch.setattr(extras_tool, "run", execute)
     records: list[dict[str, Any]] = []
     for case in cases:
-        installed = Accelerator.ROCM10.distributions
+        installed = accelerator.distributions
+        provider = "libtpu" if accelerator is Accelerator.TPU else "jax-rocm10-pjrt"
+        if accelerator is Accelerator.TPU:
+            installed["libtpu"] = "0.0.50.1"
         if failure == "missing-baseline-provider":
-            del installed["jax-rocm10-pjrt"]
+            del installed[provider]
+        if failure == "wrong-baseline-release":
+            installed[provider] = "99.0.0"
         stdout = (
             "\n".join(f"{name}=={version}" for name, version in installed.items())
             if case.expected
             else ""
         )
-        stderr = (
-            ""
-            if case.expected
-            else (
-                "No solution found: phydrax[rocm10], jax==0.11.2; requirements are unsatisfiable."
-            )
-        )
+        stderr = ""
+        if not case.expected:
+            if accelerator is Accelerator.TPU:
+                tag = "manylinux_2_31_aarch64"
+                stderr = _tpu_refusal(
+                    tag,
+                    "all of: libtpu==0.0.50 libtpu==0.0.50.1",
+                )
+            else:
+                stderr = (
+                    "No solution found: phydrax[rocm10], jax==0.11.2; "
+                    "requirements are unsatisfiable."
+                )
         if failure == "unrelated-refusal" and not case.expected:
             stderr = (
                 "No solution found: unrelated-package; requirements are unsatisfiable."
@@ -137,8 +185,7 @@ def test_retained_resolution_assessment_requires_bound_successful_baseline(
                 "platform": case.platform,
                 "python": case.python,
                 "expected": case.expected,
-                "requirements": [f"phydrax[rocm10] @ {wheel.as_uri()}"]
-                + ([case.constraint] if case.constraint is not None else []),
+                "requirements": extras_tool.case_requirements(case, wheel),
                 "command": command,
             }
         )
@@ -150,11 +197,32 @@ def test_retained_resolution_assessment_requires_bound_successful_baseline(
         wheel.write_bytes(b"replacement wheel")
     result = extras_tool.assess_resolution_report(report, wheel)
     assert result["successful"] is (failure is None)
+    if failure is None and accelerator is Accelerator.TPU:
+        assert result["cases"][0]["resolved"]["libtpu"] == "0.0.50.1"
     assert not execute.called
 
 
 def test_upstream_metadata_keeps_intent_on_every_platform() -> None:
     assert metadata_errors(_metadata()) == []
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    (
+        'libtpu==0.0.50.*; extra == "tpu"',
+        'libtpu==0.0.50.1; extra == "tpu"',
+        'libtpu==0.0.50; extra == "tpu" and sys_platform == "linux"',
+        'libtpu; extra == "tpu"',
+        "libtpu==0.0.50",
+    ),
+)
+def test_tpu_metadata_leaves_libtpu_requirement_to_jax(requirement: str) -> None:
+    message = _metadata()
+    message["Requires-Dist"] = requirement
+    assert any(
+        "libtpu must be provided by jax[tpu]" in error
+        for error in metadata_errors(message)
+    )
 
 
 @pytest.mark.parametrize("accelerator", tuple(Accelerator))
@@ -182,6 +250,50 @@ def test_resolved_stack_requires_real_upstream_provider(accelerator: Accelerator
     assert resolution_errors(accelerator.distributions, accelerator) == []
     assert resolution_errors({"jax": "0.12.0", "jaxlib": "0.12.0"}, accelerator)
     assert resolution_errors(accelerator.distributions, None)
+
+
+@pytest.mark.parametrize(
+    "version,accepted",
+    (
+        ("0.0.50", True),
+        ("0.0.50.1", True),
+        ("0.0.50.post1", True),
+        ("0.0.50+local", True),
+        ("0.0.50rc1", False),
+        ("0.0.50.dev1", False),
+        ("0.0.50.*", False),
+        ("0.0.50garbage", False),
+        ("0.0.500", False),
+        ("0.0.51", False),
+        ("1!0.0.50", False),
+    ),
+)
+def test_tpu_resolution_accepts_only_stable_releases_in_jax_family(
+    version: str, accepted: bool
+) -> None:
+    accelerator = Accelerator.TPU
+    assert accelerator.accepts_distribution_version("libtpu", version) is accepted
+    errors = resolution_errors(
+        {**accelerator.distributions, "libtpu": version},
+        accelerator,
+    )
+    assert errors == (
+        [] if accepted else [f"libtpu: expected 0.0.50.*, resolved {version!r}"]
+    )
+
+
+@pytest.mark.parametrize("accelerator", tuple(Accelerator))
+def test_only_libtpu_accepts_nonexact_distribution_versions(
+    accelerator: Accelerator,
+) -> None:
+    for name, reference in accelerator.distributions.items():
+        if name != "libtpu":
+            assert accelerator.accepts_distribution_version(name, reference)
+            alternate = f"{reference}.0"
+            assert not accelerator.accepts_distribution_version(name, alternate)
+            assert resolution_errors(
+                {**accelerator.distributions, name: alternate}, accelerator
+            )
 
 
 def test_resolver_matrix_is_complete_and_unsupported_hosts_refuse() -> None:
@@ -233,6 +345,8 @@ def test_refusal_requires_selected_provider_wheel_derivation(
     case = next(case for case in resolution_matrix() if case.name == name)
     text = f"No solution found when resolving dependencies: Because {provider}=={version} has no wheels with a matching platform tag (e.g., `{tag}`), your requirements are unsatisfiable."
     assert case.extra is not None
+    if case.extra is Accelerator.TPU:
+        text = _tpu_refusal(tag)
     check = partial(
         refusal_errors, case, metadata=_metadata(), baseline=case.extra.distributions
     )
@@ -243,6 +357,54 @@ def test_refusal_requires_selected_provider_wheel_derivation(
     # An available-wheel hint must not disguise another host's refusal.
     assert check(
         text.replace(tag, "unrelated_platform") + f" Hint: available for `{tag}`."
+    )
+
+
+@pytest.mark.parametrize(
+    "releases,conclusion,accepted",
+    (
+        ("libtpu==0.0.50.*", False, True),
+        ("libtpu==0.0.50.1", True, True),
+        ("all of: libtpu==0.0.50 libtpu==0.0.50.1", True, True),
+        ("libtpu>=0.0.50,<=0.0.50.1", True, True),
+        ("libtpu==0.0.50.1", False, False),
+        ("libtpu==0.0.50", True, False),
+        ("libtpu==0.0.500", True, False),
+        ("libtpu==1!0.0.50.1", True, False),
+        ("libtpu==0.0.50.1rc1", True, False),
+        ("libtpu>=0.0.50,<=0.0.50.2+local", True, False),
+        ("all of: libtpu==0.0.50.1 libtpu==0.0.51", True, False),
+    ),
+)
+def test_tpu_refusal_requires_target_tag_for_the_jax_release_family(
+    releases: str, conclusion: bool, accepted: bool
+) -> None:
+    case = next(case for case in resolution_matrix() if case.name == "tpu-arm")
+    baseline = {**Accelerator.TPU.distributions, "libtpu": "0.0.50.1"}
+    text = _tpu_refusal("manylinux_2_31_aarch64", releases, family_conclusion=conclusion)
+    errors = refusal_errors(case, text, metadata=_metadata(), baseline=baseline)
+    assert (not errors) is accepted
+
+
+@pytest.mark.parametrize(
+    "dependency,replacement",
+    (
+        ("jax[tpu]==0.12.0 depends on", "jax[tpu]==0.12.1 depends on"),
+        ("jax[tpu]==0.12.0 depends on", "unrelated-package depends on"),
+        ("jax[tpu]==0.12.0 depends on", "other-jax[tpu]==0.12.0 depends on"),
+        ("depends on libtpu==0.0.50.*", "mentions libtpu==0.0.50.*"),
+        ("depends on libtpu==0.0.50.*", "depends on libtpu==0.0.500.*"),
+        ("phydrax[tpu]==0.2.2 depends on", "unrelated-package depends on"),
+        ("phydrax[tpu]==0.2.2 depends on", "phydrax[tpu]==0.2.3 depends on"),
+    ),
+)
+def test_tpu_refusal_requires_the_selected_wheel_dependency_chain(
+    dependency: str, replacement: str
+) -> None:
+    case = next(case for case in resolution_matrix() if case.name == "tpu-arm")
+    text = _tpu_refusal("manylinux_2_31_aarch64").replace(dependency, replacement)
+    assert refusal_errors(
+        case, text, metadata=_metadata(), baseline=Accelerator.TPU.distributions
     )
 
 
@@ -322,7 +484,7 @@ def test_operational_failure_never_counts_even_with_provider_refusal_text(
     failure: str,
 ) -> None:
     case = next(case for case in resolution_matrix() if case.name == "tpu-arm")
-    derivation = "No solution found: Because libtpu==0.0.50 has no wheels with a matching platform tag (e.g., `manylinux_2_31_aarch64`), your requirements are unsatisfiable."
+    derivation = _tpu_refusal("manylinux_2_31_aarch64")
     assert refusal_errors(
         case,
         derivation + "\n" + failure,

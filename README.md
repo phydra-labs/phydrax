@@ -693,7 +693,7 @@ On Linux x86-64, `phydrax[oneapi]` selects upstream Intel GPU support and
 The oneAPI extra pins JAX 0.12.0 with JAXlib/plugin/PJRT 0.11.2: this is an
 experimental mixed-frontend stack, not Intel's documented matched release.
 It requires a separate environment from the CUDA13, Metal, and TPU extras.
-TPU uses matching JAX/JAXlib 0.12.0 and libtpu 0.0.50. Explicitly select
+TPU uses matching JAX/JAXlib 0.12.0 and JAX's stable libtpu `0.0.50.*` family. Explicitly select
 `JAX_PLATFORMS=oneapi` or `JAX_PLATFORMS=tpu`; package installation is not
 hardware qualification. Neither extra silently becomes CPU-only on this Mac.
 See [Intel GPU execution](docs/guides_oneapi_execution.md) and
@@ -890,7 +890,7 @@ native bounds, typed solver/differentiation policies, reusable numeric refresh,
 warm-start contracts, independently audited KKT residuals and
 infeasibility/recession rays, and explicit status/provenance. The native dense
 LP/QP method remains the default. QPax 0.1.4 implicit differentiation, MPAX 0.2.4
-first-order LP/QP execution, and Clarabel 0.11.1 host conic execution are selected
+first-order LP/QP execution, and Clarabel host conic execution are selected
 explicitly; none is a hidden fallback.
 
 Optional MPAX, Clarabel, PETSc KSP/SNES, SLEPc EPS, PyAMGCL, and NVIDIA AmgX

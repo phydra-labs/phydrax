@@ -3,9 +3,11 @@
 #
 
 
+import sys
 from typing import Any
 
 import jax.numpy as jnp
+import pytest
 
 import phydrax as phx
 
@@ -116,6 +118,54 @@ def test_particle_physics_production_scenario_1() -> None:
     assert jnp.all(
         events.status == int(phx.particle_physics.ParticleEventStatus.DUPLICATE_EVENT_ID)
     )
+
+
+def test_hep_root_reports_owning_extra_when_uproot_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "uproot", None)
+    profile = phx.interchange.hep.HEPColumnProfile(
+        "ROOT",
+        {
+            name: name
+            for name in (
+                "event_ids",
+                "subevent_ids",
+                "event_active",
+                "pdg_ids",
+                "roles",
+                "provider_status",
+                "momenta",
+                "rest_energies",
+                "particle_active",
+                "mother_indices",
+                "production_vertex_indices",
+                "end_vertex_indices",
+                "color_flow",
+                "production_vertices",
+                "vertex_active",
+                "overflow",
+            )
+        },
+        unit_qualifiers={},
+    )
+    weights = phx.particle_physics.EventWeightSet(
+        jnp.ones((2, 1)),
+        names=("nominal",),
+        variation_kinds=(phx.particle_physics.WeightVariationKind.NOMINAL,),
+        correlation_groups=("nominal",),
+    )
+    with pytest.raises(
+        phx.interchange.hep.HEPOptionalDependencyError, match=r"phydrax\[hep-columnar\]"
+    ):
+        phx.interchange.hep.read_root_event_tree(
+            "events.root",
+            "events",
+            profile,
+            _event_plan().prepare(),
+            weights,
+            source_id="missing-uproot",
+        )
 
 
 def test_native_two_body_production_has_correct_constant_matrix_element_normalization() -> (

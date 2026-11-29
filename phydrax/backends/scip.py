@@ -33,7 +33,7 @@ def scip_availability() -> BackendAvailability:
     return probe_backend(
         SCIP_CAPABILITIES,
         module="pyscipopt",
-        requirement="install phydrax[scip] (pyscipopt==6.2.1)",
+        requirement="install phydrax[scip]",
         distributions=("pyscipopt",),
     )
 

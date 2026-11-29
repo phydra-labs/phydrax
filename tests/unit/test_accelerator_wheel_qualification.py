@@ -607,13 +607,29 @@ def test_failed_child_or_non_json_never_yields_runtime() -> None:
     }
 
 
-def _probe_payload(accelerator: Accelerator = Accelerator.TPU) -> dict[str, object]:
+def _probe_payload(
+    accelerator: Accelerator = Accelerator.TPU, *, tpu_version: str | None = None
+) -> dict[str, object]:
     distributions: dict[str, object] = {}
-    for name, version in {"phydrax": "0.2.2", **accelerator.distributions}.items():
-        files = {
-            f"package/member-{index}.so": hashlib.sha256(str(index).encode()).hexdigest()
-            for index in range(10_000 if name == "phydrax" else 1)
-        }
+    versions = {"phydrax": "0.2.2", **accelerator.distributions}
+    tpu_library_digest = hashlib.sha256(b"parser-input-tpu-library").hexdigest()
+    if accelerator is Accelerator.TPU and tpu_version is not None:
+        versions["libtpu"] = tpu_version
+    for name, version in versions.items():
+        if name == "libtpu":
+            files = {
+                "libtpu/libtpu.so": tpu_library_digest,
+                f"libtpu-{version}.dist-info/RECORD": hashlib.sha256(
+                    version.encode()
+                ).hexdigest(),
+            }
+        else:
+            files = {
+                f"package/member-{index}.so": hashlib.sha256(
+                    str(index).encode()
+                ).hexdigest()
+                for index in range(10_000 if name == "phydrax" else 1)
+            }
         digest = hashlib.sha256(
             json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
@@ -622,6 +638,18 @@ def _probe_payload(accelerator: Accelerator = Accelerator.TPU) -> dict[str, obje
             "files": files,
             "installed_sha256": digest,
         }
+    runtime = _runtime(accelerator)
+    facts: dict[str, object] = {
+        "device_probed": True,
+        "selected_major": accelerator.rocm_major,
+    }
+    if accelerator is Accelerator.TPU:
+        facts.update(
+            versions=[[name, version] for name, version in versions.items()],
+            library_from_distribution=True,
+            library_sha256=tpu_library_digest,
+            runtime_version=runtime["platform_version"],
+        )
     payload = {
         "provenance": {
             "package": "/parser-input/venv/phydrax/__init__.py",
@@ -630,9 +658,9 @@ def _probe_payload(accelerator: Accelerator = Accelerator.TPU) -> dict[str, obje
             "frontend_index_patch": None,
             "rocm_bundle": None,
         },
-        "runtime": _runtime(accelerator),
+        "runtime": runtime,
         "diagnostics": {
-            "facts": {"device_probed": True, "selected_major": accelerator.rocm_major},
+            "facts": facts,
             "issues": [],
         },
     }
@@ -916,6 +944,48 @@ def test_large_authoritative_probe_sidecar_is_complete_and_hash_validated(
         "package/member-9999.so"
     ] = "0" * 64
     write_json_evidence(path, decoded)
+    assert probe_record(path, Accelerator.TPU) is None
+
+
+@pytest.mark.parametrize(
+    ("installed", "reported", "accepted"),
+    (
+        pytest.param("0.0.50.1", "0.0.50.1", True, id="newer-patch"),
+        pytest.param("0.0.51", "0.0.51", False, id="incompatible-family"),
+        pytest.param("0.0.50.1rc1", "0.0.50.1rc1", False, id="prerelease"),
+        pytest.param("0.0.50.1", "0.0.50", False, id="different-patches"),
+    ),
+)
+def test_tpu_probe_admits_libtpu_family_and_requires_exact_version_evidence(
+    tmp_path: Path, installed: str, reported: str, accepted: bool
+) -> None:
+    payload = _probe_payload(tpu_version=installed)
+    diagnostics = payload["diagnostics"]
+    assert isinstance(diagnostics, dict)
+    facts = diagnostics["facts"]
+    facts["versions"] = [
+        [name, reported if name == "libtpu" else version]
+        for name, version in facts["versions"]
+    ]
+    path = tmp_path / "probe.json"
+    write_json_evidence(path, payload)
+    assert probe_record(path, Accelerator.TPU) == (payload if accepted else None)
+
+
+@pytest.mark.parametrize(
+    ("field", "foreign"),
+    (("library_sha256", "4" * 64), ("runtime_version", "foreign-runtime")),
+    ids=("foreign-library", "foreign-runtime"),
+)
+def test_tpu_probe_refuses_mismatched_library_or_runtime_evidence(
+    tmp_path: Path, field: str, foreign: str
+) -> None:
+    payload = _probe_payload(tpu_version="0.0.50.1")
+    diagnostics = payload["diagnostics"]
+    assert isinstance(diagnostics, dict)
+    diagnostics["facts"][field] = foreign
+    path = tmp_path / "probe.json"
+    write_json_evidence(path, payload)
     assert probe_record(path, Accelerator.TPU) is None
 
 

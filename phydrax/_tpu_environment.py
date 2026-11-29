@@ -10,6 +10,7 @@ import base64
 import hashlib
 import os
 import platform
+import re
 import sys
 import sysconfig
 from dataclasses import dataclass, replace
@@ -23,6 +24,15 @@ from . import _jax_config
 from ._validation import canonical_identifier
 from .typing import parse
 
+
+# Stable releases matching JAX 0.12.0's libtpu==0.0.50.*. Host diagnostics
+# run even on base-only installations without PyPA tooling or a TPU client.
+_LIBTPU_RELEASE = re.compile(
+    r"v?(?:0+!)?0+\.0+\.0*50(?:\.[0-9]+)*"
+    r"(?:-[0-9]+|[-_.]?(?:post|rev|r)[-_.]?[0-9]*)?"
+    r"(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?",
+    re.ASCII | re.IGNORECASE,
+)
 
 type TpuIssueCode = Literal[
     "unsupported-host",
@@ -349,10 +359,10 @@ def assess_tpu_environment(facts: TpuEnvironmentFacts, /) -> TpuEnvironmentRepor
             "libtpu-missing",
             "Install phydrax[tpu] to obtain the upstream libtpu distribution.",
         )
-    elif versions["libtpu"] != "0.0.50":
+    elif _LIBTPU_RELEASE.fullmatch(versions["libtpu"]) is None:
         add(
             "libtpu-version-mismatch",
-            f"phydrax[tpu] requires libtpu==0.0.50; found {versions['libtpu']!r}.",
+            f"JAX 0.12.0's TPU profile requires a stable libtpu 0.0.50.* release; found {versions['libtpu']!r}.",
         )
     if facts.installation_error or not facts.library_path or not facts.library_sha256:
         add(

@@ -59,7 +59,11 @@ def _field(
 
 
 class LasPointProvider:
-    """Read bounded LAS/LAZ Cartesian point products through optional laspy."""
+    """Read bounded Cartesian LAS point products with the ``lidar-las`` extra.
+
+    Compressed LAZ additionally needs a laspy-compatible decoder such as
+    ``lazrs`` or ``laszip``, neither of which is installed by the extra.
+    """
 
     @checked
     def read(
