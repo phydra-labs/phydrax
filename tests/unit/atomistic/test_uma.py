@@ -78,6 +78,7 @@ from phydrax.nn.atomistic._uma_source import (
 )
 from phydrax.sparse import StreamedRelationPlan
 from phydrax.units import ANGSTROM, ELECTRONVOLT
+from tests._support.atomistic_periodic import assert_partial_periodic_response
 from tests._support.uma_source import uma_config
 
 
@@ -669,6 +670,29 @@ def test_conservative_stress_matches_strain_finite_difference() -> None:
     minus = float(derivatives(-step * direction, False).energy[0])
     np.testing.assert_allclose(
         (plus - minus) / (2 * step) / volume, stress[0, 1], rtol=1e-5, atol=1e-8
+    )
+
+
+def test_wire_stress_is_tensile_and_rotates_with_cartesian_geometry() -> None:
+    model = _model(
+        ff_type="spectral",
+        lmax=1,
+        mmax=1,
+        experts=2,
+        sphere_channels=2,
+        hidden_channels=2,
+        edge_channels=2,
+        num_distance_basis=3,
+        num_layers=1,
+    )
+    assert isinstance(model, UMAPotential)
+    assert_partial_periodic_response(
+        model,
+        np.asarray([1, 8, 1], dtype=np.int32),
+        np.asarray([[0.17, 0.24, 0.32], [0.63, 1.75, 0.34], [1.25, 0.83, 0.78]]),
+        np.asarray([[5.4, -0.12, 0.17], [0.55, 2.21, -0.31], [0.62, 0.28, 6.2]]),
+        np.asarray([False, True, False]),
+        conditioning=model.schema.conditioning(["omat"] * 3, atom_capacity=3),
     )
 
 

@@ -265,7 +265,8 @@ The installed-wheel qualifier in `tools/qualify_metal_wheels.py` creates a fresh
 environment outside the checkout, verifies installed-file hashes and the current
 native source closure, and runs the mandatory primitive, scientific, import,
 lifetime, custom-call admission, XOR and lineage, and optimized-program
-inspection cases (401 installed-wheel cases) in isolated processes. Missing,
+inspection cases in isolated processes. The current inventory includes scaled
+complex arithmetic, singleton real FFTs, and narrow signed indexing. Missing,
 skipped, duplicated, stale, or failed cases cannot produce a successful
 campaign. Its source/build and hardware identities are necessary to interpret
 any results.

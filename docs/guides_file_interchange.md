@@ -147,6 +147,19 @@ Use geometry-appropriate VTK-family products:
 The currently qualified writer path is intentionally narrower than the entire VTK
 family. Unsupported profiles fail explicitly.
 
+The native VTKHDF unstructured-grid reader validates temporal point and cell
+field offset vectors once per file, then reads each selected row span and keeps
+all component axes. Shared offsets can reuse the same stored tuples. Fields
+without an offset use the geometry's span for moving grids; for static grids
+the same unsliced data is reused within the read. Moving-grid global IDs are
+read from their geometry spans and remain integer-validated. An invalid span
+refuses the file rather than clipping the read.
+
+This reduces logical array reads, not necessarily physical I/O: HDF5 may read
+and decompress entire chunks for a span. Single-resource admission, source
+digest verification, and refusal of external links and virtual datasets still
+apply.
+
 ## Native checkpoints and results
 
 Durable accepted state uses lifecycle records. `CheckpointManifest` binds exact array

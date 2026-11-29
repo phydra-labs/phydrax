@@ -74,7 +74,7 @@ Source mechanisms to consult: `jaxkd/tree.py:257-385`; cuBQL `builder/cuda/radix
 4. `graph.query_neighbors` keeps its raw dense/blocked behavior and may also accept a prepared artifact in the source argument with an explicit matching plan. It never accepts redundant raw and cached coordinates together.
 5. MEDIAN is the first device builder because its topology depends only on capacity and leaf size. Host Morton/SAH preparation stays valid and host-only. A dynamic-layout device radix builder is not required by this plan.
 6. BVH point queries are explicit. An overflowing Morton query still refuses; no automatic fallback changes its resource or execution contract.
-7. The initial periodic BVH lower bound is zero on periodic axes and the ordinary conservative AABB bound on other axes. This is exact but weak; fully periodic queries may approach a full scan. Morton remains the recommended periodic route. Tighter periodic pruning is a separate proved optimization, not an assumed epsilon margin.
+7. Periodic BVH bounds use the three certified image centers when the rounded displacement interval lies within one normal period on CPU. Axes without this certificate contribute zero, never an epsilon-based bound. Fully periodic queries may still approach a full scan; there is no accelerator performance claim from CPU measurements.
 8. Existing stable route/reduction order is preserved where the interaction partition is unchanged. Do not replace route IDs with endpoint-derived IDs merely to make refit and fresh rebuild cuts comparable; those cuts need not match.
 9. Scientific formulas stay with their owners. Backends own loads, tiling, execution, and seeded accumulation, not a competing gravity or harmonic definition.
 10. The whole `UniformFMMPlan.evaluate` route remains reverse-mode-only unless separately extended and qualified. The monopole/fragment route must retain its existing JVP/VJP and mixed-derivative behavior. Do not infer forward-mode support from a `custom_vjp`.
@@ -239,7 +239,18 @@ Invalid/inactive items become trailing `-1` leaf entries. Masked trees stay insi
 
 Node emptiness is an explicit Boolean, not `minimum_id == iinfo.max`: the maximum ID value is a valid supplied identity. Minimum-ID metadata enables exact equal-distance pruning when the lower bound cannot beat the current k-th tuple. Keep a checked stack capacity derived from depth and a node-visit bound; any structural/resource exhaustion invalidates the row, never returns partial neighbors.
 
-Storage follows the selected input precision with no device narrowing. New point-route coordinate magnitude/domain checks must ensure the declared squared-distance arithmetic is representable, with data-dependent invalid status. Conservative non-periodic pruning owns rounding/underflow assumptions and must be proved against the computed distance rule, including allowed compiler reassociation. Never declare an unproved epsilon multiplier an exact bound. Periodic axes use the safe zero bound initially; a stronger bound needs a separate proof and adversarial campaign.
+Storage follows the selected input precision with no device narrowing. New point-route coordinate magnitude/domain checks must ensure the declared squared-distance arithmetic is representable, with data-dependent invalid status. Conservative nonperiodic pruning owns rounding and underflow assumptions, including allowed compiler transformations. Periodic pruning on CPU also uses the rounded `target - upper` and `target - lower` endpoints, with the same subtraction barrier as in the candidate. For a normal period `P` with both endpoints in `[-P, P]`, the rounded quotient only selects multipliers `-1`, `0`, or `+1`. Their products with `P` are exact, even if the wrapping multiply/subtract contracts. Each center's rounded distance to the interval is no greater than the residual magnitude for any enclosed candidate using that center. Taking the minimum across centers and the existing ordered squared norm preserves the lower bound, including signed zeros and underflow. Axes outside this proof retain zero. Empty nodes are excluded by traversal occupancy, independent of bounds or ID minima.
+
+The prepared-query `--scenario bvh-pruning` campaign isolates the pruning
+change from source preparation and compares exact logical neighbors to a
+dense host reference. On an Apple M1 Max CPU (JAX/JAXlib 0.12.0; CPU fast
+math disabled), a uniform three-dimensional unit box with 512 sources, 32
+targets and `k=4` reduced total visits from 4,064 to 1,142. Nine-sample warmed
+medians went from 1.504 to 0.841 ms in float32 and from 1.536 to 0.966 ms in
+float64. At 128 sources, visits fell from 992 to 662 without a warmed latency
+gain. Nonperiodic control visits and compiler temporary estimates did not
+change; periodic compiler temporary estimates increased by about 2–3.4 KiB.
+This is a prepared-query CPU workload result, not a crossover guarantee.
 
 ### Point-query semantics
 

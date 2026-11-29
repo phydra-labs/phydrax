@@ -1,9 +1,8 @@
 """Propagation rule for scatter operations."""
 
-from typing import SupportsIndex
-
 import numpy as np
 from jax._src.core import JaxprEqn
+from jax.lax import GatherScatterMode
 
 from ._common import (
     _atom_const_val,
@@ -14,7 +13,9 @@ from ._common import (
     _conservative_indices,
     _enumerate_bounded_patterns,
     _index_sets,
+    _MAX_ENUM_COMBINATIONS,
     _numel,
+    _row_strides,
     IndexSet,
     StateBounds,
     StateConsts,
@@ -27,102 +28,87 @@ def _scatter_flat_map(
     eqn: JaxprEqn,
     operand_shape: tuple[int, ...],
     updates_shape: tuple[int, ...],
-) -> np.ndarray:
+) -> np.ndarray | None:
     """Compute the flat update-to-operand position map for a scatter with known indices.
 
-    Simulates XLA scatter semantics on flat positions.
-    Returns a 1-D integer array where ``flat_map[i]`` is the operand flat position
-    that update element ``i`` writes to, or ``-1`` for OOB.
+    Each entry is the flat operand position for one update element, or ``-1``
+    for a dropped window. Return ``None`` for a violated in-bounds promise.
     """
     dim_nums = eqn.params["dimension_numbers"]
-    op_ndim = len(operand_shape)
-    update_window_dims = set(dim_nums.update_window_dims)
-    inserted_window_dims = dim_nums.inserted_window_dims
-    scatter_dims_to_operand_dims = dim_nums.scatter_dims_to_operand_dims
-
-    operand_batching_dims = getattr(dim_nums, "operand_batching_dims", ()) or ()
-    si_batching_dims = getattr(dim_nums, "scatter_indices_batching_dims", ()) or ()
-
-    si_shape = concrete_indices.shape
-    index_vector_dim = len(si_shape) - 1
-
-    si_batch_axes = [
-        d
-        for d in range(len(si_shape))
-        if d != index_vector_dim and d not in si_batching_dims
-    ]
-    si_batch_shape = tuple(si_shape[d] for d in si_batch_axes)
-    batching_shape = tuple(operand_shape[d] for d in operand_batching_dims)
-
-    # Operand dims removed from the window (inserted + batching).
-    removed = set(inserted_window_dims) | set(operand_batching_dims)
-    window_operand_dims = [d for d in range(op_ndim) if d not in removed]
-    window_shape = tuple(updates_shape[d] for d in dim_nums.update_window_dims)
-
+    mode = eqn.params["mode"]
+    clip = mode == GatherScatterMode.CLIP
+    drop = mode == GatherScatterMode.FILL_OR_DROP
     updates_size = _numel(updates_shape)
-    update_ndim = len(updates_shape)
-    flat_map = np.full(updates_size, -1, dtype=np.intp)
+    if updates_size == 0:
+        return np.empty(0, dtype=np.intp)
 
-    # Every (batch, scatter-batch, window) combination at once.
-    grid_shape = batching_shape + si_batch_shape + window_shape
-    count = _numel(grid_shape)
-    if count == 0:
-        return flat_map
-    coords = [axis.ravel() for axis in np.indices(grid_shape, dtype=np.intp)]
-    batch_coords = coords[: len(batching_shape)]
-    si_coords = coords[len(batching_shape) : len(batching_shape) + len(si_batch_shape)]
-    window_coords = coords[len(batching_shape) + len(si_batch_shape) :]
-
-    # Look up index vectors from scatter_indices (index_vector_dim is last).
-    si_index: list[np.ndarray] = [np.zeros(count, dtype=np.intp)] * index_vector_dim
-    for i, d in enumerate(si_batching_dims):
-        si_index[d] = batch_coords[i]
-    for i, d in enumerate(si_batch_axes):
-        si_index[d] = si_coords[i]
-    index_vectors = np.broadcast_to(
-        concrete_indices[tuple(si_index)], (count, si_shape[index_vector_dim])
+    removed = set(dim_nums.inserted_window_dims) | set(dim_nums.operand_batching_dims)
+    window_operand_dims = [d for d in range(len(operand_shape)) if d not in removed]
+    window_pairs = tuple(
+        zip(window_operand_dims, dim_nums.update_window_dims, strict=True)
     )
+    window_extents = [1] * len(operand_shape)
+    for operand_dim, update_dim in window_pairs:
+        window_extents[operand_dim] = updates_shape[update_dim]
+    max_starts = [
+        extent - window
+        for extent, window in zip(operand_shape, window_extents, strict=True)
+    ]
+    if any(bound < 0 for bound in max_starts):
+        # No nonempty update window fits an empty operand axis.
+        return np.full(updates_size, -1, dtype=np.intp) if clip or drop else None
 
-    # Operand index: start + window offset at non-removed dims.
-    operand_idx = np.zeros((count, op_ndim), dtype=np.intp)
-    for i, d in enumerate(scatter_dims_to_operand_dims):
-        operand_idx[:, d] = index_vectors[:, i]
-    for i, d in enumerate(operand_batching_dims):
-        operand_idx[:, d] = batch_coords[i]
-    for d, offset in zip(window_operand_dims, window_coords, strict=False):
-        operand_idx[:, d] += offset
+    # The non-window update axes correspond to the scatter index axes in
+    # their original order, even when a batching axis is not leading.
+    window_dims = set(dim_nums.update_window_dims)
+    scatter_shape = concrete_indices.shape[:-1]
+    strides = _row_strides(operand_shape)
+    window_base = np.zeros(scatter_shape, dtype=np.intp)
+    valid = np.ones(scatter_shape, dtype=np.bool_) if drop else None
+    index_info = np.iinfo(concrete_indices.dtype)
+    for component, operand_dim in enumerate(dim_nums.scatter_dims_to_operand_dims):
+        raw = concrete_indices[..., component]
+        upper = concrete_indices.dtype.type(min(max_starts[operand_dim], index_info.max))
+        # Compare or clip before narrowing, and before adding window offsets.
+        if clip:
+            raw = np.clip(raw, 0, upper)
+        else:
+            in_bounds = raw <= upper
+            if index_info.min < 0:
+                in_bounds &= raw >= 0
+            if valid is not None:
+                valid &= in_bounds
+                raw = np.where(in_bounds, raw, 0)
+            elif not np.all(in_bounds):
+                return None
+        window_base += raw.astype(np.intp, copy=False) * strides[operand_dim]
 
-    # Scatter drops OOB updates (unlike gather which clamps).
-    valid = np.all(
-        (operand_idx >= 0) & (operand_idx < np.asarray(operand_shape, dtype=np.intp)),
-        axis=1,
+    for operand_dim, index_dim in zip(
+        dim_nums.operand_batching_dims,
+        dim_nums.scatter_indices_batching_dims,
+        strict=True,
+    ):
+        window_base += _axis_coordinates(scatter_shape, index_dim) * strides[operand_dim]
+
+    # Expand one base position per window to the layout of the updates.
+    broadcast_shape = tuple(
+        size if d not in window_dims else 1 for d, size in enumerate(updates_shape)
     )
+    flat_map = np.empty(updates_shape, dtype=np.intp)
+    flat_map[...] = window_base.reshape(broadcast_shape)
+    for operand_dim, update_dim in window_pairs:
+        flat_map += _axis_coordinates(updates_shape, update_dim) * strides[operand_dim]
+    if valid is not None:
+        np.copyto(flat_map, -1, where=~valid.reshape(broadcast_shape))
+    return flat_map.ravel()
 
-    # Update multi-index: window coords on window dims, batch coords elsewhere.
-    window_dims = [d for d in range(update_ndim) if d in update_window_dims]
-    scatter_dims = [d for d in range(update_ndim) if d not in update_window_dims]
-    update_multi: list[np.ndarray] = [np.zeros(count, dtype=np.intp)] * update_ndim
-    for d, coordinate in zip(scatter_dims, batch_coords + si_coords, strict=False):
-        update_multi[d] = coordinate
-    for d, coordinate in zip(window_dims, window_coords, strict=False):
-        update_multi[d] = coordinate
 
-    kept = np.count_nonzero(valid)
-    operand_flat = _ravel(tuple(operand_idx[valid].T), operand_shape, kept)
-    update_flat = _ravel(
-        tuple(column[valid] for column in update_multi), updates_shape, kept
+def _axis_coordinates(shape: tuple[int, ...], axis: int) -> np.ndarray:
+    """Coordinates along one axis, broadcastable over all other axes."""
+    size = shape[axis]
+    return np.arange(size, dtype=np.intp).reshape(
+        (1,) * axis + (size,) + (1,) * (len(shape) - axis - 1)
     )
-    flat_map[update_flat] = operand_flat
-    return flat_map
-
-
-def _ravel(
-    coordinates: tuple[np.ndarray, ...], shape: tuple[int, ...], count: SupportsIndex
-) -> np.ndarray:
-    """Row-major flat positions; a rank-0 array has the single position 0."""
-    if not shape:
-        return np.zeros(count, dtype=np.intp)
-    return np.ravel_multi_index(coordinates, shape)
 
 
 def _scatter_for_indices(
@@ -130,7 +116,7 @@ def _scatter_for_indices(
     eqn: JaxprEqn,
     operand_indices: list[IndexSet],
     updates_indices: list[IndexSet],
-) -> list[IndexSet]:
+) -> list[IndexSet] | None:
     """Compute output index sets for a scatter with known concrete indices.
 
     Uses ``_scatter_flat_map`` to determine which operand position
@@ -141,33 +127,26 @@ def _scatter_for_indices(
     is_combine = update_jaxpr is not None
 
     operand_shape = _atom_shape(eqn.invars[0])
-    out_size = _numel(operand_shape)
     updates_shape = _atom_shape(eqn.invars[2])
 
     flat_map = _scatter_flat_map(concrete_indices, eqn, operand_shape, updates_shape)
+    if flat_map is None:
+        return None
 
-    # Build operand_pos → list of update positions that target it.
-    scatter_positions: dict[int, list[int]] = {}
+    out_indices = operand_indices.copy()
+    written: set[int] = set()
     for update_flat, operand_flat in enumerate(flat_map):
-        if operand_flat >= 0:
-            if operand_flat not in scatter_positions:
-                scatter_positions[operand_flat] = []
-            scatter_positions[operand_flat].append(update_flat)
-
-    out_indices: list[IndexSet] = []
-    for i in range(out_size):
-        if i in scatter_positions:
-            if is_combine:
-                combined = operand_indices[i].copy()
-                for u_flat in scatter_positions[i]:
-                    combined |= updates_indices[u_flat]
-                out_indices.append(combined)
-            else:
-                # Replace semantics: last writer wins.
-                last_u = scatter_positions[i][-1]
-                out_indices.append(updates_indices[last_u].copy())
+        if operand_flat < 0:
+            continue
+        update = updates_indices[update_flat]
+        if operand_flat in written:
+            # Replacement order is unspecified, so retain all possible writers.
+            out_indices[operand_flat].update(update)
         else:
-            out_indices.append(operand_indices[i].copy())
+            written.add(operand_flat)
+            out_indices[operand_flat] = (
+                operand_indices[operand_flat] | update if is_combine else update.copy()
+            )
 
     return out_indices
 
@@ -192,7 +171,7 @@ def _prop_scatter(
 
     For scatter (replace): out[idx[i]] = updates[i], else out[j] = operand[j]
         Positions NOT in idx: depend on corresponding operand element.
-        Positions in idx: depend on corresponding updates element.
+        Positions in idx: depend on every possible replacement writer.
 
     For scatter-add/mul/min/max: out[idx[i]] = combine(operand[idx[i]], updates[i])
         Positions in idx: depend on BOTH operand AND updates.
@@ -216,21 +195,34 @@ def _prop_scatter(
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.scatter.html
     """
+    mode = eqn.params["mode"]
+    if mode not in (
+        GatherScatterMode.CLIP,
+        GatherScatterMode.FILL_OR_DROP,
+        GatherScatterMode.PROMISE_IN_BOUNDS,
+    ):
+        raise ValueError(f"Unsupported structural scatter mode: {mode!r}.")
+
     operand_indices = _index_sets(state_indices, eqn.invars[0])
     indices_atom = eqn.invars[1]
-    # TODO: include scatter_indices index sets in output dependencies.
     _check_no_index_sets(state_indices, indices_atom, eqn.primitive.name)
     updates_indices = _index_sets(state_indices, eqn.invars[2])
+    if not updates_indices:
+        state_indices[eqn.outvars[0]] = operand_indices
+        return
 
     concrete_indices = _atom_const_val(indices_atom, state_consts)
 
     if concrete_indices is not None:
-        state_indices[eqn.outvars[0]] = _scatter_for_indices(
+        result = _scatter_for_indices(
             concrete_indices,
             eqn,
             operand_indices,
             updates_indices,
         )
+        if result is None:
+            raise ValueError("Scatter window violates the PROMISE_IN_BOUNDS contract.")
+        state_indices[eqn.outvars[0]] = result
         return
 
     # Try bounded enumeration.
@@ -244,14 +236,17 @@ def _prop_scatter(
             range(int(lo_flat[i]), int(hi_flat[i]) + 1) for i in range(len(lo_flat))
         ]
 
-        def _make(vals: tuple[int, ...]) -> list[set[int]]:
+        def _make(vals: tuple[int, ...]) -> list[IndexSet] | None:
             candidate = np.array(vals, dtype=lo.dtype).reshape(si_shape)
             return _scatter_for_indices(candidate, eqn, operand_indices, updates_indices)
 
-        result = _enumerate_bounded_patterns(ranges, out_size, _make)
-        if result is not None:
-            state_indices[eqn.outvars[0]] = result
-            return
+        # A full-width interval can exceed the host range length before the
+        # enumeration helper gets to apply its total-combinations cap.
+        if all(r.stop - r.start <= _MAX_ENUM_COMBINATIONS for r in ranges):
+            result = _enumerate_bounded_patterns(ranges, out_size, _make)
+            if result is not None:
+                state_indices[eqn.outvars[0]] = result
+                return
 
     # Dynamic indices - conservative fallback.
     state_indices[eqn.outvars[0]] = _conservative_indices(

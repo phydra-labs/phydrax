@@ -5,7 +5,10 @@
 
 from typing import Any
 
+import jax
 import jax.numpy as jnp
+import mpmath as mp
+import numpy as np
 
 import phydrax as phx
 
@@ -82,3 +85,20 @@ def test_modified_helmholtz_stokes_and_elasticity_2d_layers_are_finite_off_surfa
     assert bool(kernel.evidence.successful)
     assert kernel.evidence.mode_count == 49
     assert jnp.isfinite(potential(jnp.asarray((0.25, 0.1))))
+
+
+def test_helmholtz_kernel_large_wavenumber_outgoing_value_and_normal_derivative() -> None:
+    wavenumber = 1e9
+    kernel = phx.operators.HelmholtzLayerKernel2D(wavenumber)
+    target = jnp.asarray([1.0, 0.0])
+    source = jnp.asarray([0.0, 0.0])
+    normal = jnp.asarray([0.6, 0.8])
+    with mp.workdps(75):
+        value = complex(0.25j * mp.hankel1(0, wavenumber))
+        derivative = complex(0.25j * wavenumber * 0.6 * mp.hankel1(1, wavenumber))
+    np.testing.assert_allclose(jax.jit(kernel.value)(target, source), value, rtol=2e-13)
+    np.testing.assert_allclose(
+        jax.jit(kernel.source_normal_derivative)(target, source, normal),
+        derivative,
+        rtol=2e-13,
+    )

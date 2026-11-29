@@ -1,0 +1,64 @@
+Adapted from MLX 4089fd56ff29c74bfce68bc753b003cd74c896be for the pinned
+concrete complex64_t. Align power-of-two product scales on wide-range lanes
+rather than using a ratio that can underflow before forming a cross term.
+
+diff --git a/mlx/backend/metal/kernels/complex.h b/mlx/backend/metal/kernels/complex.h
+--- a/mlx/backend/metal/kernels/complex.h
++++ b/mlx/backend/metal/kernels/complex.h
+@@ -146,18 +146,50 @@
+   return {a.real * b.real - a.imag * b.imag, a.real * b.imag + a.imag * b.real};
+ }
+ 
+-constexpr complex64_t operator/(complex64_t a, complex64_t b) {
++inline bool complex_div_needs_scale(float x) {
++  const float ax = metal::fabs(x);
++  // Nonzero products of two lanes in this interval are normal and bounded.
++  return ax > 0x1p30f || (ax != 0.0f && ax < 0x1p-30f);
++}
++
++inline float complex_div_component(
++    float x, int xe, float y, int ye, float denom, int de) {
++  // Align the two products, ignoring the exponent of a zero product.
++  const int e = x == 0.0f ? ye : y == 0.0f ? xe : metal::max(xe, ye);
++  const float sum = metal::ldexp(x, xe - e) + metal::ldexp(y, ye - e);
++  return metal::ldexp(sum / denom, e - de);
++}
++
++inline complex64_t operator/(complex64_t a, complex64_t b) {
++  if ((complex_div_needs_scale(a.real) || complex_div_needs_scale(a.imag) ||
++       complex_div_needs_scale(b.real) || complex_div_needs_scale(b.imag)) &&
++      metal::isfinite(a.real) && metal::isfinite(a.imag) &&
++      metal::isfinite(b.real) && metal::isfinite(b.imag) &&
++      (b.real != 0.0f || b.imag != 0.0f)) {
++    // Split each lane before multiplying: one common numerator scale or an
++    // underflowed Smith ratio can discard a representable cross term.
++    int are, aie, bre, bie;
++    const float ar = metal::frexp(a.real, are);
++    const float ai = metal::frexp(a.imag, aie);
++    const float br = metal::frexp(b.real, bre);
++    const float bi = metal::frexp(b.imag, bie);
++    const int e = br == 0.0f ? bie : bi == 0.0f ? bre : metal::max(bre, bie);
++    const float bs_re = metal::ldexp(br, bre - e);
++    const float bs_im = metal::ldexp(bi, bie - e);
++    const float denom = bs_re * bs_re + bs_im * bs_im;
++    return {
++        complex_div_component(ar * br, are + bre, ai * bi, aie + bie, denom, 2 * e),
++        complex_div_component(ai * br, aie + bre, -ar * bi, are + bie, denom, 2 * e)};
++  }
++  // Keep the direct formula on the safe band and for zero/nonfinite operands.
+   auto denom = b.real * b.real + b.imag * b.imag;
+   auto x = a.real * b.real + a.imag * b.imag;
+   auto y = a.imag * b.real - a.real * b.imag;
+   return {x / denom, y / denom};
+ }
+ 
+-constexpr complex64_t operator/(float a, complex64_t b) {
+-  auto denom = b.real * b.real + b.imag * b.imag;
+-  auto x = a * b.real;
+-  auto y = -a * b.imag;
+-  return {x / denom, y / denom};
++inline complex64_t operator/(float a, complex64_t b) {
++  return complex64_t(a) / b;
+ }
+ 
+ constexpr complex64_t operator%(complex64_t a, complex64_t b) {

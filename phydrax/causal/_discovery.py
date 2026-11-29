@@ -8,7 +8,7 @@ import abc
 import enum
 import itertools
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 
 import equinox as eqx
 import jax
@@ -695,7 +695,7 @@ def discover_pc_stable(
         key=key,
         exhaustive_candidates=False,
     )
-    directed, undirected, orientations, conflict = _orient_pc(
+    directed, undirected, orientations, conflict, unresolved = _orient_pc(
         dataset.schema,
         adjacency,
         separators,
@@ -706,11 +706,17 @@ def discover_pc_stable(
         directed_edges=directed,
         undirected_edges=undirected,
     )
-    if status is DiscoveryStatus.SUCCESS and not conflict:
-        if 2 ** len(undirected) > plan.resources.maximum_extensions:
+    graph: CausalCPDAG | CausalPDAG = pdag
+    if status is DiscoveryStatus.SUCCESS:
+        if conflict:
+            status = DiscoveryStatus.AMBIGUOUS
+            reason = "Finite-sample orientation evidence is inconsistent."
+        elif unresolved:
+            status = DiscoveryStatus.AMBIGUOUS
+            reason = "An unresolved unshielded triple lacks separation evidence."
+        elif 2 ** len(undirected) > plan.resources.maximum_extensions:
             status = DiscoveryStatus.RESOURCE_EXHAUSTED
             reason = "CPDAG verification exceeds maximum_extensions."
-            graph: CausalCPDAG | CausalPDAG = pdag
         else:
             completed = verified_cpdag(
                 pdag,
@@ -719,14 +725,8 @@ def discover_pc_stable(
             if completed is None:
                 status = DiscoveryStatus.AMBIGUOUS
                 reason = "Orientation closure did not produce a completed PDAG."
-                graph = pdag
             else:
                 graph = completed
-    else:
-        if conflict and status is DiscoveryStatus.SUCCESS:
-            status = DiscoveryStatus.AMBIGUOUS
-            reason = "Finite-sample orientation evidence is inconsistent."
-        graph = pdag
     return _discovery_result(
         status=status,
         graph=graph,
@@ -761,28 +761,17 @@ def discover_conservative_fci(
         pair: [EndpointMark.CIRCLE, EndpointMark.CIRCLE] for pair in sorted(adjacency)
     }
     orientations: list[OrientationEvidence] = []
-    names = dataset.schema.names
-    for middle in names:
-        neighbors = [
-            node for node in names if _pair(dataset.schema, node, middle) in adjacency
-        ]
-        for left, right in itertools.combinations(neighbors, 2):
-            if _pair(dataset.schema, left, right) in adjacency:
-                continue
-            separator = separators.get(_pair(dataset.schema, left, right), ())
-            if middle not in separator:
-                _set_endpoint_arrow(dataset.schema, endpoints, left, middle)
-                _set_endpoint_arrow(dataset.schema, endpoints, right, middle)
-                orientations.extend(
-                    (
-                        OrientationEvidence(
-                            left, middle, "unshielded_collider", (right,)
-                        ),
-                        OrientationEvidence(
-                            right, middle, "unshielded_collider", (left,)
-                        ),
-                    )
+    schema = dataset.schema
+    for left, middle, right in _unshielded_triples(schema, adjacency):
+        if _triple_is_collider(schema, separators, left, middle, right) is True:
+            _set_endpoint_arrow(schema, endpoints, left, middle)
+            _set_endpoint_arrow(schema, endpoints, right, middle)
+            orientations.extend(
+                (
+                    OrientationEvidence(left, middle, "unshielded_collider", (right,)),
+                    OrientationEvidence(right, middle, "unshielded_collider", (left,)),
                 )
+            )
     endpoint_edges = tuple(
         (left, marks[0], right, marks[1])
         for (left, right), marks in sorted(
@@ -1105,6 +1094,7 @@ def _learn_skeleton(
         if _pair(dataset.schema, left, right) not in knowledge.forbidden_adjacencies
     }
     adjacency.update(knowledge.required_adjacencies)
+    # Only successful CI results populate this map; () records marginal independence.
     separators: dict[tuple[str, str], tuple[str, ...]] = {}
     evidence: list[SeparationEvidence] = []
     tests = 0
@@ -1112,7 +1102,9 @@ def _learn_skeleton(
     reason = "Constraint-based skeleton search completed."
     for depth in range(resources.maximum_conditioning_depth + 1):
         snapshot = set(adjacency)
-        removals: dict[tuple[str, str], tuple[str, ...]] = {}
+        # Keep the query snapshot fixed, even when successful removals must
+        # be returned after an interruption at this depth.
+        removals: set[tuple[str, str]] = set()
         for left, right in sorted(
             snapshot,
             key=lambda pair: (
@@ -1148,16 +1140,16 @@ def _learn_skeleton(
                     if canonical_conditioned in tested_sets:
                         continue
                     tested_sets.add(canonical_conditioned)
-                    tests += 1
-                    if tests > resources.maximum_ci_tests:
+                    if tests == resources.maximum_ci_tests:
                         return (
-                            adjacency,
+                            adjacency - removals,
                             separators,
                             tuple(evidence),
                             tests,
                             DiscoveryStatus.RESOURCE_EXHAUSTED,
                             "Skeleton search exceeded maximum_ci_tests.",
                         )
+                    tests += 1
                     query_key = None if key is None else jax.random.fold_in(key, tests)
                     result = test.test(
                         dataset,
@@ -1169,7 +1161,7 @@ def _learn_skeleton(
                     )
                     if not result.successful:
                         return (
-                            adjacency,
+                            adjacency - removals,
                             separators,
                             tuple(evidence),
                             tests,
@@ -1177,7 +1169,8 @@ def _learn_skeleton(
                             f"CI test failed with status {result.status.name}.",
                         )
                     if result.independent:
-                        removals[(left, right)] = canonical_conditioned
+                        removals.add((left, right))
+                        separators[left, right] = canonical_conditioned
                         evidence.append(
                             SeparationEvidence(
                                 left=left,
@@ -1191,12 +1184,34 @@ def _learn_skeleton(
                 if separated:
                     break
         adjacency.difference_update(removals)
-        separators.update(removals)
         if not removals and all(
             sum(node in edge for edge in adjacency) <= depth for node in names
         ):
             break
     return adjacency, separators, tuple(evidence), tests, status, reason
+
+
+def _unshielded_triples(
+    schema: CausalSchema,
+    adjacency: set[tuple[str, str]],
+) -> Iterator[tuple[str, str, str]]:
+    names = schema.names
+    for middle in names:
+        neighbors = [node for node in names if _pair(schema, node, middle) in adjacency]
+        for left, right in itertools.combinations(neighbors, 2):
+            if _pair(schema, left, right) not in adjacency:
+                yield left, middle, right
+
+
+def _triple_is_collider(
+    schema: CausalSchema,
+    separators: dict[tuple[str, str], tuple[str, ...]],
+    left: str,
+    middle: str,
+    right: str,
+) -> bool | None:
+    separator = separators.get(_pair(schema, left, right))
+    return None if separator is None else middle not in separator
 
 
 def _orient_pc(
@@ -1209,134 +1224,161 @@ def _orient_pc(
     tuple[tuple[str, str], ...],
     tuple[OrientationEvidence, ...],
     bool,
+    bool,
 ]:
     directed = set(knowledge.required_orientations)
-    undirected = set(adjacency)
-    evidence: list[OrientationEvidence] = [
+    undirected = adjacency - {
+        _pair(schema, source, target) for source, target in directed
+    }
+    ordered_adjacency = _canonical_pairs(schema, adjacency)
+    forbidden = set(knowledge.forbidden_orientations)
+    evidence = [
         OrientationEvidence(source, target, "background_knowledge", ())
         for source, target in knowledge.required_orientations
     ]
+    colliders: list[tuple[str, str, str]] = []
+    noncolliders: list[tuple[str, str, str]] = []
+    unknown: list[tuple[str, str, str]] = []
+    for left, middle, right in _unshielded_triples(schema, adjacency):
+        triple = (left, middle, right)
+        match _triple_is_collider(schema, separators, *triple):
+            case True:
+                colliders.append(triple)
+            case False:
+                noncolliders.append(triple)
+            case None:
+                unknown.append(triple)
+    collider_edges = {
+        (outer, middle) for left, middle, right in colliders for outer in (left, right)
+    }
+
+    def apply(proposals: tuple[OrientationEvidence, ...], *, statistical: bool) -> bool:
+        # A collider's two arrows are one proposal. Refusal must not leave a
+        # one-sided collider claim in either the graph or the evidence.
+        additions = {(item.source, item.target) for item in proposals}
+        candidate = directed | additions
+        for source, target in additions:
+            if (source, target) in forbidden or (target, source) in directed:
+                return False
+            if statistical and (
+                (target, source) in collider_edges
+                or any(
+                    parent != source
+                    and child == target
+                    and _triple_is_collider(schema, separators, source, target, parent)
+                    is False
+                    for parent, child in candidate
+                )
+            ):
+                return False
+        if not _acyclic(schema.names, candidate):
+            return False
+        directed.update(additions)
+        undirected.difference_update(
+            _pair(schema, source, target) for source, target in additions
+        )
+        evidence.extend(proposals)
+        return True
+
     conflict = False
-    for source, target in tuple(directed):
-        undirected.discard(_pair(schema, source, target))
-    for left, right in tuple(undirected):
+    for left, right in ordered_adjacency:
+        if (left, right) not in undirected:
+            continue
         left_tier = schema.variable(left).temporal_tier
         right_tier = schema.variable(right).temporal_tier
         if left_tier is None or right_tier is None or left_tier == right_tier:
             continue
         source, target = (left, right) if left_tier < right_tier else (right, left)
-        conflict |= not _orient_edge(schema, directed, undirected, source, target)
-        evidence.append(OrientationEvidence(source, target, "temporal_tier", ()))
-    names = schema.names
-    for middle in names:
-        neighbors = [node for node in names if _pair(schema, node, middle) in adjacency]
-        for left, right in itertools.combinations(neighbors, 2):
-            if _pair(schema, left, right) in adjacency:
-                continue
-            if middle not in separators.get(_pair(schema, left, right), ()):
-                for source in (left, right):
-                    conflict |= not _orient_edge(
-                        schema, directed, undirected, source, middle
-                    )
-                    evidence.append(
-                        OrientationEvidence(
-                            source,
-                            middle,
-                            "unshielded_collider",
-                            (left, middle, right),
-                        )
-                    )
+        conflict |= not apply(
+            (OrientationEvidence(source, target, "temporal_tier", ()),),
+            statistical=False,
+        )
+
+    conflict |= any(
+        (left, middle) in directed and (right, middle) in directed
+        for left, middle, right in noncolliders
+    )
+    for left, middle, right in colliders:
+        triple = (left, middle, right)
+        conflict |= not apply(
+            (
+                OrientationEvidence(left, middle, "unshielded_collider", triple),
+                OrientationEvidence(right, middle, "unshielded_collider", triple),
+            ),
+            statistical=True,
+        )
+
     changed = True
     while changed and not conflict:
         changed = False
-        for left, right in tuple(undirected):
+        for left, right in ordered_adjacency:
+            if (left, right) not in undirected:
+                continue
             for source, target in ((left, right), (right, left)):
-                # Meek R1: a -> source - target and a not adjacent target.
-                witnesses = [
-                    parent
-                    for parent, child in directed
-                    if child == source and _pair(schema, parent, target) not in adjacency
-                ]
-                if witnesses:
-                    conflict |= not _orient_edge(
-                        schema, directed, undirected, source, target
-                    )
-                    evidence.append(
-                        OrientationEvidence(source, target, "meek_r1", tuple(witnesses))
-                    )
-                    changed = True
+                proposal = _meek_pc_orientation(
+                    schema, separators, directed, undirected, source, target
+                )
+                if proposal is not None:
+                    changed = apply((proposal,), statistical=True)
+                    conflict = not changed
                     break
-                # Meek R2: source -> middle -> target.
-                middle_nodes = {
-                    child for parent, child in directed if parent == source
-                } & {parent for parent, child in directed if child == target}
-                if middle_nodes:
-                    conflict |= not _orient_edge(
-                        schema, directed, undirected, source, target
-                    )
-                    evidence.append(
-                        OrientationEvidence(
-                            source,
-                            target,
-                            "meek_r2",
-                            tuple(sorted(middle_nodes)),
-                        )
-                    )
-                    changed = True
-                    break
-                # Meek R3: source - c -> target and source - d -> target,
-                # with c and d nonadjacent, implies source -> target.
-                candidate_parents = [
-                    node
-                    for node in names
-                    if (node, target) in directed
-                    and _pair(schema, source, node) in undirected
-                ]
-                r3_witness: tuple[str, str] | None = None
-                for first, second in itertools.combinations(candidate_parents, 2):
-                    if _pair(schema, first, second) not in adjacency:
-                        r3_witness = (first, second)
-                        break
-                if r3_witness is not None:
-                    conflict |= not _orient_edge(
-                        schema, directed, undirected, source, target
-                    )
-                    evidence.append(
-                        OrientationEvidence(
-                            source,
-                            target,
-                            "meek_r3",
-                            r3_witness,
-                        )
-                    )
-                    changed = True
-                    break
-    if set(directed) & set(knowledge.forbidden_orientations):
-        conflict = True
-    index = {name: position for position, name in enumerate(names)}
+            if conflict:
+                break
+
+    # Completion treats any triple not already a collider as a noncollider.
+    # Only explicit marks can resolve a triple with no separating result.
+    unresolved = any(
+        (middle, left) not in directed
+        and (middle, right) not in directed
+        and not ((left, middle) in directed and (right, middle) in directed)
+        for left, middle, right in unknown
+    )
     return (
-        tuple(sorted(directed, key=lambda edge: (index[edge[0]], index[edge[1]]))),
-        tuple(sorted(undirected, key=lambda edge: (index[edge[0]], index[edge[1]]))),
+        _canonical_directed(schema, directed),
+        _canonical_pairs(schema, undirected),
         tuple(evidence),
         conflict,
+        unresolved,
     )
 
 
-def _orient_edge(
+def _meek_pc_orientation(
     schema: CausalSchema,
+    separators: dict[tuple[str, str], tuple[str, ...]],
     directed: set[tuple[str, str]],
     undirected: set[tuple[str, str]],
     source: str,
     target: str,
-) -> bool:
-    if (target, source) in directed:
-        return False
-    pair = _pair(schema, source, target)
-    if pair not in undirected and (source, target) not in directed:
-        return False
-    undirected.discard(pair)
-    directed.add((source, target))
-    return True
+) -> OrientationEvidence | None:
+    names = schema.names
+    # R1: a -> source - target, with a-source-target a known noncollider.
+    witnesses = tuple(
+        parent
+        for parent in names
+        if (parent, source) in directed
+        and _triple_is_collider(schema, separators, parent, source, target) is False
+    )
+    if witnesses:
+        return OrientationEvidence(source, target, "meek_r1", witnesses)
+    # R2: source -> middle -> target.
+    middle_nodes = tuple(
+        middle
+        for middle in names
+        if (source, middle) in directed and (middle, target) in directed
+    )
+    if middle_nodes:
+        return OrientationEvidence(source, target, "meek_r2", middle_nodes)
+    # R3: source - c -> target and source - d -> target, with c-source-d
+    # a known noncollider.
+    candidate_parents = [
+        node
+        for node in names
+        if (node, target) in directed and _pair(schema, source, node) in undirected
+    ]
+    for first, second in itertools.combinations(candidate_parents, 2):
+        if _triple_is_collider(schema, separators, first, source, second) is False:
+            return OrientationEvidence(source, target, "meek_r3", (first, second))
+    return None
 
 
 def _set_endpoint_arrow(
@@ -1440,13 +1482,16 @@ def _ci_result(
     effective_samples: int,
     degrees_of_freedom: int,
 ) -> ConditionalIndependenceResult:
-    independent = status is CIStatus.SUCCESS and p_value > test.alpha
+    successful = status is CIStatus.SUCCESS
+    independent = successful and p_value > test.alpha
     canonical_conditioned = tuple(conditioned)
+    # Failed tests can have unavailable metrics. Use JSON null in their
+    # identity, while retaining the numerical sentinel in the result itself.
     payload = {
         "status": int(status),
         "independent": independent,
-        "statistic": statistic,
-        "p_value": p_value,
+        "statistic": statistic if successful or np.isfinite(statistic) else None,
+        "p_value": p_value if successful or np.isfinite(p_value) else None,
         "effective_samples": effective_samples,
         "degrees_of_freedom": degrees_of_freedom,
         "left": left,
@@ -1505,7 +1550,7 @@ def _canonical_directed(
     )
 
 
-def _acyclic(names: Sequence[str], edges: Sequence[tuple[str, str]]) -> bool:
+def _acyclic(names: Sequence[str], edges: Iterable[tuple[str, str]]) -> bool:
     indegree = {name: 0 for name in names}
     children = {name: [] for name in names}
     for source, target in edges:

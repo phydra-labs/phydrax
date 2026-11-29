@@ -1,0 +1,20 @@
+Adapted from MLX 34635d4f1b3dbbed2b1eac5c2d90748e8d070d6c for the pinned
+Metal FFT route. Only equal-dtype transforms can alias the input buffer.
+
+diff --git a/mlx/backend/metal/fft.cpp b/mlx/backend/metal/fft.cpp
+--- a/mlx/backend/metal/fft.cpp
++++ b/mlx/backend/metal/fft.cpp
+@@ -519,8 +519,12 @@ void fft_op(
+ 
+   size_t n = out.dtype() == float32 ? out.shape(axis) : in.shape(axis);
+   if (n == 1) {
+-    out.copy_shared_buffer(in);
++    if (in.dtype() == out.dtype()) {
++      out.copy_shared_buffer(in);
++    } else {
++      copy_gpu(in, out, CopyType::General, s);
++    }
+     return;
+   }
+ 
+   if (four_step_params.required) {

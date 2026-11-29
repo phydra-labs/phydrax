@@ -6,6 +6,7 @@ from ._common import (
     _atom_shape,
     _index_sets,
     _nested_scope,
+    _numel,
     IndexSet,
     PropJaxprFn,
     StateBounds,
@@ -80,11 +81,11 @@ def _prop_scan(
     # Pre-compute xs index sets and per-slice sizes
     xs_all_indices: list[list[IndexSet]] = [_index_sets(state_indices, v) for v in xs]
     xs_slice_numels: list[int] = []
-    for i, x_var in enumerate(xs):
+    for x_var in xs:
         x_shape = _atom_shape(x_var)
         if len(x_shape) == 0:
             raise AssertionError("scan xs must have a leading length dim")
-        xs_slice_numels.append(len(xs_all_indices[i]) // x_shape[0])
+        xs_slice_numels.append(_numel(x_shape[1:]))
 
     # Determine iteration length from xs or params
     iter_length: int = _atom_shape(xs[0])[0] if xs else length

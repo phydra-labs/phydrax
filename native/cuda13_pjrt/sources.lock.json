@@ -350,6 +350,11 @@
       "source": "xla"
     },
     {
+      "path": "patches/xla/windows-cuda-driver-attribute-width.patch",
+      "sha256": "78027867845e4295a9a1d87ec7d3f4df17c50f9801640b932a6b3649fa669929",
+      "source": "xla"
+    },
+    {
       "path": "patches/com_google_absl/windows-port.patch",
       "sha256": "ddae9866a2f93f18af80afafe44c74b634afbacceb1a8c7e8a0124370f81e7f1",
       "source": "abseil"

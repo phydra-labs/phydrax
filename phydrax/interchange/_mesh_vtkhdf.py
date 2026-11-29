@@ -1635,11 +1635,56 @@ def _decode_ascii_attr(value: object, name: str, /) -> str:
     raise ResourceReadError("malformed", f"VTKHDF attribute {name!r} must be ASCII text.")
 
 
-def _read_int_dataset(parent: h5py.Group, name: str, /) -> np.ndarray:
+def _read_vtk_data_span(dataset: h5py.Dataset, span: tuple[int, int], /) -> np.ndarray:
+    start, stop = span
+    shape = dataset.shape
+    if not shape or not 0 <= start <= stop <= shape[0]:
+        raise ResourceReadError(
+            "malformed",
+            f"VTKHDF dataset {dataset.name!r} span [{start}, {stop}) "
+            f"is outside its row extent (shape {shape}).",
+        )
+    return np.asarray(dataset[start:stop, ...])
+
+
+def _read_int_dataset(
+    parent: h5py.Group,
+    name: str,
+    /,
+    *,
+    span: tuple[int, int] | None = None,
+    shape: tuple[int, ...] | None = None,
+) -> np.ndarray:
     dataset = _require_dataset(parent, name)
-    raw = np.asarray(dataset[()])
-    if raw.dtype.kind not in "iu":
-        raise ResourceReadError("malformed", f"VTKHDF dataset {name!r} must be integer.")
+    if dataset.dtype.kind not in "iu":
+        raise ResourceReadError(
+            "malformed", f"VTKHDF dataset {dataset.name!r} must be integer."
+        )
+    if shape is not None and dataset.shape != shape:
+        raise ResourceReadError(
+            "malformed",
+            f"VTKHDF dataset {dataset.name!r} must have shape {shape}; "
+            f"got {dataset.shape}.",
+        )
+    if span is not None:
+        if dataset.ndim != 1:
+            raise ResourceReadError(
+                "malformed", f"VTKHDF dataset {dataset.name!r} must be 1D."
+            )
+        raw = _read_vtk_data_span(dataset, span)
+    else:
+        raw = np.asarray(dataset[()])
+    # Temporal offsets and sliced IDs must fit the signed representation before
+    # converting; in particular, a uint64 offset must never wrap into a slice.
+    if (
+        (span is not None or shape is not None)
+        and raw.dtype.kind == "u"
+        and raw.dtype.itemsize == 8
+        and raw.max(initial=0) > np.uint64(np.iinfo(np.int64).max)
+    ):
+        raise ResourceReadError(
+            "malformed", f"VTKHDF dataset {dataset.name!r} exceeds signed int64 range."
+        )
     return raw.astype(np.int64, copy=False)
 
 
@@ -3384,20 +3429,27 @@ def _decode_partition_slice_to_cells(
 
 
 def _slice_vtk_data_array(
-    group: h5py.Group,
+    dataset: h5py.Dataset,
     name: str,
     offsets_map: Mapping[str, int] | None,
     count: int,
     fallback_slice: tuple[int, int] | None,
+    static_data_cache: dict[str, np.ndarray] | None,
     /,
 ) -> np.ndarray:
-    arr = np.asarray(_require_dataset(group, name)[()])
     if offsets_map is not None and name in offsets_map:
         start = offsets_map[name]
-        return arr[start : start + count]
+        return _read_vtk_data_span(dataset, (start, start + count))
     if fallback_slice is not None:
-        return arr[fallback_slice[0] : fallback_slice[1]]
-    return arr
+        return _read_vtk_data_span(dataset, fallback_slice)
+    if static_data_cache is None:
+        return np.asarray(dataset[()])
+    key = dataset.name
+    if key not in static_data_cache:
+        data = np.asarray(dataset[()])
+        data.setflags(write=False)
+        static_data_cache[key] = data
+    return static_data_cache[key]
 
 
 def _decode_point_data_attrs(
@@ -3411,6 +3463,7 @@ def _decode_point_data_attrs(
     raw_point_count: int,
     raw_point_ids_for_dedup: np.ndarray | None,
     losses: list[AdapterLoss],
+    static_data_cache: dict[str, np.ndarray] | None,
     /,
 ) -> list[MeshAttribute]:
     if point_group is None:
@@ -3418,12 +3471,16 @@ def _decode_point_data_attrs(
     attributes: list[MeshAttribute] = []
     vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
     for name in sorted(point_group.keys()):
-        if name == _POINT_GLOBAL_IDS_NAME or not isinstance(
-            point_group[name], h5py.Dataset
-        ):
+        dataset = point_group[name]
+        if name == _POINT_GLOBAL_IDS_NAME or not isinstance(dataset, h5py.Dataset):
             continue
         raw_vals = _slice_vtk_data_array(
-            point_group, name, point_data_offsets, raw_point_count, point_slice
+            dataset,
+            name,
+            point_data_offsets,
+            raw_point_count,
+            point_slice,
+            static_data_cache,
         )
         if raw_vals.dtype.kind not in "biuf" or (
             raw_vals.dtype.kind == "f" and not np.all(np.isfinite(raw_vals))
@@ -3438,6 +3495,8 @@ def _decode_point_data_attrs(
             continue
         if (
             raw_point_ids_for_dedup is not None
+            and raw_vals.ndim > 0
+            and raw_vals.shape[0] == raw_point_count == raw_point_ids_for_dedup.size
             and raw_vals.shape[0] != point_global_ids.size
         ):
             pos_by_gid = {
@@ -3447,7 +3506,7 @@ def _decode_point_data_attrs(
                 [raw_vals[pos_by_gid[int(gid)]] for gid in point_global_ids.tolist()],
                 dtype=raw_vals.dtype,
             )
-        if raw_vals.shape[0] != point_global_ids.size:
+        if raw_vals.ndim == 0 or raw_vals.shape[0] != point_global_ids.size:
             raise ResourceReadError(
                 "malformed", f"VTKHDF PointData/{name} length mismatches point count."
             )
@@ -3493,6 +3552,7 @@ def _decode_cell_data_attrs(
     cell_data_offsets: Mapping[str, int] | None,
     raw_cell_count: int,
     losses: list[AdapterLoss],
+    static_data_cache: dict[str, np.ndarray] | None,
     /,
 ) -> list[MeshAttribute]:
     if cell_group is None:
@@ -3502,12 +3562,16 @@ def _decode_cell_data_attrs(
         tuple(np.asarray(block.global_ids, dtype=np.int64) for block in mesh.blocks)
     )
     for name in sorted(cell_group.keys()):
-        if name == _CELL_GLOBAL_IDS_NAME or not isinstance(
-            cell_group[name], h5py.Dataset
-        ):
+        dataset = cell_group[name]
+        if name == _CELL_GLOBAL_IDS_NAME or not isinstance(dataset, h5py.Dataset):
             continue
         raw_vals = _slice_vtk_data_array(
-            cell_group, name, cell_data_offsets, raw_cell_count, cell_slice
+            dataset,
+            name,
+            cell_data_offsets,
+            raw_cell_count,
+            cell_slice,
+            static_data_cache,
         )
         if raw_vals.dtype.kind not in "biuf" or (
             raw_vals.dtype.kind == "f" and not np.all(np.isfinite(raw_vals))
@@ -3520,7 +3584,7 @@ def _decode_cell_data_attrs(
                 )
             )
             continue
-        if raw_vals.shape[0] != raw_cell_count:
+        if raw_vals.ndim == 0 or raw_vals.shape[0] != raw_cell_count:
             raise ResourceReadError(
                 "malformed", f"VTKHDF CellData/{name} length mismatches cell count."
             )
@@ -3604,6 +3668,8 @@ def _decode_attributes(
     raw_point_ids_for_dedup: np.ndarray | None,
     losses: list[AdapterLoss],
     /,
+    *,
+    static_data_cache: dict[str, np.ndarray] | None = None,
 ) -> tuple[MeshAttribute, ...]:
     meta_by_name: dict[tuple[str, str], Mapping[str, Any]] = (
         {(str(item["storage"]), str(item["name"])): item for item in attr_meta_list}
@@ -3623,6 +3689,7 @@ def _decode_attributes(
                 raw_point_count,
                 raw_point_ids_for_dedup,
                 losses,
+                static_data_cache,
             ),
             *_decode_cell_data_attrs(
                 mesh,
@@ -3633,6 +3700,7 @@ def _decode_attributes(
                 cell_data_offsets,
                 raw_cell_count,
                 losses,
+                static_data_cache,
             ),
             *_decode_field_data_attrs(mesh, field_group, attr_meta_list),
         ]
@@ -3766,14 +3834,16 @@ def _read_step_headers(
     return values, part_offsets, num_parts, point_offsets, cell_offsets, conn_offsets
 
 
-def _step_offset_map(group: h5py.Group | None, s_idx: int, /) -> dict[str, int]:
+def _read_step_offset_vectors(
+    steps_group: h5py.Group, name: str, n_steps: int, /
+) -> dict[str, np.ndarray]:
+    group = _read_optional_group(steps_group, name)
     if group is None:
         return {}
-    return {name: int(_read_int_dataset(group, name)[s_idx]) for name in group.keys()}
+    return {key: _read_int_dataset(group, key, shape=(n_steps,)) for key in group}
 
 
 def _decode_evolving_step(
-    s_idx: int,
     timestamp: float,
     p0: int,
     np_s: int,
@@ -3808,12 +3878,12 @@ def _decode_evolving_step(
         else None
     )
     pt_ids_raw = (
-        _read_int_dataset(point_group, _POINT_GLOBAL_IDS_NAME)[pt0 : pt0 + pt_total]
+        _read_int_dataset(point_group, _POINT_GLOBAL_IDS_NAME, span=(pt0, pt0 + pt_total))
         if point_group is not None and _POINT_GLOBAL_IDS_NAME in point_group
         else None
     )
     c_ids_raw = (
-        _read_int_dataset(cell_group, _CELL_GLOBAL_IDS_NAME)[c0 : c0 + cell_total]
+        _read_int_dataset(cell_group, _CELL_GLOBAL_IDS_NAME, span=(c0, c0 + cell_total))
         if cell_group is not None and _CELL_GLOBAL_IDS_NAME in cell_group
         else None
     )
@@ -3852,7 +3922,6 @@ def _decode_evolving_step(
         pt_ids_raw if len(step_parts) > 1 else None,
         losses,
     )
-    del s_idx
     return VtkHdfTimeStep(
         timestamp,
         step_mesh,
@@ -3870,6 +3939,7 @@ def _decode_steps(
     base_corner_indices: np.ndarray,
     base_cell_order: np.ndarray,
     base_partitions: tuple[VtkHdfPartitionSummary, ...],
+    base_raw_point_ids_for_dedup: np.ndarray | None,
     grid_arrays: Mapping[str, np.ndarray],
     explicit_faces: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
     point_group: h5py.Group | None,
@@ -3882,8 +3952,12 @@ def _decode_steps(
     values, part_offsets, num_parts, point_offsets, cell_offsets, conn_offsets = (
         _read_step_headers(steps_group)
     )
-    pt_off_grp = _read_optional_group(steps_group, "PointDataOffsets")
-    cell_off_grp = _read_optional_group(steps_group, "CellDataOffsets")
+    point_offset_vectors = _read_step_offset_vectors(
+        steps_group, "PointDataOffsets", values.size
+    )
+    cell_offset_vectors = _read_step_offset_vectors(
+        steps_group, "CellDataOffsets", values.size
+    )
     steps_meta = _read_json_field(field_group, "phydrax_steps_metadata")
     static_topo = bool(
         np.all(part_offsets == 0)
@@ -3891,10 +3965,15 @@ def _decode_steps(
         and np.all(cell_offsets == 0)
         and np.all(conn_offsets == 0)
     )
+    static_data_cache: dict[str, np.ndarray] | None = {} if static_topo else None
     time_steps_out: list[VtkHdfTimeStep] = []
     for s_idx in range(values.size):
-        pt_off_map = _step_offset_map(pt_off_grp, s_idx)
-        cell_off_map = _step_offset_map(cell_off_grp, s_idx)
+        pt_off_map = {
+            name: int(offsets[s_idx]) for name, offsets in point_offset_vectors.items()
+        }
+        cell_off_map = {
+            name: int(offsets[s_idx]) for name, offsets in cell_offset_vectors.items()
+        }
         if static_topo:
             step_attr_meta = (
                 steps_meta["step_attributes"][s_idx]
@@ -3916,8 +3995,9 @@ def _decode_steps(
                 cell_off_map,
                 grid_arrays["points"].shape[0],
                 grid_arrays["types"].shape[0],
-                None,
+                base_raw_point_ids_for_dedup,
                 losses,
+                static_data_cache=static_data_cache,
             )
             time_steps_out.append(
                 VtkHdfTimeStep(
@@ -3936,7 +4016,6 @@ def _decode_steps(
             )
             time_steps_out.append(
                 _decode_evolving_step(
-                    s_idx,
                     float(values[s_idx]),
                     int(part_offsets[s_idx]),
                     int(num_parts[s_idx]),
@@ -4053,10 +4132,10 @@ def _decode_evolving_vtkhdf_root(
         grid_arrays["offsets"][: c_tot + p0_cnt],
         grid_arrays["connectivity"][:k_tot],
         base_parts,
-        _read_int_dataset(point_group, _POINT_GLOBAL_IDS_NAME)[:pt_tot]
+        _read_int_dataset(point_group, _POINT_GLOBAL_IDS_NAME, span=(0, pt_tot))
         if point_group is not None and _POINT_GLOBAL_IDS_NAME in point_group
         else None,
-        _read_int_dataset(cell_group, _CELL_GLOBAL_IDS_NAME)[:c_tot]
+        _read_int_dataset(cell_group, _CELL_GLOBAL_IDS_NAME, span=(0, c_tot))
         if cell_group is not None and _CELL_GLOBAL_IDS_NAME in cell_group
         else None,
         explicit_faces,
@@ -4074,6 +4153,7 @@ def _decode_evolving_vtkhdf_root(
         corner_indices,
         cell_order,
         base_parts,
+        None,
         grid_arrays,
         explicit_faces,
         point_group,
@@ -4145,6 +4225,7 @@ def _decode_static_vtkhdf_root(
             corner_indices,
             cell_order,
             partitions_out,
+            pt_ids_raw if len(partitions_out) > 1 else None,
             grid_arrays,
             explicit_faces,
             point_group,

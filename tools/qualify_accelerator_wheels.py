@@ -570,33 +570,33 @@ def _sha256_text(value: object) -> bool:
     )
 
 
+_FRONTEND_PATCH_FILES = {
+    "upstream_source_sha256": ("jax", "jax/_src/numpy/indexing.py"),
+    "upstream_slicing_source_sha256": ("jax", "jax/_src/lax/slicing.py"),
+    "upstream_lax_utils_source_sha256": ("jax", "jax/_src/lax/utils.py"),
+    "patch_source_sha256": ("phydrax", "phydrax/_jax_indexing_frontend.py"),
+}
+_FRONTEND_PATCH_DIGESTS = (
+    *_FRONTEND_PATCH_FILES,
+    "upstream_function_sha256",
+    "upstream_dynamic_slice_sha256",
+    "upstream_lax_slice_indices_sha256",
+    "upstream_take_sha256",
+    "upstream_take_along_axis_sha256",
+)
+
+
 def _frontend_patch_valid(record: object) -> bool:
     if record is None:
         return True
     return (
         isinstance(record, dict)
-        and set(record)
-        == {
-            "algorithm",
-            "jax_version",
-            "upstream_source_sha256",
-            "upstream_function_sha256",
-            "upstream_dynamic_slice_sha256",
-            "patch_source_sha256",
-        }
+        and set(record) == {"algorithm", "jax_version", *_FRONTEND_PATCH_DIGESTS}
         and all(
             isinstance(record[key], str) and bool(record[key])
             for key in ("algorithm", "jax_version")
         )
-        and all(
-            _sha256_text(record[key])
-            for key in (
-                "upstream_source_sha256",
-                "upstream_function_sha256",
-                "upstream_dynamic_slice_sha256",
-                "patch_source_sha256",
-            )
-        )
+        and all(_sha256_text(record[key]) for key in _FRONTEND_PATCH_DIGESTS)
     )
 
 
@@ -827,12 +827,9 @@ def probe_record(path: Path, accelerator: Accelerator) -> dict[str, Any] | None:
         return None
     if patch is not None:
         jax_distribution = distributions.get("jax", {})
-        if (
-            patch["jax_version"] != jax_distribution.get("version")
-            or patch["upstream_source_sha256"]
-            != jax_distribution.get("files", {}).get("jax/_src/numpy/indexing.py")
-            or patch["patch_source_sha256"]
-            != distributions["phydrax"]["files"].get("phydrax/_jax_indexing_frontend.py")
+        if patch["jax_version"] != jax_distribution.get("version") or any(
+            patch[key] != distributions.get(owner, {}).get("files", {}).get(member)
+            for key, (owner, member) in _FRONTEND_PATCH_FILES.items()
         ):
             return None
     if accelerator is Accelerator.ROCM10 and any(

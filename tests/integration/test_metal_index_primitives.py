@@ -121,6 +121,40 @@ def test_metal_dynamic_slices_clamp_full_width_starts_before_narrowing(
     record_metal_execution(record_property, *results)
 
 
+def test_metal_narrow_signed_index_normalization(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    values = np.arange(200, dtype=np.float32)
+    indices = np.asarray([-1, -128, 127], np.int8)
+    operand = _put(values, device)
+    starts = _put(indices, device)
+
+    @jax.jit
+    def routes(a: jax.Array, i: jax.Array) -> tuple[jax.Array, ...]:
+        return (
+            a.at[i].get(mode="fill", fill_value=-99),
+            jnp.take(a, i, mode="fill", fill_value=-99),
+            jnp.take(a, i, mode="wrap"),
+            jnp.take(a, i, mode="clip"),
+            jnp.take_along_axis(a, i),
+            lax.dynamic_slice(a, (i[0],), (1,)),
+            a.at[i].set(np.float32(-1), mode="drop"),
+        )
+
+    selected = [199, 72, 127]
+    updated = values.copy()
+    updated[selected] = -1
+    tail = values[selected]
+    results = routes(operand, starts)
+    for actual, expected in zip(
+        results,
+        (tail, tail, tail, values[[0, 0, 127]], tail, values[-1:], updated),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(np.asarray(actual), expected)
+    record_metal_execution(record_property, *results)
+
+
 _SCATTER_CPU_REFERENCE = """
 import json
 import sys

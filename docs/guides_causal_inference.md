@@ -43,6 +43,21 @@ Counterfactuals use abduction → action → prediction. Ordinary conditional sa
 
 PC-Stable produces a CPDAG only when the result is a valid completed equivalence-class graph. Conservative FCI returns a PAG and retains unresolved endpoint circles. Bounded GES searches score-equivalent classes. None constructs an SCM automatically.
 
+A background-forbidden adjacency is not an independence result: it is not
+tested, and it contributes no separation evidence. By contrast, an observed
+unconditional independence test records an empty conditioning set and can
+support an unshielded collider. A recorded separator containing the middle
+variable supports a noncollider premise for PC-Stable's Meek rules. Required
+orientations and temporal tiers in PC-Stable have their own provenance and do
+not substitute for these statistical premises.
+
+If the recorded evidence and independently oriented edges do not resolve an
+unshielded triple, PC-Stable returns a partial PDAG with `AMBIGUOUS` status
+rather than certifying an equivalence class. Conservative FCI can still return
+a successful partial PAG with circles. CI failures and exhausted query budgets
+retain their failure status and any successful separation evidence already
+obtained; `ci_tests` counts tests actually run.
+
 A class-wide identified functional remains conditional on the discovered equivalence class. Finite-sample structure uncertainty is not erased by using a separate estimation split.
 
 ## Conditioning is not intervention

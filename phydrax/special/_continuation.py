@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from functools import partial
 
 import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.custom_derivatives import SymbolicZero
 from jax.typing import ArrayLike, DTypeLike
+
+from ._dtype import _signbit
 
 
 _LANCZOS = (
@@ -211,12 +214,179 @@ def complex_yv(order: ArrayLike, argument: ArrayLike, /) -> Array:
     )
 
 
+def _hankel_connection(order: Array, argument: Array, direction: int) -> Array:
+    return complex_jv(order, argument) + (direction * 1j) * complex_yv(order, argument)
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(2,))
+def _hankel_series(order: Array, argument: Array, direction: int) -> Array:
+    return _hankel_connection(order, argument, direction)
+
+
+@partial(_hankel_series.defjvp, symbolic_zeros=True)
+def _hankel_series_jvp(
+    direction: int,
+    primals: tuple[Array, Array],
+    tangents: tuple[Array | SymbolicZero, Array | SymbolicZero],
+) -> tuple[Array, Array]:
+    v, z = primals
+    v_dot, z_dot = tangents
+    value = _hankel_series(v, z, direction)
+    dot = jnp.zeros_like(value)
+    # The integer continuation contains a runtime-bounded forward sum.
+    # Compute holomorphic partials in forward mode, not a transpose of that
+    # sum. Only their linear action on the supplied tangents is transposed.
+    if not isinstance(v_dot, SymbolicZero):
+        partial_v = _order_derivative(
+            lambda u, w: _hankel_connection(u, w, direction), v, z
+        )
+        dot = dot + partial_v * v_dot
+    if not isinstance(z_dot, SymbolicZero):
+        partial_z = _order_derivative(
+            lambda w, u: _hankel_connection(u, w, direction), z, v
+        )
+        dot = dot + partial_z * z_dot
+    return value, dot
+
+
+def _hankel_wave_series(
+    v: Array,
+    z: Array,
+    root_radius: Array,
+    terms: int,
+) -> tuple[Array, Array]:
+    # Same coefficients a_k as the real Hankel expansion, with even and
+    # odd powers of i collected into p and q. z is normalized by the radius.
+    order = jax.lax.complex(v.real / root_radius, v.imag / root_radius)
+    mu = 4.0 * order * order
+
+    def accumulate(
+        index: Array,
+        state: tuple[Array, Array, Array],
+    ) -> tuple[Array, Array, Array]:
+        term, p, q = state
+        k = index.astype(root_radius.dtype)
+        odd = (2.0 * k - 1.0) / root_radius
+        factor = (mu - (odd * odd).astype(z.dtype)) / (8.0 * k).astype(z.dtype)
+        term = (1j * term) * factor / z
+        even = index % 2 == 0
+        return term, p + jnp.where(even, term, 0.0), q + jnp.where(even, 0.0, term)
+
+    one = jnp.ones_like(z)
+    _, p, q = jax.lax.fori_loop(1, terms + 1, accumulate, (one, one, jnp.zeros_like(z)))
+    return p, q
+
+
+def _hankel_wave_direction(
+    v: Array,
+    z: Array,
+    p: Array,
+    q: Array,
+    direction: Array,
+) -> tuple[Array, Array]:
+    order_phase = math.pi * (0.5 * jnp.fmod(v.real, 4.0) + 0.25)
+    order_factor = jax.lax.complex(
+        jnp.cos(order_phase), -direction * jnp.sin(order_phase)
+    )
+    # Do not subtract the small order phase from a huge real argument.
+    phase = jax.lax.complex(jnp.cos(z.real), direction * jnp.sin(z.real))
+    log_scale = direction * (0.5 * math.pi * v.imag - z.imag)
+    return (p + direction.astype(q.dtype) * q) * phase * order_factor, log_scale
+
+
+def _hankel_wave_component(value: Array, log_scale: Array) -> Array:
+    info = jnp.finfo(value.dtype)
+    ordinary = (log_scale > math.log(info.tiny) + 2.0) & (
+        log_scale < math.log(info.max) - 2.0
+    )
+    regular = value * jnp.exp(jnp.where(ordinary, log_scale, 0.0))
+    extreme = ~ordinary & (value != 0.0)
+    magnitude = jnp.where(extreme, jnp.abs(value), 1.0)
+    logarithm = jnp.where(extreme, log_scale, 0.0) + jnp.log(magnitude)
+    scaled = jnp.copysign(jnp.exp(logarithm), value)
+    return jnp.where(extreme, scaled, regular)
+
+
+def _hankel_large(v: Array, z: Array, radius: Array, direction: int, terms: int) -> Array:
+    # Reflect the left half-plane into the closed right half-plane before
+    # using asymptotics. At the cut the sign bit selects the limiting side.
+    left = z.real < 0.0
+    w = jnp.where(left, -z, z)
+    normalized = jax.lax.complex(w.real / radius, w.imag / radius)
+    p, q = _hankel_wave_series(v, normalized, jnp.sqrt(radius), terms)
+    s = jnp.full_like(z.real, direction)
+    main, log_scale = _hankel_wave_direction(v, w, p, q, jnp.where(left, -s, s))
+    matched = left & (_signbit(z.imag) == (direction < 0))
+    mixed = left & ~matched
+
+    # For s = +1 (H1) or -1 (H2), a rotation by s*pi gives
+    # -exp(-s*i*pi*v) H_{-s}(w). A rotation by -s*pi gives
+    # exp(-s*i*pi*v) H_{-s}(w) + 2*cos(pi*v) H_s(w). In the latter, only
+    # the reflected wave grows; align the other wave before exponentiation.
+    order_phase = math.pi * jnp.fmod(v.real, 2.0)
+    order_growth = math.pi * v.imag
+    connection = jnp.exp(jax.lax.complex(s * order_growth, -s * order_phase))
+    main = main * jnp.where(matched, -connection, jnp.where(mixed, connection, 1.0))
+    extra, extra_scale = _hankel_wave_direction(v, w, p, q, s)
+    extra_coefficient = 2.0 * jnp.cos(jax.lax.complex(order_phase, order_growth))
+    extra_weight = jnp.exp(jnp.where(mixed, extra_scale - log_scale, 0.0))
+    wave = main + jnp.where(
+        mixed, extra_coefficient * extra_weight.astype(z.dtype) * extra, 0.0
+    )
+    wave = wave / jnp.sqrt(normalized)
+    log_scale = log_scale + 0.5 * (math.log(2.0 / math.pi) - jnp.log(radius))
+    return jax.lax.complex(
+        _hankel_wave_component(wave.real, log_scale),
+        _hankel_wave_component(wave.imag, log_scale),
+    )
+
+
+def _complex_hankel(order: ArrayLike, argument: ArrayLike, direction: int) -> Array:
+    v, z = jnp.broadcast_arrays(*promote_principal(order, argument))
+    radius = jnp.maximum(jnp.abs(z.real), jnp.abs(z.imag))
+    single = z.dtype == jnp.complex64
+    minimum, terms = (8.0, 14) if single else (16.0, 28)
+    root = jnp.sqrt(jnp.maximum(radius, 1.0))
+    scaled_order = (v.real / root) ** 2 + (v.imag / root) ** 2
+    # In the closed right half-plane |a_k/z^k|/|a_(k-1)/z^(k-1)|
+    # is bounded by 1/(8k) + (2k-1)^2/(8k*minimum). This decreases
+    # the term magnitude through the first omitted term at k=15 or
+    # 29. Their product bounds are 8.9e-7 and 5.1e-13, respectively.
+    large = (
+        jnp.isfinite(radius)
+        & (radius >= minimum)
+        & (scaled_order <= 0.25)
+        & (jnp.abs(v.imag) <= 8.0)
+    )
+    direct = jax.lax.cond(
+        jnp.any(large),
+        lambda: _hankel_large(
+            jnp.where(large, v, jnp.zeros_like(v)),
+            jnp.where(large, z, jnp.full_like(z, minimum)),
+            jnp.where(large, radius, minimum),
+            direction,
+            terms,
+        ),
+        lambda: jnp.zeros_like(z),
+    )
+    series = jax.lax.cond(
+        jnp.any(~large),
+        lambda: _hankel_series(
+            jnp.where(large, jnp.full_like(v, 0.5), v),
+            jnp.where(large, jnp.ones_like(z), z),
+            direction,
+        ),
+        lambda: jnp.zeros_like(z),
+    )
+    return jnp.where(large, direct, series)
+
+
 def complex_hankel1(order: ArrayLike, argument: ArrayLike, /) -> Array:
-    return complex_jv(order, argument) + 1j * complex_yv(order, argument)
+    return _complex_hankel(order, argument, 1)
 
 
 def complex_hankel2(order: ArrayLike, argument: ArrayLike, /) -> Array:
-    return complex_jv(order, argument) - 1j * complex_yv(order, argument)
+    return _complex_hankel(order, argument, -1)
 
 
 def complex_iv(order: ArrayLike, argument: ArrayLike, /) -> Array:

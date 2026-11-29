@@ -13,9 +13,10 @@ redistributables by SHA-256. Source archives were acquired to the worktree's
 `.tmp/cuda13-pjrt-sources` directory while preparing this recipe. CUDA archive
 hashes are NVIDIA's published redistributable metadata; downloading and checking
 the actual CUDA archives happens in the build command. Bazel's executable hash
-is from its release checksum. The native Windows PJRT DLL and all nine CPython
-3.13 kernel extensions have been built with the locked supported toolchain.
-Installed-wheel GPU qualification remains a separate integration gate.
+is from its release checksum. Earlier revisions of the native Windows PJRT DLL
+and all nine CPython 3.13 kernel extensions were built with the locked supported
+toolchain. The CUDA driver ABI backport requires a fresh matching build and
+separate installed-wheel GPU qualification.
 
 The compiler sources are JAX `8dcb7aeced770bd22531b42d0b925c7342787c27` and XLA
 `d867969800d4a8fd045505eabc65e1e66f30794f`. Windows port lineage is winjax
@@ -39,6 +40,14 @@ capability probe. Windows ptxas writes its unsupported-version diagnostic to
 stdout; discarding it makes the probe fail and lets LLVM emit an ISA newer than
 the installed assembler supports. The real probe now selects the supported ISA;
 no fixed PTX version, compiler fallback, or code-generation disablement is used.
+
+The Windows XLA series includes the production hunk of OpenXLA
+[`086cca3f2d637225b74f74b68bcdaad229284153`](https://github.com/openxla/xla/commit/086cca3f2d637225b74f74b68bcdaad229284153).
+The CUDA stream's fabric-memory check provides 64-bit result storage for
+`CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES`, matching the driver ABI without
+changing fabric detection or copy routing. The lock records the patch digest;
+the pinned XLA archive and upstream Apache-2.0 notice are unchanged. The backport
+does not include driver write-size diagnostics or modify Linux stock wheels.
 
 These old port fixes are **already present** in the pinned XLA and are therefore
 not reapplied:
@@ -327,3 +336,40 @@ The runtime and numerical companion versions must equal the actual core release.
 Do not overwrite an existing published version. Measure the final wheel size
 and secure the package-index quota if needed; do not omit kernels, licenses,
 compiler assets, or required runtime libraries to meet a quota.
+
+### CUDA driver ABI backport qualification
+
+Run the full build command above with fresh CUDA and cuDNN destinations and
+retain the build and source-lock receipts. Install the freshly produced
+`phydrax-cuda13-pjrt` wheel (which contains the matched JAX kernel extensions),
+the matching core and `phydrax-cuda13` wheels, their locked dependencies, and
+pytest into a fresh profile-local CPython 3.13 x64 environment. Do not qualify
+an older runtime with the same package version or a license-only restage.
+
+On the authorized RTX 5090 Laptop host, obtain its physical UUID and verify the
+GPU, driver, and memory inventory with `nvidia-smi`. In the commands below,
+`$gpuUuid` is that observed full `GPU-…` UUID. Run from the worktree:
+
+```powershell
+$qualification = "C:/Users/Agent/.phydrax-build/e1-qualification"
+$installedPython = Join-Path $qualification "venv/Scripts/python.exe"
+$env:CUDA_VISIBLE_DEVICES = $gpuUuid
+$env:JAX_PLATFORMS = "cuda"
+$env:PHYDRAX_TEST_WINDOWS_CUDA = "1"
+& $installedPython -I -m pytest -s --basetemp "$qualification/pytest" `
+  tests/integration/test_windows_cuda_import_contract.py::test_installed_runtime_registers_before_callbacks_and_executes
+& $installedPython -m tools.qualify_cuda_execution `
+  --python $installedPython --work-root $qualification --required-gpus 1 `
+  --devices $gpuUuid --scenarios peer-copies jax-consumers 1x1 `
+  --output "$qualification/cuda-execution.json"
+```
+
+Retain the pytest output (including the installed build, source-lock, and
+resident driver/runtime identities) and the campaign JSON. The installed test
+binds the native build and packaged manifest to the worktree lock, checks real
+CUDA registration, forces a non-aliasing same-device copy in GPU memory, waits
+for completion, and compares the host readback exactly. Both commands must
+pass; a skip, source-only dry run, or a one-device peer matrix marked not
+applicable is not copy/readback evidence. These checks qualify only the tested
+Windows artifacts and device, not Linux or peer transfers.
+

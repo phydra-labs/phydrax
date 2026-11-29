@@ -141,6 +141,149 @@ def test_periodic_seams_and_out_of_box(dtype: type[np.floating]) -> None:
     assert bool(result.evidence.successful)
 
 
+@pytest.mark.parametrize("dtype", (np.float32, np.float64))
+@pytest.mark.parametrize("unsigned", (False, True))
+def test_periodic_bounds_against_enumerated_images(
+    dtype: type[np.floating], unsigned: bool
+) -> None:
+    # All image centers used by this fixture are exactly representable. Search
+    # them independently rather than using the device's quotient and rounding.
+    period = 1.25
+    near = np.nextafter(dtype(period), dtype(0))
+    half_step = (dtype(period) - near) * dtype(0.5)
+    points = np.asarray(
+        [
+            [near, 0.0],
+            [-0.0, 0.0],
+            [0.25, 0.0],
+            [1.0, 0.0],
+            [0.625, 1.0],
+            [-3.75, 0.0],
+            [5.25, 0.0],
+            [6.875, 1.0],
+            [0.0, 9.0],
+            [period, 0.0],
+            [np.nan, np.nan],
+        ],
+        dtype=dtype,
+    )
+    targets = np.asarray(
+        [
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 1.0],
+            [3.75, 0.0],
+            [0.0, 4.0],
+            # Rounding target-minus-period produces exactly -period. A
+            # real-distance bound that wrapped the coordinates could prune it.
+            [half_step, 0.0],
+            [np.nan, 0.0],
+        ],
+        dtype=dtype,
+    )
+    radii = np.asarray([0.25, 0.0, 0.625, 0.25, 0.0, 0.0, 1.0], dtype=dtype)
+    active = np.arange(points.shape[0]) < points.shape[0] - 1
+    target_mask = np.arange(targets.shape[0]) < targets.shape[0] - 1
+    uint_max = np.iinfo(np.uint64).max
+    if unsigned:
+        ids = np.asarray([uint_max, 1, 3, 0, 6, 2**63, 2, 9, 8, 11, 10], dtype=np.uint64)
+        target_ids = np.asarray([-1, 1, 10, 10, 10, 10, 10], dtype=np.int64)
+    else:
+        ids = np.asarray(
+            [
+                np.iinfo(np.int64).max,
+                1,
+                -3,
+                np.iinfo(np.int64).min,
+                6,
+                -1,
+                2,
+                -9,
+                8,
+                11,
+                0,
+            ],
+            dtype=np.int64,
+        )
+        target_ids = np.asarray([uint_max, 1, 10, 10, 10, 10, 10], dtype=np.uint64)
+    maximum_neighbors = 4
+    expected = np.full((targets.shape[0], maximum_neighbors), -1, dtype=np.int32)
+    shifts = np.arange(-8, 9, dtype=dtype) * dtype(period)
+    for row in np.flatnonzero(target_mask):
+        delta = targets[row] - points
+        wrapped = np.min(np.abs(delta[:, :1] - shifts[None, :]), axis=1)
+        squared = wrapped * wrapped + delta[:, 1] * delta[:, 1]
+        eligible = [
+            index
+            for index in np.flatnonzero(active & (squared <= radii[row] * radii[row]))
+            if int(ids[index]) != int(target_ids[row])
+        ]
+        chosen = sorted(eligible, key=lambda index: (squared[index], int(ids[index])))[
+            :maximum_neighbors
+        ]
+        expected[row, : len(chosen)] = chosen
+
+    source_plan = BVHSourcePlan(2, points.shape[0], 1, periodic_lengths=(period, None))
+    query = BVHNeighborQueryPlan(source_plan, targets.shape[0], maximum_neighbors)
+    result = query.query(
+        source_plan.prepare(points, active_mask=active, stable_ids=ids),
+        targets,
+        target_mask=target_mask,
+        target_radii=radii,
+        target_stable_ids=target_ids,
+        exclude_self=True,
+    )
+    np.testing.assert_array_equal(result.source_indices, expected)
+    np.testing.assert_array_equal(result.valid, expected >= 0)
+    np.testing.assert_array_equal(result.counts, (expected >= 0).sum(axis=1))
+    np.testing.assert_array_equal(
+        result.status,
+        [BVHNeighborQueryStatus.COMPLETE] * 6 + [BVHNeighborQueryStatus.INACTIVE_TARGET],
+    )
+    assert bool(result.evidence.successful)
+
+
+@pytest.mark.parametrize("dtype, exponent", ((np.float32, -60), (np.float64, -500)))
+def test_periodic_bounds_at_underflowed_distance_ties(
+    dtype: type[np.floating], exponent: int
+) -> None:
+    period = dtype(2.0**exponent)
+    subnormal = np.nextafter(dtype(0), dtype(1))
+    points = np.asarray(
+        [[period], [np.nextafter(period, dtype(0))], [-0.0], [-subnormal]],
+        dtype=dtype,
+    )
+    ids = np.asarray([2, -1, 1, -2], dtype=np.int64)
+    source_plan = BVHSourcePlan(1, 4, 1, periodic_lengths=(float(period),))
+    result = BVHNeighborQueryPlan(source_plan, 2, 3).query(
+        source_plan.prepare(points, stable_ids=ids),
+        np.asarray([[0.0], [subnormal]], dtype=dtype),
+        target_radii=np.zeros(2, dtype=dtype),
+    )
+    # The largest seam residual is one ulp of period; its square rounds to
+    # zero even with gradual underflow. The signed ID order is decisive.
+    np.testing.assert_array_equal(result.source_indices, [[3, 1, 2], [3, 1, 2]])
+    assert bool(result.evidence.successful)
+
+
+def test_periodic_pruning_work_and_out_of_box_fallback() -> None:
+    # The same zero-radius query in equivalent cells admits no candidates.
+    # Only the primary-cell row certifies a nonzero periodic node bound.
+    points = (np.arange(32, dtype=np.float32) / np.float32(32)).reshape(-1, 1)
+    targets = np.asarray([[1.0 / 64.0], [8.0 + 1.0 / 64.0]], dtype=np.float32)
+    source_plan = BVHSourcePlan(1, 32, 1, periodic_lengths=(1.0,))
+    result = BVHNeighborQueryPlan(source_plan, 2, 1).query(
+        source_plan.prepare(points), targets, target_radii=np.zeros(2, dtype=np.float32)
+    )
+    np.testing.assert_array_equal(result.source_indices, [[-1], [-1]])
+    assert bool(result.evidence.successful)
+    primary, translated = np.asarray(result.evidence.node_visits)
+    if jax.default_backend() == "cpu":
+        assert 0 < primary < translated
+    else:
+        assert primary == translated
+
+
 def test_coincident_cloud_exact_identity() -> None:
     points = jnp.zeros((2048, 3), dtype=jnp.float64)
     source_plan = BVHSourcePlan(3, 2048)

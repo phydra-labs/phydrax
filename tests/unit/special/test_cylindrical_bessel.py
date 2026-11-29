@@ -2,6 +2,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+import mpmath as mp
 import numpy as np
 import pytest
 import scipy.special
@@ -210,3 +211,74 @@ def test_hankel_composition_conjugacy_and_half_integer_values() -> None:
         rtol=3e-13,
         atol=2e-14,
     )
+
+
+@pytest.mark.parametrize("single", [False, True], ids=["float64", "float32"])
+def test_yv_overflow_and_argument_jvp_against_mpmath(single: bool) -> None:
+    dtype = np.float32 if single else np.float64
+    info = np.finfo(dtype)
+    switch = dtype(info.eps / 4.0)
+    below = np.nextafter(switch, dtype(0.0))
+    above = np.nextafter(switch, dtype(1.0))
+    near_one = np.nextafter(dtype(1.0), dtype(0.0))
+    subnormal = np.nextafter(dtype(info.tiny), dtype(0.0))
+    least_positive = np.nextafter(dtype(0.0), dtype(1.0))
+    tiny_cases = [
+        (0.0, subnormal),
+        (least_positive, subnormal),
+        (1e-8, subnormal),
+        (0.0, least_positive),
+        (1e-8, below),
+        (1e-8, above),
+        (near_one, below),
+        (near_one, above),
+        (10.25, 2.0),
+    ]
+    cases = (
+        [(7.25, 2e-4), (7.25, 1e-4), (9.25, 1e-4), (4.25, 1e-8), (4.25, 1e-30)]
+        if single
+        else [
+            (10.25, 1e-100),
+            (10.25, 1e-27),
+            (10.25, 1e-26),
+            (30.0, 1e-9),
+            (30.0, 1e-8),
+            (500.0, 50.0),
+        ]
+    )
+    v, x = np.asarray(tiny_cases + cases, dtype=dtype).T
+    with mp.workdps(85):
+        expected_y = []
+        expected_dx = []
+        for order, argument in zip(v, x, strict=True):
+            order_mp, x_mp = mp.mpf(float(order)), mp.mpf(float(argument))
+            expected_y.append(float(mp.bessely(order_mp, x_mp)))
+            expected_dx.append(
+                float(
+                    (mp.bessely(order_mp - 1, x_mp) - mp.bessely(order_mp + 1, x_mp)) / 2
+                )
+            )
+
+    def argument_jvp(
+        order: jax.Array, argument: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return jax.jvp(
+            lambda z: phx.special.yv(order, z), (argument,), (jnp.ones_like(argument),)
+        )
+
+    actual_y, actual_dx = jax.jit(jax.vmap(argument_jvp))(jnp.asarray(v), jnp.asarray(x))
+    assert actual_y.dtype == actual_dx.dtype == dtype
+    for actual, expected in [(actual_y, expected_y), (actual_dx, expected_dx)]:
+        rounded = np.asarray(expected, dtype=np.float64)
+        # Adapt the oracle to the result precision without lowering its
+        # accuracy on representable references or issuing an overflow warning.
+        excess = np.abs(rounded) > info.max
+        rounded[excess] = np.copysign(np.inf, rounded[excess])
+        np.testing.assert_array_equal(np.isinf(actual), np.isinf(rounded))
+        np.testing.assert_allclose(
+            actual, rounded, rtol=5e-5 if single else 2e-11, atol=0.0
+        )
+
+    assert np.isneginf(np.asarray(actual_y)).any()
+    assert np.isposinf(np.asarray(actual_dx)).any()
+    assert np.any(np.isfinite(np.asarray(actual_y)) & np.isposinf(np.asarray(actual_dx)))

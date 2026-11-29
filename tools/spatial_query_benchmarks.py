@@ -47,7 +47,9 @@ class _HostNeighbors(NamedTuple):
     mask: np.ndarray
 
 
-def _host_nearest(points: np.ndarray, targets: np.ndarray, count: int) -> _HostNeighbors:
+def _host_nearest(
+    points: np.ndarray, targets: np.ndarray, count: int, *, unit_periodic: bool = False
+) -> _HostNeighbors:
     """Independent dense reference on identical rounded inputs, in bounded chunks."""
     source = points.astype(np.float64)
     queries = targets.reshape((-1, targets.shape[-1]))
@@ -55,6 +57,10 @@ def _host_nearest(points: np.ndarray, targets: np.ndarray, count: int) -> _HostN
     for start in range(0, queries.shape[0], 32):
         query = queries[start : start + 32].astype(np.float64)
         difference = query[:, None, :] - source[None, :, :]
+        if unit_periodic:
+            # This scenario keeps both operands in the unit primary cell.
+            np.abs(difference, out=difference)
+            np.minimum(difference, 1.0 - difference, out=difference)
         distance = np.sum(difference * difference, axis=-1)
         indices[start : start + query.shape[0]] = np.argsort(
             distance, axis=-1, kind="stable"
@@ -140,7 +146,7 @@ def run_spatial_query_scaling(
 
 
 def _phase(
-    function: Any, args: tuple[Any, ...], repeats: int
+    function: Any, args: tuple[Any, ...], repeats: int, *, include_ir_size: bool = False
 ) -> tuple[Any, dict[str, Any]]:
     compiled = eqx.filter_jit(function)
     executable, compilation = measure_lower_and_compile(
@@ -149,7 +155,7 @@ def _phase(
     )
     result, first = measure_repeated(lambda: executable(*args), warmup=0, repeats=1)
     _, warm = measure_repeated(lambda: executable(*args), warmup=1, repeats=repeats)
-    return result, {
+    timing: dict[str, Any] = {
         "lowering_seconds": compilation.lowering_seconds,
         "compilation_seconds": compilation.compilation_seconds,
         "first": first.to_milliseconds_dict(),
@@ -164,6 +170,12 @@ def _phase(
         ),
         "output_bytes": logical_array_bytes(result),
     }
+    if include_ir_size:
+        optimized_ir = executable.compiled.as_text()
+        timing["optimized_ir_text_bytes"] = (
+            None if optimized_ir is None else len(optimized_ir.encode("utf-8"))
+        )
+    return result, timing
 
 
 class _PreparedSources(Protocol):
@@ -384,13 +396,82 @@ def run_nearest_neighbors(
     }
 
 
+def _run_bvh_pruning(
+    source_count: int,
+    query_count: int,
+    neighbors: int,
+    dimension: int,
+    dtype: str,
+    repeats: int,
+) -> dict[str, Any]:
+    """Measure the prepared BVH query with and without unit-box periodicity."""
+    if min(query_count, dimension, repeats) < 1 or not 1 <= neighbors <= source_count:
+        raise ValueError(
+            "Counts and repeats must be positive; neighbors must fit sources."
+        )
+    reference_bytes = (
+        min(32, query_count) * source_count * (2 * dimension + 4) * 8
+        + (source_count + query_count) * dimension * 8
+        + query_count * neighbors * 9
+    )
+    if reference_bytes > 256 * 1024**2:
+        raise ValueError(
+            "The host nearest reference exceeds its 256 MiB working-set bound."
+        )
+    rng = np.random.default_rng(0)
+    host = rng.random((source_count, dimension)).astype(dtype)
+    host_targets = rng.random((query_count, dimension)).astype(dtype)
+    host_targets[0] = 0.0
+    if query_count > 1:
+        host_targets[1] = np.nextafter(host.dtype.type(1), host.dtype.type(0))
+    points, targets = jnp.asarray(host), jnp.asarray(host_targets)
+    phases: dict[str, Any] = {}
+    for label, lengths in (("periodic", (1.0,) * dimension), ("nonperiodic", None)):
+        oracle, reference_seconds = measure_host(
+            lambda periodic=lengths is not None: _host_nearest(
+                host, host_targets, neighbors, unit_periodic=periodic
+            )
+        )
+        source_plan = BVHSourcePlan(dimension, source_count, periodic_lengths=lengths)
+        prepared = jax.block_until_ready(source_plan.prepare(points))
+        query = BVHNeighborQueryPlan(source_plan, query_count, neighbors)
+        result, timing = _phase(
+            query.query, (prepared, targets), repeats, include_ir_size=True
+        )
+        visits = np.asarray(result.evidence.node_visits)
+        timing.update(
+            reference_seconds=reference_seconds,
+            successful=bool(result.evidence.successful),
+            exactness_vs_dense=(
+                np.array_equal(np.asarray(result.source_indices), oracle.indices)
+                and np.array_equal(np.asarray(result.valid), oracle.mask)
+            ),
+            node_visits_total=int(visits.sum(dtype=np.int64)),
+            node_visits_max=int(visits.max()),
+        )
+        phases[label] = timing
+    return {
+        "campaign": "prepared-bvh-periodic-pruning",
+        "source_count": source_count,
+        "query_count": query_count,
+        "neighbors": neighbors,
+        "dimension": dimension,
+        "dtype": str(points.dtype),
+        "phases": phases,
+        "passed": all(
+            phase["successful"] and phase["exactness_vs_dense"]
+            for phase in phases.values()
+        ),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--nodes", nargs="+", type=int, default=(127, 511, 2047))
     parser.add_argument("--queries", type=int, default=512)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument(
-        "--scenario", choices=("primitive", "nearest"), default="primitive"
+        "--scenario", choices=("primitive", "nearest", "bvh-pruning"), default="primitive"
     )
     parser.add_argument("--route", choices=get_args(NearestRoute), default="all")
     parser.add_argument("--sources", type=int, default=128)
@@ -406,8 +487,8 @@ def main() -> None:
     arguments = parser.parse_args()
     if arguments.scenario != "nearest" and arguments.route != "all":
         parser.error("--route applies only to the nearest scenario.")
-    result = (
-        run_nearest_neighbors(
+    if arguments.scenario == "nearest":
+        result = run_nearest_neighbors(
             arguments.sources,
             arguments.queries,
             arguments.neighbors,
@@ -417,13 +498,23 @@ def main() -> None:
             arguments.repeats,
             route=arguments.route,
         )
-        if arguments.scenario == "nearest"
-        else run_spatial_query_scaling(
+    elif arguments.scenario == "bvh-pruning":
+        if arguments.distribution != "uniform":
+            parser.error("The bvh-pruning scenario measures uniform primary-cell points.")
+        result = _run_bvh_pruning(
+            arguments.sources,
+            arguments.queries,
+            arguments.neighbors,
+            arguments.dimension,
+            arguments.dtype,
+            arguments.repeats,
+        )
+    else:
+        result = run_spatial_query_scaling(
             tuple(arguments.nodes),
             query_count=arguments.queries,
             repeats=arguments.repeats,
         )
-    )
     result["environment"] = capture_environment().to_dict()
     result["identity"] = capture_benchmark_identity(
         PROJECT_ROOT, Path(__file__), tuple(result)

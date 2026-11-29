@@ -1032,6 +1032,11 @@ def _patched_probe_payload() -> dict[str, object]:
         "upstream_source_sha256": "1" * 64,
         "upstream_function_sha256": "2" * 64,
         "upstream_dynamic_slice_sha256": "5" * 64,
+        "upstream_slicing_source_sha256": "6" * 64,
+        "upstream_lax_utils_source_sha256": "7" * 64,
+        "upstream_lax_slice_indices_sha256": "8" * 64,
+        "upstream_take_sha256": "9" * 64,
+        "upstream_take_along_axis_sha256": "a" * 64,
         "patch_source_sha256": "3" * 64,
     }
     provenance = payload["provenance"]
@@ -1043,6 +1048,8 @@ def _patched_probe_payload() -> dict[str, object]:
     assert isinstance(distributions, dict)
     for name, path, digest in (
         ("jax", "jax/_src/numpy/indexing.py", patch["upstream_source_sha256"]),
+        ("jax", "jax/_src/lax/slicing.py", patch["upstream_slicing_source_sha256"]),
+        ("jax", "jax/_src/lax/utils.py", patch["upstream_lax_utils_source_sha256"]),
         ("phydrax", "phydrax/_jax_indexing_frontend.py", patch["patch_source_sha256"]),
     ):
         distribution = distributions[name]
@@ -1064,6 +1071,11 @@ def _patched_probe_payload() -> dict[str, object]:
         "upstream_source_sha256",
         "upstream_function_sha256",
         "upstream_dynamic_slice_sha256",
+        "upstream_slicing_source_sha256",
+        "upstream_lax_utils_source_sha256",
+        "upstream_lax_slice_indices_sha256",
+        "upstream_take_sha256",
+        "upstream_take_along_axis_sha256",
         "patch_source_sha256",
     ),
 )
@@ -1086,7 +1098,14 @@ def test_probe_and_cases_require_same_frontend_patch(tmp_path: Path, field: str)
 
 
 @pytest.mark.parametrize(
-    "field", ("jax_version", "upstream_source_sha256", "patch_source_sha256")
+    "field",
+    (
+        "jax_version",
+        "upstream_source_sha256",
+        "upstream_slicing_source_sha256",
+        "upstream_lax_utils_source_sha256",
+        "patch_source_sha256",
+    ),
 )
 def test_patch_provenance_is_bound_to_installed_distribution_bytes(
     tmp_path: Path, field: str

@@ -63,6 +63,7 @@ from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
 from ..._differentiation import (
+    DERIVATIVE_UNSUPPORTED,
     DerivativeContract,
     DerivativeRegularity,
     DerivativeRoute,
@@ -195,6 +196,11 @@ _SPIN_CHARGE_PORT = ValuePort(
     normalization_id="identity",
 )
 _AIM_PORT_SEMANTIC = "atomistic.aimnet2.aim-vector"
+_FEATURE_OBSERVABLES = (
+    AtomisticObservable.CHARGES,
+    AtomisticObservable.CHARGE_RESIDUAL,
+    AtomisticObservable.NODE_EMBEDDINGS,
+)
 
 
 def _residual_port(channels: int, /) -> ValuePort:
@@ -1429,6 +1435,20 @@ class AIMNet2ReadoutFeatures(NamedTuple):
     charges: Array
 
 
+class _AIMNet2GraphPassOutput(NamedTuple):
+    """Final-pass features and the geometry shared with the pair readout."""
+
+    features: AIMNet2ReadoutFeatures
+    total_charge: Array
+    residual: Array
+    successful: Array
+    safe_numbers: Array
+    weights: Array
+    distance: Array
+    compute_distance: Array
+    edge_mask: Array
+
+
 class AIMNet2ChargePartials(NamedTuple):
     """Per-case, per-channel sums of unconstrained charges and flexibilities."""
 
@@ -1916,18 +1936,19 @@ class AIMNet2Potential(AbstractAtomisticPotential):
             species_kind=AtomisticSpeciesKind.ATOMIC_NUMBER,
         )
 
+    def _feature_observables(self) -> tuple[AtomisticObservable, ...]:
+        if self.configuration.charge_channels == 2:
+            return (*_FEATURE_OBSERVABLES, AtomisticObservable.SPIN_CHARGES)
+        return _FEATURE_OBSERVABLES
+
     @property
     def supported_observables(self) -> tuple[AtomisticObservable, ...]:
         architecture = self.configuration
         supported = [
             AtomisticObservable.ENERGY,
             AtomisticObservable.ATOM_ENERGY,
-            AtomisticObservable.CHARGES,
-            AtomisticObservable.CHARGE_RESIDUAL,
-            AtomisticObservable.NODE_EMBEDDINGS,
+            *self._feature_observables(),
         ]
-        if architecture.charge_channels == 2:
-            supported.append(AtomisticObservable.SPIN_CHARGES)
         if architecture.stage(AIMNet2OutputKind.DIPOLE) is not None:
             supported.append(AtomisticObservable.DIPOLE)
         if architecture.stage(AIMNet2OutputKind.QUADRUPOLE) is not None:
@@ -2107,24 +2128,12 @@ class AIMNet2Potential(AbstractAtomisticPotential):
             coefficients = jnp.zeros((charges.shape[0], 2), dtype=dtype)
         return charges, coefficients.astype(dtype), numbers
 
-    @checked
-    def evaluate_graph(
-        self,
-        inputs: AtomisticGraphInputs,
-        request: AtomisticObservableRequest | None = None,
-        /,
-    ) -> AtomisticModelOutputs:
-        inputs.require_compatible(self.scale, AtomisticSpeciesKind.ATOMIC_NUMBER)
-        if request is not None:
-            request.require_supported(self.supported_observables, "AIMNet2Potential")
-        conditioning = self._require_conditioning(inputs.conditioning)
+    def _evaluate_graph_passes(
+        self, inputs: AtomisticGraphInputs, conditioning: AtomisticConditioning, /
+    ) -> _AIMNet2GraphPassOutput:
+        """Execute the AEV and charge passes, before any output stage."""
         architecture = self.configuration
         graph = inputs.graph
-        if graph.cutoff < architecture.cutoff:
-            raise ValueError(
-                f"The graph radius {graph.cutoff} does not cover the AIMNet2 radius "
-                f"{architecture.cutoff}."
-            )
         ir = graph.graph
         if ir.edge_mask is None:
             raise ValueError("AIMNet2 requires an explicit masked edge relation.")
@@ -2132,7 +2141,6 @@ class AIMNet2Potential(AbstractAtomisticPotential):
         count = cases * atoms
         channels = architecture.charge_channels
         dtype = jnp.dtype(self.precision.compute_dtype)
-        reduction = jnp.dtype(self.precision.reduction_dtype)
         mask = inputs.atom_mask
         safe_numbers, unsupported = self._numbers(inputs.species_ids, mask)
         species_ok = ~jnp.any(unsupported.reshape((cases, atoms)), axis=1)
@@ -2177,48 +2185,122 @@ class AIMNet2Potential(AbstractAtomisticPotential):
             raise RuntimeError("AIMNet2 produced no AIM vector.")
         achieved = jnp.sum(charges.reshape((cases, atoms, channels)), axis=1)
         residual = targets - achieved
-        total_charge = jnp.sum(charges, axis=-1)
+        return _AIMNet2GraphPassOutput(
+            AIMNet2ReadoutFeatures(aim, charges),
+            jnp.sum(charges, axis=-1),
+            residual,
+            inputs.successful & species_ok & ~coincident,
+            safe_numbers,
+            weights,
+            distance,
+            compute_distance,
+            edge_mask,
+        )
 
-        atom_energy, coefficients = self._readout_stages(aim, safe_numbers, mask, weights)
+    @checked
+    def evaluate_features(
+        self, inputs: AtomisticGraphInputs, request: AtomisticObservableRequest, /
+    ) -> AtomisticModelOutputs:
+        """Return requested native features without executing the output stages.
+
+        The bound graph must cover ``configuration.aev_cutoff``. Supported
+        observables are node embeddings, charges, the per-channel charge
+        residual, and spin charges for two-channel models. The result has no
+        scalar or atomic energy. This is a primal evaluation, not a route for
+        derivative requests.
+        """
+        inputs.require_compatible(self.scale, AtomisticSpeciesKind.ATOMIC_NUMBER)
+        request.require_supported(self._feature_observables(), "AIMNet2 features")
+        if request.derivatives:
+            raise ValueError(
+                f"{DERIVATIVE_UNSUPPORTED}: AIMNet2 feature evaluation is primal-only."
+            )
+        conditioning = self._require_conditioning(inputs.conditioning)
+        cutoff = self.configuration.aev_cutoff
+        if inputs.graph.cutoff < cutoff:
+            raise ValueError(
+                f"The graph radius {inputs.graph.cutoff} does not cover the AIMNet2 "
+                f"AEV radius {cutoff}."
+            )
+        passes = self._evaluate_graph_passes(inputs, conditioning)
+        return AtomisticModelOutputs(
+            None,
+            None,
+            passes.successful,
+            additional=self._additional(
+                request,
+                inputs,
+                passes.successful,
+                passes.features,
+                passes.total_charge,
+                passes.residual,
+            ),
+            atom_energy_complete=False,
+        )
+
+    @checked
+    def evaluate_graph(
+        self,
+        inputs: AtomisticGraphInputs,
+        request: AtomisticObservableRequest | None = None,
+        /,
+    ) -> AtomisticModelOutputs:
+        inputs.require_compatible(self.scale, AtomisticSpeciesKind.ATOMIC_NUMBER)
+        if request is not None:
+            request.require_supported(self.supported_observables, "AIMNet2Potential")
+        conditioning = self._require_conditioning(inputs.conditioning)
+        architecture = self.configuration
+        graph = inputs.graph
+        if graph.cutoff < architecture.cutoff:
+            raise ValueError(
+                f"The graph radius {graph.cutoff} does not cover the AIMNet2 radius "
+                f"{architecture.cutoff}."
+            )
+        passes = self._evaluate_graph_passes(inputs, conditioning)
+        cases, atoms = inputs.case_count, inputs.atom_capacity
+        mask = inputs.atom_mask
+        relation = graph.topology.streamed
+        atom_energy, coefficients = self._readout_stages(
+            passes.features.aim, passes.safe_numbers, mask, passes.weights
+        )
         moments: dict[AtomisticObservable, AtomisticObservableValue] = {}
         for stage, value in zip(architecture.outputs, self.stage_values, strict=True):
             if stage.kind in (AIMNet2OutputKind.DIPOLE, AIMNet2OutputKind.QUADRUPOLE):
                 moments[_moment_observable(stage.kind)] = self._moment(
-                    stage, value, inputs, total_charge, safe_numbers
+                    stage, value, inputs, passes.total_charge, passes.safe_numbers
                 )
         terms = self._pair_terms()
         if terms.radius > 0.0:
-            data = self._pair_data(total_charge, coefficients, safe_numbers)
+            data = self._pair_data(passes.total_charge, coefficients, passes.safe_numbers)
+            distance = passes.distance
             pair, _ = self._pair_energies(
                 relation,
                 terms,
-                edge_mask & (distance > 0.0) & (distance < terms.radius),
-                compute_distance,
+                passes.edge_mask & (distance > 0.0) & (distance < terms.radius),
+                passes.compute_distance,
                 data,
                 data,
-                weights,
+                passes.weights,
             )
-            atom_energy = atom_energy + pair.astype(reduction)
+            atom_energy = atom_energy + pair.astype(self.precision.reduction_dtype)
         atom_energy = atom_energy * mask
         accumulation = relation.plan.accumulation
         energy = case_energy_totals(atom_energy, inputs.atom_cases, cases, accumulation)
-        successful = inputs.successful & species_ok & ~coincident
         additional = self._additional(
             request,
             inputs,
-            successful,
-            charges,
-            total_charge,
-            residual,
-            aim,
-            coefficients,
-            moments,
+            passes.successful,
+            passes.features,
+            passes.total_charge,
+            passes.residual,
+            coefficients=coefficients,
+            moments=moments,
         )
         output_dtype = jnp.dtype(self.precision.output_dtype)
         return AtomisticModelOutputs(
             energy.astype(output_dtype),
             atom_energy.reshape((cases, atoms)).astype(output_dtype),
-            successful,
+            passes.successful,
             additional=additional,
         )
 
@@ -2719,13 +2801,13 @@ class AIMNet2Potential(AbstractAtomisticPotential):
         request: AtomisticObservableRequest | None,
         inputs: AtomisticGraphInputs,
         successful: Array,
-        channel_charges: Array,
+        features: AIMNet2ReadoutFeatures,
         total_charge: Array,
         residual: Array,
-        aim: Array,
-        coefficients: Array | None,
-        moments: dict[AtomisticObservable, AtomisticObservableValue],
         /,
+        *,
+        coefficients: Array | None = None,
+        moments: Mapping[AtomisticObservable, AtomisticObservableValue] | None = None,
     ) -> tuple[AtomisticObservableValue, ...]:
         if request is None:
             return ()
@@ -2749,7 +2831,7 @@ class AIMNet2Potential(AbstractAtomisticPotential):
                 _observable(
                     AtomisticObservable.SPIN_CHARGES,
                     _SPIN_CHARGE_PORT,
-                    channel_charges[:, 0] - channel_charges[:, 1],
+                    features.charges[:, 0] - features.charges[:, 1],
                     successful,
                     atom,
                     inputs,
@@ -2779,25 +2861,29 @@ class AIMNet2Potential(AbstractAtomisticPotential):
                         representation="aimnet2-final-pass-aim-vector",
                         normalization_id="identity",
                     ),
-                    aim,
+                    features.aim,
                     successful,
                     atom,
                     inputs,
                 )
             )
-        for observable in (AtomisticObservable.DIPOLE, AtomisticObservable.QUADRUPOLE):
-            if observable in selected:
-                moment = moments[observable]
-                values.append(
-                    _observable(
-                        observable,
-                        moment.port,
-                        moment.values,
-                        moment.available & successful,
-                        case,
-                        inputs,
+        if moments is not None:
+            for observable in (
+                AtomisticObservable.DIPOLE,
+                AtomisticObservable.QUADRUPOLE,
+            ):
+                if observable in selected:
+                    moment = moments[observable]
+                    values.append(
+                        _observable(
+                            observable,
+                            moment.port,
+                            moment.values,
+                            moment.available & successful,
+                            case,
+                            inputs,
+                        )
                     )
-                )
         if coefficients is not None:
             for observable, port, column in (
                 (AtomisticObservable.ATOMIC_C6, _C6_PORT, 0),

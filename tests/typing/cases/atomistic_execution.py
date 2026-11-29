@@ -14,10 +14,13 @@ from phydrax.atomistic import (
     AtomisticEnergyDerivatives,
     AtomisticEnergyObjective,
     AtomisticGraphExecutionPlan,
+    AtomisticGraphInputs,
     AtomisticGraphLayout,
     AtomisticGraphPayload,
     AtomisticModelArtifact,
     AtomisticModelArtifactManifest,
+    AtomisticModelOutputs,
+    AtomisticObservableRequest,
     AtomisticScaleContract,
     AtomisticTrainingProblem,
     AtomisticUnitSystem,
@@ -37,7 +40,12 @@ from phydrax.export import (
     LoadedAtomisticIREE,
     save_atomistic_iree,
 )
-from phydrax.nn.atomistic import MACEArchitecture, MACELESPotential, MACEPotential
+from phydrax.nn.atomistic import (
+    AIMNet2Potential,
+    MACEArchitecture,
+    MACELESPotential,
+    MACEPotential,
+)
 from phydrax.typing import PRNGKey
 from phydrax.units import DALTON
 
@@ -109,3 +117,11 @@ def source_conversion(source: MACESource, provider: MACEProviderRuntime) -> None
     conversion = convert_mace_checkpoint(source, provider=provider)
     assert_type(conversion, MACECheckpointConversion)
     assert_type(conversion.potential, MACEPotential | MACELESPotential)
+
+
+def aimnet2_features(
+    model: AIMNet2Potential,
+    inputs: AtomisticGraphInputs,
+    request: AtomisticObservableRequest,
+) -> None:
+    assert_type(model.evaluate_features(inputs, request), AtomisticModelOutputs)

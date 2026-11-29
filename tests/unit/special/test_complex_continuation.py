@@ -197,3 +197,122 @@ def test_complex_kv_argument_jvp_matches_bessel_derivative(order: float) -> None
         rtol=1e-10,
         atol=1e-300,
     )
+
+
+@pytest.mark.parametrize("single", [False, True], ids=["complex128", "complex64"])
+def test_large_principal_hankel_waves_and_branch_cut(single: bool) -> None:
+    dtype = np.complex64 if single else np.complex128
+    radius = 8.0 if single else 16.0
+    v = np.asarray(
+        [
+            86.0,
+            86.0,
+            0.375,
+            0.375,
+            0.375,
+            0.375,
+            0.375 + 0.25j,
+            0.375,
+            0.375,
+            0.4 + 0.3j,
+            0.375,
+            0.375,
+        ],
+        dtype=dtype,
+    )
+    z = np.asarray(
+        [
+            1e9 + 0j,
+            1e9 + 1j,
+            -36.0 + 0.125j,
+            -36.0 - 0.125j,
+            complex(-36.0, 0.0),
+            complex(-36.0, -0.0),
+            -45.0 + 3.0j,
+            radius - 0.125 + 0.125j,
+            radius + 0.125 + 0.125j,
+            1.0 + 0.25j,
+            0.125 + 20j,
+            -0.125 + 20j,
+        ],
+        dtype=dtype,
+    )
+    tolerances = np.full(z.shape, 3e-6 if single else 2e-11)
+    # Just below the switch the J ± iY power series still loses digits to
+    # cancellation (much earlier at single precision).
+    tolerances[7] = 3e-3 if single else 5e-8
+    actual_waves = []
+    for fn, oracle in [
+        (phx.special.hankel1, mp.hankel1),
+        (phx.special.hankel2, mp.hankel2),
+    ]:
+        actual = jax.jit(jax.vmap(fn))(jnp.asarray(v), jnp.asarray(z))
+        actual_waves.append(actual)
+        assert actual.dtype == dtype
+        with mp.workdps(85):
+            expected = []
+            for order, argument in zip(v, z, strict=True):
+                w = mp.mpc(complex(argument))
+                if argument.real < 0.0 and argument.imag == 0.0:
+                    # mpmath does not distinguish signed zeros in the cut.
+                    w = mp.mpc(w.real, -mp.eps if np.signbit(argument.imag) else mp.eps)
+                expected.append(complex(oracle(mp.mpc(complex(order)), w)))
+        reference = np.asarray(expected)
+        relative = np.abs(np.asarray(actual) - reference) / np.abs(reference)
+        np.testing.assert_array_less(relative, tolerances)
+    first, second = actual_waves
+    np.testing.assert_allclose(
+        first[np.asarray([2, 3, 4, 5])],
+        jnp.conj(second[np.asarray([3, 2, 5, 4])]),
+        rtol=3e-6 if single else 2e-11,
+        atol=0.0,
+    )
+
+
+def test_large_hankel_growing_and_underflowing_waves() -> None:
+    v = 0.375
+    z = jnp.asarray([100.25 + 700j, 100.25 + 711j, 100.25 + 750j], dtype=jnp.complex128)
+    outgoing = jax.jit(phx.special.hankel1)(v, z)
+    incoming = jax.jit(phx.special.hankel2)(v, z)
+    with mp.workdps(85):
+        w = mp.mpc(complex(z[0]))
+        # K(-iz) is exponentially decaying without the J+iY cancellation of
+        # the unscaled mpmath Hankel definition at this imaginary height.
+        decaying = (2 / (mp.pi * 1j)) * mp.exp(-0.5j * mp.pi * v) * mp.besselk(v, -1j * w)
+        growing, overflowing = (complex(mp.hankel2(v, mp.mpc(complex(w)))) for w in z[1:])
+    np.testing.assert_allclose(outgoing[0], complex(decaying), rtol=1e-12, atol=0.0)
+    np.testing.assert_array_equal(outgoing[2], 0.0j)
+    np.testing.assert_allclose(incoming[1], growing, rtol=1e-12, atol=0.0)
+    assert np.asarray(incoming[2]).real == overflowing.real == np.inf
+    assert np.asarray(incoming[2]).imag == overflowing.imag == np.inf
+
+
+def test_hankel_mixed_order_and_argument_jvp_and_vjp() -> None:
+    # The asymptotic series terminates at the exact half-integer, but its
+    # order derivative does not.
+    orders = jnp.asarray([86.0, 0.375 + 0.25j, 0.4 + 0.3j, 0.5])
+    arguments = jnp.asarray([1e9 + 1.0j, -36.0 - 0.125j, 1.0 + 0.25j, 18.0 + 3j])
+    v_tangent = jnp.asarray([0.2 + 0.1j, -0.3 + 0.05j, 0.2j, 0.1])
+    z_tangent = jnp.asarray([0.125 + 0.25j, 0.2 - 0.05j, 0.3 - 0.1j, 0.2])
+    cotangent = jnp.asarray([0.3 - 0.1j, -0.15 + 0.2j, 0.4j, 0.1 + 0.1j])
+    for fn, oracle in [
+        (phx.special.hankel1, mp.hankel1),
+        (phx.special.hankel2, mp.hankel2),
+    ]:
+        compiled = jax.jit(fn)
+        _, tangent = jax.jvp(compiled, (orders, arguments), (v_tangent, z_tangent))
+        _, pullback = jax.vjp(compiled, orders, arguments)
+        v_bar, z_bar = pullback(cotangent)
+        with mp.workdps(85):
+            partial_v = []
+            partial_z = []
+            for order, argument in zip(orders, arguments, strict=True):
+                u, w = mp.mpc(complex(order)), mp.mpc(complex(argument))
+                partial_v.append(complex(mp.diff(lambda nu: oracle(nu, w), u)))
+                partial_z.append(complex(mp.diff(lambda zz: oracle(u, zz), w)))
+        v_ref, z_ref = np.asarray(partial_v), np.asarray(partial_z)
+        np.testing.assert_allclose(
+            tangent, v_ref * v_tangent + z_ref * z_tangent, rtol=2e-9
+        )
+        np.testing.assert_allclose(v_bar, v_ref * cotangent, rtol=2e-9)
+        np.testing.assert_allclose(z_bar, z_ref * cotangent, rtol=2e-9)

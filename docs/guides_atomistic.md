@@ -92,6 +92,11 @@ Image topologies contain every admitted image route exactly once per direction:
 - nonperiodic axes carry zero integer components;
 - no candidate joins two cases of a batch.
 
+Changing the sign of one lattice row without moving the atoms leaves the
+Cartesian image displacements unchanged; the corresponding integer shift
+component changes sign. This is a relabeling of the image lattice, not a
+Cartesian reflection or a relaxation of a model's cell-admission rules.
+
 Classical pair-once terms keep their own minimum-image guards. See the
 [dynamics guide](guides_atomistic_dynamics.md) for runtime neighborhood
 bundles, candidate refresh, wrap handling, and certificates.
@@ -121,6 +126,8 @@ bundles, candidate refresh, wrap handling, and certificates.
   energy totals, receiver epilogues, and MACE species embeddings accumulate in
   a fixed order. Bitwise reproducibility on accelerators requires it; the fast
   default keeps vectorized gathers and unordered GPU additions.
+  With a single case, the fast image path contracts shifts against one
+  shared lattice matrix instead of gathering one matrix per edge.
 - `maximum_neighbors` is a separate runtime degree capacity.
 
 The physical cutoff is never changed by the search. The bound graph activates an
@@ -447,9 +454,12 @@ route can contribute stress while its positional forces cancel.
   stress.
 
 A stress request needs explicit periodic cell data and a potential with
-`cell_derivative` capability; otherwise it is refused. `stress_case_mask`
-selects cases of a mixed finite/periodic batch. Unrequested cases carry NaN
-stress with `stress_available=False`, and a finite case cannot be requested.
+`cell_derivative` capability. A partially periodic cell can still describe
+valid image interactions when a nonperiodic row collapses, but it then has no
+embedding volume and cannot supply stress. `stress_case_mask` selects cases
+of a mixed finite/periodic batch. Unrequested cases carry NaN stress with
+`stress_available=False`, and a finite case cannot supply stress even if its
+metadata includes an invertible cell.
 
 `AtomisticPrediction` contains energy, per-atom energy, forces, requested
 stress and its per-case availability, validity/status, overflow evidence,

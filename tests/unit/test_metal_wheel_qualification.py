@@ -711,6 +711,10 @@ _RUNTIME_COMPLETION_GATES = [
         "test_cpu_lapack_custom_call_refused_at_compile[while-nested-switch-branch-mps.eigh]",
     ),
     (
+        "tests/integration/test_metal_native_admission.py",
+        "test_singleton_real_fft_dtype_and_components[trailing-nd]",
+    ),
+    (
         "tests/integration/test_metal_optimized_program.py",
         "test_optimized_program_query_never_runs_host_callbacks",
     ),

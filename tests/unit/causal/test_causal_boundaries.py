@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from phydrax import causal
+from phydrax._fingerprint import canonical_fingerprint
 
 
 def _assumptions() -> causal.AssumptionLedger:
@@ -165,6 +166,36 @@ def test_causal_boundaries_scenario_2() -> None:
     result = test.test(dataset, "x", "y")
     assert result.successful
     assert result.independent
+    payload = {
+        "status": int(causal.CIStatus.SUCCESS),
+        "independent": True,
+        "statistic": 0.0,
+        "p_value": 1.0,
+        "effective_samples": 4 * repeats,
+        "degrees_of_freedom": 1,
+        "left": "x",
+        "right": "y",
+        "conditioned": (),
+        "test_id": test.test_id,
+    }
+    assert result.result_id == canonical_fingerprint(payload)
+
+    sparse_test = causal.GSquareTest(alpha=0.05, minimum_expected_count=repeats + 1)
+    sparse = sparse_test.test(dataset, "x", "y")
+    assert sparse.status is causal.CIStatus.SPARSE_CELLS
+    assert not sparse.successful
+    assert not sparse.independent
+    assert sparse.statistic == 0.0
+    assert np.isnan(sparse.p_value)
+    assert sparse.result_id == canonical_fingerprint(
+        {
+            **payload,
+            "status": int(causal.CIStatus.SPARSE_CELLS),
+            "independent": False,
+            "p_value": None,
+            "test_id": sparse_test.test_id,
+        }
+    )
 
     discovery = causal.discover_conservative_fci(
         dataset,
@@ -239,3 +270,88 @@ def test_causal_boundaries_scenario_2() -> None:
     assert evaluated.successful
     assert evaluated.variables == ("y",)
     assert np.asarray(evaluated.probabilities) == pytest.approx([0.2, 0.8])
+
+
+@pytest.mark.parametrize("kind", ("knowledge_gap", "collider", "noncollider"))
+def test_discovery_separates_untested_gaps_from_observed_separators(kind: str) -> None:
+    schema = causal.CausalSchema(
+        tuple(causal.CausalVariable(name=name) for name in ("z", "middle", "a"))
+    )
+    signs = np.asarray(tuple(itertools.product((-1.0, 1.0), repeat=3)), dtype=np.float32)
+    x, noise_y, noise_z = map(jnp.asarray, np.tile(signs.T, (1, 16)))
+    if kind == "collider":
+        middle = x + noise_y + noise_z
+        z = noise_z
+    else:
+        middle = x + noise_y
+        z = middle + noise_z
+    dataset = causal.CausalDataset(schema=schema, values=(x, middle, z))
+    knowledge = causal.DiscoveryBackgroundKnowledge(
+        schema=schema,
+        forbidden_adjacencies=(("a", "z"),) if kind == "knowledge_gap" else (),
+    )
+    resources = causal.DiscoveryResourcePolicy(maximum_conditioning_depth=1)
+    test = causal.FisherZTest(alpha=0.001)
+    pc = causal.discover_pc_stable(
+        dataset,
+        causal.PCStablePlan(ci_test=test, knowledge=knowledge, resources=resources),
+    )
+    fci = causal.discover_conservative_fci(
+        dataset,
+        causal.ConservativeFCIPlan(
+            ci_test=test, knowledge=knowledge, resources=resources
+        ),
+    )
+
+    assert fci.status is causal.DiscoveryStatus.SUCCESS
+    assert isinstance(fci.graph, causal.CausalPAG)
+    circle, arrow = causal.EndpointMark.CIRCLE, causal.EndpointMark.ARROW
+    marks = (
+        (
+            ("z", circle, "middle", arrow),
+            ("middle", arrow, "a", circle),
+        )
+        if kind == "collider"
+        else (
+            ("z", circle, "middle", circle),
+            ("middle", circle, "a", circle),
+        )
+    )
+    assert fci.graph.endpoint_edges == marks
+    assert (pc.ci_tests, fci.ci_tests) == {
+        "knowledge_gap": (4, 4),
+        "collider": (5, 5),
+        "noncollider": (6, 6),
+    }[kind]
+    assert pc.separation_evidence == fci.separation_evidence
+    if kind == "knowledge_gap":
+        assert pc.status is causal.DiscoveryStatus.AMBIGUOUS
+        assert "lacks separation evidence" in pc.reason
+        assert isinstance(pc.graph, causal.CausalPDAG)
+        assert pc.separation_evidence == ()
+    else:
+        assert pc.status is causal.DiscoveryStatus.SUCCESS
+        assert isinstance(pc.graph, causal.CausalCPDAG)
+        assert len(pc.separation_evidence) == 1
+        (separation,) = pc.separation_evidence
+        assert (separation.left, separation.right, separation.conditioned) == (
+            "z",
+            "a",
+            () if kind == "collider" else ("middle",),
+        )
+    if kind == "collider":
+        triple = ("z", "middle", "a")
+        assert pc.graph.directed_edges == (("z", "middle"), ("a", "middle"))
+        assert pc.graph.undirected_edges == ()
+        assert pc.orientation_evidence == (
+            causal.OrientationEvidence("z", "middle", "unshielded_collider", triple),
+            causal.OrientationEvidence("a", "middle", "unshielded_collider", triple),
+        )
+        assert fci.orientation_evidence == (
+            causal.OrientationEvidence("z", "middle", "unshielded_collider", ("a",)),
+            causal.OrientationEvidence("a", "middle", "unshielded_collider", ("z",)),
+        )
+    else:
+        assert pc.graph.directed_edges == ()
+        assert pc.graph.undirected_edges == (("z", "middle"), ("middle", "a"))
+        assert pc.orientation_evidence == fci.orientation_evidence == ()

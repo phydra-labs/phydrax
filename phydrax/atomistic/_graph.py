@@ -661,7 +661,13 @@ def _edge_displacement(
     geometry = topology.geometry_relations
     if geometry is None:
         raw = positions[topology.receivers] - positions[topology.senders]
-        case_vectors = vectors[topology.edge_cases] if topology.lattice_rank else None
+        case_vectors = None
+        if topology.lattice_rank:
+            # Keep the singleton lattice in matrix form rather than gathering
+            # one copy per edge and scattering its cotangents back.
+            case_vectors = (
+                vectors[0] if topology.case_count == 1 else vectors[topology.edge_cases]
+            )
     else:
         # Ordered policies gather through the topology's validated relations so
         # position and cell cotangents accumulate in route storage order.
@@ -676,7 +682,7 @@ def _edge_displacement(
         )
     if case_vectors is not None:
         raw = raw + contract(
-            "ei,eid->ed",
+            "ei,id->ed" if case_vectors.ndim == 2 else "ei,eid->ed",
             topology.image_shifts.astype(positions.dtype),
             case_vectors,
             backend="jax",

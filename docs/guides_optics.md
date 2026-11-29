@@ -79,6 +79,10 @@ un-padded periodic transform. Finite windows require explicit positive padding o
 both sides of both axes and report boundary leakage and cropped energy. Execution
 takes an explicit complex medium wavenumber and nonnegative propagation distance.
 The outgoing branch has nonnegative real and imaginary longitudinal wavenumber.
+Near the optical axis, the propagator advances the common carrier phase and
+the much smaller transverse phase shift separately. This preserves relative
+phase between nearly parallel modes on long paths. Absorption is applied once
+using the outgoing longitudinal wavenumber; evanescent waves still decay.
 Approximation failure returns the computed field with a non-success status.
 
 `DirectFresnelPlan` is the explicit different-grid finite-plane alternative. It

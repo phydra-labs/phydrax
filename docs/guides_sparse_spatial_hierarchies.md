@@ -508,11 +508,12 @@ indices. Per-target status (`BVHNeighborQueryStatus`) and evidence report
 inactive or invalid targets, invalid or duplicate-ID sources, and traversal
 resource exhaustion; an incomplete row returns no neighbors. Nonperiodic
 pruning bounds use the same ordered arithmetic as candidate distances, so they
-are conservative without an epsilon. Periodic axes contribute zero to node
-lower bounds: results stay exact, but pruning is weak on periodic axes, so
-Morton plans remain the recommended periodic route. Coordinates must be finite
-and within the plan's representable magnitude; source and target precision
-must match.
+are conservative without an epsilon. On CPU, a periodic axis also contributes a
+bound when its rounded target-minus-box interval fits within one normal period
+of zero: only the zero and adjacent image centers can be selected. Otherwise
+that axis contributes zero, including on non-CPU backends and with subnormal
+periods. Coordinates must be finite and within the plan's representable
+magnitude; source and target precision must match.
 
 Targets are traversed in bounded chunks; the default chunk fills a fixed
 per-chunk slot budget (stack, `k` candidates, and one leaf per target), because
@@ -520,12 +521,15 @@ divergent traversal lanes run until the slowest finishes and many short chunks
 would serialize the work.
 
 Neither query family falls back to the other. Morton plans suit periodic
-domains (BVH pruning is weak on periodic axes) and also provide radius
-relations and shell witnesses; BVH plans keep bounded leaves for clustered or
-coincident clouds and accept any dimension; dense or blocked graph queries need
-no preparation and suit small problems or large `k`. The crossover depends on
+domains and also provide radius relations and shell witnesses; BVH plans keep
+bounded leaves for clustered or coincident clouds and accept any dimension.
+Periodic BVH traversal can still approach a full scan when few axes yield
+positive bounds. Dense or blocked graph queries need no preparation and suit
+small problems or large `k`. The crossover depends on
 point count, clustering, `k`, and the device; `tools/spatial_query_benchmarks.py
 --scenario nearest` measures preparation and repeated queries for all three.
+The `--scenario bvh-pruning` run isolates prepared BVH query time and node
+visits for uniform primary-cell points and a matched nonperiodic control.
 
 `phx.graph.query_neighbors` accepts either plan, or a prepared source artifact
 with its matching plan; see [Graph operators](api/operators/graph.md). Without a
