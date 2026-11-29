@@ -195,8 +195,7 @@ class _BoundedFutureExecutor:
         self._task_ids: set[str] = set()
         self._closed = False
 
-    def _reserve(self, task_id: str, byte_count: int) -> None:
-        task = _task_id(task_id)
+    def _reserve(self, task_id: str, byte_count: int) -> int:
         size = int(byte_count)
         if size < 0:
             raise ValueError("byte_count must be non-negative")
@@ -205,11 +204,11 @@ class _BoundedFutureExecutor:
         with self._condition:
             if self._closed:
                 raise RuntimeError("task executor is closed")
-            if task in self._task_ids:
-                raise ValueError(f"duplicate task_id {task!r}")
+            # A live ID is a refusal even when there is no capacity.
             self._condition.wait_for(
                 lambda: (
                     self._closed
+                    or task_id in self._task_ids
                     or (
                         self._pending < self._maximum_pending
                         and self._pending_bytes + size <= self._maximum_pending_bytes
@@ -218,15 +217,20 @@ class _BoundedFutureExecutor:
             )
             if self._closed:
                 raise RuntimeError("task executor closed while waiting for capacity")
-            self._task_ids.add(task)
+            if task_id in self._task_ids:
+                raise ValueError(f"duplicate task_id {task_id!r}")
+            self._task_ids.add(task_id)
             self._pending += 1
             self._pending_bytes += size
+            # A smaller submission can claim an ID another submitter is waiting on.
+            self._condition.notify_all()
+        return size
 
     def _release(self, task_id: str, byte_count: int) -> None:
         with self._condition:
             self._task_ids.remove(task_id)
             self._pending -= 1
-            self._pending_bytes -= int(byte_count)
+            self._pending_bytes -= byte_count
             self._condition.notify_all()
 
     def close(self, *, cancel_queued: bool = False) -> None:
@@ -285,26 +289,30 @@ class BoundedThreadTaskExecutor(_BoundedFutureExecutor):
         mode = CancellationMode(cancellation_mode)
         if mode is CancellationMode.PROCESS:
             raise ValueError("process cancellation requires an isolated process executor")
-        self._reserve(task, byte_count)
-        token = CancellationToken() if mode is CancellationMode.COOPERATIVE else None
-        # ty cannot solve T through a generic callable passed to Executor.submit.
-        future: Future[T]
-        if token is None:
-            future = self._executor.submit(  # ty: ignore[invalid-assignment]
-                _call_without_token,
-                operation,
-                tuple(args),
-                dict(kwargs),
-            )
-        else:
-            future = self._executor.submit(  # ty: ignore[invalid-assignment]
-                _call_with_token,
-                operation,
-                token,
-                tuple(args),
-                dict(kwargs),
-            )
-        future.add_done_callback(lambda _: self._release(task, byte_count))
+        size = self._reserve(task, byte_count)
+        try:
+            token = CancellationToken() if mode is CancellationMode.COOPERATIVE else None
+            # ty cannot solve T through a generic callable passed to Executor.submit.
+            future: Future[T]
+            if token is None:
+                future = self._executor.submit(  # ty: ignore[invalid-assignment]
+                    _call_without_token,
+                    operation,
+                    tuple(args),
+                    dict(kwargs),
+                )
+            else:
+                future = self._executor.submit(  # ty: ignore[invalid-assignment]
+                    _call_with_token,
+                    operation,
+                    token,
+                    tuple(args),
+                    dict(kwargs),
+                )
+        except BaseException:
+            self._release(task, size)
+            raise
+        future.add_done_callback(lambda _: self._release(task, size))
         return FutureTaskHandle(task, future, mode, token)
 
 
@@ -346,15 +354,19 @@ class SpawnedProcessTaskExecutor(_BoundedFutureExecutor):
                 "spawned process-pool tasks are drain-only; use a dedicated managed "
                 "worker for killable process cancellation"
             )
-        self._reserve(task, byte_count)
-        # ty cannot solve T through a generic callable passed to Executor.submit.
-        future: Future[T] = self._executor.submit(  # ty: ignore[invalid-assignment]
-            _call_without_token,
-            operation,
-            tuple(args),
-            dict(kwargs),
-        )
-        future.add_done_callback(lambda _: self._release(task, byte_count))
+        size = self._reserve(task, byte_count)
+        try:
+            # ty cannot solve T through a generic callable passed to Executor.submit.
+            future: Future[T] = self._executor.submit(  # ty: ignore[invalid-assignment]
+                _call_without_token,
+                operation,
+                tuple(args),
+                dict(kwargs),
+            )
+        except BaseException:
+            self._release(task, size)
+            raise
+        future.add_done_callback(lambda _: self._release(task, size))
         return FutureTaskHandle(task, future, mode, None)
 
 

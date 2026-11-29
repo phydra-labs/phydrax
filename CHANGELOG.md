@@ -3,6 +3,18 @@
 ## Unreleased
 
 ### Fixed
+- Restore native triangulation for alpha-shape membranes and pore-flow topology.
+  PFV tetrahedron limits apply during insertion, including virtual walls and periodic images.
+- Checkpoint retries retain staged commit times. Production outbox acknowledgments
+  and terminal records become visible only after their exact snapshot commits.
+- Bounded task executors preserve reservations under concurrent submissions;
+  failed output writers release their byte budget and stop further publication.
+- Accepted-step triggers now fire once on an exact-threshold plateau, and
+  atomistic campaign execution refuses unfinished transaction phases.
+- PIC streams enforce their byte budget on the published representation, and
+  CCSDS KVN readers refuse malformed metadata transitions.
+- CUDA installation fault qualification isolates the installation it mutates.
+  Metal dependency builds verify cached installed outputs before reuse.
 - Deliver the PNPL notice and applicable third-party texts with each distribution.
   Restore the upstream notices for the wavelet catalog and host SGP4 routines;
   keep dataset attributions with the fixtures rather than in the root `NOTICE`.

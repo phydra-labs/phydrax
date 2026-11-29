@@ -26,6 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
+from ..._exact_kernels import exact_kernel_parallelism
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._meshcore import exact_orient3d, meshcore_available, regular_3d
 from ..._strict import StrictModule
@@ -337,6 +338,15 @@ def _pair_bounded_facets(
     return neighbors, neighbor_local, facet_triples, boundary_face_id
 
 
+def _triangulate_packing(
+    points: np.ndarray, weights: np.ndarray, max_tetrahedra: int | None, /
+) -> tuple[np.ndarray, np.ndarray]:
+    # The finite-cell budget is enforced during serial insertion, before
+    # virtual-wall cells or periodic images are discarded.
+    workers = exact_kernel_parallelism() if max_tetrahedra is None else 1
+    return regular_3d(points, weights, parallelism=workers, max_tetrahedra=max_tetrahedra)
+
+
 def _build_bounded_arrays(
     positions: np.ndarray,
     radii: np.ndarray,
@@ -376,7 +386,7 @@ def _build_bounded_arrays(
         all_pts = positions
         all_weights = radii * radii
 
-    tets_raw, vertex_map = regular_3d(all_pts, all_weights, max_tetrahedra=max_tetrahedra)
+    tets_raw, vertex_map = _triangulate_packing(all_pts, all_weights, max_tetrahedra)
     redundant_mask = _check_primary_vertex_map(vertex_map, grain_count)
 
     real_mask = np.all(tets_raw < grain_count, axis=1)
@@ -702,7 +712,7 @@ def _build_periodic_arrays(
         lengths,
         real_image_count,
     ) = _periodic_tiling_setup(positions, radii, periodic_box, bounding_sphere_scale)
-    tets_raw, vertex_map = regular_3d(all_pts, all_weights, max_tetrahedra=max_tetrahedra)
+    tets_raw, vertex_map = _triangulate_packing(all_pts, all_weights, max_tetrahedra)
     redundant_mask = _check_primary_vertex_map(vertex_map, grain_count)
     virtual_facet_face = _periodic_virtual_facet_map(
         tets_raw, img_grain, img_shift, vfaces, real_image_count
@@ -864,7 +874,11 @@ def _resolve_topology_boundary_config(
 
 @final
 class PFVTopologyPlan(StrictModule, NonTrainableState):
-    """Static configuration for deterministic Laguerre PFV topology construction."""
+    """Deterministic Laguerre PFV topology configuration.
+
+    ``max_tetrahedra`` bounds the finite cells at each native insertion,
+    including virtual-wall sites and periodic images, not just retained pores.
+    """
 
     boundary_mode: PFVBoundaryMode = eqx.field(static=True)
     bounds_lower: tuple[float, float, float] | None = eqx.field(static=True)

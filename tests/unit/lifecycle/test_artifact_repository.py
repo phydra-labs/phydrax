@@ -4,7 +4,9 @@
 
 
 import hashlib
+import json
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -12,14 +14,19 @@ from typing import Any
 
 import pytest
 
+from phydrax.lifecycle import _repository
 from phydrax.lifecycle._chunk_repository import (
+    ArtifactManifest,
+    ChunkRecord,
     RepositoryConflictError,
     RepositoryCorruptionError,
+    RepositoryTransaction,
     RetentionPolicy,
     UnsupportedRepositoryProfileError,
 )
 from phydrax.lifecycle._repository import (
     ArtifactGuardRecoveryAuthorization,
+    FailureInjector,
     HPCFilesystemProfile,
     InMemoryConditionalObjectClient,
     ObjectNotFoundError,
@@ -100,7 +107,7 @@ def _stage(
     /,
     *,
     started_at: int,
-) -> Any:
+) -> tuple[RepositoryTransaction, ChunkRecord]:
     transaction = repository.begin(
         artifact,
         "writer-a",
@@ -118,32 +125,76 @@ def _stage(
     return transaction, chunk
 
 
-@pytest.mark.parametrize(
-    ("crash_point", "visible"),
-    (
-        ("before_manifest", False),
-        ("after_manifest", False),
-        ("before_commit_marker", False),
-        ("after_commit_marker", False),
-        ("before_pointer", False),
-        ("after_pointer", True),
-    ),
-)
-def test_posix_commit_crash_boundaries_are_recoverable_and_atomic(
-    tmp_path: Path,
-    crash_point: str,
-    visible: bool,
-) -> None:
+type _ReopenRepository = Callable[
+    [FailureInjector | None], POSIXArtifactRepository | S3ArtifactRepository
+]
+
+
+def _interrupt_at(crash_point: str, /) -> FailureInjector:
     def fail(point: str) -> None:
         if point == crash_point:
             raise SimulatedCrash(point)
 
-    policy = _posix_policy()
-    repository = POSIXArtifactRepository(
-        tmp_path / "repository",
-        policy,
-        failure_injector=fail,
+    return fail
+
+
+@pytest.fixture(
+    params=(
+        pytest.param(
+            "posix",
+            marks=pytest.mark.skipif(os.name != "posix", reason="Requires POSIX"),
+        ),
+        "s3",
     )
+)
+def reopen_repository(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> _ReopenRepository:
+    if request.param == "posix":
+        root = tmp_path / "repository"
+        policy = _posix_policy()
+
+        def open_posix(failure: FailureInjector | None) -> POSIXArtifactRepository:
+            return POSIXArtifactRepository(root, policy, failure_injector=failure)
+
+        return open_posix
+
+    client = InMemoryConditionalObjectClient(maximum_object_bytes=64 * 1024)
+    profile = _object_profile()
+
+    def open_s3(failure: FailureInjector | None) -> S3ArtifactRepository:
+        return S3ArtifactRepository(
+            client,
+            profile,
+            "qualification/repository",
+            maximum_chunk_bytes=1024,
+            failure_injector=failure,
+        )
+
+    return open_s3
+
+
+@pytest.mark.parametrize(
+    ("crash_point", "staged", "visible"),
+    (
+        ("before_manifest", False, False),
+        ("after_manifest", True, False),
+        ("before_commit_marker", True, False),
+        ("after_commit_marker", True, False),
+        ("before_pointer", True, False),
+        ("after_pointer", True, True),
+    ),
+)
+def test_commit_crash_boundaries_are_recoverable_and_atomic(
+    reopen_repository: _ReopenRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    crash_point: str,
+    staged: bool,
+    visible: bool,
+) -> None:
+    clock = 20
+    monkeypatch.setattr(_repository, "_now", lambda: clock)
+    repository = reopen_repository(_interrupt_at(crash_point))
     transaction, chunk = _stage(
         repository,
         "checkpoint-a",
@@ -151,21 +202,195 @@ def test_posix_commit_crash_boundaries_are_recoverable_and_atomic(
         b"restart-state",
         started_at=10,
     )
+    expected = ArtifactManifest(
+        transaction.provider_id,
+        transaction.artifact_id,
+        transaction.transaction_id,
+        transaction.base_manifest_id,
+        (chunk,),
+        committed_at=clock,
+    )
 
     with pytest.raises(SimulatedCrash, match=crash_point):
-        repository.commit(transaction, (chunk,), committed_at=20)
+        repository.commit(transaction, (chunk,))
 
-    reopened = POSIXArtifactRepository(tmp_path / "repository", policy)
+    clock = 200
+    reopened = reopen_repository(None)
     if visible:
-        manifest = reopened.get_manifest("checkpoint-a")
-        assert reopened.read_chunk(manifest, manifest.chunks[0]) == b"restart-state"
         with pytest.raises(RepositoryConflictError, match="already committed"):
-            reopened.commit(transaction, (chunk,), committed_at=20)
+            reopened.commit(transaction, (chunk,))
     else:
         with pytest.raises(ObjectNotFoundError):
-            reopened.get_manifest("checkpoint-a")
-        manifest = reopened.commit(transaction, (chunk,), committed_at=20)
-        assert reopened.read_chunk(manifest, chunk) == b"restart-state"
+            reopened.get_manifest(transaction.artifact_id)
+        replayed = reopened.commit(transaction, (chunk,))
+        assert replayed.committed_at == (expected.committed_at if staged else clock)
+        if staged:
+            assert replayed.manifest_id == expected.manifest_id
+
+    manifest = reopened.get_manifest(transaction.artifact_id)
+    if staged:
+        assert manifest.manifest_id == expected.manifest_id
+    assert reopened.read_chunk(manifest, chunk) == b"restart-state"
+
+
+@pytest.mark.parametrize("change", ("chunks", "metadata", "committed_at"))
+def test_commit_replay_refuses_changed_arguments(
+    reopen_repository: _ReopenRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    clock = 20
+    monkeypatch.setattr(_repository, "_now", lambda: clock)
+    repository = reopen_repository(_interrupt_at("after_manifest"))
+    transaction, chunk = _stage(
+        repository, "checkpoint-a", "attempt-original", b"original", started_at=10
+    )
+    metadata = {"purpose": "checkpoint"}
+    with pytest.raises(SimulatedCrash, match="after_manifest"):
+        repository.commit(transaction, (chunk,), metadata=metadata)
+
+    clock = 200
+    reopened = reopen_repository(None)
+    proposed_chunk = (
+        reopened.write_chunk(transaction, "other", 0, 0, b"different")
+        if change == "chunks"
+        else chunk
+    )
+    with pytest.raises(RepositoryConflictError, match="Staged manifest conflicts"):
+        reopened.commit(
+            transaction,
+            (proposed_chunk,),
+            metadata={} if change == "metadata" else metadata,
+            committed_at=clock if change == "committed_at" else None,
+        )
+    with pytest.raises(ObjectNotFoundError):
+        reopened.get_manifest(transaction.artifact_id)
+
+    replayed = reopened.commit(transaction, (chunk,), metadata=metadata, committed_at=20)
+    assert replayed.committed_at == 20
+    assert dict(replayed.metadata) == metadata
+    assert reopened.read_chunk(replayed, chunk) == b"original"
+
+
+@pytest.mark.parametrize(
+    ("corruption", "error"),
+    (
+        pytest.param("timestamp", "Staged manifest is invalid", id="timestamp-identity"),
+        pytest.param("extra-field", "not canonical", id="noncanonical-manifest"),
+        pytest.param("marker", "marker and manifest disagree", id="corrupt-marker"),
+        pytest.param("missing", "marker has no manifest", id="missing-manifest"),
+    ),
+)
+def test_commit_replay_refuses_corrupt_staging(
+    reopen_repository: _ReopenRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    corruption: str,
+    error: str,
+) -> None:
+    def damage(payload: bytes, /) -> bytes:
+        if corruption == "marker":
+            return b"{}\n"
+        record = json.loads(payload)
+        if corruption == "timestamp":
+            record["committed_at"] = 21
+        else:
+            record["extra"] = "noncanonical"
+        return (json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n").encode()
+
+    monkeypatch.setattr(_repository, "_now", lambda: 20)
+    repository = reopen_repository(_interrupt_at("after_commit_marker"))
+    transaction, chunk = _stage(
+        repository, "checkpoint-a", "attempt-corrupt", b"original", started_at=10
+    )
+    with pytest.raises(SimulatedCrash, match="after_commit_marker"):
+        repository.commit(transaction, (chunk,))
+
+    filename = "COMMIT" if corruption == "marker" else "manifest.json"
+    relative = f"roots/{transaction.attempt_id}/{filename}"
+    if isinstance(repository, POSIXArtifactRepository):
+        path = repository.root / relative
+        if corruption == "missing":
+            path.unlink()
+        else:
+            path.write_bytes(damage(path.read_bytes()))
+    else:
+        key = f"{repository.namespace}/{relative}"
+        value = repository.client.read_object(
+            key, maximum_bytes=repository.maximum_metadata_bytes
+        )
+        if corruption == "missing":
+            repository.client.delete_object(key, expected_etag=value.metadata.etag)
+        else:
+            repository.client.replace_object(key, damage(value.data), value.metadata.etag)
+
+    reopened = reopen_repository(None)
+    with pytest.raises(RepositoryCorruptionError, match=error):
+        reopened.commit(transaction, (chunk,))
+    with pytest.raises(ObjectNotFoundError):
+        reopened.get_manifest(transaction.artifact_id)
+
+
+def test_commit_replay_refuses_stale_pointer(
+    reopen_repository: _ReopenRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = 20
+    monkeypatch.setattr(_repository, "_now", lambda: clock)
+    reopened = reopen_repository(None)
+    base, base_chunk = _stage(
+        reopened, "checkpoint-a", "attempt-base", b"base", started_at=5
+    )
+    base_manifest = reopened.commit(base, (base_chunk,), committed_at=10)
+    repository = reopen_repository(_interrupt_at("after_commit_marker"))
+    stale, stale_chunk = _stage(
+        repository, "checkpoint-a", "attempt-stale", b"stale", started_at=11
+    )
+    with pytest.raises(SimulatedCrash, match="after_commit_marker"):
+        repository.commit(stale, (stale_chunk,))
+    assert (
+        reopened.get_manifest(stale.artifact_id).manifest_id == base_manifest.manifest_id
+    )
+
+    clock = 200
+    winner, winner_chunk = _stage(
+        reopened, "checkpoint-a", "attempt-winner", b"winner", started_at=21
+    )
+    winning_manifest = reopened.commit(winner, (winner_chunk,))
+    with pytest.raises(RepositoryConflictError, match="pointer changed"):
+        reopened.commit(stale, (stale_chunk,))
+    assert (
+        reopened.get_manifest(winner.artifact_id).manifest_id
+        == winning_manifest.manifest_id
+    )
+    assert reopened.read_chunk(winning_manifest, winner_chunk) == b"winner"
+
+
+@pytest.mark.parametrize("reopen_repository", ("s3",), indirect=True)
+def test_s3_commit_staging_is_fenced_against_competing_commits(
+    reopen_repository: _ReopenRepository,
+) -> None:
+    def compete_during_staging(point: str) -> None:
+        if point == "after_manifest":
+            with pytest.raises(
+                RepositoryConflictError, match="metadata is being modified"
+            ):
+                reopened.commit(competitor, (competitor_chunk,), committed_at=21)
+            with pytest.raises(ObjectNotFoundError):
+                reopened.get_manifest(competitor.artifact_id)
+
+    reopened = reopen_repository(None)
+    repository = reopen_repository(compete_during_staging)
+    winner, winner_chunk = _stage(
+        repository, "checkpoint-a", "attempt-winner", b"winner", started_at=10
+    )
+    competitor, competitor_chunk = _stage(
+        reopened, "checkpoint-a", "attempt-competitor", b"competitor", started_at=11
+    )
+
+    published = repository.commit(winner, (winner_chunk,), committed_at=20)
+    assert reopened.get_manifest(winner.artifact_id).manifest_id == published.manifest_id
+    with pytest.raises(ObjectPreconditionError, match="pointer changed"):
+        reopened.commit(competitor, (competitor_chunk,), committed_at=21)
 
 
 def test_posix_reader_detects_chunk_and_commit_marker_corruption(

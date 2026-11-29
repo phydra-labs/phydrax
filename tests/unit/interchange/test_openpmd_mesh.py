@@ -21,7 +21,7 @@ from phydrax._external_resource import (
     ResourceLimits,
     ResourceReadError,
 )
-from phydrax._external_runtime import pin_executable
+from phydrax._external_runtime import ExternalRuntimeError, pin_executable
 from phydrax.interchange import (
     convert_openpmd_hdf5_to_adios2,
     OpenPMDADIOS2Provider,
@@ -472,6 +472,38 @@ def test_export_refuses_beyond_limits_without_publishing(tmp_path: Path) -> None
             tmp_path, _cartesian_iteration(), scale=_SI, limits=_limits(max_bytes=2_048)
         )
     assert list(tmp_path.iterdir()) == []
+
+
+def test_adios2_converter_enforces_its_default_aggregate_byte_limit(
+    tmp_path: Path,
+) -> None:
+    executable = tmp_path / "openpmd-pipe"
+    executable.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "set -- fields_*.h5\n"
+        'bp="${1%.h5}.bp"\n'
+        '/bin/mkdir "$bp"\n'
+        '/bin/cp "$1" "$bp/data.0"\n'
+        '/bin/cp "$1" "$bp/md.0"\n'
+        'printf x > "$bp/md.idx"\n'
+    )
+    executable.chmod(0o755)
+    provider = OpenPMDADIOS2Provider(
+        pin_executable(executable, version="test", license_id="MIT")
+    )
+    exported = write_openpmd_meshes_hdf5(
+        tmp_path, _cartesian_iteration(), scale=_SI, limits=_limits()
+    )
+    destination = tmp_path / "bp"
+    destination.mkdir()
+    # Each file fits, but the combined size is one byte over the default cap.
+    limits = _limits(max_bytes=2 * len(exported.resource.data))
+    with pytest.raises(ExternalRuntimeError, match="maximum_total_bytes"):
+        convert_openpmd_hdf5_to_adios2(
+            provider, exported.resource, destination, limits=limits
+        )
+    assert list(destination.iterdir()) == []
 
 
 def _openpmd_pipe() -> OpenPMDADIOS2Provider:

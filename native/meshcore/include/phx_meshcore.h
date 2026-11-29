@@ -175,6 +175,11 @@ PHX_MC_API int32_t phx_mc_delaunay_3d(int64_t point_count, const double* points,
 PHX_MC_API int32_t phx_mc_regular_3d(int64_t point_count, const double* points,
                                      const double* weights, phx_mc_mesh** mesh,
                                      int32_t parallelism);
+/* Serial weighted insertion with a finite-cell limit (ghost cells excluded).
+ * CAPACITY_EXCEEDED returns no mesh if any insertion exceeds the limit. */
+PHX_MC_API int32_t phx_mc_regular_3d_bounded(int64_t point_count, const double* points,
+                                             const double* weights, phx_mc_mesh** mesh,
+                                             int64_t max_tetrahedra);
 
 /* The triangulations above, of dimension 2 or 3, with options. weights NULL
  * gives the Delaunay triangulation, otherwise the regular one. Without

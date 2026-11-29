@@ -1036,12 +1036,29 @@ def convert_openpmd_hdf5_to_adios2(
     The BP4 files are admitted against ``limits.max_bytes`` each and in total
     and are published all together or not at all.
     """
+    return _convert_openpmd_hdf5_to_adios2(provider, resource, directory, limits=limits)
+
+
+def _convert_openpmd_hdf5_to_adios2(
+    provider: OpenPMDADIOS2Provider,
+    resource: BoundedResource,
+    directory: str | Path,
+    /,
+    *,
+    limits: ResourceLimits,
+    maximum_total_bytes: int | None = None,
+) -> OpenPMDADIOS2Artifact:
     if not isinstance(provider, OpenPMDADIOS2Provider):
         raise TypeError("provider must be an OpenPMDADIOS2Provider.")
     if not isinstance(resource, BoundedResource):
         raise TypeError("resource must be a BoundedResource.")
     if not isinstance(limits, ResourceLimits):
         raise TypeError("limits must be ResourceLimits.")
+    artifact_budget = (
+        limits.max_bytes
+        if maximum_total_bytes is None
+        else min(limits.max_bytes, maximum_total_bytes)
+    )
     stem, iteration = _file_based_member(resource)
     member = stem.replace("%T", str(iteration))
     bp = f"{member}.bp"
@@ -1065,7 +1082,7 @@ def convert_openpmd_hdf5_to_adios2(
                 PinnedFileRequest(f"{bp}/{name}", limits.max_bytes)
                 for name in _ADIOS2_FILES
             ),
-            limits.max_bytes,
+            artifact_budget,
         ),
     )
     report = AdapterReport(

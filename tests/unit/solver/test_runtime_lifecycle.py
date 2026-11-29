@@ -3,7 +3,8 @@
 #
 
 
-from typing import Any
+from threading import current_thread, Thread
+from typing import Any, Literal
 
 import jax.numpy as jnp
 import numpy as np
@@ -105,6 +106,74 @@ def test_runtime_lifecycle_scenario_1() -> None:
     )
     assert first.checkpoint_id == repeated.checkpoint_id
     assert first.checkpoint_id != changed.checkpoint_id
+
+
+@pytest.mark.parametrize(
+    ("direction", "hysteresis", "retained_value", "release_value"),
+    (
+        pytest.param("above", 0.0, 1.0, 0.75, id="above-plateau"),
+        pytest.param("below", 0.0, 1.0, 1.25, id="below-plateau"),
+        pytest.param("above", 0.5, 0.75, 0.5, id="above-hysteresis"),
+        pytest.param("below", 0.5, 1.25, 1.5, id="below-hysteresis"),
+    ),
+)
+def test_threshold_activation_stays_latched_until_release(
+    direction: Literal["above", "below"],
+    hysteresis: float,
+    retained_value: float,
+    release_value: float,
+) -> None:
+    trigger = AcceptedStepTrigger(1.0, direction=direction, hysteresis=hysteresis)
+    fire, state = trigger.evaluate(1.0, trigger.initial_state(), accepted=True)
+    assert fire
+    assert state.latched
+
+    fire, state = trigger.evaluate(retained_value, state, accepted=True)
+    assert not fire
+    assert state.latched
+    assert state.fire_count == 1
+
+    fire, state = trigger.evaluate(release_value, state, accepted=False)
+    assert not fire
+    assert state.latched
+    assert state.last_value == retained_value
+
+    fire, state = trigger.evaluate(release_value, state, accepted=True)
+    assert not fire
+    assert not state.latched
+
+    fire, state = trigger.evaluate(1.0, state, accepted=True)
+    assert fire
+    assert state.latched
+    assert state.fire_count == 2
+
+
+def test_trigger_graph_debounces_accepted_plateau_steps_only() -> None:
+    graph = AcceptedStepTriggerGraph((AcceptedStepTrigger(1.0),), debounce_steps=1)
+    fire, state = graph.evaluate((1.0,), graph.initial_state(), accepted=True)
+    assert not fire
+    assert state.debounce_counter == 1
+
+    fire, state = graph.evaluate((0.0,), state, accepted=False)
+    assert not fire
+    assert state.trigger_states[0].latched
+    assert state.trigger_states[0].last_value == 1.0
+    assert state.debounce_counter == 1
+    assert state.fire_count == 0
+
+    fire, state = graph.evaluate((1.0,), state, accepted=False)
+    assert not fire
+    assert state.debounce_counter == 1
+    assert state.fire_count == 0
+
+    fire, state = graph.evaluate((1.0,), state, accepted=True)
+    assert fire
+    assert state.debounce_counter == 2
+    assert state.fire_count == 1
+
+    fire, state = graph.evaluate((1.0,), state, accepted=True)
+    assert not fire
+    assert state.fire_count == 1
 
 
 def test_runtime_checkpoint_roundtrip_binds_all_compatibility_ids(tmp_path: Any) -> None:
@@ -292,3 +361,82 @@ def test_byte_publisher_rejects_oversize_before_host_copy(monkeypatch: Any) -> N
     with pytest.raises(ValueError, match="pending-byte budget"):
         publisher.publish("oversize", jnp.ones((3,), dtype=jnp.float32))
     publisher.close()
+
+
+@pytest.mark.parametrize("finish", ("drain", "close"))
+def test_byte_publisher_settles_every_job_and_preserves_first_writer_failure(
+    finish: Literal["drain", "close"], phydrax_events: Any
+) -> None:
+    first_error = OSError("first writer failed")
+    last_error = RuntimeError("last writer failed")
+
+    def writer(event_id: str, snapshot: np.ndarray) -> Thread:
+        if event_id == "first":
+            raise first_error
+        if event_id == "last":
+            raise last_error
+        np.testing.assert_array_equal(snapshot, (1.0,))
+        return current_thread()
+
+    snapshot = np.asarray((1.0,), dtype=np.float32)
+    publisher = ByteBoundedAsyncPublisher(
+        writer, maximum_pending=3, maximum_pending_bytes=3 * snapshot.nbytes
+    )
+    publisher.publish("first", snapshot)
+    completed = publisher.publish("success", snapshot)
+    failed_last = publisher.publish("last", snapshot)
+    assert publisher.pending_bytes == 3 * snapshot.nbytes
+
+    with pytest.raises(OSError) as failed:
+        if finish == "drain":
+            publisher.drain()
+        else:
+            publisher.close()
+    assert failed.value is first_error
+    assert failed_last.exception(timeout=1) is last_error
+    assert not completed.result(timeout=1).is_alive()
+    assert publisher.pending_bytes == 0
+    assert publisher.acknowledged_event_ids == {"success"}
+
+    with pytest.raises(OSError) as publish_failed:
+        publisher.publish("unsubmitted", snapshot)
+    with pytest.raises(OSError) as drain_failed:
+        publisher.drain()
+    assert publish_failed.value is drain_failed.value is first_error
+    publisher.close()
+    assert publisher.pending_bytes == 0
+    failures = phydrax_events.records("output.publication.failed")
+    assert [record["fields"]["event_id"] for record in failures] == ["first", "last"]
+
+
+def test_byte_publisher_backpressure_failure_preserves_context_body_error() -> None:
+    writer_error = OSError("writer failed")
+    body_error = LookupError("context body failed")
+
+    def writer(event_id: str, snapshot: np.ndarray) -> None:
+        if event_id == "failed":
+            raise writer_error
+        np.testing.assert_array_equal(snapshot, (1.0,))
+
+    snapshot = np.asarray((1.0,), dtype=np.float32)
+    publisher = ByteBoundedAsyncPublisher(
+        writer, maximum_pending=3, maximum_pending_bytes=2 * snapshot.nbytes
+    )
+    with pytest.raises(LookupError) as failed, publisher:
+        publisher.publish("failed", snapshot)
+        publisher.publish("success", snapshot)
+        with pytest.raises(OSError) as publish_failed:
+            publisher.publish("over-budget", snapshot)
+        assert publish_failed.value is writer_error
+        assert publisher.pending_bytes == snapshot.nbytes
+        with pytest.raises(OSError) as poisoned:
+            publisher.publish("fits-now", snapshot)
+        assert poisoned.value is writer_error
+        raise body_error
+
+    assert failed.value is body_error
+    assert failed.value.__notes__ == [
+        "Async publication cleanup also failed: OSError('writer failed')"
+    ]
+    assert publisher.pending_bytes == 0
+    assert publisher.acknowledged_event_ids == {"success"}

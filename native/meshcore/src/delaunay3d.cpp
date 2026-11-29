@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include "capi_guard.hpp"
@@ -144,6 +145,22 @@ int32_t phx_mc_regular_3d(int64_t point_count, const double* points, const doubl
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     return phx::mc::triangulate_3d(point_count, points, weights, true, true, mesh, parallelism);
+  });
+}
+
+int32_t phx_mc_regular_3d_bounded(int64_t point_count, const double* points, const double* weights,
+                                  phx_mc_mesh** mesh, int64_t max_tetrahedra) {
+  return phx::mc::guarded([&]() -> int32_t {
+    if (mesh == nullptr) return PHX_MC_INVALID_ARGUMENT;
+    *mesh = nullptr;
+    if (max_tetrahedra < 0) return PHX_MC_INVALID_ARGUMENT;
+    if (std::cmp_greater_equal(max_tetrahedra, std::numeric_limits<std::size_t>::max())) {
+      return PHX_MC_INDEX_RANGE_ERROR;
+    }
+    const phx::mc::GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    return phx::mc::triangulate_3d(point_count, points, weights, true, true, mesh, 1,
+                                   static_cast<std::size_t>(max_tetrahedra));
   });
 }
 

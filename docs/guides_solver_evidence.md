@@ -139,7 +139,19 @@ fsync, advisory locking, and attempt-private staging. `S3ArtifactRepository` ins
 requires a caller-supplied `ConditionalObjectClient` whose declared
 `ObjectStoreProfile` provides conditional create/replace, strongly consistent reads and
 listing, bounded whole objects, and no multipart object assumption. Neither repository
-contains a vendor SDK fallback. S3 pointer commits, leases, legal holds, retention,
+contains a vendor SDK fallback.
+
+An interrupted `commit` can be retried with the same transaction, chunks, and
+metadata. When `committed_at` is omitted, the first staged manifest fixes the
+timestamp; the retry validates and reuses it rather than replacing it with the
+retry time.
+An explicit timestamp must match the staged one. Corrupt staging, changed
+content, and a changed base pointer are refused. Neither a staged manifest nor
+its commit marker makes the artifact readable: only pointer publication does.
+Retrying a transaction that is already published is a conflict, not a second
+successful commit.
+
+S3 commit staging and pointer updates, leases, legal holds, retention,
 tombstones, and garbage collection share one non-expiring per-artifact conditional
 guard. A crashed guard fails closed; after the old worker is externally fenced,
 `ArtifactGuardRecoveryAuthorization` binds the exact provider, artifact, guard ETag,

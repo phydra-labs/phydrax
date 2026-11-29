@@ -752,6 +752,12 @@ Each round runs `evaluate`, `stage_outputs`, `publish(state, sink)`,
 - `resume(store, operations=())` restores the last durable commit in a fresh process and
   refills deterministically.
 
+`run` accepts only a refilled state from the same campaign plan, such as the state
+returned by `start`, `run_round`, or `resume`. `state.complete` means that all tasks
+are terminal and no outputs are pending; it does not mean the continuation was
+committed. If the final `publish` makes the state complete, explicitly `commit`
+and `refill` before passing it to `run`, which then returns without another round.
+
 An `AtomisticCampaignOutput` is idempotent by its `semantic_key`, which is derived from
 the campaign, task, stage, and stage entry. Its `payload_id` fingerprints the complete
 content. Sinks (`AbstractAtomisticCampaignSink`, `AtomisticDirectorySink`) return an
