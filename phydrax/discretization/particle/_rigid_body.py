@@ -20,7 +20,15 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._tree_math import tree_allfinite
-from ...linalg import DualSpace, PyTreeSpace
+from ...linalg import (
+    DenseLinearOperator,
+    determinant_small_linear,
+    DualSpace,
+    OperatorProperties,
+    PyTreeSpace,
+    SmallLinearSolvePlan,
+)
+from ...linalg.eigen import Eigenproblem, self_adjoint_spectrum
 from ...metrix._quaternion_state_geometry import ScalarFirstQuaternionStateGeometry
 from ...metrix._state_geometry import AbstractStateGeometry
 from ...typing import checked
@@ -626,16 +634,42 @@ def rigid_body_drift(
     kinematics: RigidBodyKinematics,
     step_size: Array,
     /,
+    *,
+    symplectic_rotation: bool = False,
+    rotation_substeps: int = 1,
+    inertia_com: Array | None = None,
 ) -> RigidBodyKinematics:
+    if not isinstance(symplectic_rotation, bool):
+        raise TypeError("symplectic_rotation must be a bool.")
+    if (
+        isinstance(rotation_substeps, bool)
+        or not isinstance(rotation_substeps, int)
+        or rotation_substeps < 1
+    ):
+        raise ValueError("rotation_substeps must be a positive integer.")
     mobile = (bodies.particles.active_mask & ~bodies.fixed_mask)[:, None]
     position = jnp.where(
         mobile,
         kinematics.position + step_size * kinematics.velocity,
         kinematics.position,
     )
+    angular_velocity = kinematics.angular_velocity
     if bodies.ambient_dimension == 2:
         orientation = kinematics.orientation + step_size * kinematics.angular_velocity
         orientation = (orientation + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
+    elif symplectic_rotation:
+        body_inertia = (
+            bodies.mass_properties.inertia_com if inertia_com is None else inertia_com
+        )
+        next_q, next_omega = symplectic_free_rigid_rotation(
+            kinematics.orientation,
+            kinematics.angular_velocity,
+            body_inertia,
+            step_size,
+            substeps=rotation_substeps,
+        )
+        orientation = jnp.where(mobile, next_q, kinematics.orientation)
+        angular_velocity = jnp.where(mobile, next_omega, kinematics.angular_velocity)
     else:
         orientation = _quaternion_retract(
             kinematics.orientation,
@@ -645,7 +679,7 @@ def rigid_body_drift(
         position,
         kinematics.velocity,
         orientation,
-        kinematics.angular_velocity,
+        angular_velocity,
     )
 
 
@@ -1099,6 +1133,305 @@ class RigidBodyStateGeometry(AbstractStateGeometry):
         return jnp.min(margins)
 
 
+_SYMMETRIC_INERTIA_PROPERTIES = OperatorProperties(
+    self_adjoint=True,
+    evidence={"self_adjoint": "construction"},
+)
+
+
+def _rotation_matrix_to_quaternion(rotation: Array, /) -> Array:
+    """Convert proper 3x3 rotation matrix(es) to canonical scalar-first quaternions."""
+    r00 = rotation[..., 0, 0]
+    r01 = rotation[..., 0, 1]
+    r02 = rotation[..., 0, 2]
+    r10 = rotation[..., 1, 0]
+    r11 = rotation[..., 1, 1]
+    r12 = rotation[..., 1, 2]
+    r20 = rotation[..., 2, 0]
+    r21 = rotation[..., 2, 1]
+    r22 = rotation[..., 2, 2]
+    eps = jnp.finfo(rotation.dtype).eps
+
+    t0 = 1.0 + r00 + r11 + r22
+    t1 = 1.0 + r00 - r11 - r22
+    t2 = 1.0 - r00 + r11 - r22
+    t3 = 1.0 - r00 - r11 + r22
+
+    s0 = 2.0 * jnp.sqrt(jnp.maximum(t0, eps))
+    q0 = jnp.stack(
+        (0.25 * s0, (r21 - r12) / s0, (r02 - r20) / s0, (r10 - r01) / s0), axis=-1
+    )
+
+    s1 = 2.0 * jnp.sqrt(jnp.maximum(t1, eps))
+    q1 = jnp.stack(
+        ((r21 - r12) / s1, 0.25 * s1, (r01 + r10) / s1, (r02 + r20) / s1), axis=-1
+    )
+
+    s2 = 2.0 * jnp.sqrt(jnp.maximum(t2, eps))
+    q2 = jnp.stack(
+        ((r02 - r20) / s2, (r01 + r10) / s2, 0.25 * s2, (r12 + r21) / s2), axis=-1
+    )
+
+    s3 = 2.0 * jnp.sqrt(jnp.maximum(t3, eps))
+    q3 = jnp.stack(
+        ((r10 - r01) / s3, (r02 + r20) / s3, (r12 + r21) / s3, 0.25 * s3), axis=-1
+    )
+
+    candidates = jnp.stack((q0, q1, q2, q3), axis=-2)
+    radicands = jnp.stack((t0, t1, t2, t3), axis=-1)
+    best = jnp.argmax(radicands, axis=-1)
+    selected = jnp.take_along_axis(
+        candidates,
+        best[..., None, None],
+        axis=-2,
+    )[..., 0, :]
+    return _normalize_quaternion(selected)
+
+
+def _elementary_no_squish_step(
+    orientation: Array,
+    body_angular_momentum: Array,
+    principal_inertia: Array,
+    tau: Array,
+    axis: int,
+    /,
+) -> tuple[Array, Array]:
+    """Exact elementary body-axis rotation R_k(tau) of Miller-Kamberaj NO_SQUISH."""
+    angle = tau * body_angular_momentum[..., axis] / principal_inertia[..., axis]
+    half_angle = 0.5 * angle
+    cos_half = jnp.cos(half_angle)[..., None]
+    sin_half = jnp.sin(half_angle)[..., None]
+    cos_full = jnp.cos(angle)
+    sin_full = jnp.sin(angle)
+
+    q0 = orientation[..., 0]
+    q1 = orientation[..., 1]
+    q2 = orientation[..., 2]
+    q3 = orientation[..., 3]
+    l0 = body_angular_momentum[..., 0]
+    l1 = body_angular_momentum[..., 1]
+    l2 = body_angular_momentum[..., 2]
+
+    if axis == 0:
+        permuted = jnp.stack((-q1, q0, q3, -q2), axis=-1)
+        next_momentum = jnp.stack(
+            (l0, cos_full * l1 + sin_full * l2, -sin_full * l1 + cos_full * l2),
+            axis=-1,
+        )
+    elif axis == 1:
+        permuted = jnp.stack((-q2, -q3, q0, q1), axis=-1)
+        next_momentum = jnp.stack(
+            (cos_full * l0 - sin_full * l2, l1, sin_full * l0 + cos_full * l2),
+            axis=-1,
+        )
+    elif axis == 2:
+        permuted = jnp.stack((-q3, q2, -q1, q0), axis=-1)
+        next_momentum = jnp.stack(
+            (cos_full * l0 + sin_full * l1, -sin_full * l0 + cos_full * l1, l2),
+            axis=-1,
+        )
+    else:
+        raise ValueError("Principal rotation axis must be 0, 1, or 2.")
+
+    next_orientation = cos_half * orientation + sin_half * permuted
+    return next_orientation, next_momentum
+
+
+def _no_squish_single_step(
+    orientation: Array,
+    body_angular_momentum: Array,
+    principal_inertia: Array,
+    step_size: Array,
+    /,
+) -> tuple[Array, Array]:
+    """Five-stage palindromic splitting R_3(dt/2) R_2(dt/2) R_1(dt) R_2(dt/2) R_3(dt/2)."""
+    half_dt = 0.5 * step_size
+    q, momentum = _elementary_no_squish_step(
+        orientation, body_angular_momentum, principal_inertia, half_dt, 2
+    )
+    q, momentum = _elementary_no_squish_step(q, momentum, principal_inertia, half_dt, 1)
+    q, momentum = _elementary_no_squish_step(q, momentum, principal_inertia, step_size, 0)
+    q, momentum = _elementary_no_squish_step(q, momentum, principal_inertia, half_dt, 1)
+    q, momentum = _elementary_no_squish_step(q, momentum, principal_inertia, half_dt, 2)
+    return q, momentum
+
+
+def no_squish_rotate(
+    orientation: ArrayLike,
+    body_angular_momentum: ArrayLike,
+    principal_inertia: ArrayLike,
+    step_size: ArrayLike,
+    /,
+    *,
+    substeps: int = 1,
+) -> tuple[Array, Array]:
+    """Advance free rigid-body rotation with Miller-Kamberaj symplectic NO_SQUISH.
+
+    Applies the 5-stage palindromic symmetric splitting
+    ``R_3(dt/2) R_2(dt/2) R_1(dt) R_2(dt/2) R_3(dt/2)`` in the body principal
+    frame. Preserves unit quaternion norm, exact world angular momentum, exact
+    time-reversibility, and symplectic rotational energy conservation.
+    """
+    if isinstance(substeps, bool) or not isinstance(substeps, int) or substeps < 1:
+        raise ValueError("substeps must be a positive integer.")
+    q_raw = jnp.asarray(orientation)
+    momentum_raw = jnp.asarray(body_angular_momentum)
+    inertia_raw = jnp.asarray(principal_inertia)
+    dt_raw = jnp.asarray(step_size)
+    dtype = jnp.result_type(
+        q_raw.dtype, momentum_raw.dtype, inertia_raw.dtype, dt_raw.dtype
+    )
+    if not jnp.issubdtype(dtype, jnp.inexact):
+        dtype = jnp.float64
+    q = q_raw.astype(dtype)
+    momentum = momentum_raw.astype(dtype)
+    inertia = inertia_raw.astype(dtype)
+    dt = dt_raw.astype(dtype)
+
+    if q.ndim < 1 or q.shape[-1] != 4:
+        raise ValueError("orientation must have trailing quaternion axis of length 4.")
+    if momentum.ndim < 1 or momentum.shape[-1] != 3:
+        raise ValueError("body_angular_momentum must have trailing axis of length 3.")
+    if inertia.ndim < 1 or inertia.shape[-1] != 3:
+        raise ValueError("principal_inertia must have trailing axis of length 3.")
+
+    batch_shape = jnp.broadcast_shapes(
+        q.shape[:-1], momentum.shape[:-1], inertia.shape[:-1], dt.shape
+    )
+    q = jnp.broadcast_to(q, batch_shape + (4,))
+    momentum = jnp.broadcast_to(momentum, batch_shape + (3,))
+    inertia = jnp.broadcast_to(inertia, batch_shape + (3,))
+    dt = jnp.broadcast_to(dt, batch_shape)
+
+    q = _normalize_quaternion(q)
+    sub_dt = dt / jnp.asarray(substeps, dtype=dtype)
+
+    if substeps == 1:
+        q_next, momentum_next = _no_squish_single_step(q, momentum, inertia, sub_dt)
+    else:
+
+        def scan_body(
+            carry: tuple[Array, Array], _: None
+        ) -> tuple[tuple[Array, Array], None]:
+            q_curr, momentum_curr = carry
+            return _no_squish_single_step(q_curr, momentum_curr, inertia, sub_dt), None
+
+        (q_next, momentum_next), _ = jax.lax.scan(
+            scan_body, (q, momentum), length=substeps
+        )
+    return _normalize_quaternion(q_next), momentum_next
+
+
+def _principal_inertia_decomposition(inertia_body: Array, /) -> tuple[Array, Array]:
+    """Diagonalize symmetric 3x3 body inertia into proper SO(3) axes and principal moments."""
+    sym = 0.5 * (inertia_body + jnp.swapaxes(inertia_body, -1, -2))
+    batch_shape = sym.shape[:-2]
+    eye = jnp.broadcast_to(jnp.eye(3, dtype=sym.dtype), sym.shape)
+    diag = jnp.diagonal(sym, axis1=-2, axis2=-1)
+    off_diag = jnp.max(
+        jnp.abs(sym - eye * diag[..., None, :]),
+        axis=(-2, -1),
+    )
+    scale = jnp.maximum(jnp.max(jnp.abs(sym), axis=(-2, -1)), 1.0)
+    is_diagonal = off_diag <= 16.0 * jnp.finfo(sym.dtype).eps * scale
+
+    flat = sym.reshape((-1, 3, 3))
+    spectrum = self_adjoint_spectrum(
+        Eigenproblem(DenseLinearOperator(flat, properties=_SYMMETRIC_INERTIA_PROPERTIES))
+    )
+    vectors = spectrum.eigenvectors.reshape(batch_shape + (3, 3))
+    det = determinant_small_linear(SmallLinearSolvePlan(3), vectors)
+    flip = jnp.where(det < 0.0, -1.0, 1.0).astype(sym.dtype)
+    proper_vectors = vectors.at[..., :, 2].multiply(flip[..., None])
+    basis = jnp.where(is_diagonal[..., None, None], eye, proper_vectors)
+    principal = contract("...ji,...jk,...ki->...i", basis, sym, basis)
+    return principal, basis
+
+
+def symplectic_free_rigid_rotation(
+    orientation: ArrayLike,
+    angular_velocity_world: ArrayLike,
+    inertia_body: ArrayLike,
+    step_size: ArrayLike,
+    /,
+    *,
+    substeps: int = 1,
+) -> tuple[Array, Array]:
+    """Advance torque-free 3-D rigid rotation using symplectic NO_SQUISH splitting.
+
+    Accepts either principal inertia vectors of shape ``(..., 3)`` or general
+    symmetric positive-definite body-frame inertia tensors ``(..., 3, 3)``,
+    preserving scalar-first ``(w, x, y, z)`` canonicalization (``w >= 0``) and
+    differentiability.
+    """
+    if isinstance(substeps, bool) or not isinstance(substeps, int) or substeps < 1:
+        raise ValueError("substeps must be a positive integer.")
+    q_raw = jnp.asarray(orientation)
+    omega_raw = jnp.asarray(angular_velocity_world)
+    inertia_raw = jnp.asarray(inertia_body)
+    dt_raw = jnp.asarray(step_size)
+    dtype = jnp.result_type(q_raw.dtype, omega_raw.dtype, inertia_raw.dtype, dt_raw.dtype)
+    if not jnp.issubdtype(dtype, jnp.inexact):
+        dtype = jnp.float64
+    q = q_raw.astype(dtype)
+    omega_world = omega_raw.astype(dtype)
+    inertia = inertia_raw.astype(dtype)
+    dt = dt_raw.astype(dtype)
+
+    if q.ndim < 1 or q.shape[-1] != 4:
+        raise ValueError("orientation must have trailing quaternion axis of length 4.")
+    if omega_world.ndim < 1 or omega_world.shape[-1] != 3:
+        raise ValueError("angular_velocity_world must have trailing axis of length 3.")
+
+    if inertia.ndim >= 2 and inertia.shape[-2:] == (3, 3):
+        batch_shape = jnp.broadcast_shapes(
+            q.shape[:-1], omega_world.shape[:-1], inertia.shape[:-2], dt.shape
+        )
+        q = _normalize_quaternion(jnp.broadcast_to(q, batch_shape + (4,)))
+        omega_world = jnp.broadcast_to(omega_world, batch_shape + (3,))
+        inertia_mat = jnp.broadcast_to(inertia, batch_shape + (3, 3))
+        dt = jnp.broadcast_to(dt, batch_shape)
+        principal, basis = _principal_inertia_decomposition(inertia_mat)
+        q_basis = _rotation_matrix_to_quaternion(basis)
+        q_principal = _normalize_quaternion(_quaternion_multiply(q, q_basis))
+        rotation_principal = quaternion_rotation_matrix(q_principal)
+        omega_principal = contract("...ji,...j->...i", rotation_principal, omega_world)
+        momentum_principal = principal * omega_principal
+        q_principal_next, momentum_next = no_squish_rotate(
+            q_principal, momentum_principal, principal, dt, substeps=substeps
+        )
+        q_next = _normalize_quaternion(
+            _quaternion_multiply(q_principal_next, _quaternion_conjugate(q_basis))
+        )
+        rotation_next = quaternion_rotation_matrix(q_principal_next)
+        omega_world_next = contract(
+            "...ij,...j->...i", rotation_next, momentum_next / principal
+        )
+        return q_next, omega_world_next
+
+    if inertia.ndim >= 1 and inertia.shape[-1] == 3:
+        batch_shape = jnp.broadcast_shapes(
+            q.shape[:-1], omega_world.shape[:-1], inertia.shape[:-1], dt.shape
+        )
+        q = _normalize_quaternion(jnp.broadcast_to(q, batch_shape + (4,)))
+        omega_world = jnp.broadcast_to(omega_world, batch_shape + (3,))
+        principal = jnp.broadcast_to(inertia, batch_shape + (3,))
+        dt = jnp.broadcast_to(dt, batch_shape)
+        rotation = quaternion_rotation_matrix(q)
+        omega_body = contract("...ji,...j->...i", rotation, omega_world)
+        momentum_body = principal * omega_body
+        q_next, momentum_next = no_squish_rotate(
+            q, momentum_body, principal, dt, substeps=substeps
+        )
+        rotation_next = quaternion_rotation_matrix(q_next)
+        omega_world_next = contract(
+            "...ij,...j->...i", rotation_next, momentum_next / principal
+        )
+        return q_next, omega_world_next
+
+    raise ValueError("inertia_body must have trailing shape (3,) or (3, 3).")
+
+
 __all__ = [
     "PreparedRigidBodySet",
     "RigidBodyKinematics",
@@ -1108,9 +1441,11 @@ __all__ = [
     "RigidBodySetPlan",
     "RigidBodyStateGeometry",
     "RigidBodyStepResult",
+    "no_squish_rotate",
     "quaternion_rotation_matrix",
     "rigid_body_angular_acceleration",
     "rigid_body_drift",
     "rigid_body_kick_drift_kick",
     "rigid_body_world_inertia",
+    "symplectic_free_rigid_rotation",
 ]

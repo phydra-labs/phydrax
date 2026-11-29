@@ -39,7 +39,13 @@ from ._superquadric_wall import (
     SuperquadricTriangleContactPlan,
     SuperquadricWallContactResult,
 )
-from ._triangle_wall import PreparedTriangleWall, TriangleWallContactResult
+from ._triangle_wall import (
+    PreparedTriangleWall,
+    PrescribedTriangleWallMotion,
+    TriangleWallContactResult,
+    TriangleWallKinematics,
+    TriangleWallServoState,
+)
 
 
 if TYPE_CHECKING:
@@ -334,21 +340,28 @@ class ServoDEMBarrierMotionPlan(AbstractDEMBarrierMotionPlan):
         else:
             linear_velocity = jnp.zeros((dimension,), dtype=points.dtype)
             angular_velocity = args.velocity * self.axis
-        valid = jnp.all(
-            jnp.isfinite(
-                jnp.stack(
-                    (
-                        args.displacement,
-                        args.velocity,
-                        args.integral_error,
-                        args.previous_error,
-                        args.command,
-                        args.effective_velocity_limit,
-                        args.saturation_margin,
-                        args.skin_margin,
+        skin_valid = (
+            jnp.isfinite(args.skin_margin)
+            if self.neighbor_skin is not None
+            else ~jnp.isnan(args.skin_margin)
+        )
+        valid = (
+            jnp.all(
+                jnp.isfinite(
+                    jnp.stack(
+                        (
+                            args.displacement,
+                            args.velocity,
+                            args.integral_error,
+                            args.previous_error,
+                            args.command,
+                            args.effective_velocity_limit,
+                            args.saturation_margin,
+                        )
                     )
                 )
             )
+            & skin_valid
         )
         return DEMBarrierMotion(
             moved_geometry,
@@ -790,12 +803,20 @@ def evaluate_dem_triangle_wall(
     wall_geometry: SuperquadricTriangleContactPlan,
     /,
     *,
+    time: ArrayLike = 0.0,
+    wall_motion: PrescribedTriangleWallMotion | None = None,
+    wall_kinematics: TriangleWallKinematics | None = None,
+    motion_args: TriangleWallServoState | None = None,
+    use_broadphase: bool | None = None,
     frame_tolerance: float = 1.0e-10,
 ) -> DEMBoundaryResponse:
-    """Evaluate stationary triangle witnesses through the common contact transaction."""
+    """Evaluate stationary or moving triangle walls through the common contact transaction."""
     from ._dem_contact_state import remap_dem_contact_history
     from ._pair_state import match_particle_pair_keys
-    from ._superquadric_contact import PreparedSuperquadricSet
+    from ._superquadric_contact import (
+        PreparedPolySuperEllipsoidSet,
+        PreparedSuperquadricSet,
+    )
     from ._superquadric_wall import superquadric_triangle_contact_geometry
     from ._triangle_wall import sphere_triangle_contact_geometry
 
@@ -806,6 +827,11 @@ def evaluate_dem_triangle_wall(
             wall,
             radii=shapes.radii * properties.shape_scale,
             active_mask=properties.active,
+            use_broadphase=use_broadphase,
+            wall_motion=wall_motion,
+            wall_kinematics=wall_kinematics,
+            time=time,
+            motion_args=motion_args,
         )
         triangle_witness: TriangleWallContactResult | SuperquadricWallContactResult = (
             witness
@@ -814,8 +840,15 @@ def evaluate_dem_triangle_wall(
         owner = witness.owner_indices
         particle_material = witness.particle_material
         wall_material = witness.wall_material
-        query_successful = geometry.successful
-    elif isinstance(shapes, PreparedSuperquadricSet):
+        wall_contact_velocity = witness.wall_contact_velocity
+        wall_angular_velocity = witness.wall_angular_velocity
+        query_successful = geometry.successful & witness.broadphase_evidence.successful
+    elif isinstance(shapes, (PreparedSuperquadricSet, PreparedPolySuperEllipsoidSet)):
+        selected_motion = wall.plan.motion if wall_motion is None else wall_motion
+        if wall_kinematics is not None or selected_motion.mode != "static":
+            raise ValueError(
+                "Moving triangle walls currently support sphere shapes only."
+            )
         sq_witness = superquadric_triangle_contact_geometry(
             wall_geometry,
             shapes,
@@ -829,6 +862,8 @@ def evaluate_dem_triangle_wall(
         owner = sq_witness.owner_indices
         particle_material = sq_witness.particle_material
         wall_material = sq_witness.wall_material
+        wall_contact_velocity = jnp.zeros_like(geometry.normal)
+        wall_angular_velocity = jnp.zeros_like(geometry.right_angular_velocity)
         query_successful = geometry.successful & jnp.all(
             ~sq_witness.broadphase_valid | geometry.valid
         )
@@ -895,15 +930,24 @@ def evaluate_dem_triangle_wall(
         ),
         axis=0,
     )
-    zero_velocity = jnp.zeros_like(geometry.normal)
-    zero_angular = jnp.zeros_like(geometry.right_angular_velocity)
+    wall_power = jnp.sum(
+        jnp.where(valid[:, None], response.pair_force * wall_contact_velocity, 0.0)
+    ) - jnp.sum(
+        jnp.where(valid[:, None], response.right_torque * wall_angular_velocity, 0.0)
+    )
     curvature_margin = (
         jnp.min(jnp.where(geometry.valid, geometry.effective_radius, jnp.inf))
         if requires_curvature
         else jnp.asarray(jnp.inf, dtype=step_size.dtype)
     )
     successful = (
-        query_successful & curvature_successful & remap.successful & response.successful
+        query_successful
+        & curvature_successful
+        & remap.successful
+        & response.successful
+        & jnp.all(jnp.isfinite(wall_contact_velocity))
+        & jnp.all(jnp.isfinite(wall_angular_velocity))
+        & jnp.isfinite(wall_power)
     )
     return DEMBoundaryResponse(
         particle_force,
@@ -911,9 +955,9 @@ def evaluate_dem_triangle_wall(
         reaction_force,
         reaction_torque,
         response,
-        zero_velocity,
-        zero_angular,
-        jnp.zeros((), dtype=step_size.dtype),
+        wall_contact_velocity,
+        wall_angular_velocity,
+        wall_power,
         curvature_margin,
         successful,
         -1,

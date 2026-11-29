@@ -32,15 +32,18 @@ are value-defined but do not certify derivatives there.
 from __future__ import annotations
 
 import abc
-from typing import assert_never, final, Literal
+from typing import assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 
-from .._fingerprint import canonical_fingerprint
+from phydrax.ein import contract
+
+from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization.particle import (
@@ -52,7 +55,7 @@ from ..discretization.splatting import (
     MeshSplatRoutes,
     PreparedMeshParticleGridSplat,
 )
-from ..typing import checked, parse
+from ..typing import checked, parse, PRNGKey
 
 
 def _schiller_naumann_resistance(reynolds: Array, /) -> Array:
@@ -523,13 +526,963 @@ def evaluate_unresolved_cfd_dem(
     )
 
 
+# ---------------------------------------------------------------------------
+# Crank–Nicolson Implicit Interphase Drag, Heat & Species Coupling
+# ---------------------------------------------------------------------------
+
+
+def _schur_cn_couple(
+    p_value: Array,
+    f_value: Array,
+    p_capacity: Array,
+    f_capacity: Array,
+    conductance: Array,
+    cell_index: Array,
+    active: Array,
+    p_source: Array,
+    f_source: Array,
+    dt: Array,
+    theta: float,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Closed-form Schur-complement theta-method interphase coupling.
+
+    Conserves ``sum(f_capacity * f_value) + sum(p_capacity * p_value)`` to
+    machine precision and remains unconditionally stable as ``tau_p -> 0``.
+    Works uniformly for scalar ``(N,)`` and vector/multi-species ``(N, K)`` fields.
+    """
+    is_scalar = p_value.ndim == 1
+    p_val = p_value[:, None] if is_scalar else p_value
+    f_val = f_value[:, None] if is_scalar else f_value
+    p_src = p_source[:, None] if is_scalar else p_source
+    f_src = f_source[:, None] if is_scalar else f_source
+
+    cell_count = f_val.shape[0]
+    safe_cell = jnp.clip(cell_index, 0, max(cell_count - 1, 0))
+    safe_p_cap = jnp.where(active & (p_capacity > 0.0), p_capacity, 1.0)
+    k_eff = jnp.where(active & (p_capacity > 0.0), jnp.maximum(conductance, 0.0), 0.0)
+    a_p = theta * dt * k_eff / safe_p_cap
+    b_p = (1.0 - theta) * dt * k_eff / safe_p_cap
+    denom_p = 1.0 + a_p
+    p_cap_act = jnp.where(active, p_capacity, 0.0)
+
+    f_at_p = f_val[safe_cell]
+    added_mass = p_cap_act * (a_p / denom_p)
+    cell_eff_capacity = f_capacity + jnp.zeros_like(f_capacity).at[safe_cell].add(
+        added_mass
+    )
+
+    p_rhs_contrib = (
+        p_cap_act[:, None] * a_p[:, None] * p_val
+        - p_cap_act[:, None] * b_p[:, None] * (f_at_p - p_val)
+        + a_p[:, None] * dt * p_src
+    ) / denom_p[:, None]
+    cell_rhs = (
+        f_capacity[:, None] * f_val
+        + dt * f_src
+        + jnp.zeros_like(f_val).at[safe_cell].add(p_rhs_contrib)
+    )
+    safe_cell_cap = jnp.where(cell_eff_capacity > 0.0, cell_eff_capacity, 1.0)
+    next_f = jnp.where(
+        cell_eff_capacity[:, None] > 0.0,
+        cell_rhs / safe_cell_cap[:, None],
+        f_val,
+    )
+
+    next_f_at_p = next_f[safe_cell]
+    next_p_active = (
+        p_val
+        + b_p[:, None] * (f_at_p - p_val)
+        + a_p[:, None] * next_f_at_p
+        + (dt / safe_p_cap)[:, None] * p_src
+    ) / denom_p[:, None]
+    next_p = jnp.where(active[:, None], next_p_active, p_val)
+
+    # Exact conservation residual: delta(f_cap * f + p_cap * p) - dt * sum(sources).
+    delta_f = jnp.sum(f_capacity[:, None] * (next_f - f_val), axis=0)
+    delta_p = jnp.sum(p_cap_act[:, None] * (next_p - p_val), axis=0)
+    injected = dt * (
+        jnp.sum(f_src, axis=0) + jnp.sum(jnp.where(active[:, None], p_src, 0.0), axis=0)
+    )
+    residual = delta_f + delta_p - injected
+    if is_scalar:
+        return next_p[:, 0], next_f[:, 0], residual[0]
+    return next_p, next_f, residual
+
+
+@final
+class CrankNicolsonInterphaseResult(StrictModule):
+    """Updated particle/fluid velocities, temperatures, species, and balance residuals."""
+
+    particle_velocity: Array
+    fluid_velocity: Array
+    momentum_residual: Array
+    particle_temperature: Array | None
+    fluid_temperature: Array | None
+    enthalpy_residual: Array | None
+    particle_species: Array | None
+    fluid_species: Array | None
+    species_residual: Array | None
+    successful: Array
+
+
+def _couple_optional_phase_field(
+    name: str,
+    p_field: ArrayLike | None,
+    f_field: ArrayLike | None,
+    p_cap: ArrayLike | None,
+    f_cap: ArrayLike | None,
+    conductance: ArrayLike | None,
+    p_src: ArrayLike | None,
+    f_src: ArrayLike | None,
+    cell_idx: Array,
+    active_valid: Array,
+    dt: Array,
+    theta: float,
+    dtype: DTypeLike,
+    /,
+) -> tuple[Array | None, Array | None, Array | None, Array]:
+    """Optionally couple a scalar/vector interphase field via Schur Crank–Nicolson."""
+    if p_field is None and f_field is None:
+        return None, None, None, jnp.asarray(True)
+    if (
+        p_field is None
+        or f_field is None
+        or p_cap is None
+        or f_cap is None
+        or conductance is None
+    ):
+        raise ValueError(
+            f"{name} coupling requires particle/fluid fields, capacities, and conductance."
+        )
+    p_arr = jnp.asarray(p_field, dtype=dtype)
+    f_arr = jnp.asarray(f_field, dtype=dtype)
+    pc_arr = jnp.asarray(p_cap, dtype=dtype)
+    fc_arr = jnp.asarray(f_cap, dtype=dtype)
+    cond_arr = jnp.asarray(conductance, dtype=dtype)
+    ps_arr = jnp.zeros_like(p_arr) if p_src is None else jnp.asarray(p_src, dtype=dtype)
+    fs_arr = jnp.zeros_like(f_arr) if f_src is None else jnp.asarray(f_src, dtype=dtype)
+    next_p, next_f, residual = _schur_cn_couple(
+        p_arr,
+        f_arr,
+        pc_arr,
+        fc_arr,
+        cond_arr,
+        cell_idx,
+        active_valid,
+        ps_arr,
+        fs_arr,
+        dt,
+        theta,
+    )
+    finite = jnp.all(jnp.isfinite(next_p)) & jnp.all(jnp.isfinite(next_f))
+    return next_p, next_f, residual, finite
+
+
+def step_crank_nicolson_interphase(
+    particle_velocity: ArrayLike,
+    fluid_velocity: ArrayLike,
+    particle_mass: ArrayLike,
+    fluid_cell_mass: ArrayLike,
+    drag_coefficient: ArrayLike,
+    particle_cell_index: ArrayLike,
+    step_size: ArrayLike,
+    /,
+    *,
+    theta: float = 0.5,
+    active: ArrayLike | None = None,
+    particle_external_force: ArrayLike | None = None,
+    fluid_external_force: ArrayLike | None = None,
+    particle_temperature: ArrayLike | None = None,
+    fluid_temperature: ArrayLike | None = None,
+    particle_heat_capacity: ArrayLike | None = None,
+    fluid_cell_heat_capacity: ArrayLike | None = None,
+    heat_conductance: ArrayLike | None = None,
+    particle_heat_source: ArrayLike | None = None,
+    fluid_heat_source: ArrayLike | None = None,
+    particle_species: ArrayLike | None = None,
+    fluid_species: ArrayLike | None = None,
+    species_conductance: ArrayLike | None = None,
+    particle_species_source: ArrayLike | None = None,
+    fluid_species_source: ArrayLike | None = None,
+) -> CrankNicolsonInterphaseResult:
+    """Implicit Crank–Nicolson interphase drag, heat, and species exchange step."""
+    th = float(theta)
+    if not np.isfinite(th) or not (0.5 <= th <= 1.0):
+        raise ValueError("theta must lie in [0.5, 1.0] for unconditional stability.")
+
+    v_p = jnp.asarray(particle_velocity)
+    dtype = v_p.dtype
+    u_f = jnp.asarray(fluid_velocity, dtype=dtype)
+    m_p = jnp.asarray(particle_mass, dtype=dtype)
+    m_f = jnp.asarray(fluid_cell_mass, dtype=dtype)
+    k_d = jnp.asarray(drag_coefficient, dtype=dtype)
+    cell_idx = jnp.asarray(particle_cell_index, dtype=jnp.int32)
+    dt = jnp.asarray(step_size, dtype=dtype)
+    if v_p.ndim != 2 or u_f.ndim != 2 or v_p.shape[1] != u_f.shape[1]:
+        raise ValueError("Particle and fluid velocities must be matching 2-D arrays.")
+    n_p, n_c = v_p.shape[0], u_f.shape[0]
+    if (
+        m_p.shape != (n_p,)
+        or k_d.shape != (n_p,)
+        or cell_idx.shape != (n_p,)
+        or m_f.shape != (n_c,)
+    ):
+        raise ValueError(
+            "Particle mass, drag, fluid cell mass, or cell index shape is invalid."
+        )
+
+    active_mask = (
+        jnp.ones((n_p,), dtype=jnp.bool_)
+        if active is None
+        else jnp.asarray(active, dtype=jnp.bool_)
+    )
+    in_bounds = (cell_idx >= 0) & (cell_idx < n_c)
+    p_force = (
+        jnp.zeros_like(v_p)
+        if particle_external_force is None
+        else jnp.asarray(particle_external_force, dtype=dtype)
+    )
+    f_force = (
+        jnp.zeros_like(u_f)
+        if fluid_external_force is None
+        else jnp.asarray(fluid_external_force, dtype=dtype)
+    )
+    if (
+        active_mask.shape != (n_p,)
+        or p_force.shape != v_p.shape
+        or f_force.shape != u_f.shape
+    ):
+        raise ValueError("Active mask or external force shapes are invalid.")
+
+    active_valid = active_mask & in_bounds
+    next_vp, next_uf, mom_res = _schur_cn_couple(
+        v_p, u_f, m_p, m_f, k_d, cell_idx, active_valid, p_force, f_force, dt, th
+    )
+    next_tp, next_tf, enth_res, thermal_ok = _couple_optional_phase_field(
+        "Thermal",
+        particle_temperature,
+        fluid_temperature,
+        particle_heat_capacity,
+        fluid_cell_heat_capacity,
+        heat_conductance,
+        particle_heat_source,
+        fluid_heat_source,
+        cell_idx,
+        active_valid,
+        dt,
+        th,
+        dtype,
+    )
+    next_yp, next_yf, spec_res, species_ok = _couple_optional_phase_field(
+        "Species",
+        particle_species,
+        fluid_species,
+        m_p,
+        m_f,
+        species_conductance,
+        particle_species_source,
+        fluid_species_source,
+        cell_idx,
+        active_valid,
+        dt,
+        th,
+        dtype,
+    )
+    ok = (
+        (dt >= 0.0)
+        & jnp.all(~active_mask | in_bounds)
+        & jnp.all(m_f > 0.0)
+        & jnp.all(~active_mask | (m_p > 0.0))
+        & jnp.all(jnp.isfinite(next_vp))
+        & jnp.all(jnp.isfinite(next_uf))
+        & thermal_ok
+        & species_ok
+    )
+    return CrankNicolsonInterphaseResult(
+        particle_velocity=next_vp,
+        fluid_velocity=next_uf,
+        momentum_residual=mom_res,
+        particle_temperature=next_tp,
+        fluid_temperature=next_tf,
+        enthalpy_residual=enth_res,
+        particle_species=next_yp,
+        fluid_species=next_yf,
+        species_residual=spec_res,
+        successful=ok,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hydrodynamic Auxiliary Forces, Rotational Drag & Nonspherical Drag
+# ---------------------------------------------------------------------------
+
+
+def added_mass_force(
+    fluid_density: ArrayLike,
+    particle_volume: ArrayLike,
+    fluid_material_acceleration: ArrayLike,
+    particle_acceleration: ArrayLike,
+    /,
+    *,
+    virtual_mass_coefficient: float = 0.5,
+) -> Array:
+    """Virtual (added) mass force ``C_vm rho_f V_p (Du_f/Dt - dv_p/dt)``."""
+    c_vm = float(virtual_mass_coefficient)
+    if not np.isfinite(c_vm) or c_vm < 0.0:
+        raise ValueError("virtual_mass_coefficient must be finite and nonnegative.")
+    a_f = jnp.asarray(fluid_material_acceleration)
+    dtype = a_f.dtype
+    a_p = jnp.asarray(particle_acceleration, dtype=dtype)
+    rho = jnp.asarray(fluid_density, dtype=dtype)
+    vol = jnp.asarray(particle_volume, dtype=dtype)
+    if a_p.shape != a_f.shape:
+        raise ValueError("Fluid and particle accelerations must share one shape.")
+    return (c_vm * rho * vol)[..., None] * (a_f - a_p)
+
+
+def saffman_lift_force(
+    fluid_density: ArrayLike,
+    dynamic_viscosity: ArrayLike,
+    particle_diameter: ArrayLike,
+    slip_velocity: ArrayLike,
+    fluid_vorticity: ArrayLike,
+    /,
+) -> Array:
+    """3-D Saffman shear-lift force ``1.615 rho_f d_p^2 sqrt(nu / ||omega||) (v_slip x omega)``."""
+    v_slip = jnp.asarray(slip_velocity)
+    dtype = v_slip.dtype
+    omega = jnp.asarray(fluid_vorticity, dtype=dtype)
+    rho = jnp.asarray(fluid_density, dtype=dtype)
+    mu = jnp.asarray(dynamic_viscosity, dtype=dtype)
+    diam = jnp.asarray(particle_diameter, dtype=dtype)
+    if v_slip.shape[-1] != 3 or omega.shape != v_slip.shape:
+        raise ValueError("Saffman lift requires 3-D slip_velocity and fluid_vorticity.")
+    omega_sq = jnp.sum(omega * omega, axis=-1)
+    omega_pos = omega_sq > 0.0
+    omega_mag = jnp.where(omega_pos, jnp.sqrt(jnp.where(omega_pos, omega_sq, 1.0)), 1.0)
+    nu = mu / jnp.where(rho > 0.0, rho, 1.0)
+    active = omega_pos & (rho > 0.0) & (mu > 0.0) & (diam > 0.0)
+    ratio = jnp.where(active, nu / omega_mag, 1.0)
+    prefactor = jnp.where(
+        active,
+        1.615 * rho * (diam * diam) * jnp.sqrt(ratio),
+        0.0,
+    )
+    return prefactor[..., None] * jnp.cross(v_slip, omega)
+
+
+def magnus_lift_force(
+    fluid_density: ArrayLike,
+    particle_radius: ArrayLike,
+    slip_velocity: ArrayLike,
+    particle_angular_velocity: ArrayLike,
+    fluid_vorticity: ArrayLike,
+    /,
+) -> Array:
+    """Rubinow–Keller Magnus spin-lift ``pi R^3 rho_f ((0.5 curl u_f - omega_p) x v_slip)``."""
+    v_slip = jnp.asarray(slip_velocity)
+    dtype = v_slip.dtype
+    omega_p = jnp.asarray(particle_angular_velocity, dtype=dtype)
+    omega_f = jnp.asarray(fluid_vorticity, dtype=dtype)
+    rho = jnp.asarray(fluid_density, dtype=dtype)
+    radius = jnp.asarray(particle_radius, dtype=dtype)
+    if (
+        v_slip.shape[-1] != 3
+        or omega_p.shape != v_slip.shape
+        or omega_f.shape != v_slip.shape
+    ):
+        raise ValueError(
+            "Magnus lift requires 3-D velocity, angular velocity, and vorticity."
+        )
+    rel_spin = 0.5 * omega_f - omega_p
+    prefactor = jnp.pi * (radius**3) * rho
+    return prefactor[..., None] * jnp.cross(rel_spin, v_slip)
+
+
+def rotational_drag_torque(
+    dynamic_viscosity: ArrayLike,
+    particle_radius: ArrayLike,
+    particle_angular_velocity: ArrayLike,
+    fluid_vorticity: ArrayLike,
+    /,
+) -> Array:
+    """Viscous rotational drag torque ``-8 pi mu R^3 (omega_p - 0.5 curl u_f)``."""
+    omega_p = jnp.asarray(particle_angular_velocity)
+    dtype = omega_p.dtype
+    omega_f = jnp.asarray(fluid_vorticity, dtype=dtype)
+    mu = jnp.asarray(dynamic_viscosity, dtype=dtype)
+    radius = jnp.asarray(particle_radius, dtype=dtype)
+    if omega_f.shape != omega_p.shape:
+        raise ValueError(
+            "particle_angular_velocity and fluid_vorticity shapes must match."
+        )
+    coeff = -8.0 * jnp.pi * mu * (radius**3)
+    return coeff[..., None] * (omega_p - 0.5 * omega_f)
+
+
+def holzer_sommerfeld_drag_coefficient(
+    reynolds: ArrayLike,
+    sphericity: ArrayLike,
+    /,
+    *,
+    crosswise_sphericity: ArrayLike | None = None,
+    lengthwise_sphericity: ArrayLike | None = None,
+) -> Array:
+    """Hölzer–Sommerfeld (2008) drag coefficient ``C_D`` for nonspherical particles."""
+    re = jnp.asarray(reynolds)
+    dtype = re.dtype
+    phi = jnp.asarray(sphericity, dtype=dtype)
+    phi_perp = (
+        phi
+        if crosswise_sphericity is None
+        else jnp.asarray(crosswise_sphericity, dtype=dtype)
+    )
+    phi_par = (
+        phi_perp
+        if lengthwise_sphericity is None
+        else jnp.asarray(lengthwise_sphericity, dtype=dtype)
+    )
+    re, phi, phi_perp, phi_par = jnp.broadcast_arrays(re, phi, phi_perp, phi_par)
+    safe_re = jnp.maximum(re, jnp.finfo(dtype).tiny)
+    safe_phi = jnp.clip(phi, jnp.finfo(dtype).tiny, 1.0)
+    safe_perp = jnp.clip(phi_perp, jnp.finfo(dtype).tiny, 1.0)
+    safe_par = jnp.clip(phi_par, jnp.finfo(dtype).tiny, 1.0)
+    neg_log_phi = jnp.maximum(-jnp.log10(safe_phi), 0.0)
+    pos_log = neg_log_phi > 0.0
+    log_pow = jnp.where(pos_log, jnp.where(pos_log, neg_log_phi, 1.0) ** 0.2, 0.0)
+    inertial = 0.42 * (10.0 ** (0.4 * log_pow)) / safe_perp
+    cd = (
+        8.0 / (safe_re * jnp.sqrt(safe_par))
+        + 16.0 / (safe_re * jnp.sqrt(safe_phi))
+        + 3.0 / (jnp.sqrt(safe_re) * (safe_phi**0.75))
+        + inertial
+    )
+    return jnp.where(re > 0.0, cd, jnp.inf)
+
+
+@final
+class HolzerSommerfeldDragEvaluation(StrictModule):
+    """Nonspherical drag coefficient, Stokes-scaled factor, and admission evidence."""
+
+    drag_coefficient: Array
+    particle_drag_force: Array
+    reynolds_number: Array
+    admissible: Array
+    successful: Array
+
+
+@final
+class HolzerSommerfeldDragPlan(StrictModule, NonTrainableState):
+    """Hölzer–Sommerfeld nonspherical interphase drag plan."""
+
+    sphericity: float = eqx.field(static=True)
+    crosswise_sphericity: float = eqx.field(static=True)
+    lengthwise_sphericity: float | None = eqx.field(static=True)
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        sphericity: float,
+        /,
+        *,
+        crosswise_sphericity: float | None = None,
+        lengthwise_sphericity: float | None = None,
+    ) -> None:
+        phi = float(sphericity)
+        phi_perp = phi if crosswise_sphericity is None else float(crosswise_sphericity)
+        phi_par = None if lengthwise_sphericity is None else float(lengthwise_sphericity)
+        if not np.isfinite(phi) or not (0.0 < phi <= 1.0):
+            raise ValueError("sphericity must lie in (0, 1].")
+        if not np.isfinite(phi_perp) or not (0.0 < phi_perp <= 1.0):
+            raise ValueError("crosswise_sphericity must lie in (0, 1].")
+        if phi_par is not None and (
+            not np.isfinite(phi_par) or not (0.0 < phi_par <= 1.0)
+        ):
+            raise ValueError("lengthwise_sphericity must lie in (0, 1].")
+        self.sphericity = phi
+        self.crosswise_sphericity = phi_perp
+        self.lengthwise_sphericity = phi_par
+        self.plan_id = canonical_fingerprint(
+            {
+                "kind": "holzer-sommerfeld-drag-plan",
+                "sphericity": phi,
+                "crosswise_sphericity": phi_perp,
+                "lengthwise_sphericity": phi_par,
+            }
+        )
+
+    def evaluate(
+        self,
+        slip_velocity: ArrayLike,
+        volume_equivalent_diameter: ArrayLike,
+        fluid_density: ArrayLike,
+        dynamic_viscosity: ArrayLike,
+        /,
+    ) -> HolzerSommerfeldDragEvaluation:
+        slip = jnp.asarray(slip_velocity)
+        dtype = slip.dtype
+        diam = jnp.asarray(volume_equivalent_diameter, dtype=dtype)
+        rho = jnp.asarray(fluid_density, dtype=dtype)
+        mu = jnp.asarray(dynamic_viscosity, dtype=dtype)
+        speed_sq = jnp.sum(slip * slip, axis=-1)
+        pos_speed = speed_sq > 0.0
+        speed = jnp.where(pos_speed, jnp.sqrt(jnp.where(pos_speed, speed_sq, 1.0)), 0.0)
+        safe_mu = jnp.where(mu > 0.0, mu, 1.0)
+        re = rho * diam * speed / safe_mu
+
+        phi_par = (
+            self.crosswise_sphericity
+            if self.lengthwise_sphericity is None
+            else self.lengthwise_sphericity
+        )
+        # Smooth Re -> 0 limit: C_D * Re / 24 approaches (1/3)/sqrt(phi_par) + (2/3)/sqrt(phi).
+        stokes_nonsph = (1.0 / 3.0) / np.sqrt(phi_par) + (2.0 / 3.0) / np.sqrt(
+            self.sphericity
+        )
+        cd = holzer_sommerfeld_drag_coefficient(
+            jnp.where(re > 0.0, re, 1.0),
+            self.sphericity,
+            crosswise_sphericity=self.crosswise_sphericity,
+            lengthwise_sphericity=self.lengthwise_sphericity,
+        )
+        cd_re_24 = jnp.where(re > 0.0, cd * re / 24.0, stokes_nonsph)
+        drag_force = (3.0 * jnp.pi * mu * diam * cd_re_24)[..., None] * slip
+        admissible = (
+            jnp.isfinite(speed)
+            & jnp.isfinite(diam)
+            & (diam > 0.0)
+            & jnp.isfinite(rho)
+            & (rho > 0.0)
+            & jnp.isfinite(mu)
+            & (mu > 0.0)
+            & jnp.all(jnp.isfinite(drag_force), axis=-1)
+        )
+        return HolzerSommerfeldDragEvaluation(
+            drag_coefficient=jnp.where(re > 0.0, cd, jnp.inf),
+            particle_drag_force=drag_force,
+            reynolds_number=re,
+            admissible=admissible,
+            successful=jnp.all(admissible),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Hertz t_H Critical Timestep Diagnostic
+# ---------------------------------------------------------------------------
+
+
+@final
+class HertzTimestepDiagnostic(StrictModule):
+    """Hertzian elastic impact duration ``t_H`` and recommended stable timestep."""
+
+    impact_duration: Array
+    critical_timestep: Array
+    safety_factor: float = eqx.field(static=True)
+    successful: Array
+
+
+def hertz_critical_timestep(
+    effective_mass: ArrayLike,
+    effective_radius: ArrayLike,
+    effective_young: ArrayLike,
+    maximum_impact_velocity: ArrayLike,
+    /,
+    *,
+    safety_factor: float = 0.2,
+) -> HertzTimestepDiagnostic:
+    """Compute Hertz impact duration ``t_H = 2.87 (m*^2 / (R* E*^2 v_max))^(1/5)``."""
+    factor = float(safety_factor)
+    if not np.isfinite(factor) or not (0.0 < factor <= 1.0):
+        raise ValueError("safety_factor must lie in (0, 1].")
+    m_star, r_star, e_star, v_max = jnp.broadcast_arrays(
+        *(
+            jnp.asarray(val)
+            for val in (
+                effective_mass,
+                effective_radius,
+                effective_young,
+                maximum_impact_velocity,
+            )
+        )
+    )
+    valid = (
+        jnp.isfinite(m_star)
+        & (m_star > 0.0)
+        & jnp.isfinite(r_star)
+        & (r_star > 0.0)
+        & jnp.isfinite(e_star)
+        & (e_star > 0.0)
+        & jnp.isfinite(v_max)
+        & (v_max > 0.0)
+    )
+    safe_denom = jnp.where(valid, r_star * (e_star * e_star) * v_max, 1.0)
+    safe_num = jnp.where(valid, m_star * m_star, 1.0)
+    t_h = jnp.where(valid, 2.87 * ((safe_num / safe_denom) ** 0.2), jnp.nan)
+    crit = factor * t_h
+    return HertzTimestepDiagnostic(
+        impact_duration=t_h,
+        critical_timestep=crit,
+        safety_factor=factor,
+        successful=jnp.all(valid & jnp.isfinite(t_h) & (t_h > 0.0)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Continuous PDF / Extruded-Stream Particle Insertion Plan
+# ---------------------------------------------------------------------------
+
+
+ParticleSizeDistributionKind: TypeAlias = Literal["uniform", "lognormal", "discrete"]
+
+
+@final
+class ContinuousStreamState(StrictModule):
+    """Fixed-capacity inactive-pool state for continuous stream particle insertion."""
+
+    active_mask: Array
+    position: Array
+    velocity: Array
+    radius: Array
+    mass: Array
+    mass_deficit: Array
+    total_inserted_count: Array
+    total_inserted_mass: Array
+
+
+@final
+class ContinuousStreamStepResult(StrictModule):
+    """Insertion step result with exact mass-budget accounting and pool evidence."""
+
+    next_state: ContinuousStreamState
+    newly_inserted_mask: Array
+    inserted_count: Array
+    inserted_mass: Array
+    pool_exhausted: Array
+    successful: Array
+
+
+def _validate_stream_inlet(
+    inlet_origin: ArrayLike,
+    inlet_tangent_basis: ArrayLike,
+    inlet_extents: ArrayLike,
+    mean_velocity: ArrayLike,
+    velocity_std: ArrayLike | None,
+    /,
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    origin = np.asarray(inlet_origin, dtype=np.float64)
+    basis = np.asarray(inlet_tangent_basis, dtype=np.float64)
+    extents = np.asarray(inlet_extents, dtype=np.float64)
+    mean_v = np.asarray(mean_velocity, dtype=np.float64)
+    if origin.ndim != 1 or origin.size not in (2, 3):
+        raise ValueError("inlet_origin must be a 2-D or 3-D vector.")
+    dim = origin.size
+    std_v = (
+        np.zeros((dim,), dtype=np.float64)
+        if velocity_std is None
+        else np.asarray(velocity_std, dtype=np.float64)
+    )
+    if (
+        basis.shape != (dim - 1, dim)
+        or extents.shape != (dim - 1,)
+        or mean_v.shape != (dim,)
+        or std_v.shape != (dim,)
+    ):
+        raise ValueError("Inlet geometry or velocity parameter shapes are invalid.")
+    if (
+        np.any(~np.isfinite(origin))
+        or np.any(~np.isfinite(basis))
+        or np.any(~np.isfinite(extents))
+        or np.any(extents < 0.0)
+        or np.any(~np.isfinite(mean_v))
+        or np.any(~np.isfinite(std_v))
+        or np.any(std_v < 0.0)
+    ):
+        raise ValueError(
+            "Inlet geometry and velocity parameters must be finite and valid."
+        )
+    return dim, origin, basis, extents, mean_v, std_v
+
+
+def _validate_discrete_stream_radii(
+    dist: ParticleSizeDistributionKind,
+    r_min: float,
+    discrete_radii: ArrayLike | None,
+    discrete_probabilities: ArrayLike | None,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    if dist != "discrete":
+        return np.asarray([r_min], dtype=np.float64), np.asarray([1.0], dtype=np.float64)
+    if discrete_radii is None or discrete_probabilities is None:
+        raise ValueError(
+            "discrete distribution requires discrete_radii and discrete_probabilities."
+        )
+    d_rad = np.asarray(discrete_radii, dtype=np.float64)
+    d_prob = np.asarray(discrete_probabilities, dtype=np.float64)
+    if (
+        d_rad.ndim != 1
+        or d_rad.size == 0
+        or d_prob.shape != d_rad.shape
+        or np.any(~np.isfinite(d_rad))
+        or np.any(d_rad <= 0.0)
+        or np.any(~np.isfinite(d_prob))
+        or np.any(d_prob < 0.0)
+        or float(np.sum(d_prob)) <= 0.0
+    ):
+        raise ValueError("Discrete radius distribution arrays are invalid.")
+    cdf = np.cumsum(d_prob / np.sum(d_prob))
+    cdf[-1] = 1.0
+    return d_rad, cdf
+
+
+@final
+class ContinuousParticleStreamPlan(StrictModule, NonTrainableState):
+    """Fixed-capacity inactive-pool extruded-stream particle insertion matching mass flow & PDF."""
+
+    particle_capacity: int = eqx.field(static=True)
+    ambient_dimension: int = eqx.field(static=True)
+    target_mass_flow_rate: float = eqx.field(static=True)
+    particle_density: float = eqx.field(static=True)
+    inlet_origin: Array
+    inlet_tangent_basis: Array
+    inlet_extents: Array
+    mean_velocity: Array
+    velocity_std: Array
+    radius_distribution: ParticleSizeDistributionKind = eqx.field(static=True)
+    radius_min: float = eqx.field(static=True)
+    radius_max: float = eqx.field(static=True)
+    lognormal_mu: float = eqx.field(static=True)
+    lognormal_sigma: float = eqx.field(static=True)
+    discrete_radii: Array
+    discrete_cdf: Array
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        particle_capacity: int,
+        target_mass_flow_rate: float,
+        particle_density: float,
+        inlet_origin: ArrayLike,
+        inlet_tangent_basis: ArrayLike,
+        inlet_extents: ArrayLike,
+        mean_velocity: ArrayLike,
+        *,
+        velocity_std: ArrayLike | None = None,
+        radius_distribution: ParticleSizeDistributionKind = "uniform",
+        radius_min: float = 1.0e-3,
+        radius_max: float = 1.0e-3,
+        lognormal_mu: float = 0.0,
+        lognormal_sigma: float = 0.2,
+        discrete_radii: ArrayLike | None = None,
+        discrete_probabilities: ArrayLike | None = None,
+    ) -> None:
+        cap = int(particle_capacity)
+        mdot = float(target_mass_flow_rate)
+        rho = float(particle_density)
+        if (
+            cap <= 0
+            or not np.isfinite(mdot)
+            or mdot <= 0.0
+            or not np.isfinite(rho)
+            or rho <= 0.0
+        ):
+            raise ValueError(
+                "particle_capacity, target_mass_flow_rate, and particle_density must be positive."
+            )
+        dim, origin, basis, extents, mean_v, std_v = _validate_stream_inlet(
+            inlet_origin, inlet_tangent_basis, inlet_extents, mean_velocity, velocity_std
+        )
+        dist = parse(
+            radius_distribution, ParticleSizeDistributionKind, "radius_distribution"
+        )
+        r_min, r_max = float(radius_min), float(radius_max)
+        ln_mu, ln_sig = float(lognormal_mu), float(lognormal_sigma)
+        if not np.isfinite(r_min) or not np.isfinite(r_max) or not (0.0 < r_min <= r_max):
+            raise ValueError("Require 0 < radius_min <= radius_max.")
+        if not np.isfinite(ln_mu) or not np.isfinite(ln_sig) or ln_sig < 0.0:
+            raise ValueError("Lognormal parameters must be finite with sigma >= 0.")
+        d_rad, cdf = _validate_discrete_stream_radii(
+            dist, r_min, discrete_radii, discrete_probabilities
+        )
+
+        self.particle_capacity = cap
+        self.ambient_dimension = dim
+        self.target_mass_flow_rate = mdot
+        self.particle_density = rho
+        self.inlet_origin = jnp.asarray(origin)
+        self.inlet_tangent_basis = jnp.asarray(basis)
+        self.inlet_extents = jnp.asarray(extents)
+        self.mean_velocity = jnp.asarray(mean_v)
+        self.velocity_std = jnp.asarray(std_v)
+        self.radius_distribution = dist
+        self.radius_min = r_min
+        self.radius_max = r_max
+        self.lognormal_mu = ln_mu
+        self.lognormal_sigma = ln_sig
+        self.discrete_radii = jnp.asarray(d_rad)
+        self.discrete_cdf = jnp.asarray(cdf)
+        self.plan_id = canonical_fingerprint(
+            {
+                "kind": "continuous-particle-stream-plan",
+                "capacity": cap,
+                "dimension": dim,
+                "mass_flow_rate": mdot,
+                "density": rho,
+                "distribution": dist,
+                "radii_bounds": [r_min, r_max],
+                "lognormal_mu": ln_mu,
+                "lognormal_sigma": ln_sig,
+                "inlet": array_tree_fingerprint(
+                    {
+                        "origin": origin,
+                        "basis": basis,
+                        "extents": extents,
+                        "v": mean_v,
+                        "v_std": std_v,
+                        "discrete_radii": d_rad,
+                        "discrete_cdf": cdf,
+                    }
+                ),
+            }
+        )
+
+    def initialize_state(
+        self, dtype: DTypeLike = jnp.float64, /
+    ) -> ContinuousStreamState:
+        cap = self.particle_capacity
+        dim = self.ambient_dimension
+        return ContinuousStreamState(
+            active_mask=jnp.zeros((cap,), dtype=jnp.bool_),
+            position=jnp.zeros((cap, dim), dtype=dtype),
+            velocity=jnp.zeros((cap, dim), dtype=dtype),
+            radius=jnp.zeros((cap,), dtype=dtype),
+            mass=jnp.zeros((cap,), dtype=dtype),
+            mass_deficit=jnp.zeros((), dtype=dtype),
+            total_inserted_count=jnp.zeros((), dtype=jnp.int32),
+            total_inserted_mass=jnp.zeros((), dtype=dtype),
+        )
+
+    def _sample_radii(self, key: PRNGKey, dtype: DTypeLike, /) -> Array:
+        cap = self.particle_capacity
+        match self.radius_distribution:
+            case "uniform":
+                u = jax.random.uniform(key, shape=(cap,), dtype=dtype)
+                return self.radius_min + (self.radius_max - self.radius_min) * u
+            case "lognormal":
+                z = jax.random.normal(key, shape=(cap,), dtype=dtype)
+                raw = jnp.exp(self.lognormal_mu + self.lognormal_sigma * z)
+                return jnp.clip(raw, self.radius_min, self.radius_max)
+            case "discrete":
+                u = jax.random.uniform(key, shape=(cap,), dtype=dtype)
+                idx = jnp.searchsorted(self.discrete_cdf.astype(dtype), u)
+                idx = jnp.clip(idx, 0, self.discrete_radii.shape[0] - 1)
+                return self.discrete_radii.astype(dtype)[idx]
+            case _:
+                assert_never(self.radius_distribution)
+
+    def step(
+        self,
+        state: ContinuousStreamState,
+        key: PRNGKey,
+        step_size: ArrayLike,
+        /,
+    ) -> ContinuousStreamStepResult:
+        dtype = state.position.dtype
+        dt = jnp.asarray(step_size, dtype=dtype)
+        k_rad, k_pos, k_stream, k_vel = jax.random.split(key, 4)
+
+        cand_radii = self._sample_radii(k_rad, dtype)
+        if self.ambient_dimension == 3:
+            cand_masses = (4.0 / 3.0) * jnp.pi * (cand_radii**3) * self.particle_density
+        else:
+            cand_masses = jnp.pi * (cand_radii**2) * self.particle_density
+
+        available_budget = state.mass_deficit + self.target_mass_flow_rate * jnp.maximum(
+            dt, 0.0
+        )
+        inactive = ~state.active_mask
+        inactive_masses = jnp.where(inactive, cand_masses, 0.0)
+        cumulative_mass = jnp.cumsum(inactive_masses)
+        newly_inserted = inactive & (cumulative_mass <= available_budget)
+        inserted_mass = jnp.sum(jnp.where(newly_inserted, cand_masses, 0.0))
+        inserted_count = jnp.sum(newly_inserted, dtype=jnp.int32)
+        next_deficit = available_budget - inserted_mass
+
+        # Check if inactive pool cannot satisfy remaining mass budget.
+        total_inactive_mass = jnp.sum(inactive_masses)
+        pool_exhausted = available_budget > total_inactive_mass
+
+        # Extruded inlet stream placement: uniform cross-section + streamwise jitter u * v * dt.
+        u_plane = jax.random.uniform(
+            k_pos, shape=(self.particle_capacity, self.ambient_dimension - 1), dtype=dtype
+        )
+        offsets = contract(
+            "nk,kd->nd",
+            u_plane * self.inlet_extents.astype(dtype)[None, :],
+            self.inlet_tangent_basis.astype(dtype),
+        )
+        u_stream = jax.random.uniform(
+            k_stream, shape=(self.particle_capacity, 1), dtype=dtype
+        )
+        mean_v = self.mean_velocity.astype(dtype)
+        std_v = self.velocity_std.astype(dtype)
+        cand_vel = mean_v[None, :] + std_v[None, :] * jax.random.normal(
+            k_vel, shape=(self.particle_capacity, self.ambient_dimension), dtype=dtype
+        )
+        cand_pos = (
+            self.inlet_origin.astype(dtype)[None, :]
+            + offsets
+            + u_stream * mean_v[None, :] * jnp.maximum(dt, 0.0)
+        )
+
+        next_state = ContinuousStreamState(
+            active_mask=state.active_mask | newly_inserted,
+            position=jnp.where(newly_inserted[:, None], cand_pos, state.position),
+            velocity=jnp.where(newly_inserted[:, None], cand_vel, state.velocity),
+            radius=jnp.where(newly_inserted, cand_radii, state.radius),
+            mass=jnp.where(newly_inserted, cand_masses, state.mass),
+            mass_deficit=next_deficit,
+            total_inserted_count=state.total_inserted_count + inserted_count,
+            total_inserted_mass=state.total_inserted_mass + inserted_mass,
+        )
+        successful = (
+            (dt >= 0.0)
+            & ~pool_exhausted
+            & jnp.all(jnp.isfinite(next_state.position))
+            & jnp.all(jnp.isfinite(next_state.velocity))
+        )
+        return ContinuousStreamStepResult(
+            next_state=next_state,
+            newly_inserted_mask=newly_inserted,
+            inserted_count=inserted_count,
+            inserted_mass=inserted_mass,
+            pool_exhausted=pool_exhausted,
+            successful=successful,
+        )
+
+
 __all__ = [
     "AbstractInterphaseDragLaw",
     "CFDEMCouplingEvaluation",
+    "ContinuousParticleStreamPlan",
+    "ContinuousStreamState",
+    "ContinuousStreamStepResult",
+    "CrankNicolsonInterphaseResult",
     "FluidParticleSample",
+    "HertzTimestepDiagnostic",
+    "HolzerSommerfeldDragEvaluation",
+    "HolzerSommerfeldDragPlan",
     "InterphaseDragCorrelation",
     "InterphaseDragEvaluation",
     "InterphaseDragLawPlan",
+    "ParticleSizeDistributionKind",
     "UnresolvedCFDEMCouplingPlan",
+    "added_mass_force",
     "evaluate_unresolved_cfd_dem",
+    "hertz_critical_timestep",
+    "holzer_sommerfeld_drag_coefficient",
+    "magnus_lift_force",
+    "rotational_drag_torque",
+    "saffman_lift_force",
+    "step_crank_nicolson_interphase",
 ]

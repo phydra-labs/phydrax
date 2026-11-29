@@ -10,6 +10,7 @@ is the derivative of that discrete energy using the raw field gradient.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import final
 
 import equinox as eqx
@@ -755,11 +756,543 @@ def evaluate_level_set_point_query(
     )
 
 
+@final
+class VLSDEMContactResult(StrictModule):
+    """Volumetric Level-Set DEM (VLS-DEM) overlap energy, centroid, and conservative loads."""
+
+    overlap_volume: Array
+    overlap_energy: Array
+    contact_point: Array
+    normal: Array
+    force_left: Array
+    torque_left: Array
+    aabe_lower: Array
+    aabe_upper: Array
+    aabe_nonempty: Array
+    overlapping: Array
+
+
+def _smeared_heaviside(signed: Array, width: Array, /) -> Array:
+    """C^2 cosine smeared Heaviside H_eps(s) transitioning smoothly on [-eps, +eps]."""
+    ratio = jnp.clip(signed / width, -1.0, 1.0)
+    smooth = 0.5 * (1.0 + ratio + jnp.sin(jnp.pi * ratio) / jnp.pi)
+    return jnp.where(
+        signed <= -width,
+        jnp.asarray(0.0, dtype=signed.dtype),
+        jnp.where(signed >= width, jnp.asarray(1.0, dtype=signed.dtype), smooth),
+    )
+
+
+def _smeared_dirac(signed: Array, width: Array, /) -> Array:
+    """Exact derivative delta_eps(s) = dH_eps/ds supported on [-eps, +eps]."""
+    inside = jnp.abs(signed) < width
+    ratio = jnp.clip(signed / width, -1.0, 1.0)
+    return jnp.where(inside, 0.5 * (1.0 + jnp.cos(jnp.pi * ratio)) / width, 0.0)
+
+
+def _aabe_intersection(
+    left_position: Array,
+    left_rotation: Array,
+    left_half_extents: Array,
+    right_position: Array,
+    right_rotation: Array,
+    right_half_extents: Array,
+    padding: Array,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Axis-aligned bounding-box intersection (AABE) tightening for two posed bodies."""
+    left_aabb_h = contract("ij,j->i", jnp.abs(left_rotation), left_half_extents) + padding
+    right_aabb_h = (
+        contract("ij,j->i", jnp.abs(right_rotation), right_half_extents) + padding
+    )
+    lower = jnp.maximum(left_position - left_aabb_h, right_position - right_aabb_h)
+    upper = jnp.minimum(left_position + left_aabb_h, right_position + right_aabb_h)
+    nonempty = jnp.all(upper > lower)
+    return lower, upper, nonempty
+
+
+def _safe_norm(vec: Array, /, *, axis: int = -1, keepdims: bool = False) -> Array:
+    """Reverse-mode AD-safe Euclidean norm with finite zero-vector gradients."""
+    sq = jnp.sum(vec * vec, axis=axis, keepdims=keepdims)
+    pos = sq > 0.0
+    return jnp.where(pos, jnp.sqrt(jnp.where(pos, sq, 1.0)), 0.0)
+
+
+def _skew_matrix(v: Array, /) -> Array:
+    z = jnp.asarray(0.0, dtype=v.dtype)
+    return jnp.stack(
+        (
+            jnp.stack((z, -v[2], v[1])),
+            jnp.stack((v[2], z, -v[0])),
+            jnp.stack((-v[1], v[0], z)),
+        )
+    )
+
+
+def evaluate_vls_dem_contact(
+    sdf_left: Callable[[Array], Array],
+    sdf_right: Callable[[Array], Array],
+    left_position: ArrayLike,
+    left_orientation: ArrayLike,
+    right_position: ArrayLike,
+    right_orientation: ArrayLike,
+    left_half_extents: ArrayLike,
+    right_half_extents: ArrayLike,
+    /,
+    *,
+    stiffness: float = 1.0,
+    smearing_width: float | None = None,
+    quadrature_resolution: int = 16,
+    energy_exponent: float = 1.0,
+) -> VLSDEMContactResult:
+    """Evaluate volumetric level-set (VLS-DEM) contact for arbitrary non-convex grains.
+
+    Computes tightened AABE intersection bounds and integrates smeared Heaviside
+    ``H_eps(-phi_A) * H_eps(-phi_B)`` over 3-D Gauss-Legendre quadrature nodes inside
+    the overlap box to yield volumetric overlap energy, centroid, energy-conserving
+    normal, and conservative force/torque derived directly via ``jax.grad`` of the
+    fixed-AABE discrete quadrature energy. When ``smearing_width`` is ``None``,
+    automatically scales the smearing width to the body size and quadrature spacing.
+    """
+    if not callable(sdf_left) or not callable(sdf_right):
+        raise TypeError("sdf_left and sdf_right must be callable.")
+    stiff = float(stiffness)
+    width_opt = None if smearing_width is None else float(smearing_width)
+    exponent = float(energy_exponent)
+    if (
+        not np.isfinite(stiff)
+        or stiff <= 0.0
+        or (width_opt is not None and (not np.isfinite(width_opt) or width_opt <= 0.0))
+        or not np.isfinite(exponent)
+        or exponent < 1.0
+    ):
+        raise ValueError(
+            "stiffness>0, smearing_width>0, and energy_exponent>=1 must be finite."
+        )
+    if (
+        isinstance(quadrature_resolution, bool)
+        or not isinstance(quadrature_resolution, int)
+        or quadrature_resolution < 2
+    ):
+        raise ValueError("quadrature_resolution must be an integer >= 2.")
+
+    pos_a = jnp.asarray(left_position, dtype=jnp.float64)
+    ori_a = jnp.asarray(left_orientation, dtype=pos_a.dtype)
+    pos_b = jnp.asarray(right_position, dtype=pos_a.dtype)
+    ori_b = jnp.asarray(right_orientation, dtype=pos_a.dtype)
+    ext_a = jnp.asarray(left_half_extents, dtype=pos_a.dtype)
+    ext_b = jnp.asarray(right_half_extents, dtype=pos_a.dtype)
+    if (
+        pos_a.shape != (3,)
+        or pos_b.shape != (3,)
+        or ori_a.shape != (4,)
+        or ori_b.shape != (4,)
+        or ext_a.shape != (3,)
+        or ext_b.shape != (3,)
+    ):
+        raise ValueError("VLS-DEM pose and half-extent shapes must be 3-D.")
+
+    dtype = pos_a.dtype
+    if width_opt is None:
+        char_diameter = 2.0 * jnp.minimum(jnp.max(ext_a), jnp.max(ext_b))
+        width = jnp.maximum(
+            0.75 * char_diameter / jnp.asarray(quadrature_resolution, dtype=dtype),
+            1.0e-12,
+        )
+    else:
+        width = jnp.asarray(width_opt, dtype=dtype)
+    rot_a = quaternion_rotation_matrix(ori_a)
+    rot_b = quaternion_rotation_matrix(ori_b)
+
+    lower, upper, nonempty = _aabe_intersection(
+        pos_a, rot_a, ext_a, pos_b, rot_b, ext_b, width
+    )
+    span = jnp.where(nonempty, upper - lower, 0.0)
+    box_volume = span[0] * span[1] * span[2]
+
+    # Map host Gauss-Legendre rule on [-1, 1] onto [0, 1]^3 inside the AABE.
+    xi_1d, w_1d = np.polynomial.legendre.leggauss(quadrature_resolution)
+    u_1d = jnp.asarray(0.5 * (xi_1d + 1.0), dtype=dtype)
+    wu_1d = jnp.asarray(0.5 * w_1d, dtype=dtype)
+    gx, gy, gz = jnp.meshgrid(u_1d, u_1d, u_1d, indexing="ij")
+    wx, wy, wz = jnp.meshgrid(wu_1d, wu_1d, wu_1d, indexing="ij")
+    unit_nodes = jnp.stack((gx, gy, gz), axis=-1).reshape((-1, 3))
+    unit_weights = (wx * wy * wz).reshape((-1,))
+
+    world_nodes = lower[None, :] + unit_nodes * span[None, :]
+    dV = box_volume * unit_weights
+
+    def phi_a_world(x: Array) -> Array:
+        return jnp.asarray(sdf_left(contract("ji,j->i", rot_a, x - pos_a)), dtype=dtype)
+
+    def phi_b_world(x: Array) -> Array:
+        return jnp.asarray(sdf_right(contract("ji,j->i", rot_b, x - pos_b)), dtype=dtype)
+
+    val_a, grad_a = jax.vmap(jax.value_and_grad(phi_a_world))(world_nodes)
+    val_b, grad_b = jax.vmap(jax.value_and_grad(phi_b_world))(world_nodes)
+
+    h_a = _smeared_heaviside(-val_a, width)
+    h_b = _smeared_heaviside(-val_b, width)
+    d_a = _smeared_dirac(-val_a, width)
+    d_b = _smeared_dirac(-val_b, width)
+
+    overlap_density = h_a * h_b
+    weighted = dV * overlap_density
+    overlap_volume = jnp.where(nonempty, jnp.sum(weighted), 0.0)
+    overlapping = nonempty & (overlap_volume > 0.0)
+
+    safe_vol = jnp.where(overlapping, overlap_volume, 1.0)
+    centroid = jnp.where(
+        overlapping,
+        contract("q,qi->i", weighted, world_nodes) / safe_vol,
+        0.5 * (lower + upper),
+    )
+
+    def energy_from_volume(vol: Array) -> Array:
+        active_vol = jnp.where(nonempty & (vol > 0.0), vol, 0.0)
+        if exponent == 1.0:
+            return jnp.asarray(stiff, dtype=dtype) * active_vol
+        return jnp.asarray(stiff / exponent, dtype=dtype) * (active_vol**exponent)
+
+    overlap_energy = energy_from_volume(overlap_volume)
+
+    # Conservative force and torque directly via jax.grad of fixed-AABE quadrature energy.
+    nodes_fixed = jax.lax.stop_gradient(world_nodes)
+    dV_fixed = jax.lax.stop_gradient(dV)
+    h_b_fixed = jax.lax.stop_gradient(h_b)
+
+    def fixed_aabe_energy(c_a: Array, theta_a: Array) -> Array:
+        rot_pert = (jnp.eye(3, dtype=dtype) + _skew_matrix(theta_a)) @ rot_a
+
+        def eval_a(x: Array) -> Array:
+            return jnp.asarray(
+                sdf_left(contract("ji,j->i", rot_pert, x - c_a)), dtype=dtype
+            )
+
+        va_p = jax.vmap(eval_a)(nodes_fixed)
+        vol_p = jnp.where(
+            nonempty,
+            jnp.sum(dV_fixed * _smeared_heaviside(-va_p, width) * h_b_fixed),
+            0.0,
+        )
+        return energy_from_volume(vol_p)
+
+    grad_pos_a, grad_theta_a = jax.grad(fixed_aabe_energy, argnums=(0, 1))(
+        pos_a, jnp.zeros((3,), dtype=dtype)
+    )
+    force_left = jnp.where(overlapping, -grad_pos_a, 0.0)
+    torque_left = jnp.where(overlapping, -grad_theta_a, 0.0)
+
+    surf_weight_a = dV * d_a * h_b
+    surf_weight_b = dV * h_a * d_b
+    grad_vol_a = jnp.where(nonempty, contract("q,qi->i", surf_weight_a, grad_a), 0.0)
+    grad_vol_b = jnp.where(nonempty, contract("q,qi->i", surf_weight_b, grad_b), 0.0)
+
+    raw_normal = grad_vol_b - grad_vol_a
+    raw_norm = _safe_norm(raw_normal)
+    fallback_dir = pos_a - pos_b
+    fallback_norm = _safe_norm(fallback_dir)
+    fallback_unit = jnp.where(
+        fallback_norm > 1.0e-30,
+        fallback_dir / jnp.where(fallback_norm > 1.0e-30, fallback_norm, 1.0),
+        jnp.asarray([1.0, 0.0, 0.0], dtype=dtype),
+    )
+    normal = jnp.where(
+        overlapping & (raw_norm > 1.0e-14),
+        raw_normal / jnp.where(raw_norm > 1.0e-14, raw_norm, 1.0),
+        fallback_unit,
+    )
+    return VLSDEMContactResult(
+        overlap_volume,
+        overlap_energy,
+        centroid,
+        normal,
+        force_left,
+        torque_left,
+        lower,
+        upper,
+        nonempty,
+        overlapping,
+    )
+
+
+def evaluate_vls_dem_voxel_contact(
+    shapes: PreparedLevelSetRigidShapeSet,
+    kinematics: RigidBodyKinematics,
+    left_index: ArrayLike,
+    right_index: ArrayLike,
+    /,
+    *,
+    stiffness: float = 1.0,
+    smearing_width: float | None = None,
+    quadrature_resolution: int = 16,
+    energy_exponent: float = 1.0,
+) -> VLSDEMContactResult:
+    """Evaluate VLS-DEM volumetric overlap directly on two prepared voxel level-set bodies."""
+    if not isinstance(shapes, PreparedLevelSetRigidShapeSet):
+        raise TypeError("shapes must be a PreparedLevelSetRigidShapeSet.")
+    left_idx = jnp.asarray(left_index, dtype=jnp.int32)
+    right_idx = jnp.asarray(right_index, dtype=jnp.int32)
+    left_tid = shapes.plan.owner_template_ids[left_idx]
+    right_tid = shapes.plan.owner_template_ids[right_idx]
+
+    def sample_template(template: LevelSetShapeTemplatePlan, local_point: Array) -> Array:
+        grid = template.samples.field.grid
+        lower = jnp.asarray(grid.address_plan.lower, dtype=local_point.dtype)
+        upper = jnp.asarray(grid.address_plan.upper, dtype=local_point.dtype)
+        half = 0.5 * (upper - lower) / grid.address_plan.resolution
+        margin = jnp.asarray(1.0e-9, dtype=local_point.dtype)
+        query_pt = local_point + template.center_of_mass
+        in_box = jnp.all((query_pt >= lower + half) & (query_pt < upper - half))
+        safe_pt = jnp.clip(query_pt, lower + half + margin, upper - half - margin)
+        query = template.samples.field.sample_multilinear_with_gradient(safe_pt[None, :])
+        return jnp.where(
+            in_box & query.stencil_complete[0],
+            query.values[0],
+            jnp.asarray(1.0e6, dtype=local_point.dtype),
+        )
+
+    def sample_by_template(template_id: Array, local_point: Array) -> Array:
+        value = jnp.asarray(1.0e6, dtype=local_point.dtype)
+        for index, template in enumerate(shapes.plan.templates):
+            value = jnp.where(
+                template_id == index, sample_template(template, local_point), value
+            )
+        return value
+
+    def template_half_extents(template: LevelSetShapeTemplatePlan) -> Array:
+        node_ext = (
+            jnp.max(
+                jnp.abs(
+                    template.surface_node_positions - template.center_of_mass[None, :]
+                ),
+                axis=0,
+            )
+            + 0.5 * template.evidence.spacing
+        )
+        return jnp.minimum(node_ext, template.bounding_radius).astype(
+            kinematics.position.dtype
+        )
+
+    all_extents = jnp.stack(
+        [template_half_extents(template) for template in shapes.plan.templates], axis=0
+    )
+    left_ext = all_extents[left_tid]
+    right_ext = all_extents[right_tid]
+    return evaluate_vls_dem_contact(
+        lambda x: sample_by_template(left_tid, x),
+        lambda x: sample_by_template(right_tid, x),
+        kinematics.position[left_idx],
+        kinematics.orientation[left_idx],
+        kinematics.position[right_idx],
+        kinematics.orientation[right_idx],
+        left_ext,
+        right_ext,
+        stiffness=stiffness,
+        smearing_width=smearing_width,
+        quadrature_resolution=quadrature_resolution,
+        energy_exponent=energy_exponent,
+    )
+
+
+@final
+class SurfaceNodeKNNResult(StrictModule):
+    """k-nearest surface-node warm-start indices, distances, and coordinates."""
+
+    indices: Array
+    distances: Array
+    nearest_points: Array
+    valid: Array
+
+
+def knn_surface_node_warm_start(
+    surface_nodes: ArrayLike,
+    query_points: ArrayLike,
+    k: int,
+    /,
+    *,
+    node_mask: ArrayLike | None = None,
+) -> SurfaceNodeKNNResult:
+    """Select the ``k`` nearest level-set surface nodes for closest-point seeding."""
+    if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
+        raise ValueError("k must be a positive integer.")
+    nodes = jnp.asarray(surface_nodes, dtype=jnp.float64)
+    queries = jnp.asarray(query_points, dtype=nodes.dtype)
+    if nodes.ndim != 2 or nodes.shape[0] == 0:
+        raise ValueError("surface_nodes must have nonempty shape (nodes, dimension).")
+    if queries.ndim != 2 or queries.shape[1] != nodes.shape[1]:
+        raise ValueError(
+            "query_points must have shape (queries, dimension) matching surface_nodes."
+        )
+    if k > nodes.shape[0]:
+        raise ValueError("k cannot exceed the number of surface nodes.")
+    if node_mask is None:
+        mask = jnp.ones((nodes.shape[0],), dtype=jnp.bool_)
+    else:
+        mask = jnp.asarray(node_mask, dtype=jnp.bool_)
+        if mask.shape != (nodes.shape[0],):
+            raise ValueError("node_mask must have shape (nodes,).")
+
+    diff = queries[:, None, :] - nodes[None, :, :]
+    dist_sq = jnp.sum(diff * diff, axis=-1)
+    masked_sq = jnp.where(mask[None, :], dist_sq, jnp.inf)
+    neg_top_sq, indices = jax.lax.top_k(-masked_sq, k)
+    top_sq = -neg_top_sq
+    valid = jnp.isfinite(top_sq)
+    pos_sq = valid & (top_sq > 0.0)
+    distances = jnp.where(pos_sq, jnp.sqrt(jnp.where(pos_sq, top_sq, 1.0)), 0.0)
+    nearest_points = nodes[indices]
+    return SurfaceNodeKNNResult(
+        indices.astype(jnp.int32),
+        distances,
+        nearest_points,
+        valid,
+    )
+
+
+def discrete_gradient_normal_force(
+    energy_old: ArrayLike,
+    energy_new: ArrayLike,
+    delta_old: ArrayLike,
+    delta_new: ArrayLike,
+    grad_g: ArrayLike,
+    /,
+    *,
+    analytical_derivative: ArrayLike,
+    displacement: ArrayLike | None = None,
+    tolerance: float = 1.0e-12,
+) -> Array:
+    """Evaluate the discrete-gradient energy-conserving normal covector ``Q_bar_n``.
+
+    Computes ``((U_new - U_old) / (delta_new - delta_old)) * grad_g`` with the
+    exact analytical limit ``analytical_derivative * grad_g`` as
+    ``delta_new -> delta_old``. When ``displacement`` (``dx = x_new - x_old``)
+    is supplied for nonlinear or non-convex contact gap functions ``g(x)``,
+    applies the exact Gonzalez projection so that
+    ``dot(Q_bar_n, dx) == U_new - U_old`` to machine precision.
+    """
+    tol = float(tolerance)
+    if not np.isfinite(tol) or tol <= 0.0:
+        raise ValueError("tolerance must be finite and strictly positive.")
+    u_old = jnp.asarray(energy_old, dtype=jnp.float64)
+    u_new = jnp.asarray(energy_new, dtype=u_old.dtype)
+    d_old = jnp.asarray(delta_old, dtype=u_old.dtype)
+    d_new = jnp.asarray(delta_new, dtype=u_old.dtype)
+    grad = jnp.asarray(grad_g, dtype=u_old.dtype)
+    du_exact = jnp.asarray(analytical_derivative, dtype=u_old.dtype)
+
+    d_u = u_new - u_old
+    d_delta = d_new - d_old
+    non_degenerate = jnp.abs(d_delta) > tol
+    safe_d_delta = jnp.where(non_degenerate, d_delta, 1.0)
+    scalar_slope = jnp.where(non_degenerate, d_u / safe_d_delta, du_exact)
+
+    if grad.ndim > scalar_slope.ndim:
+        q_base = scalar_slope[..., None] * grad
+    else:
+        q_base = scalar_slope * grad
+
+    if displacement is None:
+        return q_base
+
+    dx = jnp.asarray(displacement, dtype=u_old.dtype)
+    if dx.shape != q_base.shape:
+        raise ValueError("displacement must match grad_g shape.")
+    dx_sq = jnp.sum(dx * dx, axis=-1)
+    has_step = dx_sq > (tol * tol)
+    safe_dx_sq = jnp.where(has_step, dx_sq, 1.0)
+    work_error = d_u - jnp.sum(q_base * dx, axis=-1)
+    correction = jnp.where(has_step, work_error / safe_dx_sq, 0.0)
+    return q_base + correction[..., None] * dx
+
+
+@final
+class DeformableLevelSetPullbackResult(StrictModule):
+    """Reference-map total SDF pullback field, gradient, and unit normal."""
+
+    field_value: Array
+    reference_point: Array
+    reference_gradient: Array
+    spatial_gradient: Array
+    unit_normal: Array
+    inverse_deformation_gradient: Array
+    valid: Array
+
+
+def pullback_deformable_level_set(
+    spatial_point: ArrayLike,
+    reference_map_inv: Callable[[Array], Array],
+    reference_sdf: Callable[[Array], Array],
+    /,
+    *,
+    gradient_tolerance: float = 1.0e-12,
+) -> DeformableLevelSetPullbackResult:
+    """Pull back a reference SDF through ``X = reference_map_inv(x)`` for deformable grains.
+
+    Computes the exact deformed signed field ``phi(x, t) = phi_0(X(x, t))`` and
+    pulled-back spatial normal ``F^{-T} grad phi_0 / ||F^{-T} grad phi_0||``
+    where ``F^{-1} = dX/dx``. Supports single points ``(D,)`` and batches
+    ``(N, D)``.
+    """
+    if not callable(reference_map_inv) or not callable(reference_sdf):
+        raise TypeError("reference_map_inv and reference_sdf must be callable.")
+    tol = float(gradient_tolerance)
+    if not np.isfinite(tol) or tol < 0.0:
+        raise ValueError("gradient_tolerance must be finite and nonnegative.")
+
+    point = jnp.asarray(spatial_point, dtype=jnp.float64)
+    if point.ndim not in (1, 2) or point.shape[-1] not in (2, 3):
+        raise ValueError("spatial_point must have shape (D,) or (N, D) with D in {2, 3}.")
+
+    def eval_single(x: Array) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
+        ref_x = jnp.asarray(reference_map_inv(x), dtype=x.dtype)
+        f_inv = jnp.asarray(jax.jacfwd(reference_map_inv)(x), dtype=x.dtype)
+        phi, ref_grad = jax.value_and_grad(
+            lambda r: jnp.asarray(reference_sdf(r), dtype=x.dtype)
+        )(ref_x)
+        spatial_grad = contract("ji,j->i", f_inv, ref_grad)
+        grad_norm = _safe_norm(spatial_grad)
+        valid = (
+            jnp.isfinite(phi)
+            & jnp.all(jnp.isfinite(ref_x))
+            & jnp.all(jnp.isfinite(spatial_grad))
+            & jnp.all(jnp.isfinite(f_inv))
+            & (grad_norm > tol)
+        )
+        safe_norm = jnp.where(grad_norm > tol, grad_norm, 1.0)
+        unit_normal = jnp.where(valid, spatial_grad / safe_norm, 0.0)
+        return phi, ref_x, ref_grad, spatial_grad, unit_normal, f_inv, valid
+
+    if point.ndim == 1:
+        phi, ref_x, ref_grad, spatial_grad, unit_normal, f_inv, valid = eval_single(point)
+    else:
+        phi, ref_x, ref_grad, spatial_grad, unit_normal, f_inv, valid = jax.vmap(
+            eval_single
+        )(point)
+    return DeformableLevelSetPullbackResult(
+        phi,
+        ref_x,
+        ref_grad,
+        spatial_grad,
+        unit_normal,
+        f_inv,
+        valid,
+    )
+
+
 __all__ = [
+    "DeformableLevelSetPullbackResult",
     "LevelSetMassPropertyEvidence",
     "LevelSetShapeTemplatePlan",
     "LevelSetRigidShapeSetPlan",
     "PreparedLevelSetRigidShapeSet",
     "LevelSetPointQueryResult",
+    "SurfaceNodeKNNResult",
+    "VLSDEMContactResult",
+    "discrete_gradient_normal_force",
     "evaluate_level_set_point_query",
+    "evaluate_vls_dem_contact",
+    "evaluate_vls_dem_voxel_contact",
+    "knn_surface_node_warm_start",
+    "pullback_deformable_level_set",
 ]

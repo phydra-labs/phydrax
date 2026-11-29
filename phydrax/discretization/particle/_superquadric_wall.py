@@ -21,6 +21,8 @@ from ._rigid_contact import RigidContactGeometry
 from ._superquadric_contact import (
     _principal_curvature,
     _support_local,
+    poly_superellipsoid_curvature,
+    PreparedPolySuperEllipsoidSet,
     PreparedSuperquadricSet,
 )
 from ._triangle_wall import PreparedTriangleWall
@@ -111,10 +113,19 @@ def _segment_closest(point: Array, start: Array, end: Array) -> tuple[Array, Arr
 
 
 def _support(
-    rotation: Array, axes: Array, first: Array, second: Array, direction: Array
+    rotation: Array,
+    axes_pos: Array,
+    axes_neg: Array,
+    com_offset: Array,
+    first: Array,
+    second: Array,
+    direction: Array,
 ) -> Array:
     local_direction = contract("...ji,...j->...i", rotation, direction)
-    local = jax.vmap(_support_local)(local_direction, axes, first, second)
+    octant_axes = jnp.where(local_direction >= 0.0, axes_pos, axes_neg)
+    local = (
+        jax.vmap(_support_local)(local_direction, octant_axes, first, second) - com_offset
+    )
     return contract("...ij,...j->...i", rotation, local)
 
 
@@ -138,7 +149,9 @@ def _feature_candidate(
     plan: SuperquadricTriangleContactPlan,
     center: Array,
     rotation: Array,
-    axes: Array,
+    axes_pos: Array,
+    axes_neg: Array,
+    com_offset: Array,
     first: Array,
     second: Array,
     start: Array,
@@ -151,7 +164,9 @@ def _feature_candidate(
     )
 
     def iteration(_: Array, current: Array) -> Array:
-        body_witness = center + _support(rotation, axes, first, second, -current)
+        body_witness = center + _support(
+            rotation, axes_pos, axes_neg, com_offset, first, second, -current
+        )
         wall_witness, _ = _segment_closest(body_witness, start, end)
         wall_witness = jnp.where(is_vertex[:, None], start, wall_witness)
         separation = body_witness - wall_witness
@@ -164,21 +179,22 @@ def _feature_candidate(
         )
 
     axis = jax.lax.fori_loop(0, plan.iterations, iteration, axis)
-    body_witness = center + _support(rotation, axes, first, second, -axis)
+    body_witness = center + _support(
+        rotation, axes_pos, axes_neg, com_offset, first, second, -axis
+    )
     wall_witness, parameter = _segment_closest(body_witness, start, end)
     wall_witness = jnp.where(is_vertex[:, None], start, wall_witness)
     separation = body_witness - wall_witness
     gap = jnp.sum(separation * axis, axis=-1)
     tangent = separation - gap[:, None] * axis
-    residual = jnp.linalg.norm(tangent, axis=-1) / jnp.maximum(
-        jnp.min(axes, axis=-1), 1.0e-30
-    )
+    min_axis = jnp.minimum(jnp.min(axes_pos, axis=-1), jnp.min(axes_neg, axis=-1))
+    residual = jnp.linalg.norm(tangent, axis=-1) / jnp.maximum(min_axis, 1.0e-30)
     return axis, gap, body_witness, wall_witness, parameter, residual
 
 
 def superquadric_triangle_contact_geometry(
     plan: SuperquadricTriangleContactPlan,
-    shapes: PreparedSuperquadricSet,
+    shapes: PreparedSuperquadricSet | PreparedPolySuperEllipsoidSet,
     kinematics: RigidBodyKinematics,
     wall: PreparedTriangleWall,
     /,
@@ -188,8 +204,10 @@ def superquadric_triangle_contact_geometry(
 ) -> SuperquadricWallContactResult:
     if not isinstance(plan, SuperquadricTriangleContactPlan):
         raise TypeError("plan must be SuperquadricTriangleContactPlan.")
-    if not isinstance(shapes, PreparedSuperquadricSet):
-        raise TypeError("shapes must be PreparedSuperquadricSet.")
+    if not isinstance(shapes, (PreparedSuperquadricSet, PreparedPolySuperEllipsoidSet)):
+        raise TypeError(
+            "shapes must be PreparedSuperquadricSet or PreparedPolySuperEllipsoidSet."
+        )
     if not isinstance(kinematics, RigidBodyKinematics):
         raise TypeError("kinematics must be RigidBodyKinematics.")
     if not isinstance(wall, PreparedTriangleWall):
@@ -200,12 +218,21 @@ def superquadric_triangle_contact_geometry(
     face = jnp.tile(jnp.arange(face_count, dtype=jnp.int32), particle_count)
     center = kinematics.position[owner]
     rotation = quaternion_rotation_matrix(kinematics.orientation[owner])
+    is_poly = isinstance(shapes, PreparedPolySuperEllipsoidSet)
+    base_dtype = shapes.semi_axes_pos.dtype if is_poly else shapes.semi_axes.dtype
     scales = (
-        jnp.ones((particle_count,), dtype=shapes.semi_axes.dtype)
+        jnp.ones((particle_count,), dtype=base_dtype)
         if shape_scale is None
         else shape_scale
     )
-    axes = shapes.semi_axes[owner] * scales[owner, None]
+    if is_poly:
+        axes_pos = shapes.semi_axes_pos[owner] * scales[owner, None]
+        axes_neg = shapes.semi_axes_neg[owner] * scales[owner, None]
+        com_offset = shapes.geometric_center_offsets[owner] * scales[owner, None]
+    else:
+        axes_pos = shapes.semi_axes[owner] * scales[owner, None]
+        axes_neg = axes_pos
+        com_offset = jnp.zeros_like(axes_pos)
     first = shapes.first_blockiness[owner]
     second = shapes.second_blockiness[owner]
     vertices = wall.face_vertices[face]
@@ -217,7 +244,9 @@ def superquadric_triangle_contact_geometry(
         -face_normal,
         face_normal,
     )
-    body_face = center + _support(rotation, axes, first, second, -oriented_face_normal)
+    body_face = center + _support(
+        rotation, axes_pos, axes_neg, com_offset, first, second, -oriented_face_normal
+    )
     face_gap = jnp.sum((body_face - a) * oriented_face_normal, axis=-1)
     wall_face = body_face - face_gap[:, None] * oriented_face_normal
     barycentric = _barycentric(wall_face, a, b, c)
@@ -230,7 +259,9 @@ def superquadric_triangle_contact_geometry(
     ends = jnp.stack((b, c, a), axis=1)
     center_repeated = jnp.repeat(center, 3, axis=0)
     rotation_repeated = jnp.repeat(rotation, 3, axis=0)
-    axes_repeated = jnp.repeat(axes, 3, axis=0)
+    axes_pos_repeated = jnp.repeat(axes_pos, 3, axis=0)
+    axes_neg_repeated = jnp.repeat(axes_neg, 3, axis=0)
+    com_repeated = jnp.repeat(com_offset, 3, axis=0)
     first_repeated = jnp.repeat(first, 3, axis=0)
     second_repeated = jnp.repeat(second, 3, axis=0)
     starts_flat = starts.reshape((-1, 3))
@@ -242,7 +273,9 @@ def superquadric_triangle_contact_geometry(
             plan,
             center_repeated,
             rotation_repeated,
-            axes_repeated,
+            axes_pos_repeated,
+            axes_neg_repeated,
+            com_repeated,
             first_repeated,
             second_repeated,
             starts_flat,
@@ -281,11 +314,13 @@ def superquadric_triangle_contact_geometry(
             plan,
             center_vertex,
             rotation_repeated,
-            axes_repeated,
+            axes_pos_repeated,
+            axes_neg_repeated,
+            com_repeated,
             first_repeated,
             second_repeated,
             vertex_points,
-            vertex_points + jnp.asarray([1.0, 0.0, 0.0]),
+            vertex_points + jnp.asarray([[1.0, 0.0, 0.0]], dtype=vertex_points.dtype),
             vertex_direction,
             jnp.ones((center_vertex.shape[0],), dtype=jnp.bool_),
         )
@@ -348,12 +383,16 @@ def superquadric_triangle_contact_geometry(
         jnp.where(selected <= 3, edge_id, vertex_id),
     )
     object_id = jnp.where(selected == 0, wall.triangle_ids[face], 0)
-    broadphase_distance = jnp.linalg.norm(
-        jnp.maximum(
-            jnp.maximum(wall.aabb_lower[face] - center, center - wall.aabb_upper[face]),
-            0.0,
-        ),
-        axis=-1,
+    broadphase_delta = jnp.maximum(
+        jnp.maximum(wall.aabb_lower[face] - center, center - wall.aabb_upper[face]),
+        0.0,
+    )
+    broadphase_sq = jnp.sum(broadphase_delta * broadphase_delta, axis=-1)
+    broadphase_pos = broadphase_sq > 0.0
+    broadphase_distance = jnp.where(
+        broadphase_pos,
+        jnp.sqrt(jnp.where(broadphase_pos, broadphase_sq, 1.0)),
+        0.0,
     )
     broadphase = broadphase_distance <= (
         shapes.bounding_radii[owner] * scales[owner] + plan.interaction_range
@@ -370,10 +409,20 @@ def superquadric_triangle_contact_geometry(
     )
     valid = active & broadphase & selected_valid & finite
     local_body = contract("...ji,...j->...i", rotation, body_witness - center)
-    body_curvature, body_curvature_valid, curvature_margin = jax.vmap(
-        _principal_curvature
-    )(local_body, axes, first, second)
-    body_mean_curvature = 0.5 * jnp.sum(body_curvature, axis=-1)
+    if isinstance(shapes, PreparedPolySuperEllipsoidSet):
+        geom_body = local_body + com_offset
+        blend = shapes.plan.octant_blend_width
+        body_mean_curvature, _, _, body_curvature_valid = jax.vmap(
+            lambda x, ap, an, p, q: poly_superellipsoid_curvature(
+                x, ap, an, p, q, octant_blend_width=blend
+            )
+        )(geom_body, axes_pos, axes_neg, first, second)
+        curvature_margin = jnp.where(body_curvature_valid, body_mean_curvature, 0.0)
+    else:
+        body_curvature, body_curvature_valid, curvature_margin = jax.vmap(
+            _principal_curvature
+        )(local_body, axes_pos, first, second)
+        body_mean_curvature = 0.5 * jnp.sum(body_curvature, axis=-1)
     feature_radius = jnp.where(
         feature_kind == 0,
         jnp.inf,

@@ -73,9 +73,14 @@ def _minimum_image_from_fractional(
     nondifferentiable integer images; Cartesian subtraction preserves transverse
     components of lower-rank lattices and the displacement/cell derivatives.
     """
+    lead = (1,) * (fractional.ndim - 1)
     central = jax.lax.stop_gradient(jnp.round(fractional).astype(jnp.int32))
-    central = jnp.where(periodic_mask, central, 0)
-    shifts = central[..., None, :] + image_shifts
+    central = jnp.where(
+        periodic_mask.reshape(lead + (periodic_mask.shape[-1],)),
+        central,
+        jnp.asarray(0, dtype=jnp.int32),
+    )
+    shifts = central[..., None, :] + image_shifts.reshape(lead + image_shifts.shape)
     translations = contract(
         "...si,ij->...sj",
         shifts.astype(displacement.dtype),
@@ -427,9 +432,12 @@ class PeriodicCell(StrictModule, NonTrainableState):
     def fractional(self, position: ArrayLike, /) -> Array:
         value = jnp.asarray(position)
         self._require_ambient(value, "positions")
+        origin = self.origin.astype(value.dtype).reshape(
+            (1,) * (value.ndim - 1) + (self.ambient_dimension,)
+        )
         return contract(
             "...i,ij->...j",
-            value - self.origin.astype(value.dtype),
+            value - origin,
             self.inverse_vectors.astype(value.dtype),
             backend="jax",
         )
@@ -437,7 +445,10 @@ class PeriodicCell(StrictModule, NonTrainableState):
     def cartesian(self, fractional: ArrayLike, /) -> Array:
         value = jnp.asarray(fractional)
         self._require_fractional(value)
-        return self.origin.astype(value.dtype) + contract(
+        origin = self.origin.astype(value.dtype).reshape(
+            (1,) * (value.ndim - 1) + (self.ambient_dimension,)
+        )
+        return origin + contract(
             "...i,ij->...j", value, self.vectors.astype(value.dtype), backend="jax"
         )
 
@@ -446,7 +457,8 @@ class PeriodicCell(StrictModule, NonTrainableState):
         self._require_ambient(value, "positions")
         fractional = self.fractional(value)
         raw_images = jax.lax.stop_gradient(jnp.floor(fractional).astype(jnp.int32))
-        images = jnp.where(self.periodic_mask, raw_images, 0)
+        mask = self.periodic_mask.reshape((1,) * (fractional.ndim - 1) + (self.rank,))
+        images = jnp.where(mask, raw_images, jnp.asarray(0, dtype=jnp.int32))
         translation = contract(
             "...i,ij->...j",
             images.astype(value.dtype),
@@ -484,9 +496,12 @@ class PeriodicCell(StrictModule, NonTrainableState):
         value = jnp.asarray(position)
         self._require_ambient(value, "positions")
         inverse, successful = self.inverse_for_vectors_with_status(vectors)
+        origin = self.origin.astype(value.dtype).reshape(
+            (1,) * (value.ndim - 1) + (self.ambient_dimension,)
+        )
         fractional = contract(
             "...i,ij->...j",
-            value - self.origin.astype(value.dtype),
+            value - origin,
             inverse.astype(value.dtype),
             backend="jax",
         )
@@ -627,9 +642,12 @@ class PeriodicCell(StrictModule, NonTrainableState):
         value = jnp.asarray(position)
         self._require_ambient(value, "positions")
         inverse = self.inverse_for_vectors(vectors).astype(value.dtype)
+        origin = self.origin.astype(value.dtype).reshape(
+            (1,) * (value.ndim - 1) + (self.ambient_dimension,)
+        )
         return contract(
             "...i,ij->...j",
-            value - self.origin.astype(value.dtype),
+            value - origin,
             inverse,
             backend="jax",
         )
@@ -642,9 +660,10 @@ class PeriodicCell(StrictModule, NonTrainableState):
         matrix = jnp.asarray(vectors, dtype=value.dtype)
         if matrix.shape != self.vectors.shape:
             raise ValueError("Dynamic lattice vectors must match the prepared shape.")
-        return self.origin.astype(value.dtype) + contract(
-            "...i,ij->...j", value, matrix, backend="jax"
+        origin = self.origin.astype(value.dtype).reshape(
+            (1,) * (value.ndim - 1) + (self.ambient_dimension,)
         )
+        return origin + contract("...i,ij->...j", value, matrix, backend="jax")
 
     def wrap_with_vectors(
         self, position: ArrayLike, vectors: ArrayLike, /
@@ -654,7 +673,8 @@ class PeriodicCell(StrictModule, NonTrainableState):
         matrix = jnp.asarray(vectors, dtype=value.dtype)
         fractional = self.fractional_with_vectors(value, matrix)
         raw_images = jax.lax.stop_gradient(jnp.floor(fractional).astype(jnp.int32))
-        images = jnp.where(self.periodic_mask, raw_images, 0)
+        mask = self.periodic_mask.reshape((1,) * (fractional.ndim - 1) + (self.rank,))
+        images = jnp.where(mask, raw_images, jnp.asarray(0, dtype=jnp.int32))
         translation = contract(
             "...i,ij->...j", images.astype(value.dtype), matrix, backend="jax"
         )
