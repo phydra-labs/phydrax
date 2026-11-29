@@ -79,7 +79,7 @@ explicit trusted type without reading the environment or filling defaults.
 
 ::: phydrax.config.ProviderConfig
 
-`ProviderConfig.library_paths` accepts `LibrarySetting` keys `meshcore`, `metis`,
+`ProviderConfig.library_paths` accepts `LibrarySetting` key `meshcore`
 and the CUDA component settings below. CUDA overrides are intended for explicit
 development or site builds and must be configured before first component use:
 
@@ -152,5 +152,3 @@ the NVIDIA dependencies selected from installed wheels.
 ::: phydrax.config.RankPromotion
 
 ::: phydrax.config.TransferGuard
-
-::: phydrax.config.WorkerSetting

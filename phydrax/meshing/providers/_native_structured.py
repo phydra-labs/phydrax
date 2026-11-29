@@ -520,7 +520,9 @@ def structured_support_issues(
         for control in specification.size_controls
     ):
         issues.append("uniform size controls bound to the complete source scope")
-    if specification.periodic_constraints or specification.layer_controls:
+    if specification.periodic_constraints or (
+        isinstance(specification, VolumeMeshingSpec) and specification.layer_controls
+    ):
         issues.append(
             "periodic and layer controls outside the explicit block declaration"
         )
@@ -536,10 +538,6 @@ def structured_support_issues(
         if specification.maximum_normal_deviation is not None:
             issues.append(
                 "normal-deviation compliance not represented by the declared block contract"
-            )
-        if specification.background_metric is not None:
-            issues.append(
-                "background metrics not represented by the declared block contract"
             )
     if isinstance(specification, VolumeMeshingSpec):
         controls_by_region, region_issues = _region_control_bindings(

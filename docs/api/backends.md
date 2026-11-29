@@ -64,7 +64,7 @@ native companions. The experimental oneAPI stack uses JAX 0.12.0 with JAXlib
 0.11.2 and `jax-oneapi-plugin[with-oneapi]` 0.11.2. This mixed frontend/runtime
 pair is **not Intel's documented matched release**. Intel's compute GPU driver
 is an external prerequisite. The TPU stack uses JAX/JAXlib 0.12.0 and upstream
-`libtpu` 0.0.50; Cloud TPU provisioning is outside the package's scope.
+stable `libtpu` releases matching `0.0.50.*`; Cloud TPU provisioning is outside the package's scope.
 Both installation envelopes require native Linux x86_64, not macOS, Windows,
 or ARM. TPU's selected wheel requires glibc 2.31 or newer.
 
@@ -536,11 +536,13 @@ and version evidence.
 
 ## Clarabel conic programming
 
-Clarabel 0.11.1 is an optional host interior-point backend for LP, QP, and the
-public Phydrax cone product. Install `phydrax[clarabel]` and select
-`ClarabelInteriorPoint` explicitly. The provider retains settings and version
-evidence; the optimization adapter maps cone and bound layouts, restores rotated-SOC
-coordinates, and independently audits original-coordinate KKT residuals and rays.
+Clarabel is an optional host interior-point backend for LP, QP, and the public
+Phydrax cone product. Install `phydrax[clarabel]` and select
+`ClarabelInteriorPoint` explicitly. The initial qualification targeted
+Clarabel 0.11.1; the extra allows `clarabel>=0.11.1,<0.12`. The provider retains
+settings and version evidence; the optimization adapter maps cone and bound
+layouts, restores rotated-SOC coordinates, and independently audits
+original-coordinate KKT residuals and rays.
 
 Clarabel execution transfers dense or canonical sparse program data to SciPy CSC on
 the host. It is not JIT-compatible and exposes no PhydraX differentiation mode. No
@@ -571,6 +573,9 @@ it is not Clarabel code running on an accelerator.
 ## SCIP mixed-integer programming
 
 SCIP is an optional host MILP provider installed with `phydrax[scip]`.
+The adapter was introduced against PySCIPOpt 6.2.1; the extra allows
+`pyscipopt>=6.2.1,<7`. Provider evidence records the version actually used.
+
 `SCIPMixedInteger` consumes canonical `LinearProgram` data through PySCIPOpt;
 the canonical program remains the source of truth and every returned incumbent
 passes the same independent mixed-integer primal audit as native search.

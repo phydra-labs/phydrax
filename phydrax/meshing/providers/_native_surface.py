@@ -507,14 +507,10 @@ def _support_issues(
         issues.append(
             "a conforming affine triangle or tensor-spline quadrilateral target in ambient dimension three"
         )
-    if specification.background_metric is not None:
-        issues.append("background metrics outside the isotropic physical size schedule")
     if specification.planar_embedding is not None:
         issues.append("planar embeddings on a three-dimensional source surface")
     if specification.periodic_constraints:
         issues.append("periodic surface constraints")
-    if specification.layer_controls:
-        issues.append("boundary layers on a surface-only output")
     if specification.patch_controls:
         issues.append("explicit patch controls not represented by the source patch chart")
     if specification.region_controls:

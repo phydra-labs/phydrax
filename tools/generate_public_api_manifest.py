@@ -52,7 +52,7 @@ def _validate_public_path(path: str, /) -> None:
 def _export_value(module: ModuleType, name: str, qualified_name: str, /) -> object:
     # Lazily exported submodules are discovered by module spec so the traversal
     # never depends on which submodules earlier code happened to import; lazy
-    # leaf values are not resolved, because they may require optional providers.
+    # leaf values are not resolved, because they may load optional dependencies.
     if name in module.__dict__ and not isinstance(module.__dict__[name], ModuleType):
         return module.__dict__[name]
     if "__path__" in module.__dict__:

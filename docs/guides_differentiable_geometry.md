@@ -107,9 +107,9 @@ if not result.accepted:
 ```
 
 The normal gauge describes one mesh parameterization. It is not the derivative
-of an external mesher and does not preserve arbitrary tangential CAD
-correspondence. Use a chart-based provider when tangential material identity is
-part of the model.
+of a topology-changing meshing operation and does not preserve arbitrary
+tangential CAD correspondence. Use a source chart when tangential material
+identity is part of the model.
 
 ## Implicit surface discovery
 

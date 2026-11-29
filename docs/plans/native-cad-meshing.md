@@ -1,5 +1,15 @@
 # Native CAD and meshing: clean integration plan
 
+> Historical integration plan. Its provider proposals and commands do not
+> describe current usage; see the [native CAD and meshing guide](../guides_native_cad.md).
+
+Historical third-party investigation references: the
+[VoroCrust upstream source](https://github.com/sandialabs/vorocrust-meshing)
+and Ansys Prime's [Part API](https://prime.docs.pyansys.com/version/stable/api/_autosummary/ansys.meshing.prime.Part.html),
+[FileIO API](https://prime.docs.pyansys.com/version/stable/api/_autosummary/ansys.meshing.prime.FileIO.html),
+and [Prime Server requirements](https://prime.docs.pyansys.com/version/stable/getting_started/index.html).
+These references do not imply product support.
+
 ## 1. Decision, baseline, and scope
 
 This is an implementation plan, not implementation authorization. No project code, tests, builds, benchmarks, or generators were run while preparing it. The source review used current `dev` at `7bdc501d0` and the donor branch `feature/native-meshing-20260929` at `c56614a9f`. Relevant paths were inspected in their existing worktrees. Source/test presence is not qualification evidence.

@@ -19,7 +19,9 @@ def native_volume(
     group: phx.execution.ExecutionGroup,
     prove: bool,
 ) -> None:
-    plan = NativeMeshingProvider().plan(source, specification)
+    provider = NativeMeshingProvider()
+    assert_type(provider.info(), phx.meshing.MeshingProviderInfo)
+    plan = provider.plan(source, specification)
     assert_type(plan, NativeMeshingPlan)
     assert_type(plan.execute(), phx.meshing.CellMeshingCandidate)
     assert_type(plan.execute(prove=True), phx.meshing.CellMeshingResult)

@@ -710,7 +710,7 @@ class OversetPolicy(StrictModule, NonTrainableState):
     ``"finest-donor"`` prefers the finer donor cell and breaks ties by the
     higher part priority. Donors are active cells; ``fringe_donors=True``
     also admits fringe cells (cells with a receptor vertex, never hole
-    cells) for receptors that no active cell contains, as TIOGA's donors do.
+    cells) for receptors that no active cell contains.
     Such a donor chains receptors; it is serial-only.
     """
 

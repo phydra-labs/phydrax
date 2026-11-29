@@ -57,7 +57,6 @@ from ...sparse import EdgeRelation, gather_routes, route_reduce, RouteReduction
 from ...typing import checked
 from .._assembly import MeshPart
 from .._lineage import MeshLineage
-from .._metis import metis_identity, metis_partition, MetisPartitionError
 from .._periodic import (
     _periodic_cell_layout,
     _periodic_collapse_owners,
@@ -191,13 +190,12 @@ def _periodic_mesh(part: MeshPart, /) -> CellMesh | None:
 
 
 class MeshPartitionKind(StrEnum):
-    """Ownership route: curve, native graph, explicit METIS comparison, or provider."""
+    """Ownership from a space-filling curve, native graph, or explicit input."""
 
     MORTON = "morton"
     HILBERT = "hilbert"
     GRAPH = "graph"
-    METIS = "metis"
-    PROVIDER = "provider"
+    SUPPLIED = "supplied"
 
 
 @final
@@ -206,9 +204,8 @@ class MeshPartitionPolicy(StrictModule, NonTrainableState):
 
     ``maximum_imbalance`` is the requested maximum part-weight / mean-part-weight
     target for graph routes and the target whose measured feasibility is reported
-    for every route. Curve routes also retain ``curve_depth``; only the explicit
-    METIS comparison uses ``graph_seed``. Equal curve codes are ordered by stable
-    global cell ID.
+    for every route. Curve routes also retain ``curve_depth``. Equal curve codes
+    are ordered by stable global cell ID.
 
     """
 
@@ -217,7 +214,6 @@ class MeshPartitionPolicy(StrictModule, NonTrainableState):
     halo_width: int = eqx.field(static=True)
     maximum_imbalance: float = eqx.field(static=True)
     curve_depth: int = eqx.field(static=True)
-    graph_seed: int = eqx.field(static=True)
     policy_id: str = eqx.field(static=True)
 
     def __init__(
@@ -229,19 +225,16 @@ class MeshPartitionPolicy(StrictModule, NonTrainableState):
         halo_width: int = 1,
         maximum_imbalance: float = 1.05,
         curve_depth: int = 16,
-        graph_seed: int = 0,
     ) -> None:
         if not isinstance(kind, MeshPartitionKind):
             raise TypeError("kind must be MeshPartitionKind.")
-        counts = (part_count, halo_width, curve_depth, graph_seed)
+        counts = (part_count, halo_width, curve_depth)
         if any(isinstance(value, bool) for value in counts):
             raise TypeError("Partition policy counts must be integers.")
-        parts, width, depth, seed = (operator.index(value) for value in counts)
+        parts, width, depth = (operator.index(value) for value in counts)
         tolerance = float(maximum_imbalance)
-        if parts <= 0 or width < 0 or seed < 0:
-            raise ValueError(
-                "Partition count must be positive; halo width and seed non-negative."
-            )
+        if parts <= 0 or width < 0:
+            raise ValueError("Partition count must be positive; halo width non-negative.")
         if not 1 <= depth <= _MAXIMUM_CURVE_DEPTH:
             raise ValueError(
                 f"Curve depth must lie in [1, {_MAXIMUM_CURVE_DEPTH}] bits per axis."
@@ -253,16 +246,11 @@ class MeshPartitionPolicy(StrictModule, NonTrainableState):
             and depth != 16
         ):
             raise ValueError("curve_depth applies only to Morton and Hilbert routes.")
-        if kind is not MeshPartitionKind.METIS and seed != 0:
-            raise ValueError(
-                "graph_seed applies only to the explicit METIS comparison route."
-            )
         self.kind = kind
         self.part_count = parts
         self.halo_width = width
         self.maximum_imbalance = tolerance
         self.curve_depth = depth
-        self.graph_seed = seed
         self.policy_id = canonical_fingerprint(
             {
                 "kind": "mesh-partition-policy",
@@ -273,7 +261,6 @@ class MeshPartitionPolicy(StrictModule, NonTrainableState):
                 "curve_depth": depth
                 if kind in (MeshPartitionKind.MORTON, MeshPartitionKind.HILBERT)
                 else None,
-                "graph_seed": seed if kind is MeshPartitionKind.METIS else None,
             }
         )
 
@@ -539,7 +526,7 @@ class MeshDistribution(StrictModule, NonTrainableState):
         split_factors: tuple[int, ...] | None = None,
         halo_width: int = 1,
         cell_weights: ArrayLike | None = None,
-        partition_kind: MeshPartitionKind = MeshPartitionKind.PROVIDER,
+        partition_kind: MeshPartitionKind = MeshPartitionKind.SUPPLIED,
         partition_provenance: str = "supplied-ownership",
         partition_feasible: bool = True,
     ) -> None:
@@ -1755,8 +1742,8 @@ def _partition_owners(
     ownership: ArrayLike | None,
     /,
 ) -> tuple[np.ndarray, str, bool]:
-    if ownership is not None and policy.kind is not MeshPartitionKind.PROVIDER:
-        raise ValueError("Supplied ownership requires the PROVIDER partition route.")
+    if ownership is not None and policy.kind is not MeshPartitionKind.SUPPLIED:
+        raise ValueError("Explicit ownership requires the SUPPLIED partition route.")
     periodic_mesh, periodic_layout = _periodic_layout(part)
     partition_weights = weights
     cell_ids = _native_cell_ids(part)
@@ -1822,45 +1809,12 @@ def _partition_owners(
                 else _periodic_expand_owners(quotient_owner, periodic_layout)
             )
             return owner, result.provenance, result.feasible
-        case MeshPartitionKind.METIS:
-            if policy.part_count > partition_weights.size:
-                raise ValueError("part_count exceeds the number of cells.")
-            if periodic_layout is None:
-                adjacency = _carrier_adjacency(part)
-            else:
-                periodic_mesh = _require_periodic_mesh(periodic_mesh)
-                adjacency = _periodic_quotient_adjacency(periodic_mesh)
-            quotient_owner = metis_partition(
-                np.asarray(adjacency.offsets),
-                np.asarray(adjacency.neighbors),
-                partition_weights,
-                policy.part_count,
-                imbalance=policy.maximum_imbalance,
-                seed=policy.graph_seed,
-            )
-            if np.unique(quotient_owner).size != policy.part_count:
-                raise MetisPartitionError("METIS left at least one part empty.")
-            owner = (
-                quotient_owner
-                if periodic_layout is None
-                else _periodic_expand_owners(quotient_owner, periodic_layout)
-            )
-            return (
-                owner,
-                metis_identity(),
-                _balance_feasible(
-                    quotient_owner,
-                    partition_weights,
-                    policy.part_count,
-                    policy.maximum_imbalance,
-                ),
-            )
-        case MeshPartitionKind.PROVIDER:
+        case MeshPartitionKind.SUPPLIED:
             if ownership is None:
-                raise ValueError("The PROVIDER partition route requires ownership.")
+                raise ValueError("The SUPPLIED partition route requires ownership.")
             owner = np.asarray(ownership)
             if owner.shape != weights.shape or owner.dtype.kind not in "iu":
-                raise ValueError("Provider ownership must be an integer per native cell.")
+                raise ValueError("Supplied ownership must be an integer per native cell.")
             quotient_owner = (
                 owner
                 if periodic_layout is None
@@ -1870,7 +1824,7 @@ def _partition_owners(
                 owner = _periodic_expand_owners(quotient_owner, periodic_layout)
             return (
                 owner,
-                "provider-ownership",
+                "supplied-ownership",
                 _balance_feasible(
                     quotient_owner,
                     partition_weights,
@@ -1892,9 +1846,8 @@ def prepare_mesh_distribution(
 ) -> MeshDistribution:
     """Partition one part by ``policy`` and build its ghost layers.
 
-    ``cell_weights`` and provider ``ownership`` follow native cell order.
-    GRAPH is always the native meshcore partition; METIS is an explicit
-    comparison route and is never selected as a fallback.
+    ``cell_weights`` and supplied ``ownership`` follow native cell order.
+    ``GRAPH`` uses native meshcore graph partitioning.
     """
     if not isinstance(part, MeshPart):
         raise TypeError("part must be MeshPart.")
@@ -2026,7 +1979,7 @@ def _transition_owners(
         raise ValueError(
             "Distribution transitions cannot change periodic quotient topology."
         )
-    if policy.kind is MeshPartitionKind.PROVIDER:
+    if policy.kind is MeshPartitionKind.SUPPLIED:
         owner, provenance, feasible = _partition_owners(
             target_part, weights, policy, ownership
         )
@@ -2344,13 +2297,13 @@ def prepare_distribution_transition(
     majority owner, and created cells the majority owner of owned neighbors.
     If that ownership exceeds ``policy.maximum_imbalance`` (or leaves a part
     empty) the target is repartitioned by ``policy`` and parts are renamed to
-    the source ranks they overlap most, minimizing migration. The PROVIDER
-    route takes target ``ownership`` as supplied.
+    the source ranks they overlap most, minimizing migration. The ``SUPPLIED``
+    route takes explicit target ``ownership``.
     """
     if not isinstance(policy, MeshPartitionPolicy):
         raise TypeError("policy must be MeshPartitionPolicy.")
-    if ownership is not None and policy.kind is not MeshPartitionKind.PROVIDER:
-        raise ValueError("Supplied ownership requires the PROVIDER partition route.")
+    if ownership is not None and policy.kind is not MeshPartitionKind.SUPPLIED:
+        raise ValueError("Explicit ownership requires the SUPPLIED partition route.")
     routes = _lineage_routes(source, target_part, lineage)
     if policy.part_count != source.partition.part_count:
         raise ValueError("Distribution transitions keep the source part count.")

@@ -364,7 +364,7 @@ class MPAXr2HPDHG(AbstractConvexProgramMethod):
 
 
 class ClarabelInteriorPoint(AbstractConvexProgramMethod):
-    """Clarabel 0.11.1 host interior-point method for quadratic-conic programs."""
+    """Optional Clarabel host interior-point method for quadratic-conic programs."""
 
     plan: ClarabelPlan
 

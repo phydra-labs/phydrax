@@ -1,5 +1,9 @@
 # Native meshing kernels
 
+> Development record. External tools named below are independent benchmark or
+> test references, not supported Phydrax CAD or meshing routes. For current
+> usage, see the [meshing guide](../guides_meshing.md).
+
 Goal: Phydrax's own meshing is the fastest of the measured tools on every relevant row, natively, with
 certification of the produced mesh as a separate after-the-fact step. Design, evidence and baselines:
 the redesign document and its ledgers (`.tmp/NATIVE_MESHING_DESIGN.md`, `.tmp/ledger/`, `.tmp/studies/`

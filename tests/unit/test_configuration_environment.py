@@ -346,23 +346,18 @@ def test_native_numerics_environment_is_pure_and_restorable() -> None:
 def test_native_provider_environment_retains_empty_text_and_aggregate_keys() -> None:
     environment = {
         "PHYDRAX_MESHCORE_LIBRARY": "",
-        "PHYDRAX_METIS_LIBRARY": "/metis",
         "PHYDRAX_CUDA_CUDSS_LIBRARY": "/cuda/cudss",
         "PHYDRAX_CUDA_AMGX_LIBRARY": "/cuda/amgx",
         "PHYDRAX_CUDA_QUDA_LIBRARY": "/cuda/quda",
-        "PHYDRAX_MMG_WORKER": "",
-        "PHYDRAX_TIOGA_WORKER": "/tioga",
     }
     resolved = pxconfig.resolve(pxconfig.ProviderConfig, environment=environment)
     assert resolved.value == pxconfig.ProviderConfig(
         library_paths={
             "meshcore": "",
-            "metis": "/metis",
             "cuda_cudss": "/cuda/cudss",
             "cuda_amgx": "/cuda/amgx",
             "cuda_quda": "/cuda/quda",
         },
-        workers={"mmg": "", "tioga": "/tioga"},
     )
     origins = {origin.path: origin.environment_keys for origin in resolved.origins}
     assert origins == {
@@ -371,9 +366,7 @@ def test_native_provider_environment_retains_empty_text_and_aggregate_keys() -> 
             "PHYDRAX_CUDA_CUDSS_LIBRARY",
             "PHYDRAX_CUDA_QUDA_LIBRARY",
             "PHYDRAX_MESHCORE_LIBRARY",
-            "PHYDRAX_METIS_LIBRARY",
         ),
-        "workers": ("PHYDRAX_MMG_WORKER", "PHYDRAX_TIOGA_WORKER"),
     }
     assert (
         pxconfig.ResolvedConfig.from_record(pxconfig.ProviderConfig, resolved.to_record())
@@ -382,11 +375,10 @@ def test_native_provider_environment_retains_empty_text_and_aggregate_keys() -> 
     overridden = pxconfig.resolve(
         pxconfig.ProviderConfig,
         environment=environment,
-        values={"library_paths": {"metis": None}},
-        overrides=["workers={'mmg': '/override'}"],
+        values={"library_paths": {"meshcore": None}},
+        overrides=["library_paths={'cuda_cudss': '/override'}"],
     )
-    assert overridden.value.library_paths == {"metis": None}
-    assert overridden.value.workers == {"mmg": "/override"}
+    assert overridden.value.library_paths == {"cuda_cudss": "/override"}
     assert all(origin.environment_keys == () for origin in overridden.origins)
 
 

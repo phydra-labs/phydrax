@@ -1,7 +1,7 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
-"""Bind one physical interface between two independently meshed parts of a B-Rep.
+"""Bind one physical interface between two independently meshed parts of a native B-Rep.
 
 Two rectangles share the B-Rep edge x = 0. Each rectangle is meshed as its own
 named part; each part's certified edge association classifies its interface
@@ -14,15 +14,9 @@ refuses it until the interface is re-attached.
 import json
 
 import numpy as np
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
-from OCP.gp import gp_Pnt
-from OCP.TopoDS import TopoDS_Face
 
 import phydrax as phx
-from phydrax.geometry.brep import BRepTessellationPolicy
 from phydrax.geometry.surface import InterfaceSide
-from phydrax.interchange import import_occt_shape
 from phydrax.solver.coupling import InterfaceBinding, InterfaceEndpoint, InterfaceSource
 
 
@@ -30,12 +24,15 @@ CONTRACT = phx.SpatialCoordinateContract.si()
 POLICY = phx.meshing.AssociationPropagationPolicy(classification_tolerance=1e-8)
 
 
-def rectangle(x0: float, x1: float) -> TopoDS_Face:
-    polygon = BRepBuilderAPI_MakePolygon()
-    for x, y in ((x0, 0.0), (x1, 0.0), (x1, 1.0), (x0, 1.0)):
-        polygon.Add(gp_Pnt(x, y, 0.0))
-    polygon.Close()
-    return BRepBuilderAPI_MakeFace(polygon.Wire()).Face()
+def rectangle(name: str, x0: float, x1: float) -> phx.geometry.PlanarPartitionOperand:
+    region = phx.geometry.PlanarMeshRegion(
+        np.asarray(((x0, 0.0), (x1, 0.0), (x1, 1.0), (x0, 1.0))),
+        ((0, 1, 2, 3),),
+        feature_id=name,
+    )
+    return phx.geometry.PlanarPartitionOperand(
+        name, region, phx.geometry.BRepPartitionRole.REGION
+    )
 
 
 def grid(x0: float, x1: float, count: int) -> phx.discretization.CellMesh:
@@ -53,31 +50,33 @@ def grid(x0: float, x1: float, count: int) -> phx.discretization.CellMesh:
     )
 
 
-shape = BRepAlgoAPI_Fuse(rectangle(-1.0, 0.0), rectangle(0.0, 1.0)).Shape()
-model = import_occt_shape(
-    shape,
-    coordinate_contract=CONTRACT,
-    tessellation=BRepTessellationPolicy(
-        linear_deflection=0.05,
-        angular_deflection=0.2,
-    ),
-).model
-projection = phx.geometry.prepare_brep_projection(
-    model,
-    embedding=phx.geometry.PlanarEmbedding((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)),
+embedding = phx.geometry.PlanarEmbedding(
+    (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
 )
+partition = phx.geometry.partition_planar(
+    phx.geometry.PlanarPartitionPlan(
+        CONTRACT,
+        embedding,
+        (rectangle("left", -1.0, 0.0), rectangle("right", 0.0, 1.0)),
+        phx.geometry.BRepPartitionPolicy(region_precedence=("right", "left")),
+    )
+)
+model = partition.model
+projection = phx.geometry.prepare_brep_projection(model, embedding=embedding)
 
-# The authoritative wall is the B-Rep edge through (0, 0.5), found by projection.
-edge_count = int(np.asarray(projection.entity_counts)[1])
-residuals = np.asarray(
-    projection.project(
-        np.tile([[0.0, 0.5]], (edge_count, 1)),
-        np.ones((edge_count,), dtype=np.int64),
-        np.arange(edge_count, dtype=np.int64),
-    ).residuals
+# The authoritative wall is the one shared edge of the two exact regions.
+(shared_edge,) = tuple(
+    entity
+    for patch in partition.patches
+    if set(patch.adjacent_region_ids) == {"left", "right"}
+    for entity in patch.entity_ids
 )
 wall = phx.geometry.brep_entity_id(
-    model.source_id, model.source_revision, 1, int(np.flatnonzero(residuals < 1e-12)[0])
+    shared_edge.source_id,
+    shared_edge.source_revision,
+    1,
+    shared_edge.index,
+    occurrence_path=shared_edge.occurrence_path,
 )
 
 

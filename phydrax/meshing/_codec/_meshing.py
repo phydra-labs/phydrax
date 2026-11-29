@@ -505,8 +505,6 @@ def _register_core_meshing_archive_types() -> None:
         VolumeMeshingSpec,
     )
     from .._controls import (
-        BackgroundMetricControl,
-        BackgroundMetricMode,
         BlockInterfaceControl,
         BoundaryLayerControl,
         BoundaryLayerCornerPolicy,
@@ -574,8 +572,6 @@ def _register_core_meshing_archive_types() -> None:
             ("phydrax.meshing", MeshingEntityKind),
             ("phydrax.meshing", MeshingScope),
             ("phydrax.meshing", MeshingScopeSide),
-            ("phydrax.meshing", BackgroundMetricControl),
-            ("phydrax.meshing", BackgroundMetricMode),
             ("phydrax.meshing", BoundaryLayerControl),
             ("phydrax.meshing", BoundaryLayerCornerPolicy),
             ("phydrax.meshing", BoundaryLayerRoute),

@@ -7,10 +7,8 @@ import argparse
 import importlib.metadata
 import json
 import platform
-import shutil
 from collections.abc import Callable
 from fractions import Fraction
-from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter, process_time
@@ -100,40 +98,6 @@ def _integer_range(values: Any) -> dict[str, int]:
     if samples.ndim != 1 or not samples.size:
         raise ValueError("Benchmark ranges require one nonempty integer sequence.")
     return {"minimum": int(np.min(samples)), "maximum": int(np.max(samples))}
-
-
-def _planar_region(name: str, x0: float, x1: float) -> phx.geometry.PlanarMeshRegion:
-    return phx.geometry.PlanarMeshRegion(
-        np.asarray(((x0, 0.0), (x1, 0.0), (x1, 1.0), (x0, 1.0))),
-        ((0, 1, 2, 3),),
-        feature_id=name,
-    )
-
-
-def _planar_partition(count: int) -> Any:
-    contract = _contract()
-    embedding = phx.geometry.PlanarEmbedding(
-        (0.0, 0.0, 0.0),
-        (1.0, 0.0, 0.0),
-        (0.0, 1.0, 0.0),
-        (0.0, 0.0, 1.0),
-    )
-    region_names = tuple(f"region-{index}" for index in range(count))
-    operands = tuple(
-        phx.geometry.PlanarPartitionOperand(
-            name,
-            _planar_region(name, float(index), float(index + 1)),
-            phx.geometry.BRepPartitionRole.REGION,
-        )
-        for index, name in enumerate(region_names)
-    )
-    plan = phx.geometry.PlanarPartitionPlan(
-        contract,
-        embedding,
-        operands,
-        phx.geometry.BRepPartitionPolicy(region_precedence=tuple(reversed(region_names))),
-    )
-    return embedding, plan, phx.geometry.partition_planar(plan)
 
 
 def _cad_partition(count: int) -> Any:
@@ -289,84 +253,6 @@ def benchmark_cad_partition(resolution: int) -> dict[str, object]:
     }
 
 
-def benchmark_planar_semantic(resolution: int) -> dict[str, object]:
-    count = max(2, resolution)
-    with TemporaryDirectory(prefix="phydrax-planar-semantic-benchmark-"):
-        (embedding, plan, partition), partition_seconds = _timed(
-            lambda: _planar_partition(count)
-        )
-        provider = phx.meshing.GmshProvider()
-        scope = phx.meshing.MeshingScope.whole(partition.model, 2)
-        regions = tuple(
-            phx.meshing.RegionControl(
-                phx.meshing.MeshingScope.from_geometry(
-                    partition.model, region.entity_ids
-                ),
-                region.name,
-                f"material:{region.name}",
-                phx.meshing.RegionRole.SOLID,
-            )
-            for region in partition.regions
-        )
-        patches = tuple(
-            phx.meshing.PatchControl(
-                patch.name,
-                phx.meshing.MeshingScope.from_geometry(partition.model, patch.entity_ids),
-                patch.adjacent_region_ids,
-            )
-            for patch in partition.patches
-        )
-        specification = phx.meshing.SurfaceMeshingSpec(
-            phx.meshing.CellMeshingTarget(
-                2,
-                2,
-                phx.meshing.CellFamilyPolicy(required=("triangle",)),
-            ),
-            scope,
-            planar_embedding=embedding,
-            size_controls=(phx.meshing.UniformSizeControl(scope, 0.5),),
-            region_controls=regions,
-            patch_controls=patches,
-        )
-        mesh_result, meshing_seconds = _timed(
-            provider.plan(partition, specification).execute
-        )
-    if (
-        partition.topological_dimension != 2
-        or partition.model.topology.num_solids
-        or not mesh_result.audit.passed
-        or not mesh_result.compliance.passed
-    ):
-        raise RuntimeError("Planar benchmark failed semantic mesh qualification.")
-    return {
-        "resolution": resolution,
-        "stages_seconds": {
-            "partition": partition_seconds,
-            "gmsh_meshing": meshing_seconds,
-        },
-        "identity": {
-            "embedding": embedding.embedding_id,
-            "plan": plan.plan_id,
-            "model": partition.model.model_id,
-            "revision": partition.revision.revision_id,
-            "association_graph": partition.association_graph.graph_id,
-            "mesh_result": mesh_result.result_id,
-        },
-        "quality": {
-            "topological_dimension": partition.topological_dimension,
-            "region_entity_kind": partition.region_entity_kind,
-            "patch_entity_kind": partition.patch_entity_kind,
-            "region_count": len(partition.regions),
-            "patch_count": len(partition.patches),
-            "minimum_mean_ratio": mesh_result.quality.minimum_mean_ratio,
-        },
-        "counts": {
-            "vertices": mesh_result.mesh.entity_set(0).count,
-            "cells": mesh_result.mesh.entity_set(2).count,
-        },
-    }
-
-
 def benchmark_layout_decode(resolution: int) -> dict[str, object]:
     input_limits = phx.interchange.ResourceLimits(
         max_bytes=1_000_000,
@@ -408,161 +294,6 @@ def benchmark_layout_decode(resolution: int) -> dict[str, object]:
             "region_count": len(result.model.regions),
             "coordinate_contract": result.model.coordinate_contract.spatial_id,
             "observed_losses": result.resource_manifest.observed_losses,
-        },
-    }
-
-
-def benchmark_planar_band(resolution: int) -> dict[str, object]:
-    embedding, _plan, partition = _planar_partition(2)
-    patch = next(
-        value for value in partition.patches if len(value.adjacent_region_ids) == 2
-    )
-    schedule = phx.meshing.LayerSchedule.geometric(
-        max(1, resolution), 0.02, growth_rate=1.0
-    )
-    control = phx.meshing.PlanarBandControl(
-        patch.name,
-        {name: schedule for name in patch.adjacent_region_ids},
-        0.1,
-    )
-    plan = phx.meshing.PlanarBandPlan(partition, embedding, (control,))
-    band_result, preparation_seconds = _timed(
-        lambda: phx.meshing.prepare_planar_bands(plan)
-    )
-    provider = phx.meshing.GmshProvider()
-    scope = phx.meshing.MeshingScope.whole(band_result.partition.model, 2)
-    regions = tuple(
-        phx.meshing.RegionControl(
-            phx.meshing.MeshingScope.from_geometry(
-                band_result.partition.model, region.entity_ids
-            ),
-            region.name,
-            f"material:{region.name}",
-            phx.meshing.RegionRole.SOLID,
-        )
-        for region in band_result.partition.regions
-    )
-    patches = tuple(
-        phx.meshing.PatchControl(
-            value.name,
-            phx.meshing.MeshingScope.from_geometry(
-                band_result.partition.model, value.entity_ids
-            ),
-            value.adjacent_region_ids,
-        )
-        for value in band_result.partition.patches
-        if len(set(value.adjacent_region_ids)) == len(value.adjacent_region_ids)
-    )
-    specification = phx.meshing.SurfaceMeshingSpec(
-        phx.meshing.CellMeshingTarget(
-            2,
-            2,
-            phx.meshing.CellFamilyPolicy(required=("quadrilateral",)),
-        ),
-        scope,
-        planar_embedding=embedding,
-        size_controls=(phx.meshing.UniformSizeControl(scope, 0.1),),
-        region_controls=regions,
-        patch_controls=patches,
-    )
-    mesh_result, meshing_seconds = _timed(
-        provider.plan(band_result, specification).execute
-    )
-    if (
-        not band_result.layer_partitions
-        or not mesh_result.audit.passed
-        or not mesh_result.compliance.passed
-    ):
-        raise RuntimeError("Planar-band benchmark failed exact mesh qualification.")
-    achieved = dict(mesh_result.compliance.achieved)
-    residuals = tuple(
-        achieved[
-            f"planar_band:{layer.control_id}:{layer.region_name}:front:{layer.layer_index + 1}:maximum_residual"
-        ]
-        for layer in band_result.layer_partitions
-    )
-    return {
-        "status": "passed",
-        "resolution": resolution,
-        "stages_seconds": {
-            "in_memory_preparation": preparation_seconds,
-            "gmsh_meshing": meshing_seconds,
-        },
-        "identity": {
-            "plan": band_result.plan_id,
-            "result": band_result.result_id,
-            "mesh_result": mesh_result.result_id,
-            "partition_revision": band_result.partition.revision.revision_id,
-        },
-        "quality": {
-            "layer_partition_count": len(band_result.layer_partitions),
-            "schedule": schedule.schedule_id,
-            "control": control.control_id,
-            "maximum_front_residual": max(residuals),
-            "minimum_mean_ratio": mesh_result.quality.minimum_mean_ratio,
-        },
-        "counts": {
-            "vertices": mesh_result.mesh.entity_set(0).count,
-            "cells": mesh_result.mesh.entity_set(2).count,
-        },
-    }
-
-
-def benchmark_hybrid_slab(resolution: int) -> dict[str, object]:
-    from tools.meshing_qualification.scenarios.providers import _hybrid_gmsh_result
-
-    layer_count = max(1, resolution)
-    schedule = phx.meshing.LayerSchedule.geometric(
-        layer_count,
-        0.3 / layer_count,
-        growth_rate=1.0,
-    )
-    with TemporaryDirectory(prefix="phydrax-hybrid-slab-benchmark-") as temporary:
-        (result, control), generation_seconds = _timed(
-            lambda: _hybrid_gmsh_result(
-                Path(temporary) / "hybrid-slab.brep",
-                schedule=schedule,
-            )
-        )
-    field = phx.discretization.FiniteElementFieldSpec(
-        "u",
-        {
-            block.name: phx.discretization.lagrange_element(block.cell_kind, 1)
-            for block in result.mesh.blocks
-        },
-    )
-    discretization, preparation_seconds = _timed(
-        lambda: phx.discretization.FiniteElementPlan(result.mesh, field).prepare()
-    )
-    if not result.audit.passed or not result.compliance.passed:
-        raise RuntimeError("Hybrid slab benchmark failed mesh audit or compliance.")
-    achieved = dict(result.compliance.achieved)
-    return {
-        "resolution": resolution,
-        "stages_seconds": {
-            "gmsh_generation": generation_seconds,
-            "p1_preparation": preparation_seconds,
-        },
-        "identity": {
-            "mesh": result.mesh.mesh_id,
-            "result": result.result_id,
-            "quality_report": result.quality.report_id,
-            "schedule": control.schedule.schedule_id,
-            "prepared": discretization.prepared_id,
-        },
-        "quality": {
-            "audit_passed": result.audit.passed,
-            "minimum_measure": result.quality.minimum_measure,
-            "minimum_mean_ratio": result.quality.minimum_mean_ratio,
-            "block_kinds": [block.cell_kind for block in result.mesh.blocks],
-            "maximum_thickness_residual": achieved[
-                f"layer:{control.control_id}:maximum_thickness_residual"
-            ],
-        },
-        "counts": {
-            "vertices": result.mesh.coordinates.shape[0],
-            "cells": result.mesh.entity_set(3).count,
-            "dofs": discretization.dof_maps[0].global_dof_count,
         },
     }
 
@@ -1190,259 +921,6 @@ def benchmark_remap(resolution: int) -> dict[str, object]:
             ),
             **projection["errors"],
         },
-    }
-
-
-def _semantic_gmsh_specification(provider: Any, partition: Any) -> Any:
-    source = partition.model
-    whole = phx.meshing.MeshingScope.whole(source, 3)
-    regions = tuple(
-        phx.meshing.RegionControl(
-            phx.meshing.MeshingScope.from_geometry(source, region.entity_ids),
-            region.name,
-            f"material:{region.name}",
-            phx.meshing.RegionRole.SOLID,
-        )
-        for region in partition.regions
-    )
-    patches = tuple(
-        phx.meshing.PatchControl(
-            patch.name,
-            phx.meshing.MeshingScope.from_geometry(source, patch.entity_ids),
-            patch.adjacent_region_ids,
-        )
-        for patch in partition.patches
-    )
-    return phx.meshing.VolumeMeshingSpec(
-        phx.meshing.CellMeshingTarget(
-            3,
-            3,
-            phx.meshing.CellFamilyPolicy(required=("tetrahedron",)),
-        ),
-        whole,
-        phx.meshing.VolumeFillStrategy.SIMPLEX,
-        size_controls=(
-            phx.meshing.UniformSizeControl(
-                whole,
-                0.8,
-                strength=phx.meshing.SizeControlStrength.SOFT,
-            ),
-        ),
-        region_controls=regions,
-        patch_controls=patches,
-    )
-
-
-def _semantic_gmsh_plan(provider: Any, partition: Any) -> Any:
-    specification = _semantic_gmsh_specification(provider, partition)
-    return specification, provider.plan(partition.model, specification)
-
-
-def benchmark_gmsh_semantic(
-    region_count: int,
-    repeats: int,
-    /,
-) -> dict[str, object]:
-    provider = phx.meshing.GmshProvider()
-    timings = {"partition": [], "plan": [], "execute": []}
-    samples = []
-    for repeat in range(repeats):
-        jax.clear_caches()
-        (_, partition), partition_seconds = _timed(lambda: _cad_partition(region_count))
-        timings["partition"].append(partition_seconds)
-        (_specification, plan), plan_seconds = _timed(
-            lambda partition=partition: _semantic_gmsh_plan(provider, partition)
-        )
-        timings["plan"].append(plan_seconds)
-        result, execute_seconds = _timed(plan.execute)
-        timings["execute"].append(execute_seconds)
-        if not result.audit.passed or not result.compliance.passed:
-            raise RuntimeError("Semantic Gmsh benchmark failed audit or compliance.")
-        samples.append(
-            {
-                "mesh": result.mesh.mesh_id,
-                "result": result.result_id,
-                "plan": plan.plan_id,
-                "source_revision": partition.model.source_revision,
-                "cells": result.mesh.entity_set(3).count,
-                "regions": len(
-                    tuple(
-                        zone
-                        for zone in result.zones
-                        if zone.role is phx.meshing.MeshZoneRole.REGION
-                    )
-                ),
-                "patches": len(result.patches),
-                "minimum_jacobian": float(
-                    dict(result.compliance.achieved)[
-                        "minimum_curved_jacobian_determinant"
-                    ]
-                ),
-            }
-        )
-    return {
-        "status": "passed",
-        "regions": region_count,
-        "repeats": repeats,
-        "timings_seconds": {
-            name: {"samples": values, "range": _range(values)}
-            for name, values in timings.items()
-        },
-        "samples": samples,
-        "ranges": {
-            "cells": _integer_range([sample["cells"] for sample in samples]),
-            "regions": _integer_range([sample["regions"] for sample in samples]),
-            "patches": _integer_range([sample["patches"] for sample in samples]),
-            "minimum_jacobian": _range(
-                [sample["minimum_jacobian"] for sample in samples]
-            ),
-        },
-    }
-
-
-def _benchmark_gmsh_semantic_case(
-    resolution: int,
-    repeats: int,
-    /,
-) -> dict[str, object]:
-    return benchmark_gmsh_semantic(max(2, resolution), repeats)
-
-
-def _comparison_result_record(
-    provider_name: str, plan: Any, result: Any, partition: Any, /
-) -> dict[str, object]:
-    if not result.audit.passed or not result.compliance.passed:
-        raise RuntimeError(f"{provider_name} comparison failed audit or compliance.")
-    region_count = sum(
-        zone.role is phx.meshing.MeshZoneRole.REGION for zone in result.zones
-    )
-    if region_count != len(partition.regions):
-        raise RuntimeError(f"{provider_name} comparison lost semantic source regions.")
-    measured_volume = float(np.sum(np.asarray(result.quality.evaluation.measures)))
-    expected_volume = float(len(partition.regions))
-    relative_volume_error = abs(measured_volume - expected_volume) / expected_volume
-    if relative_volume_error > 5.0e-8:
-        raise RuntimeError(
-            f"{provider_name} comparison lost source volume: {relative_volume_error:.6g}."
-        )
-    runtime = getattr(result, "runtime", None)
-    return {
-        "provider": provider_name,
-        "provider_version": getattr(runtime, "actual_version", None),
-        "plan": plan.plan_id,
-        "resolved_route": getattr(
-            getattr(plan, "route", None),
-            "value",
-            str(getattr(plan, "route", "")),
-        ),
-        "result": result.result_id,
-        "audit_passed": result.audit.passed,
-        "compliance_passed": result.compliance.passed,
-        "source_revision": partition.model.source_revision,
-        "regions": region_count,
-        "patches": len(result.patches),
-        "cells": result.mesh.entity_set(3).count,
-        "measured_volume": measured_volume,
-        "relative_volume_error": relative_volume_error,
-        "minimum_mean_ratio": result.quality.minimum_mean_ratio,
-        "logical_retained_array_bytes": _array_bytes(result),
-    }
-
-
-def benchmark_native_gmsh_comparison(resolution: int, repeats: int) -> dict[str, object]:
-    """Compare native and optional Gmsh plans on identical partitioned CAD."""
-
-    if resolution < 1 or repeats < 1:
-        raise ValueError("resolution and repeats must be positive.")
-    missing = _missing_gmsh_dependencies()
-    if missing:
-        return {
-            "scenario": "native-versus-gmsh-cad-meshing",
-            "status": "missing_dependency",
-            "resolution": resolution,
-            "repeats": repeats,
-            "missing_dependencies": missing,
-            "native_fallback": False,
-        }
-    from phydrax._meshcore import meshcore_identity
-
-    region_count = max(2, resolution)
-    native_provider = phx.meshing.NativeMeshingProvider()
-    gmsh_provider = phx.meshing.GmshProvider()
-    timings = {
-        "partition": [],
-        "request_preparation": [],
-        "native_plan_preparation": [],
-        "native_execution": [],
-        "gmsh_plan_preparation": [],
-        "gmsh_execution": [],
-    }
-    samples = []
-    for _ in range(repeats):
-        jax.clear_caches()
-        partition, elapsed = _timed(lambda: _cad_partition(region_count)[1])
-        timings["partition"].append(elapsed)
-        specification, elapsed = _timed(
-            lambda partition=partition: _semantic_gmsh_specification(
-                gmsh_provider, partition
-            )
-        )
-        timings["request_preparation"].append(elapsed)
-        native_plan, elapsed = _timed(
-            lambda partition=partition, specification=specification: native_provider.plan(
-                partition.model, specification
-            )
-        )
-        timings["native_plan_preparation"].append(elapsed)
-        gmsh_plan, elapsed = _timed(
-            lambda partition=partition, specification=specification: gmsh_provider.plan(
-                partition.model, specification
-            )
-        )
-        timings["gmsh_plan_preparation"].append(elapsed)
-        source_revision = partition.model.source_revision
-        native_result, elapsed = _timed(
-            lambda native_plan=native_plan: native_plan.execute(prove=True)
-        )
-        timings["native_execution"].append(elapsed)
-        gmsh_result, elapsed = _timed(gmsh_plan.execute)
-        timings["gmsh_execution"].append(elapsed)
-        if partition.model.source_revision != source_revision:
-            raise RuntimeError("A CAD provider mutated the shared comparison source.")
-        samples.append(
-            {
-                "source_revision": source_revision,
-                "request": specification.specification_id,
-                "native": _comparison_result_record(
-                    "native", native_plan, native_result, partition
-                ),
-                "gmsh": _comparison_result_record(
-                    "gmsh", gmsh_plan, gmsh_result, partition
-                ),
-                "same_source": native_plan.source.source_revision
-                == gmsh_plan.source.source_revision
-                == source_revision,
-                "same_request": native_plan.specification.specification_id
-                == gmsh_plan.specification.specification_id
-                == specification.specification_id,
-            }
-        )
-    return {
-        "scenario": "native-versus-gmsh-cad-meshing",
-        "status": "passed",
-        "resolution": resolution,
-        "regions_per_sample": region_count,
-        "repeats": repeats,
-        "explicit_optional_comparison": True,
-        "provider_versions": {
-            "native_meshcore": meshcore_identity(),
-            "gmsh": samples[0]["gmsh"]["provider_version"],
-        },
-        "phase_seconds_samples": timings,
-        "phase_timing_ranges_seconds": {
-            name: _range(values) for name, values in timings.items()
-        },
-        "samples": samples,
     }
 
 
@@ -3142,7 +2620,7 @@ def benchmark_boundary_layer(resolution: int) -> dict[str, object]:
     the sampled quality evaluation of every layer cell through one module-level
     entry, which reports lowering, compile, cold, and warm execution.
     """
-    from tools.meshing_qualification.scenarios.providers import (
+    from tools.meshing_qualification.scenarios.native_layers import (
         _advancing_layer_control,
         _layer_box_wall,
     )
@@ -3352,28 +2830,19 @@ def _lattice_square(cells_per_axis: int, /) -> phx.meshing.CellMeshingResult:
 def benchmark_repartition(resolution: int) -> dict[str, object]:
     """Partition about ``resolution`` triangles, refine a corner, and migrate.
 
-    Host-only NumPy stages: certification, MORTON/HILBERT ownership (GRAPH too
-    when METIS loads) with ghost construction, native bisection of the cells
-    in one corner, and the HILBERT distribution transition onto the refined
+    Host-only NumPy stages: certification, native MORTON/HILBERT/GRAPH
+    ownership with ghost construction, native bisection of the cells in one
+    corner, and the HILBERT distribution transition onto the refined
     revision. The compiled consumer is the transition's ``transfer`` (send
     gather plus receive reduction) through ``_migrate_cell_data``: lowering,
     compile, cold and warm execution, and compiler memory.
     """
-    from phydrax.meshing._metis import metis_identity
-
     side = max(2, round((resolution / 2) ** 0.5))
     source, certification_seconds = _timed(lambda: _lattice_square(side))
     part = phx.meshing.MeshPart("repartition", source)
     kind = phx.meshing.MeshPartitionKind
     parts = 4
-    routes = [kind.MORTON, kind.HILBERT]
-    # Loading the shared library is the only way to learn whether METIS is usable.
-    try:
-        metis = metis_identity()
-    except phx.meshing.MetisUnavailableError as error:
-        metis = f"missing-dependency: {error}"
-    else:
-        routes.append(kind.GRAPH)
+    routes = (kind.MORTON, kind.HILBERT, kind.GRAPH)
     stages, distributions, partitions = {}, {}, {}
     stages["host_certification"] = certification_seconds
     for route in routes:
@@ -3454,7 +2923,6 @@ def benchmark_repartition(resolution: int) -> dict[str, object]:
             "transition": _array_bytes(transition),
         },
         "partitions": partitions,
-        "metis": metis,
         "counts": {
             "source_cells": hilbert.cell_global_ids.shape[0],
             "target_cells": transition.target.cell_global_ids.shape[0],
@@ -3470,182 +2938,6 @@ def benchmark_repartition(resolution: int) -> dict[str, object]:
             "halo_replicas_after": int(transition.target.evidence.halo_replicas),
         },
     }
-
-
-_PROVIDER_WORKERS: tuple[tuple[phx.config.WorkerSetting, str], ...] = (
-    ("mmg", "phydrax-mmg-worker"),
-    ("omega_h", "phydrax-omega-h-worker"),
-)
-
-
-def _provider_worker() -> tuple[str, str] | None:
-    """First installed provider worker, resolved exactly as its provider does."""
-    workers = phx.config.snapshot().workers
-    for provider, default in _PROVIDER_WORKERS:
-        configured = workers.get(provider)
-        located = shutil.which(default if configured is None else configured)
-        if located is not None:
-            return provider, located
-    return None
-
-
-@eqx.filter_jit
-def _adapted_quality(coordinates: Any, connectivity: Any) -> Any:
-    return {
-        kind: _standard_block_quality(kind, coordinates[rows], None, False)
-        for kind, rows in connectivity.items()
-    }
-
-
-def benchmark_provider_worker(resolution: int) -> dict[str, object]:
-    """Cold (fresh launch per call) versus persistent (reused session) worker calls.
-
-    A real Mmg worker (preferred) or Omega_h worker adapts about ``resolution``
-    lattice triangles of the unit square to a uniform metric of half the lattice
-    spacing. Host-only stages: preparation, worker launch with its identity
-    probe, and every worker call (exchange write, native adaptation, verified
-    exchange read, certification). The compiled consumer is quality evaluation
-    of the adapted mesh through ``_adapted_quality``.
-    """
-    route = _provider_worker()
-    if route is None:
-        raise RuntimeError("No provider worker is installed.")
-    provider_name, executable = route
-    side = max(2, round((resolution / 2) ** 0.5))
-    size = 0.5 / side
-
-    def prepare() -> Any:
-        source = _lattice_square(side)
-        scope = phx.meshing.MmgProvider.vertex_scope(source.mesh)
-        metric = phx.meshing.MeshMetricField(
-            scope,
-            np.tile(np.eye(2) / size**2, (scope.entity_ids.shape[0], 1, 1)),
-            minimum_size=size,
-            maximum_size=size,
-        )
-        if provider_name == "mmg":
-            plan = phx.meshing.MmgProvider(executable=executable).plan(
-                source, metric=metric
-            )
-            return source, plan, plan._encoding.arrays
-        from phydrax.meshing.providers._omega_h import _carrier
-
-        arrays = _carrier(source, metric, (), phx.meshing.OmegaHOptions()).arrays
-        return source, metric, arrays
-
-    (source, request, arrays), preparation_seconds = _timed(prepare)
-
-    def open_provider() -> Any:
-        if provider_name == "mmg":
-            provider = phx.meshing.MmgProvider(executable=executable)
-            return provider, provider.worker
-        provider = phx.meshing.OmegaHProvider(executable)
-        return provider, provider.worker(1)
-
-    def execute(provider: Any) -> Any:
-        if provider_name == "mmg":
-            return provider.execute(request).mesh
-        return provider.execute(source, request).target
-
-    provider, worker = open_provider()
-    with provider:
-        _, cold_launch = _timed(lambda: worker.identity)
-        _, cold_call = _timed(lambda: execute(provider))
-        cold_calls = list(worker.session().calls)
-    provider, worker = open_provider()
-    with provider:
-        identity, persistent_launch = _timed(lambda: worker.identity)
-        adapted, persistent_first = _timed(lambda: execute(provider))
-        warm_calls = [_timed(lambda: execute(provider))[1] for _ in range(3)]
-        calls = list(worker.session().calls)
-    if (
-        worker.launches != 1
-        or len({call["session_id"] for call in calls}) != 1
-        or [call["sequence"] for call in calls] != [1, 2, 3, 4]
-        or not adapted.audit.passed
-        or adapted.mesh.entity_set(2).count <= source.mesh.entity_set(2).count
-    ):
-        raise RuntimeError("Persistent provider worker relaunched or did not refine.")
-    mesh = adapted.mesh
-    connectivity = {
-        block.cell_kind: jax.numpy.asarray(block.vertices, dtype=jax.numpy.int32)
-        for block in mesh.blocks
-    }
-    compiled = {
-        "adapted_quality": _compiled_cost(
-            _adapted_quality, mesh.coordinates, connectivity
-        )
-    }
-    _, cold_quality = _timed(
-        lambda: jax.block_until_ready(_adapted_quality(mesh.coordinates, connectivity))
-    )
-    _, warm_quality = _timed(
-        lambda: jax.block_until_ready(_adapted_quality(mesh.coordinates, connectivity))
-    )
-    cold_seconds = cold_launch + cold_call
-    warm_seconds = float(np.mean(warm_calls))
-    return {
-        "resolution": resolution,
-        "provider": provider_name,
-        "worker": {
-            "executable": identity.executable,
-            "executable_sha256": identity.executable_sha256,
-            "reported": dict(identity.reported),
-            "ranks": identity.ranks,
-            "memory_enforcement": identity.memory_enforcement,
-            "identity_id": identity.identity_id,
-        },
-        "stages_seconds": {
-            "host_preparation": preparation_seconds,
-            "cold_launch_and_identity": cold_launch,
-            "cold_first_call": cold_call,
-            "persistent_launch_and_identity": persistent_launch,
-            "persistent_first_call": persistent_first,
-            "persistent_warm_call": warm_seconds,
-            "lowering": compiled["adapted_quality"]["lowering_seconds"],
-            "compile": compiled["adapted_quality"]["compile_seconds"],
-            "cold_execution": cold_quality,
-            "warm_execution": warm_quality,
-        },
-        "latency": {
-            "cold_call_seconds": cold_seconds,
-            "persistent_warm_call_seconds": warm_seconds,
-            "cold_over_persistent": cold_seconds / warm_seconds,
-        },
-        "compiled": compiled,
-        "exchange_bytes": {
-            "input": sum(value.nbytes for value in arrays.values()),
-            "output": [call["output_bytes"] for call in calls],
-        },
-        "worker_peak_rss_bytes": max(
-            call["peak_rss_bytes"] for call in (*cold_calls, *calls)
-        ),
-        "calls": {"cold": cold_calls, "persistent": calls},
-        "retained_bytes": _array_bytes(adapted),
-        "counts": {
-            "source_cells": source.mesh.entity_set(2).count,
-            "target_cells": mesh.entity_set(2).count,
-            "persistent_calls": len(calls),
-            "launches": worker.launches,
-        },
-    }
-
-
-def _provider_worker_case(resolution: int, repeats: int, /) -> dict[str, object]:
-    """Missing-dependency record unless a real provider worker is installed."""
-    if _provider_worker() is None:
-        return {
-            "status": "missing-dependency",
-            "dependency": "phydrax-mmg-worker or phydrax-omega-h-worker",
-            "detail": (
-                "Build native/providers/mmg against Mmg 5.8 or native/providers/"
-                "omega_h against Omega_h (docs/guides_meshing.md), then set "
-                "PHYDRAX_MMG_WORKER or PHYDRAX_OMEGA_H_WORKER, or put the worker "
-                "on PATH."
-            ),
-            "resolution": resolution,
-        }
-    return _repeated_case(benchmark_provider_worker, resolution, repeats)
 
 
 def benchmark_optimization(resolution: int) -> dict[str, object]:
@@ -4202,12 +3494,6 @@ def _installed_version(distribution: str, /) -> str | None:
         return None
 
 
-def _missing_gmsh_dependencies() -> tuple[str, ...]:
-    return tuple(
-        dependency for dependency in ("gmsh", "OCP") if find_spec(dependency) is None
-    )
-
-
 def _environment_identity() -> dict[str, object]:
     from phydrax._meshcore import meshcore_available, meshcore_identity
 
@@ -4236,8 +3522,7 @@ def _environment_identity() -> dict[str, object]:
             "module_origin": str(Path(phx.__file__).resolve()),
         },
         "packages": {
-            name: _installed_version(name)
-            for name in ("numpy", "jax", "equinox", "gmsh", "cadquery-ocp")
+            name: _installed_version(name) for name in ("numpy", "jax", "equinox")
         },
         "jax": {
             "backend": jax.default_backend(),
@@ -4752,22 +4037,6 @@ def benchmark_periodic_power_selected(
 
 def _run_case(name: str, resolution: int, repeats: int, /) -> dict[str, object]:
     jax.clear_caches()
-    if name in {
-        "gmsh-semantic",
-        "gmsh-planar-semantic",
-        "gmsh-planar-band",
-        "gmsh-hybrid-slab",
-    }:
-        missing = _missing_gmsh_dependencies()
-        if missing:
-            return {
-                "scenario": name,
-                "status": "missing_dependency",
-                "resolution": resolution,
-                "repeats": repeats,
-                "missing_dependencies": missing,
-                "native_fallback": False,
-            }
     return _CASES[name](resolution, repeats)
 
 
@@ -4807,30 +4076,13 @@ _CASES = {
         benchmark_native_tspline_cad_analysis(resolution, repeats)
     ),
     "native-tspline-locality": benchmark_native_tspline_locality,
-    "gmsh-semantic": _benchmark_gmsh_semantic_case,
-    "optional-gmsh-comparison": benchmark_native_gmsh_comparison,
     "cad-partition": lambda resolution, repeats: _repeated_case(
         benchmark_cad_partition,
         resolution,
         repeats,
     ),
-    "gmsh-planar-semantic": lambda resolution, repeats: _repeated_case(
-        benchmark_planar_semantic,
-        resolution,
-        repeats,
-    ),
     "layout-decode": lambda resolution, repeats: _repeated_case(
         benchmark_layout_decode,
-        resolution,
-        repeats,
-    ),
-    "gmsh-planar-band": lambda resolution, repeats: _repeated_case(
-        benchmark_planar_band,
-        resolution,
-        repeats,
-    ),
-    "gmsh-hybrid-slab": lambda resolution, repeats: _repeated_case(
-        benchmark_hybrid_slab,
         resolution,
         repeats,
     ),
@@ -4887,9 +4139,6 @@ _CASES = {
         resolution,
         repeats,
     ),
-    "provider-worker": lambda resolution, repeats: _provider_worker_case(
-        resolution, repeats
-    ),
     "optimization": lambda resolution, repeats: _repeated_case(
         benchmark_optimization,
         resolution,
@@ -4925,11 +4174,6 @@ def main() -> None:
         "--plc-target-size",
         type=float,
         help="Explicit volume refinement size for native-brep-plc-refinement.",
-    )
-    parser.add_argument(
-        "--gmsh-semantic",
-        action="store_true",
-        help="Also run semantic Gmsh scaling at 2, 8, and 32 regions.",
     )
     parser.add_argument(
         "--case",
@@ -4973,27 +4217,6 @@ def main() -> None:
             output[name] = [
                 _run_case(name, value, args.repeats) for value in args.resolution
             ]
-    if args.gmsh_semantic:
-        missing = _missing_gmsh_dependencies()
-        if missing:
-            output["gmsh_semantic"] = [
-                {
-                    "scenario": "gmsh-semantic",
-                    "status": "missing_dependency",
-                    "resolution": value,
-                    "repeats": args.repeats,
-                    "missing_dependencies": missing,
-                    "native_fallback": False,
-                }
-                for value in (2, 8, 32)
-            ]
-        else:
-            output["gmsh_semantic"] = []
-            for value in (2, 8, 32):
-                jax.clear_caches()
-                output["gmsh_semantic"].append(
-                    benchmark_gmsh_semantic(value, args.repeats)
-                )
     print(json.dumps(output, indent=2))
 
 

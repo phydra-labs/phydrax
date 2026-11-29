@@ -265,21 +265,17 @@ def test_provider_absent_none_and_text_inputs(value: str | None) -> None:
         from phydrax import config
         before = config.snapshot()
         assert before.library_paths["meshcore"] == "/environment/library"
-        assert before.workers["mmg"] == "/environment/worker"
-        config.configure(config.ProviderConfig(library_paths={{"meshcore": {value!r}}}, workers={{"mmg": {value!r}}}))
+        config.configure(config.ProviderConfig(library_paths={{"meshcore": {value!r}}}))
         after = config.snapshot()
         if {value!r} is None:
             assert "meshcore" not in after.library_paths
-            assert "mmg" not in after.workers
         else:
             assert after.library_paths["meshcore"] == {value!r}
-            assert after.workers["mmg"] == {value!r}
-        assert after.library_paths["metis"] == "/unrelated/library"
+        assert after.library_paths["cuda_cudss"] == "/unrelated/library"
     """,
         extra_environment={
             "PHYDRAX_MESHCORE_LIBRARY": "/environment/library",
-            "PHYDRAX_MMG_WORKER": "/environment/worker",
-            "PHYDRAX_METIS_LIBRARY": "/unrelated/library",
+            "PHYDRAX_CUDA_CUDSS_LIBRARY": "/unrelated/library",
         },
     )
 

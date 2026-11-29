@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Removed
+- CAD and meshing now use Phydrax's native substrate exclusively. Removed the
+  optional external CAD/meshing engines, bundled worker sources, and their
+  install extras. `phydrax[meshcore]` remains the compiled native route.
+  Reading supported mesh and CAD file formats does not require their vendors'
+  modeling or meshing engines.
+
 ### Fixed
 - Restore native triangulation for alpha-shape membranes and pore-flow topology.
   PFV tetrahedron limits apply during insertion, including virtual walls and periodic images.
@@ -15,6 +22,11 @@
   CCSDS KVN readers refuse malformed metadata transitions.
 - CUDA installation fault qualification isolates the installation it mutates.
   Metal dependency builds verify cached installed outputs before reuse.
+- Align the frozen base dependencies with the native mesh codecs: `meshio` is
+  no longer installed by the root lock. Admit JAX-compatible libtpu patches
+  while retaining the exact observed build in qualification evidence. Keep
+  JAX Privacy pinned to the version admitted by its DP-SGD profile.
+- Drop unused MkDocs plugins and depend directly on `griffelib` for API docs.
 - Deliver the PNPL notice and applicable third-party texts with each distribution.
   Restore the upstream notices for the wavelet catalog and host SGP4 routines;
   keep dataset attributions with the fixtures rather than in the root `NOTICE`.
@@ -26,6 +38,8 @@
   (74/74 native CTest, zero warnings/notes/errors).
 
 ### Added
+- `phydrax[sklearn-interop]` installs the supported scikit-learn converter
+  dependency independently of the `qa` extra.
 - Native certified surface mesh repair (`phydrax.geometry.surface.repair_surface_mesh`,
   `repair_surface_arrays`, `SurfaceRepairArrays`,
   `SurfaceRepairPolicy`, `SurfaceRepairResult`, `SurfaceRepairEvidence`,

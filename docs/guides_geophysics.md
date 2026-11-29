@@ -74,16 +74,19 @@ Host adapters are bounded and provenance-bearing:
 - genuine miniSEED 3 through `pymseed`, SAC and StationXML through ObsPy;
 - GeoTIFF, CF-NetCDF, consolidated ZIP-Zarr, and qualified geospatial grids;
 - electrical survey tables, EDI, EMTF XML, ICGEM `gfc`, geomagnetic coefficients,
-  SINEX, RINEX, and LAS;
+  SINEX, RINEX, and LAS well logs;
 - optional PyGMT rendering.
 
 Unsupported format semantics fail before normalized allocation. Exact source bytes,
 resource limits, preserved fields, assumptions, and declared losses remain in adapter
 reports. Installing a parser dependency does not qualify a scientific dataset.
 
-Install `phydrax[geodesy]` for executed PROJ pipelines and
-`phydrax[geophysics-io]` for the optional waveform, raster, geodetic, EM, and well
-format runtimes. These extras are not imported by numerical kernels.
+Install `phydrax[geodesy]` for executed PROJ pipelines, `phydrax[geophysics-io]`
+for GeoTIFF, miniSEED 3, SAC, StationXML, RINEX, and LAS well logs, and
+`phydrax[geospatial-render]` for PyGMT rendering. The
+[geophysical data guide](guides_geophysical_data.md) describes the
+`phydrax[geophysical-data]` extra for CF-NetCDF, Zarr, and GRIB. These providers
+are not imported by numerical kernels.
 
 ## Electrical models
 

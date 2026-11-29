@@ -15,9 +15,17 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BLOCKED_ENGINES = ("OCP", "gmsh", "manifold3d", "open3d", "pyvista", "pymeshlab", "vtk")
-# Read the lightweight authoritative registry without importing its package,
-# whose CLI initialization loads Phydrax from the checkout.
+BLOCKED_ENGINES = (
+    "OCP",
+    "gmsh",
+    "manifold3d",
+    "open3d",
+    "pyvista",
+    "pymeshlab",
+    "vtk",
+    "wildmeshing",
+)
+# Read the lightweight authoritative registry without importing the CLI.
 NATIVE_SCENARIOS: tuple[str, ...] = runpy.run_path(
     str(ROOT / "tools/meshing_qualification/_registry.py")
 )["NATIVE_SCENARIOS"]

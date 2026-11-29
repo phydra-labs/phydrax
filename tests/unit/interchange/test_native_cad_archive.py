@@ -4464,7 +4464,7 @@ def test_owner_local_periodic_adaptive_archive_cold_reattaches_new_group_with_sp
     assert "incompatible with its registered recipe" in refused_target_cells.stderr
 
 
-def test_meshing_spec_archive_cold_rebuilds_background_metric_and_all_spec_types(
+def test_meshing_spec_archive_cold_rebuilds_native_spec_types(
     tmp_path: Path,
 ) -> None:
     written = subprocess.run(
@@ -4492,9 +4492,6 @@ def test_meshing_spec_archive_cold_rebuilds_background_metric_and_all_spec_types
     assert restored.returncode == 0, restored.stderr
     assert restored.stdout.strip() == "meshing-specs-cold-restored"
     assert expected["surface_specification_id"]
-    assert expected["background_metric_control_id"]
-    assert expected["background_mesh_id"]
-    assert expected["background_metric_id"]
     assert expected["volume_specification_id"]
     assert expected["planar_specification_id"]
     assert expected["planar_embedding_id"]
@@ -4521,12 +4518,12 @@ def test_meshing_spec_archive_cold_rebuilds_background_metric_and_all_spec_types
         return None
 
     tampered = copy.deepcopy(manifest)
-    background = find_archive_node(tampered["model_recipe"], "BackgroundMetricControl")
-    assert background is not None
-    maximum_length = background["fields"]["maximum_metric_edge_length"]
-    assert maximum_length["kind"] == "literal"
-    maximum_length["value"] = float(maximum_length["value"]) + 0.25
-    tampered_directory = tmp_path / "changed-meshing-background-metric-control"
+    volume = find_archive_node(tampered["model_recipe"], "VolumeMeshingSpec")
+    assert volume is not None
+    maximum_deviation = volume["fields"]["maximum_deviation"]
+    assert maximum_deviation["kind"] == "literal"
+    maximum_deviation["value"] = float(maximum_deviation["value"]) + 0.025
+    tampered_directory = tmp_path / "changed-volume-deviation"
     tampered_directory.mkdir()
     write_model_archive(
         tampered_directory / "meshing-specs.phx",
@@ -4554,60 +4551,30 @@ def test_meshing_spec_archive_cold_rebuilds_background_metric_and_all_spec_types
     inventory = model_recipe_array_inventory(
         manifest["model_recipe"], prefix="model/leaves", limits=None
     )
-    metric_arrays = tuple(entry for entry in inventory if entry.shape == (3, 3, 3))
-    assert len(metric_arrays) == 1
-    changed_metric_arrays = {
-        name: np.array(array, copy=True) for name, array in arrays.items()
-    }
-    changed_metric_arrays[metric_arrays[0].name][0, 0, 0] += 0.125
-    metric_directory = tmp_path / "changed-background-metric-tensor"
-    metric_directory.mkdir()
-    write_model_archive(
-        metric_directory / "meshing-specs.phx",
-        manifest=manifest,
-        arrays=changed_metric_arrays,
-        limits=None,
-    )
-    refused_metric = subprocess.run(
-        [
-            sys.executable,
-            str(_WORKER),
-            "read-meshing-specs",
-            str(metric_directory),
-            _worker_oracle(tmp_path, expected),
-        ],
-        cwd=_REPOSITORY_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert refused_metric.returncode != 0
-    assert "incompatible with its registered recipe" in refused_metric.stderr
-
-    coordinate_arrays = tuple(
+    transforms = tuple(
         entry
         for entry in inventory
-        if entry.shape == (3, 3) and "coordinates" in entry.path
+        if entry.shape == (4, 4) and "transform" in entry.path
     )
-    assert len(coordinate_arrays) == 1
-    changed_mesh_arrays = {
+    assert len(transforms) == 2
+    changed_transforms = {
         name: np.array(array, copy=True) for name, array in arrays.items()
     }
-    changed_mesh_arrays[coordinate_arrays[0].name][2, 1] += 0.05
-    mesh_directory = tmp_path / "changed-background-mesh-coordinates"
-    mesh_directory.mkdir()
+    changed_transforms[transforms[0].name][0, 3] += 0.125
+    transform_directory = tmp_path / "changed-periodic-transform"
+    transform_directory.mkdir()
     write_model_archive(
-        mesh_directory / "meshing-specs.phx",
+        transform_directory / "meshing-specs.phx",
         manifest=manifest,
-        arrays=changed_mesh_arrays,
+        arrays=changed_transforms,
         limits=None,
     )
-    refused_mesh = subprocess.run(
+    refused_transform = subprocess.run(
         [
             sys.executable,
             str(_WORKER),
             "read-meshing-specs",
-            str(mesh_directory),
+            str(transform_directory),
             _worker_oracle(tmp_path, expected),
         ],
         cwd=_REPOSITORY_ROOT,
@@ -4615,8 +4582,8 @@ def test_meshing_spec_archive_cold_rebuilds_background_metric_and_all_spec_types
         capture_output=True,
         text=True,
     )
-    assert refused_mesh.returncode != 0
-    assert "incompatible with its registered recipe" in refused_mesh.stderr
+    assert refused_transform.returncode != 0
+    assert "incompatible with its registered recipe" in refused_transform.stderr
 
 
 def test_analytic_implicit_profile_archive_rebuilds_query_cold(

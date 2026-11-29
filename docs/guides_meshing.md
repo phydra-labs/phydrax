@@ -1,8 +1,10 @@
 # Meshing
 
-`phydrax.meshing` owns mesh construction, adaptation, certification, provider
-execution, and topology transitions. Solvers consume the resulting native
-carriers; they do not own external meshing sessions.
+`phydrax.meshing` owns native mesh construction, adaptation, certification,
+and topology transitions. `NativeMeshingProvider` plans supported generation
+routes with Phydrax's Meshcore companion. Solvers consume accepted native
+carriers. Unsupported sources or controls are refused; there is no external
+meshing fallback.
 
 The built-in qualification catalog includes fourteen scoped native workflow
 candidates, covering the original scientific families and explicit T-spline
@@ -33,18 +35,21 @@ evidence and prints a JSON summary:
 - [`examples/ale_conservative_remesh.py`](https://github.com/phydra-labs/phydrax/blob/main/examples/ale_conservative_remesh.py):
   mesh motion assessed by `MeshMotionMonitor`, remeshing on its decision, and a
   conservative second-order remap through the common refinement.
-- [`examples/cad_high_order_curving.py`](https://github.com/phydra-labs/phydrax/blob/main/examples/cad_high_order_curving.py):
-  OCCT cylinder and sphere, Gmsh tetrahedra, B-Rep association, P2/P3 curving,
-  and the Bernstein validity certificate.
 - [`examples/boundary_layer_core_mesh.py`](https://github.com/phydra-labs/phydrax/blob/main/examples/boundary_layer_core_mesh.py):
-  native advancing boundary layers, a Gmsh core fill, and the merged-mesh audit.
+  native advancing layers, a fixed-cap `NativeLayerCoreSource` core fill, and
+  the merged-mesh audit.
 - [`examples/delaunay_voronoi.py`](https://github.com/phydra-labs/phydrax/blob/main/examples/delaunay_voronoi.py):
   exact meshcore Delaunay, constrained Delaunay, Voronoi, and power diagrams.
-- [`examples/meshing_omega_h.py`](https://github.com/phydra-labs/phydrax/blob/main/examples/meshing_omega_h.py):
-  serial or MPI metric adaptation through the persistent Omega_h worker.
 
 The code blocks of this guide form one sequence: later blocks reuse the
 `result` certified in the first.
+
+Run `python -m tools.meshing_qualification --scenario native-high-order-curving`
+for source-bound P2 tetrahedral curving on a native sphere, independent cell
+validity certification, and a finite-element solve. The
+`native-hybrid-layer-matrix` and `native-planar-feature-matrix` scenarios have
+their own source and acceptance gates. Passing these cases does not establish
+support for other shapes, geometry orders, or controls.
 
 The native planar-feature qualification's closed sphere, torus, and capped
 cylinder PDEs additionally compare the measured source-surface energy error
@@ -445,13 +450,13 @@ revision and identity.
 Geometry associations record source entities, target IDs, residuals, and
 resolution/ambiguity evidence. Persistent IDs are not positional array indices.
 
-## Controls and providers
+## Native controls and planning
 
-`SurfaceMeshingSpec`, `SurfaceRemeshingSpec`, and `VolumeMeshingSpec` separate
-physical requests from backend options. Cell-family policies, fill strategies,
-size controls, regions, patches, layers, and periodic constraints are explicit.
-A control's presence in the native contract does not imply every provider can
-honor it. Provider preflight rejects unsupported combinations before work.
+`SurfaceMeshingSpec` and `VolumeMeshingSpec` separate physical requests from
+native execution options. Cell-family policies, fill strategies, size controls,
+regions, patches, and periodic constraints are explicit. Volume requests may
+also declare boundary layers. Native preflight rejects controls that the
+selected route cannot honor.
 
 Family acceptance uses the reference-cell owner's declared family classification.
 A native `simplex:3` block satisfies a `tetrahedron` request, and `tensor:3`
@@ -488,7 +493,6 @@ statistic (`SizeCompliancePolicy.target_statistics`) and compares it with
 | point-cloud reconstruction | edge length | two-sided | h | red refinement until the statistic is met |
 | planar triangles | edge length | two-sided | h | free edges <= local size |
 | curves | arc length | two-sided | h | ceil(length / h) equidistributed intervals |
-| Gmsh | edge length | report only | h | Gmsh size fields are target edge lengths |
 | structured and mapped surface quads | edge length | two-sided | h | none; the user's divisions are checked |
 | dual quads, balanced/frame/mapped grid hexes | edge length | two-sided | h | scaffold edges <= h, grid spacing h, ceil(length / h) divisions |
 | polyhedral cells | edge length | two-sided | h | cell diameter <= maximum_size or h(1+rel)+abs |
@@ -699,7 +703,7 @@ contracts. Their nominal dimensions enforce aligned vertex/cell slots, coordinat
 components, simplex widths, and square metric tensors after transformations such as
 `equinox.tree_at`, without adding device operations. Scientific admissibility remains
 with the owning constructors and evidence: simplex orientation/capacity, metric SPD
-properties, hard size/anisotropy bounds, gradation, and provider compliance are not
+properties, hard size/anisotropy bounds, gradation, and mesh compliance are not
 inferred from shapes.
 
 `RegionControl` assigns a named material-neutral region to an explicit solid
@@ -708,15 +712,9 @@ explicit face or edge scope. Create scopes with
 `MeshingScope.from_geometry(model, model.face_ids[face])` or
 `MeshingScope.whole(model, dimension)`. B-Rep scopes use
 revision-bound numeric projections of canonical source entity keys and occurrence
-paths. Gmsh binds source definitions through native CAD exporter provenance,
-source-directed entity imports, and its exact OCC input/output correspondence;
-it verifies geometry and topology incidence after exporter identity is bound. It
-never casts scope values to rows or infers identity from display labels,
-unassociated provider tags, or shape coincidence. Gmsh source evidence requires
-one physical occurrence per definition; repeated definitions are rejected rather
-than merged. Scoped plans also refuse nonidentity assembly placements, which this
-source-directed import path cannot preserve.
-This keeps every patch adjacency tied to one exact B-Rep revision.
+paths. Native planning resolves them against the matching source revision.
+Scope values are not mesh rows, and display labels or geometric coincidence do
+not establish source identity or patch adjacency.
 An exact `CADSelectionSet` can also be passed to
 `MeshingScope.from_geometry(target_model, selection)`. For an operation's
 descendants, first use its `AssociationGraph.resolve_target_selection` and pass
@@ -780,8 +778,7 @@ declared hard bounds, `1 / maximum_size**2 <= lambda <= 1 / minimum_size**2` and
 (dtype epsilon times the row spectrum, hence condition-scaled at `lambda_min`) is
 admitted, and a violating tensor raises `ValueError` instead of being repaired.
 A field carries no gradation bound: requested gradation belongs to a
-`MetricGradationPolicy` (certified by `MetricGradationEvidence`) or to provider
-options such as `MmgOptions.gradation` and `OmegaHOptions.gradation_rate`.
+`MetricGradationPolicy` (certified by `MetricGradationEvidence`).
 `normalize_mesh_metric` applies an explicit `MetricNormalizationPolicy`: size and
 anisotropy bounds, a target complexity `sum_i V_i sqrt(det M_i)` over vertex
 volumes solved by the native bracketed root, and optional gradation. Untrusted
@@ -802,13 +799,12 @@ prevent the requested gradation.
 exists exactly when `successful`, while `MetricCombinationEvidence` reports an
 empty intersection of the declared size intervals or every tensor row that
 conflicts with the most restrictive declared bounds, so a contradictory metric
-can never reach an adaptation route. Adaptation requests,
-`BackgroundMetricControl`, and the Mmg and Omega_h plans accept only a certified
-`MeshMetricField`. `interpolate_mesh_metric` is log-Euclidean,
+can never reach an adaptation route. Native metric adaptation requires a
+certified `MeshMetricField`. `interpolate_mesh_metric` is log-Euclidean,
 `metric_edge_lengths` returns Riemannian edge lengths, and `lp_metric_from_hessian`
 builds the Loseille-Alauzet `L^p` metric from a recovered Hessian
 (`phydrax.discretization.fem.recover_hessian`). These operations prepare
-requests; they do not certify that an external generator met them.
+requests; acceptance checks the realized mesh separately.
 
 `LayerSchedule` declares physical layer thicknesses, ordered from the wall
 outward. `BoundaryLayerControl` binds a schedule to a wall scope and one explicit
@@ -823,10 +819,11 @@ outward. `BoundaryLayerControl` binds a schedule to a wall scope and one explici
   prisms that leave their solid, overlapping slabs, and slab sides that would
   meet the core;
 - `ADVANCING` grows native layers (`prepare_boundary_layers`) from an oriented
-  triangle/quadrilateral wall mesh, or from closed BRep walls inside
-  `GmshProvider`;
-- `PROVIDER` lowers the schedule to Gmsh: a `BoundaryLayer` field on planar wall
-  curves (geometric schedules), or boundary-layer extrusion of closed 3D walls.
+  triangle/quadrilateral wall mesh. The native `cad_tetrahedral` route can
+  also resolve selected B-Rep walls through an accepted boundary mesh;
+- `OCTREE_HEX` grows hexahedral layers on the whole boundary of a supported
+  single-solid affine PLC, with the matching whole-solid volume and no cap
+  scope. It is not a two-dimensional planar-wall layer route.
 
 Native advancing layers classify wall edges by dihedral angle, split columns at
 convex ridges into fan columns and corner patches (`BoundaryLayerCornerPolicy.FAN`),
@@ -906,13 +903,10 @@ intersection with each wall triangle must lie entirely in the declared shared
 stratum. An inconclusive enclosure is still refused; neither wall penetration
 nor a nearby undeclared contact is accepted through a numerical tolerance.
 
-`GmshProvider.fill_boundary_layer_core` tetrahedralizes between a closed cap and
-the remaining boundary while keeping both fixed: fixed nodes are verified
-bitwise and core faces must match the fixed triangles exactly; the merged mesh
-carries `boundary-layer` and `core` zones and `wall`, `layer-core-interface`, and
-`outer` patches. `PlanarBandControl` instead declares explicit side schedules over
-a planar partition patch; `prepare_planar_bands` returns the per-layer partition
-evidence.
+Use `NativeLayerCoreSource` for a native core fill against an accepted layer
+cap and an explicitly prepared remaining boundary. `PlanarBandControl` instead
+declares explicit side schedules over a planar partition patch;
+`prepare_planar_bands` returns the per-layer partition evidence.
 
 `NativeLayerCoreSource` can explicitly request `noncap_refinement="conforming"`
 while keeping `cap_refinement="fixed"`. This permits conforming subdivision of
@@ -1035,35 +1029,21 @@ precursor must retain source-bound `SurfaceSourceCharts` and their fidelity
 query. Its result carries that same periodic topology identity; generated
 vertices are never paired by coordinate proximity.
 
-Gmsh is optional (`pip install 'phydrax[meshing-gmsh]'`). Use
-`GmshProvider` with a `BRepModel` or solid `BRepSource`; a reopenable source path
-is not required. On cache miss Gmsh exports the current model to native BRep text,
-re-decodes it in the declared coordinate contract, and requires an exact
-`source_revision` match before any provider import input is created. Unsupported
-native exports refuse this optional route without changing the in-memory CAD
-operation. Cache keys bind source owner, revision, and coordinates. `GmshOptions`
-does not own coordinates. Sessions are host-side resources and must not enter JAX
-state. Use a context manager for an explicit `GmshSession`; its cleanup does not
-suppress the original exception. Open CAD faces use `BRepModel`; `BRepSource`
-retains its closed-solid invariant. Required mixed families must actually occur in
-the generated result; permitting mixed recombination does not guarantee that
-triangles will remain.
+Open CAD faces use `BRepModel`; `BRepSource` retains its closed-solid
+invariant. Required mixed families must actually occur in the generated
+result; permitting mixed recombination does not guarantee that triangles
+will remain.
 
 ### Exact semantic B-Rep and planar routes
 
 `BRepImportReport.source_digest` identifies the original persisted CAD bytes;
 `source_revision` binds the current native geometry, coordinate contract, and
-physical source accuracy. Gmsh does not treat that artifact digest as authority: it
-validates a native BRep-text round-trip against the supplied model's exact revision.
-Replacing the original file therefore cannot silently replace the immutable model
-bound to a meshing plan. `BRepPartitionPlan` and `PlanarPartitionPlan` are geometry-owned
-Boolean operations: they publish persisted B-Rep output, exact
-`CADRevision`/`AssociationGraph` evidence, and named solid/face regions with
-face/edge patches.
-Gmsh uses native exporter declarations and its explicit OCC fragment map to bind
-provider tags. It accepts only one-to-one source-definition maps; a fragment that
-splits a solid or collapses distinct definitions is refused, never used to infer
-material meaning from labels or proximity.
+physical source accuracy. Native meshing binds the in-memory source, not a
+file reopened by path. `BRepPartitionPlan` and `PlanarPartitionPlan` are
+geometry-owned Boolean operations: their results retain exact
+`CADRevision`/`AssociationGraph` evidence and named solid/face regions with
+face/edge patches. Persist the source separately when an interchange file is
+needed.
 
 `RegionControl` and `PatchControl` are dimension-generic. A volume request binds
 regions to solid scopes and patches to face scopes; an ambient-two surface request
@@ -1832,27 +1812,11 @@ Tree-edited preparations, stale revisions, and changed branch/regularity
 conditions cannot be published under prior plan identity. Soft size guidance
 does not become an unrequested hard source-deviation tolerance.
 
-`ManifoldProvider` performs n-ary union, difference (first operand minus all
-others), and intersection of closed, oriented triangular `SurfaceModel`
-operands in the same physical frame. It preserves source-face ancestry and cell
-tags through the backend's face relations. Named `vertex_properties` are carried
-through the backend and published per face corner, each checked against
-barycentric interpolation on its reported source face. Semantic
-selections/interfaces require explicit transfer and are rejected rather than
-silently dropped. Empty output is reported as a failure because
-`CellMeshingResult` requires a nonempty carrier. Boolean topology changes are
-nondifferentiable.
-
 The separate `geometry.surface.arrange_triangle_surfaces` and
 `geometry.surface.surface_boolean` APIs operate on triangle-mesh geometry and
 retain source-face ancestry only. They do not perform or certify exact CAD
 source operations; use `BRepPartitionPlan` or `PlanarPartitionPlan` when CAD
 entities and their associations must remain authoritative.
-
-`OpenVDBProvider` ingests sparse voxel bricks in bulk and may re-distance the
-isosurface with `OpenVDBLevelSetRebuild` before extraction. `PoissonProvider`
-publishes native per-vertex sample density, optional density-quantile trimming,
-an explicit thread count, and the declared (Neumann) boundary condition.
 
 ### TPMS lattices
 
@@ -2462,52 +2426,6 @@ refused because their quotient cannot carry consistently oriented cells.
 Generic periodic power preparation uses exact representability/refusal
 semantics rather than an arbitrary image-count or work cap.
 
-### Gmsh sizing, protection, generation, and remeshing
-
-`ProximitySizeControl` lowers to Gmsh distance fields between its two exact
-B-Rep scopes: the requested size is the local gap (sum of distances to both
-walls) divided by `elements_per_gap`, clamped to the control's bounds and
-combined with every other scalar request by minimum. With
-`opposite_normals_only`, the closest chord must be normal to both scopes.
-Compliance measures every edge against the exact CAD gap at its midpoint.
-
-`BackgroundMetricControl` binds a `MeshMetricField` to every vertex of an
-explicit affine simplex background mesh in the source coordinate contract and
-lowers it to a Gmsh post-processing view. `ISOTROPIC` uses the smallest
-directional size; `ANISOTROPIC` passes the full tensor and is the sole size
-field for the BAMG surface algorithm (anisotropic volumes belong to
-`MmgProvider`). Compliance reports every edge's metric length as Gmsh
-interpolates the view.
-
-`ProtectedFeature` scopes on B-Rep corners and curves (and bounded faces in
-volumes) are certified present in the canonical mesh with measured CAD
-deviation. Free B-Rep curves and points are embedded into the unique host face
-or solid containing them; unprotected free entities are discarded.
-
-`GmshOptions` selects `GmshSurfaceAlgorithm`/`GmshVolumeAlgorithm` (including
-`HXT`), sets the positive provider-level `num_threads` for `General.NumThreads`
-(default one), selects Netgen optimization, and sets
-`GmshHighOrderOptimization` for geometry orders two through four. Multi-threaded
-runs report nondeterministic runtime; deterministic specifications preflight-
-require one thread, while nondeterministic specifications may request more.
-Order-three and order-four simplex maps are
-resampled exactly at the canonical Lagrange nodes with shared entity nodes.
-Compliance records Gmsh's native `minSICN`/`minSIGE` element quality.
-
-`SurfaceRemeshingSpec` on a `SurfaceModel` (or a `CellMesh` with an explicit
-coordinate contract) classifies sharp features and boundary curves per
-`SurfaceReconstructionControl`, reparametrizes the discrete patches, and
-remeshes them. Compliance bounds the two-sided vertex deviation and requires the
-Euler characteristic, component count, and boundary loops to be preserved.
-
-GmshSession caches CAD imports by source owner, revision, and coordinate contract.
-Cache misses export the supplied model to native BRep text and require an exact
-`source_revision` round trip before any Gmsh import. Unscoped plans import the
-private snapshot directly; scoped plans use per-definition exporter provenance
-and Gmsh's explicit OCC fragment correspondence. Unresolved or many-to-one maps
-refuse. Cache hits verify the snapshot digest; replacing the original path cannot
-mutate the immutable model bound to a meshing plan.
-
 ## Interchange
 
 `MeshArrayArtifact` is the neutral host interchange representation.
@@ -2516,10 +2434,10 @@ block names, per-degree persistent IDs, geometry-node/vertex ordering,
 attributes and units, zones/labels, coordinate contracts, and source revisions.
 Pass explicit geometry-node IDs to preserve non-vertex node identities.
 
-External `export_cell_mesh` uses Phydrax's native mesh and surface codecs
-(including OBJ, STL, OFF, PLY, VTU, legacy VTK, VTKHDF, CGNS/HDF5, Exodus II,
-Gmsh MSH 4.1/2.2, OpenFOAM `polyMesh`, XDMF, and TetGen read support, alongside
-native 3MF read/write and glTF 2.0 / GLB read/write for surfaces). Because
+`export_cell_mesh` uses Phydrax's native mesh codecs. The declared profiles
+include OBJ, STL, OFF, PLY, VTU, legacy VTK, VTKHDF, CGNS/HDF5, Exodus II,
+Gmsh MSH 4.1/2.2, OpenFOAM `polyMesh`, XDMF, and read-only TetGen. The
+native surface codecs also read and write 3MF and glTF 2.0 / GLB. Because
 external formats cannot encode the full native contract, `export_cell_mesh`
 requires `allow_lossy=True` and enumerates missing metadata and any codec-level
 data losses; numerical fields are checked by reading the written representation.
@@ -2652,11 +2570,6 @@ bound to the source vertices). Routes:
   subdivisions they expose by the host rule.
 - `DEVICE_METRIC_2D`: the planar metric and relocation requests executed as
   compiled device passes with FILTERED_DEVICE predicates (below).
-- `MMG`, `OMEGA_H`: the configured provider's metric adaptation; the lineage
-  records every entity as created/deleted and no vertex stencil is claimed. With
-  an `association_transfer` the providers re-derive the B-Rep associations on the
-  adapted target (see below); without one Mmg records the dropped associations as
-  an adapter loss and Omega_h rejects the source.
 - `HP`: tensor-product h-refinement or coarsening of a `FiniteElementHPEpoch`,
   with lineage projected by `project_hp_lineage`. Accepted conforming results
   retain compact source topology, geometry, current field specifications and
@@ -2739,7 +2652,7 @@ status PARTIAL. Patches, zones, and labels are inherited through the lineage.
 `MeshAdaptationResult` carries the certified target, `CellMeshTransition`,
 complete `MeshLineage`, `VertexInterpolationStencil`, sparse P1
 `FiniteElementTopologyTransfer`, route evidence (`BisectionEvidence`,
-`LocalMetricEvidence`, or the provider result), compliance, and an optional
+`LocalMetricEvidence`, or other native route evidence), compliance, and an optional
 `MeshDistributionTransition`. `VertexInterpolationStencil.apply` resolves source
 IDs once and applies one sparse gather; `as_transfer` certifies linear
 reproduction and conservation claims. A `FiniteElementTopologyTransaction`
@@ -3042,7 +2955,7 @@ the compiled entry points. `execute_mesh_adaptation` with the
 `MarkedMeshAdaptation` and commits it.
 
 Multi-device epochs: `partition_adaptive_simplex(prepared)` splits the epoch by
-the policy's `MeshDistribution` (space-filling-curve, graph, or provider
+the policy's `MeshDistribution` (space-filling-curve, graph, or supplied
 ownership) into stacked per-part states on an `AdaptiveSimplexParts` device
 mesh. `refine_adaptive_simplex_parts` refines each part's owned cells inside
 one `shard_map`; every closure round all-gathers the candidate refinement edges
@@ -3362,38 +3275,12 @@ rank replay, and coarsening back to the original roots; run it with `pytest -n 0
 
 ## CAD association and high-order curving
 
-```python
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeSphere
-
-from phydrax.interchange import import_occt_shape
-
-shape = BRepPrimAPI_MakeSphere(1.0).Shape()
-model = import_occt_shape(
-    shape, coordinate_contract=phx.SpatialCoordinateContract.si()
-).model
-# An octahedron inscribed in the unit sphere, turned off its seam and poles.
-c, s = np.cos(0.3), np.sin(0.3)
-turn = np.asarray(((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0)))
-tilt = np.asarray(((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, s, c)))
-mesh = phx.discretization.CellMesh.from_triangles(
-    np.concatenate((np.eye(3), -np.eye(3))) @ (tilt @ turn).T,
-    np.asarray(
-        ((0, 1, 2), (1, 3, 2), (3, 4, 2), (4, 0, 2),
-         (1, 0, 5), (3, 1, 5), (4, 3, 5), (0, 4, 5)),
-        dtype=np.int32,
-    ),
-)
-projection = phx.geometry.prepare_brep_projection(model)
-policy = phx.meshing.AssociationPropagationPolicy(classification_tolerance=1e-8)
-association = phx.meshing.associate_mesh_vertices(mesh, projection, policy=policy)
-curved = phx.meshing.curve_cell_mesh(
-    mesh,
-    association,
-    projection,
-    policy=phx.meshing.HighOrderCurvingPolicy(degree=2),
-)
-assert curved.status is phx.meshing.HighOrderCurvingStatus.CURVED
-```
+The `native-high-order-curving` qualification constructs a native sphere,
+meshes it with straight tetrahedra, binds their vertices to the source through
+`prepare_brep_projection` and `associate_mesh_vertices`, and calls
+`curve_cell_mesh(..., source_result=straight_result)` for P2 geometry. It
+requires an accepted result and independently certifies the curved coordinate
+map; a drawn or sampled surface is not enough.
 
 A B-Rep `GeometryAssociation` classifies mesh entities against one source owner
 and exact revision. Each row retains the definition dimension and index
@@ -3435,12 +3322,14 @@ For native volume meshing, declare the complete shared facet in `PatchControl`;
 then resolve each incident side separately against the accepted result. A
 single-side interface scope cannot be flattened into an undirected patch
 control.
-Gmsh likewise requires `PatchControl` and periodic surface scopes to select all
-incident sides of a shared face, or the unqualified whole face. A single
-exterior side is complete. For exact sweep, a sided wall or cap must
-belong to the selected volume solid. Geometric sizing controls may use sided
-scopes: sizing acts on the geometric entity rather than imposing a one-sided
-boundary condition.
+For affine tetrahedral FV traces, construct the consumer with
+`UnstructuredFiniteVolumePlan.from_cell_mesh(result.mesh).prepare()`. Passing
+only vertex and cell arrays constructs a different mesh and does not
+authenticate the CAD source revision. This handoff does not interpret a
+curved coordinate map as affine.
+For exact sweep, a sided wall or cap must belong to the selected volume solid.
+Geometric sizing controls may use sided scopes: sizing acts on the geometric
+entity rather than imposing a one-sided boundary condition.
 
 `associate_mesh_vertices` classifies each vertex geometrically: mesh-boundary
 vertices on the lowest-dimensional B-Rep entity within the classification
@@ -3459,15 +3348,14 @@ children the face) and are projected, swaps change no vertex class, and a collap
 is legal only when the kept vertex's class lies in the closure of the removed
 vertex's class; an illegal collapse raises `AssociationPropagationError`.
 Coordinates are not snapped: residuals (e.g. the sagitta of a split chord) are the
-evidence. After provider remeshing with unknown lineage, `rederive_association`
-classifies target boundary vertices only on the B-Rep classes (with closures) of
-source boundary facets carrying the same facet organization (the patches, zones,
-and labels Mmg references and Omega_h class IDs preserve), then projects them.
-`BRepAssociationTransfer` binds a projection and policy for
-`MeshAdaptationPolicy.association_transfer` and the Mmg/Omega_h providers: native
-routes fix B-Rep corners, protect ambiguously classified edges (ambiguity rejects
-the operation), separate cell, facet, and planar feature classes by B-Rep entity,
-and certify the target with the propagated associations.
+evidence. When lineage is unavailable, `rederive_association` restricts
+classification of target boundary vertices to the source B-Rep classes (with
+closures) carried by facets with matching organization. It does not invent
+correspondences for unmatched facets. `BRepAssociationTransfer` binds the
+projection and policy for `MeshAdaptationPolicy.association_transfer`. Native
+routes fix B-Rep corners, protect ambiguously classified edges, separate cell,
+facet, and planar feature classes by B-Rep entity, and certify the target
+with the propagated associations.
 
 `curve_cell_mesh` creates Pk simplex (P2, P3) or Qk tensor geometry nodes in the
 reference ordering of the discretization's Lagrange elements, shared between cells
@@ -3532,8 +3420,7 @@ certified evidence (`HighOrderCurvingStatus`,
 including `ROLLED_BACK_NONCONVERGED`). `PeriodicCoupling` vertex pairs make target-side
 high-order nodes the declared isometry of their source-side nodes
 (`PeriodicCoupling.match_points` pairs the nodes). `verify_curved_geometry`
-certifies an existing high-order geometry, such as a Gmsh high-order output,
-without moving it.
+certifies an existing high-order geometry without moving it.
 
 Constrained nodes without a finite projection frame are pinned to their foot
 during relaxation. Global embedding of curved maps (triangles in the plane,
@@ -3725,10 +3612,11 @@ selects the ownership route with `MeshPartitionKind`:
   ranges; every part is non-empty and, when attainable, part weights stay
   within one cell weight of the mean, so
   `imbalance <= 1 + parts * max_weight / total_weight`.
-- `GRAPH` runs METIS k-way partitioning of the cell graph through its C ABI,
-  loaded from `PHYDRAX_METIS_LIBRARY` or the platform loader path; absence
-  raises `MetisUnavailableError` rather than substituting another partitioner.
-- `PROVIDER` takes ownership computed by a provider such as Omega_h or ParMmg.
+- `GRAPH` partitions the weighted cell-adjacency graph with the native Meshcore
+  graph partitioner.
+- `SUPPLIED` validates caller-provided ownership in native cell order via
+  `prepare_mesh_distribution(..., ownership=...)`. It does not compute a
+  partition or invoke another partitioner.
 
 `prepare_distribution_transition(source, target_part, lineage, policy=...)`
 moves a distribution onto an adapted revision of the same named part. Preserved
@@ -3956,7 +3844,7 @@ Coverage and deviation are sampled evidence, not continuous Hausdorff
 certificates. `reconstruct_point_region` preserves the input digest and reports
 ROI/voxel filtering; `reconstruct_lidar_region` also retains acquisition
 lineage. Planar and DEM source construction uses native MeshCore predicates.
-These native source routes do not import PyVista, Open3D, or Qhull.
+These reconstruction and source-authoring routes are native.
 The surface source of a reconstructed triangle complex is an exact
 `MeshingDomain`: each triangle chart evaluates in barycentric form, so every chart
 corner reproduces its authored vertex bit for bit, and shared corners are compared
@@ -4113,216 +4001,24 @@ the envelope's kind; another surface carrier supplies its own sound triangle
 admission (for an implicit zero set, a certified distance to the zero set within
 the declared surface tolerance).
 
-## Additional optional backends
+## Native benchmarks and qualification
 
-| Provider | Dependency | Supported execution boundary |
-| --- | --- | --- |
-| Mmg | Mmg 5.8 libraries plus the packaged persistent worker | Simplex metric, level-set, and Lagrangian adaptation through Mmg2D/MMGS/MMG3D with region/boundary references and field interpolation |
-| fTetWild | `phydrax[meshing-ftetwild]` | Robust surface-to-tetrahedron generation; sampled boundary-envelope evidence |
-| Poisson | `phydrax[meshing-poisson]` | Optional external Open3D screened-Poisson provider; native point-cloud source reconstruction does not depend on it |
-| OpenVDB | Native `openvdb` Python binding; conda-forge provides it | Existing sparse voxel field to isosurface, with explicit background semantics |
-| Omega_h | Omega_h, built either serially or with MPI, plus the packaged persistent worker | Simplex metric adaptation with class preservation, field transfer, ownership, and ghost residence |
-| VoroCrust | Source-built mesher plus the packaged persistent extraction worker | Surface sampling and explicit face-defined Voronoi cells |
-| TIOGA | MPI-enabled TIOGA plus the packaged persistent collective worker | Overset hole cutting, moving-part updates, and donor/receptor interpolation between affine cell parts |
+The native routes above are not drop-in equivalents for retired provider
+workflows. Unsupported controls, source carriers, or requests for missing
+capabilities fail explicitly; a different mesh family, approximation, or
+transfer is not substituted. Independent external reference measurements are
+not Phydrax provider support or native qualification.
 
-fTetWild accepts one soft `UniformSizeControl` whose scope exactly matches the
-complete requested source boundary. It rejects patch controls, region controls,
-seeds, layers, periodic constraints, and local sizing rather than weakening or
-inventing their semantics.
-
-External topology-changing providers are nondifferentiable. Mmg and Omega_h
-output IDs identify the new revision; unknown ancestry is not replaced with a
-nearest-neighbor transfer. Only explicitly declared fields are transferred, each
-with method evidence: Mmg locates every output vertex in the source simplices
-and interpolates P1 barycentrically (projection outside the source is counted
-and bounded), and Omega_h applies its own linear or conservative transfer with
-integrals reported before and after. Omega_h output metrics are checked against
-the input field's hard size and anisotropy bounds after provider gradation; a
-violation rejects the provider result instead of widening those declarations.
-fTetWild's boundary check samples vertices and centroids and is not a continuous
-Hausdorff certificate. Poisson reconstruction does not invent CAD associations.
-OpenVDB must know how inactive and out-of-domain voxels are extended.
-
-Native provider worker sources ship with every distribution: under
-`native/providers` in the source tree and source distribution, and inside the
-installed package in a wheel. `native_provider_source_path(provider)` (from
-`phydrax.meshing.providers`, for `"mmg"`, `"omega_h"`, `"tioga"`, or
-`"vorocrust"`) returns the provider's standalone CMake project in either layout;
-its sibling `common` directory holds the shared header-only protocol. Each
-project builds one persistent worker executable against a separately installed
-upstream library; importing `phydrax` neither compiles nor launches them. Build
-and link each worker with the same C++ compiler and, where applicable, the same
-MPI implementation as its upstream library. Install the executables into one
-prefix and either put its `bin` directory on `PATH`, set the provider's worker
-variable (`PHYDRAX_MMG_WORKER`, `PHYDRAX_OMEGA_H_WORKER`,
-`PHYDRAX_TIOGA_WORKER`, `PHYDRAX_VOROCRUST_WORKER`), or pass the executable
-explicitly. The build commands below resolve the source directory with:
-
-```console
-source_of() {
-  python -c "import sys; from phydrax.meshing.providers import native_provider_source_path; print(native_provider_source_path(sys.argv[1]))" "$1"
-}
-```
-
-A provider launches its worker lazily and reuses that process across calls
-until `close()` (providers are context managers), a failure, or the worker
-policy's call bound. The worker reports its exact runtime identity (library
-release, commit, build options, MPI ranks) once at startup; no version process
-is spawned per call. Arrays travel through a binary exchange directory: one
-little-endian NPY file per array plus a canonical `manifest.json` listing name,
-dtype, shape, and payload SHA-256, verified and memory-mapped on receipt.
-Optional external workers use `NativeWorkerPolicy` for process isolation:
-`operation_timeout_seconds`, `maximum_input_exchange_bytes`, and
-`maximum_output_exchange_bytes` govern the external call, not native CAD or
-meshing acceptance. Scientific requests carry no `MeshingLimits` quota.
-Timeouts, exits, protocol violations, and native rejections surface as
-`MeshingFailure` with the worker log tail; the raw worker evidence is kept on
-`__cause__`.
-
-For an installed Mmg 5.8 CMake package (shared libraries):
-
-```console
-cmake -S "$(source_of mmg)" -B build/phydrax-mmg \
-  -DCMAKE_PREFIX_PATH=/path/to/mmg-install
-cmake --build build/phydrax-mmg
-cmake --install build/phydrax-mmg --prefix /path/to/phydrax-native
-```
-
-`MmgProvider` adapts a certified `CellMeshingResult`. Blocks and cell zones
-become Mmg region references, facet patches and zones become boundary
-references, and all of them are rebuilt by name on the adapted mesh; required
-vertices/edges/faces and ridges are `MeshingScope` values on the source. An
-exactly isotropic `MeshMetricField` is sent as scalar sizes, any other as a
-tensor, and the evidence names the representation. `MmgLevelSet` discretizes a
-vertex level set into interior/exterior labels per region and a contour patch.
-`MmgLagrangianMotion` requires Mmg built with `-DUSE_ELAS=ON` against the ISCD
-LinearElasticity library; without it the worker refuses with
-`UNSUPPORTED_CAPABILITY`. Mmg's install records no runtime path to
-LinearElasticity, so configure such an Mmg with
-`-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON`. Mmg 5.8.0's `MMG2D_Set_vectorSols`
-stores 2D vector solutions one vertex slot away from where its Lagrangian code
-reads them; the worker writes the layout the motion code reads. Configure with
-`-DPHYDRAX_MMG_WITH_PARMMG=ON` and ParMmg (plus its own Mmg install) on
-`CMAKE_PREFIX_PATH` to build the collective `phydrax-parmmg-worker` for
-tetrahedral remeshing under an MPI launcher. The worker imports ParMmg's CMake
-package: the ParMmg 1.5.0 release installs none, so build ParMmg at upstream
-commit `d2eddc5` (1.5.0 plus its package export) or later.
-
-For an installed Omega_h CMake package:
-
-```console
-cmake -S "$(source_of omega_h)" -B build/phydrax-omega-h \
-  -DCMAKE_CXX_COMPILER=/path/to/mpicxx \
-  -DOmega_h_DIR=/path/to/omega-h/lib/cmake/Omega_h
-cmake --build build/phydrax-omega-h
-cmake --install build/phydrax-omega-h --prefix /path/to/phydrax-native
-```
-
-Use the MPI compiler wrapper as `CMAKE_CXX_COMPILER` when the installed Omega_h
-was built with MPI. The Omega_h worker stays alive across calls, one MPI world
-per rank count. Blocks, zones, patches, and labels on cell and facet dimensions
-become Omega_h class IDs and are rebuilt by name after adaptation; other
-boundaries are classified by `OmegaHOptions.feature_angle`. `OmegaHOptions`
-passes AdaptOpts quality and length targets verbatim, and evidence reports the
-achieved quality and metric edge-length extremes. `OmegaHField` declares LINEAR
-vertex or CONSERVE cell-density transfer. Distributed runs return per-rank
-`OmegaHPartition` ownership, ghost, and global-ID arrays validated without a
-per-entity merge; `gather=True` also certifies the global carrier and a
-`MeshDistribution`.
-
-TIOGA must first be installed with its CMake package metadata and global node-ID
-support. Its package publishes neither a release version nor its unique-ID
-option, so the worker requires both explicitly:
-
-```console
-cmake -S /path/to/tioga -B /path/to/tioga-build \
-  -DCMAKE_CXX_COMPILER=/path/to/mpicxx \
-  -DCMAKE_INSTALL_PREFIX=/path/to/tioga-install \
-  -DTIOGA_HAS_NODEGID=ON -DBUILD_SHARED_LIBS=ON
-cmake --build /path/to/tioga-build
-cmake --install /path/to/tioga-build
-cmake -S "$(source_of tioga)" -B build/phydrax-tioga \
-  -DCMAKE_PREFIX_PATH=/path/to/tioga-install \
-  -DPHYDRAX_TIOGA_REVISION=<exact-release-or-git-commit> \
-  -DPHYDRAX_TIOGA_ENABLE_UNIQUEID=<ON|OFF, matching TIOGA_ENABLE_UNIQUEID>
-cmake --build build/phydrax-tioga
-cmake --install build/phydrax-tioga --prefix /path/to/phydrax-native
-```
-
-The worker uses the MPI compiler wrapper recorded by the TIOGA package and
-refuses a different one. TIOGA is BSD-3-Clause (relicensed upstream from
-LGPL-2.1; see its COPYRIGHT). The worker links the caller-installed library and
-reports its caller-supplied exact revision; Phydrax does not redistribute TIOGA.
-
-VoroCrust does not install CMake package metadata. Build a serial CPU checkout,
-then point the worker at that exact source and build tree:
-
-```console
-cmake -S /path/to/vorocrust -B /path/to/vorocrust-build \
-  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-  -DVOROCRUST_ENABLE_OPENMP=OFF \
-  -DVOROCRUST_ENABLE_MPI=OFF -DVOROCRUST_ENABLE_EXODUS=OFF \
-  -DVOROCRUST_TPL_ENABLE_KOKKOS=OFF \
-  -DVOROCRUST_TPL_ENABLE_KOKKOSKERNELS=OFF \
-  -DVOROCRUST_TPL_USE_LAPACK=OFF \
-  -DVOROCRUST_TPL_BUILD_OPENBLAS=OFF
-cmake --build /path/to/vorocrust-build --target vc_mesh libVCMesh
-cmake -S "$(source_of vorocrust)" -B build/phydrax-vorocrust \
-  -DVOROCRUST_SOURCE_DIR=/path/to/vorocrust \
-  -DVOROCRUST_BUILD_DIR=/path/to/vorocrust-build \
-  -DPHYDRAX_VOROCRUST_REVISION=<exact-release-or-git-commit>
-cmake --build build/phydrax-vorocrust
-cmake --install build/phydrax-vorocrust --prefix /path/to/phydrax-native
-```
-
-The worker refuses VoroCrust builds with optional MPI, Kokkos, LAPACK, or
-Exodus linkage whose transitive build-tree dependencies cannot be reconstructed
-safely. It detects and links OpenMP when the upstream build enabled it. Pass the
-`vc_mesh` executable and optionally the `phydrax-vorocrust-worker` path to
-`VoroCrustProvider`; `vc_mesh` runs once per call as a bounded subprocess and
-extraction reuses the persistent worker. Its radius control is the backend
-sphere-sizing bound, not a guaranteed edge length. No material identities are
-inferred from seed colors. Before extraction, output is bounded per emitted
-cell: each of the m interior cells is a convex polytope with at most n - 1
-facets for n seeds, so Euler's formula bounds it by 2(n - 1) - 4 vertices and
-6(n - 1) - 12 face-loop entries; exceeding the limits refuses the run.
-VoroCrust packed vertex indices are treated as provider-declared identity and
-are retained through polyhedron assembly. Distinct indices are never welded by
-coordinate proximity; if their topology leaves an open cell, conversion refuses
-instead of guessing aliases. Collapsed provider faces are reported in compliance.
-Upstream VoroCrust exposes no bounded native output
-allocator or callback. Runtime evidence therefore records native output
-entity/connectivity preallocation as unenforced. Set
-`VoroCrustOptions(require_native_output_preallocation=True)` only as a
-fail-closed capability requirement; execution returns `UNSUPPORTED_CAPABILITY`
-instead of pretending that preallocation was enforced.
-
-TIOGA distributes complete named parts among MPI ranks and preserves part-local
-ID namespaces. It does not partition one part or support curved/polyhedral donor
-cells. `TiogaProvider.move` updates the coordinates of named moving parts in the
-resident registration and reruns connectivity without restarting the worker; a
-lost session or a superseded registration fails explicitly instead of
-registering again. Runtime-specific MPI launcher flags belong in deployment
-configuration, not mesh semantics.
-
-Run native benchmarks with
-`python -m tools.meshing_benchmarks --resolution 8 16`. Add
-`--gmsh-semantic` to run real semantic Gmsh scaling at 2, 8, and 32 regions;
-each result contains raw partition, plan, and execution samples plus ranges.
-Use `--case <name>` for one scaling case: `cad-partition`, `planar-semantic`,
-`layout-decode`, `planar-band`, `hybrid-slab`, `gmsh-semantic`,
-`implicit-discovery`, `lbvh`, `overlap-pairs`, `incidence`, `supermesh`,
-`remap`, `device-bisection`, `host-bisection`, `local-metric`, `optimization`,
-`predicates`, `boundary-layer`, `high-order-certification`, `repartition`, or
-`provider-worker`. The `device-bisection`, `host-bisection`, `local-metric`,
-`optimization`, `predicates`, `boundary-layer`, `high-order-certification`, and
-`repartition` cases report host preparation, lowering, compilation, cold and
-warm execution, compiler temporary and output bytes, and retained bytes; a
-host-only route is timed as host stages while its compiled consumer (transfer
-application, quality or geometry evaluation) carries the compiler measurements.
-Layout decode is explicit because its parser dependency is optional, and
-`provider-worker` (cold launch versus persistent session) needs a real provider
-worker; without one it returns a `missing-dependency` record.
+Run `python -m tools.meshing_benchmarks --resolution 8 16` for the default
+native meshing case. Use `--case <name>` to select a case and `--help` for the
+current inventory. The `device-bisection`,
+`host-bisection`, `local-metric`, `optimization`, `predicates`,
+`boundary-layer`, `high-order-certification`, and `repartition` cases report
+host preparation, lowering, compilation, cold and warm execution, compiler
+temporary and output bytes, and retained bytes. Host-only routes are timed as
+host stages; compiled consumers such as transfer application, quality, or
+geometry evaluation carry the compiler measurements. Layout decode is
+explicit because its parser dependency is optional.
 
 For persistent native PLC refinement, use the actual authored B-Rep workflow:
 
@@ -4398,7 +4094,7 @@ scenarios with source provenance, required features, independent oracles,
 tolerances, and explicit failing gates; a target mapping is not a pass claim.
 Each native record carries an explicit status and canonical scenario identity.
 Missing meshcore, unsupported routes, or missing/extra/failed/skipped records
-fail rather than disappearing into optional-provider comparisons.
+fail the native gate.
 Qualification emits JSON Lines entry and completed-result receipts for each
 scenario and each profile matrix. Existing profile phase diagnostics remain
 available; the CAD matrix also reports its named phase entries. Use
@@ -4429,47 +4125,13 @@ An entry without completion establishes only where execution began, not a
 scientific pass or the cause of interruption. Receipts do not resume numerical
 work or replace the canonical aggregate acceptance checks.
 
-Optional comparisons are selected explicitly: `manifold`, `mmg`, `ftetwild`,
-`gmsh`, `vorocrust`, `poisson`, `omega-h`, `gmsh-metric`,
-`gmsh-boundary-layer`, `planar-bands`, or `cad-curving`. They report missing
-provider dependencies as `missing-dependency` and never act as native fallbacks.
 `python tools/check_native_dependency_isolation.py --python 3.13 --all-native`
 installs matching wheels, verifies missing-meshcore refusal separately, and runs
 every entry in the canonical native scenario registry outside the checkout with
-optional geometry-engine imports rejected. Scenario result names must exactly
+external CAD and meshing engine imports rejected. Scenario result names must exactly
 match that registry; absent, extra, failed, missing-dependency, and skipped
 results fail the gate. See the [native CAD guide](guides_native_cad.md) for the
 installed gate and source-fidelity contract.
-
-The local Homebrew MPI launcher required the explicit deployment setting
-`HWLOC_SYNTHETIC='pack:1 core:10 pu:1'` and launcher arguments
-`--bind-to none --map-by slot` to avoid an upstream hardware-topology startup
-crash. This is not injected by any provider.
-
-The QA extra installs SciPy and CAD typing packages. Native interfaces missing
-from upstream declarations use narrow, runtime-checked protocols: the CAD edge
-downcast and OpenVDB module, grid, accessor, and NumPy polygon outputs are
-explicitly typed. OpenVDB remains lazily loaded. These boundaries require no
-type ignores or unchecked casts and are exercised against the real libraries.
-
-## Provider prerequisites and feasibility
-
-VoroCrust source is available at
-[sandialabs/vorocrust-meshing](https://github.com/sandialabs/vorocrust-meshing).
-Its upstream build defaults to OpenMP, while the one-thread command above
-disables it. Leave OpenMP enabled only when the upstream library and worker use
-the same OpenMP-capable compiler. On Apple Silicon, the shown route avoids
-assuming that Apple Clang supplies an OpenMP runtime.
-
-Prime is an extraction feasibility decision, not an implemented provider.
-The documented [Part API](https://prime.docs.pyansys.com/version/stable/api/_autosummary/ansys.meshing.prime.Part.html)
-exposes zone/topology queries, not a direct cell-connectivity array route.
-The [FileIO API](https://prime.docs.pyansys.com/version/stable/api/_autosummary/ansys.meshing.prime.FileIO.html)
-can export Fluent meshes, LS-DYNA, and MAPDL CDB, so file-mediated extraction is
-feasible in principle but requires format-specific semantic auditing.
-[Prime Server](https://prime.docs.pyansys.com/version/stable/getting_started/index.html)
-requires a licensed matching Ansys installation on supported Windows/Linux
-systems; installing the Python client alone does not supply the server.
 
 ## Source association transfer
 

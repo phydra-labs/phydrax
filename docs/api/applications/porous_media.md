@@ -140,9 +140,3 @@ derivative, active-set, and geometry contracts.
 ::: phydrax.applications.porous_media.FractureNetworkState
 
 ::: phydrax.applications.porous_media.FractureNetworkStepResult
-
-## Mesh qualification
-
-::: phydrax.applications.porous_media.qualify_vorocrust_porous_mesh
-
-::: phydrax.applications.porous_media.QualifiedVoroCrustPorousMesh

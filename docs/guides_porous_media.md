@@ -114,11 +114,17 @@ DFN generator.
 
 ## Mesh qualification
 
-`qualify_vorocrust_porous_mesh` consumes an existing successful VoroCrust
-`CellMeshingResult`, a compatible `GeospatialContract`, and optional explicit surface
-faces. It prepares and verifies the numerical geometry used by hybrid diffusion. It
-does not claim retained generators, Delaunay duals, material labels, TPFA consistency,
-or differentiable meshing.
+Start from a native `CellMeshingResult` with a passed audit, compliance
+report, and computed certification. An unproved candidate is not accepted.
+Validate the frame and units with
+`geospatial_contract.require_cartesian(result.coordinate_contract, dimensions=3)`.
+For a supported polyhedral mesh, prepare
+`UnstructuredFiniteVolumePlan.from_cell_mesh(result.mesh, coordinate_spec=result.geometry)`.
+Use `HybridMimeticDiffusion` to check the geometry consumed by hybrid diffusion
+and, for explicitly supplied surface faces, `BoundarySurfaceTrace` to bind
+those faces to the prepared discretization. Neither the native route identity
+nor mesh certification establishes retained generators, Delaunay duals,
+material assignments, TPFA consistency, or differentiable meshing.
 
 ## Execution and qualification
 

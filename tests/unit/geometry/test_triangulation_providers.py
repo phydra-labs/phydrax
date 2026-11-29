@@ -3,14 +3,17 @@
 #
 from __future__ import annotations
 
+from inspect import signature
+
 import numpy as np
 import pytest
 
+from phydrax._geometry_predicates import PredicateMode
 from phydrax.geometry import DelaunayTriangulation
 
 
 @pytest.mark.parametrize("dimension", [2, 3])
-def test_qhull_delaunay_covers_the_hull_with_oriented_canonical_simplices(
+def test_native_delaunay_covers_the_hull_with_oriented_canonical_simplices(
     dimension: int,
 ) -> None:
     rng = np.random.default_rng(5)
@@ -18,7 +21,7 @@ def test_qhull_delaunay_covers_the_hull_with_oriented_canonical_simplices(
         np.meshgrid(*([0.0, 1.0],) * dimension, indexing="ij"), axis=-1
     ).reshape(-1, dimension)
     points = np.concatenate((corners, rng.uniform(0.05, 0.95, (40, dimension))))
-    triangulation = DelaunayTriangulation(points, provider="qhull")
+    triangulation = DelaunayTriangulation(points)
     simplices = np.asarray(triangulation.simplices)
     vertices = points[simplices]
     determinants = np.linalg.det(np.swapaxes(vertices[:, 1:] - vertices[:, :1], 1, 2))
@@ -31,20 +34,19 @@ def test_qhull_delaunay_covers_the_hull_with_oriented_canonical_simplices(
     )
     np.testing.assert_array_equal(np.unique(simplices), np.arange(points.shape[0]))
     np.testing.assert_array_equal(simplices, simplices[np.lexsort(simplices.T[::-1])])
-    assert evidence.provider == "qhull"
-    assert evidence.predicate_mode == "filtered"
+    assert evidence.provider == "meshcore"
+    assert evidence.predicate_mode is PredicateMode.EXACT
     assert evidence.duplicate_count == 0 and evidence.redundant_count == 0
-    repeated = DelaunayTriangulation(points, provider="qhull")
+    repeated = DelaunayTriangulation(points)
     np.testing.assert_array_equal(repeated.simplices, simplices)
     assert repeated.evidence.evidence_id == evidence.evidence_id
 
 
-def test_qhull_delaunay_maps_duplicates_and_refuses_invalid_selectors() -> None:
+def test_native_delaunay_maps_duplicates_and_refuses_the_retired_selector() -> None:
     points = np.asarray(((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)))
-    triangulation = DelaunayTriangulation(points, provider="qhull")
+    triangulation = DelaunayTriangulation(points)
 
     assert int(triangulation.vertex_map[4]) == 1
     assert triangulation.evidence.duplicate_count == 1
     assert 4 not in np.asarray(triangulation.simplices)
-    with pytest.raises(ValueError, match="provider"):
-        DelaunayTriangulation(points, provider="exact")  # ty: ignore[invalid-argument-type]
+    assert "provider" not in signature(DelaunayTriangulation).parameters

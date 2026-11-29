@@ -24,14 +24,12 @@ centroids.
 from __future__ import annotations
 
 import math
-from typing import assert_never, final, Literal, TypeAlias
+from typing import final, Literal
 
 import equinox as eqx
 import numpy as np
-import scipy
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
-from scipy.spatial import Delaunay, QhullError
 
 from .._exact_kernels import exact_kernel_parallelism
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -50,29 +48,15 @@ from .._meshcore import (
 )
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..typing import parse
-
-
-TriangulationProvider: TypeAlias = Literal["meshcore", "qhull"]
-
-# Qhull's documented Delaunay defaults for two and three dimensions, passed
-# explicitly so the construction is part of the recorded identity.
-_QHULL_OPTIONS = "Qbb Qc Qz Q12"
 
 
 @final
 class TriangulationEvidence(StrictModule, NonTrainableState):
-    """Route, provider status and identity, and counts of a triangulation.
-
-    ``provider`` is ``"meshcore"`` (exact predicates, ``predicate_mode``
-    ``EXACT``) or ``"qhull"`` (SciPy's floating-point Qhull with recorded
-    options, ``predicate_mode`` ``FILTERED``: ties are resolved by Qhull, not
-    certified). ``provider_identity`` names the library build or options.
-    """
+    """Native Meshcore route, status, build identity, and triangulation counts."""
 
     route: str = eqx.field(static=True)
     status: str = eqx.field(static=True)
-    provider: TriangulationProvider = eqx.field(static=True)
+    provider: Literal["meshcore"] = eqx.field(static=True)
     predicate_mode: PredicateMode = eqx.field(static=True)
     provider_identity: str = eqx.field(static=True)
     input_point_count: int = eqx.field(static=True)
@@ -97,11 +81,9 @@ class TriangulationEvidence(StrictModule, NonTrainableState):
         simplex_count: int,
         minimum_angle_degrees: float,
         content: dict,
-        provider: TriangulationProvider = "meshcore",
     ) -> None:
         if not isinstance(status, MeshcoreStatus):
             raise TypeError("status must be a MeshcoreStatus.")
-        provider_ = parse(provider, TriangulationProvider, "provider")
         counts = (
             input_point_count,
             vertex_count,
@@ -112,20 +94,11 @@ class TriangulationEvidence(StrictModule, NonTrainableState):
         )
         if any(count < 0 for count in counts):
             raise ValueError("Triangulation counts must be nonnegative.")
-        match provider_:
-            case "meshcore":
-                identity = meshcore_identity()
-                mode = PredicateMode.EXACT
-            case "qhull":
-                identity = f"scipy-qhull {scipy.__version__} {_QHULL_OPTIONS}"
-                mode = PredicateMode.FILTERED
-            case unreachable:
-                assert_never(unreachable)
         self.route = route
         self.status = status.name.lower()
-        self.provider = provider_
-        self.predicate_mode = mode
-        self.provider_identity = identity
+        self.provider = "meshcore"
+        self.predicate_mode = PredicateMode.EXACT
+        self.provider_identity = meshcore_identity()
         self.input_point_count = input_point_count
         self.vertex_count = vertex_count
         self.duplicate_count = duplicate_count
@@ -138,8 +111,8 @@ class TriangulationEvidence(StrictModule, NonTrainableState):
                 "kind": "triangulation-evidence",
                 "route": route,
                 "status": self.status,
-                "provider": provider_,
-                "identity": identity,
+                "provider": self.provider,
+                "identity": self.provider_identity,
                 "counts": list(counts),
                 "content": content,
             }
@@ -251,33 +224,6 @@ def _raise_for_items(status: np.ndarray, operation: str, /) -> None:
             )
 
 
-def _qhull_delaunay(points: np.ndarray, /) -> tuple[np.ndarray, np.ndarray, int, int]:
-    """SciPy Qhull Delaunay in the canonical simplex convention."""
-    count, dimension = points.shape
-    if count <= dimension:
-        raise ValueError("Delaunay triangulation needs more points than dimensions.")
-    try:
-        triangulation = Delaunay(points, qhull_options=_QHULL_OPTIONS)
-    except QhullError as error:
-        raise ValueError(f"Qhull Delaunay triangulation failed: {error}") from error
-    simplices = np.sort(np.asarray(triangulation.simplices, dtype=np.int32), axis=1)
-    vertices = points[simplices]
-    volumes = np.linalg.det(np.swapaxes(vertices[:, 1:] - vertices[:, :1], 1, 2))
-    simplices[volumes < 0] = simplices[volumes < 0][
-        :, [*range(dimension - 1), dimension, dimension - 1]
-    ]
-    simplices = simplices[np.lexsort(simplices.T[::-1])]
-    vertex_map = np.arange(count, dtype=np.int32)
-    duplicates = redundant = 0
-    for point, _, nearest in np.asarray(triangulation.coplanar, dtype=np.int64):
-        vertex_map[point] = nearest
-        if np.array_equal(points[point], points[nearest]):
-            duplicates += 1
-        else:
-            redundant += 1
-    return simplices, vertex_map, duplicates, redundant
-
-
 # ------------------------------------------------------------------ triangulations
 
 
@@ -285,15 +231,10 @@ def _qhull_delaunay(points: np.ndarray, /) -> tuple[np.ndarray, np.ndarray, int,
 class DelaunayTriangulation(StrictModule, NonTrainableState):
     """Delaunay triangulation (2D) or tetrahedralization (3D).
 
-    ``simplices`` are positively oriented and canonically ordered. The
-    ``"meshcore"`` provider (default) is exact: cocircular and cospherical ties
-    are resolved by index-ordered symbolic perturbation. The ``"qhull"``
-    provider uses SciPy's Qhull (a core dependency) with the recorded options;
-    its floating-point ties are deterministic but not certified, so it suits
-    auxiliary constructions that need no exact predicates. ``vertex_map``
-    sends each input point to its triangulation vertex (the smallest index of
-    identical points; Qhull's nearest vertex for any other point it leaves out,
-    counted as ``redundant_count``).
+    ``simplices`` are positively oriented and canonically ordered. Meshcore
+    resolves cocircular and cospherical ties by index-ordered symbolic
+    perturbation. ``vertex_map`` sends each input point to its triangulation
+    vertex (the smallest index of identical points).
     """
 
     points: np.ndarray
@@ -305,29 +246,17 @@ class DelaunayTriangulation(StrictModule, NonTrainableState):
         self,
         points: object,
         /,
-        *,
-        provider: TriangulationProvider = "meshcore",
     ) -> None:
         point_array = _point_array(points, "points", (2, 3))
-        provider_ = parse(provider, TriangulationProvider, "provider")
         dimension = point_array.shape[1]
         count = point_array.shape[0]
-        match provider_:
-            case "meshcore":
-                if dimension == 2:
-                    simplices, vertex_map = delaunay_2d(point_array)
-                else:
-                    simplices, vertex_map = delaunay_3d(
-                        point_array, parallelism=exact_kernel_parallelism()
-                    )
-                duplicates = int(np.count_nonzero(vertex_map != np.arange(count)))
-                redundant = 0
-            case "qhull":
-                simplices, vertex_map, duplicates, redundant = _qhull_delaunay(
-                    point_array
-                )
-            case unreachable:
-                assert_never(unreachable)
+        if dimension == 2:
+            simplices, vertex_map = delaunay_2d(point_array)
+        else:
+            simplices, vertex_map = delaunay_3d(
+                point_array, parallelism=exact_kernel_parallelism()
+            )
+        duplicates = int(np.count_nonzero(vertex_map != np.arange(count)))
         self.points = point_array
         self.simplices = _frozen(simplices)
         self.vertex_map = _frozen(vertex_map)
@@ -335,9 +264,9 @@ class DelaunayTriangulation(StrictModule, NonTrainableState):
             route=f"delaunay_{dimension}d",
             status=MeshcoreStatus.OK,
             input_point_count=count,
-            vertex_count=count - duplicates - redundant,
+            vertex_count=count - duplicates,
             duplicate_count=duplicates,
-            redundant_count=redundant,
+            redundant_count=0,
             steiner_count=0,
             simplex_count=simplices.shape[0],
             minimum_angle_degrees=(
@@ -349,7 +278,6 @@ class DelaunayTriangulation(StrictModule, NonTrainableState):
                 "points": array_tree_fingerprint(point_array),
                 "simplices": array_tree_fingerprint(simplices),
             },
-            provider=provider_,
         )
 
     @property

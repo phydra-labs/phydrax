@@ -38,7 +38,7 @@ def clarabel_availability() -> BackendAvailability:
     return probe_backend(
         CLARABEL_CAPABILITIES,
         module="clarabel",
-        requirement="install phydrax[clarabel] (clarabel==0.11.1)",
+        requirement="install phydrax[clarabel]",
         distributions=("clarabel",),
     )
 

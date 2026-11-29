@@ -3,7 +3,6 @@
 #
 
 
-from importlib.util import find_spec
 from typing import Any
 
 import numpy as np
@@ -63,32 +62,6 @@ def _interface(partition: Any, first: Any, second: Any) -> Any:
     )
 
 
-def _controls(source: Any) -> Any:
-    regions = tuple(
-        phx.meshing.RegionControl(
-            phx.meshing.MeshingScope.from_geometry(
-                source.partition.model, region.entity_ids
-            ),
-            region.name,
-            f"material:{region.name}",
-            phx.meshing.RegionRole.SOLID,
-        )
-        for region in source.partition.regions
-    )
-    patches = tuple(
-        phx.meshing.PatchControl(
-            patch.name,
-            phx.meshing.MeshingScope.from_geometry(
-                source.partition.model, patch.entity_ids
-            ),
-            patch.adjacent_region_ids,
-        )
-        for patch in source.partition.patches
-        if len(set(patch.adjacent_region_ids)) == len(patch.adjacent_region_ids)
-    )
-    return regions, patches
-
-
 def test_planar_band_partition_retains_regions_and_exact_named_fronts() -> None:
     source = _partition()
     interface = _interface(source, "region-0", "region-1")
@@ -122,52 +95,6 @@ def test_planar_band_partition_retains_regions_and_exact_named_fronts() -> None:
     )
     coverage = result.partition.association_graph.transaction.coverage
     assert coverage.source_exhaustive and coverage.target_exhaustive
-
-
-@pytest.mark.skipif(
-    find_spec("gmsh") is None, reason="optional gmsh package is not installed"
-)
-@pytest.mark.meshing_gmsh
-def test_real_gmsh_planar_band_fronts_equal_cumulative_schedule() -> None:
-    partition = _partition()
-    interface = _interface(partition, "region-0", "region-1")
-    schedule = phx.meshing.LayerSchedule((0.05, 0.1))
-    control = phx.meshing.PlanarBandControl(
-        interface.name,
-        {"region-0": schedule, "region-1": schedule},
-        0.2,
-    )
-    source = phx.meshing.prepare_planar_bands(
-        phx.meshing.PlanarBandPlan(partition, _EMBEDDING, (control,))
-    )
-    provider = phx.meshing.GmshProvider()
-    scope = phx.meshing.MeshingScope.whole(source.partition.model, 2)
-    regions, patches = _controls(source)
-    specification = phx.meshing.SurfaceMeshingSpec(
-        phx.meshing.CellMeshingTarget(
-            2,
-            2,
-            phx.meshing.CellFamilyPolicy(required=("quadrilateral",)),
-            geometry_order=1,
-        ),
-        scope,
-        planar_embedding=_EMBEDDING,
-        size_controls=(phx.meshing.UniformSizeControl(scope, 0.2),),
-        region_controls=regions,
-        patch_controls=patches,
-    )
-
-    result = provider.plan(source, specification).execute()
-
-    achieved = dict(result.compliance.achieved)
-    for region_name in ("region-0", "region-1"):
-        for index, distance in enumerate((0.05, 0.15), start=1):
-            key = f"planar_band:{control.control_id}:{region_name}:front:{index}"
-            assert achieved[f"{key}:distance"] == pytest.approx(distance, abs=1e-13)
-            assert achieved[f"{key}:maximum_residual"] <= 1e-13
-    assert "quadrilateral" in {block.cell_kind for block in result.mesh.blocks}
-    assert result.boundary is None
-    assert result.audit.passed and result.compliance.passed
 
 
 def test_planar_band_rejects_insufficient_clearance() -> None:

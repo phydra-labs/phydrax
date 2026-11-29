@@ -2370,10 +2370,13 @@ def _owner_local_periodic_size_epoch(
             specification.protected_features
             or specification.region_controls
             or specification.patch_controls
-            or specification.layer_controls
             or (
                 isinstance(specification, VolumeMeshingSpec)
-                and (specification.region_seeds or specification.hole_seeds)
+                and (
+                    specification.layer_controls
+                    or specification.region_seeds
+                    or specification.hole_seeds
+                )
             )
         ):
             raise ValueError(

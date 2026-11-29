@@ -441,17 +441,17 @@ def test_composed_native_environment_is_layered_and_restorable() -> None:
 
     resolved = pxconfig.resolve(
         Composed,
-        environment={"JAX_ENABLE_X64": "false", "PHYDRAX_METIS_LIBRARY": ""},
+        environment={"JAX_ENABLE_X64": "false", "PHYDRAX_MESHCORE_LIBRARY": ""},
         values={"runtime": {"enable_x64": True}},
     )
     assert resolved.value.runtime.enable_x64 is True
     assert resolved.value.numerics.enable_x64 is False
-    assert resolved.value.providers.library_paths["metis"] == ""
+    assert resolved.value.providers.library_paths["meshcore"] == ""
     origins = {origin.path: origin for origin in resolved.origins}
     assert origins["runtime.enable_x64"].environment_keys == ()
     assert origins["numerics.enable_x64"].environment_keys == ("JAX_ENABLE_X64",)
     assert origins["providers.library_paths"].environment_keys == (
-        "PHYDRAX_METIS_LIBRARY",
+        "PHYDRAX_MESHCORE_LIBRARY",
     )
     assert pxconfig.ResolvedConfig.from_record(Composed, resolved.to_record()) == resolved
 

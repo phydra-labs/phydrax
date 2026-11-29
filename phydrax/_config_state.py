@@ -25,7 +25,6 @@ from ._config_environment import (
     LIBRARY_ENVIRONMENT,
     runtime_environment,
     startup_runtime,
-    WORKER_ENVIRONMENT,
 )
 from ._config_resolution import encode_snapshot_value
 from ._config_types import (
@@ -36,7 +35,6 @@ from ._config_types import (
     NumericsConfig,
     ProviderConfig,
     RuntimeConfig,
-    WorkerSetting,
 )
 from ._execution_bootstrap import coordinate
 from ._frozendict import frozendict
@@ -48,12 +46,11 @@ class _ProcessState:
     requested: RuntimeConfig
     logging_enabled: bool
     libraries: dict[LibrarySetting, str | None]
-    workers: dict[WorkerSetting, str | None]
     started: bool
 
 
 _LOCK: Final = threading.RLock()
-_STATE: Final = _ProcessState(RuntimeConfig(), False, {}, {}, False)
+_STATE: Final = _ProcessState(RuntimeConfig(), False, {}, False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +77,6 @@ class ConfigurationSnapshot:
     default_prng_implementation: str
     logging_enabled: bool
     library_paths: frozendict[LibrarySetting, str]
-    workers: frozendict[WorkerSetting, str]
     backends_initialized: bool
     distributed_initialized: bool
 
@@ -339,7 +335,6 @@ def configure(settings: RuntimeConfig | LoggingConfig | ProviderConfig, /) -> No
         case ProviderConfig():
             with _LOCK:
                 _STATE.libraries.update(settings.library_paths)
-                _STATE.workers.update(settings.workers)
         case _:
             raise TypeError(
                 "configure accepts RuntimeConfig, LoggingConfig, or ProviderConfig."
@@ -390,18 +385,10 @@ def library_input(setting: LibrarySetting, /) -> str | None:
     return os.environ.get(LIBRARY_ENVIRONMENT[setting])
 
 
-def worker_input(setting: WorkerSetting, /) -> str | None:
-    """Configured native worker executable, else its declared environment value."""
-    if setting in _STATE.workers:
-        return _STATE.workers[setting]
-    return os.environ.get(WORKER_ENVIRONMENT[setting])
-
-
 def snapshot() -> ConfigurationSnapshot:
     """Observe the effective configuration; never initializes a JAX backend."""
     with _LOCK:
         libraries = {key: library_input(key) for key in LIBRARY_ENVIRONMENT}
-        workers = {key: worker_input(key) for key in WORKER_ENVIRONMENT}
         return ConfigurationSnapshot(
             requested=_STATE.requested,
             enable_x64=_jax_config.x64_enabled(),
@@ -417,9 +404,6 @@ def snapshot() -> ConfigurationSnapshot:
             logging_enabled=_STATE.logging_enabled,
             library_paths=frozendict(
                 {key: value for key, value in libraries.items() if value is not None}
-            ),
-            workers=frozendict(
-                {key: value for key, value in workers.items() if value is not None}
             ),
             backends_initialized=_jax_config.backends_initialized(),
             distributed_initialized=_jax_config.distributed_initialized(),
@@ -456,5 +440,4 @@ __all__ = [
     "library_input",
     "logging_enabled",
     "snapshot",
-    "worker_input",
 ]

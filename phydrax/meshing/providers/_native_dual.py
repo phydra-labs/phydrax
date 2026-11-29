@@ -291,14 +291,12 @@ def _triangle_scaffold(
         region_controls=specification.region_controls,
         patch_controls=specification.patch_controls,
         periodic_constraints=specification.periodic_constraints,
-        layer_controls=specification.layer_controls,
         size_combination=specification.size_combination,
         size_compliance=specification.size_compliance,
         maximum_deviation=specification.maximum_deviation,
         maximum_normal_deviation=specification.maximum_normal_deviation,
         deterministic=specification.deterministic,
         quality_target=specification.quality_target,
-        background_metric=specification.background_metric,
     )
 
 
@@ -395,12 +393,8 @@ def quad_support_issues(
         issues.append("affine planar source geometry")
     if specification.target.ambient_dimension != 2:
         issues.append("a planar source embedded in two dimensions")
-    if specification.background_metric is not None:
-        issues.append("uniform or source-scoped size controls")
     if specification.periodic_constraints:
         issues.append("no periodic quotient constraints")
-    if specification.layer_controls:
-        issues.append("no boundary-layer construction")
     scaffold = _triangle_scaffold(specification)
     issues.extend(planar_support_issues(source, scaffold))
     return list(dict.fromkeys(issues))

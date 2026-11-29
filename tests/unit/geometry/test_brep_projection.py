@@ -1,6 +1,7 @@
 import io
 from fractions import Fraction
 from itertools import islice
+from pathlib import Path
 from typing import Any
 
 import equinox as eqx
@@ -32,7 +33,8 @@ from phydrax.geometry.brep._constructors import (
 )
 from phydrax.geometry.brep._model import BRepGeometry, BRepModel
 from phydrax.geometry.brep._projection import _containment_ray_directions
-from phydrax.interchange import import_occt_shape
+from phydrax.interchange import CadImportPolicy, read_brep_text
+from tests._support.cad_fixtures import perforated_plate, write_occt_reference_brep
 
 
 _CONTRACT = phx.SpatialCoordinateContract.si()
@@ -41,16 +43,16 @@ _FACE = phx.geometry.BRepEntityDimension.FACE
 _EDGE = phx.geometry.BRepEntityDimension.EDGE
 
 
-def _bound(shape: Any, embedding: Any = None) -> Any:
-    model = import_occt_shape(
-        shape,
-        coordinate_contract=_CONTRACT,
-        tessellation=BRepTessellationPolicy(
-            linear_deflection=0.05,
-            angular_deflection=0.2,
-        ),
+def _reference_model(
+    shape: Any, path: Path, *, tessellation: BRepTessellationPolicy | None = None
+) -> BRepModel:
+    write_occt_reference_brep(shape, path)
+    return read_brep_text(
+        path,
+        CadImportPolicy(_CONTRACT, tessellation=tessellation),
+        trusted_root=path.parent,
+        source_length_unit=_CONTRACT.length_unit,
     ).model
-    return model, phx.geometry.prepare_brep_projection(model, embedding=embedding)
 
 
 def _project(projection: Any, points: Any, dimension: Any, index: Any) -> Any:
@@ -172,12 +174,12 @@ def test_planar_excluded_support_keeps_unresolved_boundary_box_evidence() -> Non
     assert int(result.status[1]) == _STATUS.UNIQUE
 
 
-def test_brep_projection_scenario_1() -> None:
-    pytest.importorskip("OCP")
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeSphere
-
-    # The projection is immutable, so one cylinder import serves every query.
-    _, cylinder = _bound(BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape())
+def test_imported_periodic_chart_projects_and_classifies_exactly(tmp_path: Path) -> None:
+    primitives = pytest.importorskip("OCP.BRepPrimAPI")
+    model = _reference_model(
+        primitives.BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape(), tmp_path / "cylinder.brep"
+    )
+    cylinder = phx.geometry.prepare_brep_projection(model)
     projection = cylinder
     result = _project(projection, [[0.3, 0.4, 1.0], [1.5, 1.5, 0.25]], _FACE, 0)
 
@@ -224,8 +226,10 @@ def test_brep_projection_scenario_1() -> None:
     np.testing.assert_allclose(
         np.abs(np.asarray(edge.tangents)[0, 0]), [1.0, 0.0, 0.0], atol=1e-12
     )
-    shape = BRepPrimAPI_MakeSphere(1.0).Shape()
-    _, projection = _bound(shape)
+    sphere = _reference_model(
+        primitives.BRepPrimAPI_MakeSphere(1.0).Shape(), tmp_path / "sphere.brep"
+    )
+    projection = phx.geometry.prepare_brep_projection(sphere)
     query = np.asarray([[0.3, 0.4, 1.0], [0.0, 0.0, 2.0], [0.0, 0.0, 0.0]])
     result = _project(projection, query, _FACE, 0)
 
@@ -260,7 +264,12 @@ def test_brep_projection_scenario_1() -> None:
     ]
     corner = int(projection.model.geometry.edge_vertices[rim][0])
     assert np.asarray(
-        projection.contains([2, 1, 1], [0, rim, rim], [1, 0, 2], [rim, corner, 0])
+        projection.contains(
+            np.asarray((2, 1, 1), dtype=np.int64),
+            np.asarray((0, rim, rim), dtype=np.int64),
+            np.asarray((1, 0, 2), dtype=np.int64),
+            np.asarray((rim, corner, 0), dtype=np.int64),
+        )
     ).tolist() == [True, True, False]
 
 
@@ -812,19 +821,10 @@ def test_closed_revolution_containment_is_exact_with_unresolved_boundary(
 
 
 def test_capped_cylinder_containment_retries_non_generic_rays() -> None:
-    pytest.importorskip("OCP")
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
-
     # Axis, rim-height and cap-plane points: exact ray parity against the
     # cylinder wall and both caps decides interior and exterior points, and
     # points on the wall, a cap or the rim stay unresolved.
-    model = import_occt_shape(
-        BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape(),
-        coordinate_contract=_CONTRACT,
-        tessellation=BRepTessellationPolicy(
-            linear_deflection=0.1, angular_deflection=0.3
-        ),
-    ).model
+    model = brep_cylinder(1.0, 2.0, coordinate_contract=_CONTRACT)
     projection = phx.geometry.prepare_brep_projection(model)
 
     def contains(points: Any) -> list[bool | None]:
@@ -1254,50 +1254,27 @@ def test_containment_rays_continue_past_degenerate_sequence_prefix() -> None:
     )
 
 
-def test_brep_projection_scenario_2() -> None:
-    pytest.importorskip("OCP")
-    from OCP.BRepBuilderAPI import (
-        BRepBuilderAPI_MakeEdge,
-        BRepBuilderAPI_MakeFace,
-        BRepBuilderAPI_MakePolygon,
-        BRepBuilderAPI_MakeWire,
-    )
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
-    from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt
+def test_native_circular_trim_projection_and_tessellation_identity() -> None:
+    coarse = BRepTessellationPolicy(linear_deflection=0.1, angular_deflection=0.2)
+    fine = BRepTessellationPolicy(linear_deflection=0.05, angular_deflection=0.2)
+    model = perforated_plate(_CONTRACT, tessellation=coarse)
+    remodeled = perforated_plate(_CONTRACT, tessellation=fine)
 
-    shape = BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape()
-    model = import_occt_shape(
-        shape,
-        coordinate_contract=_CONTRACT,
-        tessellation=BRepTessellationPolicy(
-            linear_deflection=0.1,
-            angular_deflection=0.3,
-        ),
-    ).model
-    remodeled = import_occt_shape(
-        shape,
-        coordinate_contract=_CONTRACT,
-        tessellation=BRepTessellationPolicy(
-            linear_deflection=0.05,
-            angular_deflection=0.3,
-        ),
-    ).model
-
-    # Tessellating the shape does not change its exact-geometry revision.
+    # The same exact circular trim keeps its source and face identities across
+    # two independently certified tessellations.
     assert remodeled.source_revision == model.source_revision
-    polygon = BRepBuilderAPI_MakePolygon()
-    for x, y in ((-2, -2), (2, -2), (2, 2), (-2, 2)):
-        polygon.Add(gp_Pnt(x, y, 0))
-    polygon.Close()
-    square = BRepBuilderAPI_MakeFace(polygon.Wire()).Face()
-    circle = BRepBuilderAPI_MakeEdge(
-        gp_Circ(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 1.0)
-    ).Edge()
-    disk = BRepBuilderAPI_MakeFace(BRepBuilderAPI_MakeWire(circle).Wire()).Face()
-    BRepAlgoAPI = pytest.importorskip("OCP.BRepAlgoAPI")
-    plate = BRepAlgoAPI.BRepAlgoAPI_Cut(square, disk).Shape()
+    assert remodeled.face_ids == model.face_ids
+    assert remodeled.tessellation_id != model.tessellation_id
+    for plate, policy in ((model, coarse), (remodeled, fine)):
+        tessellation = plate.require_tessellation()
+        assert tessellation.source_revision == plate.source_revision
+        np.testing.assert_array_equal(np.unique(tessellation.face_ids), [0])
+        assert np.all(
+            np.asarray(tessellation.deviation_bounds) <= policy.linear_deflection
+        )
+        assert np.all(np.asarray(tessellation.normal_bounds) <= policy.angular_deflection)
     embedding = phx.geometry.PlanarEmbedding((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1))
-    _, projection = _bound(plate, embedding)
+    projection = phx.geometry.prepare_brep_projection(remodeled, embedding=embedding)
     hole = _circle_edge(projection, 0.0)
     edge = _project(projection, [[0.5, 0.5]], _EDGE, hole)
     face = _project(projection, [[0.5, 0.5], [1.5, 0.0]], _FACE, 0)
@@ -1359,22 +1336,19 @@ def _mesh_reference(
 
 
 @pytest.fixture
-def query_box_model() -> Any:
-    pytest.importorskip("OCP")
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
-
-    return import_occt_shape(
-        BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Shape(),
+def query_box_model() -> BRepModel:
+    return brep_box(
+        (0.0, 0.0, 0.0),
+        (1.0, 2.0, 3.0),
         coordinate_contract=_CONTRACT,
         tessellation=BRepTessellationPolicy(
-            linear_deflection=0.1,
-            angular_deflection=0.3,
+            linear_deflection=0.1, angular_deflection=0.3
         ),
-    ).model
+    )
 
 
 @pytest.mark.parametrize(
-    "differentiable", [False, True], ids=["imported", "fixed-topology"]
+    "differentiable", [False, True], ids=["fixed-source", "fixed-topology"]
 )
 def test_brep_query_nearest_matches_independent_faces(
     query_box_model: Any, differentiable: bool
@@ -1521,18 +1495,17 @@ def test_brep_memory_candidate_nearest_preserves_second_face_and_refit(
     )
 
 
-def test_fixed_topology_brep_queries_follow_changed_radius_and_derivative() -> None:
-    pytest.importorskip("OCP")
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeSphere
-
-    model = import_occt_shape(
-        BRepPrimAPI_MakeSphere(1.0).Shape(),
-        coordinate_contract=_CONTRACT,
+def test_fixed_topology_brep_queries_follow_changed_radius_and_derivative(
+    tmp_path: Path,
+) -> None:
+    primitives = pytest.importorskip("OCP.BRepPrimAPI")
+    model = _reference_model(
+        primitives.BRepPrimAPI_MakeSphere(1.0).Shape(),
+        tmp_path / "radius-reference.brep",
         tessellation=BRepTessellationPolicy(
-            linear_deflection=0.2,
-            angular_deflection=0.4,
+            linear_deflection=0.2, angular_deflection=0.4
         ),
-    ).model
+    )
     geometry = phx.geometry.FixedTopologyBRepSource(model).compile()
     kernel: Any = geometry.kernel
     radius_index = next(
@@ -1853,105 +1826,6 @@ def test_planar_trim_projection_is_identical_alone_and_in_a_batch() -> None:
         assert isolated.result_id == single.result_id
 
 
-def test_optional_occt_projection_binds_physical_source_revision() -> None:
-    pytest.importorskip("OCP")
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
-
-    from phydrax.interchange import prepare_occt_projection
-
-    shape = BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Shape()
-    model = import_occt_shape(shape, coordinate_contract=_CONTRACT).model
-    projection = prepare_occt_projection(model, shape)
-    assert projection.source_revision == model.source_revision
-    source_vertex = np.asarray(model.geometry.vertex_points)[0]
-    observed = projection.project(
-        source_vertex[None, :],
-        np.asarray((0,), dtype=np.int64),
-        np.asarray((0,), dtype=np.int64),
-    )
-    occurrence = next(model.geometry.iter_occurrences()).path
-    assert observed.occurrence_paths == (occurrence,)
-    assert np.asarray(observed.status).tolist() == [_STATUS.UNRESOLVED]
-    np.testing.assert_allclose(observed.points, source_vertex[None, :])
-    np.testing.assert_array_equal(observed.distance_lower_bounds, (0.0,))
-    assert np.isinf(np.asarray(observed.residuals)[0])
-    assert observed.frame_id == model.coordinate_contract.spatial_id
-
-    different = import_occt_shape(
-        BRepPrimAPI_MakeBox(2.0, 2.0, 3.0).Shape(),
-        coordinate_contract=_CONTRACT,
-        source_digest=model.report.source_digest,
-    ).model
-    with pytest.raises(ValueError, match="physical source_revision"):
-        prepare_occt_projection(different, shape)
-
-
-def test_optional_occt_projection_maps_assembly_entities_to_occurrence_paths() -> None:
-    pytest.importorskip("OCP")
-    from OCP.BRep import BRep_Builder
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
-    from OCP.gp import gp_Trsf, gp_Vec
-    from OCP.TopoDS import TopoDS_Compound
-
-    from phydrax.interchange import prepare_occt_projection
-
-    source = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape()
-    transform = gp_Trsf()
-    transform.SetTranslation(gp_Vec(10.0, 0.0, 0.0))
-    placed = BRepBuilderAPI_Transform(source, transform, False).Shape()
-    compound = TopoDS_Compound()
-    builder = BRep_Builder()
-    builder.MakeCompound(compound)
-    builder.Add(compound, source)
-    builder.Add(compound, placed)
-    model = import_occt_shape(compound, coordinate_contract=_CONTRACT).model
-    projection = prepare_occt_projection(model, compound)
-    occurrences = tuple(model.geometry.iter_occurrences())
-    assert len(occurrences) == 2
-    query = None
-    source_vertex = None
-    for occurrence in occurrences:
-        face = model.topology.solid_faces[occurrence.solid_index][0]
-        edge = model.topology.face_edges[face][0]
-        vertex = model.geometry.edge_vertices[edge][0]
-        point = np.asarray(model.geometry.vertex_points, dtype=np.float64)[vertex]
-        placed_point = np.asarray(
-            occurrence.placement.apply(tuple(float(value) for value in point)),
-            dtype=np.float64,
-        )
-        result = projection.project(
-            placed_point[None, :],
-            np.asarray((0,), dtype=np.int64),
-            np.asarray((vertex,), dtype=np.int64),
-            occurrence_paths=(occurrence.path,),
-        )
-        assert result.occurrence_paths == (occurrence.path,)
-        assert np.asarray(result.status).tolist() == [_STATUS.UNRESOLVED]
-        np.testing.assert_allclose(result.points, placed_point[None, :])
-        assert result.entity_ids()[0] == source_entity_id(
-            projection.source_id,
-            projection.source_revision,
-            "vertex",
-            int(vertex),
-            occurrence_path=occurrence.path,
-        )
-        assert np.isinf(np.asarray(result.residuals)[0])
-        query = placed_point
-        source_vertex = vertex
-    assert query is not None and source_vertex is not None
-    if occurrences[0].solid_index == occurrences[1].solid_index:
-        ambiguous = projection.project(
-            query[None, :],
-            np.asarray((0,), dtype=np.int64),
-            np.asarray((source_vertex,), dtype=np.int64),
-        )
-        assert np.asarray(ambiguous.dimensions).tolist() == [-1]
-        assert np.asarray(ambiguous.indices).tolist() == [-1]
-        assert ambiguous.occurrence_paths == ((),)
-        assert np.asarray(ambiguous.status).tolist() == [_STATUS.UNRESOLVED]
-
-
 def test_distant_query_is_not_blocked_by_unresolved_boundary_entities() -> None:
     from tests.unit.interchange._native_cad_archive_worker import (
         _orthogonal_quadric_boolean_model,
@@ -2078,16 +1952,16 @@ def test_torus_seam_minimum_requires_certified_distance_evidence(
     np.testing.assert_allclose(np.linalg.norm(result.normals[0]), 1.0, atol=1.0e-13)
 
 
-def test_torus_seam_projection_does_not_promote_an_unrepaired_source_gap() -> None:
-    pytest.importorskip("OCP")
-
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeTorus
+def test_torus_seam_projection_does_not_promote_an_unrepaired_source_gap(
+    tmp_path: Path,
+) -> None:
+    primitives = pytest.importorskip("OCP.BRepPrimAPI")
 
     from phydrax.geometry.brep._patches import TorusPatch
 
-    model = import_occt_shape(
-        BRepPrimAPI_MakeTorus(2.0, 0.5).Shape(), coordinate_contract=_CONTRACT
-    ).model
+    model = _reference_model(
+        primitives.BRepPrimAPI_MakeTorus(2.0, 0.5).Shape(), tmp_path / "torus-gap.brep"
+    )
     face = next(
         row for row, patch in enumerate(model.patches) if isinstance(patch, TorusPatch)
     )

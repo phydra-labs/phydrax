@@ -302,8 +302,9 @@ sample at a time.
 
 ## Interoperability boundary
 
-Optional converters accept selected already-fitted sklearn objects and XGBoost
-JSON/UBJSON artifacts. Conversion is one-time and fail-closed:
+Optional converters accept selected already-fitted scikit-learn estimators and
+XGBoost JSON/UBJSON artifacts. Install `phydrax[sklearn-interop]` for scikit-learn
+conversion. Conversion is one-time and fail-closed:
 
 1. the converter checks the exact source class and supported configuration;
 2. every required fitted attribute is validated;

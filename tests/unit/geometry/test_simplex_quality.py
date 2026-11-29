@@ -71,7 +71,7 @@ def test_slivers_of_a_jittered_lattice_are_excluded_with_measure_evidence() -> N
     points = grid.reshape(-1, 3)
     interior = ~np.any(np.isclose(points, 0.0) | np.isclose(points, 1.0), axis=1)
     points[interior] += np.random.default_rng(3).uniform(-0.03, 0.03, (interior.sum(), 3))
-    simplices = np.asarray(DelaunayTriangulation(points, provider="qhull").simplices)
+    simplices = np.asarray(DelaunayTriangulation(points).simplices)
     screened = SimplexQualitySubcomplex(points, simplices, minimum_quality=0.1)
     evidence = screened.evidence
     measures = _measures(points, simplices)

@@ -100,9 +100,10 @@ Use `phydrax.interchange.save_brep_archive(model, path)` and
 `phydrax.interchange.load_brep_archive(path)` for native B-Rep persistence.
 The B-Rep archive retains registered source geometry, exact identity, realization,
 and T-spline refinement structure; loading reconstructs the native objects
-through their owning validation. Native persistence is distinct from STEP or
-IGES exchange: a source unsupported by an exact external codec is refused,
-not silently replaced by a tessellation.
+through their owning validation. Native persistence is distinct from exchange
+through the native STEP, IGES, and BRep-text codecs. They refuse unsupported
+exact carriers rather than silently replacing them with a tessellation. See the
+[CAD B-Rep API](api/geometry.md#cad-b-reps) for import and export policies.
 
 Use `phydrax.interchange.save_composition_archive(composition, path)` and
 `phydrax.interchange.load_composition_archive(path)` to persist compositions,
@@ -147,7 +148,11 @@ continuous proof.
 
 The installed isolation gate first verifies that the base Phydrax wheel refuses a native mesh without meshcore, then installs the matching native wheel and runs the positive qualification package from a temporary copy outside the source checkout. Scenario inputs are constructed in code rather than loaded from checkout fixtures; cached bytecode is excluded, and both Phydrax and meshcore must resolve from installed wheel artifacts. Optional geometry-engine imports are rejected. With `--all-native`, returned scenario names must match the canonical native registry exactly: absent, extra, failed, missing-dependency, or skipped results fail the gate. Matching wheels are built when neither `--wheel` nor `--meshcore-wheel` is supplied; prebuilt artifacts must be supplied together and have matching release versions.
 
-External engines remain explicit optional comparisons. For example, `--scenario gmsh` or `--scenario planar-bands` runs the Gmsh comparison and reports missing dependencies separately; neither is part of the engine-free native gate. Native routes do not fall back to external geometry engines. Source approximations, exact CAD definitions, and mesh realizations retain distinct identities and fidelity claims.
+CAD construction, projection, meshing, and file conversion use native routes.
+Source approximations, exact CAD definitions, and mesh realizations retain
+distinct identities and fidelity claims. Unsupported carriers or controls fail
+with their native evidence; no external engine or lower-fidelity route is
+selected automatically.
 
 Sketch root preparation propagates fixed points, fixed circle radii,
 coincidence, horizontal and vertical coordinates, and midpoints only when the
@@ -327,7 +332,7 @@ Native `locate_solids` accepts row-aligned `solid_indices` together with
 `occurrence_paths` to query one exact solid/occurrence pair per point. An empty
 path with a selected solid means that solid's unplaced definition frame, not
 every assembly instance. Omitting `solid_indices` retains ordinary aggregate
-location. This scoped option is native-specific; it is not an OCCT capability.
+location. This option is scoped to the native operation.
 
 Distance enclosures remain useful when a nearest point is unresolved. Such a
 result does not supply a valid point or frame merely because its lower bound is

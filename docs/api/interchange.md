@@ -719,7 +719,8 @@ The observed Python and AEDT releases must equal their executable declarations.
 An already-running AEDT desktop, a different COM-opened executable, multiple AEDT
 desktops, or loss of process ownership fails qualification.
 
-The exact Poetry-lock dependency profile is:
+The exact Poetry-lock profile of the detached QDesignOptimizer environment is
+listed below. These are not dependencies of Phydrax CAD or meshing:
 
 | Distribution | Version | Distribution | Version |
 | --- | --- | --- | --- |

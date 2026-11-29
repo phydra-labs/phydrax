@@ -157,10 +157,13 @@ def validate_periodic_source_controls(
         or specification.region_controls
         or specification.patch_controls
         or specification.periodic_constraints
-        or specification.layer_controls
         or (
             isinstance(specification, VolumeMeshingSpec)
-            and (specification.region_seeds or specification.hole_seeds)
+            and (
+                specification.layer_controls
+                or specification.region_seeds
+                or specification.hole_seeds
+            )
         )
     ):
         raise ValueError(

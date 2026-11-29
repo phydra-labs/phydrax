@@ -83,8 +83,6 @@ def planar_support_issues(
         unsupported.append(
             "a conforming affine triangular target in ambient dimension two"
         )
-    if specification.background_metric is not None:
-        unsupported.append("background metrics outside the isotropic planar size field")
     scope = specification.scope
     region_scope_ids = np.asarray(source.scope_entity_ids(2), dtype=np.int64)
     if (

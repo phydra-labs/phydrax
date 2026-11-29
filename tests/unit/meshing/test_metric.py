@@ -406,21 +406,6 @@ def test_adaptation_routes_accept_only_certified_metric_fields() -> None:
         with pytest.raises(TypeError, match="MeshMetricField"):
             # ty: ignore[invalid-argument-type]
             request(samples)
-    with pytest.raises(TypeError, match="MeshMetricField"):
-        meshing.BackgroundMetricControl(
-            source.mesh,
-            # ty: ignore[invalid-argument-type]
-            samples,
-            phx.SpatialCoordinateContract.si(),
-        )
-    with pytest.raises(TypeError, match="MeshMetricField"):
-        meshing.MmgAdaptationPlan(
-            source,
-            meshing.MmgOptions(),
-            meshing.CellMeshAuditPolicy(),
-            # ty: ignore[invalid-argument-type]
-            metric=samples,
-        )
 
 
 def test_metric_combination_dominates_is_idempotent_and_order_independent() -> None:

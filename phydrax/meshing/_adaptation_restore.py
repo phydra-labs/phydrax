@@ -44,24 +44,6 @@ from ._surface_metric import (
     SurfaceMetricStatus,
 )
 from ._tetra_metric import TetraMetricEvidence, TetraMetricStatus
-from .providers._mmg import (
-    MmgAdaptationResult,
-    MmgProvider,
-    MmgReference,
-    MmgReferenceRetention,
-)
-from .providers._omega_h import (
-    _entity_scope,
-    _GatheredTarget,
-    _RankArrays,
-    OmegaHAdaptationEvidence,
-    OmegaHAdaptationResult,
-    OmegaHClassification,
-    OmegaHFieldEvidence,
-    OmegaHOptions,
-    OmegaHPartition,
-    OmegaHTransferredField,
-)
 
 
 if TYPE_CHECKING:
@@ -305,8 +287,6 @@ def restore_mixed_adaptation_result(
         relocation=policy.relocation,
         audit_policy=policy.audit_policy,
         device_policy=policy.device_policy,
-        provider=policy.provider,
-        provider_options=policy.provider_options,
         distribution=policy.distribution,
         partition_policy=policy.partition_policy,
         association_transfer=policy.association_transfer,
@@ -606,8 +586,6 @@ _RouteEvidence = (
     | TetraMetricEvidence
     | BisectionEvidence
     | PolyhedralAdaptationEvidence
-    | MmgAdaptationResult
-    | OmegaHAdaptationResult
     | SurfaceMetricOutcome
 )
 
@@ -618,8 +596,6 @@ _ROUTE_EVIDENCE: dict[str, type] = {
     "native_bisection": BisectionEvidence,
     "device_bisection": BisectionEvidence,
     "native_polyhedral": PolyhedralAdaptationEvidence,
-    "mmg": MmgAdaptationResult,
-    "omega_h": OmegaHAdaptationResult,
     "native_metric_surface": SurfaceMetricOutcome,
 }
 
@@ -791,13 +767,11 @@ def _polyhedral_remap(
     return rebuilt
 
 
-def _reconstructed(value: Any, identity: str | None, label: str, /, **fields: Any) -> Any:
-    """Rebuild one record through its constructor from its stored fields.
+def _reconstructed(value: Any, identity: str, label: str, /) -> Any:
+    """Rebuild a record from its constructor inputs and compare its full content.
 
-    Constructor parameters are named after the fields they set; ``fields``
-    replaces stored nested owners by their reconstructed values. Floating-point
-    measurements are hashed as stored, never recomputed. Derived fields outside
-    the identity must also reproduce.
+    Constructor parameters are named after their fields. Measurements are hashed
+    as stored, never recomputed; derived fields must also reproduce.
     """
     from ._model_codec import _same_model_content
 
@@ -806,15 +780,15 @@ def _reconstructed(value: Any, identity: str | None, label: str, /, **fields: An
     keywords: dict[str, Any] = {}
     parameters = tuple(inspect.signature(record_type.__init__).parameters.values())
     for parameter in parameters[1:]:
-        stored = fields.get(parameter.name, getattr(value, parameter.name))
+        stored = getattr(value, parameter.name)
         if parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
             arguments.append(stored)
         else:
             keywords[parameter.name] = stored
     rebuilt = record_type(*arguments, **keywords)
-    if (
-        identity is not None and getattr(rebuilt, identity) != getattr(value, identity)
-    ) or not _same_model_content(rebuilt, value):
+    if getattr(rebuilt, identity) != getattr(value, identity) or not _same_model_content(
+        rebuilt, value
+    ):
         raise ValueError(f"Stored {label} identity changed.")
     return rebuilt
 
@@ -823,9 +797,6 @@ def _route_evidence(value: Any, route: str, /) -> _RouteEvidence:
     expected = _ROUTE_EVIDENCE[route]
     if type(value) is not expected:
         raise TypeError("Stored adaptation evidence does not belong to its route.")
-    if type(value) in (MmgAdaptationResult, OmegaHAdaptationResult):
-        # Rebound to the restored target after endpoint recertification.
-        return value
     if type(value) is SurfaceMetricOutcome:
         return _surface_outcome(value)
     if type(value) is PolyhedralAdaptationEvidence:
@@ -912,8 +883,6 @@ def _route_decision(
                 else MeshAdaptationStatus.UNCHANGED
             )
             return changed, status, MeshTransitionKind.REMESH, False
-        case MmgAdaptationResult() | OmegaHAdaptationResult():
-            return True, MeshAdaptationStatus.COMPLETE, MeshTransitionKind.REMESH, False
         case SurfaceMetricOutcome():
             applied = (
                 evidence.splits
@@ -1084,9 +1053,7 @@ def _require_hierarchy_mesh(hierarchy: BisectionHierarchy, mesh: CellMesh, /) ->
         raise ValueError("Stored bisection hierarchy does not apply to its mesh.")
 
 
-def _target_metric(
-    value: MeshMetricField, target: CellMesh, /, *, scope: MeshingScope | None = None
-) -> MeshMetricField:
+def _target_metric(value: MeshMetricField, target: CellMesh, /) -> MeshMetricField:
     """Rebind stored metric values (hashed as stored) to the target vertices."""
     if type(value) is not MeshMetricField:
         raise TypeError("Stored metric adaptation lacks its target metric.")
@@ -1098,9 +1065,7 @@ def _target_metric(
             0,
             target.entity_set(0).entity_set_id,
             np.asarray(target.vertex_global_ids, dtype=np.int64),
-        )
-        if scope is None
-        else scope,
+        ),
         value.values,
         minimum_size=value.minimum_size,
         maximum_size=value.maximum_size,
@@ -1110,180 +1075,6 @@ def _target_metric(
 
     if rebuilt.metric_id != value.metric_id or not _same_model_content(rebuilt, value):
         raise ValueError("Stored target metric does not bind the adapted target.")
-    return rebuilt
-
-
-def _mmg_evidence(
-    value: MmgAdaptationResult, target: CellMeshingResult, /
-) -> MmgAdaptationResult:
-    """Rebind stored Mmg evidence to the recertified target; Mmg is not re-run."""
-    from ._model_codec import _same_model_content
-
-    if type(value) is not MmgAdaptationResult or (
-        value.mesh.result_id != target.result_id
-    ):
-        raise ValueError("Stored Mmg evidence does not bind the adapted target.")
-    references = value.references
-    if type(references) is not MmgReferenceRetention or any(
-        type(item) is not MmgReference for item in references.references
-    ):
-        raise TypeError("Stored Mmg evidence lost its reference retention.")
-    if value.session.elapsed_seconds is not None:
-        raise ValueError("Model archives do not persist Mmg session wall time.")
-    rebuilt = MmgAdaptationResult(
-        value.plan_id,
-        target,
-        None
-        if value.metric is None
-        else _target_metric(
-            value.metric, target.mesh, scope=MmgProvider.vertex_scope(target.mesh)
-        ),
-        value.metric_representation,
-        None
-        if value.fields is None
-        else _reconstructed(value.fields, "transfer_id", "Mmg field transfer"),
-        _reconstructed(
-            references,
-            "evidence_id",
-            "Mmg reference retention",
-            references=tuple(
-                _reconstructed(item, None, "Mmg reference")
-                for item in references.references
-            ),
-        ),
-        _reconstructed(value.session, "evidence_id", "Mmg session evidence"),
-    )
-    if rebuilt.result_id != value.result_id or not _same_model_content(rebuilt, value):
-        raise ValueError("Stored Mmg evidence identity changed.")
-    return rebuilt
-
-
-def _omega_h_target_scope(stored: Any, target: CellMesh, /) -> MeshingScope:
-    """Rebind a stored Omega_h vertex or cell scope to the restored target mesh."""
-    if type(stored) is not MeshingScope:
-        raise TypeError("Stored Omega_h scope must be MeshingScope.")
-    dimension = int(stored.entity_dimension)
-    if dimension not in (0, target.topological_dimension):
-        raise ValueError("Stored Omega_h scope is neither vertices nor cells.")
-    identifiers = np.asarray(stored.entity_ids, dtype=np.int64)
-    expected = np.asarray(target.entity_set(dimension).entity_ids, dtype=np.int64)
-    if identifiers.shape != expected.shape or not np.array_equal(
-        np.sort(identifiers), np.sort(expected)
-    ):
-        raise ValueError("Stored Omega_h scope does not cover the adapted target.")
-    return _entity_scope(target, dimension, identifiers)
-
-
-def _omega_h_partition(stored: Any, /) -> OmegaHPartition:
-    """Rebuild one rank partition from its stored native arrays."""
-    from ._model_codec import _same_model_content
-
-    if type(stored) is not OmegaHPartition:
-        raise TypeError("Stored Omega_h partitions must be OmegaHPartition.")
-    arrays = _RankArrays(
-        vertex_global_ids=np.asarray(stored.vertex_global_ids),
-        coordinates=np.asarray(stored.coordinates),
-        metric=np.asarray(stored.metric),
-        vertex_owner_ranks=np.asarray(stored.vertex_owner_ranks),
-        vertex_owner_indices=np.asarray(stored.vertex_owner_indices),
-        cell_global_ids=np.asarray(stored.cell_global_ids),
-        cells=np.asarray(stored.cells),
-        cell_class_ids=np.asarray(stored.cell_class_ids),
-        cell_owner_ranks=np.asarray(stored.cell_owner_ranks),
-        cell_owner_indices=np.asarray(stored.cell_owner_indices),
-        facet_global_ids=np.asarray(stored.facet_global_ids),
-        facet_vertices=np.asarray(stored.facet_vertices),
-        facet_class_ids=np.asarray(stored.facet_class_ids),
-        facet_owner_ranks=np.asarray(stored.facet_owner_ranks),
-        fields=tuple(np.asarray(values) for values in stored.fields),
-    )
-    rebuilt = OmegaHPartition(stored.rank, arrays)
-    if rebuilt.partition_id != stored.partition_id or not _same_model_content(
-        rebuilt, stored
-    ):
-        raise ValueError("Stored Omega_h partition identity changed.")
-    return rebuilt
-
-
-def _omega_h_evidence(
-    value: OmegaHAdaptationResult,
-    source: CellMeshingResult,
-    target: CellMeshingResult,
-    /,
-) -> OmegaHAdaptationResult:
-    """Rebuild stored Omega_h evidence over the recertified endpoints.
-
-    Omega_h is not re-run. Every identity is recomputed from its stored inputs,
-    including the canonical worker record and the source field identities.
-    """
-    from ._model_codec import _same_model_content
-
-    if (
-        type(value) is not OmegaHAdaptationResult
-        or value.target is None
-        or value.metric is None
-        or value.source_id != source.result_id
-        or value.target.result_id != target.result_id
-    ):
-        raise ValueError("Stored Omega_h evidence does not bind the adapted endpoints.")
-    stored = value.evidence
-    if (
-        type(stored) is not OmegaHAdaptationEvidence
-        or type(stored.options) is not OmegaHOptions
-        or any(type(item) is not OmegaHFieldEvidence for item in stored.fields)
-        or type(value.classification) is not OmegaHClassification
-        or any(type(item) is not OmegaHTransferredField for item in value.fields)
-    ):
-        raise TypeError("Stored Omega_h evidence lost its registered records.")
-    if (value.distribution is None) != (stored.ranks == 1):
-        raise ValueError("Stored Omega_h distribution differs from its rank count.")
-    evidence = _reconstructed(
-        stored,
-        "evidence_id",
-        "Omega_h adaptation evidence",
-        options=_reconstructed(stored.options, "options_id", "Omega_h options"),
-        fields=tuple(
-            _reconstructed(item, "evidence_id", "Omega_h field evidence")
-            for item in stored.fields
-        ),
-    )
-    vertex_scope = _omega_h_target_scope(value.metric.scope, target.mesh)
-    if vertex_scope.entity_dimension != 0:
-        raise ValueError("The stored Omega_h metric is not a vertex field.")
-    gathered = _GatheredTarget(
-        target,
-        _target_metric(value.metric, target.mesh, scope=vertex_scope),
-        tuple(
-            _reconstructed(
-                item,
-                "field_id",
-                "Omega_h transferred field",
-                scope=_omega_h_target_scope(item.scope, target.mesh),
-            )
-            for item in value.fields
-        ),
-        # The result stores neither; they only build a fresh distribution.
-        np.zeros((0,), dtype=np.int32),
-        np.zeros((0,), dtype=np.int64),
-    )
-    rebuilt = OmegaHAdaptationResult(
-        source,
-        value.metric_id,
-        tuple(_omega_h_partition(item) for item in value.partitions),
-        _reconstructed(
-            value.classification, "classification_id", "Omega_h classification"
-        ),
-        evidence,
-        gathered,
-        None
-        if value.distribution is None
-        else _restored_distribution(value.distribution, target),
-        target.provider,
-        target.runtime,
-        target.provenance,
-    )
-    if rebuilt.result_id != value.result_id or not _same_model_content(rebuilt, value):
-        raise ValueError("Stored Omega_h evidence identity changed.")
     return rebuilt
 
 
@@ -1836,34 +1627,19 @@ def restore_route_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptat
         stored = raw.transition
         if raw.lineage is None or stored is None:
             raise ValueError("Stored adaptation transition lacks its lineage.")
-        provider_route = type(evidence) in (MmgAdaptationResult, OmegaHAdaptationResult)
-        if provider_route:
-            from ._adaptation import _unknown_lineage
-
-            # Provider remeshing has unknown lineage: every entity is created
-            # or deleted, and no vertex stencil exists.
-            lineage = _unknown_lineage(source.mesh, target.mesh)
-            if (
-                raw.stencil is not None
-                or stored.vertex_stencil is not None
-                or not _same_model_content(raw.lineage, lineage)
-                or not _same_model_content(stored.lineage, lineage)
-            ):
-                raise ValueError("Stored provider transition claims a known lineage.")
-        else:
-            if raw.stencil is None:
-                raise ValueError("Stored adaptation transition lacks its stencil.")
-            lineage = _lineage(raw.lineage)
-            _require_endpoint_lineage(source.mesh, lineage, target.mesh)
-            stencil = _stencil(raw.stencil)
-            if (
-                stencil.source_entity_set_id != source.mesh.entity_set(0).entity_set_id
-                or stencil.target_entity_set_id != target.mesh.entity_set(0).entity_set_id
-                or stored.vertex_stencil is None
-                or not _same_model_content(stored.vertex_stencil, stencil)
-                or not _same_model_content(stored.lineage, lineage)
-            ):
-                raise ValueError("Stored adaptation transition has inconsistent lineage.")
+        if raw.stencil is None:
+            raise ValueError("Stored adaptation transition lacks its stencil.")
+        lineage = _lineage(raw.lineage)
+        _require_endpoint_lineage(source.mesh, lineage, target.mesh)
+        stencil = _stencil(raw.stencil)
+        if (
+            stencil.source_entity_set_id != source.mesh.entity_set(0).entity_set_id
+            or stencil.target_entity_set_id != target.mesh.entity_set(0).entity_set_id
+            or stored.vertex_stencil is None
+            or not _same_model_content(stored.vertex_stencil, stencil)
+            or not _same_model_content(stored.lineage, lineage)
+        ):
+            raise ValueError("Stored adaptation transition has inconsistent lineage.")
         geometry_transition = None
         if stored.geometry_transition is not None:
             geometry_transition = restore_model_archive_value(stored.geometry_transition)
@@ -1914,17 +1690,13 @@ def restore_route_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptat
             and evidence.geometry.relation
             is SurfaceMetricGeometryRelation.EXACT_PROJECTION
         )
-        transfer = (
-            None
-            if stencil is None
-            else _native_vertex_transfer(
-                source.mesh,
-                target.mesh,
-                lineage,
-                stencil,
-                conservative=conservative,
-                linear_transfer=linear_transfer,
-            )
+        transfer = _native_vertex_transfer(
+            source.mesh,
+            target.mesh,
+            lineage,
+            stencil,
+            conservative=conservative,
+            linear_transfer=linear_transfer,
         )
         if (transfer is None) != (raw.transfer is None) or (
             transfer is not None and not _same_model_content(transfer, raw.transfer)
@@ -1961,33 +1733,6 @@ def restore_route_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptat
             )
         if not _same_model_content(evidence, raw.evidence):
             raise ValueError("Stored surface metric outcome changed.")
-    elif type(evidence) is MmgAdaptationResult:
-        if raw.hierarchy is not None or raw.conservative_remap is not None:
-            raise ValueError("Stored Mmg adaptation retains foreign evidence.")
-        hierarchy = None
-        evidence = _mmg_evidence(evidence, target)
-        metric = evidence.metric
-        stored_metric = raw.metric
-        if (metric is None) != (stored_metric is None) or (
-            metric is not None
-            and stored_metric is not None
-            and metric.metric_id != stored_metric.metric_id
-        ):
-            raise ValueError("Stored Mmg adaptation metric differs from its evidence.")
-    elif type(evidence) is OmegaHAdaptationResult:
-        if raw.hierarchy is not None or raw.conservative_remap is not None:
-            raise ValueError("Stored Omega_h adaptation retains foreign evidence.")
-        hierarchy = None
-        evidence = _omega_h_evidence(evidence, source, target)
-        metric = evidence.metric
-        if (
-            metric is None
-            or raw.metric is None
-            or metric.metric_id != raw.metric.metric_id
-        ):
-            raise ValueError(
-                "Stored Omega_h adaptation metric differs from its evidence."
-            )
     elif type(evidence) is PolyhedralAdaptationEvidence:
         if raw.metric is not None or (raw.conservative_remap is None) == changed:
             raise ValueError(
