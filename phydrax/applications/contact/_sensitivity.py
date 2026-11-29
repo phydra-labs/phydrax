@@ -97,9 +97,13 @@ def monolithic_contact_solution_jvp(
     policy: SensitivityPolicy | None = None,
     margin_tolerance: float = 1e-10,
 ) -> ContactSensitivityResult:
-    """Implicit local derivative with collision routes and friction frame frozen.
+    """Implicit local derivative of the monolithic contact equilibrium residual.
 
-    History is frozen at the previous accepted state. Feature switches and failed
+    Collision routes and prior committed history are frozen at the accepted step.
+    Under ``friction_coupling="lagged"``, the friction frame and normal loads are
+    held frozen; under ``friction_coupling="fully-implicit"``, the smooth Coulomb
+    friction law (including normal-force and slip-velocity coupling) is
+    differentiated implicitly inside the residual. Feature switches and failed
     primal steps invalidate the derivative; they never produce a fabricated zero.
     """
     runtime = _runtime(plan, result)

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import partial
+from math import prod
 
 import jax
 import jax.numpy as jnp
@@ -614,4 +615,463 @@ def streaming_moments(
     return velocity, velocity_gradient, affine_moment
 
 
-__all__ = ["streaming_moments"]
+_ARENA_MAX_CHANNELS = 16
+_ARENA_MAX_NODES = 1024
+
+
+def compute_block_bucket_keys(
+    indices: ArrayLike,
+    valid: ArrayLike,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    /,
+    *,
+    active: ArrayLike | None = None,
+) -> tuple[Array, Array]:
+    """Compute 32-bit base block keys and stable bucket sort order for particles.
+
+    Each active particle's base stencil node index is mapped to its enclosing
+    block coordinate ``coord // block_shape`` and packed into a canonical 32-bit
+    row-major block key. Inactive or unsupported particles receive
+    ``INT32_MAX`` so they sort deterministically to the tail.
+    """
+    route_indices = jnp.asarray(indices, dtype=jnp.int32)
+    route_valid = jnp.asarray(valid, dtype=jnp.bool_)
+    if route_indices.ndim != 2 or route_valid.shape != route_indices.shape:
+        raise ValueError(
+            "Block-bucket indices and validity must have matching (particle, route) shapes."
+        )
+    grid = tuple(int(size) for size in grid_shape)
+    block = tuple(int(size) for size in block_shape)
+    if (
+        not grid
+        or len(grid) != len(block)
+        or any(g <= 0 or b <= 0 for g, b in zip(grid, block, strict=True))
+    ):
+        raise ValueError("grid_shape and block_shape must be positive matching tuples.")
+    particles = route_indices.shape[0]
+    any_valid = jnp.any(route_valid, axis=1)
+    if active is not None:
+        active_mask = jnp.asarray(active, dtype=jnp.bool_)
+        if active_mask.shape != (particles,):
+            raise ValueError("active mask must match the particle axis.")
+        any_valid = any_valid & active_mask
+    target_size = prod(grid)
+    first_valid = jnp.argmax(route_valid, axis=1)
+    base_node = route_indices[jnp.arange(particles, dtype=jnp.int32), first_valid]
+    base_node = jnp.where(base_node < 0, base_node + target_size, base_node)
+    base_node = jnp.clip(jnp.where(any_valid, base_node, 0), 0, target_size - 1)
+    block_grid = tuple(-(-g // b) for g, b in zip(grid, block, strict=True))
+    remaining = base_node
+    coords: list[Array] = []
+    for axis in range(len(grid) - 1, -1, -1):
+        extent = grid[axis]
+        coords.append(jnp.remainder(remaining, extent))
+        remaining = remaining // extent
+    coords.reverse()
+    key = jnp.zeros((particles,), dtype=jnp.int32)
+    for coord, block_size, block_extent in zip(coords, block, block_grid, strict=True):
+        block_coord = coord // block_size
+        key = key * block_extent + block_coord
+    block_keys = jnp.where(any_valid, key, jnp.asarray(_INT32_LIMIT, dtype=jnp.int32))
+    order = jnp.argsort(block_keys, stable=True).astype(jnp.int32)
+    return order, block_keys
+
+
+def _arena_reference(
+    indices: Array,
+    valid: Array,
+    payload: Array,
+    block_keys: Array,
+    *,
+    target_size: int,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    halo: int,
+) -> tuple[Array]:
+    """Canonical block-arena route scatter onto a flat nodal grid."""
+    del block_keys, grid_shape, block_shape, halo
+    channels = payload.shape[-1]
+    safe = jnp.where(valid, indices, 0)
+    safe = jnp.where(safe < 0, safe + target_size, safe)
+    safe = jnp.clip(safe, 0, target_size - 1)
+    masked = jnp.where(valid[..., None], payload, jnp.zeros((), dtype=payload.dtype))
+    target = jnp.zeros((target_size, channels), dtype=payload.dtype)
+    target = target.at[safe.reshape((-1,))].add(masked.reshape((-1, channels)))
+    return (target,)
+
+
+def _arena_abstract(
+    indices: ShapedArray,
+    valid: ShapedArray,
+    payload: ShapedArray,
+    block_keys: ShapedArray,
+    *,
+    target_size: int,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    halo: int,
+) -> tuple[ShapedArray]:
+    if indices.ndim != 2 or not jnp.issubdtype(indices.dtype, jnp.integer):
+        raise TypeError("Block-arena indices must be a (particle, route) integer array.")
+    if valid.shape != indices.shape or valid.dtype != jnp.bool_:
+        raise TypeError("Block-arena validity must be a boolean array matching indices.")
+    if payload.ndim != 3 or payload.shape[:2] != indices.shape:
+        raise ValueError(
+            "Block-arena payload must have shape (particle, route, channel)."
+        )
+    if not jnp.issubdtype(payload.dtype, jnp.inexact):
+        raise TypeError("Block-arena payload must have a floating dtype.")
+    if block_keys.shape != (indices.shape[0],) or not jnp.issubdtype(
+        block_keys.dtype, jnp.integer
+    ):
+        raise TypeError("Block-arena block_keys must be a 1D integer array.")
+    if target_size <= 0 or prod(grid_shape) != target_size:
+        raise ValueError("Block-arena target_size must equal prod(grid_shape).")
+    if len(block_shape) != len(grid_shape) or any(b <= 0 for b in block_shape):
+        raise ValueError(
+            "Block-arena block_shape must match grid_shape with positive extents."
+        )
+    if halo < 0:
+        raise ValueError("Block-arena halo must be nonnegative.")
+    return (ShapedArray((target_size, payload.shape[-1]), payload.dtype),)
+
+
+def _arena_admitted(
+    operands: Sequence[Array],
+    *,
+    target_size: int,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    halo: int,
+) -> bool:
+    indices, _, payload, block_keys = operands
+    dtype = payload.dtype
+    if dtype not in (jnp.dtype(jnp.float32), jnp.dtype(jnp.float64)):
+        return False
+    if indices.dtype != jnp.dtype(jnp.int32) or block_keys.dtype != jnp.dtype(jnp.int32):
+        return False
+    particles, routes = indices.shape
+    channels = payload.shape[-1]
+    arena_nodes = prod(size + halo for size in block_shape)
+    if (
+        particles < 1
+        or not 1 <= routes <= _MAXIMUM_ROUTES
+        or not 1 <= channels <= _ARENA_MAX_CHANNELS
+        or not 1 <= len(grid_shape) <= 3
+        or arena_nodes > _ARENA_MAX_NODES
+    ):
+        return False
+    return (
+        particles * routes <= _INT32_LIMIT - _TILE
+        and target_size * channels <= _INT32_LIMIT
+    )
+
+
+def _arena_mosaic_kernel(
+    indices: Array,
+    valid: Array,
+    payload: Array,
+    block_keys: Array,
+    *,
+    target_size: int,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    halo: int,
+) -> tuple[Array]:
+    """Mosaic GPU block-bucketed atomic scatter lowering for admitted CUDA targets.
+
+    Aliases a deterministically zero-initialized target buffer into the kernel via
+    ``pallas.run_state`` (emitting ``input_output_aliases`` on the lowered
+    ``mpmd_map``) and issues predicated floating-point atomic additions directly
+    into GMEM in block-bucketed particle tile order.
+    """
+    from jax.experimental import pallas as pl
+    from jax.experimental.mosaic import gpu as mgpu
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+    from jax.extend.mlir import ir
+    from jax.extend.mlir.dialects import arith, memref, vector
+
+    del block_keys, grid_shape, block_shape, halo
+    dtype = payload.dtype
+    particles, routes = indices.shape
+    channels = payload.shape[-1]
+    tiles = -(-particles // _TILE)
+    layout = plgpu.Layout.WG_STRIDED((_TILE,), vec_size=1)
+
+    @plgpu.inline_mgpu(arg_types=(layout,) + (plgpu.RefType(),) * 4)
+    def scatter_tile(
+        _: object,
+        lane_array: mgpu.FragmentedArray,
+        indices_ref: ir.Value,
+        valid_ref: ir.Value,
+        payload_ref: ir.Value,
+        target_ref: ir.Value,
+    ) -> None:
+        index = ir.IndexType.get()
+        i32 = ir.IntegerType.get_signless(32)
+        predicate = arith.CmpIPredicate
+        (register,) = lane_array.registers.flat
+        lane = vector.extract(register, [], [0])
+        zero_i32 = mgpu.c(0, i32)
+        target_i32 = mgpu.c(target_size, i32)
+        max_i32 = mgpu.c(target_size - 1, i32)
+        with mgpu.when(arith.cmpi(predicate.slt, lane, mgpu.c(particles, i32))):
+            particle = arith.index_cast(index, lane)
+            for slot in range(routes):
+                slot_c = mgpu.c(slot, index)
+                is_valid = memref.load(valid_ref, [particle, slot_c])
+                with mgpu.when(is_valid):
+                    raw = memref.load(indices_ref, [particle, slot_c])
+                    wrapped = arith.select(
+                        arith.cmpi(predicate.slt, raw, zero_i32),
+                        arith.addi(raw, target_i32),
+                        raw,
+                    )
+                    bounded = arith.minsi(arith.maxsi(wrapped, zero_i32), max_i32)
+                    target_node = arith.index_cast(index, bounded)
+                    for channel in range(channels):
+                        chan_c = mgpu.c(channel, index)
+                        contribution = memref.load(
+                            payload_ref, [particle, slot_c, chan_c]
+                        )
+                        memref.atomic_rmw(
+                            arith.AtomicRMWKind.addf,
+                            contribution,
+                            target_ref,
+                            [target_node, chan_c],
+                        )
+
+    def kernel(
+        indices_ref: jax.Ref,
+        valid_ref: jax.Ref,
+        payload_ref: jax.Ref,
+        target_ref: jax.Ref,
+    ) -> None:
+        start = jax.lax.axis_index("tiles") * _TILE
+        lanes = start + plgpu.broadcasted_iota(jnp.int32, (_TILE,), 0, layout=layout)
+        scatter_tile(
+            plgpu.layout_cast(lanes, layout),
+            indices_ref,
+            valid_ref,
+            payload_ref,
+            target_ref,
+        )
+
+    itemsize = dtype.itemsize
+    scatter_kernel = plgpu.kernel(
+        kernel,
+        out_type=(),
+        grid=(tiles,),
+        grid_names=("tiles",),
+        compiler_params=plgpu.CompilerParams(
+            lowering_semantics=plgpu.LoweringSemantics.Lane
+        ),
+        cost_estimate=pl.CostEstimate(
+            flops=particles * routes * channels,
+            transcendentals=0,
+            bytes_accessed=particles * routes * (5 + channels * itemsize)
+            + target_size * channels * itemsize,
+        ),
+    )
+    initial = jnp.zeros((target_size, channels), dtype=dtype)
+
+    def run_scatter(target_ref: jax.Ref) -> None:
+        scatter_kernel(indices, valid, payload, target_ref)
+
+    result = pl.run_state(run_scatter)(initial)
+    return (result,)
+
+
+def _arena_native(
+    indices: Array,
+    valid: Array,
+    payload: Array,
+    block_keys: Array,
+    *,
+    target_size: int,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    halo: int,
+) -> tuple[Array]:
+    operands = (indices, valid, payload, block_keys)
+    if not _arena_admitted(
+        operands,
+        target_size=target_size,
+        grid_shape=grid_shape,
+        block_shape=block_shape,
+        halo=halo,
+    ):
+        return _arena_reference(
+            *operands,
+            target_size=target_size,
+            grid_shape=grid_shape,
+            block_shape=block_shape,
+            halo=halo,
+        )
+    return _arena_mosaic_kernel(
+        *operands,
+        target_size=target_size,
+        grid_shape=grid_shape,
+        block_shape=block_shape,
+        halo=halo,
+    )
+
+
+_block_arena_p = core.Primitive("phydrax_mpm_block_arena_scatter")
+_block_arena_p.multiple_results = True
+_block_arena_p.def_impl(partial(dispatch.apply_primitive, _block_arena_p))
+_block_arena_p.def_abstract_eval(_arena_abstract)
+mlir.register_lowering(
+    _block_arena_p, mlir.lower_fun(_arena_reference, multiple_results=True)
+)
+mlir.register_lowering(
+    _block_arena_p,
+    partial(lower_mosaic_or_reference, _arena_native, _arena_reference),
+    platform="cuda",
+)
+
+
+def _arena_jvp(
+    primals: tuple[Array, ...],
+    tangents: tuple[Tangent, ...],
+    *,
+    target_size: int,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    halo: int,
+) -> tuple[tuple[Array, ...], tuple[Tangent, ...]]:
+    result = tuple(
+        _block_arena_p.bind(
+            *primals,
+            target_size=target_size,
+            grid_shape=grid_shape,
+            block_shape=block_shape,
+            halo=halo,
+        )
+    )
+    payload_tangent = tangents[2]
+    if isinstance(payload_tangent, ad.Zero):
+        return result, (ad.Zero(jax.typeof(result[0])),)
+    tangent = _arena_reference(
+        primals[0],
+        primals[1],
+        payload_tangent,
+        primals[3],
+        target_size=target_size,
+        grid_shape=grid_shape,
+        block_shape=block_shape,
+        halo=halo,
+    )
+    return result, tangent
+
+
+def _arena_transpose(
+    cotangents: tuple[Tangent, ...],
+    *operands: Primal,
+    target_size: int,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    halo: int,
+) -> tuple[Tangent | None, ...]:
+    del grid_shape, block_shape, halo
+    indices, valid, payload, _ = operands
+    cotangent = cotangents[0]
+    if not isinstance(payload, ad.UndefinedPrimal):
+        return (None, None, None, None)
+    if isinstance(cotangent, ad.Zero):
+        return (None, None, ad.Zero(payload.aval), None)
+    if isinstance(indices, ad.UndefinedPrimal) or isinstance(valid, ad.UndefinedPrimal):
+        raise TypeError(
+            "Block-arena scatter transpose requires concrete route indices and validity."
+        )
+    safe = jnp.where(valid, indices, 0)
+    safe = jnp.where(safe < 0, safe + target_size, safe)
+    safe = jnp.clip(safe, 0, target_size - 1)
+    gathered = cotangent[safe]
+    cotangent_payload = jnp.where(
+        valid[..., None], gathered, jnp.zeros((), dtype=gathered.dtype)
+    )
+    return (None, None, cotangent_payload, None)
+
+
+def _arena_batch(
+    operands: tuple[Array, ...],
+    axes: tuple[int | None, ...],
+    *,
+    target_size: int,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    halo: int,
+) -> tuple[tuple[Array, ...], tuple[int | None, ...]]:
+    if all(axis is None for axis in axes):
+        result = _block_arena_p.bind(
+            *operands,
+            target_size=target_size,
+            grid_shape=grid_shape,
+            block_shape=block_shape,
+            halo=halo,
+        )
+        return tuple(result), (None,)
+    batched = jax.vmap(
+        partial(
+            _arena_reference,
+            target_size=target_size,
+            grid_shape=grid_shape,
+            block_shape=block_shape,
+            halo=halo,
+        ),
+        in_axes=axes,
+    )(*operands)
+    return tuple(batched), (0,)
+
+
+ad.primitive_jvps[_block_arena_p] = _arena_jvp
+ad.primitive_transposes[_block_arena_p] = _arena_transpose
+batching.primitive_batchers[_block_arena_p] = _arena_batch
+
+
+def block_arena_scatter(
+    indices: ArrayLike,
+    valid: ArrayLike,
+    payload: ArrayLike,
+    block_keys: ArrayLike,
+    /,
+    *,
+    target_size: int,
+    grid_shape: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    halo: int = 2,
+) -> Array:
+    """Scatter block-bucketed particle route payloads onto a flat nodal grid.
+
+    Binds the ``phydrax_mpm_block_arena_scatter`` primitive, which lowers to a
+    block-bucketed Mosaic GPU kernel with deterministically zero-initialized
+    aliased GMEM atomic accumulation on admitted CUDA targets and the identical
+    JAX/XLA scatter reference elsewhere, with exact linear JVP, gather-transpose
+    VJP, and batching rules.
+    """
+    indices_ = jnp.asarray(indices)
+    valid_ = jnp.asarray(valid, dtype=jnp.bool_)
+    payload_ = jnp.asarray(payload)
+    keys_ = jnp.asarray(block_keys)
+    grid = tuple(int(size) for size in grid_shape)
+    block = tuple(int(size) for size in block_shape)
+    (target,) = _block_arena_p.bind(
+        indices_,
+        valid_,
+        payload_,
+        keys_,
+        target_size=int(target_size),
+        grid_shape=grid,
+        block_shape=block,
+        halo=int(halo),
+    )
+    return target
+
+
+__all__ = [
+    "block_arena_scatter",
+    "compute_block_bucket_keys",
+    "streaming_moments",
+]

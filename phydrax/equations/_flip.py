@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -29,24 +29,52 @@ from ..discretization.flip import (
     FLIPDiagnostics,
     FLIPMethodPlan,
     FLIPParticleState,
+    FLIPParticleToGridResult,
     FLIPRejectionReason,
     FLIPRunStatus,
     FLIPRuntimeState,
     FLIPSolidBoundaryPlan,
+    FLIPSolidBoundaryResult,
     FLIPStepResult,
+    FLIPTransferState,
+    FLIPViscousEvidence,
+    MACAffineGridToParticleResult,
+    MACTransferMode,
     PreparedFLIPParticleTransfer,
 )
 from ..discretization.flip._viscous import viscous_flip_stage
 from ..rheology import GeneralizedNewtonianLaw, MuILaw, MuIParameters
-from ..typing import checked
+from ..typing import checked, parse
 
 
 if TYPE_CHECKING:
-    from ..solver._mac_free_surface import MACFreeSurfaceProjectionPlan
+    from ..solver._mac_free_surface import (
+        MACFreeSurfaceProjectionPlan,
+        MACFreeSurfaceProjectionResult,
+    )
     from ..solver._mac_variational_viscosity import MACVariationalViscosityPlan
 
 
 type FLIPViscousLaw = GeneralizedNewtonianLaw | MuILaw
+
+
+@final
+class MACAffineFLIPState(StrictModule):
+    """FLIP runtime state augmented with per-particle staggered MAC affine vectors."""
+
+    runtime: FLIPRuntimeState
+    affine_velocity: Array
+
+
+@final
+class MACAffineFLIPStepResult(StrictModule):
+    """One MAC-APIC / MAC-ASFlip free-surface step with affine state evidence."""
+
+    step_result: FLIPStepResult
+    candidate_state: MACAffineFLIPState
+    accepted_state: MACAffineFLIPState
+    affine_g2p: MACAffineGridToParticleResult
+    successful: Array
 
 
 class FLIPProblemIR(StrictModule, NonTrainableState):
@@ -267,35 +295,72 @@ class CompiledFLIPProblem(StrictModule, NonTrainableState):
             valid.append(current & permitted)
         return tuple(values), tuple(valid)
 
-    @checked
-    def step_detailed(
-        self, state: FLIPRuntimeState, step_size: ArrayLike, /
-    ) -> FLIPStepResult:
-        expected_geometry_id = (
-            "" if self.geometry is None else self.geometry.realization_id
+    def initialize_affine_state(
+        self,
+        position: ArrayLike,
+        velocity: ArrayLike,
+        /,
+        *,
+        affine_velocity: ArrayLike | None = None,
+        time: ArrayLike = 0.0,
+        initial_pressure: ArrayLike | None = None,
+    ) -> MACAffineFLIPState:
+        """Initialize a MAC-APIC / MAC-ASFlip runtime state with affine vectors."""
+        runtime = self.initialize_state(
+            position,
+            velocity,
+            time=time,
+            initial_pressure=initial_pressure,
         )
-        if state.geometry_id != expected_geometry_id:
-            raise ValueError("FLIP runtime state belongs to another geometry identity.")
-        dt = jnp.asarray(step_size, dtype=state.time.dtype).reshape(())
-        routes = self.transfer.build(state.particles.position)
-        p2g = self.transfer.particle_to_grid(
-            routes,
-            state.particles.velocity,
-            self.problem.reference_density,
-            geometry=self.geometry,
+        dtype = runtime.particles.position.dtype
+        expected = (
+            self.transfer.particles.capacity,
+            self.transfer.dimension,
+            self.transfer.dimension,
         )
+        affine = (
+            jnp.zeros(expected, dtype=dtype)
+            if affine_velocity is None
+            else jnp.asarray(affine_velocity, dtype=dtype)
+        )
+        if affine.shape != expected:
+            raise ValueError(f"affine_velocity must have shape {expected}.")
+        active = self.transfer.particles.active_mask[:, None, None]
+        affine = jnp.where(active, affine, 0.0)
+        affine = eqx.error_if(
+            affine,
+            jnp.any(~jnp.isfinite(affine)),
+            "affine_velocity must be finite.",
+        )
+        return MACAffineFLIPState(runtime, affine)
+
+    def _grid_stage(
+        self,
+        state: FLIPRuntimeState,
+        dt: Array,
+        p2g: FLIPParticleToGridResult,
+        /,
+    ) -> tuple[
+        tuple[Array, ...],
+        tuple[Array, ...],
+        tuple[Array, ...],
+        tuple[Array, ...],
+        Array,
+        MACFreeSurfaceProjectionResult,
+        FLIPViscousEvidence | None,
+        Array,
+    ]:
         threshold = self.method.liquid_fraction_threshold
         liquid = jax.lax.stop_gradient(p2g.liquid_fraction >= threshold)
         margin = jnp.min(jnp.abs(p2g.liquid_fraction - threshold), initial=jnp.inf)
         pre_grid, pre_support = self._extrapolate(p2g.velocity, p2g.face_support)
-        axes = self.projection.operators.discretization.grid.structured_axes
         forced = tuple(
             component + dt * self.problem.acceleration[axis]
             for axis, component in enumerate(pre_grid)
         )
         boundary_stage = self.projection.boundaries.evaluate(state.time, None)
         forced = self.projection.boundaries.enforce(forced, boundary_stage)
-        viscous = None
+        viscous: FLIPViscousEvidence | None = None
         viscous_success = jnp.asarray(True)
         if self.problem.viscous_law is not None:
             if self.viscosity is None or self.viscous_measures is None:
@@ -394,51 +459,193 @@ class CompiledFLIPProblem(StrictModule, NonTrainableState):
                 geometry=self.geometry,
             )
         post_grid, post_support = self._extrapolate(projected.velocity, pre_support)
-        g2p = self.transfer.grid_to_particle(
-            routes, pre_grid, post_grid, geometry=self.geometry
+        return (
+            pre_grid,
+            pre_support,
+            post_grid,
+            post_support,
+            margin,
+            projected,
+            viscous,
+            viscous_success,
         )
-        beta = self.method.pic_fraction
-        next_velocity = (1.0 - beta) * (
-            state.particles.velocity + g2p.flip_increment
-        ) + beta * g2p.pic_velocity
-        midpoint = state.particles.position + 0.5 * dt * next_velocity
+
+    def _advect_and_collide(
+        self,
+        state: FLIPRuntimeState,
+        dt: Array,
+        next_velocity: Array,
+        advection_velocity: Array,
+        post_grid: tuple[Array, ...],
+        active: Array,
+        /,
+    ) -> tuple[
+        Array,
+        Array,
+        Array,
+        Array,
+        FLIPSolidBoundaryResult | None,
+        Array,
+        Array,
+        Array,
+        Array,
+    ]:
+        midpoint = state.particles.position + 0.5 * dt * advection_velocity
         midpoint_routes = self.transfer.build(midpoint)
         midpoint_sample = self.transfer.grid_to_particle(
             midpoint_routes, post_grid, post_grid, geometry=self.geometry
         )
         displacement = dt * midpoint_sample.pic_velocity
         proposed_position = state.particles.position + displacement
-        active = self.transfer.particles.active_mask
         proposed_position = jnp.where(active[:, None], proposed_position, 0.0)
-        next_velocity = jnp.where(active[:, None], next_velocity, 0.0)
+        velocity = jnp.where(active[:, None], next_velocity, 0.0)
         if self.solid_boundary is None:
-            solid = None
-            next_position = proposed_position
-            collision_success = jnp.asarray(True)
-            collision_count = jnp.asarray(0, dtype=jnp.int32)
-            wall_work = jnp.asarray(0.0, dtype=dt.dtype)
-            maximum_penetration = jnp.asarray(0.0, dtype=dt.dtype)
-        else:
-            solid = self.solid_boundary.apply(
-                FLIPParticleState(state.particles.position, next_velocity),
+            return (
                 proposed_position,
-                self.transfer.particles.masses,
-                active,
-                state.time + dt,
+                velocity,
+                displacement,
+                midpoint_sample.successful,
+                None,
+                jnp.asarray(True),
+                jnp.asarray(0, dtype=jnp.int32),
+                jnp.asarray(0.0, dtype=dt.dtype),
+                jnp.asarray(0.0, dtype=dt.dtype),
             )
-            next_position = solid.candidate_particles.position
-            next_velocity = solid.candidate_particles.velocity
-            collision_success = solid.successful
-            collision_count = jnp.sum(solid.collided, dtype=jnp.int32)
-            wall_work = solid.wall_work
-            maximum_penetration = jnp.max(
-                jnp.where(active, solid.penetration, 0.0), initial=0.0
+        solid = self.solid_boundary.apply(
+            FLIPParticleState(state.particles.position, velocity),
+            proposed_position,
+            self.transfer.particles.masses,
+            active,
+            state.time + dt,
+        )
+        return (
+            solid.candidate_particles.position,
+            solid.candidate_particles.velocity,
+            displacement,
+            midpoint_sample.successful,
+            solid,
+            solid.successful,
+            jnp.sum(solid.collided, dtype=jnp.int32),
+            solid.wall_work,
+            jnp.max(jnp.where(active, solid.penetration, 0.0), initial=0.0),
+        )
+
+    @staticmethod
+    def _rejection_reason_and_status(
+        transfer_success: Array,
+        projection_success: Array,
+        extrapolation_success: Array,
+        stable: Array,
+        finite: Array,
+        geometry_accepted: Array,
+        collision_success: Array,
+        viscous: FLIPViscousEvidence | None,
+        /,
+    ) -> tuple[Array, Array]:
+        reason = jnp.asarray(int(FLIPRejectionReason.NONE), dtype=jnp.int32)
+        reason = jnp.where(
+            transfer_success,
+            reason,
+            reason | jnp.asarray(int(FLIPRejectionReason.TRANSFER), dtype=jnp.int32),
+        )
+        reason = jnp.where(
+            projection_success,
+            reason,
+            reason | jnp.asarray(int(FLIPRejectionReason.PROJECTION), dtype=jnp.int32),
+        )
+        reason = jnp.where(
+            extrapolation_success,
+            reason,
+            reason | jnp.asarray(int(FLIPRejectionReason.EXTRAPOLATION), dtype=jnp.int32),
+        )
+        reason = jnp.where(
+            stable,
+            reason,
+            reason | jnp.asarray(int(FLIPRejectionReason.STABILITY), dtype=jnp.int32),
+        )
+        reason = jnp.where(
+            finite,
+            reason,
+            reason | jnp.asarray(int(FLIPRejectionReason.NONFINITE), dtype=jnp.int32),
+        )
+        reason = jnp.where(
+            geometry_accepted,
+            reason,
+            reason | jnp.asarray(int(FLIPRejectionReason.GEOMETRY), dtype=jnp.int32),
+        )
+        reason = jnp.where(
+            collision_success,
+            reason,
+            reason | jnp.asarray(int(FLIPRejectionReason.COLLISION), dtype=jnp.int32),
+        )
+        if viscous is not None:
+            reason = jnp.where(
+                viscous.successful,
+                reason,
+                reason | jnp.asarray(int(FLIPRejectionReason.VISCOSITY), dtype=jnp.int32),
             )
+            reason = jnp.where(
+                viscous.closure_successful & viscous.pressure_admitted,
+                reason,
+                reason
+                | jnp.asarray(
+                    int(FLIPRejectionReason.VISCOSITY_CLOSURE), dtype=jnp.int32
+                ),
+            )
+        failed_status = jnp.where(
+            ~geometry_accepted,
+            jnp.asarray(int(FLIPRunStatus.GEOMETRY_FAILED), dtype=jnp.int32),
+            jnp.where(
+                ~collision_success,
+                jnp.asarray(int(FLIPRunStatus.COLLISION_FAILED), dtype=jnp.int32),
+                jnp.asarray(int(FLIPRunStatus.INVALID_STATE), dtype=jnp.int32),
+            ),
+        )
+        if viscous is not None:
+            failed_status = jnp.where(
+                ~viscous.successful,
+                jnp.asarray(int(FLIPRunStatus.VISCOSITY_FAILED), dtype=jnp.int32),
+                failed_status,
+            )
+        return reason, failed_status
+
+    def _finalize_step(
+        self,
+        state: FLIPRuntimeState,
+        dt: Array,
+        p2g: FLIPParticleToGridResult,
+        pre_grid: tuple[Array, ...],
+        post_grid: tuple[Array, ...],
+        post_support: tuple[Array, ...],
+        margin: Array,
+        projected: MACFreeSurfaceProjectionResult,
+        viscous: FLIPViscousEvidence | None,
+        viscous_success: Array,
+        next_velocity: Array,
+        advection_velocity: Array,
+        g2p_successful: Array,
+        /,
+    ) -> FLIPStepResult:
+        axes = self.projection.operators.discretization.grid.structured_axes
+        active = self.transfer.particles.active_mask
+        (
+            next_position,
+            next_velocity,
+            displacement,
+            midpoint_successful,
+            solid,
+            collision_success,
+            collision_count,
+            wall_work,
+            maximum_penetration,
+        ) = self._advect_and_collide(
+            state, dt, next_velocity, advection_velocity, post_grid, active
+        )
         widths = jnp.asarray(
             [jnp.min(axis.interval_widths) for axis in axes], dtype=dt.dtype
         )
         maximum_fraction = jnp.max(
-            jnp.where(active[:, None], jnp.abs(displacement) / widths, 0.0),
+            jnp.where(active[:, None], jnp.abs(displacement) / widths[None, :], 0.0),
             initial=0.0,
         )
         extrapolation_holes = sum(
@@ -468,7 +675,7 @@ class CompiledFLIPProblem(StrictModule, NonTrainableState):
             & jnp.all(jnp.isfinite(next_velocity))
         )
         stable = maximum_fraction <= self.method.cfl_fraction
-        transfer_success = p2g.successful & g2p.successful & midpoint_sample.successful
+        transfer_success = p2g.successful & g2p_successful & midpoint_successful
         extrapolation_success = jnp.all(
             jnp.stack(
                 tuple(
@@ -487,63 +694,31 @@ class CompiledFLIPProblem(StrictModule, NonTrainableState):
             & finite
             & viscous_success
         )
-        reason = jnp.asarray(int(FLIPRejectionReason.NONE), dtype=jnp.int32)
-        reason = jnp.where(
-            transfer_success, reason, reason | int(FLIPRejectionReason.TRANSFER)
-        )
-        reason = jnp.where(
-            projected.successful, reason, reason | int(FLIPRejectionReason.PROJECTION)
-        )
-        reason = jnp.where(
-            extrapolation_success, reason, reason | int(FLIPRejectionReason.EXTRAPOLATION)
-        )
-        reason = jnp.where(stable, reason, reason | int(FLIPRejectionReason.STABILITY))
-        reason = jnp.where(finite, reason, reason | int(FLIPRejectionReason.NONFINITE))
-        reason = jnp.where(
+        reason, failed_status = self._rejection_reason_and_status(
+            transfer_success,
+            projected.successful,
+            extrapolation_success,
+            stable,
+            finite,
             geometry_accepted,
-            reason,
-            reason | int(FLIPRejectionReason.GEOMETRY),
-        )
-        reason = jnp.where(
             collision_success,
-            reason,
-            reason | int(FLIPRejectionReason.COLLISION),
+            viscous,
         )
-        if viscous is not None:
-            reason = jnp.where(
-                viscous.successful, reason, reason | int(FLIPRejectionReason.VISCOSITY)
-            )
-            reason = jnp.where(
-                viscous.closure_successful & viscous.pressure_admitted,
-                reason,
-                reason | int(FLIPRejectionReason.VISCOSITY_CLOSURE),
-            )
         geometry_epoch = (
             jnp.asarray(-1, dtype=jnp.int32)
             if self.geometry is None
             else self.geometry.epoch
         )
         geometry_id = "" if self.geometry is None else self.geometry.realization_id
-        failed_status = jnp.where(
-            ~geometry_accepted,
-            int(FLIPRunStatus.GEOMETRY_FAILED),
-            jnp.where(
-                ~collision_success,
-                int(FLIPRunStatus.COLLISION_FAILED),
-                int(FLIPRunStatus.INVALID_STATE),
-            ),
-        )
-        if viscous is not None:
-            failed_status = jnp.where(
-                ~viscous.successful, int(FLIPRunStatus.VISCOSITY_FAILED), failed_status
-            )
         candidate = FLIPRuntimeState(
             FLIPParticleState(next_position, next_velocity),
             projected.pressure,
             state.time + dt,
             state.accepted_step + jnp.asarray(1, dtype=jnp.int32),
-            jnp.where(successful, int(FLIPRunStatus.SUCCESS), failed_status).astype(
-                jnp.int32
+            jnp.where(
+                successful,
+                jnp.asarray(int(FLIPRunStatus.SUCCESS), dtype=jnp.int32),
+                failed_status,
             ),
             geometry_epoch,
             geometry_id,
@@ -584,6 +759,142 @@ class CompiledFLIPProblem(StrictModule, NonTrainableState):
             solid,
             geometry_id,
             viscous,
+        )
+
+    @checked
+    def step_detailed(
+        self, state: FLIPRuntimeState, step_size: ArrayLike, /
+    ) -> FLIPStepResult:
+        expected_geometry_id = (
+            "" if self.geometry is None else self.geometry.realization_id
+        )
+        if state.geometry_id != expected_geometry_id:
+            raise ValueError("FLIP runtime state belongs to another geometry identity.")
+        dt = jnp.asarray(step_size, dtype=state.time.dtype).reshape(())
+        routes: FLIPTransferState = self.transfer.build(state.particles.position)
+        p2g = self.transfer.particle_to_grid(
+            routes,
+            state.particles.velocity,
+            self.problem.reference_density,
+            geometry=self.geometry,
+        )
+        (
+            pre_grid,
+            _,
+            post_grid,
+            post_support,
+            margin,
+            projected,
+            viscous,
+            viscous_success,
+        ) = self._grid_stage(state, dt, p2g)
+        g2p = self.transfer.grid_to_particle(
+            routes, pre_grid, post_grid, geometry=self.geometry
+        )
+        beta = self.method.pic_fraction
+        next_velocity = (1.0 - beta) * (
+            state.particles.velocity + g2p.flip_increment
+        ) + beta * g2p.pic_velocity
+        return self._finalize_step(
+            state,
+            dt,
+            p2g,
+            pre_grid,
+            post_grid,
+            post_support,
+            margin,
+            projected,
+            viscous,
+            viscous_success,
+            next_velocity,
+            next_velocity,
+            g2p.successful,
+        )
+
+    @checked
+    def step_affine_detailed(
+        self,
+        state: MACAffineFLIPState,
+        step_size: ArrayLike,
+        /,
+        *,
+        transfer_mode: MACTransferMode = "apic",
+        flip_ratio: float | None = None,
+        separable_ratio: float = 0.95,
+    ) -> MACAffineFLIPStepResult:
+        """Advance one free-surface step using staggered MAC-APIC or MAC-ASFlip."""
+        mode = parse(transfer_mode, MACTransferMode, "transfer_mode")
+        ratio = (
+            1.0 - self.method.pic_fraction if flip_ratio is None else float(flip_ratio)
+        )
+        runtime = state.runtime
+        expected_geometry_id = (
+            "" if self.geometry is None else self.geometry.realization_id
+        )
+        if runtime.geometry_id != expected_geometry_id:
+            raise ValueError("FLIP runtime state belongs to another geometry identity.")
+        dt = jnp.asarray(step_size, dtype=runtime.time.dtype).reshape(())
+        routes = self.transfer.build(runtime.particles.position)
+        p2g = self.transfer.particle_to_grid(
+            routes,
+            runtime.particles.velocity,
+            self.problem.reference_density,
+            geometry=self.geometry,
+            affine_velocity=None if mode == "pic-flip" else state.affine_velocity,
+        )
+        (
+            pre_grid,
+            _,
+            post_grid,
+            post_support,
+            margin,
+            projected,
+            viscous,
+            viscous_success,
+        ) = self._grid_stage(runtime, dt, p2g)
+        affine_g2p = self.transfer.grid_to_particle_affine(
+            routes,
+            pre_grid,
+            post_grid,
+            runtime.particles.velocity,
+            mode=mode,
+            flip_ratio=ratio,
+            separable_ratio=separable_ratio,
+            geometry=self.geometry,
+        )
+        step_result = self._finalize_step(
+            runtime,
+            dt,
+            p2g,
+            pre_grid,
+            post_grid,
+            post_support,
+            margin,
+            projected,
+            viscous,
+            viscous_success,
+            affine_g2p.updated_velocity,
+            affine_g2p.advection_velocity,
+            affine_g2p.successful,
+        )
+        candidate = MACAffineFLIPState(
+            step_result.candidate_state,
+            affine_g2p.affine_velocity,
+        )
+        accepted = MACAffineFLIPState(
+            step_result.accepted_state,
+            jnp.where(
+                step_result.successful,
+                affine_g2p.affine_velocity,
+                state.affine_velocity,
+            ),
+        )
+        return MACAffineFLIPStepResult(
+            step_result,
+            candidate,
+            accepted,
+            affine_g2p,
+            step_result.successful,
         )
 
 
@@ -751,5 +1062,7 @@ __all__ = [
     "CompiledFLIPProblem",
     "FLIPProblemIR",
     "FLIPViscousLaw",
+    "MACAffineFLIPState",
+    "MACAffineFLIPStepResult",
     "compile_flip_problem",
 ]

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import IntFlag
 from typing import Any, final
 
@@ -92,8 +92,66 @@ from ._rigid_body import (
 from ._rigid_shape import AbstractPreparedRigidContactShape, RigidContactGeometryBatch
 from ._rigid_sphere import PreparedRigidSphereSet, sphere_lever_torque
 from ._superquadric_wall import SuperquadricTriangleContactPlan
-from ._triangle_wall import PreparedTriangleWall
+from ._triangle_wall import (
+    PreparedTriangleWall,
+    TriangleWallKinematics,
+    TriangleWallServoState,
+)
 from ._verlet import ParticleVerletState, PreparedVerletParticleNeighborhood
+
+
+def _resolve_wall_motion_args(
+    args: Any,
+    wall_index: int,
+    wall: PreparedTriangleWall,
+    wall_count: int,
+    /,
+) -> TriangleWallServoState | None:
+    """Resolve optional TriangleWallServoState for a prepared triangle wall."""
+    if isinstance(args, TriangleWallServoState):
+        return args if (wall.plan.motion.mode == "servo" or wall_count == 1) else None
+    if isinstance(args, tuple) and len(args) == wall_count:
+        entry = args[wall_index]
+        return entry if isinstance(entry, TriangleWallServoState) else None
+    if isinstance(args, Mapping):
+        raw = args.get("wall_motion_args", args.get("motion_args"))
+        if isinstance(raw, TriangleWallServoState):
+            return raw if (wall.plan.motion.mode == "servo" or wall_count == 1) else None
+        if isinstance(raw, Mapping):
+            candidate = raw.get(wall.plan.wall_id, raw.get(wall.prepared_id))
+            return candidate if isinstance(candidate, TriangleWallServoState) else None
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            if wall_index < len(raw):
+                entry = raw[wall_index]
+                return entry if isinstance(entry, TriangleWallServoState) else None
+    return None
+
+
+def _resolve_wall_kinematics(
+    args: Any,
+    wall_index: int,
+    wall: PreparedTriangleWall,
+    wall_count: int,
+    /,
+) -> TriangleWallKinematics | None:
+    """Resolve optional TriangleWallKinematics override for a prepared triangle wall."""
+    if isinstance(args, TriangleWallKinematics):
+        return args if wall_count == 1 else None
+    if isinstance(args, tuple) and len(args) == wall_count:
+        entry = args[wall_index]
+        return entry if isinstance(entry, TriangleWallKinematics) else None
+    if isinstance(args, Mapping):
+        raw = args.get("wall_kinematics")
+        if isinstance(raw, TriangleWallKinematics):
+            return raw if wall_count == 1 else None
+        if isinstance(raw, Mapping):
+            candidate = raw.get(wall.plan.wall_id, raw.get(wall.prepared_id))
+            return candidate if isinstance(candidate, TriangleWallKinematics) else None
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            if wall_index < len(raw):
+                entry = raw[wall_index]
+                return entry if isinstance(entry, TriangleWallKinematics) else None
+    return None
 
 
 ExternalDEMLoad = Callable[[Array, Array, Array, Array, Any], "DEMExternalLoad"]
@@ -135,6 +193,8 @@ class CompliantDEMMethodPlan(StrictModule, NonTrainableState):
     differentiability: BranchDifferentiationPolicy = eqx.field(static=True)
     key: DiscretizationKey
     method_id: str = eqx.field(static=True)
+    symplectic_rotation: bool = eqx.field(static=True)
+    rotation_substeps: int = eqx.field(static=True)
 
     @checked
     def __init__(
@@ -150,11 +210,21 @@ class CompliantDEMMethodPlan(StrictModule, NonTrainableState):
         maximum_overlap_fraction: float = 0.1,
         distance_tolerance: float = 1.0e-12,
         frame_tolerance: float = 1.0e-10,
+        symplectic_rotation: bool = False,
+        rotation_substeps: int = 1,
         name: str = "compliant-dem",
         method_id: str | None = None,
     ) -> None:
         if maximum_contact_routes is not None and maximum_contact_routes <= 0:
             raise ValueError("maximum_contact_routes must be positive.")
+        if not isinstance(symplectic_rotation, bool):
+            raise TypeError("symplectic_rotation must be a bool.")
+        if (
+            isinstance(rotation_substeps, bool)
+            or not isinstance(rotation_substeps, int)
+            or rotation_substeps < 1
+        ):
+            raise ValueError("rotation_substeps must be a positive integer.")
         wall_geometry_ = (
             SuperquadricTriangleContactPlan() if wall_geometry is None else wall_geometry
         )
@@ -213,6 +283,8 @@ class CompliantDEMMethodPlan(StrictModule, NonTrainableState):
                 "maximum_overlap_fraction": overlap,
                 "distance_tolerance": distance,
                 "frame_tolerance": frame,
+                "symplectic_rotation": symplectic_rotation,
+                "rotation_substeps": rotation_substeps,
                 "differentiability": BranchDifferentiationPolicy.BRANCHWISE.value,
                 "key": key.key_id,
             }
@@ -232,6 +304,8 @@ class CompliantDEMMethodPlan(StrictModule, NonTrainableState):
         self.differentiability = BranchDifferentiationPolicy.BRANCHWISE
         self.key = key
         self.method_id = identifier
+        self.symplectic_rotation = symplectic_rotation
+        self.rotation_substeps = rotation_substeps
 
 
 class DEMExternalLoad(StrictModule):
@@ -667,6 +741,14 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
             raise ValueError(
                 "Triangle walls currently support sphere and superquadric shapes."
             )
+        if (
+            walls_
+            and shapes.shape_kind != "sphere"
+            and any(wall.plan.motion.mode != "static" for wall in walls_)
+        ):
+            raise ValueError(
+                "Moving triangle walls currently support sphere shapes only."
+            )
         if walls_ and method.liquid_process is not None:
             raise ValueError(
                 "Conserved liquid currently supports implicit barriers, not triangle walls."
@@ -975,7 +1057,10 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
 
     def empty_boundary_histories(self) -> tuple[DEMContactHistory, ...]:
         capacities = (self.bodies.capacity,) * len(self.barriers) + tuple(
-            self.bodies.capacity * wall.face_count for wall in self.walls
+            wall.route_capacity(self.bodies.capacity)
+            if self.shapes.shape_kind == "sphere"
+            else self.bodies.capacity * wall.face_count
+            for wall in self.walls
         )
         return tuple(
             self.contact_model.empty_history(capacity, self.shapes.bounding_radii.dtype)
@@ -1030,6 +1115,28 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
             inertia_com=properties.inertia_com,
             inverse_inertia_com=properties.inverse_inertia_com,
         )
+
+    def _angular_kick_rate(
+        self,
+        kinematics: RigidBodyKinematics,
+        properties: CompliantDEMBodyProperties,
+        torque: Array,
+        /,
+    ) -> Array:
+        """Angular velocity kick rate; omits gyroscopic term when NO_SQUISH handles free rotation."""
+        if not self.method.symplectic_rotation:
+            return self._angular_acceleration(kinematics, properties, torque)
+        if self.bodies.ambient_dimension == 2:
+            return properties.inverse_inertia_com[:, None] * torque
+        if self.shapes.shape_kind == "sphere":
+            return properties.inverse_inertia_com[:, 0, 0, None] * torque
+        _, inverse_world = rigid_body_world_inertia(
+            self.bodies,
+            kinematics.orientation,
+            inertia_com=properties.inertia_com,
+            inverse_inertia_com=properties.inverse_inertia_com,
+        )
+        return (inverse_world @ torque[..., None])[..., 0]
 
     def _kinetic_energy(
         self,
@@ -1883,6 +1990,7 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
                         strict=True,
                     )
                 )
+            wall_count = len(self.walls)
             wall_responses = tuple(
                 evaluate_dem_triangle_wall(
                     shape,
@@ -1894,10 +2002,17 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
                     state.body_properties,
                     step_size,
                     self.method.wall_geometry,
+                    time=time,
+                    motion_args=_resolve_wall_motion_args(
+                        args, wall_index, wall, wall_count
+                    ),
+                    wall_kinematics=_resolve_wall_kinematics(
+                        args, wall_index, wall, wall_count
+                    ),
                     frame_tolerance=self.method.frame_tolerance,
                 )
-                for wall, history in zip(
-                    self.walls, histories[len(self.barriers) :], strict=True
+                for wall_index, (wall, history) in enumerate(
+                    zip(self.walls, histories[len(self.barriers) :], strict=True)
                 )
             )
             return barrier_responses + wall_responses
@@ -2443,7 +2558,7 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
             state.body_properties.inverse_masses[:, None] * state.loads.total.force
         )
         half_angular = state.kinematics.angular_velocity + half * (
-            self._angular_acceleration(
+            self._angular_kick_rate(
                 state.kinematics, state.body_properties, state.loads.total.torque
             )
         )
@@ -2458,9 +2573,13 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
                 half_angular,
             ),
             step_size,
+            symplectic_rotation=self.method.symplectic_rotation,
+            rotation_substeps=self.method.rotation_substeps,
+            inertia_com=state.body_properties.inertia_com,
         )
         next_position = drifted.position
         next_orientation = drifted.orientation
+        half_angular = drifted.angular_velocity
         if state.periodic_cell is not None:
             periodic_cell = self.periodic_cell
             if periodic_cell is None:
@@ -2523,7 +2642,7 @@ class PreparedCompliantDEMDynamics(StrictModule, NonTrainableState):
             state.body_properties.inverse_masses[:, None] * evaluation.loads.total.force
         )
         next_angular = half_angular + half * (
-            self._angular_acceleration(
+            self._angular_kick_rate(
                 staged.kinematics, state.body_properties, evaluation.loads.total.torque
             )
         )

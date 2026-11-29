@@ -25,6 +25,7 @@ from ._bipartite_neighborhood import (
     PreparedDenseBipartiteParticleNeighborhood,
 )
 from ._pairwise import ParticleBox
+from ._sph_viscosity import MorrisViscosityPlan
 from ._wcsph import PreparedWeaklyCompressibleSPHDynamics
 
 
@@ -118,16 +119,24 @@ def multiphase_interface_interaction(
         * pressure_average[:, None]
         * gradient
     )
-    target_nu = (
-        0.0
-        if target.dynamics.method.physical_viscosity is None
-        else target.dynamics.method.physical_viscosity.kinematic_viscosity
-    )
-    source_nu = (
-        0.0
-        if source.dynamics.method.physical_viscosity is None
-        else source.dynamics.method.physical_viscosity.kinematic_viscosity
-    )
+    target_viscosity = target.dynamics.method.physical_viscosity
+    source_viscosity = source.dynamics.method.physical_viscosity
+    if target_viscosity is None:
+        target_nu = 0.0
+    elif isinstance(target_viscosity, MorrisViscosityPlan):
+        target_nu = target_viscosity.kinematic_viscosity
+    else:
+        raise TypeError(
+            "Multiphase interface interaction requires MorrisViscosityPlan or None."
+        )
+    if source_viscosity is None:
+        source_nu = 0.0
+    elif isinstance(source_viscosity, MorrisViscosityPlan):
+        source_nu = source_viscosity.kinematic_viscosity
+    else:
+        raise TypeError(
+            "Multiphase interface interaction requires MorrisViscosityPlan or None."
+        )
     eta_target = target_density[ti] * target_nu
     eta_source = source_density[sj] * source_nu
     eta_harmonic = (

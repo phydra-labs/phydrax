@@ -190,9 +190,12 @@ class SparseBlockTopologyPlan(StrictModule, NonTrainableState):
         if self.key_ordering == "morton":
             assert self.morton_depth is not None
             return morton_encode_integer(coordinates, self.morton_depth)
+        lead = (1,) * (coordinates.ndim - 1)
+        strides = jnp.asarray(self.block_strides, dtype=jnp.int64).reshape(
+            lead + (self.dimension,)
+        )
         return jnp.sum(
-            coordinates.astype(jnp.int64)
-            * jnp.asarray(self.block_strides, dtype=jnp.int64),
+            coordinates.astype(jnp.int64) * strides,
             axis=-1,
         )
 
@@ -215,11 +218,18 @@ class SparseBlockTopologyPlan(StrictModule, NonTrainableState):
 
     def _site_parts(self, logical_indices: Array, /) -> tuple[Array, Array, Array, Array]:
         integer, in_domain = self.layout.integer_coordinates(logical_indices)
-        block_coordinates = integer // jnp.asarray(self.block_shape, dtype=jnp.int32)
-        local_coordinates = integer % jnp.asarray(self.block_shape, dtype=jnp.int32)
+        lead = (1,) * (integer.ndim - 1)
+        shape = jnp.asarray(self.block_shape, dtype=jnp.int32).reshape(
+            lead + (self.dimension,)
+        )
+        local_strides = jnp.asarray(self.local_strides, dtype=jnp.int32).reshape(
+            lead + (self.dimension,)
+        )
+        block_coordinates = integer // shape
+        local_coordinates = integer % shape
         keys = self._encode_block_coordinates(block_coordinates)
         local_slots = jnp.sum(
-            local_coordinates * jnp.asarray(self.local_strides, dtype=jnp.int32),
+            local_coordinates * local_strides,
             axis=-1,
         ).astype(jnp.int32)
         return keys, local_slots, block_coordinates, in_domain

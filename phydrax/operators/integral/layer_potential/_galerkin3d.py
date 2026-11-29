@@ -272,23 +272,27 @@ class _LaplaceDP0WeakOperator3D(_AbstractCostedLinearOperator):
                     backend="jax",
                 )
                 pair_matrix = jnp.where(active, pair_matrix, 0.0)
+                target_mask = target_valid.astype(vector.dtype)
+                source_mask = source_valid.astype(vector.dtype)
                 if transpose:
                     contribution = ein.contract(
                         "ts,t->s",
                         pair_matrix,
-                        vector[safe_targets] * target_valid,
+                        vector[safe_targets] * target_mask,
                         backend="jax",
                     )
-                    output = output.at[safe_sources].add(contribution * source_valid)
+                    output = output.at[safe_sources].add(contribution * source_mask)
                 else:
                     accumulator = accumulator + ein.contract(
                         "ts,s->t",
                         pair_matrix,
-                        vector[safe_sources] * source_valid,
+                        vector[safe_sources] * source_mask,
                         backend="jax",
                     )
             if not transpose:
-                output = output.at[safe_targets].add(accumulator * target_valid)
+                output = output.at[safe_targets].add(
+                    accumulator * target_valid.astype(vector.dtype)
+                )
         return output
 
     def mv(self, vector: ArrayLike, /) -> Array:

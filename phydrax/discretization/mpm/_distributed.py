@@ -4,13 +4,13 @@
 
 from __future__ import annotations
 
-import hashlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from jax import Array
+from jax import Array, core as jax_core
 from jax.typing import ArrayLike
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -98,6 +98,49 @@ class MPMDistributedPlan(StrictModule, NonTrainableState):
             }
         )
 
+    def boundary_halo_mask(
+        self,
+        *,
+        active_blocks: ArrayLike | None = None,
+    ) -> Array:
+        """Boolean mask of active blocks adjacent to another device's blocks."""
+        return boundary_halo_mask(self, active_blocks=active_blocks)
+
+    def exchange_halo_first(
+        self,
+        block_values: ArrayLike,
+        /,
+        *,
+        active_blocks: ArrayLike | None = None,
+        interior_update: Callable[[Array, Array], Array] | None = None,
+        halo_capacity: int | None = None,
+    ) -> MPMHaloFirstExchangeResult:
+        """Sparse halo-first boundary exchange overlapping interior nodal updates."""
+        return exchange_halo_first(
+            self,
+            block_values,
+            active_blocks=active_blocks,
+            interior_update=interior_update,
+            halo_capacity=halo_capacity,
+        )
+
+
+@final
+class MPMHaloFirstExchangeResult(StrictModule):
+    """Result and sparse communication payload of halo-first boundary exchange."""
+
+    exchanged_values: Array
+    boundary_halo_mask: Array
+    interior_mask: Array
+    sparse_halo_indices: Array
+    sparse_halo_payload: Array
+    halo_block_count: Array
+    total_block_count: int = eqx.field(static=True)
+    halo_checksum: Array
+    interior_updated: Array | None
+    overflow: Array
+    successful: Array
+
 
 class MPMParticleMigration(StrictModule):
     owner: Array
@@ -174,11 +217,15 @@ def particle_owners(
     ):
         raise ValueError("Distributed particle positions/bounds changed dimension.")
     normalized = (value - bounds_[0]) / (bounds_[1] - bounds_[0])
-    logical = jnp.floor(normalized * jnp.asarray(plan.logical_grid_shape)).astype(
-        jnp.int32
+    grid_shape_arr = jnp.asarray(plan.logical_grid_shape, dtype=jnp.int32)
+    block_shape_arr = jnp.asarray(plan.block_shape, dtype=jnp.int32)
+    logical = jnp.floor(normalized * grid_shape_arr.astype(value.dtype)).astype(jnp.int32)
+    logical = jnp.clip(
+        logical,
+        jnp.asarray(0, dtype=jnp.int32),
+        grid_shape_arr - jnp.asarray(1, dtype=jnp.int32),
     )
-    logical = jnp.clip(logical, 0, jnp.asarray(plan.logical_grid_shape) - 1)
-    block = logical // jnp.asarray(plan.block_shape)
+    block = logical // block_shape_arr
     return plan.block_owner[tuple(block[..., axis] for axis in range(block.shape[-1]))]
 
 
@@ -222,6 +269,72 @@ def migrate_particles(
     )
 
 
+def _shift_validity_masks(
+    shape: tuple[int, ...],
+    axis: int,
+    shift: int,
+    periodic: bool,
+    /,
+) -> tuple[Array, Array]:
+    axis_size = shape[axis]
+    mask_shape = [1] * len(shape)
+    mask_shape[axis] = axis_size
+    if periodic:
+        ones = jnp.ones(tuple(mask_shape), dtype=jnp.bool_)
+        return ones, ones
+    indices = jnp.arange(axis_size, dtype=jnp.int32)
+    positive_valid = (indices >= shift).reshape(tuple(mask_shape))
+    negative_valid = (indices < axis_size - shift).reshape(tuple(mask_shape))
+    return positive_valid, negative_valid
+
+
+def boundary_halo_mask(
+    plan: MPMDistributedPlan,
+    /,
+    *,
+    active_blocks: ArrayLike | None = None,
+) -> Array:
+    """Return mask of blocks needing cross-device halo exchange within ``halo_blocks``."""
+    owners = plan.block_owner
+    mask = jnp.zeros(owners.shape, dtype=jnp.bool_)
+    for axis in range(len(plan.logical_grid_shape)):
+        periodic = plan.periodic_axes[axis]
+        for shift in range(1, plan.halo_blocks + 1):
+            positive_valid, negative_valid = _shift_validity_masks(
+                owners.shape, axis, shift, periodic
+            )
+            pos_owner = jnp.roll(owners, shift, axis=axis)
+            neg_owner = jnp.roll(owners, -shift, axis=axis)
+            mask = (
+                mask
+                | (positive_valid & (pos_owner != owners))
+                | (negative_valid & (neg_owner != owners))
+            )
+    if active_blocks is not None:
+        active = jnp.asarray(active_blocks, dtype=jnp.bool_)
+        if active.shape != owners.shape:
+            raise ValueError(f"active_blocks must have block-grid shape {owners.shape}.")
+        mask = mask & active
+    return mask
+
+
+def _owner_checksum(plan: MPMDistributedPlan, /) -> Array:
+    """Deterministic 64-bit ownership checksum identical in eager and JIT execution."""
+    flat = plan.block_owner.reshape((-1,)).astype(jnp.uint64)
+    positions = jnp.arange(flat.size, dtype=jnp.uint64) + jnp.asarray(1, dtype=jnp.uint64)
+    z = (flat + jnp.asarray(0x9E3779B97F4A7C15, dtype=jnp.uint64)) ^ (
+        positions * jnp.asarray(0xBF58476D1CE4E5B9, dtype=jnp.uint64)
+    )
+    z = (z ^ (z >> jnp.asarray(30, dtype=jnp.uint64))) * jnp.asarray(
+        0xBF58476D1CE4E5B9, dtype=jnp.uint64
+    )
+    z = (z ^ (z >> jnp.asarray(27, dtype=jnp.uint64))) * jnp.asarray(
+        0x94D049BB133111EB, dtype=jnp.uint64
+    )
+    z = z ^ (z >> jnp.asarray(31, dtype=jnp.uint64))
+    return jnp.sum(z, dtype=jnp.uint64)
+
+
 def exchange_block_halo(
     plan: MPMDistributedPlan,
     block_values: ArrayLike,
@@ -230,6 +343,7 @@ def exchange_block_halo(
     values = jnp.asarray(block_values)
     if values.shape[: len(plan.block_owner.shape)] != plan.block_owner.shape:
         raise ValueError("Distributed halo values must begin with block-grid shape.")
+    zero = jnp.zeros((), dtype=values.dtype)
     accumulated = values
     for axis in range(len(plan.logical_grid_shape)):
         axis_size = values.shape[axis]
@@ -237,19 +351,180 @@ def exchange_block_halo(
             positive = jnp.roll(values, shift, axis=axis)
             negative = jnp.roll(values, -shift, axis=axis)
             if not plan.periodic_axes[axis]:
-                indices = jnp.arange(axis_size)
+                indices = jnp.arange(axis_size, dtype=jnp.int32)
                 positive_valid = indices >= shift
                 negative_valid = indices < axis_size - shift
                 mask_shape = [1] * values.ndim
                 mask_shape[axis] = axis_size
-                positive = jnp.where(positive_valid.reshape(mask_shape), positive, 0.0)
-                negative = jnp.where(negative_valid.reshape(mask_shape), negative, 0.0)
+                positive = jnp.where(positive_valid.reshape(mask_shape), positive, zero)
+                negative = jnp.where(negative_valid.reshape(mask_shape), negative, zero)
             accumulated = accumulated + positive + negative
-    checksum = jnp.asarray(
-        int(hashlib.sha256(np.asarray(plan.block_owner).tobytes()).hexdigest()[:16], 16),
-        dtype=jnp.uint64,
-    )
+    checksum = _owner_checksum(plan)
     return accumulated, checksum
+
+
+def _accumulate_partitioned_shifts(
+    plan: MPMDistributedPlan,
+    source_values: Array,
+    *,
+    cross_owner_only: bool,
+) -> Array:
+    owners = plan.block_owner
+    block_ndim = owners.ndim
+    trailing_ones = (1,) * (source_values.ndim - block_ndim)
+    zero = jnp.zeros((), dtype=source_values.dtype)
+    accumulated = jnp.zeros_like(source_values) if cross_owner_only else source_values
+    for axis in range(len(plan.logical_grid_shape)):
+        periodic = plan.periodic_axes[axis]
+        for shift in range(1, plan.halo_blocks + 1):
+            positive_valid, negative_valid = _shift_validity_masks(
+                owners.shape, axis, shift, periodic
+            )
+            pos_owner = jnp.roll(owners, shift, axis=axis)
+            neg_owner = jnp.roll(owners, -shift, axis=axis)
+            if cross_owner_only:
+                pos_select = positive_valid & (pos_owner != owners)
+                neg_select = negative_valid & (neg_owner != owners)
+            else:
+                pos_select = positive_valid & (pos_owner == owners)
+                neg_select = negative_valid & (neg_owner == owners)
+            positive = jnp.where(
+                pos_select.reshape(owners.shape + trailing_ones),
+                jnp.roll(source_values, shift, axis=axis),
+                zero,
+            )
+            negative = jnp.where(
+                neg_select.reshape(owners.shape + trailing_ones),
+                jnp.roll(source_values, -shift, axis=axis),
+                zero,
+            )
+            accumulated = accumulated + positive + negative
+    return accumulated
+
+
+def exchange_halo_first(
+    plan: MPMDistributedPlan,
+    block_values: ArrayLike,
+    /,
+    *,
+    active_blocks: ArrayLike | None = None,
+    interior_update: Callable[[Array, Array], Array] | None = None,
+    halo_capacity: int | None = None,
+) -> MPMHaloFirstExchangeResult:
+    """Sparse halo-first boundary exchange overlapping interior nodal updates.
+
+    Extracts only active cross-owner boundary blocks into a compact sparse halo
+    payload, evaluates same-owner local shifts and any independent
+    ``interior_update`` on interior blocks, and deterministically merges the
+    remote halo contributions with exact parity against ``exchange_block_halo``.
+    """
+    values = jnp.asarray(block_values)
+    block_grid = plan.block_owner.shape
+    block_ndim = len(block_grid)
+    if values.shape[:block_ndim] != block_grid:
+        raise ValueError("Distributed halo values must begin with block-grid shape.")
+    trailing_shape = values.shape[block_ndim:]
+    trailing_ndim = len(trailing_shape)
+    total_blocks = plan.block_owner.size
+
+    cross_owner = boundary_halo_mask(plan)
+    if active_blocks is not None:
+        active_mask = jnp.asarray(active_blocks, dtype=jnp.bool_)
+        if active_mask.shape != block_grid:
+            raise ValueError(f"active_blocks must have block-grid shape {block_grid}.")
+        effective_values = jnp.where(
+            active_mask.reshape(block_grid + (1,) * trailing_ndim),
+            values,
+            jnp.zeros((), dtype=values.dtype),
+        )
+    else:
+        active_mask = jnp.ones(block_grid, dtype=jnp.bool_)
+        effective_values = values
+
+    halo_mask = cross_owner & active_mask
+    interior_mask = (~cross_owner) & active_mask
+    halo_count = jnp.sum(halo_mask, dtype=jnp.int32)
+
+    if halo_capacity is not None:
+        capacity = int(halo_capacity)
+        if capacity < 0:
+            raise ValueError("halo_capacity must be nonnegative.")
+    elif not isinstance(halo_mask, jax_core.Tracer):
+        capacity = int(np.sum(np.asarray(halo_mask)))
+    elif not isinstance(cross_owner, jax_core.Tracer):
+        capacity = int(np.sum(np.asarray(cross_owner)))
+    else:
+        capacity = total_blocks
+
+    overflow = halo_count > jnp.asarray(capacity, dtype=jnp.int32)
+
+    # Phase 1: Pack ONLY sparse active boundary-halo blocks for collective exchange.
+    flat_effective = effective_values.reshape((total_blocks,) + trailing_shape)
+    if capacity == 0:
+        sparse_indices = jnp.empty((0,), dtype=jnp.int32)
+        sparse_payload = jnp.empty((0,) + trailing_shape, dtype=values.dtype)
+        halo_source = jnp.zeros_like(effective_values)
+    else:
+        sparse_indices = jnp.nonzero(
+            halo_mask.reshape((-1,)), size=capacity, fill_value=-1
+        )[0].astype(jnp.int32)
+        valid_slot = sparse_indices >= 0
+        safe_indices = jnp.where(valid_slot, sparse_indices, 0)
+        sparse_payload = jnp.where(
+            valid_slot.reshape((capacity,) + (1,) * trailing_ndim),
+            flat_effective[safe_indices],
+            jnp.zeros((), dtype=values.dtype),
+        )
+        halo_flat = jnp.zeros_like(flat_effective)
+        halo_flat = halo_flat.at[safe_indices].add(sparse_payload)
+        halo_source = halo_flat.reshape(values.shape)
+
+    # Phase 2: Compute same-owner local shifts and optional interior updates
+    # independently while remote halo payloads are in flight.
+    local_accumulated = _accumulate_partitioned_shifts(
+        plan, effective_values, cross_owner_only=False
+    )
+    interior_updated = (
+        None
+        if interior_update is None
+        else interior_update(local_accumulated, interior_mask)
+    )
+
+    # Phase 3: Deterministically merge exchanged cross-owner halo contributions
+    # and fail closed on halo buffer capacity overflow.
+    remote_accumulated = _accumulate_partitioned_shifts(
+        plan, halo_source, cross_owner_only=True
+    )
+    exchanged = local_accumulated + remote_accumulated
+    finite_output = jnp.all(jnp.isfinite(exchanged)) & (
+        jnp.asarray(True)
+        if interior_updated is None
+        else jnp.all(jnp.isfinite(interior_updated))
+    )
+    successful = (~overflow) & finite_output
+    exchanged = jnp.where(overflow, jnp.zeros_like(exchanged), exchanged)
+    sparse_indices = jnp.where(
+        overflow, jnp.full_like(sparse_indices, -1), sparse_indices
+    )
+    sparse_payload = jnp.where(overflow, jnp.zeros_like(sparse_payload), sparse_payload)
+    if interior_updated is not None:
+        interior_updated = jnp.where(
+            overflow, jnp.zeros_like(interior_updated), interior_updated
+        )
+    checksum = _owner_checksum(plan)
+    return MPMHaloFirstExchangeResult(
+        exchanged_values=exchanged,
+        boundary_halo_mask=halo_mask,
+        interior_mask=interior_mask,
+        sparse_halo_indices=sparse_indices,
+        sparse_halo_payload=sparse_payload,
+        halo_block_count=halo_count,
+        total_block_count=total_blocks,
+        halo_checksum=checksum,
+        interior_updated=interior_updated,
+        overflow=overflow,
+        successful=successful,
+    )
 
 
 def distributed_p2g_reduce(shard_values: ArrayLike, /) -> tuple[Array, Array]:
@@ -285,11 +560,14 @@ __all__ = [
     "MPMDistributedEvidence",
     "MPMDistributedPlan",
     "MPMDistributedTransaction",
+    "MPMHaloFirstExchangeResult",
     "MPMParticleMigration",
     "MPMShardCheckpointManifest",
+    "boundary_halo_mask",
     "distributed_global_transaction",
     "distributed_p2g_reduce",
     "exchange_block_halo",
+    "exchange_halo_first",
     "migrate_particles",
     "particle_owners",
 ]

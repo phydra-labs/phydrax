@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 
 from phydrax.ein import contract
 
@@ -17,12 +19,19 @@ from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...typing import checked
 from ._rigid_body import (
+    _normalize_quaternion,
+    _principal_angle,
+    _quaternion_conjugate,
+    _quaternion_increment,
+    _quaternion_multiply,
     PreparedRigidBodySet,
     quaternion_rotation_matrix,
     RigidBodyKinematics,
 )
+from ._rigid_sphere import sphere_lever_torque, sphere_spin_velocity
 
 
+@final
 class FixedBondGraphPlan(StrictModule, NonTrainableState):
     left_particle_ids: Array
     right_particle_ids: Array
@@ -30,12 +39,14 @@ class FixedBondGraphPlan(StrictModule, NonTrainableState):
     anchor_left: Array
     anchor_right: Array
     rest_vector: Array
+    rest_relative_orientation: Array
     cross_section: Array
     normal_stiffness: Array
     shear_stiffness: Array
     bending_stiffness: Array
     twisting_stiffness: Array
     damping: Array
+    angular_damping: Array
     plan_id: str = eqx.field(static=True)
 
     def __init__(
@@ -54,6 +65,8 @@ class FixedBondGraphPlan(StrictModule, NonTrainableState):
         bending_stiffness: ArrayLike,
         twisting_stiffness: ArrayLike,
         damping: ArrayLike = 0.0,
+        angular_damping: ArrayLike = 0.0,
+        rest_relative_orientation: ArrayLike | None = None,
         plan_id: str | None = None,
     ) -> None:
         left = np.asarray(left_particle_ids)
@@ -77,11 +90,36 @@ class FixedBondGraphPlan(StrictModule, NonTrainableState):
             or anchor_left_.shape[1] not in (2, 3)
         ):
             raise ValueError("Bond anchors/rest vectors must have shape (bonds,2|3).")
+        dimension = anchor_left_.shape[1]
         if np.any(left == right) or np.unique(identifiers).size != count:
             raise ValueError("Bond IDs must be unique and endpoints distinct.")
         endpoint_pairs = np.sort(np.stack((left, right), axis=-1), axis=-1)
         if np.unique(endpoint_pairs, axis=0).shape[0] != count:
             raise ValueError("Duplicate unordered bond endpoints are not allowed.")
+        geom_dtype = (
+            rest.dtype if np.issubdtype(rest.dtype, np.floating) else np.dtype(np.float64)
+        )
+        if rest_relative_orientation is None:
+            if dimension == 2:
+                rest_rel = np.zeros((count, 1), dtype=geom_dtype)
+            else:
+                rest_rel = np.zeros((count, 4), dtype=geom_dtype)
+                rest_rel[:, 0] = 1.0
+        else:
+            rest_rel = np.asarray(rest_relative_orientation, dtype=geom_dtype)
+            expected_orientation = (count, 1) if dimension == 2 else (count, 4)
+            if rest_rel.shape != expected_orientation or np.any(~np.isfinite(rest_rel)):
+                raise ValueError(
+                    "rest_relative_orientation must be finite with shape (bonds,1|4)."
+                )
+            if dimension == 3 and count > 0:
+                norms = np.linalg.norm(rest_rel, axis=-1)
+                if np.any(np.abs(norms - 1.0) > 1.0e-5):
+                    raise ValueError(
+                        "3-D rest_relative_orientation quaternions must have unit norm."
+                    )
+                rest_rel = rest_rel / norms[:, None]
+                rest_rel = np.where(rest_rel[:, :1] < 0.0, -rest_rel, rest_rel)
         parameters = tuple(
             np.broadcast_to(np.asarray(value), (count,)).copy()
             for value in (
@@ -91,6 +129,7 @@ class FixedBondGraphPlan(StrictModule, NonTrainableState):
                 bending_stiffness,
                 twisting_stiffness,
                 damping,
+                angular_damping,
             )
         )
         if (
@@ -99,8 +138,8 @@ class FixedBondGraphPlan(StrictModule, NonTrainableState):
             or np.any(~np.isfinite(rest))
             or np.any(np.linalg.norm(rest, axis=-1) <= 0.0)
             or any(np.any(~np.isfinite(value)) for value in parameters)
-            or any(np.any(value <= 0.0) for value in parameters[:-1])
-            or np.any(parameters[-1] < 0.0)
+            or any(np.any(value <= 0.0) for value in parameters[:5])
+            or any(np.any(value < 0.0) for value in parameters[5:])
         ):
             raise ValueError(
                 "Bond geometry and parameters must be finite and admissible."
@@ -116,6 +155,7 @@ class FixedBondGraphPlan(StrictModule, NonTrainableState):
                         "anchor_left": anchor_left_,
                         "anchor_right": anchor_right_,
                         "rest": rest,
+                        "rest_relative_orientation": rest_rel,
                         "parameters": parameters,
                     }
                 ),
@@ -127,6 +167,7 @@ class FixedBondGraphPlan(StrictModule, NonTrainableState):
         self.anchor_left = jnp.asarray(anchor_left_)
         self.anchor_right = jnp.asarray(anchor_right_)
         self.rest_vector = jnp.asarray(rest)
+        self.rest_relative_orientation = jnp.asarray(rest_rel)
         (
             self.cross_section,
             self.normal_stiffness,
@@ -134,6 +175,7 @@ class FixedBondGraphPlan(StrictModule, NonTrainableState):
             self.bending_stiffness,
             self.twisting_stiffness,
             self.damping,
+            self.angular_damping,
         ) = tuple(jnp.asarray(value) for value in parameters)
         self.plan_id = generated if plan_id is None else str(plan_id)
         if not self.plan_id:
@@ -143,6 +185,7 @@ class FixedBondGraphPlan(StrictModule, NonTrainableState):
         return PreparedFixedBondGraph(self, bodies)
 
 
+@final
 class PreparedFixedBondGraph(StrictModule, NonTrainableState):
     plan: FixedBondGraphPlan
     bodies: PreparedRigidBodySet
@@ -190,7 +233,7 @@ class PreparedFixedBondGraph(StrictModule, NonTrainableState):
     def capacity(self) -> int:
         return self.left_indices.shape[0]
 
-    def initialize_state(self, dtype: np.dtype | None = None) -> DEMBondState:
+    def initialize_state(self, dtype: DTypeLike | None = None) -> DEMBondState:
         dtype_ = self.bodies.particles.safe_masses.dtype if dtype is None else dtype
         count = self.capacity
         return DEMBondState(
@@ -201,6 +244,7 @@ class PreparedFixedBondGraph(StrictModule, NonTrainableState):
         )
 
 
+@final
 class DEMBondState(StrictModule):
     intact: Array
     damage: Array
@@ -208,6 +252,7 @@ class DEMBondState(StrictModule):
     break_step: Array
 
 
+@final
 class DEMBondEvaluation(StrictModule):
     body_force: Array
     body_torque: Array
@@ -237,6 +282,43 @@ def _rotate_local(orientation: Array, vector: Array, dimension: int, /) -> Array
     return contract("...ij,...j->...i", rotation, vector)
 
 
+def _quaternion_log(quaternion: Array, /) -> Array:
+    """Smooth geodesic rotation vector of a scalar-first unit quaternion."""
+    q = _normalize_quaternion(quaternion)
+    vector = q[..., 1:]
+    squared_norm = jnp.sum(vector * vector, axis=-1, keepdims=True)
+    threshold = jnp.finfo(q.dtype).eps
+    safe_norm = jnp.sqrt(jnp.maximum(squared_norm, threshold))
+    exact_scale = 2.0 * jnp.arctan2(safe_norm, q[..., :1]) / safe_norm
+    series_scale = 2.0 + squared_norm / 3.0 + 3.0 * squared_norm * squared_norm / 20.0
+    scale = jnp.where(squared_norm > threshold, exact_scale, series_scale)
+    return scale * vector
+
+
+def _midpoint_tan_factor(rotation_vector: Array, /) -> Array:
+    """Compute tan(||theta|| / 4) / (2 ||theta||) with smooth small-angle series."""
+    squared = jnp.sum(rotation_vector * rotation_vector, axis=-1, keepdims=True)
+    cutoff = jnp.asarray(1.0e-4, dtype=rotation_vector.dtype)
+    safe_angle = jnp.sqrt(jnp.maximum(squared, cutoff))
+    exact = jnp.tan(0.25 * safe_angle) / (2.0 * safe_angle)
+    series = 0.125 + squared / 384.0 + squared * squared / 15360.0
+    return jnp.where(squared > cutoff, exact, series)
+
+
+def _so3_tangent_moment(rotation_vector: Array, nominal_moment: Array, /) -> Array:
+    """Apply symmetric SO(3) midpoint inverse-Jacobian B_w(theta) to elastic moment."""
+    squared = jnp.sum(rotation_vector * rotation_vector, axis=-1, keepdims=True)
+    cutoff = jnp.asarray(1.0e-4, dtype=rotation_vector.dtype)
+    safe_squared = jnp.maximum(squared, cutoff)
+    half_angle = 0.5 * jnp.sqrt(safe_squared)
+    exact = (half_angle / jnp.sin(half_angle) - 1.0) / safe_squared
+    series = 1.0 / 24.0 + 7.0 * squared / 5760.0 + 31.0 * squared * squared / 967680.0
+    beta = jnp.where(squared > cutoff, exact, series)
+    return nominal_moment - beta * jnp.cross(
+        rotation_vector, jnp.cross(rotation_vector, nominal_moment)
+    )
+
+
 def evaluate_bonds(
     bonds: PreparedFixedBondGraph,
     kinematics: RigidBodyKinematics,
@@ -250,67 +332,113 @@ def evaluate_bonds(
     left = bonds.left_indices
     right = bonds.right_indices
     dimension = bonds.bodies.ambient_dimension
-    left_anchor_offset = _rotate_local(
-        kinematics.orientation[left], bonds.plan.anchor_left, dimension
-    )
-    right_anchor_offset = _rotate_local(
-        kinematics.orientation[right], bonds.plan.anchor_right, dimension
-    )
+    dtype = kinematics.position.dtype
+    anchor_left = bonds.plan.anchor_left.astype(dtype)
+    anchor_right = bonds.plan.anchor_right.astype(dtype)
+    rest_vector = bonds.plan.rest_vector.astype(dtype)
+    rest_direction = bonds.rest_direction.astype(dtype)
+    rest_rel = bonds.plan.rest_relative_orientation.astype(dtype)
+    normal_stiffness = bonds.plan.normal_stiffness.astype(dtype)
+    shear_stiffness = bonds.plan.shear_stiffness.astype(dtype)
+    bending_stiffness = bonds.plan.bending_stiffness.astype(dtype)
+    twisting_stiffness = bonds.plan.twisting_stiffness.astype(dtype)
+    damping = bonds.plan.damping.astype(dtype)
+    angular_damping = bonds.plan.angular_damping.astype(dtype)
+
+    left_orientation = kinematics.orientation[left]
+    right_orientation = kinematics.orientation[right]
+    left_omega = kinematics.angular_velocity[left]
+    right_omega = kinematics.angular_velocity[right]
+    left_anchor_offset = _rotate_local(left_orientation, anchor_left, dimension)
+    right_anchor_offset = _rotate_local(right_orientation, anchor_right, dimension)
     left_anchor = kinematics.position[left] + left_anchor_offset
     right_anchor = kinematics.position[right] + right_anchor_offset
     current_vector = right_anchor - left_anchor
-    displacement = current_vector - bonds.plan.rest_vector
-    axial = jnp.sum(displacement * bonds.rest_direction, axis=-1)
-    shear = displacement - axial[:, None] * bonds.rest_direction
-    relative_velocity = kinematics.velocity[right] - kinematics.velocity[left]
-    force = (
-        bonds.plan.normal_stiffness[:, None] * axial[:, None] * bonds.rest_direction
-        + bonds.plan.shear_stiffness[:, None] * shear
-        + bonds.plan.damping[:, None] * relative_velocity
-    )
+
     if dimension == 2:
-        relative_rotation = (
-            kinematics.orientation[right, 0] - kinematics.orientation[left, 0]
-        )[:, None]
-        twist = relative_rotation
-        bend = jnp.zeros_like(relative_rotation)
-    else:
-        relative_rotation = (
-            kinematics.angular_velocity[right] - kinematics.angular_velocity[left]
+        relative_rotation = _principal_angle(
+            right_orientation - left_orientation - rest_rel
         )
-        twist_scalar = jnp.sum(relative_rotation * bonds.rest_direction, axis=-1)
-        twist = twist_scalar[:, None] * bonds.rest_direction
-        bend = relative_rotation - twist
-    moment = (
-        bonds.plan.twisting_stiffness[:, None] * twist
-        + bonds.plan.bending_stiffness[:, None] * bend
+        bond_orientation = left_orientation + 0.5 * relative_rotation
+        corotated_rest = _rotate_local(bond_orientation, rest_vector, 2)
+        corotated_axis = _rotate_local(bond_orientation, rest_direction, 2)
+        bond_omega = 0.5 * (left_omega + right_omega)
+        twist = jnp.zeros_like(relative_rotation)
+        bend = relative_rotation
+        elastic_moment = bending_stiffness[:, None] * bend
+        theta_world = relative_rotation
+    else:
+        q_left = _normalize_quaternion(left_orientation)
+        q_right = _normalize_quaternion(right_orientation)
+        q_right_eff = _quaternion_multiply(q_right, _quaternion_conjugate(rest_rel))
+        q_rel_body = _normalize_quaternion(
+            _quaternion_multiply(_quaternion_conjugate(q_left), q_right_eff)
+        )
+        theta_body = _quaternion_log(q_rel_body)
+        q_bond = _normalize_quaternion(
+            _quaternion_multiply(q_left, _quaternion_increment(0.5 * theta_body))
+        )
+        rotation_bond = quaternion_rotation_matrix(q_bond)
+        corotated_rest = contract("...ij,...j->...i", rotation_bond, rest_vector)
+        corotated_axis = contract("...ij,...j->...i", rotation_bond, rest_direction)
+        theta_world = contract("...ij,...j->...i", rotation_bond, theta_body)
+        tan_factor = _midpoint_tan_factor(theta_world)
+        bond_omega = 0.5 * (left_omega + right_omega) - tan_factor * jnp.cross(
+            theta_world, right_omega - left_omega
+        )
+        twist_scalar = jnp.sum(theta_world * corotated_axis, axis=-1)
+        twist = twist_scalar[:, None] * corotated_axis
+        bend = theta_world - twist
+        nominal_moment = (
+            twisting_stiffness[:, None] * twist + bending_stiffness[:, None] * bend
+        )
+        elastic_moment = _so3_tangent_moment(theta_world, nominal_moment)
+
+    displacement = current_vector - corotated_rest
+    axial = jnp.sum(displacement * corotated_axis, axis=-1)
+    shear = displacement - axial[:, None] * corotated_axis
+    left_anchor_velocity = kinematics.velocity[left] + sphere_spin_velocity(
+        left_omega, left_anchor_offset, dimension
     )
-    scale = state.intact.astype(force.dtype) * (1.0 - state.damage)
+    right_anchor_velocity = kinematics.velocity[right] + sphere_spin_velocity(
+        right_omega, right_anchor_offset, dimension
+    )
+    relative_velocity = (
+        right_anchor_velocity
+        - left_anchor_velocity
+        - sphere_spin_velocity(bond_omega, current_vector, dimension)
+    )
+    force = (
+        normal_stiffness[:, None] * axial[:, None] * corotated_axis
+        + shear_stiffness[:, None] * shear
+        + damping[:, None] * relative_velocity
+    )
+    moment = elastic_moment + angular_damping[:, None] * (right_omega - left_omega)
+    scale = state.intact.astype(dtype) * (1.0 - state.damage.astype(dtype))
     force = scale[:, None] * force
     moment = scale[:, None] * moment
-    body_force = jnp.zeros((bonds.bodies.capacity, dimension), dtype=force.dtype)
+    body_force = jnp.zeros((bonds.bodies.capacity, dimension), dtype=dtype)
     body_force = body_force.at[left].add(force)
     body_force = body_force.at[right].add(-force)
+    shear_couple = sphere_lever_torque(current_vector, force, dimension)
+    if dimension == 2:
+        couple_left = 0.5 * shear_couple
+        couple_right = 0.5 * shear_couple
+    else:
+        tan_factor = _midpoint_tan_factor(theta_world)
+        couple_cross = tan_factor * jnp.cross(theta_world, shear_couple)
+        couple_left = 0.5 * shear_couple - couple_cross
+        couple_right = 0.5 * shear_couple + couple_cross
     left_moment = (
-        jnp.cross(left_anchor_offset, force)
-        if dimension == 3
-        else (
-            left_anchor_offset[:, 0] * force[:, 1]
-            - left_anchor_offset[:, 1] * force[:, 0]
-        )[:, None]
+        sphere_lever_torque(left_anchor_offset, force, dimension) + couple_left + moment
     )
     right_moment = (
-        jnp.cross(right_anchor_offset, -force)
-        if dimension == 3
-        else (
-            right_anchor_offset[:, 0] * (-force[:, 1])
-            - right_anchor_offset[:, 1] * (-force[:, 0])
-        )[:, None]
+        sphere_lever_torque(right_anchor_offset, -force, dimension)
+        + couple_right
+        - moment
     )
-    left_moment = left_moment + moment
-    right_moment = right_moment - moment
     body_torque = jnp.zeros(
-        (bonds.bodies.capacity, bonds.bodies.angular_dimension), dtype=force.dtype
+        (bonds.bodies.capacity, bonds.bodies.angular_dimension), dtype=dtype
     )
     body_torque = body_torque.at[left].add(left_moment)
     body_torque = body_torque.at[right].add(right_moment)
@@ -318,20 +446,29 @@ def evaluate_bonds(
         0.5
         * scale
         * (
-            bonds.plan.normal_stiffness * axial**2
-            + bonds.plan.shear_stiffness * jnp.sum(shear**2, axis=-1)
-            + bonds.plan.bending_stiffness * jnp.sum(bend**2, axis=-1)
-            + bonds.plan.twisting_stiffness * jnp.sum(twist**2, axis=-1)
+            normal_stiffness * axial**2
+            + shear_stiffness * jnp.sum(shear**2, axis=-1)
+            + bending_stiffness * jnp.sum(bend**2, axis=-1)
+            + twisting_stiffness * jnp.sum(twist**2, axis=-1)
         )
     )
-    equivalent = jnp.sqrt(
+    equivalent_squared = (
         axial**2
         + jnp.sum(shear**2, axis=-1)
         + jnp.sum(bend**2, axis=-1)
         + jnp.sum(twist**2, axis=-1)
     )
+    equivalent_nonzero = equivalent_squared > 0.0
+    equivalent = jnp.where(
+        equivalent_nonzero,
+        jnp.sqrt(jnp.where(equivalent_nonzero, equivalent_squared, 1.0)),
+        0.0,
+    )
     net_force = jnp.sum(body_force, axis=0)
-    net_torque = jnp.sum(body_torque, axis=0)
+    net_torque = jnp.sum(
+        sphere_lever_torque(kinematics.position, body_force, dimension) + body_torque,
+        axis=0,
+    )
     successful = (
         jnp.all(jnp.isfinite(body_force))
         & jnp.all(jnp.isfinite(body_torque))
@@ -351,6 +488,7 @@ def evaluate_bonds(
     )
 
 
+@final
 class MixedModeBondDamagePlan(StrictModule, NonTrainableState):
     initiation_loading: Array
     failure_loading: Array

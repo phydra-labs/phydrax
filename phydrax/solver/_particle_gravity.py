@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from itertools import product
 from typing import Any, final, Literal, TypeAlias
 
@@ -29,6 +30,9 @@ from ..discretization.spatial import (
     SpatialDistanceBackend,
 )
 from ..discretization.spatial._plane_interactions import (
+    dehnen_mac_admissible,
+    DehnenErrorBoundMACPlan,
+    MortonPlaneInteractionEvidence,
     MortonPlaneInteractionPlan,
     MortonPlaneInteractionState,
 )
@@ -36,6 +40,7 @@ from ..discretization.spatial._plane_schedule import (
     MortonPlaneSchedulePlan,
     MortonPlaneScheduleState,
 )
+from ..linalg import SmallLinearSolvePlan, solve_small_linear
 from ..operators.integral.multipole._cartesian_radial import (
     monomial,
     multi_binomial,
@@ -1208,7 +1213,9 @@ class CartesianFMMOperators(StrictModule, NonTrainableState):
     ) -> Array:
         position = jnp.asarray(positions)
         mass = jnp.asarray(masses, dtype=position.dtype)
-        center_ = jnp.asarray(center, dtype=position.dtype)
+        center_ = jnp.broadcast_to(
+            jnp.asarray(center, dtype=position.dtype), position.shape
+        )
         scale_ = jnp.asarray(scale, dtype=position.dtype)
         relative = (position - center_) / scale_
         coefficients = [
@@ -3083,14 +3090,1455 @@ class TreePMPlan(StrictModule, NonTrainableState):
         )
 
 
+def compute_multipole_powers(
+    multipoles: ArrayLike,
+    node_scales: ArrayLike,
+    expansion: CartesianExpansionSpace,
+    /,
+) -> Array:
+    """Compute SO(3)-invariant physical multipole norms ``P_k`` for Dehnen MAC.
+
+    For scale-normalized Cartesian multipoles ``M_tilde_alpha``, physical
+    moments are ``M_alpha = scale**|alpha| * M_tilde_alpha`` and
+    ``P_k = sqrt(sum_{|alpha|=k} (k! / alpha!) * M_alpha**2)``.
+    """
+    values = jnp.asarray(multipoles)
+    scales = jnp.asarray(node_scales, dtype=values.dtype)
+    if values.shape[-1] != expansion.coefficient_count:
+        raise ValueError(
+            "multipoles trailing axis must match expansion.coefficient_count."
+        )
+    powers: list[Array] = []
+    for degree in range(expansion.order + 1):
+        degree_fact = float(math.factorial(degree))
+        squared = jnp.zeros(values.shape[:-1], dtype=values.dtype)
+        for idx, exponent in enumerate(expansion.exponents):
+            if expansion.degrees[idx] == degree:
+                weight = degree_fact / float(expansion.factorials[idx])
+                squared = squared + jnp.asarray(weight, dtype=values.dtype) * (
+                    values[..., idx] ** 2
+                )
+        safe_sq = jnp.where(squared > 0.0, squared, 1.0)
+        norm = jnp.where(squared > 0.0, jnp.sqrt(safe_sq), 0.0)
+        powers.append((scales**degree) * norm)
+    return jnp.stack(powers, axis=-1)
+
+
+def compute_node_min_accelerations(
+    schedule: MortonPlaneScheduleState,
+    schedule_plan: MortonPlaneSchedulePlan,
+    previous_accelerations: ArrayLike,
+    /,
+) -> Array:
+    """Reduce previous-step particle acceleration magnitudes to node ``a_min``."""
+    accel = jnp.asarray(previous_accelerations)
+    if accel.ndim != 2 or accel.shape[0] != schedule_plan.point_capacity:
+        raise ValueError(
+            "previous_accelerations must have shape (point_capacity, dimension)."
+        )
+    dtype = accel.dtype
+    sorted_accel = accel[schedule.point_order.storage_to_logical]
+    sq_norm = jnp.sum(sorted_accel * sorted_accel, axis=-1)
+    safe_sq = jnp.where(sq_norm > 0.0, sq_norm, 1.0)
+    magnitudes = jnp.where(sq_norm > 0.0, jnp.sqrt(safe_sq), 0.0)
+    sorted_active = schedule.point_order.sorted_active
+    node_capacity = schedule_plan.node_capacity
+    leaf_capacity = schedule_plan.plane_capacities[0]
+    width = schedule_plan.maximum_leaf_occupancy
+    offsets = jnp.arange(width, dtype=jnp.int32)
+    leaf_slots = jnp.arange(leaf_capacity, dtype=jnp.int32)
+    leaf_nodes = jnp.minimum(leaf_slots, node_capacity - 1)
+    storage = schedule.node_item_starts[leaf_nodes, None] + offsets[None, :]
+    safe_storage = jnp.clip(storage, 0, schedule_plan.point_capacity - 1)
+    leaf_mask = (
+        (leaf_slots[:, None] < node_capacity)
+        & schedule.node_active[leaf_nodes, None]
+        & (schedule.node_planes[leaf_nodes, None] == 0)
+        & (offsets[None, :] < schedule.node_item_counts[leaf_nodes, None])
+        & (storage < schedule_plan.point_capacity)
+        & sorted_active[safe_storage]
+    )
+    inf = jnp.asarray(jnp.inf, dtype=dtype)
+    leaf_min = jnp.min(jnp.where(leaf_mask, magnitudes[safe_storage], inf), axis=1)
+    has_leaf = jnp.any(leaf_mask, axis=1)
+    leaf_min = jnp.where(has_leaf, leaf_min, 0.0)
+    retained = min(leaf_capacity, node_capacity)
+    node_min = (
+        jnp.zeros((node_capacity,), dtype=dtype).at[:retained].set(leaf_min[:retained])
+    )
+    child_offsets = jnp.arange(schedule_plan.coarsening_factor, dtype=jnp.int32)
+    for plane in range(1, schedule_plan.plane_count):
+        at_plane = schedule.node_active & (schedule.node_planes == plane)
+        children = schedule.node_child_starts[:, None] + child_offsets[None, :]
+        child_valid = at_plane[:, None] & (
+            child_offsets[None, :] < schedule.node_child_counts[:, None]
+        )
+        safe_children = jnp.clip(children, 0, node_capacity - 1)
+        child_vals = node_min[safe_children]
+        valid_pos = child_valid & (child_vals > 0.0)
+        parent_min = jnp.min(jnp.where(valid_pos, child_vals, inf), axis=1)
+        parent_min = jnp.where(jnp.any(valid_pos, axis=1), parent_min, 0.0)
+        node_min = jnp.where(at_plane, parent_min, node_min)
+    return node_min
+
+
+def evaluate_dehnen_fmm(
+    plan: UniformFMMPlan,
+    positions: ArrayLike,
+    masses: ArrayLike,
+    /,
+    *,
+    box_size: tuple[float, float, float],
+    depth: int,
+    tolerance: float,
+    previous_accelerations: ArrayLike | None = None,
+    theta_max: float = 0.75,
+    fallback_opening_angle: float | None = None,
+    symmetric: bool = False,
+    safety_factor: float = 1.0,
+    active_mask: ArrayLike | None = None,
+) -> TreeGravityResult:
+    """Evaluate Cartesian FMM gravity using Dehnen (2014) error-bound MAC.
+
+    Builds the compact Morton plane schedule, computes upward multipoles and
+    their SO(3)-invariant norms ``P_k``, selects far/near pairs via
+    `DehnenErrorBoundMACPlan` (using ``previous_accelerations`` or falling back
+    to ``fallback_opening_angle`` on step 0), and evaluates downward M2L/L2L/L2P
+    plus near P2P.
+    """
+    position = jnp.asarray(positions)
+    if position.ndim != 2 or position.shape[1] != 3 or position.shape[0] < 1:
+        raise ValueError("Dehnen FMM positions must have shape (N, 3) with N >= 1.")
+    mass = jnp.asarray(masses, dtype=position.dtype)
+    if mass.shape != (position.shape[0],):
+        raise ValueError("Dehnen FMM masses must match particle count.")
+    active = (
+        jnp.ones((position.shape[0],), dtype=jnp.bool_)
+        if active_mask is None
+        else jnp.asarray(active_mask, dtype=jnp.bool_)
+    )
+    if active.shape != (position.shape[0],):
+        raise ValueError("Dehnen FMM active_mask must match particle count.")
+    lengths = (float(box_size[0]), float(box_size[1]), float(box_size[2]))
+    point_capacity = position.shape[0]
+    schedule_plan = MortonPlaneSchedulePlan(
+        MortonAddressPlan((0.0, 0.0, 0.0), lengths, depth),
+        point_capacity,
+        node_capacity=plan.maximum_nodes,
+        maximum_leaf_occupancy=plan.maximum_leaf_occupancy,
+        coarsening_factor=plan.coarsening_factor,
+        target_top_nodes=plan.target_top_nodes,
+    )
+    safe_position = jnp.where(active[:, None], position, 0.0)
+    schedule = schedule_plan.build(
+        safe_position,
+        active_mask=active,
+        stable_ids=jnp.arange(point_capacity, dtype=jnp.int64),
+    )
+    leaf_capacity = schedule_plan.plane_capacities[0]
+    max_pairs = max(leaf_capacity * leaf_capacity, 1)
+    q_cap = (
+        max_pairs
+        if plan.maximum_queue_interactions is None
+        else plan.maximum_queue_interactions
+    )
+    f_cap = (
+        max_pairs
+        if plan.maximum_far_interactions is None
+        else plan.maximum_far_interactions
+    )
+    n_cap = (
+        max_pairs
+        if plan.maximum_near_interactions is None
+        else plan.maximum_near_interactions
+    )
+    # Build dummy placeholder structure for upward pass reuse.
+    placeholder_interaction_plan = MortonPlaneInteractionPlan(
+        schedule_plan,
+        opening_angle=plan.opening_angle,
+        queue_capacity=q_cap,
+        far_capacity=f_cap,
+        near_capacity=n_cap,
+    )
+    operators = CartesianFMMOperators(
+        plan.expansion,
+        plan.gravitational_constant,
+        plan.softening,
+        short_range_scale=plan.short_range_scale,
+        short_range_cutoff=plan.short_range_cutoff,
+    )
+    sorted_logical = schedule.point_order.storage_to_logical
+    sorted_position = schedule.point_order.sorted_coordinates
+    sorted_active = schedule.point_order.sorted_active
+    safe_point_leaf = jnp.maximum(schedule.sorted_point_leaf_slots, 0)
+    point_scale = schedule.node_scales[safe_point_leaf]
+    relative = sorted_position - schedule.node_centers[safe_point_leaf]
+    sorted_mass = jnp.where(sorted_active, mass[sorted_logical], 0.0)
+    dummy_far = EdgeRelation(
+        jnp.zeros((1,), dtype=jnp.int32),
+        jnp.zeros((1,), dtype=jnp.int32),
+        source_size=schedule_plan.node_capacity,
+        target_size=schedule_plan.node_capacity,
+        valid=jnp.zeros((1,), dtype=jnp.bool_),
+    )
+    zero_i32 = jnp.asarray(0, dtype=jnp.int32)
+    false_b = jnp.asarray(False, dtype=jnp.bool_)
+    dummy_evidence = MortonPlaneInteractionEvidence(
+        successful=false_b,
+        schedule_successful=schedule.evidence.successful,
+        required_queue=zero_i32,
+        queue_capacity=jnp.asarray(q_cap, dtype=jnp.int32),
+        queue_overflow=false_b,
+        required_far=zero_i32,
+        far_capacity=jnp.asarray(f_cap, dtype=jnp.int32),
+        far_overflow=false_b,
+        required_near=zero_i32,
+        near_capacity=jnp.asarray(n_cap, dtype=jnp.int32),
+        near_overflow=false_b,
+        maximum_accepted_ratio=jnp.asarray(0.0, dtype=position.dtype),
+        finite=jnp.asarray(True, dtype=jnp.bool_),
+        complete=false_b,
+    )
+    dummy_interactions = MortonPlaneInteractionState(
+        far=dummy_far,
+        near=dummy_far,
+        evidence=dummy_evidence,
+    )
+    dummy_far_exec, dummy_near_exec = plan._prepare_streams(
+        schedule_plan, dummy_interactions, epoch=schedule.epoch
+    )
+    scratch_structure = PreparedUniformFMMStructure(
+        positions=safe_position,
+        active_mask=active,
+        schedule=schedule,
+        interactions=dummy_interactions,
+        far_execution=dummy_far_exec,
+        near_execution=dummy_near_exec,
+        interaction_plan=placeholder_interaction_plan,
+        schedule_plan=schedule_plan,
+        box_size=lengths,
+        depth=schedule_plan.address_plan.maximum_depth,
+        plan_id=plan.plan_id,
+        structure_id=plan.plan_id,
+    )
+    multipole, m2m_count = plan._upward_pass(
+        scratch_structure, relative / point_scale[:, None], sorted_mass, operators
+    )
+    powers = compute_multipole_powers(multipole, schedule.node_scales, plan.expansion)
+    node_min_accel = (
+        None
+        if previous_accelerations is None
+        else compute_node_min_accelerations(
+            schedule, schedule_plan, previous_accelerations
+        )
+    )
+    dehnen_plan = DehnenErrorBoundMACPlan(
+        schedule_plan,
+        expansion_order=plan.expansion.order,
+        tolerance=tolerance,
+        theta_max=theta_max,
+        fallback_opening_angle=fallback_opening_angle,
+        gravitational_constant=plan.gravitational_constant,
+        queue_capacity=q_cap,
+        far_capacity=f_cap,
+        near_capacity=n_cap,
+        symmetric=symmetric,
+        safety_factor=safety_factor,
+        interaction_cutoff=plan.short_range_cutoff,
+    )
+    interactions = dehnen_plan.build(
+        schedule,
+        source_multipole_powers=powers,
+        target_min_acceleration=node_min_accel,
+    )
+    far_exec, near_exec = plan._prepare_streams(
+        schedule_plan, interactions, epoch=schedule.epoch
+    )
+    structure = eqx.tree_at(
+        lambda s: (s.interactions, s.far_execution, s.near_execution),
+        scratch_structure,
+        (interactions, far_exec, near_exec),
+    )
+    local, far_reduction, l2l_count = plan._downward_pass(structure, multipole, operators)
+    point_local = plan._point_local(structure, local)
+    _, local_gradient = jax.vmap(
+        lambda value, offset, scale: operators.l2p(value, offset, scale=scale)
+    )(point_local, relative, point_scale)
+    local_gradient = jnp.where(sorted_active[:, None], local_gradient, 0.0)
+    near_gradient, _, near_reduction, direct_count = plan._near_field(
+        structure, sorted_position, sorted_mass, with_potential=False
+    )
+    acceleration = (
+        jnp.zeros_like(safe_position)
+        .at[sorted_logical]
+        .set(local_gradient + near_gradient)
+    )
+    acceleration = jnp.where(active[:, None], acceleration, 0.0)
+    finite = (
+        jnp.all(jnp.isfinite(acceleration))
+        & jnp.all(jnp.where(active, jnp.isfinite(mass), True))
+        & far_reduction.finite
+        & near_reduction.finite
+    )
+    successful = (
+        schedule.evidence.successful
+        & interactions.evidence.successful
+        & far_reduction.successful
+        & near_reduction.successful
+        & finite
+    )
+    link = _input_link((safe_position, mass), (acceleration.dtype,))
+    acceleration = _poison(acceleration, successful, link)
+    field = _UniformFMMField(
+        gradient=acceleration,
+        potential=None,
+        m2m_count=m2m_count,
+        l2l_count=l2l_count,
+        direct_count=direct_count,
+        finite=finite & successful,
+        successful=successful,
+    )
+    acc_zero = jnp.asarray(0.0, dtype=acceleration.dtype)
+    acc_one = jnp.asarray(1.0, dtype=acceleration.dtype)
+    acc_sq = jnp.sum(acceleration * acceleration, axis=-1)
+    acc_pos = acc_sq > acc_zero
+    acc_mag = jnp.where(acc_pos, jnp.sqrt(jnp.where(acc_pos, acc_sq, acc_one)), acc_zero)
+    evidence = TreeGravityEvidence(
+        net_force=jnp.sum(
+            jnp.where(active, mass, acc_zero)[:, None] * acceleration, axis=0
+        ),
+        maximum_acceleration=jnp.max(acc_mag, initial=acc_zero),
+        accepted_leaf_interactions=interactions.evidence.required_far,
+        direct_particle_interactions=direct_count,
+        maximum_opening_indicator=interactions.evidence.maximum_accepted_ratio,
+        traversal_complete=interactions.evidence.complete,
+        active_nodes=schedule.evidence.active_nodes,
+        finite=field.finite,
+        successful=successful,
+    )
+    return TreeGravityResult(
+        acceleration,
+        evidence,
+        successful,
+        plan._resource_evidence(structure, field),
+    )
+
+
+def _exponents_up_to(order: int) -> tuple[tuple[int, int, int], ...]:
+    return tuple(
+        (i, j, k)
+        for total in range(order + 1)
+        for i in range(total + 1)
+        for j in range(total - i + 1)
+        for k in (total - i - j,)
+    )
+
+
+def marcello_tco_pair_force(
+    multipole_a: ArrayLike,
+    multipole_b: ArrayLike,
+    center_a: ArrayLike,
+    center_b: ArrayLike,
+    expansion: CartesianExpansionSpace,
+    gravitational_constant: float,
+    softening: float,
+    /,
+    *,
+    scale_a: ArrayLike = 1.0,
+    scale_b: ArrayLike = 1.0,
+) -> Array:
+    """Compute Marcello (2017) analytical order-``p`` pairwise TCO force on B from A.
+
+    Returns the exact order-``p`` boundary force term
+    ``Delta F_TCO(B <- A)_d = -sum_{|alpha|+|beta|=p} (-1)^|alpha| / (alpha! beta!)
+    * M_{A,alpha} * M_{B,beta} * D^{alpha+beta+e_d} phi(z_B - z_A)``,
+    which is strictly anti-symmetric under ``A <-> B`` and cancels the exact
+    Cartesian FMM spin-vs-orbital angular momentum residual when cells expand
+    about their centers of mass.
+    """
+    m_a = jnp.asarray(multipole_a)
+    dtype = m_a.dtype
+    m_b = jnp.asarray(multipole_b, dtype=dtype)
+    z_a = jnp.asarray(center_a, dtype=dtype)
+    z_b = jnp.asarray(center_b, dtype=dtype)
+    s_a = jnp.asarray(scale_a, dtype=dtype)
+    s_b = jnp.asarray(scale_b, dtype=dtype)
+    displacement = z_b - z_a
+    distance = jnp.sqrt(jnp.sum(displacement * displacement))
+    common_extent = jnp.maximum(
+        jnp.maximum(s_a, s_b),
+        jnp.maximum(distance, jnp.asarray(softening, dtype=dtype)),
+    )
+    common_scale = jnp.exp2(jnp.ceil(jnp.log2(common_extent)))
+    deriv_exponents = _exponents_up_to(expansion.order + 1)
+    deriv_index = {exp: idx for idx, exp in enumerate(deriv_exponents)}
+    derivatives = plummer_scaled_cartesian_derivatives(
+        deriv_exponents,
+        displacement,
+        softening,
+        gravitational_constant,
+        common_scale,
+    )
+    ratio_a = s_a / common_scale
+    ratio_b = s_b / common_scale
+    inv_scale_sq = 1.0 / (common_scale * common_scale)
+    components: list[Array] = []
+    for axis in range(3):
+        total = jnp.asarray(0.0, dtype=dtype)
+        for alpha_idx, alpha in enumerate(expansion.exponents):
+            alpha_deg = expansion.degrees[alpha_idx]
+            for beta_idx, beta in enumerate(expansion.exponents):
+                beta_deg = expansion.degrees[beta_idx]
+                if alpha_deg + beta_deg == expansion.order:
+                    gamma = (
+                        alpha[0] + beta[0] + (1 if axis == 0 else 0),
+                        alpha[1] + beta[1] + (1 if axis == 1 else 0),
+                        alpha[2] + beta[2] + (1 if axis == 2 else 0),
+                    )
+                    sign = -1.0 if (alpha_deg % 2 == 0) else 1.0
+                    denom = float(
+                        expansion.factorials[alpha_idx] * expansion.factorials[beta_idx]
+                    )
+                    coeff = jnp.asarray(sign / denom, dtype=dtype)
+                    total = total + (
+                        coeff
+                        * m_a[alpha_idx]
+                        * m_b[beta_idx]
+                        * (ratio_a**alpha_deg)
+                        * (ratio_b**beta_deg)
+                        * derivatives[deriv_index[gamma]]
+                        * inv_scale_sq
+                    )
+        components.append(total)
+    return jnp.stack(components)
+
+
+@final
+class MarcelloTCOResult(StrictModule):
+    """Accelerations and conservation diagnostics after Marcello TCO correction."""
+
+    acceleration: Array
+    force_correction: Array
+    initial_net_force: Array
+    corrected_net_force: Array
+    initial_net_torque: Array
+    corrected_net_torque: Array
+    finite: Array
+    successful: Array
+
+
+def tco_angular_momentum_correction(
+    positions: ArrayLike,
+    masses: ArrayLike,
+    accelerations: ArrayLike,
+    /,
+    *,
+    active_mask: ArrayLike | None = None,
+) -> MarcelloTCOResult:
+    """Restore exact discrete linear and angular momentum conservation.
+
+    Applies the minimum mass-weighted linear acceleration shift (canceling
+    ``sum m_i a_i``) followed by the exact rigid-body angular acceleration
+    couple ``alpha x (x_i - x_com)`` solved via ``phydrax.linalg.solve_small_linear``
+    on the system inertia tensor (canceling ``sum x_i x (m_i a_i)`` while
+    adding identically zero net force).
+    """
+    pos = jnp.asarray(positions)
+    dtype = pos.dtype
+    mass = jnp.asarray(masses, dtype=dtype)
+    accel = jnp.asarray(accelerations, dtype=dtype)
+    if pos.ndim != 2 or pos.shape[1] != 3 or accel.shape != pos.shape:
+        raise ValueError("TCO correction requires (N, 3) positions and accelerations.")
+    if mass.shape != (pos.shape[0],):
+        raise ValueError("TCO masses must have shape (N,).")
+    active = (
+        jnp.ones((pos.shape[0],), dtype=jnp.bool_)
+        if active_mask is None
+        else jnp.asarray(active_mask, dtype=jnp.bool_)
+    )
+    if active.shape != (pos.shape[0],):
+        raise ValueError("TCO active_mask must match particle count.")
+    eff_mass = jnp.where(active, mass, 0.0)
+    eff_accel = jnp.where(active[:, None], accel, 0.0)
+    forces = eff_mass[:, None] * eff_accel
+    initial_net_force = jnp.sum(forces, axis=0)
+    initial_net_torque = jnp.sum(jnp.cross(pos, forces), axis=0)
+    total_mass = jnp.sum(eff_mass)
+    has_mass = total_mass > 0.0
+    safe_total_mass = jnp.where(has_mass, total_mass, 1.0)
+    com = jnp.sum(eff_mass[:, None] * pos, axis=0) / safe_total_mass
+    delta_lin = jnp.where(has_mass, -initial_net_force / safe_total_mass, 0.0)
+    accel_lin = eff_accel + jnp.where(active[:, None], delta_lin[None, :], 0.0)
+    rel = pos - com[None, :]
+    residual_torque = jnp.sum(jnp.cross(rel, eff_mass[:, None] * accel_lin), axis=0)
+    r_sq = jnp.sum(rel * rel, axis=-1)
+    eye3 = jnp.eye(3, dtype=dtype)
+    inertia = jnp.sum(eff_mass * r_sq) * eye3 - contract(
+        "n,ni,nj->ij", eff_mass, rel, rel
+    )
+    solve_res = solve_small_linear(SmallLinearSolvePlan(3), inertia, -residual_torque)
+    angular_accel = jnp.where(solve_res.successful, solve_res.value, 0.0)
+    delta_rot = jnp.where(active[:, None], jnp.cross(angular_accel[None, :], rel), 0.0)
+    corrected_accel = jnp.where(active[:, None], accel_lin + delta_rot, 0.0)
+    # Polish residual linear drift from floating-point rounding of delta_rot.
+    polish_force = jnp.sum(eff_mass[:, None] * corrected_accel, axis=0)
+    polish_lin = jnp.where(has_mass, -polish_force / safe_total_mass, 0.0)
+    corrected_accel = jnp.where(
+        active[:, None], corrected_accel + polish_lin[None, :], 0.0
+    )
+    corrected_forces = eff_mass[:, None] * corrected_accel
+    corrected_net_force = jnp.sum(corrected_forces, axis=0)
+    corrected_net_torque = jnp.sum(jnp.cross(pos, corrected_forces), axis=0)
+    finite = (
+        jnp.all(jnp.isfinite(corrected_accel))
+        & jnp.all(jnp.isfinite(corrected_net_force))
+        & jnp.all(jnp.isfinite(corrected_net_torque))
+    )
+    torque_scale = jnp.maximum(
+        jnp.sqrt(jnp.sum(initial_net_torque**2)), jnp.asarray(1.0, dtype=dtype)
+    )
+    torque_solved = solve_res.successful | (
+        jnp.sqrt(jnp.sum(residual_torque**2)) <= 1.0e-14 * torque_scale
+    )
+    successful = finite & has_mass & torque_solved
+    return MarcelloTCOResult(
+        acceleration=corrected_accel,
+        force_correction=eff_mass[:, None] * (corrected_accel - eff_accel),
+        initial_net_force=initial_net_force,
+        corrected_net_force=corrected_net_force,
+        initial_net_torque=initial_net_torque,
+        corrected_net_torque=corrected_net_torque,
+        finite=finite,
+        successful=successful,
+    )
+
+
+def apply_marcello_tco_correction(
+    positions: ArrayLike,
+    masses: ArrayLike,
+    accelerations: ArrayLike,
+    /,
+    *,
+    pair_source_cells: ArrayLike | None = None,
+    pair_target_cells: ArrayLike | None = None,
+    pair_valid: ArrayLike | None = None,
+    cell_multipoles: ArrayLike | None = None,
+    cell_centers: ArrayLike | None = None,
+    cell_scales: ArrayLike | None = None,
+    cell_masses: ArrayLike | None = None,
+    particle_cells: ArrayLike | None = None,
+    expansion: CartesianExpansionSpace | None = None,
+    gravitational_constant: float = 1.0,
+    softening: float = 1.0e-3,
+    active_mask: ArrayLike | None = None,
+    enforce_exact_residual_projection: bool = True,
+) -> MarcelloTCOResult:
+    """Apply Marcello (2017) pairwise M2L TCO force/torque correction.
+
+    When pairwise cell multipole data are provided, accumulates the exact
+    anti-symmetric Marcello (2017) order-``p`` pairwise boundary force
+    ``Delta F_TCO(B <- A)`` onto every mutually interacting cell pair ``(A, B)``.
+    When ``enforce_exact_residual_projection=True`` (default), also removes any
+    remaining linear or angular momentum residual (for example from geometric
+    non-CoM cell centers or asymmetric interaction lists) via
+    `tco_angular_momentum_correction`.
+    """
+    pos = jnp.asarray(positions)
+    dtype = pos.dtype
+    mass = jnp.asarray(masses, dtype=dtype)
+    accel = jnp.asarray(accelerations, dtype=dtype)
+    active = (
+        jnp.ones((pos.shape[0],), dtype=jnp.bool_)
+        if active_mask is None
+        else jnp.asarray(active_mask, dtype=jnp.bool_)
+    )
+    eff_mass = jnp.where(active, mass, 0.0)
+    eff_accel = jnp.where(active[:, None], accel, 0.0)
+    initial_forces = eff_mass[:, None] * eff_accel
+    initial_net_force = jnp.sum(initial_forces, axis=0)
+    initial_net_torque = jnp.sum(jnp.cross(pos, initial_forces), axis=0)
+
+    updated_accel = eff_accel
+    if (
+        pair_source_cells is not None
+        and pair_target_cells is not None
+        and cell_multipoles is not None
+        and cell_centers is not None
+        and cell_masses is not None
+        and particle_cells is not None
+        and expansion is not None
+    ):
+        src_cells = jnp.asarray(pair_source_cells, dtype=jnp.int32)
+        tgt_cells = jnp.asarray(pair_target_cells, dtype=jnp.int32)
+        valid_pairs = (
+            jnp.ones(src_cells.shape, dtype=jnp.bool_)
+            if pair_valid is None
+            else jnp.asarray(pair_valid, dtype=jnp.bool_)
+        )
+        multipoles = jnp.asarray(cell_multipoles, dtype=dtype)
+        centers = jnp.asarray(cell_centers, dtype=dtype)
+        scales = (
+            jnp.ones((centers.shape[0],), dtype=dtype)
+            if cell_scales is None
+            else jnp.asarray(cell_scales, dtype=dtype)
+        )
+        c_masses = jnp.asarray(cell_masses, dtype=dtype)
+        p_cells = jnp.asarray(particle_cells, dtype=jnp.int32)
+        pair_forces = jax.vmap(
+            lambda a_idx, b_idx: marcello_tco_pair_force(
+                multipoles[a_idx],
+                multipoles[b_idx],
+                centers[a_idx],
+                centers[b_idx],
+                expansion,
+                gravitational_constant,
+                softening,
+                scale_a=scales[a_idx],
+                scale_b=scales[b_idx],
+            )
+        )(src_cells, tgt_cells)
+        pair_forces = jnp.where(valid_pairs[:, None], pair_forces, 0.0)
+        cell_force_corr = (
+            jnp.zeros((centers.shape[0], 3), dtype=dtype).at[tgt_cells].add(pair_forces)
+        )
+        safe_c_mass = jnp.where(c_masses > 0.0, c_masses, 1.0)
+        cell_accel_corr = jnp.where(
+            (c_masses > 0.0)[:, None], cell_force_corr / safe_c_mass[:, None], 0.0
+        )
+        safe_p_cells = jnp.clip(p_cells, 0, centers.shape[0] - 1)
+        particle_corr = jnp.where(
+            (active & (p_cells >= 0))[:, None], cell_accel_corr[safe_p_cells], 0.0
+        )
+        updated_accel = eff_accel + particle_corr
+
+    if enforce_exact_residual_projection:
+        projected = tco_angular_momentum_correction(
+            pos, mass, updated_accel, active_mask=active
+        )
+        return MarcelloTCOResult(
+            acceleration=projected.acceleration,
+            force_correction=eff_mass[:, None] * (projected.acceleration - eff_accel),
+            initial_net_force=initial_net_force,
+            corrected_net_force=projected.corrected_net_force,
+            initial_net_torque=initial_net_torque,
+            corrected_net_torque=projected.corrected_net_torque,
+            finite=projected.finite,
+            successful=projected.successful,
+        )
+
+    corrected_forces = eff_mass[:, None] * updated_accel
+    corrected_net_force = jnp.sum(corrected_forces, axis=0)
+    corrected_net_torque = jnp.sum(jnp.cross(pos, corrected_forces), axis=0)
+    finite = (
+        jnp.all(jnp.isfinite(updated_accel))
+        & jnp.all(jnp.isfinite(corrected_net_force))
+        & jnp.all(jnp.isfinite(corrected_net_torque))
+    )
+    return MarcelloTCOResult(
+        acceleration=updated_accel,
+        force_correction=eff_mass[:, None] * (updated_accel - eff_accel),
+        initial_net_force=initial_net_force,
+        corrected_net_force=corrected_net_force,
+        initial_net_torque=initial_net_torque,
+        corrected_net_torque=corrected_net_torque,
+        finite=finite,
+        successful=finite,
+    )
+
+
+def evaluate_com_cartesian_fmm_tco(
+    positions: ArrayLike,
+    masses: ArrayLike,
+    cell_assignments: ArrayLike,
+    num_cells: int,
+    /,
+    *,
+    expansion_order: int = 3,
+    gravitational_constant: float = 1.0,
+    softening: float = 0.01,
+    opening_angle: float = 0.6,
+    apply_tco: bool = True,
+) -> MarcelloTCOResult:
+    """Evaluate CoM-centered symmetric Cartesian FMM with analytical Marcello TCO.
+
+    Expands every occupied cell about its exact center of mass (so dipoles
+    vanish identically), classifies all cell pairs symmetrically as far (M2L)
+    or near (exact P2P), and when ``apply_tco=True`` adds Marcello (2017)'s
+    analytical pairwise order-``p`` TCO force without global projection,
+    achieving machine-precision linear AND angular momentum conservation.
+    """
+    pos = jnp.asarray(positions)
+    dtype = pos.dtype
+    mass = jnp.asarray(masses, dtype=dtype)
+    cells = jnp.asarray(cell_assignments, dtype=jnp.int32)
+    n_cells = int(num_cells)
+    expansion = CartesianExpansionSpace(expansion_order)
+    operators = CartesianFMMOperators(expansion, gravitational_constant, softening)
+
+    cell_mass = jnp.zeros((n_cells,), dtype=dtype).at[cells].add(mass)
+    cell_occupied = cell_mass > 0.0
+    safe_cm = jnp.where(cell_occupied, cell_mass, 1.0)
+    cell_com = (
+        jnp.zeros((n_cells, 3), dtype=dtype).at[cells].add(mass[:, None] * pos)
+        / safe_cm[:, None]
+    )
+    rel = pos - cell_com[cells]
+    p_rad = jnp.sqrt(jnp.sum(rel * rel, axis=-1))
+    cell_radius = jnp.zeros((n_cells,), dtype=dtype).at[cells].max(p_rad)
+    tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
+    cell_scale = jnp.exp2(jnp.ceil(jnp.log2(jnp.maximum(cell_radius, tiny))))
+    norm_rel = rel / cell_scale[cells, None]
+
+    multipoles = jnp.zeros((n_cells, expansion.coefficient_count), dtype=dtype)
+    for idx, exp in enumerate(expansion.exponents):
+        term = mass
+        for axis in range(3):
+            term = term * (norm_rel[:, axis] ** exp[axis])
+        multipoles = multipoles.at[cells, idx].add(term)
+
+    disp_c = cell_com[None, :, :] - cell_com[:, None, :]
+    dist_c = jnp.sqrt(jnp.sum(disp_c * disp_c, axis=-1))
+    rad_sum = cell_radius[:, None] + cell_radius[None, :]
+    both_occ = cell_occupied[:, None] & cell_occupied[None, :]
+    not_self_cell = ~jnp.eye(n_cells, dtype=jnp.bool_)
+    far_mask = both_occ & not_self_cell & (rad_sum < opening_angle * dist_c)
+    near_mask = both_occ & ~far_mask
+
+    # M2L across symmetric far cell pairs: far_mask[a, b] means source a -> target b.
+    def m2l_pair(a_idx: Array, b_idx: Array) -> Array:
+        return operators.m2l(
+            multipoles[a_idx],
+            cell_com[a_idx],
+            cell_com[b_idx],
+            source_scale=cell_scale[a_idx],
+            target_scale=cell_scale[b_idx],
+        )
+
+    cell_idx = jnp.arange(n_cells, dtype=jnp.int32)
+    m2l_grid = jax.vmap(lambda a: jax.vmap(lambda b: m2l_pair(a, b))(cell_idx))(cell_idx)
+    local = jnp.sum(jnp.where(far_mask[:, :, None], m2l_grid, 0.0), axis=0)
+    _, far_accel = jax.vmap(lambda loc, off, sc: operators.l2p(loc, off, scale=sc))(
+        local[cells], rel, cell_scale[cells]
+    )
+
+    # Exact symmetric P2P for near cell pairs.
+    disp_p = pos[None, :, :] - pos[:, None, :]
+    r2_p = jnp.sum(disp_p * disp_p, axis=-1) + softening**2
+    p_near = near_mask[cells[:, None], cells[None, :]] & ~jnp.eye(
+        pos.shape[0], dtype=jnp.bool_
+    )
+    near_weight = jnp.where(
+        p_near, gravitational_constant * mass[None, :] * (r2_p ** (-1.5)), 0.0
+    )
+    near_accel = contract("ij,ijd->id", near_weight, disp_p)
+    base_accel = far_accel + near_accel
+
+    src_grid = jnp.broadcast_to(cell_idx[:, None], (n_cells, n_cells)).reshape(-1)
+    tgt_grid = jnp.broadcast_to(cell_idx[None, :], (n_cells, n_cells)).reshape(-1)
+    far_flat = far_mask.reshape(-1)
+    if not apply_tco:
+        forces = mass[:, None] * base_accel
+        net_f = jnp.sum(forces, axis=0)
+        net_t = jnp.sum(jnp.cross(pos, forces), axis=0)
+        fin = jnp.all(jnp.isfinite(base_accel))
+        return MarcelloTCOResult(
+            acceleration=base_accel,
+            force_correction=jnp.zeros_like(base_accel),
+            initial_net_force=net_f,
+            corrected_net_force=net_f,
+            initial_net_torque=net_t,
+            corrected_net_torque=net_t,
+            finite=fin,
+            successful=fin,
+        )
+    return apply_marcello_tco_correction(
+        pos,
+        mass,
+        base_accel,
+        pair_source_cells=src_grid,
+        pair_target_cells=tgt_grid,
+        pair_valid=far_flat,
+        cell_multipoles=multipoles,
+        cell_centers=cell_com,
+        cell_scales=cell_scale,
+        cell_masses=cell_mass,
+        particle_cells=cells,
+        expansion=expansion,
+        gravitational_constant=gravitational_constant,
+        softening=softening,
+        enforce_exact_residual_projection=False,
+    )
+
+
+def cubic_spline_density_kernel(
+    distance: ArrayLike,
+    softening_length: ArrayLike,
+    /,
+) -> tuple[Array, Array, Array]:
+    """3-D M4 cubic-spline SPH density kernel ``(W, dW_dr_over_r, dW_dh)``.
+
+    Compact support ``q = r / h in [0, 2]``, normalized so
+    ``int_0^{2h} 4 pi r^2 W(r, h) dr = 1``. Returns ``dW_dr_over_r = (dW/dr)/r``
+    which is finite at ``r = 0``.
+    """
+    r = jnp.asarray(distance)
+    dtype = r.dtype
+    h = jnp.asarray(softening_length, dtype=dtype)
+    q = r / h
+    inv_pi = jnp.asarray(1.0 / math.pi, dtype=dtype)
+    inv_h3 = inv_pi / (h**3)
+    inv_h4 = inv_pi / (h**4)
+    inv_h5 = inv_pi / (h**5)
+
+    w_inner = 1.0 - 1.5 * q**2 + 0.75 * q**3
+    w_outer = 0.25 * (2.0 - q) ** 3
+    w = inv_h3 * jnp.where(q < 1.0, w_inner, jnp.where(q < 2.0, w_outer, 0.0))
+
+    # dW/dr / r: finite at q = 0!
+    safe_q = jnp.where(q >= 1.0, q, 1.0)
+    dw_over_r_inner = -3.0 + 2.25 * q
+    dw_over_r_outer = -0.75 * ((2.0 - safe_q) ** 2) / safe_q
+    dw_dr_over_r = inv_h5 * jnp.where(
+        q < 1.0, dw_over_r_inner, jnp.where(q < 2.0, dw_over_r_outer, 0.0)
+    )
+
+    # dW/dh = -(3 W + r dW/dr) / h = -(3 w + q dw/dq) / (pi h^4).
+    dw_dh_inner = -3.0 + 7.5 * q**2 - 4.5 * q**3
+    dw_dh_outer = -0.75 * ((2.0 - q) ** 2) * (2.0 - 2.0 * q)
+    dw_dh = inv_h4 * jnp.where(q < 1.0, dw_dh_inner, jnp.where(q < 2.0, dw_dh_outer, 0.0))
+    return w, dw_dr_over_r, dw_dh
+
+
+def cubic_spline_softening_kernel(
+    distance: ArrayLike,
+    softening_length: ArrayLike,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Price & Monaghan (2007) Appendix A cubic-spline softening kernels.
+
+    Returns ``(phi, phi_prime_over_r, dphi_dh)`` for ``q = r / h`` where
+    ``phi(r, h) = -1/r`` for ``q >= 2`` and ``phi_prime_over_r = (dphi/dr)/r``
+    is finite at ``r = 0``.
+    """
+    r = jnp.asarray(distance)
+    dtype = r.dtype
+    h = jnp.asarray(softening_length, dtype=dtype)
+    q = r / h
+    safe_q1 = jnp.where(q >= 1.0, q, 1.0)
+    safe_q2 = jnp.where(q >= 2.0, q, 1.0)
+
+    phi_inner = ((2.0 / 3.0) * q**2 - 0.3 * q**4 + 0.1 * q**5 - 1.4) / h
+    phi_outer = (
+        (4.0 / 3.0) * safe_q1**2
+        - safe_q1**3
+        + 0.3 * safe_q1**4
+        - (1.0 / 30.0) * safe_q1**5
+        - 1.6
+        + 1.0 / (15.0 * safe_q1)
+    ) / h
+    phi_far = -1.0 / (h * safe_q2)
+    phi = jnp.where(q < 1.0, phi_inner, jnp.where(q < 2.0, phi_outer, phi_far))
+
+    # (dphi/dr) / r = m_enc(q) / r^3
+    f_inner = ((4.0 / 3.0) - 1.2 * q**2 + 0.5 * q**3) / (h**3)
+    f_outer = (
+        (8.0 / 3.0)
+        - 3.0 * safe_q1
+        + 1.2 * safe_q1**2
+        - (1.0 / 6.0) * safe_q1**3
+        - 1.0 / (15.0 * safe_q1**3)
+    ) / (h**3)
+    f_far = 1.0 / ((h * safe_q2) ** 3)
+    phi_prime_over_r = jnp.where(q < 1.0, f_inner, jnp.where(q < 2.0, f_outer, f_far))
+
+    # dphi/dh = -(phi + r * phi') / h (exact, vanishes smoothly for q >= 2)
+    dphi_dh_inner = (1.4 - 2.0 * q**2 + 1.5 * q**4 - 0.6 * q**5) / (h**2)
+    dphi_dh_outer = (1.6 - 4.0 * q**2 + 4.0 * q**3 - 1.5 * q**4 + 0.2 * q**5) / (h**2)
+    dphi_dh = jnp.where(q < 1.0, dphi_dh_inner, jnp.where(q < 2.0, dphi_dh_outer, 0.0))
+    return phi, phi_prime_over_r, dphi_dh
+
+
+def solve_adaptive_softening_lengths(
+    positions: ArrayLike,
+    masses: ArrayLike,
+    /,
+    *,
+    eta: float = 1.2,
+    initial_h: ArrayLike | None = None,
+    h_min: float = 1.0e-6,
+    h_max: float = 1.0e3,
+    max_iterations: int = 30,
+    active_mask: ArrayLike | None = None,
+) -> tuple[Array, Array, Array, Array]:
+    """Solve self-consistent SPH softening lengths ``h_i = eta * (m_i / rho_i)^(1/3)``.
+
+    Uses fixed-iteration damped Newton-Raphson inside ``jax.lax.fori_loop``
+    (zero host sync, ``jax.jit``-compatible) and returns
+    ``(softening_lengths, density, dh_drho, omega)``.
+    """
+    pos = jnp.asarray(positions)
+    dtype = pos.dtype
+    mass = jnp.asarray(masses, dtype=dtype)
+    if pos.ndim != 2 or pos.shape[1] != 3 or mass.shape != (pos.shape[0],):
+        raise ValueError("Adaptive softening requires (N, 3) positions and (N,) masses.")
+    eta_val = float(eta)
+    h_lo = float(h_min)
+    h_hi = float(h_max)
+    iters = int(max_iterations)
+    if (
+        not math.isfinite(eta_val)
+        or eta_val <= 0.0
+        or h_lo <= 0.0
+        or h_hi <= h_lo
+        or iters < 1
+    ):
+        raise ValueError("Adaptive softening solver parameters are invalid.")
+    active = (
+        jnp.ones((pos.shape[0],), dtype=jnp.bool_)
+        if active_mask is None
+        else jnp.asarray(active_mask, dtype=jnp.bool_)
+    )
+    eff_mass = jnp.where(active, mass, 0.0)
+    disp = pos[:, None, :] - pos[None, :, :]
+    r_sq = jnp.sum(disp * disp, axis=-1)
+    safe_r_sq = jnp.where(r_sq > 0.0, r_sq, 1.0)
+    dist = jnp.where(r_sq > 0.0, jnp.sqrt(safe_r_sq), 0.0)
+    if initial_h is None:
+        # Estimate initial h from nearest neighbor distance.
+        eye = jnp.eye(pos.shape[0], dtype=jnp.bool_)
+        inf = jnp.asarray(jnp.inf, dtype=dtype)
+        nearest = jnp.min(jnp.where(eye | ~active[None, :], inf, dist), axis=1)
+        h0 = jnp.where(jnp.isfinite(nearest) & (nearest > 0.0), eta_val * nearest, 1.0)
+    else:
+        h0 = jnp.asarray(initial_h, dtype=dtype)
+    h0 = jnp.clip(h0, h_lo, h_hi)
+    eta3 = jnp.asarray(eta_val**3, dtype=dtype)
+
+    def newton_step(_: Array, h_cur: Array) -> Array:
+        w, _, dw_dh = cubic_spline_density_kernel(dist, h_cur[:, None])
+        rho = contract("ij,j->i", w, eff_mass)
+        drho_dh = contract("ij,j->i", dw_dh, eff_mass)
+        target_rho = eff_mass * eta3 / (h_cur**3)
+        dtarget_dh = -3.0 * target_rho / h_cur
+        residual = rho - target_rho
+        deriv = drho_dh - dtarget_dh
+        safe_deriv = jnp.where(jnp.abs(deriv) > 1.0e-30, deriv, 1.0)
+        step = jnp.where(active & (jnp.abs(deriv) > 1.0e-30), -residual / safe_deriv, 0.0)
+        # Bound per-iteration relative step to preserve positivity and fast convergence.
+        step = jnp.clip(step, -0.5 * h_cur, 0.5 * h_cur)
+        return jnp.clip(h_cur + step, h_lo, h_hi)
+
+    h_final = jax.lax.fori_loop(0, iters, newton_step, h0)
+    w, _, dw_dh = cubic_spline_density_kernel(dist, h_final[:, None])
+    rho = contract("ij,j->i", w, eff_mass)
+    drho_dh = contract("ij,j->i", dw_dh, eff_mass)
+    safe_rho = jnp.where(rho > 0.0, rho, 1.0)
+    dh_drho = jnp.where(active & (rho > 0.0), -h_final / (3.0 * safe_rho), 0.0)
+    omega = jnp.where(active, 1.0 - dh_drho * drho_dh, 1.0)
+    return h_final, rho, dh_drho, omega
+
+
+@final
+class AdaptiveSofteningGravityResult(StrictModule):
+    """Force, potential, energy, and Price-Monaghan grad-h diagnostics."""
+
+    acceleration: Array
+    potential: Array
+    potential_energy: Array
+    zeta: Array
+    omega: Array
+    softening_lengths: Array
+    net_force: Array
+    finite: Array
+    successful: Array
+
+
+def price_monaghan_adaptive_softening_force(
+    positions: ArrayLike,
+    masses: ArrayLike,
+    softening_lengths: ArrayLike,
+    /,
+    *,
+    gravitational_constant: float = 1.0,
+    dh_drho: ArrayLike | None = None,
+    omega: ArrayLike | None = None,
+    include_zeta: bool = True,
+    include_self_potential: bool = False,
+    active_mask: ArrayLike | None = None,
+) -> AdaptiveSofteningGravityResult:
+    """Evaluate Price & Monaghan (2007) multi-softening + adaptive ``zeta_i`` gravity.
+
+    Computes the symmetric cubic-spline potential
+    ``Phi_i = 0.5 * G * sum_{j != i} m_j * (phi(r_ij, h_i) + phi(r_ij, h_j))``,
+    symmetric direct force
+    ``a_direct_i = 0.5 * G * sum_{j != i} m_j * (phi'(r_ij, h_i) + phi'(r_ij, h_j)) * r_hat_ji``,
+    and the variational Price-Monaghan grad-h correction
+    ``zeta_i = (d h_i / d rho_i) * sum_j m_j * (d phi(r_ij, h_i) / d h_i)``,
+    guaranteeing exact Newton-3 linear/angular momentum conservation and exact
+    variational energy conservation ``m_i a_i = -grad_{x_i} Phi_tot``.
+    """
+    gravity = float(gravitational_constant)
+    if not math.isfinite(gravity) or gravity <= 0.0:
+        raise ValueError("gravitational_constant must be finite and positive.")
+    pos = jnp.asarray(positions)
+    dtype = pos.dtype
+    mass = jnp.asarray(masses, dtype=dtype)
+    h = jnp.asarray(softening_lengths, dtype=dtype)
+    if pos.ndim != 2 or pos.shape[1] != 3:
+        raise ValueError("positions must have shape (N, 3).")
+    n_particles = pos.shape[0]
+    if mass.shape != (n_particles,) or h.shape != (n_particles,):
+        raise ValueError("masses and softening_lengths must have shape (N,).")
+    active = (
+        jnp.ones((n_particles,), dtype=jnp.bool_)
+        if active_mask is None
+        else jnp.asarray(active_mask, dtype=jnp.bool_)
+    )
+    if active.shape != (n_particles,):
+        raise ValueError("active_mask must have shape (N,).")
+    eff_mass = jnp.where(active, mass, 0.0)
+    safe_h = jnp.where(active & (h > 0.0), h, 1.0)
+    h_valid = jnp.all(~active | (jnp.isfinite(h) & (h > 0.0)))
+
+    # Displacement x_i - x_j: shape (N, N, 3)
+    disp_ij = pos[:, None, :] - pos[None, :, :]
+    r_sq = jnp.sum(disp_ij * disp_ij, axis=-1)
+    safe_r_sq = jnp.where(r_sq > 0.0, r_sq, 1.0)
+    dist = jnp.where(r_sq > 0.0, jnp.sqrt(safe_r_sq), 0.0)
+    not_self = ~jnp.eye(n_particles, dtype=jnp.bool_)
+    pair_mask = active[:, None] & active[None, :] & not_self
+    pot_mask = (
+        (active[:, None] & active[None, :]) if include_self_potential else pair_mask
+    )
+
+    phi_i, f_over_r_i, dphi_dh_i = cubic_spline_softening_kernel(dist, safe_h[:, None])
+    phi_j = phi_i.T
+    f_over_r_j = f_over_r_i.T
+
+    g_const = jnp.asarray(gravity, dtype=dtype)
+    sym_phi = jnp.where(pot_mask, 0.5 * (phi_i + phi_j), 0.0)
+    potential = g_const * contract("ij,j->i", sym_phi, eff_mass)
+    potential = jnp.where(active, potential, 0.0)
+    potential_energy = 0.5 * jnp.sum(eff_mass * potential)
+
+    # Direct attractive acceleration: -0.5 * G * sum_{j!=i} m_j (f_i + f_j) * (x_i - x_j)
+    sym_f = jnp.where(pair_mask, 0.5 * (f_over_r_i + f_over_r_j), 0.0)
+    direct_weight = -g_const * sym_f * eff_mass[None, :]
+    accel_direct = contract("ij,ijd->id", direct_weight, disp_ij)
+
+    w_i, dw_dr_over_r_i, dw_dh_i = cubic_spline_density_kernel(dist, safe_h[:, None])
+    if dh_drho is None:
+        rho_i = contract("ij,j->i", w_i, eff_mass)
+        safe_rho = jnp.where(rho_i > 0.0, rho_i, 1.0)
+        dh_drho_arr = jnp.where(active & (rho_i > 0.0), -safe_h / (3.0 * safe_rho), 0.0)
+    else:
+        dh_drho_arr = jnp.asarray(dh_drho, dtype=dtype)
+        if dh_drho_arr.shape != (n_particles,):
+            raise ValueError("dh_drho must have shape (N,).")
+    if omega is None:
+        drho_dh_i = contract("ij,j->i", dw_dh_i, eff_mass)
+        omega_arr = jnp.where(active, 1.0 - dh_drho_arr * drho_dh_i, 1.0)
+    else:
+        omega_arr = jnp.asarray(omega, dtype=dtype)
+        if omega_arr.shape != (n_particles,):
+            raise ValueError("omega must have shape (N,).")
+
+    dphi_sum = contract("ij,j->i", jnp.where(pot_mask, dphi_dh_i, 0.0), eff_mass)
+    zeta = jnp.where(active, dh_drho_arr * dphi_sum, 0.0)
+
+    if include_zeta:
+        safe_omega = jnp.where(jnp.abs(omega_arr) > 1.0e-30, omega_arr, 1.0)
+        z_over_o = jnp.where(
+            active & (jnp.abs(omega_arr) > 1.0e-30), zeta / safe_omega, 0.0
+        )
+        dw_dr_over_r_j = dw_dr_over_r_i.T
+        # grad_{x_i} W(r_ij, h) = (dW/dr / r) * (x_i - x_j)
+        zeta_term = (
+            z_over_o[:, None] * dw_dr_over_r_i + z_over_o[None, :] * dw_dr_over_r_j
+        )
+        zeta_weight = (
+            -0.5 * g_const * jnp.where(pair_mask, zeta_term, 0.0) * eff_mass[None, :]
+        )
+        accel_zeta = contract("ij,ijd->id", zeta_weight, disp_ij)
+        acceleration = jnp.where(active[:, None], accel_direct + accel_zeta, 0.0)
+    else:
+        acceleration = jnp.where(active[:, None], accel_direct, 0.0)
+
+    net_force = jnp.sum(eff_mass[:, None] * acceleration, axis=0)
+    finite = (
+        h_valid
+        & jnp.all(jnp.isfinite(acceleration))
+        & jnp.all(jnp.isfinite(potential))
+        & jnp.isfinite(potential_energy)
+        & jnp.all(jnp.isfinite(zeta))
+        & jnp.all(jnp.isfinite(omega_arr))
+    )
+    return AdaptiveSofteningGravityResult(
+        acceleration=acceleration,
+        potential=potential,
+        potential_energy=potential_energy,
+        zeta=zeta,
+        omega=omega_arr,
+        softening_lengths=h,
+        net_force=net_force,
+        finite=finite,
+        successful=finite,
+    )
+
+
+@final
+class DriftedMultipoleMoments(StrictModule):
+    """Cell multipole moments drifted across a lazy-rebuild substep."""
+
+    masses: Array
+    center_of_mass: Array
+    dipole: Array
+    quadrupole: Array
+    multipole_coefficients: Array | None
+    displacement: Array
+    finite: Array
+    successful: Array
+
+
+def _taylor_shift_cartesian_multipoles(
+    coefficients: Array,
+    displacement: Array,
+    node_scales: Array,
+    expansion: CartesianExpansionSpace,
+) -> Array:
+    """Shift scale-normalized Cartesian multipoles by ``displacement`` (fixed center)."""
+    dtype = coefficients.dtype
+    norm_shift = displacement / node_scales[..., None]
+    output: list[Array] = []
+    for alpha in expansion.exponents:
+        total = jnp.zeros(coefficients.shape[:-1], dtype=dtype)
+        for beta_idx, beta in enumerate(expansion.exponents):
+            if all(beta[axis] <= alpha[axis] for axis in range(3)):
+                diff = (alpha[0] - beta[0], alpha[1] - beta[1], alpha[2] - beta[2])
+                coeff = float(multi_binomial(alpha, beta))
+                mono = jnp.ones(coefficients.shape[:-1], dtype=dtype)
+                for axis in range(3):
+                    mono = mono * (norm_shift[..., axis] ** diff[axis])
+                total = (
+                    total
+                    + jnp.asarray(coeff, dtype=dtype) * mono * coefficients[..., beta_idx]
+                )
+        output.append(total)
+    return jnp.stack(output, axis=-1)
+
+
+def drift_multipole_moments(
+    masses: ArrayLike,
+    center_of_mass: ArrayLike,
+    com_velocities: ArrayLike,
+    dt: ArrayLike,
+    /,
+    *,
+    dipole: ArrayLike | None = None,
+    quadrupole: ArrayLike | None = None,
+    quadrupole_rate: ArrayLike | None = None,
+    quadrupole_second_rate: ArrayLike | None = None,
+    shift_center: bool = True,
+    expansion: CartesianExpansionSpace | None = None,
+    multipole_coefficients: ArrayLike | None = None,
+    node_scales: ArrayLike | None = None,
+) -> DriftedMultipoleMoments:
+    """Drift stored cell centers of mass and multipoles across lazy-rebuild steps.
+
+    Advances ``x_com(t + dt) = x_com(t) + v_com * dt``. When ``shift_center=True``
+    (CoM-centered cells), applies optional ballistic internal quadrupole drift
+    ``Q + dt * Q_dot + 0.5 * dt**2 * Q_ddot``. When ``shift_center=False``
+    (fixed cell expansion centers), shifts dipole ``D' = D + M * dx``,
+    applies the exact Steiner parallel-axis shift to traceless quadrupole ``Q``,
+    and applies the exact Cartesian Taylor shift to ``multipole_coefficients``
+    when provided.
+    """
+    mass = jnp.asarray(masses)
+    dtype = mass.dtype
+    com = jnp.asarray(center_of_mass, dtype=dtype)
+    vel = jnp.asarray(com_velocities, dtype=dtype)
+    dt_val = jnp.asarray(dt, dtype=dtype)
+    if com.shape != vel.shape or com.shape[-1] != 3 or mass.shape != com.shape[:-1]:
+        raise ValueError("Multipole drift inputs have incompatible shapes.")
+    displacement = vel * dt_val
+    new_com = com + displacement
+    dip = jnp.zeros_like(com) if dipole is None else jnp.asarray(dipole, dtype=dtype)
+    quad = (
+        jnp.zeros(com.shape[:-1] + (3, 3), dtype=dtype)
+        if quadrupole is None
+        else jnp.asarray(quadrupole, dtype=dtype)
+    )
+    if shift_center:
+        new_dipole = dip
+        new_quad = quad
+        if quadrupole_rate is not None:
+            new_quad = new_quad + dt_val * jnp.asarray(quadrupole_rate, dtype=dtype)
+        if quadrupole_second_rate is not None:
+            new_quad = new_quad + 0.5 * (dt_val**2) * jnp.asarray(
+                quadrupole_second_rate, dtype=dtype
+            )
+    else:
+        new_dipole = dip + mass[..., None] * displacement
+        eye3 = jnp.eye(3, dtype=dtype).reshape((1,) * (com.ndim - 1) + (3, 3))
+        d_dot_dx = jnp.sum(dip * displacement, axis=-1)
+        dx_sq = jnp.sum(displacement * displacement, axis=-1)
+        cross_term = (
+            3.0
+            * (
+                dip[..., :, None] * displacement[..., None, :]
+                + displacement[..., :, None] * dip[..., None, :]
+            )
+            - 2.0 * d_dot_dx[..., None, None] * eye3
+        )
+        steiner_term = mass[..., None, None] * (
+            3.0 * displacement[..., :, None] * displacement[..., None, :]
+            - dx_sq[..., None, None] * eye3
+        )
+        new_quad = quad + cross_term + steiner_term
+
+    drifted_coeffs: Array | None = None
+    if multipole_coefficients is not None:
+        coeffs = jnp.asarray(multipole_coefficients, dtype=dtype)
+        if expansion is None:
+            raise ValueError(
+                "expansion is required when drifting multipole_coefficients."
+            )
+        scales = (
+            jnp.ones(mass.shape, dtype=dtype)
+            if node_scales is None
+            else jnp.asarray(node_scales, dtype=dtype)
+        )
+        drifted_coeffs = (
+            coeffs
+            if shift_center
+            else _taylor_shift_cartesian_multipoles(
+                coeffs, displacement, scales, expansion
+            )
+        )
+
+    finite = (
+        jnp.all(jnp.isfinite(new_com))
+        & jnp.all(jnp.isfinite(new_dipole))
+        & jnp.all(jnp.isfinite(new_quad))
+        & (
+            jnp.asarray(True)
+            if drifted_coeffs is None
+            else jnp.all(jnp.isfinite(drifted_coeffs))
+        )
+    )
+    return DriftedMultipoleMoments(
+        masses=mass,
+        center_of_mass=new_com,
+        dipole=new_dipole,
+        quadrupole=new_quad,
+        multipole_coefficients=drifted_coeffs,
+        displacement=displacement,
+        finite=finite,
+        successful=finite,
+    )
+
+
+def drift_prepared_octree(
+    tree: PreparedParticleOctree3D,
+    particle_velocities: ArrayLike,
+    dt: ArrayLike,
+    /,
+) -> PreparedParticleOctree3D:
+    """Drift particle positions and octree CoM/quadrupole moments without rebuild."""
+    vel = jnp.asarray(particle_velocities, dtype=tree.positions.dtype)
+    dt_val = jnp.asarray(dt, dtype=tree.positions.dtype)
+    if vel.shape != tree.positions.shape:
+        raise ValueError("particle_velocities must match tree.positions shape.")
+    hierarchy = tree.hierarchy
+    sorted_logical = hierarchy.storage_to_logical
+    sorted_pos = tree.positions[sorted_logical]
+    sorted_vel = vel[sorted_logical]
+    sorted_mass = jnp.where(hierarchy.sorted_active, tree.masses[sorted_logical], 0.0)
+    node_cap = hierarchy.node_active.size
+    safe_leaf = jnp.maximum(hierarchy.sorted_point_leaf_slots, 0)
+    node_mom = (
+        jnp.zeros((node_cap, 3), dtype=tree.positions.dtype)
+        .at[safe_leaf]
+        .add(sorted_mass[:, None] * sorted_vel)
+    )
+    for level in range(tree.depth - 1, -1, -1):
+        internal = (
+            hierarchy.node_active
+            & ~hierarchy.node_is_leaf
+            & (hierarchy.node_levels == level)
+        )
+        children = hierarchy.node_children
+        valid = children >= 0
+        safe_children = jnp.maximum(children, 0)
+        parent_mom = jnp.sum(
+            jnp.where(valid[..., None], node_mom[safe_children], 0.0), axis=1
+        )
+        node_mom = jnp.where(internal[:, None], parent_mom, node_mom)
+    safe_mass = jnp.where(tree.leaf_mass > 0.0, tree.leaf_mass, 1.0)
+    node_v_com = jnp.where(
+        (tree.leaf_mass > 0.0)[:, None], node_mom / safe_mass[:, None], 0.0
+    )
+    # Leaf-level ballistic quadrupole rate & second rate for internal shear.
+    eye3 = jnp.eye(3, dtype=tree.positions.dtype)
+    eye3_p = eye3[None, :, :]
+    eye3_c = eye3[None, None, :, :]
+    rel_x = sorted_pos - tree.leaf_center_of_mass[safe_leaf]
+    rel_v = sorted_vel - node_v_com[safe_leaf]
+    xv_dot = jnp.sum(rel_x * rel_v, axis=-1)
+    vv_dot = jnp.sum(rel_v * rel_v, axis=-1)
+    p_qdot = sorted_mass[:, None, None] * (
+        3.0
+        * (rel_x[:, :, None] * rel_v[:, None, :] + rel_v[:, :, None] * rel_x[:, None, :])
+        - 2.0 * xv_dot[:, None, None] * eye3_p
+    )
+    p_qddot = (
+        2.0
+        * sorted_mass[:, None, None]
+        * (3.0 * (rel_v[:, :, None] * rel_v[:, None, :]) - vv_dot[:, None, None] * eye3_p)
+    )
+    node_qdot = (
+        jnp.zeros((node_cap, 3, 3), dtype=tree.positions.dtype).at[safe_leaf].add(p_qdot)
+    )
+    node_qddot = (
+        jnp.zeros((node_cap, 3, 3), dtype=tree.positions.dtype).at[safe_leaf].add(p_qddot)
+    )
+    for level in range(tree.depth - 1, -1, -1):
+        internal = (
+            hierarchy.node_active
+            & ~hierarchy.node_is_leaf
+            & (hierarchy.node_levels == level)
+        )
+        children = hierarchy.node_children
+        valid = children >= 0
+        safe_children = jnp.maximum(children, 0)
+        c_mass = jnp.where(valid, tree.leaf_mass[safe_children], 0.0)
+        dx = (
+            tree.leaf_center_of_mass[safe_children] - tree.leaf_center_of_mass[:, None, :]
+        )
+        dv = node_v_com[safe_children] - node_v_com[:, None, :]
+        dxdv = jnp.sum(dx * dv, axis=-1)
+        dvdv = jnp.sum(dv * dv, axis=-1)
+        t_qdot = c_mass[..., None, None] * (
+            3.0
+            * (dx[..., :, None] * dv[..., None, :] + dv[..., :, None] * dx[..., None, :])
+            - 2.0 * dxdv[..., None, None] * eye3_c
+        )
+        t_qddot = (
+            2.0
+            * c_mass[..., None, None]
+            * (
+                3.0 * (dv[..., :, None] * dv[..., None, :])
+                - dvdv[..., None, None] * eye3_c
+            )
+        )
+        p_dot = jnp.sum(
+            jnp.where(valid[..., None, None], node_qdot[safe_children] + t_qdot, 0.0),
+            axis=1,
+        )
+        p_ddot = jnp.sum(
+            jnp.where(valid[..., None, None], node_qddot[safe_children] + t_qddot, 0.0),
+            axis=1,
+        )
+        node_qdot = jnp.where(internal[:, None, None], p_dot, node_qdot)
+        node_qddot = jnp.where(internal[:, None, None], p_ddot, node_qddot)
+
+    drifted = drift_multipole_moments(
+        tree.leaf_mass,
+        tree.leaf_center_of_mass,
+        node_v_com,
+        dt_val,
+        quadrupole=tree.leaf_quadrupole,
+        quadrupole_rate=node_qdot,
+        quadrupole_second_rate=node_qddot,
+        shift_center=True,
+    )
+    new_positions = jnp.where(
+        tree.active_mask[:, None], tree.positions + dt_val * vel, tree.positions
+    )
+    dtype = tree.positions.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    inf = jnp.asarray(jnp.inf, dtype=dtype)
+    neg_inf = jnp.asarray(-jnp.inf, dtype=dtype)
+    new_sorted_pos = new_positions[sorted_logical]
+    p_lo = jnp.where(hierarchy.sorted_active[:, None], new_sorted_pos, inf)
+    p_hi = jnp.where(hierarchy.sorted_active[:, None], new_sorted_pos, neg_inf)
+    node_lo = jnp.full((node_cap, 3), inf, dtype=dtype).at[safe_leaf].min(p_lo)
+    node_hi = jnp.full((node_cap, 3), neg_inf, dtype=dtype).at[safe_leaf].max(p_hi)
+    node_has_pts = (
+        jnp.zeros((node_cap,), dtype=jnp.bool_).at[safe_leaf].max(hierarchy.sorted_active)
+    )
+    for level in range(tree.depth - 1, -1, -1):
+        internal = (
+            hierarchy.node_active
+            & ~hierarchy.node_is_leaf
+            & (hierarchy.node_levels == level)
+        )
+        children = hierarchy.node_children
+        valid = children >= 0
+        safe_children = jnp.maximum(children, 0)
+        c_lo = jnp.where(valid[..., None], node_lo[safe_children], inf)
+        c_hi = jnp.where(valid[..., None], node_hi[safe_children], neg_inf)
+        c_has = jnp.any(valid & node_has_pts[safe_children], axis=1)
+        node_lo = jnp.where(internal[:, None], jnp.min(c_lo, axis=1), node_lo)
+        node_hi = jnp.where(internal[:, None], jnp.max(c_hi, axis=1), node_hi)
+        node_has_pts = jnp.where(internal, c_has, node_has_pts)
+
+    new_centers = jnp.where(
+        node_has_pts[:, None],
+        tree.leaf_centers + dt_val * node_v_com,
+        tree.leaf_centers,
+    )
+    safe_lo = jnp.where(node_has_pts[:, None], node_lo, new_centers)
+    safe_hi = jnp.where(node_has_pts[:, None], node_hi, new_centers)
+    needed_hw = jnp.maximum(
+        jnp.maximum(safe_hi - new_centers, new_centers - safe_lo), zero
+    )
+    new_half_size = jnp.where(
+        node_has_pts[:, None],
+        jnp.maximum(tree.leaf_half_size, needed_hw),
+        tree.leaf_half_size,
+    )
+    new_hierarchy = eqx.tree_at(
+        lambda h: (h.node_centers, h.node_half_widths),
+        tree.hierarchy,
+        (
+            new_centers.astype(tree.hierarchy.node_centers.dtype),
+            new_half_size.astype(tree.hierarchy.node_half_widths.dtype),
+        ),
+    )
+    return eqx.tree_at(
+        lambda t: (
+            t.positions,
+            t.leaf_center_of_mass,
+            t.leaf_quadrupole,
+            t.leaf_centers,
+            t.leaf_half_size,
+            t.hierarchy,
+        ),
+        tree,
+        (
+            new_positions,
+            drifted.center_of_mass,
+            drifted.quadrupole,
+            new_centers,
+            new_half_size,
+            new_hierarchy,
+        ),
+    )
+
+
 __all__ = [
+    "AdaptiveSofteningGravityResult",
     "BarnesHutGravityPlan",
     "CartesianExpansionSpace",
     "CartesianFMMOperators",
     "CartesianFMMResourceEvidence",
+    "DehnenErrorBoundMACPlan",
     "DirectParticleGravityPlan",
     "DistributedParticleLayout",
+    "DriftedMultipoleMoments",
     "LaplaceMonopoleFieldResult",
+    "MarcelloTCOResult",
     "MeshComplementCalibrationEvidence",
     "MeshComplementCalibrationPlan",
     "NewtonianPairKernel",
@@ -3110,4 +4558,18 @@ __all__ = [
     "TreePMShortRangeKernel",
     "UniformFMMPlan",
     "UniformFMMStructureTransition",
+    "apply_marcello_tco_correction",
+    "compute_multipole_powers",
+    "compute_node_min_accelerations",
+    "cubic_spline_density_kernel",
+    "cubic_spline_softening_kernel",
+    "dehnen_mac_admissible",
+    "drift_multipole_moments",
+    "drift_prepared_octree",
+    "evaluate_com_cartesian_fmm_tco",
+    "evaluate_dehnen_fmm",
+    "marcello_tco_pair_force",
+    "price_monaghan_adaptive_softening_force",
+    "solve_adaptive_softening_lengths",
+    "tco_angular_momentum_correction",
 ]

@@ -260,9 +260,9 @@ class MACExactSDFMeasurePlan(StrictModule, NonTrainableState):
         fluid = phi - uncertainty >= 0.0
         solid = (~fluid) & (phi + uncertainty <= 0.0)
         weight = sample_measure[..., None]
-        lower = jnp.sum(weight * fluid, axis=-1)
-        upper = jnp.sum(weight * (~solid), axis=-1)
-        nominal = 0.5 * (lower + upper)
+        lower = jnp.sum(weight * fluid.astype(weight.dtype), axis=-1)
+        upper = jnp.sum(weight * (~solid).astype(weight.dtype), axis=-1)
+        nominal = jnp.asarray(0.5, dtype=weight.dtype) * (lower + upper)
         return nominal, lower, upper, jnp.all(jnp.isfinite(phi))
 
     def evaluate(

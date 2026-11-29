@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import abc
 from enum import IntEnum
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -44,6 +45,7 @@ class AbstractBarotropicMaterial(StrictModule, NonTrainableState):
         raise NotImplementedError
 
 
+@final
 class TaitBarotropicMaterial(AbstractBarotropicMaterial):
     """Tait barotrope parameterized by its reference acoustic speed."""
 
@@ -156,12 +158,117 @@ class TaitBarotropicMaterial(AbstractBarotropicMaterial):
         )
 
 
+@final
+class LinearBarotropicMaterial(AbstractBarotropicMaterial):
+    """Linear acoustic barotrope p(rho) = c_0^2 (rho - rho_0) + p_bg."""
+
+    reference_density: float = eqx.field(static=True)
+    reference_sound_speed: float = eqx.field(static=True)
+    background_pressure: float = eqx.field(static=True)
+
+    def __init__(
+        self,
+        reference_density: float,
+        reference_sound_speed: float,
+        /,
+        *,
+        background_pressure: float = 0.0,
+        density_floor: float = 1.0e-12,
+    ) -> None:
+        density = float(reference_density)
+        sound_speed = float(reference_sound_speed)
+        background = float(background_pressure)
+        floor = float(density_floor)
+        if (
+            not np.isfinite(density)
+            or density <= 0.0
+            or not np.isfinite(sound_speed)
+            or sound_speed <= 0.0
+            or not np.isfinite(background)
+            or not np.isfinite(floor)
+            or floor <= 0.0
+        ):
+            raise ValueError(
+                "Linear barotropic parameters require positive finite reference "
+                "density, sound speed, and density floor; background pressure "
+                "must be finite."
+            )
+        self.reference_density = density
+        self.reference_sound_speed = sound_speed
+        self.background_pressure = background
+        self.density_floor = floor
+        self.material_id = canonical_fingerprint(
+            {
+                "kind": "linear-barotropic-material",
+                "reference_density": density,
+                "reference_sound_speed": sound_speed,
+                "background_pressure": background,
+                "density_floor": floor,
+            }
+        )
+
+    def _as_density(self, density: Array, /) -> Array:
+        density_ = jnp.asarray(density)
+        if not jnp.issubdtype(density_.dtype, jnp.inexact):
+            density_ = density_.astype(jnp.float32)
+        return density_
+
+    def pressure(self, density: Array, /) -> Array:
+        density_ = self._as_density(density)
+        reference = jnp.asarray(self.reference_density, dtype=density_.dtype)
+        speed_squared = jnp.asarray(self.reference_sound_speed**2, dtype=density_.dtype)
+        background = jnp.asarray(self.background_pressure, dtype=density_.dtype)
+        return speed_squared * (density_ - reference) + background
+
+    def density_from_pressure(self, pressure: Array, /) -> Array:
+        pressure_ = jnp.asarray(pressure)
+        if not jnp.issubdtype(pressure_.dtype, jnp.inexact):
+            pressure_ = pressure_.astype(jnp.float32)
+        reference = jnp.asarray(self.reference_density, dtype=pressure_.dtype)
+        speed_squared = jnp.asarray(self.reference_sound_speed**2, dtype=pressure_.dtype)
+        background = jnp.asarray(self.background_pressure, dtype=pressure_.dtype)
+        density = reference + (pressure_ - background) / speed_squared
+        return eqx.error_if(
+            density,
+            jnp.any(~jnp.isfinite(density) | (density < self.density_floor)),
+            "Linear barotropic pressure is outside the invertible density range.",
+        )
+
+    def sound_speed(self, density: Array, /) -> Array:
+        density_ = self._as_density(density)
+        return jnp.full_like(density_, self.reference_sound_speed)
+
+    def specific_internal_energy(self, density: Array, /) -> Array:
+        density_ = self._as_density(density)
+        reference = jnp.asarray(self.reference_density, dtype=density_.dtype)
+        speed_squared = jnp.asarray(self.reference_sound_speed**2, dtype=density_.dtype)
+        background = jnp.asarray(self.background_pressure, dtype=density_.dtype)
+        ratio = density_ / reference
+        delta = ratio - jnp.asarray(1.0, dtype=density_.dtype)
+        return speed_squared * (jnp.log1p(delta) - delta / ratio) + (
+            background / reference
+        ) * (delta / ratio)
+
+    def admissible(self, density: Array, /) -> Array:
+        density_ = self._as_density(density)
+        pressure = self.pressure(density_)
+        sound_speed = self.sound_speed(density_)
+        return (
+            jnp.isfinite(density_)
+            & (density_ >= self.density_floor)
+            & jnp.isfinite(pressure)
+            & jnp.isfinite(sound_speed)
+            & (sound_speed > 0.0)
+        )
+
+
 class CavitationBarotropicBranch(IntEnum):
     VAPOR = 0
     TWO_PHASE = 1
     LIQUID = 2
 
 
+@final
 class CavitationBarotropicState(StrictModule):
     pressure: Array
     sound_speed: Array
@@ -175,8 +282,9 @@ class CavitationBarotropicState(StrictModule):
     material_id: str = eqx.field(static=True)
 
 
+@final
 class HomogeneousEquilibriumCavitationMaterial(AbstractBarotropicMaterial):
-    """Isothermal homogeneous-equilibrium liquid-vapour barotrope."""
+    """Isothermal homogeneous-equilibrium liquid-vapor barotrope."""
 
     saturation_pressure: float = eqx.field(static=True)
     vapor_density: float = eqx.field(static=True)
@@ -592,5 +700,6 @@ __all__ = [
     "CavitationBarotropicBranch",
     "CavitationBarotropicState",
     "HomogeneousEquilibriumCavitationMaterial",
+    "LinearBarotropicMaterial",
     "TaitBarotropicMaterial",
 ]

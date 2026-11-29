@@ -328,6 +328,10 @@ _FACADE_EXPORT_MODULES: dict[str, str] = {
     "support_epoch_relation": "._runtime",
     "SupportEpochChain": "._runtime",
     "resume_support_epochs": "._runtime",
+    "GMLSDeviatoricStressOperator": "._viscoplastic_stress",
+    "GMLSDeviatoricStressResult": "._viscoplastic_stress",
+    "GMLSMomentRegularization": "._viscoplastic_stress",
+    "MomentumDefectLedger": "._viscoplastic_stress",
 }
 
 __all__ = list(_FACADE_EXPORT_MODULES)
@@ -724,6 +728,12 @@ if TYPE_CHECKING:
         MeshfreeRowStatus as MeshfreeRowStatus,
         StencilAcceptance as StencilAcceptance,
         StencilWeightKernel as StencilWeightKernel,
+    )
+    from ._viscoplastic_stress import (
+        GMLSDeviatoricStressOperator as GMLSDeviatoricStressOperator,
+        GMLSDeviatoricStressResult as GMLSDeviatoricStressResult,
+        GMLSMomentRegularization as GMLSMomentRegularization,
+        MomentumDefectLedger as MomentumDefectLedger,
     )
 
 

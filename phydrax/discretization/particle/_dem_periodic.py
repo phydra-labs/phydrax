@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
-from typing import Literal, TYPE_CHECKING, TypeAlias
+from typing import assert_never, final, Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -15,9 +16,15 @@ from jax.typing import ArrayLike, DTypeLike
 from phydrax.ein import contract
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from ..._meshcore import delaunay_3d
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...linalg import inverse_small_linear, SmallLinearSolvePlan
+from ...linalg import (
+    inverse_small_linear,
+    polar_rotation3,
+    SmallLinearSolvePlan,
+    solve_small_linear,
+)
 from ...typing import checked, parse
 from .._periodic_cell import PeriodicCell
 from ._pairwise import particle_pair_geometry
@@ -83,9 +90,11 @@ class PeriodicNeighborhoodEnvelope(StrictModule, NonTrainableState):
         ):
             raise ValueError("Periodic neighborhood envelope bounds are invalid.")
         actual_singular = float(np.min(np.linalg.svd(vectors, compute_uv=False)))
-        inverse = np.linalg.inv(vectors)
+        if actual_singular < singular:
+            raise ValueError("Reference cell lies outside its declared envelope.")
+        inverse = np.linalg.solve(vectors, np.eye(vectors.shape[0], dtype=np.float64))
         actual_height = float(np.min(1.0 / np.linalg.norm(inverse, axis=0)))
-        if actual_singular < singular or actual_height < height:
+        if actual_height < height:
             raise ValueError("Reference cell lies outside its declared envelope.")
         self.reference_vectors = jnp.asarray(vectors)
         self.minimum_singular_value = singular
@@ -605,7 +614,17 @@ def dem_bulk_stress(
         total_stress,
         pressure,
         volume,
-        jnp.sqrt(jnp.sum((total_stress - total_stress.T) ** 2)),
+        jnp.where(
+            jnp.sum((total_stress - total_stress.T) ** 2) > 0.0,
+            jnp.sqrt(
+                jnp.where(
+                    jnp.sum((total_stress - total_stress.T) ** 2) > 0.0,
+                    jnp.sum((total_stress - total_stress.T) ** 2),
+                    1.0,
+                )
+            ),
+            0.0,
+        ),
         jnp.asarray(cell.origin, dtype=total_stress.dtype),
         successful,
         "cell_comoving",
@@ -620,14 +639,615 @@ def _cell_determinant(vectors: Array, /) -> Array:
     raise ValueError("DEM periodic cells require dimension two or three.")
 
 
+# ---------------------------------------------------------------------------
+# Unimodular Periodic Cell Flip (Lagrange Lattice Reduction)
+# ---------------------------------------------------------------------------
+
+
+PeriodicCellBasisLayout: TypeAlias = Literal["columns", "rows"]
+
+
+def _int_matrix_determinant(matrix: Array, /) -> Array:
+    if matrix.shape == (2, 2):
+        return matrix[0, 0] * matrix[1, 1] - matrix[0, 1] * matrix[1, 0]
+    if matrix.shape == (3, 3):
+        c0 = matrix[1, 1] * matrix[2, 2] - matrix[1, 2] * matrix[2, 1]
+        c1 = matrix[1, 2] * matrix[2, 0] - matrix[1, 0] * matrix[2, 2]
+        c2 = matrix[1, 0] * matrix[2, 1] - matrix[1, 1] * matrix[2, 0]
+        return matrix[0, 0] * c0 + matrix[0, 1] * c1 + matrix[0, 2] * c2
+    raise ValueError("Unimodular determinant requires a 2x2 or 3x3 integer matrix.")
+
+
+@final
+class PeriodicCellFlipResult(StrictModule):
+    """Unimodular lattice-reduced periodic cell and consistently wrapped positions."""
+
+    cell_matrix: Array
+    positions: Array
+    unimodular_matrix: Array
+    image_shifts: Array
+    determinant: Array
+    flipped: Array
+    successful: Array
+
+
+def _lagrange_reduce_columns(h_col: Array, iterations: int, /) -> tuple[Array, Array]:
+    """Apply pairwise unimodular column size-reduction keeping ``det(T) == 1``."""
+    dim = h_col.shape[0]
+    pairs: tuple[tuple[int, int], ...] = (
+        ((0, 1), (1, 0)) if dim == 2 else ((0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1))
+    )
+
+    def reduce_pass(_: int, carry: tuple[Array, Array]) -> tuple[Array, Array]:
+        h_curr, t_curr = carry
+        for i, j in pairs:
+            col_i = h_curr[:, i]
+            col_j = h_curr[:, j]
+            norm_sq = jnp.dot(col_i, col_i)
+            safe_norm = jnp.where(norm_sq > 0.0, norm_sq, 1.0)
+            mu = jnp.where(
+                norm_sq > 0.0, jnp.round(jnp.dot(col_j, col_i) / safe_norm), 0.0
+            )
+            m = mu.astype(jnp.int64)
+            h_curr = h_curr.at[:, j].add(-mu * col_i)
+            t_curr = t_curr.at[:, j].add(-m * t_curr[:, i])
+        return h_curr, t_curr
+
+    return jax.lax.fori_loop(
+        0, iterations, reduce_pass, (h_col, jnp.eye(dim, dtype=jnp.int64))
+    )
+
+
+def _wrap_positions_in_columns(h_col: Array, pos: Array, /) -> tuple[Array, Array, Array]:
+    """Wrap Cartesian positions into ``[0, 1)^d`` of column-basis cell ``h_col``."""
+    dim = h_col.shape[0]
+    if pos.shape[0] == 0:
+        return pos, jnp.zeros((0, dim), dtype=jnp.int64), jnp.asarray(True)
+    solve_plan = SmallLinearSolvePlan(
+        dim, maximum_condition=float(np.finfo(np.float64).max)
+    )
+    frac_solve = solve_small_linear(solve_plan, h_col, pos.T)
+    shifts = jax.lax.stop_gradient(jnp.floor(frac_solve.value.T).astype(jnp.int64))
+    translation = contract("ni,ji->nj", shifts.astype(pos.dtype), h_col)
+    return pos - translation, shifts, frac_solve.successful
+
+
+def flip_periodic_cell(
+    cell_matrix: ArrayLike,
+    positions: ArrayLike,
+    /,
+    *,
+    basis: PeriodicCellBasisLayout = "columns",
+    max_iterations: int = 16,
+) -> PeriodicCellFlipResult:
+    """Apply unimodular Lagrange lattice reduction ``H_new = H @ T`` with ``det(T) == 1``.
+
+    Eliminates extreme cell skew under large simple shear while preserving the
+    exact periodic lattice and all minimum-image pairwise distances.
+    """
+    layout = parse(basis, PeriodicCellBasisLayout, "basis")
+    iterations = int(max_iterations)
+    if iterations <= 0:
+        raise ValueError("max_iterations must be positive.")
+    h_in = jnp.asarray(cell_matrix)
+    pos = jnp.asarray(positions, dtype=h_in.dtype)
+    if h_in.ndim != 2 or h_in.shape[0] != h_in.shape[1] or h_in.shape[0] not in (2, 3):
+        raise ValueError("cell_matrix must be a 2x2 or 3x3 matrix.")
+    dim = h_in.shape[0]
+    if pos.ndim != 2 or pos.shape[1] != dim:
+        raise ValueError("positions must have shape (N, d) matching cell_matrix.")
+
+    match layout:
+        case "columns":
+            h_col = h_in
+        case "rows":
+            h_col = h_in.T
+        case _:
+            assert_never(layout)
+
+    h_col_new, t_col = _lagrange_reduce_columns(h_col, iterations)
+    wrapped, shifts, solve_ok = _wrap_positions_in_columns(h_col_new, pos)
+    det_t = _int_matrix_determinant(t_col)
+    flipped = jnp.any(t_col != jnp.eye(dim, dtype=jnp.int64))
+    match layout:
+        case "columns":
+            h_out, t_out = h_col_new, t_col
+        case "rows":
+            h_out, t_out = h_col_new.T, t_col.T
+        case _:
+            assert_never(layout)
+
+    successful = (
+        solve_ok
+        & (det_t == 1)
+        & jnp.all(jnp.isfinite(h_out))
+        & jnp.all(jnp.isfinite(wrapped))
+    )
+    return PeriodicCellFlipResult(
+        cell_matrix=h_out,
+        positions=wrapped,
+        unimodular_matrix=t_out,
+        image_shifts=shifts,
+        determinant=det_t,
+        flipped=flipped,
+        successful=successful,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Objective Polar-Decomposition 6-Component Voigt Peri3d Stress Controller
+# ---------------------------------------------------------------------------
+
+
+def _tensor3_to_voigt6(tensor: Array, /) -> Array:
+    """Symmetric 3x3 tensor to Voigt ``[xx, yy, zz, yz, xz, xy]``."""
+    sym = 0.5 * (tensor + tensor.T)
+    return jnp.stack((sym[0, 0], sym[1, 1], sym[2, 2], sym[1, 2], sym[0, 2], sym[0, 1]))
+
+
+def _voigt6_to_tensor3(voigt: Array, /) -> Array:
+    """Voigt ``[xx, yy, zz, yz, xz, xy]`` to symmetric 3x3 tensor."""
+    return jnp.array(
+        [
+            [voigt[0], voigt[5], voigt[4]],
+            [voigt[5], voigt[1], voigt[3]],
+            [voigt[4], voigt[3], voigt[2]],
+        ],
+        dtype=voigt.dtype,
+    )
+
+
+@final
+class Peri3dStressControllerState(StrictModule):
+    """Integral stress-error state for :class:`Peri3dStressControllerPlan`."""
+
+    integral_error_voigt: Array
+    step_count: Array
+
+
+@final
+class Peri3dStressControlEvaluation(StrictModule):
+    """Updated 3x3 periodic cell, objective/lab strain rates, polar rotation, and error."""
+
+    next_cell_matrix: Array
+    strain_rate_lab: Array
+    strain_rate_objective: Array
+    rotation_matrix: Array
+    objective_stress_voigt: Array
+    stress_error_voigt: Array
+    next_state: Peri3dStressControllerState
+    successful: Array
+
+
+@final
+class Peri3dStressControllerPlan(StrictModule, NonTrainableState):
+    """Objective polar-decomposition 6-component Voigt stress/strain-path controller.
+
+    Rotates observed Cauchy stress into the co-rotational frame via
+    :func:`phydrax.linalg.polar_rotation3`, regulates stress-masked Voigt
+    components ``[xx, yy, zz, yz, xz, xy]`` while prescribing strain rates on
+    the complement, and pushes the symmetric strain rate back to the laboratory
+    frame to advance the 3x3 periodic cell matrix.
+
+    ``basis="columns"`` interprets columns of ``cell_matrix`` as lattice vectors
+    (``F = H @ H_0^{-1}``, ``H_next = (I + dt D) @ H``); ``basis="rows"`` matches
+    :class:`PeriodicCell` / :class:`DEMPeriodicCellControlPlan` row-vector storage
+    (``H_next = H + H @ (dt D)^T``).
+    """
+
+    stress_mask: Array
+    target_stress: Array
+    target_strain_rate: Array
+    kp_gain: Array
+    ki_gain: Array
+    max_strain_rate: float = eqx.field(static=True)
+    basis: PeriodicCellBasisLayout = eqx.field(static=True)
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        stress_mask: ArrayLike,
+        target_stress: ArrayLike,
+        target_strain_rate: ArrayLike,
+        *,
+        max_strain_rate: float,
+        kp_gain: ArrayLike | float,
+        ki_gain: ArrayLike | float = 0.0,
+        basis: PeriodicCellBasisLayout = "columns",
+    ) -> None:
+        mask = np.asarray(stress_mask, dtype=np.bool_)
+        t_stress = np.asarray(target_stress, dtype=np.float64)
+        t_rate = np.asarray(target_strain_rate, dtype=np.float64)
+        kp = np.asarray(kp_gain, dtype=np.float64)
+        ki = np.asarray(ki_gain, dtype=np.float64)
+        if kp.ndim == 0:
+            kp = np.full((6,), float(kp), dtype=np.float64)
+        if ki.ndim == 0:
+            ki = np.full((6,), float(ki), dtype=np.float64)
+        if (
+            mask.shape != (6,)
+            or t_stress.shape != (6,)
+            or t_rate.shape != (6,)
+            or kp.shape != (6,)
+            or ki.shape != (6,)
+        ):
+            raise ValueError(
+                "Peri3dStressControllerPlan Voigt inputs must have shape (6,)."
+            )
+        if (
+            np.any(~np.isfinite(t_stress))
+            or np.any(~np.isfinite(t_rate))
+            or np.any(~np.isfinite(kp))
+            or np.any(~np.isfinite(ki))
+        ):
+            raise ValueError(
+                "Peri3dStressControllerPlan targets and gains must be finite."
+            )
+        if np.any(mask & (kp <= 0.0)) or np.any(ki < 0.0):
+            raise ValueError(
+                "Stress-controlled kp_gain must be positive and ki_gain >= 0."
+            )
+        max_rate = float(max_strain_rate)
+        if not np.isfinite(max_rate) or max_rate <= 0.0:
+            raise ValueError("max_strain_rate must be finite and positive.")
+        layout = parse(basis, PeriodicCellBasisLayout, "basis")
+
+        self.stress_mask = jnp.asarray(mask, dtype=jnp.bool_)
+        self.target_stress = jnp.asarray(t_stress)
+        self.target_strain_rate = jnp.asarray(t_rate)
+        self.kp_gain = jnp.asarray(kp)
+        self.ki_gain = jnp.asarray(ki)
+        self.max_strain_rate = max_rate
+        self.basis = layout
+        self.plan_id = canonical_fingerprint(
+            {
+                "kind": "peri3d-stress-controller",
+                "basis": layout,
+                "values": array_tree_fingerprint(
+                    {
+                        "stress_mask": mask,
+                        "target_stress": t_stress,
+                        "target_strain_rate": t_rate,
+                        "kp_gain": kp,
+                        "ki_gain": ki,
+                    }
+                ),
+                "max_strain_rate": max_rate,
+            }
+        )
+
+    def initialize_state(
+        self, dtype: DTypeLike = jnp.float64, /
+    ) -> Peri3dStressControllerState:
+        return Peri3dStressControllerState(
+            integral_error_voigt=jnp.zeros((6,), dtype=dtype),
+            step_count=jnp.zeros((), dtype=jnp.int32),
+        )
+
+    def step(
+        self,
+        cell_matrix: ArrayLike,
+        observed_stress: ArrayLike,
+        step_size: ArrayLike,
+        /,
+        *,
+        reference_cell: ArrayLike | None = None,
+        state: Peri3dStressControllerState | None = None,
+    ) -> Peri3dStressControlEvaluation:
+        h_curr = jnp.asarray(cell_matrix)
+        dtype = h_curr.dtype
+        sigma_lab = jnp.asarray(observed_stress, dtype=dtype)
+        dt = jnp.asarray(step_size, dtype=dtype)
+        if h_curr.shape != (3, 3) or sigma_lab.shape != (3, 3):
+            raise ValueError(
+                "Peri3dStressControllerPlan requires 3x3 cell and stress matrices."
+            )
+        curr_state = self.initialize_state(dtype) if state is None else state
+        match self.basis:
+            case "columns":
+                h_col = h_curr
+            case "rows":
+                h_col = h_curr.T
+            case _:
+                assert_never(self.basis)
+
+        if reference_cell is None:
+            rotation = jnp.eye(3, dtype=dtype)
+            polar_ok = jnp.asarray(True)
+        else:
+            h_ref = jnp.asarray(reference_cell, dtype=dtype)
+            if h_ref.shape != (3, 3):
+                raise ValueError("reference_cell must have shape (3, 3).")
+            match self.basis:
+                case "columns":
+                    h_ref_col = h_ref
+                case "rows":
+                    h_ref_col = h_ref.T
+                case _:
+                    assert_never(self.basis)
+            # Deformation gradient F = H_col @ H_ref_col^{-1} solved without explicit inversion.
+            defgrad_solve = solve_small_linear(
+                SmallLinearSolvePlan(3), h_ref_col.T, h_col.T
+            )
+            defgrad = defgrad_solve.value.T
+            polar = polar_rotation3(defgrad)
+            rotation = polar.value.astype(dtype)
+            polar_ok = defgrad_solve.successful & polar.successful
+
+        sigma_obj = rotation.T @ sigma_lab @ rotation
+        sigma_voigt = _tensor3_to_voigt6(sigma_obj)
+        error_voigt = self.target_stress.astype(dtype) - sigma_voigt
+        trial_integral = curr_state.integral_error_voigt + jnp.where(
+            self.stress_mask, error_voigt * jnp.maximum(dt, 0.0), 0.0
+        )
+        trial_servo_rate = (
+            self.kp_gain.astype(dtype) * error_voigt
+            + self.ki_gain.astype(dtype) * trial_integral
+        )
+        raw_rate = jnp.where(
+            self.stress_mask, trial_servo_rate, self.target_strain_rate.astype(dtype)
+        )
+        clamped_rate = jnp.clip(raw_rate, -self.max_strain_rate, self.max_strain_rate)
+        # Conditional-integration anti-windup prevents integral accumulation during saturation.
+        saturated_pushing = ((raw_rate > self.max_strain_rate) & (error_voigt > 0.0)) | (
+            (raw_rate < -self.max_strain_rate) & (error_voigt < 0.0)
+        )
+        next_integral = jnp.where(
+            self.stress_mask & ~saturated_pushing,
+            trial_integral,
+            curr_state.integral_error_voigt,
+        )
+
+        d_obj = _voigt6_to_tensor3(clamped_rate)
+        d_lab = rotation @ d_obj @ rotation.T
+        h_next_col = (jnp.eye(3, dtype=dtype) + dt * d_lab) @ h_col
+        match self.basis:
+            case "columns":
+                h_next = h_next_col
+            case "rows":
+                h_next = h_next_col.T
+            case _:
+                assert_never(self.basis)
+        det_next = _cell_determinant(h_next_col)
+
+        next_state = Peri3dStressControllerState(
+            integral_error_voigt=next_integral,
+            step_count=curr_state.step_count + jnp.asarray(1, dtype=jnp.int32),
+        )
+        successful = (
+            polar_ok
+            & (dt > 0.0)
+            & jnp.all(jnp.isfinite(h_next))
+            & jnp.isfinite(det_next)
+            & (det_next > 0.0)
+        )
+        return Peri3dStressControlEvaluation(
+            next_cell_matrix=h_next,
+            strain_rate_lab=d_lab,
+            strain_rate_objective=d_obj,
+            rotation_matrix=rotation,
+            objective_stress_voigt=sigma_voigt,
+            stress_error_voigt=error_voigt,
+            next_state=next_state,
+            successful=successful,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Alpha-Shape Flexible Membrane Confinement (Native meshcore.delaunay_3d)
+# ---------------------------------------------------------------------------
+
+
+def _tetrahedron_circumradii(points: np.ndarray, tetrahedra: np.ndarray, /) -> np.ndarray:
+    """Exact circumradii for 3-D tetrahedra ``(T, 4)``."""
+    p0 = points[tetrahedra[:, 0]]
+    a = points[tetrahedra[:, 1]] - p0
+    b = points[tetrahedra[:, 2]] - p0
+    c = points[tetrahedra[:, 3]] - p0
+    cross_bc = np.cross(b, c)
+    cross_ca = np.cross(c, a)
+    cross_ab = np.cross(a, b)
+    det6 = np.sum(a * cross_bc, axis=-1)
+    a_sq = np.sum(a * a, axis=-1, keepdims=True)
+    b_sq = np.sum(b * b, axis=-1, keepdims=True)
+    c_sq = np.sum(c * c, axis=-1, keepdims=True)
+    numerator = a_sq * cross_bc + b_sq * cross_ca + c_sq * cross_ab
+    valid = np.abs(det6) > 1.0e-30
+    safe_det = np.where(valid, 2.0 * det6, 1.0)
+    radii = np.linalg.norm(numerator, axis=-1) / np.abs(safe_det)
+    return np.where(valid, radii, np.inf)
+
+
+def _extract_alpha_boundary_triangles(
+    points: np.ndarray, kept_tetrahedra: np.ndarray, /
+) -> np.ndarray:
+    """Extract outward-oriented boundary triangles belonging to exactly one kept tet."""
+    if kept_tetrahedra.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.int32)
+    p0 = points[kept_tetrahedra[:, 0]]
+    orient = np.sum(
+        (points[kept_tetrahedra[:, 1]] - p0)
+        * np.cross(
+            points[kept_tetrahedra[:, 2]] - p0, points[kept_tetrahedra[:, 3]] - p0
+        ),
+        axis=-1,
+    )
+    oriented = kept_tetrahedra.copy()
+    flip = orient < 0.0
+    if np.any(flip):
+        oriented[flip, 2], oriented[flip, 3] = (
+            oriented[flip, 3].copy(),
+            oriented[flip, 2].copy(),
+        )
+    # Four outward faces of positively oriented (v0, v1, v2, v3).
+    face_specs = ((0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3))
+    face_map: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+    counts: dict[tuple[int, int, int], int] = {}
+    for tet in oriented:
+        for i0, i1, i2 in face_specs:
+            tri = (int(tet[i0]), int(tet[i1]), int(tet[i2]))
+            a, b, c = sorted(tri)
+            key = (a, b, c)
+            counts[key] = counts.get(key, 0) + 1
+            face_map[key] = tri
+    boundary = [face_map[key] for key in sorted(counts) if counts[key] == 1]
+    if not boundary:
+        return np.zeros((0, 3), dtype=np.int32)
+    return np.asarray(boundary, dtype=np.int32)
+
+
+@final
+class AlphaShapeMembraneEvaluation(StrictModule):
+    """Host-built flexible membrane surface triangles and confining grain forces."""
+
+    particle_forces: Array
+    boundary_triangles: Array
+    outward_normals: Array
+    triangle_areas: Array
+    surface_particle_mask: Array
+    enclosed_volume: Array
+    net_force_residual: Array
+    kept_tetrahedra_count: int = eqx.field(static=True)
+    successful: Array
+
+
+@final
+class AlphaShapeMembraneConfinementPlan(StrictModule, NonTrainableState):
+    """Host-side alpha-shape flexible membrane confinement using ``meshcore.delaunay_3d``.
+
+    Triangulates particle centers in 3-D, keeps tetrahedra with circumradius
+    ``R_circ < alpha``, extracts the oriented closed boundary surface, and applies
+    exact hydrostatic fluid pressure ``F_i = (1/3) sum (-p_conf A_tri n_outward)``
+    to surface grains without rigid-wall artifacts.
+    """
+
+    alpha: float = eqx.field(static=True)
+    confining_pressure: float = eqx.field(static=True)
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        alpha: float,
+        confining_pressure: float,
+        *,
+        plan_id: str | None = None,
+    ) -> None:
+        alpha_ = float(alpha)
+        pressure = float(confining_pressure)
+        if np.isnan(alpha_) or alpha_ <= 0.0:
+            raise ValueError("alpha must be positive (or +inf for the convex hull).")
+        if not np.isfinite(pressure) or pressure < 0.0:
+            raise ValueError("confining_pressure must be finite and nonnegative.")
+        generated = canonical_fingerprint(
+            {
+                "kind": "alpha-shape-membrane-confinement",
+                "alpha": None if np.isinf(alpha_) else alpha_,
+                "confining_pressure": pressure,
+            }
+        )
+        identifier = generated if plan_id is None else str(plan_id)
+        if not identifier:
+            raise ValueError("plan_id must be nonempty.")
+        self.alpha = alpha_
+        self.confining_pressure = pressure
+        self.plan_id = identifier
+
+    def evaluate(
+        self,
+        positions: ArrayLike,
+        /,
+        *,
+        confining_pressure: float | None = None,
+    ) -> AlphaShapeMembraneEvaluation:
+        pts = np.asarray(positions, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] < 4:
+            raise ValueError(
+                "AlphaShapeMembraneConfinementPlan requires (N >= 4, 3) points."
+            )
+        if np.any(~np.isfinite(pts)):
+            raise ValueError("Membrane particle positions must be finite.")
+        p_conf = (
+            self.confining_pressure
+            if confining_pressure is None
+            else float(confining_pressure)
+        )
+        if not np.isfinite(p_conf) or p_conf < 0.0:
+            raise ValueError("confining_pressure must be finite and nonnegative.")
+
+        tetrahedra, _ = delaunay_3d(pts)
+        circumradii = _tetrahedron_circumradii(pts, tetrahedra)
+        kept = tetrahedra[circumradii < self.alpha]
+        triangles = _extract_alpha_boundary_triangles(pts, kept)
+
+        n_pts = pts.shape[0]
+        forces = np.zeros((n_pts, 3), dtype=np.float64)
+        surface_mask = np.zeros((n_pts,), dtype=np.bool_)
+        if triangles.shape[0] == 0:
+            return AlphaShapeMembraneEvaluation(
+                particle_forces=jnp.asarray(forces),
+                boundary_triangles=jnp.asarray(triangles),
+                outward_normals=jnp.zeros((0, 3), dtype=jnp.float64),
+                triangle_areas=jnp.zeros((0,), dtype=jnp.float64),
+                surface_particle_mask=jnp.asarray(surface_mask),
+                enclosed_volume=jnp.zeros((), dtype=jnp.float64),
+                net_force_residual=jnp.zeros((3,), dtype=jnp.float64),
+                kept_tetrahedra_count=kept.shape[0],
+                successful=jnp.asarray(False),
+            )
+
+        v0 = pts[triangles[:, 0]]
+        v1 = pts[triangles[:, 1]]
+        v2 = pts[triangles[:, 2]]
+        area_vectors = 0.5 * np.cross(v1 - v0, v2 - v0)
+        areas = np.linalg.norm(area_vectors, axis=-1)
+        safe_areas = np.where(areas > 0.0, areas, 1.0)
+        normals = area_vectors / safe_areas[:, None]
+        tri_forces = -p_conf * area_vectors
+        nodal_share = tri_forces / 3.0
+        for corner in range(3):
+            np.add.at(forces, triangles[:, corner], nodal_share)
+            surface_mask[triangles[:, corner]] = True
+
+        # Divergence theorem exact enclosed volume: (1/6) sum v0 . (v1 x v2).
+        volume = float(np.sum(np.sum(v0 * np.cross(v1, v2), axis=-1)) / 6.0)
+        net_residual = np.sum(forces, axis=0)
+        scale = max(p_conf * float(np.sum(areas)), 1.0)
+        balanced = float(np.linalg.norm(net_residual)) <= 1.0e-11 * scale
+        successful = (
+            kept.shape[0] > 0
+            and volume > 0.0
+            and bool(np.all(np.isfinite(forces)))
+            and balanced
+        )
+        return AlphaShapeMembraneEvaluation(
+            particle_forces=jnp.asarray(forces),
+            boundary_triangles=jnp.asarray(triangles),
+            outward_normals=jnp.asarray(normals),
+            triangle_areas=jnp.asarray(areas),
+            surface_particle_mask=jnp.asarray(surface_mask),
+            enclosed_volume=jnp.asarray(volume, dtype=jnp.float64),
+            net_force_residual=jnp.asarray(net_residual),
+            kept_tetrahedra_count=kept.shape[0],
+            successful=jnp.asarray(successful),
+        )
+
+
 __all__ = [
+    "AlphaShapeMembraneConfinementPlan",
+    "AlphaShapeMembraneEvaluation",
     "DEMBulkStress",
     "DEMBulkStressFrame",
     "DEMBulkStressPlan",
     "DEMPeriodicCellControlPlan",
     "DEMPeriodicCellState",
     "DEMPeriodicCellUpdate",
+    "Peri3dStressControlEvaluation",
+    "Peri3dStressControllerPlan",
+    "Peri3dStressControllerState",
+    "PeriodicCellBasisLayout",
+    "PeriodicCellFlipResult",
     "PeriodicNeighborhoodEnvelope",
     "PeriodicNeighborhoodEnvelopeEvidence",
     "dem_bulk_stress",
+    "flip_periodic_cell",
 ]
