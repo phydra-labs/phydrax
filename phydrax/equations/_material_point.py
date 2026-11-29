@@ -27,22 +27,19 @@ from ..discretization import (
 from ..discretization.mpm import (
     AbstractMPMNodalStoragePlan,
     ExplicitMPMMethodPlan,
+    LysmerKuhlemeyerDashpot,
+    MPMClaimTuple,
+    MPMIntendedUse,
     MPMNodalFieldPlan,
     MPMParticleDomainPlan,
     MPMResourcePolicy,
     MPMRuntimeState,
+    MPMSupportDecision,
+    PreparedMPMBoundaryLoad,
     PreparedMPMDynamics,
     PrescribedGridVelocityPlan,
     RigidMPMContactPlan,
-)
-from ..discretization.mpm._commercial import (
-    MPMClaimTuple,
-    MPMIntendedUse,
-    MPMSupportDecision,
-)
-from ..discretization.mpm._loads import (
-    LysmerKuhlemeyerDashpot,
-    PreparedMPMBoundaryLoad,
+    SparseBoxBoundaryPlan,
 )
 from ..discretization.particle import ParticleDiscretization
 from ..discretization.splatting import PreparedParticleGridSplat
@@ -419,6 +416,7 @@ def compile_material_point_problem(
     /,
     *,
     boundary: PrescribedGridVelocityPlan | None = None,
+    sparse_boundary: SparseBoxBoundaryPlan | None = None,
     contact: RigidMPMContactPlan | None = None,
     nodal_fields: MPMNodalFieldPlan | None = None,
     nodal_storage: AbstractMPMNodalStoragePlan | None = None,
@@ -434,6 +432,7 @@ def compile_material_point_problem(
         problem.material,
         particle_domain,
         boundary=boundary,
+        sparse_boundary=sparse_boundary,
         contact=contact,
         nodal_fields=nodal_fields,
         nodal_storage=nodal_storage,

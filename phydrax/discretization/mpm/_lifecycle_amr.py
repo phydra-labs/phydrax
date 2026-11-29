@@ -383,46 +383,119 @@ class MPMPageTablePlan(StrictModule, NonTrainableState):
     def insert(
         self, state: MPMPageTableState, keys: ArrayLike, values: ArrayLike, /
     ) -> tuple[MPMPageTableState, Array]:
+        """Vectorized parallel open-addressing insertion with deterministic collision priority."""
         keys_ = jnp.asarray(keys, dtype=jnp.int64)
         values_ = jnp.asarray(values, dtype=jnp.int32)
         if keys_.shape != values_.shape:
             raise ValueError("Page-table keys and values must share shape.")
+        flat_keys = keys_.reshape((-1,))
+        flat_values = values_.reshape((-1,))
+        item_count = flat_keys.size
+        if item_count == 0:
+            return state, jnp.zeros(keys_.shape, dtype=jnp.bool_)
 
-        def insert_one(
-            carry: tuple[MPMPageTableState, Array], item: tuple[Array, Array]
-        ) -> tuple[tuple[MPMPageTableState, Array], Array]:
-            current, overflow = carry
-            key, value = item
-            start = jnp.mod(key, self.capacity).astype(jnp.int32)
-
-            def probe_body(
-                index: int | Array, probe_carry: tuple[MPMPageTableState, Array]
-            ) -> tuple[MPMPageTableState, Array]:
-                table, inserted = probe_carry
-                slot = jnp.mod(start + index, self.capacity)
-                available = ~table.occupied[slot] | (table.keys[slot] == key)
-                write = ~inserted & available
-                next_table = MPMPageTableState(
-                    table.keys.at[slot].set(jnp.where(write, key, table.keys[slot])),
-                    table.values.at[slot].set(
-                        jnp.where(write, value, table.values[slot])
-                    ),
-                    table.occupied.at[slot].set(table.occupied[slot] | write),
-                    table.count + (write & ~table.occupied[slot]).astype(jnp.int32),
-                    table.overflow,
-                )
-                return next_table, inserted | write
-
-            table, inserted = jax.lax.fori_loop(
-                0, self.maximum_probes, probe_body, (current, jnp.asarray(False))
-            )
-            return (table, overflow | ~inserted), inserted
-
-        (table, overflow), inserted = jax.lax.scan(
-            insert_one, (state, state.overflow), (keys_.reshape(-1), values_.reshape(-1))
+        original = jnp.arange(item_count, dtype=jnp.int32)
+        order = jnp.lexsort((original, flat_keys)).astype(jnp.int32)
+        sorted_keys = flat_keys[order]
+        sorted_values = flat_values[order]
+        is_first = jnp.concatenate(
+            (jnp.ones((1,), dtype=jnp.bool_), sorted_keys[1:] != sorted_keys[:-1])
         )
+        is_last = jnp.concatenate(
+            (sorted_keys[:-1] != sorted_keys[1:], jnp.ones((1,), dtype=jnp.bool_))
+        )
+        group_id = jnp.cumsum(is_first.astype(jnp.int32)) - 1
+        # Earliest batch position per unique key gives strictly distinct deterministic priority.
+        group_first_priority = (
+            jnp.full((item_count,), item_count, dtype=jnp.int32).at[group_id].min(order)
+        )
+        priority = group_first_priority[group_id]
+
+        probe_limit = min(self.maximum_probes, self.capacity)
+        starts = jnp.mod(sorted_keys, self.capacity).astype(jnp.int32)
+        probe_offsets = jnp.arange(probe_limit, dtype=jnp.int32)
+        probe_slots = jnp.mod(starts[:, None] + probe_offsets[None, :], self.capacity)
+
+        # Phase A: parallel last-write-wins update of keys already present in the table.
+        matches = (
+            is_last[:, None]
+            & state.occupied[probe_slots]
+            & (state.keys[probe_slots] == sorted_keys[:, None])
+        )
+        found_existing = jnp.any(matches, axis=1)
+        existing_slot = probe_slots[original, jnp.argmax(matches, axis=1)]
+        update_slot = jnp.where(found_existing, existing_slot, self.capacity)
+        table = MPMPageTableState(
+            state.keys,
+            state.values.at[update_slot].set(sorted_values, mode="drop"),
+            state.occupied,
+            state.count,
+            state.overflow,
+        )
+        placed = found_existing
+        pending = is_last & ~placed
+        sentinel_priority = jnp.asarray(item_count, dtype=jnp.int32)
+
+        # Phase B: parallel open-addressing rounds over at most probe_limit steps.
+        def probe_round(
+            probe: int | Array,
+            carry: tuple[MPMPageTableState, Array, Array],
+        ) -> tuple[MPMPageTableState, Array, Array]:
+            current, current_placed, current_pending = carry
+            candidate_slot = jnp.mod(starts + probe, self.capacity)
+            can_claim = current_pending & ~current.occupied[candidate_slot]
+            claim_priority = jnp.where(can_claim, priority, sentinel_priority)
+            slot_winner = (
+                jnp.full((self.capacity,), sentinel_priority, dtype=jnp.int32)
+                .at[candidate_slot]
+                .min(claim_priority)
+            )
+            won = can_claim & (slot_winner[candidate_slot] == priority)
+            write_slot = jnp.where(won, candidate_slot, self.capacity)
+            next_table = MPMPageTableState(
+                current.keys.at[write_slot].set(sorted_keys, mode="drop"),
+                current.values.at[write_slot].set(sorted_values, mode="drop"),
+                current.occupied.at[write_slot].set(True, mode="drop"),
+                current.count + jnp.sum(won, dtype=jnp.int32),
+                current.overflow,
+            )
+            return next_table, current_placed | won, current_pending & ~won
+
+        table, placed, _ = jax.lax.fori_loop(
+            0, probe_limit, probe_round, (table, placed, pending)
+        )
+        group_placed = jnp.zeros((item_count,), dtype=jnp.bool_).at[group_id].max(placed)
+        inserted = (
+            jnp.zeros((item_count,), dtype=jnp.bool_)
+            .at[order]
+            .set(group_placed[group_id])
+        )
+        overflow = state.overflow | jnp.any(is_last & ~placed)
         table = eqx.tree_at(lambda value: value.overflow, table, overflow)
         return table, inserted.reshape(keys_.shape)
+
+    def lookup(self, state: MPMPageTableState, keys: ArrayLike, /) -> tuple[Array, Array]:
+        """Look up keys in parallel within ``maximum_probes`` linear probes."""
+        keys_ = jnp.asarray(keys, dtype=jnp.int64)
+        flat_keys = keys_.reshape((-1,))
+        if flat_keys.size == 0:
+            return (
+                jnp.full(keys_.shape, -1, dtype=jnp.int32),
+                jnp.zeros(keys_.shape, dtype=jnp.bool_),
+            )
+        probe_limit = min(self.maximum_probes, self.capacity)
+        starts = jnp.mod(flat_keys, self.capacity).astype(jnp.int32)
+        probe_offsets = jnp.arange(probe_limit, dtype=jnp.int32)
+        probe_slots = jnp.mod(starts[:, None] + probe_offsets[None, :], self.capacity)
+        matches = state.occupied[probe_slots] & (
+            state.keys[probe_slots] == flat_keys[:, None]
+        )
+        found = jnp.any(matches, axis=1)
+        slots = probe_slots[
+            jnp.arange(flat_keys.size, dtype=jnp.int32), jnp.argmax(matches, axis=1)
+        ]
+        values = jnp.where(found, state.values[slots], jnp.asarray(-1, dtype=jnp.int32))
+        return values.reshape(keys_.shape), found.reshape(keys_.shape)
 
 
 class MPMAMRPlan(StrictModule, NonTrainableState):
