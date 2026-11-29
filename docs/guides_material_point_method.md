@@ -397,7 +397,13 @@ A rollout retains scalar evidence independently of particle-state retention.
 
 | Capability | Qualified composition |
 |---|---|
-| USF, USL-minus, MUSL variants | Every prepared nodal field; accepted constraints are reapplied simultaneously |
+| USF, USL-minus, MUSL, and fused G2P2G variants | Single-field and multifield explicit schedules; `FusedG2P2GMPMSchedule` fuses G2P, constitutive update, and next-step P2G on dense single-field runs |
+| Velocity transfers | PIC, FLIP, APIC, `AFLIPTransferPlan`, and `ASFLIPTransferPlan` (stencil-box-clamped separable FLIP with decoupled PIC advection) |
+| Total-Lagrangian MPM | `TotalLagrangianMPMPlan` freezes reference splat routes and nodal masses with singular-value CFL `σ_min(F)` for both explicit and implicit steps |
+| Open-domain spline bases | `BoundaryModifiedBSplineBasis` and `QuadraticBernsteinBasis` alongside standard B-splines, uGIMP, cpGIMP, CPDI, and non-affine CPDI2 (`advect_corners`) |
+| Block-sparse storage and coordinate boundaries | Base-block closure `BlockSparseMPMNodalStoragePlan`, parallel `MPMPageTablePlan`, and coordinate-predicate `SparseBoxBoundaryPlan` forwarded through `compile_material_point_problem` |
+| Distributed execution | Static block ownership, owner migration, sparse halo-first boundary exchange, and transactional checkpoints |
+| Geotech workflows and couplings | `MaterialInducedBoundaryFrictionPlan`, `AdhesiveMPMContactPlan`, `KelvinVoigtBoundaryPlan`, `geostatic_k0_state`, `CundallDynamicRelaxationPlan`, `StagedExcavationConstructionPlan`, `MovingWindowGridOffsetPlan`, `SpatialMPMDEMCouplingPlan`, and `HierarchicalMPMDEMConstitutivePlan` |
 | Plane stress | Scalar isotropic and vector director-coupled closures with algorithmic tangents |
 | Finite-strain J2 and geomechanics | Explicit schedules and tangent-bearing implicit operators |
 | uGIMP | Explicit schedules and fixed-domain dense implicit routes |

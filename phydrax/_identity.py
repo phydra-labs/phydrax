@@ -257,7 +257,10 @@ class _CompilerPayload:
         if binding is None:
             from ._numerics._compensated_native import _forward_p, _transpose_p
             from .backends._result_storage import _publish_p, _reserve_p
-            from .discretization.mpm._moments_native import _moments_p
+            from .discretization.mpm._moments_native import (
+                _block_arena_p,
+                _moments_p,
+            )
             from .discretization.particle._articulated_kinematics import (
                 _motion_p,
                 _poses_p,
@@ -278,6 +281,7 @@ class _CompilerPayload:
                     _publish_p: "phydrax.backends._result_storage._publish_p",
                     _reserve_p: "phydrax.backends._result_storage._reserve_p",
                     _moments_p: "phydrax.discretization.mpm._moments_native._moments_p",
+                    _block_arena_p: "phydrax.discretization.mpm._moments_native._block_arena_p",
                     _motion_p: "phydrax.discretization.particle._articulated_kinematics._motion_p",
                     _poses_p: "phydrax.discretization.particle._articulated_kinematics._poses_p",
                     _velocity_p: "phydrax.discretization.particle._articulated_kinematics._velocity_p",

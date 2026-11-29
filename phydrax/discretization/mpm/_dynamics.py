@@ -15,6 +15,7 @@ from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
 from ..._fingerprint import canonical_fingerprint
+from ..._interpolation import GatherStencil
 from ..._numerics._compensated import compensated_sum
 from ..._precision import PrecisionEvidenceEnvelope
 from ..._strict import StrictModule
@@ -28,11 +29,13 @@ from .._core import (
     DiscretizationRole,
     PreparationReport,
 )
+from .._measure import DiscreteMeasure
 from ..particle import ParticleDiscretization
 from ..spatial import SparseBlockTopologyState
 from ..splatting import (
     ParticleGridSplatState,
     PreparedParticleGridSplat,
+    SplatBalanceEvidence,
     SplatDepositResult,
     SplatRouteScatterResult,
 )
@@ -62,6 +65,7 @@ from ._multifield_dynamics import multifield_step_detailed
 from ._phases import advance_grid_velocity, normalize_grid_momentum, update_deformation
 from ._schedule import (
     AffineMUSLMPMSchedule,
+    FusedG2P2GMPMSchedule,
     PostAdvectionMUSLMPMSchedule,
     USFMPMSchedule,
     USLMPMSchedule,
@@ -70,6 +74,7 @@ from ._storage import (
     AbstractMPMNodalStoragePlan,
     BlockSparseMPMNodalStoragePlan,
     DenseMPMNodalStoragePlan,
+    SparseBoxBoundaryPlan,
 )
 from ._transfer import (
     apic_particle_angular_momentum,
@@ -137,6 +142,7 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
     material: Any
     particle_domain: MPMParticleDomainPlan
     boundary: PrescribedGridVelocityPlan | None
+    sparse_boundary: SparseBoxBoundaryPlan | None
     contact: RigidMPMContactPlan | None
     boundary_loads: tuple[PreparedMPMBoundaryLoad, ...]
     dashpots: tuple[LysmerKuhlemeyerDashpot, ...]
@@ -167,6 +173,7 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         /,
         *,
         boundary: PrescribedGridVelocityPlan | None = None,
+        sparse_boundary: SparseBoxBoundaryPlan | None = None,
         contact: RigidMPMContactPlan | None = None,
         boundary_loads: tuple[PreparedMPMBoundaryLoad, ...] = (),
         dashpots: tuple[LysmerKuhlemeyerDashpot, ...] = (),
@@ -186,6 +193,12 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         """
         if boundary is not None and not isinstance(boundary, PrescribedGridVelocityPlan):
             raise TypeError("boundary must be PrescribedGridVelocityPlan or None.")
+        if sparse_boundary is not None and not isinstance(
+            sparse_boundary, SparseBoxBoundaryPlan
+        ):
+            raise TypeError("sparse_boundary must be SparseBoxBoundaryPlan or None.")
+        if boundary is not None and sparse_boundary is not None:
+            raise ValueError("Specify either boundary or sparse_boundary, not both.")
         if contact is not None and not isinstance(contact, RigidMPMContactPlan):
             raise TypeError("contact must be RigidMPMContactPlan or None.")
         fields = (
@@ -243,6 +256,14 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
             validate_axisymmetric_assignment(splat)
             if np.asarray(particle_domain.bounds)[0, 0] < 0.0:
                 raise ValueError("Axisymmetric MPM domain requires r >= 0.")
+        if isinstance(method.schedule, FusedG2P2GMPMSchedule):
+            if fields.field_count != 1:
+                raise ValueError("FusedG2P2GMPMSchedule requires a single nodal field.")
+            if not isinstance(storage, DenseMPMNodalStoragePlan):
+                raise ValueError("FusedG2P2GMPMSchedule requires dense nodal storage.")
+            if geometry.kind != "cartesian":
+                raise ValueError("FusedG2P2GMPMSchedule requires Cartesian geometry.")
+            method.schedule.resolved_block_shape(dimension)
         if tuple(splat.layout.axis_entities) != ("point",) * dimension:
             raise ValueError("Explicit MPM requires a nodal tensor-grid target.")
         assignment_capabilities = splat.plan.assignment.capabilities
@@ -304,18 +325,42 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                 raise ValueError("Dashpot layout must match the MPM nodal grid.")
             if dashpot.field_slot >= fields.field_count:
                 raise ValueError("Dashpot field slot is outside the nodal fields.")
-        if geometry.kind == "axisymmetric" and boundary is not None:
-            radial_axis = np.asarray(splat.layout.coordinates_by_axis[0]) == 0.0
-            axis_mask = np.zeros(splat.target_shape + (dimension,), dtype=np.bool_)
-            axis_mask[..., 0] = radial_axis[:, None]
-            if np.any(
-                axis_mask
-                & np.asarray(boundary.mask)
-                & (np.asarray(boundary.values) != 0.0)
-            ):
-                raise ValueError(
-                    "Axisymmetric MPM axis nodes require prescribed v_r = 0."
-                )
+        if geometry.kind == "axisymmetric":
+            if boundary is not None:
+                radial_axis = np.asarray(splat.layout.coordinates_by_axis[0]) == 0.0
+                axis_mask = np.zeros(splat.target_shape + (dimension,), dtype=np.bool_)
+                axis_mask[..., 0] = radial_axis[:, None]
+                if np.any(
+                    axis_mask
+                    & np.asarray(boundary.mask)
+                    & (np.asarray(boundary.values) != 0.0)
+                ):
+                    raise ValueError(
+                        "Axisymmetric MPM axis nodes require prescribed v_r = 0."
+                    )
+            if sparse_boundary is not None:
+                if sparse_boundary.dimension != dimension:
+                    raise ValueError(
+                        "SparseBoxBoundaryPlan dimension must match the MPM nodal grid."
+                    )
+                radial_axis = np.asarray(splat.layout.coordinates_by_axis[0]) == 0.0
+                if np.any(radial_axis):
+                    z_coords = np.asarray(
+                        splat.layout.coordinates_by_axis[1], dtype=np.float64
+                    )
+                    probe = jnp.stack(
+                        (jnp.zeros_like(z_coords), jnp.asarray(z_coords)), axis=-1
+                    )
+                    probe_mask, probe_values = sparse_boundary.evaluate_mask_and_values(
+                        probe
+                    )
+                    if np.any(
+                        np.asarray(probe_mask[:, 0])
+                        & (np.asarray(probe_values[:, 0]) != 0.0)
+                    ):
+                        raise ValueError(
+                            "Axisymmetric MPM axis nodes require prescribed v_r = 0."
+                        )
         axes = splat.plan.target.structured_axes
         coordinates = splat.layout.coordinates_by_axis
         spacings = []
@@ -377,21 +422,44 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
             dimension,
         ):
             raise ValueError("Prescribed boundary layout must match the MPM nodal grid.")
-
-        if boundary is not None and contact is not None:
-            overlap_coordinates = grid_coordinates
-            if isinstance(storage, BlockSparseMPMNodalStoragePlan):
-                overlap_mesh = jnp.meshgrid(*coordinates, indexing="ij")
-                overlap_coordinates = jnp.stack(overlap_mesh, axis=-1).reshape(
-                    (-1, dimension)
-                )
-            overlap = np.asarray(contact.prospective_mask(overlap_coordinates)).reshape(
-                splat.target_shape
+        if sparse_boundary is not None and sparse_boundary.dimension != dimension:
+            raise ValueError(
+                "SparseBoxBoundaryPlan dimension must match the MPM nodal grid."
             )
-            if np.any(overlap[..., None] & np.asarray(boundary.mask)):
-                raise ValueError(
-                    "Prescribed velocity and rigid contact regions must be disjoint."
-                )
+
+        if (boundary is not None or sparse_boundary is not None) and contact is not None:
+            if sparse_boundary is not None:
+                if splat.materialized_target:
+                    overlap_coordinates = grid_coordinates
+                    if isinstance(storage, BlockSparseMPMNodalStoragePlan):
+                        overlap_mesh = jnp.meshgrid(*coordinates, indexing="ij")
+                        overlap_coordinates = jnp.stack(overlap_mesh, axis=-1).reshape(
+                            (-1, dimension)
+                        )
+                    overlap = np.asarray(
+                        contact.prospective_mask(overlap_coordinates)
+                    ).reshape(splat.target_shape)
+                    boundary_mask, _ = sparse_boundary.evaluate_mask_and_values(
+                        overlap_coordinates.reshape(splat.target_shape + (dimension,))
+                    )
+                    if np.any(overlap[..., None] & np.asarray(boundary_mask)):
+                        raise ValueError(
+                            "Prescribed velocity and rigid contact regions must be disjoint."
+                        )
+            elif boundary is not None:
+                overlap_coordinates = grid_coordinates
+                if isinstance(storage, BlockSparseMPMNodalStoragePlan):
+                    overlap_mesh = jnp.meshgrid(*coordinates, indexing="ij")
+                    overlap_coordinates = jnp.stack(overlap_mesh, axis=-1).reshape(
+                        (-1, dimension)
+                    )
+                overlap = np.asarray(
+                    contact.prospective_mask(overlap_coordinates)
+                ).reshape(splat.target_shape)
+                if np.any(overlap[..., None] & np.asarray(boundary.mask)):
+                    raise ValueError(
+                        "Prescribed velocity and rigid contact regions must be disjoint."
+                    )
         resource = MPMResourcePolicy() if resource_policy is None else resource_policy
         if not isinstance(resource, MPMResourcePolicy):
             raise TypeError("resource_policy must be MPMResourcePolicy or None.")
@@ -508,6 +576,7 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         self.geometry = geometry
         self.particle_domain = particle_domain
         self.boundary = boundary
+        self.sparse_boundary = sparse_boundary
         self.contact = contact
         self.boundary_loads = tuple(boundary_loads)
         self.dashpots = tuple(dashpots)
@@ -533,7 +602,11 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                 "method": method.method_id,
                 "material": material.plan_id,
                 "particle_domain": particle_domain.plan_id,
-                "boundary": None if boundary is None else boundary.plan_id,
+                "boundary": (
+                    boundary.plan_id
+                    if boundary is not None
+                    else (None if sparse_boundary is None else sparse_boundary.plan_id)
+                ),
                 "contact": None if contact is None else contact.plan_id,
                 "boundary_loads": tuple(load.prepared_id for load in boundary_loads),
                 "dashpots": tuple(dashpot.prepared_id for dashpot in dashpots),
@@ -693,42 +766,60 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         ).determinant
         return jnp.all(~active | (jnp.isfinite(determinant) & (determinant > 0.0)))
 
+    def _build_storage_state(
+        self,
+        routes: ParticleGridSplatState,
+        previous: SparseBlockTopologyState | None = None,
+        boundary_states: tuple[MPMBoundaryState, ...] = (),
+    ) -> tuple[SparseBlockTopologyState | None, GatherStencil | None]:
+        if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
+            if not self.boundary_loads:
+                built = self.nodal_storage.build_state(
+                    routes, previous, assignment=self.splat.plan.assignment
+                )
+                return built.topology, built.mapped_stencil
+            extra_logical = []
+            extra_valid = []
+            for load, boundary_state in zip(
+                self.boundary_loads, boundary_states, strict=True
+            ):
+                boundary_routes = load.build_routes(boundary_state)
+                extra_logical.append(boundary_routes.stencil.indices.reshape((-1,)))
+                extra_valid.append(boundary_routes.stencil.valid.reshape((-1,)))
+            built = self.nodal_storage.build_state(
+                routes,
+                previous,
+                extra_logical_indices=jnp.concatenate(tuple(extra_logical)),
+                extra_valid=jnp.concatenate(tuple(extra_valid)),
+                assignment=self.splat.plan.assignment,
+            )
+            return built.topology, built.mapped_stencil
+        return None, None
+
     def _build_storage(
         self,
         routes: ParticleGridSplatState,
         previous: SparseBlockTopologyState | None = None,
         boundary_states: tuple[MPMBoundaryState, ...] = (),
     ) -> SparseBlockTopologyState | None:
-        if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
-            if not self.boundary_loads:
-                return self.nodal_storage.build(routes, previous)
-            logical = [routes.stencil.indices.reshape((-1,))]
-            valid = [routes.stencil.valid.reshape((-1,))]
-            for load, boundary_state in zip(
-                self.boundary_loads, boundary_states, strict=True
-            ):
-                boundary_routes = load.build_routes(boundary_state)
-                logical.append(boundary_routes.stencil.indices.reshape((-1,)))
-                valid.append(boundary_routes.stencil.valid.reshape((-1,)))
-            logical_nodes = jnp.concatenate(tuple(logical))
-            valid_nodes = jnp.concatenate(tuple(valid))
-            topology = self.nodal_storage.topology_plan
-            if previous is None:
-                return topology.build(logical_nodes, valid_nodes)
-            return topology.refresh(previous, logical_nodes, valid_nodes).candidate
-        return None
+        return self._build_storage_state(routes, previous, boundary_states)[0]
 
     def _mapped_routes(
         self,
         routes: ParticleGridSplatState,
         storage_state: SparseBlockTopologyState | None,
+        /,
+        *,
+        mapped_stencil: GatherStencil | None = None,
     ) -> ParticleGridSplatState:
         if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
-            if not (storage_state is not None):
+            if storage_state is None:
                 raise RuntimeError(
                     "Internal invariant failed: storage_state is not None."
                 )
-            return self.nodal_storage.mapped_routes(routes, storage_state)
+            return self.nodal_storage.mapped_routes(
+                routes, storage_state, mapped_stencil=mapped_stencil
+            )
         return routes
 
     def _deposit_content(
@@ -736,14 +827,21 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         routes: ParticleGridSplatState,
         storage_state: SparseBlockTopologyState | None,
         content: ArrayLike,
+        /,
+        *,
+        mapped_stencil: GatherStencil | None = None,
     ) -> SplatDepositResult:
         if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
-            if not (storage_state is not None):
+            if storage_state is None:
                 raise RuntimeError(
                     "Internal invariant failed: storage_state is not None."
                 )
             return self.nodal_storage.deposit_content(
-                self.splat, routes, storage_state, content
+                self.splat,
+                routes,
+                storage_state,
+                content,
+                mapped_stencil=mapped_stencil,
             )
         return self.splat.deposit_content(routes, content)
 
@@ -752,14 +850,21 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         routes: ParticleGridSplatState,
         storage_state: SparseBlockTopologyState | None,
         payload: ArrayLike,
+        /,
+        *,
+        mapped_stencil: GatherStencil | None = None,
     ) -> SplatRouteScatterResult:
         if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
-            if not (storage_state is not None):
+            if storage_state is None:
                 raise RuntimeError(
                     "Internal invariant failed: storage_state is not None."
                 )
             return self.nodal_storage.scatter_route_payload(
-                self.splat, routes, storage_state, payload
+                self.splat,
+                routes,
+                storage_state,
+                payload,
+                mapped_stencil=mapped_stencil,
             )
         return self.splat.scatter_route_payload(routes, payload)
 
@@ -767,7 +872,7 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         self, storage_state: SparseBlockTopologyState | None
     ) -> Array:
         if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
-            if not (storage_state is not None):
+            if storage_state is None:
                 raise RuntimeError(
                     "Internal invariant failed: storage_state is not None."
                 )
@@ -778,7 +883,7 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         self, storage_state: SparseBlockTopologyState | None
     ) -> Array:
         if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
-            if not (storage_state is not None):
+            if storage_state is None:
                 raise RuntimeError(
                     "Internal invariant failed: storage_state is not None."
                 )
@@ -796,10 +901,20 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
     def _storage_boundary_data(
         self, storage_state: SparseBlockTopologyState | None
     ) -> tuple[Array, Array] | None:
+        if self.sparse_boundary is not None:
+            coordinates = self._storage_coordinates(storage_state).reshape(
+                self.nodal_shape + (self.dimension,)
+            )
+            node_valid = (
+                None
+                if storage_state is None
+                else storage_state.node_valid.reshape(self.nodal_shape)
+            )
+            return self.sparse_boundary.evaluate_mask_and_values(coordinates, node_valid)
         if self.boundary is None:
             return None
         if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
-            if not (storage_state is not None):
+            if storage_state is None:
                 raise RuntimeError(
                     "Internal invariant failed: storage_state is not None."
                 )
@@ -809,6 +924,50 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
             values = self.boundary.values.reshape((-1, self.dimension))[logical]
             return mask & valid[:, None], values
         return self.boundary.mask, self.boundary.values
+
+    def _apply_boundary(
+        self,
+        velocity: Array,
+        mass: Array,
+        step_size: Array,
+        storage_state: SparseBlockTopologyState | None,
+    ) -> PrescribedGridVelocityResult:
+        if self.sparse_boundary is not None:
+            coordinates = self._storage_coordinates(storage_state).reshape(
+                self.nodal_shape + (self.dimension,)
+            )
+            node_valid = (
+                None
+                if storage_state is None
+                else storage_state.node_valid.reshape(self.nodal_shape)
+            )
+            return self.sparse_boundary.apply_coordinates(
+                coordinates,
+                velocity,
+                mass,
+                step_size,
+                node_valid=node_valid,
+            )
+        if self.boundary is None:
+            return PrescribedGridVelocityResult(
+                velocity,
+                jnp.zeros((self.dimension,), dtype=velocity.dtype),
+                jnp.zeros((), dtype=velocity.dtype),
+                jnp.asarray(True),
+            )
+        if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
+            if storage_state is None:
+                raise RuntimeError(
+                    "Internal invariant failed: storage_state is not None."
+                )
+            return self.boundary.apply_indexed(
+                velocity,
+                mass,
+                step_size,
+                storage_state.logical_node_ids.reshape((-1,)),
+                storage_state.node_valid.reshape((-1,)),
+            )
+        return self.boundary.apply(velocity, mass, step_size)
 
     def _vector(self, name: str, value: ArrayLike) -> Array:
         array = self.splat.plan.precision.evaluation(value)
@@ -1615,6 +1774,113 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
 
         return jax.lax.cond(predictor.successful, advance, reject, operand=None)
 
+    def _fused_p2g_attempt(
+        self,
+        schedule: FusedG2P2GMPMSchedule,
+        routes: ParticleGridSplatState,
+        mass: Array,
+        route_payload: Array,
+        active: Array,
+        /,
+    ) -> tuple[SplatDepositResult, SplatRouteScatterResult, Array, Array, Array, Array]:
+        (
+            grid_mass,
+            grid_momentum,
+            internal_force,
+            external_force,
+            _,
+            _,
+            scatter_finite,
+        ) = schedule.bucketed_p2g(
+            routes, self.splat.target_shape, mass, route_payload, active
+        )
+        dtype = grid_mass.dtype
+        zero = jnp.zeros((), dtype=dtype)
+        active_mass = jnp.where(active, mass, zero)
+        fractions = routes.captured_fractions.astype(dtype)
+        supported_mass = active_mass * fractions
+        dropped_mass = active_mass - supported_mass
+        active_total = compensated_sum(active_mass)
+        supported_total = compensated_sum(supported_mass)
+        dropped_total = compensated_sum(dropped_mass)
+        dropped_abs = compensated_sum(jnp.abs(dropped_mass))
+        target_total = compensated_sum(grid_mass.reshape((-1,)))
+        defect = active_total - target_total - dropped_total
+        maximum_defect = jnp.abs(defect)
+        partition_defect = jnp.max(
+            jnp.where(active, jnp.abs(routes.partition_sums.astype(dtype) - 1.0), zero),
+            initial=zero,
+        )
+        eps = jnp.asarray(jnp.finfo(dtype).eps, dtype=dtype)
+        scale = jnp.maximum(
+            jnp.ones((), dtype=dtype),
+            jnp.maximum(
+                compensated_sum(jnp.abs(active_mass)),
+                compensated_sum(jnp.abs(grid_mass.reshape((-1,)))),
+            ),
+        )
+        tolerance = (
+            eps * jnp.asarray(max(64, routes.stencil.indices.size), dtype=dtype) * scale
+        )
+        closed_valid = (
+            routes.successful
+            & (dropped_abs == zero)
+            & (maximum_defect <= tolerance)
+            & (partition_defect <= tolerance)
+        )
+        balance = SplatBalanceEvidence(
+            active_source_total=active_total,
+            supported_source_total=supported_total,
+            dropped_source_total=dropped_total,
+            dropped_source_absolute_total=dropped_abs,
+            target_total=target_total,
+            balance_defect=defect,
+            maximum_absolute_balance_defect=maximum_defect,
+            maximum_partition_defect=partition_defect,
+            minimum_route_weight=routes.minimum_route_weight.astype(dtype),
+            valid_route_count=routes.valid_route_count,
+            tolerance=tolerance,
+            closed_domain_conservation_valid=closed_valid,
+            source_support_id=self.splat.source_support_id,
+            target_measure_id=self.splat.target_measure.measure_id,
+            execution_policy_id=self.splat.plan.execution.policy_id,
+            precision_policy_id=self.splat.plan.precision.policy_id,
+        )
+        if not isinstance(self.splat.target_measure, DiscreteMeasure):
+            raise RuntimeError(
+                "FusedG2P2GMPMSchedule requires a materialized discrete measure."
+            )
+        measure = self.splat.target_measure.weights.reshape(
+            self.splat.target_shape
+        ).astype(dtype)
+        density = grid_mass / measure
+        mass_ok = (
+            routes.successful
+            & scatter_finite
+            & jnp.all(jnp.isfinite(grid_mass))
+            & jnp.all(jnp.isfinite(density))
+            & jnp.isfinite(maximum_defect)
+        )
+        mass_result = SplatDepositResult(grid_mass, density, balance, mass_ok)
+        scattered_values = jnp.concatenate(
+            (grid_momentum, internal_force, external_force), axis=-1
+        )
+        scattered = SplatRouteScatterResult(
+            scattered_values,
+            routes.valid_route_count,
+            routes.successful & scatter_finite,
+            execution_policy_id=self.splat.plan.execution.policy_id,
+            precision_policy_id=self.splat.plan.precision.policy_id,
+        )
+        return (
+            mass_result,
+            scattered,
+            grid_mass,
+            grid_momentum,
+            internal_force,
+            external_force,
+        )
+
     def _predict_grid_attempt(
         self,
         state: MPMRuntimeState,
@@ -1627,8 +1893,12 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         *,
         first_piola_increment: Array | None = None,
         nodal_force_increment: Array | None = None,
+        mapped_stencil: GatherStencil | None = None,
     ) -> _MPMGridTrial:
-        execution_routes = self._mapped_routes(routes, storage_state)
+        execution_routes = self._mapped_routes(
+            routes, storage_state, mapped_stencil=mapped_stencil
+        )
+        cached_stencil = execution_routes.stencil if self.compact_storage else None
         particle = state.particles
         mass = (
             self.particles.safe_masses.astype(particle.position.dtype)
@@ -1638,7 +1908,6 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         acceleration_external, external_ok = self._external(
             state.time, particle, arguments
         )
-        mass_result = self._deposit_content(routes, storage_state, mass)
         p2g_affine = (
             particle.affine_velocity
             if self.method.transfer.requires_affine_state
@@ -1658,12 +1927,29 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
             active,
             physical_deformation_gradient=particle.physical_deformation_gradient,
         )
-        scattered = self._scatter_route_payload(routes, storage_state, route_payload)
         dimension = self.dimension
-        grid_mass = mass_result.content
-        grid_momentum = scattered.values[..., :dimension]
-        internal_force = scattered.values[..., dimension : 2 * dimension]
-        external_force = scattered.values[..., 2 * dimension :]
+        if isinstance(self.method.schedule, FusedG2P2GMPMSchedule):
+            (
+                mass_result,
+                scattered,
+                grid_mass,
+                grid_momentum,
+                internal_force,
+                external_force,
+            ) = self._fused_p2g_attempt(
+                self.method.schedule, execution_routes, mass, route_payload, active
+            )
+        else:
+            mass_result = self._deposit_content(
+                routes, storage_state, mass, mapped_stencil=cached_stencil
+            )
+            scattered = self._scatter_route_payload(
+                routes, storage_state, route_payload, mapped_stencil=cached_stencil
+            )
+            grid_mass = mass_result.content
+            grid_momentum = scattered.values[..., :dimension]
+            internal_force = scattered.values[..., dimension : 2 * dimension]
+            external_force = scattered.values[..., 2 * dimension :]
         increment_force = jnp.zeros_like(external_force)
         if first_piola_increment is not None:
             increment_payload = build_apic_route_payload(
@@ -1679,7 +1965,7 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                 physical_deformation_gradient=particle.physical_deformation_gradient,
             )
             increment_scatter = self._scatter_route_payload(
-                routes, storage_state, increment_payload
+                routes, storage_state, increment_payload, mapped_stencil=cached_stencil
             )
             increment_force = increment_scatter.values[..., dimension : 2 * dimension]
         if nodal_force_increment is not None:
@@ -1753,7 +2039,10 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                 ),
             )
             scheduled_scatter = self._scatter_route_payload(
-                routes, storage_state, scheduled_payload
+                routes,
+                storage_state,
+                scheduled_payload,
+                mapped_stencil=cached_stencil,
             )
             internal_force = scheduled_scatter.values[..., dimension : 2 * dimension]
             external_force = scheduled_scatter.values[..., 2 * dimension :]
@@ -1902,7 +2191,6 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         velocity_trial = trial.damped_velocity
         grid_mass = trial.grid.mass[0]
         storage_state = trial.storage_state
-        dimension = self.dimension
         contact_result = self._apply_contact(
             velocity_trial,
             grid_mass,
@@ -1911,30 +2199,9 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
             arguments,
             storage_state,
         )
-        if self.boundary is None:
-            boundary_result = PrescribedGridVelocityResult(
-                contact_result.velocity,
-                jnp.zeros((dimension,), dtype=velocity_trial.dtype),
-                jnp.zeros((), dtype=velocity_trial.dtype),
-                jnp.asarray(True),
-            )
-        else:
-            if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
-                if not (storage_state is not None):
-                    raise RuntimeError(
-                        "Internal invariant failed: storage_state is not None."
-                    )
-                boundary_result = self.boundary.apply_indexed(
-                    contact_result.velocity,
-                    grid_mass,
-                    dt,
-                    storage_state.logical_node_ids.reshape((-1,)),
-                    storage_state.node_valid.reshape((-1,)),
-                )
-            else:
-                boundary_result = self.boundary.apply(
-                    contact_result.velocity, grid_mass, dt
-                )
+        boundary_result = self._apply_boundary(
+            contact_result.velocity, grid_mass, dt, storage_state
+        )
         boundary_result = self._axis_boundary(boundary_result, grid_mass, storage_state)
         return contact_result, boundary_result
 
@@ -1975,15 +2242,27 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
         internal_force = trial.grid.internal_force[0]
         external_force = trial.grid.external_force[0]
         grid_active = trial.grid.active[0]
-        gathered = apply_velocity_transfer(
-            self.method.transfer,
-            self.method.advection,
-            execution_routes,
-            velocity_before,
-            grid_after,
-            particle.velocity,
-            active,
-        )
+        if isinstance(self.method.schedule, FusedG2P2GMPMSchedule):
+            gathered, _, _ = self.method.schedule.bucketed_g2p(
+                self.method.transfer,
+                self.method.advection,
+                execution_routes,
+                self.splat.target_shape,
+                velocity_before,
+                grid_after,
+                particle.velocity,
+                active,
+            )
+        else:
+            gathered = apply_velocity_transfer(
+                self.method.transfer,
+                self.method.advection,
+                execution_routes,
+                velocity_before,
+                grid_after,
+                particle.velocity,
+                active,
+            )
         candidate_position = particle.position + dt * gathered.advection_velocity
         second_mass_defect = jnp.asarray(0.0, dtype=grid_mass.dtype)
         second_momentum_defect = jnp.asarray(0.0, dtype=grid_mass.dtype)
@@ -2009,8 +2288,20 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                     assignment_input=second_input,
                     active_mask=active,
                 )
-            second_execution_routes = self._mapped_routes(second_routes, storage_state)
-            second_mass = self._deposit_content(second_routes, storage_state, mass)
+                second_execution_routes = self._mapped_routes(
+                    second_routes, storage_state
+                )
+            else:
+                second_execution_routes = execution_routes
+            second_stencil = (
+                second_execution_routes.stencil if self.compact_storage else None
+            )
+            second_mass = self._deposit_content(
+                second_routes,
+                storage_state,
+                mass,
+                mapped_stencil=second_stencil,
+            )
             affine_second = (
                 isinstance(
                     self.method.schedule,
@@ -2035,7 +2326,10 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                     active,
                 )
                 second_momentum_result = self._scatter_route_payload(
-                    second_routes, storage_state, second_payload
+                    second_routes,
+                    storage_state,
+                    second_payload,
+                    mapped_stencil=second_stencil,
                 )
                 second_particle_momentum = mass[:, None] * gathered.velocity
                 second_momentum_content = second_momentum_result.values[..., :dimension]
@@ -2046,6 +2340,7 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                     second_routes,
                     storage_state,
                     second_particle_momentum,
+                    mapped_stencil=second_stencil,
                 )
                 second_momentum_content = second_momentum_result.content
                 second_momentum_successful = second_momentum_result.successful
@@ -2062,30 +2357,9 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
                 arguments,
                 storage_state,
             )
-            if self.boundary is None:
-                second_boundary = PrescribedGridVelocityResult(
-                    second_contact.velocity,
-                    jnp.zeros((dimension,), dtype=grid_mass.dtype),
-                    jnp.zeros((), dtype=grid_mass.dtype),
-                    jnp.asarray(True),
-                )
-            else:
-                if isinstance(self.nodal_storage, BlockSparseMPMNodalStoragePlan):
-                    if not (storage_state is not None):
-                        raise RuntimeError(
-                            "Internal invariant failed: storage_state is not None."
-                        )
-                    second_boundary = self.boundary.apply_indexed(
-                        second_contact.velocity,
-                        second_mass.content,
-                        dt,
-                        storage_state.logical_node_ids.reshape((-1,)),
-                        storage_state.node_valid.reshape((-1,)),
-                    )
-                else:
-                    second_boundary = self.boundary.apply(
-                        second_contact.velocity, second_mass.content, dt
-                    )
+            second_boundary = self._apply_boundary(
+                second_contact.velocity, second_mass.content, dt, storage_state
+            )
             second_boundary = self._axis_boundary(
                 second_boundary, second_mass.content, storage_state
             )
@@ -2593,7 +2867,7 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
             assignment_input=state.assignment_input,
             active_mask=active,
         )
-        storage_state = self._build_storage(
+        storage_state, cached_stencil = self._build_storage_state(
             routes, state.storage_state, state.boundary_states
         )
         domain_ok = jnp.all(
@@ -2643,9 +2917,23 @@ class PreparedMPMDynamics(StrictModule, NonTrainableState):
 
         def execute(routes: ParticleGridSplatState) -> MPMStepResult:
             if self.nodal_fields.field_count > 1:
-                return multifield_step_detailed(self, state, dt, arguments, routes)
+                return multifield_step_detailed(
+                    self,
+                    state,
+                    dt,
+                    arguments,
+                    routes,
+                    storage_state=storage_state,
+                    mapped_stencil=cached_stencil,
+                )
             trial = self._predict_grid_attempt(
-                state, dt, arguments, routes, storage_state, active
+                state,
+                dt,
+                arguments,
+                routes,
+                storage_state,
+                active,
+                mapped_stencil=cached_stencil,
             )
 
             def unstable(_: None) -> MPMStepResult:

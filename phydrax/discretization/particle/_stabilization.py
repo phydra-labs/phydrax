@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from typing import Literal, TypeAlias
+from math import isfinite
+from typing import assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -21,6 +22,7 @@ from ..._trainable import NonTrainableState
 from ...linalg import SmallLinearSolvePlan, solve_small_linear
 from ...typing import parse
 from ._core import ParticleDiscretization
+from ._moment_regularization import invert_regularized_moment_matrix
 from ._pairwise import (
     ParticlePairGeometry,
     ParticlePairRelation,
@@ -37,14 +39,17 @@ FreeSurfaceDiffusionPolicy: TypeAlias = Literal[
 ArtificialViscosityActivation: TypeAlias = Literal[
     "approaching-only", "always", "smooth-approach"
 ]
+MomentRegularizationMode: TypeAlias = Literal["tikhonov", "cubic-ridge"]
 
 
+@final
 class SPHKernelNormalizationState(StrictModule):
     completeness: Array
     inverse_completeness: Array
     deficient_mask: Array
 
 
+@final
 class SPHFirstOrderCorrectionState(StrictModule):
     moment_matrix: Array
     correction_matrix: Array
@@ -53,25 +58,43 @@ class SPHFirstOrderCorrectionState(StrictModule):
     successful: Array
 
 
+@final
 class SPHFirstOrderGradientCorrectionPlan(StrictModule, NonTrainableState):
     regularization: float = eqx.field(static=True)
     maximum_condition: float = eqx.field(static=True)
+    regularization_mode: MomentRegularizationMode = eqx.field(static=True)
+    quality_target: float = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
     def __init__(
-        self, *, regularization: float = 1e-10, maximum_condition: float = 1e10
+        self,
+        *,
+        regularization: float = 1e-10,
+        maximum_condition: float = 1e10,
+        regularization_mode: MomentRegularizationMode = "tikhonov",
+        quality_target: float = 0.1,
     ) -> None:
-        if regularization < 0.0 or maximum_condition <= 1.0:
+        mode = parse(regularization_mode, MomentRegularizationMode, "regularization_mode")
+        reg = float(regularization)
+        max_cond = float(maximum_condition)
+        target = float(quality_target)
+        if not isfinite(reg) or reg < 0.0 or not isfinite(max_cond) or max_cond <= 1.0:
             raise ValueError("SPH correction regularization/condition are invalid.")
-        self.regularization = float(regularization)
-        self.maximum_condition = float(maximum_condition)
-        self.plan_id = canonical_fingerprint(
-            {
-                "kind": "sph-first-order-gradient-correction",
-                "regularization": regularization,
-                "maximum_condition": maximum_condition,
-            }
-        )
+        if not isfinite(target) or not (0.0 < target < 1.0):
+            raise ValueError("quality_target must be finite and in (0, 1).")
+        self.regularization = reg
+        self.maximum_condition = max_cond
+        self.regularization_mode = mode
+        self.quality_target = target
+        payload: dict[str, object] = {
+            "kind": "sph-first-order-gradient-correction",
+            "regularization": regularization,
+            "maximum_condition": maximum_condition,
+        }
+        if mode != "tikhonov":
+            payload["regularization_mode"] = mode
+            payload["quality_target"] = target
+        self.plan_id = canonical_fingerprint(payload)
 
 
 def sph_kernel_normalization(
@@ -137,23 +160,44 @@ def sph_first_order_correction(
     )
     dimension = particles.ambient_dimension
     eye = jnp.eye(dimension, dtype=moment.dtype)
-    regularized = moment + plan.regularization * eye[None, :, :]
-    result = solve_small_linear(
-        SmallLinearSolvePlan(
-            dimension,
-            singular_tolerance=max(plan.regularization, 1e-14),
-            maximum_condition=plan.maximum_condition,
-            refinement_iterations=1,
-        ),
-        regularized,
-        jnp.broadcast_to(eye, regularized.shape),
+    solve_plan = SmallLinearSolvePlan(
+        dimension,
+        singular_tolerance=max(plan.regularization, 1e-14),
+        maximum_condition=plan.maximum_condition,
+        refinement_iterations=1,
     )
-    correction = result.value
-    residual_norm = result.residual_norm
-    condition = result.condition_estimate
-    successful = result.successful
-    successful = jnp.where(particles.active_mask, successful, True)
-    correction = jnp.where(successful[:, None, None], correction, eye)
+    match plan.regularization_mode:
+        case "tikhonov":
+            regularized = moment + plan.regularization * eye[None, :, :]
+            result = solve_small_linear(
+                solve_plan,
+                regularized,
+                jnp.broadcast_to(eye, regularized.shape),
+            )
+            correction = result.value
+            residual_norm = result.residual_norm
+            condition = result.condition_estimate
+            successful = jnp.where(particles.active_mask, result.successful, True)
+            correction = jnp.where(successful[:, None, None], correction, eye)
+        case "cubic-ridge":
+            trace_floor = max(plan.regularization, 1e-12)
+            inverse_result = invert_regularized_moment_matrix(
+                moment,
+                quality_target=plan.quality_target,
+                minimum_trace_scale=trace_floor,
+                minimum_unscaled_trace=trace_floor,
+                solve_plan=solve_plan,
+            )
+            residual_norm = inverse_result.solve.residual_norm
+            condition = inverse_result.solve.condition_estimate
+            successful = jnp.where(particles.active_mask, inverse_result.successful, True)
+            correction = jnp.where(
+                (particles.active_mask & inverse_result.successful)[:, None, None],
+                inverse_result.inverse,
+                eye,
+            )
+        case _:
+            assert_never(plan.regularization_mode)
     return SPHFirstOrderCorrectionState(
         moment, correction, condition, residual_norm, successful
     )
@@ -165,6 +209,7 @@ class AbstractSPHDensityDiffusionPlan(StrictModule, NonTrainableState):
     plan_id: eqx.AbstractVar[str]
 
 
+@final
 class MolteniColagrossiDensityDiffusionPlan(AbstractSPHDensityDiffusionPlan):
     delta: float = eqx.field(static=True)
     regularization: float = eqx.field(static=True)
@@ -184,6 +229,7 @@ class MolteniColagrossiDensityDiffusionPlan(AbstractSPHDensityDiffusionPlan):
         )
 
 
+@final
 class AntuonoDeltaSPHDiffusionPlan(AbstractSPHDensityDiffusionPlan):
     correction: SPHFirstOrderGradientCorrectionPlan
     delta: float = eqx.field(static=True)
@@ -222,11 +268,47 @@ class AntuonoDeltaSPHDiffusionPlan(AbstractSPHDensityDiffusionPlan):
         )
 
 
+@final
 class SPHDensityDiffusionResult(StrictModule):
     rate: Array
     variance_rate: Array
     positive_variance_defect: Array
     correction_successful: Array
+
+
+def _antuono_pair_gradient_correction(
+    plan: AntuonoDeltaSPHDiffusionPlan,
+    corrected_gradient: Array,
+    correction_successful: Array,
+    left: Array,
+    right: Array,
+    free_surface_weight: ArrayLike | None,
+    /,
+) -> Array:
+    match plan.free_surface_policy:
+        case "one-sided-corrected":
+            support = correction_successful.astype(corrected_gradient.dtype)
+            if free_surface_weight is not None:
+                weight = jnp.clip(
+                    jnp.asarray(free_surface_weight, dtype=corrected_gradient.dtype),
+                    0.0,
+                    1.0,
+                )
+                support = support * (1.0 - weight)
+            s_left = support[left]
+            s_right = support[right]
+            s_sum = s_left + s_right
+            s_max = jnp.maximum(s_left, s_right)
+            safe_sum = jnp.where(s_sum > 0.0, s_sum, 1.0)
+            blended = (2.0 * s_max / safe_sum)[:, None] * (
+                s_left[:, None] * corrected_gradient[left]
+                + s_right[:, None] * corrected_gradient[right]
+            )
+            return jnp.where((s_sum > 0.0)[:, None], blended, 0.0)
+        case "disable" | "smooth-taper":
+            return corrected_gradient[left] + corrected_gradient[right]
+        case _:
+            assert_never(plan.free_surface_policy)
 
 
 def sph_density_diffusion_rate(
@@ -284,20 +366,36 @@ def sph_density_diffusion_rate(
         corrected_gradient = contract(
             "nij,nj->ni", correction.correction_matrix, raw_gradient
         )
-        base_vector = base_vector - corrected_gradient[left] - corrected_gradient[right]
+        pair_correction = _antuono_pair_gradient_correction(
+            plan,
+            corrected_gradient,
+            correction.successful,
+            left,
+            right,
+            free_surface_weight,
+        )
+        base_vector = base_vector - pair_correction
         correction_successful = correction.successful
+    # base_vector is symmetric under i <-> j while grad_i W_ij is antisymmetric,
+    # so pair_diffusion is antisymmetric and right_rate must carry the opposite sign
+    # for exact discrete volume-weighted conservation sum_i V_i * rate_i == 0.
     pair_diffusion = jnp.sum(base_vector * gradient, axis=-1)
     pair_scale = 0.5 * (sound[left] + sound[right]) * smoothing_length
     left_rate = plan.delta * pair_scale * volume[right] * pair_diffusion
-    right_rate = plan.delta * pair_scale * volume[left] * pair_diffusion
+    right_rate = -plan.delta * pair_scale * volume[left] * pair_diffusion
     if free_surface_weight is not None and isinstance(plan, AntuonoDeltaSPHDiffusionPlan):
-        weight = jnp.asarray(free_surface_weight)
-        if plan.free_surface_policy == "disable":
-            left_rate = jnp.where(weight[left] > 0.5, 0.0, left_rate)
-            right_rate = jnp.where(weight[right] > 0.5, 0.0, right_rate)
-        elif plan.free_surface_policy == "smooth-taper":
-            left_rate = (1.0 - weight[left]) * left_rate
-            right_rate = (1.0 - weight[right]) * right_rate
+        weight = jnp.asarray(free_surface_weight, dtype=density_.dtype)
+        match plan.free_surface_policy:
+            case "disable":
+                left_rate = jnp.where(weight[left] > 0.5, 0.0, left_rate)
+                right_rate = jnp.where(weight[right] > 0.5, 0.0, right_rate)
+            case "smooth-taper":
+                left_rate = (1.0 - weight[left]) * left_rate
+                right_rate = (1.0 - weight[right]) * right_rate
+            case "one-sided-corrected":
+                pass
+            case _:
+                assert_never(plan.free_surface_policy)
     rate = scatter_pair_sum(
         pairs,
         left_rate,
@@ -307,7 +405,9 @@ def sph_density_diffusion_rate(
         valid=valid,
     )
     active = particles.active_mask
-    active_count = jnp.sum(active, dtype=density_.dtype)
+    active_count = jnp.maximum(
+        jnp.sum(active, dtype=density_.dtype), jnp.asarray(1.0, dtype=density_.dtype)
+    )
     mean_density = compensated_sum(density_, where=active) / active_count
     centered = jnp.where(active, density_ - mean_density, 0.0)
     variance_rate = 2.0 * compensated_sum(centered * rate, where=active)
@@ -319,6 +419,7 @@ def sph_density_diffusion_rate(
     )
 
 
+@final
 class MonaghanArtificialViscosityPlan(StrictModule, NonTrainableState):
     alpha: float = eqx.field(static=True)
     beta: float = eqx.field(static=True)
@@ -357,6 +458,7 @@ class MonaghanArtificialViscosityPlan(StrictModule, NonTrainableState):
         )
 
 
+@final
 class ArtificialViscosityResult(StrictModule):
     force: Array
     pair_power: Array
@@ -394,15 +496,18 @@ def sph_artificial_viscosity_force(
     pi = (-plan.alpha * 0.5 * (sound[left] + sound[right]) * mu + plan.beta * mu**2) / (
         0.5 * (density_[left] + density_[right])
     )
-    if plan.activation == "approaching-only":
-        activation = radial_velocity < 0.0
-        weight = activation.astype(pi.dtype)
-    elif plan.activation == "always":
-        activation = jnp.ones_like(radial_velocity, dtype=jnp.bool_)
-        weight = jnp.ones_like(pi)
-    else:
-        weight = jax.nn.sigmoid(-plan.smooth_sharpness * radial_velocity)
-        activation = weight > 0.5
+    match plan.activation:
+        case "approaching-only":
+            activation = radial_velocity < 0.0
+            weight = activation.astype(pi.dtype)
+        case "always":
+            activation = jnp.ones_like(radial_velocity, dtype=jnp.bool_)
+            weight = jnp.ones_like(pi)
+        case "smooth-approach":
+            weight = jax.nn.sigmoid(-plan.smooth_sharpness * radial_velocity)
+            activation = weight > 0.5
+        case _:
+            assert_never(plan.activation)
     physical = pairs.valid & jnp.asarray(physical_pairs, dtype=jnp.bool_)
     valid = physical & activation
     gradient = kernel.gradient(geometry.displacement, geometry.distance, smoothing_length)
@@ -473,6 +578,7 @@ __all__ = [
     "AntuonoDeltaSPHDiffusionPlan",
     "ArtificialViscosityResult",
     "MolteniColagrossiDensityDiffusionPlan",
+    "MomentRegularizationMode",
     "MonaghanArtificialViscosityPlan",
     "SPHDensityDiffusionResult",
     "SPHFirstOrderCorrectionState",

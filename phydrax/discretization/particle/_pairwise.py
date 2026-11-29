@@ -98,10 +98,12 @@ class ParticleBox(StrictModule, NonTrainableState):
         value = jnp.asarray(displacement)
         if not value.shape or value.shape[-1] != self.ambient_dimension:
             raise ValueError("Particle displacement must end in the box dimension.")
-        lengths = self.lengths.astype(value.dtype)
+        broadcast_shape = (1,) * (value.ndim - 1) + (self.ambient_dimension,)
+        lengths = self.lengths.astype(value.dtype).reshape(broadcast_shape)
+        periodic_mask = self.periodic_mask.reshape(broadcast_shape)
         shift_count = jax.lax.stop_gradient(jnp.round(value / lengths))
         return value - jnp.where(
-            self.periodic_mask,
+            periodic_mask,
             shift_count * lengths,
             jnp.zeros((), dtype=value.dtype),
         )

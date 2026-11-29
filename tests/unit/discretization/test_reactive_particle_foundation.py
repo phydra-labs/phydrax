@@ -407,7 +407,7 @@ def _multicontact_reference(
     materials: phx.equations.DEMMaterialTable,
     valid: NDArray[np.bool_],
 ) -> tuple[NDArray[np.float64], float]:
-    """Independent endpoint loops, with left endpoints preceding right endpoints."""
+    """Independent Brodu (2015) Boussinesq-Cerruti reference with left-then-right order."""
     count = len(left)
     owners = [*left.tolist(), *right.tolist()]
     young = np.asarray(materials.young_modulus)
@@ -416,7 +416,9 @@ def _multicontact_reference(
     separation = math.inf
     for target, owner in enumerate(owners):
         edge = target % count
-        target_normal = normals[edge] * (-1.0 if target < count else 1.0)
+        target_normal = np.asarray(normals[edge], dtype=np.float64) * (
+            -1.0 if target < count else 1.0
+        )
         for source, source_owner in enumerate(owners):
             source_edge = source % count
             if (
@@ -426,25 +428,30 @@ def _multicontact_reference(
                 or not valid[source_edge]
             ):
                 continue
-            source_normal = normals[source_edge] * (-1.0 if source < count else 1.0)
-            distance = math.sqrt(
-                math.fsum(
-                    (float(a) - float(b)) ** 2
-                    for a, b in zip(points[edge], points[source_edge], strict=True)
-                )
+            source_normal = np.asarray(normals[source_edge], dtype=np.float64) * (
+                -1.0 if source < count else 1.0
             )
-            alignment = 0.5 * (1.0 + abs(float(np.dot(target_normal, source_normal))))
+            diff = np.asarray(points[edge], dtype=np.float64) - np.asarray(
+                points[source_edge], dtype=np.float64
+            )
+            distance = math.sqrt(math.fsum(float(c) ** 2 for c in diff))
+            unit_sep = diff / distance if distance > 0.0 else np.zeros_like(diff)
+            nk_dot_nc = float(np.dot(source_normal, target_normal))
+            u_dot_nc = float(np.dot(unit_sep, target_normal))
+            u_dot_nk = float(np.dot(unit_sep, source_normal))
             material = material_ids[owner]
+            nu = float(poisson[material])
+            e_mod = float(young[material])
+            prefactor = (
+                -plan.geometric_prefactor
+                * (1.0 + nu)
+                / (2.0 * math.pi * e_mod * max(distance, plan.distance_regularization))
+            )
+            leading = (3.0 - 4.0 * nu) * nk_dot_nc + u_dot_nk * u_dot_nc
+            divisor = max(1.0 - u_dot_nk, 0.5)
+            surface_term = -(1.0 - 2.0 * nu) * (nk_dot_nc - u_dot_nc) / divisor
             deformation[target] += (
-                plan.geometric_prefactor
-                * (1.0 - float(poisson[material]) ** 2)
-                / (
-                    math.pi
-                    * float(young[material])
-                    * max(distance, plan.distance_regularization)
-                )
-                * alignment
-                * float(force[source_edge])
+                prefactor * (leading + surface_term) * float(force[source_edge])
             )
             separation = min(separation, distance)
     return deformation, separation
@@ -485,9 +492,17 @@ def test_multicontact_endpoint_order_and_brute_force_reference(
         left, right, points, normals, force, material_ids, materials, valid
     )
     tolerance = 3.0e-6 if dtype == np.float32 else 3.0e-13
-    np.testing.assert_allclose(result.endpoint_deformation, expected, rtol=tolerance)
+    # Signed directional Boussinesq sums can partially cancel; scale atol by peak magnitude.
+    scale = float(np.max(np.abs(expected))) if expected.size > 0 else 0.0
+    atol = tolerance * scale
     np.testing.assert_allclose(
-        result.gap_correction, expected[:count] + expected[count:], rtol=tolerance
+        result.endpoint_deformation, expected, rtol=tolerance, atol=atol
+    )
+    np.testing.assert_allclose(
+        result.gap_correction,
+        expected[:count] + expected[count:],
+        rtol=tolerance,
+        atol=2.0 * atol,
     )
     np.testing.assert_allclose(result.regularity_margin, separation, rtol=tolerance)
     assert result.successful
@@ -607,7 +622,7 @@ def test_multicontact_pair_shape_error_contract(argument: int) -> None:
         )
 
 
-def test_multicontact_empty_pair_reduction_error_contract() -> None:
+def test_multicontact_empty_pair_returns_zero_correction() -> None:
     plan = phx.discretization.ElasticHalfSpaceMulticontactPlan()
     materials = phx.equations.DEMMaterialTable(
         jnp.asarray([2.0e5]),
@@ -617,17 +632,19 @@ def test_multicontact_empty_pair_reduction_error_contract() -> None:
     )
     indices = jnp.zeros((0,), dtype=jnp.int32)
     points = jnp.zeros((0, 2), dtype=jnp.float64)
-    with pytest.raises(
-        ValueError,
-        match="zero-size array to reduction operation min which has no identity",
-    ):
-        plan.evaluate(
-            indices,
-            indices,
-            points,
-            points,
-            jnp.zeros((0,), dtype=jnp.float64),
-            jnp.zeros((1,), dtype=jnp.int32),
-            materials,
-            jnp.zeros((0,), dtype=jnp.bool_),
-        )
+    result = plan.evaluate(
+        indices,
+        indices,
+        points,
+        points,
+        jnp.zeros((0,), dtype=jnp.float64),
+        jnp.zeros((1,), dtype=jnp.int32),
+        materials,
+        jnp.zeros((0,), dtype=jnp.bool_),
+    )
+    assert result.successful
+    assert result.gap_correction.shape == (0,)
+    assert result.endpoint_deformation.shape == (0,)
+    assert float(result.residual) == 0.0
+    assert math.isinf(float(result.regularity_margin))
+    assert result.plan_id == plan.plan_id

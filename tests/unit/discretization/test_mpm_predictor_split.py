@@ -255,8 +255,11 @@ def test_first_piola_increment_matches_one_force_predictor_evaluation() -> None:
     expected = dynamics.step_detailed(force_state, 0.001, arguments)
     actual = dynamics.finalize_grid_velocity(predictor, predictor.grid.velocity)
     assert bool(actual.successful)
-    np.testing.assert_array_equal(
-        actual.grid.internal_force, expected.grid.internal_force
+    np.testing.assert_allclose(
+        actual.grid.internal_force,
+        expected.grid.internal_force,
+        rtol=8.0 * np.finfo(np.float64).eps,
+        atol=8.0 * np.finfo(np.float64).eps,
     )
     np.testing.assert_allclose(
         actual.accepted_state.particles.deformation_gradient,

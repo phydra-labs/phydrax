@@ -492,15 +492,19 @@ class MortonPlaneSchedulePlan(StrictModule):
             jnp.asarray(offsets, dtype=jnp.int32)[node_planes]
             + node_item_starts // jnp.asarray(group_sizes, dtype=jnp.int32)[node_planes]
         )
+        safe_padding_arr = (
+            safe_padding[None, :] if safe_padding.ndim == 1 else safe_padding
+        )
+        zero = jnp.asarray(0.0, dtype=coordinates.dtype)
         node_lower = jnp.where(
             node_active[:, None],
-            jnp.concatenate(lower_by_plane)[rectangular_slots] - safe_padding,
-            0,
+            jnp.concatenate(lower_by_plane)[rectangular_slots] - safe_padding_arr,
+            zero,
         )
         node_upper = jnp.where(
             node_active[:, None],
-            jnp.concatenate(upper_by_plane)[rectangular_slots] + safe_padding,
-            0,
+            jnp.concatenate(upper_by_plane)[rectangular_slots] + safe_padding_arr,
+            zero,
         )
         half_widths = 0.5 * (node_upper - node_lower)
         radii = jax.lax.stop_gradient(

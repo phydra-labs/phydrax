@@ -237,7 +237,10 @@ program.
 
 The baseline scope is constant-density, fixed particles, periodic or stationary
 closed boundaries, first-order liquid classification, and single-device execution.
-Dense implicit generalized-Newtonian and pressure-lagged μ(I) stress are supported;
-compact viscous FLIP is explicitly refused. Qualified fixed-topology static solids
-are optional for inviscid FLIP only. Moving sharp solids, reseed integration, variable-density FLIP,
-staggered APIC–FLIP, and distributed particle ownership remain unsupported.
+Optional staggered MAC-face affine transfers (`MAC-APIC` and `MAC-ASFlip` via
+`FLIPParticleTransferPlan` and `CompiledFLIPProblem.step_affine_detailed`) are
+supported alongside standard PIC–FLIP transfers. Dense implicit generalized-Newtonian
+and pressure-lagged μ(I) stress are supported; compact viscous FLIP is explicitly
+refused. Qualified fixed-topology static solids are optional for inviscid FLIP only.
+Moving sharp solids, reseed integration, variable-density FLIP, and distributed
+particle ownership remain unsupported.

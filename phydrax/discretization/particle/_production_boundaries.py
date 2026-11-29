@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Protocol
+from typing import final, Protocol
 
 import equinox as eqx
 import jax
@@ -18,7 +18,8 @@ from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ._free_surface import FreeSurfaceState
-from ._smoothing import AbstractSPHSmoothingKernel
+from ._pairwise import ParticleBox
+from ._smoothing import AbstractSPHSmoothingKernel, WendlandC2SPHKernel
 from ._wall import PreparedWallParticles
 
 
@@ -37,6 +38,14 @@ class BoundaryFeatureKind(StrEnum):
     NON_MANIFOLD = "non-manifold"
 
 
+def _safe_norm(vectors: Array, /) -> Array:
+    sq = jnp.sum(vectors * vectors, axis=-1)
+    zero = jnp.asarray(0.0, dtype=sq.dtype)
+    one = jnp.asarray(1.0, dtype=sq.dtype)
+    return jnp.where(sq > zero, jnp.sqrt(jnp.where(sq > zero, sq, one)), zero)
+
+
+@final
 class BoundaryFeatureState(StrictModule):
     kind_code: Array
     normal_variation: Array
@@ -53,7 +62,7 @@ def classify_boundary_features(
 ) -> BoundaryFeatureState:
     def row(index: Array) -> tuple[Array, Array]:
         displacement = wall.positions[index] - wall.positions
-        distance = jnp.sqrt(jnp.sum(displacement * displacement, axis=-1))
+        distance = _safe_norm(displacement)
         neighbor = (distance > 0.0) & (distance < 2.5 * wall.quality.minimum_spacing)
         normal_dot = jnp.sum(wall.normals[index] * wall.normals, axis=-1)
         angle = jnp.arccos(jnp.clip(normal_dot, -1.0, 1.0))
@@ -69,8 +78,8 @@ def classify_boundary_features(
         )
     # Admit parallel rows within one MiB of conservative pair workspace. Keep
     # every source in each row so distances/angles and reduction order are intact.
-    pair_itemsize = jnp.result_type(
-        wall.positions.dtype, wall.normals.dtype, 1.0
+    pair_itemsize = np.result_type(
+        wall.positions.dtype, wall.normals.dtype, np.float32
     ).itemsize
     row_bytes = count * ((3 * dimension + 4) * pair_itemsize + 2)
     batch_size = max(1, 1_048_576 // max(1, row_bytes))
@@ -89,6 +98,7 @@ def classify_boundary_features(
     return BoundaryFeatureState(kind, variation, minimum, ambiguous)
 
 
+@final
 class WallRelaxationPlan(StrictModule, NonTrainableState):
     iterations: int = eqx.field(static=True)
     step_fraction: float = eqx.field(static=True)
@@ -124,7 +134,7 @@ class WallRelaxationPlan(StrictModule, NonTrainableState):
 
         def body(_: Array, current: Array) -> Array:
             displacement = current[:, None, :] - current[None, :, :]
-            distance = jnp.sqrt(jnp.sum(displacement * displacement, axis=-1))
+            distance = _safe_norm(displacement)
             mask = (distance > 0.0) & (distance < 1.5 * self.target_spacing)
             direction = displacement / jnp.where(distance > 0.0, distance, 1.0)[..., None]
             strength = jnp.where(
@@ -146,6 +156,7 @@ class WallRelaxationPlan(StrictModule, NonTrainableState):
         return jax.lax.fori_loop(0, self.iterations, body, initial)
 
 
+@final
 class WallMomentCertification(StrictModule):
     zeroth_moment_error: Array
     first_moment_error: Array
@@ -164,16 +175,16 @@ def certify_wall_moments(
     first_tolerance: float = 0.2,
 ) -> WallMomentCertification:
     displacement = wall.positions[:, None, :] - wall.positions[None, :, :]
-    distance = jnp.sqrt(jnp.sum(displacement * displacement, axis=-1))
+    distance = _safe_norm(displacement)
     weight = kernel.value(distance, smoothing_length)
     zeroth = jnp.sum(wall.volumes[None, :] * weight, axis=1)
     first = jnp.sum(
         wall.volumes[None, :, None] * displacement * weight[..., None], axis=1
     )
     zeroth_error = jnp.max(jnp.abs(zeroth - 1.0))
-    first_error = jnp.max(jnp.sqrt(jnp.sum(first * first, axis=-1))) / smoothing_length
+    first_error = jnp.max(_safe_norm(first)) / smoothing_length
     volume_cv = jnp.std(wall.volumes) / jnp.maximum(jnp.mean(wall.volumes), 1e-14)
-    normal_norm = jnp.sqrt(jnp.sum(wall.normals * wall.normals, axis=-1))
+    normal_norm = _safe_norm(wall.normals)
     normal_defect = jnp.max(jnp.abs(normal_norm - 1.0))
     successful = (
         (zeroth_error <= zeroth_tolerance)
@@ -185,6 +196,7 @@ def certify_wall_moments(
     )
 
 
+@final
 class FreeSurfaceReconstructionPlan(StrictModule, NonTrainableState):
     maximum_fit_residual: float = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
@@ -201,6 +213,7 @@ class FreeSurfaceReconstructionPlan(StrictModule, NonTrainableState):
         )
 
 
+@final
 class FreeSurfaceGeometryState(StrictModule):
     surface_point: Array
     normal: Array
@@ -218,12 +231,67 @@ def reconstruct_free_surface(
     surface: FreeSurfaceState,
     smoothing_length: float,
     /,
+    *,
+    kernel: AbstractSPHSmoothingKernel | None = None,
+    volumes: ArrayLike | None = None,
+    box: ParticleBox | None = None,
+    minimum_normal_magnitude: float = 1e-6,
 ) -> FreeSurfaceGeometryState:
     position_ = jnp.asarray(position)
+    if position_.ndim != 2:
+        raise ValueError("Free-surface positions must have shape (particles, dimension).")
     normal = surface.normal
     signed_distance = smoothing_length * (surface.completeness - 0.5)
     point = position_ - signed_distance[:, None] * normal
-    curvature = jnp.zeros((position_.shape[0],), dtype=position_.dtype)
+    dimension = position_.shape[1]
+    kernel_ = WendlandC2SPHKernel(dimension) if kernel is None else kernel
+    displacement = position_[:, None, :] - position_[None, :, :]
+    if box is not None:
+        displacement = box.minimum_image(displacement)
+    distance = _safe_norm(displacement)
+    support = kernel_.support_radius(smoothing_length)
+    if volumes is None:
+        weight_matrix = jnp.where(
+            distance < support, kernel_.value(distance, smoothing_length), 0.0
+        )
+        weight_sum = jnp.sum(weight_matrix, axis=1)
+        safe_weight_sum = jnp.where(weight_sum > 0.0, weight_sum, 1.0)
+        volumes_ = jnp.where(
+            weight_sum > 0.0,
+            jnp.maximum(surface.completeness, 0.0) / safe_weight_sum,
+            0.0,
+        )
+    else:
+        volumes_ = jnp.asarray(volumes, dtype=position_.dtype)
+    grad_w = kernel_.gradient(displacement, distance, smoothing_length)
+    valid_normal = surface.normal_magnitude > minimum_normal_magnitude
+    neighbor_mask = (distance > 0.0) & (distance < support) & valid_normal[None, :]
+    normal_diff = normal[:, None, :] - normal[None, :, :]
+    # Adami (2010) reproducing-divergence curvature (same-phase phi_ab = +1).
+    # Note x_ab . grad_a W_ab = r W'(r) <= 0, so denom_abs = -x_ab . grad_a W_ab >= 0.
+    numer = jnp.sum(
+        jnp.where(
+            neighbor_mask,
+            jnp.sum(normal_diff * grad_w, axis=-1) * volumes_[None, :],
+            0.0,
+        ),
+        axis=1,
+    )
+    denom_abs = jnp.sum(
+        jnp.where(
+            neighbor_mask,
+            -jnp.sum(displacement * grad_w, axis=-1) * volumes_[None, :],
+            0.0,
+        ),
+        axis=1,
+    )
+    eps = jnp.asarray(1e-12, dtype=position_.dtype)
+    kappa = (
+        jnp.asarray(dimension, dtype=position_.dtype)
+        * (-numer)
+        / jnp.maximum(denom_abs, eps)
+    )
+    curvature = jnp.where(valid_normal & (denom_abs > eps), kappa, 0.0)
     residual = jnp.abs(surface.completeness - 0.5)
     confidence = surface.smooth_weight * jnp.exp(-residual)
     successful = surface.hard_mask & (residual <= plan.maximum_fit_residual)
@@ -239,6 +307,7 @@ def reconstruct_free_surface(
     )
 
 
+@final
 class TruncatedKernelMomentState(StrictModule):
     zeroth_fraction: Array
     first_normal_moment: Array
@@ -260,6 +329,7 @@ def truncated_kernel_moments(
     )
 
 
+@final
 class ContactAnglePlan(StrictModule, NonTrainableState):
     angle: float = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
@@ -277,14 +347,10 @@ class ContactAnglePlan(StrictModule, NonTrainableState):
         interface = jnp.asarray(interface_normal)
         wall = jnp.asarray(wall_normal)
         tangent = interface - jnp.sum(interface * wall, axis=-1)[:, None] * wall
-        tangent = (
-            tangent
-            / jnp.where(
-                jnp.sqrt(jnp.sum(tangent * tangent, axis=-1)) > 0.0,
-                jnp.sqrt(jnp.sum(tangent * tangent, axis=-1)),
-                1.0,
-            )[:, None]
-        )
+        tangent_norm = _safe_norm(tangent)
+        zero = jnp.asarray(0.0, dtype=tangent_norm.dtype)
+        one = jnp.asarray(1.0, dtype=tangent_norm.dtype)
+        tangent = tangent / jnp.where(tangent_norm > zero, tangent_norm, one)[:, None]
         return jnp.cos(self.angle) * wall + jnp.sin(self.angle) * tangent
 
 

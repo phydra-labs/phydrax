@@ -358,11 +358,41 @@ def gather_apic(
     identity = jnp.broadcast_to(
         jnp.eye(dimension, dtype=particle_moment.dtype), particle_moment.shape
     )
-    safe_moment = jnp.where(active[:, None, None], particle_moment, identity)
+    # Kronecker-delta boundary axes (such as BoundaryModifiedBSplineBasis at
+    # x_min/x_max) have identically zero row/column in D_p and zero column in
+    # B_p. Regularize only those degenerate axes at the active block scale so
+    # interior particles are bit-for-bit unchanged while wall/corner particles
+    # obtain the exact minimum-norm zero normal affine component.
+    moment_dtype = particle_moment.dtype
+    eps = jnp.asarray(jnp.finfo(moment_dtype).eps, dtype=moment_dtype)
+    tiny = jnp.asarray(jnp.finfo(moment_dtype).tiny, dtype=moment_dtype)
+    zero = jnp.zeros((), dtype=moment_dtype)
+    one = jnp.ones((), dtype=moment_dtype)
+    sixteen = jnp.asarray(16.0, dtype=moment_dtype)
+    row_max = jnp.max(jnp.abs(particle_moment), axis=-1)
+    col_max = jnp.max(jnp.abs(particle_moment), axis=-2)
+    matrix_scale = jnp.max(jnp.abs(particle_moment), axis=(-2, -1))
+    axis_tol = jnp.maximum(sixteen * eps * matrix_scale, sixteen * tiny)[:, None]
+    axis_degenerate = (row_max <= axis_tol) & (col_max <= axis_tol)
+    diag_scale = jnp.where(matrix_scale > zero, matrix_scale, one)
+    eye_mask = jnp.eye(dimension, dtype=jnp.bool_)[None, :, :]
+    degenerate_pair = axis_degenerate[:, :, None] | axis_degenerate[:, None, :]
+    regularized_moment = jnp.where(
+        degenerate_pair,
+        jnp.where(eye_mask, diag_scale[:, None, None], zero),
+        particle_moment,
+    )
+    rhs = affine_moment.swapaxes(-1, -2)
+    regularized_rhs = jnp.where(
+        axis_degenerate[:, :, None],
+        jnp.zeros((), dtype=rhs.dtype),
+        rhs,
+    )
+    safe_moment = jnp.where(active[:, None, None], regularized_moment, identity)
     solve = solve_small_linear(
         SmallLinearSolvePlan(dimension),
         safe_moment,
-        affine_moment.swapaxes(-1, -2),
+        regularized_rhs,
     )
     affine_velocity = solve.value.swapaxes(-1, -2)
     if state.radial_parity is not None:

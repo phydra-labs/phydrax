@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+from math import inf, isfinite
 from typing import assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
@@ -25,6 +25,7 @@ from ..typing import parse
 GeneralizedNewtonianKind: TypeAlias = Literal[
     "power-law", "carreau-yasuda", "bingham", "herschel-bulkley"
 ]
+YieldStressRegularization: TypeAlias = Literal["papanastasiou", "bercovier-engelman"]
 ViscoelasticKind: TypeAlias = Literal[
     "oldroyd-b",
     "giesekus",
@@ -80,6 +81,8 @@ class GeneralizedNewtonianLaw(StrictModule):
     yasuda_exponent: float = eqx.field(static=True)
     yield_stress_pa: float = eqx.field(static=True)
     regularization_s: float = eqx.field(static=True)
+    yield_regularization: YieldStressRegularization = eqx.field(static=True)
+    rate_regularization: float = eqx.field(static=True)
     law_id: str = eqx.field(static=True)
 
     def __init__(
@@ -93,8 +96,15 @@ class GeneralizedNewtonianLaw(StrictModule):
         yasuda_exponent: float = 2.0,
         yield_stress_pa: float = 0.0,
         regularization_s: float = 1.0e3,
+        yield_regularization: YieldStressRegularization = "papanastasiou",
+        rate_regularization: float = 0.0,
     ) -> None:
         kind_ = parse(kind, GeneralizedNewtonianKind, "kind")
+        yield_regularization_ = parse(
+            yield_regularization,
+            YieldStressRegularization,
+            "yield_regularization",
+        )
         values = (
             zero_shear_viscosity_pa_s,
             infinite_shear_viscosity_pa_s,
@@ -104,6 +114,7 @@ class GeneralizedNewtonianLaw(StrictModule):
             yasuda_exponent,
             yield_stress_pa,
             regularization_s,
+            rate_regularization,
         )
         if (
             not all(isfinite(value) for value in values)
@@ -115,6 +126,7 @@ class GeneralizedNewtonianLaw(StrictModule):
             or yasuda_exponent <= 0
             or yield_stress_pa < 0
             or regularization_s < 0
+            or rate_regularization < 0
         ):
             raise ValueError(
                 "Generalized-Newtonian parameters are outside physical bounds."
@@ -128,14 +140,26 @@ class GeneralizedNewtonianLaw(StrictModule):
         self.yasuda_exponent = yasuda_exponent
         self.yield_stress_pa = yield_stress_pa
         self.regularization_s = regularization_s
+        self.yield_regularization = yield_regularization_
+        self.rate_regularization = float(rate_regularization)
         self.law_id = canonical_fingerprint(
-            {"kind": "generalized-newtonian-law", "law": kind_, "coefficients": values}
+            {
+                "kind": "generalized-newtonian-law",
+                "law": kind_,
+                "yield_regularization": yield_regularization_,
+                "coefficients": values,
+            }
         )
 
-    def viscosity(self, shear_rate_s_inv: ArrayLike, /) -> GeneralizedNewtonianEvaluation:
-        rate = jnp.asarray(shear_rate_s_inv)
-        valid = jnp.isfinite(rate) & (rate >= 0)
-        positive = rate > 0
+    def _plastic_viscosity(self, rate: Array, positive: Array, /) -> Array:
+        if self.rate_regularization > 0.0:
+            effective_rate = jnp.hypot(
+                rate,
+                jnp.asarray(self.rate_regularization, dtype=rate.dtype),
+            )
+            return jnp.asarray(
+                self.consistency_pa_s_n, dtype=rate.dtype
+            ) * effective_rate ** (self.power_index - 1.0)
         # Inactive quotients use a neutral operand, never a physical rate floor.
         operand = jnp.where(positive, rate, 1.0)
         plastic = self.consistency_pa_s_n * operand ** (self.power_index - 1.0)
@@ -146,7 +170,117 @@ class GeneralizedNewtonianLaw(StrictModule):
             if self.power_index == 1
             else 0.0
         )
-        plastic = jnp.where(positive, plastic, zero_plastic)
+        return jnp.where(positive, plastic, zero_plastic)
+
+    def _yield_viscosity(self, rate: Array, positive: Array, /) -> Array:
+        if self.regularization_s > 0.0:
+            match self.yield_regularization:
+                case "papanastasiou":
+                    return (
+                        self.yield_stress_pa
+                        * self.regularization_s
+                        * _exponential_quotient(self.regularization_s * rate)
+                    )
+                case "bercovier-engelman":
+                    eps = jnp.asarray(1.0 / self.regularization_s, dtype=rate.dtype)
+                    return jnp.asarray(
+                        self.yield_stress_pa, dtype=rate.dtype
+                    ) / jnp.hypot(rate, eps)
+                case _:
+                    assert_never(self.yield_regularization)
+        operand = jnp.where(positive, rate, 1.0)
+        return jnp.where(
+            positive,
+            self.yield_stress_pa / operand,
+            jnp.inf if self.yield_stress_pa > 0 else 0.0,
+        )
+
+    def _static_plastic_bound(self) -> float:
+        if self.power_index == 1.0:
+            return self.consistency_pa_s_n
+        if self.power_index < 1.0:
+            if self.rate_regularization > 0.0:
+                return self.consistency_pa_s_n * (
+                    self.rate_regularization ** (self.power_index - 1.0)
+                )
+            return inf
+        return inf
+
+    def _static_yield_bound(self) -> float:
+        if self.yield_stress_pa == 0.0:
+            return 0.0
+        if self.regularization_s > 0.0:
+            return self.yield_stress_pa * self.regularization_s
+        return inf
+
+    def _static_maximum_apparent_viscosity(self) -> float:
+        match self.kind:
+            case "power-law":
+                return self._static_plastic_bound()
+            case "carreau-yasuda":
+                if self.power_index < 1.0:
+                    return max(
+                        self.zero_shear_viscosity_pa_s,
+                        self.infinite_shear_viscosity_pa_s,
+                    )
+                if (
+                    self.power_index > 1.0
+                    and self.zero_shear_viscosity_pa_s
+                    > self.infinite_shear_viscosity_pa_s
+                ):
+                    return inf
+                return self.zero_shear_viscosity_pa_s
+            case "bingham" | "herschel-bulkley":
+                return self._static_plastic_bound() + self._static_yield_bound()
+            case _:
+                assert_never(self.kind)
+
+    def _bounded_maximum_apparent_viscosity(self, max_rate: Array, /) -> Array:
+        match self.kind:
+            case "power-law":
+                if self.power_index <= 1.0:
+                    return jnp.full_like(max_rate, self._static_plastic_bound())
+                return self._plastic_viscosity(max_rate, max_rate > 0.0)
+            case "carreau-yasuda":
+                at_zero = self.viscosity(jnp.zeros_like(max_rate)).viscosity_pa_s
+                at_max = self.viscosity(max_rate).viscosity_pa_s
+                return jnp.maximum(at_zero, at_max)
+            case "bingham" | "herschel-bulkley":
+                plastic_max = (
+                    jnp.full_like(max_rate, self._static_plastic_bound())
+                    if self.power_index <= 1.0
+                    else self._plastic_viscosity(max_rate, max_rate > 0.0)
+                )
+                return plastic_max + jnp.asarray(
+                    self._static_yield_bound(), dtype=max_rate.dtype
+                )
+            case _:
+                assert_never(self.kind)
+
+    def maximum_apparent_viscosity(
+        self, max_shear_rate_s_inv: ArrayLike | None = None, /
+    ) -> Array:
+        """Return a static/traced upper bound on apparent viscosity for CFL/preconditioning."""
+        if max_shear_rate_s_inv is None:
+            return jnp.asarray(self._static_maximum_apparent_viscosity())
+
+        max_rate = jnp.asarray(max_shear_rate_s_inv)
+        if not jnp.issubdtype(max_rate.dtype, jnp.inexact):
+            max_rate = max_rate.astype(jnp.float32)
+        max_rate = eqx.error_if(
+            max_rate,
+            jnp.any(~jnp.isfinite(max_rate) | (max_rate < 0.0)),
+            "Maximum shear rate must be finite and non-negative.",
+        )
+        return self._bounded_maximum_apparent_viscosity(max_rate)
+
+    def viscosity(self, shear_rate_s_inv: ArrayLike, /) -> GeneralizedNewtonianEvaluation:
+        rate = jnp.asarray(shear_rate_s_inv)
+        if not jnp.issubdtype(rate.dtype, jnp.inexact):
+            rate = rate.astype(jnp.float32)
+        valid = jnp.isfinite(rate) & (rate >= 0)
+        positive = rate > 0
+        plastic = self._plastic_viscosity(rate, positive)
         match self.kind:
             case "power-law":
                 value = plastic
@@ -157,19 +291,7 @@ class GeneralizedNewtonianLaw(StrictModule):
                     (self.power_index - 1.0) / self.yasuda_exponent
                 )
             case "bingham" | "herschel-bulkley":
-                if self.regularization_s > 0:
-                    yielded = (
-                        self.yield_stress_pa
-                        * self.regularization_s
-                        * (_exponential_quotient(self.regularization_s * rate))
-                    )
-                else:
-                    yielded = jnp.where(
-                        positive,
-                        self.yield_stress_pa / operand,
-                        jnp.inf if self.yield_stress_pa > 0 else 0.0,
-                    )
-                value = plastic + yielded
+                value = plastic + self._yield_viscosity(rate, positive)
             case _:
                 assert_never(self.kind)
         defined = valid & jnp.isfinite(value)
@@ -227,7 +349,9 @@ class ViscoelasticLaw:
     def stress(self, conformation: ArrayLike, /) -> Array:
         conformation_ = self._validated_conformation(conformation)
         dimension = conformation_.shape[-1]
-        identity = jnp.eye(dimension, dtype=conformation_.dtype)
+        identity = jnp.broadcast_to(
+            jnp.eye(dimension, dtype=conformation_.dtype), conformation_.shape
+        )
         if self.kind in ("fene-p", "fene-cr"):
             trace = jnp.trace(conformation_, axis1=-2, axis2=-1)
             factor = (self.finite_extensibility - dimension) / (
@@ -247,7 +371,9 @@ class ViscoelasticLaw:
     def relaxation(self, conformation: ArrayLike, /) -> Array:
         conformation_ = self._validated_conformation(conformation)
         dimension = conformation_.shape[-1]
-        identity = jnp.eye(dimension, dtype=conformation_.dtype)
+        identity = jnp.broadcast_to(
+            jnp.eye(dimension, dtype=conformation_.dtype), conformation_.shape
+        )
         delta = conformation_ - identity
         if self.kind == "giesekus":
             return (
@@ -403,6 +529,7 @@ __all__ = [
     "ThixotropicLaw",
     "ViscoelasticKind",
     "ViscoelasticLaw",
+    "YieldStressRegularization",
     "exp_conformation",
     "log_conformation",
     "rheology_candidate_profiles",

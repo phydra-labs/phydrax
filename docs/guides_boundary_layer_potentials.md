@@ -433,7 +433,12 @@ revision identities; singular and near-panel corrections remain direct.
   and declared L2 trace projections on closed straight-panel polygons;
 - explicit direct near/far reference accounting;
 - genuine 2D Laplace FMM M2M/M2L/L2L translations;
-- global 2D QBX/FMM coupling with panel coefficient near corrections.
+- global 2D QBX/FMM coupling with panel coefficient near corrections;
+- 3D ACA and level-batched nested H² far-field acceleration (`prepare_scalar_h2_matrix_provider_3d`),
+  plus general kernel-independent Chebyshev BBFMM / nested H² operators (`ChebyshevBBFMMPlan`,
+  `NestedH2LinearOperator`, `partially_pivoted_aca`), sparse/cardinal preconditioners
+  (`ExtendedSparseFormPreconditioner`, `CardinalRBFPreconditioner`), and hierarchical
+  H²-Cholesky solves and log-determinants (`H2CholeskyPreconditioner`, `h2_cholesky_logdet`).
 
 Still separate:
 

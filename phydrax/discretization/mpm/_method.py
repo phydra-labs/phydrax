@@ -16,6 +16,7 @@ from ._velocity_transfer import (
     AbstractMPMAdvectionPlan,
     AbstractMPMVelocityTransferPlan,
     APICTransferPlan,
+    ASFLIPTransferPlan,
     FLIPTransferPlan,
     PICAdvectionPlan,
     TransferredVelocityAdvectionPlan,
@@ -87,15 +88,29 @@ class ExplicitMPMMethodPlan(StrictModule, NonTrainableState):
         if not isinstance(transfer_, AbstractMPMVelocityTransferPlan):
             raise TypeError("transfer must be AbstractMPMVelocityTransferPlan or None.")
         if advection is None:
+            uses_pic_default = isinstance(transfer_, FLIPTransferPlan) or (
+                isinstance(transfer_, ASFLIPTransferPlan)
+                and transfer_.decoupled_pic_advection
+            )
             advection_ = (
                 PICAdvectionPlan()
-                if isinstance(transfer_, FLIPTransferPlan)
+                if uses_pic_default
                 else TransferredVelocityAdvectionPlan()
             )
         else:
             advection_ = advection
         if not isinstance(advection_, AbstractMPMAdvectionPlan):
             raise TypeError("advection must be AbstractMPMAdvectionPlan or None.")
+        if (
+            isinstance(transfer_, ASFLIPTransferPlan)
+            and transfer_.decoupled_pic_advection
+            and not isinstance(advection_, PICAdvectionPlan)
+        ):
+            raise ValueError(
+                "ASFLIPTransferPlan with decoupled_pic_advection=True requires "
+                "PICAdvectionPlan (or advection=None); set "
+                "decoupled_pic_advection=False to use another advection plan."
+            )
         schedule_ = USLMPMSchedule() if schedule is None else schedule
         if not isinstance(schedule_, AbstractExplicitMPMSchedule):
             raise TypeError("schedule must be AbstractExplicitMPMSchedule or None.")

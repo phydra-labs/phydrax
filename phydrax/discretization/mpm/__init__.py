@@ -49,13 +49,16 @@ from ._derivatives import (
     stochastic_derivative_estimate,
 )
 from ._distributed import (
+    boundary_halo_mask,
     distributed_global_transaction,
     distributed_p2g_reduce,
     exchange_block_halo,
+    exchange_halo_first,
     migrate_particles,
     MPMDistributedEvidence,
     MPMDistributedPlan,
     MPMDistributedTransaction,
+    MPMHaloFirstExchangeResult,
     MPMParticleMigration,
     MPMShardCheckpointManifest,
     particle_owners,
@@ -84,6 +87,23 @@ from ._fracture import (
     MPMFractureTopologyState,
 )
 from ._geometry import MPMGeometryKind, MPMGeometryPlan
+from ._geotech_workflows import (
+    AdhesiveMPMContactPlan,
+    AdhesiveMPMContactResult,
+    BasalFrictionField,
+    CundallDynamicRelaxationPlan,
+    CundallRelaxationResult,
+    geostatic_k0_state,
+    GeostaticK0State,
+    KelvinVoigtBoundaryPlan,
+    KelvinVoigtBoundaryResult,
+    MaterialInducedBoundaryFrictionPlan,
+    MovingWindowGridOffsetPlan,
+    MovingWindowGridState,
+    MovingWindowUpdateResult,
+    StagedConstructionResult,
+    StagedExcavationConstructionPlan,
+)
 from ._lifecycle_amr import (
     MPMAMRPlan,
     MPMAMRTopologyJournal,
@@ -103,6 +123,12 @@ from ._loads import (
     PreparedMPMBoundaryLoad,
 )
 from ._method import ExplicitMPMMethodPlan, MPMResourcePolicy
+from ._moments_native import (
+    block_arena_scatter,
+    compute_block_bucket_keys,
+    streaming_moments,
+)
+from ._multifield_dynamics import multifield_step_detailed
 from ._qualification_commercial import (
     assess_release,
     MPMCommercialProfile,
@@ -125,15 +151,37 @@ from ._rigid_coupling import (
 from ._schedule import (
     AbstractExplicitMPMSchedule,
     AffineMUSLMPMSchedule,
+    FusedG2P2GMPMSchedule,
+    FusedG2P2GResult,
     MUSLMPMSchedule,
     PostAdvectionMUSLMPMSchedule,
     USFMPMSchedule,
     USLMPMSchedule,
 )
+from ._spatial_dem_coupling import (
+    SpatialMPMDEMCandidatePairs,
+    SpatialMPMDEMContactHistory,
+    SpatialMPMDEMCouplingPlan,
+    SpatialMPMDEMEvaluation,
+    SpatialMPMDEMSubcycleResult,
+)
 from ._storage import (
     AbstractMPMNodalStoragePlan,
     BlockSparseMPMNodalStoragePlan,
+    BlockSparseMPMStorageState,
+    BoxFaceBoundaryKind,
     DenseMPMNodalStoragePlan,
+    SparseBoxBoundaryPlan,
+)
+from ._total_lagrangian import (
+    ExternalTLMPMAcceleration,
+    PreparedTotalLagrangianMPM,
+    PreparedTotalLagrangianResidual,
+    singular_value_cfl,
+    TotalLagrangianConservationLedger,
+    TotalLagrangianMPMPlan,
+    TotalLagrangianMPMState,
+    TotalLagrangianMPMStepResult,
 )
 from ._transfer import APICGatherResult, build_apic_route_payload, gather_apic
 from ._types import (
@@ -155,8 +203,10 @@ from ._types import (
 from ._velocity_transfer import (
     AbstractMPMAdvectionPlan,
     AbstractMPMVelocityTransferPlan,
+    AFLIPTransferPlan,
     APICTransferPlan,
     apply_velocity_transfer,
+    ASFLIPTransferPlan,
     FLIPTransferPlan,
     MidpointAdvectionPlan,
     MPMVelocityTransferResult,

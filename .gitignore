@@ -196,6 +196,10 @@ benchmarks/*
 !benchmarks/native_meshing_inputs/
 !benchmarks/native_meshing_inputs/q2ring_pts.npy
 !benchmarks/native_meshing_inputs/q2ring_seg.npy
+# Unified particle, MPM, and H2/BBFMM benchmark drivers.
+!benchmarks/sph_viscoplastic_rheometry.py
+!benchmarks/mpm_sparse_g2p2g.py
+!benchmarks/h2_bbfmm_scaling.py
 benchmarks/advanced_solvers/**/__pycache__/
 benchmarks/advanced_solvers/**/*.pyc
 !tests/fixtures/flexodeal_0698e3d/qp_data.backup.qp.csv

@@ -5,6 +5,7 @@ from typing import Any
 
 import equinox as eqx
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from phydrax.applications.solid_mechanics._rod_dynamics import (
@@ -94,12 +95,12 @@ def test_rod_tendon_friction_scenario_1() -> None:
 
     assert capstan_evaluation.successful
     assert ideal_evaluation.valid
-    assert capstan_evaluation.candidate_state.tensions == pytest.approx(
-        jnp.full((2,), ideal_evaluation.tension), rel=2.0e-5, abs=2.0e-5
+    assert np.asarray(capstan_evaluation.candidate_state.tensions) == pytest.approx(
+        np.full((2,), float(ideal_evaluation.tension)), rel=2.0e-5, abs=2.0e-5
     )
-    assert capstan_evaluation.candidate_state.stress_free_lengths == pytest.approx(
-        jnp.asarray((11.0 / 12.0, 13.0 / 12.0)), rel=2.0e-5, abs=2.0e-5
-    )
+    assert np.asarray(
+        capstan_evaluation.candidate_state.stress_free_lengths
+    ) == pytest.approx(np.asarray((11.0 / 12.0, 13.0 / 12.0)), rel=2.0e-5, abs=2.0e-5)
     _, _, route = _rod_and_route()
     state = _state((10.0, 15.0), slip=0.125)
     prepared = CapstanTendonFrictionPlan(
@@ -116,15 +117,19 @@ def test_rod_tendon_friction_scenario_1() -> None:
     )
 
     assert evaluation.successful
-    assert evaluation.directional_slip_increment == pytest.approx(jnp.zeros((2, 1)))
-    assert evaluation.candidate_state.stress_free_lengths == pytest.approx(
-        state.stress_free_lengths
+    assert np.asarray(evaluation.directional_slip_increment) == pytest.approx(
+        np.zeros((2, 1))
     )
-    assert evaluation.candidate_state.slip == pytest.approx(state.slip)
+    assert np.asarray(evaluation.candidate_state.stress_free_lengths) == pytest.approx(
+        np.asarray(state.stress_free_lengths)
+    )
+    assert np.asarray(evaluation.candidate_state.slip) == pytest.approx(
+        np.asarray(state.slip)
+    )
     assert jnp.all(evaluation.forward_capstan_margin > 0.0)
     assert jnp.all(evaluation.reverse_capstan_margin > 0.0)
-    assert evaluation.evidence.dissipation_power == pytest.approx(0.0, abs=1.0e-7)
-    assert evaluation.evidence.power_residual == pytest.approx(0.0, abs=1.0e-6)
+    assert float(evaluation.evidence.dissipation_power) == pytest.approx(0.0, abs=1.0e-7)
+    assert float(evaluation.evidence.power_residual) == pytest.approx(0.0, abs=1.0e-6)
     rod, _, route = _rod_and_route()
     state = _state()
     prepared = CapstanTendonFrictionPlan(
@@ -150,23 +155,25 @@ def test_rod_tendon_friction_scenario_1() -> None:
     )
 
     assert evaluation.successful
-    assert evaluation.directional_slip_increment[0, 0] == pytest.approx(
+    assert float(evaluation.directional_slip_increment[0, 0]) == pytest.approx(
         expected_slip, rel=3.0e-5, abs=3.0e-5
     )
-    assert evaluation.directional_slip_increment[1, 0] == pytest.approx(0.0, abs=3.0e-6)
-    assert evaluation.candidate_state.stress_free_lengths == pytest.approx(
-        jnp.asarray((1.0 - expected_slip, 1.0 + expected_slip)),
+    assert float(evaluation.directional_slip_increment[1, 0]) == pytest.approx(
+        0.0, abs=3.0e-6
+    )
+    assert np.asarray(evaluation.candidate_state.stress_free_lengths) == pytest.approx(
+        np.asarray((1.0 - expected_slip, 1.0 + expected_slip)),
         rel=3.0e-5,
         abs=3.0e-5,
     )
-    assert evaluation.forward_capstan_margin[0] == pytest.approx(0.0, abs=2.0e-4)
-    assert evaluation.candidate_state.tensions[1] == pytest.approx(
-        2.0 * evaluation.candidate_state.tensions[0], abs=2.0e-4
+    assert float(evaluation.forward_capstan_margin[0]) == pytest.approx(0.0, abs=2.0e-4)
+    assert float(evaluation.candidate_state.tensions[1]) == pytest.approx(
+        2.0 * float(evaluation.candidate_state.tensions[0]), abs=2.0e-4
     )
     assert evaluation.evidence.dissipation_nonnegative
     assert evaluation.evidence.interface_dissipation[0] > 0.0
     assert evaluation.evidence.dissipation_power > 0.0
-    assert evaluation.evidence.power_residual == pytest.approx(0.0, abs=2.0e-5)
+    assert float(evaluation.evidence.power_residual) == pytest.approx(0.0, abs=2.0e-5)
     assert evaluation.evidence.power_balanced
     span_effort = route.native_span_effort(
         deformed_rod, evaluation.candidate_state.tensions
@@ -174,7 +181,9 @@ def test_rod_tendon_friction_scenario_1() -> None:
     paired_rod_power = rod.effort_space.pair(
         span_effort, rod.velocity_from_state(deformed_rod)
     ).real
-    assert evaluation.evidence.rod_power == pytest.approx(paired_rod_power, abs=2.0e-5)
+    assert float(evaluation.evidence.rod_power) == pytest.approx(
+        float(paired_rod_power), abs=2.0e-5
+    )
     assert jnp.array_equal(
         evaluation.accepted_state.tensions, evaluation.candidate_state.tensions
     )
@@ -202,11 +211,17 @@ def test_rod_tendon_friction_scenario_1() -> None:
 
     assert evaluation.successful
     assert evaluation.evidence.finite
-    assert evaluation.candidate_state.tensions == pytest.approx(jnp.zeros((2,)))
-    assert evaluation.directional_slip_increment == pytest.approx(jnp.zeros((2, 1)))
-    assert evaluation.forward_capstan_margin == pytest.approx(jnp.zeros((1,)))
-    assert evaluation.reverse_capstan_margin == pytest.approx(jnp.zeros((1,)))
-    assert evaluation.evidence.interface_dissipation == pytest.approx(jnp.zeros((1,)))
+    assert np.asarray(evaluation.candidate_state.tensions) == pytest.approx(
+        np.zeros((2,))
+    )
+    assert np.asarray(evaluation.directional_slip_increment) == pytest.approx(
+        np.zeros((2, 1))
+    )
+    assert np.asarray(evaluation.forward_capstan_margin) == pytest.approx(np.zeros((1,)))
+    assert np.asarray(evaluation.reverse_capstan_margin) == pytest.approx(np.zeros((1,)))
+    assert np.asarray(evaluation.evidence.interface_dissipation) == pytest.approx(
+        np.zeros((1,))
+    )
     assert jnp.all(jnp.isfinite(evaluation.candidate_state.stress_free_lengths))
     assert jnp.all(jnp.isfinite(evaluation.candidate_state.slip))
 
@@ -230,7 +245,7 @@ def test_rod_tendon_friction_scenario_2() -> None:
 
     assert evaluation.prepared_id == prepared.prepared_id
     assert evaluation.successful
-    assert evaluation.forward_capstan_margin[0] == pytest.approx(0.0, abs=2.0e-4)
+    assert float(evaluation.forward_capstan_margin[0]) == pytest.approx(0.0, abs=2.0e-4)
     _, _, route = _rod_and_route()
     state = _state((7.0, 11.0), slip=0.04)
     termination = NonlinearTermination(
@@ -258,7 +273,9 @@ def test_rod_tendon_friction_scenario_2() -> None:
     assert not evaluation.successful
     assert not evaluation.evidence.converged
     assert evaluation.evidence.rollback_applied
-    assert evaluation.candidate_state.tensions == pytest.approx(jnp.asarray((10.0, 30.0)))
+    assert np.asarray(evaluation.candidate_state.tensions) == pytest.approx(
+        np.asarray((10.0, 30.0))
+    )
     assert not jnp.array_equal(
         evaluation.candidate_state.tensions, evaluation.accepted_state.tensions
     )

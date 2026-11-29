@@ -27,7 +27,12 @@ from ._sparse_transfer import (
     SparseFLIPParticleTransferPlan,
     SparseFLIPTransferState,
 )
-from ._transfer import FLIPParticleTransferPlan, PreparedFLIPParticleTransfer
+from ._transfer import (
+    FLIPParticleTransferPlan,
+    MACAffineGridToParticleResult,
+    MACTransferMode,
+    PreparedFLIPParticleTransfer,
+)
 from ._types import (
     FLIPDiagnostics,
     FLIPGridToParticleResult,
@@ -75,5 +80,7 @@ __all__ = [
     "FLIPStepResult",
     "FLIPTransferState",
     "FLIPViscousEvidence",
+    "MACAffineGridToParticleResult",
+    "MACTransferMode",
     "PreparedFLIPParticleTransfer",
 ]

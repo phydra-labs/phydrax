@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from itertools import product
 from math import prod
+from typing import final
 
 import equinox as eqx
 import jax
@@ -15,6 +17,8 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from ..._strict import StrictModule
+from ..._trainable import NonTrainableState
 from ...sparse import EdgeRelation, KeyGroupPlan
 from ...typing import checked
 from .._core import (
@@ -299,10 +303,9 @@ class PreparedHierarchicalRadiusParticleNeighborhood(
         self, position: Array, active: Array, level: int, /
     ) -> tuple[Array, Array, Array]:
         finite = jnp.all(jnp.isfinite(position), axis=-1)
-        safe = jnp.where(finite[:, None], position, self.box.lower)
-        relative = (safe - self.box.lower.astype(safe.dtype)) / self.cell_widths[
-            level
-        ].astype(safe.dtype)
+        lower = self.box.lower.astype(position.dtype)[None, :]
+        safe = jnp.where(finite[:, None], position, lower)
+        relative = (safe - lower) / self.cell_widths[level].astype(safe.dtype)[None, :]
         coordinates = jax.lax.stop_gradient(jnp.floor(relative).astype(jnp.int32))
         domain_valid = finite
         resolved = []
@@ -320,7 +323,8 @@ class PreparedHierarchicalRadiusParticleNeighborhood(
             resolved.append(coordinate)
         coordinate_array = jnp.stack(resolved, axis=-1)
         cell_ids = jnp.sum(
-            coordinate_array.astype(jnp.int64) * self.cell_strides[level], axis=-1
+            coordinate_array.astype(jnp.int64) * self.cell_strides[level][None, :],
+            axis=-1,
         )
         return coordinate_array, cell_ids, active & ~domain_valid
 
@@ -342,7 +346,8 @@ class PreparedHierarchicalRadiusParticleNeighborhood(
             resolved.append(coordinate)
         coordinate_array = jnp.stack(resolved, axis=-1)
         keys = jnp.sum(
-            coordinate_array.astype(jnp.int64) * self.cell_strides[level], axis=-1
+            coordinate_array.astype(jnp.int64) * self.cell_strides[level][None, None, :],
+            axis=-1,
         )
         sentinel = self.cell_counts_by_level[level]
         sortable = jnp.where(valid, keys, sentinel)
@@ -538,7 +543,298 @@ class PreparedHierarchicalRadiusParticleNeighborhood(
         )
 
 
+# ---------------------------------------------------------------------------
+# Ogarko–Luding (2012) Polydisperse Hierarchical Grid Level Optimizer
+# ---------------------------------------------------------------------------
+
+
+_MAX_OPTIMIZER_BINS = 64
+
+
+@final
+class HGridOptimizationResult(StrictModule, NonTrainableState):
+    """Optimal multilevel grid edges and Ogarko–Luding analytical cost diagnostics."""
+
+    level_edges: Array
+    level_populations: Array
+    level_count: int = eqx.field(static=True)
+    estimated_cost: float = eqx.field(static=True)
+    uniform_grid_cost: float = eqx.field(static=True)
+    speedup_ratio: float = eqx.field(static=True)
+    dimension: int = eqx.field(static=True)
+    plan_id: str = eqx.field(static=True)
+
+
+def _build_radius_bins(
+    sorted_radii: np.ndarray, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Group sorted positive radii into at most 64 disjoint non-empty radius bins."""
+    unique_r, unique_counts = np.unique(sorted_radii, return_counts=True)
+    if unique_r.size <= _MAX_OPTIMIZER_BINS:
+        return unique_r, unique_r.copy(), unique_counts.astype(np.int64)
+    # Log-spaced bin boundaries preserve resolution across wide size ratios.
+    log_edges = np.geomspace(unique_r[0], unique_r[-1], _MAX_OPTIMIZER_BINS + 1)
+    bin_ids = np.clip(
+        np.searchsorted(log_edges[1:-1], unique_r, side="right"),
+        0,
+        _MAX_OPTIMIZER_BINS - 1,
+    )
+    lows: list[float] = []
+    highs: list[float] = []
+    counts: list[int] = []
+    for b in range(_MAX_OPTIMIZER_BINS):
+        mask = bin_ids == b
+        if np.any(mask):
+            vals = unique_r[mask]
+            lows.append(float(vals[0]))
+            highs.append(float(vals[-1]))
+            counts.append(int(np.sum(unique_counts[mask])))
+    return (
+        np.asarray(lows, dtype=np.float64),
+        np.asarray(highs, dtype=np.float64),
+        np.asarray(counts, dtype=np.int64),
+    )
+
+
+def _best_dp_split(
+    dp_prev: np.ndarray,
+    bin_hi: np.ndarray,
+    j: int,
+    lvl: int,
+    min_ratio: float,
+    level_cost_fn: Callable[[int, int], float],
+    /,
+) -> tuple[float, int]:
+    """Select the minimum-cost predecessor bin index ``i`` for level ending at ``j``."""
+    upper_j = float(bin_hi[j - 1])
+    best = np.inf
+    best_i = -1
+    for i in range(lvl - 1, j):
+        prev_cost = float(dp_prev[i])
+        if not np.isfinite(prev_cost) or upper_j < min_ratio * float(bin_hi[i - 1]):
+            continue
+        cand = prev_cost + level_cost_fn(i, j)
+        if cand < best:
+            best = cand
+            best_i = i
+    return best, best_i
+
+
+def _ogarko_luding_dp(
+    bin_hi: np.ndarray,
+    prefix: np.ndarray,
+    total_volume: float,
+    dimension: int,
+    skin: float,
+    cell_lookup_cost: float,
+    max_levels: int,
+    min_ratio: float,
+    /,
+) -> tuple[list[int], float, float]:
+    """Exact dynamic programming minimization of the Ogarko–Luding additive HGrid cost."""
+    m = bin_hi.size
+    neighbor_cells = float(3**dimension)
+    max_l = min(max_levels, m)
+
+    def level_cost(start: int, end: int) -> float:
+        n_t = float(prefix[end] - prefix[start])
+        n_below = float(prefix[start])
+        cell_w = 2.0 * float(bin_hi[end - 1]) + skin
+        occupancy = (n_t / total_volume) * (cell_w**dimension)
+        pair_checks = neighbor_cells * occupancy * (n_below + 0.5 * n_t)
+        lookup_overhead = cell_lookup_cost * neighbor_cells * (n_below + n_t)
+        return pair_checks + lookup_overhead
+
+    dp = np.full((max_l + 1, m + 1), np.inf, dtype=np.float64)
+    parent = np.full((max_l + 1, m + 1), -1, dtype=np.int32)
+    for j in range(1, m + 1):
+        dp[1, j] = level_cost(0, j)
+        parent[1, j] = 0
+
+    for lvl in range(2, max_l + 1):
+        for j in range(lvl, m + 1):
+            dp[lvl, j], parent[lvl, j] = _best_dp_split(
+                dp[lvl - 1], bin_hi, j, lvl, min_ratio, level_cost
+            )
+
+    uniform_cost = float(dp[1, m])
+    best_lvl = int(np.argmin(dp[1 : max_l + 1, m])) + 1
+    best_cost = float(dp[best_lvl, m])
+
+    splits: list[int] = []
+    curr = m
+    for lvl in range(best_lvl, 1, -1):
+        prev = int(parent[lvl, curr])
+        splits.append(prev)
+        curr = prev
+    splits.reverse()
+    return splits, best_cost, uniform_cost
+
+
+def optimize_hgrid_levels(
+    radii: ArrayLike,
+    /,
+    *,
+    max_levels: int = 8,
+    min_ratio: float = 1.05,
+    dimension: int = 3,
+    skin: float = 0.0,
+    volume_fraction: float = 0.5,
+    cell_lookup_cost: float = 0.05,
+) -> HGridOptimizationResult:
+    """Solve Ogarko–Luding (2012) analytical cost minimization for optimal HGrid levels.
+
+    Produces strictly increasing ``level_edges`` covering ``[min(radii), max(radii)]``
+    that plug directly into :class:`HierarchicalRadiusParticleNeighborhoodPlan`.
+    """
+    rad = np.asarray(radii, dtype=np.float64)
+    if rad.ndim != 1 or rad.size == 0:
+        raise ValueError("radii must be a nonempty rank-1 array.")
+    if np.any(~np.isfinite(rad)) or np.any(rad <= 0.0):
+        raise ValueError("radii must be finite and positive.")
+    max_l = int(max_levels)
+    ratio = float(min_ratio)
+    dim = int(dimension)
+    skin_ = float(skin)
+    phi = float(volume_fraction)
+    lookup = float(cell_lookup_cost)
+    if max_l <= 0:
+        raise ValueError("max_levels must be positive.")
+    if not np.isfinite(ratio) or ratio <= 1.0:
+        raise ValueError("min_ratio must be finite and strictly greater than 1.0.")
+    if dim not in (2, 3):
+        raise ValueError("dimension must be 2 or 3.")
+    if not np.isfinite(skin_) or skin_ < 0.0:
+        raise ValueError("skin must be finite and nonnegative.")
+    if not np.isfinite(phi) or not (0.0 < phi <= 1.0):
+        raise ValueError("volume_fraction must lie in (0, 1].")
+    if not np.isfinite(lookup) or lookup < 0.0:
+        raise ValueError("cell_lookup_cost must be finite and nonnegative.")
+
+    sorted_r = np.sort(rad)
+    r_min = float(sorted_r[0])
+    r_max = float(sorted_r[-1])
+    solid_vol = float(
+        np.sum((4.0 / 3.0) * np.pi * (sorted_r**3))
+        if dim == 3
+        else np.sum(np.pi * (sorted_r**2))
+    )
+    total_volume = solid_vol / phi
+
+    bin_lo, bin_hi, bin_counts = _build_radius_bins(sorted_r)
+    prefix = np.concatenate(([0], np.cumsum(bin_counts)))
+    splits, best_cost, uniform_cost = _ogarko_luding_dp(
+        bin_hi, prefix, total_volume, dim, skin_, lookup, max_l, ratio
+    )
+
+    if r_min == r_max:
+        edges = np.asarray([r_min, r_max * (1.0 + 1.0e-6)], dtype=np.float64)
+    else:
+        interior = [0.5 * (float(bin_hi[s - 1]) + float(bin_lo[s])) for s in splits]
+        edges = np.asarray([r_min, *interior, r_max], dtype=np.float64)
+
+    level_count = edges.size - 1
+    levels = np.searchsorted(edges[1:-1], rad, side="right")
+    populations = np.bincount(levels, minlength=level_count).astype(np.int32)
+    speedup = uniform_cost / best_cost if best_cost > 0.0 else 1.0
+    plan_id = canonical_fingerprint(
+        {
+            "kind": "hgrid-optimization-result",
+            "level_edges": edges.tolist(),
+            "level_count": level_count,
+            "dimension": dim,
+            "skin": skin_,
+            "volume_fraction": phi,
+            "min_ratio": ratio,
+        }
+    )
+    return HGridOptimizationResult(
+        level_edges=jnp.asarray(edges, dtype=jnp.float64),
+        level_populations=jnp.asarray(populations, dtype=jnp.int32),
+        level_count=level_count,
+        estimated_cost=best_cost,
+        uniform_grid_cost=uniform_cost,
+        speedup_ratio=speedup,
+        dimension=dim,
+        plan_id=plan_id,
+    )
+
+
+@final
+class HGridOptimizer(StrictModule, NonTrainableState):
+    """Configurable Ogarko–Luding (2012) polydisperse hierarchical grid optimizer."""
+
+    max_levels: int = eqx.field(static=True)
+    min_ratio: float = eqx.field(static=True)
+    dimension: int = eqx.field(static=True)
+    skin: float = eqx.field(static=True)
+    volume_fraction: float = eqx.field(static=True)
+    cell_lookup_cost: float = eqx.field(static=True)
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        max_levels: int = 8,
+        min_ratio: float = 1.05,
+        dimension: int = 3,
+        skin: float = 0.0,
+        volume_fraction: float = 0.5,
+        cell_lookup_cost: float = 0.05,
+    ) -> None:
+        max_l = int(max_levels)
+        ratio = float(min_ratio)
+        dim = int(dimension)
+        skin_ = float(skin)
+        phi = float(volume_fraction)
+        lookup = float(cell_lookup_cost)
+        if max_l <= 0:
+            raise ValueError("max_levels must be positive.")
+        if not np.isfinite(ratio) or ratio <= 1.0:
+            raise ValueError("min_ratio must be finite and strictly greater than 1.0.")
+        if dim not in (2, 3):
+            raise ValueError("dimension must be 2 or 3.")
+        if not np.isfinite(skin_) or skin_ < 0.0:
+            raise ValueError("skin must be finite and nonnegative.")
+        if not np.isfinite(phi) or not (0.0 < phi <= 1.0):
+            raise ValueError("volume_fraction must lie in (0, 1].")
+        if not np.isfinite(lookup) or lookup < 0.0:
+            raise ValueError("cell_lookup_cost must be finite and nonnegative.")
+        self.max_levels = max_l
+        self.min_ratio = ratio
+        self.dimension = dim
+        self.skin = skin_
+        self.volume_fraction = phi
+        self.cell_lookup_cost = lookup
+        self.plan_id = canonical_fingerprint(
+            {
+                "kind": "hgrid-optimizer",
+                "max_levels": max_l,
+                "min_ratio": ratio,
+                "dimension": dim,
+                "skin": skin_,
+                "volume_fraction": phi,
+                "cell_lookup_cost": lookup,
+            }
+        )
+
+    def optimize(self, radii: ArrayLike, /) -> HGridOptimizationResult:
+        """Compute optimal hierarchical grid edges for ``radii``."""
+        return optimize_hgrid_levels(
+            radii,
+            max_levels=self.max_levels,
+            min_ratio=self.min_ratio,
+            dimension=self.dimension,
+            skin=self.skin,
+            volume_fraction=self.volume_fraction,
+            cell_lookup_cost=self.cell_lookup_cost,
+        )
+
+
 __all__ = [
+    "HGridOptimizationResult",
+    "HGridOptimizer",
     "HierarchicalRadiusParticleNeighborhoodPlan",
     "PreparedHierarchicalRadiusParticleNeighborhood",
+    "optimize_hgrid_levels",
 ]

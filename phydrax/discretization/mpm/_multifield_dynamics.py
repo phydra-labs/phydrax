@@ -18,6 +18,7 @@ from ._contact import MPMGridConstraintResult
 from ._phases import advance_grid_velocity, normalize_grid_momentum
 from ._schedule import (
     AffineMUSLMPMSchedule,
+    FusedG2P2GMPMSchedule,
     PostAdvectionMUSLMPMSchedule,
     USFMPMSchedule,
 )
@@ -45,6 +46,8 @@ from ._velocity_transfer import apply_velocity_transfer
 
 
 if TYPE_CHECKING:
+    from ..._interpolation import GatherStencil
+    from ..spatial import SparseBlockTopologyState
     from ..splatting import ParticleGridSplatState
     from ._dynamics import PreparedMPMDynamics
 
@@ -83,8 +86,15 @@ def multifield_step_detailed(
     dt: Array,
     arguments: Any,
     routes: ParticleGridSplatState,
+    *,
+    storage_state: SparseBlockTopologyState | None = None,
+    mapped_stencil: GatherStencil | None = None,
 ) -> MPMStepResult:
     """USL-minus attempt for a fixed field axis; current contact supports K=2."""
+    if isinstance(dynamics.method.schedule, FusedG2P2GMPMSchedule):
+        raise ValueError(
+            "FusedG2P2GMPMSchedule does not support multi-field MPM dynamics."
+        )
     particle = state.particles
     active = (
         dynamics.particles.active_mask
@@ -105,10 +115,14 @@ def multifield_step_detailed(
         if dynamics.method.transfer.requires_affine_state
         else jnp.zeros_like(particle.affine_velocity)
     )
-    storage_state = dynamics._build_storage(
-        routes, state.storage_state, state.boundary_states
+    if storage_state is None and dynamics.compact_storage:
+        storage_state, mapped_stencil = dynamics._build_storage_state(
+            routes, state.storage_state, state.boundary_states
+        )
+    execution_routes = dynamics._mapped_routes(
+        routes, storage_state, mapped_stencil=mapped_stencil
     )
-    execution_routes = dynamics._mapped_routes(routes, storage_state)
+    cached_stencil = execution_routes.stencil if dynamics.compact_storage else None
     mass_results = []
     momenta = []
     reflected_source_momenta = []
@@ -120,7 +134,9 @@ def multifield_step_detailed(
     for field in range(field_count):
         owned = active & (slots == field)
         field_mass = jnp.where(owned, mass, 0.0)
-        mass_result = dynamics._deposit_content(routes, storage_state, field_mass)
+        mass_result = dynamics._deposit_content(
+            routes, storage_state, field_mass, mapped_stencil=cached_stencil
+        )
         payload = build_apic_route_payload(
             execution_routes,
             mass,
@@ -142,15 +158,19 @@ def multifield_step_detailed(
                     & execution_routes.stencil.valid[..., None],
                 )
             )
-        scattered = dynamics._scatter_route_payload(routes, storage_state, payload)
+        scattered = dynamics._scatter_route_payload(
+            routes, storage_state, payload, mapped_stencil=cached_stencil
+        )
         momentum = scattered.values[..., :dimension]
         internal = scattered.values[..., dimension : 2 * dimension]
         field_external = scattered.values[..., 2 * dimension :]
-        gradient_payload = (
-            mass[:, None, None] * routes.weight_gradients * owned[:, None, None]
+        gradient_payload = jnp.where(
+            owned[:, None, None],
+            mass[:, None, None] * routes.weight_gradients,
+            jnp.zeros((), dtype=mass.dtype),
         )
         gradient = dynamics._scatter_route_payload(
-            routes, storage_state, gradient_payload
+            routes, storage_state, gradient_payload, mapped_stencil=cached_stencil
         ).values
         normalized_field = normalize_grid_momentum(
             mass_result.content,
@@ -230,7 +250,9 @@ def multifield_step_detailed(
                     particle.physical_deformation_gradient, pre_gradient, dt
                 ),
             )
-            scattered = dynamics._scatter_route_payload(routes, storage_state, payload)
+            scattered = dynamics._scatter_route_payload(
+                routes, storage_state, payload, mapped_stencil=cached_stencil
+            )
             internal = scattered.values[..., dimension : 2 * dimension]
             internal_forces.append(internal)
             updates.append(
@@ -361,30 +383,9 @@ def multifield_step_detailed(
         boundary_results = []
         boundary_velocity = []
         for field in range(field_count):
-            if dynamics.boundary is None:
-                result = PrescribedGridVelocityResult(
-                    constrained[field],
-                    jnp.zeros((dimension,), dtype=grid_mass.dtype),
-                    jnp.zeros((), dtype=grid_mass.dtype),
-                    jnp.asarray(True),
-                )
-            else:
-                if dynamics.compact_storage:
-                    if not (storage_state is not None):
-                        raise RuntimeError(
-                            "Internal invariant failed: storage_state is not None."
-                        )
-                    result = dynamics.boundary.apply_indexed(
-                        constrained[field],
-                        grid_mass[field],
-                        dt,
-                        storage_state.logical_node_ids.reshape((-1,)),
-                        storage_state.node_valid.reshape((-1,)),
-                    )
-                else:
-                    result = dynamics.boundary.apply(
-                        constrained[field], grid_mass[field], dt
-                    )
+            result = dynamics._apply_boundary(
+                constrained[field], grid_mass[field], dt, storage_state
+            )
             boundary_results.append(result)
             boundary_velocity.append(result.velocity)
         grid_after = jnp.stack(tuple(boundary_velocity))
@@ -450,7 +451,14 @@ def multifield_step_detailed(
             second_routes = dynamics._build_routes(
                 trial_position, assignment_input=second_input
             )
-        second_execution_routes = dynamics._mapped_routes(second_routes, storage_state)
+            second_execution_routes = dynamics._mapped_routes(
+                second_routes, storage_state
+            )
+        else:
+            second_execution_routes = execution_routes
+        second_stencil = (
+            second_execution_routes.stencil if dynamics.compact_storage else None
+        )
         second_masses = []
         second_momenta = []
         second_normalized = []
@@ -460,7 +468,10 @@ def multifield_step_detailed(
             owned = active & (slots == field)
             field_mass = jnp.where(owned, mass, 0.0)
             mass_result = dynamics._deposit_content(
-                second_routes, storage_state, field_mass
+                second_routes,
+                storage_state,
+                field_mass,
+                mapped_stencil=second_stencil,
             )
             affine_second = (
                 isinstance(
@@ -492,7 +503,10 @@ def multifield_step_detailed(
                         )
                     )
                 momentum_result = dynamics._scatter_route_payload(
-                    second_routes, storage_state, payload
+                    second_routes,
+                    storage_state,
+                    payload,
+                    mapped_stencil=second_stencil,
                 )
                 momentum = momentum_result.values[..., :dimension]
                 momentum_successful = momentum_result.successful
@@ -502,6 +516,7 @@ def multifield_step_detailed(
                     second_routes,
                     storage_state,
                     jnp.where(owned[:, None], source_momentum, 0.0),
+                    mapped_stencil=second_stencil,
                 )
                 momentum = momentum_result.content
                 momentum_successful = momentum_result.successful
@@ -569,28 +584,15 @@ def multifield_step_detailed(
         else:
             second_values = []
             for field in range(field_count):
-                if dynamics.boundary is None:
-                    second_values.append(second_constrained[field])
-                else:
-                    if dynamics.compact_storage:
-                        if not (storage_state is not None):
-                            raise RuntimeError(
-                                "Internal invariant failed: storage_state is not None."
-                            )
-                        boundary = dynamics.boundary.apply_indexed(
-                            second_constrained[field],
-                            second_mass_grid[field],
-                            dt,
-                            storage_state.logical_node_ids.reshape((-1,)),
-                            storage_state.node_valid.reshape((-1,)),
-                        )
-                    else:
-                        boundary = dynamics.boundary.apply(
-                            second_constrained[field], second_mass_grid[field], dt
-                        )
-                    second_values.append(boundary.velocity)
-                    second_constraint_work = second_constraint_work + boundary.work
-                    second_successful = second_successful & boundary.successful
+                boundary = dynamics._apply_boundary(
+                    second_constrained[field],
+                    second_mass_grid[field],
+                    dt,
+                    storage_state,
+                )
+                second_values.append(boundary.velocity)
+                second_constraint_work = second_constraint_work + boundary.work
+                second_successful = second_successful & boundary.successful
             second_after = jnp.stack(tuple(second_values))
         if dynamics.geometry.kind == "axisymmetric":
             regularity_results = tuple(

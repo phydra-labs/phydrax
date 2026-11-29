@@ -22,6 +22,7 @@ from ..discretization.particle import (
     ParticleExecutionPolicy,
     ParticlePrecisionPolicy,
     PreparedWeaklyCompressibleSPHDynamics,
+    WallBoundaryState,
     WeaklyCompressibleSPHMethodPlan,
 )
 from ..typing import checked
@@ -179,6 +180,7 @@ def compile_weakly_compressible_sph_problem(
     neighborhood: AbstractParticleNeighborhoodPlan,
     execution: ParticleExecutionPolicy | None = None,
     precision: ParticlePrecisionPolicy | None = None,
+    wall_boundary: WallBoundaryState | None = None,
 ) -> CompiledWeaklyCompressibleSPHProblem:
     """Compile one fixed-h first-order weakly compressible SPH problem."""
 
@@ -190,6 +192,8 @@ def compile_weakly_compressible_sph_problem(
         raise TypeError("method must be a WeaklyCompressibleSPHMethodPlan.")
     if not isinstance(neighborhood, AbstractParticleNeighborhoodPlan):
         raise TypeError("neighborhood must be an AbstractParticleNeighborhoodPlan.")
+    if wall_boundary is not None and not isinstance(wall_boundary, WallBoundaryState):
+        raise TypeError("wall_boundary must be a WallBoundaryState or None.")
     if isinstance(neighborhood, CellListParticleNeighborhoodPlan):
         support_radius = method.kernel.support_factor * method.smoothing_length
         if neighborhood.search_radius < support_radius:
@@ -219,6 +223,7 @@ def compile_weakly_compressible_sph_problem(
         precision=precision_,
         external_acceleration=problem.external_acceleration,
         external_acceleration_id=problem.external_acceleration_id,
+        wall_boundary=wall_boundary,
     )
     particle_record = DiscretizationRecord(
         particles.key,

@@ -7,6 +7,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from phydrax.discretization.particle._core import ParticleSetPlan
@@ -93,7 +94,9 @@ def test_rigid_state_geometry_scenario_1() -> None:
     recovered = geometry.inverse_retract(state, point)
     assert isinstance(point, RigidBodyKinematics)
     assert point.orientation.shape == (2, 4)
-    assert jnp.linalg.norm(point.orientation, axis=-1) == pytest.approx(jnp.ones((2,)))
+    assert np.asarray(jnp.linalg.norm(point.orientation, axis=-1)) == pytest.approx(
+        np.ones((2,))
+    )
     _assert_tree_allclose(recovered, local)
 
     pushed = geometry.retraction_jvp(state, local, direction)
@@ -101,8 +104,8 @@ def test_rigid_state_geometry_scenario_1() -> None:
     pulled = geometry.retraction_vjp(state, local, cotangent)
     assert pushed.orientation.shape == (2, 3)
     _assert_tree_allclose(inverse_pushed, direction)
-    assert geometry.cotangent_space.pair(cotangent, pushed) == pytest.approx(
-        geometry.local_cotangent_space.pair(pulled, direction),
+    assert float(geometry.cotangent_space.pair(cotangent, pushed)) == pytest.approx(
+        float(geometry.local_cotangent_space.pair(pulled, direction)),
         abs=1.0e-10,
     )
 
@@ -114,8 +117,8 @@ def test_rigid_state_geometry_scenario_1() -> None:
         cotangent,
     )
     _assert_tree_allclose(recovered_transport, pushed)
-    assert geometry.cotangent_space.pair(cotangent, transported) == pytest.approx(
-        geometry.cotangent_space.pair(transport_pullback, pushed),
+    assert float(geometry.cotangent_space.pair(cotangent, transported)) == pytest.approx(
+        float(geometry.cotangent_space.pair(transport_pullback, pushed)),
         abs=1.0e-10,
     )
     assert geometry.cut_locus_margin(state, point) > 0.0

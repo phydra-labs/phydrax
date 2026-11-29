@@ -602,12 +602,214 @@ def reduce_clump_component_loads(
     return owner_force, owner_torque
 
 
+@final
+class OverlapCorrectedClumpProperties(StrictModule, NonTrainableState):
+    """Overlap-corrected multisphere clump volume, COM, inertia, and per-pebble weights."""
+
+    union_volume: Array
+    total_mass: Array
+    center_of_mass: Array
+    inertia_com: Array
+    volume_weights: Array
+    sample_count: int = eqx.field(static=True)
+    dimension: int = eqx.field(static=True)
+    properties_id: str = eqx.field(static=True)
+
+
+def _sobol_direction_numbers(dimension: int, bits: int = 32, /) -> np.ndarray:
+    """Build classical Sobol direction numbers for up to 3 dimensions."""
+    direction = np.zeros((dimension, bits), dtype=np.uint64)
+    shifts = np.arange(bits - 1, -1, -1, dtype=np.uint64)
+    direction[0] = np.uint64(1) << shifts
+    if dimension >= 2:
+        m1 = np.ones((bits,), dtype=np.uint64)
+        for k in range(1, bits):
+            m1[k] = (m1[k - 1] << np.uint64(1)) ^ m1[k - 1]
+        direction[1] = m1 << shifts
+    if dimension >= 3:
+        m2 = np.ones((bits,), dtype=np.uint64)
+        m2[1] = np.uint64(3)
+        for k in range(2, bits):
+            m2[k] = (m2[k - 1] << np.uint64(1)) ^ (m2[k - 2] << np.uint64(2)) ^ m2[k - 2]
+        direction[2] = m2 << shifts
+    return direction
+
+
+def _sobol_unit_points(count: int, dimension: int, /) -> np.ndarray:
+    """Deterministic low-discrepancy Gray-code Sobol points in (0, 1)^dimension (D <= 3)."""
+    bits = 32
+    direction = _sobol_direction_numbers(dimension, bits)
+    indices = np.arange(1, count + 1, dtype=np.uint64)
+    gray = indices ^ (indices >> np.uint64(1))
+    result = np.zeros((count, dimension), dtype=np.uint64)
+    for bit in range(bits):
+        mask = ((gray >> np.uint64(bit)) & np.uint64(1)) != 0
+        if np.any(mask):
+            result[mask] ^= direction[:, bit][None, :]
+    return result.astype(np.float64) / float(1 << bits)
+
+
+def _allocate_pebble_samples(
+    pebble_volumes: np.ndarray, sample_count: int, /
+) -> np.ndarray:
+    """Allocate integer QMC sample budgets proportionally to pebble volumes."""
+    pebble_count = pebble_volumes.shape[0]
+    total_raw = float(np.sum(pebble_volumes))
+    # Reserve 1 sample per pebble, then apportion remaining budget via largest remainder
+    # so every pebble gets >= 1 sample and sum(alloc) == sample_count identically.
+    surplus = sample_count - pebble_count
+    ideal = surplus * (pebble_volumes / total_raw)
+    base = np.floor(ideal).astype(np.int64)
+    alloc = np.ones((pebble_count,), dtype=np.int64) + base
+    remainder = int(sample_count - int(np.sum(alloc)))
+    if remainder > 0:
+        order = np.argsort(-(ideal - base), kind="mergesort")
+        alloc[order[:remainder]] += 1
+    return alloc
+
+
+def _map_sobol_to_unit_ball(unit_points: np.ndarray, dimension: int, /) -> np.ndarray:
+    """Measure-preserving map from (0, 1)^D to the D-dimensional unit ball."""
+    if dimension == 2:
+        radius = np.sqrt(unit_points[:, 0])
+        angle = 2.0 * np.pi * unit_points[:, 1]
+        return np.stack((radius * np.cos(angle), radius * np.sin(angle)), axis=-1)
+    radius = np.cbrt(unit_points[:, 0])
+    cos_theta = 1.0 - 2.0 * unit_points[:, 1]
+    sin_theta = np.sqrt(np.maximum(1.0 - cos_theta * cos_theta, 0.0))
+    phi = 2.0 * np.pi * unit_points[:, 2]
+    return np.stack(
+        (
+            radius * sin_theta * np.cos(phi),
+            radius * sin_theta * np.sin(phi),
+            radius * cos_theta,
+        ),
+        axis=-1,
+    )
+
+
+def compute_overlap_corrected_clump_properties(
+    centers: ArrayLike,
+    radii: ArrayLike,
+    density: float,
+    /,
+    *,
+    sample_count: int = 8192,
+) -> OverlapCorrectedClumpProperties:
+    """Host-side Sobol QMC overlap-corrected multisphere volume, COM, inertia, and weights.
+
+    Evaluates ``int_U g(x) dx = sum_k int_{B_k} (g(x) / m(x)) dx`` using
+    deterministic Sobol quasi-Monte-Carlo samples inside each pebble ``B_k``,
+    where ``m(x)`` is the exact overlap multiplicity at ``x``. Eliminates
+    overlap double-counting while guaranteeing ``sum(volume_weights) == union_volume``.
+    """
+    centers_arr = np.asarray(centers, dtype=np.float64)
+    radii_arr = np.asarray(radii, dtype=np.float64)
+    rho = float(density)
+    if (
+        centers_arr.ndim != 2
+        or centers_arr.shape[0] == 0
+        or centers_arr.shape[1] not in (2, 3)
+    ):
+        raise ValueError("centers must have nonempty shape (pebbles, 2|3).")
+    pebble_count, dimension = centers_arr.shape
+    if radii_arr.shape != (pebble_count,):
+        raise ValueError("radii must have shape (pebbles,).")
+    if (
+        np.any(~np.isfinite(centers_arr))
+        or np.any(~np.isfinite(radii_arr))
+        or np.any(radii_arr <= 0.0)
+        or not np.isfinite(rho)
+        or rho <= 0.0
+    ):
+        raise ValueError("centers, radii>0, and density>0 must be finite and valid.")
+    if (
+        isinstance(sample_count, bool)
+        or not isinstance(sample_count, int)
+        or sample_count < pebble_count
+    ):
+        raise ValueError("sample_count must be an integer >= number of pebbles.")
+
+    pebble_volumes = (
+        np.pi * radii_arr**2 if dimension == 2 else (4.0 / 3.0) * np.pi * radii_arr**3
+    )
+    raw_alloc = _allocate_pebble_samples(pebble_volumes, sample_count)
+
+    radii_sq = radii_arr * radii_arr
+    volume_weights = np.zeros((pebble_count,), dtype=np.float64)
+    sample_points_list: list[np.ndarray] = []
+    sample_weights_list: list[np.ndarray] = []
+
+    for pebble_idx in range(pebble_count):
+        n_k = int(raw_alloc[pebble_idx])
+        u_pts = _sobol_unit_points(n_k, dimension)
+        ball_pts = _map_sobol_to_unit_ball(u_pts, dimension)
+        world_pts = centers_arr[pebble_idx][None, :] + radii_arr[pebble_idx] * ball_pts
+        diff = world_pts[:, None, :] - centers_arr[None, :, :]
+        dist_sq = np.sum(diff * diff, axis=-1)
+        inside = dist_sq <= (radii_sq[None, :] * (1.0 + 1.0e-12))
+        multiplicity = np.maximum(np.sum(inside, axis=-1), 1).astype(np.float64)
+        weights_k = (pebble_volumes[pebble_idx] / float(n_k)) / multiplicity
+        volume_weights[pebble_idx] = float(np.sum(weights_k))
+        sample_points_list.append(world_pts)
+        sample_weights_list.append(weights_k)
+
+    all_points = np.concatenate(sample_points_list, axis=0)
+    all_weights = np.concatenate(sample_weights_list, axis=0)
+    union_volume = float(np.sum(volume_weights))
+    total_mass = rho * union_volume
+    center_of_mass = np.sum(all_weights[:, None] * all_points, axis=0) / union_volume
+    offsets = all_points - center_of_mass[None, :]
+
+    if dimension == 2:
+        inertia_com = np.asarray(
+            rho * float(np.sum(all_weights * np.sum(offsets * offsets, axis=-1))),
+            dtype=np.float64,
+        )
+    else:
+        r_sq = np.sum(offsets * offsets, axis=-1)
+        cov = (offsets.T * all_weights[None, :]) @ offsets
+        inertia_mat = rho * (float(np.sum(all_weights * r_sq)) * np.eye(3) - cov)
+        inertia_com = 0.5 * (inertia_mat + inertia_mat.T)
+
+    properties_id = canonical_fingerprint(
+        {
+            "kind": "overlap-corrected-clump-properties",
+            "density": rho,
+            "sample_count": sample_count,
+            "dimension": dimension,
+            "values": array_tree_fingerprint(
+                {
+                    "centers": centers_arr,
+                    "radii": radii_arr,
+                    "union_volume": union_volume,
+                    "center_of_mass": center_of_mass,
+                    "inertia_com": inertia_com,
+                    "volume_weights": volume_weights,
+                }
+            ),
+        }
+    )
+    return OverlapCorrectedClumpProperties(
+        jnp.asarray(union_volume, dtype=jnp.float64),
+        jnp.asarray(total_mass, dtype=jnp.float64),
+        jnp.asarray(center_of_mass, dtype=jnp.float64),
+        jnp.asarray(inertia_com, dtype=jnp.float64),
+        jnp.asarray(volume_weights, dtype=jnp.float64),
+        sample_count,
+        dimension,
+        properties_id,
+    )
+
+
 __all__ = [
     "ClumpComponentKinematics",
     "ClumpComponentPairBatch",
+    "OverlapCorrectedClumpProperties",
     "PreparedRigidSphereClumpSet",
     "RigidSphereClumpSetPlan",
     "SphereClumpTemplatePlan",
+    "compute_overlap_corrected_clump_properties",
     "expand_clump_owner_pairs",
     "reduce_clump_component_loads",
 ]

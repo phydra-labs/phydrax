@@ -186,5 +186,26 @@ excluded from this kink test.
 
 
 
-Drucker-Prager, Cam-Clay, non-associated flow, softening, poromechanics, and thermal
-plasticity remain separate material families.
+## Shock impact, snow/fluid, advanced geotech, and single-point poromechanics
+
+Additional constitutive and poromechanical plans on `phydrax.applications.solid_mechanics`
+preserve the same first-Piola / reference-volume contract:
+
+- **Shock & impact (`ShockImpactMPMConstitutivePlan`):** composes `MieGruneisenShockEOS`,
+  `JohnsonCookStrengthLaw`, `SwiftHardeningLaw`, `SteinbergGuinanStrengthLaw`,
+  `MeshObjectiveJohnsonCookDamage`, `TaylorQuinneyThermalCoupling`, and `MPMArtificialViscosityPlan`.
+- **Corotated, snow & MPM fluids:** `FixedCorotatedMPMConstitutivePlan`,
+  `NonAssociativeCamClayMPMConstitutivePlan`, `TaitFluidMPMConstitutivePlan`, and
+  `GeneralizedNewtonianMPMConstitutivePlan`.
+- **Advanced geomechanics & wrappers:** `ViscoplasticMPMWrapperPlan` (Perzyna and Duvaut–Lions),
+  `MuIModifiedCamClayMPMConstitutivePlan`, `SANISANDMSMPMConstitutivePlan`,
+  `StateDependentGeotechMPMConstitutivePlan` (Willam–Warnke / Abbo–Sloan Lode smoothing),
+  `StructuredSubloadingMCCMPMConstitutivePlan`, `StrainSofteningMohrCoulombMPMPlan`,
+  `TensileVolumeMemoryMPMWrapper`, and hierarchical multiscale `HierarchicalMPMDEMConstitutivePlan`.
+- **Single-point multiphase poromechanics:** `SinglePointTwoPhaseMPMPlan` (pointwise implicit
+  nodal Darcy drag) and `SinglePointUnsaturatedMPMPlan` (three-phase solid–water–gas with
+  Van Genuchten–Mualem retention and Bishop effective stress), plus seepage/infiltration and
+  immersed-boundary projection helpers.
+- **Granular μ(I) fast path:** `MuIMPMConstitutivePlan` uses the exact closed-form Citardauq
+  quadratic root for unregularized Jop `μ(I)` and retains `LocalRootPlan` for
+  `barker-gray-2017` regularization.
