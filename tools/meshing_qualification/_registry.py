@@ -77,18 +77,3 @@ NATIVE_CASE_REGISTRY = {
 }
 
 NATIVE_SCENARIOS = tuple(NATIVE_CASE_REGISTRY)
-
-OPTIONAL_SCENARIOS = (
-    "manifold",
-    "mmg",
-    "ftetwild",
-    "gmsh",
-    "vorocrust",
-    "poisson",
-    "omega-h",
-    "omega-h-distributed",
-    "gmsh-metric",
-    "gmsh-boundary-layer",
-    "cad-curving",
-    "planar-bands",
-)

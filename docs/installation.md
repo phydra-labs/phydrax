@@ -57,9 +57,8 @@ usual identity-mismatch error; reprepare or restart them under 3.13.
 
 ## Native CAD and meshing
 
-The base installation does not require Open CASCADE (OCP), Gmsh, or another
-external CAD or meshing engine. Install the native meshcore companion for native
-CAD and meshing operations:
+Install the matching Phydrax Meshcore companion for supported native CAD and
+meshing workflows:
 
 ```bash
 pip install "phydrax[meshcore]"
@@ -67,13 +66,10 @@ pip install "phydrax[meshcore]"
 
 This selects `phydrax-meshcore==0.2.2`; a compatible companion wheel must be
 available. For local builds, provide its wheel directory with `--find-links`.
-Native archive operations do not require the OCCT reference provider.
-
-For OCCT import, projection, or reference comparisons, explicitly install
-`pip install "phydrax[cad-occt]"`. For Gmsh comparisons, install
-`pip install "phydrax[meshing-gmsh]"`; this extra includes both Gmsh and the
-OCP provider required to validate its CAD imports. Accessing an OCCT-specific
-operation without OCP installed fails at that optional-provider boundary.
+Phydrax does not install or invoke external CAD or meshing engines. Native
+codecs handle supported STEP, IGES, BRep-text, and mesh file profiles. Missing
+Meshcore or unsupported requests fail explicitly; neither selects another
+engine. See the [native CAD and meshing guide](guides_native_cad.md).
 
 ## Apple Silicon GPUs
 

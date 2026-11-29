@@ -541,15 +541,6 @@ SIZE_COMPLIANCE_DECLARATIONS: tuple[SizeComplianceDeclaration, ...] = (
         "(providers/_native_curve.py:1824)",
     ),
     SizeComplianceDeclaration(
-        "providers/_gmsh_sizing.py:_edge_size_evidence",
-        "Gmsh mesh edges",
-        "edge length",
-        SizeComplianceComparison.REPORT_ONLY,
-        Fraction(1),
-        "Gmsh size fields are target edge lengths without a bound "
-        "(providers/_gmsh_sizing.py:83-193)",
-    ),
-    SizeComplianceDeclaration(
         "providers/_native_structured.py:_size_compliance",
         "structured quad/hex physical edges",
         "edge length",

@@ -1690,6 +1690,10 @@ class NativeMeshingProvider:
         if not isinstance(self.options, NativeMeshingOptions):
             raise TypeError("options must be NativeMeshingOptions or None.")
 
+    def info(self, /) -> MeshingProviderInfo:
+        """Report capabilities across routes, not support for a particular request."""
+        return _NATIVE_PROVIDER
+
     @checked
     def plan(
         self,

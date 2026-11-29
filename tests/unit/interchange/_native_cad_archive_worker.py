@@ -2228,7 +2228,7 @@ def _continuation_composition(
         part,
         CellPartition(np.zeros((mesh.blocks[0].cell_count,), dtype=np.int32), 1),
         halo_width=0,
-        partition_kind=MeshPartitionKind.PROVIDER,
+        partition_kind=MeshPartitionKind.SUPPLIED,
         partition_provenance="archive-test-owner",
     )
     scalar_field_spec = FiniteElementFieldSpec(
@@ -11634,7 +11634,6 @@ def _meshing_spec_archive_composition() -> tuple[
         VolumeMeshingSpec,
     )
     from phydrax.meshing._controls import (
-        BackgroundMetricControl,
         BoundaryLayerControl,
         BoundaryLayerRoute,
         FeatureKind,
@@ -11646,7 +11645,6 @@ def _meshing_spec_archive_composition() -> tuple[
         RegionControl,
         RegionSeed,
     )
-    from phydrax.meshing._metric import MeshMetricField
     from phydrax.meshing._organization import RegionRole
     from phydrax.meshing._sizing import (
         CurvatureSizeControl,
@@ -11654,32 +11652,6 @@ def _meshing_spec_archive_composition() -> tuple[
         SizeCompliancePolicy,
         SizeControlStrength,
         UniformSizeControl,
-    )
-
-    background_mesh = CellMesh(
-        np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))),
-        (
-            CellBlock(
-                "background",
-                "triangle",
-                np.asarray(((0, 1, 2),), dtype=np.int32),
-            ),
-        ),
-        numeric_version="archive-background-metric-r1",
-    )
-    background_scope = MeshingScope.whole(background_mesh, 0)
-    background_metric = MeshMetricField(
-        background_scope,
-        np.broadcast_to(np.eye(3, dtype=np.float64), (3, 3, 3)),
-        minimum_size=0.5,
-        maximum_size=2.0,
-        maximum_anisotropy=10.0,
-    )
-    background_control = BackgroundMetricControl(
-        background_mesh,
-        background_metric,
-        SpatialCoordinateContract.si(),
-        maximum_metric_edge_length=1.5,
     )
 
     surface_source = ("archive-spec-surface", "revision-1", MeshingEntityKind.GEOMETRY)
@@ -11754,14 +11726,6 @@ def _meshing_spec_archive_composition() -> tuple[
                 surface_periodic_transform,
             ),
         ),
-        layer_controls=(
-            BoundaryLayerControl(
-                surface_edge_scope,
-                LayerSchedule((0.05, 0.1)),
-                route=BoundaryLayerRoute.PROVIDER,
-                core_maximum_size=0.5,
-            ),
-        ),
         size_combination=SizeCombinationPolicy.EXPLICIT_PRIORITY,
         size_compliance=SizeCompliancePolicy(
             absolute_tolerance=0.01,
@@ -11770,7 +11734,6 @@ def _meshing_spec_archive_composition() -> tuple[
         maximum_deviation=0.05,
         maximum_normal_deviation=0.1,
         quality_target=MeshQualityTarget(minimum_angle=0.2, hard=False),
-        background_metric=background_control,
     )
 
     volume_source = ("archive-spec-volume", "revision-2", MeshingEntityKind.GEOMETRY)
@@ -11862,6 +11825,14 @@ def _meshing_spec_archive_composition() -> tuple[
                 volume_periodic_transform,
             ),
         ),
+        layer_controls=(
+            BoundaryLayerControl(
+                volume_boundary_scope,
+                LayerSchedule((0.05, 0.1)),
+                route=BoundaryLayerRoute.ADVANCING,
+                volume_scope=volume_cell_scope,
+            ),
+        ),
         size_combination=SizeCombinationPolicy.EXPLICIT_PRIORITY,
         size_compliance=SizeCompliancePolicy(relative_tolerance=0.1),
         maximum_deviation=0.1,
@@ -11897,9 +11868,9 @@ def _meshing_spec_archive_composition() -> tuple[
 
     specifications = (
         (
-            "meshing-specs/surface-background",
+            "meshing-specs/surface-controls",
             surface_specification,
-            "surface-background-metric-specification",
+            "surface-scientific-controls-specification",
         ),
         (
             "meshing-specs/volume-controls",
@@ -11939,18 +11910,12 @@ def _meshing_spec_archive_metadata(
     planar_specification: SurfaceMeshingSpec,
     /,
 ) -> dict[str, object]:
-    background = surface_specification.background_metric
     planar = planar_specification.planar_embedding
-    if background is None or planar is None:
-        raise TypeError(
-            "Meshing spec archive lost its background metric or planar frame."
-        )
+    if planar is None:
+        raise TypeError("Meshing spec archive lost its planar frame.")
     return {
         "composition_id": composition.composition_id,
         "surface_specification_id": surface_specification.specification_id,
-        "background_metric_control_id": background.control_id,
-        "background_mesh_id": background.mesh.mesh_id,
-        "background_metric_id": background.metric.metric_id,
         "volume_specification_id": volume_specification.specification_id,
         "planar_specification_id": planar_specification.specification_id,
         "planar_embedding_id": planar.embedding_id,
@@ -11978,7 +11943,7 @@ def _rebuild_meshing_spec_archive_composition(value: object, /) -> Composition:
     if not isinstance(value, Composition):
         raise TypeError("Meshing spec archive requires a Composition root.")
     expected = {
-        "meshing-specs/surface-background",
+        "meshing-specs/surface-controls",
         "meshing-specs/volume-controls",
         "meshing-specs/planar-embedding",
     }
@@ -11989,7 +11954,7 @@ def _rebuild_meshing_spec_archive_composition(value: object, /) -> Composition:
         )
     from phydrax.meshing._contracts import SurfaceMeshingSpec, VolumeMeshingSpec
 
-    surface = entries["meshing-specs/surface-background"].value
+    surface = entries["meshing-specs/surface-controls"].value
     volume = entries["meshing-specs/volume-controls"].value
     planar = entries["meshing-specs/planar-embedding"].value
     if type(surface) is not SurfaceMeshingSpec or type(planar) is not SurfaceMeshingSpec:
@@ -11997,9 +11962,7 @@ def _rebuild_meshing_spec_archive_composition(value: object, /) -> Composition:
     if type(volume) is not VolumeMeshingSpec:
         raise TypeError("Meshing spec archive lost its typed volume specification.")
     restored_values = {
-        "meshing-specs/surface-background": SurfaceMeshingSpec.from_stored_fields(
-            surface
-        ),
+        "meshing-specs/surface-controls": SurfaceMeshingSpec.from_stored_fields(surface),
         "meshing-specs/volume-controls": VolumeMeshingSpec.from_stored_fields(volume),
         "meshing-specs/planar-embedding": SurfaceMeshingSpec.from_stored_fields(planar),
     }
@@ -12033,7 +11996,7 @@ def _read_meshing_spec_archive(directory: Path, expected: dict[str, object], /) 
         limits=None,
     )
     entries = {entry.entry_id: entry.value for entry in composition.entries}
-    surface = entries["meshing-specs/surface-background"]
+    surface = entries["meshing-specs/surface-controls"]
     volume = entries["meshing-specs/volume-controls"]
     planar = entries["meshing-specs/planar-embedding"]
     if _meshing_spec_archive_metadata(composition, surface, volume, planar) != expected:

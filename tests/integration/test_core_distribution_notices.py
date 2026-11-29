@@ -93,7 +93,19 @@ def test_core_wheel_rebuilt_from_sdist_delivers_applicable_notices(
             assert records[legal_prefix + name] == ("sha256=" + digest, str(len(data))), (
                 name
             )
-        assert "phydrax/native/providers/mmg/CMakeLists.txt" in members
+        extras = set(metadata.get_all("Provides-Extra", []))
+        assert "meshcore" in extras
+        assert not extras.intersection(
+            {
+                "cad-occt",
+                "geometry-pyvista",
+                "meshing-gmsh",
+                "meshing-ftetwild",
+                "meshing-manifold",
+                "meshing-poisson",
+            }
+        )
+        assert not any(name.startswith("phydrax/native/providers/") for name in members)
         assert not any(
             name.startswith(("tests/data/", "tests/fixtures/")) for name in members
         )

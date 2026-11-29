@@ -29,7 +29,6 @@ TransferGuard: TypeAlias = Literal[
 ]
 LibrarySetting: TypeAlias = Literal[
     "meshcore",
-    "metis",
     "cuda_cudss",
     "cuda_amgx",
     "cuda_quda",
@@ -40,7 +39,6 @@ LibrarySetting: TypeAlias = Literal[
     "cuda_cudecomp",
     "cuda_cudss_mgmn",
 ]
-WorkerSetting: TypeAlias = Literal["mmg", "omega_h", "tioga", "vorocrust"]
 EnvironmentMerge: TypeAlias = Literal["override", "defaults"]
 
 
@@ -284,38 +282,23 @@ def _library_overrides(
     return frozendict(canonical)
 
 
-def _worker_overrides(
-    values: Mapping[WorkerSetting, str | None], /
-) -> frozendict[WorkerSetting, str | None]:
-    if not isinstance(values, Mapping):
-        raise TypeError("workers must be a mapping.")
-    canonical: dict[WorkerSetting, str | None] = {}
-    for key, value in values.items():
-        if value is not None and not isinstance(value, str):
-            raise TypeError(f"workers[{key!r}] must be text or None.")
-        canonical[parse(key, WorkerSetting, "workers key")] = value
-    return frozendict(canonical)
-
-
 @dataclass(frozen=True, slots=True)
 class ProviderConfig:
-    """Overrides of native library and worker selection.
+    """Overrides of native library selection.
 
     An absent key inherits the declared environment variable; `None` ignores it
     and selects the provider's own fallback; text is used as given, including
-    the empty string. Paths are inputs: the loaded library or worker remains
-    identified by its provider.
+    the empty string. Paths are inputs: the loaded library remains identified
+    by its provider.
     """
 
     __config_kind__: ClassVar[str] = "phydrax.config.provider"
 
     library_paths: Mapping[LibrarySetting, str | None] = frozendict()
-    workers: Mapping[WorkerSetting, str | None] = frozendict()
 
     def __post_init__(self) -> None:
         # The canonical immutable mapping is fixed before the record is shared.
         object.__setattr__(self, "library_paths", _library_overrides(self.library_paths))
-        object.__setattr__(self, "workers", _worker_overrides(self.workers))
 
 
 class ConfigurationApplicationError(RuntimeError):
@@ -345,5 +328,4 @@ __all__ = [
     "RuntimeBootstrap",
     "RuntimeConfig",
     "TransferGuard",
-    "WorkerSetting",
 ]

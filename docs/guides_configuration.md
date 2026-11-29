@@ -103,7 +103,7 @@ Native records resolve their own environment inputs: `RuntimeConfig` reads
 count in `XLA_FLAGS`), `PHYDRAX_CPU_COLLECTIVES`, the explicit `PHYDRAX_*`
 coordinator settings, and its launch inputs; `NumericsConfig` reads the
 matching `JAX_*` numerical options; `ProviderConfig` reads the declared library
-and worker variables. This also holds for native records composed inside an
+path variables. This also holds for native records composed inside an
 application record. Resolution is pure: the startup x64 default and foreign
 launcher detection belong to process startup only.
 
@@ -160,9 +160,9 @@ scientific profile. See [Apple GPU execution](guides_metal_execution.md).
 
 Logging emission is selected by
 `config.configure(config.LoggingConfig(enabled=True))`; handlers, sinks, and
-correlation context remain with `phydrax.logging`. Provider paths and worker
-selection belong to `ProviderConfig`, while ABI checks and actual loaded-provider
-identity remain with each provider owner.
+correlation context remain with `phydrax.logging`. Library paths belong to
+`ProviderConfig`, while ABI checks and actual loaded-library identity remain
+with each library's owner.
 
 ## Project a child-process environment
 

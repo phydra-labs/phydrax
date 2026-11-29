@@ -1,7 +1,6 @@
 *.html
 *.csv
 *.txt
-!native/providers/**/CMakeLists.txt
 !native/meshcore/**/CMakeLists.txt
 !native/cuda/**/CMakeLists.txt
 !native/metal/**/CMakeLists.txt

@@ -1,6 +1,6 @@
 # Three-dimensional geometry domains
 
-Three-dimensional analytic primitives, simplicial meshes, OCCT B-Reps,
+Three-dimensional analytic primitives, simplicial meshes, native CAD B-Reps,
 fixed-topology differentiable B-Reps, and reconstructed solids all lower to
 `CompiledGeometry`. `phydrax.domain.GeometryDomain` is the thin labeled adapter
 used by fields, components, integration, constraints, and sampling.
@@ -24,30 +24,24 @@ sampling without depending on its source representation.
 
 ## Mesh and CAD input
 
-`mesh_region_from_source(...)` validates and canonicalizes native triangle
-arrays, `TriangleMesh`, Meshio data, or Meshio-supported paths. Surface meshes
-must be finite, nondegenerate, consistently oriented, watertight, and enclose
-nonzero volume.
+`mesh_region_from_source(...)` validates and canonicalizes a `(vertices, faces)`
+pair, `TriangleMesh`, `NativeMeshData`, or a path accepted by a native
+single-file mesh reader. Surface meshes must be finite, nondegenerate,
+consistently oriented, watertight, and enclose nonzero volume.
 
-STEP, IGES, and BREP input lowers to `BRepSource`, preserving face patches,
-trims, topology identities, and import provenance. For an already-constructed
-OCCT shape, use the explicit optional adapter; source carriers still pass through
-the native BRep-text decoder and no external tessellation is used as source geometry.
+The native STEP, IGES, and BRep-text readers return a `BRepModel`, preserving
+supported face patches, trims, topology identities, and import provenance.
+`BRepSource` requires a closed solid. It uses the source carriers for its
+queries, not a derived tessellation. The example constructs the box natively:
 
 ```python
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+from phydrax.geometry.brep import brep_box
 
-from phydrax.geometry.brep import BRepTessellationPolicy
-from phydrax.interchange import import_occt_shape
-
-model = import_occt_shape(
-    BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Shape(),
+model = brep_box(
+    (0.0, 0.0, 0.0),
+    (1.0, 2.0, 3.0),
     coordinate_contract=phx.SpatialCoordinateContract.si(),
-    tessellation=BRepTessellationPolicy(
-        linear_deflection=0.1,
-        angular_deflection=0.1,
-    ),
-).model
+)
 solid = phx.domain.GeometryDomain(phx.geometry.BRepSource(model).compile())
 print(solid.geometry.field_certificate)
 print(solid.boundary_atlas.source_entity_ids)

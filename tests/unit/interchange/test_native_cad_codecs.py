@@ -1916,3 +1916,39 @@ def test_brep_text_retains_nested_empty_assembly_definition_dag(
     assert nested_definition_signature(restored_graph) == nested_definition_signature(
         graph
     )
+
+
+def test_brep_text_entity_references_name_individually_readable_carriers(
+    tmp_path: Path,
+) -> None:
+    from phydrax.geometry.brep import brep_box
+
+    source = brep_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), coordinate_contract=_COORDINATES)
+    path = tmp_path / "box.brep"
+    exported = write_brep_text(source, path)
+    references = dict(exported.provenance)
+    shapes, root = path.read_bytes().rstrip().rsplit(b"\n", 1)
+    assert root == b"+1 0"
+    counts = (8, 12, 6, 1)
+    for dimension, (label, kind) in enumerate(
+        zip(("vertex", "edge", "face", "solid"), ("Ve", "Ed", "Fa", "So"), strict=True)
+    ):
+        selected: set[str] = set()
+        for row in range(counts[dimension]):
+            reference, actual_kind = references[f"{label}:{row}"].split()
+            assert actual_kind == kind
+            ordinal = reference.removeprefix("TShapes#")
+            assert ordinal not in selected
+            selected.add(ordinal)
+            rooted = shapes + f"\n+{ordinal} 0\n".encode("ascii")
+            model = decode_brep_text_bytes(
+                rooted, _POLICY, source_length_unit=METER
+            ).model
+            observed = (
+                model.report.num_vertices,
+                model.report.num_edges,
+                model.report.num_faces,
+                model.topology.num_solids,
+            )
+            assert observed[dimension] == 1
+            assert not any(observed[dimension + 1 :])

@@ -255,8 +255,8 @@ def octree_hex_dominant_support_issues(
     if len(layers) > 1:
         issues.append("at most one boundary-layer control")
     for control in layers:
-        if control.route is not BoundaryLayerRoute.PROVIDER:
-            issues.append("a PROVIDER boundary-layer control (hexahedral layers)")
+        if control.route is not BoundaryLayerRoute.OCTREE_HEX:
+            issues.append("an OCTREE_HEX boundary-layer control")
         if (
             not _whole_scope(source, 2, control.wall_scope)
             or control.cap_scope is not None

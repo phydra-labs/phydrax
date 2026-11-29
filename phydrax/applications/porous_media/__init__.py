@@ -32,10 +32,6 @@ from ._hysteresis import (
     HystereticRetentionPlan,
 )
 from ._materials import PorousMaterial
-from ._mesh_qualification import (
-    QualifiedVoroCrustPorousMesh,
-    qualify_vorocrust_porous_mesh,
-)
 from ._monolithic_reactive import (
     MonolithicReactiveTransportPlan,
     MonolithicReactiveTransportResult,
@@ -93,7 +89,6 @@ __all__ = [
     "PorousState",
     "PorousStepResult",
     "PorousThermalMaterial",
-    "QualifiedVoroCrustPorousMesh",
     "ReactiveTransportStep",
     "RichardsPlan",
     "SpeciationResult",
@@ -108,7 +103,6 @@ __all__ = [
     "TransportStep",
     "VanGenuchtenMualem",
     "WaterHeatState",
-    "qualify_vorocrust_porous_mesh",
     "reactive_transport_step",
     "AtmosphericExchangePlan",
     "AtmosphericExchangeResult",

@@ -3,15 +3,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
-from OCP.BRepBuilderAPI import (
-    BRepBuilderAPI_MakeEdge,
-    BRepBuilderAPI_MakeFace,
-    BRepBuilderAPI_MakePolygon,
-    BRepBuilderAPI_MakeWire,
-)
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeSphere
-from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt
 from scipy.spatial import Delaunay
 
 import phydrax as phx
@@ -20,10 +11,10 @@ from phydrax.discretization._cell_geometry_validity import (
     certify_cell_geometry_validity,
 )
 from phydrax.discretization._reference_cell import reference_cell_topology
-from phydrax.geometry.brep._constructors import BRepTessellationPolicy
-from phydrax.interchange import import_occt_shape
+from phydrax.geometry.brep import brep_cylinder, brep_sphere, BRepTessellationPolicy
 from phydrax.meshing._curving import _straight_geometry
 from phydrax.meshing._lineage import EntityLineage, EntityLineageKind, MeshLineage
+from tests._support.cad_fixtures import perforated_plate
 
 
 _CONTRACT = phx.SpatialCoordinateContract.si()
@@ -127,37 +118,27 @@ def test_curving_evidence_reuses_only_matching_embedding_inputs() -> None:
         )
 
 
-def _bound(shape: Any, embedding: Any = None, scale: Any = 1.0) -> Any:
-    model = import_occt_shape(
-        shape,
-        coordinate_contract=_CONTRACT,
-        tessellation=BRepTessellationPolicy(
-            linear_deflection=0.05 * scale,
-            angular_deflection=0.2,
-        ),
-    ).model
-    return phx.geometry.prepare_brep_projection(model, embedding=embedding)
+def _sphere_projection() -> Any:
+    model = brep_sphere(1.0, coordinate_contract=_CONTRACT)
+    return phx.geometry.prepare_brep_projection(model)
 
 
-def _plate_projection(scale: Any = 1.0) -> Any:
-    polygon = BRepBuilderAPI_MakePolygon()
-    for x, y in ((-2, -2), (2, -2), (2, 2), (-2, 2)):
-        polygon.Add(gp_Pnt(x * scale, y * scale, 0))
-    polygon.Close()
-    square = BRepBuilderAPI_MakeFace(polygon.Wire()).Face()
-    circle = BRepBuilderAPI_MakeEdge(
-        gp_Circ(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), scale)
-    ).Edge()
-    disk = BRepBuilderAPI_MakeFace(BRepBuilderAPI_MakeWire(circle).Wire()).Face()
+def _plate_projection(scale: float = 1.0, *, tessellate: bool = False) -> Any:
+    tessellation = (
+        BRepTessellationPolicy(linear_deflection=0.05 * scale, angular_deflection=0.2)
+        if tessellate
+        else None
+    )
+    model = perforated_plate(_CONTRACT, scale=scale, tessellation=tessellation)
     embedding = phx.geometry.PlanarEmbedding((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1))
-    return _bound(BRepAlgoAPI_Cut(square, disk).Shape(), embedding, scale)
+    return phx.geometry.prepare_brep_projection(model, embedding=embedding)
 
 
 def test_plate_tessellation_retains_native_periodic_edge_parameters() -> None:
     from phydrax.geometry.brep._intersection import NativePeriodEndpoint
     from phydrax.geometry.brep._model import BRepModel, BRepTessellation
 
-    model = _plate_projection().model
+    model = _plate_projection(tessellate=True).model
     geometry = model.geometry
     tessellation = model.require_tessellation()
     dimensions = np.asarray(tessellation.vertex_source_dimensions)
@@ -526,7 +507,7 @@ def _collapse(mesh: Any, removed: Any, kept: Any) -> Any:
 
 
 def test_p2_sphere_curving_achieves_high_order_geometric_convergence() -> None:
-    projection = _bound(BRepPrimAPI_MakeSphere(1.0).Shape())
+    projection = _sphere_projection()
     policy = phx.meshing.HighOrderCurvingPolicy(degree=2, relaxation_rounds=1)
     errors = []
     for level in (1, 2):
@@ -548,7 +529,8 @@ def test_p2_sphere_curving_achieves_high_order_geometric_convergence() -> None:
 
 
 def test_p2_cylinder_curving_preserves_periodic_cap_coupling() -> None:
-    projection = _bound(BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape())
+    model = brep_cylinder(1.0, 2.0, coordinate_contract=_CONTRACT)
+    projection = phx.geometry.prepare_brep_projection(model)
     mesh = _cylinder_mesh(2, 2)
     association = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)
     result = phx.meshing.certify_cell_mesh(mesh, _CONTRACT, associations=(association,))
@@ -613,7 +595,7 @@ def test_p2_cylinder_curving_preserves_periodic_cap_coupling() -> None:
 
 
 def test_verify_curved_geometry_accepts_curved_and_rejects_straight_sphere() -> None:
-    projection = _bound(BRepPrimAPI_MakeSphere(1.0).Shape())
+    projection = _sphere_projection()
     mesh = _icosphere(1)
     association = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)
     policy = phx.meshing.HighOrderCurvingPolicy(degree=2, relaxation_rounds=1)
@@ -637,7 +619,8 @@ def test_bisection_of_curved_p2_mesh_keeps_exact_coordinate_map_equality() -> No
     # The curved map keeps exact rationals for nodes it did not move (straight
     # edge midpoints); bisected children restrict that exact bank, so the
     # nested-restriction transition proves exact coordinate-map equality.
-    projection = _bound(BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape())
+    model = brep_cylinder(1.0, 2.0, coordinate_contract=_CONTRACT)
+    projection = phx.geometry.prepare_brep_projection(model)
     mesh = _cylinder_mesh(2, 2)
     association = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)
     source = phx.meshing.certify_cell_mesh(mesh, _CONTRACT, associations=(association,))
@@ -805,7 +788,7 @@ def test_star_relaxation_is_independent_of_the_length_unit() -> None:
 
 
 def test_valid_projection_is_accepted_without_relaxation() -> None:
-    projection = _bound(BRepPrimAPI_MakeSphere(1.0).Shape())
+    projection = _sphere_projection()
     mesh = _icosphere(1)
     association = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)
 

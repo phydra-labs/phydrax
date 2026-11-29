@@ -958,7 +958,7 @@ def test_repack_simplex_restart_rejects_mismatched_forest_and_directory_owners(
 def test_composition_transport_checks_each_row_independently() -> None:
     pts, tris = _grid_triangles(0.0, 0.0, 2.0, 1.0, 2, 1)  # 4 cells
     part = _certified_triangle_part("strip", pts, tris)
-    policy = MeshPartitionPolicy(MeshPartitionKind.PROVIDER, 2)
+    policy = MeshPartitionPolicy(MeshPartitionKind.SUPPLIED, 2)
     source_dist = prepare_mesh_distribution(
         part, policy=policy, ownership=np.asarray((0, 1, 0, 1), dtype=np.int32)
     )
@@ -1012,7 +1012,7 @@ def test_composition_transport_checks_each_row_independently() -> None:
 def test_prepare_distribution_transition_propagates_partition_feasibility() -> None:
     pts, tris = _grid_triangles(0.0, 0.0, 1.0, 1.0, 1, 1)  # 2 triangles
     part = _certified_triangle_part("two-cells", pts, tris)
-    policy = MeshPartitionPolicy(MeshPartitionKind.PROVIDER, 2, maximum_imbalance=1.05)
+    policy = MeshPartitionPolicy(MeshPartitionKind.SUPPLIED, 2, maximum_imbalance=1.05)
     weights = np.asarray((9.0, 1.0), dtype=np.float64)
     owners = np.asarray((0, 1), dtype=np.int32)
     initial = prepare_mesh_distribution(

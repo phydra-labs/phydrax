@@ -22,7 +22,6 @@ from ._config_types import (
     ProviderConfig,
     RuntimeBootstrap,
     RuntimeConfig,
-    WorkerSetting,
 )
 from .typing import parse
 
@@ -39,7 +38,6 @@ INITIALIZATION_TIMEOUT_SECONDS: Final = "PHYDRAX_INITIALIZATION_TIMEOUT_SECONDS"
 LIBRARY_ENVIRONMENT: Final[Mapping[LibrarySetting, str]] = MappingProxyType(
     {
         "meshcore": "PHYDRAX_MESHCORE_LIBRARY",
-        "metis": "PHYDRAX_METIS_LIBRARY",
         "cuda_cudss": "PHYDRAX_CUDA_CUDSS_LIBRARY",
         "cuda_amgx": "PHYDRAX_CUDA_AMGX_LIBRARY",
         "cuda_quda": "PHYDRAX_CUDA_QUDA_LIBRARY",
@@ -49,14 +47,6 @@ LIBRARY_ENVIRONMENT: Final[Mapping[LibrarySetting, str]] = MappingProxyType(
         "cuda_collective": "PHYDRAX_CUDA_COLLECTIVE_LIBRARY",
         "cuda_cudecomp": "PHYDRAX_CUDA_CUDECOMP_LIBRARY",
         "cuda_cudss_mgmn": "PHYDRAX_CUDA_CUDSS_MGMN_LIBRARY",
-    }
-)
-WORKER_ENVIRONMENT: Final[Mapping[WorkerSetting, str]] = MappingProxyType(
-    {
-        "mmg": "PHYDRAX_MMG_WORKER",
-        "omega_h": "PHYDRAX_OMEGA_H_WORKER",
-        "tioga": "PHYDRAX_TIOGA_WORKER",
-        "vorocrust": "PHYDRAX_VOROCRUST_WORKER",
     }
 )
 _CLUSTER_SIZE_ENVIRONMENTS: Final = (
@@ -264,21 +254,10 @@ def native_environment_inputs(
             for field, key in LIBRARY_ENVIRONMENT.items()
             if key in environment
         }
-        workers = {
-            field: _environment_text(environment, key)
-            for field, key in WORKER_ENVIRONMENT.items()
-            if key in environment
-        }
-        provider = ProviderConfig(library_paths=libraries, workers=workers)
         if libraries:
             inputs["library_paths"] = (
-                provider.library_paths,
+                ProviderConfig(library_paths=libraries).library_paths,
                 tuple(sorted(LIBRARY_ENVIRONMENT[field] for field in libraries)),
-            )
-        if workers:
-            inputs["workers"] = (
-                provider.workers,
-                tuple(sorted(WORKER_ENVIRONMENT[field] for field in workers)),
             )
     if record_type in (RuntimeConfig, LaunchEnvironmentConfig, NumericsConfig):
         _construct_native(record_type, inputs)
@@ -309,18 +288,12 @@ def validate_native_origin(
     if record_type is RuntimeBootstrap:
         valid = field in _BOOTSTRAP_FIELDS and keys == {_BOOTSTRAP_FIELDS[field]}
     elif record_type is ProviderConfig:
-        catalog = (
-            LIBRARY_ENVIRONMENT
-            if field == "library_paths"
-            else WORKER_ENVIRONMENT
-            if field == "workers"
-            else {}
-        )
         valid = (
-            isinstance(value, Mapping)
+            field == "library_paths"
+            and isinstance(value, Mapping)
             and bool(value)
-            and all(item in catalog for item in value)
-            and keys == {catalog[item] for item in value}
+            and all(item in LIBRARY_ENVIRONMENT for item in value)
+            and keys == {LIBRARY_ENVIRONMENT[item] for item in value}
         )
     elif record_type is RuntimeConfig and field == "bootstrap":
         valid = (
@@ -464,7 +437,6 @@ __all__ = [
     "LOCAL_DEVICE_IDS",
     "NUM_PROCESSES",
     "PROCESS_ID",
-    "WORKER_ENVIRONMENT",
     "BootstrapTimeoutOverrides",
     "NativeEnvironmentInput",
     "bootstrap_from_environment",

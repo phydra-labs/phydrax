@@ -257,19 +257,27 @@ def test_coincident_conic_endpoint_shadows_require_root_authority() -> None:
         _rooted_patch_chart_junctions(unbound, 0)
 
 
-def test_native_period_and_literal_seam_junction_requires_exact_source() -> None:
-    ocp = pytest.importorskip("OCP.BRepPrimAPI")
+def test_native_period_and_literal_seam_junction_requires_exact_source(
+    tmp_path: Path,
+) -> None:
     from phydrax.geometry._domain_boundary import (
         _exact_line_junction_box,
         _rooted_patch_chart_junctions,
     )
     from phydrax.geometry.brep._boolean_core import PeriodicPCurve
     from phydrax.geometry.brep._intersection import NativePeriodEndpoint
-    from phydrax.interchange import import_occt_shape
+    from phydrax.interchange import CadImportPolicy, read_brep_text
+    from tests._support.cad_fixtures import write_occt_reference_brep
 
-    model = import_occt_shape(
-        ocp.BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape(),
-        coordinate_contract=SpatialCoordinateContract.si(),
+    ocp = pytest.importorskip("OCP.BRepPrimAPI")
+    contract = SpatialCoordinateContract.si()
+    path = tmp_path / "seamed-cylinder.brep"
+    write_occt_reference_brep(ocp.BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape(), path)
+    model = read_brep_text(
+        path,
+        CadImportPolicy(contract),
+        trusted_root=tmp_path,
+        source_length_unit=contract.length_unit,
     ).model
     domain = MeshingDomain.from_brep(model)
     face = domain.source_indices[2][0]

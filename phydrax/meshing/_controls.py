@@ -15,16 +15,13 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
-from .._physical import SpatialCoordinateContract
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from .._validation import finite_real_scalar
-from ..discretization import CellMesh
 from ..geometry.brep._model import BRepModel
 from ..geometry.brep._patches import AbstractCurve, AbstractSurfacePatch
 from ..typing import checked, ConvertibleToArray
 from . import _organization
-from ._metric import MeshMetricField
 from ._scope import MeshingEntityKind, MeshingScope
 
 
@@ -41,14 +38,14 @@ class BoundaryLayerRoute(StrEnum):
     ``EXACT_SWEEP`` meshes a pre-partitioned straight slab cap to cap;
     ``CAD_EXTRUSION`` partitions the slab by exact CAD extrusion of planar walls
     and then sweeps it; ``ADVANCING`` grows native layers from a closed wall
-    surface mesh; ``PROVIDER`` lowers the schedule to the provider's own
-    boundary-layer machinery and audits the measured result.
+    surface mesh; ``OCTREE_HEX`` grows hexahedral layers from the entire
+    exterior of an affine PLC solid before native octree core fill.
     """
 
     EXACT_SWEEP = "exact_sweep"
     CAD_EXTRUSION = "cad_extrusion"
     ADVANCING = "advancing"
-    PROVIDER = "provider"
+    OCTREE_HEX = "octree_hex"
 
 
 class BoundaryLayerCollisionPolicy(StrEnum):
@@ -537,11 +534,11 @@ def _layer_scope_dimensions(
                 "ADVANCING requires a wall face scope, no cap, and a volume scope "
                 "exactly for geometry-bound walls."
             )
-        case BoundaryLayerRoute.PROVIDER:
-            valid = (wall, cap, volume) in ((1, None, None), (2, None, 3))
+        case BoundaryLayerRoute.OCTREE_HEX:
+            valid = geometry and (wall, cap, volume) == (2, None, 3)
             message = (
-                "PROVIDER requires wall curves without a volume, or wall faces with "
-                "a volume scope; it takes no cap."
+                "OCTREE_HEX requires geometry-bound wall faces and a volume "
+                "scope, with no cap."
             )
         case _:
             raise TypeError("route must be BoundaryLayerRoute.")
@@ -567,8 +564,7 @@ class BoundaryLayerControl(StrictModule, NonTrainableState):
     that keeps a concave corner admissible. ``growth_rate_bounds`` optionally
     bounds the requested and the realized consecutive-layer ratios, and
     ``smoothing_iterations`` bounds the weighted Laplacian smoothing of column
-    directions and heights. The core provider always keeps the cap and the
-    remaining boundary fixed; ``core_maximum_size`` optionally caps its cell size.
+    directions and heights. ``core_maximum_size`` optionally caps the core cell size.
     """
 
     wall_scope: MeshingScope
@@ -866,193 +862,6 @@ class PeriodicConstraint(StrictModule, NonTrainableState):
         return rebuilt
 
 
-class BackgroundMetricMode(StrEnum):
-    """How a Riemannian metric drives provider background sizing."""
-
-    ISOTROPIC = "isotropic"
-    ANISOTROPIC = "anisotropic"
-
-
-@final
-class BackgroundMetricControl(StrictModule, NonTrainableState):
-    """Metric sizing sampled on one explicit affine simplex background mesh.
-
-    `ISOTROPIC` lowers each vertex metric to its smallest directional size
-    `1 / sqrt(lambda_max)`, so no metric direction is under-resolved. `ANISOTROPIC`
-    lowers the complete tensor. The `MeshMetricField` certifies its declared size
-    and anisotropy bounds at construction; this control never repairs a metric.
-    """
-
-    mesh: CellMesh
-    metric: MeshMetricField
-    coordinate_contract: SpatialCoordinateContract
-    mode: BackgroundMetricMode = eqx.field(static=True)
-    maximum_metric_edge_length: float | None = eqx.field(static=True)
-    control_id: str = eqx.field(static=True)
-
-    @checked
-    def __init__(
-        self,
-        mesh: CellMesh,
-        metric: MeshMetricField,
-        coordinate_contract: SpatialCoordinateContract,
-        /,
-        *,
-        mode: BackgroundMetricMode = BackgroundMetricMode.ANISOTROPIC,
-        maximum_metric_edge_length: float | None = None,
-    ) -> None:
-        if not isinstance(mode, BackgroundMetricMode):
-            raise TypeError("mode must be BackgroundMetricMode.")
-        kinds = {block.cell_kind for block in mesh.blocks}
-        simplex = {2: "triangle", 3: "tetrahedron"}.get(mesh.topological_dimension)
-        if kinds != {simplex}:
-            raise ValueError(
-                "Background metric meshes must contain one affine triangle or tetrahedron family."
-            )
-        scope = metric.scope
-        vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
-        if (
-            scope.source_id != mesh.mesh_id
-            or scope.source_revision != mesh.numeric_version
-            or scope.entity_kind is not MeshingEntityKind.MESH
-            or scope.entity_dimension != 0
-            or scope.entity_set_id != mesh.entity_set(0).entity_set_id
-            or not np.array_equal(np.asarray(scope.entity_ids), np.sort(vertex_ids))
-        ):
-            raise ValueError(
-                "Background metric must bind every vertex of its exact mesh revision."
-            )
-        if metric.values.shape[1:] != (mesh.ambient_dimension, mesh.ambient_dimension):
-            raise ValueError(
-                "Background metric tensors must match the mesh ambient dimension."
-            )
-        maximum_length = (
-            None
-            if maximum_metric_edge_length is None
-            else float(maximum_metric_edge_length)
-        )
-        if maximum_length is not None and (
-            not np.isfinite(maximum_length) or maximum_length <= 0.0
-        ):
-            raise ValueError("maximum_metric_edge_length must be positive and finite.")
-        self.mesh = mesh
-        self.metric = metric
-        self.coordinate_contract = coordinate_contract
-        self.mode = mode
-        self.maximum_metric_edge_length = maximum_length
-        self.control_id = canonical_fingerprint(
-            {
-                "kind": "background-metric-control",
-                "mesh": mesh.mesh_id,
-                "metric": metric.metric_id,
-                "coordinates": coordinate_contract.spatial_id,
-                "mode": mode.value,
-                "maximum_metric_edge_length": maximum_length,
-            }
-        )
-
-    @classmethod
-    @checked
-    def from_stored_fields(
-        cls: type[BackgroundMetricControl],
-        value: BackgroundMetricControl,
-        /,
-        *,
-        source_model: BRepModel | None = None,
-    ) -> BackgroundMetricControl:
-        if type(value) is not cls:
-            raise TypeError("value must be BackgroundMetricControl.")
-        if type(value.coordinate_contract) is not SpatialCoordinateContract:
-            raise TypeError(
-                "Stored background metric lost its exact coordinate contract."
-            )
-        if (
-            value.maximum_metric_edge_length is not None
-            and type(value.maximum_metric_edge_length) is not float
-        ):
-            raise TypeError("Stored background metric edge length must be float or None.")
-        mesh = CellMesh.from_stored_fields(value.mesh)
-        metric = MeshMetricField.from_stored_fields(
-            value.metric, source_model=source_model
-        )
-        coordinate_contract = SpatialCoordinateContract.from_dict(
-            value.coordinate_contract.to_dict()
-        )
-        rebuilt = cls(
-            mesh,
-            metric,
-            coordinate_contract,
-            mode=value.mode,
-            maximum_metric_edge_length=value.maximum_metric_edge_length,
-        )
-        if (
-            rebuilt.control_id != value.control_id
-            or rebuilt.mode is not value.mode
-            or rebuilt.maximum_metric_edge_length != value.maximum_metric_edge_length
-        ):
-            raise ValueError("Stored background-metric control differs from its inputs.")
-        return rebuilt
-
-    @property
-    def vertex_metrics(self) -> np.ndarray:
-        """Metric tensors in CellMesh vertex-row order."""
-        # MeshingScope sorts identifiers; metric rows follow that order.
-        order = np.searchsorted(
-            np.asarray(self.metric.scope.entity_ids, dtype=np.int64),
-            np.asarray(self.mesh.vertex_global_ids, dtype=np.int64),
-        )
-        return np.asarray(self.metric.values, dtype=np.float64)[order]
-
-
-@final
-class SurfaceReconstructionControl(StrictModule, NonTrainableState):
-    """Feature classification and fidelity bound for remeshing a discrete surface.
-
-    Source-mesh edges whose dihedral angle exceeds `feature_angle` become sharp
-    feature curves; boundary polylines split where their turning angle exceeds
-    `curve_angle`. `maximum_deviation` bounds the two-sided vertex distance
-    between the source and remeshed surfaces in source coordinates.
-    """
-
-    feature_angle: float = eqx.field(static=True)
-    curve_angle: float = eqx.field(static=True)
-    maximum_deviation: float = eqx.field(static=True)
-    force_parametrizable_patches: bool = eqx.field(static=True)
-    control_id: str = eqx.field(static=True)
-
-    def __init__(
-        self,
-        feature_angle: float,
-        maximum_deviation: float,
-        /,
-        *,
-        curve_angle: float = np.pi,
-        force_parametrizable_patches: bool = True,
-    ) -> None:
-        feature = float(feature_angle)
-        curve = float(curve_angle)
-        deviation = float(maximum_deviation)
-        if not np.isfinite(feature) or not 0.0 < feature < np.pi:
-            raise ValueError("feature_angle must lie strictly between zero and pi.")
-        if not np.isfinite(curve) or not 0.0 < curve <= np.pi:
-            raise ValueError("curve_angle must lie in (0, pi].")
-        if not np.isfinite(deviation) or deviation <= 0.0:
-            raise ValueError("maximum_deviation must be positive and finite.")
-        self.feature_angle = feature
-        self.curve_angle = curve
-        self.maximum_deviation = deviation
-        self.force_parametrizable_patches = bool(force_parametrizable_patches)
-        self.control_id = canonical_fingerprint(
-            {
-                "kind": "surface-reconstruction-control",
-                "feature_angle": feature,
-                "curve_angle": curve,
-                "maximum_deviation": deviation,
-                "force_parametrizable_patches": bool(force_parametrizable_patches),
-            }
-        )
-
-
 @final
 class TransfiniteCurveControl(StrictModule, NonTrainableState):
     """Bind an oriented source-curve interval to a fixed interval count."""
@@ -1246,8 +1055,6 @@ class BlockInterfaceControl(StrictModule, NonTrainableState):
 
 
 __all__ = [
-    "BackgroundMetricControl",
-    "BackgroundMetricMode",
     "BoundaryLayerCollisionPolicy",
     "BoundaryLayerControl",
     "BoundaryLayerCornerPolicy",
@@ -1260,7 +1067,6 @@ __all__ = [
     "ProtectedFeature",
     "RegionControl",
     "RegionSeed",
-    "SurfaceReconstructionControl",
     "TransfiniteCurveControl",
     "TransfiniteSurfaceControl",
     "BlockInterfaceControl",

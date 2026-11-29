@@ -58,7 +58,7 @@ from ._repair import (
 
 
 class SurfaceFileFormat(str, Enum):
-    """Surface interchange formats with concrete providers."""
+    """Surface interchange formats supported by native codecs."""
 
     GMSH = "gmsh"
     VTK = "vtk"
@@ -90,10 +90,6 @@ class SurfaceInteropError(ValueError):
     """Base class for fail-closed surface interchange failures."""
 
 
-class SurfaceProviderUnavailableError(ImportError):
-    """Raised before file IO when a requested real provider is unavailable."""
-
-
 class SurfaceResourceLimitError(SurfaceInteropError):
     """Raised when host-side preflight exceeds an explicit capacity."""
 
@@ -107,7 +103,7 @@ class SurfaceLossyOperationError(SurfaceInteropError):
 
 
 class SurfaceUnsupportedFormatError(SurfaceInteropError):
-    """Raised when no existing real provider implements an operation."""
+    """Raised when no native codec implements an operation."""
 
 
 class SurfaceSolidCertificateError(SurfaceInteropError):
@@ -1442,7 +1438,6 @@ __all__ = [
     "SurfaceInteropReport",
     "SurfaceLossyOperationError",
     "SurfaceOrientationPolicy",
-    "SurfaceProviderUnavailableError",
     "SurfaceResourceLimitError",
     "SurfaceSolidCertificateError",
     "SurfaceUnsupportedFormatError",

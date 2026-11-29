@@ -86,9 +86,7 @@ _JACOBI_RELAXATION = 0.45
 class MeshfreeAuxiliaryStiffness(StrictModule, NonTrainableState):
     """Linear-simplex stiffness of a coupled elliptic coefficient on cloud nodes.
 
-    The canonical Delaunay triangulation of the points (provider ``"qhull"``:
-    a preconditioner-only auxiliary mesh needs no exact predicates and must not
-    require the optional exact provider) is screened for quality
+    The native, exact Delaunay triangulation of the points is screened for quality
     (`SimplexQualitySubcomplex`): flat simplices carry no measure, and
     simplices of normalized volume-length ratio below the threshold (3-D
     slivers) are excluded unless needed to cover a point or keep the complex
@@ -177,8 +175,8 @@ def meshfree_auxiliary_stiffness(
         raise ValueError(
             "eliminated must be a Boolean mask with one entry per coordinate."
         )
-    triangulation = DelaunayTriangulation(host_points, provider="qhull")
-    if triangulation.evidence.duplicate_count or triangulation.evidence.redundant_count:
+    triangulation = DelaunayTriangulation(host_points)
+    if triangulation.evidence.duplicate_count:
         raise ValueError("Auxiliary stiffness requires every point to be a vertex.")
     screened = SimplexQualitySubcomplex(
         host_points, triangulation.simplices, minimum_quality=minimum_quality

@@ -1241,14 +1241,17 @@ def prepare_native_periodic(
                 or specification.region_controls
                 or specification.patch_controls
                 or specification.periodic_constraints
-                or specification.layer_controls
                 or (
                     isinstance(specification, SurfaceMeshingSpec)
                     and specification.quality_target is not None
                 )
                 or (
                     isinstance(specification, VolumeMeshingSpec)
-                    and (specification.region_seeds or specification.hole_seeds)
+                    and (
+                        specification.layer_controls
+                        or specification.region_seeds
+                        or specification.hole_seeds
+                    )
                 )
             ):
                 raise ValueError(
@@ -1310,12 +1313,12 @@ def prepare_native_periodic(
             raise ValueError(
                 "Represented periodic sources must use the required simplex family."
             )
-        if (
-            specification.patch_controls
-            or specification.layer_controls
-            or (
-                isinstance(specification, VolumeMeshingSpec)
-                and (specification.region_seeds or specification.hole_seeds)
+        if specification.patch_controls or (
+            isinstance(specification, VolumeMeshingSpec)
+            and (
+                specification.layer_controls
+                or specification.region_seeds
+                or specification.hole_seeds
             )
         ):
             raise ValueError(

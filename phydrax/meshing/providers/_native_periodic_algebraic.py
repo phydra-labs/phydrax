@@ -1496,7 +1496,7 @@ def prove_orbit_lattice_bands(
         or bool(specification.protected_features)
         or bool(specification.region_controls)
         or bool(specification.patch_controls)
-        or bool(specification.layer_controls)
+        or (isinstance(specification, VolumeMeshingSpec) and specification.layer_controls)
         or policy.absolute_tolerance != 0
         or policy.relative_tolerance != 0
         or not controls
