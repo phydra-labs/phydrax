@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import final
+from typing import final, Literal
 
 import equinox as eqx
 import jax
@@ -22,6 +22,7 @@ from ...discretization.contact._distance import contact_tangent_basis
 from ...discretization.contact._participant import ContactParticipantScene
 from ...discretization.contact._search import ContactCandidateEpoch
 from ...discretization.contact._stencils import (
+    ContactStencilBatch,
     ContactStencilKind,
     evaluate_contact_stencils,
 )
@@ -34,6 +35,9 @@ from ._barrier import (
 from ._potential import PreparedConvergentContactPotential, require_mesh_contact_routes
 
 
+type FrictionCouplingMode = Literal["lagged", "fully-implicit"]
+
+
 def smooth_coulomb_potential(speed: ArrayLike, threshold: ArrayLike, /) -> Array:
     magnitude = jnp.asarray(speed)
     epsilon = jnp.asarray(threshold, dtype=magnitude.dtype)
@@ -43,6 +47,16 @@ def smooth_coulomb_potential(speed: ArrayLike, threshold: ArrayLike, /) -> Array
         - magnitude * magnitude * magnitude / (3.0 * epsilon * epsilon)
     )
     return jnp.where(magnitude < epsilon, interior, magnitude)
+
+
+def smooth_coulomb_tangent_direction(
+    tangent_velocity: ArrayLike, velocity_threshold: ArrayLike, /
+) -> Array:
+    """Smooth mollified sliding direction ``v_t / sqrt(||v_t||^2 + eps_v^2)``."""
+    velocity = jnp.asarray(tangent_velocity)
+    epsilon = jnp.asarray(velocity_threshold, dtype=velocity.dtype)
+    speed_sq = jnp.sum(velocity * velocity, axis=-1, keepdims=True)
+    return velocity / jnp.sqrt(speed_sq + epsilon * epsilon)
 
 
 @final
@@ -174,10 +188,18 @@ class PreparedLaggedCoulombFriction(StrictModule, NonTrainableState):
             }
         )
 
-    def _coefficient(self, left_body: Array, right_body: Array, /) -> Array:
-        if self.plan.coefficient.ndim == 0:
-            return jnp.full(left_body.shape, self.plan.coefficient)
-        return self.plan.coefficient[left_body, right_body]
+    def _coefficient(
+        self,
+        left_body: Array,
+        right_body: Array,
+        /,
+        *,
+        table: Array | None = None,
+    ) -> Array:
+        values = self.plan.coefficient if table is None else table
+        if values.ndim == 0:
+            return jnp.full(left_body.shape, values)
+        return values[left_body, right_body]
 
     @checked
     def build_state(
@@ -381,6 +403,210 @@ class PreparedLaggedCoulombFriction(StrictModule, NonTrainableState):
             self.prepared_id,
         )
 
+    def _batch_fully_implicit_friction(
+        self,
+        batch: ContactStencilBatch,
+        current: Array,
+        velocity: Array,
+        rest: Array,
+        vertex_measure: Array,
+        edge_measure: Array,
+        stiffness_: Array,
+        mu_table: Array,
+        /,
+    ) -> tuple[Array, Array, Array]:
+        dtype = current.dtype
+        d_hat = jnp.asarray(self.contact.plan.activation_distance, dtype=dtype)
+        eps_v = jnp.asarray(self.plan.velocity_threshold, dtype=dtype)
+        tiny = jnp.finfo(dtype).tiny
+        edge_offset = self.scene.vertex_count
+        body_ids = self.scene.vertex_body_ids
+        evaluation = evaluate_contact_stencils(
+            batch, current, rest, tolerance=self.contact.plan.geometry_tolerance
+        )
+        squared = evaluation.distance.squared_distance
+        separation = evaluation.minimum_separation
+        activation_squared = (separation + d_hat) ** 2
+        active = evaluation.valid & (squared < activation_squared)
+        # Double-where guard: mask inactive/padded slots BEFORE barrier differentiation
+        # so empty zero-distance slots never generate 0 * inf = NaN in reverse-mode AD.
+        safe_squared = jnp.where(
+            active,
+            jnp.maximum(squared, separation * separation + tiny),
+            activation_squared,
+        )
+        distance = jnp.sqrt(jnp.maximum(safe_squared, tiny))
+        shifted = jnp.maximum(safe_squared - separation * separation, tiny)
+        threshold = (2.0 * separation + d_hat) * d_hat
+        derivative = clamped_log_barrier_first_derivative(shifted, threshold)
+        safe_v0 = jnp.clip(batch.vertex_indices[:, 0], 0, self.scene.vertex_count - 1)
+        if batch.kind in (ContactStencilKind.EDGE_VERTEX, ContactStencilKind.FACE_VERTEX):
+            weight = 0.5 * vertex_measure[safe_v0]
+            right_endpoint = batch.vertex_indices[:, 1]
+        elif batch.kind == ContactStencilKind.EDGE_EDGE:
+            left_edge = jnp.clip(
+                batch.left_feature_indices - edge_offset, 0, self.scene.edge_count - 1
+            ).astype(jnp.int32)
+            right_edge = jnp.clip(
+                batch.right_feature_indices - edge_offset, 0, self.scene.edge_count - 1
+            ).astype(jnp.int32)
+            weight = 0.25 * (edge_measure[left_edge] + edge_measure[right_edge])
+            right_endpoint = batch.vertex_indices[:, 2]
+        else:
+            weight = jnp.ones((batch.capacity,), dtype=dtype)
+            right_endpoint = batch.vertex_indices[:, 1]
+        raw_normal = (
+            -stiffness_
+            * weight
+            * evaluation.mollifier
+            * physical_barrier_scale(d_hat, separation)
+            * derivative
+            * 2.0
+            * distance
+        )
+        lambda_n = jnp.where(active, jnp.maximum(raw_normal, 0.0), 0.0)
+        left_body = body_ids[safe_v0]
+        right_body = body_ids[jnp.clip(right_endpoint, 0, self.scene.vertex_count - 1)]
+        mu = self._coefficient(left_body, right_body, table=mu_table).astype(dtype)
+        coeffs = jnp.where(
+            active[:, None],
+            evaluation.distance.coefficients,
+            jnp.zeros_like(evaluation.distance.coefficients),
+        )
+        disp_vec = jnp.where(
+            active[:, None],
+            evaluation.distance.distance_vector,
+            jnp.zeros_like(evaluation.distance.distance_vector),
+        )
+        normal = disp_vec / distance[:, None]
+        safe = jnp.clip(batch.vertex_indices, 0, self.scene.vertex_count - 1)
+        v_rel = jnp.sum(coeffs[..., None] * velocity[safe], axis=1)
+        v_tangent = v_rel - jnp.sum(v_rel * normal, axis=-1, keepdims=True) * normal
+        f_rel = -(mu * lambda_n)[:, None] * smooth_coulomb_tangent_direction(
+            v_tangent, eps_v
+        )
+        effort = (
+            jnp.zeros_like(current).at[safe].add(coeffs[..., None] * f_rel[:, None, :])
+        )
+        speed_reg = jnp.sqrt(jnp.sum(v_tangent * v_tangent, axis=-1) + eps_v * eps_v)
+        energy = jnp.sum(jnp.where(active, mu * lambda_n * (speed_reg - eps_v), 0.0))
+        return effort, energy, jnp.sum(active, dtype=jnp.int32)
+
+    @checked
+    def evaluate_fully_implicit(
+        self,
+        positions: ArrayLike,
+        velocities: ArrayLike,
+        epoch: ContactCandidateEpoch,
+        /,
+        *,
+        rest_positions: ArrayLike | None = None,
+        stiffness: ArrayLike | None = None,
+        coefficient: ArrayLike | None = None,
+        participant_states: Sequence[PyTree[Array]] | None = None,
+    ) -> ContactFrictionEvaluation:
+        """Fully coupled nonsymmetric mollified Coulomb friction.
+
+        Evaluates ``f_t(x) = -mu * lambda_n(x) * P_t(x) * (v_t / sqrt(||v_t||^2 + eps_v^2))``
+        live at ``(positions, velocities)`` so JVP/VJP differentiates through
+        ``lambda_n(x)``, ``n(x)``, closest-point weights ``xi*(x)``, ``v_t(x)``,
+        and ``mu`` simultaneously without outer lagged fixed-point iterations.
+        """
+        require_mesh_contact_routes(epoch)
+        if isinstance(self.scene, ContactParticipantScene) and participant_states is None:
+            raise ValueError("Participant scenes require participant_states.")
+        if (
+            not isinstance(self.scene, ContactParticipantScene)
+            and participant_states is not None
+        ):
+            raise ValueError(
+                "Shared-state collision scenes do not accept participant_states."
+            )
+        dtype = self.contact.reference_positions.dtype
+        current = jnp.asarray(positions, dtype=dtype)
+        velocity = jnp.asarray(velocities, dtype=dtype)
+        expected = (self.scene.vertex_count, self.scene.ambient_dimension)
+        rest = (
+            self.contact._rest_positions()
+            if rest_positions is None
+            else jnp.asarray(rest_positions, dtype=dtype)
+        )
+        if (
+            current.shape != expected
+            or velocity.shape != expected
+            or rest.shape != expected
+        ):
+            raise ValueError(
+                f"positions, velocities, and rest_positions must have shape {expected}."
+            )
+        stiffness_ = (
+            self.contact.plan.stiffness.astype(dtype)
+            if stiffness is None
+            else jnp.asarray(stiffness, dtype=dtype)
+        )
+        mu_table = (
+            self.plan.coefficient.astype(dtype)
+            if coefficient is None
+            else jnp.asarray(coefficient, dtype=dtype)
+        )
+        if (
+            stiffness_.shape != ()
+            or mu_table.ndim not in (0, 2)
+            or (mu_table.ndim == 2 and mu_table.shape[0] != mu_table.shape[1])
+        ):
+            raise ValueError("stiffness and friction coefficient shapes are invalid.")
+        vertex_measure, edge_measure = self.contact._measures(rest)
+        surface_effort = jnp.zeros(expected, dtype=dtype)
+        energy = jnp.asarray(0.0, dtype=dtype)
+        active_contacts = jnp.asarray(0, dtype=jnp.int32)
+        total_slots = 0
+        for batch in epoch.active_batches:
+            total_slots += batch.capacity
+            b_effort, b_energy, b_active = self._batch_fully_implicit_friction(
+                batch,
+                current,
+                velocity,
+                rest,
+                vertex_measure,
+                edge_measure,
+                stiffness_,
+                mu_table,
+            )
+            surface_effort = surface_effort + b_effort
+            energy = energy + b_energy
+            active_contacts = active_contacts + b_active
+
+        if isinstance(self.scene, ContactParticipantScene):
+            if participant_states is None:
+                raise ValueError("Participant scenes require participant_states.")
+            state_force = self.scene.effort_pullback(participant_states, surface_effort)
+        else:
+            state_force = self.scene.effort_pullback(surface_effort)
+        dissipation = -jnp.sum(surface_effort * velocity)
+        force_norm = jnp.sqrt(jnp.sum(surface_effort * surface_effort, axis=-1))
+        finite = (
+            jnp.isfinite(energy)
+            & jnp.all(jnp.isfinite(surface_effort))
+            & jnp.isfinite(dissipation)
+            & jnp.all(jnp.isfinite(mu_table) & (mu_table >= 0.0))
+        )
+        for leaf in jax.tree.leaves(state_force):
+            finite = finite & jnp.all(jnp.isfinite(leaf))
+        tolerance = jnp.finfo(dtype).eps * max(64, 8 * max(total_slots, 1))
+        dissipative = dissipation >= -tolerance * jnp.maximum(1.0, jnp.abs(dissipation))
+        return ContactFrictionEvaluation(
+            energy,
+            surface_effort,
+            state_force,
+            dissipation,
+            jnp.max(force_norm, initial=0.0),
+            active_contacts,
+            finite,
+            dissipative,
+            finite & dissipative,
+            self.prepared_id,
+        )
+
     def lag_residual(
         self,
         previous: ContactFrictionState,
@@ -508,10 +734,12 @@ __all__ = [
     "ContactFrictionEvaluation",
     "CoulombInterfaceResponse",
     "AxisymmetricInterfaceGeometry",
+    "FrictionCouplingMode",
     "axisymmetric_interface_geometry",
     "coulomb_interface_response",
     "ContactFrictionState",
     "LaggedCoulombFrictionPlan",
     "PreparedLaggedCoulombFriction",
     "smooth_coulomb_potential",
+    "smooth_coulomb_tangent_direction",
 ]
