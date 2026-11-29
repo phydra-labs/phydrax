@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,6 +17,7 @@ from ._hypersurface import ProjectiveHypersurface
 from ._hypersurface_patch import HypersurfacePatchGeometry
 
 
+@final
 class ProjectiveLineSamples(StrictModule):
     homogeneous_points: Array
     chart_indices: Array

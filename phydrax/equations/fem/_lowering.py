@@ -43,6 +43,8 @@ from ._worksets import CompiledWorkset, WorksetProgram, WorksetSignature
 
 
 if TYPE_CHECKING:
+    from jax import Array
+
     from ...discretization._cell_mesh import CellBlock, CellMesh, PolyhedralBlock
     from ...discretization.fem import FiniteElementSpec, IntegrationDomain
     from ...discretization.fem._precision import FiniteElementPrecisionPolicy
@@ -455,6 +457,66 @@ def _facet_permutations(
     return np.ones((count,), dtype=np.int32), np.ones((count,), dtype=np.int32)
 
 
+def _hexahedral_point_routes(
+    connectivity: HexahedralConnectivity,
+    reference: PreparedFiniteElementReference | None,
+    cells: np.ndarray,
+) -> tuple[Array, ...]:
+    """Prepare quadrature permutations while topology and rules are concrete."""
+    if reference is None:
+        return ()
+    routes_by_width = {}
+    result = []
+    for facet in reference.facets:
+        points = np.asarray(facet.points)
+        normal = np.asarray(facet.normals[0])
+        axes = tuple(axis for axis in range(points.shape[1]) if abs(normal[axis]) < 0.5)
+        if len(axes) != 2:
+            raise ValueError("Hexahedral facet must have two tangential axes.")
+        widths = tuple(
+            np.unique(np.round(points[:, axis], decimals=14)).size for axis in axes
+        )
+        if widths not in routes_by_width:
+            routes_by_width[widths] = jnp.asarray(
+                connectivity.cell_face_permutations(*widths)[np.maximum(cells, 0)]
+            )
+        result.append(routes_by_width[widths])
+    return tuple(result)
+
+
+def _coordinate_workset_tabulations(
+    discretization: FiniteElementDiscretization,
+    block_index: int,
+    cells: np.ndarray,
+    reference: PreparedFiniteElementReference | None,
+    domain_kind: str,
+) -> tuple[tuple[Array, Array], ...]:
+    """Tabulate fixed coordinate charts before entering compiled execution."""
+    from ...discretization._cell_geometry import (
+        coordinate_tabulation,
+        PerCellRestrictedCellGeometryElement,
+        ScalarCoordinateElement,
+    )
+
+    if reference is None:
+        return ()
+    element = discretization.coordinate_elements[block_index]
+    if not isinstance(element, ScalarCoordinateElement):
+        raise TypeError("Finite-element geometry requires a scalar coordinate chart.")
+    points = (
+        (reference.volume_rule.points,)
+        if domain_kind == "cell"
+        else tuple(facet.points for facet in reference.facets)
+    )
+    if isinstance(element, PerCellRestrictedCellGeometryElement):
+        offset = sum(
+            block.cell_count for block in discretization.mesh.blocks[:block_index]
+        )
+        rows = cells - offset
+        return tuple(element.tabulate_cells(rows, point) for point in points)
+    return tuple(coordinate_tabulation(element, point) for point in points)
+
+
 def compile_workset_program(
     ir: LocalActionIR,
     form: Any,
@@ -494,27 +556,11 @@ def compile_workset_program(
         )
         use_common = not action.rules and (
             not isinstance(discretization, FiniteElementDiscretization)
-            or (
-                all(
-                    element.continuity == "conforming"
-                    and element.value_spec.form_type.degree == 0
-                    for field in fields
-                    for element in discretization.elements[
-                        discretization._field_index(field)
-                    ]
-                )
-                and all(
-                    len(
-                        {
-                            element.local_dof_count
-                            for element in discretization.elements[
-                                discretization._field_index(field)
-                            ]
-                        }
-                    )
-                    == 1
-                    for field in fields
-                )
+            or all(
+                element.continuity == "conforming"
+                and element.value_spec.form_type.degree == 0
+                for field in fields
+                for element in discretization.elements[discretization._field_index(field)]
             )
         )
         if not use_common:
@@ -547,7 +593,25 @@ def compile_workset_program(
             raise ValueError(
                 "Local provider returned no regions for the requested domain."
             )
+        block_indices = (
+            {block.name: index for index, block in enumerate(discretization.mesh.blocks)}
+            if isinstance(discretization, FiniteElementDiscretization)
+            else {}
+        )
         for region in regions:
+            # Each FE block region carries its own element's local width, so
+            # mixed-kind meshes run every block through the same prepared rule
+            # and kernel as a single-kind mesh of that block.
+            expected_widths = (
+                tuple(
+                    discretization.elements[discretization._field_index(name)][
+                        block_indices[region.block_name]
+                    ].local_dof_count
+                    for name in fields
+                )
+                if isinstance(discretization, FiniteElementDiscretization)
+                else tuple(binding.local_width for binding in bindings)
+            )
             if (
                 region.field_names != fields
                 or region.domain.kind != domain.kind
@@ -556,10 +620,10 @@ def compile_workset_program(
                 or any(
                     reference.maximum_derivative_order < derivative_order
                     or mode not in reference.kernel_modes
-                    or reference.local_width != binding.local_width
+                    or reference.local_width != width
                     or reference.realization_id != selection.reference_realization_id
-                    for reference, binding in zip(
-                        region.reference_actions, bindings, strict=True
+                    for reference, width in zip(
+                        region.reference_actions, expected_widths, strict=True
                     )
                 )
             ):
@@ -838,20 +902,13 @@ def compile_workset_program(
                     discretization.local_field_binding(field).layout_id
                     for field in fields
                 ),
-                geometry_action_id=canonical_fingerprint(
-                    {
-                        "kind": "finite-element-geometry-actions",
-                        "coordinate_element": coordinate_element.element_id,
-                        "block": block.name,
-                        "neighbor_coordinate_element": (
-                            None
-                            if neighbor_coordinate_element is None
-                            else neighbor_coordinate_element.element_id
-                        ),
-                        "neighbor_block": (
-                            None if neighbor_block is None else neighbor_block.name
-                        ),
-                    }
+                geometry_action_id=_geometry_action_id(
+                    coordinate_element.element_id,
+                    block.name,
+                    None
+                    if neighbor_coordinate_element is None
+                    else neighbor_coordinate_element.element_id,
+                    None if neighbor_block is None else neighbor_block.name,
                 ),
                 coefficient_layout_ids=_coefficient_layout_ids(action),
                 precision_id=discretization.precision_policy.policy_id,
@@ -862,6 +919,16 @@ def compile_workset_program(
                     None if neighbor_block is None else neighbor_block.name
                 ),
             )
+            volume_data = None
+            if domain.kind == "cell" and reference is None:
+                from .._finite_element_variational import (
+                    _action_rule,
+                    _reference_rule_data,
+                )
+
+                volume_data = _reference_rule_data(
+                    _action_rule(action, block.name, block.cell_kind)
+                )
             worksets.append(
                 CompiledWorkset(
                     signature,
@@ -871,6 +938,8 @@ def compile_workset_program(
                     neighbor_cells,
                     gathers,
                     reference=reference,
+                    volume_points=None if volume_data is None else volume_data.points,
+                    volume_weights=None if volume_data is None else volume_data.weights,
                     neighbor_reference=neighbor_reference,
                     neighbor_gathers=neighbor_gathers,
                     owner_local_entities=owner_local_entities,
@@ -878,6 +947,36 @@ def compile_workset_program(
                     owner_permutations=owner_permutations,
                     neighbor_permutations=neighbor_permutations,
                     neighbor_trace_permutations=neighbor_trace_permutations,
+                    owner_point_permutations=(
+                        _hexahedral_point_routes(
+                            mesh.connectivity, reference, owner_cells
+                        )
+                        if domain.kind != "cell"
+                        and isinstance(mesh.connectivity, HexahedralConnectivity)
+                        else ()
+                    ),
+                    neighbor_point_permutations=(
+                        _hexahedral_point_routes(
+                            mesh.connectivity, neighbor_reference, neighbor_cells
+                        )
+                        if domain.kind == "interior_facet"
+                        and isinstance(mesh.connectivity, HexahedralConnectivity)
+                        else ()
+                    ),
+                    coordinate_tabulations=_coordinate_workset_tabulations(
+                        discretization, block_index, owner_cells, reference, domain.kind
+                    ),
+                    neighbor_coordinate_tabulations=(
+                        _coordinate_workset_tabulations(
+                            discretization,
+                            neighbor_block_index,
+                            neighbor_cells,
+                            neighbor_reference,
+                            domain.kind,
+                        )
+                        if neighbor_block_index is not None
+                        else ()
+                    ),
                 )
             )
     return WorksetProgram(ir, worksets)
@@ -987,12 +1086,90 @@ def compile_finite_element_hp_mortar_workset(
     )
 
 
+def _geometry_action_id(
+    coordinate_element_id: str,
+    block_name: str,
+    neighbor_coordinate_element_id: str | None,
+    neighbor_block_name: str | None,
+    /,
+) -> str:
+    return canonical_fingerprint(
+        {
+            "kind": "finite-element-geometry-actions",
+            "coordinate_element": coordinate_element_id,
+            "block": block_name,
+            "neighbor_coordinate_element": neighbor_coordinate_element_id,
+            "neighbor_block": neighbor_block_name,
+        }
+    )
+
+
+def _declared_kernel_identities(
+    action: FiniteElementAction,
+    discretization: FiniteElementDiscretization,
+    /,
+    *,
+    local_kernel: str,
+    realization: str,
+) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Kernel identities of one action from its form and space declaration.
+
+    An owner with no locally resident entities for an action (a real empty owner
+    after repartition) has no worksets to read identities from; the per-block
+    reference, field layout and geometry identities are the same ones every
+    resident block would lower to.
+    """
+    domain = _domain_for_action(action, discretization)
+    fields = tuple(
+        dict.fromkeys(
+            _output_fields(action)
+            + _input_fields(action)
+            + _coefficient_fields(action, discretization)
+        )
+    )
+    output_field_index = discretization._field_index(_output_fields(action)[0])
+    strategies: set[str] = set()
+    references: list[str] = []
+    geometries: list[str] = []
+    for block_index, block in enumerate(discretization.mesh.blocks):
+        reference, reference_id = _prepared_reference(
+            action,
+            block,
+            discretization.elements[output_field_index][block_index],
+            discretization.precision_policy,
+            domain.kind,
+        )
+        strategies.add(
+            _select_local_kernel(
+                local_kernel, realization, action, domain.kind, reference
+            )
+        )
+        references.append(reference_id)
+        geometries.append(
+            _geometry_action_id(
+                discretization.coordinate_elements[block_index].element_id,
+                block.name,
+                None,
+                None,
+            )
+        )
+    ordered = tuple(sorted(strategies))
+    strategy = ordered[0] if len(ordered) == 1 else f"mixed[{','.join(ordered)}]"
+    layouts = tuple(
+        discretization.local_field_binding(field).layout_id for field in fields
+    )
+    return strategy, tuple(references), layouts, tuple(geometries)
+
+
 def kernel_table_from_form(
     form: Any,
     ir: LocalActionIR,
     workset_program: WorksetProgram,
     discretization: AbstractPreparedLocalDiscretization,
     /,
+    *,
+    local_kernel: str = "auto",
+    realization: str = "sparse",
 ) -> KernelTable:
     if type(form).__name__ != "FiniteElementForm":
         raise TypeError("Expected FiniteElementForm.")
@@ -1005,27 +1182,44 @@ def kernel_table_from_form(
             for workset in workset_program.worksets
             if action_index in workset.action_index_values
         )
-        strategies = tuple(sorted(set(value.local_kernel for value in signatures)))
-        strategy = (
-            strategies[0] if len(strategies) == 1 else f"mixed[{','.join(strategies)}]"
-        )
+        if signatures:
+            strategies = tuple(sorted(set(value.local_kernel for value in signatures)))
+            strategy = (
+                strategies[0]
+                if len(strategies) == 1
+                else f"mixed[{','.join(strategies)}]"
+            )
+            reference_ids = tuple(
+                reference
+                for value in signatures
+                for reference in value.reference_action_ids
+            )
+            layout_ids = tuple(
+                layout for value in signatures for layout in value.field_layout_ids
+            )
+            geometry_ids = tuple(value.geometry_action_id for value in signatures)
+        elif isinstance(discretization, FiniteElementDiscretization):
+            strategy, reference_ids, layout_ids, geometry_ids = (
+                _declared_kernel_identities(
+                    action,
+                    discretization,
+                    local_kernel=str(local_kernel),
+                    realization=str(realization),
+                )
+            )
+        else:
+            raise ValueError(
+                "Prepared-local actions without worksets have no declared kernel identities."
+            )
         bindings.append(
             KernelBinding(
                 action.action_id,
                 descriptor.action_kind,
                 evaluator,
                 local_kernel=strategy,
-                reference_action_ids=tuple(
-                    reference
-                    for value in signatures
-                    for reference in value.reference_action_ids
-                ),
-                field_layout_ids=tuple(
-                    layout for value in signatures for layout in value.field_layout_ids
-                ),
-                geometry_action_ids=tuple(
-                    value.geometry_action_id for value in signatures
-                ),
+                reference_action_ids=reference_ids,
+                field_layout_ids=layout_ids,
+                geometry_action_ids=geometry_ids,
                 coefficient_layout_ids=_coefficient_layout_ids(action),
                 precision_id=cast(Any, discretization.precision_policy).policy_id,
                 ir_semantics_id=ir.actions[action_index].action_id,

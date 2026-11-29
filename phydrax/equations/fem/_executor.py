@@ -47,7 +47,6 @@ from ...variational import FunctionalContext, LocalFieldJet, LocalGeometry
 from .._finite_element_variational import (
     _action_domain,
     _action_output_fields,
-    _action_rule,
     _interval_rule,
     _reference_rule_data,
     _triangle_rule,
@@ -230,13 +229,10 @@ def _cell_metric(
     local_cells: Array,
     reference: PreparedFiniteElementReference,
     coordinates: Array,
+    tabulation: tuple[Array, Array],
     /,
 ) -> FiniteElementMetricData:
-    coordinate_element = discretization.coordinate_elements[block_index]
-    # ty: ignore[unresolved-attribute]
-    coordinate_basis, coordinate_gradients = coordinate_element.tabulate(
-        reference.volume_rule.points
-    )
+    coordinate_basis, coordinate_gradients = tabulation
     coordinate_routes = discretization.coordinate_dofs[block_index][local_cells]
     cell_coordinates = coordinates[coordinate_routes]
     metric = FiniteElementMetricData(
@@ -530,27 +526,41 @@ def _cell_coefficient_values(
 def _workset_domain(
     action: FiniteElementAction,
     discretization: FiniteElementDiscretization,
-    entity_indices: ArrayLike | tuple[int, ...],
+    workset: CompiledWorkset,
     /,
 ) -> IntegrationDomain:
+    """The action's integration domain restricted to one block workset.
+
+    Lowering selects the workset rows from the action domain in domain order,
+    so the workset's entity, owner, neighbor and local-entity routes are the
+    restricted domain rows. They are substituted as arrays (no host
+    conversion), so the restriction also runs inside compiled programs. The
+    restriction carries no neighbor trace maps or periodic faces (facet
+    executors read those from the workset); its identity fields are the
+    action domain's.
+    """
     domain = _action_domain(action, discretization)
-    requested = np.asarray(entity_indices, dtype=np.int32)
-    source = np.asarray(domain.entity_indices, dtype=np.int32)
-    rows_by_entity = {int(entity): row for row, entity in enumerate(source)}
-    rows = np.asarray(
-        tuple(rows_by_entity[int(entity)] for entity in requested),
-        dtype=np.int32,
-    )
-    return IntegrationDomain(
-        domain.kind,
-        requested,
-        domain.support_id,
-        domain.entity_set_id,
-        owner_cells=np.asarray(domain.owner_cells)[rows],
-        neighbor_cells=np.asarray(domain.neighbor_cells)[rows],
-        owner_local_entities=np.asarray(domain.owner_local_entities)[rows],
-        neighbor_local_entities=np.asarray(domain.neighbor_local_entities)[rows],
-        selection_id=domain.selection_id,
+    count = workset.entity_indices.shape[0]
+    return eqx.tree_at(
+        lambda value: (
+            value.entity_indices,
+            value.owner_cells,
+            value.neighbor_cells,
+            value.owner_local_entities,
+            value.neighbor_local_entities,
+            value.neighbor_trace_permutations,
+            value.periodic_face_mask,
+        ),
+        domain,
+        (
+            jnp.asarray(workset.entity_indices, dtype=jnp.int32),
+            jnp.asarray(workset.owner_cells, dtype=jnp.int32),
+            jnp.asarray(workset.neighbor_cells, dtype=jnp.int32),
+            jnp.asarray(workset.owner_local_entities, dtype=jnp.int32),
+            jnp.asarray(workset.neighbor_local_entities, dtype=jnp.int32),
+            jnp.empty((count, 0), dtype=jnp.int32),
+            jnp.zeros((count,), dtype=jnp.bool_),
+        ),
     )
 
 
@@ -856,6 +866,246 @@ def _prepared_local_volume_residual(
     return output_field, dofs, local
 
 
+# Quadrature rows (cells times points) of one block of the blocked
+# prepared-local volume residual: every per-point intermediate of a block
+# (metric, Jacobian inverse, gradients, fluxes) is bounded by this many rows.
+_PREPARED_LOCAL_BLOCK_POINT_ROWS = 1 << 16
+
+# Structural actions whose per-cell residual depends only on that cell's rows.
+_BLOCKED_VOLUME_ACTIONS = (
+    DiffusionAction,
+    TensorDiffusionAction,
+    MassAction,
+    SourceAction,
+)
+
+
+def _restricted_workset_rows(
+    workset: CompiledWorkset, rows: Array, /
+) -> CompiledWorkset | None:
+    """``workset`` restricted to entity ``rows``; ``None`` if not restrictable.
+
+    Restricts every entity-leading route of the workset, its local region,
+    the region's finite-element geometry actions and its finite-element
+    reference actions (per-cell tabulations and coefficient transforms only;
+    shared tabulations stay shared). Identities, static metadata (such as the
+    geometry entity count) and the region's integration domain, which volume
+    execution does not read, are the parent's; the restriction only feeds
+    array execution.
+    """
+    from ...discretization.fem._local_provider import (
+        FiniteElementGeometryActions,
+        FiniteElementReferenceActions,
+        SourceSurfaceGeometryActions,
+    )
+
+    region = workset.local_region
+    if region is None:
+        return None
+    geometry = region.geometry_actions
+    if isinstance(geometry, FiniteElementGeometryActions):
+        per_cell_geometry = geometry.coordinate_basis.ndim == 3
+        geometry = eqx.tree_at(
+            lambda value: (
+                value.coordinate_gathers,
+                value.coordinate_basis,
+                value.coordinate_gradients,
+                value.coordinate_hessians,
+            ),
+            geometry,
+            (
+                geometry.coordinate_gathers[rows],
+                geometry.coordinate_basis[rows]
+                if per_cell_geometry
+                else geometry.coordinate_basis,
+                geometry.coordinate_gradients[rows]
+                if per_cell_geometry
+                else geometry.coordinate_gradients,
+                geometry.coordinate_hessians[rows]
+                if per_cell_geometry and geometry.coordinate_hessians.size
+                else geometry.coordinate_hessians,
+            ),
+        )
+    elif isinstance(geometry, SourceSurfaceGeometryActions):
+        geometry = eqx.tree_at(
+            lambda value: (
+                value.rows,
+                value.cached_points,
+                value.cached_jacobian,
+                value.cached_inverse_jacobian,
+                value.cached_measure,
+                value.cache_reference,
+            ),
+            geometry,
+            (
+                geometry.rows[rows],
+                geometry.cached_points[rows],
+                geometry.cached_jacobian[rows],
+                geometry.cached_inverse_jacobian[rows],
+                geometry.cached_measure[rows],
+                tuple(
+                    value[rows] if index < 4 or index == 6 else value
+                    for index, value in enumerate(geometry.cache_reference)
+                ),
+            ),
+        )
+    else:
+        return None
+    references = []
+    for reference in region.reference_actions:
+        if not isinstance(reference, FiniteElementReferenceActions):
+            return None
+        per_cell = reference.basis_values.ndim == 3
+        references.append(
+            eqx.tree_at(
+                lambda value: (
+                    value.basis_values,
+                    value.basis_gradients,
+                    value.basis_hessians,
+                    value.coefficient_transform,
+                ),
+                reference,
+                (
+                    reference.basis_values[rows] if per_cell else reference.basis_values,
+                    reference.basis_gradients[rows]
+                    if per_cell
+                    else reference.basis_gradients,
+                    reference.basis_hessians[rows]
+                    if per_cell and reference.basis_hessians.size
+                    else reference.basis_hessians,
+                    reference.coefficient_transform[rows]
+                    if reference.coefficient_transform.size
+                    else reference.coefficient_transform,
+                ),
+            )
+        )
+    region = eqx.tree_at(
+        lambda value: (
+            value.field_gathers,
+            value.neighbor_gathers,
+            value.reference_actions,
+            value.geometry_actions,
+            value.entity_indices,
+            value.owner_cells,
+            value.neighbor_cells,
+            value.owner_local_entities,
+            value.neighbor_local_entities,
+            value.trace_permutations,
+            value.valid,
+        ),
+        region,
+        (
+            tuple(route[rows] for route in region.field_gathers),
+            tuple(route[rows] for route in region.neighbor_gathers),
+            tuple(references),
+            geometry,
+            region.entity_indices[rows],
+            region.owner_cells[rows],
+            region.neighbor_cells[rows],
+            region.owner_local_entities[rows],
+            region.neighbor_local_entities[rows],
+            region.trace_permutations[rows],
+            region.valid[rows],
+        ),
+    )
+    return eqx.tree_at(
+        lambda value: (
+            value.local_region,
+            value.entity_indices,
+            value.owner_cells,
+            value.neighbor_cells,
+            value.owner_local_entities,
+            value.neighbor_local_entities,
+            value.owner_permutations,
+            value.neighbor_permutations,
+            value.neighbor_trace_permutations,
+            value.gathers,
+            value.neighbor_gathers,
+            value.valid,
+        ),
+        workset,
+        (
+            region,
+            workset.entity_indices[rows],
+            workset.owner_cells[rows],
+            workset.neighbor_cells[rows],
+            workset.owner_local_entities[rows],
+            workset.neighbor_local_entities[rows],
+            workset.owner_permutations[rows],
+            workset.neighbor_permutations[rows],
+            workset.neighbor_trace_permutations[rows],
+            tuple((name, route[rows]) for name, route in workset.gathers),
+            tuple((name, route[rows]) for name, route in workset.neighbor_gathers),
+            workset.valid[rows],
+        ),
+    )
+
+
+def _blocked_prepared_local_volume_residual(
+    action: FiniteElementAction,
+    discretization: AbstractPreparedLocalDiscretization,
+    workset: CompiledWorkset,
+    state_by_field: dict[str, Array],
+    context: FiniteElementExecutionContext,
+    /,
+) -> tuple[str, Array, Array]:
+    """Local residual rows of a prepared-local volume workset, block by block.
+
+    Structural actions on finite-element regions run as one scan over
+    power-of-two blocks of cells, so the per-point working set is bounded by
+    `_PREPARED_LOCAL_BLOCK_POINT_ROWS` instead of growing with the mesh. Each
+    cell's local quadrature contraction is retained (the tail block repeats
+    the last cell and its rows are dropped). The caller scatters all rows
+    once in their original order, preserving global accumulation ordering.
+    """
+    from ...discretization.fem._local_provider import (
+        FiniteElementGeometryActions,
+        SourceSurfaceGeometryActions,
+    )
+
+    count = int(workset.entity_indices.shape[0])
+    region = workset.local_region
+    if region is None or not isinstance(
+        region.geometry_actions,
+        (FiniteElementGeometryActions, SourceSurfaceGeometryActions),
+    ):
+        return _prepared_local_volume_residual(
+            action, discretization, workset, state_by_field, context
+        )
+    point_count = int(region.geometry_actions.reference_weights.shape[0])
+    block = 1 << max(
+        0, (_PREPARED_LOCAL_BLOCK_POINT_ROWS // max(point_count, 1)).bit_length() - 1
+    )
+    if count <= block or not isinstance(action, _BLOCKED_VOLUME_ACTIONS):
+        return _prepared_local_volume_residual(
+            action, discretization, workset, state_by_field, context
+        )
+    blocks = -(-count // block)
+    rows = jnp.minimum(jnp.arange(blocks * block, dtype=jnp.int32), count - 1).reshape(
+        (blocks, block)
+    )
+    if _restricted_workset_rows(workset, rows[0]) is None:
+        return _prepared_local_volume_residual(
+            action, discretization, workset, state_by_field, context
+        )
+
+    def block_rows(carry: None, block_indices: Array, /) -> tuple[None, Array]:
+        restricted = cast(
+            CompiledWorkset, _restricted_workset_rows(workset, block_indices)
+        )
+        return carry, _prepared_local_volume_residual(
+            action, discretization, restricted, state_by_field, context
+        )[2]
+
+    _, local = jax.lax.scan(block_rows, None, rows)
+    output_field = _action_output_fields(action)[0]
+    return (
+        output_field,
+        dict(workset.gathers)[output_field],
+        local.reshape((blocks * block,) + local.shape[2:])[:count],
+    )
+
+
 def _prepared_local_functional_value_and_residual(
     action: LocalFunctionalAction,
     discretization: AbstractPreparedLocalDiscretization,
@@ -973,9 +1223,14 @@ def _cell_functional_problem(
     context: FiniteElementExecutionContext,
     /,
 ) -> _CellFunctionalProblem:
-    block = discretization.mesh.blocks[block_index]
-    rule = _action_rule(action, block.name, block.cell_kind)
-    rule_data = _reference_rule_data(rule)
+    if workset.reference is not None:
+        reference_points = workset.reference.volume_rule.points
+        reference_weights = workset.reference.volume_rule.weights
+    else:
+        reference_points = workset.volume_points
+        reference_weights = workset.volume_weights
+        if reference_points is None or reference_weights is None:
+            raise ValueError("Dense cell functional lost its prepared volume quadrature.")
     gathers = dict(workset.gathers)
     local_inputs = []
     local_dofs = []
@@ -991,8 +1246,8 @@ def _cell_functional_problem(
             field_name,
             block_index,
             _runtime_coordinates(context),
-            rule_data.points,
-            rule_data.weights,
+            reference_points,
+            reference_weights,
         )
         dofs = gathers[field_name]
         local = state_by_field[field_name][dofs]
@@ -1085,7 +1340,7 @@ def _cell_functional_problem(
                 LocalGeometry(
                     physical_points,
                     entity_indices=jnp.asarray(workset.owner_cells),
-                    block_name=block.name,
+                    block_name=workset.signature.block_name,
                 ),
                 functional_context,
             )
@@ -1357,7 +1612,7 @@ def _accumulate_finite_element_workset(
                     with_residual=True,
                 )
             else:
-                output_field, dofs, local = _prepared_local_volume_residual(
+                output_field, dofs, local = _blocked_prepared_local_volume_residual(
                     action,
                     discretization,
                     workset,
@@ -1376,7 +1631,6 @@ def _accumulate_finite_element_workset(
     if not isinstance(discretization, FiniteElementDiscretization):
         raise ValueError("Facet and legacy volume worksets require finite elements.")
     block_index = block_names.index(workset.signature.block_name)
-    block = discretization.mesh.blocks[block_index]
     work_cells = jnp.asarray(workset.owner_cells, dtype=jnp.int32)
     local_cells = work_cells - int(cell_offsets[block_index])
     gathers = dict(workset.gathers)
@@ -1386,11 +1640,7 @@ def _accumulate_finite_element_workset(
             domain = (
                 _action_domain(action, discretization)
                 if len(discretization.mesh.blocks) == 1
-                else _workset_domain(
-                    action,
-                    discretization,
-                    workset.entity_index_values,
-                )
+                else _workset_domain(action, discretization, workset)
             )
             if domain.kind == "cell":
                 _accumulate_cell_functional_residual(
@@ -1426,11 +1676,7 @@ def _accumulate_finite_element_workset(
         domain = (
             _action_domain(action, discretization)
             if len(discretization.mesh.blocks) == 1
-            else _workset_domain(
-                action,
-                discretization,
-                workset.entity_index_values,
-            )
+            else _workset_domain(action, discretization, workset)
         )
         if isinstance(action, PreparedOperatorAction):
             if len(discretization.mesh.blocks) != 1:
@@ -1535,16 +1781,20 @@ def _accumulate_finite_element_workset(
                 )
             residual_by_field[output_field] = output_residual + facet_residual
             continue
-        rule = _action_rule(action, block.name, block.cell_kind)
-        rule_data = _reference_rule_data(rule)
         reference = workset.reference
         if reference is None:
+            reference_points = workset.volume_points
+            reference_weights = workset.volume_weights
+            if reference_points is None or reference_weights is None:
+                raise ValueError(
+                    "Dense cell workset lost its prepared volume quadrature."
+                )
             output_geometry = discretization.evaluate_block_geometry(
                 output_field,
                 block_index,
                 _runtime_coordinates(context),
-                rule_data.points,
-                rule_data.weights,
+                reference_points,
+                reference_weights,
             )
             physical_points = output_geometry.physical_points[local_cells]
             physical_gradients = output_geometry.physical_gradients[local_cells]
@@ -1554,12 +1804,15 @@ def _accumulate_finite_element_workset(
                 basis_values = basis_values[local_cells]
             metric = None
         else:
+            reference_points = reference.volume_rule.points
+            reference_weights = reference.volume_rule.weights
             metric = _cell_metric(
                 discretization,
                 block_index,
                 local_cells,
                 reference,
                 _runtime_coordinates(context),
+                workset.coordinate_tabulations[0],
             )
             physical_points = metric.physical_points
             factorized_without_test_gradients = workset.signature.local_kernel in (
@@ -1589,9 +1842,6 @@ def _accumulate_finite_element_workset(
                 metric = eqx.tree_at(
                     lambda value: value.weighted_measure, metric, physical_weights
                 )
-        reference_points = (
-            rule_data.points if reference is None else reference.volume_rule.points
-        )
         dofs = gathers[output_field]
         local_state = output_state[dofs]
         output_orientation = output_dof_map.orientations[block_index][local_cells]
@@ -1828,8 +2078,8 @@ def _accumulate_finite_element_workset(
                     input_field,
                     block_index,
                     _runtime_coordinates(context),
-                    rule_data.points,
-                    rule_data.weights,
+                    reference_points,
+                    reference_weights,
                 )
                 input_dofs = gathers[input_field]
                 local_input = state_by_field[input_field][input_dofs]
@@ -2148,23 +2398,8 @@ def _facet_point_permutations(
                 "Compiled neighbor trace permutation width does not match the rule."
             )
         if isinstance(connectivity, HexahedralConnectivity):
-            points = np.asarray(facet_reference.points)
-            normal = np.asarray(facet_reference.normals[0])
-            tangential_axes = tuple(
-                axis for axis in range(points.shape[1]) if abs(normal[axis]) < 0.5
-            )
-            if len(tangential_axes) != 2:
-                raise ValueError("Hexahedral facet must have two tangential axes.")
-            widths = tuple(
-                np.unique(np.round(points[:, axis], decimals=14)).size
-                for axis in tangential_axes
-            )
-            owner_to_canonical = jnp.asarray(
-                connectivity.cell_face_permutations(*widths)
-            )[
-                workset.owner_cells,
-                workset.owner_local_entities,
-            ]
+            routes = workset.owner_point_permutations[local_facet]
+            owner_to_canonical = routes[jnp.arange(count), workset.owner_local_entities]
         else:
             identity = jnp.arange(facet_reference.points.shape[0], dtype=jnp.int32)
             owner_to_canonical = jnp.where(
@@ -2181,19 +2416,12 @@ def _facet_point_permutations(
         )(supplied)
         return jnp.take_along_axis(owner_to_canonical, inverse_supplied, axis=1)
     if isinstance(connectivity, HexahedralConnectivity):
-        points = np.asarray(facet_reference.points)
-        normal = np.asarray(facet_reference.normals[0])
-        tangential_axes = tuple(
-            axis for axis in range(points.shape[1]) if abs(normal[axis]) < 0.5
+        routes = (
+            workset.neighbor_point_permutations
+            if neighbor
+            else workset.owner_point_permutations
         )
-        if len(tangential_axes) != 2:
-            raise ValueError("Hexahedral facet must have two tangential axes.")
-        widths = tuple(
-            np.unique(np.round(points[:, axis], decimals=14)).size
-            for axis in tangential_axes
-        )
-        routes = connectivity.cell_face_permutations(*widths)
-        return jnp.asarray(routes)[cells, int(local_facet)]
+        return routes[local_facet][:, local_facet]
     raw = workset.neighbor_permutations if neighbor else workset.owner_permutations
     if raw.ndim == 1:
         identity = jnp.arange(facet_reference.points.shape[0], dtype=jnp.int32)
@@ -2282,9 +2510,12 @@ def _prepared_facet_side(
         normal = scaled_normal / surface_jacobian[..., None]
         physical_weights = surface_jacobian * facet.weights[None, :]
     else:
-        coordinate_element = discretization.coordinate_elements[block_index]
-        # ty: ignore[unresolved-attribute]
-        coordinate_basis, coordinate_gradients = coordinate_element.tabulate(facet.points)
+        tabulations = (
+            workset.neighbor_coordinate_tabulations
+            if neighbor
+            else workset.coordinate_tabulations
+        )
+        coordinate_basis, coordinate_gradients = tabulations[local_facet]
         coordinate_routes = discretization.coordinate_dofs[block_index][local_cells]
         metric = FiniteElementMetricData(
             coordinate_basis,
@@ -3533,11 +3764,7 @@ def _execute_finite_element_functional(
             domain = (
                 _action_domain(action, discretization)
                 if len(discretization.mesh.blocks) == 1
-                else _workset_domain(
-                    action,
-                    discretization,
-                    workset.entity_index_values,
-                )
+                else _workset_domain(action, discretization, workset)
             )
             if domain.kind == "cell":
                 if residual_by_field is None or accumulation is None:

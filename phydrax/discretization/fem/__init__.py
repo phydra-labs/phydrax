@@ -35,15 +35,24 @@ from ._constraints import (
     FiniteElementLinearConstraint,
     periodic_constraint,
 )
-from ._de_rham import FiniteElementDeRhamComplex
+from ._de_rham import (
+    DistributedFiniteElementTransfer,
+    FiniteElementDeRhamComplex,
+    FiniteElementTransferResult,
+    SparseCommutingEvidence,
+    SparseTransferEntryEvidence,
+)
 from ._distributed import (
     CostAwareFiniteElementPartition,
     distributed_finite_element_mortar_plan,
     DistributedFiniteElementConstraint,
     DistributedFiniteElementMortarPlan,
     DistributedFiniteElementOperator,
+    finite_element_dof_identity_plan,
     finite_element_partition_workset_plan,
     FiniteElementDistributedPhasePlan,
+    FiniteElementDofIdentityPlan,
+    FiniteElementDofOwnership,
     FiniteElementFacetOwnershipPlan,
     FiniteElementHaloPlan,
     FiniteElementHPPartitionPlan,
@@ -79,6 +88,7 @@ from ._generic import (
     MaskedFiniteElementSystem,
 )
 from ._geometry_motion import (
+    AbstractMeshMonitor,
     FiniteElementBoundaryProvider,
     FiniteElementBoundaryRealization,
     FiniteElementMeshMotionEvidence,
@@ -221,6 +231,7 @@ from ._patch_preconditioning import (
     FiniteElementPatchPreconditionerBuilder,
     one_ring_patch_plan,
 )
+from ._periodic_cell import PeriodicSimplexOperatorPattern, PeriodicSimplexSpace
 from ._point_interpolation import (
     FiniteElementFieldReconstructionKernel,
     prepare_finite_element_field_reconstruction,
@@ -239,12 +250,16 @@ from ._recovery import (
     recovery_error_estimate,
 )
 from ._reference import (
+    canonical_nodal_entity_identity,
     discontinuous_element,
     ElementConformity,
     ElementContinuity,
     ElementMapping,
+    equispaced_lagrange_element,
     FiniteElementSpec,
     lagrange_element,
+    lagrange_reference_node_data,
+    serendipity_element,
 )
 from ._reference_operator import (
     FiniteElementFacetReference,
@@ -271,6 +286,7 @@ from ._sbp import (
     TensorGLLSBPPlan,
 )
 from ._simplicial_whitney_chains import SimplicialWhitneyKernel
+from ._source_surface import SurfaceFiniteElementGeometry
 from ._spectral_hp_completion import (
     AnisotropicHPattern,
     compact_hp_forest,
@@ -300,9 +316,28 @@ from ._spectral_hp_io import (
     write_adaptive_xdmf,
     write_hp_forest,
 )
+from ._sphere_chart_transfer import (
+    prepare_sphere_chart_compatible_transfer,
+    prepare_sphere_chart_field_transfer,
+    prepare_sphere_chart_finite_volume_contents,
+    PreparedSphereChartCompatibleTransfer,
+)
+from ._surface_chart_compatible import (
+    prepare_surface_chart_compatible_transfer,
+    PreparedSurfaceChartCompatibleTransfer,
+)
+from ._surface_chart_transfer import (
+    prepare_surface_chart_field_transfer,
+    prepare_surface_chart_finite_volume_contents,
+    PreparedSurfaceChartFieldTransfer,
+    PreparedSurfaceChartFiniteVolumeContents,
+    SurfaceChartFieldSemantics,
+)
 from ._topology_transfer import (
     FiniteElementL2Projection,
     FiniteElementTopologyTransfer,
+    nested_nodal_transfer,
+    NestedNodalTransferSemantics,
     prepare_l2_projection_target,
     prepare_l2_projection_transfer,
     PreparedL2ProjectionTarget,
@@ -317,6 +352,15 @@ __all__ = [
     "ElementContinuity",
     "ElementMapping",
     "FiniteElementDeRhamComplex",
+    "DistributedFiniteElementTransfer",
+    "FiniteElementTransferResult",
+    "SparseCommutingEvidence",
+    "SparseTransferEntryEvidence",
+    "PreparedSphereChartCompatibleTransfer",
+    "PreparedSurfaceChartCompatibleTransfer",
+    "PreparedSurfaceChartFieldTransfer",
+    "PreparedSurfaceChartFiniteVolumeContents",
+    "SurfaceChartFieldSemantics",
     "FormBasis",
     "FormElementFamily",
     "FormFieldReconstructionKernel",
@@ -347,6 +391,7 @@ __all__ = [
     "FiniteElementEnrichment",
     "FiniteElementErrorEstimate",
     "FiniteElementFacetOwnershipPlan",
+    "FiniteElementHaloPlan",
     "FiniteElementFacetReference",
     "FiniteElementFieldReconstructionKernel",
     "FiniteElementFieldSpec",
@@ -376,7 +421,9 @@ __all__ = [
     "FiniteElementHPTransferKind",
     "FiniteElementHPTransferPlan",
     "FiniteElementHPWorksetPlan",
-    "FiniteElementHaloPlan",
+    "FiniteElementDofIdentityPlan",
+    "FiniteElementDofOwnership",
+    "finite_element_dof_identity_plan",
     "FiniteElementImmersedMarkerMapPlan",
     "FiniteElementL2Projection",
     "FiniteElementLinearConstraint",
@@ -393,6 +440,7 @@ __all__ = [
     "FiniteElementMortarPlan",
     "FiniteElementMotionExtension",
     "FiniteElementMotionExtensionResult",
+    "AbstractMeshMonitor",
     "FiniteElementPMultigridPlan",
     "FiniteElementPMultigridPolicy",
     "FiniteElementPTransfer",
@@ -404,12 +452,15 @@ __all__ = [
     "FiniteElementPeriodicFacetPair",
     "FiniteElementPeriodicTransform",
     "FiniteElementPlan",
+    "SurfaceFiniteElementGeometry",
     "FiniteElementPrecisionPolicy",
     "FiniteElementRecoveryEvidence",
     "FiniteElementReferenceReport",
     "FiniteElementRuntimeData",
     "FiniteElementSpec",
     "FiniteElementTopologyTransfer",
+    "nested_nodal_transfer",
+    "NestedNodalTransferSemantics",
     "FusedMortarAction",
     "FusedTensorTransfer",
     "GeneralHPForest",
@@ -449,6 +500,8 @@ __all__ = [
     "PLevelOrder",
     "PTransferRole",
     "PartitionedFiniteElementDofMap",
+    "PeriodicSimplexOperatorPattern",
+    "PeriodicSimplexSpace",
     "PersistentSemanticCache",
     "PreparedFiniteElementCellMap",
     "PreparedFiniteElementImmersedMarkerMap",
@@ -489,10 +542,12 @@ __all__ = [
     "constrain_masked_dofs",
     "dirichlet_constraint",
     "discontinuous_element",
+    "canonical_nodal_entity_identity",
     "distributed_finite_element_mortar_plan",
     "dorfler_mark",
     "dual_weighted_residual_estimate",
     "dual_weighted_residual_indicators",
+    "equispaced_lagrange_element",
     "evaluate_finite_element_field",
     "finite_element_geometry_quality",
     "finite_element_hp_balance_error",
@@ -512,6 +567,7 @@ __all__ = [
     "initial_finite_element_hp_topology",
     "lagrange_1d_tabulation",
     "lagrange_element",
+    "lagrange_reference_node_data",
     "local_diagonal",
     "local_dual_weighted_residual",
     "low_order_auxiliary_preconditioner_builder",
@@ -530,6 +586,12 @@ __all__ = [
     "prepare_gradient_recovery",
     "prepare_l2_projection_target",
     "prepare_l2_projection_transfer",
+    "prepare_sphere_chart_compatible_transfer",
+    "prepare_sphere_chart_field_transfer",
+    "prepare_sphere_chart_finite_volume_contents",
+    "prepare_surface_chart_compatible_transfer",
+    "prepare_surface_chart_field_transfer",
+    "prepare_surface_chart_finite_volume_contents",
     "prepare_maxwell_mortar_interface_trace_3d",
     "prepare_multi_field_finite_element_hp_epoch",
     "prepare_scalar_mortar_interface_trace_3d",
@@ -547,6 +609,7 @@ __all__ = [
     "refresh_l2_projection_target",
     "residual_jump_estimate",
     "resize_hp_forest",
+    "serendipity_element",
     "serial_finite_element_mortar_plan",
     "smoothing",
     "tensor_bisection_template",

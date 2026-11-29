@@ -12,6 +12,12 @@ from typing import Any
 import numpy as np
 
 from ...discretization import CellMesh
+from ...discretization._cell_complex import (
+    PolygonalConnectivity,
+    PolyhedralConnectivity,
+    TetrahedralConnectivity,
+)
+from ...discretization._hexahedral import HexahedralConnectivity
 from ...geometry.brep import BRepModel
 from .._contracts import MeshingFailure, MeshingFailureCategory
 from .._controls import ProtectedFeature
@@ -19,6 +25,7 @@ from .._trace import MeshingStageKind
 from ._gmsh_elements import _evaluate_element_maps, _local_connectivity
 from ._gmsh_evidence import _connectivity_face_rows, _EvidenceSection
 from ._gmsh_import import (
+    _CadEntityMap,
     _match_entities,
     _resolve_entities,
     _scope_samples,
@@ -26,15 +33,24 @@ from ._gmsh_import import (
 )
 
 
-def _set_periodic(gmsh: Any, plan: Any, shape: Any, /) -> Any:
+def _set_periodic(
+    gmsh: Any,
+    plan: Any,
+    /,
+    cad_entities: _CadEntityMap | None = None,
+) -> Any:
     records = []
     slaves_used = set()
     for constraint in plan.specification.periodic_constraints:
         dimension = constraint.source_scope.entity_dimension
-        masters = _resolve_entities(gmsh, plan.source, shape, constraint.source_scope)
-        candidates = _resolve_entities(gmsh, plan.source, shape, constraint.target_scope)
+        masters = _resolve_entities(
+            plan.source, constraint.source_scope, cad_entities=cad_entities
+        )
+        candidates = _resolve_entities(
+            plan.source, constraint.target_scope, cad_entities=cad_entities
+        )
         transform = np.asarray(constraint.transform)
-        samples = _scope_samples(plan.source, shape, constraint.source_scope)
+        samples = _scope_samples(plan.source, constraint.source_scope)
         transformed = tuple(
             points @ transform[:3, :3].T + transform[:3, 3] for points in samples
         )
@@ -192,10 +208,10 @@ def _free_entities(gmsh: Any, top_dimension: int, /) -> set[tuple[int, int]]:
 def _apply_protected_features(
     gmsh: Any,
     source: BRepModel,
-    shape: Any,
     specification: Any,
     embedding_allowed: bool,
     /,
+    cad_entities: _CadEntityMap | None = None,
 ) -> tuple[_ProtectedEntities, ...]:
     """Embed free protected entities into their hosts; discard other free entities.
 
@@ -209,7 +225,7 @@ def _apply_protected_features(
     embeddings: dict[tuple[int, int, int], list[int]] = {}
     for feature in specification.protected_features:
         dimension = feature.scope.entity_dimension
-        tags = _resolve_entities(gmsh, source, shape, feature.scope)
+        tags = _resolve_entities(source, feature.scope, cad_entities=cad_entities)
         embedded = 0
         for tag in tags:
             if (dimension, tag) not in free:
@@ -252,13 +268,28 @@ def _entity_elements(gmsh: Any, dimension: int, tag: int, /) -> Any:
 
 
 def _mesh_entity_rows(mesh: CellMesh, dimension: int, /) -> set[tuple[int, ...]]:
+    connectivity = mesh.connectivity
     if dimension == 1:
-        # ty: ignore[unresolved-attribute]
-        rows = np.asarray(mesh.connectivity.edges, dtype=np.int64)
-    else:
-        # ty: ignore[invalid-argument-type]
-        rows = _connectivity_face_rows(mesh.connectivity)
-    return {tuple(sorted(int(value) for value in row)) for row in rows}
+        if not isinstance(
+            connectivity,
+            (
+                PolygonalConnectivity,
+                TetrahedralConnectivity,
+                HexahedralConnectivity,
+                PolyhedralConnectivity,
+            ),
+        ):
+            raise TypeError(
+                "Protected edge checking requires two- or three-dimensional connectivity."
+            )
+        rows = np.asarray(connectivity.edges, dtype=np.int64)
+        return {tuple(sorted(int(value) for value in row)) for row in rows}
+    if not isinstance(connectivity, (TetrahedralConnectivity, PolyhedralConnectivity)):
+        raise TypeError(
+            "Protected face checking requires tetrahedral or polyhedral connectivity."
+        )
+    face_rows = _connectivity_face_rows(connectivity)
+    return {tuple(sorted(int(value) for value in row)) for row in face_rows}
 
 
 def _protected_deviation(

@@ -4,19 +4,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from itertools import combinations
-from typing import final
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._meshcore import (
+    incidence_order,
+    meshcore_available,
+    packed_polyhedral_mesh_entities,
+    polyhedral_mesh_entities,
+)
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..sparse import EdgeRelation
+from ..typing import ConvertibleToArray
 from ._topology import (
     _has_duplicate_rows,
     _row_order,
@@ -25,7 +33,14 @@ from ._topology import (
     EntitySet,
     EntitySubset,
     OrientedIncidence,
+    row_positions,
+    rows_increase,
+    sorted_unique_rows,
 )
+
+
+if TYPE_CHECKING:
+    from ..geometry.multiregion_surface import MultiRegionSurfaceTopology
 
 
 def _first_appearance_groups(rows: np.ndarray, /) -> tuple[np.ndarray, np.ndarray]:
@@ -39,12 +54,16 @@ def _first_appearance_groups(rows: np.ndarray, /) -> tuple[np.ndarray, np.ndarra
     order = _row_order(rows)
     starts = _row_run_starts(rows[order])
     first = order[starts]
-    ranking = np.argsort(first)
-    run_groups = np.empty((first.size,), dtype=np.int64)
-    run_groups[ranking] = np.arange(first.size, dtype=np.int64)
+    # Group numbers are the ranks of the distinct first rows, by counting.
+    marked = np.zeros((rows.shape[0],), dtype=np.int64)
+    marked[first] = 1
+    rank = np.cumsum(marked) - 1
+    run_groups = rank[first]
     groups = np.empty((rows.shape[0],), dtype=np.int64)
     groups[order] = run_groups[np.cumsum(starts) - 1]
-    return groups, first[ranking]
+    ordered_first = np.empty_like(first)
+    ordered_first[run_groups] = first
+    return groups, ordered_first
 
 
 def _variable_row_ranks(offsets: np.ndarray, values: np.ndarray, /) -> np.ndarray:
@@ -89,7 +108,7 @@ def _variable_row_ranks(offsets: np.ndarray, values: np.ndarray, /) -> np.ndarra
 
 def _validated_cells(
     name: str,
-    value: ArrayLike | None,
+    value: ConvertibleToArray | None,
     arity: int,
     vertex_count: int,
     /,
@@ -130,14 +149,17 @@ def _resolved_entity_ids(
 def _canonical_entity_ids(keys: np.ndarray, /) -> np.ndarray:
     if keys.ndim != 2:
         raise ValueError("Canonical entity keys must be rank-2.")
-    order = np.lexsort(tuple(keys[:, axis] for axis in range(keys.shape[1] - 1, -1, -1)))
+    if rows_increase(keys, strict=True):
+        # Strictly increasing keys are their own lexicographic order.
+        return np.arange(keys.shape[0], dtype=np.int64)
+    order = _row_order(keys)
     identifiers = np.empty((keys.shape[0],), dtype=np.int64)
     identifiers[order] = np.arange(keys.shape[0], dtype=np.int64)
     return identifiers
 
 
 class IntervalConnectivity(StrictModule, NonTrainableState):
-    """Canonical vertex incidence for one-dimensional interval cells."""
+    """Canonical interval incidence, including authored network junctions."""
 
     cell_vertices: Array
     vertex_cell_counts: Array
@@ -153,8 +175,6 @@ def interval_connectivity(
 ) -> IntervalConnectivity:
     cells = _validated_cells("intervals", intervals, 2, int(vertex_count))
     counts = np.bincount(cells.reshape((-1,)), minlength=int(vertex_count))
-    if np.any(counts > 2):
-        raise ValueError("Interval cells must form a vertex-manifold mesh.")
     return IntervalConnectivity(
         jnp.asarray(cells),
         jnp.asarray(counts, dtype=jnp.int32),
@@ -294,12 +314,8 @@ class PolyhedralConnectivity(StrictModule, NonTrainableState):
     maximum_cell_vertices: int = eqx.field(static=True)
 
 
-class PolyhedralWorksetLimitError(ValueError):
-    """Raised before a dense polyhedral workset exceeds its declared capacity."""
-
-
 class PolyhedralWorksets(StrictModule, NonTrainableState):
-    """Bounded dense worksets prepared from packed polyhedral incidence."""
+    """Dense cell-local incidence views materialized from packed connectivity."""
 
     face_vertices: Array
     face_vertex_valid: Array
@@ -311,7 +327,6 @@ class PolyhedralWorksets(StrictModule, NonTrainableState):
     cell_face_valid: Array
     cell_vertices: Array
     cell_vertex_valid: Array
-    allocated_entries: int = eqx.field(static=True)
 
 
 def _dense_rows(
@@ -329,24 +344,14 @@ def _dense_rows(
 def prepare_polyhedral_worksets(
     connectivity: PolyhedralConnectivity,
     /,
-    *,
-    maximum_entries: int,
 ) -> PolyhedralWorksets:
-    """Materialize dense incidence only within an aggregate entry budget.
-
-    The budget includes every index, sign, and validity entry in the returned
-    worksets. Capacity is checked before allocating any dense row arrays.
-    """
-
+    """Materialize dense cell-local views of packed polyhedral incidence."""
     if not isinstance(connectivity, PolyhedralConnectivity):
         raise TypeError("connectivity must be PolyhedralConnectivity.")
-    limit = int(maximum_entries)
-    if limit <= 0:
-        raise ValueError("maximum_entries must be positive.")
-    face_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int32)
-    face_edge_offsets = np.asarray(connectivity.face_edge_offsets, dtype=np.int32)
-    cell_offsets = np.asarray(connectivity.cell_face_offsets, dtype=np.int32)
-    vertex_offsets = np.asarray(connectivity.cell_vertex_offsets, dtype=np.int32)
+    face_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+    face_edge_offsets = np.asarray(connectivity.face_edge_offsets, dtype=np.int64)
+    cell_offsets = np.asarray(connectivity.cell_face_offsets, dtype=np.int64)
+    vertex_offsets = np.asarray(connectivity.cell_vertex_offsets, dtype=np.int64)
     face_widths = np.diff(face_offsets)
     edge_widths = np.diff(face_edge_offsets)
     cell_widths = np.diff(cell_offsets)
@@ -355,16 +360,6 @@ def prepare_polyhedral_worksets(
     edge_width = int(np.max(edge_widths, initial=0))
     cell_width = int(np.max(cell_widths, initial=0))
     vertex_width = int(np.max(vertex_widths, initial=0))
-    entries = (
-        2 * face_widths.size * face_width
-        + 3 * edge_widths.size * edge_width
-        + 3 * cell_widths.size * cell_width
-        + 2 * vertex_widths.size * vertex_width
-    )
-    if entries > limit:
-        raise PolyhedralWorksetLimitError(
-            f"Dense polyhedral worksets require {entries} entries; limit is {limit}."
-        )
     return PolyhedralWorksets(
         face_vertices=jnp.asarray(
             _dense_rows(
@@ -420,8 +415,35 @@ def prepare_polyhedral_worksets(
         cell_vertex_valid=jnp.asarray(
             np.arange(vertex_width)[None, :] < vertex_widths[:, None]
         ),
-        allocated_entries=entries,
     )
+
+
+def _require_multiregion_cells(
+    surface: MultiRegionSurfaceTopology,
+    blocks: tuple[np.ndarray, ...],
+    vertex_count: int,
+    /,
+) -> None:
+    from ..geometry.multiregion_surface import (
+        multiregion_cell_complex,
+        MultiRegionSurfaceTopology,
+    )
+
+    if not isinstance(surface, MultiRegionSurfaceTopology):
+        raise TypeError("multiregion_surface must be a MultiRegionSurfaceTopology.")
+    triangles, *others = blocks
+    if any(block.shape[0] for block in others):
+        raise ValueError("A multiregion surface admits triangle cells only.")
+    if surface.vertex_count != vertex_count or not np.array_equal(
+        np.asarray(surface.faces[: surface.face_count], dtype=np.int64),
+        triangles.astype(np.int64),
+    ):
+        raise ValueError(
+            "The multiregion surface topology must describe exactly these triangles."
+        )
+    # The signed region complex checks boundary-of-boundary: each finite
+    # region's side-selected faces form a closed, consistently oriented cycle.
+    multiregion_cell_complex(surface)
 
 
 def polygonal_connectivity(
@@ -431,12 +453,19 @@ def polygonal_connectivity(
     /,
     *,
     polygons: Sequence[ArrayLike] = (),
+    multiregion_surface: MultiRegionSurfaceTopology | None = None,
 ) -> PolygonalConnectivity:
-    """Build one edge-manifold record for mixed 2-D polygonal cells."""
+    """Build one edge-manifold record for mixed 2-D polygonal cells.
+
+    A labeled multiregion surface of exactly these triangles admits edges shared
+    by more than two cells: its topology owns the non-manifold incidence, and its
+    signed region complex certifies every finite region's boundary as a closed
+    oriented cycle, which replaces the pairwise edge-orientation check.
+    """
 
     vertices = int(vertex_count)
-    if vertices <= 0:
-        raise ValueError("vertex_count must be positive.")
+    if vertices < 0:
+        raise ValueError("vertex_count must be nonnegative.")
     triangle_cells = _validated_cells("triangles", triangles, 3, vertices)
     quadrilateral_cells = _validated_cells("quadrilaterals", quadrilaterals, 4, vertices)
     polygon_cells = []
@@ -453,7 +482,7 @@ def polygonal_connectivity(
             )
         )
     blocks = (triangle_cells, quadrilateral_cells, *polygon_cells)
-    if sum(block.shape[0] for block in blocks) == 0:
+    if sum(block.shape[0] for block in blocks) == 0 and vertices != 0:
         raise ValueError("At least one polygonal cell is required.")
     for arity in sorted({block.shape[1] for block in blocks}):
         same_arity = tuple(block for block in blocks if block.shape[1] == arity)
@@ -486,11 +515,16 @@ def polygonal_connectivity(
     side_edges, first_sides = _first_appearance_groups(side_keys)
     side_signs = np.where(starts < stops, 1.0, -1.0)
     counts = np.bincount(side_edges, minlength=first_sides.size).astype(np.int32)
-    if np.any(counts > 2):
-        raise ValueError("Polygonal cells must be edge-manifold.")
-    orientation = np.bincount(side_edges, weights=side_signs, minlength=first_sides.size)
-    if np.any((counts == 2) & (np.abs(orientation) == 2.0)):
-        raise ValueError("Shared polygon edges must have opposite orientation.")
+    if multiregion_surface is None:
+        if np.any(counts > 2):
+            raise ValueError("Polygonal cells must be edge-manifold.")
+        orientation = np.bincount(
+            side_edges, weights=side_signs, minlength=first_sides.size
+        )
+        if np.any((counts == 2) & (np.abs(orientation) == 2.0)):
+            raise ValueError("Shared polygon edges must have opposite orientation.")
+    else:
+        _require_multiregion_cells(multiregion_surface, blocks, vertices)
 
     edges = side_keys[first_sides]
     cell_edges = np.zeros((cell_count, capacity), dtype=np.int32)
@@ -501,16 +535,16 @@ def polygonal_connectivity(
     boundary_vertices = np.zeros((vertices,), dtype=np.bool_)
     boundary_vertices[edges[boundary_edges].reshape((-1,))] = True
     return PolygonalConnectivity(
-        edges=jnp.asarray(edges),
-        cell_vertices=jnp.asarray(cell_vertices),
-        cell_vertex_valid=jnp.asarray(cell_valid),
-        cell_kinds=jnp.asarray(cell_kinds),
-        cell_edges=jnp.asarray(cell_edges),
-        cell_edge_signs=jnp.asarray(cell_signs),
-        cell_edge_valid=jnp.asarray(cell_valid),
-        edge_cell_counts=jnp.asarray(counts),
-        boundary_edges=jnp.asarray(boundary_edges),
-        boundary_vertices=jnp.asarray(boundary_vertices),
+        edges=jax.device_put(edges),
+        cell_vertices=jax.device_put(cell_vertices),
+        cell_vertex_valid=jax.device_put(cell_valid),
+        cell_kinds=jax.device_put(cell_kinds),
+        cell_edges=jax.device_put(cell_edges),
+        cell_edge_signs=jax.device_put(cell_signs),
+        cell_edge_valid=jax.device_put(cell_valid),
+        edge_cell_counts=jax.device_put(counts),
+        boundary_edges=jax.device_put(boundary_edges),
+        boundary_vertices=jax.device_put(boundary_vertices),
         vertex_count=vertices,
         triangle_count=triangle_cells.shape[0],
         quadrilateral_count=quadrilateral_cells.shape[0],
@@ -673,7 +707,7 @@ _POLYHEDRAL_LOOP_DEFECTS = (
 
 
 def _polyhedral_face_loops(
-    cells: Sequence[Sequence[ArrayLike] | tuple[str, ArrayLike]],
+    cells: Sequence[Sequence[ConvertibleToArray] | tuple[str, ConvertibleToArray]],
     vertex_count: int,
     /,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -687,7 +721,7 @@ def _polyhedral_face_loops(
 
     entries = tuple(cells)
     standard: dict[int, tuple[str, np.ndarray]] = {}
-    explicit: dict[int, tuple[ArrayLike, ...]] = {}
+    explicit: dict[int, tuple[ConvertibleToArray, ...]] = {}
     for index, entry in enumerate(entries):
         descriptor = (
             isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], str)
@@ -804,17 +838,41 @@ def _cell_vertex_rows(
     """Return per-cell distinct vertex counts and their sorted packed values."""
 
     pairs = np.stack((entry_cells, values), axis=1)
-    ordered = pairs[_row_order(pairs)]
-    distinct = ordered[_row_run_starts(ordered)]
+    distinct = sorted_unique_rows(pairs)
     return (
         np.bincount(distinct[:, 0], minlength=cell_count),
         distinct[:, 1].astype(np.int32),
     )
 
 
+def _loops_repeating_vertices(
+    lengths: np.ndarray,
+    explicit: np.ndarray,
+    offsets: np.ndarray,
+    values: np.ndarray,
+    /,
+) -> np.ndarray:
+    """Check each authored loop without sorting across unrelated faces."""
+    repeated = np.zeros(lengths.shape, dtype=np.bool_)
+    for length in np.unique(lengths[explicit]):
+        if length < 2:
+            continue
+        rows = np.flatnonzero(explicit & (lengths == length))
+        positions = np.arange(length, dtype=np.int64)
+        # Keep coordinate gathers bounded except for one intrinsically long loop.
+        batch = max(1, 262_144 // positions.size)
+        for begin in range(0, rows.size, batch):
+            block = rows[begin : begin + batch]
+            bank = values[offsets[block, None] + positions]
+            bank.sort(axis=1)
+            repeated[block] = np.any(bank[:, 1:] == bank[:, :-1], axis=1)
+    return repeated
+
+
 def _polyhedral_loop_defects(
     lengths: np.ndarray,
     explicit: np.ndarray,
+    offsets: np.ndarray,
     loop_cells: np.ndarray,
     loop_faces: np.ndarray,
     values: np.ndarray,
@@ -828,11 +886,7 @@ def _polyhedral_loop_defects(
     outside = (values < 0) | (values >= vertex_count)
     outside_loops = np.bincount(entry_loops[outside], minlength=count) > 0
     # Validated standard blocks already reference distinct vertices.
-    checked = explicit[entry_loops]
-    pairs = np.stack((entry_loops[checked], values[checked]), axis=1)
-    ordered = pairs[_row_order(pairs)]
-    repeated_vertices = np.all(ordered[1:] == ordered[:-1], axis=1)
-    non_simple = np.bincount(ordered[1:, 0][repeated_vertices], minlength=count) > 0
+    non_simple = _loops_repeating_vertices(lengths, explicit, offsets, values)
     faces = np.stack((loop_cells, loop_faces), axis=1)
     order = _row_order(faces)
     ordered_faces = faces[order]
@@ -906,8 +960,286 @@ def _first_polyhedral_cell_defect(
     return "Polyhedral face loops must form one closed oriented two-manifold."
 
 
+_NATIVE_POLYHEDRAL_KINDS = {"tetrahedron": 0, "pyramid": 1, "prism": 2, "hexahedron": 3}
+
+
+def _is_permutation(order: np.ndarray, count: int, /) -> bool:
+    return order.shape == (count,) and (
+        count == 0
+        or (
+            int(order.min()) >= 0
+            and int(order.max()) < count
+            and bool(np.all(np.bincount(order, minlength=count) == 1))
+        )
+    )
+
+
+def _dense_ranks(ids: np.ndarray, /) -> np.ndarray | None:
+    """Ranks of unique IDs when found in linear time: increasing IDs, or a
+    permutation of their positions (its own ranks); else ``None``."""
+    count = ids.size
+    if count < 2 or np.all(ids[1:] > ids[:-1]):
+        return np.arange(count, dtype=np.int32)
+    return ids.astype(np.int32) if _is_permutation(ids, count) else None
+
+
+def _first_appearance_routes(routes: np.ndarray, firsts: np.ndarray, /) -> bool:
+    """Whether ``routes`` number their targets by first appearance.
+
+    ``firsts`` must strictly increase, each route its own target's first, and
+    no route precede its target's first.
+    """
+    count = firsts.size
+    return bool(
+        count > 0
+        and int(routes.min()) >= 0
+        and int(routes.max()) < count
+        and int(firsts[0]) >= 0
+        and int(firsts[-1]) < routes.size
+        and np.all(firsts[1:] > firsts[:-1])
+        and np.array_equal(routes[firsts], np.arange(count))
+        and np.all(firsts[routes] <= np.arange(routes.size))
+    )
+
+
+def _native_standard_connectivity(
+    blocks: tuple[tuple[str, np.ndarray], ...],
+    vertex_count: int,
+    vertex_global_ids: ArrayLike | None,
+    edge_global_ids: ArrayLike | None,
+    face_global_ids: ArrayLike | None,
+    cell_global_ids: ArrayLike | None,
+    /,
+) -> PolyhedralConnectivity | None:
+    """Native connectivity of standard cells, checked equal to the generic one.
+
+    The native tables are checked against the cells in linear time: every
+    face loop routes to a face whose row is its canonical loop with its sign,
+    faces and edges are numbered by first appearance, shared faces have two
+    opposite loops, and the faces' and edges' increasing vertex rows strictly
+    increase in the native orders. So the grouping is exact, and with
+    increasing vertex IDs the canonical face and edge IDs are those orders'
+    ranks. ``None`` defers to the generic construction: cells it rejects
+    (repeated vertices, duplicate cells, non-manifold or misoriented faces)
+    or vertex IDs that do not increase.
+    """
+    if vertex_global_ids is None:
+        vertex_ids = np.arange(vertex_count, dtype=np.int64)
+    else:
+        vertex_ids = np.asarray(vertex_global_ids, dtype=np.int64)
+        if (
+            vertex_ids.shape != (vertex_count,)
+            or int(vertex_ids[0]) < 0
+            or np.any(vertex_ids[1:] <= vertex_ids[:-1])
+        ):
+            return None
+    kinds = np.concatenate(
+        tuple(
+            np.full((cells.shape[0],), _NATIVE_POLYHEDRAL_KINDS[kind], dtype=np.int32)
+            for kind, cells in blocks
+        )
+    )
+    tables = polyhedral_mesh_entities(
+        kinds,
+        np.concatenate(tuple(cells.reshape((-1,)) for _, cells in blocks)),
+        vertex_count,
+    )
+    if tables is None:
+        return None
+    cell_count = kinds.size
+    sorted_cells = tuple(np.sort(cells, axis=1) for _, cells in blocks)
+    if any(np.any(rows[:, 1:] <= rows[:, :-1]) for rows in sorted_cells):
+        return None
+    routes = tuple(_POLYHEDRAL_FACE_ROUTES[kind] for kind, _ in blocks)
+    cell_face_counts = np.concatenate(
+        tuple(
+            np.full((cells.shape[0],), len(route), dtype=np.int64)
+            for route, (_, cells) in zip(routes, blocks, strict=True)
+        )
+    )
+    cell_face_offsets = _csr_offsets(cell_face_counts)
+    loop_count = int(cell_face_offsets[-1])
+    loop_faces = tables.loop_faces.astype(np.int64)
+    loop_signs = tables.loop_signs
+    owners = tables.face_owner_loops.astype(np.int64)
+    neighbors = tables.face_neighbor_loops.astype(np.int64)
+    face_offsets = tables.face_vertex_offsets.astype(np.int64)
+    face_values = tables.face_vertex_values
+    face_count = owners.size
+    face_sizes = np.diff(face_offsets)
+    shared = neighbors >= 0
+    shared_neighbors = neighbors[shared]
+    if (
+        loop_faces.size != loop_count
+        or face_offsets[0] != 0
+        or face_offsets[-1] != face_values.size
+        or np.any((face_sizes < 3) | (face_sizes > 4))
+        or not _first_appearance_routes(loop_faces, owners)
+        or np.any(shared_neighbors <= owners[shared])
+        or np.any(shared_neighbors >= loop_count)
+        or not np.array_equal(loop_faces[shared_neighbors], np.flatnonzero(shared))
+        or not np.array_equal(
+            np.bincount(loop_faces, minlength=face_count), 1 + shared.astype(np.int64)
+        )
+        or np.any(loop_signs[owners[shared]] == loop_signs[shared_neighbors])
+    ):
+        return None
+    present = np.arange(4) < face_sizes[:, None]
+    face_rows = np.full((face_count, 4), -1, dtype=np.int32)
+    face_rows[present] = face_values
+    # Every loop, started at its least vertex toward the smaller neighbor (the
+    # generic canonical loop; the sign records the direction), is its face's
+    # row: loops of one size are rows of one array per block.
+    cell_start = 0
+    for route, (_, cells) in zip(routes, blocks, strict=True):
+        count = cells.shape[0]
+        for size in (3, 4):
+            local = [index for index, face in enumerate(route) if len(face) == size]
+            if not local:
+                continue
+            values = cells[:, np.asarray([route[index] for index in local])].reshape(
+                (-1, size)
+            )
+            loops = (
+                cell_face_offsets[cell_start : cell_start + count, None]
+                + np.asarray(local, dtype=np.int64)
+            ).reshape((-1,))
+            items = np.arange(values.shape[0])
+            first = np.argmin(values, axis=1)
+            signs = np.where(
+                values[items, (first + 1) % size] < values[items, (first - 1) % size],
+                1,
+                -1,
+            )
+            faces = loop_faces[loops]
+            if (
+                not np.array_equal(loop_signs[loops], signs)
+                or np.any(face_sizes[faces] != size)
+                or not np.array_equal(
+                    face_rows[faces, :size],
+                    np.take_along_axis(
+                        values,
+                        (first[:, None] + signs[:, None] * np.arange(size)) % size,
+                        1,
+                    ),
+                )
+            ):
+                return None
+        cell_start += count
+    padded = np.where(present, face_rows, np.iinfo(np.int32).max)
+    padded.sort(axis=1)
+    padded[face_sizes == 3, 3] = -1
+    face_order = tables.face_order.astype(np.int64)
+    if not _is_permutation(face_order, face_count) or not rows_increase(
+        padded[face_order], strict=True
+    ):
+        return None
+
+    face_entries = np.repeat(np.arange(face_count, dtype=np.int64), face_sizes)
+    face_positions = (
+        np.arange(face_values.size, dtype=np.int64) - face_offsets[face_entries]
+    )
+    following = face_values[
+        face_offsets[face_entries] + (face_positions + 1) % face_sizes[face_entries]
+    ]
+    edges = tables.edges
+    edge_count = edges.shape[0]
+    face_edges = tables.face_edge_values.astype(np.int64)
+    edge_order = tables.edge_order.astype(np.int64)
+    if (
+        not _first_appearance_routes(face_edges, tables.edge_first_sides.astype(np.int64))
+        or not np.array_equal(edges[face_edges, 0], np.minimum(face_values, following))
+        or not np.array_equal(edges[face_edges, 1], np.maximum(face_values, following))
+        or not _is_permutation(edge_order, edge_count)
+        or not rows_increase(edges[edge_order], strict=True)
+    ):
+        return None
+
+    # Two standard cells sharing every face are one vertex set twice.
+    loop_cells = np.repeat(np.arange(cell_count, dtype=np.int64), cell_face_counts)
+    neighbor_cells = np.full((face_count,), -1, dtype=np.int64)
+    neighbor_cells[shared] = loop_cells[shared_neighbors]
+    others = np.where(
+        owners[loop_faces] == np.arange(loop_count),
+        neighbor_cells[loop_faces],
+        loop_cells[owners][loop_faces],
+    )
+    lowest = np.minimum.reduceat(others, cell_face_offsets[:-1])
+    if np.any(
+        (lowest >= 0) & (lowest == np.maximum.reduceat(others, cell_face_offsets[:-1]))
+    ):
+        return None
+
+    cell_ids = _resolved_entity_ids("cell_global_ids", cell_global_ids, cell_count)
+    if edge_global_ids is None:
+        edge_ids = np.empty((edge_count,), dtype=np.int64)
+        edge_ids[edge_order] = np.arange(edge_count, dtype=np.int64)
+    else:
+        edge_ids = _resolved_entity_ids("edge_global_ids", edge_global_ids, edge_count)
+    if face_global_ids is None:
+        face_ids = np.empty((face_count,), dtype=np.int64)
+        face_ids[face_order] = np.arange(face_count, dtype=np.int64)
+    else:
+        face_ids = _resolved_entity_ids("face_global_ids", face_global_ids, face_count)
+    loop_locals = np.arange(loop_count, dtype=np.int64) - cell_face_offsets[loop_cells]
+    owner = loop_cells[owners].astype(np.int32)
+    owner_local = loop_locals[owners].astype(np.int32)
+    neighbor = neighbor_cells.astype(np.int32)
+    neighbor_local = np.full((face_count,), -1, dtype=np.int32)
+    neighbor_local[shared] = loop_locals[shared_neighbors]
+    counts = (1 + shared).astype(np.int32)
+    boundary_faces = ~shared
+    boundary_sides = np.repeat(boundary_faces, face_sizes)
+    boundary_edges = np.zeros((edge_count,), dtype=np.bool_)
+    boundary_edges[face_edges[boundary_sides]] = True
+    boundary_vertices = np.zeros((vertex_count,), dtype=np.bool_)
+    boundary_vertices[face_values[boundary_sides]] = True
+    cell_vertex_counts = np.concatenate(
+        tuple(
+            np.full((rows.shape[0],), rows.shape[1], dtype=np.int64)
+            for rows in sorted_cells
+        )
+    )
+    return PolyhedralConnectivity(
+        edges=jax.device_put(tables.edges),
+        face_vertex_offsets=jax.device_put(tables.face_vertex_offsets),
+        face_vertex_values=jax.device_put(face_values),
+        face_edge_offsets=jax.device_put(tables.face_vertex_offsets),
+        face_edge_values=jax.device_put(tables.face_edge_values),
+        face_edge_sign_values=jax.device_put(
+            np.where(face_values < following, 1.0, -1.0)
+        ),
+        cell_face_offsets=jax.device_put(cell_face_offsets),
+        cell_face_values=jax.device_put(tables.loop_faces),
+        cell_face_sign_values=jax.device_put(loop_signs.astype(np.float64)),
+        cell_vertex_offsets=jax.device_put(_csr_offsets(cell_vertex_counts)),
+        cell_vertex_values=jax.device_put(
+            np.concatenate(tuple(rows.reshape((-1,)) for rows in sorted_cells))
+        ),
+        face_owner=jax.device_put(owner),
+        face_neighbor=jax.device_put(neighbor),
+        face_owner_local=jax.device_put(owner_local),
+        face_neighbor_local=jax.device_put(neighbor_local),
+        face_cell_counts=jax.device_put(counts),
+        boundary_vertices=jax.device_put(boundary_vertices),
+        boundary_edges=jax.device_put(boundary_edges),
+        boundary_faces=jax.device_put(boundary_faces),
+        vertex_global_ids=jax.device_put(vertex_ids),
+        edge_global_ids=jax.device_put(edge_ids),
+        face_global_ids=jax.device_put(face_ids),
+        cell_global_ids=jax.device_put(cell_ids),
+        vertex_count=vertex_count,
+        edge_count=edge_count,
+        face_count=face_count,
+        cell_count=cell_count,
+        maximum_face_arity=int(np.max(face_sizes)),
+        maximum_cell_faces=int(np.max(cell_face_counts)),
+        maximum_cell_vertices=int(np.max(cell_vertex_counts)),
+    )
+
+
 def polyhedral_connectivity(
-    cells: Sequence[Sequence[ArrayLike] | tuple[str, ArrayLike]],
+    cells: Sequence[Sequence[ConvertibleToArray] | tuple[str, ConvertibleToArray]],
     vertex_count: int,
     /,
     *,
@@ -921,12 +1253,206 @@ def polyhedral_connectivity(
     vertices = int(vertex_count)
     if vertices <= 0:
         raise ValueError("vertex_count must be positive.")
-    cell_face_counts, loop_lengths, explicit_loops, loop_values = _polyhedral_face_loops(
-        cells, vertices
+    entries = tuple(cells)
+    native_entries = all(
+        isinstance(entry, tuple)
+        and len(entry) == 2
+        and isinstance(entry[0], str)
+        and entry[0] in _NATIVE_POLYHEDRAL_KINDS
+        and entry[1] is not None
+        for entry in entries
     )
+    # ``native_entries`` already proved every kind a string; the filter narrows.
+    standard: tuple[tuple[str, np.ndarray], ...] = (
+        tuple(
+            (kind, np.asarray(entry[1], dtype=np.int32))
+            for entry in entries
+            if isinstance(kind := entry[0], str)
+        )
+        if native_entries
+        else ()
+    )
+    if (
+        all(
+            values.ndim == 2 and values.shape[1] == _POLYHEDRAL_CELL_ARITIES[kind]
+            for kind, values in standard
+        )
+        and any(values.shape[0] for _, values in standard)
+        and meshcore_available()
+    ):
+        native = _native_standard_connectivity(
+            tuple((kind, values) for kind, values in standard if values.shape[0]),
+            vertices,
+            vertex_global_ids,
+            edge_global_ids,
+            face_global_ids,
+            cell_global_ids,
+        )
+        if native is not None:
+            return native
+    cell_face_counts, loop_lengths, explicit_loops, loop_values = _polyhedral_face_loops(
+        entries, vertices
+    )
+    return _polyhedral_loop_connectivity(
+        cell_face_counts,
+        loop_lengths,
+        explicit_loops,
+        loop_values,
+        vertices,
+        vertex_global_ids=vertex_global_ids,
+        edge_global_ids=edge_global_ids,
+        face_global_ids=face_global_ids,
+        cell_global_ids=cell_global_ids,
+    )
+
+
+def _native_packed_connectivity(
+    cell_face_counts: np.ndarray,
+    loop_lengths: np.ndarray,
+    loop_values: np.ndarray,
+    vertex_count: int,
+    vertex_global_ids: ArrayLike | None,
+    edge_global_ids: ArrayLike | None,
+    face_global_ids: ArrayLike | None,
+    cell_global_ids: ArrayLike | None,
+    /,
+) -> PolyhedralConnectivity | None:
+    """Native connectivity of arbitrary packed face loops when valid and monotonic."""
+    if vertex_global_ids is None:
+        vertex_ids = np.arange(vertex_count, dtype=np.int64)
+    else:
+        vertex_ids = np.asarray(vertex_global_ids, dtype=np.int64)
+        if (
+            vertex_ids.shape != (vertex_count,)
+            or (vertex_count > 0 and int(vertex_ids[0]) < 0)
+            or np.any(vertex_ids[1:] <= vertex_ids[:-1])
+        ):
+            return None
+    tables = packed_polyhedral_mesh_entities(
+        cell_face_counts, loop_lengths, loop_values, vertex_count
+    )
+    if tables is None:
+        return None
+    cell_count = cell_face_counts.size
+    cell_ids = _resolved_entity_ids("cell_global_ids", cell_global_ids, cell_count)
+    owners = tables.face_owner_loops.astype(np.int64)
+    neighbors = tables.face_neighbor_loops.astype(np.int64)
+    face_count = owners.size
+    edge_count = tables.edges.shape[0]
+    shared = neighbors >= 0
+    cell_face_offsets = _csr_offsets(cell_face_counts)
+    loop_cells = np.repeat(np.arange(cell_count, dtype=np.int64), cell_face_counts)
+    loop_locals = (
+        np.arange(tables.loop_faces.size, dtype=np.int64) - cell_face_offsets[loop_cells]
+    )
+    owner = loop_cells[owners].astype(np.int32)
+    owner_local = loop_locals[owners].astype(np.int32)
+    neighbor = np.full((face_count,), -1, dtype=np.int32)
+    neighbor[shared] = loop_cells[neighbors[shared]]
+    neighbor_local = np.full((face_count,), -1, dtype=np.int32)
+    neighbor_local[shared] = loop_locals[neighbors[shared]]
+    counts = (1 + shared).astype(np.int32)
+    boundary_faces = ~shared
+    face_offsets = tables.face_vertex_offsets.astype(np.int64)
+    face_sizes = np.diff(face_offsets)
+    face_values = tables.face_vertex_values
+    face_edges = tables.face_edge_values
+    boundary_sides = np.repeat(boundary_faces, face_sizes)
+    boundary_edges = np.zeros((edge_count,), dtype=np.bool_)
+    boundary_edges[face_edges[boundary_sides]] = True
+    boundary_vertices = np.zeros((vertex_count,), dtype=np.bool_)
+    boundary_vertices[face_values[boundary_sides]] = True
+    face_entries = np.repeat(np.arange(face_count, dtype=np.int64), face_sizes)
+    face_positions = (
+        np.arange(face_values.size, dtype=np.int64) - face_offsets[face_entries]
+    )
+    following = face_values[
+        face_offsets[face_entries] + (face_positions + 1) % face_sizes[face_entries]
+    ]
+    face_edge_sign_values = np.where(face_values < following, 1.0, -1.0)
+    if edge_global_ids is None:
+        edge_ids = np.empty((edge_count,), dtype=np.int64)
+        edge_ids[tables.edge_order] = np.arange(edge_count, dtype=np.int64)
+    else:
+        edge_ids = _resolved_entity_ids("edge_global_ids", edge_global_ids, edge_count)
+    if face_global_ids is None:
+        face_ids = np.empty((face_count,), dtype=np.int64)
+        face_ids[tables.face_order] = np.arange(face_count, dtype=np.int64)
+    else:
+        face_ids = _resolved_entity_ids("face_global_ids", face_global_ids, face_count)
+    cell_vertex_counts = np.diff(tables.cell_vertex_offsets)
+    return PolyhedralConnectivity(
+        edges=jax.device_put(tables.edges),
+        face_vertex_offsets=jax.device_put(tables.face_vertex_offsets),
+        face_vertex_values=jax.device_put(face_values),
+        face_edge_offsets=jax.device_put(tables.face_vertex_offsets),
+        face_edge_values=jax.device_put(face_edges),
+        face_edge_sign_values=jax.device_put(face_edge_sign_values),
+        cell_face_offsets=jax.device_put(cell_face_offsets),
+        cell_face_values=jax.device_put(tables.loop_faces),
+        cell_face_sign_values=jax.device_put(tables.loop_signs.astype(np.float64)),
+        cell_vertex_offsets=jax.device_put(tables.cell_vertex_offsets),
+        cell_vertex_values=jax.device_put(tables.cell_vertex_values),
+        face_owner=jax.device_put(owner),
+        face_neighbor=jax.device_put(neighbor),
+        face_owner_local=jax.device_put(owner_local),
+        face_neighbor_local=jax.device_put(neighbor_local),
+        face_cell_counts=jax.device_put(counts),
+        boundary_vertices=jax.device_put(boundary_vertices),
+        boundary_edges=jax.device_put(boundary_edges),
+        boundary_faces=jax.device_put(boundary_faces),
+        vertex_global_ids=jax.device_put(vertex_ids),
+        edge_global_ids=jax.device_put(edge_ids),
+        face_global_ids=jax.device_put(face_ids),
+        cell_global_ids=jax.device_put(cell_ids),
+        vertex_count=vertex_count,
+        edge_count=edge_count,
+        face_count=face_count,
+        cell_count=cell_count,
+        maximum_face_arity=int(np.max(face_sizes)),
+        maximum_cell_faces=int(np.max(cell_face_counts)),
+        maximum_cell_vertices=int(np.max(cell_vertex_counts)),
+    )
+
+
+def _polyhedral_loop_connectivity(
+    cell_face_counts: np.ndarray,
+    loop_lengths: np.ndarray,
+    explicit_loops: np.ndarray,
+    loop_values: np.ndarray,
+    vertex_count: int,
+    /,
+    *,
+    vertex_global_ids: ArrayLike | None = None,
+    edge_global_ids: ArrayLike | None = None,
+    face_global_ids: ArrayLike | None = None,
+    cell_global_ids: ArrayLike | None = None,
+) -> PolyhedralConnectivity:
+    """Build exact oriented incidence from packed face-loop occurrences.
+
+    Cell ``c`` owns the next ``cell_face_counts[c]`` loops in order; loop ``i``
+    holds the next ``loop_lengths[i]`` entries of ``loop_values`` (length ``-1``
+    marks a malformed explicit loop with no entries); ``explicit_loops`` marks
+    the loops given explicitly rather than by a standard cell kind.
+    """
+
+    vertices = int(vertex_count)
     cell_count = cell_face_counts.size
     if cell_count == 0:
         raise ValueError("At least one polyhedral cell is required.")
+    if meshcore_available():
+        native = _native_packed_connectivity(
+            cell_face_counts,
+            loop_lengths,
+            loop_values,
+            vertices,
+            vertex_global_ids,
+            edge_global_ids,
+            face_global_ids,
+            cell_global_ids,
+        )
+        if native is not None:
+            return native
     vertex_ids = _resolved_entity_ids("vertex_global_ids", vertex_global_ids, vertices)
     cell_ids = _resolved_entity_ids("cell_global_ids", cell_global_ids, cell_count)
 
@@ -952,6 +1478,7 @@ def polyhedral_connectivity(
         _polyhedral_loop_defects(
             loop_lengths,
             explicit_loops,
+            loop_offsets,
             loop_cells,
             loop_faces,
             loop_values,
@@ -1081,8 +1608,8 @@ def polyhedral_connectivity(
 def polyhedral_cell_complex(
     value: (
         PolyhedralConnectivity
-        | Sequence[Sequence[ArrayLike]]
-        | Sequence[tuple[str, ArrayLike]]
+        | Sequence[Sequence[ConvertibleToArray]]
+        | Sequence[tuple[str, ConvertibleToArray]]
     ),
     vertex_count: int | None = None,
     /,
@@ -1150,56 +1677,64 @@ def polyhedral_cell_complex(
             ),
         ),
     )
-    vertex_edge_relation = EdgeRelation(
-        edges.reshape((-1,)),
-        np.repeat(np.arange(connectivity.edge_count, dtype=np.int32), 2),
-        source_size=connectivity.vertex_count,
-        target_size=connectivity.edge_count,
-    )
-    edge_face_relation = EdgeRelation(
-        face_edges,
-        np.repeat(
-            np.arange(connectivity.face_count, dtype=np.int32),
-            face_edge_counts,
-        ),
-        source_size=connectivity.edge_count,
-        target_size=connectivity.face_count,
-    )
-    face_cell_relation = EdgeRelation(
-        cell_faces,
-        np.repeat(
-            np.arange(connectivity.cell_count, dtype=np.int32),
-            cell_face_counts,
-        ),
-        source_size=connectivity.face_count,
-        target_size=connectivity.cell_count,
-    )
-    return CellComplexTopology(
-        (vertex_entities, edge_entities, face_entities, cell_entities),
+    entity_sets = (vertex_entities, edge_entities, face_entities, cell_entities)
+    routes = (
         (
-            OrientedIncidence(
-                1,
-                vertex_entities,
-                edge_entities,
-                vertex_edge_relation,
-                np.tile(np.asarray([-1.0, 1.0]), connectivity.edge_count),
+            edges.reshape((-1,)),
+            np.repeat(np.arange(connectivity.edge_count, dtype=np.int32), 2),
+            np.tile(np.asarray([-1.0, 1.0]), connectivity.edge_count),
+        ),
+        (
+            face_edges,
+            np.repeat(
+                np.arange(connectivity.face_count, dtype=np.int32), face_edge_counts
             ),
-            OrientedIncidence(
-                2,
-                edge_entities,
-                face_entities,
-                edge_face_relation,
-                np.asarray(connectivity.face_edge_sign_values),
+            np.asarray(connectivity.face_edge_sign_values),
+        ),
+        (
+            cell_faces,
+            np.repeat(
+                np.arange(connectivity.cell_count, dtype=np.int32), cell_face_counts
             ),
-            OrientedIncidence(
-                3,
-                face_entities,
-                cell_entities,
-                face_cell_relation,
-                np.asarray(connectivity.cell_face_sign_values),
-            ),
+            np.asarray(connectivity.cell_face_sign_values),
         ),
     )
+    ranks = (
+        tuple(
+            _dense_ranks(np.asarray(entity_set.entity_ids)) for entity_set in entity_sets
+        )
+        if meshcore_available()
+        else (None,) * 4
+    )
+    incidences = []
+    for degree, (source, target, signs) in enumerate(routes, start=1):
+        lower, upper = ranks[degree - 1], ranks[degree]
+        incidences.append(
+            OrientedIncidence(
+                degree,
+                entity_sets[degree - 1],
+                entity_sets[degree],
+                EdgeRelation(
+                    source,
+                    target,
+                    source_size=entity_sets[degree - 1].count,
+                    target_size=entity_sets[degree].count,
+                ),
+                signs,
+                canonical_order=(
+                    None
+                    if lower is None or upper is None
+                    else incidence_order(
+                        lower[source],
+                        upper[target],
+                        signs.astype(np.int8),
+                        lower.size,
+                        upper.size,
+                    )
+                ),
+            )
+        )
+    return CellComplexTopology(entity_sets, tuple(incidences))
 
 
 def tetrahedral_connectivity(
@@ -1210,10 +1745,10 @@ def tetrahedral_connectivity(
     """Build canonical oriented connectivity for an affine tetrahedral mesh."""
 
     vertices = int(vertex_count)
-    if vertices <= 0:
-        raise ValueError("vertex_count must be positive.")
+    if vertices < 0:
+        raise ValueError("vertex_count must be nonnegative.")
     cells = _validated_cells("tetrahedra", tetrahedra, 4, vertices)
-    if cells.shape[0] == 0:
+    if cells.shape[0] == 0 and vertices != 0:
         raise ValueError("At least one tetrahedral cell is required.")
 
     # Local faces enumerate (cell, local face) in scan order, so first-appearance
@@ -1249,16 +1784,16 @@ def tetrahedral_connectivity(
     boundary_vertices = np.zeros((vertices,), dtype=np.bool_)
     boundary_vertices[faces[boundary_faces].reshape((-1,))] = True
     return TetrahedralConnectivity(
-        edges=jnp.asarray(edges),
-        faces=jnp.asarray(faces),
-        face_edges=jnp.asarray(face_edges),
-        face_edge_signs=jnp.asarray(face_edge_signs),
-        cell_faces=jnp.asarray(cell_faces),
-        cell_face_signs=jnp.asarray(cell_face_signs),
-        face_cell_counts=jnp.asarray(counts),
-        boundary_vertices=jnp.asarray(boundary_vertices),
-        boundary_edges=jnp.asarray(boundary_edges),
-        boundary_faces=jnp.asarray(boundary_faces),
+        edges=jax.device_put(edges),
+        faces=jax.device_put(faces),
+        face_edges=jax.device_put(face_edges),
+        face_edge_signs=jax.device_put(face_edge_signs),
+        cell_faces=jax.device_put(cell_faces),
+        cell_face_signs=jax.device_put(cell_face_signs),
+        face_cell_counts=jax.device_put(counts),
+        boundary_vertices=jax.device_put(boundary_vertices),
+        boundary_edges=jax.device_put(boundary_edges),
+        boundary_faces=jax.device_put(boundary_faces),
         vertex_count=vertices,
         cell_count=cells.shape[0],
     )
@@ -1383,6 +1918,41 @@ def _tetrahedral_complex(
     )
 
 
+def _simplicial_incidence_routes(
+    levels: tuple[np.ndarray, ...],
+    /,
+    *,
+    face_routes: Mapping[int, np.ndarray] | None = None,
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...]:
+    """Face-to-simplex ``(face row, simplex row, sign)`` routes of each degree.
+
+    ``levels`` are the increasing vertex rows of every degree; simplex row ``r``
+    of degree ``k`` routes its faces opposite each vertex in turn, with sign
+    ``(-1)^i`` for the face opposite local vertex ``i``. A face absent from the
+    level below is refused. ``face_routes`` may supply a degree's face rows
+    (one row per simplex of that degree, opposite each local vertex) when the
+    caller already located them.
+    """
+    routes: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for degree, upper in enumerate(levels[1:], start=1):
+        lower = levels[degree - 1]
+        positions = np.arange(degree + 1, dtype=np.int32)
+        if face_routes is not None and degree in face_routes:
+            source = np.asarray(face_routes[degree], dtype=np.int32).reshape((-1,))
+        else:
+            face_columns = np.stack(
+                [positions[positions != removed] for removed in range(degree + 1)]
+            )
+            faces = upper[:, face_columns].reshape((-1, degree))
+            source = row_positions(lower, faces).astype(np.int32)
+        if np.any(source < 0):
+            raise ValueError("Simplex family must be face closed.")
+        target = np.repeat(np.arange(upper.shape[0], dtype=np.int32), degree + 1)
+        signs = np.tile(np.where(positions % 2, -1.0, 1.0), upper.shape[0])
+        routes.append((source, target, signs))
+    return tuple(routes)
+
+
 def simplicial_cell_complex(
     simplices: Sequence[ArrayLike],
     /,
@@ -1414,30 +1984,23 @@ def simplicial_cell_complex(
         )
         for degree, level in enumerate(levels)
     )
-    incidences: list[OrientedIncidence] = []
-    for degree, upper in enumerate(levels[1:], start=1):
-        lower = levels[degree - 1]
-        positions = np.arange(degree + 1, dtype=np.int32)
-        face_columns = np.stack(
-            [positions[positions != removed] for removed in range(degree + 1)]
+    incidences = tuple(
+        OrientedIncidence(
+            degree,
+            entities[degree - 1],
+            entities[degree],
+            EdgeRelation(
+                source,
+                target,
+                source_size=levels[degree - 1].shape[0],
+                target_size=levels[degree].shape[0],
+            ),
+            signs,
         )
-        faces = upper[:, face_columns].reshape((-1, degree))
-        _, groups = np.unique(np.concatenate((lower, faces)), axis=0, return_inverse=True)
-        lookup = np.full((groups.max(initial=-1) + 1,), -1, dtype=np.int32)
-        lookup[groups[: lower.shape[0]]] = np.arange(lower.shape[0], dtype=np.int32)
-        source = lookup[groups[lower.shape[0] :]]
-        if np.any(source < 0):
-            raise ValueError("Simplex family must be face closed.")
-        target = np.repeat(np.arange(upper.shape[0], dtype=np.int32), degree + 1)
-        signs = np.tile(np.where(positions % 2, -1.0, 1.0), upper.shape[0])
-        relation = EdgeRelation(
-            source, target, source_size=lower.shape[0], target_size=upper.shape[0]
+        for degree, (source, target, signs) in enumerate(
+            _simplicial_incidence_routes(levels), start=1
         )
-        incidences.append(
-            OrientedIncidence(
-                degree, entities[degree - 1], entities[degree], relation, signs
-            )
-        )
+    )
     return CellComplexTopology(entities, incidences, topology_id=topology_id)
 
 
@@ -1675,7 +2238,6 @@ __all__ = [
     "interval_cell_complex",
     "interval_connectivity",
     "PolyhedralConnectivity",
-    "PolyhedralWorksetLimitError",
     "PolyhedralWorksets",
     "prepare_polyhedral_worksets",
     "TetrahedralConnectivity",

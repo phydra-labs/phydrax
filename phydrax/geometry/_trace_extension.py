@@ -4,14 +4,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import Enum
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
-from jaxtyping import PyTree
 
 from phydrax.enforcement._geometry_support import BoundaryCover
 from phydrax.linalg import (
@@ -30,6 +29,9 @@ from .._trainable import NonTrainableState
 from ..typing import checked
 
 
+type _PyTree[T] = T | Sequence[_PyTree[T]] | Mapping[object, _PyTree[T]] | Any
+
+
 class TraceExtensionExactness(str, Enum):
     """Scope on which a prepared extension is a certified right inverse."""
 
@@ -38,6 +40,7 @@ class TraceExtensionExactness(str, Enum):
     APPROXIMATE = "approximate"
 
 
+@final
 class TraceExtensionEvidence(StrictModule, NonTrainableState):
     """Algebraic and geometric evidence for a trace right inverse."""
 
@@ -145,6 +148,7 @@ class TraceExtensionEvidence(StrictModule, NonTrainableState):
         )
 
 
+@final
 class PreparedTraceExtension(StrictModule, NonTrainableState):
     """Reusable action R = E (C E)⁺ with explicit adjoint action."""
 
@@ -228,22 +232,22 @@ class PreparedTraceExtension(StrictModule, NonTrainableState):
     def target_space(self) -> AbstractVectorSpace:
         return self.right_inverse_operator.target
 
-    def lift(self, trace_residual: PyTree[Any], /) -> PyTree[Array]:
+    def lift(self, trace_residual: _PyTree[Any], /) -> _PyTree[Array]:
         """Apply the certified trace right inverse."""
         return self.right_inverse_operator.mv(
             self.right_inverse_operator.source.validate(trace_residual)
         )
 
-    def adjoint_lift(self, field_value: PyTree[Any], /) -> PyTree[Array]:
+    def adjoint_lift(self, field_value: _PyTree[Any], /) -> _PyTree[Array]:
         """Apply the pairing-aware adjoint of the trace lift."""
         return self.right_inverse_operator.adjoint_mv(
             self.right_inverse_operator.target.validate(field_value)
         )
 
-    def trace_lift(self, trace_residual: PyTree[Any], /) -> PyTree[Array]:
+    def trace_lift(self, trace_residual: _PyTree[Any], /) -> _PyTree[Array]:
         return self.trace_operator.mv(self.lift(trace_residual))
 
-    def preservation_lift(self, trace_residual: PyTree[Any], /) -> PyTree[Array] | None:
+    def preservation_lift(self, trace_residual: _PyTree[Any], /) -> _PyTree[Array] | None:
         if self.preservation_operator is None:
             return None
         return self.preservation_operator.mv(self.lift(trace_residual))
@@ -376,6 +380,7 @@ class _TraceCorrectionProvider(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TransfiniteCorrectionProvider(_TraceCorrectionProvider):
     """Exact represented transfinite/Hermite candidate extension provider."""
 
@@ -398,6 +403,7 @@ class TransfiniteCorrectionProvider(_TraceCorrectionProvider):
         )
 
 
+@final
 class ClosestPointCorrectionProvider(_TraceCorrectionProvider):
     """Exact represented collar extension over certified regular retractions."""
 
@@ -432,6 +438,7 @@ class ClosestPointCorrectionProvider(_TraceCorrectionProvider):
         )
 
 
+@final
 class PartitionOfUnityCorrectionProvider(_TraceCorrectionProvider):
     """Certified subordinate-cover extension with a full overlap response solve."""
 
@@ -454,6 +461,7 @@ class PartitionOfUnityCorrectionProvider(_TraceCorrectionProvider):
         )
 
 
+@final
 class EllipticExtensionCorrectionProvider(_TraceCorrectionProvider):
     """Coercive minimum-energy extension; pure Neumann paths require a gauge."""
 
@@ -493,6 +501,7 @@ class EllipticExtensionCorrectionProvider(_TraceCorrectionProvider):
         self.gauge_certificate_id = gauge
 
 
+@final
 class DiscreteTraceCorrectionProvider(_TraceCorrectionProvider):
     """Algebraically exact Cₕ right inverse owned by a declared representation."""
 

@@ -3,7 +3,6 @@
 #
 
 
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -11,23 +10,104 @@ import pytest
 
 import phydrax as phx
 from phydrax.discretization.fem import _spectral_hp_io as spectral_hp_io
+from phydrax.interchange._mesh_table import NativeCellBlock, NativeMeshData
 
 
-def _cell_block(cell_type: Any, data: Any) -> Any:
-    return SimpleNamespace(type=cell_type, data=np.asarray(data, dtype=np.int32))
+@pytest.mark.parametrize("profile_kind", ("triangle", "quadrilateral"))
+def test_swept_coordinate_element_recipe_retains_source_and_rejects_tampering(
+    profile_kind: str, tmp_path: Any
+) -> None:
+    from phydrax.discretization._cell_geometry import swept_coordinate_element
+    from phydrax.discretization.fem import lagrange_element
+    from phydrax.meshing._model_codec import read_model_artifact, write_model_artifact
+    from phydrax.solver._finite_element_schedule import (
+        _accepted_element_recipe,
+        FiniteElementAcceptedElementRecipe,
+    )
+
+    element = swept_coordinate_element(lagrange_element(profile_kind, 2))
+    recipe = _accepted_element_recipe(element)
+    assert recipe.recipe_kind == "swept"
+    assert recipe.source_recipe is not None
+    path = tmp_path / "swept-element.phx"
+    write_model_artifact(path, recipe, limits=None)
+    stored = read_model_artifact(
+        path,
+        expected_type=FiniteElementAcceptedElementRecipe,
+        restore=lambda value: _accepted_element_recipe(value.rebuild()),
+        limits=None,
+    )
+    rebuilt = stored.rebuild()
+    assert rebuilt.element_id == element.element_id
+    np.testing.assert_array_equal(rebuilt.reference_nodes, element.reference_nodes)
+    forged_nodes = np.array(recipe.reference_nodes)
+    forged_nodes[0, 0] += 0.25
+    forged = FiniteElementAcceptedElementRecipe(
+        recipe.recipe_kind,
+        recipe.family,
+        recipe.cell_kind,
+        recipe.degree,
+        recipe.continuity,
+        recipe.representation,
+        recipe.value_spec,
+        recipe.form_identity,
+        forged_nodes,
+        recipe.entity_dofs,
+        recipe.tabulator_id,
+        recipe.element_id,
+        recipe.source_recipe,
+    )
+    with pytest.raises(ValueError, match="mathematical fields"):
+        forged.rebuild()
+
+
+def test_swept_tabulator_equality_rechecks_all_source_fields() -> None:
+    from dataclasses import fields
+
+    from phydrax.discretization._cell_geometry import (
+        swept_coordinate_element,
+        SweptCoordinateTabulator,
+    )
+    from phydrax.discretization.fem import lagrange_element
+    from phydrax.geometry._mesh_certificates import _same_tree_content
+
+    source = lagrange_element("quadrilateral", 2)
+    rebuilt = lagrange_element("quadrilateral", 2)
+    first = SweptCoordinateTabulator(source)
+    assert first == SweptCoordinateTabulator(rebuilt)
+    assert hash(first) == hash(SweptCoordinateTabulator(rebuilt))
+    assert _same_tree_content(first.source, rebuilt)
+    assert _same_tree_content(
+        swept_coordinate_element(source), swept_coordinate_element(rebuilt)
+    )
+    altered = object.__new__(type(source))
+    for field in fields(source):
+        value = getattr(source, field.name)
+        if field.name == "reference_nodes":
+            value = np.array(value)
+            value[0, 0] += 0.125
+        object.__setattr__(altered, field.name, value)
+    assert altered.element_id == source.element_id
+    assert first != SweptCoordinateTabulator(altered)
+    assert hash(first) == hash(SweptCoordinateTabulator(altered))
+    with pytest.raises(AttributeError):
+        first.source = altered
 
 
 def test_mesh_import_preserves_volume_and_facet_groups_with_loss_evidence(
     monkeypatch: Any, tmp_path: Any
 ) -> None:
     cells = (
-        _cell_block("triangle", [[0, 1, 2], [0, 2, 3]]),
-        _cell_block("line", [[0, 1], [1, 2], [2, 3], [3, 0]]),
-        _cell_block("vertex", [[0]]),
+        NativeCellBlock("triangle", np.asarray(((0, 1, 2), (0, 2, 3)), dtype=np.int32)),
+        NativeCellBlock(
+            "line", np.asarray(((0, 1), (1, 2), (2, 3), (3, 0)), dtype=np.int32)
+        ),
+        NativeCellBlock("vertex", np.asarray(((0,),), dtype=np.int32)),
     )
-    source = SimpleNamespace(
+    source = NativeMeshData(
         points=np.asarray(
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            dtype=np.float64,
         ),
         cells=cells,
         cell_sets={
@@ -43,26 +123,32 @@ def test_mesh_import_preserves_volume_and_facet_groups_with_loss_evidence(
             ),
         },
         point_sets={},
-        point_data={"temperature": np.arange(4.0)},
-        cell_data={"material": (np.asarray([7, 7]), np.arange(4), np.asarray([0]))},
+        point_data={"temperature": np.arange(4, dtype=np.float64)},
+        cell_data={
+            "material": (
+                np.asarray([7, 7], dtype=np.int64),
+                np.arange(4, dtype=np.int64),
+                np.asarray([0], dtype=np.int64),
+            )
+        },
         field_data={"myocardium": np.asarray([7, 2], dtype=np.int32)},
         info={"generator": "deterministic-fixture", "revision": 3},
-        gmsh_periodic=[
+        periodic=(
             (
                 1,
                 (10, 20),
-                np.eye(4),
+                np.eye(4, dtype=np.float64),
                 np.asarray([[0, 1]], dtype=np.int32),
-            )
-        ],
+            ),
+        ),
     )
     # The reader admits the on-disk bytes through the bounded-resource boundary,
-    # then decodes the staged copy with the module's meshio binding.
+    # then decodes the payload through the native mesh codec boundary.
     (tmp_path / "case.msh").write_bytes(b"deterministic-fixture")
     monkeypatch.setattr(
         spectral_hp_io,
-        "meshio",
-        SimpleNamespace(read=lambda path, file_format: source),
+        "decode_native_mesh_bytes",
+        lambda payload, profile_id: source,
     )
 
     imported = phx.discretization.read_finite_element_mesh(tmp_path / "case.msh")

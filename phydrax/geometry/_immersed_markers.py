@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import cast
+from typing import cast, final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -28,6 +28,7 @@ from ._atlas import BoundaryAtlas
 MarkerVelocityProvider = Callable[[Array, Array], Array]
 
 
+@final
 class ImmersedMarkerMaterialization(StrictModule):
     """Differentiable physical marker geometry from an atlas quadrature."""
 
@@ -45,6 +46,7 @@ class ImmersedMarkerMaterialization(StrictModule):
         return markers.kinematics(self.position, self.velocity)
 
 
+@final
 class ImmersedMarkerQuadraturePlan(StrictModule, NonTrainableState):
     """Stable marker IDs and reference quadrature on boundary-atlas charts."""
 

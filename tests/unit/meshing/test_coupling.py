@@ -32,7 +32,7 @@ def _part(name: Any, coordinates: Any = None, cells: Any = None) -> Any:
     )
 
 
-def test_coupling_scenario_1() -> None:
+def test_conformal_coupling_transfer_transpose_and_validation() -> None:
     source = _part("left")
     target = _part("right", ((1.0, 0.0), (0.0, 0.0), (0.0, 1.0)), ((1, 0, 2),))
     source_scope, target_scope = source.scope(0, [0, 1]), target.scope(0, [0, 1])
@@ -50,6 +50,9 @@ def test_coupling_scenario_1() -> None:
         ConformalCoupling(
             source, target, source_scope, target_scope, source_ids=np.asarray([0, 0])
         )
+
+
+def test_periodic_coupling_rotates_vectors_and_requires_isometry() -> None:
     source = _part("source")
     rotation = np.asarray(((0.0, -1.0), (1.0, 0.0)))
     translation = np.asarray((2.0, 1.0))
@@ -77,6 +80,9 @@ def test_coupling_scenario_1() -> None:
             2 * rotation,
             translation,
         )
+
+
+def test_contact_coupling_penalty_forces_conservation_and_gradient() -> None:
     source = _part("source")
     target = _part("target", np.asarray(source.carrier.mesh.coordinates) - [0.0, 0.1])
     coupling = ContactCoupling(
@@ -98,7 +104,7 @@ def test_coupling_scenario_1() -> None:
     np.testing.assert_allclose(derivative, np.tile([0.0, -10.0], (3, 1)))
 
 
-def test_coupling_scenario_2() -> None:
+def test_overset_coupling_transfer_adjoint_and_unique_receptor_assignment() -> None:
     source = _part("donor")
     target = _part("receptor", ((0.25, 0.25), (0.5, 0.25), (0.25, 0.5)))
     overlay = OversetCoupling(
@@ -134,6 +140,9 @@ def test_coupling_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="exactly one"):
         MeshAssembly((source, target, duplicate_donor), couplings=(overlay, duplicate))
+
+
+def test_overset_coupling_validates_weights_donors_holes_and_zero_weight_nans() -> None:
     source, target = _part("source"), _part("target")
     args = (source, target, source.scope(0, [0, 1]), target.scope(0, [0]))
     with pytest.raises(ValueError, match="summing to one"):
@@ -148,6 +157,9 @@ def test_coupling_scenario_2() -> None:
         )
     overlay = OversetCoupling(*args, np.asarray([[0, 1]]), np.asarray([[1.0, 0.0]]))
     np.testing.assert_allclose(overlay.transfer(jnp.asarray([2.0, jnp.nan])), [2.0])
+
+
+def test_overset_coupling_search_reproduces_affine_fields_and_adjoint() -> None:
     donor = _grid_part("donor", 4)
     receptor = _grid_part("receptor", 3, offset=(0.13, 0.21), scale=0.6)
     source_scope, target_scope = _vertex_scope(donor), _vertex_scope(receptor)
@@ -170,6 +182,9 @@ def test_coupling_scenario_2() -> None:
         jnp.vdot(affine, overlay.transpose(cotangent)),
     )
     MeshAssembly((donor, receptor), couplings=(overlay,))
+
+
+def test_overset_coupling_search_reports_outside_and_excluded_donor_failures() -> None:
     donor = _grid_part("donor", 2)
     receptor = _part("receptor", ((0.2, 0.2), (0.7, 0.3), (1.3, 1.2)))
     target_scope = _vertex_scope(receptor)
@@ -193,6 +208,11 @@ def test_coupling_scenario_2() -> None:
         OversetCoupling.search(
             donor, receptor, _vertex_scope(donor, identifiers[~center]), first
         )
+
+
+def test_contact_coupling_search_matches_gaps_and_reports_outside_and_ambiguous_failures() -> (
+    None
+):
     source = _grid_part("source", 2)
     coordinates = np.asarray(source.carrier.mesh.coordinates)
     permutation = np.random.default_rng(5).permutation(coordinates.shape[0])

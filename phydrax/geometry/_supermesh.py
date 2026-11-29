@@ -10,11 +10,17 @@ interchange in three certified phases:
 
 1. Decomposition.  Triangles, tetrahedra, and convex polygons are single convex
    pieces.  Every other cell is the cone of its canonically triangulated
-   boundary (faces fanned from their smallest mesh vertex, so neighbors agree on
-   shared faces) from one of its vertices.  A cone is accepted only when every
+   boundary from a vertex or a certified interior apex.  Polyhedral faces are
+   triangulated exactly as polyhedral finite-volume geometry integrates them
+   (:func:`~phydrax.discretization.finite_volume._polyhedral.polyhedral_face_fan`:
+   planar faces fan from their first vertex, warped faces from their vertex
+   centroid), so decomposition measures and finite-volume cell volumes describe
+   one geometry; other faces fan from their smallest mesh vertex.  Neighbors
+   agree on shared faces either way.  A cone is accepted only when every
    nondegenerate cone simplex has one exact orientation: the signed cone
    indicators sum to the winding number of the boundary, so equal signs certify
-   a partition of the cell.  Apexes are tried in ascending vertex order.
+   a partition of the cell.  Apexes are tried in ascending vertex order, then
+   a rounded vertex centroid is tested if no vertex cone was certified.
 2. Broad phase.  Packed float64 BVHs over the cell boxes enumerate every cell
    pair whose boxes overlap with positive extent, which any positive-measure
    intersection requires.
@@ -23,14 +29,14 @@ interchange in three certified phases:
    simplex partitions) are summed per cell pair.
 
 Nothing is repaired: uncertified cells, unresolved predicates, native item
-failures, coverage gaps, double coverage, and resource refusals are reported
-through :class:`CommonRefinementStatus` with evidence.
+failures, coverage gaps, and double coverage are reported through
+:class:`CommonRefinementStatus` with evidence.
 """
 
 from __future__ import annotations
 
 from enum import IntEnum, StrEnum
-from typing import Any, NamedTuple, TYPE_CHECKING
+from typing import Any, final, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -40,14 +46,24 @@ from jax import Array
 from .. import _meshcore
 from .._bvh import bvh_overlap_pair_blocks, prepare_bvh
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
-from .._geometry_predicates import orient2d, orient3d, PredicateMode
+from .._geometry_predicates import _orient3d_kernel, orient2d, orient3d, PredicateMode
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..ein import contract
+from ._exact_polyhedral_geometry import determinant3
+from ._rational import (
+    binary64_difference_magnitude,
+    binary64_norm_lower,
+    rational_vector,
+)
 
 
 if TYPE_CHECKING:
+    from ..discretization._cell_complex import PolyhedralConnectivity
+    from ..discretization._cell_geometry_transition_types import CellGeometryTransition
     from ..discretization._cell_mesh import CellMesh
+    from ._common_root_volume_overlap import NestedGeometryOverlapEvidence
+    from ._global_embedding import GlobalEmbeddingCertificate
 
 
 # Narrow-phase working set per native batch (inputs plus outputs).
@@ -69,7 +85,6 @@ class CommonRefinementStatus(IntEnum):
     INTERSECTION_FAILURE = 3
     DOUBLE_COVERAGE = 4
     COVERAGE_GAP = 5
-    RESOURCE_LIMIT = 6
 
 
 class CommonRefinementCoverage(StrEnum):
@@ -84,38 +99,21 @@ class CommonRefinementCoverage(StrEnum):
     PARTIAL = "partial"
 
 
-def _limit(value: int, name: str, /) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"{name} must be an integer.")
-    if value < 1:
-        raise ValueError(f"{name} must be positive.")
-    return int(value)
-
-
+@final
 class CommonRefinementPolicy(StrictModule):
-    """Certification mode, coverage requirement, and resource limits.
+    """Predicate and physical-coverage requirements of a common refinement.
 
-    ``coverage_tolerance`` is relative to the certified cell measure: cell ``i``
-    with measure ``m_i``, covered measure ``c_i``, and box diagonal ``h_i`` in
-    dimension ``d`` has tolerance ``t_i = coverage_tolerance * m_i + 256 eps
-    h_i**d`` (the roundoff floor keeps sliver cells, whose rounding scales with
-    ``h_i**d`` rather than with ``m_i``, from failing spuriously).  It is covered
-    when ``|c_i - m_i| <= t_i``, has a gap when ``m_i - c_i > t_i``, and is
-    double covered when ``c_i - m_i > t_i``.
-
-    ``maximum_candidate_pairs`` bounds broad-phase cell pairs,
-    ``maximum_accepted_pairs`` bounds positive-measure entries, and
-    ``maximum_memory_bytes`` bounds the retained artifact plus the narrow-phase
-    working set.  ``second_moments`` fills the overlap second moments and
-    ``overlap_simplices`` retains the exact simplex partition of every overlap.
+    ``coverage_tolerance`` is relative to the certified cell measure, with a
+    roundoff floor proportional to the cell-box diameter raised to the dimension.
+    Batch size is private scheduling and cannot change accepted problem sizes.
+    For 3D second moments alone, the symbolic intersections are integrated
+    directly. When overlap simplices are requested, all moments instead belong
+    to their rounded carriers, and unrepresentable carriers are refused.
     """
 
     predicate_mode: PredicateMode = eqx.field(static=True)
     coverage: CommonRefinementCoverage = eqx.field(static=True)
     coverage_tolerance: float = eqx.field(static=True)
-    maximum_candidate_pairs: int = eqx.field(static=True)
-    maximum_accepted_pairs: int = eqx.field(static=True)
-    maximum_memory_bytes: int = eqx.field(static=True)
     second_moments: bool = eqx.field(static=True)
     overlap_simplices: bool = eqx.field(static=True)
     policy_id: str = eqx.field(static=True)
@@ -126,9 +124,6 @@ class CommonRefinementPolicy(StrictModule):
         predicate_mode: PredicateMode = PredicateMode.EXACT,
         coverage: CommonRefinementCoverage = CommonRefinementCoverage.COMPLETE,
         coverage_tolerance: float = 1.0e-10,
-        maximum_candidate_pairs: int = 50_000_000,
-        maximum_accepted_pairs: int = 50_000_000,
-        maximum_memory_bytes: int = 4 * 1024**3,
         second_moments: bool = False,
         overlap_simplices: bool = False,
     ) -> None:
@@ -147,15 +142,9 @@ class CommonRefinementPolicy(StrictModule):
         tolerance = float(coverage_tolerance)
         if not np.isfinite(tolerance) or not 0.0 <= tolerance < 1.0:
             raise ValueError("coverage_tolerance must be finite and in [0, 1).")
-        candidates = _limit(maximum_candidate_pairs, "maximum_candidate_pairs")
-        accepted = _limit(maximum_accepted_pairs, "maximum_accepted_pairs")
-        memory = _limit(maximum_memory_bytes, "maximum_memory_bytes")
         self.predicate_mode = predicate_mode
         self.coverage = coverage
         self.coverage_tolerance = tolerance
-        self.maximum_candidate_pairs = candidates
-        self.maximum_accepted_pairs = accepted
-        self.maximum_memory_bytes = memory
         self.second_moments = second_moments
         self.overlap_simplices = overlap_simplices
         self.policy_id = canonical_fingerprint(
@@ -164,22 +153,15 @@ class CommonRefinementPolicy(StrictModule):
                 "predicate_mode": predicate_mode.value,
                 "coverage": coverage.value,
                 "coverage_tolerance": tolerance,
-                "maximum_candidate_pairs": candidates,
-                "maximum_accepted_pairs": accepted,
-                "maximum_memory_bytes": memory,
                 "second_moments": second_moments,
                 "overlap_simplices": overlap_simplices,
             }
         )
 
 
+@final
 class CommonRefinementEvidence(StrictModule, NonTrainableState):
-    """Coverage, certification, and resource evidence of one refinement.
-
-    Coverage defects are ``covered - measure`` per cell (negative for gaps,
-    positive for double coverage) and the tolerances are the per-cell ``t_i`` of
-    :class:`CommonRefinementPolicy`.  ``piece_pair_count`` counts native clips.
-    """
+    """Coverage defects, required tolerances, and unresolved geometry findings."""
 
     status: CommonRefinementStatus = eqx.field(static=True)
     reason: str = eqx.field(static=True)
@@ -193,14 +175,9 @@ class CommonRefinementEvidence(StrictModule, NonTrainableState):
     target_double_count: int = eqx.field(static=True)
     maximum_relative_source_defect: float = eqx.field(static=True)
     maximum_relative_target_defect: float = eqx.field(static=True)
-    candidate_pair_count: int = eqx.field(static=True)
-    accepted_pair_count: int = eqx.field(static=True)
-    piece_pair_count: int = eqx.field(static=True)
     uncertain_predicate_count: int = eqx.field(static=True)
     invalid_cell_count: int = eqx.field(static=True)
     intersection_failure_count: int = eqx.field(static=True)
-    retained_bytes: int = eqx.field(static=True)
-    working_bytes: int = eqx.field(static=True)
     evidence_id: str = eqx.field(static=True)
 
     def __init__(
@@ -215,22 +192,20 @@ class CommonRefinementEvidence(StrictModule, NonTrainableState):
         source_tolerances: np.ndarray,
         target_tolerances: np.ndarray,
         counts: _Counts,
-        retained_bytes: int,
-        working_bytes: int,
     ) -> None:
         if not isinstance(status, CommonRefinementStatus):
             raise TypeError("status must be a CommonRefinementStatus.")
         source_defects = np.asarray(source_coverage_defects, dtype=np.float64)
         target_defects = np.asarray(target_coverage_defects, dtype=np.float64)
+        source_tolerance = np.asarray(source_tolerances, dtype=np.float64)
+        target_tolerance = np.asarray(target_tolerances, dtype=np.float64)
         if (
             source_defects.shape != source_measures.shape
             or target_defects.shape != target_measures.shape
-            or source_tolerances.shape != source_measures.shape
-            or target_tolerances.shape != target_measures.shape
+            or source_tolerance.shape != source_measures.shape
+            or target_tolerance.shape != target_measures.shape
         ):
-            raise ValueError("Coverage defects must align with the cell measures.")
-        source_tolerance = np.asarray(source_tolerances, dtype=np.float64)
-        target_tolerance = np.asarray(target_tolerances, dtype=np.float64)
+            raise ValueError("Coverage defects must align with cell measures.")
         self.status = status
         self.reason = str(reason)
         self.source_coverage_defects = jnp.asarray(source_defects)
@@ -247,14 +222,9 @@ class CommonRefinementEvidence(StrictModule, NonTrainableState):
         self.maximum_relative_target_defect = _relative_maximum(
             target_defects, target_measures
         )
-        self.candidate_pair_count = counts.candidates
-        self.accepted_pair_count = counts.accepted
-        self.piece_pair_count = counts.piece_pairs
         self.uncertain_predicate_count = counts.uncertain
         self.invalid_cell_count = counts.invalid
         self.intersection_failure_count = counts.failures
-        self.retained_bytes = int(retained_bytes)
-        self.working_bytes = int(working_bytes)
         self.evidence_id = canonical_fingerprint(
             {
                 "kind": "common-refinement-evidence",
@@ -262,9 +232,13 @@ class CommonRefinementEvidence(StrictModule, NonTrainableState):
                 "reason": self.reason,
                 "source_defects": array_tree_fingerprint(source_defects),
                 "target_defects": array_tree_fingerprint(target_defects),
-                "counts": list(counts),
-                "retained_bytes": self.retained_bytes,
-                "working_bytes": self.working_bytes,
+                "source_tolerances": array_tree_fingerprint(source_tolerance),
+                "target_tolerances": array_tree_fingerprint(target_tolerance),
+                "unresolved": (
+                    self.uncertain_predicate_count,
+                    self.invalid_cell_count,
+                    self.intersection_failure_count,
+                ),
             }
         )
 
@@ -277,6 +251,7 @@ def _relative_maximum(defects: np.ndarray, measures: np.ndarray, /) -> float:
     return float(np.max(np.abs(defects[measured]) / measures[measured]))
 
 
+@final
 class PreparedCommonRefinement(StrictModule, NonTrainableState):
     """CSR common refinement grouped by target cell.
 
@@ -290,6 +265,9 @@ class PreparedCommonRefinement(StrictModule, NonTrainableState):
     ascending order.  Cells are indexed by their position in the concatenated
     mesh blocks.  Entries exist whenever the narrow phase ran; consumers must
     check :attr:`status`.
+
+    Geometry-aware nested results retain endpoint proofs and integration errors
+    in ``geometry_evidence``; raw-carrier results leave it ``None``.
     """
 
     status: CommonRefinementStatus = eqx.field(static=True)
@@ -316,6 +294,7 @@ class PreparedCommonRefinement(StrictModule, NonTrainableState):
     target_topology_id: str = eqx.field(static=True)
     policy: CommonRefinementPolicy
     evidence: CommonRefinementEvidence
+    geometry_evidence: NestedGeometryOverlapEvidence | None
     refinement_id: str = eqx.field(static=True)
 
     def __init__(
@@ -327,6 +306,7 @@ class PreparedCommonRefinement(StrictModule, NonTrainableState):
         identities: tuple[str, str, str, str],
         policy: CommonRefinementPolicy,
         evidence: CommonRefinementEvidence,
+        geometry_evidence: NestedGeometryOverlapEvidence | None = None,
     ) -> None:
         if not isinstance(policy, CommonRefinementPolicy) or not isinstance(
             evidence, CommonRefinementEvidence
@@ -384,6 +364,7 @@ class PreparedCommonRefinement(StrictModule, NonTrainableState):
         ) = identities
         self.policy = policy
         self.evidence = evidence
+        self.geometry_evidence = geometry_evidence
         self.refinement_id = canonical_fingerprint(
             {
                 "kind": "prepared-common-refinement",
@@ -391,6 +372,18 @@ class PreparedCommonRefinement(StrictModule, NonTrainableState):
                 "target_mesh": identities[1],
                 "policy": policy.policy_id,
                 "evidence": evidence.evidence_id,
+                "geometry_evidence": None
+                if geometry_evidence is None
+                else geometry_evidence.evidence_id,
+                "second_moments": None
+                if entries.second_moments is None
+                else array_tree_fingerprint(entries.second_moments),
+                "simplex_offsets": None
+                if entries.simplex_offsets is None
+                else array_tree_fingerprint(entries.simplex_offsets),
+                "simplices": None
+                if entries.simplices is None
+                else array_tree_fingerprint(entries.simplices),
                 "target_offsets": array_tree_fingerprint(offsets),
                 "source_cells": array_tree_fingerprint(entries.source_cells),
                 "volumes": array_tree_fingerprint(entries.volumes),
@@ -474,7 +467,7 @@ def _cone_decomposition(
     mode: PredicateMode,
     /,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Certify cones of oriented boundary facets ``(n, F, d)`` from cell vertices.
+    """Certify cones of oriented boundary facets ``(n, F, d)`` from candidate apexes.
 
     Returns the chosen apex per cell, the kept (nondegenerate) facet mask, and
     the invalid and uncertain cell masks.  Candidates are tried in column order;
@@ -661,14 +654,68 @@ def _standard_face_triangles(cells: np.ndarray, kind: str, /) -> np.ndarray:
     return np.concatenate(triangles, axis=1)
 
 
-def _polyhedral_face_triangles(
-    connectivity: Any, first_cell: int, cell_count: int, /
-) -> tuple[np.ndarray, np.ndarray]:
-    """Cell-oriented face triangles of explicit polyhedra from packed incidence."""
+class _PolyhedralSurface(NamedTuple):
+    """Finite-volume face triangles of a polyhedral cell complex.
 
-    cell_face_offsets = np.asarray(connectivity.cell_face_offsets, dtype=np.int64)
+    ``coordinates`` are the mesh vertices followed by the vertex centroids of
+    warped faces; ``triangles[offsets[f]:offsets[f + 1]]`` index them in the
+    orientation of face loop ``f`` of ``connectivity``.  ``failed`` marks faces
+    without admissible finite-volume triangles.
+    """
+
+    connectivity: PolyhedralConnectivity
+    coordinates: np.ndarray
+    triangles: np.ndarray
+    offsets: np.ndarray
+    failed: np.ndarray
+
+
+def _polyhedral_surface(
+    connectivity: PolyhedralConnectivity, coordinates: np.ndarray, /
+) -> _PolyhedralSurface:
+    from ..discretization.finite_volume._polyhedral import (
+        polyhedral_face_fan,
+        POLYHEDRAL_PLANARITY_TOLERANCE,
+    )
+
     face_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
     face_values = np.asarray(connectivity.face_vertex_values, dtype=np.int64)
+    face_count = face_offsets.size - 1
+    vertex_count = coordinates.shape[0]
+    apexes: list[np.ndarray] = []
+    rows: list[np.ndarray] = []
+    counts = np.zeros((face_count,), dtype=np.int64)
+    failed = np.zeros((face_count,), dtype=np.bool_)
+    for face in range(face_count):
+        loop = face_values[face_offsets[face] : face_offsets[face + 1]]
+        fan = polyhedral_face_fan(coordinates[loop], POLYHEDRAL_PLANARITY_TOLERANCE)
+        if fan.failure:
+            failed[face] = True
+            continue
+        if fan.apex is not None:
+            # Corner -1 of a warped fan names this appended vertex centroid.
+            loop = np.append(loop, vertex_count + len(apexes))
+            apexes.append(fan.apex)
+        rows.append(loop[np.asarray(fan.corners, dtype=np.int64)])
+        counts[face] = len(fan.corners)
+    return _PolyhedralSurface(
+        connectivity,
+        np.concatenate(
+            (coordinates, np.asarray(apexes, dtype=np.float64).reshape((-1, 3)))
+        ),
+        np.concatenate(rows) if rows else np.zeros((0, 3), dtype=np.int64),
+        _offsets(counts),
+        failed,
+    )
+
+
+def _polyhedral_face_triangles(
+    surface: _PolyhedralSurface, first_cell: int, cell_count: int, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cell-oriented face triangles, their mask, and cells with failed faces."""
+
+    connectivity = surface.connectivity
+    cell_face_offsets = np.asarray(connectivity.cell_face_offsets, dtype=np.int64)
     begin = cell_face_offsets[first_cell]
     end = cell_face_offsets[first_cell + cell_count]
     faces = np.asarray(connectivity.cell_face_values, dtype=np.int64)[begin:end]
@@ -677,33 +724,15 @@ def _polyhedral_face_triangles(
         np.arange(cell_count),
         np.diff(cell_face_offsets[first_cell : first_cell + cell_count + 1]),
     )
-    sizes = face_offsets[faces + 1] - face_offsets[faces]
-    starts = face_offsets[faces]
+    sizes = surface.offsets[faces + 1] - surface.offsets[faces]
     incidence = np.repeat(np.arange(faces.size), sizes)
     local = np.arange(incidence.size) - np.repeat(np.cumsum(sizes) - sizes, sizes)
-    values = face_values[starts[incidence] + local]
-    smallest = np.minimum.reduceat(values, np.cumsum(sizes) - sizes)
-    anchor = local[values == smallest[incidence]]
-    triangle_incidence = np.repeat(np.arange(faces.size), sizes - 2)
-    step = (
-        np.arange(triangle_incidence.size)
-        - np.repeat(np.cumsum(sizes - 2) - (sizes - 2), sizes - 2)
-        + 1
-    )
-    direction = np.where(signs[triangle_incidence] < 0, -1, 1)
-    size = sizes[triangle_incidence]
-    origin = starts[triangle_incidence]
-    corner = anchor[triangle_incidence]
-
-    def vertex(offset: Any) -> Any:
-        return face_values[origin + (corner + direction * offset) % size]
-
-    triangles = np.stack(
-        (vertex(np.zeros_like(step)), vertex(step), vertex(step + 1)), axis=1
-    )
-    triangle_cells = owner[triangle_incidence]
+    triangles = surface.triangles[surface.offsets[faces][incidence] + local]
+    reverse = signs[incidence] < 0
+    triangles[reverse] = triangles[reverse][:, [0, 2, 1]]
+    triangle_cells = owner[incidence]
     per_cell = np.bincount(triangle_cells, minlength=cell_count)
-    width = int(np.max(per_cell))
+    width = int(np.max(per_cell, initial=0))
     slot = np.arange(triangle_cells.size) - np.repeat(
         np.cumsum(per_cell) - per_cell, per_cell
     )
@@ -711,7 +740,9 @@ def _polyhedral_face_triangles(
     valid = np.zeros((cell_count, width), dtype=np.bool_)
     padded[triangle_cells, slot] = triangles
     valid[triangle_cells, slot] = True
-    return padded, valid
+    failed = np.zeros((cell_count,), dtype=np.bool_)
+    failed[owner[surface.failed[faces]]] = True
+    return padded, valid, failed
 
 
 def _volume_block_pieces(
@@ -733,40 +764,101 @@ def _volume_block_pieces(
         candidate_valid,
         mode,
     )
+    unresolved = np.flatnonzero(invalid | uncertain)
+    if unresolved.size:
+        # Warped face fans can have a nonempty kernel containing no mesh vertex.
+        # A centroid is only a candidate: the same orientation proof must certify
+        # its cones. Existing vertex cones and their reduction order are retained.
+        local_valid = candidate_valid[unresolved]
+        local = coordinates[np.where(local_valid, ordered[unresolved], 0)]
+        origin = local[:, 0]
+        centers = (
+            origin
+            + np.sum(
+                np.where(local_valid[..., None], local - origin[:, None, :], 0.0),
+                axis=1,
+            )
+            / np.sum(local_valid, axis=1)[:, None]
+        )
+        center_ids = coordinates.shape[0] + np.arange(unresolved.size)
+        coordinates = np.concatenate((coordinates, centers), axis=0)
+        center_apex, center_keep, center_invalid, center_uncertain = _cone_decomposition(
+            coordinates,
+            triangles[unresolved],
+            triangle_valid[unresolved],
+            center_ids[:, None],
+            np.ones((unresolved.size, 1), dtype=np.bool_),
+            mode,
+        )
+        previous_uncertain = uncertain[unresolved]
+        apex[unresolved] = center_apex
+        keep[unresolved] = center_keep
+        invalid[unresolved] = center_invalid & ~previous_uncertain
+        uncertain[unresolved] = center_uncertain | (center_invalid & previous_uncertain)
     rows, slots = np.nonzero(keep)
     tetrahedra = np.concatenate((apex[rows, None], triangles[rows, slots]), axis=1)
     return _BlockPieces(rows, coordinates[tetrahedra], None, invalid, uncertain)
 
 
+def _block_family(kind: str, /) -> str:
+    """Name the standard family whose canonical reference order ``kind`` shares.
+
+    Dimension-qualified kinds (for example ``simplex:3``) are admitted only when
+    their reference vertices and entities are exactly those of the family that
+    the decompositions below assume.
+    """
+    if kind in ("polygon", "polyhedron"):
+        return kind
+    from ..discretization._reference_cell import reference_cell_topology
+
+    topology = reference_cell_topology(kind)
+    family = topology.family
+    standard = reference_cell_topology(family)
+    if (topology.vertices, topology.entities) != (standard.vertices, standard.entities):
+        raise ValueError(
+            f"Unsupported cell kind {kind!r}: its reference order differs from "
+            f"{family!r}."
+        )
+    return family
+
+
 def _block_pieces(
-    mesh: CellMesh, block: Any, first_cell: int, coordinates: np.ndarray, mode: Any, /
+    block: Any,
+    first_cell: int,
+    coordinates: np.ndarray,
+    surface: _PolyhedralSurface | None,
+    mode: Any,
+    /,
 ) -> _BlockPieces:
     cells = np.asarray(block.vertices, dtype=np.int64)
-    match block.cell_kind:
+    family = _block_family(block.cell_kind)
+    failed = np.zeros((block.cell_count,), dtype=np.bool_)
+    match family:
         case "triangle" | "quadrilateral" | "polygon":
             return _polygon_block_pieces(coordinates, cells, mode)
-        case "tetrahedron" | "hexahedron" | "prism" | "pyramid":
-            triangles = _standard_face_triangles(cells, block.cell_kind)
-            triangle_valid = np.ones(triangles.shape[:2], dtype=np.bool_)
-        case "polyhedron":
-            from ..discretization._cell_complex import PolyhedralConnectivity
-
-            if not isinstance(mesh.connectivity, PolyhedralConnectivity):
-                raise ValueError("Polyhedral blocks require polyhedral connectivity.")
-            identifiers = np.asarray(mesh.connectivity.cell_global_ids, dtype=np.int64)
-            if not np.array_equal(
-                identifiers[first_cell : first_cell + block.cell_count],
-                np.asarray(block.global_ids, dtype=np.int64),
-            ):
-                raise ValueError(
-                    "Polyhedral connectivity cells must follow the mesh block order."
+        case "tetrahedron" | "hexahedron" | "prism" | "pyramid" | "polyhedron":
+            if surface is None:
+                if family == "polyhedron":
+                    raise ValueError("Polyhedral blocks require polyhedral connectivity.")
+                triangles = _standard_face_triangles(cells, family)
+                triangle_valid = np.ones(triangles.shape[:2], dtype=np.bool_)
+            else:
+                identifiers = np.asarray(
+                    surface.connectivity.cell_global_ids, dtype=np.int64
                 )
-            triangles, triangle_valid = _polyhedral_face_triangles(
-                mesh.connectivity, first_cell, block.cell_count
-            )
+                if not np.array_equal(
+                    identifiers[first_cell : first_cell + block.cell_count],
+                    np.asarray(block.global_ids, dtype=np.int64),
+                ):
+                    raise ValueError(
+                        "Polyhedral connectivity cells must follow the mesh block order."
+                    )
+                triangles, triangle_valid, failed = _polyhedral_face_triangles(
+                    surface, first_cell, block.cell_count
+                )
         case _:
             raise ValueError(f"Unsupported cell kind {block.cell_kind!r}.")
-    return _volume_block_pieces(
+    pieces = _volume_block_pieces(
         coordinates,
         cells,
         np.asarray(block.vertex_valid, dtype=np.bool_),
@@ -774,20 +866,44 @@ def _block_pieces(
         triangle_valid,
         mode,
     )
+    # A cell with a face outside the finite-volume geometry is uncertified,
+    # whatever its remaining cone certifies, and carries no pieces.
+    kept = ~failed[pieces.cells]
+    return _BlockPieces(
+        pieces.cells[kept],
+        pieces.vertices[kept],
+        None,
+        pieces.invalid | failed,
+        pieces.uncertain & ~failed,
+    )
 
 
 def _decompose(mesh: CellMesh, mode: PredicateMode, /) -> _Decomposition:
+    from ..discretization._cell_complex import PolyhedralConnectivity
+
     coordinates = np.asarray(mesh.coordinates, dtype=np.float64)
     dimension = mesh.topological_dimension
+    surface = (
+        _polyhedral_surface(mesh.connectivity, coordinates)
+        if dimension == 3 and isinstance(mesh.connectivity, PolyhedralConnectivity)
+        else None
+    )
+    if surface is not None:
+        coordinates = surface.coordinates
     cell_parts, vertex_parts, count_parts = [], [], []
     minima, maxima, invalid, uncertain, identifiers = [], [], [], [], []
     first_cell = 0
     for block in mesh.blocks:
-        pieces = _block_pieces(mesh, block, first_cell, coordinates, mode)
+        pieces = _block_pieces(block, first_cell, coordinates, surface, mode)
         cells = np.asarray(block.vertices, dtype=np.int64)
         lower, upper = _cell_bounds(
             coordinates, cells, np.asarray(block.vertex_valid, dtype=np.bool_)
         )
+        if surface is not None:
+            # Warped-face vertex centroids are piece vertices beyond the cell's
+            # own vertices; the broad phase must box them too.
+            np.minimum.at(lower, pieces.cells, np.min(pieces.vertices, axis=1))
+            np.maximum.at(upper, pieces.cells, np.max(pieces.vertices, axis=1))
         cell_parts.append(pieces.cells + first_cell)
         vertex_parts.append(pieces.vertices)
         count_parts.append(pieces.counts)
@@ -854,25 +970,23 @@ def _outside_exact_domain(mesh: CellMesh, /) -> bool:
 
 
 def _candidate_pairs(
-    source: _Decomposition, target: _Decomposition, limit: int, /
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """All positive-extent box overlaps sorted by (target, source); None if refused."""
+    source: _Decomposition, target: _Decomposition, /
+) -> tuple[np.ndarray, np.ndarray]:
+    """Enumerate positive-extent box overlaps sorted by local (target, source) cell."""
 
     target_bvh = prepare_bvh(target.bbox_min, target.bbox_max, dtype=jnp.float64)
     source_bvh = prepare_bvh(source.bbox_min, source.bbox_max, dtype=jnp.float64)
-    targets, sources = [], []
-    total = 0
+    target_parts, source_parts = [], []
     for target_items, source_items in bvh_overlap_pair_blocks(target_bvh, source_bvh):
-        total += target_items.size
-        if total > limit:
-            return None
-        targets.append(target_items)
-        sources.append(source_items)
-    if not targets:
+        target_parts.append(target_items)
+        source_parts.append(source_items)
+    if not target_parts:
         empty = np.empty((0,), dtype=np.int64)
         return empty, empty.copy()
-    target_cells = np.concatenate(targets)
-    source_cells = np.concatenate(sources)
+    target_cells = np.concatenate(target_parts)
+    source_cells = np.concatenate(source_parts)
+    # The CSR rows are local target cells (`target_offsets` is a bincount of
+    # `target_cells`) listing local source cells in ascending order.
     order = np.lexsort((source_cells, target_cells))
     return target_cells[order], source_cells[order]
 
@@ -887,6 +1001,7 @@ class _Batch(NamedTuple):
     status: np.ndarray
     simplices: np.ndarray | None
     simplex_counts: np.ndarray | None
+    second: np.ndarray | None
 
 
 def _clip_batch(
@@ -895,6 +1010,7 @@ def _clip_batch(
     target_cells: np.ndarray,
     source_cells: np.ndarray,
     simplices: bool,
+    quadratic: bool,
     /,
 ) -> _Batch:
     """Clip every piece pair of the given cell pairs with meshcore."""
@@ -913,9 +1029,14 @@ def _clip_batch(
             parts, counts, volume, moment, status = (
                 _meshcore.tetrahedron_intersection_simplices(first, second)
             )
-            return _Batch(pair, volume, moment, status, parts, counts)
+            return _Batch(pair, volume, moment, status, parts, counts, None)
+        if quadratic:
+            volume, moment, second_moment, status = (
+                _meshcore.tetrahedron_intersection_quadratic_moments(first, second)
+            )
+            return _Batch(pair, volume, moment, status, None, None, second_moment)
         volume, moment, status = _meshcore.tetrahedron_intersection_moments(first, second)
-        return _Batch(pair, volume, moment, status, None, None)
+        return _Batch(pair, volume, moment, status, None, None, None)
     arguments = (
         source.pieces[source_piece],
         source.piece_counts[source_piece],
@@ -927,35 +1048,93 @@ def _clip_batch(
         parts, counts, volume, moment, status = _meshcore.polygon_intersection_simplices(
             *arguments
         )
-        return _Batch(pair, volume, moment, status, parts, counts)
+        return _Batch(pair, volume, moment, status, parts, counts, None)
     volume, moment, status = _meshcore.polygon_intersection_moments(*arguments)
-    return _Batch(pair, volume, moment, status, None, None)
+    return _Batch(pair, volume, moment, status, None, None, None)
 
 
 def _simplex_second_moments(simplices: np.ndarray, /) -> np.ndarray:
-    """Integral of ``x x^T`` over signed simplices ``(S, d + 1, d)``."""
+    """Integral of ``x x^T`` over signed simplices ``(S, d + 1, d)``.
 
+    A three-dimensional carrier can be so thin that its ordinary cross product
+    loses most of the signed determinant. Reuse the orientation filter's
+    determinant and permanent, and integrate uncertain carriers over their
+    represented binary64 vertices with exact rational arithmetic.
+    """
     dimension = simplices.shape[2]
-    edges = simplices[:, 1:] - simplices[:, :1]
     match dimension:
         case 2:
+            edges = simplices[:, 1:] - simplices[:, :1]
             measure = 0.5 * (
                 edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0]
             )
             scale = measure / 12.0
         case 3:
-            measure = (
-                contract("ij,ij->i", edges[:, 0], np.cross(edges[:, 1], edges[:, 2]))
-                / 6.0
-            )
-            scale = measure / 20.0
+            # The predicate kernel uses the last point as origin; rotating the
+            # corners by one position reverses the package orientation.
+            with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+                determinant, permanent, _, largest = _orient3d_kernel(
+                    np, simplices[:, 1], simplices[:, 2], simplices[:, 3], simplices[:, 0]
+                )
+                determinant = -determinant
+                info = np.finfo(np.float64)
+                unit = float(info.eps) / 2.0
+                bound = (7.0 + 56.0 * unit) * unit * permanent + (
+                    144.0 * float(info.tiny) * (1.0 + largest) ** 2
+                )
+            scale = determinant / 120.0
         case _:
             raise ValueError("Simplex second moments need dimension 2 or 3.")
     total = np.sum(simplices, axis=1)
     products = contract("skd,ske->sde", simplices, simplices) + contract(
         "sd,se->sde", total, total
     )
-    return scale[:, None, None] * products
+    result = scale[:, None, None] * products
+    if dimension == 3:
+        # Bound cancellation in the quadratic carrier polynomial as well as
+        # the determinant. These error budgets do not alter coverage tolerances.
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            absolute = np.abs(simplices)
+            absolute_total = np.sum(absolute, axis=1)
+            product_permanent = contract("skd,ske->sde", absolute, absolute) + contract(
+                "sd,se->sde", absolute_total, absolute_total
+            )
+            largest_coordinate = np.max(absolute, axis=(1, 2))
+            product_bound = (
+                32.0 * float(info.eps) * product_permanent
+                + 128.0
+                * float(info.tiny)
+                * (1.0 + largest_coordinate[:, None, None]) ** 2
+            )
+            identically_zero = np.all(simplices == 0.0, axis=1)
+            structural_zero = identically_zero[:, :, None] | identically_zero[:, None, :]
+            reliable = (
+                np.isfinite(determinant)
+                & np.isfinite(bound)
+                & (bound <= 2.0**-46 * np.abs(determinant))
+                & np.all(
+                    np.isfinite(products)
+                    & np.isfinite(product_bound)
+                    & (structural_zero | (product_bound <= 2.0**-45 * np.abs(products))),
+                    axis=(1, 2),
+                )
+            )
+        for row in np.flatnonzero(~reliable):
+            points = tuple(
+                rational_vector((float(point[0]), float(point[1]), float(point[2])))
+                for point in simplices[row]
+            )
+            first, second, third, fourth = points
+            exact_determinant = determinant3(first, second, third, fourth)
+            exact_total = tuple(sum(point[k] for point in points) for k in range(3))
+            for j in range(3):
+                for k in range(j, 3):
+                    polynomial = sum(point[j] * point[k] for point in points) + (
+                        exact_total[j] * exact_total[k]
+                    )
+                    result[row, j, k] = float(exact_determinant * polynomial / 120)
+                    result[row, k, j] = result[row, j, k]
+    return result
 
 
 class _BatchResult(NamedTuple):
@@ -986,6 +1165,15 @@ def _reduce_batch(batch: _Batch, pair_count: int, policy: Any, dimension: int, /
     second = None
     kept_simplices = None
     kept_counts = None
+    if batch.second is not None:
+        products = batch.second.reshape((-1, dimension * dimension))
+        second = np.stack(
+            [
+                np.bincount(batch.pair, weights=products[:, k], minlength=pair_count)
+                for k in range(products.shape[1])
+            ],
+            axis=1,
+        ).reshape((pair_count, dimension, dimension))[keep]
     if batch.simplices is not None:
         slots = np.arange(batch.simplices.shape[1])
         # ty: ignore[not-subscriptable]
@@ -1045,12 +1233,14 @@ def _batch_bounds(
 def _piece_pair_bytes(
     source: _Decomposition, target: _Decomposition, policy: Any, /
 ) -> Any:
-    simplices = policy.second_moments or policy.overlap_simplices
     if source.piece_counts is None:
         inputs = 2 * 12 * 8
         outputs = 8 + 3 * 8 + 4
-        partition = _TETRAHEDRON_SIMPLICES * 12 * 8 + 4 if simplices else 0
+        if policy.second_moments and not policy.overlap_simplices:
+            outputs += 9 * 8
+        partition = _TETRAHEDRON_SIMPLICES * 12 * 8 + 4 if policy.overlap_simplices else 0
     else:
+        simplices = policy.second_moments or policy.overlap_simplices
         width = source.pieces.shape[1] + target.pieces.shape[1]
         inputs = width * 2 * 8 + 8
         outputs = 8 + 2 * 8 + 4
@@ -1060,22 +1250,8 @@ def _piece_pair_bytes(
 
 
 class _NarrowResult(NamedTuple):
-    entries: _Entries | None
+    entries: _Entries
     counts: _Counts
-    retained_bytes: int
-    working_bytes: int
-
-
-def _entries_bytes(parts: list[_BatchResult], dimension: int, /) -> int:
-    total = 0
-    for part in parts:
-        total += part.volumes.size * (4 + 4 + 8 + 8 * dimension)
-        if part.second is not None:
-            total += part.second.nbytes
-        if part.simplices is not None:
-            # ty: ignore[unresolved-attribute]
-            total += part.simplices.nbytes + 4 * part.simplex_counts.size
-    return total
 
 
 def _narrow_phase(
@@ -1084,36 +1260,32 @@ def _narrow_phase(
     target_cells: np.ndarray,
     source_cells: np.ndarray,
     policy: CommonRefinementPolicy,
-    base_bytes: int,
     /,
 ) -> _NarrowResult:
     dimension = source.first_moments.shape[1]
     pair_bytes = _piece_pair_bytes(source, target, policy)
-    simplices = policy.second_moments or policy.overlap_simplices
+    simplices = policy.overlap_simplices or (dimension == 2 and policy.second_moments)
+    quadratic = dimension == 3 and policy.second_moments and not policy.overlap_simplices
     bounds = _batch_bounds(source, target, target_cells, source_cells, pair_bytes)
     parts: list[_BatchResult] = []
     kept_pairs: list[np.ndarray] = []
     accepted = piece_pairs = uncertain = failures = 0
-    working = base_bytes
     for start, stop in zip(bounds[:-1], bounds[1:], strict=True):
         batch = _clip_batch(
-            source, target, target_cells[start:stop], source_cells[start:stop], simplices
+            source,
+            target,
+            target_cells[start:stop],
+            source_cells[start:stop],
+            simplices,
+            quadratic,
         )
         piece_pairs += batch.pair.size
-        working = max(working, base_bytes + batch.pair.size * pair_bytes)
         result = _reduce_batch(batch, stop - start, policy, dimension)
         parts.append(result)
         kept_pairs.append(np.flatnonzero(result.keep) + start)
         accepted += result.volumes.size
         uncertain += result.uncertain
         failures += result.failures
-        retained = _entries_bytes(parts, dimension)
-        counts = _Counts(target_cells.size, accepted, piece_pairs, uncertain, 0, failures)
-        if (
-            accepted > policy.maximum_accepted_pairs
-            or retained + working > policy.maximum_memory_bytes
-        ):
-            return _NarrowResult(None, counts, retained, working)
     counts = _Counts(target_cells.size, accepted, piece_pairs, uncertain, 0, failures)
     selected = np.concatenate(kept_pairs) if kept_pairs else np.empty((0,), np.int64)
     entries = _Entries(
@@ -1122,31 +1294,51 @@ def _narrow_phase(
         volumes=_joined([part.volumes for part in parts], (0,)),
         first_moments=_joined([part.moments for part in parts], (0, dimension)),
         second_moments=(
-            # ty: ignore[invalid-argument-type]
-            _joined([part.second for part in parts], (0, dimension, dimension))
+            _joined_required(
+                [part.second for part in parts],
+                (0, dimension, dimension),
+                "second moments",
+            )
             if policy.second_moments
             else None
         ),
         simplex_offsets=(
-            # ty: ignore[invalid-argument-type]
-            _offsets(_joined([part.simplex_counts for part in parts], (0,)))
+            _offsets(
+                _joined_required(
+                    [part.simplex_counts for part in parts], (0,), "simplex counts"
+                )
+            )
             if policy.overlap_simplices
             else None
         ),
         simplices=(
-            # ty: ignore[invalid-argument-type]
-            _joined([part.simplices for part in parts], (0, dimension + 1, dimension))
+            _joined_required(
+                [part.simplices for part in parts],
+                (0, dimension + 1, dimension),
+                "overlap simplices",
+            )
             if policy.overlap_simplices
             else None
         ),
     )
-    return _NarrowResult(entries, counts, _entries_bytes(parts, dimension), working)
+    return _NarrowResult(entries, counts)
 
 
 def _joined(parts: list[np.ndarray], empty_shape: tuple[int, ...], /) -> np.ndarray:
     if not parts:
         return np.zeros(empty_shape, dtype=np.float64)
     return np.concatenate(parts)
+
+
+def _joined_required(
+    parts: list[np.ndarray | None],
+    empty_shape: tuple[int, ...],
+    role: str,
+    /,
+) -> np.ndarray:
+    if any(part is None for part in parts):
+        raise RuntimeError(f"Narrow phase omitted requested {role}.")
+    return _joined([part for part in parts if part is not None], empty_shape)
 
 
 def _offsets(counts: np.ndarray, /) -> np.ndarray:
@@ -1184,10 +1376,18 @@ def _empty_entries(dimension: int, policy: CommonRefinementPolicy, /) -> _Entrie
 def _coverage_tolerances(
     part: _Decomposition, policy: CommonRefinementPolicy, /
 ) -> np.ndarray:
-    diameter = np.sqrt(np.sum((part.bbox_max - part.bbox_min) ** 2, axis=1))
+    extent_lower, _ = binary64_difference_magnitude(part.bbox_max, part.bbox_min)
+    # Coverage slack is an acceptance threshold, so its scale must not exceed
+    # the exact box diameter.
+    diameter = binary64_norm_lower(extent_lower)
     dimension = part.bbox_min.shape[1]
-    floor = _COVERAGE_ROUNDOFF_ULPS * np.finfo(np.float64).eps * diameter**dimension
-    return policy.coverage_tolerance * part.measures + floor
+    floor = np.full_like(diameter, _COVERAGE_ROUNDOFF_ULPS * np.finfo(np.float64).eps)
+    for _ in range(dimension):
+        floor = np.maximum(np.nextafter(floor * diameter, -np.inf), 0.0)
+    relative = np.maximum(
+        np.nextafter(policy.coverage_tolerance * part.measures, -np.inf), 0.0
+    )
+    return np.maximum(np.nextafter(relative + floor, -np.inf), 0.0)
 
 
 def _coverage_status(
@@ -1274,15 +1474,26 @@ def prepare_common_refinement(
     /,
     *,
     policy: CommonRefinementPolicy = CommonRefinementPolicy(),
+    geometry_transition: CellGeometryTransition | None = None,
+    source_embedding: GlobalEmbeddingCertificate | None = None,
+    target_embedding: GlobalEmbeddingCertificate | None = None,
 ) -> PreparedCommonRefinement:
-    """Certify the common refinement of two cell meshes of one dimension.
-
-    Requires meshcore (raises :class:`MeshcoreUnavailableError` otherwise).
-    Geometric failures never raise: they are reported by the returned status,
-    with empty entries when the narrow phase could not run.
-    """
+    """Exhaustively prepare physical cell-overlap CSR and coverage evidence."""
 
     _validate_meshes(source, target, policy)
+    if geometry_transition is not None:
+        from ._common_root_volume_overlap import prepare_nested_geometry_refinement
+
+        return prepare_nested_geometry_refinement(
+            source,
+            target,
+            geometry_transition,
+            policy=policy,
+            source_embedding=source_embedding,
+            target_embedding=target_embedding,
+        )
+    if source_embedding is not None or target_embedding is not None:
+        raise ValueError("Embedding proofs require an explicit geometry transition.")
     _meshcore.load_meshcore()
     identities = (
         source.mesh_id,
@@ -1291,68 +1502,18 @@ def prepare_common_refinement(
         target.topology_id,
     )
     outside = _outside_exact_domain(source) or _outside_exact_domain(target)
-    # Outside the exact domain native predicates refuse the call; the filter
-    # still yields the evidence measures while the status fails closed.
     mode = PredicateMode.FILTERED if outside else policy.predicate_mode
     first = _decompose(source, mode)
     second = _decompose(target, mode)
-    base_bytes = sum(
-        array.nbytes
-        for part in (first, second)
-        for array in (part.pieces, part.piece_offsets, part.bbox_min, part.bbox_max)
-    )
     counts = _Counts(
         0, 0, 0, first.uncertain + second.uncertain, first.invalid + second.invalid, 0
     )
     failure = _decomposition_failure(outside, counts)
     if failure is not None:
-        return _prepared(
-            first, second, None, counts, *failure, identities, policy, 0, base_bytes
-        )
-    candidates = _candidate_pairs(first, second, policy.maximum_candidate_pairs)
-    if candidates is None:
-        counts = counts._replace(candidates=policy.maximum_candidate_pairs + 1)
-        return _prepared(
-            first,
-            second,
-            None,
-            counts,
-            CommonRefinementStatus.RESOURCE_LIMIT,
-            "broad-phase candidate pairs exceed maximum_candidate_pairs",
-            identities,
-            policy,
-            0,
-            base_bytes,
-        )
-    target_cells, source_cells = candidates
-    base_bytes += target_cells.nbytes + source_cells.nbytes
-    if base_bytes > policy.maximum_memory_bytes:
-        return _prepared(
-            first,
-            second,
-            None,
-            counts._replace(candidates=target_cells.size),
-            CommonRefinementStatus.RESOURCE_LIMIT,
-            "decomposition and candidates exceed maximum_memory_bytes",
-            identities,
-            policy,
-            0,
-            base_bytes,
-        )
-    narrow = _narrow_phase(first, second, target_cells, source_cells, policy, base_bytes)
-    if narrow.entries is None:
-        return _prepared(
-            first,
-            second,
-            None,
-            narrow.counts,
-            CommonRefinementStatus.RESOURCE_LIMIT,
-            "accepted pairs or memory exceed the policy limits",
-            identities,
-            policy,
-            narrow.retained_bytes,
-            narrow.working_bytes,
-        )
+        return _prepared(first, second, None, counts, *failure, identities, policy)
+    target_cells, source_cells = _candidate_pairs(first, second)
+    counts = counts._replace(candidates=target_cells.size)
+    narrow = _narrow_phase(first, second, target_cells, source_cells, policy)
     return _prepared(
         first,
         second,
@@ -1362,8 +1523,6 @@ def prepare_common_refinement(
         "",
         identities,
         policy,
-        narrow.retained_bytes,
-        narrow.working_bytes,
     )
 
 
@@ -1376,9 +1535,10 @@ def _prepared(
     reason: str,
     identities: tuple[str, str, str, str],
     policy: CommonRefinementPolicy,
-    retained_bytes: int,
-    working_bytes: int,
     /,
+    geometry_evidence: NestedGeometryOverlapEvidence | None = None,
+    source_coverage_tolerances: np.ndarray | None = None,
+    target_coverage_tolerances: np.ndarray | None = None,
 ) -> PreparedCommonRefinement:
     dimension = source.first_moments.shape[1]
     records = _empty_entries(dimension, policy) if entries is None else entries
@@ -1394,8 +1554,16 @@ def _prepared(
         )
         - target.measures
     )
-    source_tolerances = _coverage_tolerances(source, policy)
-    target_tolerances = _coverage_tolerances(target, policy)
+    source_tolerances = (
+        _coverage_tolerances(source, policy)
+        if source_coverage_tolerances is None
+        else source_coverage_tolerances
+    )
+    target_tolerances = (
+        _coverage_tolerances(target, policy)
+        if target_coverage_tolerances is None
+        else target_coverage_tolerances
+    )
     if status is None:
         if counts.uncertain:
             status, reason = (
@@ -1425,8 +1593,6 @@ def _prepared(
         source_tolerances=source_tolerances,
         target_tolerances=target_tolerances,
         counts=counts,
-        retained_bytes=retained_bytes,
-        working_bytes=working_bytes,
     )
     return PreparedCommonRefinement(
         source=source,
@@ -1435,6 +1601,303 @@ def _prepared(
         identities=identities,
         policy=policy,
         evidence=evidence,
+        geometry_evidence=geometry_evidence,
+    )
+
+
+def prepare_compact_cell_common_refinement(
+    source_cell_vertices: Any,
+    source_cell_ids: Any,
+    target_cell_vertices: Any,
+    target_cell_ids: Any,
+    /,
+    *,
+    source_cell_kind: str,
+    target_cell_kind: str,
+    source_cell_faces: Any | None = None,
+    target_cell_faces: Any | None = None,
+    policy: CommonRefinementPolicy = CommonRefinementPolicy(),
+) -> PreparedCommonRefinement:
+    """Clip owner-routed straight-sided compact cells with the native supermesh.
+
+    Every input cell has a separate vertex bank. Coordinates are never pooled;
+    stable cell IDs and, for polyhedra, authored face loops preserve identity.
+    Source cells must already have been routed by a complete AABB query.
+    """
+    from ..discretization._cell_complex import polyhedral_connectivity
+    from ..discretization._cell_mesh import CellBlock, CellMesh
+
+    if not isinstance(policy, CommonRefinementPolicy):
+        raise TypeError("policy must be a CommonRefinementPolicy.")
+    dimensions = {
+        "triangle": 2,
+        "quadrilateral": 2,
+        "polygon": 2,
+        "tetrahedron": 3,
+        "hexahedron": 3,
+        "prism": 3,
+        "pyramid": 3,
+        "polyhedron": 3,
+    }
+    source_kind, target_kind = str(source_cell_kind), str(target_cell_kind)
+    if (
+        source_kind not in dimensions
+        or target_kind not in dimensions
+        or dimensions[source_kind] != dimensions[target_kind]
+    ):
+        raise ValueError(
+            "Compact common refinement requires matching 2D/3D cell dimensions."
+        )
+    dimension = dimensions[source_kind]
+
+    def normalize(
+        raw_vertices: Any,
+        raw_ids: Any,
+        kind: str,
+        raw_faces: Any | None,
+        name: str,
+        /,
+    ) -> tuple[
+        tuple[np.ndarray, ...], np.ndarray, tuple[tuple[np.ndarray, ...], ...] | None
+    ]:
+        if isinstance(raw_vertices, np.ndarray) and raw_vertices.ndim == 3:
+            vertices = tuple(np.asarray(row, dtype=np.float64) for row in raw_vertices)
+        else:
+            vertices = tuple(np.asarray(row, dtype=np.float64) for row in raw_vertices)
+        identifiers = np.asarray(raw_ids)
+        if (
+            identifiers.ndim != 1
+            or identifiers.dtype.kind not in "iu"
+            or identifiers.shape != (len(vertices),)
+            or np.any(identifiers < 0)
+            or np.unique(identifiers).size != identifiers.size
+        ):
+            raise ValueError(f"{name} compact cells need unique nonnegative stable IDs.")
+        if (
+            identifiers.dtype.kind == "u"
+            and identifiers.size
+            and int(np.max(identifiers)) > np.iinfo(np.int64).max
+        ):
+            raise ValueError(f"{name} stable cell IDs must fit signed int64.")
+        minimum = {
+            "triangle": 3,
+            "quadrilateral": 4,
+            "polygon": 5,
+            "tetrahedron": 4,
+            "hexahedron": 8,
+            "prism": 6,
+            "pyramid": 5,
+            "polyhedron": 4,
+        }[kind]
+        for cell in vertices:
+            if (
+                cell.ndim != 2
+                or cell.shape[1] != dimension
+                or cell.shape[0] < minimum
+                or not np.all(np.isfinite(cell))
+            ):
+                raise ValueError(f"{name} compact cell vertices are malformed.")
+        if kind != "polyhedron":
+            if raw_faces is not None:
+                raise ValueError("Only compact polyhedra may carry authored face loops.")
+            faces = None
+        else:
+            if raw_faces is None or len(raw_faces) != len(vertices):
+                raise ValueError(
+                    "Compact polyhedra require one authored face set per cell."
+                )
+            normalized_faces = []
+            for cell, cell_faces in zip(vertices, raw_faces, strict=True):
+                loops = tuple(np.asarray(face, dtype=np.int32) for face in cell_faces)
+                if not loops or any(
+                    loop.ndim != 1
+                    or loop.size < 3
+                    or np.any(loop < 0)
+                    or np.any(loop >= cell.shape[0])
+                    or np.unique(loop).size != loop.size
+                    for loop in loops
+                ):
+                    raise ValueError("Compact polyhedron face loops are malformed.")
+                normalized_faces.append(loops)
+            faces = tuple(normalized_faces)
+        return (
+            vertices,
+            identifiers.astype(np.int64, copy=False),
+            faces,
+        )
+
+    source_vertices, source_ids, source_faces = normalize(
+        source_cell_vertices,
+        source_cell_ids,
+        source_kind,
+        source_cell_faces,
+        "Source",
+    )
+    target_vertices, target_ids, target_faces = normalize(
+        target_cell_vertices,
+        target_cell_ids,
+        target_kind,
+        target_cell_faces,
+        "Target",
+    )
+
+    def compact_mesh(
+        vertices: tuple[np.ndarray, ...],
+        identifiers: np.ndarray,
+        kind: str,
+        faces: tuple[tuple[np.ndarray, ...], ...] | None,
+        side: str,
+        /,
+    ) -> tuple[CellMesh | None, str, str]:
+        identity = canonical_fingerprint(
+            {
+                "kind": "compact-owner-local-cell-mesh",
+                "side": side,
+                "cell_kind": kind,
+                "cell_ids": array_tree_fingerprint(identifiers),
+                "cell_vertices": tuple(array_tree_fingerprint(row) for row in vertices),
+                "cell_faces": None
+                if faces is None
+                else tuple(
+                    tuple(array_tree_fingerprint(loop) for loop in cell) for cell in faces
+                ),
+            }
+        )
+        if not identifiers.size:
+            return None, identity, identity
+        offsets = np.concatenate(
+            (
+                np.zeros((1,), dtype=np.int64),
+                np.cumsum([row.shape[0] for row in vertices], dtype=np.int64),
+            )
+        )
+        coordinates = np.concatenate(vertices, axis=0)
+        if kind == "polyhedron":
+            if faces is None:
+                raise ValueError(
+                    "Compact polyhedra require one authored face set per cell."
+                )
+            width = max(row.shape[0] for row in vertices)
+            connectivity = np.full((len(vertices), width), -1, dtype=np.int32)
+            valid = np.zeros(connectivity.shape, dtype=np.bool_)
+            definitions = []
+            for cell, (row, cell_faces) in enumerate(zip(vertices, faces, strict=True)):
+                count = row.shape[0]
+                base = int(offsets[cell])
+                connectivity[cell, :count] = np.arange(base, base + count, dtype=np.int32)
+                valid[cell, :count] = True
+                definitions.append(
+                    tuple(np.asarray(loop, dtype=np.int32) + base for loop in cell_faces)
+                )
+            block = CellBlock(
+                f"{side}-compact-polyhedra",
+                "polyhedron",
+                connectivity,
+                vertex_valid=valid,
+                global_ids=identifiers,
+            )
+            polyhedra = polyhedral_connectivity(
+                definitions,
+                coordinates.shape[0],
+                cell_global_ids=identifiers,
+            )
+            local_mesh = CellMesh(
+                coordinates,
+                (block,),
+                polyhedral_connectivity=polyhedra,
+            )
+            return local_mesh, local_mesh.mesh_id, local_mesh.topology_id
+        groups: dict[int, list[int]] = {}
+        for row, cell in enumerate(vertices):
+            groups.setdefault(cell.shape[0], []).append(row)
+        blocks = []
+        for arity, rows in sorted(groups.items()):
+            connectivity = np.stack(
+                [
+                    np.arange(offsets[row], offsets[row + 1], dtype=np.int32)
+                    for row in rows
+                ]
+            )
+            blocks.append(
+                CellBlock(
+                    f"{side}-compact-{arity}",
+                    kind,
+                    connectivity,
+                    global_ids=identifiers[np.asarray(rows, dtype=np.int64)],
+                )
+            )
+        local_mesh = CellMesh(coordinates, tuple(blocks))
+        return local_mesh, local_mesh.mesh_id, local_mesh.topology_id
+
+    source_mesh, source_mesh_id, source_topology_id = compact_mesh(
+        source_vertices, source_ids, source_kind, source_faces, "source"
+    )
+    target_mesh, target_mesh_id, target_topology_id = compact_mesh(
+        target_vertices, target_ids, target_kind, target_faces, "target"
+    )
+    identities = (
+        source_mesh_id,
+        target_mesh_id,
+        source_topology_id,
+        target_topology_id,
+    )
+    if source_mesh is not None and target_mesh is not None:
+        return prepare_common_refinement(source_mesh, target_mesh, policy=policy)
+
+    def empty_decomposition(kind: str, ids: np.ndarray, /) -> _Decomposition:
+        if dimension == 2:
+            pieces = np.empty((0, 3, 2), dtype=np.float64)
+            piece_counts: np.ndarray | None = np.empty((0,), dtype=np.int32)
+        else:
+            pieces = np.empty((0, 4, 3), dtype=np.float64)
+            piece_counts = None
+        return _Decomposition(
+            cell_count=0,
+            global_ids=ids,
+            pieces=pieces,
+            piece_counts=piece_counts,
+            piece_offsets=np.zeros((1,), dtype=np.int64),
+            measures=np.empty((0,), dtype=np.float64),
+            first_moments=np.empty((0, dimension), dtype=np.float64),
+            bbox_min=np.empty((0, dimension), dtype=np.float64),
+            bbox_max=np.empty((0, dimension), dtype=np.float64),
+            invalid=0,
+            uncertain=0,
+        )
+
+    outside = any(
+        _outside_exact_domain(local_mesh)
+        for local_mesh in (source_mesh, target_mesh)
+        if local_mesh is not None
+    )
+    mode = PredicateMode.FILTERED if outside else policy.predicate_mode
+    source_decomposition = (
+        empty_decomposition(source_kind, source_ids)
+        if source_mesh is None
+        else _decompose(source_mesh, mode)
+    )
+    target_decomposition = (
+        empty_decomposition(target_kind, target_ids)
+        if target_mesh is None
+        else _decompose(target_mesh, mode)
+    )
+    counts = _Counts(0, 0, 0, 0, 0, 0)
+    failure = _decomposition_failure(
+        outside,
+        counts._replace(
+            uncertain=source_decomposition.uncertain + target_decomposition.uncertain,
+            invalid=source_decomposition.invalid + target_decomposition.invalid,
+        ),
+    )
+    return _prepared(
+        source_decomposition,
+        target_decomposition,
+        _empty_entries(dimension, policy),
+        counts,
+        None if failure is None else failure[0],
+        "" if failure is None else failure[1],
+        identities,
+        policy,
     )
 
 
@@ -1445,4 +1908,5 @@ __all__ = [
     "CommonRefinementStatus",
     "PreparedCommonRefinement",
     "prepare_common_refinement",
+    "prepare_compact_cell_common_refinement",
 ]

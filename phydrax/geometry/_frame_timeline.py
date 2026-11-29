@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -106,6 +107,7 @@ def _slerp(left: Array, right: Array, weight: Array) -> Array:
     return value / jnp.sqrt(jnp.sum(value * value, axis=-1, keepdims=True))
 
 
+@final
 class FrameQueryEvidence(StrictModule, NonTrainableState):
     in_domain: Array
     finite: Array
@@ -174,6 +176,7 @@ class FrameTransformTimeline:
         )
 
 
+@final
 class PreparedFrameTransformTimeline(StrictModule, NonTrainableState):
     times: Array
     quaternions: Array
@@ -207,6 +210,7 @@ class PreparedFrameTransformTimeline(StrictModule, NonTrainableState):
         return rotation, translation, evidence
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class FrameTransformGraph:
     timelines: tuple[FrameTransformTimeline, ...]
@@ -292,6 +296,7 @@ class FrameTransformGraph:
         )
 
 
+@final
 class PreparedFrameRoute(StrictModule, NonTrainableState):
     timelines: tuple[PreparedFrameTransformTimeline, ...]
     reverse: tuple[bool, ...] = eqx.field(static=True)

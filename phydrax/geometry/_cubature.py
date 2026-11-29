@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Sequence
-from typing import Literal, Protocol, runtime_checkable, TypeAlias
+from typing import final, Literal, Protocol, runtime_checkable, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -21,6 +21,7 @@ from ..typing import checked
 CubatureComponent: TypeAlias = Literal["interior", "boundary"]
 
 
+@final
 class CubatureMapEvaluation(StrictModule):
     """One batched physical map evaluation with measure and admissibility evidence."""
 
@@ -136,6 +137,7 @@ class AbstractCubatureMap(StrictModule):
         )
 
 
+@final
 class CubatureAtlas(StrictModule):
     """Collection of physical charts sharing one canonical cubature reference."""
 
@@ -259,6 +261,7 @@ class CubatureAtlas(StrictModule):
         )
 
 
+@final
 class _SelectedCubatureMap(AbstractCubatureMap):
     base: AbstractCubatureMap
     chart_indices: Array
@@ -297,6 +300,7 @@ class _SelectedCubatureMap(AbstractCubatureMap):
         return self.base.evaluate(self.chart_indices[chart_indices], reference)
 
 
+@final
 class _TranslatedCubatureMap(AbstractCubatureMap):
     base: AbstractCubatureMap
     offset: Array

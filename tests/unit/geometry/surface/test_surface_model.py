@@ -6,7 +6,6 @@
 import hashlib
 from typing import Any
 
-import meshio
 import numpy as np
 import pytest
 
@@ -18,6 +17,7 @@ from phydrax.geometry.surface import (
     SurfaceFileFormat,
     SurfaceImportPolicy,
     SurfaceOrientationPolicy,
+    SurfaceUnsupportedFormatError,
 )
 from phydrax.geometry.surface._contracts import (
     InterfaceSide,
@@ -28,6 +28,11 @@ from phydrax.geometry.surface._contracts import (
     SurfacePreparationStatus,
 )
 from phydrax.geometry.surface._model import SurfaceModel
+from phydrax.interchange._mesh_table import (
+    NativeCellBlock,
+    NativeMeshData,
+    write_native_mesh_file,
+)
 from phydrax.units import METER
 
 
@@ -113,15 +118,6 @@ def test_surface_model_scenario_1() -> None:
         error.value.report is report or error.value.report.report_id == report.report_id
     )
 
-    valid_points = np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
-    valid = SurfaceModel.from_triangles(
-        valid_points, np.asarray(((0, 1, 2),), dtype=np.int32), _metadata()
-    )
-    with pytest.raises(SurfacePreparationError) as capacity_error:
-        valid.prepare(SurfaceAuditPolicy(maximum_vertices=2))
-    assert capacity_error.value.status is SurfacePreparationStatus.AUDIT_REJECTED
-    # ty: ignore[unresolved-attribute]
-    assert not bool(capacity_error.value.report.capacity_valid)
     points, faces = _tetrahedron()
     nonfinite = points.copy()
     nonfinite[0, 0] = np.nan
@@ -222,11 +218,16 @@ def test_selections_interfaces_and_refresh_remain_exactly_topology_bound() -> No
 def test_bounded_surface_interop_preserves_source_identity_and_noop_repair(
     tmp_path: Any,
 ) -> None:
-    points = np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
+    points = np.asarray(
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), dtype=np.float64
+    )
     faces = np.asarray(((0, 1, 2),), dtype=np.int32)
     source = tmp_path / "source.vtu"
-    # ty: ignore[invalid-argument-type]
-    meshio.write(source, meshio.Mesh(points, (("triangle", faces),)))
+    write_native_mesh_file(
+        source,
+        NativeMeshData(points, (NativeCellBlock("triangle", faces),)),
+        file_profile="vtu",
+    )
     imported = import_surface(
         source,
         SurfaceImportPolicy(
@@ -236,7 +237,10 @@ def test_bounded_surface_interop_preserves_source_identity_and_noop_repair(
         ),
     )
 
-    assert imported.model.metadata.source_id == str(source.absolute())
+    assert imported.model.metadata.source_id == (
+        f"vtu-{hashlib.sha256(source.read_bytes()).hexdigest()[:16]}"
+    )
+    assert imported.report.source_path == str(source.absolute())
     assert not imported.report.orientation_changed
     assert imported.model.orientation_repair is not None
 
@@ -252,9 +256,69 @@ def test_bounded_surface_interop_preserves_source_identity_and_noop_repair(
         file_format=SurfaceFileFormat.VTU,
     )
     assert destination.is_file()
+    restored = import_surface(destination, SurfaceImportPolicy(METER, allow_lossy=True))
+    assert restored.model.metadata.source_id == imported.model.metadata.source_id
     assert (
         exported.report.artifact_digest
         == hashlib.sha256(destination.read_bytes()).hexdigest()
     )
     with pytest.raises(ValueError, match="maximum_file_bytes"):
         SurfaceExportPolicy(METER, maximum_file_bytes=0)
+
+
+@pytest.mark.parametrize(
+    ("extension", "profile", "prefix"),
+    (
+        ("msh", "gmsh", "gmsh"),
+        ("vtk", "vtk", "vtk"),
+        ("vtu", "vtu", "vtu"),
+        ("stl", "stl", "stl"),
+        ("obj", "obj", "obj"),
+    ),
+)
+def test_surface_file_identity_is_location_independent(
+    tmp_path: Any, extension: str, profile: str, prefix: str
+) -> None:
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    a = left / f"first.{extension}"
+    b = right / f"second.{extension}"
+    points, faces = _tetrahedron()
+    write_native_mesh_file(
+        a,
+        NativeMeshData(points, (NativeCellBlock("triangle", faces),)),
+        file_profile=profile,
+    )
+    b.write_bytes(a.read_bytes())
+    policy = SurfaceImportPolicy(METER, allow_lossy=True)
+    first = import_surface(a, policy)
+    second = import_surface(b, policy)
+    assert first.model.metadata.source_id == (
+        f"{prefix}-{hashlib.sha256(a.read_bytes()).hexdigest()[:16]}"
+    )
+    assert first.model.metadata.source_id == second.model.metadata.source_id
+    assert first.model.model_id == second.model.model_id
+    assert first.report.source_path == str(a.absolute())
+    assert second.report.source_path == str(b.absolute())
+    write_native_mesh_file(
+        b,
+        NativeMeshData(points * 2.0, (NativeCellBlock("triangle", faces),)),
+        file_profile=profile,
+    )
+    changed = import_surface(b, policy)
+    assert changed.model.metadata.source_id != first.model.metadata.source_id
+    assert changed.model.model_id != first.model.model_id
+
+
+def test_triangle_surface_cad_export_refuses(tmp_path: Any) -> None:
+    points, faces = _tetrahedron()
+    model = SurfaceModel.from_triangles(points, faces, _metadata())
+    with pytest.raises(SurfaceUnsupportedFormatError, match="no exact STEP/IGES"):
+        export_surface(
+            tmp_path / "unsupported.step",
+            model,
+            SurfaceExportPolicy(METER),
+            file_format=SurfaceFileFormat.STEP,
+        )

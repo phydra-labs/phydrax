@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Any, Callable, cast
+from typing import Any, assert_never, Callable, cast, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -17,7 +18,11 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._numerics._compensated import compensated_sum_chunks
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...typing import parse
 from ._unstructured import UnstructuredFiniteVolumeDiscretization
+
+
+type ReceptorValueLayout = Literal["routed", "native"]
 
 
 class UnstructuredOversetReport(StrictModule):
@@ -46,8 +51,7 @@ class _OversetPolicy:
     tolerance: float
     tolerance_id: str
     epoch_id: str
-    interpolation_policy: str
-    bounded: bool
+    policy_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +103,9 @@ class _OversetFaceArtifact:
     face_normals: np.ndarray | None
     face_measures: np.ndarray | None
     face_cells: np.ndarray | None
+    face_orientations: np.ndarray | None
+    route_faces: np.ndarray | None
+    route_face_fractions: np.ndarray | None
     artifact_id: str | None
 
 
@@ -109,18 +116,11 @@ def _resolve_overset_policy(
     tolerance: float,
     tolerance_id: str | None,
     epoch_id: str | int,
-    interpolation_policy: str,
-    policy: str | None,
-    conservation_policy: str | None,
-    coverage_policy: str | None,
-    bounded_interpolation: bool | None,
-    bounded: bool | None,
 ) -> _OversetPolicy:
     if not isinstance(donor, UnstructuredFiniteVolumeDiscretization) or not isinstance(
         receptor, UnstructuredFiniteVolumeDiscretization
     ):
         raise TypeError("Overset donor and receptor must be unstructured FV geometry.")
-
     tolerance_ = float(tolerance)
     if not np.isfinite(tolerance_) or tolerance_ <= 0.0:
         raise ValueError("Overset tolerance must be positive and finite.")
@@ -135,47 +135,14 @@ def _resolve_overset_policy(
         tolerance_id_ = str(tolerance_id)
         if not tolerance_id_:
             raise ValueError("Overset tolerance_id must be non-empty.")
-
-    policy_values = []
-    if interpolation_policy != "conservative":
-        policy_values.append(str(interpolation_policy).strip().lower())
-    if policy is not None:
-        policy_values.append(str(policy).strip().lower())
-    if conservation_policy is not None:
-        policy_values.append(str(conservation_policy).strip().lower())
-    if coverage_policy is not None:
-        policy_values.append(str(coverage_policy).strip().lower())
-    bounded_flags = [
-        bool(value) for value in (bounded_interpolation, bounded) if value is not None
-    ]
-    if bounded_flags:
-        policy_values.append(
-            "conservative_bounded" if bounded_flags[0] else "conservative"
-        )
-    if not policy_values:
-        policy_values = ["conservative"]
-    if any(value != policy_values[0] for value in policy_values[1:]):
-        raise ValueError("Overset interpolation policies must agree.")
-    policy_ = policy_values[0].replace("-", "_")
-    if policy_ in {"conservative_unbounded", "unbounded"}:
-        policy_ = "conservative"
-    elif policy_ in {
-        "bounded",
-        "bounded_conservative",
-        "conservative_bounded",
-    }:
-        policy_ = "conservative_bounded"
-    if policy_ not in {"conservative", "conservative_bounded"}:
-        raise ValueError(
-            "Overset policy must be conservative; nonconservative policies are not supported."
-        )
-    bounded_ = policy_ == "conservative_bounded"
-    requested_flags = [
-        bool(value) for value in (bounded_interpolation, bounded) if value is not None
-    ]
-    if requested_flags and any(value != bounded_ for value in requested_flags):
-        raise ValueError("bounded interpolation flags conflict with the overset policy.")
-    return _OversetPolicy(tolerance_, tolerance_id_, epoch_, policy_, bounded_)
+    policy_id = canonical_fingerprint(
+        {
+            "kind": "conservative-overlap-transfer",
+            "coverage": "complete",
+            "tolerance_id": tolerance_id_,
+        }
+    )
+    return _OversetPolicy(tolerance_, tolerance_id_, epoch_, policy_id)
 
 
 def _prepare_overset_routes(
@@ -221,12 +188,15 @@ def _prepare_overset_routes(
             ) from error
     else:
         receptors = receptors_raw.astype(np.int32)
+    # An owner-local shard whose owned receptors have no fringe routes carries an
+    # empty route set; a serial plan without routes has no overset coupling.
+    owner_local_shard = receptor.owner_local_view is not None
     if (
         receptors.ndim != 1
         or np.any(receptors < 0)
         or np.any(receptors >= receptor.cell_count)
         or np.unique(receptors).size != receptors.size
-        or receptors.size == 0
+        or (receptors.size == 0 and not owner_local_shard)
     ):
         raise ValueError("receptor_cells must contain unique valid cell indices.")
 
@@ -250,7 +220,7 @@ def _prepare_overset_routes(
         raise ValueError("Overset CSR routes are inconsistent.")
     if np.any(~np.isfinite(measures)) or np.any(measures <= 0.0):
         raise ValueError("Overset overlap measures must be positive and finite.")
-    if donors_raw.size == 0:
+    if donors_raw.size == 0 and not owner_local_shard:
         raise ValueError("Overset routes cannot be empty.")
 
     donor_positions = {
@@ -564,6 +534,8 @@ def _prepare_overset_face_artifact(
     receptor_face_normals: ArrayLike | None,
     receptor_face_measures: ArrayLike | None,
     receptor_face_cells: ArrayLike | None,
+    receptor_face_orientations: ArrayLike | None,
+    receptor_route_faces: ArrayLike | None,
     face_artifact_id: str | None,
 ) -> _OversetFaceArtifact:
     receptors = routes_data.receptors
@@ -576,11 +548,12 @@ def _prepare_overset_face_artifact(
         receptor_face_normals,
         receptor_face_measures,
         receptor_face_cells,
+        receptor_face_orientations,
     )
     if any(value is not None for value in face_values):
         if any(value is None for value in face_values):
             raise ValueError(
-                "Overset receptor face artifacts require IDs, points, normals, measures, and cells together."
+                "Overset receptor face artifacts require IDs, points, normals, measures, cells, and orientations together."
             )
         face_ids_raw = np.asarray(receptor_face_ids)
         face_points = np.asarray(receptor_face_points, dtype=np.float64)
@@ -640,18 +613,37 @@ def _prepare_overset_face_artifact(
             )
         physical_owners = np.asarray(receptor.owner_cells, dtype=np.int32)[face_ids]
         physical_neighbors = np.asarray(receptor.neighbor_cells, dtype=np.int32)[face_ids]
-        owner_or_neighbor = (physical_owners == face_cells) | (
-            physical_neighbors == face_cells
-        )
-        if not np.all(owner_or_neighbor):
+        orientation = np.asarray(receptor_face_orientations)
+        if (
+            orientation.shape != (face_count,)
+            or orientation.dtype.kind not in "iu"
+            or np.any((orientation != 1) & (orientation != -1))
+        ):
+            raise ValueError("Overset receptor face orientations must be +1 or -1.")
+        orientation = orientation.astype(np.int8)
+        if not np.all(
+            np.where(
+                orientation > 0,
+                physical_owners == face_cells,
+                physical_neighbors == face_cells,
+            )
+        ):
             raise ValueError(
-                "Overset receptor face IDs are not incident to their routed cells."
+                "Overset receptor face IDs and orientations are not incident to their routed cells."
             )
         reference_points = np.asarray(receptor.face_quadrature_points)[face_ids]
         reference_measures = np.asarray(receptor.face_quadrature_weights)[face_ids]
         reference_vectors = np.asarray(receptor.area_vectors)[face_ids]
         reference_face_measures = np.asarray(receptor.face_measures)[face_ids]
-        orientation = np.where(physical_owners == face_cells, 1.0, -1.0)
+        seam_translations = getattr(receptor, "periodic_face_translations", None)
+        if seam_translations is not None:
+            # A receptor on the neighbor side of a periodic seam sees the face
+            # at its own lattice image.
+            translations = np.asarray(seam_translations)[face_ids]
+            reference_points = (
+                reference_points
+                + np.where(orientation[:, None] < 0.0, translations, 0.0)[:, None, :]
+            )
         reference_normals = orientation[:, None] * (
             reference_vectors / reference_face_measures[:, None]
         )
@@ -674,6 +666,8 @@ def _prepare_overset_face_artifact(
             raise ValueError(
                 "Overset receptor face artifacts are stale or do not match the identified physical faces."
             )
+        # Mixed triangle/quadrilateral faces pad their quadrature with zero
+        # weights; those points carry no measure and no flux.
         normal_norms = np.linalg.norm(face_normals, axis=-1)
         if (
             np.any(~np.isfinite(face_points))
@@ -681,36 +675,47 @@ def _prepare_overset_face_artifact(
             or np.any(~np.isfinite(face_measures))
             or np.any(~np.isfinite(normal_norms))
             or np.any(np.abs(normal_norms - 1.0) > tolerance_)
-            or np.any(face_measures <= 0.0)
+            or np.any(face_measures < 0.0)
+            or np.any(np.sum(face_measures, axis=-1) <= 0.0)
         ):
             raise ValueError(
-                "Overset receptor face artifacts require finite unit normals and positive measures."
+                "Overset receptor face artifacts require finite unit normals, "
+                "nonnegative quadrature measures and positive face measures."
             )
-        face_artifact_id_ = (
-            canonical_fingerprint(
-                {
-                    "kind": "unstructured-overset-face-artifact",
-                    "donor_geometry": donor.geometry_id,
-                    "receptor_geometry": receptor.geometry_id,
-                    "epoch_id": epoch_,
-                    "face_ids": array_tree_fingerprint(face_ids),
-                    "points": array_tree_fingerprint(face_points),
-                    "normals": array_tree_fingerprint(face_normals),
-                    "measures": array_tree_fingerprint(face_measures),
-                    "cells": array_tree_fingerprint(face_cells),
-                }
-            )
-            if face_artifact_id is None
-            else str(face_artifact_id)
+        route_faces, route_face_fractions = _prepare_overset_route_faces(
+            routes_data, face_cells, receptor_route_faces
         )
-        if not face_artifact_id_:
+        if face_artifact_id is not None and not str(face_artifact_id):
             raise ValueError("face_artifact_id must be non-empty.")
+        face_artifact_id_ = canonical_fingerprint(
+            {
+                "kind": "unstructured-overset-oriented-face-artifact",
+                "authored_id": None
+                if face_artifact_id is None
+                else str(face_artifact_id),
+                "donor_geometry": donor.geometry_id,
+                "receptor_geometry": receptor.geometry_id,
+                "epoch_id": epoch_,
+                "face_ids": array_tree_fingerprint(face_ids),
+                "points": array_tree_fingerprint(face_points),
+                "normals": array_tree_fingerprint(face_normals),
+                "measures": array_tree_fingerprint(face_measures),
+                "cells": array_tree_fingerprint(face_cells),
+                "orientations": array_tree_fingerprint(orientation),
+                "route_faces": (
+                    None if route_faces is None else array_tree_fingerprint(route_faces)
+                ),
+            }
+        )
     else:
-        if face_artifact_id is not None:
+        if face_artifact_id is not None or receptor_route_faces is not None:
             raise ValueError(
-                "face_artifact_id requires a complete receptor face artifact."
+                "face_artifact_id and receptor_route_faces require a complete "
+                "receptor face artifact."
             )
         face_ids = face_points = face_normals = face_measures = face_cells = None
+        orientation = None
+        route_faces = route_face_fractions = None
         face_artifact_id_ = None
     return _OversetFaceArtifact(
         face_ids,
@@ -718,8 +723,64 @@ def _prepare_overset_face_artifact(
         face_normals,
         face_measures,
         face_cells,
+        orientation,
+        route_faces,
+        route_face_fractions,
         face_artifact_id_,
     )
+
+
+def _prepare_overset_route_faces(
+    routes_data: _OversetRoutes,
+    face_cells: np.ndarray,
+    receptor_route_faces: ArrayLike | None,
+    /,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Validate the static route-to-face map and its exact per-face weights.
+
+    Each overlap route supplies its donor trace to one certified receptor face
+    of its own receptor cell; several routes may share a face. A face's donor
+    trace is the overlap-measure-weighted mean of its routes, so the route
+    fractions of every face must sum to one.
+    """
+    if receptor_route_faces is None:
+        return None, None
+    route_faces_raw = np.asarray(receptor_route_faces)
+    measures = routes_data.measures
+    if route_faces_raw.shape != measures.shape or route_faces_raw.dtype.kind not in "iu":
+        raise ValueError(
+            "receptor_route_faces must contain one integer face index per overlap route."
+        )
+    route_faces = route_faces_raw.astype(np.int64)
+    face_count = face_cells.size
+    if np.any(route_faces < 0) or np.any(route_faces >= face_count):
+        raise ValueError("receptor_route_faces must index certified receptor faces.")
+    route_receptors = routes_data.receptors[
+        np.repeat(
+            np.arange(routes_data.receptors.size, dtype=np.int64),
+            np.diff(routes_data.offsets),
+        )
+    ]
+    if not np.array_equal(face_cells[route_faces], route_receptors):
+        raise ValueError(
+            "Every overlap route must map to a certified face of its receptor cell."
+        )
+    face_route_counts = np.bincount(route_faces, minlength=face_count)
+    if np.any(face_route_counts == 0):
+        raise ValueError("Every certified receptor face must carry an overlap route.")
+    face_totals = np.bincount(route_faces, weights=measures, minlength=face_count)
+    fractions = measures / face_totals[route_faces]
+    order = np.argsort(route_faces, kind="stable")
+    starts = np.concatenate(([0], np.cumsum(face_route_counts)[:-1]))
+    for face, start, count in zip(
+        range(face_count), starts.tolist(), face_route_counts.tolist(), strict=True
+    ):
+        weight_sum = math.fsum(fractions[order[start : start + count]].tolist())
+        if abs(weight_sum - 1.0) > 4.0 * count * np.finfo(np.float64).eps:
+            raise ValueError(
+                f"Overset route weights of receptor face {face} do not sum to one."
+            )
+    return route_faces.astype(np.int32), fractions
 
 
 class UnstructuredOversetPlan(StrictModule, NonTrainableState):
@@ -729,8 +790,13 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
     prepared discretizations. The corresponding global IDs are retained in
     the artifact so that a route map remains auditable when a mesh's local
     ordering changes. Certified interface geometry additionally carries
-    explicit physical ``receptor_face_ids``. All route endpoints must be active,
-    non-hole cells; receptor routes must additionally be fringe cells.
+    physical ``receptor_face_ids`` and ``receptor_face_orientations`` (+1 for
+    owner incidence, -1 for neighbor incidence, including periodic self-faces).
+    For the non-sliding correction, a static ``receptor_route_faces`` map assigns every overlap
+    route to one face of its receptor cell; several routes may share a face,
+    whose donor trace is then their overlap-weighted mean. All route endpoints
+    must be active, non-hole cells; receptor routes must additionally be fringe
+    cells.
     """
 
     donor_topology_id: str = eqx.field(static=True)
@@ -768,15 +834,18 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
     receptor_face_normals: Array | None
     receptor_face_measures: Array | None
     receptor_face_cells: Array | None
+    receptor_face_orientations: Array | None
+    receptor_route_faces: Array | None
+    receptor_route_face_fractions: Array | None
     report: UnstructuredOversetReport
     face_artifact_id: str | None = eqx.field(static=True)
-    interpolation_policy: str = eqx.field(static=True)
-    bounded_interpolation: bool = eqx.field(static=True)
+    policy_id: str = eqx.field(static=True)
     coverage_status: str = eqx.field(static=True)
     coverage_status_mask: Array
     tolerance: float = eqx.field(static=True)
     tolerance_id: str = eqx.field(static=True)
     epoch_id: str = eqx.field(static=True)
+    native_connectivity_id: str | None = eqx.field(static=True)
     identity: str = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
@@ -816,34 +885,32 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
         receptor_face_normals: ArrayLike | None = None,
         receptor_face_measures: ArrayLike | None = None,
         receptor_face_cells: ArrayLike | None = None,
+        receptor_face_orientations: ArrayLike | None = None,
+        receptor_route_faces: ArrayLike | None = None,
         face_artifact_id: str | None = None,
         receptor_cells_are_global_ids: bool = False,
         union_volume_certificate: ArrayLike | None = None,
-        interpolation_policy: str = "conservative",
-        policy: str | None = None,
-        conservation_policy: str | None = None,
-        coverage_policy: str | None = None,
-        bounded_interpolation: bool | None = None,
-        bounded: bool | None = None,
+        native_connectivity_id: str | None = None,
     ) -> None:
+        if native_connectivity_id is not None and (
+            not isinstance(native_connectivity_id, str)
+            or not native_connectivity_id
+            or native_connectivity_id != native_connectivity_id.strip()
+        ):
+            raise ValueError(
+                "native_connectivity_id must be a nonempty canonical identifier or None."
+            )
         policy_data = _resolve_overset_policy(
             donor,
             receptor,
             tolerance=tolerance,
             tolerance_id=tolerance_id,
             epoch_id=epoch_id,
-            interpolation_policy=interpolation_policy,
-            policy=policy,
-            conservation_policy=conservation_policy,
-            coverage_policy=coverage_policy,
-            bounded_interpolation=bounded_interpolation,
-            bounded=bounded,
         )
         tolerance_ = policy_data.tolerance
         tolerance_id_ = policy_data.tolerance_id
         epoch_ = policy_data.epoch_id
-        policy_ = policy_data.interpolation_policy
-        bounded_ = policy_data.bounded
+        policy_id_ = policy_data.policy_id
         routes_data = _prepare_overset_routes(
             donor,
             receptor,
@@ -920,6 +987,8 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
             receptor_face_normals=receptor_face_normals,
             receptor_face_measures=receptor_face_measures,
             receptor_face_cells=receptor_face_cells,
+            receptor_face_orientations=receptor_face_orientations,
+            receptor_route_faces=receptor_route_faces,
             face_artifact_id=face_artifact_id,
         )
         face_ids = faces.face_ids
@@ -972,10 +1041,24 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
             None if face_measures is None else jnp.asarray(face_measures)
         )
         self.receptor_face_cells = None if face_cells is None else jnp.asarray(face_cells)
+        self.receptor_face_orientations = (
+            None
+            if faces.face_orientations is None
+            else jnp.asarray(faces.face_orientations)
+        )
         self.face_artifact_id = face_artifact_id_
-        self.interpolation_policy = policy_
+        self.receptor_route_faces = (
+            None
+            if faces.route_faces is None
+            else jnp.asarray(faces.route_faces, dtype=jnp.int32)
+        )
+        self.receptor_route_face_fractions = (
+            None
+            if faces.route_face_fractions is None
+            else jnp.asarray(faces.route_face_fractions)
+        )
+        self.policy_id = policy_id_
         self.coverage_status_mask = jnp.asarray(coverage_status_mask)
-        self.bounded_interpolation = bounded_
         self.coverage_status = coverage_status_
         self.tolerance = tolerance_
         self.tolerance_id = tolerance_id_
@@ -1045,12 +1128,24 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
                 "face_cells": (
                     None if face_cells is None else array_tree_fingerprint(face_cells)
                 ),
-                "policy": policy_,
+                "face_orientations": (
+                    None
+                    if faces.face_orientations is None
+                    else array_tree_fingerprint(faces.face_orientations)
+                ),
+                "route_faces": (
+                    None
+                    if faces.route_faces is None
+                    else array_tree_fingerprint(faces.route_faces)
+                ),
+                "policy": policy_id_,
                 "tolerance": tolerance_,
                 "tolerance_id": tolerance_id_,
                 "epoch_id": epoch_,
+                "native_connectivity_id": native_connectivity_id,
             }
         )
+        self.native_connectivity_id = native_connectivity_id
         self.identity = identity
         self.plan_id = identity
 
@@ -1076,7 +1171,8 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
         ):
             raise ValueError("Overset receptor geometry is stale.")
 
-    def interpolate(self, donor_cell_averages: ArrayLike, /) -> Array:
+    def remap_to_receptors(self, donor_cell_averages: ArrayLike, /) -> Array:
+        """Return conservative overlap averages for the complete receptor cover."""
         donor = jnp.asarray(donor_cell_averages)
         if donor.ndim < 1 or donor.shape[0] != self.donor_eligible.size:
             raise ValueError("Overset donor values must begin with donor cell count.")
@@ -1088,17 +1184,9 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
             (self.receptor_cells.size,) + donor.shape[1:], dtype=donor.dtype
         )
         receptor = receptor.at[self.receptor_routes].add(weighted)
-        interpolated = receptor / self.receptor_volumes.astype(donor.dtype).reshape(
+        return receptor / self.receptor_volumes.astype(donor.dtype).reshape(
             (-1,) + trailing
         )
-        if self.bounded_interpolation:
-            lower = jnp.full(receptor.shape, jnp.inf, dtype=interpolated.dtype)
-            upper = jnp.full(receptor.shape, -jnp.inf, dtype=interpolated.dtype)
-            donor_routes = donor[self.donor_indices]
-            lower = lower.at[self.receptor_routes].min(donor_routes)
-            upper = upper.at[self.receptor_routes].max(donor_routes)
-            interpolated = jnp.minimum(jnp.maximum(interpolated, lower), upper)
-        return interpolated
 
     def apply(
         self, receptor_cell_averages: ArrayLike, donor_cell_averages: ArrayLike, /
@@ -1108,24 +1196,45 @@ class UnstructuredOversetPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "Overset receptor values must begin with receptor cell count."
             )
-        interpolated = self.interpolate(donor_cell_averages)
-        return receptor.at[self.receptor_cells].set(interpolated)
+        remapped = self.remap_to_receptors(donor_cell_averages)
+        return receptor.at[self.receptor_cells].set(remapped)
 
     def conservation_defect(
-        self, donor_cell_averages: ArrayLike, interpolated_receptor: ArrayLike, /
+        self,
+        donor_cell_averages: ArrayLike,
+        remapped_receptor: ArrayLike,
+        /,
+        *,
+        receptor_layout: ReceptorValueLayout = "routed",
     ) -> Array:
+        """Return the content defect of the conservative physical overlap remap.
+
+        ``receptor_layout="routed"`` (the default) interprets ``remapped_receptor``
+        in ``receptor_cells`` route order, matching :meth:`remap_to_receptors`.
+        ``receptor_layout="native"`` interprets it in full native receptor cell
+        order, matching :meth:`apply`, and gathers ``self.receptor_cells``.
+        """
+        layout = parse(receptor_layout, ReceptorValueLayout, "receptor_layout")
         donor = jnp.asarray(donor_cell_averages)
-        receptor = jnp.asarray(interpolated_receptor)
+        receptor = jnp.asarray(remapped_receptor)
         if donor.ndim < 1 or donor.shape[0] != self.donor_eligible.size:
             raise ValueError("Overset donor values must begin with donor cell count.")
         if receptor.ndim < 1:
             raise ValueError("Overset receptor values must have a cell axis.")
-        if receptor.shape[0] == self.receptor_mask.size:
-            receptor = receptor[self.receptor_cells]
-        elif receptor.shape[0] != self.receptor_cells.size:
-            raise ValueError(
-                "Overset receptor values must contain either all cells or routed cells."
-            )
+        match layout:
+            case "routed":
+                if receptor.shape[0] != self.receptor_cells.size:
+                    raise ValueError(
+                        "Routed overset receptor values must match receptor_cells length."
+                    )
+            case "native":
+                if receptor.shape[0] != self.receptor_mask.size:
+                    raise ValueError(
+                        "Native overset receptor values must match total receptor cell count."
+                    )
+                receptor = receptor[self.receptor_cells]
+            case other:
+                assert_never(other)
         trailing = (1,) * (donor.ndim - 1)
         donor_terms = donor[self.donor_indices] * self.overlap_measures.astype(
             donor.dtype

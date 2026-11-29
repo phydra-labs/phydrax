@@ -14,13 +14,17 @@ from OCP.gp import gp_Pnt
 from OCP.TopoDS import TopoDS_Face
 
 import phydrax as phx
+from phydrax.geometry.brep._constructors import BRepTessellationPolicy
 from phydrax.geometry.multiregion_surface import (
     multiregion_sheet_views,
     PreparedMultiRegionSurface,
     seed_double_bubble,
 )
 from phydrax.geometry.surface import InterfaceSide
+from phydrax.interchange import import_occt_shape
 from phydrax.meshing import MeshInterfaceAttachment, MeshPart
+from phydrax.meshing._association import _compose, GeometryAssociationArchiveRecipe
+from phydrax.meshing._association_routes import incidence_pairs
 from phydrax.solver.coupling import (
     InterfaceBinding,
     InterfaceEndpoint,
@@ -44,24 +48,26 @@ def _rectangle(x0: float, x1: float) -> TopoDS_Face:
     return BRepBuilderAPI_MakeFace(polygon.Wire()).Face()
 
 
-def _plate_projection(width: float) -> phx.geometry.PreparedBRepProjection:
+def _plate_projection(width: float) -> phx.geometry.AbstractBRepProjection:
     """Two rectangles sharing the B-Rep edge x = 0; ``width`` sets the right one."""
     shape = BRepAlgoAPI_Fuse(_rectangle(-1.0, 0.0), _rectangle(0.0, width)).Shape()
-    model = phx.geometry.model_from_occt_shape(
+    model = import_occt_shape(
         shape,
         coordinate_contract=_CONTRACT,
-        linear_deflection=0.05,
-        angular_deflection=0.2,
-    )
-    return phx.geometry.prepare_brep_projection(model, shape, embedding=_EMBEDDING)
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.05,
+            angular_deflection=0.2,
+        ),
+    ).model
+    return phx.geometry.prepare_brep_projection(model, embedding=_EMBEDDING)
 
 
-def _entity_at(
-    projection: phx.geometry.PreparedBRepProjection,
+def _entity_index_at(
+    projection: phx.geometry.AbstractBRepProjection,
     dimension: int,
     point: tuple[float, float],
-) -> str:
-    """The unique B-Rep entity of ``dimension`` passing through ``point``."""
+) -> int:
+    """Index of the unique B-Rep entity of ``dimension`` passing through ``point``."""
     count = int(np.asarray(projection.entity_counts)[dimension])
     projected = projection.project(
         np.repeat(np.asarray([point], dtype=np.float64), count, axis=0),
@@ -70,8 +76,20 @@ def _entity_at(
     )
     matches = np.flatnonzero(np.asarray(projected.residuals) < 1e-12)
     assert matches.size == 1
+    return int(matches[0])
+
+
+def _entity_at(
+    projection: phx.geometry.AbstractBRepProjection,
+    dimension: int,
+    point: tuple[float, float],
+) -> str:
+    """The ID of the unique B-Rep entity of ``dimension`` passing through ``point``."""
     return phx.geometry.brep_entity_id(
-        projection.source_revision, dimension, int(matches[0])
+        projection.source_id,
+        projection.source_revision,
+        dimension,
+        _entity_index_at(projection, dimension, point),
     )
 
 
@@ -100,7 +118,7 @@ class PlateSide:
 
 
 def _plate_side(
-    projection: phx.geometry.PreparedBRepProjection,
+    projection: phx.geometry.AbstractBRepProjection,
     name: str,
     bounds: tuple[float, float],
     count: int,
@@ -165,7 +183,7 @@ def _wall(side: PlateSide, wall_entity: str) -> MeshInterfaceAttachment:
 class Plate:
     """Two independently meshed parts of one two-face B-Rep revision."""
 
-    projection: phx.geometry.PreparedBRepProjection
+    projection: phx.geometry.AbstractBRepProjection
     wall_entity: str
     left_face: str
     source: InterfaceSource
@@ -215,7 +233,7 @@ def test_two_sided_mesh_binding_orders_sides_by_authoritative_normal(
     projected = plate.projection.project(
         np.asarray([[0.0, 0.5]]),
         np.asarray([1], dtype=np.int64),
-        np.asarray([int(plate.wall_entity.rsplit(":", 1)[1])], dtype=np.int64),
+        np.asarray([_entity_index_at(plate.projection, 1, (0.0, 0.5))], dtype=np.int64),
     )
     tangent = np.asarray(projected.tangents)[0, 0]
     expected = int(np.sign(tangent[1]))
@@ -237,6 +255,12 @@ def test_two_sided_mesh_binding_orders_sides_by_authoritative_normal(
         sorted((plate.left.wall.patch_id, plate.left.region.zone_id))
     )
     binding.require_current(phx.meshing.MeshAssembly((plate.left.part, plate.right.part)))
+    # The recorded orientation witness survives the association's archive form.
+    for association in (plate.left.edges, plate.right.edges):
+        restored = GeometryAssociationArchiveRecipe.from_association(
+            association
+        ).restore()
+        np.testing.assert_array_equal(restored.orientations, association.orientations)
 
 
 def _oriented(plate: Plate) -> tuple[MeshInterfaceAttachment, MeshInterfaceAttachment]:
@@ -261,7 +285,9 @@ def _other_revision(plate: Plate) -> InterfaceBinding:
     # Same topology, same wall geometry, same entity index: only the revision differs.
     other = _plate_projection(1.5)
     entity = _entity_at(other, 1, (0.0, 0.5))
-    assert entity.rsplit(":", 2)[1:] == plate.wall_entity.rsplit(":", 2)[1:]
+    assert _entity_index_at(other, 1, (0.0, 0.5)) == _entity_index_at(
+        plate.projection, 1, (0.0, 0.5)
+    )
     assert other.source_revision != plate.projection.source_revision
     source = InterfaceSource(other.source_id, other.source_revision, (entity,))
     minus, plus = _oriented(plate)
@@ -688,3 +714,106 @@ def test_law_sides_must_lie_on_the_attached_mesh_wall(plate: Plate) -> None:
         endpoint.require_side(
             owners, sites[:1], outward[:1], facets=(edges.entity_set_id, rows[:1])
         )
+
+
+def test_plate_entity_associations_match_independent_centroid_classification() -> None:
+    projection = _plate_projection(1.0)
+    mesh = _grid_mesh(-1.0, 0.0, 4)
+    vertices = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)
+    points = np.asarray(mesh.coordinates, dtype=np.float64)
+    relation = mesh.topology.incidences[0].relation
+    valid = np.asarray(relation.valid, dtype=np.bool_).reshape(-1)
+    vertex_rows = np.asarray(relation.source_indices, dtype=np.int64).reshape(-1)[valid]
+    edge_rows = np.asarray(relation.target_indices, dtype=np.int64).reshape(-1)[valid]
+    edge_points = np.zeros((mesh.entity_set(1).count, 2), dtype=np.float64)
+    counts = np.bincount(edge_rows, minlength=edge_points.shape[0])
+    np.add.at(edge_points, edge_rows, points[vertex_rows])
+    edge_points /= counts[:, None]
+    cell_points = np.mean(
+        points[np.asarray(mesh.blocks[0].vertices, dtype=np.int64)], axis=1
+    )
+    source = phx.meshing.certify_cell_mesh(mesh, _CONTRACT, associations=(vertices,))
+    levels = phx.meshing.BRepAssociationTransfer(projection, policy=_POLICY).classes(
+        source
+    )
+
+    for dimension, centroids in ((1, edge_points), (2, cell_points)):
+        actual = phx.meshing.associate_mesh_entities(
+            mesh, vertices, projection, dimension, policy=_POLICY
+        )
+        expected = projection.classify(
+            centroids, tolerance=_POLICY.classification_tolerance
+        )
+        np.testing.assert_array_equal(
+            np.asarray(actual.target_global_ids),
+            np.asarray(mesh.entity_set(dimension).entity_ids),
+        )
+        np.testing.assert_array_equal(actual.source_dimensions, expected.dimensions)
+        np.testing.assert_array_equal(actual.source_indices, expected.indices)
+        np.testing.assert_array_equal(levels[dimension].dimensions, expected.dimensions)
+        np.testing.assert_array_equal(levels[dimension].indices, expected.indices)
+        assert np.all(levels[dimension].resolved)
+        assert np.all(np.asarray(actual.resolved))
+
+
+def test_incidence_consumer_returns_sorted_exact_vertex_closures() -> None:
+    mesh = _grid_mesh(-1.0, 0.0, 4)
+    relation = mesh.topology.incidences[0].relation
+    valid = np.asarray(relation.valid, dtype=np.bool_).reshape(-1)
+    vertices = np.asarray(relation.source_indices, dtype=np.int64).reshape(-1)[valid]
+    edges = np.asarray(relation.target_indices, dtype=np.int64).reshape(-1)[valid]
+    expected_edges = np.asarray(
+        sorted(set(zip(vertices.tolist(), edges.tolist()))), dtype=np.int64
+    )
+    expected_cells = np.asarray(
+        sorted(
+            {
+                (vertex, cell)
+                for cell, row in enumerate(np.asarray(mesh.blocks[0].vertices))
+                for vertex in row.tolist()
+            }
+        ),
+        dtype=np.int64,
+    )
+    np.testing.assert_array_equal(incidence_pairs(mesh, 0, 1), expected_edges)
+    np.testing.assert_array_equal(incidence_pairs(mesh, 0, 2), expected_cells)
+
+
+def test_composed_incidence_preserves_pairs_across_packing_bound() -> None:
+    bound = 2**32
+    first = np.asarray(
+        (
+            (0, 0),
+            (0, 1),
+            (bound - 1, 2),
+            (bound, 3),
+            (bound + 1, 4),
+            (0, 5),
+        ),
+        dtype=np.int64,
+    )
+    second = np.asarray(
+        (
+            (0, 1),
+            (1, bound + 1),
+            (2, bound),
+            (3, bound - 1),
+            (4, bound + 1),
+            (5, 1),
+        ),
+        dtype=np.int64,
+    )
+    expected = np.asarray(
+        (
+            (0, 1),
+            (0, bound + 1),
+            (bound - 1, bound),
+            (bound, bound - 1),
+            (bound + 1, bound + 1),
+        ),
+        dtype=np.int64,
+    )
+    actual = _compose(first, second, unique=True)
+    assert actual.dtype == np.dtype(np.int64)
+    assert actual.shape == (5, 2)
+    np.testing.assert_array_equal(actual, expected)

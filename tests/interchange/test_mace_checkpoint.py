@@ -15,6 +15,7 @@ import zipfile
 from collections.abc import Mapping, Sequence
 from importlib import metadata
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, NoReturn
 
 import jax
@@ -67,6 +68,7 @@ from tests._support.mace_source import (
     les_provider,
     native_case,
     ONE_LAYER_INVARIANT_READOUT,
+    provider_energy_gradient_reference,
     provider_runtime,
     reduced_cg_provider,
     RELEASE_FIXTURES,
@@ -76,6 +78,7 @@ from tests._support.mace_source import (
     TWO_LAYER_RESIDUAL_AGNESI_ZBL,
     within,
 )
+from tests.fixtures.mace_torch_0_3_16.generate import five_point_energy_gradient
 from tools.mace_checkpoint_campaign import CAMPAIGN_ROWS
 
 
@@ -124,7 +127,63 @@ def test_provider_record_files_stream_and_validate_size(
             _mace_worker._verify_record_files(distribution)
 
 
-@pytest.mark.parametrize("fault", ("overwrite", "replace", "touch", "nonregular"))
+def test_provider_record_files_compare_path_and_handle_stats_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows reports st_ctime through path queries differently from handle
+    # queries; an unchanged file still verifies when the two disagree.
+    payload = b"provider file"
+    location = tmp_path / "provider.bin"
+    location.write_bytes(payload)
+    digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=")
+    info = tmp_path / "provider.dist-info"
+    info.mkdir()
+    (info / "RECORD").write_text(
+        f"provider.bin,sha256={digest.decode('ascii')},{len(payload)}\n",
+        encoding="utf-8",
+    )
+    distribution = metadata.Distribution.at(info)
+    original_stat = Path.stat
+
+    def path_stat(self: Path, *, follow_symlinks: bool = True) -> Any:
+        value = original_stat(self, follow_symlinks=follow_symlinks)
+        if self != location:
+            return value
+        return SimpleNamespace(
+            st_dev=value.st_dev,
+            st_ino=value.st_ino,
+            st_mode=value.st_mode,
+            st_size=value.st_size,
+            st_mtime_ns=value.st_mtime_ns,
+            st_ctime_ns=value.st_ctime_ns + 1_000,
+        )
+
+    monkeypatch.setattr(Path, "stat", path_stat)
+    assert _mace_worker._verify_record_files(distribution) == 1
+
+
+@pytest.mark.parametrize(
+    "fault",
+    (
+        "overwrite",
+        # Windows refuses to replace a file held open without FILE_SHARE_DELETE,
+        # so the replace race cannot occur there.
+        pytest.param(
+            "replace",
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="POSIX replace of an open file"
+            ),
+        ),
+        "touch",
+        # Unprivileged Windows hosts cannot create symbolic links.
+        pytest.param(
+            "nonregular",
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="POSIX unprivileged symbolic links"
+            ),
+        ),
+    ),
+)
 def test_provider_record_files_refuse_stat_mutations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
@@ -1749,6 +1808,13 @@ def _assert_family_conversion(
         == declaration["mace_torch_release"]
     )
     for case, reference in zip(cases, oracle.cases, strict=True):
+        gates = FLOAT64_GATES
+        if declaration.get("radial_type") == "chebyshev":
+            # mace-torch's Chebyshev basis has no autograd: its forces and
+            # stress are not the energy gradient, which native returns.
+            reference, gates = provider_energy_gradient_reference(
+                source, case, reference, provider=provider, head="Default"
+            )
         potential = conversion.potential
         if latent:
             potential = dataclasses.replace(
@@ -1757,13 +1823,13 @@ def _assert_family_conversion(
                 latent_resources=latent_resources(definition, case.cell),
             ).reconstruct({})
         native = native_case(potential, case)
-        assert within(native["energy"], reference.energy, FLOAT64_GATES["energy"]), (
+        assert within(native["energy"], reference.energy, gates["energy"]), (
             native["energy"],
             reference.energy,
         )
-        assert within(native["forces"], reference.forces, FLOAT64_GATES["forces"])
+        assert within(native["forces"], reference.forces, gates["forces"])
         if case.periodic:
-            assert within(native["stress"], reference.stress, FLOAT64_GATES["stress"])
+            assert within(native["stress"], reference.stress, gates["stress"])
     return conversion
 
 
@@ -1814,6 +1880,43 @@ def test_family_source_matches_independent_provider_oracle(
     # unchanged inventory reproduces the conversion exactly.
     rebuilt = conversion.reconstruct({})
     assert rebuilt.architecture_id == conversion.potential.architecture_id
+
+
+def test_chebyshev_oracle_stencil_is_the_energy_gradient_and_virial() -> None:
+    # The [chebyshev-agnesi] provider row and the committed fixture share this
+    # stencil; on a quartic energy (exact for five points up to rounding) it
+    # returns -dE/dx and the provider virial -dE/d(symmetric strain).
+    rng = np.random.default_rng(5)
+    positions = rng.normal(size=(3, 3))
+    cell = np.diag([2.4, 2.2, 2.6]) + 0.1 * rng.normal(size=(3, 3))
+    linear = rng.normal(size=3)
+    quadratic = rng.normal(size=(3, 3))
+    quadratic = quadratic + quadratic.T
+
+    def energy(x: np.ndarray) -> float:
+        return float(
+            np.sum(x @ linear)
+            + 0.5 * np.einsum("ar,rc,ac->", x, quadratic, x)
+            + 0.1 * np.sum(x**4)
+        )
+
+    calls = []
+
+    def energies(points: list[tuple[np.ndarray, np.ndarray | None]]) -> list[float]:
+        calls.append(len(points))
+        return [energy(moved) for moved, _ in points]
+
+    gradient = positions @ quadratic + linear + 0.4 * positions**3
+    result = five_point_energy_gradient(energies, positions, cell)
+    np.testing.assert_allclose(result["forces"], -gradient, rtol=0.0, atol=1e-9)
+    moment = positions.T @ gradient
+    np.testing.assert_allclose(
+        result["virials"][0], -0.5 * (moment + moment.T), rtol=0.0, atol=1e-9
+    )
+    # One batched provider evaluation per configuration: 4 points per
+    # coordinate and per strain component.
+    assert calls == [4 * (positions.size + 9)]
+    assert "virials" not in five_point_energy_gradient(energies, positions, None)
 
 
 def test_trusted_full_object_family_converts_like_its_state_dict(
@@ -1987,6 +2090,8 @@ _COMMITTED_FAMILY_CASES = {
         "two_maceles",
     ),
 }
+# Generated only where the caller supplies the rights-gated LES provider.
+_LES_GATED_CASES = frozenset({"two_maceles"})
 
 
 def _committed_structure(manifest: Mapping[str, Any], name: str) -> Any:
@@ -2015,6 +2120,8 @@ def test_committed_family_fixture_matches_its_provider_evaluation(
     from phydrax.atomistic._latent_electrostatics import LatentEwaldDefinition
 
     manifest = committed_manifest(release)
+    if case in _LES_GATED_CASES and case not in manifest["cases"]:
+        pytest.skip("MACELES fixtures need the rights-gated LES provider (NOTICE).")
     assert case in manifest["cases"], (
         f"Regenerate tests/fixtures/mace_torch_{release.replace('.', '_')} with "
         "its generate.py and the pinned provider."
@@ -2057,3 +2164,40 @@ def test_committed_family_fixture_matches_its_provider_evaluation(
                 -fixture[prefix + "virials"][0],
                 FLOAT64_GATES["stress"],
             )
+
+
+@pytest.mark.parametrize("release", sorted(_COMMITTED_FAMILY_CASES))
+def test_committed_fixture_records_its_regeneration_gates(release: str) -> None:
+    # Fixtures are self-consistent on their generating host, not bitwise across
+    # hosts; the family evaluation above checks them under exactly these gates.
+    manifest = committed_manifest(release)
+    gates = {name: tuple(gate) for name, gate in manifest["gates"].items()}
+    assert gates == FLOAT64_GATES
+    assert set(manifest["host"]) == {"machine", "platform", "python"}
+    assert manifest["provider"]["mace-torch"] == release
+
+
+@pytest.mark.parametrize("release", sorted(_COMMITTED_FAMILY_CASES))
+def test_committed_attention_fixture_is_a_dyadic_model_without_gradients(
+    release: str,
+) -> None:
+    # The provider's attention edge network dominates the state; the fixture is
+    # the exact dyadic-rounded model (its oracle evaluated on it), without the
+    # parameter gradients no family test reads.
+    declaration = committed_manifest(release)["cases"]["two_attention"]
+    exponent = declaration["dyadic_weight_exponent"]
+    assert 6 <= exponent <= 10
+    assert declaration["parameter_gradients"] is False
+    path = RELEASE_FIXTURES[release] / "two_attention.npz"
+    assert path.stat().st_size <= 1_000_000
+    fixture = np.load(path)
+    assert not [name for name in fixture.files if "/parameter_gradient/" in name]
+    edge_networks = [
+        name
+        for name in fixture.files
+        if ".conv_tp_weights." in name or ".linear_down.weight" in name
+    ]
+    assert edge_networks
+    for name in edge_networks:
+        scaled = np.ldexp(fixture[name], exponent)
+        np.testing.assert_array_equal(scaled, np.round(scaled))

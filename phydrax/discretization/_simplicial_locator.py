@@ -4,8 +4,8 @@
 
 from __future__ import annotations
 
-import abc
-from enum import IntEnum
+import threading
+import weakref
 from typing import final, Literal, TypeAlias
 
 import equinox as eqx
@@ -13,30 +13,50 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.typing import ArrayLike
+from jax.core import Tracer
 
 from phydrax.ein import contract
 
-from .._bvh import BVHBuildPolicy, PackedBVH, point_select_leaf_items, prepare_bvh
+from .._bvh import (
+    BVHBuildPolicy,
+    host_tree_arrays,
+    PackedBVH,
+    point_select_leaf_items,
+    prepare_bvh,
+)
+from .._bvh_native import AffineTetrahedronLocator, native_point_queries
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._fixed_order import cross3, dot3, norm3, ordered_sum, product, root
+from .._jax_config import x64_enabled
+from .._meshcore import load_meshcore, MeshcoreLibrary
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..typing import Bool, checked, Dim, Float, Int32, Integer
+from ..typing import Bool, checked, ConvertibleToArray, Dim, Float, Int32, Integer
 from ._cell_geometry_validity import _bernstein_plan
+from ._cell_locator import (
+    AbstractCellLocator,
+    CellLocationResult,
+    CellLocationStatus,
+)
 from .fem._cell_map import PreparedFiniteElementCellMap
 
 
 # (reference points, converged, first converged iteration, ever-valid geometry)
 _NewtonCarry: TypeAlias = tuple[Array, Array, Array, Array]
+# Rows (point x candidate x seed) Newton-resolved at once by a locator.
+_RESOLVE_ROW_BUDGET = 1 << 14
 
-
-class CellLocationStatus(IntEnum):
-    LOCATED = 0
-    OUTSIDE = 1
-    DEGENERATE_CELL = 2
-    NONFINITE = 3
-    RESOURCE_EXCEEDED = 4
-    INVERSE_MAP_EXHAUSTED = 5
+# Host-native preparation is derived, not part of the locator's PyTree or ID.
+# Cache only immutable arrays; the handle must not retain its owning locator.
+_NATIVE_LOCATORS: dict[
+    int,
+    tuple[
+        weakref.ref[PreparedSimplicialCellLocator],
+        MeshcoreLibrary,
+        AffineTetrahedronLocator,
+    ],
+] = {}
+_NATIVE_LOCATORS_LOCK = threading.Lock()
 
 
 @final
@@ -86,33 +106,6 @@ class SimplicialLocationPolicy(StrictModule, NonTrainableState):
         )
 
 
-@final
-class CellLocationResult(StrictModule):
-    """Located cell, reference coordinates, and every containing candidate.
-
-    `cell_ids` is the lowest-index containing cell (`-1` when none).
-    `candidate_cells` lists each bounded candidate cell that contains the point
-    (`-1` otherwise) with its `candidate_reference` coordinates, so consumers
-    resolving non-smooth loci see every containing cell rather than one.
-    `candidate_count` is the number of containing candidates.
-    """
-
-    cell_ids: Array
-    reference_coordinates: Array
-    barycentric: Array
-    geometry_residual: Array
-    iterations: Array
-    jacobian_condition: Array
-    inside: Array
-    used_fallback: Array
-    candidate_count: Array
-    status: Array
-    successful: Array
-    candidate_cells: Array
-    candidate_reference: Array
-    locator_id: str = eqx.field(static=True)
-
-
 class SegmentPointDim(Dim):
     """Independently traversed trajectories."""
 
@@ -147,26 +140,6 @@ class SegmentLocationResult(StrictModule):
     locator_id: str = eqx.field(static=True)
 
 
-class AbstractCellLocator(StrictModule):
-    """Inverse cell map of one prepared FE cell block.
-
-    `locate(points, cell_mask=None)` returns a `CellLocationResult` whose
-    candidates are restricted to cells where `cell_mask` is true. Simplicial
-    blocks use `PreparedSimplicialCellLocator`; other cell kinds require an
-    explicit implementation with the same result contract.
-    """
-
-    cell_map: eqx.AbstractVar[PreparedFiniteElementCellMap]
-    coordinates: eqx.AbstractVar[Array]
-    locator_id: eqx.AbstractVar[str]
-
-    @abc.abstractmethod
-    def locate(
-        self, points: ArrayLike, /, *, cell_mask: ArrayLike | None = None
-    ) -> CellLocationResult:
-        raise NotImplementedError
-
-
 def _certified_cell_bounds(
     cell_map: PreparedFiniteElementCellMap, coordinates: np.ndarray, /
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -196,9 +169,19 @@ def _certified_cell_bounds(
         * np.finfo(np.float64).eps
         * np.max(np.abs(cell_coordinates), axis=(1, 2))
     )
+    # The plan owns the table-rounding error model; enclose the node-value
+    # magnitudes used by its additional row-norm term.
+    basis_sum = np.zeros((basis.shape[0],), dtype=np.float64)
+    for column in range(basis.shape[1]):
+        basis_sum = np.nextafter(basis_sum + np.abs(basis[:, column]), np.inf)
+    node_magnitude = np.nextafter(
+        np.max(basis_sum) * np.max(np.abs(cell_coordinates), axis=(1, 2)), np.inf
+    )
+    table_rounding = np.nextafter(plan.conversion_rounding_norm * node_magnitude, np.inf)
+    rounding = np.nextafter(rounding + table_rounding, np.inf)
     return (
-        np.min(control, axis=1) - rounding[:, None],
-        np.max(control, axis=1) + rounding[:, None],
+        np.nextafter(np.min(control, axis=1) - rounding[:, None], -np.inf),
+        np.nextafter(np.max(control, axis=1) + rounding[:, None], np.inf),
     )
 
 
@@ -209,7 +192,9 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
     Candidate cells come from BVH item boxes that enclose each whole mapped
     cell: the Bernstein control net of the polynomial coordinate map (convex-hull
     property), not the coordinate nodes, so curved cells whose images bulge past
-    their nodes are never pruned.
+    their nodes are never pruned. Affine tetrahedra are inverted exactly by
+    signed-volume ratios instead of Newton iterations, in one fixed schedule
+    shared by the JAX and native routes, so both return identical results.
     """
 
     __strict_contract__ = True
@@ -228,7 +213,7 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
     def __init__(
         self,
         cell_map: PreparedFiniteElementCellMap,
-        coordinates: ArrayLike,
+        coordinates: ConvertibleToArray,
         policy: SimplicialLocationPolicy,
         /,
     ) -> None:
@@ -270,6 +255,8 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
                 "policy": policy.policy_id,
             }
         )
+        if self._native_affine_tetrahedra(values, None):
+            self._native_locator()
 
     @property
     def dimension(self) -> int:
@@ -284,9 +271,20 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
         return self.cell_map.coordinate_count
 
     def locate(
-        self, points: ArrayLike, /, *, cell_mask: ArrayLike | None = None
+        self,
+        points: ConvertibleToArray,
+        /,
+        *,
+        cell_mask: ConvertibleToArray | None = None,
     ) -> CellLocationResult:
-        values = jnp.asarray(points, dtype=self.coordinates.dtype)
+        values = (
+            points
+            if isinstance(points, np.ndarray)
+            and points.dtype == np.float64
+            and self.coordinates.dtype == jnp.float64
+            and x64_enabled()
+            else jnp.asarray(points, dtype=self.coordinates.dtype)
+        )
         if values.ndim != 2 or values.shape[1] != self.cell_map.ambient_dimension:
             raise ValueError("Locator points have incompatible ambient dimension.")
         if cell_mask is not None:
@@ -295,18 +293,293 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
                 raise ValueError(
                     "cell_mask must be a boolean array with one entry per cell."
                 )
+        if self._native_affine_tetrahedra(values, cell_mask):
+            return self._locate_affine_tetrahedra(values, cell_mask)
+        if isinstance(values, np.ndarray):
+            values = jnp.asarray(values, dtype=self.coordinates.dtype)
         point_count = values.shape[0]
         candidate_capacity = min(self.policy.maximum_candidates, self.cell_count)
-        candidates, candidate_valid, search_complete = point_select_leaf_items(
-            values,
-            bvh=self.bvh,
-            maximum_candidates=candidate_capacity,
-            tolerance=self.policy.reference_tolerance,
-        )
+        while True:
+            candidates, candidate_valid, search_complete = point_select_leaf_items(
+                values,
+                bvh=self.bvh,
+                maximum_candidates=candidate_capacity,
+                tolerance=self.policy.reference_tolerance,
+            )
+            if isinstance(values, Tracer) or bool(np.all(np.asarray(search_complete))):
+                break
+            if candidate_capacity == self.cell_count:
+                raise RuntimeError(
+                    "Complete BVH candidate search failed at full cell capacity."
+                )
+            candidate_capacity = min(
+                self.cell_count, max(candidate_capacity + 1, 2 * candidate_capacity)
+            )
         if cell_mask is not None:
             candidate_valid = (
                 candidate_valid & mask[jnp.where(candidate_valid, candidates, 0)]
             )
+        if not isinstance(values, Tracer):
+            # The search pads every point to the full capacity; only as many
+            # columns as the most candidates any point has carry work, so the
+            # valid candidates are moved first (keeping their order) and the
+            # padding beyond them is dropped before Newton resolution.
+            valid_counts = np.sum(np.asarray(candidate_valid), axis=1)
+            width = max(1, int(np.max(valid_counts, initial=0)))
+            if width < candidate_capacity:
+                order = jnp.argsort(~candidate_valid, axis=1, stable=True)[:, :width]
+                candidates = jnp.take_along_axis(candidates, order, axis=1)
+                candidate_valid = jnp.take_along_axis(candidate_valid, order, axis=1)
+                candidate_capacity = width
+        # Resolution works on point x candidate (x seed) rows, so points are
+        # resolved in chunks of at most _RESOLVE_ROW_BUDGET rows: the working
+        # set stays bounded whatever the number of query points.
+        if self._affine_tetrahedra:
+            resolve = _compiled_resolve_affine_tetrahedra
+            seed_count = 1
+        else:
+            resolve = _compiled_resolve_candidates
+            seed_count = min(
+                self.policy.maximum_seeds,
+                1 + self.cell_map.coordinate_element.reference_nodes.shape[0],
+            )
+        chunk = max(1, _RESOLVE_ROW_BUDGET // (candidate_capacity * seed_count))
+        parts = [
+            resolve(
+                self,
+                values[start : start + chunk],
+                candidates[start : start + chunk],
+                candidate_valid[start : start + chunk],
+                search_complete[start : start + chunk],
+            )
+            for start in range(0, point_count, chunk)
+        ]
+        if len(parts) == 1:
+            return parts[0]
+        return jax.tree.map(lambda *rows: jnp.concatenate(rows, axis=0), *parts)
+
+    @property
+    def _affine_tetrahedra(self) -> bool:
+        return (
+            self.cell_map.coordinate_element.degree == 1
+            and self.cell_map.reference_dimension == 3
+            and self.cell_map.ambient_dimension == 3
+        )
+
+    def _native_affine_tetrahedra(
+        self, values: Array | np.ndarray, cell_mask: ConvertibleToArray | None, /
+    ) -> bool:
+        """Whether `locate` runs natively: concrete float64 affine tetrahedra."""
+        return (
+            self._affine_tetrahedra
+            and values.dtype == jnp.float64
+            and self.coordinates.dtype == jnp.float64
+            and native_point_queries(
+                self.coordinates, self.cells, self.bvh, values, cell_mask
+            )
+        )
+
+    def _native_locator(self) -> AffineTetrahedronLocator:
+        library = load_meshcore()
+
+        def prepare() -> AffineTetrahedronLocator:
+            return AffineTetrahedronLocator(
+                library,
+                host_tree_arrays(self.bvh),
+                np.asarray(self.coordinates),
+                np.asarray(self.cells),
+                self.policy.reference_tolerance,
+            )
+
+        arrays = jax.tree.leaves((self.coordinates, self.cells, self.bvh))
+        if any(isinstance(array, Array) and array.is_deleted() for array in arrays):
+            raise RuntimeError("A native affine locator operand was deleted.")
+        if not all(isinstance(array, Array) for array in arrays):
+            return prepare()
+        key = id(self)
+        with _NATIVE_LOCATORS_LOCK:
+            entry = _NATIVE_LOCATORS.get(key)
+            if entry is not None and entry[0]() is self and entry[1] is library:
+                return entry[2]
+            prepared = prepare()
+            if entry is None:
+                weakref.finalize(self, _NATIVE_LOCATORS.pop, key, None)
+            _NATIVE_LOCATORS[key] = (weakref.ref(self), library, prepared)
+            return prepared
+
+    def _resolve_affine_tetrahedra(
+        self,
+        values: Array,
+        candidates: Array,
+        candidate_valid: Array,
+        search_complete: Array,
+        /,
+    ) -> CellLocationResult:
+        """Affine tetrahedra by exact signed-volume ratios, lowest accepting cell.
+
+        The schedule of `phydrax._fixed_order` and the native
+        `phx_mc_affine_tet_locator_query` agree bit for bit: a candidate with a
+        finite positive determinant accepts `r >= -tol`, `sum(r) <= 1 + tol`.
+        Reference coordinates are exact, so located points report zero
+        iterations and no seed fallback.
+        """
+        tolerance = self.policy.reference_tolerance
+        corners = self.coordinates[self.cells[candidates]]
+        origin = corners[:, :, 0]
+        e1 = corners[:, :, 1] - origin
+        e2 = corners[:, :, 2] - origin
+        e3 = corners[:, :, 3] - origin
+        c23 = cross3(e2, e3)
+        c31 = cross3(e3, e1)
+        c12 = cross3(e1, e2)
+        determinant = dot3(e1, c23)
+        geometry_valid = candidate_valid & jnp.isfinite(determinant) & (determinant > 0.0)
+        offset = values[:, None, :] - origin
+        reference = jnp.stack(
+            (
+                dot3(offset, c23) / determinant,
+                dot3(offset, c31) / determinant,
+                dot3(offset, c12) / determinant,
+            ),
+            axis=-1,
+        )
+        accepted = (
+            geometry_valid
+            & jnp.all(reference >= -tolerance, axis=-1)
+            & (ordered_sum(reference) <= 1.0 + tolerance)
+        )
+        sentinel = self.cell_count
+        order = jnp.argsort(
+            jnp.where(accepted, candidates, sentinel), axis=1, stable=True
+        )
+        sorted_accepted = jnp.take_along_axis(accepted, order, axis=1)
+        candidate_cells = jnp.where(
+            sorted_accepted, jnp.take_along_axis(candidates, order, axis=1), -1
+        )
+        candidate_reference = jnp.where(
+            sorted_accepted[..., None],
+            jnp.take_along_axis(reference, order[..., None], axis=1),
+            0.0,
+        )
+        finite = jnp.all(jnp.isfinite(values), axis=-1)
+        has_accepted = sorted_accepted[:, 0] & finite
+        inside = has_accepted & search_complete
+        degenerate = jnp.any(candidate_valid, axis=1) & ~jnp.any(geometry_valid, axis=1)
+        status = jnp.where(
+            ~finite,
+            int(CellLocationStatus.NONFINITE),
+            jnp.where(
+                ~search_complete,
+                int(CellLocationStatus.CANDIDATE_SEARCH_INCOMPLETE),
+                jnp.where(
+                    has_accepted,
+                    int(CellLocationStatus.LOCATED),
+                    jnp.where(
+                        degenerate,
+                        int(CellLocationStatus.DEGENERATE_CELL),
+                        int(CellLocationStatus.OUTSIDE),
+                    ),
+                ),
+            ),
+        ).astype(jnp.int32)
+        chosen = order[:, 0]
+        rows = jnp.arange(values.shape[0])
+        first = e1[rows, chosen]
+        second = e2[rows, chosen]
+        third = e3[rows, chosen]
+        selected = reference[rows, chosen]
+        mapped = (
+            (origin[rows, chosen] + product(first, selected[:, 0, None]))
+            + product(second, selected[:, 1, None])
+        ) + product(third, selected[:, 2, None])
+        residual = norm3(mapped - values)
+        jacobian = root((dot3(first, first) + dot3(second, second)) + dot3(third, third))
+        adjugate_rows = (c23[rows, chosen], c31[rows, chosen], c12[rows, chosen])
+        adjugate = root(
+            (
+                dot3(adjugate_rows[0], adjugate_rows[0])
+                + dot3(adjugate_rows[1], adjugate_rows[1])
+            )
+            + dot3(adjugate_rows[2], adjugate_rows[2])
+        )
+        condition = product(jacobian, adjugate / determinant[rows, chosen])
+        barycentric = jnp.concatenate(
+            ((1.0 - ordered_sum(selected))[:, None], selected), axis=1
+        )
+        point_count = values.shape[0]
+        return CellLocationResult(
+            jnp.where(inside, candidate_cells[:, 0], -1).astype(jnp.int32),
+            jnp.where(inside[:, None], selected, 0.0),
+            jnp.where(inside[:, None], barycentric, 0.0),
+            jnp.where(inside, residual, jnp.inf),
+            jnp.where(inside, 0, self.policy.maximum_iterations).astype(jnp.int32),
+            jnp.where(inside, condition, jnp.inf),
+            inside,
+            jnp.zeros((point_count,), dtype=jnp.bool_),
+            jnp.where(
+                inside, jnp.sum(sorted_accepted, axis=1, dtype=jnp.int32), 0
+            ).astype(jnp.int32),
+            status,
+            inside & finite,
+            jnp.where(inside[:, None], candidate_cells, -1).astype(jnp.int32),
+            jnp.where(inside[:, None, None], candidate_reference, 0.0),
+            search_complete,
+            (),
+            self.locator_id,
+        )
+
+    def _locate_affine_tetrahedra(
+        self, values: Array | np.ndarray, cell_mask: ConvertibleToArray | None, /
+    ) -> CellLocationResult:
+        """Native affine location over the same tree: `_resolve_affine_tetrahedra`.
+
+        The native search is always complete and lists every accepting cell.
+        """
+        located = self._native_locator().locate(
+            np.asarray(values),
+            cell_mask=None if cell_mask is None else np.asarray(cell_mask),
+        )
+        inside = located.status == int(CellLocationStatus.LOCATED)
+        reference = located.reference
+        barycentric = np.empty((values.shape[0], 4), dtype=np.float64)
+        barycentric[:, 0] = np.where(
+            inside, 1.0 - ((reference[:, 0] + reference[:, 1]) + reference[:, 2]), 0.0
+        )
+        # Native refusal already zeroes the reference coordinates.
+        barycentric[:, 1:] = reference
+        inside_array = jnp.asarray(inside)
+        point_count = values.shape[0]
+        return CellLocationResult(
+            jnp.asarray(located.cells, dtype=jnp.int32),
+            jnp.asarray(located.reference, dtype=values.dtype),
+            jnp.asarray(barycentric, dtype=values.dtype),
+            jnp.asarray(located.residual, dtype=values.dtype),
+            jnp.asarray(
+                np.where(inside, 0, self.policy.maximum_iterations), dtype=jnp.int32
+            ),
+            jnp.asarray(located.condition, dtype=values.dtype),
+            inside_array,
+            jnp.zeros((point_count,), dtype=jnp.bool_),
+            jnp.asarray(located.containing, dtype=jnp.int32),
+            jnp.asarray(located.status, dtype=jnp.int32),
+            inside_array,
+            jnp.asarray(located.candidates, dtype=jnp.int32),
+            jnp.asarray(located.candidate_reference, dtype=values.dtype),
+            jnp.ones((point_count,), dtype=jnp.bool_),
+            (),
+            self.locator_id,
+        )
+
+    def _resolve_candidates(
+        self,
+        values: Array,
+        candidates: Array,
+        candidate_valid: Array,
+        search_complete: Array,
+        /,
+    ) -> CellLocationResult:
+        """Newton-resolve every (point, candidate, seed) row and pick the cells."""
+        point_count, candidate_capacity = candidates.shape
         reference_dimension = self.dimension
         centroid_seed = jnp.full(
             (reference_dimension,), 1.0 / (reference_dimension + 1), dtype=values.dtype
@@ -430,7 +703,17 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
         candidate_choice = flat_choice // seed_count
         seed_choice = flat_choice % seed_count
         rows = jnp.arange(point_count)
-        inside = jnp.any(accepted, axis=(1, 2)) & search_complete
+        converged_valid = converged.reshape(
+            (point_count, candidate_capacity, seed_count)
+        ) & (evaluation.valid & flat_candidate_valid).reshape(
+            (point_count, candidate_capacity, seed_count)
+        )
+        has_containing_candidate = jnp.any(accepted, axis=(1, 2))
+        candidate_inverse_resolved = jnp.any(converged_valid, axis=2)
+        candidates_complete = search_complete & jnp.all(
+            ~candidate_valid | candidate_inverse_resolved, axis=1
+        )
+        inside = has_containing_candidate & candidates_complete
         cell_ids = jnp.where(inside, candidates[rows, candidate_choice], -1)
         reference_result = reference_all[rows, candidate_choice, seed_choice]
         residual_result = residual_all[rows, candidate_choice, seed_choice]
@@ -446,25 +729,24 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
             reference_all, candidate_seed[:, :, None, None], axis=2
         )[:, :, 0, :]
         candidate_cells = jnp.where(candidate_accepted, candidates, -1)
-        converged_valid = converged.reshape(
-            (point_count, candidate_capacity, seed_count)
-        ) & (evaluation.valid & flat_candidate_valid).reshape(
-            (point_count, candidate_capacity, seed_count)
-        )
         any_valid_geometry = jnp.any(
             ever_valid_geometry.reshape((point_count, candidate_capacity, seed_count)),
             axis=(1, 2),
         )
         has_candidates = jnp.any(candidate_valid, axis=1)
         outside_domain = (
-            (~inside)
-            & search_complete
+            (~has_containing_candidate)
+            & candidates_complete
             & ((~has_candidates) | jnp.any(converged_valid, axis=(1, 2)))
         )
         finite = jnp.all(jnp.isfinite(values), axis=-1)
-        candidate_exhausted = (~inside) & ~search_complete
+        candidate_exhausted = ~search_complete
         degenerate = (
-            (~inside) & has_candidates & ~any_valid_geometry & finite & search_complete
+            (~has_containing_candidate)
+            & has_candidates
+            & ~any_valid_geometry
+            & finite
+            & search_complete
         )
         status = jnp.where(
             ~finite,
@@ -480,7 +762,7 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
                         int(CellLocationStatus.DEGENERATE_CELL),
                         jnp.where(
                             candidate_exhausted,
-                            int(CellLocationStatus.RESOURCE_EXCEEDED),
+                            int(CellLocationStatus.CANDIDATE_SEARCH_INCOMPLETE),
                             int(CellLocationStatus.INVERSE_MAP_EXHAUSTED),
                         ),
                     ),
@@ -501,6 +783,8 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
             inside & finite,
             candidate_cells,
             jnp.where(candidate_accepted[:, :, None], candidate_reference, 0.0),
+            candidates_complete,
+            (),
             self.locator_id,
         )
 
@@ -526,7 +810,7 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
         """Return the single owning barycentric-gradient table, cell/local/ambient."""
         return self._affine_geometry()[1]
 
-    def affine_barycentric(self, points: ArrayLike, /) -> Array:
+    def affine_barycentric(self, points: ConvertibleToArray, /) -> Array:
         """Evaluate all affine cells, with shape (point, cell, local vertex)."""
         values = jnp.asarray(points, dtype=self.coordinates.dtype)
         if values.ndim != 2 or values.shape[1] != self.cell_map.ambient_dimension:
@@ -537,8 +821,8 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
 
     def locate_segment(
         self,
-        start: ArrayLike,
-        end: ArrayLike,
+        start: ConvertibleToArray,
+        end: ConvertibleToArray,
         /,
         *,
         maximum_segments: int | None = None,
@@ -606,6 +890,17 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
             tied,
             self.locator_id,
         )
+
+
+# One compiled Newton resolution per locator structure and chunk shape. Eager
+# execution would compile and retain a fresh loop executable (with its row
+# operands) on every call.
+_compiled_resolve_candidates = eqx.filter_jit(
+    PreparedSimplicialCellLocator._resolve_candidates
+)
+_compiled_resolve_affine_tetrahedra = eqx.filter_jit(
+    PreparedSimplicialCellLocator._resolve_affine_tetrahedra
+)
 
 
 def _vertex_star_routes(cells: np.ndarray, /) -> tuple[np.ndarray, np.ndarray]:

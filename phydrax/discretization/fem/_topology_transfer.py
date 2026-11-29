@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from math import isfinite
-from typing import Any, final, TYPE_CHECKING
+from collections.abc import Callable, Mapping
+from fractions import Fraction
+from functools import partial
+from math import isfinite, lcm
+from typing import Any, final, Literal, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -15,6 +17,11 @@ from jax import Array
 from jax.typing import ArrayLike
 from jaxtyping import PyTree
 
+from ..._coordinate_measure import (
+    CoordinateFrame,
+    CoordinateMeasure,
+    CoordinateMeasurePlan,
+)
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._polynomial._cubature import cubature_rule_data
 from ..._strict import StrictModule
@@ -37,24 +44,27 @@ from ...linalg import (
     transpose,
 )
 from ...linalg._operators import _generic_adjoint, _materialize_by_basis
+from ...linalg._sparse_rank import sparse_support_rank, SparseSupportRank
 from ...sparse import (
     EdgeRelation,
     linear_apply,
     linear_transpose_apply,
     RowRelation,
+    SparseCoordinateOperator,
     SparseLinearMap,
 )
-from ...typing import checked
+from ...typing import checked, parse
 from .._cell_mesh import CellMesh
 from .._spaces import DiscreteFieldSpace
 from .._topology_epoch import TopologyEpoch, TopologyEpochTransition
 from .._transfer import FieldTransfer, TransferProperties
 from ._generic import FiniteElementDiscretization
-from ._reference import FiniteElementSpec, lagrange_element
+from ._reference import discontinuous_element, FiniteElementSpec, lagrange_element
 
 
 if TYPE_CHECKING:
     from ...geometry import PreparedCommonRefinement
+    from .._distributed_field import DistributedSparseTransfer
 
 
 # Invariant claims are certified in the coefficient dtype up to this many ulps of
@@ -94,6 +104,32 @@ def _block_action(action: Callable[[Array], Array], values: ArrayLike, /) -> Arr
         raise ValueError("Transfer inputs require a leading DOF axis.")
     block = action(array.reshape((array.shape[0], -1)))
     return block.reshape((block.shape[0],) + array.shape[1:])
+
+
+def _project_exact_transfer_values(
+    values: list[Fraction], dtype: np.dtype, /
+) -> np.ndarray:
+    """Project exact nonzero entries without silently losing their support."""
+    try:
+        projected = np.asarray([float(value) for value in values], dtype=dtype)
+    except OverflowError as error:
+        raise ValueError("Exact transfer coefficients exceed execution range.") from error
+    if not np.all(np.isfinite(projected)) or any(
+        value != 0 and projected[index] == 0 for index, value in enumerate(values)
+    ):
+        raise ValueError("Exact transfer coefficients lose finite execution support.")
+    return projected
+
+
+type NestedNodalTransferSemantics = Literal["interpolate", "density", "intensive"]
+
+
+def _sparse_transfer_support(primal: AbstractLinearOperator, /) -> SparseSupportRank:
+    if not isinstance(primal, (SparseLinearMap, SparseCoordinateOperator)):
+        raise ValueError("Support reporting requires an explicitly sparse primal map.")
+    if isinstance(primal, SparseCoordinateOperator) and primal.block_shape is not None:
+        raise ValueError("Support reporting requires scalar sparse coordinates.")
+    return sparse_support_rank(primal.sparse_storage())
 
 
 class FiniteElementTopologyTransfer(StrictModule, NonTrainableState):
@@ -230,6 +266,44 @@ class FiniteElementTopologyTransfer(StrictModule, NonTrainableState):
     def target_size(self) -> int:
         return self.primal.target.size
 
+    def support_report(self, /) -> SparseSupportRank:
+        """Prepare host sparse support and rank bounds without a global dense matrix.
+
+        The singleton-row lower bound and structural upper bound certify the rank
+        of the stored execution matrix. ``exact_rank`` is set only when they meet.
+        """
+        return _sparse_transfer_support(self.primal)
+
+    def distributed(
+        self,
+        source_owner: ArrayLike,
+        target_owner: ArrayLike,
+        part_count: int,
+        /,
+    ) -> DistributedSparseTransfer:
+        """Prepare owner-local primal/transpose routes when the map is sparse."""
+        from .._distributed_field import DistributedSparseTransfer
+
+        if not isinstance(self.primal, (SparseLinearMap, SparseCoordinateOperator)):
+            raise ValueError(
+                "Owner-local topology transfer requires an explicit sparse primal map."
+            )
+        if (
+            isinstance(self.primal, SparseCoordinateOperator)
+            and self.primal.block_shape is not None
+        ):
+            raise ValueError(
+                "Owner-local topology transfer requires scalar sparse coordinates."
+            )
+        return DistributedSparseTransfer(
+            self.primal.relation,
+            self.primal.coefficients,
+            source_owner,
+            target_owner,
+            part_count,
+            operator_id=self.transfer_id,
+        )
+
     def apply(self, values: ArrayLike, /) -> Array:
         """Transfer source coefficients, preserving trailing payload axes."""
 
@@ -337,7 +411,7 @@ def _row_scales(
 
     ones = jnp.ones((primal.source.size,), dtype=dtype)
     row_scale = np.asarray(_block_action(primal.mv_block, ones), dtype=dtype)
-    if not isinstance(primal, SparseLinearMap):
+    if not isinstance(primal, (SparseLinearMap, SparseCoordinateOperator)):
         if not np.all(np.isfinite(row_scale)):
             raise ValueError("Topology transfer actions must be finite.")
         if positivity_preserving:
@@ -351,14 +425,23 @@ def _row_scales(
         raise ValueError("Topology transfer coefficients must be finite.")
     if positivity_preserving and np.any(coefficients < 0.0):
         raise ValueError("Transfer claims positivity preservation with negative weights.")
-    absolute_scale = np.asarray(
-        SparseLinearMap(
+    if isinstance(primal, SparseCoordinateOperator):
+        if primal.block_shape is not None:
+            raise ValueError("Scalar topology claims require scalar sparse coefficients.")
+        absolute_operator = SparseCoordinateOperator(
+            primal.relation,
+            jnp.abs(primal.coefficients),
+            source=primal.source,
+            target=primal.target,
+            operator_id=f"{primal.operator_id}:absolute",
+        )
+    else:
+        absolute_operator = SparseLinearMap(
             primal.relation,
             jnp.abs(primal.coefficients),
             operator_id=f"{primal.operator_id}:absolute",
-        ).mv(ones),
-        dtype=dtype,
-    )
+        )
+    absolute_scale = np.asarray(absolute_operator.mv(ones), dtype=dtype)
     return row_scale, absolute_scale
 
 
@@ -511,6 +594,824 @@ def vertex_interpolation_transfer(
         target_coordinates=target_coordinates,
         source_measures=source_measures,
         target_measures=target_measures,
+    )
+
+
+def nested_nodal_transfer(
+    source: FiniteElementDiscretization,
+    target: FiniteElementDiscretization,
+    transition: Any,
+    field_name: str,
+    /,
+    *,
+    semantics: NestedNodalTransferSemantics,
+    source_cell_classes: ArrayLike | None = None,
+    target_cell_classes: ArrayLike | None = None,
+) -> FiniteElementTopologyTransfer:
+    """Transfer a named scalar nodal field using bound exact cell ancestry.
+
+    ``interpolate`` evaluates source coefficients at target nodal functionals.
+    It makes no conservation or history/irreversibility claim. ``density`` and
+    ``intensive`` use physical-mass projection; only density declares conservation.
+    Projection requires certified-valid three-dimensional Cartesian geometry and
+    exact rational polynomial coordinate maps and reference-chart moments;
+    rational-function measures are refused rather than assigned an unproved bound.
+    Optional source/target cell classes certify that no projection route mixes
+    declared regions; combined with density conservation this proves each
+    region's content independently.
+    """
+    from .. import _coordinate_enclosure as algebra
+    from .._cell_geometry import coordinate_effective_basis
+    from .._cell_geometry_transition_types import CellGeometryTransition
+    from .._nested_reference import nested_cell_reference_maps
+    from .._nested_reference_types import (
+        _reference_cell_contains,
+        ReferenceCellMapWitnesses,
+    )
+    from ._de_rham import (
+        _index_nested_reference_maps,
+        _retained_identity_reference_maps,
+        _sparse_operator,
+    )
+    from ._partition_form_moments import _affine, _inverse_map
+    from ._reference import discontinuous_element, lagrange_reference_node_data
+
+    if not isinstance(source, FiniteElementDiscretization) or not isinstance(
+        target, FiniteElementDiscretization
+    ):
+        raise TypeError(
+            "Nested nodal transfer requires prepared finite-element endpoints."
+        )
+    if not isinstance(transition, CellGeometryTransition):
+        raise TypeError("Nested nodal transfer requires a bound CellGeometryTransition.")
+    semantics = parse(semantics, NestedNodalTransferSemantics, "semantics")
+    transition.require_bound(
+        source.mesh, transition.source_geometry, target.mesh, transition.target_geometry
+    )
+    for discretization, geometry in (
+        (source, transition.source_geometry),
+        (target, transition.target_geometry),
+    ):
+        if (
+            geometry.geometry_layout_id
+            != discretization.default_runtime.geometry_layout_id
+            or not np.array_equal(
+                np.asarray(geometry.resolve(discretization.mesh)[2]),
+                np.asarray(discretization.default_runtime.coordinates),
+            )
+        ):
+            raise ValueError("Nodal transfer geometry differs from its bound transition.")
+    if (
+        source.default_runtime.coordinate_frame != target.default_runtime.coordinate_frame
+        or _coordinate_measure_key(source) != _coordinate_measure_key(target)
+    ):
+        raise ValueError(
+            "Nodal transfer endpoints require matching scientific axes and measure."
+        )
+    if np.dtype(source.coefficient_dtype) != np.dtype(target.coefficient_dtype):
+        raise ValueError("Nodal transfer endpoints require the same coefficient dtype.")
+    source_index, target_index = (
+        source._field_index(field_name),
+        target._field_index(field_name),
+    )
+    source_dofs, target_dofs = (
+        source.dof_maps[source_index],
+        target.dof_maps[target_index],
+    )
+    if source_dofs.component_shape != target_dofs.component_shape:
+        raise ValueError("Nodal transfer field component axes differ.")
+    source_elements, target_elements = (
+        source.elements[source_index],
+        target.elements[target_index],
+    )
+    conformity = source_elements[0].conformity
+    if conformity not in ("H1", "L2"):
+        raise ValueError("Nodal transfer requires one scalar H1 or discontinuous field.")
+    for element in (*source_elements, *target_elements):
+        if (
+            element.conformity != conformity
+            or element.form_basis is not None
+            or element.value_spec.value_spec_id
+            != source_elements[0].value_spec.value_spec_id
+            or element.degree not in ((1, 2) if conformity == "H1" else (0, 1))
+        ):
+            raise ValueError(
+                "Nodal transfer field spaces have incompatible scientific identities."
+            )
+        expected = (
+            lagrange_element(element.cell_kind, element.degree)
+            if conformity == "H1"
+            else discontinuous_element(element.cell_kind, element.degree)
+        )
+        if element.element_id != expected.element_id:
+            raise ValueError(
+                "Nodal transfer requires canonical point-evaluation elements."
+            )
+    if semantics in ("density", "intensive") and conformity != "L2":
+        raise ValueError(
+            "Physical-mass projection requires a discontinuous scalar field."
+        )
+
+    partition = transition.coarsening_partition
+    partition_ids = frozenset(
+        int(identifier)
+        for group in (() if partition is None else partition.maps)
+        for identifier in np.asarray(group.source_cell_ids)
+    )
+    direct = transition.reference_map
+    records = (
+        []
+        if direct is None
+        else [direct]
+        if isinstance(direct, ReferenceCellMapWitnesses)
+        else list(direct)
+    )
+    if transition.refinement is not None:
+        records.append(transition.refinement)
+    covered = set(partition_ids)
+    for record in records:
+        identifiers = getattr(
+            record, "target_cell_ids", getattr(record, "fine_cell_ids", ())
+        )
+        covered.update(int(value) for value in np.asarray(identifiers))
+    records.extend(_retained_identity_reference_maps(source, target, covered))
+    reference_maps, parents = _index_nested_reference_maps(
+        tuple(records), source.mesh, target.mesh, partition_target_ids=partition_ids
+    )
+    source_offsets = np.cumsum((0, *(block.cell_count for block in source.mesh.blocks)))
+    source_lookup = {
+        int(identifier): (block_index, row)
+        for block_index, block in enumerate(source.mesh.blocks)
+        for row, identifier in enumerate(np.asarray(block.global_ids))
+    }
+    partitions: dict[int, list[Any]] = {}
+    forward_partitions: dict[int, list[Any]] = {}
+    if partition is not None:
+        for group in partition.maps:
+            for mapping in nested_cell_reference_maps(group):
+                forward_partitions.setdefault(mapping.source_cell_id, []).append(mapping)
+                a, matrix = _affine(
+                    mapping.target_cell_kind, mapping.source_reference_vertices
+                )
+                inverse = _inverse_map(
+                    mapping.target_cell_id,
+                    mapping.source_cell_id,
+                    mapping.target_cell_kind,
+                    mapping.source_cell_kind,
+                    a,
+                    matrix,
+                )
+                partitions.setdefault(mapping.source_cell_id, []).append(inverse)
+        for mappings in partitions.values():
+            mappings.sort(key=lambda mapping: mapping.source_cell_id)
+    region_scope_id = None
+    if (source_cell_classes is None) != (target_cell_classes is None):
+        raise ValueError("Region certification requires both endpoint cell-class arrays.")
+    if source_cell_classes is not None and target_cell_classes is not None:
+        if semantics not in ("density", "intensive"):
+            raise ValueError(
+                "Cell-class certification applies to physical-mass projection."
+            )
+        source_classes = np.asarray(source_cell_classes)
+        target_classes = np.asarray(target_cell_classes)
+        if (
+            source_classes.shape != (int(source_offsets[-1]),)
+            or target_classes.shape
+            != (sum(block.cell_count for block in target.mesh.blocks),)
+            or source_classes.dtype.kind not in "iu"
+            or target_classes.dtype.kind not in "iu"
+        ):
+            raise ValueError(
+                "Cell-class arrays must be integer and aligned with endpoint cells."
+            )
+        offset = 0
+        for block in target.mesh.blocks:
+            for cell, identifier in enumerate(np.asarray(block.global_ids)):
+                row = offset + cell
+                if parents[row] >= 0:
+                    source_rows = (int(parents[row]),)
+                else:
+                    source_rows = tuple(
+                        int(source_offsets[source_lookup[record.target_cell_id][0]])
+                        + source_lookup[record.target_cell_id][1]
+                        for record in forward_partitions.get(int(identifier), ())
+                    )
+                if not source_rows or any(
+                    source_classes[source_row] != target_classes[row]
+                    for source_row in source_rows
+                ):
+                    raise ValueError(
+                        "Nested physical-mass projection crosses a declared region."
+                    )
+            offset += block.cell_count
+        region_scope_id = canonical_fingerprint(
+            {
+                "source_classes": array_tree_fingerprint(source_classes),
+                "target_classes": array_tree_fingerprint(target_classes),
+            }
+        )
+    if semantics in ("density", "intensive"):
+        return _nested_nodal_density_transfer(
+            source,
+            target,
+            transition,
+            source_index,
+            target_index,
+            reference_maps,
+            parents,
+            forward_partitions,
+            source_offsets,
+            source_lookup,
+            semantics == "density",
+            region_scope_id,
+        )
+    if partition is not None and conformity == "L2":
+        raise ValueError(
+            "Discontinuous coarsening requires the declared density projection."
+        )
+
+    rows: list[int] = []
+    columns: list[int] = []
+    values: list[Fraction] = []
+    owners: set[int] = set()
+    source_basis_cache: dict[str, tuple[Any, ...]] = {}
+    target_offset = 0
+    for block_index, (block, element) in enumerate(
+        zip(target.mesh.blocks, target_elements, strict=True)
+    ):
+        nodes = lagrange_reference_node_data(element)
+        for cell, identifier in enumerate(np.asarray(block.global_ids)):
+            target_row = target_offset + cell
+            target_routes = np.asarray(
+                target_dofs.cell_dofs[block_index][cell], dtype=np.int64
+            )
+            parent = int(parents[target_row])
+            direct_map = reference_maps.get(target_row)
+            for local, global_row in enumerate(target_routes):
+                if int(global_row) in owners:
+                    continue
+                node = nodes[local].exact_point
+                if node is None or any(not isinstance(value, Fraction) for value in node):
+                    raise ValueError(
+                        "Nested nodal transfer requires exact rational reference nodes."
+                    )
+                if parent >= 0:
+                    if direct_map is None:
+                        raise ValueError("A target cell lacks its exact reference map.")
+                    source_block = int(
+                        np.searchsorted(source_offsets[1:], parent, side="right")
+                    )
+                    source_cell = parent - int(source_offsets[source_block])
+                    point = direct_map.evaluate(node)
+                else:
+                    candidates = partitions.get(int(identifier), ())
+                    selected = None
+                    for candidate in candidates:
+                        point_ = candidate.evaluate(node)
+                        if all(
+                            isinstance(value, Fraction) for value in point_
+                        ) and _reference_cell_contains(
+                            candidate.source_cell_kind, point_
+                        ):
+                            selected = (candidate, point_)
+                            break
+                    if selected is None:
+                        raise ValueError(
+                            "Coarsened nodal functional lacks a source-cell owner."
+                        )
+                    candidate, point = selected
+                    source_block, source_cell = source_lookup[candidate.source_cell_id]
+                source_element = source_elements[source_block]
+                if source_element.element_id not in source_basis_cache:
+                    source_basis_cache[source_element.element_id] = (
+                        (
+                            algebra.constant(
+                                Fraction(1), source_element.topological_dimension
+                            ),
+                        )
+                        if source_element.degree == 0
+                        else coordinate_effective_basis(
+                            lagrange_element(
+                                source_element.cell_kind, source_element.degree
+                            )
+                        )
+                    )
+                exact_values = tuple(
+                    algebra.evaluate_expression(function, point)
+                    for function in source_basis_cache[source_element.element_id]
+                )
+                source_routes = np.asarray(
+                    source_dofs.cell_dofs[source_block][source_cell], dtype=np.int64
+                )
+                for column, value in zip(source_routes, exact_values, strict=True):
+                    if not isinstance(value, Fraction):
+                        raise ValueError(
+                            "Nested nodal interpolation requires rational exact coefficients."
+                        )
+                    if value:
+                        rows.append(int(global_row))
+                        columns.append(int(column))
+                        values.append(value)
+                owners.add(int(global_row))
+        target_offset += block.cell_count
+    if len(owners) != target_dofs.global_dof_count:
+        raise ValueError("Nested nodal transfer has incomplete target support.")
+    dtype = np.dtype(target.coefficient_dtype)
+    operator = _sparse_operator(
+        np.asarray(rows, dtype=np.int32),
+        np.asarray(columns, dtype=np.int32),
+        jnp.asarray(_project_exact_transfer_values(values, dtype), dtype=dtype),
+        ArraySpace((source_dofs.global_dof_count,), dtype=dtype),
+        ArraySpace((target_dofs.global_dof_count,), dtype=dtype),
+        canonical_fingerprint(
+            {
+                "kind": "nested-nodal-interpolation",
+                "source_field": source.field_spaces[source_index].field_space_id,
+                "target_field": target.field_spaces[target_index].field_space_id,
+                "geometry_transition": transition.transition_id,
+            }
+        ),
+    )
+    return FiniteElementTopologyTransfer(
+        operator,
+        source.mesh.topology_id,
+        target.mesh.topology_id,
+        preserves_constants=True,
+    )
+
+
+@final
+class _ReferenceMomentTable:
+    """Exact reference-cell integrals of fixed polynomials against monomial weights.
+
+    ``numerators[n][i] / denominator`` is the integral of polynomial ``i`` times
+    the monomial of exponent ``n``. One common denominator keeps the per-cell
+    combination with a weight polynomial in integer arithmetic.
+    """
+
+    __slots__ = ("_denominator", "_moment", "_numerators", "_polynomials")
+
+    def __init__(
+        self,
+        polynomials: tuple[Mapping[tuple[int, ...], Fraction], ...],
+        moment: Callable[[tuple[int, ...]], Fraction],
+        /,
+    ) -> None:
+        self._polynomials = polynomials
+        self._moment = moment
+        self._denominator = 1
+        self._numerators: dict[tuple[int, ...], list[int]] = {}
+
+    def _add_row(self, exponent: tuple[int, ...], /) -> None:
+        values = [
+            sum(
+                (
+                    coefficient
+                    * self._moment(
+                        tuple(a + b for a, b in zip(index, exponent, strict=True))
+                    )
+                    for index, coefficient in polynomial.items()
+                ),
+                Fraction(0),
+            )
+            for polynomial in self._polynomials
+        ]
+        common = lcm(self._denominator, *(value.denominator for value in values))
+        if common != self._denominator:
+            factor = common // self._denominator
+            for row in self._numerators.values():
+                row[:] = [value * factor for value in row]
+            self._denominator = common
+        self._numerators[exponent] = [
+            value.numerator * (common // value.denominator) for value in values
+        ]
+
+    def integrals(self, weight: Mapping[tuple[int, ...], Fraction], /) -> list[Fraction]:
+        """Exact integral of every polynomial times the rational ``weight``."""
+        for exponent in weight:
+            if exponent not in self._numerators:
+                self._add_row(exponent)
+        scale = lcm(*(coefficient.denominator for coefficient in weight.values()))
+        totals = [0] * len(self._polynomials)
+        for exponent, coefficient in weight.items():
+            factor = coefficient.numerator * (scale // coefficient.denominator)
+            totals = [
+                total + factor * value
+                for total, value in zip(totals, self._numerators[exponent], strict=True)
+            ]
+        denominator = scale * self._denominator
+        return [Fraction(total, denominator) for total in totals]
+
+
+def _nested_nodal_density_transfer(
+    source: FiniteElementDiscretization,
+    target: FiniteElementDiscretization,
+    transition: Any,
+    source_index: int,
+    target_index: int,
+    reference_maps: dict[int, Any],
+    parents: np.ndarray,
+    partitions: dict[int, list[Any]],
+    source_offsets: np.ndarray,
+    source_lookup: dict[int, tuple[int, int]],
+    conservative: bool,
+    region_scope_id: str | None,
+    /,
+) -> FiniteElementTopologyTransfer:
+    """Cell-local exact physical L2 projection of discontinuous nodal fields."""
+    from ...linalg._exact import solve_exact
+    from .. import _coordinate_enclosure as algebra
+    from .._cell_geometry import coordinate_effective_basis
+    from .._cell_geometry_transition_types import _geometry_map_expressions
+    from .._cell_geometry_validity import certify_cell_geometry_validity
+    from ._de_rham import _sparse_operator
+    from ._exact_form_moments import (
+        _determinant,
+        _entity_simplices,
+        _reference_arguments,
+        _simplex_chart_arguments,
+        _simplex_determinant,
+        _standard_simplex_polynomial_integral,
+    )
+
+    if source.mesh.topological_dimension != 3 or source.mesh.ambient_dimension != 3:
+        raise ValueError(
+            "Nested physical-mass projection requires a three-dimensional volume."
+        )
+    if _coordinate_measure_key(source)[0] != "cartesian":
+        raise ValueError(
+            "Nested physical-mass projection currently requires Cartesian measure."
+        )
+    if np.dtype(source.coefficient_dtype) != np.dtype(target.coefficient_dtype):
+        raise ValueError(
+            "Nested projection endpoints require the same coefficient dtype."
+        )
+    for mesh, geometry in (
+        (source.mesh, transition.source_geometry),
+        (target.mesh, transition.target_geometry),
+    ):
+        certificate = certify_cell_geometry_validity(geometry, mesh=mesh)
+        if certificate.invalid_count or certificate.unresolved_count:
+            raise ValueError(
+                "Nested physical-mass projection requires certified valid geometry."
+            )
+    source_resolved = transition.source_geometry.resolve(source.mesh)
+    target_resolved = transition.target_geometry.resolve(target.mesh)
+    source_maps = _geometry_map_expressions(
+        source.mesh, transition.source_geometry, (source_resolved[0], source_resolved[1])
+    )
+    target_maps = _geometry_map_expressions(
+        target.mesh, transition.target_geometry, (target_resolved[0], target_resolved[1])
+    )
+    basis_cache: dict[str, tuple[Any, ...]] = {}
+    determinant_cache: dict[tuple[str, int], Any] = {}
+
+    def basis(element: FiniteElementSpec, /) -> tuple[Any, ...]:
+        if element.element_id not in basis_cache:
+            basis_cache[element.element_id] = (
+                (algebra.constant(Fraction(1), element.topological_dimension),)
+                if element.degree == 0
+                else coordinate_effective_basis(
+                    lagrange_element(element.cell_kind, element.degree)
+                )
+            )
+        return basis_cache[element.element_id]
+
+    def determinant(maps: Any, endpoint: str, identifier: int, kind: str, /) -> Any:
+        key = (endpoint, identifier)
+        if key not in determinant_cache:
+            expressions = maps.expressions(identifier)
+            value = _determinant(
+                tuple(
+                    tuple(algebra.derivative(expression, axis) for axis in range(3))
+                    for expression in expressions
+                ),
+                3,
+            )
+            if isinstance(value, algebra.RationalPolynomial):
+                raise ValueError(
+                    "Rational coordinate measures need bounded integration evidence."
+                )
+            center = (
+                (Fraction(1, 3), Fraction(1, 3), Fraction(1, 2))
+                if kind == "prism"
+                else (Fraction(1, 4),) * 3
+            )
+            sign = algebra.evaluate_expression(value, center)
+            if not isinstance(sign, Fraction) or not sign:
+                raise ValueError(
+                    "Physical-mass orientation lacks an exact rational sign."
+                )
+            determinant_cache[key] = value if sign > 0 else algebra.scale(value, -1)
+        return determinant_cache[key]
+
+    def integrate(expression: Any, kind: str, /) -> Fraction:
+        if kind not in ("prism", "tetrahedron", "simplex:3"):
+            raise ValueError(
+                "Nested physical-mass projection requires prism or tetrahedron cells."
+            )
+        family = "prism-trimmed" if kind == "prism" else "trimmed"
+        total = Fraction(0)
+        for simplex in _entity_simplices(3, family):
+            local = algebra.compose_expression(
+                expression, _simplex_chart_arguments(simplex, 3)
+            )
+            if isinstance(local, algebra.RationalPolynomial) or any(
+                not isinstance(value, Fraction) for value in local.values()
+            ):
+                raise ValueError(
+                    "Physical-mass moments require exact rational polynomials."
+                )
+            total += _standard_simplex_polynomial_integral(local, 3) * abs(
+                _simplex_determinant(simplex)
+            )
+        if not isinstance(total, Fraction):
+            raise RuntimeError(
+                "Rational polynomial integration returned a non-rational moment."
+            )
+        return total
+
+    # Integration is linear, so every integral below is the weight's coefficient
+    # combination of reference moments of fixed polynomials: the same rational
+    # number as integrating the expanded product, without expanding it per cell.
+    monomial_moments: dict[tuple[str, tuple[int, ...]], Fraction] = {}
+    tables: dict[tuple[object, ...], _ReferenceMomentTable | None] = {}
+    compositions: dict[tuple[object, ...], tuple[Any, ...]] = {}
+    projections: dict[tuple[object, ...], list[list[Fraction]]] = {}
+
+    def rational(expression: Any, /) -> bool:
+        return not isinstance(
+            expression, algebra.RationalPolynomial
+        ) and algebra._rational_values(expression.values())
+
+    def monomial_moment(kind: str, exponent: tuple[int, ...], /) -> Fraction:
+        key = (kind, exponent)
+        if key not in monomial_moments:
+            monomial_moments[key] = integrate({exponent: Fraction(1)}, kind)
+        return monomial_moments[key]
+
+    def moment_table(
+        key: tuple[object, ...], polynomials: tuple[Any, ...], kind: str, /
+    ) -> _ReferenceMomentTable | None:
+        """The moment table of rational ``polynomials``; ``None`` otherwise."""
+        if key not in tables:
+            tables[key] = (
+                _ReferenceMomentTable(polynomials, partial(monomial_moment, kind))
+                if all(rational(value) for value in polynomials)
+                else None
+            )
+        return tables[key]
+
+    def composed(
+        element: FiniteElementSpec, values: tuple[Any, ...], arguments: tuple[Any, ...], /
+    ) -> tuple[tuple[object, ...] | None, tuple[Any, ...]]:
+        """Basis functions pulled through one reference map, shared by its cells."""
+        if any(
+            isinstance(argument, algebra.RationalPolynomial) for argument in arguments
+        ):
+            return None, tuple(
+                algebra.compose_expression(value, arguments) for value in values
+            )
+        key = (
+            "composed",
+            element.element_id,
+            tuple(tuple(sorted(argument.items())) for argument in arguments),
+        )
+        if key not in compositions:
+            compositions[key] = tuple(
+                algebra.compose_expression(value, arguments) for value in values
+            )
+        return key, compositions[key]
+
+    def weighted_matrix(
+        test_key: tuple[object, ...] | None,
+        trial_key: tuple[object, ...] | None,
+        test_basis: tuple[Any, ...],
+        trial_basis: tuple[Any, ...],
+        weight: Any,
+        kind: str,
+        /,
+    ) -> list[list[Fraction]]:
+        """Exact integrals of every test-trial product times ``weight``."""
+        table = None
+        if test_key is not None and trial_key is not None and rational(weight):
+            key = ("products", test_key, trial_key, kind)
+            table = (
+                tables[key]
+                if key in tables
+                else moment_table(
+                    key,
+                    tuple(
+                        algebra.multiply(a, b) for a in test_basis for b in trial_basis
+                    ),
+                    kind,
+                )
+            )
+        if table is None:
+            return [
+                [
+                    integrate(algebra.multiply(algebra.multiply(a, b), weight), kind)
+                    for b in trial_basis
+                ]
+                for a in test_basis
+            ]
+        flat = table.integrals(weight)
+        width = len(trial_basis)
+        return [flat[row * width : (row + 1) * width] for row in range(len(test_basis))]
+
+    def cell_measures(
+        discretization: FiniteElementDiscretization,
+        field_index: int,
+        maps: Any,
+        endpoint: str,
+        /,
+    ) -> list[Fraction]:
+        dofs = discretization.dof_maps[field_index]
+        result = [Fraction(0)] * dofs.global_dof_count
+        for block_index, (block, element) in enumerate(
+            zip(
+                discretization.mesh.blocks,
+                discretization.elements[field_index],
+                strict=True,
+            )
+        ):
+            functions = basis(element)
+            table = moment_table(
+                ("basis", element.element_id, block.cell_kind), functions, block.cell_kind
+            )
+            for cell, identifier in enumerate(np.asarray(block.global_ids)):
+                weight = determinant(maps, endpoint, int(identifier), block.cell_kind)
+                routes = np.asarray(dofs.cell_dofs[block_index][cell], dtype=np.int64)
+                values = (
+                    table.integrals(weight)
+                    if table is not None and rational(weight)
+                    else [
+                        integrate(algebra.multiply(function, weight), block.cell_kind)
+                        for function in functions
+                    ]
+                )
+                for row, value in zip(routes, values, strict=True):
+                    result[int(row)] += value
+        return result
+
+    source_dofs, target_dofs = (
+        source.dof_maps[source_index],
+        target.dof_maps[target_index],
+    )
+    source_measure = cell_measures(source, source_index, source_maps, "source")
+    target_measure = cell_measures(target, target_index, target_maps, "target")
+    rows: list[int] = []
+    columns: list[int] = []
+    exact_values: list[Fraction] = []
+    condition = 1.0
+    target_offset = 0
+    for block_index, (block, element) in enumerate(
+        zip(target.mesh.blocks, target.elements[target_index], strict=True)
+    ):
+        target_basis = basis(element)
+        target_key = ("basis", element.element_id)
+        for cell, identifier_ in enumerate(np.asarray(block.global_ids)):
+            identifier = int(identifier_)
+            target_row = target_offset + cell
+            target_routes = np.asarray(
+                target_dofs.cell_dofs[block_index][cell], dtype=np.int64
+            )
+            target_weight = determinant(
+                target_maps, "target", identifier, block.cell_kind
+            )
+            mass = weighted_matrix(
+                target_key,
+                target_key,
+                target_basis,
+                target_basis,
+                target_weight,
+                block.cell_kind,
+            )
+            condition = max(
+                condition, float(np.linalg.cond(np.asarray(mass, dtype=np.float64)))
+            )
+            if not np.isfinite(condition):
+                raise ValueError("Nested projection target mass is rank deficient.")
+            if int(parents[target_row]) >= 0:
+                parent = int(parents[target_row])
+                source_block = int(
+                    np.searchsorted(source_offsets[1:], parent, side="right")
+                )
+                source_cell = parent - int(source_offsets[source_block])
+                pieces = ((source_block, source_cell, reference_maps[target_row], False),)
+            else:
+                maps = partitions.get(identifier, ())
+                if not maps:
+                    raise ValueError(
+                        "Coarsened density target has no exact child partition."
+                    )
+                pieces = tuple(
+                    (*source_lookup[mapping.target_cell_id], mapping, True)
+                    for mapping in maps
+                )
+            for source_block, source_cell, mapping, coarsened in pieces:
+                source_element = source.elements[source_index][source_block]
+                source_basis = basis(source_element)
+                source_routes = np.asarray(
+                    source_dofs.cell_dofs[source_block][source_cell], dtype=np.int64
+                )
+                arguments = _reference_arguments(mapping, 3)
+                if coarsened:
+                    fine_block = source.mesh.blocks[source_block]
+                    fine_id = int(np.asarray(fine_block.global_ids)[source_cell])
+                    weight = determinant(
+                        source_maps, "source", fine_id, fine_block.cell_kind
+                    )
+                    test_key, test_basis = composed(element, target_basis, arguments)
+                    trial_key, trial_basis = (
+                        ("basis", source_element.element_id),
+                        source_basis,
+                    )
+                    integration_kind = fine_block.cell_kind
+                else:
+                    weight = target_weight
+                    test_key, test_basis = target_key, target_basis
+                    trial_key, trial_basis = composed(
+                        source_element, source_basis, arguments
+                    )
+                    integration_kind = block.cell_kind
+                # With one constant weight on both sides the constant cancels
+                # exactly, so cells repeating the same reference map share
+                # their exact projection.
+                projection_key = (
+                    (test_key, trial_key, integration_kind)
+                    if not coarsened
+                    and trial_key is not None
+                    and rational(weight)
+                    and tuple(weight) == ((0, 0, 0),)
+                    else None
+                )
+                projection = (
+                    None if projection_key is None else projections.get(projection_key)
+                )
+                if projection is None:
+                    mixed = weighted_matrix(
+                        test_key,
+                        trial_key,
+                        test_basis,
+                        trial_basis,
+                        weight,
+                        integration_kind,
+                    )
+                    projection = solve_exact(
+                        mass,
+                        mixed,
+                        singular_message="Nested target physical mass is rank deficient.",
+                    )
+                    if projection_key is not None:
+                        projections[projection_key] = projection
+                for local_row, global_row in enumerate(target_routes):
+                    for local_column, global_column in enumerate(source_routes):
+                        value = projection[local_row][local_column]
+                        if value:
+                            rows.append(int(global_row))
+                            columns.append(int(global_column))
+                            exact_values.append(value)
+        target_offset += block.cell_count
+    if conservative:
+        pulled = [Fraction(0)] * source_dofs.global_dof_count
+        for row, column, value in zip(rows, columns, exact_values, strict=True):
+            pulled[column] += target_measure[row] * value
+        if pulled != source_measure:
+            raise ValueError(
+                "Nested density projection does not conserve exact physical content."
+            )
+    dtype = np.dtype(target.coefficient_dtype)
+    operator = _sparse_operator(
+        np.asarray(rows, dtype=np.int32),
+        np.asarray(columns, dtype=np.int32),
+        jnp.asarray(_project_exact_transfer_values(exact_values, dtype), dtype=dtype),
+        ArraySpace((source_dofs.global_dof_count,), dtype=dtype),
+        ArraySpace((target_dofs.global_dof_count,), dtype=dtype),
+        canonical_fingerprint(
+            {
+                "kind": "nested-physical-mass-projection",
+                "source_field": source.field_spaces[source_index].field_space_id,
+                "target_field": target.field_spaces[target_index].field_space_id,
+                "geometry_transition": transition.transition_id,
+                "conservative": conservative,
+                "region_scope": region_scope_id,
+            }
+        ),
+    )
+    return FiniteElementTopologyTransfer(
+        operator,
+        source.mesh.topology_id,
+        target.mesh.topology_id,
+        preserves_constants=True,
+        conservative=conservative,
+        action_condition=condition,
+        source_measures=_project_exact_transfer_values(source_measure, dtype)
+        if conservative
+        else None,
+        target_measures=_project_exact_transfer_values(target_measure, dtype)
+        if conservative
+        else None,
     )
 
 
@@ -728,8 +1629,8 @@ def _validated_overlaps(
     source: CellMesh,
     target: CellMesh,
     /,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Overlap simplices ``(S, d+1, d)`` with their source and target cells."""
+) -> None:
+    """Validate status and mesh identities before consuming any overlap data."""
 
     from ...geometry import CommonRefinementStatus, PreparedCommonRefinement
 
@@ -747,9 +1648,16 @@ def _validated_overlaps(
         raise ValueError(
             "The common refinement does not join the source and target meshes."
         )
+    return
+
+
+def _overlap_simplices(
+    refinement: PreparedCommonRefinement, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if refinement.simplices is None or refinement.simplex_offsets is None:
         raise ValueError(
-            "L2 projection requires CommonRefinementPolicy(overlap_simplices=True)."
+            "L2 projection requires CommonRefinementPolicy(overlap_simplices=True), "
+            "or second_moments=True for scalar affine P1 Cartesian fields."
         )
     offsets = np.asarray(refinement.simplex_offsets, dtype=np.int64)
     simplices = np.asarray(refinement.simplices, dtype=np.float64)
@@ -860,23 +1768,79 @@ def _oriented_basis(
     return basis * orientation[..., None, :]
 
 
-def _overlap_quadrature(
-    simplices: np.ndarray, degree: int, /
-) -> tuple[np.ndarray, np.ndarray, str]:
-    """Physical points ``(S, Q, d)`` and weights ``(S, Q)`` exact to ``degree``."""
+def _coordinate_measure_key(
+    discretization: FiniteElementDiscretization, /
+) -> tuple[CoordinateMeasure, int | None, CoordinateFrame]:
+    measure = discretization.coordinate_measure
+    return (
+        ("cartesian", None, "reference")
+        if measure is None
+        else (measure.kind, measure.radial_axis, measure.frame)
+    )
 
+
+def _measure_degree(coordinate_measure: CoordinateMeasurePlan | None, /) -> int:
+    """Polynomial degree the rotational factor (1, r, or r²) adds to an integrand."""
+
+    if coordinate_measure is None or coordinate_measure.kind == "cartesian":
+        return 0
+    return 2 if coordinate_measure.kind == "spherical-radial" else 1
+
+
+def _measure_weights(
+    points: np.ndarray,
+    weights: np.ndarray,
+    /,
+    *,
+    coordinate_measure: CoordinateMeasurePlan | None,
+    coordinate_frame: CoordinateFrame,
+) -> np.ndarray:
+    """Metric-weighted physical quadrature times the declared rotational factor."""
+
+    if coordinate_measure is None:
+        return weights
+    coordinate_measure.validate_coordinates(points)
+    return weights * np.asarray(
+        coordinate_measure.factor(points, frame=coordinate_frame), dtype=np.float64
+    )
+
+
+def _overlap_quadrature(
+    simplices: np.ndarray,
+    degree: int,
+    /,
+    *,
+    coordinate_measure: CoordinateMeasurePlan | None,
+    coordinate_frame: CoordinateFrame,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Physical points/weights with the declared coordinate measure."""
     dimension = simplices.shape[-1]
     # ty: ignore[invalid-argument-type]
-    rule = cubature_rule_data(_SIMPLEX_KINDS[dimension], degree)
+    rule = cubature_rule_data(
+        _SIMPLEX_KINDS[dimension], degree + _measure_degree(coordinate_measure)
+    )
     frames = np.swapaxes(simplices[:, 1:, :] - simplices[:, :1, :], -1, -2)
-    # Overlap simplices are fanned and positively oriented up to rounding; the
-    # signed measure keeps each fan an exact partition of its overlap.
     measures = np.linalg.det(frames)
     points = simplices[:, None, 0, :] + np.asarray(rule.points)[None] @ np.swapaxes(
         frames, -1, -2
     )
     weights = measures[:, None] * np.asarray(rule.weights)[None, :]
-    return points, weights, rule.rule_id
+    if coordinate_measure is None:
+        return points, weights, rule.rule_id
+    weights = _measure_weights(
+        points,
+        weights,
+        coordinate_measure=coordinate_measure,
+        coordinate_frame=coordinate_frame,
+    )
+    rule_id = canonical_fingerprint(
+        {
+            "kind": "coordinate-measure-overlap-rule",
+            "cubature": rule.rule_id,
+            "coordinate_measure": coordinate_measure.plan_id,
+        }
+    )
+    return points, weights, rule_id
 
 
 def _overlap_basis(
@@ -920,6 +1884,57 @@ def _overlap_basis(
     return routes, valid, values
 
 
+def _p1_moment_basis(
+    discretization: FiniteElementDiscretization,
+    field_index: int,
+    cells: np.ndarray,
+    origin: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Routes and affine basis coefficients about each requested physical origin."""
+    origins, frames = _affine_frames(discretization)
+    cell_origins = origins[cells]
+    cell_frames = frames[cells]
+    vertices = np.concatenate(
+        (cell_origins[:, None, :], cell_origins[:, None, :] + cell_frames.swapaxes(1, 2)),
+        axis=1,
+    )
+    routes, valid, values = _overlap_basis(discretization, field_index, cells, vertices)
+    # Values at the canonical simplex vertices determine an affine P1 basis
+    # exactly; solve the physical frame rather than forming an inverse.
+    gradients = np.linalg.solve(
+        cell_frames.swapaxes(1, 2), values[:, 1:, :] - values[:, :1, :]
+    ).swapaxes(1, 2)
+    constants = values[:, 0, :] + (gradients @ (origin - cell_origins)[..., None])[..., 0]
+    return routes, valid, constants, gradients
+
+
+def _canonical_p1(elements: tuple[FiniteElementSpec, ...], /) -> bool:
+    """Only canonical scalar P1 elements prove affine basis maps."""
+    for element in elements:
+        base = lagrange_element(element.cell_kind, 1)
+        if element.family == "Lagrange":
+            if element.element_id != base.element_id or element.tabulator is not None:
+                return False
+        else:
+            canonical = discontinuous_element(element.cell_kind, 1)
+            tabulator = element.tabulator
+            # Equinox binds methods as callable PyTrees, not MethodType. Match
+            # the actual provider type before inspecting its public bound state.
+            if type(tabulator) is not type(base.tabulate):
+                return False
+            owner = getattr(tabulator, "__self__", None)
+            if (
+                element.element_id != canonical.element_id
+                or getattr(tabulator, "__func__", None) is not FiniteElementSpec.tabulate
+                or not isinstance(owner, FiniteElementSpec)
+                or owner.element_id != base.element_id
+                or owner.tabulator is not None
+            ):
+                return False
+    return True
+
+
 def _cell_integrals(
     discretization: FiniteElementDiscretization,
     field_index: int,
@@ -929,12 +1944,17 @@ def _cell_integrals(
 ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
     """Integrals of every global basis function and, optionally, mass COO triples.
 
-    The per-block rule is exact for degree ``2p`` (mass) or ``p`` (integrals).
+    The per-block rule is exact for degree ``2p`` (mass) or ``p`` (integrals)
+    times the rotational factor of the declared coordinate measure, so the target
+    mass, its integrals, and the overlap mixed mass share one measure.
     """
 
     dof_map = discretization.dof_maps[field_index]
-    _, frames = _affine_frames(discretization)
+    origins, frames = _affine_frames(discretization)
     determinants = np.abs(np.linalg.det(frames))
+    coordinate_measure = discretization.coordinate_measure
+    coordinate_frame = discretization.default_runtime.coordinate_frame
+    measure_degree = _measure_degree(coordinate_measure)
     size = dof_map.global_dof_count
     measures = np.zeros((size,), dtype=np.float64)
     rows, columns, values = [], [], []
@@ -943,13 +1963,23 @@ def _cell_integrals(
         routes = np.asarray(dof_map.cell_dofs[block_index])
         stop = start + routes.shape[0]
         # ty: ignore[invalid-argument-type]
-        rule = cubature_rule_data(element.cell_kind, (2 if mass else 1) * element.degree)
+        rule = cubature_rule_data(
+            element.cell_kind, (2 if mass else 1) * element.degree + measure_degree
+        )
         basis = _oriented_basis(
             element,
             np.asarray(dof_map.orientations[block_index]),
             np.asarray(rule.points)[None],
         )
-        weights = determinants[start:stop, None] * np.asarray(rule.weights)[None, :]
+        points = origins[start:stop, None, :] + np.asarray(rule.points)[
+            None
+        ] @ np.swapaxes(frames[start:stop], -1, -2)
+        weights = _measure_weights(
+            points,
+            determinants[start:stop, None] * np.asarray(rule.weights)[None, :],
+            coordinate_measure=coordinate_measure,
+            coordinate_frame=coordinate_frame,
+        )
         weighted = weights[:, :, None] * basis
         measures += np.bincount(
             routes.reshape((-1,)),
@@ -1169,6 +2199,89 @@ def _coverage_claims(refinement: PreparedCommonRefinement, /) -> tuple[bool, boo
             raise ValueError(f"Unknown common-refinement coverage {coverage!r}.")
 
 
+def _projection_overlap_blocks(
+    source: FiniteElementDiscretization,
+    source_index: int,
+    space: FiniteElementDiscretization,
+    target_index: int,
+    refinement: PreparedCommonRefinement,
+    source_elements: tuple[FiniteElementSpec, ...],
+    target_elements: tuple[FiniteElementSpec, ...],
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, str]:
+    """Integrate local mixed-mass blocks with their routes and rule evidence."""
+    use_moments = (
+        refinement.second_moments is not None
+        and _canonical_p1(source_elements)
+        and _canonical_p1(target_elements)
+        and _measure_degree(space.coordinate_measure) == 0
+    )
+    if use_moments:
+        source_cells = np.asarray(refinement.source_cells, dtype=np.int64)
+        target_cells = np.asarray(refinement.target_cells, dtype=np.int64)
+        if source_cells.size == 0:
+            raise ValueError("The common refinement has no overlaps.")
+        origin = _affine_frames(space)[0][target_cells]
+        target_routes, target_valid, target_constant, target_gradient = _p1_moment_basis(
+            space, target_index, target_cells, origin
+        )
+        source_routes, source_valid, source_constant, source_gradient = _p1_moment_basis(
+            source, source_index, source_cells, origin
+        )
+        volume = np.asarray(refinement.volumes, dtype=np.float64)
+        first = np.asarray(refinement.first_moments, dtype=np.float64)
+        second = np.asarray(refinement.second_moments, dtype=np.float64)
+        centered_first = first - volume[:, None] * origin
+        centered_second = (
+            second
+            - first[:, :, None] * origin[:, None, :]
+            - origin[:, :, None] * first[:, None, :]
+            + volume[:, None, None] * origin[:, :, None] * origin[:, None, :]
+        )
+        source_first = (source_gradient @ centered_first[..., None])[..., 0]
+        target_first = (target_gradient @ centered_first[..., None])[..., 0]
+        local = (
+            volume[:, None, None]
+            * target_constant[:, :, None]
+            * source_constant[:, None, :]
+            + target_constant[:, :, None] * source_first[:, None, :]
+            + target_first[:, :, None] * source_constant[:, None, :]
+            + target_gradient @ centered_second @ source_gradient.swapaxes(1, 2)
+        )
+        # A canonical P1 simplex basis has Lebesgue constant exactly one.
+        lebesgue = 1.0
+        rule_id = "cartesian-affine-p1-quadratic-moments"
+    else:
+        simplices, source_cells, target_cells = _overlap_simplices(refinement)
+        points, weights, rule_id = _overlap_quadrature(
+            simplices,
+            max(element.degree for element in source_elements)
+            + max(element.degree for element in target_elements),
+            coordinate_measure=space.coordinate_measure,
+            coordinate_frame=space.default_runtime.coordinate_frame,
+        )
+        target_routes, target_valid, target_basis = _overlap_basis(
+            space, target_index, target_cells, points
+        )
+        source_routes, source_valid, source_basis = _overlap_basis(
+            source, source_index, source_cells, points
+        )
+        local = np.swapaxes(weights[:, :, None] * target_basis, 1, 2) @ source_basis
+        lebesgue = max(
+            float(np.max(np.sum(np.abs(target_basis), axis=-1))),
+            float(np.max(np.sum(np.abs(source_basis), axis=-1))),
+        )
+    return (
+        source_routes,
+        source_valid,
+        target_routes,
+        target_valid,
+        local,
+        lebesgue,
+        rule_id,
+    )
+
+
 def prepare_l2_projection_transfer(
     source: FiniteElementDiscretization,
     target: PreparedL2ProjectionTarget,
@@ -1181,13 +2294,15 @@ def prepare_l2_projection_transfer(
 
     ``target`` is a :func:`prepare_l2_projection_target` artifact and
     ``refinement`` the common refinement of ``source.mesh`` and the target mesh
-    prepared with ``CommonRefinementPolicy(overlap_simplices=True)``. The source
-    field ``field_name`` is a scalar Lagrange field (continuous or discontinuous,
-    any degree) on affine triangles or tetrahedra; component axes of the field
-    are carried as payload. Only the mixed mass ``B`` is assembled here, exactly
-    on the overlap simplices with a rule for the product of source and target
-    degrees; the prepared target factor is shared (``FiniteElementL2Projection``).
-    The transfer applies ``M_T^{-1} B`` and pulls duals back through
+    prepared with ``CommonRefinementPolicy(overlap_simplices=True)``. For scalar
+    affine P1 fields on both sides with Cartesian measure, second moments instead
+    suffice: request ``second_moments=True`` without geometric overlap carriers.
+    The source field ``field_name`` is a scalar Lagrange field (continuous or
+    discontinuous, any degree) on affine triangles or tetrahedra; component axes
+    are carried as payload. The mixed mass integrates basis products using either
+    the overlap moments or exact quadrature on overlap simplices; the prepared
+    target factor is shared (``FiniteElementL2Projection``). The transfer applies
+    ``M_T^{-1} B`` and pulls duals back through
     ``B^T M_T^{-1}``.
 
     Claims follow the certified coverage: constants (and, for degrees >= 1, linear
@@ -1207,23 +2322,31 @@ def prepare_l2_projection_transfer(
     source_index = source._field_index(source_name)
     space = target.discretization
     target_index = space._field_index(target.field_name)
-    simplices, source_cells, target_cells = _validated_overlaps(
-        refinement, source.mesh, space.mesh
-    )
+    if (
+        source.default_runtime.coordinate_frame != space.default_runtime.coordinate_frame
+        or _coordinate_measure_key(source) != _coordinate_measure_key(space)
+    ):
+        raise ValueError("L2 projection requires matching coordinate frame and measure.")
+    _validated_overlaps(refinement, source.mesh, space.mesh)
     source_elements = _projection_elements(source, source_index, "source")
-    target_elements = space.elements[target_index]
-    points, weights, rule_id = _overlap_quadrature(
-        simplices,
-        max(element.degree for element in source_elements)
-        + max(element.degree for element in target_elements),
+    target_elements = _projection_elements(space, target_index, "target")
+    (
+        source_routes,
+        source_valid,
+        target_routes,
+        target_valid,
+        local,
+        lebesgue,
+        rule_id,
+    ) = _projection_overlap_blocks(
+        source,
+        source_index,
+        space,
+        target_index,
+        refinement,
+        source_elements,
+        target_elements,
     )
-    target_routes, target_valid, target_basis = _overlap_basis(
-        space, target_index, target_cells, points
-    )
-    source_routes, source_valid, source_basis = _overlap_basis(
-        source, source_index, source_cells, points
-    )
-    local = np.swapaxes(weights[:, :, None] * target_basis, 1, 2) @ source_basis
     routed = target_valid[:, :, None] & source_valid[:, None, :]
     source_dofs = source.dof_maps[source_index]
     target_dofs = space.dof_maps[target_index]
@@ -1266,10 +2389,7 @@ def prepare_l2_projection_transfer(
     # Claims hold to the accuracy the refinement certified: an accepted relative
     # coverage defect r perturbs B by at most r times the basis Lebesgue constant,
     # and the target solve amplifies that by the mass condition.
-    lebesgue = max(
-        float(np.max(np.sum(np.abs(target_basis), axis=-1))),
-        float(np.max(np.sum(np.abs(source_basis), axis=-1))),
-    )
+    # ``lebesgue`` is obtained from quadrature or exactly for canonical P1.
     coverage = _coverage_bound(refinement) / (_CLAIM_ULPS * np.finfo(np.float64).eps)
     condition = float(target.mass_condition.value)
     return FiniteElementTopologyTransfer(
@@ -1293,6 +2413,8 @@ __all__ = [
     "FiniteElementL2Projection",
     "FiniteElementTopologyTransfer",
     "PreparedL2ProjectionTarget",
+    "NestedNodalTransferSemantics",
+    "nested_nodal_transfer",
     "prepare_l2_projection_target",
     "prepare_l2_projection_transfer",
     "refresh_l2_projection_target",

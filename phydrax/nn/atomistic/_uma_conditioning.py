@@ -389,12 +389,15 @@ class UMASystemEmbedding(StrictModule, ParameterOwner):
 def case_reduce(
     values: Array, mask: Array, case_count: int, atom_capacity: int, /
 ) -> Array:
-    """Per-case sums of masked flat case-major atom rows ``(N, ...) -> (B, ...)``."""
+    """Per-case sums of masked flat case-major atom rows ``(N, ...) -> (B, ...)``.
+
+    Sums in ``values.dtype``: integer counts stay int32 under 64-bit JAX.
+    """
     zero = jnp.zeros((), dtype=values.dtype)
     shaped = jnp.where(
         mask.reshape(mask.shape + (1,) * (values.ndim - 1)), values, zero
     ).reshape((case_count, atom_capacity) + values.shape[1:])
-    return jnp.sum(shaped, axis=1)
+    return jnp.sum(shaped, axis=1, dtype=values.dtype)
 
 
 def case_atom_counts(mask: Array, case_count: int, atom_capacity: int, /) -> Array:
@@ -407,13 +410,15 @@ def case_sums(values: Array, mask: Array, atom_cases: Array, case_count: int, /)
     Domain owner rows are not case-major slabs: row ``i`` belongs to case
     ``atom_cases[i]``. Each case selects its active rows through a masked
     ``(N, B)`` indicator and sums them along the row axis (no duplicate-index
-    scatter-add); integer values stay exact.
+    scatter-add); integer values stay exact in their own dtype (no x64 widening).
     """
     flat = values.reshape((values.shape[0], -1))
     cases = jnp.arange(case_count, dtype=atom_cases.dtype)
     select = (atom_cases[:, None] == cases[None, :]) & mask[:, None]
     zero = jnp.zeros((), dtype=values.dtype)
-    sums = jnp.sum(jnp.where(select[:, :, None], flat[:, None, :], zero), axis=0)
+    sums = jnp.sum(
+        jnp.where(select[:, :, None], flat[:, None, :], zero), axis=0, dtype=values.dtype
+    )
     return sums.reshape((case_count,) + values.shape[1:])
 
 

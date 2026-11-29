@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -101,6 +102,47 @@ def _face_components(
     return components, component_count
 
 
+def _vertex_fans_connected(
+    faces: np.ndarray,
+    records: dict[tuple[int, int], list[tuple[int, int]]],
+    /,
+) -> bool:
+    """Whether the triangles around every vertex form one edge-connected fan.
+
+    With every edge on at most two triangles, a vertex is a manifold vertex
+    exactly when its incident triangles are connected through the edges at
+    that vertex (its link is one cycle or one path). Two fans meeting only at
+    a vertex (a pinch) are not a 2-manifold although every edge is.
+    """
+    corner = {
+        (face_index, int(vertex)): 3 * face_index + local
+        for face_index, face in enumerate(faces)
+        for local, vertex in enumerate(face)
+    }
+    parent = list(range(3 * faces.shape[0]))
+
+    def find(item: int, /) -> int:
+        while parent[item] != item:
+            parent[item] = parent[parent[item]]
+            item = parent[item]
+        return item
+
+    for (start, stop), incidents in records.items():
+        if len(incidents) != 2:
+            continue
+        (first, _), (second, _) = incidents
+        for vertex in (start, stop):
+            a, b = find(corner[(first, vertex)]), find(corner[(second, vertex)])
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+    fans: dict[int, int] = {}
+    for (_, vertex), slot in corner.items():
+        root = find(slot)
+        if fans.setdefault(vertex, root) != root:
+            return False
+    return True
+
+
 def _orientation_solution(
     faces: np.ndarray, /
 ) -> tuple[np.ndarray, np.ndarray, dict[tuple[int, int], list[tuple[int, int]]]]:
@@ -140,6 +182,18 @@ def _orientation_solution(
     return signs, components, records
 
 
+def _localized_signed_volume(triangles: np.ndarray, /) -> float:
+    """Signed enclosed volume of a closed component shifted to a local origin."""
+    if triangles.shape[0] == 0:
+        return 0.0
+    shifted = triangles - triangles[0, 0]
+    triple = np.sum(
+        shifted[:, 0] * np.cross(shifted[:, 1], shifted[:, 2]),
+        axis=1,
+    )
+    return float(math.fsum(triple.tolist()) / 6.0)
+
+
 def _repair_orientations(
     points: np.ndarray,
     faces: np.ndarray,
@@ -164,15 +218,7 @@ def _repair_orientations(
             if not closed:
                 continue
             triangles = points[repaired[component_faces]]
-            signed_volume = float(
-                np.sum(
-                    np.sum(
-                        triangles[:, 0] * np.cross(triangles[:, 1], triangles[:, 2]),
-                        axis=1,
-                    )
-                )
-                / 6.0
-            )
+            signed_volume = _localized_signed_volume(triangles)
             if signed_volume < 0.0:
                 repaired[component_faces] = repaired[component_faces][:, [0, 2, 1]]
                 signs[component_faces] *= -1
@@ -221,12 +267,13 @@ def _validate_triangle_arrays(
             SurfacePreparationStatus.INVALID_INPUT,
             "Surface triangle indices must be integers.",
         )
-    faces = faces.astype(np.int32, copy=False)
-    if np.any(faces < 0) or np.any(faces >= points.shape[0]):
+    max_vertex = min(points.shape[0] - 1, int(np.iinfo(np.int32).max))
+    if (faces.dtype.kind == "i" and np.any(faces < 0)) or np.any(faces > max_vertex):
         raise SurfacePreparationError(
             SurfacePreparationStatus.INVALID_INPUT,
             "Surface triangles index undeclared vertices.",
         )
+    faces = faces.astype(np.int32, copy=False)
     if np.any(np.diff(np.sort(faces, axis=1), axis=1) == 0):
         raise SurfacePreparationError(
             SurfacePreparationStatus.INVALID_INPUT,
@@ -251,8 +298,15 @@ def _validated_global_ids(
             SurfacePreparationStatus.INVALID_INPUT,
             f"{name} must be one integer ID per source entity.",
         )
+    if (identifiers.dtype.kind == "i" and np.any(identifiers < 0)) or (
+        identifiers.dtype.kind == "u" and np.any(identifiers > np.iinfo(np.int64).max)
+    ):
+        raise SurfacePreparationError(
+            SurfacePreparationStatus.INVALID_INPUT,
+            f"{name} must contain unique non-negative IDs.",
+        )
     identifiers = identifiers.astype(np.int64, copy=False)
-    if np.any(identifiers < 0) or np.unique(identifiers).size != count:
+    if np.unique(identifiers).size != count:
         raise SurfacePreparationError(
             SurfacePreparationStatus.INVALID_INPUT,
             f"{name} must contain unique non-negative IDs.",
@@ -300,6 +354,7 @@ def _surface_audit(
     components, component_count = _face_components(faces.shape[0], records)
     finite = bool(np.all(np.isfinite(points)))
     manifold = all(len(incidents) <= 2 for incidents in records.values())
+    manifold = manifold and _vertex_fans_connected(faces, records)
     orientation_consistent = all(
         len(incidents) != 2 or incidents[0][1] != incidents[1][1]
         for incidents in records.values()
@@ -340,17 +395,10 @@ def _surface_audit(
             for face, _ in incidents:
                 component_closed[components[face]] = False
     component_volumes = np.zeros((component_count,), dtype=np.float64)
-    signed_face_volumes = (
-        np.sum(
-            triangles[:, 0] * np.cross(triangles[:, 1], triangles[:, 2]),
-            axis=1,
-        )
-        / 6.0
-    )
     for component in range(component_count):
         if component_closed[component]:
-            component_volumes[component] = float(
-                np.sum(signed_face_volumes[components == component])
+            component_volumes[component] = _localized_signed_volume(
+                triangles[components == component]
             )
     volume_valid = bool(
         np.all(
@@ -369,16 +417,6 @@ def _surface_audit(
     )
 
     boundary_edge_count = sum(len(incidents) == 1 for incidents in records.values())
-    capacity_pairs = (
-        (points.shape[0], policy.maximum_vertices),
-        (faces.shape[0], policy.maximum_cells),
-        (len(records), policy.maximum_edges),
-        (component_count, policy.maximum_components),
-        (boundary_edge_count, policy.maximum_boundary_edges),
-    )
-    capacity_valid = all(
-        limit is None or count <= limit for count, limit in capacity_pairs
-    )
     if model.interfaces:
         classification = "interface"
     elif component_count > 1:
@@ -394,13 +432,13 @@ def _surface_audit(
     if not topology_valid:
         issues.append("topology has unused vertices or non-loop boundary incidence")
     if not manifold:
-        issues.append("an edge has more than two incident cells")
+        issues.append(
+            "an edge has more than two incident cells or a vertex joins separate fans"
+        )
     if not metric_valid:
         issues.append("one or more triangle metrics are degenerate or non-finite")
     if not orientation_consistent:
         issues.append("adjacent triangles have inconsistent orientation")
-    if not capacity_valid:
-        issues.append("surface exceeds an audit capacity")
     if not volume_valid:
         issues.append("a closed component is below the minimum enclosed volume")
     if policy.require_outward_orientation and not outward_orientation_valid:
@@ -414,7 +452,6 @@ def _surface_audit(
         manifold=manifold,
         metric_valid=metric_valid,
         orientation_consistent=orientation_consistent,
-        capacity_valid=capacity_valid,
         outward_orientation_valid=outward_orientation_valid,
         face_areas=face_areas,
         component_ids=components,
@@ -435,6 +472,7 @@ def _surface_audit(
     )
 
 
+@final
 class _CellMeshTriangleMap(AbstractBoundaryMap):
     """Concrete affine triangle provider backed directly by one CellMesh."""
 
@@ -479,6 +517,7 @@ class _CellMeshTriangleMap(AbstractBoundaryMap):
         return doubled_area * (1.0 - reference[..., 0])
 
 
+@final
 class SurfaceModel(StrictModule, NonTrainableState):
     """Authoritative triangular surface definition over canonical CellMesh topology."""
 
@@ -668,6 +707,7 @@ class SurfaceModel(StrictModule, NonTrainableState):
         return SurfaceRealization._prepare(self, self.mesh, policy_)
 
 
+@final
 class SurfaceRealization(StrictModule, NonTrainableState):
     """Audited fixed-topology execution realization with no coordinate copy."""
 

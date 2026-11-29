@@ -79,6 +79,14 @@ point_tangent = -field_parameter_tangent * field_gradient
                 / squared_field_gradient_norm
 ```
 
+Higher derivatives are total derivatives along the normal-gauge level-set flow
+`dx/dtheta = point_tangent(x, theta)`. Under an enclosing derivative the
+returned point itself moves along that flow, so nested `jax.jacfwd`,
+`jax.hessian`, and reverse-over-forward compositions return the flow's second
+and higher derivatives at fixed topology. They are not derivatives of the
+fixed-anchor Newton iterate, whose foot point drifts tangentially from the flow
+at second order.
+
 The derivative is valid only when the returned root residual, field-gradient
 margin, and trust-region evidence pass. Failed proposals return finite
 reference points and zero accepted motion, but their forward and reverse
@@ -231,9 +239,10 @@ full-dimensional vertex-coordinate FE mesh. The support envelope is:
 `HARMONIC` (graph Laplacian, valid on convex planar domains), `LINEAR_ELASTICITY`
 (Jacobian-stiffened elasticity that keeps small cells near moving inclusions rigid),
 `WINSLOW` (inverse harmonic map whose barrier keeps maps onto a convex reference
-valid), `MMPDE` (Huang–Russell moving-mesh PDE equilibrium for a `monitor(points)`
-passed to `realize`), or `PRESCRIBED`. Linear operators are fixed at preparation and
-solved through `phydrax.linalg` with RHS-only differentiation; nonlinear routes solve
+valid), `MMPDE` (Huang–Russell moving-mesh PDE equilibrium for a monitor `M(points)`,
+an `AbstractMeshMonitor` PyTree passed to `realize`), or `PRESCRIBED`. Linear
+operators are fixed at preparation and solved through `phydrax.linalg` with RHS-only
+differentiation; nonlinear routes solve
 through `phydrax.nonlinear` with implicit root derivatives in the boundary design and
 monitor parameters. The shared `MotionValidityPlan` validates signed corner
 Jacobians inside the traced step and rejects orientation reversal, small Jacobians,

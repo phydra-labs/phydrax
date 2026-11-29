@@ -20,6 +20,7 @@ import phydrax.ein as ein
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._jax_config import x64_enabled
 from ..._strict import StrictModule
+from ...geometry._global_embedding import GlobalEmbeddingCertificate
 from ...linalg import ArraySpace, DiagonalPairing
 from ...sparse import EdgeRelation, SparseLinearMap
 from ...typing import checked
@@ -31,6 +32,8 @@ from .._cell_complex import (
     tetrahedral_connectivity,
     TetrahedralConnectivity,
 )
+from .._cell_geometry import CellGeometrySpec
+from .._cell_geometry_validity import cell_geometry_id, CellValidityCertificate
 from .._cell_mesh import CellBlock, CellMesh
 from .._conservation_ledger import (
     ConservationStageFluxRateBlock,
@@ -59,10 +62,13 @@ from ._structured import _component_names
 
 
 if TYPE_CHECKING:
+    from .._view_support import OwnerLocalCellGeometry, OwnerLocalCompositeCellGeometry
     from ._side_trace import FiniteVolumeFaceReconstruction, PreparedNonlinearFaceTrace
 
 
 Connectivity = PolygonalConnectivity | TetrahedralConnectivity | PolyhedralConnectivity
+
+_DEFAULT_MAPPED_MEASURE_RELATIVE_TOLERANCE = 1.0e-12
 
 _TETRAHEDRAL_FACE_QUADRATURE_BARYCENTRIC = (
     (0.445948490915965, 0.445948490915965, 0.108103018168070),
@@ -80,6 +86,27 @@ _TETRAHEDRAL_FACE_QUADRATURE_NORMALIZED_WEIGHTS = (
     0.109951743655322,
     0.109951743655322,
 )
+
+
+def _published_measure_errors(
+    measures: np.ndarray, errors: np.ndarray, published: Array, /
+) -> Array:
+    """Include publication rounding while preserving componentwise error bounds."""
+    encoded = np.asarray(published)
+    exact_values = np.asarray(measures, dtype=np.float64)
+    original_errors = np.asarray(errors, dtype=np.float64)
+    total = np.nextafter(
+        original_errors + np.abs(encoded.astype(np.float64) - exact_values), np.inf
+    )
+    rounded = total.astype(encoded.dtype)
+    rounded = np.where(
+        rounded.astype(np.float64) < total,
+        np.nextafter(rounded, np.asarray(np.inf, dtype=encoded.dtype)),
+        rounded,
+    )
+    tiny = np.finfo(encoded.dtype).tiny
+    rounded = np.where((rounded > 0) & (rounded < tiny), tiny, rounded)
+    return jnp.asarray(rounded)
 
 
 def _stable_global_ids(name: str, value: ArrayLike | None, count: int, /) -> np.ndarray:
@@ -125,6 +152,28 @@ def _normalized_triangles(vertices: np.ndarray, cells: np.ndarray, /) -> np.ndar
     if np.unique(np.sort(normalized, axis=1), axis=0).shape[0] != normalized.shape[0]:
         raise ValueError("Triangle cells contain duplicates.")
     return normalized
+
+
+def _validated_embedded_triangles(
+    vertices: np.ndarray, cells: np.ndarray, /
+) -> np.ndarray:
+    if cells.shape[0] == 0:
+        return cells
+    if cells.ndim != 2 or cells.shape[1] != 3:
+        raise ValueError("Embedded surface triangles must have shape (n, 3).")
+    if np.any(cells < 0) or np.any(cells >= vertices.shape[0]):
+        raise ValueError("Embedded surface triangle vertices are outside the mesh.")
+    points = vertices[cells]
+    first = points[:, 1] - points[:, 0]
+    second = points[:, 2] - points[:, 0]
+    double_area = np.linalg.norm(np.cross(first, second), axis=-1)
+    scale = np.max(np.linalg.norm(points - points[:, :1], axis=-1), axis=1)
+    tolerance = 64.0 * np.finfo(np.float64).eps * scale**2
+    if np.any(~np.isfinite(double_area)) or np.any(double_area <= tolerance):
+        raise ValueError("Embedded surface triangles require positive finite area.")
+    if np.unique(np.sort(cells, axis=1), axis=0).shape[0] != cells.shape[0]:
+        raise ValueError("Embedded surface triangles contain duplicates.")
+    return cells.copy()
 
 
 def _quadrilateral_shape_data(points: np.ndarray, /) -> Any:
@@ -178,11 +227,16 @@ def _cell_volume_quadrature(
             + ((1.0 - u) * v)[None, :, None]
             * (triangle_points[:, 2:3, :] - triangle_points[:, :1, :])
         )
-        triangle_jacobian = (triangle_points[:, 1, 0] - triangle_points[:, 0, 0]) * (
-            triangle_points[:, 2, 1] - triangle_points[:, 0, 1]
-        ) - (triangle_points[:, 1, 1] - triangle_points[:, 0, 1]) * (
-            triangle_points[:, 2, 0] - triangle_points[:, 0, 0]
-        )
+        first_tangent = triangle_points[:, 1] - triangle_points[:, 0]
+        second_tangent = triangle_points[:, 2] - triangle_points[:, 0]
+        if points.shape[-1] == 2:
+            triangle_jacobian = first_tangent[:, 0] * second_tangent[:, 1] - (
+                first_tangent[:, 1] * second_tangent[:, 0]
+            )
+        else:
+            triangle_jacobian = jnp.linalg.norm(
+                jnp.cross(first_tangent, second_tangent), axis=-1
+            )
         triangle_weights = (
             triangle_jacobian[:, None] * (1.0 - u)[None, :] * reference_weight[None, :]
         )
@@ -406,13 +460,297 @@ def _owner_neighbor(connectivity: Connectivity, cell_count: int, /) -> Any:
     return owner, neighbor, owner_sign
 
 
+_PERIODIC_SEAM_PATCH = "__periodic_seam__"
+
+
+@dataclass(frozen=True, slots=True)
+class _PeriodicVertexFrames:
+    """Quotient identity of every local vertex row of one owner-local carrier.
+
+    ``parts[row]`` is the periodic part index, or ``-1`` for rows of
+    nonperiodic parts and remote ghosts, which never join across seams.
+    ``roots`` are quotient vertex identities and ``windings`` the integer
+    lattice image of each lifted row; ``lifts[part]`` maps a winding to its
+    ambient translation (rows are lattice generators).
+    """
+
+    parts: np.ndarray
+    roots: np.ndarray
+    windings: tuple[np.ndarray | None, ...]
+    lifts: tuple[np.ndarray | None, ...]
+
+
+def _owner_local_periodic_vertex_frames(
+    view: Any, vertex_ids: np.ndarray, /
+) -> _PeriodicVertexFrames | None:
+    from .._view_support import OwnerLocalCompositeCellGeometry
+
+    parts = view.parts if isinstance(view, OwnerLocalCompositeCellGeometry) else (view,)
+    row_by_id = {int(identifier): row for row, identifier in enumerate(vertex_ids)}
+    part_rows = np.full(vertex_ids.shape, -1, dtype=np.int64)
+    roots = np.full(vertex_ids.shape, -1, dtype=np.int64)
+    windings: list[np.ndarray | None] = [None] * vertex_ids.size
+    lifts: list[np.ndarray | None] = []
+    periodic = False
+    for index, part in enumerate(parts):
+        if part.periodic_topology_id is None:
+            lifts.append(None)
+            continue
+        periodic = True
+        if not part.coordinates_are_lifted:
+            raise ValueError("Owner-local periodic FV requires lifted local coordinates.")
+        if part.vertex_representative_ids is None or part.vertex_windings is None:
+            raise ValueError(
+                "Owner-local periodic FV requires quotient vertex roots and windings."
+            )
+        part_ids = np.asarray(part.vertex_ids, dtype=np.int64)
+        part_roots = np.asarray(part.vertex_representative_ids, dtype=np.int64)
+        part_windings = np.asarray(part.vertex_windings, dtype=np.int64)
+        if part_roots.shape != part_ids.shape or part_windings.shape[0] != part_ids.size:
+            raise ValueError("Owner-local periodic vertex ancestry is misaligned.")
+        lift = part.periodic_lift_matrix
+        lifts.append(None if lift is None else np.asarray(lift, dtype=np.float64))
+        for identifier, root, winding in zip(
+            part_ids, part_roots, part_windings, strict=True
+        ):
+            row = row_by_id.get(int(identifier))
+            if row is None:
+                raise ValueError(
+                    "Owner-local periodic FV carrier lost a resident vertex."
+                )
+            part_rows[row] = index
+            roots[row] = int(root)
+            windings[row] = winding
+    if not periodic:
+        return None
+    return _PeriodicVertexFrames(part_rows, roots, tuple(windings), tuple(lifts))
+
+
+def _periodic_seam_joins(
+    face_vertex_rows: Sequence[np.ndarray] | np.ndarray,
+    boundary_faces: np.ndarray,
+    face_owner_owned: np.ndarray,
+    coordinates: np.ndarray,
+    frames: _PeriodicVertexFrames,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Join unwelded seam faces of a lifted periodic patch by quotient identity.
+
+    A lifted face is identified by the quotient roots of its vertices and their
+    windings relative to one anchor vertex, minimized over anchors; two
+    boundary faces with the same identity in one periodic part are the two
+    sides of one quotient face, resident at lattice images differing by the
+    integer shift ``k``. The kept face (the owned side when exactly one side is
+    owned) carries the flux; ``translations[j]`` is the ambient image of ``k``,
+    so a neighbor-side point ``p`` in the kept owner's frame is ``p + t`` in the
+    neighbor's own lifted frame. Returns ``(joins, translations, unmatched)``:
+    ``joins[j] = (kept, merged)`` topology faces and the periodic boundary faces
+    whose partner is not resident.
+    """
+    dimension = coordinates.shape[1]
+    scale = max(1.0, float(np.max(np.abs(coordinates)))) if coordinates.size else 1.0
+    tolerance = 1.0e-9 * scale
+    groups: dict[tuple[Any, ...], list[tuple[int, np.ndarray, np.ndarray]]] = {}
+    for face in np.asarray(boundary_faces, dtype=np.int64).tolist():
+        rows = np.asarray(face_vertex_rows[face], dtype=np.int64)
+        parts = frames.parts[rows]
+        if np.all(parts < 0):
+            continue
+        if np.any(parts != parts[0]):
+            raise ValueError("A local face mixes periodic part frames.")
+        best: tuple[tuple[Any, ...], np.ndarray, np.ndarray] | None = None
+        for anchor in rows.tolist():
+            anchor_winding = frames.windings[anchor]
+            if anchor_winding is None:
+                raise ValueError("Owner-local periodic vertex lacks its winding.")
+            entries = sorted(
+                (
+                    int(frames.roots[row]),
+                    tuple(
+                        int(value)
+                        for value in np.asarray(frames.windings[row]) - anchor_winding
+                    ),
+                    int(row),
+                )
+                for row in rows.tolist()
+            )
+            signature = tuple((root, relative) for root, relative, _ in entries)
+            if best is None or signature < best[0]:
+                best = (
+                    signature,
+                    np.asarray(anchor_winding, dtype=np.int64),
+                    np.asarray([row for *_, row in entries], dtype=np.int64),
+                )
+        if best is None:
+            continue
+        groups.setdefault((int(parts[0]), best[0]), []).append(
+            (int(face), best[1], best[2])
+        )
+    joins: list[tuple[int, int]] = []
+    translations: list[np.ndarray] = []
+    unmatched: list[int] = []
+    for (part, _), members in sorted(groups.items(), key=lambda item: item[1][0][0]):
+        if len(members) == 1:
+            unmatched.append(members[0][0])
+            continue
+        if len(members) != 2:
+            raise ValueError(
+                "A quotient face is resident as more than two unwelded lifted faces."
+            )
+        first, second = sorted(members, key=lambda member: member[0])
+        if bool(face_owner_owned[second[0]]) and not bool(face_owner_owned[first[0]]):
+            first, second = second, first
+        shift = second[1] - first[1]
+        if not np.any(shift):
+            raise ValueError(
+                "Unwelded periodic seam partners must sit at distinct lattice images."
+            )
+        offsets = coordinates[second[2]] - coordinates[first[2]]
+        lift = frames.lifts[part]
+        translation = (
+            np.mean(offsets, axis=0)
+            if lift is None
+            else shift.astype(np.float64) @ lift[:, :dimension]
+        )
+        if np.max(np.abs(offsets - translation[None, :])) > tolerance:
+            raise ValueError(
+                "Periodic seam partners are not exact lattice translates of each other."
+            )
+        joins.append((first[0], second[0]))
+        translations.append(translation)
+    return (
+        np.asarray(joins, dtype=np.int32).reshape((-1, 2)),
+        np.asarray(translations, dtype=np.float64).reshape((-1, dimension)),
+        np.asarray(sorted(unmatched), dtype=np.int32),
+    )
+
+
+def _classify_owner_local_faces(
+    face_vertex_rows: Sequence[np.ndarray] | np.ndarray,
+    boundary_faces: np.ndarray,
+    face_owner_owned: np.ndarray,
+    coordinates: np.ndarray,
+    frames: _PeriodicVertexFrames | None,
+    /,
+) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    """Boundary face groups plus periodic seam joins of one owner-local carrier.
+
+    Owned boundary faces of a nonperiodic part are physical; boundary faces of
+    ghost cells are artificial halo cuts. Periodic parts have no physical
+    boundary: every seam face of an owned cell must join its resident partner.
+    """
+    boundary = np.asarray(boundary_faces, dtype=np.int32)
+    if frames is None:
+        joins = np.empty((0, 2), dtype=np.int32)
+        translations = np.empty((0, coordinates.shape[1]), dtype=np.float64)
+        periodic_boundary = np.zeros(boundary.shape, dtype=np.bool_)
+    else:
+        joins, translations, unmatched = _periodic_seam_joins(
+            face_vertex_rows, boundary, face_owner_owned, coordinates, frames
+        )
+        periodic_boundary = np.asarray(
+            [
+                bool(np.any(frames.parts[np.asarray(face_vertex_rows[face])] >= 0))
+                for face in boundary.tolist()
+            ],
+            dtype=np.bool_,
+        )
+        if np.any(face_owner_owned[unmatched]):
+            raise ValueError(
+                "Owner-local periodic FV view omits the resident periodic partner "
+                "of an owned seam face."
+            )
+    joined = set(int(value) for value in joins.reshape(-1))
+    owned = face_owner_owned[boundary]
+    physical = boundary[owned & ~periodic_boundary]
+    artificial = np.asarray(
+        [face for face in boundary[~owned].tolist() if face not in joined],
+        dtype=np.int32,
+    )
+    groups = {
+        "__physical_boundary__": physical,
+        "__owner_local_halo__": artificial,
+    }
+    if joins.size:
+        groups[_PERIODIC_SEAM_PATCH] = np.sort(joins.reshape(-1)).astype(np.int32)
+    return groups, joins, translations
+
+
+def periodic_image_scale(coordinates: ArrayLike, /) -> float:
+    """Length scale of the rounding that identifies periodic lattice images."""
+    values = np.asarray(coordinates, dtype=np.float64)
+    return max(1.0, float(np.max(np.abs(values)))) if values.size else 1.0
+
+
+def periodic_image_key(image: ArrayLike, scale: float, /) -> tuple[int, ...]:
+    """Total order of lattice image translations: the identity, then lexicographic.
+
+    Translations are summed seam offsets, so they are rounded at ``1e-9 * scale``;
+    distinct lattice images differ by a lattice vector, far above that tolerance.
+    """
+    rounded = np.rint(np.asarray(image, dtype=np.float64) / (1.0e-9 * scale)).astype(
+        np.int64
+    )
+    return (int(np.any(rounded != 0)), *(int(value) for value in rounded))
+
+
+def periodic_seam_vertex_pairs(
+    plan: Any, joins: np.ndarray, translations: np.ndarray, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vertex rows `(kept, twin, translation)` of every joined seam face pair.
+
+    The twin face's vertex `twin[i]` is the kept face's vertex `kept[i]`
+    resident at the neighbor's lattice image: its coordinates are
+    `coordinates[kept[i]] + translation[i]`. Matching is done once on the
+    plan's own coordinates; motions must preserve it.
+    """
+    connectivity = None if plan.mesh is None else plan.mesh.connectivity
+    if isinstance(connectivity, PolygonalConnectivity):
+        face_vertices = np.asarray(connectivity.edges, dtype=np.int64)
+    elif isinstance(connectivity, TetrahedralConnectivity):
+        face_vertices = np.asarray(connectivity.faces, dtype=np.int64)
+    else:
+        raise TypeError("Periodic seam vertex pairs need edge or triangle faces.")
+    points = np.asarray(plan.vertices, dtype=np.float64)
+    scale = max(1.0, float(np.max(np.abs(points)))) if points.size else 1.0
+    kept_vertices = face_vertices[joins[:, 0]]
+    twin_vertices = face_vertices[joins[:, 1]]
+    distance = np.linalg.norm(
+        points[twin_vertices][:, :, None, :]
+        - translations[:, None, None, :]
+        - points[kept_vertices][:, None, :, :],
+        axis=-1,
+    )
+    order = np.argmin(distance, axis=-1)
+    if np.any(np.min(distance, axis=-1) > 1.0e-9 * scale) or np.any(
+        np.sort(order, axis=-1) != np.arange(order.shape[1])[None, :]
+    ):
+        raise ValueError("Periodic seam twins are not lattice translates of each other.")
+    kept = np.take_along_axis(kept_vertices, order, axis=1)
+    pair_translations = np.broadcast_to(
+        translations[:, None, :], twin_vertices.shape + (translations.shape[1],)
+    )
+    return (
+        kept.reshape(-1),
+        twin_vertices.reshape(-1),
+        pair_translations.reshape((-1, translations.shape[1])),
+    )
+
+
 def _triangle_measures(cell_points: Array, /) -> tuple[Array, Array]:
     """Signed areas (positive counterclockwise) and centroids of ``(..., 3, 2)``."""
-    cross = (cell_points[..., 1, 0] - cell_points[..., 0, 0]) * (
-        cell_points[..., 2, 1] - cell_points[..., 0, 1]
-    ) - (cell_points[..., 1, 1] - cell_points[..., 0, 1]) * (
-        cell_points[..., 2, 0] - cell_points[..., 0, 0]
+    # Materialize both products before subtraction. Otherwise CPU vector and
+    # scalar-tail code can fuse different multiply-adds for different local
+    # batch lengths, changing the area of an unchanged migrated cell by an ulp.
+    products = jax.lax.optimization_barrier(
+        (
+            (cell_points[..., 1, 0] - cell_points[..., 0, 0])
+            * (cell_points[..., 2, 1] - cell_points[..., 0, 1]),
+            (cell_points[..., 1, 1] - cell_points[..., 0, 1])
+            * (cell_points[..., 2, 0] - cell_points[..., 0, 0]),
+        )
     )
+    cross = products[0] - products[1]
     return 0.5 * cross, jnp.mean(cell_points, axis=-2)
 
 
@@ -444,6 +782,78 @@ def _triangle_area_vectors(face_points: Array, /) -> Array:
     )
 
 
+def _embedded_triangle_geometry(
+    vertices: ArrayLike,
+    triangles: ArrayLike,
+    connectivity: PolygonalConnectivity,
+    owner: ArrayLike,
+    owner_sign: ArrayLike,
+    /,
+) -> Any:
+    points = jnp.asarray(vertices)
+    cells = jnp.asarray(triangles, dtype=jnp.int32)
+    cell_points = points[cells]
+    first_tangent = cell_points[:, 1] - cell_points[:, 0]
+    second_tangent = cell_points[:, 2] - cell_points[:, 0]
+    normal_area = jnp.cross(first_tangent, second_tangent)
+    double_area = jnp.linalg.norm(normal_area, axis=-1)
+    cell_areas = eqx.error_if(
+        0.5 * double_area,
+        jnp.any(~jnp.isfinite(double_area) | (double_area <= 0.0)),
+        "Embedded surface triangles require positive finite areas.",
+    )
+    normals = normal_area / double_area[:, None]
+    cell_centers = jnp.mean(cell_points, axis=1)
+    edges = jnp.asarray(connectivity.edges, dtype=jnp.int32)
+    edge_points = points[edges]
+    face_centers = 0.5 * (edge_points[:, 0] + edge_points[:, 1])
+    tangent = edge_points[:, 1] - edge_points[:, 0]
+    owners = jnp.asarray(owner, dtype=jnp.int32)
+    canonical_area = jnp.cross(tangent, normals[owners])
+    area_vectors = jnp.asarray(owner_sign, dtype=points.dtype)[:, None] * canonical_area
+    face_measures = jnp.linalg.norm(area_vectors, axis=-1)
+    owner_centers = cell_centers[owners]
+    outward = jnp.sum((face_centers - owner_centers) * area_vectors, axis=-1)
+    area_vectors = eqx.error_if(
+        area_vectors,
+        jnp.any(~jnp.isfinite(face_measures) | (face_measures <= 0.0) | (outward <= 0.0)),
+        "Embedded surface conormals must be positive and owner-outward.",
+    )
+    valid = jnp.asarray(connectivity.cell_edge_valid)
+    cell_edges = jnp.asarray(connectivity.cell_edges, dtype=jnp.int32)
+    cell_signs = jnp.asarray(connectivity.cell_edge_signs, dtype=points.dtype)
+    cell_ids = jnp.broadcast_to(jnp.arange(cells.shape[0])[:, None], cell_edges.shape)
+    local_tangents = tangent[cell_edges]
+    local_area = jnp.cross(local_tangents, normals[:, None, :])
+    contributions = jnp.where(
+        valid[..., None],
+        cell_signs[..., None] * local_area,
+        jnp.zeros_like(local_area),
+    )
+    closure = (
+        jnp.zeros_like(cell_centers)
+        .at[cell_ids.reshape((-1,))]
+        .add(contributions.reshape((-1, points.shape[-1])))
+    )
+    gauss_offset = tangent / (2.0 * jnp.sqrt(jnp.asarray(3.0, dtype=points.dtype)))
+    quadrature_points = jnp.stack(
+        (face_centers - gauss_offset, face_centers + gauss_offset), axis=1
+    )
+    quadrature_weights = jnp.broadcast_to(
+        0.5 * face_measures[:, None], (face_measures.size, 2)
+    )
+    return (
+        cell_areas,
+        cell_centers,
+        face_centers,
+        area_vectors,
+        face_measures,
+        closure,
+        quadrature_points,
+        quadrature_weights,
+    )
+
+
 def _polygon_geometry(
     vertices: ArrayLike,
     triangles: ArrayLike,
@@ -456,6 +866,12 @@ def _polygon_geometry(
     points = jnp.asarray(vertices)
     triangle_cells = jnp.asarray(triangles, dtype=jnp.int32)
     quadrilateral_cells = jnp.asarray(quadrilaterals, dtype=jnp.int32)
+    if points.shape[1] == 3:
+        if quadrilateral_cells.shape[0]:
+            raise ValueError("Embedded surface FV currently accepts triangles only.")
+        return _embedded_triangle_geometry(
+            points, triangle_cells, connectivity, owner, owner_sign
+        )
     triangle_volume, triangle_center = _triangle_measures(points[triangle_cells])
 
     root = 1.0 / np.sqrt(3.0)
@@ -616,6 +1032,9 @@ def evaluate_unstructured_fv_geometry(
         )
     # ty: ignore[invalid-argument-type]
     return _tetrahedral_geometry(vertices, tetrahedra, connectivity, owner, owner_sign)
+
+
+_prepare_unstructured_fv_geometry = eqx.filter_jit(evaluate_unstructured_fv_geometry)
 
 
 # Facet opposite each local vertex, ordered so the edge normal ``(t_y, -t_x)`` of
@@ -940,7 +1359,7 @@ class UnstructuredFiniteVolumeQualityReport(StrictModule):
 
 @dataclass(frozen=True, slots=True)
 class _PreparedUnstructuredFiniteVolumeData:
-    mesh: CellMesh
+    mesh: CellMesh | None
     vertices: Array
     triangles: Array
     quadrilaterals: Array
@@ -957,12 +1376,18 @@ class _PreparedUnstructuredFiniteVolumeData:
     key: DiscretizationKey
     capabilities: tuple[DiscretizationCapability, ...]
     plan_id: str
+    owner_local_view: Any | None = None
+    periodic_face_joins: Array | None = None
+    periodic_face_translations: Array | None = None
+    coordinate_spec: CellGeometrySpec | None = None
+    embedding: GlobalEmbeddingCertificate | None = None
+    measure_relative_tolerance: float = _DEFAULT_MAPPED_MEASURE_RELATIVE_TOLERANCE
 
 
 class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
-    """Fixed-topology triangular, quadrilateral, mixed, or tetrahedral FV plan."""
+    """Fixed-topology planar polygons, embedded surface triangles, or tetrahedra."""
 
-    mesh: CellMesh
+    mesh: CellMesh | None
 
     vertices: Array
     triangles: Array
@@ -980,6 +1405,15 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
     key: DiscretizationKey
     capabilities: tuple[DiscretizationCapability, ...] = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
+    owner_local_view: Any | None = None
+    coordinate_spec: CellGeometrySpec | None = None
+    embedding: GlobalEmbeddingCertificate | None = None
+    measure_relative_tolerance: float = _DEFAULT_MAPPED_MEASURE_RELATIVE_TOLERANCE
+    # Owner-local periodic seam faces joined across lattice images: topology
+    # faces ``(kept, merged)`` and the ambient translation from the kept
+    # owner's frame to the neighbor's frame; ``None`` when nothing is joined.
+    periodic_face_joins: Array | None = None
+    periodic_face_translations: Array | None = None
 
     def __init__(
         self,
@@ -1014,14 +1448,18 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
             self.key = _prepared.key
             self.capabilities = _prepared.capabilities
             self.plan_id = _prepared.plan_id
+            self.owner_local_view = _prepared.owner_local_view
+            self.periodic_face_joins = _prepared.periodic_face_joins
+            self.periodic_face_translations = _prepared.periodic_face_translations
+            self.coordinate_spec = _prepared.coordinate_spec
+            self.embedding = _prepared.embedding
+            self.measure_relative_tolerance = _prepared.measure_relative_tolerance
             return
         if vertices is None:
             raise TypeError("vertices must be supplied for direct construction.")
         points = np.asarray(vertices, dtype=np.float64)
         if points.ndim != 2 or points.shape[1] not in (2, 3):
             raise ValueError("Unstructured FV vertices must have shape (n, 2) or (n, 3).")
-        if points.shape[0] < points.shape[1] + 1 or np.any(~np.isfinite(points)):
-            raise ValueError("Unstructured FV vertices must be finite and nonempty.")
         triangle_cells = (
             np.empty((0, 3), dtype=np.int32)
             if triangles is None
@@ -1037,6 +1475,15 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
             if tetrahedra is None
             else np.asarray(tetrahedra, dtype=np.int32)
         )
+        minimum_vertices = (
+            3
+            if points.shape[1] == 3
+            and triangle_cells.shape[0]
+            and not tetrahedral_cells.shape[0]
+            else points.shape[1] + 1
+        )
+        if points.shape[0] < minimum_vertices or np.any(~np.isfinite(points)):
+            raise ValueError("Unstructured FV vertices must be finite and nonempty.")
         if points.shape[1] == 2:
             if tetrahedral_cells.shape[0]:
                 raise ValueError("Tetrahedra require three-dimensional vertices.")
@@ -1049,6 +1496,18 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
             connectivity: Connectivity = polygonal_connectivity(
                 triangle_cells,
                 quadrilateral_cells,
+                points.shape[0],
+            )
+            dimension = 2
+            face_vertices = np.asarray(connectivity.edges, dtype=np.int32)
+            boundary_mask = np.asarray(connectivity.boundary_edges, dtype=np.bool_)
+        elif points.shape[1] == 3 and triangle_cells.shape[0]:
+            if quadrilateral_cells.shape[0] or tetrahedral_cells.shape[0]:
+                raise ValueError("Embedded surface FV currently accepts triangles only.")
+            triangle_cells = _validated_embedded_triangles(points, triangle_cells)
+            connectivity = polygonal_connectivity(
+                triangle_cells,
+                np.empty((0, 4), dtype=np.int32),
                 points.shape[0],
             )
             dimension = 2
@@ -1204,6 +1663,12 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
                 "geometry": geometry_id,
             }
         )
+        self.owner_local_view = None
+        self.periodic_face_joins = None
+        self.periodic_face_translations = None
+        self.coordinate_spec = None
+        self.embedding = None
+        self.measure_relative_tolerance = _DEFAULT_MAPPED_MEASURE_RELATIVE_TOLERANCE
 
     @classmethod
     @checked
@@ -1215,6 +1680,9 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
         field_name: str = "state",
         component_names: Sequence[str] = ("value",),
         boundary_face_groups: Mapping[str, ArrayLike] | None = None,
+        coordinate_spec: CellGeometrySpec | None = None,
+        embedding: GlobalEmbeddingCertificate | None = None,
+        measure_relative_tolerance: float = _DEFAULT_MAPPED_MEASURE_RELATIVE_TOLERANCE,
     ) -> "UnstructuredFiniteVolumePlan":
         """Construct directly from canonical polyhedral CellMesh."""
         if not isinstance(mesh.connectivity, PolyhedralConnectivity):
@@ -1222,6 +1690,28 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
                 "CellMesh FV cutover currently targets polyhedral connectivity; "
                 "legacy tetrahedral callers use the direct constructor."
             )
+        relative_tolerance = float(measure_relative_tolerance)
+        if not np.isfinite(relative_tolerance) or relative_tolerance <= 0.0:
+            raise ValueError("measure_relative_tolerance must be positive and finite.")
+        if (
+            coordinate_spec is None
+            and relative_tolerance != _DEFAULT_MAPPED_MEASURE_RELATIVE_TOLERANCE
+        ):
+            raise ValueError("Mapped measure accuracy requires a coordinate_spec.")
+        if coordinate_spec is not None:
+            if not isinstance(coordinate_spec, CellGeometrySpec):
+                raise TypeError("coordinate_spec must be a CellGeometrySpec.")
+            coordinate_spec.resolve(mesh)
+        if embedding is not None:
+            if coordinate_spec is None:
+                raise ValueError(
+                    "An FV embedding proof requires declared coordinate geometry."
+                )
+            if not isinstance(embedding, GlobalEmbeddingCertificate):
+                raise TypeError("embedding must be a GlobalEmbeddingCertificate.")
+            embedding.require_current(mesh, coordinate_spec)
+            if embedding.status != "certified" or not embedding.validity.all_certified:
+                raise ValueError("FV embedding proof must be certified.")
         field = str(field_name)
         if not field:
             raise ValueError("field_name must be non-empty.")
@@ -1284,6 +1774,15 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
                 "mesh_geometry": mesh.geometry_id,
             }
         )
+        if coordinate_spec is not None:
+            geometry_id = canonical_fingerprint(
+                {
+                    "kind": "mapped-unstructured-finite-volume-geometry",
+                    "topology": topology_id,
+                    "mesh_geometry": mesh.geometry_id,
+                    "coordinate_geometry": cell_geometry_id(coordinate_spec),
+                }
+            )
         capabilities = (
             DiscretizationCapability.RECONSTRUCTION,
             DiscretizationCapability.TRACE,
@@ -1292,18 +1791,25 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
             DiscretizationCapability.MATRIX_FREE,
             DiscretizationCapability.DIFFERENTIABLE_GEOMETRY,
         )
+        if coordinate_spec is not None:
+            capabilities = tuple(
+                capability
+                for capability in capabilities
+                if capability is not DiscretizationCapability.DIFFERENTIABLE_GEOMETRY
+            )
         tetrahedra = jnp.empty((0, 4), dtype=jnp.int32)
         key = DiscretizationKey(
             "unstructured_finite_volume",
             DiscretizationRole.PHYSICAL,
         )
-        plan_id = canonical_fingerprint(
-            {
-                "kind": "unstructured-finite-volume-plan",
-                "topology": topology_id,
-                "geometry": geometry_id,
-            }
-        )
+        plan_identity: dict[str, str | float] = {
+            "kind": "unstructured-finite-volume-plan",
+            "topology": topology_id,
+            "geometry": geometry_id,
+        }
+        if coordinate_spec is not None:
+            plan_identity["measure_relative_tolerance"] = relative_tolerance
+        plan_id = canonical_fingerprint(plan_identity)
         prepared = _PreparedUnstructuredFiniteVolumeData(
             mesh=mesh,
             vertices=mesh.coordinates,
@@ -1322,8 +1828,464 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
             key=key,
             capabilities=capabilities,
             plan_id=plan_id,
+            coordinate_spec=coordinate_spec,
+            embedding=embedding,
+            measure_relative_tolerance=relative_tolerance,
         )
         return cls(None, _prepared=prepared)
+
+    @classmethod
+    def from_owner_local_geometry(
+        cls,
+        view: OwnerLocalCellGeometry | OwnerLocalCompositeCellGeometry,
+        /,
+        *,
+        field_name: str = "state",
+        component_names: Sequence[str] = ("value",),
+    ) -> "UnstructuredFiniteVolumePlan":
+        """Lower one compact owner-local cell view without assembling a root mesh.
+
+        A composite multi-part view lowers to one disjoint local layout whose
+        part blocks keep their own stable cell IDs and owner/halo classes.
+        """
+        from .._view_support import (
+            OwnerLocalCellGeometry,
+            OwnerLocalCompositeCellGeometry,
+        )
+
+        if not isinstance(
+            view, (OwnerLocalCellGeometry, OwnerLocalCompositeCellGeometry)
+        ):
+            raise TypeError(
+                "view must be OwnerLocalCellGeometry or OwnerLocalCompositeCellGeometry."
+            )
+        field = str(field_name)
+        if not field or field.strip() != field:
+            raise ValueError("field_name must be a non-empty exact identifier.")
+        components = _component_names(component_names)
+        dimension = view.topological_dimension
+        if isinstance(view, OwnerLocalCompositeCellGeometry):
+            mesh = view.union_local_mesh()
+            geometry = None
+        else:
+            mesh, geometry = view.reconstruct_local_geometry()
+        if mesh is None:
+            if (
+                geometry is not None
+                or np.asarray(view.cell_ids).size
+                or np.asarray(view.vertex_ids).size
+            ):
+                raise ValueError(
+                    "Only a genuinely empty owner-local view has no carrier."
+                )
+            key = DiscretizationKey(
+                "unstructured_finite_volume", DiscretizationRole.PHYSICAL
+            )
+            capabilities = (
+                DiscretizationCapability.RECONSTRUCTION,
+                DiscretizationCapability.TRACE,
+                DiscretizationCapability.CONSERVATIVE_FLUX,
+                DiscretizationCapability.BOUNDARY_INTEGRAL,
+                DiscretizationCapability.MATRIX_FREE,
+                DiscretizationCapability.DIFFERENTIABLE_GEOMETRY,
+            )
+            patch_names: tuple[str, ...] = ()
+            patch_faces: tuple[Array, ...] = ()
+            vertices = jnp.empty((0, dimension), dtype=jnp.float64)
+            triangles = jnp.empty((0, 3), dtype=jnp.int32)
+            quadrilaterals = jnp.empty((0, 4), dtype=jnp.int32)
+            tetrahedra = jnp.empty((0, 4), dtype=jnp.int32)
+            global_id_dtype = jnp.int64 if x64_enabled() else jnp.int32
+            vertex_ids = jnp.empty((0,), dtype=global_id_dtype)
+            cell_ids = jnp.empty((0,), dtype=global_id_dtype)
+            topology_id = canonical_fingerprint(
+                {
+                    "kind": "owner-local-empty-fv-topology",
+                    "source": view.source_topology_id,
+                    "view": view.local_view_id,
+                    "dimension": dimension,
+                }
+            )
+            geometry_id = canonical_fingerprint(
+                {
+                    "kind": "owner-local-empty-fv-geometry",
+                    "source": view.source_geometry_id,
+                    "layout": view.geometry_layout_id,
+                    "view": view.local_view_id,
+                }
+            )
+            prepared = _PreparedUnstructuredFiniteVolumeData(
+                mesh=None,
+                vertices=vertices,
+                triangles=triangles,
+                quadrilaterals=quadrilaterals,
+                tetrahedra=tetrahedra,
+                vertex_global_ids=vertex_ids,
+                cell_global_ids=cell_ids,
+                cell_dimension=dimension,
+                patch_names=patch_names,
+                patch_faces=patch_faces,
+                field_name=field,
+                component_names=components,
+                topology_id=topology_id,
+                geometry_id=geometry_id,
+                key=key,
+                capabilities=capabilities,
+                plan_id=canonical_fingerprint(
+                    {
+                        "kind": "owner-local-empty-fv-plan",
+                        "topology": topology_id,
+                        "geometry": geometry_id,
+                        "field": field,
+                        "components": components,
+                    }
+                ),
+                owner_local_view=view,
+            )
+            return cls(None, _prepared=prepared)
+        if isinstance(view, OwnerLocalCellGeometry) and (
+            geometry is None or view.local_mesh_id != mesh.mesh_id
+        ):
+            raise ValueError("Owner-local FV carrier lacks its exact local geometry map.")
+        cell_ids = np.asarray(
+            mesh.topology.entity_sets[dimension].entity_ids, dtype=np.int64
+        )
+        local_cell_ids = np.asarray(view.cell_ids, dtype=np.int64)
+        local_owned = np.asarray(view.owned, dtype=np.bool_)
+        if cell_ids.shape != local_owned.shape or set(
+            int(value) for value in cell_ids
+        ) != set(int(value) for value in local_cell_ids):
+            raise ValueError("Owner-local FV cells differ from the accepted source view.")
+        # The view's face-neighbor CSR is keyed by its sorted owned cells.
+        graph_ids = np.asarray(view.owned_cell_ids, dtype=np.int64)
+        offsets = np.asarray(view.cell_neighbor_offsets, dtype=np.int64)
+        neighbor_ids = np.asarray(view.cell_neighbor_ids, dtype=np.int64)
+        if (
+            offsets.shape != (graph_ids.size + 1,)
+            or offsets[-1] != neighbor_ids.size
+            or set(int(value) for value in graph_ids)
+            != set(int(value) for value in local_cell_ids[local_owned])
+        ):
+            raise ValueError("Owner-local FV neighbor metadata is malformed.")
+        available_cells = set(int(value) for value in local_cell_ids)
+        for row in range(graph_ids.size):
+            required = neighbor_ids[offsets[row] : offsets[row + 1]]
+            if any(int(identifier) not in available_cells for identifier in required):
+                raise ValueError(
+                    "Owner-local FV view omits a required owned-cell neighbor halo."
+                )
+        owned_by_id = {
+            int(identifier): bool(local_owned[row])
+            for row, identifier in enumerate(local_cell_ids)
+        }
+        coordinates = np.asarray(mesh.coordinates, dtype=np.float64)
+        frames = _owner_local_periodic_vertex_frames(
+            view, np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+        )
+        if isinstance(mesh.connectivity, PolyhedralConnectivity):
+            connectivity = mesh.connectivity
+            owner = np.asarray(connectivity.face_owner, dtype=np.int32)
+            neighbor = np.asarray(connectivity.face_neighbor, dtype=np.int32)
+            cell_order = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
+            face_offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+            face_values = np.asarray(connectivity.face_vertex_values, dtype=np.int64)
+            groups, joins, translations = _classify_owner_local_faces(
+                tuple(
+                    face_values[face_offsets[face] : face_offsets[face + 1]]
+                    for face in range(owner.size)
+                ),
+                np.flatnonzero(neighbor < 0),
+                np.asarray(
+                    [owned_by_id[int(cell_order[cell])] for cell in owner],
+                    dtype=np.bool_,
+                ),
+                coordinates,
+                frames,
+            )
+            plan = cls.from_cell_mesh(
+                mesh,
+                field_name=field,
+                component_names=components,
+                boundary_face_groups=groups,
+            )
+        elif dimension == 2:
+            triangle_blocks = tuple(
+                block for block in mesh.blocks if block.cell_kind == "triangle"
+            )
+            quadrilateral_blocks = tuple(
+                block for block in mesh.blocks if block.cell_kind == "quadrilateral"
+            )
+            if len(triangle_blocks) + len(quadrilateral_blocks) != len(mesh.blocks):
+                raise ValueError(
+                    "Owner-local 2D FV currently requires canonical triangle/quadrilateral cells."
+                )
+            triangles = (
+                np.concatenate(
+                    [
+                        np.asarray(block.vertices, dtype=np.int32)
+                        for block in triangle_blocks
+                    ],
+                    axis=0,
+                )
+                if triangle_blocks
+                else np.empty((0, 3), dtype=np.int32)
+            )
+            quadrilaterals = (
+                np.concatenate(
+                    [
+                        np.asarray(block.vertices, dtype=np.int32)
+                        for block in quadrilateral_blocks
+                    ],
+                    axis=0,
+                )
+                if quadrilateral_blocks
+                else np.empty((0, 4), dtype=np.int32)
+            )
+            ordered_ids = np.concatenate(
+                [
+                    *(
+                        [
+                            np.asarray(block.global_ids, dtype=np.int64)
+                            for block in triangle_blocks
+                        ]
+                    ),
+                    *(
+                        [
+                            np.asarray(block.global_ids, dtype=np.int64)
+                            for block in quadrilateral_blocks
+                        ]
+                    ),
+                ]
+            )
+            base = cls(
+                np.asarray(mesh.coordinates),
+                triangles=triangles,
+                quadrilaterals=quadrilaterals,
+                vertex_global_ids=np.asarray(mesh.vertex_global_ids),
+                cell_global_ids=ordered_ids,
+                field_name=field,
+                component_names=components,
+            )
+            base_mesh = base.mesh
+            if base_mesh is None:
+                raise ValueError(
+                    "Owner-local polygonal FV plans require a resident mesh."
+                )
+            connectivity = base_mesh.connectivity
+            if not isinstance(connectivity, PolygonalConnectivity):
+                raise TypeError(
+                    "Owner-local polygonal FV plans require polygonal topology."
+                )
+            owner, neighbor, _ = _owner_neighbor(connectivity, base.cell_global_ids.size)
+            face_vertices = np.asarray(connectivity.edges, dtype=np.int32)
+            groups, joins, translations = _classify_owner_local_faces(
+                face_vertices,
+                np.flatnonzero(neighbor < 0),
+                np.asarray(
+                    [owned_by_id[int(ordered_ids[cell])] for cell in owner],
+                    dtype=np.bool_,
+                ),
+                coordinates,
+                frames,
+            )
+            plan = cls(
+                np.asarray(mesh.coordinates),
+                triangles=triangles,
+                quadrilaterals=quadrilaterals,
+                vertex_global_ids=np.asarray(mesh.vertex_global_ids),
+                cell_global_ids=ordered_ids,
+                boundary_patches={
+                    name: face_vertices[faces] for name, faces in groups.items()
+                },
+                field_name=field,
+                component_names=components,
+            )
+        elif dimension == 3 and all(
+            block.cell_kind == "tetrahedron" for block in mesh.blocks
+        ):
+            tetrahedra = np.concatenate(
+                [np.asarray(block.vertices, dtype=np.int32) for block in mesh.blocks],
+                axis=0,
+            )
+            ordered_ids = np.concatenate(
+                [np.asarray(block.global_ids, dtype=np.int64) for block in mesh.blocks]
+            )
+            base = cls(
+                np.asarray(mesh.coordinates),
+                tetrahedra=tetrahedra,
+                vertex_global_ids=np.asarray(mesh.vertex_global_ids),
+                cell_global_ids=ordered_ids,
+                field_name=field,
+                component_names=components,
+            )
+            base_mesh = base.mesh
+            if base_mesh is None:
+                raise ValueError(
+                    "Owner-local tetrahedral FV plans require a resident mesh."
+                )
+            connectivity = base_mesh.connectivity
+            if not isinstance(connectivity, TetrahedralConnectivity):
+                raise TypeError(
+                    "Owner-local tetrahedral FV plans require tetrahedral topology."
+                )
+            owner, neighbor, _ = _owner_neighbor(connectivity, base.cell_global_ids.size)
+            face_vertices = np.asarray(connectivity.faces, dtype=np.int32)
+            groups, joins, translations = _classify_owner_local_faces(
+                face_vertices,
+                np.flatnonzero(neighbor < 0),
+                np.asarray(
+                    [owned_by_id[int(ordered_ids[cell])] for cell in owner],
+                    dtype=np.bool_,
+                ),
+                coordinates,
+                frames,
+            )
+            plan = cls(
+                np.asarray(mesh.coordinates),
+                tetrahedra=tetrahedra,
+                vertex_global_ids=np.asarray(mesh.vertex_global_ids),
+                cell_global_ids=ordered_ids,
+                boundary_patches={
+                    name: face_vertices[faces] for name, faces in groups.items()
+                },
+                field_name=field,
+                component_names=components,
+            )
+        else:
+            raise ValueError(
+                "Owner-local unstructured FV requires triangles/quadrilaterals, tetrahedra, or polyhedral connectivity."
+            )
+        if plan.cell_global_ids.shape != (local_cell_ids.size,):
+            raise ValueError("Owner-local FV lowering changed the local cell count.")
+        return cls._with_owner_local_joins(plan, view, joins, translations)
+
+    @classmethod
+    def _with_owner_local_joins(
+        cls,
+        plan: UnstructuredFiniteVolumePlan,
+        view: Any | None,
+        joins: np.ndarray,
+        translations: np.ndarray,
+        /,
+    ) -> UnstructuredFiniteVolumePlan:
+        """Bind a lifted owner-local plan to `view` with its periodic seam joins.
+
+        `plan` labels every unwelded seam face with the seam patch only to
+        satisfy the boundary partition of the lifted patch; joined, those faces
+        are interior faces of the quotient, so the patch is dropped. Without a
+        view the plan is one serial owner holding the whole lifted quotient.
+        """
+        if plan.coordinate_spec is not None and joins.size:
+            raise ValueError(
+                "Mapped FV periodic seam joins require coordinate-map equivariance evidence."
+            )
+        patch_names = plan.patch_names
+        patch_faces = plan.patch_faces
+        if joins.size:
+            seam = patch_names.index(_PERIODIC_SEAM_PATCH)
+            if not np.array_equal(
+                np.sort(np.asarray(patch_faces[seam], dtype=np.int32)),
+                np.sort(joins.reshape(-1)),
+            ):
+                raise ValueError("Owner-local FV lowering renumbered periodic seams.")
+            patch_names = patch_names[:seam] + patch_names[seam + 1 :]
+            patch_faces = patch_faces[:seam] + patch_faces[seam + 1 :]
+        plan_identity: dict[str, Any] = {
+            "kind": "owner-local-unstructured-fv-plan",
+            "plan": plan.plan_id,
+            "view": None if view is None else view.local_view_id,
+        }
+        if joins.size:
+            plan_identity["periodic_face_joins"] = array_tree_fingerprint(joins)
+            plan_identity["periodic_face_translations"] = array_tree_fingerprint(
+                translations
+            )
+        return cls(
+            None,
+            _prepared=_PreparedUnstructuredFiniteVolumeData(
+                mesh=plan.mesh,
+                vertices=plan.vertices,
+                triangles=plan.triangles,
+                quadrilaterals=plan.quadrilaterals,
+                tetrahedra=plan.tetrahedra,
+                vertex_global_ids=plan.vertex_global_ids,
+                cell_global_ids=plan.cell_global_ids,
+                cell_dimension=plan.cell_dimension,
+                patch_names=patch_names,
+                patch_faces=patch_faces,
+                field_name=plan.field_name,
+                component_names=plan.component_names,
+                topology_id=plan.topology_id,
+                geometry_id=plan.geometry_id,
+                key=plan.key,
+                capabilities=plan.capabilities,
+                plan_id=canonical_fingerprint(plan_identity),
+                coordinate_spec=plan.coordinate_spec,
+                embedding=plan.embedding,
+                measure_relative_tolerance=plan.measure_relative_tolerance,
+                owner_local_view=view,
+                periodic_face_joins=jnp.asarray(joins) if joins.size else None,
+                periodic_face_translations=(
+                    jnp.asarray(translations) if joins.size else None
+                ),
+            ),
+        )
+
+    def with_periodic_seam_vertices(self, vertices: ArrayLike, /) -> Any:
+        """This owner-local periodic plan on moved, translation-equivariant vertices.
+
+        Seam joins and their lattice translations are topology: every joined
+        pair must stay an exact translate (``1e-9`` of the coordinate scale) of
+        the other, otherwise the moved patch is not a lifted periodic patch.
+        """
+        joins = self.periodic_face_joins
+        translations = self.periodic_face_translations
+        if joins is None or translations is None:
+            raise ValueError("Only periodic seam plans rejoin moved seams.")
+        points = np.asarray(vertices, dtype=np.float64)
+        if points.shape != np.asarray(self.vertices).shape:
+            raise ValueError("Moved seam vertices must keep the plan's vertex shape.")
+        joins_host = np.asarray(joins, dtype=np.int32)
+        translations_host = np.asarray(translations, dtype=np.float64)
+        kept_rows, twin_rows, pair_translations = periodic_seam_vertex_pairs(
+            self, joins_host, translations_host
+        )
+        scale = max(1.0, float(np.max(np.abs(points)))) if points.size else 1.0
+        if np.any(
+            np.abs(points[twin_rows] - points[kept_rows] - pair_translations)
+            > 1.0e-9 * scale
+        ):
+            raise ValueError(
+                "Moved periodic seam vertices are not lattice translates of their twins."
+            )
+        connectivity = self.mesh.connectivity if self.mesh is not None else None
+        if isinstance(connectivity, PolygonalConnectivity):
+            face_vertices = np.asarray(connectivity.edges, dtype=np.int32)
+        elif isinstance(connectivity, TetrahedralConnectivity):
+            face_vertices = np.asarray(connectivity.faces, dtype=np.int32)
+        else:
+            raise TypeError("Moved periodic seams need edge or triangle faces.")
+        patches = {
+            name: face_vertices[np.asarray(faces, dtype=np.int32)]
+            for name, faces in zip(self.patch_names, self.patch_faces, strict=True)
+        }
+        patches[_PERIODIC_SEAM_PATCH] = face_vertices[np.sort(joins_host.reshape(-1))]
+        moved = UnstructuredFiniteVolumePlan(
+            points,
+            triangles=self.triangles,
+            quadrilaterals=self.quadrilaterals,
+            tetrahedra=self.tetrahedra,
+            vertex_global_ids=self.vertex_global_ids,
+            cell_global_ids=self.cell_global_ids,
+            boundary_patches=patches,
+            field_name=self.field_name,
+            component_names=self.component_names,
+        )
+        if moved.topology_id != self.topology_id:
+            raise ValueError("Moving periodic seam vertices changed topology identity.")
+        return self._with_owner_local_joins(
+            moved, self.owner_local_view, joins_host, translations_host
+        )
 
     def prepare(self, /, *, numeric_version: str = "0") -> Any:
         return UnstructuredFiniteVolumeDiscretization(
@@ -1332,7 +2294,13 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
 
 
 class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
-    mesh: CellMesh
+    mesh: CellMesh | None
+    coordinate_spec: CellGeometrySpec | None
+    coordinate_validity: CellValidityCertificate | None
+    cell_measure_errors: Array | None
+    measure_relative_tolerance: float
+    polyhedral_closure_tolerance: Array | None
+    polyhedral_closure_geometry_id: str | None = eqx.field(static=True)
     vertices: Array
     triangles: Array
     quadrilaterals: Array
@@ -1340,9 +2308,9 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
     vertex_global_ids: Array
     cell_global_ids: Array
     cell_dimension: int = eqx.field(static=True)
-    topology: CellComplexTopology
-    connectivity: Connectivity
-    face_block: FiniteVolumeFaceBlock
+    topology: CellComplexTopology | None
+    connectivity: Connectivity | None
+    face_block: FiniteVolumeFaceBlock | None
     face_blocks: tuple[FiniteVolumeFaceBlock, ...]
     cell_volumes: Array
     cell_centers: Array
@@ -1360,17 +2328,27 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
     neighbor_cells: Array
     boundary_patch_ids: Array
     boundary_patch_names: tuple[str, ...] = eqx.field(static=True)
+    # Owner-local periodic seams joined across lattice images: the lifted
+    # topology face of every FV face (the owner's side), the topology face its
+    # neighbor holds (the unwelded twin on seams, the same face elsewhere) and,
+    # per FV face, the translation from the owner's frame to the neighbor's
+    # frame (zero off seams). ``None`` when no face is joined, so every FV face
+    # is its topology face in one embedding.
+    face_topology_ids: Array | None
+    neighbor_face_topology_ids: Array | None
+    periodic_face_translations: Array | None
     topology_id: str = eqx.field(static=True)
     geometry_id: str = eqx.field(static=True)
-    cell_space: DiscreteFieldSpace
-    face_space: DiscreteFieldSpace
+    cell_space: DiscreteFieldSpace | None
+    face_space: DiscreteFieldSpace | None
     component_names: tuple[str, ...] = eqx.field(static=True)
     key: DiscretizationKey
-    support: DiscreteSupport
+    support: DiscreteSupport | None
     field_spaces: tuple[DiscreteFieldSpace, ...]
     measures: tuple[DiscreteMeasure, ...]
     capabilities: tuple[DiscretizationCapability, ...] = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
+    owner_local_view: Any | None
     prepared_id: str = eqx.field(static=True)
     numeric_version: str = eqx.field(static=True)
     preparation: PreparationReport
@@ -1381,32 +2359,203 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
         self, plan: UnstructuredFiniteVolumePlan, /, *, numeric_version: str = "0"
     ) -> None:
         mesh = plan.mesh
+        if mesh is None:
+            from .._view_support import (
+                OwnerLocalCellGeometry,
+                OwnerLocalCompositeCellGeometry,
+            )
+
+            def genuinely_empty(view: Any, /) -> bool:
+                if isinstance(view, OwnerLocalCompositeCellGeometry):
+                    return view.remote_ghosts is None and all(
+                        genuinely_empty(part) for part in view.parts
+                    )
+                return isinstance(view, OwnerLocalCellGeometry) and not (
+                    np.asarray(view.cell_ids).size
+                    or np.asarray(view.vertex_ids).size
+                    or view.local_mesh_id is not None
+                    or view.local_topology_id is not None
+                    or view.local_geometry_id is not None
+                )
+
+            view = plan.owner_local_view
+            if view is None or not genuinely_empty(view):
+                raise ValueError(
+                    "A mesh-free FV plan requires a genuinely empty owner-local view."
+                )
+            version = str(numeric_version)
+            if not version:
+                raise ValueError("numeric_version must be non-empty.")
+            dimension = plan.cell_dimension
+            dtype = plan.vertices.dtype
+            index_dtype = jnp.int32
+            empty_ids = jnp.empty((0,), dtype=index_dtype)
+            empty_points = jnp.empty((0, dimension), dtype=dtype)
+            empty_quadrature_points = jnp.empty((0, 0, dimension), dtype=dtype)
+            empty_quadrature_weights = jnp.empty((0, 0), dtype=dtype)
+            empty_cell_quadrature_valid = jnp.empty((0, 0), dtype=jnp.bool_)
+            self.mesh = None
+            self.coordinate_spec = plan.coordinate_spec
+            self.coordinate_validity = None
+            self.cell_measure_errors = None
+            self.measure_relative_tolerance = plan.measure_relative_tolerance
+            self.polyhedral_closure_tolerance = None
+            self.polyhedral_closure_geometry_id = None
+            self.vertices = plan.vertices
+            self.triangles = plan.triangles
+            self.quadrilaterals = plan.quadrilaterals
+            self.tetrahedra = plan.tetrahedra
+            self.vertex_global_ids = plan.vertex_global_ids
+            self.cell_global_ids = plan.cell_global_ids
+            self.cell_dimension = dimension
+            self.topology = None
+            self.connectivity = None
+            self.face_block = None
+            self.face_blocks = ()
+            self.face_topology_ids = None
+            self.neighbor_face_topology_ids = None
+            self.periodic_face_translations = None
+            self.cell_volumes = jnp.empty((0,), dtype=dtype)
+            self.cell_centers = empty_points
+            self.cell_quadrature_points = empty_quadrature_points
+            self.cell_quadrature_weights = empty_quadrature_weights
+            self.cell_quadrature_valid = empty_cell_quadrature_valid
+            self.cell_quadrature_degree = 0
+            self.face_centers = empty_points
+            self.area_vectors = empty_points
+            self.face_measures = jnp.empty((0,), dtype=dtype)
+            self.face_quadrature_points = empty_quadrature_points
+            self.face_quadrature_weights = empty_quadrature_weights
+            self.owner_cells = empty_ids
+            self.owner_signs = jnp.empty((0,), dtype=dtype)
+            self.neighbor_cells = empty_ids
+            self.boundary_patch_ids = empty_ids
+            self.boundary_patch_names = plan.patch_names
+            self.topology_id = plan.topology_id
+            self.geometry_id = plan.geometry_id
+            self.cell_space = None
+            self.face_space = None
+            self.component_names = plan.component_names
+            self.key = plan.key
+            self.support = None
+            self.field_spaces = ()
+            self.measures = ()
+            self.capabilities = plan.capabilities
+            self.plan_id = plan.plan_id
+            self.owner_local_view = view
+            self.prepared_id = canonical_fingerprint(
+                {
+                    "kind": "prepared-empty-owner-local-fv",
+                    "plan": plan.plan_id,
+                    "view": view.local_view_id,
+                    "numeric_version": version,
+                }
+            )
+            self.numeric_version = version
+            self.preparation = PreparationReport(
+                capabilities=plan.capabilities,
+                diagnostics=("owner-local rank has no resident cells or vertices",),
+                resource_counts={"cells": 0, "vertices": 0, "faces": 0},
+                report_id=canonical_fingerprint(
+                    {
+                        "kind": "empty-owner-local-fv-preparation",
+                        "view": view.local_view_id,
+                        "plan": plan.plan_id,
+                    }
+                ),
+            )
+            zero = jnp.asarray(0.0, dtype=dtype)
+            self.quality = UnstructuredFiniteVolumeQualityReport(
+                minimum_cell_measure=zero,
+                maximum_cell_measure=zero,
+                minimum_face_measure=zero,
+                maximum_aspect_ratio=zero,
+                maximum_nonorthogonality_degrees=zero,
+                maximum_closure_residual=zero,
+                worst_cell=jnp.asarray(-1, dtype=jnp.int32),
+            )
+            return
         points = np.asarray(mesh.coordinates)
         connectivity = mesh.connectivity
         topology = mesh.topology
+        moments = None
+        mapped_quadrature_degree = -1
+        polyhedral_closure_tolerance = None
+        polyhedral_closure_geometry_id = None
+        if plan.coordinate_spec is not None:
+            from .._mapped_geometry_measure import certified_cell_moments
+
+            if plan.embedding is not None:
+                plan.embedding.require_current(mesh, plan.coordinate_spec)
+                if plan.embedding.status != "certified":
+                    raise ValueError("FV embedding proof must be certified.")
+            moments = certified_cell_moments(
+                mesh,
+                plan.coordinate_spec,
+                measure_relative_tolerance=plan.measure_relative_tolerance,
+                validity=None if plan.embedding is None else plan.embedding.validity,
+            )
         cell_count = connectivity.cell_count
         if isinstance(connectivity, PolyhedralConnectivity):
-            from ._polyhedral import prepare_polyhedral_finite_volume_geometry
-
-            polyhedral = prepare_polyhedral_finite_volume_geometry(mesh)
             face_count = connectivity.face_owner.size
             owner, neighbor, owner_sign = _owner_neighbor(connectivity, cell_count)
-            cell_volumes = polyhedral.cell_volumes
-            cell_centers = polyhedral.cell_centers
-            face_centers = polyhedral.face_centers
-            area_vectors = (
-                jnp.asarray(owner_sign, dtype=polyhedral.face_area_vectors.dtype)[:, None]
-                * polyhedral.face_area_vectors
-            )
-            face_measures = polyhedral.face_measures
-            closure = (
-                jnp.zeros_like(cell_centers).at[:, 0].set(polyhedral.closure_residual)
-            )
-            quadrature_points = polyhedral.face_quadrature_points
-            quadrature_weights = polyhedral.face_quadrature_weights
-            cell_quadrature_points = polyhedral.cell_quadrature_points
-            cell_quadrature_weights = polyhedral.cell_quadrature_weights
-            cell_quadrature_valid = polyhedral.cell_quadrature_valid
+            if moments is None:
+                from ._polyhedral import prepare_polyhedral_finite_volume_geometry
+
+                polyhedral = prepare_polyhedral_finite_volume_geometry(mesh)
+                polyhedral_closure_tolerance = polyhedral.closure_tolerance
+                polyhedral_closure_geometry_id = polyhedral.geometry_id
+                cell_volumes = polyhedral.cell_volumes
+                cell_centers = polyhedral.cell_centers
+                face_centers = polyhedral.face_centers
+                area_vectors = (
+                    jnp.asarray(owner_sign, dtype=polyhedral.face_area_vectors.dtype)[
+                        :, None
+                    ]
+                    * polyhedral.face_area_vectors
+                )
+                face_measures = polyhedral.face_measures
+                closure = (
+                    jnp.zeros_like(cell_centers).at[:, 0].set(polyhedral.closure_residual)
+                )
+                quadrature_points = polyhedral.face_quadrature_points
+                quadrature_weights = polyhedral.face_quadrature_weights
+                cell_quadrature_points = polyhedral.cell_quadrature_points
+                cell_quadrature_weights = polyhedral.cell_quadrature_weights
+                cell_quadrature_valid = polyhedral.cell_quadrature_valid
+            else:
+                from ._mapped_geometry import (
+                    mapped_constant_quadrature_exact,
+                    prepare_mapped_fv_geometry,
+                )
+
+                coordinate_spec = plan.coordinate_spec
+                if coordinate_spec is None:
+                    raise RuntimeError(
+                        "Mapped FV moments lost their coordinate specification."
+                    )
+
+                (
+                    cell_quadrature_points,
+                    cell_quadrature_weights,
+                    cell_quadrature_valid,
+                    face_centers,
+                    area_vectors,
+                    face_measures,
+                    quadrature_points,
+                    quadrature_weights,
+                    closure,
+                ) = prepare_mapped_fv_geometry(
+                    mesh,
+                    coordinate_spec,
+                    owner,
+                    neighbor,
+                    embedding_certified=plan.embedding is not None,
+                )
+                if mapped_constant_quadrature_exact(mesh, moments):
+                    mapped_quadrature_degree = 0
+                cell_volumes = jnp.asarray(moments.measures)
+                cell_centers = jnp.asarray(moments.first_moments) / cell_volumes[:, None]
         else:
             if plan.cell_dimension == 2:
                 # ty: ignore[unresolved-attribute]
@@ -1425,7 +2574,7 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
                 closure,
                 quadrature_points,
                 quadrature_weights,
-            ) = evaluate_unstructured_fv_geometry(
+            ) = _prepare_unstructured_fv_geometry(
                 plan.vertices,
                 plan.triangles,
                 plan.quadrilaterals,
@@ -1455,12 +2604,76 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
         boundary_patch_ids = np.full((face_count,), -1, dtype=np.int32)
         for patch_id, face_indices in enumerate(plan.patch_faces):
             boundary_patch_ids[np.asarray(face_indices, dtype=np.int32)] = patch_id
+        neighbor = np.array(neighbor, dtype=np.int32)
+        neighbor_offsets: Array | None = None
+        face_topology_ids: Array | None = None
+        neighbor_face_topology_ids: Array | None = None
+        twins_host = np.arange(face_count, dtype=np.int32)
+        periodic_face_translations: Array | None = None
+        if plan.periodic_face_joins is not None:
+            joins = np.asarray(plan.periodic_face_joins, dtype=np.int32)
+            translations = np.asarray(plan.periodic_face_translations, dtype=np.float64)
+            kept, merged = joins[:, 0], joins[:, 1]
+            joined = joins.reshape(-1)
+            if (
+                joins.ndim != 2
+                or translations.shape != (kept.size, cell_centers.shape[1])
+                or np.unique(joined).size != joined.size
+                or np.any(joined < 0)
+                or np.any(joined >= face_count)
+                or np.any(neighbor[joined] >= 0)
+                or np.any(boundary_patch_ids[joined] >= 0)
+            ):
+                raise ValueError(
+                    "Periodic seam joins must pair distinct unpatched boundary faces."
+                )
+            # The kept face carries the quotient face; its merged twin is the
+            # same face resident at the neighbor's lattice image.
+            neighbor[kept] = owner[merged]
+            twins_host[kept] = merged
+            offsets_host = np.zeros((face_count, cell_centers.shape[1]), dtype=np.float64)
+            offsets_host[kept] = translations
+            neighbor_offsets = jnp.asarray(offsets_host, dtype=cell_centers.dtype)
+        quality = _quality_report(
+            plan,
+            connectivity,
+            cell_volumes,
+            cell_centers,
+            area_vectors,
+            face_measures,
+            closure,
+            owner,
+            neighbor,
+            neighbor_offsets,
+        )
+        if neighbor_offsets is not None:
+            keep_host = np.ones((face_count,), dtype=np.bool_)
+            keep_host[np.asarray(plan.periodic_face_joins, dtype=np.int32)[:, 1]] = False
+            keep_faces = np.flatnonzero(keep_host).astype(np.int32)
+            keep = jnp.asarray(keep_faces)
+            owner = np.asarray(owner)[keep_faces]
+            neighbor = neighbor[keep_faces]
+            owner_sign = np.asarray(owner_sign)[keep_faces]
+            boundary_patch_ids = boundary_patch_ids[keep_faces]
+            face_centers = face_centers[keep]
+            area_vectors = area_vectors[keep]
+            face_measures = face_measures[keep]
+            quadrature_points = quadrature_points[keep]
+            quadrature_weights = quadrature_weights[keep]
+            periodic_face_translations = neighbor_offsets[keep]
+            face_topology_ids = keep
+            neighbor_face_topology_ids = jnp.asarray(twins_host[keep_faces])
+            face_count = int(keep_faces.size)
         embedding_id = canonical_fingerprint(
             {
                 "kind": "unstructured-fv-embedding",
                 "vertices": array_tree_fingerprint(points),
             }
         )
+        if plan.coordinate_spec is not None:
+            embedding_id = canonical_fingerprint(
+                {"kind": "mapped-unstructured-fv-embedding", "geometry": plan.geometry_id}
+            )
         support = DiscreteSupport(topology, plan.cell_dimension, embedding_id)
         components = len(plan.component_names)
         cell_entities = topology.entity_sets[plan.cell_dimension]
@@ -1520,24 +2733,23 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
                 {"kind": "unstructured-face-block", "plan": plan.plan_id}
             ),
         )
-        quality = _quality_report(
-            plan,
-            connectivity,
-            cell_volumes,
-            cell_centers,
-            area_vectors,
-            face_measures,
-            closure,
-            owner,
-            neighbor,
-        )
         preparation = PreparationReport(
             capabilities=plan.capabilities,
             diagnostics=(
-                "cell measures are positive",
-                "face area vectors point outward from owners",
-                "cell face-vector closure is satisfied",
-                "boundary patches are complete",
+                (
+                    "cell measures are positive",
+                    "face area vectors point outward from owners",
+                    "cell face-vector closure is satisfied",
+                    "boundary patches are complete",
+                )
+                if moments is None
+                else (
+                    "cell moments use certified mapped integration",
+                    "shared faces have identical exact coordinate traces",
+                    "cell and face quadrature use numerical mapped evaluation",
+                    "face fluxes are scalar face averages",
+                    "boundary patches are complete",
+                )
             ),
             resource_counts={
                 "vertices": points.shape[0],
@@ -1572,6 +2784,18 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
         if not version:
             raise ValueError("numeric_version must be non-empty.")
         self.mesh = mesh
+        self.coordinate_spec = plan.coordinate_spec
+        self.coordinate_validity = None if moments is None else moments.validity
+        self.cell_measure_errors = (
+            None
+            if moments is None
+            else _published_measure_errors(
+                moments.measures, moments.measure_errors, cell_volumes
+            )
+        )
+        self.measure_relative_tolerance = plan.measure_relative_tolerance
+        self.polyhedral_closure_tolerance = polyhedral_closure_tolerance
+        self.polyhedral_closure_geometry_id = polyhedral_closure_geometry_id
         self.vertices = plan.vertices
         self.triangles = plan.triangles
         self.quadrilaterals = plan.quadrilaterals
@@ -1584,13 +2808,20 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
         self.connectivity = connectivity
         self.face_block = face_block
         self.face_blocks = (face_block,)
+        self.face_topology_ids = face_topology_ids
+        self.neighbor_face_topology_ids = neighbor_face_topology_ids
+        self.periodic_face_translations = periodic_face_translations
         self.cell_volumes = cell_volumes
         self.cell_centers = cell_centers
         self.cell_quadrature_points = cell_quadrature_points
         self.cell_quadrature_weights = cell_quadrature_weights
         self.cell_quadrature_valid = cell_quadrature_valid
+        # Degree zero is advertised only with an exact Jacobian-polynomial
+        # proof against the owning FE reference rule.
         self.cell_quadrature_degree = (
-            1 if isinstance(connectivity, PolyhedralConnectivity) else 5
+            mapped_quadrature_degree
+            if moments is not None
+            else (1 if isinstance(connectivity, PolyhedralConnectivity) else 5)
         )
         self.face_centers = face_centers
         self.area_vectors = area_vectors
@@ -1613,6 +2844,7 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
         self.measures = measures
         self.capabilities = capabilities
         self.plan_id = plan.plan_id
+        self.owner_local_view = plan.owner_local_view
         self.prepared_id = canonical_fingerprint(
             {
                 "kind": "prepared-unstructured-finite-volume",
@@ -1638,10 +2870,72 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
     def state_shape(self) -> tuple[int, ...]:
         return (self.cell_count, self.component_count)
 
+    def neighbor_side_points(
+        self, points: Array, face_ids: Array | None = None, /
+    ) -> Array:
+        """Face points ``(faces, points, dimension)`` in each neighbor's own frame.
+
+        Owner-local periodic seam faces join a neighbor resident at another
+        lattice image: a face point ``p`` in the owner's frame is
+        ``p + periodic_face_translations[face]`` beside the neighbor. Without
+        seams the points are returned unchanged. ``face_ids`` selects the faces
+        of ``points`` when they are a subset of this discretization's faces.
+        """
+        values = jnp.asarray(points)
+        if self.periodic_face_translations is None:
+            return values
+        translations = self.periodic_face_translations
+        if face_ids is not None:
+            translations = translations[jnp.asarray(face_ids, dtype=jnp.int32)]
+        return values + translations.astype(values.dtype)[:, None, :]
+
     def directional_control_volume_widths(self) -> Array:
         """Return volume-normalized directional widths from control-volume faces."""
 
         dtype = self.cell_volumes.dtype
+        if self.cell_dimension == 2 and self.vertices.shape[-1] == 3:
+            cells = self.vertices[jnp.asarray(self.triangles, dtype=jnp.int32)]
+            first = cells[:, 1] - cells[:, 0]
+            second = cells[:, 2] - cells[:, 0]
+            normal_area = jnp.cross(first, second)
+            normals = normal_area / jnp.linalg.norm(normal_area, axis=-1, keepdims=True)
+            first_direction = first / jnp.linalg.norm(first, axis=-1, keepdims=True)
+            second_direction = jnp.cross(normals, first_direction)
+            tangents = jnp.stack(
+                (
+                    first,
+                    cells[:, 2] - cells[:, 1],
+                    cells[:, 0] - cells[:, 2],
+                ),
+                axis=1,
+            )
+            conormals = jnp.cross(tangents, normals[:, None, :])
+            projected_area = 0.5 * jnp.stack(
+                (
+                    jnp.sum(
+                        jnp.abs(
+                            jnp.sum(conormals * first_direction[:, None, :], axis=-1)
+                        ),
+                        axis=1,
+                    ),
+                    jnp.sum(
+                        jnp.abs(
+                            jnp.sum(conormals * second_direction[:, None, :], axis=-1)
+                        ),
+                        axis=1,
+                    ),
+                ),
+                axis=1,
+            )
+            projected_area = eqx.error_if(
+                projected_area,
+                jnp.any(~jnp.isfinite(projected_area) | (projected_area <= 0.0)),
+                "Intrinsic surface projected areas must be positive and finite.",
+            )
+            area = self.cell_volumes.astype(dtype)
+            raw_widths = area[:, None] / projected_area
+            normalization = (area / jnp.prod(raw_widths, axis=-1)) ** 0.5
+            return raw_widths * normalization[:, None]
         projected_area = jnp.zeros(
             (self.cell_count, self.cell_dimension),
             dtype=dtype,
@@ -1746,11 +3040,15 @@ def _quality_report(
     closure: Any,
     owner: Any,
     neighbor: Any,
+    neighbor_offsets: Any = None,
 ) -> Any:
     owner_ = jnp.asarray(owner, dtype=jnp.int32)
     neighbor_ = jnp.asarray(neighbor, dtype=jnp.int32)
     interior = neighbor_ >= 0
     connector = cell_centers[jnp.maximum(neighbor_, 0)] - cell_centers[owner_]
+    if neighbor_offsets is not None:
+        # Seam neighbors sit at another lattice image; compare in the owner's frame.
+        connector = connector - neighbor_offsets
     denominator = jnp.linalg.norm(connector, axis=-1) * face_measures
     cosine = jnp.abs(jnp.sum(connector * area_vectors, axis=-1)) / jnp.where(
         denominator > 0.0, denominator, 1.0

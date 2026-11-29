@@ -314,9 +314,14 @@ geometry evaluation is JAX-differentiable through
 `space.evaluate_geometry(field_name, coordinates)`.
 For a single field, `space.mass` and `space.stiffness` each assemble only the
 requested operator. `space.assemble_field_operators(field_name, runtime)` explicitly
-assembles both and shares their geometry evaluation. Runtime coordinates are
-numeric inputs, not cache identities; moved geometry is always evaluated anew,
-and operator values, precision policy, and IDs retain the same contract.
+assembles both and shares their geometry evaluation. Assembly runs as one
+compiled program owned by the discretization. The default runtime
+(`space.default_runtime`) reads the block geometry prepared with the space.
+Any other runtime is a numeric input, not a cache identity: its moved geometry
+is always evaluated anew, and operator values, precision policy, and IDs keep
+the same contract. Preparation evaluates shared-chart identity-mapped geometry
+one cell's quadrature at a time, so only the retained points, physical
+gradients and weights span the block.
 
 See [Finite elements](guides_finite_elements.md) for reference tabulation,
 DOF maps, constraints, functionals, sparse lowering, and DAE integration.
@@ -335,6 +340,74 @@ through the method-neutral finite-element functional compiler with dense
 matrix-free local actions. Partition, affine reproduction, fan validity, local
 rank, and conditioning remain explicit runtime evidence. See
 [Explicit polygon H1 elements](guides_explicit_polygon_h1.md).
+
+### General polygon location and mapped cell measures
+
+Polygon point queries do not assume star-shaped cells: simple boundary loops
+are checked with exact binary-rational predicates and covered by deterministic
+ear-clipped triangles. Self-intersecting loops are refused. Bounded BVH
+candidates return a selected triangle, its local node slots, barycentric
+coordinates, and conditioning evidence; the query does not silently
+extrapolate across an unresolved cell. A family whose basis is piecewise linear
+on another subdivision locates in that subdivision instead: explicit polygon H1
+reconstruction locates in the witness fans on which its condensed P1 basis is
+defined, so values and gradients are those of the discrete space.
+
+Full-dimensional polynomial mapped measures on supported simplex, tensor-box,
+and prism cells use exact reference-cell moments. Rational volume densities
+first factor each coordinate row's shared denominator out of the Jacobian and
+cancel coordinate denominators that divide the density exactly; the reduced
+density is then collapsed onto the unit box and split until every patch's
+Bernstein denominator enclosure contracts by one half, where an exact
+geometric series with an outward remainder is summed.
+Embedded curves and surfaces integrate their polynomial or rational Gram
+density over positive Bernstein patches; pyramid volumes use the collapsed-box
+chart with its exact Jacobian weight. Every result retains per-cell outward
+measure errors; quadrature samples are never used as certification evidence.
+`SourceGeometryRealization` binds two independently certified embeddings on a
+shared reference complex with a displacement bound and endpoint measures.
+`certify_cell_geometry_validity(..., parent=...)` takes earlier validity
+certificates of the same policy explicitly: a cell whose exact coordinate map
+(cell kind and exact coefficients) has the digest of a map a parent proved
+reuses that proof, every other cell is proved, and the certificate equals the
+one a full proof produces.
+For affine two-dimensional maps into three-space, the exact Gram determinant
+is evaluated as the sum of squared exact 2-by-2 minors; the validity floor and
+outward-rounded bounds are unchanged.
+`CellValidityCertificate(geometry, mesh=..., policy=...)` computes the proof;
+its public constructor does not accept statuses or determinant bounds. Stored
+certificates are independently re-proved before reuse. Source fidelity follows
+the same construction boundary. For exact nested implicit chart restrictions,
+the target may inherit parent upper bounds only after exact chart correspondence
+and an oriented tiling proof; this route records distinct restriction evidence.
+Changed or projected chart rows are proved anew. Cold replay renews the parent
+proof and exact transition before replaying the restriction theorem.
+Repeated immutable reference charts and witness rows share call-local storage;
+affine simplex embedding reads exact corner frames without retaining per-cell
+polynomials. For rational metric edits, authored exact stencil images remain
+the source geometry even when no binary64 point lies on the source edge.
+The carrier is the canonical rounding of that point, and the existing validity
+certificate reports its coefficient rounding error. Subsequent edits read the
+accepted exact map rather than promote the rounded carrier to source truth.
+The native frame-bound adaptive source query keeps its array-bearing query as a
+dynamic PyTree child rather than static metadata. Its PyTree structure therefore
+changes, while its explicit source identity and revision remain unchanged.
+Restricted implicit volume construction retains a host-only, object-bound
+validated embedding for subsequent coverage checks within the same operation.
+Constructing that record computes the embedding and renews local validity;
+an independently supplied embedding certificate is re-proved before reuse.
+Within one acceptance operation, freshly computed local validity can be handed
+to global embedding through an object-bound host artifact. Its constructor
+computes the proof; it cannot accept a caller-supplied verdict, and it is not an
+archive trust token. Bare certificates and restored values still undergo their
+independent replay. Implicit chart preparation shares exact zero derivatives and
+reuses each face's tangents for curvature without changing global proof rounds,
+gradient-failure handling, coefficient order, or certificate contents.
+Source-boundary chart witness chart IDs, source entity IDs and occurrence
+paths are immutable static string metadata; all numerical arrays remain dynamic
+PyTree leaves. This changes witness PyTree structure, container fingerprints and
+compilation keys: regenerate those identities rather than reusing old ones.
+The explicit source-witness identity still includes all three metadata fields.
 
 ## Virtual elements
 

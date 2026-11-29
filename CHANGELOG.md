@@ -2,7 +2,4633 @@
 
 ## Unreleased
 
+### Fixed
+- Eliminated MSVC `C4805` warnings in `native/meshcore/src/metric_gradation.cpp`
+  and all GCC 10.1 `aarch64` `std::pair<double, double>` psABI notes across
+  `native/meshcore` (`cdt2d.cpp`, `cad_faces.cpp`, `metric_layer_grid.cpp`,
+  `metric_layer_transaction.cpp`, `metric_scalar_field.cpp`, and native tests)
+  with bitwise-identical outputs across Apple Clang 17, GCC 13.3, and MSVC 19.51
+  (74/74 native CTest, zero warnings/notes/errors).
+
+### Added
+- Native certified surface mesh repair (`phydrax.geometry.surface.repair_surface_mesh`,
+  `repair_surface_arrays`, `SurfaceRepairArrays`,
+  `SurfaceRepairPolicy`, `SurfaceRepairResult`, `SurfaceRepairEvidence`,
+  `SurfaceRepairError`, `SolidWindingRule`, `SurfaceRepairStatus`) backed by new
+  `native/meshcore` C++20 kernels (`phx_mc_arrange_soup`,
+  `phx_mc_arrangement_extract_solid`, `phx_mc_arrangement_boundary_edge_count`,
+  `phx_mc_surface_weld_and_clean`,
+  `phx_mc_surface_fill_holes`, `phx_mc_surface_orient_and_prune`,
+  `phx_mc_surface_closure_audit`) and an opt-in
+  `SurfaceImportPolicy.repair_policy` hook on `import_surface`:
+  - Single-soup exact self-arrangement over Attene/Cherchi indirect predicates
+    with exact 3D arrangement cell decomposition (degree-≤-9 indirect-predicate
+    radial edge sorting), signed-multiplicity coplanar cancellation, exact
+    symbolic-ray + Kirchhoff integer winding propagation (with automatic
+    Van Oosterom–Strackee generalized winding fallback on non-cycle/open soups),
+    and optional zero-displacement radial-wedge pinch splitting.
+  - Opt-in displacement-bounded spatial vertex welding (strict `max_vertex_displacement <= weld_tolerance`
+    with optional fold-over guard), T-junction edge splitting, exact collinearity
+    and link-condition sliver/cap cleanup, pinch-safe Liepa `O(k^3)` minimum-dihedral
+    DP hole filling with optional refinement/harmonic fairing and exact
+    `refuse_illegal_contacts` cap-collision verification, nested-cavity /
+    generalized-winding shell orientation, debris pruning, and optional certified
+    `mesh_remesh`/`mesh_certify` polish with bounded Hausdorff deviation. All
+    geometry-changing switches default to disabled; use
+    `SurfaceRepairPolicy.watertight_solid(...)` for the canonical solid preset.
+- Restricted-Delaunay implicit volume candidates defer local map validity
+  and global embedding to acceptance instead of proving them during
+  construction. Facet refinement and source checks that steer it remain.
+- Native 3D metric relocation can use correctly rounded source carriers
+  inside declared Cartesian facets and on exactly witnessed Cartesian seams.
+  Derived seam primitives do not add live constraints. Relocation retains
+  source stencils, stable identities, and the existing metric band.
+- Native metric adaptation can retessellate single-region Cartesian boxes
+  in graded scalar (refinement and coarsening) or aligned anisotropic fields.
+  Scalar adaptation spaces the box seams in metric length, relaxes interior,
+  face, and seam sites, and repairs edges and tetrahedra via local-first
+  augmented-Lagrangian L-BFGS without widening the strict `[1/sqrt(2), sqrt(2)]`
+  edge band. The transaction preserves wall identities and records exact
+  transfer stencils and positive-volume cell ancestry.
+  `TetraMetricEvidence.retriangulations` distinguishes it from local
+  tetrahedral edits. The counter is always stored but contributes to the
+  evidence fingerprint only when at least one retessellation committed.
+  Scalar box coarsening, wider initial site spacing, and local-first repair
+  can change scalar output meshes and their IDs. Lazy source-cell grid and
+  scalar-field initialization, compact source-cell records, target-planes-first
+  ancestry pruning, split core/local binding, and fast unchanged-box export
+  preserve outputs and identities on existing routes. Eligible completed boxes
+  reuse committed measurements instead of rebuilding the full edge census; for
+  the same mesh this preserves every public metric evidence field and
+  fingerprint.
+- Native 2D planar metric adaptation (`NATIVE_METRIC_2D`) can retessellate
+  unprotected single-region Cartesian rectangles in graded scalar fields
+  (`phx_mc_metric_adapt_2d_box`) in one transaction while enforcing the strict
+  `[1/sqrt(2), sqrt(2)]` metric edge band and recording exact source-bound
+  transfer stencils and positive-area cell ancestry (both rounded and exact
+  lifted). `LocalMetricEvidence.retriangulations` counts committed transactions
+  and contributes to `evidence_id` only when positive, preserving unchanged
+  local-only and no-op evidence identities. Newly retessellated planar boxes
+  can change mesh and evidence IDs. Rebuild native clients for the added 2D
+  metric box entry points (`phx_mc_metric_adapt_2d_box`, `_sizes`, `_export`,
+  `_free`).
+- `benchmarks/native_meshing.py` now registers the 2D graded circle row
+  (`metric-2d-iso` at 100,000 nominal cells / 99,954 triangles) alongside the
+  nine 3D graded metric rows under `--metric-inputs`. All ten rows in
+  `benchmarks/native_meshing_ceilings.json` enforce `allowed_ratio = 1.0`
+  against the faster of quiet single-threaded MMG 5.8.0 and serial Omega_h
+  9.34.13 on byte-verified inputs, retiring the former 3.5x timing allowance on
+  10,452-cell 3D coarsening.
+- Planar CDT refinement can seed an exact source-admitted interior lattice
+  when the size target implies enough work to amortize the preflight.
+  Generated sites can change mesh identity;
+  authored vertices, hole domains and constraint ancestry are retained.
+- Quadratic geometry validity prepares one ordered sparse derivative stencil
+  per bank without changing exact verdicts, bounds, or geometry.
+- Tetrahedral ring reconnection rejects forbidden diagonals before searching
+  their subpolygons. It retains the same admissible triangulations, tie order,
+  quality arithmetic and edit evidence.
+- Completed scalar tetrahedral refinement directs its bounded polishing
+  sweeps to lower-quality stars before the worst-cell repairs. The strict
+  edge band is unchanged; the selected edits and output identities can change.
+- Native CAD solids with compatible hard whole-wall protection use the
+  native construction and two-sided certificate, reporting the protected
+  bound after proof. Newly admitted requests can change mesh identity.
+- Native quadratic CAD certificates accept bound exact nodal maps with
+  exact affine corners and a separate outward rounding budget. When
+  needed, a certified interior chart correspondence tightens two-sided
+  bounds without moving mesh nodes or changing the authored trim.
+- Tetrahedral quality improvement probes a known violating cell first
+  during relocation, rejecting failed trials sooner without changing
+  accepted edits or quality evidence.
+- Direct native CAD tetrahedral meshing can target an upper affine dihedral
+  angle as well as the lower angle. Compliance counts cells still above the
+  cap separately from acute rim exemptions. An active cap changes plan
+  identity and may change the mesh. The default leaves the cap disabled.
+- Direct native CAD P2/P3 can request sampled scaled-Jacobian and
+  determinant-ratio targets without relaxing the size cap or moving the CAD
+  wall. Shaped requests can change mesh identity. Exact validity and
+  deferred source certification remain separate. Rebuild native clients
+  for the CAD volume construction and export ABI changes.
+- Tetrahedral metric adaptation returns the audited source unchanged without
+  allocating edit state when the native strict unit-band check passes.
+  Admission reuses its extrema directly in the zero-edit evidence.
+- Native tetrahedral no-op admission checks exact orientation without a
+  floating filter pass and measures cell quality in bounded worker chunks.
+  Metric gradation avoids a redundant input eigensolve on admitted fields.
+  The strict band, output metric, and evidence identities are unchanged.
+- Native tetrahedral adaptation can improve metric shape through
+  closed-cavity reconnections with in-band new edges. The shape sweep leaves
+  vertices and constrained facets unchanged and retains source-cell
+  ancestry. Newly reconnected meshes can have new cell and evidence IDs.
+- After reaching the metric band through edits, interior relocation can
+  improve mean shape by retransporting the exact source metric without
+  moving boundary or protected vertices or introducing violations.
+- Native adaptation's shape sweeps preserve stricter requested completion
+  lengths as well as the unit band.
+- Shallow Cartesian-wall relocation can begin with a wall-ring proposal.
+  Its source witnesses and edit checks are unchanged. Adapted mesh and
+  evidence IDs can change where the new proposal is accepted.
+- Native metric edits reuse ordered edge lengths while both endpoint
+  identities and carrier revisions remain unchanged. Trial coordinates
+  and tensor measurements still use the original exact-input path.
+- Native metric adaptation batches fixed-width entity keys and skips
+  unused source-face lookup tables, preserving entity order and identities.
+- Native adaptation skips uniform organization sorting and already aligned
+  metric row joins. Scalar physical gradation skips queue construction when
+  all edge growth bounds already hold, while retaining final evidence.
+- Physical scalar gradation measures each undirected edge once with
+  bounded scratch, retaining the same rounded violation evidence.
+- Exact isotropic CPU metrics reuse the scalar spectrum for size-bound
+  verification and scalar gradation without changing metric or evidence IDs.
+- Scalar metric gradation gathers edge coordinates in bounded worksets and
+  reconstructs exact isotropic diagonal tensors directly. Tetrahedral no-op
+  admission checks exact orientation in bounded worker chunks.
+- Scalar gradation can measure ordered edge lengths with native workers.
+  Tetrahedral no-op admission retains exact metric-length extrema without
+  storing the complete metric edge-length bank.
+- Tetrahedral no-op admission checks indexed exact orientation and reduces
+  ordered metric quality natively, reusing exact per-vertex determinant
+  terms. Rebuild the native library for the added entry points.
+- Exact isotropic CPU size bounds compile only the consumed spectral
+  evidence; the general bound checks and rounding margins are unchanged.
+- Unlayered hex-dominant walls let free patch vertices repair skewed faces
+  next to fixed features under the existing validity and fidelity guards.
+  This can change the mesh and evidence IDs.
+- Hex repair reuses ordered local incidence and committed face geometry.
+  Polyhedral publication checks explicit loop vertex repetition in
+  bounded worksets without changing topology identities or defect order.
+- Octree hex-dominant candidates can be certified with `.prove()` without
+  reconstructing the mesh. Unproved execution still skips cell and source
+  certification. Rebuild meshcore for the native verifier.
+- Octree hex smoothing refreshes independent face geometry and cell
+  centroids with configured native workers. Repair order and mesh geometry
+  are unchanged. Rebuild meshcore for `phx_mc_hex_dominant_build`.
+- Layered octree hex walls tilt smooth layer columns rigidly about their
+  wall vertex to repair skewed faces between layer cells. A tilt keeps each
+  layer cell at least the control's `minimum_thickness_fraction` of its
+  thickness, which `phx_mc_hex_dominant_request` now carries as
+  `layer_minimum_thickness_fraction` (in (0, 1]). This can change layered
+  meshes and evidence IDs. Rebuild meshcore for the changed request.
+- Tetrahedral adaptation resolves full-width source lineage by direct key
+  lookup, preserving all parents for smaller or mixed-width supports.
+- Native metric carrier searches round fixed projection coordinates once
+  and reject inexact undeclared-chart candidates at the first inexact
+  coordinate. Carrier resolution order, exactness, and stencils are unchanged.
+- Native refinement prepares fixed-wall lattice exclusions and the initial
+  Euclidean proposal bank in ordered worker chunks. Proposal order,
+  insertion decisions, and output banks are unchanged.
+- Conforming Voronoi meshes center their interior lattice in the source
+  box. This can change newly constructed mesh and evidence IDs; site
+  spacing, wall clearance, and exact certification are unchanged.
+- Voronoi repair rounds check exact-rounded exterior vertices before
+  publishing the complete geometry. Only the final round exports exact
+  vertices and cell measures; repair decisions and output banks are unchanged.
+- Native CAD face sizing shares the nearest-chord traversal between its
+  size floor and fidelity budget. Boundary grading visits the lower-bound
+  child first; size and fidelity criteria are unchanged.
+- P2 and P3 curving place surface-owned nodes on spherical charts by
+  blending unit directions before applying the chart's physical frame.
+  Curve-owned placement and the affine mesh are unchanged. Newly constructed
+  curved maps on spherical charts can have new geometry and certificate IDs.
+- Native single-material CAD solids can construct cubic tetrahedral
+  geometry. Deferred proof checks the actual degree-three map, including
+  both directed CAD trace distances; cold archive restore replays the same
+  proof. Certified radial shells avoid implicit facet elimination.
+  Rebuild native clients for the CAD trace and volume export ABI changes.
+- Quadratic CAD curving groups edge incidences with the native stable key
+  sort and prepares the repair workset only when initial validity requires
+  it. Edge numbering, coordinates, and validity decisions are unchanged.
+- Native affine tetrahedron location validates and packs the search tree once
+  per live locator. Warm batches reuse the checked preorder and share common
+  descent across nearby queries. The prepared handle does not change the
+  locator's PyTree, identity, tie ordering, or numerical evidence. C clients
+  use `phx_mc_affine_tet_locator_prepare`, `phx_mc_affine_tet_locator_query`,
+  and `phx_mc_affine_tet_locator_free`.
+  Python preparation snapshots caller-owned mutable input banks before native
+  validation and keeps one handle owner under shallow and deep copy.
+- Large native 3D point sets prepare Hilbert keys and copy coordinates into
+  insertion order on the existing workers. Box quantization, stable key
+  ordering, duplicate resolution, and all exported triangulation banks are
+  unchanged across worker counts.
+- Medium native Delaunay and regular 3D point sets can insert in parallel
+  columns. A finite nonconflicting boundary cell is accessed only by the
+  region that owns its shared face. Region-local walk addresses do not
+  depend on the worker; symbolic point IDs and canonical outputs are retained.
+- Uniform fixed-wall PLC recovery can prepare interior body-centered cubic
+  sites directly from the source wall, then triangulate the wall and sites
+  together. It adopts that triangulation only when it already recovers every
+  requested wall face, and runs the same refinement, quality, and proof
+  gates. Accepted meshes have new interior cell and vertex identities,
+  independent of worker count; the authored wall and source identities do
+  not change.
+- Native tetrahedral refinement uses the configured meshcore workers for
+  independent feature-size queries, including those in CAD volume fills and
+  on meshes below the parallel triangulation cutoff. Query traversal,
+  refinement order, persistent IDs, and quality evidence do not depend on
+  worker count. The C ABI entry `phx_mc_tet_mesh_refine_circumcenters`
+  replaces `phx_mc_tet_mesh_refine` and requires a worker cap.
+- Nonperiodic tetrahedral metric adaptation now runs native edits with exact
+  source-carrier checks and exports lineage for the public proofs and field
+  transfers. An edit that would exhaust a native or target ID allocator
+  reports identifier overflow before it commits; publication also refuses
+  IDs outside the signed 64-bit public range.
+  When first-order relocation stalls at a short boundary spoke, a bounded
+  tangential search can recover progress without relaxing the metric band,
+  source-carrier checks, or exact cell validity.
+- Added the `plc_octree_hex_dominant` route
+  (`HEX_DOMINANT_POLYHEDRAL_TRANSITION`): an octree
+  core refined to half size at the boundary with exact inside/outside, one
+  projected wall layer snapped to feature edges and corners, smoothing with a
+  non-orthogonality and skewness descent and local repair, optional wall
+  layers along wall normals (never thinner than requested, deeper along
+  feature-curve columns where that lowers skewness). Every cell is published
+  as a polyhedron with OpenFOAM face semantics (a non-planar face is the fan
+  from its exact vertex average; requests use
+  `CellFamilyPolicy(required=("polyhedron",))`, and a `cell_shape` marker
+  gives the hexahedron fraction by shape); `prove=True` certifies cell
+  validity (every cell a star about both its centroid and its exact vertex
+  average, which smoothing and repair maintain), the global embedding and the
+  boundary fidelity (220 to 285 s on the 77k to 98k cell rows, process peak
+  13 to 22 GB, against about 5 s for `prove=False`), the proof-only fidelity
+  preparation built on the first proved execution. `plc_hex_dominant`
+  remains the route for trilinear
+  hexahedra. Publication builds polyhedral connectivity from packed native
+  faces (also for conforming Voronoi) and maps each published face to its
+  native face through the cell's own face list; smoothing reuses the face and
+  centroid geometry it has computed and the final repair search stops scoring
+  a move that cannot improve (about 25 % faster, identical meshes). New
+  benchmark rows `hexdom-{sphere,quadric}-{L0,L2}` (ledger F8, cfMesh
+  `cartesianMesh` ceilings, timed with `prove=False`): all four are faster
+  than cfMesh with every quality field at least as good, and each row's mesh
+  certifies with `prove=True`. At convex feature curves wall layers do not
+  wrap the curve: each side's layers stop at a corner hexahedron column along
+  the curve, a curve segment whose chord lies farther from the curve than any
+  wall edge from its patch gains a midpoint on the exact curve, and patch
+  vertices next to the curve slide along their patch (quadric with 2 layers:
+  Hausdorff 2.83e-4 to 1.905e-4, maximum skewness 0.992 to 0.745). The
+  benchmark's surface-to-mesh distance is exact (it searched only the 16
+  nearest triangle centroids).
+- Polyhedron faces that are not planar are certified as the fan of triangles
+  from their exact vertex average (`polytope_face_triangles`,
+  `polytope_face_routes`): validity, global embedding (degree routes with fan
+  exterior faces, shared-face contact on the fan) and PLC fidelity use the
+  same triangles, and folded fans, loops winding more than once and zero-area
+  loops are refused. The native star proofs decide fan faces too (apex carried
+  exactly), with results identical to the rational proof. Declared identity
+  change: PLC fidelity triangulates planar exterior faces by ear clipping
+  instead of a fan from the first vertex, so fidelity-route certificates (for
+  example curved conforming Voronoi) change; witnesses name a fan exterior
+  boundary only when one is present.
+- Exact polyhedral contact proofs scale to hex-dominant meshes: face
+  incidence is read once per mesh, each cell pair's shared stratum is
+  prepared once with fan triangles cached, common corners of piece pairs are
+  compared as interned integer ids, and tetrahedron boxes are precomputed
+  (conforming Voronoi with about 1e4 cells certifies in 110 to 150 s;
+  certificates of the 1e3 rows unchanged). A cell pair's declared stratum is
+  a list of convex pieces: shared vertices, shared edges, convex shared faces,
+  the exact triangles (ear-clipped or fanned) of other shared faces, and
+  proved straight chains or convex face unions; a contact is declared only
+  when one piece holds it. Pairs sharing a bent edge chain through a 2:1
+  hanging vertex now certify, and a notch of a non-convex shared face filled
+  differently by the two cells is refused.
+- Exact contacts of star-decomposed polyhedral cells are proved natively
+  (`phx_mc_polyhedral_declared_contacts`: interval filter with exact
+  fallback, on cells whose corners are exact rationals) against the declared
+  shared vertices, edges, convex faces and face fans; only pairs it does not
+  prove run the rational contact pass, so certificate decisions and digests
+  are unchanged. Polyhedral star tables are built once per connectivity and
+  shared read-only by validity, quality and audit. Hex-dominant rows certify
+  in 220 to 285 s instead of 1,220 to 1,500 s; conforming Voronoi with about
+  1e4 cells in about 96 s.
+- Native certification kernels (cell-map validity, polyhedral star validity
+  and decomposition, declared contacts, welded topology) run on meshcore's
+  deterministic worker pool: a `parallelism` argument (from Python, the
+  existing `exact_kernel_parallelism()` control) splits cells and pairs into
+  fixed chunks whose size does not depend on the worker count, and results
+  are byte-identical for every worker count. `PHX_MC_THREAD_SANITIZE` builds
+  meshcore and its tests with ThreadSanitizer.
+- `delaunay_3d` / `regular_3d` (`phx_mc_delaunay_3d` / `phx_mc_regular_3d`)
+  take a `parallelism` argument: from 16384 points, after a sequential
+  prefix, points are inserted by grid regions in parallel on the native
+  worker pool (a region commits a cavity only when it owns every neighboring
+  cell; border points are deferred to passes on shifted grids), and cells are
+  canonicalized in parallel. The canonical output is byte-identical for every
+  parallelism and insertion order (the symbolic perturbation is ordered by
+  input index). The sequential build reads each neighbor's cached conflict
+  classification once and visits only the three boundary-face vertices
+  when identifying buried vertices in a regular triangulation.
+- Native CAD surface and solid construction prepare faces in bounded batches
+  on the meshcore worker pool. They assemble faces and report failures in
+  source order; shared curves and volume construction are unchanged.
+- Native CAD can certify single-material nodal P2 tetrahedra eagerly or
+  through the candidate's `prove()`. The proof binds the actual embedded map
+  and both directed boundary distances, including polar slivers and shared
+  trimmed traces. Archive restore recomputes it.
+- Tetrahedral refinement screens the live complex after lattice seeding
+  instead of maintaining a queue of cells that may be removed by later
+  seeds. The first refinement round keeps its Hilbert and cell-ID order.
+- Native interior tetrahedral insertion checks reciprocal cone edge directions
+  and slot capacity before mutating the mesh or publishing fresh IDs.
+- Planar legalization retains unchanged neighbor links, preserving
+  connectivity, canonical ordering, and constraint ancestry.
+- Small native planar Delaunay calls export canonical cells and duplicate
+  mappings in one native call, using a bounded caller-owned buffer.
+- Native CAD failures before volume recovery report the surface stage and
+  retain every curve interval and face finding with per-entity counts.
+- Native CAD retries blocked faces with bounded subdivision of shared source
+  chords. First-pass findings remain separate from the final result, and
+  requested sizing and fidelity limits are unchanged.
+- Bounded CAD retries reuse chart meshes with unchanged incident curve samples
+  and preserve source-order assembly against the refined shared curve bank.
+- Hex-dominant size compliance measures volumes and wall areas from the
+  published face fans, including warped walls and cells without an ordered
+  corner list. Compliance and result identities reflect the corrected
+  measurements; mesh geometry and topology are unchanged.
+- `prepare_bvh` builds its MEDIAN, SAH and MORTON topologies in meshcore
+  (`phx_mc_bvh_build`), deterministic and byte-identical to the NumPy
+  builders, which remain the path without meshcore; building over 1e6
+  tetrahedra takes 0.5 to 1.2 s instead of 5.4 to 8.3 s.
+- Native conforming Voronoi meshing (`plc_conforming_voronoi`, opt-in; the
+  restricted-power route stays the default polyhedral fill for PLCs): one
+  native call places conforming seeds (interior seeds mirrored across the
+  surface by exterior ghosts, sharp-edge sector and corner seeds, a
+  body-centered cubic interior, on a dyadic grid, deterministic) and returns
+  the exact Voronoi cells of the interior seeds (closed, convex, exact
+  circumcenter vertices). Nearly cospherical configurations are resolved by
+  mirror-preserving seed moves first and a lone move only when those fail.
+  Certification follows the boundary: exact `volume_plc` coverage when every
+  boundary vertex lies on its facet (axis-aligned planes stay exact),
+  otherwise the new `volume_plc_fidelity` schedule certifies a two-sided
+  distance bound against `maximum_deviation` (default the cell size) through a
+  distance-only `SourceBoundaryDistanceWitness` that accepts PLC sources;
+  global-embedding identities write exact shell volumes beyond Python's
+  decimal limit in hex. New benchmark rows `voronoi-{sphere,cube,torus,
+  steinmetz}` (ledger F14, public `execute(prove=False)`): 1.5-8.2x faster
+  than VoroCrust with smaller boundary distance and volume error on every row
+  (cube rows exact), convexity decided exactly.
+- Native prism layers `phx_mc_prism_layers` (`_meshcore.prism_layers`) grow
+  layers from a closed oriented triangle wall, one column per vertex, with
+  fitted normals and curvature-corrected columns at sharp edges; every prism
+  is certified valid by its nine exact Jacobian terms and the top layer is
+  certified not to self-intersect or meet the wall, with local thinning where
+  a certificate fails; the core is meshed by the fixed-boundary tetrahedral
+  pipeline. `prepare_boundary_layers` uses it for closed, fully grown triangle
+  walls without split ridges, obstacles or periodicity (`FAIL` /
+  `REDUCE_THICKNESS`; other walls keep the existing construction): level
+  heights are measured from the smooth surface the wall vertices sample (on
+  CAD walls the source surface to the fit's accuracy; on a coarse cylinder the
+  rim columns fall up to 2.7 % short), a sector fit whose normal leaves the
+  cone of its face normals falls back to the flat normal, and
+  `BoundaryLayerEvidence.maximum_level_deviations` reports each level's
+  largest departure from the wall triangles. Declared change to layer geometry
+  and identities on those walls. `phx_mc_certify_cell_maps` certifies P1
+  prisms natively (same statuses, endpoints and digests as the rational
+  proof), `phx_mc_polyhedral_mesh_entities` / `phx_mc_incidence_order` build
+  tetrahedron, pyramid, prism and hexahedron `CellMesh` topology with the
+  generic numbering, and `phx_mc_point_triangle_nearest_distances` supplies
+  the layer thickness evidence. The F9 sphere at h 0.1 takes 0.26 s for the
+  public call instead of 126 s. Benchmark rows `layers-sphere` /
+  `layers-quadric` (ledger F9) time the public call plus the core, interleaved:
+  0.257 / 1.000 / 0.189 / 0.738 s against Gmsh 0.293 s and cfMesh 1.755 /
+  0.444 / 1.105 s, with full true-distance depth, no thinning and no inverted
+  cells.
+- Native `LocalIncidence::split_boundary_edge` splits a boundary edge lying in
+  two hull facets at a new vertex (the edge star's halves and the four facet
+  halves with source and orientation kept), and `LocalIncidence::relocate`
+  moves facet and segment vertices, revalidating only the facets and segments
+  through the vertex and the star's exact positivity; both match
+  `apply_edit_batch` / `apply_relocation_edit` verdicts and states (randomized
+  differential test on cubes with declared planes) at a per-edit cost that
+  does not grow with the mesh. `apply_edit_batch` admits the split of an edge
+  between two facets of one declared-plane group off the exact edge when the
+  point's exact position lies on the plane and the four halves keep their
+  faces' projected orientation, which proves they tile the two facets.
+- Native exact cell validity `phx_mc_certify_cell_maps` for P1 tetrahedra and
+  affine or trilinear hexahedra on exact dyadic coordinates, including
+  wide significands in the coordinate bank's sparse storage, used by
+  `certify_cell_geometry_validity`: it reproduces the rational proof's
+  statuses, directed determinant endpoints, depths and map digests bit for
+  bit, so certificate and audit identities are unchanged; the rational proof
+  remains the only path without meshcore and for subdivision, expanded
+  margins or out-of-range values. `certify_cell_mesh` on a 967k-tetrahedron
+  cube takes 17 s instead of 79 s, on the 1e6-cell F13 hexahedral parts 43 s.
+- Welded-topology audit counts (facet grouping, orientation, open boundary,
+  collapsed and duplicate cells, vertex and edge star manifoldness) run in the
+  native `phx_mc_welded_topology` kernel when meshcore is loaded, with results
+  identical to the host route (a 68-case differential on adversarial meshes);
+  on a 1e6-tetrahedron cube `certify_cell_mesh` takes 7.8 s instead of 13.1 s.
+  The host route now groups equal padded row keys correctly when a column
+  spans both the padding sentinel and vertex 0, and an out-of-range lookup
+  raises `ValueError`.
+- Host cell-quality dihedral angles and solid corner measures run in meshcore
+  (`phx_mc_quality_dihedral_angles`, `phx_mc_quality_solid_corners`) in the
+  host formulas' binary64 operation order, bit-identical to the NumPy path,
+  which remains without meshcore. Audit patch-zone adjacency, organization
+  entity-id checks and `resolve_mesh_scope_rows` search all scopes of an
+  entity set at once instead of per patch. Certified icosphere L6 (703k
+  cells) executes in 7.6-7.8 s instead of 8.1-8.5 s with one facet, and in
+  19.6-20.3 s instead of 23.4-25.7 s with one facet per triangle (81,920
+  facets); certificate, association and result identities are unchanged.
+- Native `LocalIncidence::collapse_boundary` and `swap_boundary_edge` collapse
+  a facet or segment vertex into a vertex on its carrier (in place or with a
+  moved survivor) and swap an exactly coplanar boundary edge between two
+  facets of one group, decided and committed on the cavity alone with the
+  same verdict and state as `apply_edit_batch` on the same single operation
+  (a randomized differential test, including boundary insertions in between)
+  at a per-edit cost that does not grow with the mesh; both refuse periodic
+  and implicit-bound meshes.
+- Native overset assembly `phx_mc_overset_assemble` for 3D affine-tetrahedron
+  and trilinear-hexahedron parts: exact hole parity against walls,
+  conservative cut cells, fringe layers, and donors certified after
+  construction (exact orientation for tetrahedra, a Krawczyk-enclosed
+  trilinear inverse for hexahedra) with repair by the next candidate;
+  receptors without a certified donor are reported as orphans.
+  `prepare_overset_connectivity` uses it for serial 3D tetrahedral and
+  hexahedral parts when meshcore loads (hexahedral walls now work; 2D,
+  polyhedral, curved and solid-query parts keep the existing path) without
+  preparing finite-element geometry (cell banks in bulk, donor measures from
+  the kernel; `evidence_id` may change by round-off), with a new `prove=`
+  argument (an unproved connectivity is refused by `registration()`) and
+  `OversetPolicy(fringe_donors=...)`, which falls back to a fringe donor only
+  when no active cell contains the receptor. Every route (native, Python,
+  partitioned) refuses 3D affine-tetrahedron or trilinear-hexahedron parts
+  whose audit did not certify every cell valid. New benchmark rows
+  `overset-hex` and `overset-tet` (F13) time the public
+  `prepare_overset_connectivity(prove=False)` on parts built beforehand under
+  `OversetPolicy(fringe_layers=1, fringe_donors=True)` and report the
+  certified time, the kernel time, an independent donor check and the orphan
+  counts under the default donor rule (8 hex and 116 tetrahedral at 1e4): 0
+  orphans, 0.009 / 0.038 / 0.30 s (hex) and 0.010 / 0.033 / 0.21 s (tet) at
+  1e4 / 1e5 / 1e6 cells on a loaded machine, against TIOGA's one-rank call of
+  0.26 / 0.43 / 1.42 and 0.053 / 0.49 / 0.90 s. The public call on the 1e4
+  tetrahedral case took 72.9 s and left 116 orphans before.
+- Native BVH point queries over the one packed `PackedBVH`
+  (`phx_mc_bvh_query_nearest_triangles`, `phx_mc_bvh_query_signed_distance`,
+  `phx_mc_bvh_query_winding`, `phx_mc_affine_tet_locator_query`).
+  `TriangleBVH.query`, `nearest_faces`, `winding_number`,
+  `fast_winding_number`, the new `signed_distance(points, sign=...)`
+  (`SignedDistanceSign`: `"pseudonormal"` or `"winding_number"`) and
+  affine-tetrahedron `PreparedSimplicialCellLocator.locate` run them for
+  concrete float64 inputs when the library is present. Single-thread
+  throughput on the ledger's F10 inputs at 1e5 / 1e6 queries: closest point
+  212k / 250k q/s, signed distance 217k / 254k, fast winding number 945k /
+  1.09M, point location in 930,942 tetrahedra 902k / 1.38M (libigl one
+  thread: 96k / 92k, 85k / 90k, 588k / 574k, 810k / 794k). `TriangleBVH`
+  prepares dipoles and angle-weighted feature pseudonormals once per
+  embedding (construction and `refit`).
+- Native CAD fidelity verifier `phx_mc_verify_cad_fidelity`: directed
+  per-triangle distance bounds between a finished CAD surface mesh and its
+  exact source (interior, trim lens, pole and knot-line terms), with lazily
+  built exact coefficient enclosures and interval jets for every CAD node kind.
+  Its rows count once an independent review of the proof is complete.
+- Native quadratic CAD node placement `phx_mc_cad_quadratic_nodes`: one P2
+  node per tetrahedral edge on its curve or face (curve midpoint parameters,
+  face midpoint UV), interior edges at midpoints, validity by the exact
+  quadratic tetrahedron check, harmonic repair then straightening of failing
+  cells with records.
+- `TetMesh3D.from_recovery` adopts a PLC recovery's native mesh
+  (`PlcRecovery3D.native`, C API `phx_mc_tet_mesh_create_from_plc`): it takes
+  the recovery's cell adjacency and, for a mesh that is its own source bank,
+  skips the coverage proofs recovery already established; `validate=True`
+  repeats every check. The state equals the array-built mesh. Mesh creation
+  after recovery takes 0.089 s instead of 0.365 s on the 2.5 M-cell stuffed
+  torus benchmark surface.
+- `NativeMeshingPlan.execute(prove=False)` returns a `CellMeshingCandidate`
+  (the constructed mesh, uncertified); `candidate.prove()` certifies exactly
+  that mesh. `prove=True` (the default) certifies as before.
+- Native exact affine tetrahedron validity (`phx_mc_tetrahedra_validity`):
+  exact determinant and quality-margin signs with a rigorous determinant
+  bound.
+- Isosurface stuffing (`NativeIntervalProgram.stuff_tetrahedra(..., levels=,
+  lipschitz=)`, `phx_mc_implicit_stuffing`) runs on a graded body-centered
+  cubic lattice: the uniform lattice within one spacing of the zero set,
+  coarsening up to `levels` times away from it for a field with the given
+  Lipschitz bound, through conforming red-green transitions; zero levels gives
+  the uniform lattice. A solid reaching the lattice padding outside the box is
+  refused, and edge tables grow with the cut count.
+- `PreparedStuffedImplicitVolume.construct()` returns
+  `StuffedImplicitConstruction` arrays (points, tetrahedra, outward boundary
+  faces, vertex and cell ids); `execute()` publishes the `CellMesh` and
+  certifies as before. The first lattice spacing comes from the certified facet
+  bound; the native fixed-boundary quality pass runs only when the stuffed
+  cells miss the schedule, improving before refining. `CellMesh` tetrahedral
+  topology and `TetMesh3D.arrays()` are faster on large meshes with identical
+  results.
+- Native CAD geometry bundle (S2-A of the native meshing plan): every surface,
+  3D curve and p-curve of a `MeshingDomain` becomes a node of one native
+  geometry graph (`_native_cad_bundle.cad_geometry_bundle`, cached by domain
+  identity) evaluated by `phx_mc_cad_geometry_evaluate` /
+  `_meshcore.cad_geometry_evaluate`: values, first and second derivatives,
+  first fundamental form, unit normal and principal curvatures. Straight-line
+  kinds are template programs generated from their JAX `evaluate`
+  (`tools/generate_cad_geometry_programs.py`); B-spline and T-spline kinds,
+  placements, offsets, swept, mapped and trimmed kinds and surface-surface
+  intersections are native nodes with truncated-Taylor jets. The interval
+  lowering gains `cosh`, `sinh` and constant-index `scatter-add`; the
+  interval-program point executors are internal C++ functions over a
+  caller-owned workspace. Plane, cylinder, cone, sphere and torus templates,
+  revolutions of a line profile and placements of these evaluate through
+  closed forms of the source formulas (within 4 ulp of the coordinate scale
+  of the template programs); surface-surface intersection curves and their
+  p-curves take two source chart corrections and Newton polishing to
+  rounding level, falling back to the source's 64 corrections.
+- Native meshing kernels (plan `docs/plans/native-meshing-kernels.md`):
+  binary64 point and jet executors of interval programs
+  (`evaluate_points`, `evaluate_jets`); an exact volume certificate
+  (`phx_mc_verify_volume`: positive cells, paired interior faces and a
+  boundary equal to the given surface certify a tiling of the solid); and
+  isosurface stuffing of `{f <= 0}` on a body-centered cubic lattice
+  (`NativeIntervalProgram.stuff_tetrahedra`), whose quadrilateral splits
+  through the smallest identity keep neighboring stencils conforming. The
+  benchmark `python -m benchmarks.native_meshing` times each kernel against
+  the best measured reference tool.
+- Native C entry `phx_mc_triangulate(dimension, count, points, weights, options,
+  mesh)` builds the 2D or 3D Delaunay (weights null) or regular triangulation
+  with options; `PHX_MC_TRIANGULATION_CANONICAL` requests the canonical cell
+  rotation and order of `phx_mc_delaunay_2d/3d` and `phx_mc_regular_2d/3d`
+  (which keep it). Without it the cells are the same set, positively
+  oriented, in an unspecified deterministic order, without the cost of the
+  sort.
+- Exposed `phydrax.geometry.source_entity_id` and
+  `phydrax.interchange.save_composition_archive` and
+  `phydrax.interchange.load_composition_archive` for source identities and
+  composition persistence.
+- The native interval program evaluates the tangent (opcode 28, after the
+  elementwise power), so a function that contains `tan` lowers to it instead
+  of being refused by the native and batched routes. A tangent row encloses
+  each input interval with the kernel of the elementwise interval entry, the
+  same doubles, and returns the whole line for an interval that reaches a
+  pole. Programs without a tangent are lowered exactly as before. A library
+  built before this change does not advertise the opcode, and lowering such a
+  function against it is refused as an unsupported operation.
+- `MetricMeshAdaptation` accepts `accepted_minimum_length`, the smallest metric
+  edge length a `NATIVE_METRIC_3D` request accepts as complete. Edit phases
+  still target the unit band; only the completion criterion and the unmet-edge
+  evidence use the declared bound. Default requests keep their identities and
+  behavior, and other routes refuse a declared value. Archives of metric
+  adaptation requests carry the new field and must be rewritten.
+- `TetraMetricProposalError` exposes actual coupled-proposal solver failure,
+  finite resource demand, policy, and source binding. Audited local
+  infeasibility prunes only its local model; failed numerical points are never
+  accepted or converted to global mesh infeasibility.
+- Staged model-archive field reads can explicitly retain immutable shared array
+  ownership. Admission then charges each authenticated owner once, including
+  unselected column validation, without widening archive limits or weakening
+  corruption checks. Mutable reads retain independent buffers and occurrence
+  accounting; selected fields remain inputs, not restored scientific authority.
+- Staged model-archive selection traverses declared record fields, registered
+  named-tuple fields, and canonical nonnegative tuple indices. Full archive
+  admission and unselected-column validation remain mandatory; positions do
+  not replace scientific owner and dependency bindings.
+- Reconstruction qualification exposes the actual prepared refinement alongside
+  its accepted result and supports an optional host checkpoint after physical
+  reanalysis, before topology-result construction. Checkpoints retain the
+  candidate fields, existing prepared spaces, compiled problems, and genuine
+  solve/check evidence; writer failures propagate without fabricating a commit.
+  Field-bank archives alone do not restore native solve evidence after process
+  loss. Ordinary callers retain the existing scientific archive limits.
+- The `native-tspline-locality` benchmark measures actual local and full-tensor
+  refinement of one exact source at shared knot coordinates. Both solve the
+  same manufactured Poisson problem, with independent physical-error estimates
+  and separate preparation, compiler, execution and retained-storage costs.
+- Native T-spline intersections use exact local rational Bézier extraction,
+  interval source bounds and Krawczyk-certified graph branches against planes,
+  quadrics, NURBS and T-splines. Tangent and non-graph cases retain typed
+  unresolved parameter evidence; certified intersection p-curves are available
+  to native trimmed surface meshing.
+- `CadImportPolicy.maximum_placement_deviation` admits a declared positive STEP
+  placement-error bound. `BRepPlacementEvidence` records each occurrence's
+  pose error against its outward local-solid extent, including translation.
+- `CadExportPolicy(intersection_approximation=CadCurveFitPolicy(...))` fits
+  intersection edges and p-curves only after continuous coupled distance,
+  parameter, surface-lift, branch-topology and trim-separation proofs. Export
+  records the resulting geometry-changing transformation loss.
+- `MeshingFailureEvidence` carries requested and achieved quantities,
+  checkpoint, logical findings and evidence identity through `MeshingFailure`
+  into diagnostic trace records.
+- Native polyhedral adaptation accepts `PolyhedralAdaptationRequest`, including
+  a well-formed unchanged result when a restricting plane cuts no cell.
+- `phydrax.meshing.PlcSearchBudget` and `PLC_SEARCH_BUDGET` expose the canonical
+  declared search budget used by `NativeVolumeSchedule`, without requiring
+  callers to import the private native binding module.
+- `linear_elasticity_form` has a structural sparse lowering. Its residual
+  kernel defines the isotropic stress once, and the sparse operator is that
+  stress's exact Jacobian, assembled as coupled `(cells, d·n, d·n)` vector
+  blocks in node-major `(node, component)` order. Constrained elasticity
+  reaches `linear_system(storage="sparse")` and native sparse Cholesky instead
+  of being densified, and the native TPMS specimen compression solves with
+  sparse SPD Cholesky under a declared factor budget.
+  `FiniteElementDiscretization.assemble_cell_operator` accepts
+  `coupled_components=True` for coupled vector cell matrices; existing
+  diffusion, mass and tensor-diffusion assemblies are bit-identical.
+- Omega_h adaptation results (`MeshAdaptationRoute.OMEGA_H`) archive and restore
+  without re-running Omega_h. `OmegaHAdaptationEvidence.record` keeps the
+  worker's result record in canonical form and `OmegaHFieldEvidence.field_id`
+  the source field identity, so restore recomputes every evidence, partition,
+  classification, field and result identity from stored inputs; identities are
+  unchanged. `OmegaHAdaptationEvidence` takes the record and the session values
+  (`session_id`, `identity_id`, `sequence`, `peak_rss_bytes`), and
+  `OmegaHFieldEvidence` takes its field's name, transfer, diffusion tolerance
+  and `field_id` instead of the field.
+- `certify_single_source_shell` certifies face pairs of coaxial straight
+  revolutions whose shared rims are stored as exact full-turn `CircleCurve`
+  edges, through `certify_revolution_rim_pair` when the retained-branch proof
+  refuses: each rim circle is proved exactly (center on the axis, frame
+  perpendicular to it, radius, full closed turn) and lifts exactly onto both
+  faces with opposed shell uses. Revolution cylinders with planar radial caps
+  get a rooted source shell.
+- Implicit root charts (`implicit_surface`, `implicit_adaptive_tetrahedral`)
+  for non-smooth sources without an analytic profile: ellipsoids, sharp CSG
+  unions and other piecewise fields. `PreparedIntervalFunction.evaluate_branches`
+  returns, from the enclosure's own evaluation, per-box proofs that the traced
+  map is smooth (every branch decided) or continuous. Faces whose chart proof
+  stays on proved-smooth boxes keep interval root charts. Faces that meet a
+  crease take a certified root-witness distance bound, named
+  `ImplicitRootChartEvidence.bound == "root_witness"`. Fidelity is the maximum
+  over both kinds of face; coverage of crease faces stays unresolved. Host
+  interval evaluation of a program with min/max now tracks value identities.
+  A decided selection, or a selection between equal values, decides the
+  comparisons of JAX's min/max derivative rules. A reduction's attaining count
+  is at least one. Sharp-CSG gradient and Hessian enclosures therefore stay
+  finite, which adaptive discovery of unions also relies on.
+- `TrigonometricLevelSet` nodal TPMS sources with certified critical levels:
+  `certify_trigonometric_critical_levels(table, value_resolution=...)` takes a
+  declared cover resolution, and `TrigonometricCriticalLevels.separate(level)`
+  refines only the boxes meeting a requested level until it is separated, a
+  Krawczyk critical point or exact quarter-lattice critical value is proved, or
+  binary64 resolution is reached; `TrigonometricSingularLevelError` carries
+  that separation evidence.
+- Periodic quotient discovery of trigonometric (TPMS) level sets through
+  `discover_periodic_trigonometric_surface`, with quotient surface topology
+  (components, Euler characteristic, genus) and `PeriodicLatticeMetrics`
+  (enclosed solid fraction and porosity, measured area). The quotient region
+  is filled as a certified periodic tetrahedral mesh whose paired cell-face
+  caps are exact lattice translates (interior cap edges are authored PLC
+  segments) and which adapts through the orbit-locked periodic metric owners.
+- Finite lattice specimens: `construct_lattice_specimen_surface` and
+  `mesh_lattice_specimen` clip a lattice region by a `Box`, full `Cylinder` or
+  `Sphere` (`SpecimenEnvelope`) through the opt-in open-boundary discovery
+  `discover_clipped_implicit_surface`. Creases are certified by
+  `discover_parametric_chart_curve` on each envelope chart. Chart cells that
+  fail the whole-cell tests are proved locally (subdivision edge root counts
+  and a sign-definite directional derivative), so a near-tangency no longer
+  raises the whole specimen's lattice level. A crease tangent to the envelope
+  raises `LatticeSpecimenEventError` with the `tangency` evidence. Short
+  implicit-face edges are collapsed onto existing vertices before the fill.
+  The implicit-face fidelity bound is certified per triangle and is now
+  always finite. The gradient-flow bound takes the better of the
+  componentwise interval and a centered form about the triangle centroid as
+  its gradient-norm lower bound; the componentwise interval alone contains
+  zero wherever the normal turns across the box, which had left the bound
+  infinite. A triangle it does not prove is split at its edge midpoints,
+  only where the Taylor term still dominates. A triangle still unproved
+  takes the root-witness bound (`e/√3` plus the vertex root distance).
+  `TrigonometricLevelSet.thickness_distribution()` reports a sheet's measured
+  chord-thickness distribution beside its certified minimum.
+- Fixed: curvature edge proofs in chart crease discovery stop at a certified
+  dip instead of bisecting it exponentially, which had hung the tangency test.
+- Periodic cell homogenization: `PeriodicCellProblem` solves effective
+  conductivity (three unit gradients) and linear elasticity (six unit Voigt
+  strains) on a periodic tetrahedral quotient mesh. Unit cases are
+  `PeriodicHomogenizationCase`s. P1 fluctuations live on the vertex orbits
+  (`PeriodicSimplexSpace`); each connected component is gauged by one pinned
+  DOF. The supernodal Cholesky is factored once for all cases.
+  `PeriodicHomogenizationResult` carries Hill–Mandel audits, the energy-form
+  and symmetry cross-checks, and a measured (not imposed) cubic-symmetry
+  defect.
+- Fixed-topology lattice design through `prepare_periodic_implicit_realization`.
+  It takes the certified periodic fill, refuses a fill discovered from another
+  source, and derives its projection root tolerance from the fill's recorded
+  contour root-error bound.
+  Level, sheet half-width and cell scale are `DesignState` parameters. The
+  realization gives JAX sensitivities of the volume fraction and of the
+  homogenized tensors (`PeriodicCellProblem.solve_realization`). A certified
+  critical-gap exit, sign-pattern change, inverted cell or projection failure
+  is a status event: it poisons derivatives, and
+  `require_sensitivities()` raises `PeriodicImplicitRealizationEventError`.
+- Lattice solid export: `export_lattice_solid` writes a certified specimen, or
+  the closed boundary of one lifted periodic cell, as STL or 3MF through
+  `export_surface` and returns a `LatticeSolidExport`. Solid export requires a
+  closed, oriented 2-manifold certificate (`SurfaceValidityCertificate` from
+  an audit requiring closed, outward-oriented components); a failure raises
+  `SurfaceSolidCertificateError` with the audit. STL is declared lossy with
+  respect to the source (`stl_lossy_with_respect_to_source`) and needs
+  `allow_lossy=True`. `lattice_solid_surface` returns the exported
+  `SurfaceModel` and its fidelity bounds.
+- Native 3MF surface export (`SurfaceFileFormat.THREE_MF`, `.3mf`, catalog
+  profile `3mf`, write only): one closed model object with bit-exact binary64
+  coordinates, the 3MF unit, and source, provenance and certificate metadata,
+  in a deterministic package that is decoded and compared before publication.
+  Every 3MF write requires the closed, oriented 2-manifold certificate. The
+  STL catalog profile now lists `source-and-solid-certificate` among its
+  losses.
+- The `native-tpms` meshing qualification scenario has five profiles:
+  - a gyroid sheet cell (quotient topology, exact face pairing, the certified
+    volume fraction against an independent quadrature, and homogenized
+    conductivity with proved isotropy);
+  - a Schwarz P network (fraction 1/2 proved by symmetry, network and
+    complement components);
+  - certified singular refusals for Schwarz P;
+  - a diamond specimen clipped by a cylinder (creases and caps, a certified
+    solid, elastic compression with a discrete energy bound and a patch test,
+    and volume and porosity oracles);
+  - an independent-process cold restore of a periodic cell.
+
+  The change also adds `examples/native_tpms_lattice.py` and the
+  phase-separated `benchmarks/tpms_lattice.py`.
+- Registered T-spline CAD-to-analysis qualification now covers nonconstant
+  weighted-field prolongation, fixed-route derivative oracles, manufactured
+  surface Poisson analysis, and independent-process archive continuation.
+- Explicitly absent native radius-edge targets through
+  `NativeVolumeSchedule(radius_edge_bound=None)`, preserving numeric defaults,
+  request identities, retained sizing and geometric validity checks.
+- Native fixed closed-cap core sources with retained coordinate-frame,
+  occurrence and internal-interface authority, plus source-bound automatic
+  PLC power sites and certified regeneration publication.
+- Selected periodic-power construction and compact resident source banks,
+  with remote face witnesses checked during independent cold reattachment.
+- Public native B-Rep archive save/load functions in `phydrax.interchange`
+  and canonical native source constructors in `phydrax.meshing.providers`.
+- Canonical candidate profiles for fourteen native CAD/meshing workflow
+  families, including T-spline CAD-to-analysis, with explicit CPU/binary64
+  support and required scientific, cold-restoration, and installed-native
+  gates. Registration does not imply release or campaign completion.
+- Source-bound quad cross-field requests drive validated native recombination,
+  with distinct field-dependent topologies, feature/valence/quality checks, and
+  independently reconstructed field-layout events on accepted results.
+  `SurfaceMeshingSpec.cross_field` and
+  `CellMeshingResult.surface_quad_field_event` intentionally change canonical
+  request/result PyTrees, archive field sets, and fingerprints, including
+  absent values; historical exact artifacts are not relabeled as current ones.
+- Mesh adaptation objectives distinguish default `meet-target` stopping from
+  explicit `improve` intent without changing the physical target or relaxing
+  candidate feasibility, reanalysis, or strict-improvement requirements.
+  Intent is included in canonical objective and decision identities.
+- Prescribed-boundary rational B-spline surface bridges with exact parametric
+  C1/C2 seam construction, sufficient global embedding and source separation
+  proofs, and an explicit B-Rep-to-manifold second-geometry-jet binding.
+- Owner-local finite-element material sites declare global cell, quadrature-rule,
+  reference-site, and placement identity. Portable checkpoints retain committed
+  and trial state, versions, ownership, and physical continuation inputs.
+- Owner-local finite-volume continuation retains cell-addressed material,
+  history, typed RNG, and clock banks across independent-process restoration
+  and repartitioning. Accepted-only auxiliary updates preserve rejected state.
+- Authored planar source translations for mesh motion, with independently
+  constructed successor sources, coordinate-currentness checks, and rollback
+  against the declared source revision.
+- `SurfaceEnvelopeSource(envelope_mode=...)` selects the band-remeshed surface
+  (`"remeshed"`) or the kernel's marching-tetrahedra surface and kept volume
+  (`"kernel"`). `generate_plc_volume(carrier=...)` refines a kept volume in
+  place. Envelope sources, their witnesses, open authored sheets and their
+  queries now restore from native archives. The mode is part of envelope,
+  witness and reproduction identities, so existing envelope IDs change.
+- `MarkedMeshAdaptation(inherited_cell_markers=...)` carries named cell markers,
+  including material markers, through exact bisection ancestry; unsupported
+  routes and unknown markers are refused.
+- Periodic bisection coarsening removes a vertex only together with all its
+  lifted copies, and compatible de Rham transfers on 2D bisection coarsening use
+  the exact coarsening partition.
+- `NativeVolumeSchedule(shape_strength=...)` distinguishes gated (`HARD`, the
+  default) from aimed (`SOFT`) radius-edge and dihedral targets. Soft targets
+  refine identically and publish unmet rows as evidence. Validity, size,
+  fidelity and coverage gates are unchanged, and hard schedule identities are
+  preserved.
+- Native PLC volume acceptance exempts quality rows proved forced by the authored
+  input: dihedral rows at a ridge whose exact input angle is below the target,
+  and radius-edge rows on cells whose face sits at an authored facet angle α
+  with 1/(2·sin α) above the bound. Each exemption is reported with its exact
+  input angle and achieved value; all other quality rows remain hard findings.
+- Structured multiblock routes accept interface `PatchControl`s that select every
+  source facet between one region pair, publishing the material-interface patch
+  and refusing partial selections.
+- Exact periodic vertex-interpolation stencils may carry `RadicalElement`
+  weights for exact algebraic periodic carriers. Rational weights keep their
+  existing payload and stencil identities; `RadicalElement` values are now
+  immutable, and purely rational radicals canonicalize to `Fraction`.
+
+### Changed
+- CPU physical gradation of coordinate-diagonal anisotropic metrics solves
+  the fixed point of each axis size instead of stopping sweeps at the edge
+  tolerance. Changed entries and gradation evidence can differ; unchanged
+  entries retain their bits. The bounded sweep still handles conflicts with
+  the declared size or anisotropy limits.
+- Graded tetrahedral adaptation benchmark ceilings bind MMG3D results to
+  the regenerated source and target digests. The authenticated 10,452-cell
+  coarsening row allows 3.5× its original construction time. Graded rows
+  must now also beat MMG3D's worst-cell shape, separately from completion,
+  orientation, mean shape, and metric band share.
+- The MMG3D benchmark driver can compare a small graded tetrahedral
+  fixture on shared inputs and report construction, certification, and
+  edge refusal evidence separately from the original size ladder.
+- Planar native meshing computes the same Hilbert insertion keys with
+  grouped coordinate-bit transitions. Quantization, tie ordering, and
+  triangulation outputs are unchanged.
+- Native 3D boundary edits reuse exact source-facet coverage and rim
+  indexes across edits of the same mesh. Witness, orientation, coverage,
+  and rollback checks are unchanged.
+- Tetrahedral metric adaptation commits an interior collapse into a moving
+  free interior survivor through the cavity-local route instead of copying
+  and auditing the whole mesh. The cavity is both vertex stars, and
+  orientation is checked at the survivor's new carrier; verdicts and
+  committed states match the batch route.
+- Tetrahedral metric adaptation queues only relocation at a deeper
+  relocation stage step, seeded by the endpoints of out-of-band edges. The
+  in-band quality stages search within two vertex rings of those endpoints
+  instead of the whole mesh. Band, orientation and stall checks are
+  unchanged; adapted meshes and evidence IDs can change.
+- For explicit scalar tetrahedral metrics, the first refinement pass sequence
+  defers splits that would immediately create a short spoke. Unrestricted
+  splitting remains available before stall. This changes edit order and can
+  change target mesh, transfer and evidence identities.
+- Hex-dominant smoothing omits derivative terms from faces and cells
+  without a movable interior vertex in their stencil. Reduction order
+  for movable vertices and all validity checks are unchanged.
+- Hex-dominant smoothing screens independent cells in parallel before
+  replaying the existing ordered rollbacks. Cells touched by a rollback
+  are still rechecked on the changed geometry.
+- Native metric relocation reuses stationary corner log determinants and
+  stationary squared edge lengths within each search. Shape scoring reuses
+  the orientation determinant and band spoke measurements when their
+  direction agrees. Quality reduction order and accepted edits are unchanged.
+- Explicit tetrahedral adaptation tries coarse-step tensor relocation
+  and coupled short-edge repair before exhausting finer single-vertex
+  steps. Coarse exhaustion cannot certify a stall. Edit order and
+  adapted mesh identities can change; the band and embedding checks do not.
+- The bounded tensor search uses fewer optimizer steps for short-edge
+  cages and screens edges whose endpoint norms are both inside the
+  inset band. The exhaustive budget and final edit checks are unchanged.
+- After net refinement of a scalar tetrahedral metric, post-completion
+  polish runs at most three topology sweeps and four interior mean-shape
+  sweeps before the existing worst-cell repair. The incomplete-band search,
+  coarsening, and tensor routes retain their limits and exact edit gates.
+  Refined mesh and evidence identities can change.
+- Native metric adaptation skips an unused shape measurement when a
+  relocation strictly improves the edge band. Shape still decides
+  equal-band moves and is still reported by the relocation proposal API.
+- Scalar metric gradation skips the constrained spectrum solve when every
+  log-eigenvalue shift is zero, retaining the rounded tensor and its
+  edgewise gradation evidence.
+- `NativeMeshingPlan.execute()` now returns an unproved mesh candidate.
+  Where supported, `candidate.prove()` certifies that mesh later. Certified
+  octree hex-dominant meshes and owner-local execution require
+  `execute(prove=True)` up front.
+- Native interval sine and cosine use a certified small-angle fast path.
+  The trigonometric interval benchmark rises from 0.88 to 10.16 million boxes
+  per second without loosening the enclosure. Endpoints with uncertain
+  rounding and boxes outside the small-angle range use the original proof.
+- Large native BVH query batches honor `PHX_MESHCORE_THREADS`. The same
+  prepared tree is shared by all workers, and each output row retains its
+  serial arithmetic and tie breaks. Queries no longer build pair-stream
+  extent data. Rebuild meshcore with Phydrax for the updated query ABI.
+- Native BVH point queries reject non-3D tree bounds and mismatched simplex
+  counts before passing buffers to meshcore.
+- Native affine CAD meshing certifies exact planar material regions with
+  convex trims and a manifold exterior, including shared interfaces, labeled
+  refinement, and archive replay. Certificates bind the actual coordinate
+  map and per-triangle bounds; archives with the previous native CAD record
+  fields are refused.
+- Planar refinement reuses cavity point lookups and writes triangle slots
+  with their final neighbors, preserving mesh output and constraint ancestry.
+- Native 3D Delaunay and regular triangulation emit original input vertex IDs
+  when collecting finite cells, avoiding a separate remapping pass. Output
+  order and vertex maps are unchanged.
+- Parallel 3D Delaunay and regular triangulation bin only vertices admitted
+  through the current insertion window and reuse unused slot ranges in order.
+  The million-point comparison is about 4–5% faster at four and eight workers
+  with identical cell and vertex-map bytes.
+- Parallel 3D Delaunay and regular triangulation reserve disjoint cavity
+  stamp ranges per region, removing the atomic increment per insertion.
+  Cone linking uses fixed corner indices and preserves canonical output.
+- The 3D Delaunay builder avoids repeated cell and constraint checks only
+  while it owns an unlabeled complex. Labeled and edited complexes retain
+  their checks; exact predicates and canonical output are unchanged.
+- Point-set triangulation exports only the cells and vertex map it returns.
+  A million-point 3D run uses about 90 MB less peak resident memory on
+  macOS. Constrained meshes still export their boundary and source records.
+- Native point programs skip initializing workspace entries that the bytecode
+  overwrites before reading. Entries read as seeds keep the same values and
+  block order. The polynomial benchmark rises from about 252 to 303 million
+  points per second with identical output. Interval and jet execution paths
+  are unchanged.
+- Supported affine CAD single solids certify the same native mesh produced
+  with `prove=False`. Proofs cover chart partition, surface embedding,
+  source-shell admissibility, CAD fidelity, and volume coverage. Certification,
+  transfer, and restore verify the complete source-association bank, including
+  material sides and residuals. Restore replays exact curve-split intervals and
+  checks the represented coordinates. Multi-solid interfaces, protected
+  features, unsupported source kinds, and layer/core requests keep their
+  existing routes; quadratic CAD candidates are not admitted for proof.
+- Native CAD solid certification admits regular conical frusta when the
+  exact profile has nonzero axial rate and stays off its rotation axis
+  throughout the certified chart. Apex and axis crossings remain refused.
+- Native CAD certification proves both exact seam identifications and the
+  rectangular trim homotopy of full-turn ring tori. Partial torus trims
+  retain their existing proof path.
+- Overset preparation places validated host arrays in bulk, avoiding eager
+  JAX compilation for individual fields on the default device. Explicit mesh
+  placement, donor evidence, and connectivity identities are unchanged. The
+  10,000-cell tetrahedral benchmark's first construction call falls from
+  123–133 ms to 49–52 ms on macOS; repeated calls remain about 7 ms.
+- Native local boundary edits can validate a caller-supplied affine source
+  stencil for a witness-free collapse survivor or relocated vertex. The
+  stored coordinates must match the combination exactly and its nonzero
+  support must belong to every required source group. Existing geometry
+  checks still apply; invalid stencils leave the mesh unchanged.
+- Tests: the layer/core mixed round-trip strata test runs in the normal suite
+  again (447 s, 3.3 GB peak; it was deselected after exceeding 16 GB). The
+  exact layer/core adaptation pipeline costs about 75 ms and 0.5 MB per cell,
+  so the fixture uses a 0.12 core offset (1,280 cells, same topology classes)
+  instead of the archived 0.03 ridge (20,480 cells); `_archived_ridge_source`
+  takes `core_offset`, whose 0.03 default keeps the archived profile.
+- Certified polyhedral meshes (`prove=True`): exact star validity and star
+  decomposition of vertex-defined polyhedra run natively
+  (`phx_mc_polyhedral_star_validity`, `phx_mc_polyhedral_star_decomposition`)
+  on exact rational vertices (integer rows over each cell's common
+  denominator, interval filter with exact big-integer fallback) with identical
+  certificates, the Python proofs remaining for meshes without meshcore and
+  undecided cells; domain-coverage source matching is screened by outward
+  boxes and binary64 separation before the exact overlap test, and contained
+  triangle overlaps are taken directly; coverage overlaps, shell measures and
+  face triangulation are batched with identical results. Certified conforming
+  Voronoi at ~1e3 cells: cube 18.9 s, sphere 27.0 s (from several minutes),
+  certificates unchanged.
+- Native prism layers on CAD walls are measured from the source surface:
+  `phx_mc_prism_layers` takes optional per-corner source frames (unit normal
+  into the layer domain, shape operator); a smooth sector framed at every
+  corner takes its normal and curvature from them instead of the vertex fit.
+  `brep_layer_core_source` evaluates the frames from the source patches
+  (`inward_source_frames`; corners at singular chart points such as cap
+  centers and poles carry none and are fitted) and passes them to
+  `prepare_boundary_layers(..., source_frames=)`. Levels on a coarse CAD
+  cylinder now lie within 1e-5 of the closed form, rims included (previously
+  up to 2.7 % short); bare STL walls are unchanged. Declared representation
+  change: `BoundaryLayerMesh` gains `source_frames` (validated, in
+  `result_id`, archived; field order, PyTree structure and result ids change),
+  and cold restore reproves the columns from the retained frames, so forged
+  frames are refused.
+- Size compliance judges the quantity each producing kernel bounds, declared
+  once per route in `SIZE_COMPLIANCE_DECLARATIONS` (`phydrax/meshing/_sizing.py`,
+  documented under "Size compliance" in the meshing guide). The native CAD
+  solid route judges the p50/p95 circumradius of the scoped boundary triangles
+  against h/sqrt(2), the chart kernel's bound (report rows
+  `size:<control>:p50_circumradius` / `p95_circumradius`; CAD compliance report
+  ids change); S3 / PLC volume boundary faces keep edge <= h; every other
+  route's size statement is unchanged and recorded in the table. The
+  `phx_mc_cad_mesh_solid` documentation states that the CAD volume passes h
+  unchanged as the circumradius target.
+- Fixed-boundary PLC recovery refuses a source triangle whose smallest-angle
+  sine is below the 2^-22 relative-determinant floor before meshing
+  (`UNRESOLVED` / `INVALID_FACET`, naming the triangle and its polygon, with
+  the sine and the floor as failure evidence), since no cell on such a face can
+  clear the floor. Tetrahedral improvement accepts an edit only if it lowers a
+  stated residual (cells below the floor, then the mesh's lowest score and how
+  many cells have it, then the total score deficit, then the cell count),
+  which bounds the insertion/collapse churn on hostile fixed boundaries (a
+  flat-seam sphere: 164 s -> about 18 s for refinement and improvement).
+  Declared output change: improved meshes on several reference surfaces differ
+  by at most a few tenths of a percent in cell count, with unchanged quality
+  and unmet counts.
+- Process-lifetime host caches keyed by open element degrees, orders,
+  polygon arities, kinematic topologies, quadrature orders and trigonometric
+  tables are bounded (the trigonometric table store is least-recently-used),
+  and custom-JVP interval extensions are registered weakly, so evicted tables
+  are released; results are unchanged.
+- Planar Ruppert refinement ranks bad triangles in exact badness buckets with
+  Triangle-style FIFO order inside a bucket, reuses split and flipped slots in
+  place, writes cells directly in canonical order, sorts few spatial keys with
+  a stable comparison sort, and Python reads native meshes through one fused
+  copy (`phx_mc_mesh_shape`, `phx_mc_mesh_copy_all`). Declared output change:
+  the ring 1e3 and 1e4 refinement rows (1,782 -> 1,758 and 10,170 -> 10,168
+  cells, minimum angle 20.079 -> 20.112 and 23.877 degrees; guarantees
+  unchanged); every other planar output is identical.
+- Fixed-boundary tetrahedral refinement with a size field (CAD volumes,
+  surface to tetrahedra) first fills the interior with the body-centered cubic
+  lattice whose cells meet the circumradius bound (cube edge 4 * 0.98 * h /
+  sqrt(5), turned off the axes, half a spacing clear of the boundary, only
+  where the field is within 2 % of its minimum), then runs circumcenter
+  refinement and improvement as before; every cell still has circumradius at
+  most h. Seeding is skipped when the recovered mesh has a cell that is not
+  measurably positive, the precondition of exact insertion. The CAD quadric at
+  h = 0.02286 on Gmsh's surface gives 485,602 tets instead of 885,782 (0.69x
+  Gmsh HXT) with 30 % fewer volume cycles. The surface-to-tetrahedra benchmark
+  rows now request the mean surface edge h, the size HXT gets (it was
+  1.75 * sqrt(3/8) * h). Declared output changes: the sphere, torus and CAD
+  volume meshes and their fingerprints.
+- Lattice seeds are located from their lattice neighbors instead of by one
+  visibility walk from the previous seed, which stopped at the first
+  constrained facet (or after 100,000 steps) and silently dropped interior
+  seeds out of its line of sight. Seeds joined to their nearest BCC neighbors
+  (0.866a apart, each at least 0.5a from every facet) form groups wholly
+  inside one region or wholly outside; each seed walks from an inserted
+  neighbor's star without re-entering a cell, a stuck walk tests every live
+  cell, and a seed is dropped only when no cell holds it. On the restricted
+  torus at facet edge 0.072 the walk had lost 1,959 of 6,503 interior seeds;
+  that row falls from 96,223 to 77,989 cells and about 16 % fewer
+  instructions, the 0.025 torus from 2,180,266 to 1,522,202 cells (26 % fewer
+  instructions). Sphere, grid-torus and CAD counts change by at most 0.004 %
+  (a seed on a cell face may now be located in the other cell holding it);
+  declared output change.
+- Lattice seeding lists its sites sparsely, cell by cell of the recovered
+  mesh where the target qualifies, instead of in a dense table over the
+  bounding box at the field's smallest size, so its memory and time follow
+  the seeded volume: on a 100:1:1 bar the refine call's memory growth drops
+  from about 190 MB to 9 MB, seeding on a graded cube from 0.51 s to 0.016 s,
+  and a cube graded 0.002-0.02 no longer exhausts memory. Seed order is
+  unchanged, so every output is byte-identical.
+- Native planar triangulation: `Triangulation2D::edge_index` is written as
+  selects with the same result as the scan, so Apple clang compiles it without
+  branches; Ruppert refinement cycles drop 5-9 % on Apple clang, GCC is
+  unchanged, and all planar and 2D Delaunay outputs are byte-identical.
+- Surface remeshing coarsens a much finer input in stages before its size
+  sweeps: stage sizes double from twice the input's mean edge while below 3/4
+  of the target, each pass collapses short edges into an endpoint under the
+  usual link, orientation, longest-edge and angle-floor checks, and valence
+  flips restore the stars. It is faster and avoids the skinny stars of
+  one-sweep coarsening; outputs change where the input is much finer than the
+  target (no quality miss on the F7 rows; the zero-set remesh rows keep
+  minimum angle at least 30.75 degrees and certify both ways).
+- Surface remeshing against a mesh source is 17-40 % faster with identical
+  output on the dense rows: own source vertices project onto themselves, the
+  collapse link test walks one ring, valences are kept by every edit, the
+  source grid uses cells of twice the mean triangle box and holds at most 16
+  cells per triangle, and `nearest` stops once the best distance lies inside
+  the scanned block. Zero-set certification also repairs once into 0.8 of the
+  tolerance when the forward proof needed no repair but the tube bounds the
+  zero set beyond the tolerance.
+- The native CAD volume route keeps plans with patch or region controls,
+  region or hole seeds, or protected features on the existing construction,
+  and evaluates size compliance natively; PLC source refusals during volume
+  recovery surface as `MeshingFailure` with the source reason; native boundary
+  curve sampling has a per-curve budget
+  (`NativeSurfaceSchedule.maximum_curve_samples`) and refuses unattainable
+  chord deviations with `COMPLIANCE_FAILED` instead of running unboundedly.
+- Native and JAX BVH point queries (closest point, signed distance, winding
+  numbers, affine tetrahedron location) evaluate one fixed operation order
+  (`phydrax._fixed_order`: products and roots kept separate, sums left to
+  right, no fused multiply-add or reciprocal rewrites), so results are the
+  same bit for bit natively, jitted, or eagerly without the native library,
+  ties included. `PreparedSimplicialCellLocator` inverts affine tetrahedra
+  exactly by signed-volume ratios on every path (zero iterations; about 5x
+  faster). On the traced JAX path the fixed order costs about 22-31 % on
+  nearest-face and closest-point queries and about 28 % on the fast winding
+  number; other packed-BVH traversals are unchanged.
+- Analytic implicit certification takes the profile-to-mesh bound from the
+  native zero-set certificate (normal tube or possible-zero cover over the
+  profile's boundary box, proof kind recorded) instead of a sampled uniform
+  boundary cover, once per acceptance; surfaces it would repair are refused.
+  `AnalyticImplicitProfile.boundary_cover`, the profile's `cover_radius` and
+  `SourceBoundaryDistanceWitness.sample_count`/`cover_radius` are removed; the
+  witness carries `reverse_tolerance`. Declared identity change for analytic
+  profiles, distance witnesses, prepared restricted routes and the
+  projection-degree proof. A tolerance-0.001 sphere certifies in 9 s (was
+  261 s), tolerance 0.002 in 4.7 s (was 66 s).
+- Layer-core column certification runs every column query of a bank through
+  one prepared query tree and the shared `_bvh` overlap pair stream against a
+  wall tree built once; candidates and certificates are unchanged. Native
+  layer-core adaptation and certification no longer repeat exact work
+  (template point keys, named facet orientation actions, periodic facet-trace
+  key tables, per-term copies in polynomial composition, core-cap corners and
+  coverage sums); identities and outputs are unchanged.
+- Native meshing: `NativeMeshingPlan.execute(prove=False)` on B-Rep CAD
+  volumes (no layer controls, bundle-supported geometry) constructs curves,
+  faces and the fixed-boundary tetrahedra (geometry order 1 or 2) in one native
+  `cad_mesh_solid` call and returns the unproved candidate built from the
+  exported arrays (no achieved source deviation reported); `prove=True` still
+  uses the Python CAD construction and certification. Until the native CAD
+  verifiers are accepted, `prove()` on such a candidate refuses with
+  `UNSUPPORTED_COMBINATION`. CAD volume plans prepare the proof-only boundary
+  data (trim cover, chart roots) on the first proved execution; those refusals
+  now surface there.
+- Planar Ruppert refinement uses a pooled 4-ary spatial queue, an inlined
+  binary64 diametral filter with exact fallback, direct adjacency updates in
+  splits and flips, inlined per-star helpers and storage sized up front from
+  the area bound; output unchanged.
+- Benchmarks: an `improve-sphere` row times state creation plus improvement
+  (radius-edge 2) on TetGen icosphere meshes of 17,274 / 142,911 / 1,163,771
+  tetrahedra against MMG3D `-optim -nosurf`, with each size's minimum-dihedral
+  target set to MMG3D's achieved minimum rounded up to 0.1 degrees (22.0 /
+  19.3 / 19.8), and checks the result's quality itself (kept closed boundary,
+  no inverted cells). `benchmarks/native_meshing_mmg3d.py` prepares the inputs
+  and times MMG3D for interleaved comparison; the icosphere generator moves to
+  `benchmarks/_meshing_surfaces.py`.
+- Native PLC volumes build their tetrahedral topology from the native
+  `phx_mc_tet_mesh_entities` (sorted unique edges and faces, cell routes, face
+  edges, incidence orders); the tables are checked against the cells in linear
+  time, so topology and all ids are unchanged, and generic `CellMesh`
+  construction still needs no native library. `OrientedIncidence` accepts a
+  checked `canonical_order`; lexicographic incidence sorting, duplicate-row
+  checks, canonical entity ids, mesh-zone disjointness and per-row association
+  identity serialization are faster with identical results. Certified
+  icosphere `execute` (one-facet driver): level 6 10.7 s -> 8.0-8.4 s, level 5
+  1.9 -> 1.5-1.7 s. PLC recovery lists the convex hull's triangles per vertex
+  with a counting sort.
+- Native fixed-boundary volume meshing has lower fixed costs with unchanged
+  output: `TetMesh3D.from_recovery` adopts the recovered adjacency, segments
+  and (for a Delaunay, self-covered recovery) cell orientation without proving
+  them again (`validate=True` still re-proves them) and skips the
+  declared-plane pass when nothing is declared; `TetMesh3D.arrays` fills every
+  bank from one native buffer; protection radii and local feature sizes find
+  facet segments through a per-vertex index and prune against the running
+  radius.
+- Native planar Delaunay is faster with byte-identical output: the
+  constrained triangulation's initial Delaunay build runs on insertion-ordered
+  point copies and relabels to input indices (cache-local walks), the BRIO key
+  sort radix-sorts only the significant top bits, 2D canonical cell ordering
+  is a counting sort of cell ids, and the insertion loop presizes its scratch
+  and drops prefetches that measured as overhead.
+- Native restricted implicit meshing has a lower fixed per-call cost with
+  unchanged output: each lattice coordinate of the box tree is computed once
+  for all levels, the box tree's interval evaluation runs in reused batches,
+  the surface topology check groups edges instead of sorting them, and the
+  boundary polish and sliver pass allocate less (about 13% fewer cycles on
+  the implicit sphere and torus rows).
+- Native CAD face smoothing searches for better vertex positions: below the
+  kernel's angle-pass target a compass search raises the star's worst 3D
+  angle (the fans at fixed curve vertices held the smallest angles), and an
+  edge longer than the face metric's unit is shortened by a step toward its
+  far end; every move keeps the chart star oriented and the kernel's metric
+  circumradius bound. On the quadric (tol = kappa_max h^2 / 4, theta = 1) the
+  minimum 3D angle and the mesh-to-surface distance beat Gmsh at the ledger's
+  four sizes with the same triangle count. Face meshes change. The size
+  guard evaluates the star's starting radius only when a move's radius
+  passes `1/sqrt(2)`, stops at the first cell past its bound, and the
+  long-edge step tests the shortening before the guard (identical meshes;
+  the unit sphere at h = 0.2 drops from 16.3 to 7.9 ms).
+- Native CAD face meshing sizes faces with one meaning of `h`: the face
+  metric is `I/h^2` intersected with the request's curvature tensor
+  `|II| / (4 theta tol)` (the kernel accepts metric circumradius
+  `<= 1/sqrt(2)`, so linear interpolation error `<= theta tol`; where the
+  curvature term does not bind the metric is exactly `I/h^2`). The C entry no
+  longer meshes at `h/sqrt(2)`. Curves take each face's smallest size
+  `min(h, sqrt(4 theta tol / |k|max))` (the request `h` within three sizes of
+  a face pole, where fixed rings replace kernel points); pole rings use the
+  same size; face flips judge Delaunay in the face metric where the curvature
+  term binds; smoothing keeps the kernel's metric circumradius bound. Face
+  and solid meshes change.
+- Native CAD meshing budgets deviation separately for curve chords and adjacent
+  face triangles. Face sizing grades from that tighter boundary budget back to
+  the interior target. Stored chart circumradii are checked against the size
+  limit with a derived coordinate-rounding allowance; an oversized face is
+  reported as unresolved. If insertion is blocked, an edge flip may resolve
+  it by reducing the pair's worst metric circumradius.
+- Native CAD solids honor face-scoped `ProximitySizeControl` in the curve,
+  face, and volume-boundary size targets. Compliance reports the estimated
+  gaps as report-only. Without the control, the requested size is preserved.
+  Solid construction also reports thin input regions and distinguishes
+  dihedral misses forced by input rim wedges from unforced misses. Unforced
+  misses make the result unresolved. These changes can alter curve, surface,
+  and volume meshes and their identities.
+- Native CAD surface meshing: every CAD face is meshed in its parameter chart
+  by a frontal metric refinement kernel with a guarded worst-angle pass and
+  assembled into one surface with shared curve discretizations, pole fans and
+  explicit refusal records; chart refinement falls back to the midpoint of
+  the longest unconstrained edge when both the frontal point and the
+  circumcenter are refused as too close to a vertex. Chart meshes and face
+  outputs change (no fingerprinted consumer yet).
+- Native surface-to-tetrahedra is faster with identical output: insphere
+  evaluates Shewchuk's stages B and C on stack expansions before the full
+  expansion (`insphere_decision` reports the deciding stage and tests pin the
+  stage B and C bounds); PLC recovery recognizes a source that conforms to the
+  Delaunay triangulation of its points (every triangle a face, every edge row an
+  edge, every cell positive) and only labels its faces, without bounding
+  corners, reuses the preparation's sorted edge index, finds subfaces in a
+  lowest-vertex table and classifies regions from them (falling back to the
+  full classification, in order, on any conflict); the Delaunay build commits
+  each cone in one pass; refinement looks up facet edges in a slot table,
+  deduplicates feature lines by counting sort and queries feature sizes cell
+  by cell; subface legalization keeps its edge map across flips and rechecks
+  only edges a flip or split can have changed (two small fixed-boundary
+  inputs: 422 s -> 4.7 s and more than 600 s -> 12.4 s).
+- Analytic implicit certification is faster with identical identities:
+  `AnalyticImplicitProfile.boundary_cover` checks each candidate count on its
+  parameter diagonals before building the full grid (same first admissible
+  count, bit-identical samples), and acceptance computes the analytic distance
+  evidence once for witness validation, the fidelity certificate and the
+  tubular coverage premise. A tolerance-0.002 sphere certifies in 66 s instead
+  of 428 s.
+- Planar constrained Delaunay refinement allocates and checks less per call
+  and per insertion; refined meshes are unchanged.
+- Analytic implicit profile volumes are meshed by restricted Delaunay
+  refinement, surface first (`implicit_restricted_delaunay`,
+  `phx_mc_implicit_restricted_delaunay`,
+  `NativeIntervalProgram.restricted_tetrahedra`). Seeds come from the
+  possible-zero cover of the interval program on the anchored dyadic lattice
+  of adaptive discovery (`box_tree.hpp`), facets are refined to the certified
+  facet bound, the interior in the same triangulation to radius-edge 2, and
+  slivers are removed to 15 degrees; a separation bound makes termination a
+  packing argument and a refused refinement is an `UNRESOLVED` construction
+  failure. Isosurface stuffing (`implicit_stuffing`,
+  `phx_mc_implicit_stuffing`, `stuff_tetrahedra`, `PreparedStuffed*`) is
+  removed: on every implicit model the restricted route is 2-10x faster with
+  4-9x fewer cells, and every model that certified before still certifies.
+  Declared identity change: route literal, prepared fingerprints (facet edge
+  and cell size instead of spacing and levels), and every analytic-profile
+  volume's mesh, result and certification ids; the S3 `surface-to-tets-torus`
+  benchmark inputs are the restricted torus surfaces of facet edge 0.072 and
+  0.025.
+- The certified PLC route is faster with identical mesh, certificate and
+  result identities: host cell quality runs in cache-sized cell chunks on
+  contiguous coordinate components (bitwise-identical values), simplex
+  `CellMesh` topology takes its top incidence from the cell routes, PLC source
+  associations take cell-to-edge/face rows from the simplicial connectivity
+  once each routed row is checked to be the cell's face, size-control winners
+  are selected for all samples at once (same refusals, first failing sample
+  first), the audit's coincident-vertex search proposes pairs by a sorted
+  first-axis sweep, and organization checks skip work already established.
+  Certified icosphere (81,920 triangles) `execute`: 17.1 -> 10.3 s.
+- Representation change (declared; ids, codecs, archives and pickles
+  unchanged): `StaticRows`, the final tuple subclass held as one static PyTree
+  leaf, moved from `phydrax.meshing._association` to `phydrax._strict`;
+  `GeometryAssociation` row banks and `MeshingScope.unqualified_entity_ids`
+  use it, and a scope without sides no longer re-derives its ID bank.
+- Native periodic Delaunay triangulates directly on the flat torus: each point
+  is one vertex, cells carry lattice offsets, walks and cavities run through
+  the covering space, bootstrapped from the certified image triangulation of a
+  BRIO sample and falling back to it whenever the quotient is not a valid
+  triangulation of the torus. Filters run on rounded translates with a bound
+  for their rounding; signs and the tie-breaking stay exact, so cells, keys and
+  support bounds are unchanged. Declared identity change: `certified_margin`
+  is now the least `initial_margin * 2^k` holding every published cell's
+  circumball (same `required_margin` formula, facet closure), never larger
+  than before, so `certified_periodic_margin`, periodic shell certificates and
+  owner-local view ids can change, and stored archives with a larger margin
+  must be regenerated. New `periodic-3d` benchmark row (CGAL Periodic_3).
+- Native in-circle tests the floating filter cannot decide go through
+  Shewchuk's adaptive stages (B, C, D) with a double-double estimate of the
+  stage-B determinant in front; signs remain exact and every 2D Delaunay,
+  regular, CDT and Ruppert output is byte-identical. Near-cocircular input is
+  much faster (the published 206-point ring's undecided tests 583 ns -> 18 ns
+  each); `test_predicates` checks every stage against the unfiltered
+  expansion on 461,144 near-degenerate cases.
+- Native zero-set remeshing collapses edges far below the collapse threshold
+  onto an endpoint instead of a projected midpoint (no point jet per collapse
+  when coarsening a fine input); new `surface-remesh-sphere-1e3` and
+  `surface-remesh-sphere-1e5` benchmark rows (the MMGS sphere ladder).
+- Native surface-to-tetrahedra is faster with identical output: a PLC
+  recovery that needed no local edits, Steiner points or metric marks its
+  cells as Delaunay, and refinement of the adopted mesh skips its initial flip
+  pass while the mesh is unedited; interior insertions link cone cells across
+  a dense table of local boundary-vertex indices; the segment index and
+  improvement's source-edge set are hash containers and improvement's
+  insertion cavities use the segment index instead of scanning the segment
+  bank; recovery inserts its bounding corners into the untouched Delaunay
+  triangulation without per-cell validation; first-round refinement proposals
+  get batched Hilbert keys and a radix sort.
+- Planar quality refinement processes bad triangles through a deterministic
+  spatial bucket queue (`refine_queue.hpp`, one bucket where buckets do not
+  pay) and constructs inserted points from a canonical vertex order. Declared
+  identity change: refined planar meshes (points, triangles, segment and
+  constraint ids, parents) and their triangulation fingerprints change,
+  including the periodic-box cap triangulation; non-refining constrained
+  Delaunay output is unchanged. Refined meshes are permutation-invariant on
+  generic input; 1e6-point refinement runs about 2.2x faster, with minimum
+  angles above Triangle's at equal input.
+- CAD chart refinement uses the same queue (2x faster at 1e6 triangles; chart
+  meshes change, no fingerprinted consumer yet), and curve discretization
+  gives every representation span at least the ceiling of its metric length,
+  keeping boundary segments within unit length in every adjacent face metric.
+- Native zero-set surface remeshing constructs without per-edit proofs (a
+  floating-point adapter with curvature sizing, projection on point jets and
+  quality repair) and certifies afterwards: `zero_set_certify` proves the
+  distance and transversality of every triangle where it can, keeps the
+  carrier's own triangles at the carrier's bound where the proof fails next to
+  a crease, certifies the surface embedded and closed, repairs refused
+  triangles locally and returns the certified surface; the surface envelope
+  remesh uses the same construction and band certification. The per-edit
+  certified remesher is removed. New benchmark rows `surface-remesh-sphere`
+  and `surface-remesh-torus` (MMGS) with independently measured angles and
+  two-way distance.
+- The native library builds with MSVC again: the exact integer insphere rows
+  use the `wide_integer.hpp` helpers (native 128-bit arithmetic where the
+  compiler has it, portable limbs otherwise, identical results), popcount is
+  `std::popcount` and prefetch a portable hint.
+- The PLC tetrahedral route adopts the native recovery through
+  `TetMesh3D.from_recovery`; a kept conforming carrier is still constructed
+  from its arrays. Identities unchanged.
+- PLC route acceptance audit: `audit_cell_mesh(..., tetrahedral_degree=)`,
+  selected by the `volume_plc` certification schedule, takes the checks the
+  native tetrahedral degree theorem (`phx_mc_verify_tetrahedra`) implies from a
+  global embedding certificate it decided certified: collapsed and duplicate
+  cells, nonmanifold and inconsistently oriented facets and edges, open
+  boundary, boundary self-intersection, vertex stars wherever each boundary
+  vertex has one fan of boundary triangles, and zero measure / mean-ratio and
+  at-least-2^294 aspect thresholds. Welded vertices, a pinched boundary vertex
+  or other thresholds are evaluated as on every route. Declared identity
+  change: `CellMeshAuditReport.tetrahedral_degree` (new static field) records
+  the selection and enters `report_id`, so `volume_plc` audit, certification
+  and result identities change; counts, issues and quality reports are
+  unchanged.
+- `GeometryAssociation` per-row static banks (`source_entity_ids`,
+  `source_roles`, `source_occurrence_paths`, `source_region_sides`,
+  `source_parameter_intervals`, `target_parameter_intervals`,
+  `target_reference_pieces`, `source_parameter_points`) are validated immutable
+  tuples held as one static PyTree leaf each, so construction no longer walks
+  every row element. Accessors still return tuples (equal and hash-equal to
+  plain tuples); association, organization and result identities, archives and
+  pickles are unchanged.
+- Faster with identical results: simplex `CellMesh` topology is assembled once
+  (6.3 s -> 3.3 s at 636,257 tetrahedra), packed row ordering sorts uint64 keys
+  by value, sorted unique rows and duplicate checks value-sort int64 keys, and
+  patch-zone adjacency groups only the examined faces' incidences. Certified
+  icosphere (81,920 triangles) `execute`: L4 1.30 -> 0.68 s, L5 5.12 -> 2.67
+  s, L6 32.8 -> 17.2 s (single thread, loaded machine).
+- Native point-set and weighted Delaunay are faster with identical cells:
+  cone cells are linked through a dense directed-edge table before any
+  topology write (a cavity whose boundary is not a closed surface is refused
+  with the complex unchanged, and refinement reports it as a topology
+  rejection), coordinates are stored in insertion order with input-index
+  tie-breaking, cavity growth prefetches and avoids branches, the planar walk
+  evaluates a step's three edge orientations at once and reuses cavity slots
+  in release order (slot order, `vertex_triangle` and walk steps unchanged),
+  Hilbert keys are computed in 32-point blocks, weighted 3D conflicts are
+  decided by a static floating-point power-test filter before the exact
+  fallback, and canonical cell ordering runs in linear time (radix sort on the
+  first vertex, branch-free ranks within each group) for every caller, with
+  byte-identical output. New benchmark row `regular-3d` (CGAL Regular_3).
+  Quiet-machine acceptance against CGAL measured back to back at 1e3-1e6
+  points: 2D 0.88-0.94x, 3D 0.87-0.92x, regular 3D 0.95-0.98x.
+- Native CAD curve parameters: one shared parameter set per curve for every
+  use and both seam copies, breakpoints from the curve representation only,
+  size integration with curvature and gradation, degree-aware sampling and a
+  sampled sag screen with bisection; final curve fidelity remains subject to
+  certification.
+- Native chart-metric refinement kernel for CAD faces: metric Bowyer-Watson
+  cavities (metric in-circle at the candidate) with exact star-shaped validity,
+  constrained boundaries that are never split, fixed regions and an admission
+  callback for pole zones, and per-criterion diagnostics of refused insertions
+  and unresolved triangles.
+- Planar constrained Delaunay and refinement: output coordinates are moved
+  instead of copied, cavity traversal storage is reused, stale heap entries
+  are not rotated, and the ghost-slot indexing in `attach_to_hull` is fixed;
+  new benchmark rows `cdt-2d` and `ruppert-2d` on the ledger's inputs.
+- Native test: PLC contact pairs are refused in either kind order.
+- Native surface-to-tetrahedra recovery and refinement are faster with
+  identical output (contact pairs bucketed by cell without sorting, edge rows
+  and closure read from edge-use runs, source-face indices built on first
+  query, direct protection-radius row visits, reserved incidence lists,
+  coplanar edge-sharing source triangles proved legal without the full
+  intersection test, fewer divisions and square roots in refinement setup).
+  Contact checking now also tests segment-triangle and point pairs that
+  arrive in reverse kind order.
+- PLC tetrahedral certification no longer runs per-row Python: audit
+  association and patch-zone checks, piecewise-linear domain measures (exact
+  integer arithmetic), source tables, size fields, scopes and association
+  fingerprints are vectorized with unchanged identities. The certified
+  81,920-triangle icosphere (636,257 cells) takes 32.8 s instead of 77.8 s.
+- Native meshing decides clear Delaunay predicate cases (recovery, flips) in
+  their inline floating stage, links cavity stars through a table sized to
+  each cone, and finds edge cells in improvement by walking around the edge;
+  output unchanged.
+- PLC tetrahedral route: cell validity of affine tetrahedra is proved by the
+  exact native kernel when the route selects it (`native_affine_tetrahedra`
+  on `certify_cell_geometry_validity` and `CellValidityCertificate`, part of
+  its identity when set; mapped PLC geometry keeps the rational proof, which
+  never loads meshcore). Certificates with the flag get new identities, and
+  stored validity certificates without the field no longer restore.
+  PLC organization and certification are faster (packed-key row tables,
+  vectorized `GeometryAssociation` row validation, an affine shortcut in
+  `physical_plc_tetrahedra`, linear patch labeling): certified icosphere of
+  20,480 triangles 12.9 s instead of 22.4 s.
+- Native surface-to-tetrahedra on fixed boundaries is faster with unchanged
+  output: unchecked carrier reads and no incidence maintenance in interior
+  refinement, grid-indexed protection radii, a fixed-width exact integer
+  insphere, hashed source-face lookups and sort-based planar polygon grouping
+  in recovery, and an exact-plane shortcut for coverage partners that share a
+  subject corner.
+- PLC tetrahedral volumes are certified by exact native degree theorems
+  (`phx_mc_verify_tetrahedra`, labeled `phx_mc_verify_volume`): positive
+  cells, oppositely paired faces, an embedded edge-manifold boundary whose
+  shells have winding 0 in front and 1 behind, and a boundary and region
+  interfaces equal to the declared oriented triangles with matching labels.
+  The global-embedding check and the coverage method `tetrahedral_degree` are
+  selected by the `volume_plc` schedule only; other routes keep their proofs
+  and never load the native library. Certificate identities for this route
+  change; restoring re-runs the native verifier.
+- Native tetrahedral improvement collapses an interior vertex onto a
+  protected or boundary neighbor; the fixed boundary is reproduced exactly,
+  which clears the last unmet cells of the 90,000-face grid torus.
+- Fixed-boundary recovery, mesh-state creation and refinement setup are
+  faster (incidence-list edge lookup, triangle polygons taken as-is, flat
+  source face groups, exact shortcuts for sole-primitive faces and segment
+  endpoints, acute-feature protection skipped for a fixed boundary), with
+  identical output.
+- Native tetrahedral mesh export is one pass: `TetMesh3D.arrays()` reads the
+  live state straight into the output banks (no staged snapshot, no per-cell
+  allocation, no identity hash lookups, no per-element Python). Cells, facets
+  and segments come out in ascending identity order with their corners as
+  vertex rows (`cell_vertex_rows`, `facet_vertex_rows`,
+  `segment_vertex_rows`). Output is byte-identical; 2.47 M cells export in
+  0.09 s instead of 2.48 s.
+- Refinement drops every non-positive cavity cell in one pass while shrinking
+  an insertion cavity, with unchanged results (grid torus of 90,000 triangles:
+  3.5 s instead of 7.5 s).
+- **Breaking:** an `AnalyticImplicitProfile` volume is meshed by isosurface
+  stuffing instead of restricted Delaunay. The route literal
+  `implicit_restricted_delaunay` is now `implicit_stuffing`,
+  `PreparedRestrictedImplicitVolume` / `prepare_restricted_implicit_volume`
+  are `PreparedStuffedImplicitVolume` / `prepare_stuffed_implicit_volume`, and
+  the construction-independent boundary proof is renamed to what it proves:
+  `phydrax.geometry.implicit._tubular_projection_coverage` with
+  `TubularProjectionBoundaryWitness`,
+  `TubularProjectionCoverageTransportWitness`,
+  `TubularProjectionCoverageWitness`, `TubularProjectionCoverageProof`,
+  `TubularProjectionCoverageUnavailable` and the
+  `validate_tubular_projection_*` validators; check codes
+  `restricted_*` are `projection_*`. The lattice spacing follows the chord
+  rule from the profile's curvature bound; a lattice rejected by the exact
+  volume certificate, the profile topology, the certified facet deviation or
+  the size controls is repaired by a finer one. Meshes, cell counts, witness
+  identities and stored results change; regenerate archives. The native
+  restricted dual and ray kernels (`phx_mc_restricted_dual_3d`,
+  `phx_mc_restricted_rays_3d`) and their bindings are removed.
+- Analytic profile certification is sharper and faster with the same
+  guarantees: `AnalyticImplicitProfile.triangle_distance_upper` bounds the
+  distance over a triangle by the vertex interval values plus the Hessian
+  bound `1 / (R - t)` at the triangle's own distance `t` times
+  `diameter^2 / 6` (previously a fixed tube or the triangle's centroid ball);
+  `boundary_distance` encloses distances with the certified interval field
+  instead of per-point rational square roots; and the source-to-target
+  direction bounds each cover sample by explicit points of its nearest
+  triangles in vectorized binary64 with a proven rounding margin instead of
+  an exact rational search.
+- Native tetrahedral state creation checks that each constrained segment is a
+  cell edge among its first endpoint's cells (a counting sort) instead of
+  sorting every cell edge between segment endpoints; improvement indexes the
+  constrained segments once, so a cavity edit's segment check no longer scans
+  the segment bank; refinement takes a segment on a facet edge as lying on a
+  constrained face without its edge star, finds the facets holding a segment
+  among the facet corners at its apex, and indexes protected regions on the
+  dense feature grid (the hash grid is gone). Same meshes on the six ledger
+  rows and on the stuffed-torus rows of the native meshing benchmark, whose
+  create + refine + improve takes 0.261 instead of 0.397 s (97,010 tets) and
+  4.9 instead of 7.6 s (2,539,154 tets).
+- Native tetrahedral refinement's sliver-aware placement tries up to six
+  displaced points instead of three and keeps the best attempt's cavity
+  instead of rebuilding it; Bowyer-Watson growth prefetches the neighbors of
+  each accepted cell and decides clear insphere signs against a semi-static
+  bound (largest coordinate differences and lift). Meshes change (slightly
+  more refinement vertices, fewer slivers left to improvement); on the six
+  ledger rows 0 unmet, minimum dihedral 15 degrees, radius-edge at most 1.61,
+  boundary equal, and refine + improve 0.640 / 0.756 (torus / two cylinders
+  L2) and 0.699 / 0.811 M tets/s (L3), up from 0.586 / 0.672 and 0.627 /
+  0.750.
+- Native tetrahedral refinement's local feature sizes register features on a
+  dense grid by counting sort: a feature at most one cell wide once (with its
+  box and corners, at its box's lower corner), a wider one in every cell it
+  meets; each vertex starts from the facet edges opposite it. Same sizes and
+  meshes on the six ledger rows; the precomputation takes 10.5 instead of 16
+  ms on the torus L2 row and 55 instead of 81 ms on torus L3.
+- Native tetrahedral refinement's Bowyer-Watson growth tests a neighbor's
+  circumsphere once per cavity (a cell found outside keeps its own visit
+  stamp) and decides clear insphere signs with the predicate's own floating
+  stage inlined. Same meshes on the six ledger rows; L3 refinement 1.20 ->
+  1.16 s (torus), 0.97 -> 0.95 s (two cylinders).
+- Native tetrahedral refinement's interior cone commit takes each cavity
+  boundary face with the cell beyond it and that cell's face (found during
+  the star check) and the cavity's distinct boundary vertices, so it checks
+  source witnesses once per vertex instead of per face corner, keeps its
+  edge-pairing entries in one table, and writes each cone cell's region and
+  outer label with the cell. Its local feature sizes measure only point
+  features within the query radius and sample one edge per cell for the grid
+  cell; improvement's first quality sweep reads each cell by slot and
+  computes the dihedral target's sine once. Same meshes on the six ledger
+  rows; L3 refine + improve about 3% faster.
+- Native tetrahedral refinement's interior cavity keeps its walk and cavity
+  marks in the cells' own visit stamps instead of two slot-sized banks,
+  decides each cone cell's exact and binary64 positivity from one floating
+  orientation stage (the exact predicate only within its error bound), and
+  the complex writes a constraint ID only for a constrained face. Same meshes
+  on the six ledger rows; L3 torus refinement about 2% faster.
+- Native tetrahedral cells (`Tetrahedron`, shared by Delaunay/PLC
+  construction, recovery and the tetrahedral mesh) carry their region and a
+  per-face constrained flag in one 48-byte record; the complex keeps only the
+  constraint IDs, read when a flag is set. Walks and cavities read one
+  record per cell instead of three banks. Same triangulations, recoveries
+  and meshes; L3 refinement 1.24 -> 1.20 s (torus), 1.06 -> 1.01 s (two
+  cylinders); recovery unchanged (sphere 81,920 0.95 s, torus 90k 1.51 s).
+- Native tetrahedral refinement scans acute input features over flat sorted
+  incidence rows instead of ordered maps and sets of every boundary edge,
+  screens a later round's candidate cells only when their turn comes (most
+  die to earlier insertions of the round), and its constrained-Delaunay flip
+  pass marks seed cells by slot instead of binary-searching their IDs. Same
+  features, flips and meshes; L3 refinement 1.40 -> 1.24 s (torus),
+  1.10 -> 1.06 s (two cylinders).
+- Native tetrahedral refinement keeps its local-feature-size and protection
+  grids as sorted flat cell ranges behind one open-addressing table instead
+  of a hash map of vectors (same sizes and protected regions, same meshes);
+  L3 refinement 1.41 -> 1.36 s (torus), 1.11 -> 1.09 s (two cylinders).
+- Native tetrahedral refinement (`phx_mc_tet_mesh_refine`) sorts only its
+  first round of proposals along the Hilbert curve: later rounds take the
+  cells in the order the previous round's insertions created them, which is
+  already curve order. The local feature size skips segments and facets
+  whose boxes lie beyond the current bound (same sizes). Ledger L3 shapes at
+  their Gmsh HXT element counts (now within 0.7% of them), refine + improve:
+  sphere 1.17 + 0.20 s, torus 1.41 + 0.23 s, two cylinders 1.11 + 0.20 s.
+  Refined meshes change.
+- Native tetrahedral improvement (`phx_mc_tet_mesh_improve_quality`) screens
+  each cell in closed form (no trigonometry or square roots: radius-edge,
+  dihedral sines, relative determinant, orientation by the floating stage of
+  orient3d, each with a relative margin of 1e-6) and fully measures a cell
+  that clearly meets its targets only when an edit first reads it. The
+  improved mesh is unchanged; on the ledger L3 shapes improvement takes
+  0.19-0.22 s instead of 0.25-0.28 s.
+- Native tetrahedral refinement (`phx_mc_tet_mesh_refine`) places points
+  sliver-aware: when a cone cell that meets the radius-edge and size criteria
+  (and so is never refined) would have a dihedral angle below 15 degrees, up
+  to three points displaced by 0.3 circumradii from the circumcenter, inside
+  the refined cell's circumball and under the same spacing guard, are tried
+  and the best is inserted. Refinement then leaves about a third of the
+  slivers, and improvement has that much less to do. Cells are screened
+  against the criteria in closed form (cell_shape decides only cells within a
+  relative 1e-6 of a limit), cone cells that clearly meet them are not
+  revisited, a proposal is measured only when its turn comes (most die to
+  earlier insertions of their round), the circumcenter's cavity is built once,
+  and proposals are ordered on a 4096^3 Hilbert grid. Ledger L3 shapes at
+  their Gmsh HXT element counts (one thread, refine + improve): sphere
+  1.47 + 0.84 -> 1.29 + 0.25 s, torus 1.76 + 0.88 -> 1.58 + 0.28 s, two
+  cylinders 1.36 + 0.81 -> 1.21 + 0.25 s, with 1-2% more cells; 0 unmet,
+  minimum dihedral 15 degrees, radius-edge at most 1.9, boundary unchanged.
+  Refined meshes and vertex counts change.
+- Native tetrahedral refinement (`phx_mc_tet_mesh_refine`) measures each
+  proposed cell once per round, records unmet cells from the proposed cells
+  instead of a whole-mesh pass, decides clear cavity orientation tests by the
+  predicate's floating stage inline, labels created cells on their own side,
+  computes Hilbert keys without branches (same keys), and tests each face
+  between two unchanged seed cells once in the constrained Delaunay flip
+  pass (the test is symmetric). The hot `TetMesh` accessors are inline. On
+  the ledger L3 shapes at their Gmsh HXT element counts (one thread):
+  sphere 2.06 -> 1.66 s, torus 2.01 -> 1.80 s, two cylinders 1.68 -> 1.39 s;
+  meshes may differ where the flip pass now flips from the other side.
+- Native tetrahedral improvement (`phx_mc_tet_mesh_improve_quality`) measures
+  every cell once and afterwards only the cells an accepted edit creates or
+  moves, keeping each live cell's measurement: the vertex phase, the shape
+  pass and the unmet records read only the cells that miss a target, instead
+  of four whole-mesh quality passes and two snapshots. Its worklists are flat
+  heaps (same order as before); a refused edge removal is not recomputed
+  until a vertex it read changes; ring retriangulations skip triangles
+  scoring below the ring's worst cell; edge valences walk around the edge.
+  The whole-boundary retessellation is tried only on boundaries of at most
+  256 faces (its embedding check is quadratic). On the two-cylinder ledger
+  shape (846,031 cells after refinement, one thread) improvement takes
+  0.80 s instead of 1.97 s with the same mesh.
+- The native persistent tetrahedral state keeps cell, vertex, facet and
+  segment identities in flat tables indexed by ID (a sparse map only for
+  caller-chosen IDs far beyond the used range) and builds its adjacency by
+  bucketing cell faces by their smallest vertex instead of ordered maps.
+  `phx_mc_tet_mesh_create` on 1.16 M tetrahedra takes 0.23 s instead of 5.0 s
+  (Apple M1 Max, one thread); its results, identities and refusals are
+  unchanged. Snapshots skip lineage lookups when no lineage is recorded.
+- Native tetrahedral refinement and improvement keep their vertex incidence
+  as one incident cell and a degree per vertex, gathering stars by walking
+  face adjacency (a scan only for a pinched vertex), instead of hashed
+  vertex, edge and position tables. Results are unchanged; on the 184,213-cell
+  icosphere refinement (level 4) refinement takes 4.7 s instead of 6.0 s and
+  improvement 0.55 s instead of 0.98 s (one thread).
+- Native PLC recovery locates region seeds by a visibility walk instead of
+  scanning every cell, and refuses (INVALID_SEED) a seed on any marked face
+  through it, whichever cell holds it; regions are unchanged otherwise.
+- Native PLC source validation tests the overlapping pairs of a uniform
+  grid of the source items' boxes (cells of the median item extent; the
+  sweep along x remains for boxes that would fill more than eight cells per
+  item) and decides most triangle pairs by one to six exact orientations
+  (a shared edge with the fourth vertex off the plane, or a triangle
+  strictly on one side of the other's plane) before the general exact
+  intersection. Verdicts and the reported first intersecting pair are
+  unchanged; on the icosphere of 327,680 triangles the validation takes a
+  fifth of its former time.
+- Native protection radii index their points, segments and triangles in
+  flat bounding volume hierarchies whose leaves follow the Morton curve of
+  the boxes, with node boxes built bottom up, and query the vertices along
+  that curve. Radii are unchanged.
+- Native closed-surface recovery (`phx_mc_plc3d_recover` and variants)
+  recovers a missing source edge by flips before it splits the edge: the
+  2-3 flips and edge removals around the cells the edge crosses that lower
+  their number, up to three flips ahead (cf. TetGen's flipnm), then planar
+  flips, then, under FIXED, an edge removal whose non-triangulable half is
+  coned from one volume Steiner point. Split points, and with them the
+  Steiner suppression of FIXED boundaries, become rare: the (u, v) grid
+  tori of 10,000 and 90,000 triangles, whose cospherical rows made every
+  split point's star span the torus hole, recover with no boundary split in
+  0.28 s and 2.0 s instead of 0.72 s and 31 s, the torus of 1,000,000
+  triangles in 22 s, each with a boundary equal to the input. Recovered
+  meshes, their volume Steiner points and their suppression evidence can
+  change; boundaries and regions do not.
+- The exact stage of the native insphere predicate evaluates the determinant
+  on integers (128-bit products, 384-bit sums) whenever the coordinates, or
+  the exact differences, of the five points span at most 61 or 62 bits, and
+  on expansions otherwise. Signs are unchanged; nearly cospherical inputs,
+  where nearly every test is exact, triangulate 4 to 7 times faster (the
+  vertices of an icosphere of 81,920 triangles: 1.68 s to 0.26 s).
+- Native closed-surface recovery (`phx_mc_plc3d_recover` and variants) decides
+  whether the exterior boundary is convex from the hull of the Delaunay
+  triangulation of the source points instead of testing every point against
+  every exterior triangle (the same answer; a triangle without a coplanar
+  hull triangle is still decided by the full scan), and reuses that
+  triangulation for recovery, extended by the scaffold corners when needed.
+  The icosphere of 20,480 triangles recovers in 0.83 s instead of 3.06 s.
+  Cell identities of recovered meshes may change; boundaries and regions do
+  not.
+- Native point-set Delaunay and regular triangulations run about 2.4x (3D)
+  and 2.5x (2D) faster at 10^6 random points with the same cells: an
+  unweighted insertion no longer sorts the cavity's boundary vertices or
+  checks for removed vertices (no vertex of a Delaunay cavity can be removed;
+  the check stays for weighted insertion and for insertion after local
+  edits), deduplication and the BRIO/Hilbert order come from one radix sort
+  of branch-free Hilbert keys, canonical output sorts by first vertex, and
+  the expansion stages of the exact predicates run out of line. The
+  insertion order and every output are unchanged.
+- Native tetrahedral refinement (`phx_mc_tet_mesh_refine`) refines in rounds:
+  the violating cells of a round propose their circumcenters, inserted in
+  Hilbert order by a flat Bowyer-Watson cavity without per-insertion flips,
+  hash tables or ancestry. The local feature size is precomputed per vertex
+  and extended by the natural neighbors instead of scanning the boundary per
+  insertion, and the spacing guard reads the cavity's vertices. A
+  circumcenter beyond a fixed face is replaced once by the apex of the
+  regular tetrahedron on that face. Refined meshes, vertex counts, unmet rows
+  and identities change; regenerate stored results. Cells created by
+  refinement carry no lineage. Icosphere level 4 at a fixed boundary:
+  refinement 6.0 s -> 0.44 s, and after improvement (radius-edge 2, 15
+  degrees) no unmet cell, as before.
+- Native implicit requests with a tolerance-derived resolution now select a
+  carrier using a certified second-order forward distance bound when the
+  interval field is smooth, its gradient is nonzero in the certified tube, and
+  the tube lies inside the declared domain. Carriers, meshes and identities
+  can change; regenerate stored results. A surface result that retains the same
+  discovery and first-order bound retains its previous fallback and identities. The
+  volume route now rounds the first-order carrier bound outward instead of
+  adding in round-to-nearest; this can increase it by one unit in the last
+  place and change volume fingerprints and identities even on fallback.
+  `source_fidelity_bound` is the forward association bound; the final
+  two-directed source-fidelity certificate remains independently computed.
+  On the qualification torus at tolerance 0.02, one preparation used 27,536
+  scaffold triangles and 5.29 CPU seconds, versus the previously measured
+  approximately 600 CPU seconds for the first-order preparation.
+- Welded mesh audits accelerate vertex and edge star incidence lookups without
+  changing topology findings or their order.
+- Mapped-cell location uses specified binary64 residual norms, exact-rational
+  least-squares proposals, and ordered periodic winding products. Root
+  acceptance near tolerance boundaries and stored owner-local lifted
+  coordinates and their fingerprints can change. Krawczyk preconditioner
+  solves can still affect isolation status, SVD directions can affect
+  tolerance-segment refusal witnesses, and condition diagnostics and the
+  inverse-Jacobian calculation remain platform-dependent. Floating integer
+  powers and runtime-width reference-coordinate sums and products are also not
+  specified across platforms. Current production owner-local views are already
+  lifted, so they do not exercise the unlifted winding-product path.
+- Boundary-layer directions, heights, distances, and quantities derived from
+  them now use specified binary64 operations, including a native distance
+  kernel. In captured tests the visibility solve differed from the old inexact
+  solver by up to 287 units in the last place at condition number 569; stored
+  coordinates and thicknesses moved by at most 3 units except near zero, where
+  a coordinate changed from -9.0e-19 to 6.2e-19. Layer mesh coordinates and
+  their fingerprints can consequently change. Exact least-squares solutions
+  that round to infinity are refused with a `ValueError` rather than an
+  `OverflowError`.
+- Native B-Rep projection batches safely regular deferred surface frames while
+  preserving the specified binary64 results and scalar fallback behavior.
+- Native geometry and meshing now share a single fixed-order binary64 dot,
+  matrix product, and norm definition. On platforms whose BLAS fused or
+  reordered these operations, rounding can change surface-association
+  curve-edge residuals, Boolean intersection gap and chart data, projection
+  results, placed geometry, and identities and meshes derived from them.
+  Regenerate affected stored results.
+  These reductions reject complex inputs instead of discarding imaginary parts.
+  Small scalar reduction paths do not report floating-point underflow.
+- CAD and standalone PLC volume meshing now order boundary edges and native
+  source groups by model content rather than source names. Existing meshes,
+  `complex_id`, and derived identities change once; regenerate stored results.
+  For a given model, coordinates and connectivity no longer depend on source
+  names through these volume-meshing orders. Two name-dependent orders remain
+  in the surface provider: the root-chart tie-break when three bounding extrema
+  coincide, and curve-query traversal.
+- Certified native Boolean intersection curves now use platform-identical
+  interval matrix products. On platforms whose BLAS fused or reordered those
+  products, rounding changes stored `IntersectionCurve.contractions` and can
+  change affected models' `geometry_id`, `model_id`, and `source_id`,
+  association-graph revisions, and downstream results including meshes.
+  Regenerate affected stored results. Observed for the two-cylinder
+  intersection of the native CAD qualification profile: results changed on
+  Linux aarch64 with OpenBLAS and were unchanged on macOS arm64 with
+  Accelerate; other platforms and inputs are not characterized.
+  Trigonometric level-set critical-level certificates also use these
+  products: their stored root and unresolved boxes and value bounds, and
+  identities derived from them, can change.
+- Imported CAD, surface, and mesh sources now use a format prefix and the first
+  16 hexadecimal digits of the source bytes' SHA-256 digest, not the file path.
+  Imported model identities and identities derived from them change; stored
+  results of imported models must be regenerated. Embedded Phydrax surface
+  identities remain authoritative.
+- `AdaptiveImplicitSurfacePolicy.relative_cell_diameter` now defaults to `None`.
+  Native implicit meshing derives an unspecified diameter from request
+  tolerances and uniform size controls, falling back to `0.001` only when
+  there is no candidate. A policy that customizes other controls no longer
+  silently forces the old `0.001` diameter. Direct discovery without a
+  specification still resolves it to `0.001`; explicitly supplied diameters
+  retain their previous meaning. Affected discoveries, carrier meshes,
+  downstream results and their identities can change and should be regenerated.
+  Options containing a default-constructed policy also have a different
+  `options_id`; archived policy values retain their declared representation.
+  On the measured first sphere, the reported discovery count pair and CPU
+  times changed as follows (seconds):
+
+  | Resolution | Discovery counts | Discovery CPU | Remesh CPU |
+  | --- | ---: | ---: | ---: |
+  | Baseline | 3,162,582 / 6,325,160 | 203.71 | 354.43 |
+  | Tolerance-derived | 197,622 / 395,240 | 13.43 | 22.58 |
+
+- Tetrahedral simplex mesh construction now derives entity levels and routes
+  with batched integer operations while preserving mesh identities and ordering.
+- Concrete cell-quality evaluations use specified host binary64 arithmetic
+  without requiring meshcore. Stored quality diagnostics and their extrema can
+  change in their last bits, including the ordering of equally poor cells.
+  JAX-traced evaluations remain differentiable and may not bind as a supplied
+  concrete audit evaluation. Metric interpolation remains device-dependent.
+  Native CAD qualification volume summaries also accumulate cell measures in
+  mesh block order, so their reported volumes and relative defects can change.
+- Welded mesh audits use native batched exact triangle contacts when available,
+  retaining the host route for unsupported contact rows and installations.
+- Accelerated exact planar chart pair screening while preserving outward boxes,
+  candidate order, and separation decisions.
+- Restricted JAX to `>=0.12.0,<0.12.1` to match audited frontend source
+  identities: JAX 0.12.1 rewrote the index narrowing repaired by Phydrax,
+  including `_clamp_and_cast_index`, `NDIndexer.normalize_indices`, and
+  `_normalize_index`; its changed source is not admitted by the guard.
+- Reused operation-local interval programs across compatible orthogonal-cylinder
+  measure charts without changing certified enclosure endpoints.
+- Orthogonal-cylinder branch enclosure queries reuse bounded proofs for the same
+  unchanged live curve and exact interval premises; returned bounds and identities
+  are unchanged.
+- Native CAD projection avoids discarded eager revolution-surface points for eligible batched rows.
+- Sparse storage planning uses stable packed route keys when coordinates fit
+  32 bits, preserving lexicographic order and coefficient reduction order.
+- Mesh incidence composition uses bounded packed integer keys for sorted unique
+  pairs, preserving exact incidence order and falling back for other inputs.
+- Implicit reverse-fidelity searches use an optional native fixed-order
+  face-proposal batch, falling back for unsupported or anomalous inputs.
+- Implicit reverse-fidelity searches evaluate face-point proposals from contiguous
+  monomial lanes, preserving their fixed binary64 operation order and bounds.
+- Dynamic glued-face monotonicity checks rational Jacobian controls with exact
+  integer signs before decoding, preserving findings and the alternative
+  preconditioner route. Three alternating replays of 6,990 captured calls took
+  11.6–15.6 seconds before and 6.6–8.8 seconds after on the measured machine.
+- Contact Jacobian positivity decides Sylvester signs on scaled integer
+  products without constructing rational minors, preserving exact decisions.
+  Three alternating replays of 91,398 captured checks took 35.5–49.0 seconds
+  before and 21.9–27.6 seconds after under load.
+- Contact subdivision constructs quadratic tetrahedron Jacobian controls with
+  common-scale integers, preserving exact control nets. Three alternating
+  replays of 56,425 captured requests took 10.6–13.9 seconds before and
+  3.0–3.7 seconds after on the measured machine.
+- Contact subdivision composes quadratic rational root polynomials with
+  common-scale integers, preserving exact results and coefficient order. In
+  three alternating replays of 15,302 captured compositions, the original
+  took 33.9–45.0 seconds and the integer path 11.9–15.4 seconds under load.
+- Oriented boundary proofs reuse exact integer-scaled quadratic tetrahedron
+  edge values for trace equality and face-image evidence, preserving findings
+  and their order. On captured 147,231-cell qualification inputs, the median
+  combined time of three alternating proof replays fell from 99.24 to 62.90
+  seconds.
+- Source-boundary chart witnesses validate reduced rational token pairs and
+  chart degeneracy with integer arithmetic, preserving findings and identities.
+  On one captured 60,992-row bank, three alternating exact-loop runs used
+  1.275/0.153, 1.291/0.156, and 1.269/0.150 CPU seconds before/after.
+- Source-fidelity interpolation recognizes exact rational affine surface maps
+  and uses their identically zero residual without constructing per-chart
+  rational polynomials. Bounds and findings are unchanged. On one captured
+  13,443-row chart batch, three alternating general and affine-bound runs took
+  8.19/0.044, 9.16/0.043, and 9.40/0.059 seconds, respectively.
+- Straight high-order geometry reuses canonical nodal identity encodings while
+  preserving source-map identities. Three paired larger-profile input replays
+  saved 8.10, 8.58, and 19.81 seconds respectively on a shared machine.
+- CAD plane-chart partition proofs batch exact area, coverage, and overlap
+  decisions in meshcore, preserving the ordered findings. On two captured
+  qualification patches, three alternating replays took 6.03–6.54 seconds
+  before and 2.81–3.30 seconds after, including host packing.
+  Reusing exact edge equations and checked inline separation predicates
+  reduced the native portions of those patches in another three alternating
+  replays from 2.41–2.55 to 0.81–1.29 seconds and from 1.71–2.20 to
+  0.92–1.41 seconds, respectively; overflow still uses unbounded arithmetic.
+  The native boundary also checks supplied screening boxes against every exact
+  corner, rejecting non-enclosing boxes rather than accepting an unsound proof.
+- Sphere and torus projection points, parameters, normals and tangents now use
+  platform-identical representatives, changing projection `result_id`s while
+  certified bounds, statuses, source identities and profile identities remain
+  unchanged. Periodic projection accepts or refuses by certified distance
+  bounds and decides boundary cases exactly. Adaptive discovery uses
+  platform-identical cell diameters and initial levels. Exported periodic
+  surfaces record a platform-identical certified root-distance upper bound;
+  its last digits can change, causing a one-time change to `metadata_id` and
+  `model_id`, without changing geometry or source identities.
+- B-Rep edge projection prepares exact line and circle distance data and arc endpoint enclosures once per edge, preserving results and certified bounds.
+- Torus projection prepares face-constant exact distance bounds once per
+  projection operation without changing evidence or result identities.
+- Native B-rep projection reuses a query-independent coarse trim chord plan
+  only where it selects the original subdivision, preserving projection identity.
+- Batched exact Bernstein conversion validates polynomial columns once, packs
+  checked integer words directly, and reuses request-local control counts while
+  preserving shared rational scales and item-local refusals.
+- Native Bernstein conversion reuses simplex control-index rows within a worker
+  when consecutive items have the same degree and dimension.
+- Tetrahedral construction consumes represented edges when admitting segments,
+  rejecting duplicates without a quadratic scan of prior segments.
+- Tetrahedral construction indexes source-segment rows by group while
+  retaining their exact witness-check order.
+- Declared-plane validation uses outward-rounded projected boundary-edge boxes
+  to limit exact interior-intersection checks without changing edge order.
+- Declared-plane facet validation indexes outward-rounded exact projected
+  source bounds, preserving the centroid proof and source-row order.
+- Source-facet coverage indexes closed facet boxes once per construction group,
+  preserving bank order and retaining every degenerate facet in its proof.
+- Exact facet coverage reuses already sorted source-row spans, preserving the
+  duplicate and chronology checks without sorting and copying them.
+- Source-facet coverage skips provably disjoint nondegenerate triangles in its
+  fast proof, retaining degenerate partners and the full arrangement fallback.
+- Refinement reuses its live constrained-segment index when checking cavity
+  edits, avoiding a full segment-bank scan for each candidate edge.
+- Exact facet coverage evaluates its predicate proof directly on source banks;
+  it materializes arrangement coordinates only when the proof is inconclusive.
+- Construction reuses each source group's ordered coverage primitives across
+  facets, retaining the exact predicate and fallback order.
+- Tetrahedral mesh construction indexes source faces by group for its
+  validation pass, avoiding repeated scans while retaining source order and
+  exact coverage decisions.
+- Welded surface intersection checks group exact orientation predicates and
+  skip redundant shared-vertex edge tests without changing contact decisions.
+- Welded topology audits group vertex and edge star lookups without changing
+  manifold findings or their ordering.
+- Source-chart interpolation prepares dyadic target combinations and coordinate
+  endpoint enclosures in blocks, preserving exact cancellation and chart evidence.
+- Mapped measures skip unused coordinate materialization and combine packed
+  dyadic coordinates exactly, retaining per-row fallback for other coefficients.
+- Boundary proofs reuse already evaluated exact facet lattice points within
+  the bounded live proof, preserving findings and evidence identities.
+- Embedding preparation reuses each simplex block's exact reference frame,
+  avoiding repeated affine solves without changing cell charts or identities.
+- Cell validity prepares dyadic source-coordinate endpoints and point-rounding
+  bounds in blocks while retaining exact fallback and unchanged certificate bits.
+- Live proof guards dispatch common concrete leaf types directly while retaining
+  the same content framing and mutation checks.
+- Intersection-curve projection can isolate simple stationary roots with
+  outward interval bounds and exact endpoint signs, falling back to exact
+  isolation. Its root identities may change; projection result identities
+  change only through their output arrays.
+- Global embedding contact passes reuse exact stratum root nets only for the
+  same live cell and exact stratum and residual; the table is discarded when
+  the proof returns. Contact decisions and witness identities are unchanged.
+- Whole-scope native fidelity features reuse their operation's live primary
+  query and witness, including across supported transitions. Strict subsets and
+  restored or distinct witnesses retain independent validation; scientific
+  identities and archive representations are unchanged.
+- Curved profile turning and analytic cylinder chart-sheet selection use
+  outward angle enclosures. Mixed conic and rational-spline profiles sum
+  directed turn endpoints exactly. Ambiguous turning proofs are refused, so
+  profile admission and chart coordinates can change near a turning boundary.
+- Native interval execution avoids duplicate validation and batches torus
+  source boxes and curve chord evaluations within each pass. Enclosure
+  endpoints and per-item proof decisions remain unchanged.
+- Curving passes its operation-local computed validity proof to certified
+  acceptance without replaying it. Externally supplied certificates remain
+  subject to revalidation; result and certificate identities are unchanged.
+- Exact coordinate banks own immutable byte-backed integer arrays and reuse
+  their framed content fingerprint per live bank; rebuilt banks revalidate and
+  fingerprint independently. Scientific identities are unchanged.
+- Live proof guards bind opaque exact-coordinate leaves to their canonical
+  content as well as their live identity. On fingerprint cache misses, banks
+  also validate their derived shape, sparse row offsets, and cached hash. This
+  affects only in-process reuse; persisted scientific identities remain unchanged.
+- CAD witness ancestry identities reuse the digest returned by the same
+  live-PLC validation guard; rebuilt or mutated PLCs are revalidated.
+- Exact univariate root isolation forms bisection points and interval-width
+  comparisons with integer arithmetic, retaining the same rational intervals.
+- Source preparations reuse immutable host copies of intersection-curve chart
+  arrays for curve bounds while revalidating the source atlas on each query.
+- Exact stratum Bernstein controls use bulk integer word-bank transfer, retaining
+  the same exact controls, subdivision decisions, and proof evidence.
+- Source preparation reuses exact patch and spline-span proofs only for the
+  same unchanged live source. Rebuilt sources reprove their own content;
+  per-target trim partitions and per-box interval bounds remain independent.
+- Oriented boundary proofs batch exact integer evaluations of simplex facet
+  traces and tetrahedron vertex links, without changing contact decisions,
+  finding order, or evidence encodings.
+- Native meshing, mesh certification, and high-order curving temporarily raise
+  the young-generation collection threshold while retaining cyclic collection;
+  prior collector settings and all scientific identities are preserved.
+- Global embedding contact proofs batch exact integer cone-sign checks and
+  reuse cell-local preparation within a proof. Per-pair direction proposals
+  and traversal are retained; distinct cell objects no longer share
+  residual-dependent subdivision state merely because their IDs agree.
+- Native B-Rep projection reuses the selected intersection curve's fixed-shape
+  tangent, while host trim fallback and surface-box validation avoid repeated
+  eager dispatch. Trim realization and projection frame bits, and therefore
+  `BRepProjectionResult.result_id`, can change; certification gates and source
+  identities remain unchanged.
+- Orthogonal-cylinder intersection projections and trim queries use
+  batch-independent native interval realizations on supported fixed charts.
+  Point and frame bits, and identities containing them, can change; unsupported
+  charts retain their previous scalar route.
+- Periodic face projection retains source-coedge seam points and the original
+  carrier realization at periodic landmarks and their adjacent binary64 values.
+- B-Rep normal and dihedral ranges, blend tangency bounds, and native-curve
+  turning controls use outward interval inverse trigonometry and norm bounds.
+  Stored angle endpoints and hard-control outcomes can consequently change.
+- CAD source-chart, face-image, and geometry-association identities frame exact
+  rational tables as bytes. These identities and dependent records change;
+  restored records still revalidate their complete exact content.
+- Domain coverage prepares exact coordinate maps on demand and combines shared
+  rational coordinate bases with integer arithmetic. Supported nodal boundary
+  carriers are read from the exact bank, with face maps built only when their
+  proofs need them. Exact maps and coverage evidence retain their previous values.
+- Mapped quality audits reuse exact block integrals when available, and
+  embedding cell preparation reuses exact integer coordinate-basis plans.
+  Stored measures, coordinate expressions and proof evidence are unchanged.
+- Mapped injectivity projections and restricted-cell validity reuse prepared
+  exact integer basis combinations; their witnesses and bounds are unchanged.
+- Cell validity batches exact-coordinate rounding checks, retaining exact
+  scalar fallback and the same recorded maximum error.
+- Affine cell validity combines exact dyadic Jacobians and determinant bounds
+  in blocks, with interval threshold screening and exact fallback.
+- CAD source bounds, analytic surface derivatives, periodic offsets, and the
+  quadratic tetrahedron screen execute supported interval programs in batches.
+  Their directed endpoints and exact-arithmetic fallback remain unchanged.
+- Mapped-cell image boxes, compatible chart screens, exact lens Jacobians, and
+  determinant child restrictions now batch independent interval requests.
+  Previously successful bounds and pair-screen fallbacks are unchanged.
+  Zero-valued high-degree terms now canonicalize before simplex control
+  preparation, so formerly refused or exact-fallback cases may certify by
+  the interval route.
+- Exact-coordinate interval endpoints verify binary64 proposals without
+  unsigned shift overflow; inexact or out-of-range proposals use directed,
+  saturating exact conversion.
+- `NATIVE_METRIC_3D` vertex relocation off the periodic lift asks meshcore
+  once per round which independent moves it refuses, instead of isolating
+  them by repeated trial edits, and applies an admitted move in place: the
+  native relocation check already runs on the unchanged mesh, so the commit
+  writes only the moved vertices and no longer copies and audits the whole
+  mesh or reads it back. Accepted meshes, edits and statuses are unchanged.
+  `TetraMetricEvidence.implicit_refusals` now counts one refusal per refused
+  move per round rather than one per trial edit, so the evidence identity of
+  implicit-source adaptations changes. Periodic lifts keep the staged edit.
+  Requires a meshcore build with `phx_mc_tet_mesh_probe_relocations` and
+  `phx_mc_tet_mesh_apply_relocation`.
+- Prepared interval functions can run a whole staged program for all boxes in
+  one meshcore call (`execution="batched"`): per-box endpoints are those of the
+  per-operation kernels and do not depend on how boxes are batched or on the
+  worker count. The CAD mass-measure oracle and host point and Jacobian
+  evaluation of analytic patches use it; a program with a primitive the native
+  executor does not lower, or with a declared interval extension, keeps the
+  host route. The host interval sum and power no longer let a box's signed
+  zero or integer-exponent treatment depend on the other boxes of its batch.
+- B-Rep projection, trim classification and patch frame evaluation run
+  supported analytic patches through prepared interval programs on the host
+  instead of one compiled call per point. The residual bound of a replaced
+  projection point is an outward-rounded exact binary64 distance, and frame
+  values that enter `BRepProjectionResult.result_id` and its status do not
+  depend on how queries are batched.
+- Surface interpolation error bounds are computed for all pending leaves at
+  once in outward binary64 intervals, and surface chart certification bounds
+  the target residual and endpoint norms of polynomial target charts by outward
+  Bernstein enclosures. A row is accepted against the resulting lower bound of
+  the exact budget; a row the interval cannot accept, and rational or
+  unsupported target maps, take the exact composition as before. The stored
+  `deviation_bounds`, `mesh_to_source_upper` and `source_to_mesh_upper` of a
+  source fidelity certificate may be wider in their last digits.
+- Embedding image boxes, source normal and Jacobian bounds and cell validity
+  determinant thresholds are bounded by certified interval Bernstein
+  restriction in meshcore instead of exact rational composition. A pair screen
+  recomputes the exact image boxes of two cells whenever the interval excess
+  could hide their separation, for periodic images too. Stored determinant
+  bounds, subdivision depths and fidelity bounds may change in their last
+  digits.
+- Mapped-cell injectivity and stratum separation proofs run on exact integer
+  kernels in meshcore, batched over the cells and nets of a proof step: the
+  symmetric part, its leading principal minors and their Bernstein controls
+  are formed in integers over a common denominator, and stratum control nets
+  stay integer through bisection, sign checks and the fixed-glue positivity
+  check. `MappedInjectivityWitness.principal_minor_controls` and
+  `denominator_controls` record one SHA-256 digest per control set, taken over
+  the primitive integer net of the exact controls, instead of one string per
+  control. Radical coefficients and kernel range refusals keep the Python
+  exact route, which produces the same digests. Mapped witness values,
+  boundary-face evidence and the identities that include them change.
+- Exact cell measures and coverage Jacobian integrals are computed by an
+  integer kernel in meshcore from the determinant's Bernstein controls, and
+  coverage takes the measures of a block directly from its shared basis and
+  exact coordinate bank. Values, signs and exact flags are unchanged; a cell
+  the kernel cannot take keeps the symbolic route.
+- Exact trace equality on shared simplex faces, exact contact classification
+  of boundary triangle pairs, the CAD chart partition and the partition check
+  of fidelity witness validation evaluate their cross products, areas and
+  lattice values in integers over common denominators. Interval screens,
+  decisions, findings and their order are unchanged.
+- Chart witness records validate rational chart tokens in integers and hash
+  numeric tables as framed array bytes with fixed byte order, and
+  `cell_geometry_id` hashes the exact coordinate bank as framed arrays of its
+  canonical dyadic and sparse parts. Rational-valued radical entries are
+  stored as the equal rational, so equal exact geometry has one identity
+  however it was built, and non-canonical parts are refused at construction
+  and restore. `SurfaceChartWitness.witness_id`,
+  `SourceBoundaryChartWitness.witness_id`, `cell_geometry_id` and every
+  identity composed from them change; `SourceBoundaryChartCover.cover_id` does
+  not. Certificates and witnesses written before these changes do not restore.
+- Source fidelity and domain coverage share one adaptive implicit root-chart
+  map within a certification operation: fidelity deposits the live map it
+  prepared and coverage accepts it only for the identical live mesh, geometry,
+  source and witness with equal frame and controls and every needed piece
+  proof; otherwise coverage prepares its own as before.
+- A `NATIVE_METRIC_3D` collapse that may move its survivor screens the
+  candidate survivor positions of one goal together before the per-position
+  evaluation: a position whose spoke lengths do not decrease the objective
+  is dropped at once, on the kernel values the per-position evaluation
+  itself uses, which alone admits.
+- `NATIVE_METRIC_3D` measures metric edge lengths, band violations,
+  log-Euclidean means, cell quality and relative determinants with
+  deterministic binary64 kernels of the native library instead of NumPy and
+  LAPACK. The kernels use only correctly rounded `+ - * /` and `sqrt` in a
+  written order, their own `exp` and `log` (within 4 and 6 ulp, with the
+  error budgets at the code) and a cyclic Jacobi iteration for the 3x3
+  eigenproblems, so the same input gives the same bits on every platform;
+  recorded bit vectors are compared by the native tests on each compiler. The
+  library checks the arithmetic it assumes (rounding to nearest even, no
+  fused multiply-add, gradual underflow) when it is loaded and is refused
+  where that differs. The measurements of `TetraMetricEvidence`
+  (`minimum_metric_length`, `maximum_metric_length`,
+  `minimum_metric_quality`, `maximum_region_volume_error`) are binary64
+  values of these kernels; every acceptance that uses them is an exact
+  comparison of those values, and validity is decided by exact predicates as
+  before. Adapted meshes, edit digests and evidence identities of the native
+  adaptation change. The JAX metric routines (`metric_edge_lengths`,
+  `interpolate_mesh_metric`) keep their own arithmetic, whose values are not
+  bit-identical across devices; the native adaptation reads none of them.
+- `NATIVE_METRIC_3D` generates the floating-point goals of its edits with
+  deterministic kernels of the native library as well: metric midpoints of
+  split edges, the three goals of a collapse survivor (midpoint, half of it,
+  and the center of the smallest metric ball of the merged link, by Welzl's
+  recursion over a fixed integer permutation), the frame and projection of a
+  boundary carrier, and the pulls of a relocation (spring forces, the
+  least-squares step and gradients of the measured lengths, band tangents).
+  They rest on a `log1p` kernel (within 7 ulp), a Cholesky factor, a
+  minimum-norm solve of small symmetric systems on the Jacobi iteration and
+  Gram-Schmidt, each in a written operation order; LAPACK, BLAS products and
+  NumPy's `log1p`/`log2` no longer appear in the adaptation. Goals propose
+  only: exact source points, exact predicates and the measured objective
+  decide as before, but an edit may now pick a different carrier than before
+  where the last bits of a goal mattered.
+- The metric field gate of `NATIVE_METRIC_3D` is a deterministic native
+  verdict with the tolerance it had (64 eps of the largest eigenvalue for the
+  symmetry defect and the smallest eigenvalue), so a field at that tolerance
+  is accepted or refused alike on every platform. A tensor with an entry
+  above `2**778` is refused: its lengths could overflow over the exact
+  coordinate domain. Periodic equivariance is checked as `M = A R A^T` of a
+  member's metric with its representative's under the member's isometry `A`
+  (whose transpose is its inverse), in a fixed operation order and without a
+  matrix inverse. A metric length that is zero, infinite or not a number is no
+  longer read as inside the band: an evaluation that meets one raises
+  `FloatingPointError`.
+- `NATIVE_METRIC_3D` searches the position of a collapse survivor in the
+  native library: one call per collapse direction generates the goals, their
+  exact dyadic carriers in the source (integer arithmetic over the exact
+  source points), the carriers' tensors and spoke lengths, and admits a
+  carrier by the band violations, the exact orientation predicate, the
+  determinant floor and the cell quality. Carriers, verdicts and the order
+  of the moves are those of the host search it replaces, which evaluated one
+  carrier at a time; on the recorded sphere witness the proposals, including
+  the survivors' tensors and quality gains, are bit-identical and the
+  directed collapses take about a quarter of the time. Relocation proposals
+  and the coupled route take the exact carriers of their goals from the same
+  native search (the coupled route in its selected source cell); the host
+  quantization and its caches are removed. A goal that is not finite is now
+  reported by the native search as invalid input.
+- The directed neighbors of a binary64 value in the native library
+  (`next_up`, `next_down`) are taken on the bit pattern instead of through
+  `std::nextafter`, and the smallest and largest of the three or four
+  endpoint candidates of an interval operation in the zero-set admission are
+  inline comparisons instead of `std::min` and `std::max` of a list. Every
+  value is the one computed before: a native test holds the neighbors to
+  `std::nextafter` on every class of value and on two million bit patterns.
+  On Windows, where both were library calls, the recorded sphere adaptation
+  takes about a tenth less time with identical coordinates, edits and
+  evidence.
+- The native exact carrier search runs on integers of at most 1,024 bits held
+  inline. An operation whose result does not fit is detected and the query is
+  repeated on the unbounded integers the search used before, so no value is
+  truncated and the carriers are the same on either route. Barycentric
+  weights are kept as integer numerators over one denominator, each partial
+  sum is divided once for all 53 resolutions, and images are rounded from an
+  integer quotient; the results are those of the definition, which the
+  reference tests now also check on sources with common denominators of about
+  300 and 1,500 bits and on subnormal coordinates. On the recorded sphere
+  adaptation the coordinates, edits and evidence are identical and the
+  adaptation takes about a tenth less time on Windows.
+- The integer quotients of the native exact carrier search stop after eight
+  correction steps and report an internal error instead of correcting without
+  end. With correct integer arithmetic a quotient needs at most four (two on
+  every carrier of the tests), so no result changes; the bound exists for a
+  platform or build whose wide multiplication is wrong, where the search
+  previously did not return.
+- Certified surface remeshing does less bookkeeping for each edit and returns
+  the same mesh. The faces at a vertex are collected into storage that is
+  reused from one query to the next instead of a new array that grew an entry
+  at a time, and the temporary store of moved points and appended triangles
+  finds a resident page by direct index instead of through a hash table. No
+  arithmetic, admission or order of edits changes. Coarsening the 6.3 million
+  triangle carrier of the adaptive sphere profile to its 114 triangles takes
+  about a fifth less time (397 to 307 seconds in one measured pair) with
+  identical vertices, triangles, counters and distance bound.
+- Certified surface remeshing validates that its carrier is closed. The
+  zero-set and envelope remeshes declare a closed carrier, and before the
+  first edit every edge must be held by exactly two triangles in opposite
+  directions: a carrier with a border or a repeated triangle is refused with
+  an invalid-input status instead of being remeshed. An edge of a closed
+  carrier without a neighboring triangle during the remesh, which was skipped
+  silently, is now reported as an internal error. Valid carriers return the
+  same mesh as before.
+- The spatial index of certified surface remeshing tightens itself while it
+  is searched and returns the same candidates. A search that inspects a block
+  of registered triangles computes the box of each live one, so it leaves the
+  block with the union of those boxes, empty when every triangle of the block
+  has been removed; later searches skip it. On the 6.3 million triangle
+  carrier of the adaptive sphere profile a search examined 217 registered
+  rows for 8 candidates, 60% of them removed triangles, and examines 93 with
+  this change; the remesh takes about 3% less time (310 to 302 seconds, two
+  alternating pairs) with identical vertices, triangles, counters and
+  distance bound.
+- The blocks of that index hold four registered triangles instead of eight. A
+  search computes the box of every live triangle of a block it reaches, so
+  smaller blocks cost more block boxes and save those computations: on the
+  same carrier the remesh takes about 4% less time for about 50 MB more of
+  memory (1,300 to 1,350 MB peak commit), with identical results. Blocks of
+  two were not measurably faster and take another 100 MB.
+- The spatial index of the surface remesher can be audited: with
+  `RemeshTargets::audit_candidates`, every candidate query is compared with
+  an exhaustive scan of the live triangles and a difference is
+  `PHX_MC_INTERNAL_ERROR`. The native remesh tests run with it, so a block
+  box that no longer bounds its live triangles fails them; before, such a
+  fault passed every test because a missed candidate rarely changes a result
+  on a smooth surface. The remesher's two native entries now return
+  `PHX_MC_INTERNAL_ERROR` for an impossible internal state instead of letting
+  the exception leave; their C callers already reported that status.
+- Native kernels verify the floating-point mode once for each call instead of
+  once for each interval program they execute. Every certified entry
+  establishes round-to-nearest with gradual underflow and verifies it by
+  arithmetic; a kernel reached from it, such as an interval program of a few
+  rows, opened the same scope and repeated the verification, whose two
+  subnormal operations are slow on common processors. A scope opened under a
+  verified scope of the same thread, with no mode write in between, now relies
+  on that verification; a mode write ends the reliance. No arithmetic changes.
+  On the adaptive sphere profile, whose first adaptation has 1.19 million
+  relocation candidates refused by the certified distance bound, that
+  adaptation takes 12% less time on Windows (357 to 316 seconds) and the
+  three surface remeshes 3% less, with identical coordinates, edits and
+  evidence.
+- The native wrappers no longer compare an index array against the native
+  integer range when it already has the native dtype, where every value is in
+  range by construction; arrays of any other integer dtype are checked and
+  converted as before. A conversion of a small array takes 0.35 microseconds
+  instead of 2 to 3, at every native call that passes indices or identifiers
+  (four arrays for each of the 680,000 relocation probes of the adaptive
+  sphere profile).
+- The source normal cones of certified surface remeshing are outward-rounded
+  bounds computed without the platform math library. For the zero-set
+  admission the half-angle `asin(|r| / |g|) + asin(2 tolerance / altitude)`
+  uses an upper bound of the gradient spread and of the longest edge, a lower
+  bound of the gradient midpoint's length and of twice the area, quotients
+  rounded up and the upper endpoint of the native elementary arcsine, plus
+  2^-51 radians for the rounding of the stored axis. For the surface envelope
+  the angle between the axis and each candidate direction and the spread
+  `asin((R + c) / |v - p|)` are bounded from above the same way, and the
+  floor of its cone, which must not exceed the half-angle, is rounded down.
+  Before, lengths came from `std::hypot`, quotients were rounded to nearest
+  and `std::asin` and `std::atan2` carried no error term, so a cone could be
+  narrower than its statement by a few units in the last place and differ
+  between platforms. A cone can now be wider by that much: adaptive implicit
+  and envelope surface remeshing may refuse or accept an edit differently
+  than before, once, on every platform. The envelope's candidate filters
+  still measure lengths with `std::hypot`. The interval operations of the
+  zero-set admission moved to one header that both admissions use; native
+  tests check the norm and angle bounds against exact arithmetic and prove
+  the zero-set floor from exact squares of the area and the longest edge.
+- The native meshers measure a Euclidean length as the square root of the
+  left-to-right sum of squares (binary64 products, sums and one square root)
+  instead of `std::hypot`: the surface CDT's shell split, the radius-edge
+  ratio and metric lengths of the volume refinement and improvement, and the
+  lengths of the surface remeshing and of the surface envelope. The value is
+  the same double on every platform; the three-argument `std::hypot` is not
+  correctly rounded in about a third of the calls on Windows and Linux and a
+  sixth on macOS, on different inputs, so the three platforms disagreed on
+  the meshers' own arguments. Where `std::hypot` returned another double, a
+  length changes in its last place, so a mesh whose refinement or
+  improvement had a decision within one double of its threshold can change,
+  once, on every platform. Nothing is rescaled: components outside about
+  1e-154 to 1e154 overflow or underflow in their squares. The coordinate
+  resolution of the volume refinement, a one-step length that is subnormal
+  near zero, is computed as the step times the length of the transformed
+  axis.
+- The native meshers take their angles from kernels that give one double per
+  input on every platform instead of from `std::acos`, `std::asin`,
+  `std::atan2` and `std::sin`: the dihedral angles of the volume refinement
+  and improvement, the minimum angle, turns and cone separations of the
+  surface remeshing, the surface CDT's minimum-angle threshold and the
+  radius of a protecting ball. Arcsine, arccosine and the angle between two
+  vectors are computed with binary64 additions, multiplications, divisions
+  and square roots in a fixed order (within 7, 5 and 7 units in the last
+  place; at most 2 observed), and the two rarely evaluated sines are the
+  lower endpoint of the native interval kernel's enclosure. The platform
+  functions differ between Windows, Linux and macOS in up to an eighth of
+  the meshers' own arguments. The cell size of the volume mesher's hash
+  grid is a cube root by Newton's iteration instead of `std::cbrt`, and a
+  power of two is formed with `std::ldexp` instead of `std::exp2`. A
+  reported angle can change in its last places and a decision within that
+  distance of its threshold can go the other way, once, on every platform.
+  These values measure and propose; the bounds of the surface admissions
+  come from the interval kernel. Host code reaches the same kernels through
+  `phydrax._meshcore.angle_arcsine`, `angle_arccosine`, `angle_between`,
+  `angle_sine` and `angle_cosine` (C entries `phx_mc_angle_*`), so an angle
+  computed on the host and one computed in the library are the same double;
+  `angle_arctangent2` is the four-quadrant form of `angle_between`, with the
+  sign of its first argument and the zeros of IEEE 754.
+- `NATIVE_METRIC_3D` searches the candidate positions of a relocated vertex
+  in the native library. The host still builds the star of the vertex and
+  its pulls; one native sequence per vertex then generates the goals with
+  their dyadic backtracking, projects them onto the carrier hull, passes
+  over repeated goals, screens them, takes the exact carriers of the mode,
+  passes over repeated stencils, interpolates the tensor of a stencil and
+  evaluates each carrier (band violations, determinants with their floor,
+  cell quality). Each call returns the candidates of the next goal that has
+  any, so a search still resumes across rounds until its star changes, and
+  the sequence is the one the host generators produced: on the recorded
+  sphere witness the proposals of the plain, deep and refining searches are
+  bit-identical. For a periodic star the native candidates are filtered on
+  the host by the exact locator of the current star, as before: there the
+  native sequence holds candidates that are not proposed. The host goal
+  generator, the batched float screen and their bounded-work batching are
+  removed. One visible difference in failure: a goal whose screen meets a
+  spoke without a finite metric length raises `FloatingPointError` when the
+  search reaches that goal; before, it raised when the batch holding the
+  goal was screened, which could be earlier than proposals of goals before
+  it.
+- The CAD profile matrix curves each mesh from the vertex association the
+  native CAD route records while meshing instead of classifying every vertex
+  geometrically again. A unit test holds the two routes to the same B-Rep
+  class wherever geometric classification resolves a vertex.
+- Global embedding certification of a connected volume mesh with one closed
+  boundary shell now rests on the degree theorem: positive local Jacobians,
+  exactly cancelling interior traces and an embedded shell make the map
+  injective, so interior cell pairs are no longer proved one by one. A planar
+  shell needs no cell-pair proof at all; a curved shell needs exact contact
+  proofs only among the cells that own its facets, and only those cells owe a
+  mapped-cell injectivity proof. The shell may have any genus. Meshes with
+  cavities or several components keep the complete cell-pair proof.
+  Certificate checks, witnesses and identities change accordingly.
+- The same theorem now certifies a periodic volume mesh on a partial quotient
+  (an exact translation group of rank below three) whose quotient is one
+  connected complex with one connected boundary shell: exact contact proofs
+  are owed only among the cells that own a shell facet, over every lattice
+  image, and the certificate records `periodic_exterior_cell_contacts` and
+  `periodic_global_degree_one_injectivity`. Quotients with several shells,
+  such as a slab or a hollow column, keep the complete cell-pair proof. The
+  periodic facet trace certificate is proved once per embedding proof on the
+  certificate's own charts, two affine cells compare a shared facet at its
+  frame corners, and quotient boundary classification counts incidences in
+  grouped arrays.
+- Straight triangle cells of a surface mesh in space are cleared by an
+  outward-rounded binary64 screen before exact contact work: a pair is
+  certified when its boxes are strictly separated, when one triangle's plane
+  holds every non-shared corner of the other strictly on one side, or when a
+  coordinate projection in which both triangles have certified nonzero area
+  certifies the planar contact. Undecided pairs keep the exact rational route.
+- Equality of the exact traces of two rational polynomial simplex cells on a
+  shared edge or face is decided by their exact values on the principal
+  lattice of the maps' degree on that stratum, which is unisolvent for the
+  traces, instead of by composing both traces symbolically. Other cells keep
+  the composed comparison.
+- CAD source coverage and curving repeat less work, with unchanged decisions:
+  chart coverage converts block connectivity once per block, prepares the
+  overlap boxes and corner enclosures once per triangle bank instead of once
+  per 64-row block, and skips that screen for banks of fewer than eight rows
+  (one target row per root chart is the common case); exact straight-map
+  evaluation shares one image per geometry node instead of one per cell; a
+  mapped cell's contact chart reuses its prepared image bounds and is refused
+  as soon as an edge midpoint leaves its corner chord; curved contact proofs
+  keep each cell's exact Bernstein controls across pair worksets and prepare
+  vertex-cone controls only for the cells whose pairs are stated; and the
+  monotone-map preconditioner search returns a seed that already clears the
+  exact check's rounding instead of solving cutting-plane programs for it.
+- Proofs completed in this process are not repeated on the same live,
+  unchanged operands: the CAD source shell proof (per chart bank and
+  tolerance), source-fidelity witness validation (per mesh, coordinate map,
+  source query and witness, including its partition findings), and the full
+  replay of a restored CAD complex in
+  `PiecewiseLinearComplex.from_stored_fields`. A copy, a rebuild or a changed
+  array is still proved in full.
+- Mixed prism/tetrahedron lifecycles repeat less exact work, with unchanged
+  results: the agreement of the two cell charts on every shared facet is
+  proved once per live mesh and coordinate map instead of in every
+  `FiniteElementPlan` on them; the exact cell-local density projection
+  (`nested_nodal_transfer` with density semantics) combines tabulated
+  reference moments per cell instead of expanding and integrating every basis
+  product, and cells with one reference map and a constant Jacobian share
+  their projection; nested entity containment is computed once per reference
+  placement; and exact chart rows already proved to include their cell are
+  shared by content across reference-map witnesses.
+- Native surface meshing, source-fidelity and chart proofs, and B-Rep
+  projection evaluate in batches and prepare per-entity data once: line
+  p-curve and source-curve points, trim-lens Jacobian bounds, chord and lens
+  bounds, chart parameter boxes and interpolation bounds are evaluated per
+  batch with one enclosure per row; identical trim partitions are computed
+  once per source preparation; generic curve boxes reuse one prepared
+  interval program; and per-face, per-edge and per-intersection-curve
+  projection data is prepared once per projection call. A p-curve whose chart
+  points are binary64 values keeps one scalar evaluation per parameter: a
+  vectorized evaluation can round the last bit differently, and surface
+  meshing compares a parameter's chart point exactly wherever it recurs.
+- Tetrahedral metric relocation screens bounded batches across independent
+  vertex stars, reuses source projections and incidence, and shares edge
+  lengths, cell qualities, exact carrier locations, and band results.
+- Exact geometric decisions are screened in binary64 before exact arithmetic,
+  with unchanged results. The native zero-set band admission refuses a triangle
+  as soon as its largest-residual point cannot be certified and reuses identical
+  admissions. `MeshingDomainBoundarySource.boundary_distance` evaluates exact
+  point-to-chart distances only for chart triangles that can attain its
+  certified bounds. B-Rep classification and solid location stop at a face's
+  certified carrier distance, and skip edge frames, once it exceeds the query
+  radius.
+- Native planar-facet recovery does work proportional to each planar polygon
+  rather than to the whole complex on every pass, with unchanged output: it
+  tests only faces around the polygon's own vertices, keeps a verified cover
+  until a cell through it is removed, finds replaced subfaces through the
+  source-triangle index, skips boundary edges whose closed projected boxes are
+  disjoint from a face side, and decides clear ray sides without expansions.
+- `python -m tools.meshing_qualification` accepts `--profile ID` to run selected
+  profiles of the CAD profile, implicit adaptation, reconstruction, and
+  hybrid-layer matrices and `--merge PATH` to combine such runs. A run that
+  does not cover every profile lists its `selected_profiles`, never claims
+  workflow completion, and is refused by the installed native validation;
+  merged selections covering every profile equal one complete run. The CAD
+  matrix solves its P2 diffusion system by Jacobi-preconditioned CG on the
+  assembled sparse operator instead of the default solve; its residual and
+  boundary gates are unchanged.
+- Overset partitioning decides whether a piece and an obstacle overlap by an
+  exact edge-separation test instead of constructing their exact clip, and
+  screens candidate triangle pairs in binary64 first, with identical pieces
+  and areas. `interiors_separated` now tests every edge of a convex polygon,
+  not only three.
+- Global embedding certification of straight triangle meshes in the plane
+  clears neighboring cell pairs with an outward-rounded binary64 screen when
+  their intersection provably lies in the hull of their exactly shared corners;
+  only undecided pairs run the exact rational contact route. Findings and proof
+  records are unchanged.
+- Nonperiodic coupled relocation can resolve pair-only stalls with bounded
+  neighbor patches selected from audited infeasibility evidence. The complete
+  pair/carrier phase still runs first; source constraints, native admission,
+  resource refusal, and the strict severity-multiset objective remain unchanged.
+- Nonperiodic relocation returns to topology only after native-admitted collapse
+  progress; speculative host proposals and native refusals no longer preempt its
+  remaining workset. Directed collapse reuses invariant objective data and exact
+  rejected numerical variants without changing source or native admission checks.
+  Checkpoint-bound internal continuation preserves actual prior work and composes
+  observed native refusal increments without changing fresh-run behavior.
+- Compatible finite-element transfer reuses exact nested and partitioned
+  reference moments in one bounded operation-local native host cache. Full
+  mathematical keys and per-call scientific ownership checks preserve matrix,
+  error, and exact/enclosed evidence; eviction only recomputes the result.
+- Reverse implicit source coverage skips already evaluated box/face pairs when
+  expanding candidate neighborhoods. It preserves enclosed distance bounds,
+  subdivision radii, deterministic decisions, and failure semantics without
+  retaining an unbounded pair cache.
+- Reverse implicit coverage can certify smooth source boxes against exact
+  affine faces using a centered zero-set constraint and proved triangle
+  containment. Bounds may tighten without changing source geometry or
+  fidelity tolerances; unproved cases retain point bounds and subdivision.
+- Native tetrahedral metric adaptation can propose coupled endpoint and periodic
+  orbit relocations after ordinary phases stall, preserving source-positive
+  interpolation, actual metric progress, protection, and native admission.
+  Per-attempt implicit-facet refusal evidence is ephemeral and never persisted.
+  Relocation previews preserve checked-star cells, overlapping commits retain
+  deterministic ancestry, and exact inverse preparation is reused within one
+  unchanged search.
+- Native dense quadratic programs use the declared primal-infeasibility
+  tolerance for normalized-ray early stopping, matching the independent audit
+  across ordinary and custom-derivative routes without changing policy defaults.
+- Implicit root-chart and coverage-degree identities exclude recomputed
+  diagnostic tightness and numerical proof-point choices. Exact bindings,
+  requested claims, chart ancestry, route/status, and proved component count
+  remain identity-bearing; all numerical proofs and refusal checks remain.
+  Original checkpoints require explicit requalification and canonical rewrite,
+  preserving physical fields and recording old-to-new provenance.
+- Implicit source-chart certification bounds live face/piece proof worksets
+  instead of materializing every pending continuation and interval query at once.
+  Completed round replies are released before the next round. Mathematical
+  refinement, output ordering, certificate identities, and refusal criteria are
+  unchanged; the working-set bound does not truncate proofs or relax accuracy.
+  Local injectivity neighborhoods reuse exact touching-box BVH queries instead
+  of quadratic all-piece scans, with bounded query batches and original
+  piece ordering for unchanged interval reductions and blocking decisions.
+- Near-tolerance implicit root charts use a certified centered squared-distance
+  enclosure when the ordinary interval remains undecided. The existing root
+  differential preserves cancellation near stationary distance extrema, avoiding
+  pathological subdivision without changing the source or requested tolerance.
+  This stronger bound may change internal proof partitions; invalid, nonfinite,
+  and binary64-unresolved cases retain explicit refusal.
+- The required `archived-layer-core` material qualification declares a 256 MiB
+  manifest allowance independently of its unchanged 4 GiB archive budget.
+  Writer and cold reader use the same explicit profile policy; other profiles,
+  all remaining admission checks, archive representation, and library defaults
+  are unchanged.
+- `SparseHodge.admission_policy` replaces the byte-only `admission_bytes`
+  argument with the native complete-Cholesky policy. FE de Rham complexes expose
+  it as `hodge_admission`, independently of assembly and Riesz solve resources.
+  Ordering, symbolic work, factor capacity, and full numeric working-set limits
+  are explicit; policies that shift, replace, or incompletely factor the metric
+  are refused. Complete policy declarations now enter Hodge layout and native
+  planning identities and are bound into layer/core cycle archives. Geometric
+  FE realization identities remain independent of resource declarations.
+  Restriction, refresh, and cold restoration preserve or validate the declaration.
+- Native CAD, meshing and portable archive registration no longer require OCP
+  in the base installation. OCCT comparisons use the explicit `cad-occt`
+  extra; `meshing-gmsh` includes its CAD-validation dependency. Checked OCCT
+  projection types still load the real provider on explicit access, while
+  native-only imports and archive reconstruction leave it unloaded.
+- Reconstruction qualification declares per-profile archive member limits and
+  fingerprints the complete lifecycle resource plan. Cold readers refuse a
+  mismatched policy before archive admission. The larger ellipsoid's measured
+  archive uses its explicit member allowance; library defaults are unchanged.
+- Unit-box hybrid qualification declares the measured Hodge admission budget
+  across source/target degrees, twists and boundary conditions. Other profiles
+  and the library's resource defaults are unchanged.
+- The `SparseHodge` SPD admission decides positive definiteness with
+  `admit_sparse_factorization_values`, which keeps only the pivot evidence
+  (status, minimum pivot, replaced/rejected pivots, finiteness) instead of
+  copying the whole factor through a JAX callback; decisions and evidence are
+  identical. Its declared `admission_bytes` now bounds the factor plus the
+  multifrontal workspace (`numeric_admission_bytes`) and refuses with
+  `MemoryBudgetError("admission_bytes", …)` before numeric work, so a declared
+  Hodge budget bounds the admission's real transient memory.
+- Mesh adaptation resolves organization membership (patches, zones, labels) as
+  sparse entity-to-scope pairs through `resolve_mesh_scope_rows` instead of a
+  dense entities × scopes matrix, which on reconstructed PLCs (one patch per
+  source triangle) cost +4.6 GB on the torus-1 reconstruction and tens of GB at
+  the next scale. Cell, facet and edge classes are bit-identical. Reconstruction
+  qualification profiles declare a refinement memory budget, and all-cell
+  marked refinement refuses with `MemoryBudgetError("refinement_memory_bytes",
+  estimate, budget)` before any adaptation work when its estimate exceeds it.
+- Mixed coarsening indexes the shared faces by cell once per candidate search
+  and looks the prior retired entities up in one batched key query per degree.
+  Each accepted sibling record used to rescan every face and each prior
+  retired entity recomputed the target's entity keys, which made coarsening
+  quadratic in the number of records. Candidates, retired records and
+  outcomes are bit-identical.
+- `CellGeometrySpec.exact_coordinate_bank`, `_ExactCoordinateBankMap.exact_coordinates`
+  and `_RetainedCoordinateBank.exact_coordinates` hold an immutable
+  integer-dyadic `ExactCoordinateBank` (an int64 odd significand and int16
+  exponent per entry, sparse tables for wider significands and `RadicalElement`
+  values, a cached hash, rows built only when read) instead of per-entry
+  `Fraction` tuples; `CellGeometrySpec.source_coordinates()` returns the bank
+  when called without indices. Fingerprints, identities and archive bytes are
+  unchanged and earlier archives restore. On the STEP external-combined curved
+  geometry the bank drops from 132.6 MB in 3.2M objects to 9.8 MB.
+- Layer/core adaptation and validation prove each repeated exact sub-proof once
+  per unchanged live operand set (face-image fidelity, image face orientations,
+  layer source replay, core edge images, source-edge face overlays and refined
+  column certification); any copy, rebuild or changed content proves again.
+  Curving distortion tables tabulate each distinct exact restricted chart once.
+  Refine, coarsen and validation of the small layer box run 27% faster with
+  bit-identical results.
+- Geometry association identities hash exact content only.
+  `GeometryAssociation.association_id` binds target IDs, source entity IDs,
+  source dimensions and indices, roles, occurrence paths, region sides, status
+  masks, exact parameters, pieces, orientations and lineage, but no longer the
+  `residuals`: sampled chord and projection residuals, which libm, XLA and
+  einsum round differently per platform, are stored evidence.
+  `SurfaceSourceCharts.source_chart_id` hashes association identities instead
+  of their arrays, and the CAD ancestry in `SourceBoundaryChartWitness.witness_id`
+  and `MeshInterfaceAttachment.attachment_id` (whose `maximum_residual` is now
+  evidence) no longer hash residuals. Restore verifies stored residuals with
+  `GeometryAssociation.require_stored_residuals`: an exactly recomputed residual
+  must equal its stored value, a sampled one must be finite and non-negative
+  (`+inf` only on unresolved rows), and a forged one raises
+  `AssociationResidualError` naming the target entity. Association,
+  source-chart, CAD PLC, chart-witness, fidelity-certificate,
+  certification-report, layer-source binding, result and model identities
+  change once; earlier archives must be rewritten. Archives written on another
+  platform now restore with the same identities.
+- Native PLC recovery bounds its exhaustive Steiner-free suppression search
+  (fill existence is NP-complete) by a declared `PlcSearchBudget` (states per
+  recovery, counted bytes per search), a field of the recover request and of
+  `NativeVolumeSchedule.plc_search_budget` (in `schedule_id` when not the
+  default `PLC_SEARCH_BUDGET`). The search's memo of failed states holds 40
+  bytes per expanded state instead of a copy of the closed-side set and
+  expands the same states in the same order, so outputs are bit-identical;
+  recovering the scale-2 torus reconstruction PLC peaks at 130 MB instead of
+  407 MB. Power-of-two rounding of split parameters uses exact `ilogb`/`ldexp`
+  instead of `log2`/`exp2`, which are not correctly rounded on every libm.
+- A suppression search that exhausts its budget is inconclusive rather than
+  final: recovery continues to a polynomial relocation-by-peeling pass and
+  refuses `STEINER_SUPPRESSION` only if that also fails. `PlcSuppressionSearch`
+  reports inconclusive and peeled points, and `PlcSuppressionRoute` records per
+  point whether a search fill or peeling recovered it. Pinched and sliver
+  wedges whose non-representable split point no search fill can remove now
+  recover, so inputs a few ulp apart no longer split between recovery and
+  refusal.
+- Periodic tetrahedral metric adaptation collapses seam vertices: each paired
+  cell-face cap is one planar source facet, and a collapse removes the whole
+  lifted vertex orbit in one step (every copy collapses toward the same quotient
+  vertex and no copy of a removed vertex survives). A survivor whose vertex
+  orbit has a single lifted copy may move; the native mesh checks every
+  surviving copy with exact deck images. On Schwarz P, out-of-range edges drop
+  from 1031 to 642, all with typed reasons; quotient states are built in one
+  sort and reused, so the first pass is about 18× faster. Non-periodic outputs
+  are bit-identical.
+- `phydrax.linalg` supernodal sparse Cholesky factors differentiate at every
+  order. Solve tangents and cotangents reuse the prepared panels; factor-panel
+  and minimum-pivot tangents solve the linearised identity
+  `tril(dL Lᴴ + L dLᴴ) = dA` in one sweep over the stored panels, and higher
+  orders reapply it, so one numeric factorization serves a whole nested
+  derivative (first-order derivatives no longer refactor). Existing
+  first-order outputs are bit-identical. Reverse mode through factor panels or
+  the minimum pivot raises the new `SparseFactorDerivativeError` at trace time.
+- Host interval enclosures of `exp`, `log`, `sin`, `cos`, `tan`, `atan`,
+  `tanh`, `asin` and `acos` come from rigorous native elementary kernels
+  without libm on both interval routes, so they are identical on every
+  platform. Native interval programs decide comparisons, track extremum
+  identities and report per-box branch evidence.
+- de Rham complexes assemble with bounded block-geometry worksets and deferred
+  Piola basis tables. The geometry workset is an explicit discretization input
+  that de Rham takes from `hodge_resources.workspace_bytes`, Hodge admission is
+  a declared budget, and `basis_tables` is a closed `FiniteElementBasisTables`
+  selector.
+- Dual-quad results restore by certifying the stored cross fields on the
+  canonical interval owners instead of re-solving them, and stored quad fields
+  and layouts are decided with generation's own acceptance.
+- Dense fractional Gaussian paths are drawn through the principal square root
+  of the grid covariance, so a key gives the same path with every LAPACK
+  (eigenvector signs no longer enter). Law and realization IDs are unchanged;
+  dense path values change for every key.
+- JAX 0.12.0.1 is qualified for ordered collectives.
+- Meshing qualification profiles declare their solve and archive budgets,
+  which enter the plan identity and are checked by cold readers; SPD history
+  solves use Cholesky. The reconstruction torus sampler evaluates `sin`/`cos`
+  correctly rounded (with a proven refinement ceiling), so its samples are
+  identical on every platform.
+- `linear_elasticity_form` refuses non-scalar Lamé moduli with `ValueError`.
+  Array-valued moduli never had a defined per-point meaning (they broadcast
+  against the stress axes), so this states the existing scalar contract.
+- Adaptive implicit history replay returns each attempt's tangency boxes and
+  evaluates each streamed block in one batch (about 15× faster);
+  `verify_discovery_history` reproduces the tangency-driven anchor schedule.
+- Implicit sign coverage no longer has a pieces-per-side limit: facet pieces
+  are exact dyadic halves refined only where they touch narrower band leaves.
+  The band is resolved to the larger of the remaining tolerance and the
+  source's target-level cell, so the reported band distance may exceed the
+  tolerance when the target bound nearly uses it up.
+- Periodic cell homogenization factors its SPD operator by the supernodal
+  Cholesky with nested-dissection ordering instead of reverse Cuthill–McKee.
+  `PeriodicCellProblem(..., factorization=...)` and
+  `PeriodicSimplexOperatorPattern(..., factorization=...)` declare the Cholesky
+  policy and its resource budget (the default keeps the library budget).
+  The policy enters `pattern_id`, so pattern identities change.
+- `SurfaceAuditReport.manifold` now also requires every vertex to join a
+  single fan of triangles, so surfaces that touch only at a vertex are no longer
+  reported as manifold. The non-manifold issue text names both conditions, so
+  the identities of non-manifold reports change; manifold surfaces are
+  unaffected.
+- Tetrahedral metric collapses move their survivor only when every long spoke
+  of the moved survivor keeps an exactly representable split; otherwise the
+  collapse stays in place. The close-edge coarsening case completes again, the
+  anisotropic Kuhn-box case completes in 30 passes instead of 46, and splits
+  refused for having no representable point drop sharply; the layer and graded
+  cases are unchanged.
+- The tetrahedral metric relocation search evaluates goal backtracking, the
+  band, orientation-floor and quality screens, and the band tangents in
+  batches, and caches located source supports once per adaptation. Results are
+  bit-identical; the relocation box tests run about 8× faster.
+- Native model archives store equal arrays under different parents once: the
+  first occurrence in canonical order is written and later equal arrays are
+  content-keyed `shared` references, admitted only after a byte-equality check
+  against the written payload. Readers refuse a repeated equal array, so each
+  archive has one canonical form; archives written before this change are not
+  read. Archive content, result and report identities are unchanged; a PLC
+  volume result archive is 9.7% smaller and a torus implicit volume archive
+  9.8% smaller.
+- Model archives no longer persist wall-clock telemetry:
+  `MeshAdaptationResult.elapsed_seconds` and `MmgSessionEvidence.elapsed_seconds`
+  are `float | None`, archived as `None`, and restored results carry `None`. An
+  archive that stores wall time is refused. Two runs of the same adaptation
+  now archive to identical bytes; timing stays in run receipts and benchmarks.
+- The model archive aggregate array-byte limit counts each stored owner once,
+  as the element limit already did: an immutable physical owner when writing
+  and an authenticated shared node when reading. Expanded per-occurrence
+  readers (`read_model_archive`) still charge every occurrence; the limit value
+  is unchanged. Restoring the torus implicit volume (281 MB stored, 2.25 GB
+  logical) leaves 202 MB of distinct array buffers, because owner constructors
+  reuse shared immutable arrays.
+- Model archives store `MeshingScope.unqualified_entity_ids` as an int64 array
+  column and `CellValidityCertificate.cell_map_digests` as a uint8 column of
+  32-byte rows instead of manifest JSON lists, through the existing archive
+  column records; archives written before this change are not read. Result
+  and report identities are unchanged. Manifests shrink from 1.94 MB to 90 KB
+  for a sphere implicit volume and from 20.9 MB to 91 KB for the torus implicit
+  volume, which now archives (288 MB) and restores under `MODEL_ARCHIVE_LIMITS`.
+- Krawczyk chart boxes for coaxial straight-profile revolution pairs pad the
+  second surface's angle by a quarter of the chart width instead of a fixed
+  `relative_resolution` margin, which had forced charts of about 1e-7 rad and
+  hours per rim; a cylinder rim now certifies with 344 charts in about 9 s. The
+  inclusion test, policy tolerances and refusals are unchanged; branch charts
+  of these pairs differ.
+- Native tetrahedral metric adaptation reuses host topology, metric and
+  boundary tables per mesh snapshot, builds topology with NumPy grouping,
+  caches replacement proposals until a commit touches their neighborhood,
+  batches ring-triangulation evaluation, and evaluates relocation carrier
+  quantization in exact integer arithmetic. Results are bit-identical; the
+  torus epoch replay runs about 2× faster and graded box cases 1.5–2× faster.
+  Periodic tetrahedral metric splits accept `simplex:3` blocks exactly like
+  `tetrahedron` blocks.
+- `CellMeshAuditReport` stores the `CellMeshAuditPolicy` that decided it, in
+  place of the free-standing `policy_id` field; `policy_id` is now a property
+  of the stored policy. `report_id` is unchanged because it already bound the
+  policy identity. The audit report's PyTree and archive representation
+  change: archives holding audit reports must be rewritten, with no
+  compatibility reads. Restore rebuilds the stored policy and refuses one that
+  does not reproduce its identity.
+- Cell-quality identities are platform independent. `CellQualityReport.report_id`
+  hashes only the mesh, the evaluation request, the gate thresholds and the
+  exactly decided failing cell IDs of each gate; the sampled XLA quality arrays
+  and float summaries remain unchanged diagnostics outside identity. The audit
+  `minimum_measure`, `minimum_mean_ratio` and `maximum_aspect_ratio` gates are
+  decided exactly on the binary64 coordinates (outward-rounded screen with an
+  exact rational fallback; algebraic ideal corners for polygons) instead of on
+  the sampled floats. `summarize_cell_quality` now takes the mesh and the gate
+  thresholds: `summarize_cell_quality(mesh, evaluation, *, minimum_measure=0.0,
+  minimum_mean_ratio=0.0, maximum_aspect_ratio=1e300)`. Quality report, audit,
+  certification and meshing result identities change once; stored quality
+  reports without the decided gate fields no longer restore.
+- Balanced cut-cell and orthogonal-grid hexahedral admissions are decided
+  exactly on the binary64 coordinates, so a stored cut map replays with the
+  same decisions on every platform. The direct-dual topology check, the
+  relocation trigger, the relocated-candidate check and the final whole-cell
+  schedule (minimum corner scaled Jacobian, minimum corner mean ratio, maximum
+  edge aspect ratio, positive corners and measure) use the outward-rounded
+  screen with an exact rational fallback; the relocation trigger decides the
+  64-eps chart margin on the exact degree-(2, 2, 2) Bernstein controls, and a
+  relocated candidate must also keep that margin. Restoring a cut map no longer
+  replays the relocation optimizer: when the exact trigger fires, the stored
+  node images are evidence. Each movable node must be an exact convex
+  combination of its authored source support, the result must pass the exact
+  admission, and fixed nodes must equal the exact construction bit for bit, so a
+  relocated result restores on every platform. The
+  sampled XLA arrays stay diagnostics. The audit `geometry_corner_binding`
+  issue certifies `|c - x| <= 2^-46 * scale` exactly for the bound geometry's
+  exact corner image `c` (vertex-owned nodal coefficients, or the exact
+  coordinate-map evaluation) instead of a float `allclose` on tabulated bases;
+  elements without an exact corner image report `unsupported_geometry_element`.
+  Identities change only where an exact decision differs from the former
+  float decision.
+- `AdaptiveImplicitSurfacePolicy.minimum_face_area` is removed. A contour
+  triangle is degenerate only when its orientation cannot be certified against
+  the root error bounds, so tiny valid corner-cut faces are no longer refused by
+  a unit-dependent area floor. Adaptive implicit policy and option identities
+  change intentionally, and archives storing the removed field no longer restore.
+- Adaptive implicit volume carriers use an admission-limited zero-set remesh pass
+  that centers vertices within the fidelity band before short-edge collapse, so
+  carrier size statistics reach their requested window. Envelope, layer, design
+  and CAD surface routes do not request the pass and keep their outputs.
+- The adaptive implicit volume route reads a hard uniform size h as the
+  restricted implicit volume did: the PLC fill refines to circumradius h, with
+  no √6/4 edge-length conversion and no half-maximum radius cap. Compliance
+  bounds every tetrahedron edge by the maximum size widened by the compliance
+  tolerance on that maximum (2.25 h for the authored 1.5 h maximum), recorded as
+  `maximum_cell_edge`. `generate_plc_volume` takes the route-declared, closed
+  `size_convention` (`FillSizeConvention`: `"edge-length"` by default, or
+  `"circumradius"`). A non-default convention joins the fill stage identity, so
+  PLC outputs and identities are unchanged. Implicit volume results change
+  once: the saved torus carrier fills with 1766 instead of 5956 cells, and the
+  first metric epoch refines.
+- The implicit qualification fidelity ladder no longer requires the exact
+  volume error to fall strictly. The sagitta-centered carrier's error is a
+  near-cancellation of outward and inward caps and is not monotone in the
+  tolerance. Every level must instead hold the exact volume inside the certified
+  enclosure V(r ± ε) at its certified mesh-to-source bound ε. Both ε and the
+  enclosure width must strictly shrink, and receipts record them.
+- Selected periodic-power construction avoids repeated exact work without
+  changing its outputs. Exact power-vertex resolution checks the required plane
+  equality before the global minimum scan and reuses already-admitted exact
+  points. Neighbor candidates are screened in vectorized binary64 blocks with a
+  proved rounding-error band, deciding every band pair exactly. Identical image,
+  coordinate, neighbor-graph and carrier inputs are reused across support rounds.
+  Mesh, topology and source-map identities are unchanged.
+- Exact real-root isolation reuses one square-free factorization and Sturm
+  sequence per polynomial, with integer Horner evaluation and sign-change
+  splitting of single-root intervals, across tolerance refinements. Projection
+  and intersection results are bit-identical; the STEP quadric curving prelude's
+  association and first projection run several times faster.
+- Live CAD PLCs, surface-source restriction proofs, source-fidelity witness
+  validations and CAD curve-ancestry replays share one process-local proof
+  ledger. A proof is reused only for the same live objects whose full content
+  and exact scalar settings still match. Copies, rebuilds, in-place edits and
+  archive restores replay every proof, and currentness is rechecked on every
+  call. Exact spline source bases are cached by full exact content in a bounded
+  128-entry table. A curved-quarter cold read drops from about 66 s to 43 s
+  with identical IDs.
+- Refining a PLC mesh whose boundary vertices are rounded source points keeps
+  exactly nested refinement. A created boundary vertex keeps its nested
+  binary64 carrier; its exact source point is the stencil combination of its
+  parents' source points in their lowest shared chart (segment before
+  triangle), at the nearest admissible binary64 parameters. The new required
+  `PlcSourcePointWitness.vertex_deviations` bank records an outward-rounded
+  bound on each carrier's distance to its source point (parent bounds weighted
+  by the stencil, plus the carrier and parameter rounding), or is `None` when
+  every carrier is correctly rounded. Coverage certification checks carriers
+  against the bound and refuses an excess as `source_point_deviation`,
+  reporting the measured distance and the bound. Unrefined meshes keep their
+  witness and result IDs. Refined witnesses change ID where a created vertex
+  needed a bound, since the bank is then part of the ID, and where a created
+  vertex now takes its segment chart instead of a rounded triangle point.
+  Archives store the bank, and restore refuses a changed one.
+
+### Fixed
+- Anisotropic tetrahedral adaptation can close short edges using coupled
+  relocation after the ordinary search stalls. On a derived Cartesian
+  seam, the two exact exterior planes are retained even without a segment
+  witness. Exact carrier transport, strict metric lengths, and the full
+  affected stars are validated before committing; result IDs can change.
+- Scalar tetrahedral metric adaptation can improve low-shape cells with
+  bounded joint relocation of their adjacent vertices. Proposals are
+  rechecked after exact carrier selection and metric transport; every
+  touched edge retains the metric band and the existing exact transaction
+  validates orientation and boundary coverage. On bounded small meshes,
+  shape polishing can improve the mean without falling below the retained
+  worst-shape floor. Adapted geometry, interpolation stencils, and evidence
+  IDs can change.
+- Tetrahedral metric adaptation can split an axis-aligned hull edge when
+  the source stencil and edge parameter round to the same interior point
+  even if the exact split point is not representable. Exact facet
+  coverage and metric checks still apply. Newly split meshes can have
+  different connectivity and evidence IDs.
+- Implicit carrier remeshing checks the projected source normals on both
+  sides of a sharp input edge before freezing it. Poorly shaped carrier
+  faces on smooth patches can be edited instead of surviving as false
+  creases. Candidate identities can change; certification is unchanged.
+- The zero-set certificate's cover-alone reverse proof runs once more, down
+  to half the slack between the tolerance and the proved forward distance,
+  when every refused leaf lies within one leaf diameter of the tolerance.
+  Coarse surfaces of sharp CSG fields, such as an ellipsoid united with
+  itself, now certify both ways. Proofs that already passed are unchanged.
+- Linear prism coordinate proofs verify that the retained tabulator uses the
+  canonical triangle coefficients and axial nodes before reusing a cached
+  basis. Altered operands leave the cell unresolved. Canonical prisms build
+  their execution shadow on the host with unchanged map digests.
+- Native cell-map certification builds on MSVC x64 using the shared
+  wide-integer arithmetic. Decimal certificate encoding and digests are
+  unchanged.
+- CAD fidelity verification uses regular pole charts for eligible sphere
+  regions and planar disk centers. Pole bounds include the trim-lens charge
+  on region-boundary chords, including chords whose endpoints have equal
+  latitude but whose curve does not. The mesher grades pole and polar-trim
+  rings by the chart bound and splits over-tolerance region-boundary edges;
+  affected meshes and fidelity certificate identities can change.
+- AT_MOST size compliance rows (CAD chart circumradius, S3 boundary edge)
+  are decided exactly at ties. A unit box meshed at h = 0.5 meets
+  R = h/sqrt(2) exactly, yet its float circumradius rounded above the float
+  bound and was refused. `SizeComplianceDeclaration.exceeds` now takes the
+  per-entity measures (`triangle_circumradius_measures`,
+  `edge_length_measures`): an entity farther from t^2 than a proved
+  forward error bound is decided in floats, otherwise exactly in the stored
+  coordinates (R^2 = a^2 b^2 c^2 / (16 A^2), squared lengths) against
+  t = sqrt(F) h (1 + rel) + abs, with `bound_factor_squared` exact (1/2 for
+  the chart rows). The quantile's order statistics and interpolation weight
+  are numpy's linear ones.
+- The CUDA native loader no longer rewraps its own missing-dependency refusal
+  as an invalid companion: `CudaNativeUnavailableError` (an `ImportError`) is
+  re-raised as is.
+- Zero-set certification repairs to 0.8 of the tolerance once a surface needs
+  a repair, so the reverse proof has room (surfaces that need no repair are
+  unchanged); a carrier witness box must pass the value program's guarded
+  evaluation; interval box programs are not copyable and rebinding clears
+  their continuity requirement.
+- Restricted Delaunay meshing keeps every seed box on which a domain guard
+  may fail (`phx_mc_implicit_restricted_delaunay` and
+  `implicit_restricted_delaunay` take the value program's guards), so a
+  real-power field no longer loses surface components; interval absolute value
+  keeps an exact 0 lower end, so real powers of |x| no longer fail their base
+  guard on boxes meeting a coordinate plane.
+- Tetrahedral implicit sources gate every facet admission on the field's
+  branch evidence: `phx_mc_tet_implicit_source` carries `value_events` and
+  `TetMeshImplicitSource.value` is an `IntervalBranchProgram`, so an implicit
+  facet whose box may hold a jump of f is refused instead of certified.
+- Zero-set certification (`zero_set_certify`): every interval enclosure a
+  triangle, tube or witness proof reads requires the value program's branch
+  evidence to report f continuous on the box, and transversality requires f
+  smooth there; the possible-zero cover keeps boxes where a guard (real-power
+  domain flag) fails; the reverse proof refuses a domain that does not hold the
+  surface, the tube proof stands only within the tolerance, and the implicit
+  remesh route and layer wall gate on and report the reverse distance;
+  `box_reach` no longer refuses boxes at mesh vertices; the cover refuses
+  before its children exceed the box budget.
+- Mapped cell location discharges an undecided inverse-root box beside an
+  isolated root only when a Krawczyk check over the box and the root's
+  enclosure isolates a single root; rootless boxes are bisected and each
+  sub-box must be excluded or isolated, so a second tolerance root keeps the
+  refusal. Points whose reference roots lie on dyadic bisection planes now
+  locate instead of being refused as "inverse-root search is incomplete".
+- Certified derivative bounds no longer miss kinks. Nested-JVP acceleration
+  and Hessian enclosures differentiate `abs`, min/max and selections
+  piecewise, so c(t) = (t, |t - 1/2|) was certified at about 1e-16 chord
+  deviation against a true 1/2. Curve chord bounds and generic-map surface
+  interpolation, adaptive interpolation and normal-turn bounds now use
+  second-order bounds only where the carrier declares C1 or the point map's
+  branch evidence (`evaluate_branches`) proves smoothness, a first-order
+  Jacobian-spread bound (`binary64_first_order_interpolation_upper`) where it
+  is only continuous, and refuse across possible jumps.
+- Source-fidelity restore ships the outward hull of the stored and recomputed
+  evidence (global and per-cell enclosures, implicit chart rows, and the chart
+  cover, which carries its recomputed simplices with the larger bound) and
+  refuses an adopted decision the hull does not support, so a stale
+  certificate with an undersized stored bound is no longer re-certified.
+  Implicit sign coverage is recomputed on restore from the hulled
+  mesh-to-source bound; a bound that changes the leaf structure or reaches the
+  tolerance is refused. Declared identity change: coverage certificate,
+  bounded-homotopy witness, witnessed-boundary and implicit sign-coverage ids
+  no longer hash platform-rounded distance bounds (they carry decisions,
+  counts and exact leaf structure; the bounds stay validated evidence); degree,
+  report and result ids that include them change.
+- The surface certifiers refuse coordinates outside the exact predicates'
+  domain before contact classification, and the surface-remesh benchmark rows
+  run `zero_set_certify` in their untimed quality stage (a refusal or an
+  unresolved result is a miss).
+- The mesh-source distance certificate (`mesh_certify`) is rigorous (three
+  independent reviews): coverage is decided with exact orientation tests,
+  overlap vertices are decided exactly before any map is formed (an exactly
+  empty overlap is 0), crossing parameters carry error enclosures, affine maps
+  are formed only when the determinant's magnitude bound excludes zero and
+  ill-conditioned maps refuse, rounding pads follow a written first-order
+  derivation with a factor-two margin, and every non-finite value refuses. A
+  surface certified both ways is returned when a later angle-only pass fails.
+- `zero_set_certify` proves carried triangles by per-triangle witness boxes:
+  `carrier_boxes` replaces the caller-declared `carrier_distance` (clean
+  cutover); a triangle is carried only when its corners lie in its box and two
+  box corners have value enclosures of opposite sign, at the box diagonal, and
+  per-triangle carried flags are reported.
+- Chart partition certificates refuse overlapping UV triangles (covering
+  multiplicity above one) through the shared surface-contact enumeration,
+  require consecutive chords of a trim use to join bitwise; the surface
+  embedding verifier clears exactly coplanar pairs only on an exact separating
+  line, checks its rounding-mode scope and refuses more than 2^32 points.
+- Fixed spline source interpolation certificates at interior C0 knot lines:
+  a chart triangle crossing a knot line of multiplicity at least the degree
+  (rational: decided from knots and weights) is clipped exactly into smooth
+  pieces whose vertex residuals are enclosed, instead of using one Hessian
+  bound across the crease (which could certify 0 for a distance of 1).
+  Possible discontinuities, non-triangular cells across such a line and
+  T-spline Hessian bounds without a C1 certificate are refused. Declared
+  identity change: fidelity certificate ids and cover ids can change where
+  decisions change, and stored deformation records or certificates of charts
+  crossing such knots must be regenerated.
+- The native volume verifier, the PLC recovery contact grid and the surface
+  certifier range-check grid quotients before converting them to integers: an
+  accepted coordinate range near the exact-predicate limits previously made
+  the cast undefined and could drop contact pairs from the embedding proof.
+- Native code builds without GCC 13 flow-analysis warnings (confirmed with GCC
+  13.3) and without GCC 16 `-Wall -Wextra` warnings: expansion copies, hull
+  projection, implicit contour templates, interval simplex compositions,
+  revolution jets and triangle clipping keep their invariants local; behavior
+  unchanged.
+- `test_predicates` places inputs just below and just above every filter and
+  adaptive-stage error bound of the orientation and in-circle predicates, and
+  a perturbed sliver sheet exercises fixed-boundary Steiner suppression, the
+  search budget's accounting and peeling after an inconclusive search end to
+  end (native and through `generate_plc_volume`).
+- Fixed welded mesh audits reporting certain self-intersections for disjoint
+  coplanar triangles when the floating-point normal cancels.
+- Fixed the native CAD qualification intersection evidence reporting a p-curve
+  residual that was zero by construction: `maximum_residuals_m.first_pcurve`
+  and `.second_pcurve` now measure each patch lift against the declared analytic
+  loop, as `.three_dimensional` does. Both reported values change.
+- Implicit root charts form certified vector-norm bounds with outward-rounded
+  squares and sums, and use directed norms for bracket starting steps and
+  sign-coverage resolution. Chart evidence and coverage outcomes can change
+  near a rounding threshold. Stored `LayerCurvingImplicitRootTrace.displacement_upper`
+  values now enclose the exact represented root displacement plus root error;
+  this correction changes `trace_id` and the enclosing source-evidence identity,
+  but does not itself change root points, root errors, root-map identity or
+  fidelity identity. Directed bracket starts can change root points and errors
+  separately. Correctly rounded multiplication in place of floating-point
+  squares can change live piece bracket and derivative bounds, which are not
+  archived or directly hashed. Exact singular-circle contact now falls through
+  to the exact comparison when interval endpoints tie.
+- The default spectral topology and execution substrate used differently named
+  single-device meshes, so arrays placed by both could not meet in one compiled
+  call. The default spectral topology now uses the execution substrate's
+  `device` axis; explicitly supplied topologies are unchanged. Default-topology
+  spectral topology, physical and modal layout, execution, transform plan and
+  preparation report, Maxwell plan, and prepared solver identities change;
+  numerical and owner identities remain unchanged. Stored plans with the old
+  default identity must be regenerated.
+- Source preparations bind their cached artifacts to one live domain; rebuilt
+  domains use a fresh preparation. Domain-owned host arrays now have immutable
+  storage, so validated-domain reuse cannot be bypassed by enabling writes.
+- The error bound that lets a filtered geometric predicate report a certain
+  sign formed an integer power through the platform `pow` with no margin. It
+  is built by repeated multiplication rounded upward on the host and the
+  device route, so an input at the edge of the filter falls to the exact
+  route.
+- Certified bounds no longer rest on platform routines that are not correctly
+  rounded. Cell validity thresholds scaled by vector norms use directed norm
+  bounds; layer-curving source admission compares an upper bound of the exact
+  residual with its tolerance; coverage roundoff allowances are rounded so
+  that they cannot admit more than the exact allowance; planar profile loops
+  are accepted only when an interval enclosure of the total turn isolates one
+  full turn; the analytic cylinder chart takes its turn from an interval
+  enclosure and refuses an ambiguous sheet. Stored determinant bounds,
+  coverage tolerances, mapped normals and the identities that include them
+  can change in their last digits, and inputs at a threshold can change from
+  certified to unresolved.
+- Simplicial locator Bernstein conversions use exact rational table
+  preparation on nodes of one dyadic barycentric lattice and include the
+  table-rounding error in their boxes; the previous table came from a
+  floating-point solve whose error was not bounded. A conversion plan is
+  admitted before it is built and refused with `MemoryBudgetError` beyond
+  dimension 8, degree 16 on an axis, 128 rows of an exact simplex or prism
+  system (triangles above degree 14, tetrahedra above degree 7) or 16 MiB.
+  Locator tabulation error and custom degree metadata remain separate
+  limitations. The unused numerical polynomial route of cell validity, which
+  shared that table, is removed.
+- The stratum subdivision cache of the embedding proof keyed its root and child
+  pieces by cell id although each piece holds one cell object's geometry and
+  residual controls, so a later distinct cell object with the same id could be
+  proved from the earlier object's exact nets. Pieces are keyed by the live
+  cell object and residual-dependent pieces are renewed for every subdivision
+  proof. Canonical cell ids are unique within one mesh; rebuilt, restored and
+  directly constructed proof objects were exposed.
+- On x86-64 with FMA a `NewtonKrylov` step could be refused with
+  `LINEAR_SOLVE_FAILED` although its linear solve had converged. The compiler
+  evaluated the linear residual in two fused kernels and contracted only one
+  into a fused multiply-add; when the residual was exactly zero in one copy
+  and roundoff in the other, `scaled_norm` took its scale from one and its
+  normalized coordinates from the other and returned a norm of one, which the
+  solve reported as `RESIDUAL_TOO_LARGE`. `scaled_norm` now evaluates its
+  vector once before taking the scale and the normalized coordinates.
+- Reverse-mode differentiation of `solve_causal_recurrence` now refuses an
+  unconverged trajectory. The convergence guard sat on the tangent
+  right-hand side only, which a transposed solve does not execute, so
+  `jax.grad` through a result with `MAXIMUM_STEPS_REACHED` returned a gradient
+  instead of raising. The guard is now inside both the forward and the
+  transposed implicit solve.
+- Distributed PCG, GMRES, FGMRES, and MINRES rescale convergence norms by one
+  scale agreed across the pairing's collective. A member-local scale made each
+  shard-local member report a different, incorrect norm when their coordinate
+  magnitudes differed. Global-array pairings and local solves are unchanged.
+- Identical solve plans and templates no longer recompile and retain a new
+  executable on every preparation. `PlannedPreconditionerSetup` compared its
+  static builder construction by object identity, so each re-planned
+  reduced-Newton correction gave `solve_native_conic_program` a new JIT key.
+  The construction is now a cache of the planned content: equality and hashing
+  use the cost and `content_id`, and flattening still carries it to preparation.
+- `NativeHomogeneousConic(newton="reduced")` solves dense programs with zero
+  and nonnegative cone blocks through the dense reduced quasi-definite KKT
+  system, factored as a block LDLᵀ by two native Cholesky factorizations, with
+  the regularization, refinement, correction, and acceptance gates of the
+  sparse factorized route. Its compiled solve depends only on the program
+  shape. Vacuous orthant rows (zero coefficients and right-hand side) stay out
+  of the barrier and its degree, so zero-padded programs follow the iterates of
+  the unpadded program. Its two retained block factors are admitted together
+  against the factorization byte budget at preparation. Sparse programs and
+  other cone blocks refuse it.
+- Coupled tetrahedral relocation programs execute in power-of-two capacity
+  classes. A local search compiled one native solver per sparsity pattern,
+  about 3 s and 210 MB each, and re-analyzed every pattern. A program whose
+  class the declared materialization, resource, and factorization limits admit
+  is now embedded as bounded dense data and solved on the reduced dense route,
+  so a search shares one compiled solve per class; larger programs keep the
+  sparse per-structure factorization. Results, certificates, and ray audits
+  are reported in original coordinates. On 40 captured sphere models every
+  status, iteration count, and decision is unchanged and primal solutions
+  agree to 1e-17; the replay drops from 186 s to 55 s and from 49 compiled
+  solvers to 10.
+- The native homogeneous conic iteration keeps its homogeneous scale strictly
+  positive. A step limited by `tau` or `kappa` moved that scalar onto zero up
+  to rounding, with an arbitrary sign. On infeasible programs, where `tau`
+  tends to zero, that stalled the iteration until its step limit, left the
+  proof to a second certificate program, or left the embedding's interior and
+  raised from the barrier step. Such steps now stop at the fraction the cone
+  steps use. Feasible solves that never reach that boundary are unchanged.
+- Coupled relocation neighbor patches grow by every recorded blocking neighbor
+  per round. The patch was re-solved after each single added vertex, one
+  model per vertex of a closure that can reach the whole mesh, for every
+  violating edge and again after every applied relocation. The closure is
+  unchanged: a patch still ends only when a model records no blocker outside
+  it, so a stall still means no relocation exists with the full patch. Which
+  successful relocation is found can differ, and a resource refusal names a
+  patch that holds every recorded blocker.
+- Native zero-set triangle admission can certify a whole-triangle translated
+  extrusion when the tolerance-wide gradient-flow bound is inconclusive.
+  Uniform endpoint signs, a strict directional derivative, outward interval
+  coordinates, and subdivision-rounding slack remain required. Distance bounds
+  may be more conservative when the new proof stops subdivision earlier;
+  outside-band geometry and reversed orientation remain refused.
+- Reconstruction transfer and reanalysis consume explicit source coefficients
+  and the owning form, so retained numerical fields can continue without a
+  fabricated completed-solve object or a repeated source PDE solve.
+- Committing a certified finite-element topology result no longer materializes
+  every numerical and exact-reference PyTree leaf solely to detect transformed
+  callbacks. Nested callback warnings, dynamic leaves, and promoted identities
+  remain unchanged.
+- Canonical model-content comparison accepts existing payloads admitted under
+  larger archive policies instead of reapplying the generic archive size limits.
+  Recipe, dtype and byte equality remain exact; external archive read/write
+  admission limits are unchanged.
+- Mixed adaptation archives restore a later refinement cycle after complete
+  coarsening without requiring an unrelated layer-root owner. Restoration
+  proves the returned root's retained cell identities and exact identity charts,
+  then rechecks target coordinate maps, hierarchy, lineage and material classes.
+  The original root geometry identity remains bound to the retained ancestry.
+  Canonical coordinate-owner reconstruction rejects jointly forged ancestry
+  labels and stale cached restriction or geometry-layout identities.
+- The original larger-torus reconstruction profile declares 32 GiB for
+  refinement, admitting its measured 674,928 children under the unchanged
+  48 KiB-per-child estimate. Other profiles retain their prior declarations;
+  solve budgets and scientific acceptance criteria are unchanged.
+- The larger native reconstruction torus declares a 32,769-member archive
+  limit, accommodating its measured pre-refinement capture while retaining
+  the existing archive byte and solve budgets. Its refined accepted-state
+  archive remains subject to the same admission checks.
+- Native tetrahedral metric adaptation includes implicit-source gradient-tangent
+  relocation proposals at the current carrier offset after the existing
+  directions. Exact positive source stencils, source-hull restrictions,
+  orientation, strict metric objective, and native zero-set admission remain
+  unchanged; a conservative distance refusal does not exhaust these additional
+  admissible directions.
+- Finite-volume preparation and nested conservative remapping now use declared
+  coordinate geometry rather than rounded carriers. Exact partition/embedding
+  evidence, physical moment errors and material-side identity reach the consumer.
+  Rational volume integration meets a relative budget without an absolute cutoff;
+  remapping refuses prepared endpoint errors that exceed its existing coverage
+  policy. Static closure reports its measured residual and preserves the admitted
+  polyhedral producer bound. No volume normalization or overlap filtering is used.
+- Native intersection tests no longer require incidental bitwise equality
+  between symbolic moments and moments of rounded simplex carriers. Independent
+  carrier volume/first-moment checks retain their original tolerances.
+- The mixed layer/core source-strata test preserves witness-bound grouping
+  across numeric mesh versions, uses finite per-case archive limits, and
+  rebuilds optional source metadata through one shared warm/cold forgery helper.
+  Its cold subprocess uses a case-specific 21,600-second deadline after measured
+  restoration exceeded 900 seconds; library limits and global timeouts are unchanged.
+- Legendre–Lobatto preparation now certifies binary64 node and weight rounding
+  through native exact polynomial isolation, including rounding-boundary ties.
+  Immutable host tables are reused; Gauss and Radau routes are unchanged.
+  Corrected Lobatto rules and derived tensor-field identities are regenerated
+  rather than retaining platform-dependent SciPy rounding. HP archive replay
+  continues to require exact stored element identities.
+- Adaptation keeps volume-region associations separate from geometric facet
+  constraints. Interior region faces remain free in later metric epochs;
+  declared lower-dimensional features, interfaces and protected scopes retain
+  their constraints. This avoids false PWL representability refusals without
+  rebasing exact geometry or relaxing source or metric admission.
+- Layer/core lifecycle qualification sums per-material physical content accurately
+  across highly refined meshes. The inventory check retains its original tolerance
+  without mistaking sequential accumulation roundoff for failed conservation.
+- Native tetrahedron moments-only intersections integrate exact symbolic
+  construction coordinates rather than rounded physical vertices. Exact term
+  contributions feed compensated binary64 sums, avoiding the thin-overlap
+  error that caused a false finite-volume double-coverage refusal.
+  Simplex-partition results instead integrate the actual emitted dyadic
+  carriers, so their measures and first moments agree with their signed
+  quadrature partition. Thin-carrier second moments use a reliability filter
+  and exact rational fallback. Existing ABI and coverage tolerances are preserved;
+  numerical measures may change, and the exact route has a higher kernel cost.
+- Native tetrahedron quadratic moments integrate symbolic intersections directly.
+  Second-moments-only common-refinement requests no longer require a representable
+  rounded geometric fan. Actual simplex-partition requests still refuse positive
+  intersections whose rounded carriers collapse.
+- Scalar affine-P1 L2 transfer can assemble mixed mass from certified zeroth,
+  first and second overlap moments with Cartesian measure. Canonical basis and
+  physical-geometry checks, conservation, pullback and native solve evidence are
+  retained. Higher-order fields and non-Cartesian measures still require their
+  geometric quadrature data.
+- File and resource-set publication preserve other publishers' staging entries
+  on allocation collisions and after a committed staging name is reused.
+- Battery immutable campaign records use durable cross-platform publication,
+  including Windows directory flushing and no-follow namespace admission.
+- ROCm confinement and battery atomic-output tests cover unprivileged Windows
+  directory reparse links while retaining file-symlink coverage where available.
+- Native tetrahedron intersection volumes and first moments integrate exact
+  symbolic construction coordinates rather than rounded physical vertices.
+  Exact term contributions feed compensated binary64 sums, avoiding the
+  thin-overlap error that caused a false finite-volume double-coverage refusal.
+  The ABI and coverage tolerances are unchanged; numerical measures may change,
+  and the exact route has an explicit higher kernel cost.
+- Layer transition archives validate retained coordinate provenance against
+  the independently restored preceding endpoint. Standalone retained banks
+  remain data rather than source authority: their coefficients, execution
+  shadows and current scientific geometry are revalidated without requiring a
+  historical authentication chain. Mapped layer-root checks remain unchanged.
+- Common refinement certifies an interior centroid apex when no mesh-vertex
+  cone partitions an otherwise admissible polyhedral cell. Star-shaped warped
+  prism face fans in concave layer/core histories can therefore remap without
+  changing finite-volume geometry or tolerances. Previously successful vertex
+  decompositions are unchanged.
+- Native parametric surface meshing conforms internal source-cell edges using
+  shared exact parameter subdivisions, preventing hanging extraction vertices
+  from creating undeclared contacts in locally refined T-spline meshes.
+- Supported HP adaptation results now retain compact source-bound replay
+  inputs for cold reconstruction. Restore rebuilds concrete field elements,
+  worksets, interfaces and trace constraints, then replays conforming
+  refinement or complete-sibling coarsening and verifies geometry, lineage,
+  request identities and field transfer. Prepared source epochs and callbacks
+  are not retained. HP result IDs and archive representation change; non-HP
+  results are unchanged. Nonconforming exported cell meshes retain their
+  explicit audit refusal.
+- Bounded batched solver objectives reconstruct their parameter-lane pullback
+  in the backward trace instead of retaining a batched tracer in a custom-VJP
+  residual. Reverse differentiation now works when the last `lax.map` batch is
+  partial; fixed-state cotangents and failed-case acceptance gates are unchanged.
+- Native implicit surface metric adaptation preserves the declared half-period
+  chart lift for regular cell corners through split, collapse, flip, relocation,
+  and exact publication. Collapsed boundary corners remain explicit; uncertain
+  candidate lifts are refused. Planar and other periodic adaptation paths retain
+  their existing decisions, and final scientific certificates remain required.
+- Nonperiodic tetrahedral metric relocation continues its finite source-candidate
+  search after a native refusal instead of marking the vertex exhausted.
+  Pending searches retain only local numerical data and survive speculative
+  topology-phase returns that make no native mutation. Moved closed stars are
+  invalidated before returning; accepted topology edits and periodic changes
+  retain conservative whole-cache invalidation. Host and device execution share
+  this schedule. Exact ancestry, metric improvement, native zero-set distance,
+  and embedding checks remain required for every move.
+- Adaptive implicit volume archives restore a shared query and domain only after
+  comparing their complete stored discovery recipes and replaying discovery.
+  Matching scoped fidelity owners retain their tighter tolerance for subsequent
+  metric consumers; differing scientific inputs remain independently validated.
+- A stalled implicit surface metric edit can relocate a free singleton-orbit
+  vertex when the move strictly reduces the out-of-band edge count and passes
+  the existing chart, orientation, and exact source-support admissions.
+  Final metric measurement and scientific certification are unchanged.
+- Native PLC suppression can peel a thin wedge along directions toward its
+  incident cells when the existing inward-normal direction cannot fill it.
+  Directions are tried lazily in deterministic cell order, without additional
+  ray buffers; every replacement still passes exact orientation, facet
+  preservation and cavity-coverage checks. This closes the perturbed
+  lobed-sphere recovery refusal without changing successful earlier choices.
+- Portable meshing archives register the canonical `PlcSearchBudget` value,
+  preserving declared search limits and schedule identity through cold
+  reconstruction of image and PLC sources.
+- Native PLC suppression stops repeated cavity growth. It could grow a merged
+  wedge cavity layer by layer and rewrap it without end on inputs a few ulp
+  from ones that recover (the scale-2 torus reconstruction on every
+  platform); growth now stops at the first exactly repeated obstruction state
+  (the first unfilled wedge and its sorted open sides), which terminates because
+  the state set is finite, and a last-resort pass cones or peels the remaining
+  open pockets. Recoveries that never repeated a state are bit-identical, and
+  the scale-1 torus input recovers in 3 s instead of 211 s.
+- Common refinement of polyhedral cells decomposes each face on the same
+  triangles finite-volume geometry integrates (planar faces fanned from their
+  first vertex, warped faces from their vertex centroid). On warped faces the
+  refinement previously fanned from the smallest vertex and described a
+  different cell than the FV volume, so even an identity remap refused with
+  "certified overlap measures exceed finite-volume cell volumes"; a face that
+  FV rejects is now `INVALID_GEOMETRY`. The coverage tolerance, the ledger and
+  FV geometry are unchanged.
+- Paths that read exact interpolation-stencil weights no longer assume every
+  weight is a `Fraction`: weights may be `Fraction | RadicalElement`, and a
+  radical weight previously raised `AttributeError` (owner-local periodic
+  adaptive transition identity) or leaked into rational-only results (periodic
+  vertex-ancestry and orbit checks, trim-edge split parameters, mixed
+  layer/core column certification). Each path converts weights through
+  `rational_coefficient`: a rational-valued radical is used as its `Fraction`
+  and an irrational weight is refused with `ValueError`. Fraction weights are
+  unchanged, so fingerprints and archives are identical.
+- `intersect_tetrahedra` decides its status and topology the same on every
+  BLAS. Previously, rounded plane offsets `np.dot(n, o)` (errors up to 6e-8 at
+  2**30) and the BLAS `ddot` accumulation order decided whether boundary
+  corners were admitted. For the far-offset corner overlap:
+  - Windows x86-64 OpenBLAS 0.3.34 (Haswell kernel, sequential, no FMA)
+    returned `SUCCESS` with 2 of the 4 vertices and no faces;
+  - Linux aarch64 OpenBLAS 0.3.34 (neoversev2 kernel, `fma(a2, b2, a0 b0) + a1 b1`)
+    and the reassociated orders returned `UNCERTAIN_PREDICATE`.
+
+  It now returns `SUCCESS` with the exact 4-vertex, 4-face polytope everywhere.
+
+  A `SUCCESS` reports the exact polytope of the exact half-spaces of the
+  binary64 vertices, the same half-spaces that decide status and volume:
+  - vertices are the exactly feasible plane-triple points, merged by exact
+    equality and reported correctly rounded;
+  - faces are the exact incidences, ordered by exact orientation signs;
+  - closure requires every directed edge once with its reverse, every vertex on
+    a face, and Euler characteristic 2. An unclosed or out-of-range exact
+    construction cannot occur for a positive volume, so it raises
+    `RuntimeError`.
+
+  Vertices are never merged after rounding, so distinct exact vertices can share
+  a binary64 coordinate (a zero-length edge); `_pressure_patch` accepts that.
+
+  A `ZERO_MEASURE_CONTACT` keeps the tolerance enumeration over the binary64
+  `np.cross` face normals. Vertex admission, face membership and the normal
+  orientation are exact residual decisions there: a fixed-order sum with a
+  derived rounding bound, then rational arithmetic on the undecided rows.
+  Plane-triple points are exact and reported correctly rounded. An uncertain
+  plane-triple orientation or an unresolved contact enumeration returns
+  `UNCERTAIN_PREDICATE`.
+
+  Degeneracy and orientation of an input cell come from its exact determinant,
+  so a decided cell is no longer `UNCERTAIN_PREDICATE` in filtered mode. The
+  determinant is compared with the exact threshold
+  `max(absolute, relative * max(scale**3, 1e-300))` on the binary64 tolerances
+  and edge scale. The `SUCCESS` volume threshold is the same expression. No
+  platform `pow` or rounding is involved. Dot products, norms and determinants
+  in the module use the fixed order `(x0 + x1) + x2` instead of BLAS.
+
+  On a 1387-pair corpus in 3 predicate modes:
+  - status, volume and `volume_error` are unchanged wherever the old topology
+    was a closed polytope, and so are the faces, up to renumbering;
+  - the vertex coordinates change in 1809 of those 1854 rows, to the correctly
+    rounded exact vertex. The old ones were LAPACK solves with rounded offsets:
+    typically 2–64 ulps away, up to 19k ulps for an ill-conditioned plane
+    triple, with `-0.0` (and once `-7.4e-17`) where the exact coordinate is
+    `+0.0`. Near-coincident pairs also lose their tolerance merges, which
+    moves coordinates by up to the coordinate tolerance;
+  - all 662 old `SUCCESS` rows with unclosed topologies are closed `SUCCESS`
+    rows now. These are 536 far-offset rows and 126 near-coincident rows (a cell
+    and its translate by 1e-13 to 1e-8, at the coordinate tolerance);
+  - 151 solid rows that were `UNCERTAIN_PREDICATE` are closed `SUCCESS` rows
+    now: 14 far-offset rows, plus 137 filtered-mode rows with an uncertain
+    plane-triple orientation. Their topology equals the exact-mode result.
+- Native PLC recovery's Steiner-point suppression no longer loses a subface or
+  a segment chain interval. Where a wedge meets a new subface from both sides,
+  the cone fill from a cavity vertex on that subface could be accepted with
+  every cone positive while filling straight across the subface, and recovery
+  then refused `OUTSIDE_DOMAIN` at its final embedded-entity check, at any
+  search budget. An apex must now carry every wall through it as a cone face,
+  and a removal commits only when its proposal carries the merged chain interval
+  and every new subface with its mark. Recoveries that never took that path are
+  bit-identical.
+- `guard_derivative_validity` holds at every derivative order. Its JVP rule
+  returns the guarded primal and tangent, and the status-mode NaN scales are
+  guarded values kept through reverse-mode linearization, so for an invalid
+  result nested and mixed derivatives (forward or reverse, including `hessian`
+  and third order) are NaN with `failure="status"` and refused at run time with
+  `failure="error"` (whose reverse-mode refusal goes through an identity
+  `custom_linear_solve`). Second derivatives whose first-order tangent was
+  constant previously came back as a silent zero. First-order outputs on valid
+  inputs remain bit-identical; higher-order results satisfy the analytic
+  derivative contract, but signed-zero bits may differ between traces.
+- Boundary-layer corner stretch no longer depends on how the platform rounds
+  exact distance ties. When a column's probe distance is attained by two or
+  more candidates (its foot on a wall vertex or edge, or on several triangles,
+  as on every planar wall), the minimum is computed exactly on the binary64
+  inputs and rounded once instead of being decided by float argmin/min. Planar
+  columns now get a stretch of exactly 1 on every host, where some were
+  `1 + 2⁻⁵²` on some hosts, so their layer meshes and identities can change.
+  Columns without an exact tie keep bit-identical stretch values.
+- `ImplicitPointProjectionPlan` second and higher derivatives were silently
+  zero because the normal-gauge JVP returned a stop-gradient primal. They are
+  now total derivatives along the normal-gauge level-set flow
+  dx/dθ = −F_θ ∇F/|∇F|² for nested forward, reverse and mixed modes, checked
+  against exact sphere and rotating-plane flows; first-order results are
+  bit-identical.
+- Adaptive implicit discovery resolves lattice-face tangencies ("hugs") on the
+  lattice where they occur: a group of cells around the touched face with a
+  strict gradient component, proved boundary arcs and contours forming one disk
+  proves that the existing contours span the zero set there, and the tangency
+  cell is resolved with a witness inside it. Resolutions are recorded in
+  `AdaptiveImplicitScaffold.local_resolutions` and checked by polygon and
+  history replay; only tangencies no group proves still re-anchor or remain
+  unresolved events.
+- Adaptive implicit discovery resolves constant-sign cells on a sharp CSG
+  crease (union, intersection or difference), such as the seam of two
+  overlapping spheres: a cell is resolved when the min/max branches prove the
+  field strictly monotone along one axis, two corners have different extremal
+  branches, and the cell has a witness; the decision is recorded in
+  `local_resolutions` and checked by replay. A possible-zero cell proved free of
+  the zero set keeps a witness (its centre with a certified distance bound), so
+  every possible-zero box of the cover is witnessed. Root-scaffold fidelity and
+  chart setup admit a cell without a strict gradient only when the field is
+  non-smooth and its branch ledger does not prove the cell smooth; such faces
+  are bounded by root witnesses.
+- Periodic TPMS fills rebuild the fundamental-box boundary (caps and contour)
+  with split, collapse and flip/relax passes graded away from short seam edges,
+  and choose per axis the box offset where the surface meets the face most
+  steeply; every vertex keeps its certified root and caps pair by exact
+  coordinates. Schwarz P and gyroid network fills meet the HARD shape schedule
+  with no bad cells (previously hundreds to thousands of slivers), HARD is the
+  default for network fills, and the fixed-topology design window widens from
+  about 1e-4 to ±0.131 in level. Sheet fills default to SOFT (HARD needs two to
+  three edges across the sheet thickness). A periodic collapse whose new cell
+  would join two lifted copies of one vertex orbit is rejected.
+- Zero-set band admission no longer overflows the native stack: piece
+  splitting uses an explicit work stack and refuses at binary64 resolution
+  relative to the triangle's scale.
+- High-order curving relaxation repairs locally: round `k` frees the nodes of
+  the cells the latest certified candidate does not prove valid plus `k` rings
+  of node-sharing cells, averages the distortion over the cells sharing a freed
+  node, and solves that star with the native `NewtonTrustRegion` on nodal
+  displacements in units of the mean straight edge length, so the trust radius
+  and step tolerances do not depend on the model's length unit. Every other
+  node keeps its projected position and no round runs once every cell is
+  proved valid. Curving the external-combined STEP model, whose projection
+  inverted a cap tetrahedron, now certifies in the first round.
+- Layer source evidence carries over through complete mixed coarsening: a
+  coarse wall chart is accepted when its coarsened child charts exactly
+  partition it (contained, same orientation, no overlap, areas summing exactly)
+  and agree with its affine source parameters, and the children share one layer
+  column and source-wall identity. Coarsening previously failed with "no unique
+  exact source-face/reference-map ancestor".
+- Certification accepts layer wall faces of the authored wall association kind
+  (B-Rep or surface), so layer/core meshing of a non-B-Rep surface domain no
+  longer fails `association_source_witness: face_kind`.
+- Endpoint replay in layer/core association transfer is reused: scoped fidelity
+  inputs bind through their live query and witness and their exact tolerance.
+  Previously nothing was recorded, so every validation replayed every endpoint.
+- Certified source-fidelity bounds hold on every platform without libm or
+  LAPACK: angles, cosines and tangent conditioners in source fidelity, domain
+  and curve boundaries, analytic implicit profiles and implicit source charts
+  are decided by the rigorous native elementary kernels or correctly rounded
+  IEEE operations, including inputs one ulp around the cardinal angles where a
+  libm result's last bit decided a bound.
+- Certified geometric bounds use per-operation rounding and exact predicates
+  throughout: B-Rep bounds and normal ranges (including conic-root revolution
+  poles); exact candidate distances in B-Rep projection instead of a fixed
+  epsilon filter, and certified distances for non-rational quadric frames;
+  exact disjoint, contact and overlap decisions for tetrahedron intersections;
+  exact distance, volume and area bounds in the geometry kernels; an exact
+  constructed Lipschitz bound for neural implicits; exact Jacobian-determinant
+  Bernstein coefficients for IGA certificates; underflow-aware discretization
+  certificate budgets, including periodic transfers and polyhedral stars;
+  flush-to-zero-safe outward steps for device certificates; and exact
+  straight-trim joins for native surface pole rings.
+- DXF import reads ellipse right-angle parameters as exact right angles and
+  binds single right-angle ellipse ends to their exact axis points; spline ends
+  are certified like conic ends at junctions, and profile B-spline ends may keep
+  certified gaps to their vertices. Out-of-range Sturm chains are reported as
+  certificate status, and unsupported curved profile loops are refused with a
+  typed reason.
+- Native curve quadrature terminates within a rigorous rounding bound.
+- Structural sparse operators of vector-valued fields act on the field's
+  `(dof, component)` space, so strong Dirichlet constraints on vector fields are
+  eliminated sparsely instead of being refused.
+- Implicit sign coverage absorbs a target/source disagreement component when
+  each of its leaves is proved within the tolerance of the zero set, by its
+  distance to a leaf of opposite certified sign, instead of reporting a
+  violation; a component farther than the tolerance is still violated, and the
+  absorbed distance is part of `distance_upper`.
+- Implicit sign coverage certifies coarse targets whose boundary lies farther
+  than the band resolution from a finely discovered zero set. The 0.01 m
+  hidden-disconnected-components volume case now passes in 353 s at 4.8 GB.
+  It previously failed `source_boundary_homotopy` after 2187 s at 10.3 GB on
+  a target whose material is all within 0.0161 of the exact spheres
+  (tolerance 0.02). The changes:
+  - A leaf off the target band that may hold a zero is bounded by its
+    farthest distance to a retained root witness, which encloses a zero. It
+    is not refined toward the target. Before, it was halved down to the leaf
+    floor, or left unbounded (unresolved) when it lay beyond the band
+    resolution.
+  - Absorption bounds each disagreeing leaf by its directed distance to the
+    nearest opposite-sign leaf or its farthest distance to a root witness,
+    halving it while the bound exceeds the tolerance. Before, the farthest
+    pair distance included the opposite leaf's own extent: 0.051 against a
+    true 0.012.
+  - A violation names the sign of the leaves that stay farther than the
+    tolerance.
+- Adaptive implicit discovery no longer refines without end when the zero set
+  touches or hugs a lattice face. Such a box is the new
+  `AdaptiveImplicitBoxIssue.TANGENCY`: all its possible zeros are proved to lie
+  within 2⁻⁸ of its width of one face. Discovery re-anchors to the first
+  lattice in its fixed sequence whose exact planes avoid every tangency face
+  found so far and never refines a tangency; a tangency left on the final
+  lattice is reported as an unresolved tangency event. Anchors increase through
+  a finite sequence and refinement is bounded by the root tolerance and
+  binary64, so discovery terminates.
+- Archives restore across operating systems. Source-fidelity certificates,
+  source chart covers and source chart witnesses are identified by exact
+  content only (`SourceFidelityCertificate.certificate_id`,
+  `SourceBoundaryChartCover.cover_id`, and `SourceBoundaryChartWitness.witness_id`,
+  which no longer hashes the CAD fidelity evidence carried in its CAD PLC);
+  certified float bounds and cover corners, which libm, XLA and BLAS round
+  differently per platform, are stored evidence. Restore recomputes each
+  certificate and requires equal exact content, overlapping certified intervals,
+  and claims derived exactly from the stored bounds; it keeps the stored bounds
+  and the bound-limit decisions made at generation, and a mismatch raises
+  `SourceFidelityReproofError` naming the bound and cell. Layer-core full-atlas
+  replay keeps sampled chord residuals as stored evidence. Certificate, cover,
+  witness, certification report, PLC, result and model identities change once;
+  earlier archives must be rewritten.
+- Source chart covers of meshing domains take their vertices from exact source
+  data or the centers of certified enclosures instead of XLA surface
+  evaluation, so cover vertices and bounds are identical on every platform;
+  generic-carrier cover bounds include each vertex's distance to its exact
+  source point. Stored cover simplices and bounds of meshing-domain results,
+  and identities that hash them, change once.
+- Implicit metric adaptation no longer fails with "Created implicit vertices
+  require exact source-stratum support" when an implicit-only collapse, move or
+  flip leaves a created vertex whose exact stencil spans no single source
+  simplex, as in the offset-ring torus epoch. A created zero-set vertex then
+  requires the validated target root-chart witness of a boundary face
+  containing it and records no mesh parent; a created interior vertex takes its
+  parent from the source-cell ancestry of its incident target cells. Vertices
+  without either support are still refused.
+- Native B-Rep solid location decides points exactly on a cylinder axis; a
+  point on a hole axis or a revolved solid's axis is no longer reported
+  unresolved.
+- Native face projection resolves points on a cylinder's periodic seam whose
+  rounded angle falls just inside the outward 2π chart bound: the undecidable
+  trim uses the certified seam-edge closest point, so P2 curving no longer sees
+  unbounded source residuals at such seams.
+- B-Rep solid location certifies containment through trimmed torus faces with
+  exact ray-torus crossings (isolated real roots of the exact quartic,
+  certified trim containment, tangent rays refused in favor of the next exactly
+  chosen direction).
+- Owner-local periodic motion refuses a cumulative coordinate stencil with
+  non-rational exact weights instead of building non-rational vertex
+  coordinates.
+- Restoring an accepted meshing result keeps the stored cell-quality samples and
+  float summaries in its quality, audit and certification reports instead of
+  replacing them with the restoring platform's XLA re-evaluation, which can
+  differ by a few ulps across platforms. Restore still recomputes the exact
+  quality identity and gate decisions and requires them to match, requires the
+  stored samples to describe exactly the recomputed cells (structure, shapes,
+  dtypes and cell IDs), and requires every stored copy of the quality report to
+  hold the same evidence. Result, certification, audit and quality identities
+  are unchanged.
+- `HybridMimeticDiffusion` accepts polyhedral cells with warped faces, such as
+  boundary-layer prisms whose side quadrilaterals are not planar; it previously
+  refused them with "Hybrid geometry fails the affine first-moment identity".
+  Each warped face contributes one trace facet per planar sub-triangle about
+  its vertex centroid, the same triangles the finite-volume geometry uses for
+  cell volumes, centroids and face area vectors, so the first-moment identity
+  and affine reproduction are exact and neighboring cells share each facet with
+  opposite orientation. Trace unknowns are indexed per facet (`facet_count`,
+  `cell_facets` replacing `cell_faces`, `facet_faces`, `facet_centers`,
+  `facet_shares`, `face_potentials`); boundary laws stay indexed by face.
+  Porous Richards and transport plans, which need one unknown per face, refuse
+  warped faces with an explicit error.
+- On a non-POSIX host a native meshing provider worker is refused as
+  `PROVIDER_UNAVAILABLE`: `NativeWorker` raises `NativeWorkerError` of kind
+  `"unavailable"` instead of a bare `OSError` that escaped the provider's
+  `MeshingFailure` boundary.
+- Projector Monte Carlo sums the post-annihilation norm, the committed and
+  initial populations, and the validator's population check in one ordered
+  compensated order, so inactive capacity padding is an exact no-op: resource
+  transport to larger group or support capacities stays bitwise and the
+  validator reproduces committed populations exactly on every platform.
+- The internal ordered `compensated_sum` takes a `where` mask of logical terms
+  and chooses its sequential or 32-term blocked algorithm from their count, not
+  the padded capacity: each lane is bitwise the unmasked sum of its selected
+  terms, wherever the excluded entries sit. Projector Monte Carlo norms,
+  populations and the validator pass their active masks, so transport across
+  the 64-term boundary (for example 60 active terms at capacity 60, 70 or 128)
+  stays bitwise. Unmasked reductions are unchanged.
+- MPM transfer, momentum and angular-momentum gates and energy ledgers reduce
+  padded streams over their logical terms: particle mass, momentum, kinetic,
+  material, external-work and plastic sums pass the active particle mask,
+  APIC affine and axisymmetric route sums the valid routes, contact and grid
+  kinetic sums their active nodes, and block-sparse storage sums the valid
+  storage slots. 60 active particles give the same bits at capacities 60, 70
+  and 128, and block-sparse sums no longer depend on storage capacity. Dense
+  storage sums are unchanged; unpadded runs keep their bits.
+- Particle and SPH diagnostics reduce padded streams over their logical terms:
+  exchange-ledger torque and relative power, Morris and artificial-viscosity
+  dissipation, density-diffusion means and variance rates, barotropic and
+  weakly compressible SPH mass, momentum, angular momentum, energy and power
+  diagnostics, and masked production-qualification residuals pass their active
+  particle or valid pair masks. Their bits no longer depend on particle or pair
+  capacity (for example 60 active particles at capacity 60, 70 or 128);
+  unpadded configurations, capacities of at most 64 and the default
+  qualification mask keep their bits.
+- The internal `compensated_sum_chunks` takes one `where` mask per chunk; each
+  chunk follows the algorithm of its logical term count, and masked
+  `compensated_sum` reduces through it with unchanged bits. Finite-volume stage
+  and accepted conservation ledgers sum sources and net cell content over
+  active cells and the boundary-outward stream over active boundary routes, so
+  their sums no longer depend on inactive cell or route slots or on interleaved
+  interior routes. All-active ledgers whose blocks hold at most 64 routes or
+  only boundary routes keep their bits; unmasked reductions keep their programs.
+- Particle-grid splat balance evidence sums the active, supported and dropped
+  source totals and absolute totals over the active sources (`certified_sum`
+  takes `where`), so they no longer depend on particle capacity or inactive slot
+  positions.
+- Mapped particle-grid splat deposits take an optional `target_valid` mask of
+  logical storage slots, and block-sparse MPM storage passes its valid nodes, so
+  splat target totals and absolute totals sum only logical slots. The balance
+  tolerance and its roundoff-model gate count the routes of the active sources,
+  the active sources and the logical target slots instead of the route,
+  particle and storage capacities. Target totals and the tolerance no longer
+  depend on block-sparse storage capacity, and the tolerance no longer depends
+  on particle capacity (for example 60 active particles at capacity 60, 70 or
+  128). Dense, fully active configurations keep their bits.
+- Adaptive cubature sums the active cell estimates and errors through their
+  activity mask, so the returned value, error estimate and termination decision
+  no longer depend on `max_cells`; they previously could change when
+  `max_cells` exceeded 64 while at most 64 cells were active.
+- `RowGramLinearOperator` plans the canonical storage of a sparse factor from
+  its concrete topology at construction, so its exact diagonal (and the
+  matrix-free Jacobi preconditioner of Craig solves) works again for sparse
+  operators built without a storage plan instead of refusing traced topology.
+- Finite-element mass and stiffness operators assembled by the discretization's
+  compiled program are rebound to their concrete topology on return, so sparse
+  cost estimation and `linalg.solve` accept them again (for example the FEM-BEM
+  volume-source mass operator).
+- `assemble_masked_finite_element` rebinds the mass and stiffness operators
+  leaving its compiled program to their concrete topology, keeping relation,
+  coefficients, properties and operator IDs, so sparse cost estimation and
+  `linalg.solve` accept them instead of refusing traced topology.
+- MACE sources with residual-nonlinear interactions
+  (`RealAgnosticResidualNonLinearInteractionBlock`) reconstruct natively: their
+  scalar density normalization `alpha`/`beta` keeps its rank instead of becoming
+  a one-element vector that the interaction refused.
+- MACE provider RECORD verification compares the open handle and the path each
+  with its own earlier `stat`, so unchanged provider files verify on Windows,
+  whose handle and path queries report different `st_ctime` values; replaced,
+  rewritten and touched files are still refused.
+- A MACE source equivariant-linear weight vector of the wrong length is refused
+  with the source contract error ("do not match the declared irreps") before it
+  is split, instead of surfacing as a NumPy reshape error.
+- Certified distance, chord, norm, frame and quality bounds round outward in
+  directed binary64 arithmetic instead of padding round-to-nearest estimates:
+  source distance sums, curve and surface chord, point and box bounds,
+  implicit volume diameters, radius-edge and dihedral bounds, hexahedral frame
+  norms and the exact lower bound of det^(2/3). The bounds no longer depend on
+  libm accuracy or the platform's rounding of intermediate results.
+- Implicit volume certification receives its embedding proof through one
+  channel; computed surface acceptance no longer takes an unused embedding
+  argument.
+- T-spline basis identities bind only exact evidence, so a T-spline archive
+  restores with the same identity on every platform. Condition numbers and other
+  floating-point basis diagnostics are stored evidence, not identity.
+- Archived algebraic periodic source charts restore in an independent process,
+  and periodic vertex witnesses are transported through vertex reorders.
+- DXF conic angles snap to exact right-angle multiples only for exact degree
+  values. An ELLIPSE from parameter 0 to the binary64 value of 2π imports as a
+  closed periodic carrier, and full-turn ellipses export with that DXF
+  convention; other joins need a declared gap and report a transformed loss.
+- Cut-fraction query balls provably contain their exact subboxes, with exactly
+  rounded host radii and an isolated device sign test.
+- `ThermalJuttnerDistribution` tail support and tail-mass bounds use a rational
+  exponential enclosure and round the exact bound upward. The Markov cubature
+  weak error bound and omitted-population certificates round their exact values
+  upward, the latter certified on the host. Global-block fit evidence is
+  measured on the published rounded polynomials and documented as sampled
+  evidence, not a bound.
+- Endpoint jets are rounded once from their exact rationals.
+- Meshing qualification measures process resources on every operating system
+  and writes LF-terminated records; the remap fixture draws its jitter with
+  unfused NumPy operations, so its inputs are identical across platforms.
+- Owner-local cell-geometry restore rebuilds archived graph-migration evidence
+  and refuses an archive whose stored evidence identity does not match the
+  recomputed one; a forged migration evidence identity previously survived
+  restore.
+- `MeshAdaptationRoute.DEVICE_METRIC_3D` runs the native tetrahedral metric
+  phase schedule (one exact-checked split batch, then collapse, before flips and
+  ring reconnection) through the shared native state loop instead of a private
+  loop on the superseded schedule. Device and `NATIVE_METRIC_3D` targets now
+  agree in vertex IDs, cell global IDs, connectivity and coordinates; device
+  cell IDs were previously non-contiguous.
+- Periodic native tetra states orient each quotient cell by the exact
+  orientation of its representative lift. Sorted `simplex:3` connectivity rows
+  previously produced reversed quotient cells, and native tetra creation refused
+  them as invalid input.
+- `MeshAdaptationResult` archives of native and device bisection and metric
+  routes (`NATIVE_BISECTION`, `DEVICE_BISECTION`, `NATIVE_METRIC_2D`,
+  `DEVICE_METRIC_2D`, `NATIVE_METRIC_3D`, `DEVICE_METRIC_3D`) now write and
+  restore. Their evidence (`TetraMetricEvidence`, `DeviceTetraMetricEvidence`,
+  `LocalMetricEvidence`, `DeviceMetricEvidence`, `BisectionEvidence`) and
+  `BisectionHierarchy` have canonical archive registrations, and
+  `MeshAdaptationResult.from_stored_fields` restores these routes from stored
+  fields alone. It recertifies both endpoints and rebuilds lineage, stencil,
+  geometry and mesh transition, P1 transfer, target metric, hierarchy and
+  compliance through their owners. Change, status and transition kind are
+  decided exactly from the evidence. Floating-point evidence is hashed as
+  stored, and so is the prepared identity, because the result does not retain
+  its request. `NATIVE_POLYHEDRAL` results restore too: the polyhedral
+  hierarchy is rebuilt from its exact parent map, and the conservative remap
+  over restored finite-volume plans keeps its overlap measures as stored. The
+  exact coordinate source of an adapted polyhedral target now stores its
+  parent map identity and vertex IDs, so restore recomputes its identity. A
+  `MeshDistributionTransition` restores with its lineage routes and inherited
+  ownership recomputed exactly; rebalanced ownership is kept as stored.
+  `NATIVE_METRIC_SURFACE` results restore with their surface-metric outcome.
+  Its local evidence is rebuilt, the status and counts are decided from it,
+  the edit is reassembled against the restored lineage, the metric is rebound
+  to the target vertices, and the chart witness must be the one the restored
+  target certifies. `MMG` results restore as retained data; Mmg is never
+  re-run. The unknown lineage is recomputed, and the Mmg evidence and the
+  target's `AdapterReport` records are rebuilt by their constructors.
+  Transitions carrying a `VolumeMaterialChain` restore with every epoch map
+  revalidated: endpoints held only inside the chain are restored with their
+  coverage recomputed (`DomainCoverageCertificate.from_restored_inputs`).
+  `OMEGA_H` and `HP` results remain unregistered and are refused at write.
+  Native mixed results still restore only through their layer/core replay
+  inputs.
+- `CellMeshingResult.from_stored_fields` restores results that carry adapter
+  reports (provider targets such as Mmg and fTetWild). It rebuilds each
+  `AdapterReport` and its losses, profiles, requirements, capabilities,
+  waivers and stages by constructor, and requires the report identities to
+  reproduce.
+- The restricted-Delaunay implicit volume route (`implicit_restricted_delaunay`)
+  no longer refuses its own acceptance with "A validated embedding cannot be
+  combined with another in-hand proof". The route hands acceptance the
+  validated embedding and that embedding's own certificate. This is one proof,
+  so the validated embedding is used; any other in-hand embedding, premise or
+  validity is still refused alongside it.
+- Native implicit meshing results archive and restore. A `CellMeshingResult`
+  whose certification is bound to a `NativeImplicitSource` was refused at
+  write. The source now archives as its compiled geometry, sampling grid,
+  adaptive discovery and authoring profile, and restore rebuilds each through
+  its owner (the discovery recomputes its proof) and requires the source
+  binding identity to reproduce. A restored certification also rebuilds each
+  distinct owner once across its domain, fidelity query and feature source
+  roles. An analytic-profile volume (restricted Delaunay) therefore keeps the
+  profile as its own source query and no longer fails coverage with
+  `analytic_source_identity` on restore.
+- Certified results whose global embedding was proved by nested restriction
+  (adapted refinements of certified sources) now archive. Restore recomputes
+  the source validity and embedding over the restored source mesh and coordinate
+  map, rebuilds the transition, and re-proves the nested-restriction embedding
+  during acceptance.
+- `CellMeshingResult.from_stored_fields` accepts an uncertified result
+  (`certification` is `None`, as `certify_cell_mesh` without certification
+  inputs produces, e.g. overset registration parts), so such results no longer
+  write and then fail to restore. Restore re-audits the mesh under the audit
+  policy stored in its audit report, default or custom, and requires the
+  recomputed audit, quality and result identities to match.
+- `brep_defeature` again certifies plane-pair fillet removal when the source's
+  straight edges carry exact conic-root endpoints at the fillet contacts. An
+  edge extended to the restored sharp corner now drops its stale endpoint roots
+  at the coedge level as well as the edge level; the coedge check previously
+  looked up edge indices in the vertex replacement map.
+- A B-Rep Boolean no longer publishes a rounded angle as an exact conic
+  endpoint parameter. When an endpoint moves onto a new circle or ellipse
+  carrier, `parameter_exact` is kept only if the source endpoint already had it
+  or exact evaluation of the carrier reproduces the endpoint point; otherwise it
+  is `None` and the root keeps its outward enclosure. Exact line junction boxes
+  at such a root use the exact quarter-turn phase when the enclosure contains
+  one. B-Rep models now refuse a circle or ellipse endpoint whose
+  `parameter_exact` does not reproduce its `point_exact`. Boolean results that
+  moved such endpoints get new model and source identities.
+- CAD volume meshing of an exact B-Rep sphere certifies its collapsed poles and
+  periodic seam. Since sphere poles became rooted latitudes
+  (`AffinePCurve(ConicRootLinePCurve)`), the CAD pole-lens and pole-fan
+  incidence checks and the CAD chart vertex labels accepted only straight pole
+  lines, so curve ancestry raised on the u = 0 seam at a pole apex. All three
+  now also accept a rooted pole latitude under B-Rep authority, as the chart
+  partition already did; the exact side, collinearity and range checks are
+  unchanged. The B-Rep trim-sheet proof now covers a spherical revolution:
+  each pole use must replay its exact full-interval collapse and name the
+  latitude ±τ/4 exactly, seam latitudes come from their exact conic endpoint
+  roots, and the full-turn sheet declares both pole quotients. The CAD sheet
+  bounds a reference piece on such a use by those exact latitudes and its
+  chord instead of an outward box that crossed the pole. Any sphere sheet that
+  cannot be proved is still refused.
+- Layer/core source-chart validation evaluates restricted and composed target
+  maps on the geometry's exact coordinate bank when it has one. It previously
+  evaluated them on the binary64 execution coordinates, so a child of a curved
+  parent whose map node is non-binary (for example y = 7/160) carried that
+  node's rounding and was 1 ulp from its exact source-chart image. With the
+  exact 0.0 tolerance, renewal after the first mixed refinement of the
+  `unit-box` layer/core lifecycle refused with "Target coordinate map is
+  outside its exact source-chart tolerance." Mapped and adaptive-implicit
+  traces use the same evaluation, and the tolerance is unchanged.
+- `prepare_common_refinement` (and so `prepare_unstructured_conservative_remap`)
+  accepts dimension-qualified cell kinds such as `simplex:3` and `tensor:3`
+  whose reference vertex and entity order equals their standard family. It
+  previously raised "Unsupported cell kind 'simplex:3'", which stopped the
+  material history transition of the `archived-layer-core` lifecycle.
+  Refinements of standard-kind meshes are unchanged, bit for bit.
+- Mixed-kind finite-element meshes (blocks with different local DOF counts,
+  such as hexahedra, pyramids and tetrahedra) run matrix-free cell actions
+  through the same per-block quadrature and kernels as sparse structural
+  assembly. They previously fell back to an executor with higher-order default
+  rules, so on non-affine cells the sparse and matrix-free operators differed
+  (relative ~3e-5) and the sparse system failed the affine patch test.
+- `PlcAssociationTransfer` decides stratum membership exactly. A vertex lies in
+  its named vertex, segment or facet only if its source-point chart is that
+  stratum or one of its boundary strata, its carrier lies exactly in it, or the
+  stratum meets the carrier's rounding box. The float facet distance with a
+  slack scaled to the domain's bounding box is removed; it admitted any point
+  within the slack and refused facet corners whose exact orientation is zero
+  (measured 1.4e-14 to 3.6e-14 against a 1.42e-14 slack). Edge rows match
+  their segment by vertex pair, and `propagate` checks target rows against the
+  renewed source-point witness.
+- Results certified with a `SurfaceEnvelopeDistanceWitness` restore from model
+  archives again. Cold restore handed the stored witness, whose derived chart
+  source and witness are archive recipes, to fidelity validation unrestored,
+  and validation refused it; restore now rebuilds the witness through its
+  owners before validating it.
+- `phx.algebraic.krawczyk_certificate` no longer certifies boxes without a
+  root. `I - Y [J]` was formed from two endpoint products, which is not an
+  enclosure when the preconditioner has mixed signs, and nothing was rounded
+  outward. The certificate now encloses `f(center)` and the Jacobian range
+  exactly, splits interval products by sign with outward rounding of every
+  binary64 operation, and tests the image against the exact rational box
+  `[center - radius, center + radius]`. The reported image encloses the root.
+  Non-finite coefficients are refused with `ValueError`.
+- `phx.algebraic.smale_alpha_certificate` decides `alpha < (13 - 3 sqrt 17) / 4`
+  exactly; it previously accepted points whose exact alpha exceeds the
+  threshold. Derivatives are evaluated exactly at the binary64 point;
+  outward-rounded binary64 bounds of beta and the gamma bound, from a verified
+  linear solve, decide first against an exact bracket of the threshold, and
+  the exact rational solve runs only when they straddle it. `beta`,
+  `gamma_upper` and `alpha_upper` are binary64 upper bounds.
+- Structural sparsity tracing no longer folds decisions that depend on backend
+  floating-point behavior. Host-folded floating arithmetic (`pow`, `mul`, ...)
+  and subnormal constants could select the opposite `where` branch from XLA,
+  which flushes subnormals to zero, so the traced pattern missed runtime
+  Jacobian entries. Integer and boolean arithmetic and exact normal floating
+  data still fold. Floating `add`, `sub`, `mul`, `div`, `min`, `max` and
+  conversions of constants now carry outward enclosures padded for
+  multiply-add contraction, approximate device division and flush-to-zero, and
+  a comparison or `searchsorted` folds only when the enclosures decide it.
+  Other predicates keep both branches. Integer `div`/`rem` fold with `lax`
+  truncation semantics, `bitcast_convert_type` reinterprets bits, and
+  `reduce_precision` no longer passes unrounded constants through.
+- Native meshcore C++ tests now build with GCC and MSVC: request designators
+  follow declaration order, `std::minmax` results are compared component by
+  component instead of through a C++23 heterogeneous pair comparison, and the
+  surface-envelope test uses `std::numbers::pi` instead of POSIX `M_PI`.
+- Native meshcore builds with MSVC. Exact wide-integer arithmetic uses
+  standard C++ carry and 64×64→128-bit product helpers, with the compiler's
+  exact wide multiply where available (`unsigned __int128`, `_umul128`,
+  `__umulh`), and exact combinatorics cancel common factors instead of using
+  128-bit intermediates; every exact value is unchanged.
+- Native meshcore no longer uses `long double`. Affine-metric inverses and
+  periodic excess sums are binary64 in the same operation order on every
+  platform, so GCC on aarch64 now matches macOS and MSVC bit for bit.
+- Native 3D refinement no longer reads an uninitialized circumcenter when a
+  constrained facet's metric circumcircle is degenerate; the equatorial-ball
+  test returns the same decision for every input.
+- MSVC builds use `/fp:precise` and require MSVC 19.30 or newer, where it does
+  not contract `a * b + c`; clang-cl builds forbid contraction explicitly.
+- Host interval endpoints order signed zeros as IEEE 754-2019
+  `minimum`/`maximum` (-0 below +0, first NaN wins) on every platform, so host
+  and native enclosures and their fingerprints agree on x86-64 as on arm64.
+- Native surface routes certify shared line-revolution seams, rims and poles
+  exactly. The trace of each edge is matched as an exact harmonic-affine
+  function; a collapsed pole curve is proved from exact zero radial
+  coefficients. Shared spline trim edges are proved equal piece by piece from
+  exact rational samples bounded by the trace degree. Corners of non-B-Rep
+  surfaces reduce exact whole turns of a full-turn axis before comparison.
+  Reconstructed triangle patches report exact outward-rounded parameter boxes.
+- A refused curve endpoint box during native surface meshing raises a typed
+  `MeshingFailure` that names the curve, instead of a raw `ValueError`.
+- Adaptive implicit source-chart certification narrows each undecided piece's
+  root interval with interval Newton before the tolerance test. Pieces near
+  the tolerance band therefore certify or refuse as violated instead of
+  subdividing without bound. A face is refused as straddling the tolerance only
+  at binary64 resolution. Acceptance IDs change for faces that previously
+  needed tolerance subdivision.
+- Intersection-curve parameter enclosures for point queries stay inside the
+  chart's surface region, so trimmed T-spline meshing no longer refuses a
+  parameter box that crosses the patch domain by rounding.
+- Native PLC refinement splits protected embedded segments that no facet
+  carries, so encroached interior segments are refined instead of leaving
+  unmet final quality.
+- Native PLC Steiner suppression may enclose unconstrained volume Steiner points
+  while merging a recovery wedge; source and boundary vertices remain protected.
+  This removes an unresolved recovery on a reconstructed lobed sphere.
+- Hierarchy coarsening reads retained root vertices through target vertex IDs,
+  so periodic rebinding that reorders rows no longer loses exact endpoints, and
+  periodic exact coordinate rows survive coarsening of algebraic meshes.
+- Periodic region and feature controls bind the authored source entity sets
+  rather than the provider's internally canonicalized rows.
+- Exact algebraic periodic carrier publication places each cell in the
+  fundamental domain by its exact centroid, removing nonmanifold publication of
+  material carriers.
+- Boundary-layer extrusion selects CAD solids by their canonical BRep occurrence
+  identity rather than a literal occurrence string.
+- Planar structured boundary anchoring leaves chart vertices without a source
+  vertex unanchored while still requiring each source vertex to be claimed once
+  along the oriented chain.
+- Native surface-source and surface-root-atlas archive restoration rebuilds nested
+  mesh and geometry records through their owners before reconstruction.
+- Warped boundary-layer faces can certify declared wall contact through an exact
+  tetrahedral control-hull intersection when plane separation is inconclusive,
+  without approximating the bilinear face or admitting wall penetration.
+- PLC source-face refinement inserts the new point before legalizing child
+  faces, so exact predicates use its source coordinates instead of an artificial
+  corner. This removes a deterministic two-flip cycle in material-cavity recovery.
+- Curving rollback retains the initial exact-query projection cache rather than
+  repeating source intersections after candidate evaluation; returned geometry,
+  residual evidence and refusal status remain unchanged.
+- Standalone native image qualification constructs its source manifest through
+  the canonical artifact owner instead of importing another qualification tool.
+  Installed native guards verify the actual loaded library belongs to the
+  installed meshcore wheel, not merely a matching version string.
+- Native exact quotient rounding canonicalizes exact zero to positive zero
+  without changing negative nonzero underflow or zero-denominator refusal.
+  Dependent execution-array and container fingerprints may change.
+- Exact affine coordinate maps use canonical polynomial embedding charts after
+  complete source-expression equality, removing false unresolved pyramid/prism
+  vertex and edge contacts without replacing curved maps by corner surrogates.
+- The public `execution.ExecutionGroup` retains its concrete static type,
+  allowing native plan execution to distinguish serial results from
+  distributed assemblies in source and installed-wheel consumer annotations.
+- Combined FE/FV qualification and standalone distributed FE reporting share
+  the same executed restart component when selected together, avoiding a
+  duplicate full workflow without reusing prior-run acceptance.
+- B-Rep adaptation replays complete CAD root, face, and edge ancestry before
+  accepting mixed B-Rep/curve association tables. Every curve row is bound to
+  its target edge and exact root interval partition; omitted, swapped,
+  overlapping, or foreign ancestry is refused rather than silently dropped.
+- Model row-recipe restoration releases its recursive visitor memo on success
+  and refusal, preserving shared restored nodes without retaining scientific
+  owners until cyclic garbage collection.
+- Implicit qualification releases completed source-field and adaptation
+  intermediates before the target physical solve.
+- Native model artifacts admit up to 16 MiB of scientific manifest metadata
+  while preserving their format, content identities, and existing array,
+  container, dtype, shape, and nesting admission checks.
+- Source-edge and affine edge/face replay use conservative prepared spatial
+  bounds before their exact checks. Nearest-wall column proofs use indexed
+  candidates while preserving exact co-nearest supports and source identities.
+- CAD curve-lift validation reuses exact rooted patch endpoint preparation
+  within one operation while retaining each endpoint's source and chart checks.
+- Prepared CAD sources reuse host interval programs for repeated fallback
+  surface boxes, retaining the actual patch owner and the original rounding,
+  override, and refusal behavior.
+- Curved-contact rational matrix products and symmetric-product principal
+  minors use the canonical exact integer accumulator. Only final minor evidence
+  is normalized to rational values; algebraic extensions retain exact arithmetic.
+- Implicit chart residual evidence encloses absolute field magnitude on both
+  sides of zero, rather than retaining a negative signed upper endpoint.
+- Meshing benchmarks report source/execution proof-depth decision shares and
+  full-versus-parent-assisted certificate parity with separate parent replay
+  timings. All-invalid workloads retain their evidence without reducing an
+  empty set of certified determinant bounds.
+- Dense finite-element functionals retain the prepared reference quadrature
+  separately from each field's physical points and weights. Coupled fields and
+  custom cell residuals use the same rule, and functional geometry retains its
+  actual block identity.
+- Implicit polygon output staging uses explicitly released mapped numeric
+  buffers, preserving final owning arrays and exact row order. Connected
+  triangle complexes retain their canonical component labels without a
+  redundant whole-face sort and relabel copy.
+- Native mapped-core quality proposals prove the retained per-vertex size field
+  over their exact reference cavities and preserve it during source rebind.
+  Conforming boundary repair protects authored vertices and constrained facets.
+- Native implicit carrier remeshing accepts validated int32 incidence without
+  widening the source mesh and uses bounded file-backed scratch with explicit
+  I/O failure status.
+- Identical overall and scoped fidelity requests share the proof computed in
+  their current certification operation. Distinct bounds, including signed
+  zero, retain distinct certificates. Live surface handoffs also require exact
+  control representations and unchanged scientific witness content; cold
+  reconstruction still reproves inputs.
+  Implicit cover-existence checks no longer allocate a whole-cover mask.
+- Sparse Hodge admission uses native approximate-minimum-degree Cholesky and
+  derives its factor-entry allowance from the existing factor-byte budget.
+  Full factor-byte and symbolic-work checks remain enforced, and numerical
+  Cholesky still rejects indefinite or singular metrics. Preparation ordering
+  and plan identities intentionally change; generic sparse policy defaults do not.
+- Material source association, reference authoring, deformation, overlap, and
+  revalidation propagate explicit intermediate mapped-chart parents. Coverage
+  reproof distinguishes the actual immediate parent from the authored material
+  reference without retaining historical geometry in coordinate banks.
+- Quadratic tetrahedral validity uses bounded outward-interval block screening
+  of the original source and execution maps, with exact fallback for
+  inconclusive cells. Screened cells can omit reusable map indices, so later
+  parent-assisted proofs re-screen them; changed bounds and index availability
+  can change certificate or containing artifact identities.
+- Adaptive implicit volume carrier remeshing uses the declared hard
+  whole-surface fidelity bound for new faces, limited by an analytic profile's
+  established tube, and separately retains the original scaffold bound for
+  untouched faces. The selected bound is included in carrier identity and
+  achieved evidence. Foreign scopes and absent or zero bounds required for
+  remeshing are refused; final additive fidelity, chart, and source-coverage
+  proofs remain required.
+- Polyhedral finite-volume face areas and face, cell and quadrature centroids use
+  local coordinates to avoid cancellation on small translated cells while
+  retaining the original affine first-moment and solver tolerances.
+- Hybrid mimetic diffusion uses GMRES by default without asserting unproved
+  self-adjoint or positive-definite properties for its matrix-free operator.
+- Placed sphere boundary covers retain interval-certified source coordinates and
+  derivatives using the sphere's binary coefficients and exact placement.
+- Source trim covers prove mixed native-period and exact literal seam junctions
+  on the same chart sheet, retaining the original source parameter intervals.
+- Native B-Rep tessellation retains source-edge parameters in their original
+  curve gauge rather than applying the normalized chart conversion twice.
+- The planar thin-channel qualification uses a 0.02 m target and 0.03 m
+  maximum consistent with its 0.02 m channel, retaining hard median-size
+  compliance, the 25° minimum angle, and the authored source geometry.
+- Native interval networks retain authored junction topology and all incident
+  source-curve closures. Exact chart-bound endpoint replay rejects altered
+  parameters, occurrences, and missing proof while preserving Kirchhoff assembly.
+- Categorical image volume meshing retains one explicit global affine over the
+  index-space PLC, including reflected orientation, exact source-point and
+  region coverage evidence, and physical-metric native controls.
+- Native surface-envelope fills use source-faithful conforming PLC subdivision,
+  complete facet and protected-edge ancestry, and certified carrier-rounding
+  displacement in the original-source fidelity proof.
+- Mapped periodic embedding supports exactly translational isometry groups and
+  proves disjoint curved-image contacts through exact Bernstein subdivision;
+  unsupported nontranslational groups retain explicit unresolved evidence.
+- Accepted-result restoration validates canonical semantic provenance without
+  encoding its static payload twice. Native provenance premises preserve tuple,
+  list, and signed-zero identity distinctions.
+- Native PLC volume compliance evaluates final quality and retained size targets
+  without modifying the mesh. Initial refinement and improvement records remain
+  historical evidence, separate from generation-bound final residuals; native
+  combined-size residuals remain diagnostic while individual hard controls
+  are enforced with their own compliance policies.
+- Composed PLC boundary carriers round once from their original exact source
+  stencils. Read-only candidate evaluation rechecks orientation, quality, and
+  retained size targets without rewriting historical native state or residuals.
+- Material checkpoint reconstruction validates raw site and placement metadata
+  against canonical identities and binds numerical contents at the checkpoint
+  boundary without making dynamic material arrays static.
+- Dynamics and solid-mechanics exports load their canonical owners lazily.
+  Owner-local metadata collectives reuse bounded byte channels, prepared mapped
+  queries traverse the host BVH, and empty periodic owners retain collective
+  validation without unnecessary local bisection.
+- Native torus volume bounds use an analytic longitude primitive with certified
+  boundary integration for exact translated, oriented, and oblique frames.
+- B-spline curve control-hull bounds require containment in the exact knot
+  domain. Exact prepared placed-spline spans provide normal bounds for
+  nonbinary placements without admitting unsupported non-spline sources.
+- Native solid queries can restrict each point to an exact solid and occurrence;
+  an empty selected occurrence path denotes the unplaced definition frame.
+- Repartitioned overset receptors bind physical faces through stable scientific
+  vertex identities and explicit owner/neighbor incidence, including periodic
+  self-faces. Boundary, wall, and excluded scopes retain their declared meaning
+  instead of reusing rank-local facet ordinals.
+- Finite-volume rejection reports the final attempted retry while retaining the
+  original accepted content and time-step state. Geometry preparation preserves
+  triangle areas across different local batch lengths.
+- Owner-local geometry restoration rebuilds executable archive dependencies
+  before mathematical replay; periodic replica validation preserves declared
+  vertex ownership rather than silently migrating it.
+- Authored straight-line revolution walls and caps now have exact-source point,
+  Jacobian, and Hessian interval programs, including affine placements and
+  rational or radical profile coefficients. Retained axis coefficients preserve
+  the existing carrier representation.
+- Native closest-point projection covers regular orthogonal-cylinder intersection
+  branches with exact stationary-root, sheet, and endpoint evidence. Trimmed
+  straight cylinders retain certified distance bounds even when no nearest
+  point or frame is proved.
+- Boundary classification retains proved lower-dimensional entities without
+  allowing unresolved higher-dimensional candidates to override them; unresolved
+  candidates at the same or lower dimension still prevent a decision.
+- Spline projection compares heterogeneous boundary and stationary-root metadata
+  deterministically without rewriting the stored identity payloads.
+- Exact univariate isolation uses a modular no-rational-root certificate to avoid
+  unnecessary denominator-separation refinement; rational roots still require
+  exact reconstruction and substitution.
+- Native B-Rep classification shares source-bound trim enclosures within bounded
+  query batches and excludes distant certified intersection-curve boxes without
+  discarding unresolved nearby source geometry. Solid-location containment
+  proofs are reused only within their current query batch.
+- High-order CAD curving reports unavailable association or projection residuals
+  as explicit rejected evidence instead of failing while constructing rollback.
+- CAD surface fidelity compares exact oriented triangle-chain boundaries,
+  including collinear subdivisions, before falling back to pairwise clipping;
+  independent overlap and material-orientation checks remain in force.
+- Curved-trim fidelity screens lens-to-chart candidates with outward-rounded
+  boxes before the unchanged exact closed-contact test.
+- CAD pole-fan chart incidence and curve lenses use exact B-Rep collapsed-side
+  authority when one physical pole has multiple valid UV representatives.
+- Independently derived exact plane trims validate their own chart junctions
+  without requiring uncertain authored UV junctions to be exact.
+- Native torus source covers and fidelity now bind exact direct and
+  affine-placed coefficients in outward point and derivative interval programs,
+  including nonbinary rational radii, rather than relying on rounded shadows.
+- Tetrahedral metric relocation retains finer exact dyadic source carriers when
+  coarse quantization misses a descending move, and reuses unchanged local
+  geometry and exact source-location preparation across relocation batches.
+- Array-tree fingerprints stream keyed leaves without retaining a flattened leaf
+  bank. Iterative traversal keeps ancestry storage linear in tree depth and
+  preserves canonical fingerprint bytes for deeply nested trees.
+- Exact tensor archive encoding streams canonical decimal text into one UTF-8
+  payload and row-offset array instead of retaining duplicate per-leaf string
+  and byte banks. Canonical bytes, empty-container evidence, and type checks
+  remain unchanged.
+- Material surface deformation explicitly validates triangular chart arity when
+  consuming generalized triangle/quadrilateral source records, preserving its
+  triangle-only exact partition contract instead of discarding extra corners.
+- Reduced sketch roots now pass full-system native stationarity as well as the
+  original residual test; conflicting weighted constraints retain the native
+  unreduced least-squares behavior.
+- Sketch continuation binds the full retained source and independently replays
+  its one-step archived solve checkpoint before accepting restored output.
+- Directed major sketch arcs retain their exact conic source and endpoint roots
+  rather than being refused by the half-turn `ProfileArc` restriction.
+- Exact radical normalization recognizes word-sized prime residues with a
+  deterministic 64-bit primality test without changing algebraic identities.
+- Sketch root evidence resolves numerical rank through the shared linalg policy
+  rather than a locally duplicated threshold.
+- Sketch array-input annotations now match the existing host and device array
+  conversion boundaries; the resulting compiler and sketch identities follow
+  the current representation rather than prior hashes.
+- Nonaffine retained-root embedding proofs now pass the routed local coefficient
+  bank to the canonical cell-expression owner, preserving valid root ancestry
+  instead of dropping it after an argument mismatch.
+- Native rational tensor-surface quadrilaterals retain exact source controls,
+  elevated extraction, affine knot-span restrictions, and source chart identities.
+  Whole-cell rational injectivity and common-root contact are proved with exact
+  denominator and projection controls. Hard size bounds use physical mapped-edge
+  enclosures and hard surface angles use mapped corner tangents. Mapped audit
+  measures retain their certified errors and exactness status.
+- Scoped native surface fidelity validates the full target witness before
+  filtering selected source occurrences, and uses exact rational spline corner
+  bounds rather than widened numerical point boxes. Surface feature tolerances
+  are applied per selected patch, with hard and soft obligations distinguished.
+- Implicit mesh coarsening reuses exactly matched chart-row evidence from
+  mathematically replayed ancestors, with operation-local proof handoffs and
+  unchanged transition, coverage, and embedding checks.
+- Staged native archive reads reject malformed column payloads and inconsistent
+  local record identities even in unselected fields, before returning prerequisite
+  data or replaying scientific proofs.
+- Owner-local periodic FE topology transactions now rederive transfer stencils,
+  lineage, and exact measures from paired current geometry before field/history
+  transfer, refusing consistently rehashed false claims without changing accepted
+  state. Distributed partition provenance uses canonical unversioned selectors.
+- Host and compiled-device optimal-point metric collapse search between seed
+  parameters for supported constant current vertex-ball tensors, with exact
+  source geometry and metric bounds. Unsupported and nonconstant seed misses
+  remain unresolved.
+- Surface metric adaptation binds local UV edits to the authored exact chart
+  bank and checks their canonical carriers before explicit source-face projection
+  and chart-copy synchronization for publication.
+- Surface metric publication remeasures the final projected and synchronized
+  chart tensors on unprotected edges and continues the original local engine
+  when an unmet publication differs from its local state.
+- Surface relocation requests with edits disabled report an unmet unit-mesh
+  criterion as stalled rather than complete.
+- Compiled metric adaptation pauses on nonfinite or nonpositive measured
+  lengths or nonfinite collapse scores, rolling back numerical-failure epochs
+  and periodic orbit transactions without mutating the caller's state.
+- Finite-element and finite-volume field queries now bind compiled geometry
+  through the same content identity; default finite-volume simplex location uses
+  the supported block's cell count.
+- Installed native dependency-isolation qualification now derives its mandatory
+  scenario names from the canonical registry, rejects missing, extra, failed,
+  missing-dependency, and skipped results, and excludes warm bytecode while
+  confirming qualification modules and Phydrax load from their isolated sources.
+- `LayerNormRadialMLP` evaluates batched edge features under
+  `NumericsConfig(rank_promotion="raise")`. Its biases and layer-normalization
+  scales and shifts are broadcast over the feature lead axes explicitly; under
+  that setting it previously refused every input with lead axes.
+- UMA domain owner partials (`case_sums`) keep the dtype of the summed values:
+  owned atom and species counts stay int32 with 64-bit JAX enabled, as the
+  slab path's `case_atom_counts` does, instead of widening to int64.
+- `convert_uma_checkpoint` no longer fails while forming its conversion
+  identity: `UMASourceProvenance.to_record` serializes the read-only admitted
+  declaration mapping as a plain object, so provenance records round-trip.
+- `AIMNet2SourceProvenance.from_record` restores provenance whose `model_yaml`
+  is the exact source text, including its trailing newline. It held the YAML to
+  the stripped form of identifiers and refused records whose YAML ends in
+  whitespace, as YAML documents do; it now applies the source admission rule
+  (text that is not blank).
+- `read_safetensors_tensors` refuses a tensor extent above
+  `max_tensor_elements` as exceeding the tensor limits, as it refuses an
+  element or byte count above them, rather than as malformed extents.
+- Cell-geometry validity again caches its Bernstein interpolation plans per
+  parameter domain and degree in the bounded host-table cache instead of
+  re-solving the conversion operator on every certification.
+- `posterior_problem_from_solver_objective` now refuses every derivative of a
+  likelihood whose component declares no admitted derivative route, at trace
+  time and in reverse mode as well as forward mode; reverse-mode gradients
+  previously returned silent zeros.
+- Exponential- and power-cone projections support reverse-mode
+  differentiation: the symmetric bordered-KKT tangent solve is owned by a
+  symmetric custom linear solve, so pullbacks (including
+  `conic_primal_vjp`) reuse the native dense solve instead of transposing it.
+- `PreparedFactorization.inverse_columns` accepts integer indices of any
+  dtype under strict dtype promotion; validated indices are converted to the
+  row-index dtype instead of being compared across integer widths.
+- Exact Gaussian-process covariance assembly and its conditioned score
+  derivative run under strict dtype promotion: the observation diagonal is
+  placed by a select on row indices in the column-index dtype instead of
+  comparing `int64` rows with `int32` columns and multiplying by a boolean
+  mask.
+- `guard_derivative_validity(..., failure="error")`, and every linear solve
+  under `FailurePolicy("error")`, refuse invalid derivatives in reverse mode as
+  well as forward mode. The check on the tangent was dropped when reverse
+  mode transposed it, so gradients and pullbacks through an invalid result
+  silently returned zeros; the transpose now applies the same check to the
+  cotangent. Primal values and valid derivatives are unchanged.
+- Derivatives through `guard_derivative_validity` run under strict dtype
+  promotion again, so dense, PCG and MINRES solve derivatives of `float64`
+  and `complex128` systems no longer raise `TypePromotionError`. The
+  every-order guard added the shared dependency scalar (a `float32` zero when
+  there are no dependencies) to the value's `float64` sum implicitly; the sum
+  now converts the dependency to the value's real dtype explicitly. Values and
+  derivatives under standard promotion are unchanged.
+- UMA slab reductions (`case_reduce`) keep the dtype of the summed values:
+  per-case `species_counts` stay int32 with 64-bit JAX enabled, matching the
+  owner partials and `case_atom_counts`, instead of widening to int64.
+- Implicit Newmark FE dynamics (`solve_finite_element_dynamics_step`) enforce
+  the form's declared auxiliary veto by default: a step whose form auxiliary
+  evaluation is not valid (successful and admissible, e.g. a CPFEM
+  inadmissible-slip flag) is refused and rolled back, inside the Newton
+  validity and in the step's acceptance, ANDed with any caller
+  `admissibility_evaluator`. Previously only contact and static solves read
+  the form auxiliary. `FiniteElementAdmissibilityEvidence` reports the veto as
+  `form_valid`. Plan IDs change only for forms that declare an auxiliary
+  evaluator; plans over forms without one keep their identity.
+
+### Added
+- Sketches retain directed circular-arc incidence, support exact arc profile
+  lowering when represented endpoint radii agree, and provide explicitly
+  witnessed dimension-edit continuation with rollback.
+- Sketch root preparation propagates exact rational construction branches and
+  reduces supported grounded distance-rigid clusters to their remaining angle.
+  Accepted continuation exposes fixed-branch dimension JVP and VJP actions.
+- Explicit certified B-Rep source repair produces a separately identified
+  revision, bounded displacement, and source-to-target correspondence without
+  changing lossless import or exact sewing semantics.
+- Whole-solid CAD layer sweeps now retain an exterior cap with no core region
+  when authored slabs exactly cover the controlled solid. Periodic layer/core
+  source preparation carries the accepted orbit identity and bound source charts.
+- Serial moving overset P1 Poisson updates use the exact physical partition
+  bound to the accepted mesh, geometry, authored wall sources, and priority.
+  Motion and cold registration replay rebuild that authority before the coupled
+  solve and atomic composition rebind. Unproved cut ambiguity, orphans, stale
+  partitions, incomplete overlap, and rejected boundaries fail closed.
+- Add solver-aware mesh-adaptation objectives for physical error or QoI targets.
+  Only candidates meeting the declared tolerance, route/state evidence, and
+  canonical linear-solve check are eligible; measured route and reanalysis
+  phases rank feasible actions. Independent target-bound physical reanalysis gates
+  publication, and fixed-epoch derivatives invalidate at geometry, topology,
+  acceptance, or branch events. No wall-time, memory, or DOF ceilings are imposed.
+- Learned proposals now use `MeshProposalFeatures` with named columns, owner,
+  source-result, and scope identity. Proposal evaluation IDs bind model arrays and
+  feature values; same-shaped stale rows cannot cross result revisions. Learned
+  coordinate proposals use the existing relocation and certification route.
+- Distributed owner-local mesh views now retain scientific source/map payloads and
+  data-only sharded owner banks; manifests carry canonical source/directory
+  identities rather than lifecycle entries or witness graphs. Compact view,
+  manifest, assembly, and field-support fingerprints intentionally use new
+  identities, so cold restoration recomputes PyTree/container IDs.
+- Local process supervision shares nonblocking group termination with the
+  external runtime, preserving rank status and stderr when Darwin reports an
+  exited leader's group as inaccessible. Live permission failures remain errors,
+  and all rank groups are signaled before cleanup performs blocking waits.
+- Native unequal-radius perpendicular-cylinder Booleans certify closed
+  non-rational intersection branches through exact affine line-revolution
+  interval views. Source charts and isolated roots remain Krawczyk-certified in
+  their authored coordinates; immutable call-local pair preparations are reused
+  across branch signs and node proofs. Bounded-root assembly placement continues
+  to transform the stored numeric source realization separately from its root
+  enclosure.
+- Compiled finite-element accepted state now supports pure owner-local repartition
+  through canonical DOF identity plans and keyed migration evidence. Identity
+  plans retain the exact local cell/vertex owner rows they certify. Explicit
+  zero-resident FE carriers bind their typed cell family and partition identity
+  to the current global topology and geometry authority. Field, history,
+  integrator, and replicated material state retain their typed roles; Periodic
+  quotient plans rederive against actual source and target coordinate specs.
+  Unsupported owner-local material banks are refused. One collective
+  `CompositionRebind` publishes the target accepted state and restart payloads.
+- Native tetrahedral improvement jointly targets radius-edge and minimum dihedral
+  quality while keeping determinant validity and source facets/regions as hard
+  constraints; final run status and per-criterion residuals, not the local search
+  score, determine acceptance. Restricted analytic volumes now use fixed-boundary
+  native improvement and rebind/replay source fidelity and projection-degree
+  witnesses after topology edits.
+- Balanced PLC cuts directly dualize simple clipped polyhedra; nonsimple stars
+  or a negative sampled Jacobian in the direct dual select the exact shared
+  tetrahedral template as a topology repair, never as positive admission.
+  Source-aware root-support relocation targets per-cell schedule deficits and
+  root-chart Jacobian Bernstein controls; the unchanged schedule, exact source
+  charts, regions, coverage, and partition-of-unity weights remain independently
+  checked. Pyramid nested charts retain original rational identity, normalize
+  removable apex factors for unique C0 evaluation, and prove containment on the
+  true pyramid domain.
+- Owner-local finite-volume remap binds current accepted global compositions and
+  rank-local geometry-transition endpoints, distinguishes average/content units
+  and raw transpose/volume adjoint, refreshes target ghosts, and replays overlap
+  evidence cold. Curved tetrahedral paths retain shared-root integration errors
+  and exact coverage defects; source coverage is exchanged with owner-routed
+  integration-error bounds. Exact typed root maps route to resident source or
+  ancestor owners and return overlap contributions without requiring the target
+  owner to hold root geometry. Common-root coverage honors the existing modes
+  and always refuses exact overcoverage.
+  Periodic clipping rebuilds convex shells from exact source/domain halfspaces
+  and retains native and binary64 realization errors in coverage evidence.
+- Add public owner-local distributed graph refinement over owned CSR rows and
+  stable neighbor IDs, with sparse owner label exchange, deterministic conflict
+  ordering, exact target/load feasibility, cut, and migration identities. The
+  serial native partition remains the independent reference and retains its
+  exact integer-weight representability limits.
+- FormBasis now owns exact rational generator, functional-moment, and dual
+  coefficient banks for simplex families and exact tensor-product dual banks.
+  Binary64 execution tables are explicit projections with retained conversion
+  errors; exact transfer and orientation actions reuse the canonical basis data.
+- `ParameterSchema` now owns the canonical full-spec `schema_id` consumed by
+  compiled-geometry query and analytic-profile identities. Their schema
+  fingerprints regenerate from the shared schema payload; stale stored IDs are
+  refused rather than preserved through a profile-specific helper.
+- Native periodic owner-local generation accepts owned site shards and exact
+  geometric ghosts, verifies ghost rows against the sharded owner directory,
+  and canonicalizes site-weight/owner identity by semantic site ID. Owner-local
+  uniform sizing binds the common fundamental-domain scope.
+- Owner-local periodic Delaunay metric epochs refine and coarsen derived midpoint
+  quotient orbits by exact keys, retain source interpolation stencils, cell
+  lineage, and exact measure evidence. An explicit `GraphPartitionPlan` now
+  partitions owned CSR rows before adaptation and migrates exact cell/vertex
+  records by owner-pair exchange; target quotient face/volume/geometry authority
+  is rebuilt and the migration evidence cold-replays. Cell-indexed state rows can
+  use that evidence to produce an exact-content `CompositionTransport`.
+  Ineligible fixed-site operations return a no-transition refusal so the source
+  view remains authoritative.
+
+- Accepted owner-local FV repartition is an explicit topology transaction.
+  Native graph migration routes conservative content, effective volumes,
+  physical activity, and explicitly keyed cell-state rows by stable IDs; the
+  target runtime is freshly prepared and P0 ghosts are refreshed before exact
+  state roots and global controls bind through `CompositionRebind`. Collective
+  admission and rollback preserve empty owners and current partition authority
+  across cold restart. The topology journal names sliding refresh and overset
+  donor rebuild transitions explicitly.
+- Portable model archives retain compact owner-local source/target views with
+  their actual scientific source/map banks and data-only sharded directories,
+  alongside callable-free solver/group inputs and full journal/control state.
+  Fresh owner groups rederive current directory and geometry proofs; carriers
+  and manifests do not retain CompositionEntry/receipt/witness graphs.
+
+- Owner-local geometry views reconstruct one shared-vertex local mesh and its
+  exact coordinate specification, with separate local mesh/topology/geometry
+  identities and an explicit request `specification_id`, including for
+  nonadaptive periodic power. Empty shards retain explicit absent geometry;
+  authored source scope identity remains distinct from current target geometry.
+- Owner-local periodic source identities keep authored source/revision/site IDs,
+  lattice, axes, and weight schema separate from exact current site/weight
+  content. Quotient topology roots exclude coordinates and measures; current
+  geometry/part roots bind exact content, source-root/winding correspondence,
+  quotient-face coverage, and raw binary64 bits (including signed zero). Fresh
+  restore recomputes current content and face/CSR proofs from local shards.
+- Periodic replay and repartition derive source, part, and candidate identities
+  from the collectively revalidated exact site-content root. Lifecycle entry
+  records are rebuilt from typed source data and remain transient at publication.
+  Periodic graph partitioning uses positive int64 work units per owned cell;
+  exact physical cell measures remain separate geometric evidence.
+- Sharded owner-directory data retains only hash-sharded source/cell/vertex
+  owner banks, shard records, and scientific source/group identities. Currentness
+  is rebuilt collectively from local rows and owner exchanges; witness objects
+  remain transient at lifecycle boundaries, not in carriers or manifests.
+- Periodic power contexts, owner-local candidates, and cell-view IDs encode
+  exact rational/algebraic coordinate and carrier banks through the canonical
+  scalar payload. Stored identities regenerate; exact values are never rounded
+  or stringified for identity.
+- Native model archives rebuild supported Surface/Volume specifications through
+  typed owner constructors, including exact background metric meshes and tensor
+  banks. Owner-local periodic adaptive cold restore archives its current
+  specification/plan, streams validated shard records to a changed group ID, and
+  replays graph-migration evidence. Changed source/coverage premises are refused.
+  TorusPatch and CircleCurve exact source coefficients remain bound through
+  placed-carrier identities.
+  Accepted FE restart archives bind owned coefficient rows to semantic DOF keys
+  and retain explicitly laid-out history, material, and typed RNG state; cold
+  restore validates the stored implementation rather than inferring by shape.
+- Owner-local periodic assembly synchronizes strict block/view, part, and
+  manifest construction failures before any process returns a local result.
+- Derived simplicial field support prepares complete exterior projection worksets
+  without independent face-entry or retained-byte allowances; shape, rank,
+  coordinate-map, and point-location failure checks remain enforced.
+- Surface audits and high-order surface realization no longer impose entity,
+  degree, node-count, or evaluation-count quotas. Geometric agreement, positive
+  order, finite metric thresholds, orientation, and chart-index checks remain.
+  Policy/report structure and identities omit the removed capacity fields.
+- Boundary-layer collision resolution no longer has a retry allowance. Thickness
+  reduction tests the physical minimum, and cap pyramids continue reducing
+  positive heights until certified or no representable progress remains.
+  Wall coordinates, requested layer schedules, and collision checks are retained.
+- Coordinate geometry captures immutable exact coefficient banks and proves the
+  binary64 element-coefficient execution map independently from its mathematical
+  source. Coordinate-bank rounding retains physical units; dimensionless element
+  basis-coefficient rounding is reported separately. Exact polygon floor comparisons
+  use proved interval filters before radical construction without changing margins.
+- Mesh certificates use the canonical coordinate-map identity, including exact
+  coefficients and source/restriction ancestry, for construction and cold
+  revalidation. Certificate identities are regenerated rather than preserving
+  the separate layout-and-array digest. Parametric layer evidence revalidates
+  its authoritative chart frame and any frame declared by its source query.
+- Nonlinear coordinate validity first compares outward Bernstein Jacobian bounds
+  against the exact relative Hadamard margin. Inconclusive bounds retain the
+  full polynomial proof; the sufficient filter does not relax the threshold.
+  Source/execution comparison retains numerator and denominator-domain evidence,
+  so canceled source poles cannot inherit an execution proof. Pyramid certificates
+  also require unique exact apex continuations for all normalized Jacobian entries.
+- Swept and layer-column coordinate bases lift profile variables into the full
+  station domain. Boundary chart proofs retain parent-volume reference coordinates
+  separately from two-dimensional face-local charts; PWL and mapped curve
+  expressions retain consistent one-dimensional monomial exponents.
+- BRep meshing domains retain exact native-period loop gauges, pole incidences,
+  occurrence placements, and authoritative model identity. Source binding is
+  verified from the BRep construction rather than floating trigonometric endpoint
+  equality; curve chart endpoint order remains distinct from loop traversal.
+- Missing continuous source-fidelity witnesses retain unresolved status and
+  infinite directed deviation bounds with deterministic certificate identity,
+  rather than failing while encoding the failure evidence.
+- Exact mapped-cell embedding uses center-Jacobian preconditioning for monotone
+  injectivity proofs and cycle-aligned tensor traces for shared quadrilateral
+  facets. Curved edges use exact two-residual Bernstein cone separation; curved
+  facets use exact rank-revealing implicit relations. Pyramid proofs retain true
+  facet strata and admit collapsed-box controls only after exact constant apex
+  continuations.
+- Global embedding certificate identities encode exact radical projections,
+  Bernstein controls, shell measures, and shared-contact normals through the
+  canonical coefficient identity, stable across cold reconstruction.
+- Nonperiodic 3-D mapped embeddings may use an exact global-degree-one
+  injectivity proof when local Jacobians are positive, internal traces and
+  orientations match exactly, all cell/edge/vertex links form one oriented
+  manifold, and the complete exterior is one embedded polygonal sphere. A
+  nonaffine planar facet is admitted only with exact whole-face planarity,
+  strict straight-edge parameters, and a certified injective face map. Exact
+  exterior triangle contacts, mismatched traces, and folded boundaries remain
+  violations or unresolved.
+- Nonmanifold link, facet-incidence, or shell-degree premises decline only the
+  global-degree alternative; they do not poison a separate complete exact
+  pairwise-contact proof. Exact mapped-trace mismatch and exterior self-contact
+  remain violations.
+- Nonaffine hexahedral and prism targets may prove a forward reference-chain
+  embedding from exact target-to-parent chart expressions, strictly positive
+  whole-cell chart Jacobians, exact internal traces, and a degree-one planar
+  root boundary. Multi-parent targets require complete exact gluing of shared
+  face/edge/vertex target identities, root and physical traces, and orientations.
+  The current parent global-embedding certificate and exact target-to-parent
+  physical-map composition are required; cold replay recomputes all premises.
+- Native restricted-power vertices now use correctly rounded exact
+  carrier/plane intersections, sharing the canonical exact scalar arithmetic
+  with other native kernels instead of retaining sequential clipping error.
+- Periodic native power cells now bind quotient vertices to exact source-bound
+  carrier/power intersections, publish exact coordinate snapshots, and certify
+  periodic convex-polyhedron contact instead of pooling rounded coordinates.
+- Periodic image stencils now enumerate the complete radius-derived translation
+  set; arbitrary image-count allowances no longer alter PeriodicCell identity.
+- Native tetrahedral quality repair supports transactional fixed-boundary
+  retriangulation with exact cavity-volume and source-region preservation.
+  Parentless replacement cells retain explicit absent ancestry, and relocation
+  invalidates stale vertex interpolation witnesses.
+- Native surface envelopes use consistent pulling triangulations on clipped
+  faces, exact closed-shell and apex-visibility checks, and source-bound handling
+  of exact zero-level grid vertices.
+- Native PLC recovery witnesses use one raw-row contract (`plc_edges` for
+  segments, `input_triangles` for facets) and are translated by exact endpoint,
+  entity, and occurrence identity into canonical persistent source banks. Original
+  polygon-loop/explicit edges and requested curve features remain active 1D
+  constraints; grouped coplanar facet diagonals remain facet-owned. The complete
+  canonical edge identity bank supports raw witness mapping without promoting
+  every carrier to a constraint. CAD results preserve dimension 1 only for
+  authored BRep curves and map single-facet carrier seams to their source face.
+  Recovery refuses incomplete mappings without carrier ABI arrays.
+- Conforming PLC edge recovery exhausts every admissible local existing-vertex
+  cavity choice before attempting an exact source-edge split. Candidate-face
+  closure is reserved for fixed edges or conforming edges whose split is
+  unavailable. Exact source witnesses, facet-region checks and transactional
+  publication remain enforced.
+- Hard PLC size refinement splits oversized source-boundary edges with exact
+  source witnesses and transactional region/facet ancestry. Protected or
+  unrepresentable boundary edges remain unresolved instead of passing compliance.
+- Mesh adaptation carries exact Fraction source rows, including non-dyadic
+  barycentric maps, alongside direct binary64 execution projections; duplicate
+  source IDs are rejected. Periodic metric evidence uses quotient representatives,
+  exact P1 restrictions remain authoritative, and conserved DG0 FE averages use
+  certified physical overlap with measure and rollback evidence.
+- Meshing scope annotations accept the existing array-convertible identifier
+  inputs while preserving integer-vector validation and canonical ordering.
+- Exact tetrahedral contact certification now uses separating-axis support planes
+  to prove empty contact or reduce boundary contact to existing exact point,
+  segment, and triangle predicates. Volumetric overlap keeps the full exact
+  intersection route; source identities, contact points, and proof fingerprints
+  are preserved.
+- Corrected the native refinement FFI signature to include the final unmet-count
+  output pointer. An isolated Python-to-native regression exercises all returned
+  statuses and counts, including under the address sanitizer.
+- Dimension-qualified simplex and tensor geometry retain their reference
+  identities through family admission, quality evaluation, exact affine
+  validity, and boundary auditing. Higher-order embedding keeps full coordinate
+  DOF routes separate from vertex-incidence masks.
+- Native T-spline surface generation splits UV triangles along exact intersected
+  root-cell boundaries, including rational T-junction cuts, without forcing
+  global tensor refinement. CAD, source-fidelity witnesses, and refined IGA
+  retain one authoritative source.
+- Persistent native tetrahedral edits index oriented source-face incidence and
+  reuse admitted geometry when retained vertices do not move. Material-side
+  conflicts, replacement source geometry, relocation, and atomic rollback remain
+  checked. A phase-separated public B-Rep refinement benchmark preserves source,
+  ancestry, state, and unmet-criterion evidence while scaling input capacity.
+- Optional provider adapters restore Gmsh audit/remesh reporting and the TIOGA
+  move signature. VoroCrust preserves provider vertex IDs and refuses unwelded
+  cells instead of coordinate alias guessing; relative_merge_tolerance is removed.
+- Material-following volume overlap now binds independently deformed endpoint
+  Jacobians to one explicit reference declaration. Exact affine/rational clipping
+  and certified triangular-partition slab paths remain fast paths; other
+  certified injective curved charts use Bernstein image exclusion, parametric
+  Krawczyk inclusion, and bounded unresolved-boundary integration. Unresolved
+  finite-resolution coverage remains an explicit refusal.
+- Native B-Rep tessellation reuses parametric surface generation and retains
+  exact chart, root-mesh, and occurrence ancestry. It publishes only when
+  continuous physical chord and oriented-normal bounds satisfy policy;
+  unsupported or unresolved carriers refuse explicitly without changing source
+  identity.
+- Meshing requests may omit size controls when authored source discretization
+  already supplies the required resolution; unsupported missing-resolution
+  combinations are refused by their owning routes rather than requiring dummy
+  sizing fields.
+- Native point-cloud reconstruction no longer exposes `maximum_grid_nodes`.
+  Requested spacing remains authoritative, and solver convergence, numerical
+  stagnation, and actual allocation failures retain their own evidence.
+- Adaptive implicit P1–P3 source charts now compose full target coordinate maps
+  with interval-isolated, frame-bound local root graphs, certified normal and
+  Jacobian/injectivity bounds, exact scaffold ancestry, and two-directed source
+  fidelity. Global adaptive projection remains unresolved when closest-point
+  uniqueness is not proved.
+- Native B-spline and T-spline B-Rep projection isolates exact piece-local
+  stationary roots, checks trim and piece boundaries, and compares competing
+  minima without tessellation; unresolved roots remain explicit.
+  Affine face and linear-extrusion queries reuse exact prepared LU factors.
+  Krawczyk-certified neighborhoods recover roots at dyadic split boundaries;
+  subsequent enclosures retain their uniqueness proof through floating-point
+  rounding.
+  Exact univariate root intervals no longer enumerate rational coefficient divisors.
+- Native STEP, IGES, BRep-text, and DXF codecs preserve their supported
+  source carriers and units through payload-validated parsing. Assembly
+  definitions remain shared DAGs; optional OCCT projection resolves only
+  structurally proven native occurrences and leaves numerical candidates
+  explicitly unresolved.
+- Native boundary-layer/core high-order curving builds full mixed-cell P2/P3 maps
+  from exact parametric source charts, adaptive implicit root charts, or mapped
+  reference-root charts. Parametric constraints are direct exact chart evaluations,
+  not fabricated point-projection results; mapped lifts retain composed
+  target-to-root maps and exact source-map derivatives. Source, frame, schedule,
+  column, occurrence, and root ancestry remain bound to continuous fidelity,
+  whole-cell Jacobian, and global-embedding evidence. Accepted transitions and
+  cold restoration re-evaluate retained source authority; rejected candidates
+  preserve the original construction and failure evidence.
+- Exact layer source chart lifting uses retained exact Lagrange reference
+  points and prepared algebraic-field solves, not their binary64 projections,
+  so radical source parameters match the nodal coordinate basis. Explicit
+  binary64 root-chart queries retain their exact dyadic semantics.
+- Straight high-order geometry evaluates the exact piecewise-linear mesh map at
+  canonical Lagrange reference nodes and keys shared DOFs by exact entity
+  identity/orientation, not binary weight bits or coordinate welding. Exact
+  coordinate banks remain separate from their binary64 execution shadows.
+- Gmsh scoped B-Rep imports bind native exporter declarations to provider tags
+  through source-directed OCC correspondence. Canonical owner/revision/path
+  scopes resolve to those tags; reused definitions and nonidentity scoped
+  placements refuse rather than infer identity.
+- Native CAD qualification is organized as executable source/consumer scenarios,
+  with a B-Rep workflow example and an installed-wheel engine-isolation gate.
+- CAD exact rational and radical coefficients share a canonical, JSON-compatible
+  identity encoding. Custom surface patches no longer inherit an unsupported
+  C1 continuity claim from the abstract carrier.
+- Exact affine determinant equality to the requested relative floor is invalid,
+  not unresolved: acceptance requires a strictly positive margin.
+- Native mesh artifact export is independent of external-reader entity limits;
+  those limits remain enforced when importing untrusted artifacts.
+- Accepted finite-element fields retain explicit field layouts through
+  topology and restart transitions. Form layouts declare lifted versus
+  periodic-quotient coefficients; exact topology maps and quotient descent
+  proofs govern transfer instead of array-shape inference.
+- Motion advances retain the exact accepted source mesh/result identity and
+  coordinate-transition endpoints across accepted and rejected attempts; unsupported
+  high-order maps are refused rather than flattened by a vertex-only proposal.
+- Source-boundary chart transitions preserve exact rational reference and parameter
+  banks through nested coarsening; polyhedral identity transitions retain actual
+  face-triangle IDs and refuse unsupported ancestry rather than rounding or guessing.
+- Eulerian volume-overlap maps and Lagrangian material-volume maps are now
+  distinct owners. Material motion requires an explicitly authored accepted
+  configuration/frame reference, exact cell-to-reference charts, independent
+  positive source/target Jacobians, and current endpoint coverage; extensive
+  content, physical density, and material scalar actions use distinct measures.
+  Accepted `prior_transition` renewal continues only a validated material
+  reference chain and does not normalize coverage gaps.
+- Fixed-topology motion and high-order curving accept an explicit endpoint-bound
+  `prior_transition` and retain a fresh one-edge Lagrangian material transition
+  when that reference is present. Remesh keeps motion and topology-edit maps as
+  distinct stages rather than conflating their source/target endpoints.
+- Native PLC recovery classifies ghost-only facet incidence before accessing
+  Euclidean coordinates, avoiding invalid infinity-vertex pointer arithmetic
+  during planar boundary recovery.
+- Scientific mesh acceptance retains independently renewable embedding,
+  source-domain coverage, and continuous source-fidelity evidence. Source scopes
+  distinguish reused CAD occurrences; exact cell-map restrictions can retain
+  interior descendants without fabricating parent-vertex identities.
+- Interval evaluation supports current public JAX graph types, custom-JVP
+  primal graphs, structural stack/split/padding operations, and per-lane
+  conditional bounds without replacing unresolved predicates with point values.
+- Fixed-lattice implicit geometry no longer refuses routes based on caller
+  lattice, crossing, topology, or intersection-pair quotas. Curve and surface
+  self-intersection checks derive complete candidate sets from BVH overlap.
+
+- Layer/core certification retains the original surface-chart bank, uses exact
+  wall-to-volume-facet ancestry for global and hard scoped fidelity witnesses,
+  and requires an explicit physical deviation tolerance rather than mesh size.
+- Dual triangle-to-quad extraction retains exact source-edge interval fractions;
+  native planar hard and soft curve/corner scopes are rebound to actual quad
+  target edges/vertices, continuously measured without zero-error placeholders,
+  while authored junction vertices remain bound through their stable source IDs.
+- Exact mapped-reference ancestry proves whole degree-one tetrahedron, prism,
+  and hexahedron target-chart inclusion in unique affine reference roots. It
+  retains rationally represented degree-one chart controls, source root
+  IDs/occurrences/regions, and composes original curved physical maps without
+  inversion; crossing, outside, and ambiguous shared-boundary ownership is
+  refused.
+- Native reconstructed-surface preparation propagates exact chart parameters
+  through refinement and binds output triangles to persistent source-facet keys.
+  Reconstructed boundary queries return complete physical-radius covers with
+  separate cover-radius and representative-error bounds for fidelity validation.
+- AnalyticImplicitProfile is a strict non-trainable module. Its uncapped
+  boundary_cover(maximum_radius) derives complete physical-radius samples; its
+  domain identity binds source/state/schema/kernel/coordinate/region lineage,
+  independent of cover policy. Analytic volume profiles enter native
+  restricted-Delaunay tetrahedralization with revalidated coverage/fidelity
+  witnesses. Native adaptive implicit-volume fills retain source-owned bounded
+  region identity, material/patch controls, and chart witnesses tied to the
+  original leaf/root-edge scaffold; the derived PLC remains only a carrier and
+  never replaces source-domain authority. Label-field extraction supports
+  identity-preserving multi-material tetrahedral fills alongside multi-region
+  surfaces; surface-envelope tetrahedralization requires a reconstructed source.
+- Native surface-envelope tetrahedralization wraps an explicit reconstructed
+  MeshRegion, retains a distinct PWL envelope region, and fills that derived
+  boundary through the native constrained-PLC volume schedule. Original-source
+  unsigned-distance bounds remain independent, with exact cell/facet incidence;
+  the route never infers the original solid interior.
+- Native curve, planar, and trimmed-surface routes retain canonical source-scope
+  and occurrence-bound chart/point witnesses for hard protected features, using
+  continuous source intervals and authored point enclosures rather than sampled
+  geometry or row-position identities.
+- Parametric surface refinement no longer treats target size as source fidelity;
+  default spacing follows requested patch sizes more closely, while explicit
+  schedules and physical fidelity requests remain independent.
+- Native B-Rep volume witnesses map generated exterior and interface facets,
+  constrained edges, and retained source corners to canonical chart/occurrence
+  ancestry and material-side cells; unsupported or ambiguous lineage refuses
+  rather than inferring correspondence by proximity.
+- Native B-Rep assembly identity uses a shared definition/use DAG with exact
+  affine placements; occurrence expansion is lazy. Exact Boolean, partition,
+  sewing, and supported offset/blend/defeature operations work from source
+  carriers in memory, preserve source lineage, and publish true empty results
+  instead of mesh surrogates. Fixed-topology maps keep exact source roots apart
+  from current numeric curves, p-curves, trims, bounds, and triangle parameters.
+
+- Native bisection, planar metric transitions, and fixed-topology motion renew
+  retained source acceptance from exact lineage/reference maps; unsupported
+  ancestry fails instead of dropping source claims. High-order curving now also
+  requires certified global embedding and renews any supplied source report.
+- Periodic bisection can bind a selected edge orbit and verifies its lifted
+  endpoints, source-cell orbit, and winding in the staged target.
+
+- Exact bisection coarsening composes source-boundary chart subpieces through
+  child-to-parent reference simplex maps and preserves source chart, entity, and
+  occurrence identities on the target facet.
+
+- `partition_planar` now arranges arbitrary simple rational polygon loops from
+  planar mesh regions or selected coplanar `PlanePatch` faces with straight
+  source edges. Exact line intersections, holes, precedence, voids, curved-trim
+  publication, and occurrence-bound split/deletion lineage stay in memory.
+
+- Curved tetrahedral volume-material and label-free Eulerian overlap transfers
+  use exact common-root intersections of retained affine reference charts with
+  physical-Jacobian integration. Material maps revalidate source and target
+  domain-coverage certificates; extensive/intensive actions retain physical
+  denominators, sparse transposes, field JVPs, and visible coverage defects.
+  unresolved rational integral bounds report binary64 reference resolution and
+  residual error instead of using a subdivision-depth cap.
+- Material cell association rows now propagate by exact global-ID lineage and
+  require unanimous entity/region/occurrence contributors plus certified target
+  region agreement; created or conflicting cells remain explicit refusals.
+- Exact native B-Rep partitioning now dispatches rectilinear source cells and the
+  exhaustive curved face-cell arrangement in memory, retaining source ancestry,
+  deleted-source evidence and region precedence. `brep_offset` admits source-proven
+  planar solids and regular exact single-chart spheres, ring tori, and aligned
+  elliptic revolutions.
+- Exact right-circular extrusions retain `CylinderPatch` walls and source-bound
+  rational conic endpoint/p-curve definitions when their endpoint roots and
+  complete curve-to-face lifts are proved; rounded angle arrays remain numeric
+  realizations, never source authority.
+
+- Native surface meshing now defaults to `NativeSurfaceSchedule(spacing_fraction=0.9)`;
+  explicit schedules remain unchanged, and the fractional schedule scales resolved
+  physical size controls without substituting for source-fidelity tolerances.
+
+- Polygon point location now validates and ear-clips arbitrary simple loops with
+  exact binary-rational predicates. Full-dimensional mapped polynomial and
+  rational volumes retain per-cell exact-moment or certified-series error bounds;
+  source realizations and unchanged-cell validity predecessors bind endpoint
+  evidence to their full coordinate laws.
+- Native restricted-power polyhedra now admit mapped PLCs only with a matching
+  mapped-root boundary witness and validate source-bound protected-feature
+  descendants. Added stretched mapped and periodic polyhedral FV measure cases.
+
 ### Breaking
+- **Breaking:** `BoundaryAtlasPartition` removes the
+  `maximum_quadrature_points` constructor/state field. `quadrature_order`
+  selects the complete scientific rule, evaluated in bounded JAX chunks with
+  lexicographic chunk accumulation and deterministic first-maximum seed ties.
+  Chunk-local reduction changes floating-point grouping from one global sum;
+  all chart points remain included.
+- `BRepPartitionPolicy` now binds only region precedence; destination/overwrite and
+  parallel flags are removed. `partition_brep` and `partition_planar` return
+  in-memory native results and accept optional tessellation only. The 3D route
+  admits exact rectilinear cells and curved face-cell arrangements; the planar
+  route admits `PlanarMeshRegion` loops, including rectangular holes. Unsupported
+  exact source families terminate unresolved, and export remains separate.
+- `BRepEntityId` now requires explicit `source_id` and `source_revision`; canonical
+  B-Rep keys use `brep_entity_id(source_id, source_revision, dimension, index, *,
+  occurrence_path=())` and no longer accept revision-only identities.
+- `BRepProjectionResult.occurrence_paths` is row-aligned; `()` explicitly denotes
+  definition-only geometry. The path-table/occurrence-index encoding is removed.
+- Internal exact-line source carriers and `BRepGeometry.vertex_exact_points` retain
+  rational source endpoints independently from their float JAX realization and
+  bind them into B-Rep source geometry identity.
 - Replace `MiniBatchKMeans` with EMA mini-batch k-means (Bessa et al., 2026):
   per-cluster moving masses and sums, scaling-law `batch_size` and
   `initial_step` (`batch_law`), cosine step decay, `revival="split"` of
@@ -271,7 +4897,20 @@
   `AmgXPolicy.hierarchy_cache_capacity` (default 2), intentionally changing
   policy and plan identities.
 
+- **Breaking:** `OverlapSearchLimits`, candidate/memory/time options, limit
+  statuses/aliases, `OverlapQueryResult`, and result memory/time counters are
+  removed. Builder/index IDs use `target_global_ids`/`target_local_ids`; queries
+  and results use `source_global_ids`/`source_local_ids` and target ID fields,
+  with duplicate ID spellings removed. Host AABB queries exhaust prepared BVHs
+  in bounded traversal blocks and return the complete deterministic candidate
+  set. Malformed bounds/IDs still report `INVALID_BOUNDS`; tolerance is retained
+  and allocation failures are no longer translated into quota statuses.
+
 ### Added
+- Add exhaustive n-ary triangle-surface arrangements and volumetric Booleans
+  using native meshcore predicates, with source-face ancestry. Arrangements
+  accept embedded open sheets; Booleans refuse non-solid operands rather than
+  repairing them. These operate on supplied meshes, not exact CAD source entities.
 - Add `MiniBatchClusterEvidence`, `MiniBatchBatchLaw` and `ClusterRevival` to
   `phydrax.ml.clustering`, plus the `clustering_minibatch_qualification` and
   `clustering_minibatch_performance` benchmark drivers with an independent
@@ -1473,9 +6112,10 @@
   constant versions now raise `ValueError` at construction, including inside a
   trace; traced versions keep their runtime refusals with unchanged messages.
 - Image neighborhood searches refuse a singular or non-finite runtime cell even
-  when no particle is active, and charge `maximum_candidate_slots` (and
-  `PeriodicCell` its `maximum_image_count`) before enumerating a radius- or
-  condition-sized stencil. Wrap counts, route shifts, representation offsets
+  when no particle is active, and charge `maximum_candidate_slots` before
+  enumerating a radius- or condition-sized particle stencil. `PeriodicCell`
+  enumerates the complete physical image stencil without an image-count quota.
+  Wrap counts, route shifts, representation offsets
   and image-Verlet counts outside the symmetric int32 range now set the new
   scientific `ParticleImageRelationEvidence.representation_overflow` (or
   refuse at relation construction) instead of saturating or wrapping into a
@@ -3456,11 +8096,14 @@
   transfer; the new `MeshAdaptationRoute.DEVICE_BISECTION` commits the meshes,
   lineage, and hierarchy of `NATIVE_BISECTION` byte for byte, and
   `DEVICE_METRIC_2D` runs the planar metric passes on device.
+  Device metric capacity overflow restores the exact accepted arrays, grows
+  the static workspace at a host barrier, and retries the same operation.
   `partition_adaptive_simplex`, `refine_adaptive_simplex_parts`, and
-  `commit_partitioned_adaptive_simplex` refine owned cells per device inside one
-  `shard_map` with part-independent IDs; a terminal flag on any part rejects the
-  whole epoch. `MeshAdaptationPolicy` gains
-  `device_policy`, and its `predicate_mode` now defaults to EXACT for host routes
+  `commit_partitioned_adaptive_simplex` retain owner-local meshes, exact
+  interpolation/lineage, measures, ownership and execution state without
+  assembling a global candidate. Periodic commits require an exact quotient
+  and whole-orbit closure witness. `MeshAdaptationPolicy` gains
+  `device_policy`, and its `predicate_mode` defaults to EXACT for host routes
   and FILTERED_DEVICE for device routes. Host and device bisection share one set
   of Maubach templates.
 - Masked solver routes on `MaskedSimplexMesh`: `MaskedFiniteElementPlan`,
@@ -3743,9 +8386,10 @@
   derivative contracts, and success still requires a finite proposal that the
   original problem accepts. Added `phydrax.stochastic.ModelObservationLocation`
   (learned observation location with unchanged ensemble-transform numerics),
-  `phydrax.control.NeuralFeedbackPolicy` (learned state feedback), and
-  `phydrax.meshing.LearnedMeshProposer` (learned marking, size, and metric
-  proposals certified only by the native projection).
+  `phydrax.control.NeuralFeedbackPolicy` (learned state feedback).
+- `phydrax.meshing.LearnedMeshProposer` supports source-bound named feature
+  columns and learned marking, size, metric, and coordinate proposals; all remain
+  untrusted until the native candidate, transfer, and independent physical gates.
 - Added discrete field views: `PreparedFieldReconstruction` owns exact
   coordinate evaluation, support geometry, value port, regularity, evidenced
   maximum derivative order, trace policy, pointwise query evidence, and the
@@ -8523,3 +13167,23 @@
 - Masked BSDE and deep-splitting losses now sanitize inactive residuals before
   nonlinear reductions, Flower sanitizes masked source and normalization state,
   and ragged-series pooling selects inactive latent values before reduction.
+- 3D tetrahedral metric adaptation now has separate serial-reference and
+  device-candidate routes. The device route evaluates full SPD edge metrics,
+  orders conflict-free split cavities deterministically, resolves exact child
+  predicates on the owning host before mutation, and rolls back rejected
+  provisional edits with route evidence.
+- Supported batched interval jaxprs now lower to the native meshcore executor,
+  including polynomial, trigonometric, square-root, and derivative programs.
+  Explicit native selection refuses unsupported primitives; auto execution
+  retains the independent host enclosure interpreter for unsupported graphs.
+- Material-map field dispatch now selects material content, Eulerian overlap,
+  nested/Piola, and nonconservative actions per accepted field. Multi-edit
+  material chains use a reusable exponent-scaled sparse action and explicit
+  policy-bounded CSR views; exact rational coordinate lifts and mapped remap
+  evidence retain their parent and coverage witnesses.
+
+- Mesh adaptation now carries analytic implicit zero-set, trimmed-surface
+  patch/coedge, and mapped-reference root identities through source-kind
+  association transfers. Disjoint namespaces compose without conflating source
+  IDs, and normalized implicit sources retain the authoring profile required to
+  verify target boundary classes.

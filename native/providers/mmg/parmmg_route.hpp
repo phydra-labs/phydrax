@@ -24,26 +24,61 @@ class ParMmgSession {
   PMMG_pParMesh parmesh = nullptr;
 };
 
-std::vector<int> as_int(std::vector<MMG5_int> const& values) { return {values.begin(), values.end()}; }
+int to_parmmg_int(std::int64_t value) {
+  MMG5_int const bounded = to_mmg(value);
+  if (bounded > static_cast<MMG5_int>(std::numeric_limits<int>::max()))
+    throw Failure("unsupported", "Mesh entity count or reference exceeds ParMmg int range");
+  return static_cast<int>(bounded);
+}
+
+std::vector<int> one_based_int(std::vector<std::int64_t> const& indices) {
+  std::vector<int> result(indices.size());
+  for (std::size_t item = 0; item < indices.size(); ++item)
+    result[item] = to_parmmg_int(indices[item] + 1);
+  return result;
+}
+
+std::vector<int> references_int(std::vector<std::int64_t> const& values) {
+  std::vector<int> result(values.size());
+  for (std::size_t item = 0; item < values.size(); ++item) result[item] = to_parmmg_int(values[item]);
+  return result;
+}
+
+std::vector<std::int64_t> zero_based_int(std::vector<int> const& values) {
+  std::vector<std::int64_t> result(values.size());
+  for (std::size_t item = 0; item < values.size(); ++item) result[item] = values[item] - 1;
+  return result;
+}
+
+template <class T>
+void mpi_bcast_chunked(T* data, std::size_t count, MPI_Datatype datatype, int root, MPI_Comm comm) {
+  constexpr std::size_t limit = 1u << 26;
+  std::size_t offset = 0;
+  while (offset < count) {
+    int const chunk = static_cast<int>(std::min(count - offset, limit));
+    MPI_Bcast(data + offset, chunk, datatype, root, comm);
+    offset += static_cast<std::size_t>(chunk);
+  }
+}
 
 void load_parmmg(PMMG_pParMesh parmesh, Mesh const& source, Solutions const& solutions) {
-  int const n = to_mmg(source.vertex_count()), m = to_mmg(source.cell_count());
-  int const t = to_mmg(static_cast<std::int64_t>(source.triangle_references.size()));
-  int const e = to_mmg(static_cast<std::int64_t>(source.edge_references.size()));
+  int const n = to_parmmg_int(source.vertex_count()), m = to_parmmg_int(source.cell_count());
+  int const t = to_parmmg_int(static_cast<std::int64_t>(source.triangle_references.size()));
+  int const e = to_parmmg_int(static_cast<std::int64_t>(source.edge_references.size()));
   check(PMMG_Set_meshSize(parmesh, n, m, 0, t, 0, e), "PMMG_Set_meshSize");
   std::vector<double> vertices(source.vertices);
   check(PMMG_Set_vertices(parmesh, vertices.data(), nullptr), "PMMG_Set_vertices");
-  auto cells = as_int(one_based(source.cells));
-  auto cell_refs = as_int(references(source.cell_references));
+  auto cells = one_based_int(source.cells);
+  auto cell_refs = references_int(source.cell_references);
   check(PMMG_Set_tetrahedra(parmesh, cells.data(), cell_refs.data()), "PMMG_Set_tetrahedra");
   if (t > 0) {
-    auto triangles = as_int(one_based(source.triangles));
-    auto triangle_refs = as_int(references(source.triangle_references));
+    auto triangles = one_based_int(source.triangles);
+    auto triangle_refs = references_int(source.triangle_references);
     check(PMMG_Set_triangles(parmesh, triangles.data(), triangle_refs.data()), "PMMG_Set_triangles");
   }
   if (e > 0) {
-    auto edges = as_int(one_based(source.edges));
-    auto edge_refs = as_int(references(source.edge_references));
+    auto edges = one_based_int(source.edges);
+    auto edge_refs = references_int(source.edge_references);
     check(PMMG_Set_edges(parmesh, edges.data(), edge_refs.data()), "PMMG_Set_edges");
   }
   for (int k = 0; k < n; ++k)
@@ -124,9 +159,9 @@ Part extract_parmmg(PMMG_pParMesh parmesh) {
           "PMMG_Get_triangles");
   std::vector<int> global(np), owner(np);
   check(PMMG_Get_verticesGloNum(parmesh, global.data(), owner.data()), "PMMG_Get_verticesGloNum");
-  adapted.mesh.cells = zero_based(std::vector<MMG5_int>(tetrahedra.begin(), tetrahedra.end()));
+  adapted.mesh.cells = zero_based_int(tetrahedra);
   adapted.mesh.cell_references.assign(tetrahedron_refs.begin(), tetrahedron_refs.end());
-  adapted.facets = zero_based(std::vector<MMG5_int>(triangles.begin(), triangles.end()));
+  adapted.facets = zero_based_int(triangles);
   adapted.facet_references.assign(triangle_refs.begin(), triangle_refs.end());
   part.global_vertex_ids.assign(global.begin(), global.end());
   part.vertex_owners.assign(owner.begin(), owner.end());
@@ -154,21 +189,73 @@ json::Value collective_adapt(phydrax::worker::Request const& request) {
   MPI_Comm_size(comm, &size);
   std::optional<Backend> backend;
   std::optional<Controls> controls;
-  std::optional<exchange::Input> input;
   Mesh source;
   Solutions solutions;
-  // Every rank agrees local parsing and exchange loading before ParMmg receives
-  // any rank. Otherwise one failed allocation would send that rank to the
-  // worker-level reduction while its peers enter a different collective.
+  std::vector<double> required_coords;
+  std::vector<double> field_values;
+  int field_width = 0;
+  int input_metric_width = 0;
+  bool has_fields = false;
+  // Every rank validates request parameters; only rank zero reads, hashes, and
+  // validates the centralized exchange input, then agreed() shares any failure
+  // before ParMmg or MPI broadcasts run.
   phydrax::worker::agreed(comm, [&] {
     backend = parse_backend(request.operation);
     controls = read_controls(request.parameters);
     if (*backend != Backend::mmg3d || controls->program != Program::remesh)
       throw Failure("unsupported", "The ParMmg worker performs tetrahedral remeshing only");
-    input.emplace(request.input());
-    source = read_mesh(*input, *backend);
-    solutions = read_solutions(*input, source, controls->program);
+    if (rank != 0) return;
+    exchange::Input const input = request.input();
+    source = read_mesh(input, *backend);
+    solutions = read_solutions(input, source, controls->program);
+    input_metric_width = solutions.metric_width;
+    required_coords = collect_required_vertex_coordinates(source);
+    if (input.has("fields")) {
+      auto const& fields = input.require("fields", exchange::DType::float64,
+                                         {source.vertex_count(), -1});
+      field_width = static_cast<int>(fields.shape[1]);
+      if (field_width == 0)
+        throw std::invalid_argument("Declared fields must have at least one component");
+      field_values = fields.to_vector<double>();
+      for (double value : field_values)
+        if (!std::isfinite(value)) throw std::invalid_argument("Declared fields must be finite");
+      has_fields = true;
+    }
   });
+  if (size > 1) {
+    std::int64_t header[6] = {0, 0, 0, 0, 0, 0};
+    if (rank == 0) {
+      header[0] = input_metric_width;
+      header[1] = static_cast<std::int64_t>(required_coords.size());
+      header[2] = has_fields ? 1 : 0;
+      header[3] = field_width;
+      header[4] = has_fields ? static_cast<std::int64_t>(source.vertices.size()) : 0;
+      header[5] = has_fields ? static_cast<std::int64_t>(source.cells.size()) : 0;
+    }
+    MPI_Bcast(header, 6, MPI_INT64_T, 0, comm);
+    phydrax::worker::agreed(comm, [&] {
+      if (rank == 0) return;
+      input_metric_width = static_cast<int>(header[0]);
+      required_coords.resize(static_cast<std::size_t>(header[1]));
+      has_fields = header[2] != 0;
+      field_width = static_cast<int>(header[3]);
+      if (has_fields) {
+        source.dimension = 3;
+        source.arity = 4;
+        source.vertices.resize(static_cast<std::size_t>(header[4]));
+        source.cells.resize(static_cast<std::size_t>(header[5]));
+        field_values.resize(static_cast<std::size_t>(header[4] / 3) *
+                            static_cast<std::size_t>(field_width));
+      }
+    });
+    if (!required_coords.empty())
+      mpi_bcast_chunked(required_coords.data(), required_coords.size(), MPI_DOUBLE, 0, comm);
+    if (has_fields) {
+      mpi_bcast_chunked(source.vertices.data(), source.vertices.size(), MPI_DOUBLE, 0, comm);
+      mpi_bcast_chunked(source.cells.data(), source.cells.size(), MPI_INT64_T, 0, comm);
+      mpi_bcast_chunked(field_values.data(), field_values.size(), MPI_DOUBLE, 0, comm);
+    }
+  }
   std::unique_ptr<ParMmgSession> session;
   // Rank-local initialization and loading are agreed before the centralized
   // remeshing collective.
@@ -190,13 +277,17 @@ json::Value collective_adapt(phydrax::worker::Request const& request) {
     auto const n = static_cast<std::uint64_t>(part.adapted.mesh.vertex_count());
     output.add<std::int64_t>("global_vertex_ids", {n}, part.global_vertex_ids);
     output.add<std::int64_t>("vertex_owners", {n}, part.vertex_owners);
-    std::vector<std::int64_t> const targets = required_vertex_targets(source, part.adapted.mesh);
+    std::vector<std::int64_t> const targets =
+        match_required_vertex_targets(required_coords, part.adapted.mesh);
     output.add<std::int64_t>("required_vertex_targets", {targets.size()}, targets);
-    std::vector<std::uint8_t> owned(part.vertex_owners.size());
-    for (std::size_t vertex = 0; vertex < owned.size(); ++vertex)
-      owned[vertex] = part.vertex_owners[vertex] == rank ? 1 : 0;
-    interpolation = transfer_fields(*backend, *input, source, solutions, *controls,
-                                    part.adapted, owned, output);
+    if (has_fields) {
+      std::vector<std::uint8_t> owned(part.vertex_owners.size());
+      for (std::size_t vertex = 0; vertex < owned.size(); ++vertex)
+        owned[vertex] = part.vertex_owners[vertex] == rank ? 1 : 0;
+      interpolation = transfer_field_values(source.vertices, source.dimension, source.cells,
+                                            source.arity, field_values, field_width, false,
+                                            part.adapted, owned, output);
+    }
     output.finish();
   });
   // Collective evidence: counts sum over ranks, the projection distance is the maximum.
@@ -227,7 +318,7 @@ json::Value collective_adapt(phydrax::worker::Request const& request) {
   return json::Object{
       {"adapted_metric", adapted_metric_label(part.adapted)},
       {"backend", backend_name(*backend)},
-      {"input_metric", metric_label(solutions.metric_width)},
+      {"input_metric", metric_label(input_metric_width)},
       {"interpolation", std::move(interpolation)},
       {"memory_megabytes", controls->memory_megabytes},
       {"program", "remesh"},

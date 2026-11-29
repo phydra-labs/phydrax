@@ -4,15 +4,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 from uuid import uuid4
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import numpy.typing as npt
 from jax import Array
 
+from ..._fixed_order import cross3
 from ..._polynomial._cubature import CubatureReference
 from ..._strict import StrictModule
 from ...discretization._cell_mesh import CellMesh
@@ -23,10 +25,14 @@ from .._cubature import AbstractCubatureMap, CubatureAtlas, CubatureMapEvaluatio
 from ._topology import TriangleTopology
 
 
+_VALIDATION_BATCH_SIZE = 16384
+
+
 if TYPE_CHECKING:
     from ._bvh import TriangleBVH
 
 
+@final
 class MeshQueryResult(StrictModule):
     """Closest-feature result preserving every leading point dimension."""
 
@@ -49,6 +55,7 @@ class MeshQueryResult(StrictModule):
         self.normal = jnp.asarray(normal, dtype=jnp.float64)
 
 
+@final
 class TriangleMesh(StrictModule):
     """Immutable triangular surface embedding with validated connectivity."""
 
@@ -65,56 +72,71 @@ class TriangleMesh(StrictModule):
         source_id: str | None = None,
     ) -> None:
         vertices_host = np.asarray(vertices, dtype=np.float64)
-        faces_host = np.asarray(faces, dtype=np.int32)
+        raw_faces = np.asarray(faces)
         if vertices_host.ndim != 2 or vertices_host.shape[1] != 3:
             raise ValueError("vertices must have shape (num_vertices, 3).")
-        if faces_host.ndim != 2 or faces_host.shape[1] != 3:
+        if raw_faces.ndim != 2 or raw_faces.shape[1] != 3:
             raise ValueError("faces must have shape (num_faces, 3).")
+        if raw_faces.dtype.kind not in "iu":
+            raise TypeError("faces must contain integer vertex indices.")
         if vertices_host.shape[0] == 0:
             raise ValueError("TriangleMesh requires at least one vertex.")
-        if faces_host.shape[0] == 0:
+        if raw_faces.shape[0] == 0:
             raise ValueError("TriangleMesh requires at least one face.")
-        if not np.all(np.isfinite(vertices_host)):
-            raise ValueError("vertices must contain only finite values.")
-        if np.any(faces_host < 0) or np.any(faces_host >= vertices_host.shape[0]):
-            raise ValueError("faces contain out-of-range vertex indices.")
-        if np.any(
-            (faces_host[:, 0] == faces_host[:, 1])
-            | (faces_host[:, 1] == faces_host[:, 2])
-            | (faces_host[:, 2] == faces_host[:, 0])
-        ):
-            raise ValueError("Every triangle must reference three distinct vertices.")
-        triangles = vertices_host[faces_host]
-        doubled_area = np.linalg.norm(
-            np.cross(
-                triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
-            ),
-            axis=-1,
-        )
-        edge_scale_squared = np.max(
-            np.sum(
-                np.stack(
-                    (
-                        triangles[:, 1] - triangles[:, 0],
-                        triangles[:, 2] - triangles[:, 1],
-                        triangles[:, 0] - triangles[:, 2],
-                    ),
-                    axis=1,
-                )
-                ** 2,
+        # Keep validation temporary storage bounded without changing the
+        # precedence of the original whole-mesh checks.
+        for start in range(0, len(vertices_host), _VALIDATION_BATCH_SIZE):
+            if not np.all(
+                np.isfinite(vertices_host[start : start + _VALIDATION_BATCH_SIZE])
+            ):
+                raise ValueError("vertices must contain only finite values.")
+        max_vertex = min(vertices_host.shape[0] - 1, int(np.iinfo(np.int32).max))
+        for start in range(0, len(raw_faces), _VALIDATION_BATCH_SIZE):
+            batch = raw_faces[start : start + _VALIDATION_BATCH_SIZE]
+            if (batch.dtype.kind == "i" and np.any(batch < 0)) or np.any(
+                batch > max_vertex
+            ):
+                raise ValueError("faces contain out-of-range vertex indices.")
+        faces_host = raw_faces.astype(np.int32, copy=False)
+        for start in range(0, len(faces_host), _VALIDATION_BATCH_SIZE):
+            batch = faces_host[start : start + _VALIDATION_BATCH_SIZE]
+            if np.any(
+                (batch[:, 0] == batch[:, 1])
+                | (batch[:, 1] == batch[:, 2])
+                | (batch[:, 2] == batch[:, 0])
+            ):
+                raise ValueError("Every triangle must reference three distinct vertices.")
+        for start in range(0, len(faces_host), _VALIDATION_BATCH_SIZE):
+            triangles = vertices_host[faces_host[start : start + _VALIDATION_BATCH_SIZE]]
+            doubled_area = np.linalg.norm(
+                np.cross(
+                    triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
+                ),
                 axis=-1,
-            ),
-            axis=1,
-        )
-        tolerance = np.finfo(np.float64).eps * edge_scale_squared * 64.0
-        if np.any(doubled_area <= tolerance):
-            raise ValueError("TriangleMesh contains a degenerate face.")
+            )
+            edge_scale_squared = np.max(
+                np.sum(
+                    np.stack(
+                        (
+                            triangles[:, 1] - triangles[:, 0],
+                            triangles[:, 2] - triangles[:, 1],
+                            triangles[:, 0] - triangles[:, 2],
+                        ),
+                        axis=1,
+                    )
+                    ** 2,
+                    axis=-1,
+                ),
+                axis=1,
+            )
+            tolerance = np.finfo(np.float64).eps * edge_scale_squared * 64.0
+            if np.any(doubled_area <= tolerance):
+                raise ValueError("TriangleMesh contains a degenerate face.")
         if source_id is not None and not source_id:
             raise ValueError("source_id must be non-empty.")
         self.vertices = jnp.asarray(vertices_host, dtype=jnp.float64)
         self.faces = jnp.asarray(faces_host, dtype=jnp.int32)
-        # ty: ignore[invalid-argument-type]
-        self.topology = TriangleTopology(faces_host, num_vertices=vertices_host.shape[0])
+        self.topology = TriangleTopology(self.faces, num_vertices=vertices_host.shape[0])
         self.source_id = source_id or f"triangle-mesh-{uuid4().hex}"
 
     @property
@@ -225,6 +247,7 @@ class _TriangleSurfaceMap(BoundaryMap):
         return doubled_area * (1.0 - reference[..., 0])
 
 
+@final
 class _TriangleCubatureMap(AbstractCubatureMap):
     vertices: Array
     faces: Array
@@ -277,53 +300,96 @@ class _TriangleCubatureMap(AbstractCubatureMap):
         return super().evaluate(chart_indices, reference)
 
 
-def _closest_segment(point: Array, start: Array, end: Array) -> Array:
-    direction = end - start
-    parameter = jnp.sum((point - start) * direction, axis=-1) / jnp.sum(
-        direction * direction,
-        axis=-1,
-    )
-    parameter = jnp.clip(parameter, 0.0, 1.0)
-    return start + parameter[..., None] * direction
+def _sum3(terms: Array, /) -> Array:
+    return (terms[..., 0] + terms[..., 1]) + terms[..., 2]
 
 
-def _closest_points_on_triangles(point: Array, triangles: Array) -> Array:
+def _closest_triangle_features(point: Array, triangles: Array) -> tuple[Array, Array]:
+    """Closest points of `triangles` to `point` and their closest features.
+
+    Features: 0 the face interior, 1/2/3 the edges (a,b) (b,c) (c,a), 4/5/6 the
+    corners a/b/c; the first minimum in face/(a,b)/(b,c)/(c,a) order wins. The
+    arithmetic follows the fixed schedule of `phydrax._fixed_order` (each
+    stage's independent products cross one barrier together), so every
+    execution mode and the native kernels round alike.
+    """
+    barrier = jax.lax.optimization_barrier
     a = triangles[:, 0]
     b = triangles[:, 1]
     c = triangles[:, 2]
     ab = b - a
     ac = c - a
-    normal = jnp.cross(ab, ac)
-    normal_norm_sq = jnp.sum(normal * normal, axis=-1)
-    projection = (
-        point
-        - (jnp.sum((point - a) * normal, axis=-1) / normal_norm_sq)[:, None] * normal
+    bc = c - b
+    ca = a - c
+    normal = cross3(ab, ac)
+    nn, aa, ax, xx, bb, cc = barrier(
+        (normal * normal, ab * ab, ab * ac, ac * ac, bc * bc, ca * ca)
     )
-
-    v0 = ab
-    v1 = ac
+    normal_norm_sq, d00, d01, d11 = _sum3(nn), _sum3(aa), _sum3(ax), _sum3(xx)
+    offset_a = point - a
+    on_normal, on_ab, on_bc, on_ca = barrier(
+        (offset_a * normal, offset_a * ab, (point - b) * bc, (point - c) * ca)
+    )
+    height = _sum3(on_normal) / normal_norm_sq
+    parameters = jnp.clip(
+        jnp.stack(
+            (
+                _sum3(on_ab) / d00,
+                _sum3(on_bc) / _sum3(bb),
+                _sum3(on_ca) / _sum3(cc),
+            ),
+            axis=1,
+        ),
+        0.0,
+        1.0,
+    )
+    lifted, along_ab, along_bc, along_ca, d00d11, d01d01 = barrier(
+        (
+            height[:, None] * normal,
+            parameters[:, 0, None] * ab,
+            parameters[:, 1, None] * bc,
+            parameters[:, 2, None] * ca,
+            d00 * d11,
+            d01 * d01,
+        )
+    )
+    projection = point - lifted
+    candidates = jnp.stack((projection, a + along_ab, b + along_bc, c + along_ca), axis=1)
     v2 = projection - a
-    d00 = jnp.sum(v0 * v0, axis=-1)
-    d01 = jnp.sum(v0 * v1, axis=-1)
-    d11 = jnp.sum(v1 * v1, axis=-1)
-    d20 = jnp.sum(v2 * v0, axis=-1)
-    d21 = jnp.sum(v2 * v1, axis=-1)
-    denominator = d00 * d11 - d01 * d01
-    second = (d11 * d20 - d01 * d21) / denominator
-    third = (d00 * d21 - d01 * d20) / denominator
+    offsets = candidates - point
+    v2ab, v2ac, squares = barrier((v2 * ab, v2 * ac, offsets * offsets))
+    d20, d21 = _sum3(v2ab), _sum3(v2ac)
+    p1, p2, p3, p4 = barrier((d11 * d20, d01 * d21, d00 * d21, d01 * d20))
+    denominator = d00d11 - d01d01
+    second = (p1 - p2) / denominator
+    third = (p3 - p4) / denominator
     first = 1.0 - second - third
     inside = (first >= 0.0) & (second >= 0.0) & (third >= 0.0)
-
-    on_ab = _closest_segment(point, a, b)
-    on_bc = _closest_segment(point, b, c)
-    on_ca = _closest_segment(point, c, a)
-    candidates = jnp.stack((projection, on_ab, on_bc, on_ca), axis=1)
-    distance_sq = jnp.sum((candidates - point) ** 2, axis=-1)
+    distance_sq = _sum3(squares)
     distance_sq = distance_sq.at[:, 0].set(jnp.where(inside, distance_sq[:, 0], jnp.inf))
     selected = jnp.argmin(distance_sq, axis=1)
-    return jnp.take_along_axis(candidates, selected[:, None, None], axis=1)[:, 0]
+    closest = jnp.take_along_axis(candidates, selected[:, None, None], axis=1)[:, 0]
+    # A clamped edge parameter lands on the edge's start or end corner.
+    edge_parameter = jnp.take_along_axis(
+        parameters, jnp.maximum(selected - 1, 0)[:, None], axis=1
+    )[:, 0]
+    feature = jnp.where(
+        selected == 0,
+        0,
+        jnp.where(
+            edge_parameter == 0.0,
+            3 + selected,
+            jnp.where(edge_parameter == 1.0, 4 + selected % 3, selected),
+        ),
+    ).astype(jnp.int32)
+    return closest, feature
 
 
+def _closest_points_on_triangles(point: Array, triangles: Array) -> Array:
+    return _closest_triangle_features(point, triangles)[0]
+
+
+@final
 class TriangleMeshQueryIndex(StrictModule):
     """Canonical exact BVH query preparation for one immutable triangle mesh."""
 

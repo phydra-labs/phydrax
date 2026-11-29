@@ -378,19 +378,18 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                 template_owner_cells = donor_indices
                 template_neighbor_cells = receptor_cells[receptor_routes]
                 if overset.receptor_face_cells is not None:
-                    certified_face_cells = np.asarray(
-                        overset.receptor_face_cells,
-                        dtype=np.int32,
-                    )
-                    if (
-                        certified_face_cells.shape != template_neighbor_cells.shape
-                        or not np.array_equal(
-                            certified_face_cells,
-                            template_neighbor_cells,
-                        )
-                    ):
+                    if overset.receptor_route_faces is None:
                         raise ValueError(
-                            "Non-sliding overset receptor faces must match mapped receptor routes in order."
+                            "Non-sliding overset correction requires an explicit "
+                            "route-to-face map."
+                        )
+                    certified_face_cells = np.asarray(
+                        overset.receptor_face_cells, dtype=np.int32
+                    )[np.asarray(overset.receptor_route_faces, dtype=np.int32)]
+                    if not np.array_equal(certified_face_cells, template_neighbor_cells):
+                        raise ValueError(
+                            "Non-sliding overset route faces must belong to their "
+                            "mapped receptor cells."
                         )
                 sliding_coupling_id = None
             else:
@@ -486,6 +485,25 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                 else embedded_policy_count
             )
             layout.validate_boundary_policy_count(policy_count)
+            owners = np.asarray(layout.owner_cells)
+            neighbors = np.asarray(layout.neighbor_cells)
+            self_faces = np.asarray(layout.active_mask) & (owners == neighbors)
+            if np.any(self_faces):
+                translations = (
+                    discretization.periodic_face_translations
+                    if isinstance(discretization, UnstructuredFiniteVolumeDiscretization)
+                    and layout.block_kind == "physical"
+                    else None
+                )
+                face_ids = np.asarray(layout.face_ids, dtype=np.int64)[self_faces]
+                if (
+                    translations is None
+                    or np.any(face_ids >= translations.shape[0])
+                    or np.any(~np.any(np.asarray(translations)[face_ids] != 0.0, axis=1))
+                ):
+                    raise ValueError(
+                        "Self-adjacent FV faces require periodic seam evidence."
+                    )
         stage_rate_block_templates = tuple(
             ConservationStageFluxRateBlock(
                 jnp.zeros(
@@ -494,7 +512,10 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                 ),
                 layout.owner_cells,
                 layout.neighbor_cells,
+                # A certified periodic self-face has equal and opposite cell
+                # incidences, hence contributes exactly zero to the ledger.
                 np.asarray(layout.active_mask)
+                & (np.asarray(layout.owner_cells) != np.asarray(layout.neighbor_cells))
                 & np.asarray(overset_active_cell_mask)[np.asarray(layout.owner_cells)]
                 & (
                     (np.asarray(layout.neighbor_cells) < 0)
@@ -664,6 +685,7 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         safe_neighbor = jnp.maximum(layout.neighbor_cells, 0)
         return (
             layout.active_mask
+            & (layout.owner_cells != layout.neighbor_cells)
             & self.overset_active_cell_mask[layout.owner_cells]
             & ((layout.neighbor_cells < 0) | self.overset_active_cell_mask[safe_neighbor])
             & active_cell_mask[layout.owner_cells]
@@ -784,6 +806,15 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
             safe_neighbor = jnp.maximum(neighbor, 0)
             route_active = self._stage_route_active(layout, metrics.active_cell_mask)
             points = self.precision.reconstruction(geometry_block.quadrature_points)
+            # Seam neighbors evaluate their polynomials in their own lattice frame.
+            neighbor_points = (
+                self.discretization.neighbor_side_points(points, layout.face_ids)
+                if layout.block_kind == "physical"
+                and isinstance(
+                    self.discretization, UnstructuredFiniteVolumeDiscretization
+                )
+                else points
+            )
             if isinstance(reconstruction, PiecewiseConstantReconstruction):
                 quadrature_count = layout.quadrature_count
                 left = jnp.broadcast_to(
@@ -813,7 +844,7 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                         reconstruction_state,
                         coefficients,
                         safe_neighbor,
-                        points,
+                        neighbor_points,
                     )
                 else:
                     left = reconstruction.evaluate_stage_coefficients(
@@ -830,7 +861,7 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                         stage_lengths,
                         metrics,
                         safe_neighbor,
-                        points,
+                        neighbor_points,
                     )
             elif isinstance(reconstruction, PreparedUnstructuredWENOZReconstruction):
                 if coefficients is None:
@@ -850,7 +881,7 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                         reconstruction_state,
                         coefficients,
                         safe_neighbor,
-                        points,
+                        neighbor_points,
                     )
                 else:
                     left = reconstruction.optimal.evaluate_stage_coefficients(
@@ -867,7 +898,7 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                         stage_lengths,
                         metrics,
                         safe_neighbor,
-                        points,
+                        neighbor_points,
                     )
                 left = reconstruction._limit(reconstruction_state, left, owner)
                 right = reconstruction._limit(
@@ -898,6 +929,9 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                     )
                 grid_velocity = jnp.zeros_like(geometry_block.quadrature_weights)
             grid_normal = self.precision.reconstruction(grid_velocity)
+            kinematic_normal = self.precision.reconstruction(
+                geometry_block.quadrature_kinematic_grid_normal_velocity
+            )
             if layout.block_kind == "physical":
                 policies = self.boundaries.boundaries
             elif layout.block_kind == "cut":
@@ -927,7 +961,8 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                     continue
                 patch_points = points[indices]
                 patch_normal = normal[indices]
-                patch_grid_velocity = grid_normal[indices, :, None] * patch_normal
+                patch_grid_velocity = kinematic_normal[indices, :, None] * patch_normal
+                patch_flux_normal = grid_normal[indices]
                 if isinstance(policy, MovingSlipWallBoundary):
                     context = policy.make_context(
                         metrics.time,
@@ -940,6 +975,7 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                         geometry_version=metrics.geometry_version,
                         face_block_id=layout.block_id,
                         motion_plan_id=motion_plan_id,
+                        flux_grid_normal_velocity=patch_flux_normal,
                     )
                 else:
                     context_dtype = jnp.result_type(
@@ -961,6 +997,7 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                         args=args,
                         absolute_tolerance=float(tolerance),
                         relative_tolerance=float(tolerance),
+                        flux_grid_normal_velocity=patch_flux_normal,
                         topology_epoch_id=metrics.topology_epoch_id,
                         geometry_layout_id=metrics.geometry_layout_id,
                         geometry_version=metrics.geometry_version,
@@ -1004,9 +1041,21 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                 jnp.zeros((), dtype=reduction_dtype),
                 jnp.zeros((0,), dtype=reduction_dtype),
             )
+        if template.owner_cells.size == 0:
+            return (
+                template,
+                jnp.zeros((), dtype=reduction_dtype),
+                jnp.zeros((0,), dtype=reduction_dtype),
+            )
         face_ids = overset.receptor_face_ids
         face_cells = overset.receptor_face_cells
-        if face_ids is None or face_cells is None or overset.face_artifact_id is None:
+        face_orientations = overset.receptor_face_orientations
+        if (
+            face_ids is None
+            or face_cells is None
+            or face_orientations is None
+            or overset.face_artifact_id is None
+        ):
             raise ValueError(
                 "Overset correction requires a certified receptor-face artifact with explicit physical face IDs."
             )
@@ -1035,7 +1084,10 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         )
         physical_owners = layout.owner_cells[positions]
         physical_neighbors = layout.neighbor_cells[positions]
-        incident = (physical_owners == cells) | (physical_neighbors == cells)
+        orientation = jnp.asarray(face_orientations)
+        incident = jnp.where(
+            orientation > 0, physical_owners == cells, physical_neighbors == cells
+        )
         points_array = eqx.error_if(
             points_array,
             jnp.any(~incident) | jnp.any(~layout.active_mask[positions]),
@@ -1046,7 +1098,16 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
             physical.area_vectors[positions]
             / face_measures.astype(physical.area_vectors.dtype)[:, None]
         )
-        orientation = jnp.where(physical_owners == cells, 1.0, -1.0)
+        if (
+            isinstance(self.discretization, UnstructuredFiniteVolumeDiscretization)
+            and self.discretization.periodic_face_translations is not None
+        ):
+            translations = self.precision.reconstruction(
+                self.discretization.periodic_face_translations[ids]
+            )
+            points_array = points_array + jnp.where(
+                orientation[:, None, None] < 0.0, translations[:, None, :], 0.0
+            )
         normals_array = orientation[:, None, None] * unit_normals[:, None, :]
         normals_array = jnp.broadcast_to(normals_array, points_array.shape)
         measures_array = self.precision.reduction(physical.quadrature_weights[positions])
@@ -1058,14 +1119,20 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         reconstructed = self.precision.reconstruction(state)
         donor_indices = jnp.asarray(overset.donor_indices, dtype=jnp.int32)
         sliding = self.coupling.sliding_coupling
+        # Every route supplies its donor trace to one certified receptor face;
+        # a face's exterior trace is the overlap-weighted mean of its routes
+        # and each route carries its weight's share of that face's flux.
         if sliding is None:
-            route_left = jnp.arange(donor_indices.size, dtype=jnp.int32)
-            route_right = jnp.arange(cells.size, dtype=jnp.int32)
-            route_fraction = jnp.ones((cells.size,), dtype=reduction_dtype)
-            if donor_indices.shape[0] != cells.shape[0]:
+            route_faces = overset.receptor_route_faces
+            route_face_fractions = overset.receptor_route_face_fractions
+            if route_faces is None or route_face_fractions is None:
                 raise ValueError(
-                    "Non-sliding overset face routes must pair donors and receptors."
+                    "Non-sliding overset correction requires an explicit "
+                    "route-to-face map."
                 )
+            route_left = jnp.arange(donor_indices.size, dtype=jnp.int32)
+            route_right = jnp.asarray(route_faces, dtype=jnp.int32)
+            route_fraction = self.precision.reduction(route_face_fractions)
         else:
             route_left = jnp.asarray(sliding.left_routes, dtype=jnp.int32)
             route_right = jnp.asarray(sliding.right_routes, dtype=jnp.int32)
@@ -1174,26 +1241,19 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
             )
         else:
             raise TypeError("Unsupported prepared unstructured reconstruction.")
-        if sliding is None:
-            donor_trace = route_donor_trace
-        else:
-            weighted_donor_trace = (
-                route_donor_trace
-                * self.precision.reconstruction(sliding.overlap_measures)[:, None, None]
-            )
-            donor_trace = jnp.zeros(
-                (
-                    cells.shape[0],
-                    points_array.shape[1],
-                    reconstructed.shape[-1],
-                ),
-                dtype=weighted_donor_trace.dtype,
-            )
-            donor_trace = donor_trace.at[route_right].add(weighted_donor_trace)
-            donor_trace = (
-                donor_trace
-                / self.precision.reconstruction(sliding.right_measures)[:, None, None]
-            )
+        weighted_donor_trace = (
+            route_donor_trace
+            * self.precision.reconstruction(route_fraction)[:, None, None]
+        )
+        donor_trace = jnp.zeros(
+            (
+                cells.shape[0],
+                points_array.shape[1],
+                reconstructed.shape[-1],
+            ),
+            dtype=weighted_donor_trace.dtype,
+        )
+        donor_trace = donor_trace.at[route_right].add(weighted_donor_trace)
 
         site_shape = points_array.shape[:-1]
         normal_flux = self._stage_normal_flux(
@@ -1283,26 +1343,6 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         route_measures = face_measures[route_right] * route_fraction
         return template.with_flux_rate(route_flux), route_speed, route_measures
 
-    def _append_overset_block(
-        self,
-        ledger: ConservationStageLedger,
-        block: ConservationStageFluxRateBlock | None,
-        /,
-    ) -> ConservationStageLedger:
-        if block is None:
-            return ledger
-        return ConservationStageLedger(
-            (*ledger.blocks, block),
-            ledger.source_rate,
-            ledger.active_cell_mask,
-            geometry_family_id=ledger.geometry_family_id,
-            geometry_layout_id=ledger.geometry_layout_id,
-            geometry_version=ledger.geometry_version,
-            evidence_policy_id=ledger.evidence_policy_id,
-            evidence_version=ledger.evidence_version,
-            topology_epoch_id=ledger.topology_epoch_id,
-        )
-
     def _append_redistribution_block(
         self,
         ledger: ConservationStageLedger,
@@ -1349,6 +1389,15 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         """Create a routed zero rate without invoking reconstruction or physics."""
 
         blocks = self._stage_rate_templates(metrics)
+        zero_overset = (
+            None
+            if self.overset_rate_block_template is None
+            else self.overset_rate_block_template.with_flux_rate(
+                jnp.zeros_like(self.overset_rate_block_template.flux_rate)
+            )
+        )
+        if zero_overset is not None:
+            blocks = (*blocks, zero_overset)
         ledger = ConservationStageLedger(
             blocks,
             jnp.zeros(
@@ -1363,14 +1412,6 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
             evidence_version=metrics.evidence.evidence_version,
             topology_epoch_id=metrics.topology_epoch_id,
         )
-        zero_overset = (
-            None
-            if self.overset_rate_block_template is None
-            else self.overset_rate_block_template.with_flux_rate(
-                jnp.zeros_like(self.overset_rate_block_template.flux_rate)
-            )
-        )
-        ledger = self._append_overset_block(ledger, zero_overset)
         return self._append_redistribution_block(ledger, redistribution)
 
     def evaluate_stage(
@@ -1389,6 +1430,21 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         if not np.isfinite(cfl_) or cfl_ <= 0.0:
             raise ValueError("cfl must be positive and finite.")
         average = self._validated_stage_average(content_state, metrics)
+        if self.discretization.cell_count == 0:
+            ledger = self.zero_stage_ledger(metrics, redistribution=redistribution)
+            zero_rate = jnp.empty((0,), dtype=jnp.dtype(self.precision.reduction_dtype))
+            return UnstructuredFiniteVolumeStageEvaluation(
+                ledger=ledger,
+                relative_signal_speeds=(),
+                cell_relative_rate=zero_rate,
+                maximum_relative_rate=jnp.asarray(
+                    0.0, dtype=jnp.dtype(self.precision.reduction_dtype)
+                ),
+                relative_cfl_step=jnp.asarray(
+                    jnp.inf, dtype=jnp.dtype(self.precision.reduction_dtype)
+                ),
+                precision_evidence=self.precision.evidence(),
+            )
         vof_plan = self.coupling.vof
         stage_plic = None
         primitive = None
@@ -1459,6 +1515,14 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         traces = self._stage_face_states(average, metrics, args)
         templates = self._stage_rate_templates(metrics)
         blocks: list[ConservationStageFluxRateBlock] = []
+        halo_view = (
+            self.discretization.owner_local_view
+            if isinstance(self.discretization, UnstructuredFiniteVolumeDiscretization)
+            else None
+        )
+        halo_owned = (
+            None if halo_view is None else jnp.asarray(halo_view.owned, dtype=jnp.bool_)
+        )
         speeds: list[Array] = []
         cell_rate = jnp.zeros(
             (metrics.cell_count,),
@@ -1640,6 +1704,18 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                 weights,
                 signal_speed,
             )
+            if halo_owned is not None:
+                # A ghost cell's face to a non-resident cell is an artificial halo
+                # cut, not a physical boundary: it carries no content, so the
+                # ledger balance stays the owned content change.
+                artificial = (~halo_owned[layout.owner_cells]) & (
+                    layout.neighbor_cells < 0
+                )
+                flux_rate = jnp.where(
+                    artificial.reshape((-1,) + (1,) * (flux_rate.ndim - 1)),
+                    jnp.zeros((), dtype=flux_rate.dtype),
+                    flux_rate,
+                )
             blocks.append(template.with_flux_rate(flux_rate))
             speeds.append(self.precision.decision(signal_speed))
             owner = layout.owner_cells
@@ -1793,6 +1869,22 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                 density,
                 interface_active=stage_plic.interface_active,
             )
+        owner_local_view = (
+            self.discretization.owner_local_view
+            if isinstance(self.discretization, UnstructuredFiniteVolumeDiscretization)
+            else None
+        )
+        if owner_local_view is not None:
+            owned_active = (
+                jnp.asarray(owner_local_view.owned, dtype=jnp.bool_)
+                & metrics.active_cell_mask
+                & self.overset_active_cell_mask
+            )
+            source_rate = jnp.where(
+                owned_active[:, None], source_rate, jnp.zeros_like(source_rate)
+            )
+        if overset_block is not None:
+            blocks.append(overset_block)
         ledger = ConservationStageLedger(
             tuple(blocks),
             source_rate,
@@ -1804,8 +1896,10 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
             evidence_version=metrics.evidence.evidence_version,
             topology_epoch_id=metrics.topology_epoch_id,
         )
-        ledger = self._append_overset_block(ledger, overset_block)
         ledger = self._append_redistribution_block(ledger, redistribution)
+        cfl_active = (
+            metrics.active_cell_mask if owner_local_view is None else owned_active
+        )
 
         cfl_volumes = self.precision.reduction(metrics.effective_cell_volumes)
         if self.coupling.embedded_metrics is not None:
@@ -1820,13 +1914,13 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                 * stabilization.minimum_volume_fraction,
             )
         safe_cfl_volumes = jnp.where(
-            metrics.active_cell_mask,
+            cfl_active,
             cfl_volumes,
             jnp.ones_like(cfl_volumes),
         )
         cell_relative_rate = self.precision.decision(
             jnp.where(
-                metrics.active_cell_mask,
+                cfl_active,
                 cell_rate / safe_cfl_volumes,
                 jnp.zeros_like(cell_rate),
             )
@@ -1954,6 +2048,14 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
                 f"Unstructured FV state must have shape {self.discretization.state_shape}."
             )
         self.precision.validate_state(value)
+        if self.discretization.cell_count == 0:
+            return (
+                jnp.empty(
+                    (0, self.discretization.component_count),
+                    dtype=jnp.dtype(self.precision.flux_dtype),
+                ),
+                jnp.empty((0,), dtype=jnp.dtype(self.precision.reduction_dtype)),
+            )
         if isinstance(
             self.method.reconstruction,
             (
@@ -2015,6 +2117,14 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         return self.precision.storage(value)
 
     def __call__(self, time: Array, state: Array, args: Any = None) -> Array:
+        if self.discretization.cell_count == 0:
+            value = jnp.asarray(state)
+            if value.shape != self.discretization.state_shape:
+                raise ValueError(
+                    f"Unstructured FV state must have shape {self.discretization.state_shape}."
+                )
+            self.precision.validate_state(value)
+            return self.precision.storage(jnp.zeros_like(value))
         flux, _ = self.face_fluxes(time, state, args)
         return self.precision.storage(
             self.precision.reduction(self.residual_from_fluxes(flux))
@@ -2047,6 +2157,8 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         cfl: float = 0.45,
     ) -> Array:
         self.precision.validate_state(state)
+        if self.discretization.cell_count == 0:
+            return jnp.asarray(jnp.inf, dtype=self.precision.reduction_dtype)
         _, speed = self.face_fluxes(jnp.asarray(0.0), state, args)
         maximum = jnp.max(self._cell_rate(speed))
         return self.precision.decision(
@@ -2072,33 +2184,101 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
     def residual_with_diagnostics(
         self, time: Array, state: Array, args: Any = None, /
     ) -> tuple[Array, UnstructuredFiniteVolumeDiagnostics]:
+        if self.discretization.cell_count == 0:
+            value = jnp.asarray(state)
+            if value.shape != self.discretization.state_shape:
+                raise ValueError(
+                    f"Unstructured FV state must have shape {self.discretization.state_shape}."
+                )
+            self.precision.validate_state(value)
+            return self.precision.storage(
+                jnp.zeros_like(value)
+            ), UnstructuredFiniteVolumeDiagnostics(
+                normal_flux=jnp.empty(
+                    (0, self.discretization.component_count),
+                    dtype=jnp.dtype(self.precision.flux_dtype),
+                ),
+                signal_speed=jnp.empty(
+                    (0,), dtype=jnp.dtype(self.precision.reduction_dtype)
+                ),
+                boundary_outward_flux=jnp.zeros(
+                    (self.discretization.component_count,),
+                    dtype=jnp.dtype(self.precision.reduction_dtype),
+                ),
+                source_integral=jnp.zeros(
+                    (self.discretization.component_count,),
+                    dtype=jnp.dtype(self.precision.reduction_dtype),
+                ),
+                conservation_defect=jnp.zeros(
+                    (self.discretization.component_count,),
+                    dtype=jnp.dtype(self.precision.reduction_dtype),
+                ),
+                maximum_rate=jnp.asarray(0.0, dtype=self.precision.reduction_dtype),
+                precision_evidence=self.precision.evidence(),
+            )
         flux, speed = self.face_fluxes(time, state, args)
         source = self.source_value(time, state, args)
         residual = self(time, state, args)
-        boundary = self.discretization.neighbor_cells < 0
+        owner_local_view = (
+            self.discretization.owner_local_view
+            if isinstance(self.discretization, UnstructuredFiniteVolumeDiscretization)
+            else None
+        )
         integrated = self.precision.reduction(flux) * self.precision.reduction(
             self.discretization.face_measures[:, None]
         )
-        boundary_terms = jnp.where(boundary[:, None], integrated, 0.0)
-        source_terms = self.precision.reduction(
-            self.discretization.cell_volumes[:, None] * source
-        )
-        change_terms = self.precision.reduction(
-            self.discretization.cell_volumes[:, None] * residual
-        )
+        if owner_local_view is None:
+            boundary_terms = jnp.where(
+                (self.discretization.neighbor_cells < 0)[:, None],
+                integrated,
+                0.0,
+            )
+            source_terms = self.precision.reduction(
+                self.discretization.cell_volumes[:, None] * source
+            )
+            change_terms = self.precision.reduction(
+                self.discretization.cell_volumes[:, None] * residual
+            )
+            diagnostic_active = self.overset_active_cell_mask
+        else:
+            owned = jnp.asarray(owner_local_view.owned, dtype=jnp.bool_)
+            owner_cells = self.discretization.owner_cells
+            neighbor_cells = self.discretization.neighbor_cells
+            safe_neighbor = jnp.maximum(neighbor_cells, 0)
+            owner_boundary_sign = owned[owner_cells].astype(integrated.dtype) - (
+                (neighbor_cells >= 0) & owned[safe_neighbor]
+            ).astype(integrated.dtype)
+            boundary_terms = owner_boundary_sign[:, None] * integrated
+            diagnostic_active = owned & self.overset_active_cell_mask
+            source_terms = jnp.where(
+                diagnostic_active[:, None],
+                self.precision.reduction(
+                    self.discretization.cell_volumes[:, None] * source
+                ),
+                0.0,
+            )
+            change_terms = jnp.where(
+                diagnostic_active[:, None],
+                self.precision.reduction(
+                    self.discretization.cell_volumes[:, None] * residual
+                ),
+                0.0,
+            )
         boundary_flux = compensated_sum(boundary_terms, axis=0)
         source_integral = compensated_sum(source_terms, axis=0)
         defect = compensated_sum_chunks(
             (change_terms, -source_terms, boundary_terms),
             output_ndim=1,
         )
+        cell_relative_rate = self._cell_rate(speed)
+        maximum_rate = jnp.max(jnp.where(diagnostic_active, cell_relative_rate, 0.0))
         return self.precision.storage(residual), UnstructuredFiniteVolumeDiagnostics(
             normal_flux=flux,
             signal_speed=speed,
             boundary_outward_flux=boundary_flux,
             source_integral=source_integral,
             conservation_defect=defect,
-            maximum_rate=jnp.max(self._cell_rate(speed)),
+            maximum_rate=maximum_rate,
             precision_evidence=self.precision.evidence(),
         )
 

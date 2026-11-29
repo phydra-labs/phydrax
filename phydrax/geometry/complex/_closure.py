@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, TypeAlias
+from typing import final, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
+from scipy.linalg import solve_triangular
 
 from phydrax import ein
 
@@ -24,8 +25,13 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ...algebraic import SparsePolynomialSystem
 from ...algebraic._exact_integer import exact_integer_rank
-from ...linalg import FactorizationPolicy, inverse as invert_matrix
+from ...linalg import (
+    FactorizationPolicy,
+    inverse as invert_matrix,
+    LinearDerivativeSolvePolicy,
+)
 from ...typing import checked, parse
+from ._hypersurface_patch import _minimum_hermitian_eigenvalue
 
 
 ProjectiveVarietyKind: TypeAlias = Literal[
@@ -40,6 +46,7 @@ def _identifier(value: str, name: str, /) -> str:
     return result
 
 
+@final
 class KahlerMetricJet(StrictModule):
     """Sampled Hermitian metric and first/mixed complex derivatives."""
 
@@ -96,6 +103,7 @@ class KahlerMetricJet(StrictModule):
         self.jet_id = canonical_fingerprint(content)
 
 
+@final
 class CalabiYauRicciEvidence(StrictModule):
     ricci_tensors: Array
     scalar_curvatures: Array
@@ -126,7 +134,13 @@ def evaluate_calabi_yau_ricci(
         raise ValueError("Ricci and positivity tolerances must be finite.")
     metric = jet.metric
     hermitian = 0.5 * (metric + jnp.conj(jnp.swapaxes(metric, -1, -2)))
-    inverse_result = invert_matrix(hermitian, FactorizationPolicy("lu"))
+    inverse_result = invert_matrix(
+        hermitian,
+        FactorizationPolicy(
+            "lu",
+            derivative_solve=LinearDerivativeSolvePolicy(route="primal-factors"),
+        ),
+    )
     inverse = inverse_result.value
     dimension = metric.shape[-1]
     ricci_samples = []
@@ -155,8 +169,7 @@ def evaluate_calabi_yau_ricci(
         jnp.abs(metric - jnp.conj(jnp.swapaxes(metric, -1, -2))),
         axis=(-2, -1),
     )
-    eigenvalues = jnp.linalg.eigvalsh(hermitian)
-    minimum = jnp.min(eigenvalues, axis=-1)
+    minimum = _minimum_hermitian_eigenvalue(hermitian)
     norms = jnp.linalg.norm(ricci.reshape((ricci.shape[0], -1)), axis=-1)
     finite = (
         jnp.all(inverse_result.successful)
@@ -188,6 +201,7 @@ def evaluate_calabi_yau_ricci(
     )
 
 
+@final
 class HarmonicKodairaSpencerPlan(StrictModule):
     """Finite Hodge projection of algebraic deformation representatives."""
 
@@ -255,6 +269,7 @@ class HarmonicKodairaSpencerPlan(StrictModule):
         self.plan_id = canonical_fingerprint(content)
 
 
+@final
 class HarmonicKodairaSpencerEvidence(StrictModule):
     closure_residuals: Array
     coclosure_residuals: Array
@@ -266,6 +281,7 @@ class HarmonicKodairaSpencerEvidence(StrictModule):
     evidence_id: str = eqx.field(static=True)
 
 
+@final
 class PreparedHarmonicKodairaSpencer(StrictModule):
     plan: HarmonicKodairaSpencerPlan
     harmonic_basis: Array
@@ -288,17 +304,20 @@ def prepare_harmonic_kodaira_spencer(
     metric = np.asarray(plan.inner_product)
     laplacian = closure.conj().T @ closure + coclosure.conj().T @ coclosure
     factor = np.linalg.cholesky(metric)
-    inverse_factor = np.linalg.inv(factor)
-    transformed = inverse_factor @ laplacian @ inverse_factor.conj().T
+    left_reduced = solve_triangular(factor, laplacian, lower=True)
+    transformed = solve_triangular(factor, left_reduced.conj().T, lower=True).conj().T
     transformed = 0.5 * (transformed + transformed.conj().T)
     eigenvalues, eigenvectors = np.linalg.eigh(transformed)
     mask = eigenvalues <= plan.harmonic_tolerance
     if not np.any(mask):
         raise ValueError("Discrete Hodge operator has no admitted harmonic subspace.")
-    harmonic_basis = inverse_factor.conj().T @ eigenvectors[:, mask]
+    harmonic_basis = solve_triangular(
+        factor, eigenvectors[:, mask], lower=True, trans="C"
+    )
     harmonic_gram = harmonic_basis.conj().T @ metric @ harmonic_basis
+    harmonic_factor = np.linalg.cholesky(harmonic_gram)
     harmonic_basis = (
-        harmonic_basis @ np.linalg.inv(np.linalg.cholesky(harmonic_gram)).conj().T
+        solve_triangular(harmonic_factor, harmonic_basis.conj().T, lower=True).conj().T
     )
     algebraic = np.asarray(plan.algebraic_representatives)
     coefficients = harmonic_basis.conj().T @ metric @ algebraic
@@ -362,6 +381,7 @@ def prepare_harmonic_kodaira_spencer(
     )
 
 
+@final
 class HarmonicModuliObservables(StrictModule):
     weil_petersson_metric: Array
     yukawa_tensor: Array
@@ -410,7 +430,7 @@ def evaluate_harmonic_moduli_observables(
         / volume
     )
     hermiticity = jnp.max(jnp.abs(metric - jnp.conj(metric.T)))
-    minimum = jnp.min(jnp.linalg.eigvalsh(0.5 * (metric + jnp.conj(metric.T))))
+    minimum = _minimum_hermitian_eigenvalue(metric)
     permutations = (
         yukawa,
         jnp.transpose(yukawa, (1, 0, 2)),
@@ -562,7 +582,7 @@ def assess_complex_moduli_atlas(
             transition_residual,
             float(np.linalg.norm(target_local - target.local(point))),
         )
-        transition = target.global_to_local @ np.linalg.inv(source.global_to_local)
+        transition = np.linalg.solve(source.global_to_local.T, target.global_to_local.T).T
         monodromy = transition @ monodromy
     closed = np.linalg.norm(points[-1] - points[0]) <= tolerance
     monodromy_residual = (
@@ -592,6 +612,7 @@ def assess_complex_moduli_atlas(
     )
 
 
+@final
 class PeriodTransportPlan(StrictModule):
     """Piecewise Gauss–Manin transport with pairing-preservation evidence."""
 
@@ -636,6 +657,7 @@ class PeriodTransportPlan(StrictModule):
         self.plan_id = canonical_fingerprint(content)
 
 
+@final
 class PeriodMonodromyEvidence(StrictModule):
     period_history: Array
     monodromy: Array
@@ -692,6 +714,7 @@ def transport_calabi_yau_periods(
     )
 
 
+@final
 class KahlerModuliPlan(StrictModule):
     divisor_labels: tuple[str, ...] = eqx.field(static=True)
     intersection_tensor: Array
@@ -733,6 +756,7 @@ class KahlerModuliPlan(StrictModule):
         self.plan_id = canonical_fingerprint(content)
 
 
+@final
 class KahlerModuliEvidence(StrictModule):
     total_volume: Array
     divisor_volumes: Array
@@ -777,7 +801,7 @@ def evaluate_kahler_moduli(
     metric = jax.hessian(lambda point: -jnp.log(volume(point)))(values)
     metric = 0.5 * (metric + metric.T)
     margins = plan.cone_normals @ values
-    minimum = jnp.min(jnp.linalg.eigvalsh(metric))
+    minimum = _minimum_hermitian_eigenvalue(metric)
     accepted = (
         jnp.all(jnp.isfinite(metric))
         & (total > 0.0)
@@ -914,6 +938,7 @@ def certify_calabi_yau_topology(
     )
 
 
+@final
 class ProjectiveVarietyPlan(StrictModule):
     """Canonical sparse hypersurface, complete-intersection, or toric CY family."""
 
@@ -1009,6 +1034,7 @@ class ProjectiveVarietyPlan(StrictModule):
         return self.system.jacobian(point)
 
 
+@final
 class ProjectiveVarietyEvidence(StrictModule):
     equation_residuals: Array
     jacobian_singular_values: Array

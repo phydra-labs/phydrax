@@ -61,6 +61,7 @@ struct Block {
 };
 
 struct Registration {
+  std::string session_id;
   std::int64_t registration = 0;
   std::int64_t state = 0;
   std::vector<std::int64_t> part_nodes, part_cells;
@@ -107,6 +108,7 @@ void require_finite(exchange::Array const& coordinates) {
 
 // Validated registration request, identical on every rank.
 struct Layout {
+  std::string session_id;
   std::int64_t parts = 0;
   int fringe = 1;
   int exclusion = 0;
@@ -117,6 +119,9 @@ struct Layout {
 Layout validate_registration(exchange::Input const& input, Value const& parameters,
                              int ranks) {
   Layout layout;
+  layout.session_id = parameters.at("session_id").as_string();
+  if (layout.session_id.empty())
+    throw std::invalid_argument("TIOGA parameter session_id must be nonempty");
   layout.fringe = static_cast<int>(integer_parameter(parameters, "fringe_layers", 1, int32_max));
   layout.exclusion =
       static_cast<int>(integer_parameter(parameters, "exclusion_layers", 0, int32_max));
@@ -372,27 +377,204 @@ Value connect_and_report(worker::Request const& request, std::unique_ptr<Registr
   return result;
 }
 
+constexpr std::size_t mpi_chunk_limit = 1u << 26;
+
+template <class T>
+void mpi_bcast_chunked(T* data, std::size_t count, MPI_Datatype datatype, int root, MPI_Comm comm) {
+  std::size_t offset = 0;
+  while (offset < count) {
+    int const chunk = static_cast<int>(std::min(count - offset, mpi_chunk_limit));
+    MPI_Bcast(data + offset, chunk, datatype, root, comm);
+    offset += static_cast<std::size_t>(chunk);
+  }
+}
+
+template <class T>
+void mpi_send_chunked(T const* data, std::size_t count, MPI_Datatype datatype, int destination,
+                      int tag, MPI_Comm comm) {
+  std::size_t offset = 0;
+  while (offset < count) {
+    int const chunk = static_cast<int>(std::min(count - offset, mpi_chunk_limit));
+    MPI_Send(data + offset, chunk, datatype, destination, tag, comm);
+    offset += static_cast<std::size_t>(chunk);
+  }
+}
+
+template <class T>
+void mpi_recv_chunked(T* data, std::size_t count, MPI_Datatype datatype, int source, int tag,
+                      MPI_Comm comm) {
+  std::size_t offset = 0;
+  while (offset < count) {
+    int const chunk = static_cast<int>(std::min(count - offset, mpi_chunk_limit));
+    MPI_Recv(data + offset, chunk, datatype, source, tag, comm, MPI_STATUS_IGNORE);
+    offset += static_cast<std::size_t>(chunk);
+  }
+}
+
+std::unique_ptr<Block> allocate_block(Layout const& layout, int part,
+                                      std::int64_t const* block_arities,
+                                      std::int64_t const* block_cells, std::int64_t wall_count,
+                                      std::int64_t overset_count) {
+  auto block = std::make_unique<Block>();
+  block->part = part;
+  std::int64_t const node_begin = layout.node_offsets[part];
+  std::int64_t const nodes = layout.part_nodes[part];
+  std::int64_t const cells = layout.part_cells[part];
+  block->xyz.resize(3 * static_cast<std::size_t>(nodes));
+  block->node_gids.resize(static_cast<std::size_t>(nodes));
+  for (std::int64_t node = 0; node < nodes; ++node)
+    block->node_gids[static_cast<std::size_t>(node)] =
+        static_cast<std::uint64_t>(node_begin + node);
+  block->cell_gids.resize(static_cast<std::size_t>(cells));
+  for (std::int64_t cell = 0; cell < cells; ++cell)
+    block->cell_gids[static_cast<std::size_t>(cell)] =
+        static_cast<std::uint64_t>(layout.cell_offsets[part] + cell);
+  for (std::int64_t index = layout.first_block[part]; index < layout.first_block[part + 1];
+       ++index) {
+    block->arities.push_back(static_cast<int>(block_arities[index]));
+    block->counts.push_back(static_cast<int>(block_cells[index]));
+    block->connectivity.emplace_back(
+        static_cast<std::size_t>(block_arities[index] * block_cells[index]));
+  }
+  for (auto& rows : block->connectivity) block->routes.push_back(rows.data());
+  block->walls.resize(static_cast<std::size_t>(wall_count));
+  block->overset.resize(static_cast<std::size_t>(overset_count));
+  block->node_blank.assign(static_cast<std::size_t>(nodes), 1);
+  block->cell_blank.assign(static_cast<std::size_t>(cells), 1);
+  return block;
+}
+
 Value register_parts(worker::Request const& request, std::unique_ptr<Registration>& resident,
                      Communicator const& world) {
   std::optional<exchange::Input> input;
   Layout layout;
+  std::vector<std::int64_t> block_arities, block_cells, wall_counts, overset_counts;
   worker::agreed(world.comm, [&] {
+    if (world.rank != 0) return;
     input.emplace(request.input());
     layout = validate_registration(*input, request.parameters, world.size);
+    if (world.size > 1) {
+      block_arities = input->get("block_arities").to_vector<std::int64_t>();
+      block_cells = input->get("block_cells").to_vector<std::int64_t>();
+      auto const* walls = input->get("wall_offsets").data<std::int64_t>();
+      auto const* overset = input->get("overset_offsets").data<std::int64_t>();
+      wall_counts.resize(static_cast<std::size_t>(layout.parts));
+      overset_counts.resize(static_cast<std::size_t>(layout.parts));
+      for (std::int64_t part = 0; part < layout.parts; ++part) {
+        wall_counts[static_cast<std::size_t>(part)] = walls[part + 1] - walls[part];
+        overset_counts[static_cast<std::size_t>(part)] = overset[part + 1] - overset[part];
+      }
+    }
   });
+  if (world.size > 1) {
+    std::int64_t header[5] = {0, 0, 0, 0, 0};
+    if (world.rank == 0) {
+      header[0] = layout.parts;
+      header[1] = layout.fringe;
+      header[2] = layout.exclusion;
+      header[3] = static_cast<std::int64_t>(block_arities.size());
+      header[4] = static_cast<std::int64_t>(layout.session_id.size());
+    }
+    MPI_Bcast(header, 5, MPI_INT64_T, 0, world.comm);
+    std::size_t const parts = static_cast<std::size_t>(header[0]);
+    std::size_t const blocks = static_cast<std::size_t>(header[3]);
+    worker::agreed(world.comm, [&] {
+      if (world.rank == 0) return;
+      layout.parts = header[0];
+      layout.fringe = static_cast<int>(header[1]);
+      layout.exclusion = static_cast<int>(header[2]);
+      layout.session_id.resize(static_cast<std::size_t>(header[4]));
+      layout.part_nodes.resize(parts);
+      layout.part_cells.resize(parts);
+      layout.first_block.resize(parts + 1);
+      block_arities.resize(blocks);
+      block_cells.resize(blocks);
+      wall_counts.resize(parts);
+      overset_counts.resize(parts);
+    });
+    mpi_bcast_chunked(layout.session_id.data(), layout.session_id.size(), MPI_CHAR, 0, world.comm);
+    mpi_bcast_chunked(layout.part_nodes.data(), parts, MPI_INT64_T, 0, world.comm);
+    mpi_bcast_chunked(layout.part_cells.data(), parts, MPI_INT64_T, 0, world.comm);
+    mpi_bcast_chunked(layout.first_block.data(), parts + 1, MPI_INT64_T, 0, world.comm);
+    mpi_bcast_chunked(block_arities.data(), blocks, MPI_INT64_T, 0, world.comm);
+    mpi_bcast_chunked(block_cells.data(), blocks, MPI_INT64_T, 0, world.comm);
+    mpi_bcast_chunked(wall_counts.data(), parts, MPI_INT64_T, 0, world.comm);
+    mpi_bcast_chunked(overset_counts.data(), parts, MPI_INT64_T, 0, world.comm);
+    if (world.rank != 0) {
+      layout.node_offsets.resize(parts + 1, 0);
+      layout.cell_offsets.resize(parts + 1, 0);
+      for (std::size_t part = 0; part < parts; ++part) {
+        layout.node_offsets[part + 1] = layout.node_offsets[part] + layout.part_nodes[part];
+        layout.cell_offsets[part + 1] = layout.cell_offsets[part] + layout.part_cells[part];
+      }
+    }
+  }
   // A new registration replaces the resident one on every rank only after the
   // request was admitted collectively.
   std::unique_ptr<Registration> working;
   worker::agreed(world.comm, [&] {
     resident.reset();
     working = std::make_unique<Registration>();
+    working->session_id = layout.session_id;
     working->registration = request.sequence;
     working->part_nodes = layout.part_nodes;
     working->part_cells = layout.part_cells;
+    for (std::int64_t part = world.rank; part < layout.parts; part += world.size) {
+      if (world.rank == 0) {
+        working->blocks.push_back(build_block(*input, layout, static_cast<int>(part)));
+      } else {
+        working->blocks.push_back(allocate_block(
+            layout, static_cast<int>(part), block_arities.data(), block_cells.data(),
+            wall_counts[static_cast<std::size_t>(part)],
+            overset_counts[static_cast<std::size_t>(part)]));
+      }
+    }
   });
+  if (world.size > 1) {
+    if (world.rank == 0) {
+      auto const* xyz = input->get("coordinates").data<double>();
+      auto const* connectivity = input->get("connectivity").data<std::int32_t>();
+      auto const* wall_offsets = input->get("wall_offsets").data<std::int64_t>();
+      auto const* wall_nodes = input->get("wall_nodes").data<std::int32_t>();
+      auto const* overset_offsets = input->get("overset_offsets").data<std::int64_t>();
+      auto const* overset_nodes = input->get("overset_nodes").data<std::int32_t>();
+      for (std::int64_t part = 0; part < layout.parts; ++part) {
+        int const owner = static_cast<int>(part % world.size);
+        if (owner == 0) continue;
+        std::size_t const nodes = static_cast<std::size_t>(layout.part_nodes[part]);
+        mpi_send_chunked(xyz + 3 * layout.node_offsets[part], 3 * nodes, MPI_DOUBLE, owner, 10,
+                         world.comm);
+        for (std::int64_t index = layout.first_block[part]; index < layout.first_block[part + 1];
+             ++index) {
+          std::size_t const count =
+              static_cast<std::size_t>(layout.block_entries[index + 1] - layout.block_entries[index]);
+          mpi_send_chunked(connectivity + layout.block_entries[index], count, MPI_INT32_T, owner,
+                           11, world.comm);
+        }
+        mpi_send_chunked(wall_nodes + wall_offsets[part],
+                         static_cast<std::size_t>(wall_counts[part]), MPI_INT32_T, owner, 12,
+                         world.comm);
+        mpi_send_chunked(overset_nodes + overset_offsets[part],
+                         static_cast<std::size_t>(overset_counts[part]), MPI_INT32_T, owner, 13,
+                         world.comm);
+      }
+    } else {
+      for (auto& block : working->blocks) {
+        mpi_recv_chunked(block->xyz.data(), block->xyz.size(), MPI_DOUBLE, 0, 10, world.comm);
+        for (auto& rows : block->connectivity) {
+          mpi_recv_chunked(rows.data(), rows.size(), MPI_INT32_T, 0, 11, world.comm);
+          for (int& entry : rows) entry += 1;
+        }
+        mpi_recv_chunked(block->walls.data(), block->walls.size(), MPI_INT32_T, 0, 12, world.comm);
+        for (int& entry : block->walls) entry += 1;
+        mpi_recv_chunked(block->overset.data(), block->overset.size(), MPI_INT32_T, 0, 13,
+                         world.comm);
+        for (int& entry : block->overset) entry += 1;
+      }
+    }
+  }
+  input.reset();
   worker::agreed(world.comm, [&] {
-    for (std::int64_t part = world.rank; part < layout.parts; part += world.size)
-      working->blocks.push_back(build_block(*input, layout, static_cast<int>(part)));
     working->assembler = std::make_unique<TIOGA::tioga>();
     working->assembler->setCommunicator(world.library, world.rank, world.size);
     int fringe = layout.fringe, exclusion = layout.exclusion;
@@ -406,12 +588,16 @@ Value register_parts(worker::Request const& request, std::unique_ptr<Registratio
 
 Value move_parts(worker::Request const& request, std::unique_ptr<Registration>& resident,
                  Communicator const& world) {
+  std::string const session_id = request.parameters.at("session_id").as_string();
   std::int64_t const registration = request.parameters.at("registration").as_int();
   std::int64_t const state = request.parameters.at("state").as_int();
   std::vector<std::int64_t> starts;
-  std::vector<double> moved_coordinates;
+  std::optional<exchange::Input> input;
   worker::agreed(world.comm, [&] {
-    if (!resident || resident->registration != registration)
+    if (session_id.empty())
+      throw std::invalid_argument("TIOGA parameter session_id must be nonempty");
+    if (!resident || resident->session_id != session_id ||
+        resident->registration != registration)
       throw worker::Failure(
           "invalid_request",
           "The TIOGA registration is not resident in this worker session");
@@ -419,11 +605,12 @@ Value move_parts(worker::Request const& request, std::unique_ptr<Registration>& 
       throw worker::Failure(
           "invalid_request",
           "The TIOGA registration moved since the supplied assembly state");
-    auto const input = request.input();
-    auto const& moved = input.require("moved_parts", DType::int64, {-1});
-    auto const* part = moved.data<std::int64_t>();
     std::int64_t const parts = static_cast<std::int64_t>(resident->part_nodes.size());
     starts.assign(static_cast<std::size_t>(parts), -1);
+    if (world.rank != 0) return;
+    input.emplace(request.input());
+    auto const& moved = input->require("moved_parts", DType::int64, {-1});
+    auto const* part = moved.data<std::int64_t>();
     std::int64_t nodes = 0;
     for (std::uint64_t index = 0; index < moved.count(); ++index) {
       if (part[index] < 0 || part[index] >= parts ||
@@ -436,19 +623,40 @@ Value move_parts(worker::Request const& request, std::unique_ptr<Registration>& 
     if (moved.count() == 0)
       throw std::invalid_argument("A TIOGA motion requires moved parts");
     auto const& coordinates =
-        input.require("coordinates", DType::float64, {nodes, 3});
+        input->require("coordinates", DType::float64, {nodes, 3});
     require_finite(coordinates);
-    auto const* first = coordinates.data<double>();
-    moved_coordinates.assign(first, first + coordinates.count());
   });
+  if (world.size > 1)
+    mpi_bcast_chunked(starts.data(), starts.size(), MPI_INT64_T, 0, world.comm);
   // Any failure from here on leaves no resident registration on every rank.
   std::unique_ptr<Registration> working = std::move(resident);
-  worker::agreed(world.comm, [&] {
-    auto const* xyz = moved_coordinates.data();
+  if (world.rank == 0) {
+    auto const* xyz = input->get("coordinates").data<double>();
     for (auto& block : working->blocks) {
       std::int64_t const start = starts[static_cast<std::size_t>(block->part)];
       if (start < 0) continue;
       std::copy(xyz + 3 * start, xyz + 3 * start + block->xyz.size(), block->xyz.begin());
+    }
+    if (world.size > 1) {
+      std::int64_t const parts = static_cast<std::int64_t>(working->part_nodes.size());
+      for (std::int64_t part = 0; part < parts; ++part) {
+        int const owner = static_cast<int>(part % world.size);
+        std::int64_t const start = starts[static_cast<std::size_t>(part)];
+        if (owner == 0 || start < 0) continue;
+        std::size_t const count = 3 * static_cast<std::size_t>(working->part_nodes[part]);
+        mpi_send_chunked(xyz + 3 * start, count, MPI_DOUBLE, owner, 20, world.comm);
+      }
+    }
+    input.reset();
+  } else {
+    for (auto& block : working->blocks) {
+      if (starts[static_cast<std::size_t>(block->part)] < 0) continue;
+      mpi_recv_chunked(block->xyz.data(), block->xyz.size(), MPI_DOUBLE, 0, 20, world.comm);
+    }
+  }
+  worker::agreed(world.comm, [&] {
+    for (auto& block : working->blocks) {
+      if (starts[static_cast<std::size_t>(block->part)] < 0) continue;
       register_block(*working->assembler, *block);
     }
     working->assembler->profile();

@@ -16,7 +16,7 @@ selects disjoint 2-rings, drafts, guards, certifies and commits them.
   ranked sheet-interior (0), feature curve (1), feature corner (2) or fixed
   wire (3); the survivor keeps the higher-ranked position, equal-ranked curve
   vertices collapse only along their curve, corners and fixed vertices are
-  never removed, and the generalized link condition (common neighbours equal
+  never removed, and the generalized link condition (common neighbors equal
   the opposite vertices of the collapsing faces) refuses pinches and
   duplicate edges on non-manifold stars.
 - **Flip** replaces the diagonal of two coplanar-enough faces of one sheet
@@ -320,7 +320,7 @@ def remesh_edge_flags(
     )
 
 
-RemeshProposal: TypeAlias = EdgeSplitProposal | EdgeCollapseProposal | EdgeFlipProposal
+type RemeshProposal = EdgeSplitProposal | EdgeCollapseProposal | EdgeFlipProposal
 
 
 def propose_remesh(

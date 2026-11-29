@@ -6,13 +6,13 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-import meshio
 import numpy as np
 import pytest
 
 import phydrax as phx
 from phydrax.domain import Boundary
 from phydrax.enforcement import enforce_dirichlet
+from phydrax.interchange._mesh_table import NativeCellBlock, NativeMeshData
 
 
 def test_geometry2d_sdf_signs_and_boundary() -> None:
@@ -24,10 +24,10 @@ def test_geometry2d_sdf_signs_and_boundary() -> None:
             [0.5, 0.5, 0.0],
             [-0.5, 0.5, 0.0],
         ],
-        dtype="float64",
+        dtype=np.float64,
     )
-    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype="int64")
-    m = meshio.Mesh(points=pts, cells=[("triangle", faces)])
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    m = NativeMeshData(pts, (NativeCellBlock("triangle", faces),))
 
     geom = phx.domain.GeometryDomain(
         phx.geometry.planar_region_from_source(m, recenter=False).compile()
@@ -87,7 +87,7 @@ def _scaled_square(scale: float) -> phx.domain.GeometryDomain:
     faces = np.array([[0, 1, 2], [0, 2, 3]], dtype="int64")
     return phx.domain.GeometryDomain(
         phx.geometry.planar_region_from_source(
-            meshio.Mesh(points=points, cells=[("triangle", faces)]),
+            NativeMeshData(points, (NativeCellBlock("triangle", faces),)),
             recenter=False,
         ).compile()
     )

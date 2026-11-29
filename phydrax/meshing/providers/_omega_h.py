@@ -18,7 +18,7 @@ import os
 import threading
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
-from typing import Any, NamedTuple
+from typing import Any, final, NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -26,23 +26,34 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
-from ..._external_runtime import NativeWorkerCall, NativeWorkerPolicy
+from ..._external_runtime import (
+    NativeWorkerCall,
+    NativeWorkerIdentity,
+    NativeWorkerPolicy,
+)
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from ..._frozendict import frozendict
 from ..._identity import SemanticProvenance
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...discretization import CellBlock, CellMesh, CellPartition
+from ...discretization import (
+    CellBlock,
+    CellMesh,
+    CellPartition,
+    PolygonalConnectivity,
+    PolyhedralConnectivity,
+    TetrahedralConnectivity,
+)
 from ...typing import checked
 from .._assembly import MeshPart
 from .._association import BRepAssociationTransfer
-from .._canonical import canonicalize_cell_mesh, certify_cell_mesh
+from .._canonical import canonicalize_cell_mesh
 from .._contracts import (
     MeshingCapability,
     MeshingDerivativeMode,
     MeshingExecutionMode,
     MeshingFailure,
     MeshingFailureCategory,
-    MeshingLimits,
     MeshingOperation,
     MeshingProviderInfo,
     MeshingSourceKind,
@@ -57,6 +68,14 @@ from .._trace import (
     MeshingStageReport,
     MeshingStageStatus,
     MeshingTrace,
+)
+from ._external_common import (
+    _certify_adapted_mesh,
+    _conversion as _conversion_failure,
+    _entity_scope,
+    _require_affine as _require_affine_geometry,
+    _row_positions,
+    _rows_of,
 )
 from ._worker import ProviderWorker
 
@@ -129,6 +148,7 @@ def _on_vertices(transfer: OmegaHFieldTransfer, /) -> bool:
             raise ValueError(f"Unsupported Omega_h field transfer {transfer!r}.")
 
 
+@final
 class OmegaHOptions(StrictModule, NonTrainableState):
     """Explicit Omega_h ``AdaptOpts`` targets, passed to the library verbatim.
 
@@ -194,21 +214,30 @@ class OmegaHOptions(StrictModule, NonTrainableState):
                 "Length targets require 0 < min_length_desired < max_length_desired "
                 "<= max_length_allowed."
             )
-        qualities = tuple(
-            None if value is None else _real(value, name)
-            for value, name in (
-                (min_quality_allowed, "min_quality_allowed"),
-                (min_quality_desired, "min_quality_desired"),
-            )
+        min_quality = (
+            None
+            if min_quality_allowed is None
+            else _real(min_quality_allowed, "min_quality_allowed")
         )
-        if any(value is not None and not 0.0 <= value <= 1.0 for value in qualities) or (
-            # ty: ignore[unsupported-operator]
-            None not in qualities and qualities[0] > qualities[1]
+        desired_quality = (
+            None
+            if min_quality_desired is None
+            else _real(min_quality_desired, "min_quality_desired")
+        )
+        if (
+            (min_quality is not None and not 0.0 <= min_quality <= 1.0)
+            or (desired_quality is not None and not 0.0 <= desired_quality <= 1.0)
+            or (
+                min_quality is not None
+                and desired_quality is not None
+                and min_quality > desired_quality
+            )
         ):
             raise ValueError(
                 "Quality targets require 0 <= min_quality_allowed <= "
                 "min_quality_desired <= 1."
             )
+        qualities = (min_quality, desired_quality)
         layers = _integer(nsliver_layers, "nsliver_layers", 0, 99)
         flags = tuple(
             _flag(value, name)
@@ -261,6 +290,7 @@ class OmegaHOptions(StrictModule, NonTrainableState):
         }
 
 
+@final
 class OmegaHField(StrictModule, NonTrainableState):
     """One field declared for transfer through Omega_h adaptation.
 
@@ -341,6 +371,7 @@ class OmegaHField(StrictModule, NonTrainableState):
         )
 
 
+@final
 class OmegaHTransferredField(StrictModule, NonTrainableState):
     """A declared field after adaptation, bound to the adapted target."""
 
@@ -378,8 +409,13 @@ class OmegaHTransferredField(StrictModule, NonTrainableState):
         )
 
 
+@final
 class OmegaHFieldEvidence(StrictModule, NonTrainableState):
-    """Transfer method and, for conservative fields, Omega_h's owned integrals."""
+    """Transfer method and, for conservative fields, Omega_h's owned integrals.
+
+    ``field_id`` is the identity of the source ``OmegaHField`` the evidence
+    binds; it is retained so the evidence identity can be recomputed on restore.
+    """
 
     name: str = eqx.field(static=True)
     transfer: OmegaHFieldTransfer = eqx.field(static=True)
@@ -387,32 +423,42 @@ class OmegaHFieldEvidence(StrictModule, NonTrainableState):
     diffusion_tolerance: float | None = eqx.field(static=True)
     integral_before: Array | None
     integral_after: Array | None
+    field_id: str = eqx.field(static=True)
     evidence_id: str = eqx.field(static=True)
 
-    @checked
     def __init__(
         self,
-        field: OmegaHField,
+        name: str,
+        transfer: OmegaHFieldTransfer,
         method: str,
+        diffusion_tolerance: float | None,
         integral_before: ArrayLike | None,
         integral_after: ArrayLike | None,
+        field_id: str,
         /,
     ) -> None:
+        if not isinstance(transfer, OmegaHFieldTransfer):
+            raise TypeError("transfer must be OmegaHFieldTransfer.")
+        if not isinstance(field_id, str) or not field_id:
+            raise ValueError("Omega_h field evidence must name its source field.")
         before = (
             None if integral_before is None else np.asarray(integral_before, np.float64)
         )
         after = None if integral_after is None else np.asarray(integral_after, np.float64)
-        conservative = field.transfer is OmegaHFieldTransfer.CONSERVE
+        conservative = transfer is OmegaHFieldTransfer.CONSERVE
         if (before is None) == conservative or (after is None) == conservative:
             raise ValueError("Integrals are reported exactly for conservative fields.")
-        self.name, self.transfer, self.method = field.name, field.transfer, str(method)
-        self.diffusion_tolerance = field.diffusion_tolerance
+        self.name, self.transfer, self.method = str(name), transfer, str(method)
+        self.diffusion_tolerance = (
+            None if diffusion_tolerance is None else float(diffusion_tolerance)
+        )
         self.integral_before = None if before is None else jnp.asarray(before)
         self.integral_after = None if after is None else jnp.asarray(after)
+        self.field_id = field_id
         self.evidence_id = canonical_fingerprint(
             {
                 "kind": "omega-h-field-evidence",
-                "field": field.field_id,
+                "field": field_id,
                 "method": self.method,
                 "integral_before": None if before is None else before.tolist(),
                 "integral_after": None if after is None else after.tolist(),
@@ -420,6 +466,7 @@ class OmegaHFieldEvidence(StrictModule, NonTrainableState):
         )
 
 
+@final
 class OmegaHClassification(StrictModule, NonTrainableState):
     """Omega_h class IDs of the named organization carried through adaptation.
 
@@ -480,6 +527,7 @@ class OmegaHClassification(StrictModule, NonTrainableState):
         )
 
 
+@final
 class OmegaHPartition(StrictModule, NonTrainableState):
     """One rank's ghosted Omega_h partition in native local order.
 
@@ -552,12 +600,28 @@ class OmegaHPartition(StrictModule, NonTrainableState):
         return ~self.facet_owned
 
 
+def _canonical_record(value: Any, /) -> Any:
+    """A worker JSON record as immutable, key-sorted canonical content."""
+    if isinstance(value, Mapping):
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("Omega_h worker record keys must be strings.")
+        return frozendict({key: _canonical_record(value[key]) for key in sorted(value)})
+    if isinstance(value, (list, tuple)):
+        return tuple(_canonical_record(item) for item in value)
+    if value is None or type(value) in (bool, int, float, str):
+        return value
+    raise TypeError("Omega_h worker records hold JSON values only.")
+
+
+@final
 class OmegaHAdaptationEvidence(StrictModule, NonTrainableState):
     """What Omega_h was asked to do, what it achieved, and which session ran it.
 
     Quality is Omega_h's element quality measured in the metric (1 for the
     regular simplex); lengths are edge lengths in the adapted metric (the
-    extremes of Omega_h's length histogram).
+    extremes of Omega_h's length histogram). ``record`` is the worker's result
+    record in canonical form (mappings as ``frozendict``, sequences as tuples);
+    every summary field derives from it and ``evidence_id`` hashes it.
     """
 
     options: OmegaHOptions
@@ -578,6 +642,7 @@ class OmegaHAdaptationEvidence(StrictModule, NonTrainableState):
     identity_id: str = eqx.field(static=True)
     sequence: int = eqx.field(static=True)
     peak_rss_bytes: int = eqx.field(static=True)
+    record: frozendict = eqx.field(static=True)
     evidence_id: str = eqx.field(static=True)
 
     @checked
@@ -586,43 +651,53 @@ class OmegaHAdaptationEvidence(StrictModule, NonTrainableState):
         options: OmegaHOptions,
         fields: tuple[OmegaHFieldEvidence, ...],
         record: Mapping[str, Any],
-        call: NativeWorkerCall,
-        identity_id: str,
         /,
+        *,
+        session_id: str,
+        identity_id: str,
+        sequence: int,
+        peak_rss_bytes: int,
     ) -> None:
         if not all(isinstance(value, OmegaHFieldEvidence) for value in fields):
             raise TypeError("fields must contain OmegaHFieldEvidence values.")
+        frozen = _canonical_record(record)
+        if not isinstance(frozen, frozendict):
+            raise TypeError("The Omega_h worker record must be a mapping.")
         self.options = options
-        self.min_quality_allowed = float(record["options"]["min_quality_allowed"])
-        self.min_quality_desired = float(record["options"]["min_quality_desired"])
-        self.iterations = int(record["iterations"])
-        self.minimum_quality = float(record["minimum_quality"])
-        self.maximum_quality = float(record["maximum_quality"])
-        self.minimum_length = float(record["minimum_length"])
-        self.maximum_length = float(record["maximum_length"])
-        self.vertex_count = int(record["vertex_count"])
-        self.cell_count = int(record["cell_count"])
-        self.facet_count = int(record["facet_count"])
+        self.min_quality_allowed = float(frozen["options"]["min_quality_allowed"])
+        self.min_quality_desired = float(frozen["options"]["min_quality_desired"])
+        self.iterations = int(frozen["iterations"])
+        self.minimum_quality = float(frozen["minimum_quality"])
+        self.maximum_quality = float(frozen["maximum_quality"])
+        self.minimum_length = float(frozen["minimum_length"])
+        self.maximum_length = float(frozen["maximum_length"])
+        self.vertex_count = int(frozen["vertex_count"])
+        self.cell_count = int(frozen["cell_count"])
+        self.facet_count = int(frozen["facet_count"])
         self.generated_facet_classes = int(
-            record["classification"]["generated_facet_classes"]
+            frozen["classification"]["generated_facet_classes"]
         )
         self.fields = tuple(fields)
-        self.ranks = int(record["ranks"])
-        self.session_id = str(call.evidence["session_id"])
+        self.ranks = int(frozen["ranks"])
+        self.session_id = str(session_id)
         self.identity_id = str(identity_id)
-        self.sequence = call.sequence
-        self.peak_rss_bytes = int(call.evidence["peak_rss_bytes"])
+        self.sequence = int(sequence)
+        self.peak_rss_bytes = int(peak_rss_bytes)
+        self.record = frozen
+        # Mappings and sequences hash by content, so this equals the hash of
+        # the worker's own JSON record.
         self.evidence_id = canonical_fingerprint(
             {
                 "kind": "omega-h-adaptation-evidence",
                 "options": options.options_id,
-                "record": dict(record),
+                "record": frozen,
                 "fields": [value.evidence_id for value in fields],
                 "identity": self.identity_id,
             }
         )
 
 
+@final
 class OmegaHAdaptationResult(StrictModule, NonTrainableState):
     """Adapted Omega_h carrier with native rank residence and transfer evidence.
 
@@ -742,46 +817,45 @@ def _failure(category: MeshingFailureCategory, message: str, /) -> MeshingFailur
 
 
 def _conversion(message: str, /) -> MeshingFailure:
-    return _failure(
-        MeshingFailureCategory.CONVERSION_FAILED, f"Omega_h output: {message}"
-    )
-
-
-def _rows_of(identifiers: np.ndarray, requested: ArrayLike, /) -> np.ndarray:
-    """Rows of the unique ``identifiers`` holding each ``requested`` ID."""
-    wanted = np.asarray(requested, dtype=np.int64)
-    order = np.argsort(identifiers, kind="stable")
-    located = np.minimum(
-        np.searchsorted(identifiers, wanted, sorter=order), identifiers.size - 1
-    )
-    rows = order[located]
-    if not np.array_equal(identifiers[rows], wanted):
-        raise ValueError("A scope names entities outside the source mesh.")
-    return rows
-
-
-def _entity_scope(mesh: CellMesh, dimension: int, identifiers: np.ndarray, /) -> Any:
-    return MeshingScope(
-        mesh.mesh_id,
-        mesh.numeric_version,
-        MeshingEntityKind.MESH,
-        dimension,
-        mesh.entity_set(dimension).entity_set_id,
-        identifiers,
-    )
+    return _conversion_failure(f"Omega_h output: {message}", stage="omega_h")
 
 
 def _facet_rows(mesh: CellMesh, /) -> np.ndarray:
     """Local vertex rows of the facet entity set, in entity-set order."""
+    connectivity = mesh.connectivity
     match mesh.topological_dimension:
         case 2:
-            # ty: ignore[unresolved-attribute]
-            return np.asarray(mesh.connectivity.edges, dtype=np.int64)
+            if not isinstance(connectivity, PolygonalConnectivity):
+                raise ValueError("Omega_h 2-D meshes require PolygonalConnectivity.")
+            return np.asarray(connectivity.edges, dtype=np.int64)
         case 3:
-            # ty: ignore[unresolved-attribute]
-            return np.asarray(mesh.connectivity.faces, dtype=np.int64)
+            if isinstance(connectivity, TetrahedralConnectivity):
+                return np.asarray(connectivity.faces, dtype=np.int64)
+            if isinstance(connectivity, PolyhedralConnectivity):
+                offsets = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+                values = np.asarray(connectivity.face_vertex_values, dtype=np.int64)
+                if offsets.size == 0 or np.any(np.diff(offsets) != 3):
+                    raise ValueError(
+                        "Omega_h 3-D multi-block facets must all be triangular."
+                    )
+                return values.reshape(-1, 3)
+            raise ValueError(
+                "Omega_h 3-D meshes require tetrahedral or triangular-face "
+                "polyhedral connectivity."
+            )
         case _:
             raise ValueError("Omega_h facets exist for 2-D and 3-D simplices only.")
+
+
+def _require_affine(source: CellMeshingResult, /) -> None:
+    _require_affine_geometry(
+        source,
+        message=(
+            "Omega_h adapts affine simplices; curved (high-order) geometry would be "
+            "discarded."
+        ),
+        stage="omega_h",
+    )
 
 
 def _source_mesh(
@@ -802,6 +876,13 @@ def _source_mesh(
             MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
             "Omega_h adapts affine planar triangles and volume tetrahedra only.",
         )
+    _require_affine(source)
+    if mesh.periodic_topology is not None:
+        raise _failure(
+            MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
+            "Omega_h does not preserve periodic mesh topology; periodic quotient "
+            "carriers are unsupported.",
+        )
     if (
         source.boundary is not None
         or source.attributes
@@ -813,8 +894,7 @@ def _source_mesh(
             "through an association transfer; boundary surface models, attributes, "
             "and untransferred geometry associations cannot follow adaptation.",
         )
-    if source.associations:
-        # ty: ignore[unresolved-attribute]
+    if source.associations and transfer is not None:
         transfer.source_associations(source)
     if any(
         value.scope.entity_dimension not in (dimension - 1, dimension)
@@ -847,10 +927,16 @@ def _cell_classes(
     )
     zone_index = np.full(cell_ids.shape, -1, dtype=np.int64)
     membership = np.zeros((cell_ids.size, len(labels)), dtype=np.int64)
-    for index, zone in enumerate(zones):
-        zone_index[_rows_of(cell_ids, zone.scope.entity_ids)] = index
-    for index, label in enumerate(labels):
-        membership[_rows_of(cell_ids, label.scope.entity_ids), index] = 1
+    if zones or labels:
+        cell_order = np.argsort(cell_ids, kind="stable")
+        for index, zone in enumerate(zones):
+            zone_index[_rows_of(cell_ids, zone.scope.entity_ids, order=cell_order)] = (
+                index
+            )
+        for index, label in enumerate(labels):
+            membership[
+                _rows_of(cell_ids, label.scope.entity_ids, order=cell_order), index
+            ] = 1
     table, classes = _classes(np.column_stack((blocks, zone_index, membership)))
     names = tuple(block.name for block in source.mesh.blocks)
     return (
@@ -877,12 +963,21 @@ def _facet_classes(
     )
     zone_index = np.full(facet_ids.shape, -1, dtype=np.int64)
     membership = np.zeros((facet_ids.size, len(patches) + len(labels)), dtype=np.int64)
-    for index, patch in enumerate(patches):
-        membership[_rows_of(facet_ids, patch.scope.entity_ids), index] = 1
-    for index, zone in enumerate(zones):
-        zone_index[_rows_of(facet_ids, zone.scope.entity_ids)] = index
-    for index, label in enumerate(labels):
-        membership[_rows_of(facet_ids, label.scope.entity_ids), len(patches) + index] = 1
+    if patches or zones or labels:
+        facet_order = np.argsort(facet_ids, kind="stable")
+        for index, patch in enumerate(patches):
+            membership[
+                _rows_of(facet_ids, patch.scope.entity_ids, order=facet_order), index
+            ] = 1
+        for index, zone in enumerate(zones):
+            zone_index[_rows_of(facet_ids, zone.scope.entity_ids, order=facet_order)] = (
+                index
+            )
+        for index, label in enumerate(labels):
+            membership[
+                _rows_of(facet_ids, label.scope.entity_ids, order=facet_order),
+                len(patches) + index,
+            ] = 1
     named = (zone_index >= 0) | np.any(membership > 0, axis=1)
     keys = np.column_stack((zone_index, membership))[named]
     table, classes = _classes(keys) if keys.size else (keys, np.zeros(0, np.int32))
@@ -987,6 +1082,10 @@ def _carrier(
     order = np.argsort(vertex_ids, kind="stable")
     inverse = np.empty_like(order)
     inverse[order] = np.arange(order.size)
+    if inverse.size and inverse.max(initial=-1) > _LOCAL_INDEX_LIMIT:
+        raise _conversion(
+            "input local vertex indices exceed Omega_h's int32 representation"
+        )
     packed = _checked_metric(mesh, metric, vertex_ids)
     cells = np.concatenate([np.asarray(block.vertices) for block in mesh.blocks])
     cell_ids = np.concatenate(
@@ -1033,32 +1132,7 @@ def _carrier(
     return _Carrier(arrays, classification)
 
 
-def _refuse_resources(mesh: CellMesh, limits: MeshingLimits, /) -> None:
-    vertices = mesh.coordinates.shape[0]
-    cells = sum(block.cell_count for block in mesh.blocks)
-    connectivity = sum(block.vertices.size for block in mesh.blocks)
-    if (
-        vertices > limits.maximum_vertices
-        or cells > limits.maximum_cells
-        or connectivity > limits.maximum_connectivity_entries
-    ):
-        raise _failure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "Omega_h input exceeds configured entity limits.",
-        )
-
-
-def _refuse_bytes(arrays: Mapping[str, np.ndarray], limits: MeshingLimits, /) -> None:
-    # Payload plus a manifest allowance; the exchange enforces the exact bound.
-    estimate = sum(value.nbytes for value in arrays.values()) + 4096 + 256 * len(arrays)
-    if estimate > limits.maximum_data_bytes:
-        raise _failure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "Omega_h input exceeds maximum_data_bytes.",
-        )
-
-
-def _require(condition: bool, message: str, /) -> None:
+def _require(condition: bool | np.bool_, message: str, /) -> None:
     if not condition:
         raise _conversion(message)
 
@@ -1127,12 +1201,10 @@ def _rank_arrays(
         ),
     )
     _require(
-        # ty: ignore[invalid-argument-type]
         np.all(np.isfinite(result.coordinates)) and np.all(np.isfinite(metric)),
         "coordinates and metric must be finite",
     )
     _require(
-        # ty: ignore[invalid-argument-type]
         np.all((result.cells >= 0) & (result.cells < nv))
         and np.all((result.facet_vertices >= 0) & (result.facet_vertices < nv)),
         "connectivity references missing local vertices",
@@ -1180,7 +1252,6 @@ def _owner_rows(
     local = np.arange(identifiers.size) - offsets[resident_rank]
     indices = owner_indices.astype(np.int64)
     _require(
-        # ty: ignore[invalid-argument-type]
         np.all((indices >= 0) & (indices < counts[owner_ranks])),
         f"{kind} owner indices are out of range",
     )
@@ -1283,7 +1354,6 @@ def _verify_fields(merged: Mapping[str, Any], fields: tuple[OmegaHField, ...], /
     for field, values in zip(fields, merged["fields"], strict=True):
         rows = merged["vertex"][1] if _on_vertices(field.transfer) else merged["cell"][1]
         _require(
-            # ty: ignore[invalid-argument-type]
             np.all(np.isfinite(values)) and np.array_equal(values[rows], values),
             f"field {field.name!r} copies disagree with their owners",
         )
@@ -1388,19 +1458,12 @@ def _decode_outputs(
     call: NativeWorkerCall,
     dimension: int,
     fields: tuple[OmegaHField, ...],
-    limits: MeshingLimits,
     carrier: _Carrier,
     /,
 ) -> tuple[tuple[_RankArrays, ...], dict[str, Any]]:
     """Verified rank arrays and their owner-resolved concatenation."""
     record = call.result
     ranks = record["ranks"]
-    _require(
-        record["vertex_count"] <= limits.maximum_vertices
-        and record["cell_count"] <= limits.maximum_cells
-        and record["cell_count"] * (dimension + 1) <= limits.maximum_connectivity_entries,
-        "adapted mesh exceeds entity limits",
-    )
     if ranks == 1:
         _require(not call.parts, "a serial worker returned rank parts")
         outputs = (call.arrays,)
@@ -1417,7 +1480,6 @@ def _decode_outputs(
     merged = _merged(rank_arrays)
     _verify_fields(merged, fields)
     _require(
-        # ty: ignore[invalid-argument-type]
         np.all(merged["cell_classes"] < len(carrier.classification.cell_blocks)),
         "cells carry unknown region classes",
     )
@@ -1426,12 +1488,7 @@ def _decode_outputs(
 
 def _match_facets(reference: np.ndarray, query: np.ndarray, /) -> np.ndarray:
     """Rows of ``reference`` equal to each ``query`` row (sorted vertex IDs)."""
-    stacked = np.concatenate((reference, query))
-    _, inverse = np.unique(stacked, axis=0, return_inverse=True)
-    inverse = inverse.reshape(-1)
-    lookup = np.full(inverse.max(initial=-1) + 1, -1, dtype=np.int64)
-    lookup[inverse[: reference.shape[0]]] = np.arange(reference.shape[0])
-    return lookup[inverse[reference.shape[0] :]]
+    return _row_positions(reference, query, presorted=True)
 
 
 def _target_organization(
@@ -1538,7 +1595,6 @@ def _assemble(
     connectivity = np.searchsorted(target_vertex_ids, merged["cells"][cell_rows])
     classes = merged["cell_classes"][cell_rows]
     _require(
-        # ty: ignore[invalid-argument-type]
         np.all(classes < len(classification.cell_blocks))
         and np.unique(classes).size == len(classification.cell_blocks),
         "cell classes must cover exactly the source regions",
@@ -1571,7 +1627,6 @@ def _assemble(
         np.asarray(mesh.vertex_global_ids, dtype=np.int64)[_facet_rows(mesh)], axis=1
     )
     matched = _match_facets(reference, facets[facet_rows])
-    # ty: ignore[invalid-argument-type]
     _require(np.all(matched >= 0), "classified facets are not facets of the target")
     target_facet_ids = np.asarray(
         mesh.entity_set(dimension - 1).entity_ids, dtype=np.int64
@@ -1607,28 +1662,20 @@ def _gather(
     )
     vertex_ids = merged["vertex"][0][vertex_rows]
     cell_ids = merged["cell"][0][cell_rows]
-    certified = certify_cell_mesh(
-        mesh, source.coordinate_contract, patches=patches, zones=zones, labels=labels
+    certified, audit, associations, stages = _certify_adapted_mesh(
+        source,
+        mesh,
+        patches=patches,
+        zones=zones,
+        labels=labels,
+        transfer=transfer,
     )
-    associations = ()
-    if transfer is not None and source.associations:
-        # Unknown lineage: re-derive B-Rep associations by classification transfer
-        # through the output facet class IDs, then projection.
-        associations = transfer.rederive(source, certified)
-        certified = certify_cell_mesh(
-            mesh,
-            source.coordinate_contract,
-            patches=patches,
-            zones=zones,
-            labels=labels,
-            associations=associations,
-        )
     result = CellMeshingResult(
         certified.mesh,
         certified.geometry,
         source.coordinate_contract,
-        certified.audit,
-        certified.quality,
+        audit,
+        audit.quality,
         certified.compliance,
         MeshingTrace(
             (
@@ -1638,7 +1685,7 @@ def _gather(
                     input_ids=(source.mesh.mesh_id, metric.metric_id),
                     output_ids=(certified.mesh.mesh_id,),
                 ),
-                *certified.trace.stages,
+                *stages,
             )
         ),
         provider,
@@ -1762,9 +1809,10 @@ class OmegaHProvider:
                 self._workers[count] = worker
         return worker
 
-    def _identity(self, ranks: int, /) -> tuple[ProviderWorker, Mapping[str, Any], str]:
-        worker = self.worker(ranks)
-        identity = worker.identity
+    @staticmethod
+    def _validate_identity(
+        worker: ProviderWorker, identity: NativeWorkerIdentity, ranks: int, /
+    ) -> tuple[Mapping[str, Any], str]:
         reported = identity.reported
         if (
             reported.get("library") != "Omega_h"
@@ -1783,7 +1831,40 @@ class OmegaHProvider:
                 MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
                 f"The Omega_h worker did not start as one {ranks}-rank MPI world.",
             )
-        return worker, reported, identity.identity_id
+        return reported, identity.identity_id
+
+    @staticmethod
+    def _entity_limits(
+        policy: NativeWorkerPolicy,
+        dimension: int,
+        vertex_count: int,
+        cell_count: int,
+        /,
+    ) -> dict[str, int]:
+        """Indexing and exchange-byte entity limits matching native/providers/omega_h/main.cpp."""
+        exchange_bytes = max(
+            policy.maximum_input_exchange_bytes, policy.maximum_output_exchange_bytes
+        )
+        vertex_stride = 8 * (dimension + 1)
+        cell_stride = 8 + 4 * (dimension + 1)
+        maximum_vertices = min(
+            _LOCAL_INDEX_LIMIT,
+            max(vertex_count, max(1, exchange_bytes // vertex_stride)),
+        )
+        maximum_cells = min(
+            _LOCAL_INDEX_LIMIT,
+            max(cell_count, max(1, exchange_bytes // cell_stride)),
+        )
+        return {
+            "maximum_vertices": maximum_vertices,
+            "maximum_cells": maximum_cells,
+            "maximum_connectivity_entries": maximum_cells * (dimension + 1),
+        }
+
+    def _identity(self, ranks: int, /) -> tuple[ProviderWorker, Mapping[str, Any], str]:
+        worker = self.worker(ranks)
+        reported, identity_id = self._validate_identity(worker, worker.identity, ranks)
+        return worker, reported, identity_id
 
     def info(self) -> MeshingProviderInfo:
         return self._provider(self._identity(1)[1])
@@ -1809,6 +1890,7 @@ class OmegaHProvider:
             execution_modes=(MeshingExecutionMode.SUBPROCESS,),
         )
 
+    @checked
     def execute(
         self,
         source: CellMeshingResult,
@@ -1819,7 +1901,6 @@ class OmegaHProvider:
         fields: Sequence[OmegaHField] = (),
         ranks: int = 1,
         gather: bool = False,
-        limits: MeshingLimits | None = None,
         association_transfer: BRepAssociationTransfer | None = None,
     ) -> OmegaHAdaptationResult:
         """Adapt ``source`` to ``metric`` and transfer ``fields``.
@@ -1829,16 +1910,7 @@ class OmegaHProvider:
         distributed run; a serial run always returns it. ``association_transfer``
         re-derives the source's B-Rep associations on the gathered target.
         """
-        if not isinstance(source, CellMeshingResult) or not isinstance(
-            metric, MeshMetricField
-        ):
-            raise TypeError("Omega_h requires a CellMeshingResult and MeshMetricField.")
         options_ = OmegaHOptions() if options is None else options
-        limits_ = MeshingLimits() if limits is None else limits
-        if not isinstance(options_, OmegaHOptions):
-            raise TypeError("options must be OmegaHOptions or None.")
-        if not isinstance(limits_, MeshingLimits):
-            raise TypeError("limits must be MeshingLimits or None.")
         fields_ = tuple(fields)
         if not all(isinstance(field, OmegaHField) for field in fields_):
             raise TypeError("fields must contain OmegaHField values.")
@@ -1846,49 +1918,37 @@ class OmegaHProvider:
             raise ValueError("Omega_h field names must be unique.")
         count = _integer(ranks, "ranks", 1, 1_000_000)
         _flag(gather, "gather")
-        if association_transfer is not None and not isinstance(
-            association_transfer, BRepAssociationTransfer
-        ):
-            raise TypeError(
-                "association_transfer must be BRepAssociationTransfer or None."
-            )
-        if (
-            max(
-                limits_.maximum_vertices,
-                limits_.maximum_cells,
-                limits_.maximum_connectivity_entries,
-            )
-            > _LOCAL_INDEX_LIMIT
-        ):
-            raise ValueError("limits exceed Omega_h local indexing.")
-        mesh, dimension = _source_mesh(source, association_transfer)
-        _refuse_resources(mesh, limits_)
+        _, dimension = _source_mesh(source, association_transfer)
         carrier = _carrier(source, metric, fields_, options_)
-        _refuse_bytes(carrier.arrays, limits_)
 
-        worker, reported, identity_id = self._identity(count)
-        parameters = {
-            "dimension": dimension,
-            **options_.worker_record(),
-            "fields": [
-                {
-                    "name": f"field-{index}",
-                    "transfer": field.transfer.value,
-                    "diffusion_tolerance": field.diffusion_tolerance,
-                }
-                for index, field in enumerate(fields_)
-            ],
-            "maximum_vertices": limits_.maximum_vertices,
-            "maximum_cells": limits_.maximum_cells,
-            "maximum_connectivity_entries": limits_.maximum_connectivity_entries,
-        }
-        call = worker.call("adapt", parameters, carrier.arrays, limits=limits_)
+        worker = self.worker(count)
+        with worker.session_lock():
+            identity = worker.identity
+            reported, identity_id = self._validate_identity(worker, identity, count)
+            parameters = {
+                "dimension": dimension,
+                **options_.worker_record(),
+                **self._entity_limits(
+                    worker.policy,
+                    dimension,
+                    carrier.arrays["vertex_global_ids"].size,
+                    carrier.arrays["cell_global_ids"].size,
+                ),
+                "fields": [
+                    {
+                        "name": f"field-{index}",
+                        "transfer": field.transfer.value,
+                        "diffusion_tolerance": field.diffusion_tolerance,
+                    }
+                    for index, field in enumerate(fields_)
+                ],
+            }
+            call = worker.call("adapt", parameters, carrier.arrays)
         return self._result(
             source,
             metric,
             fields_,
             options_,
-            limits_,
             count,
             gather,
             carrier,
@@ -1905,7 +1965,6 @@ class OmegaHProvider:
         metric: MeshMetricField,
         fields: tuple[OmegaHField, ...],
         options: OmegaHOptions,
-        limits: MeshingLimits,
         ranks: int,
         gather: bool,
         carrier: _Carrier,
@@ -1919,20 +1978,30 @@ class OmegaHProvider:
         record = call.result
         _decode_record(record, options, fields, ranks)
         rank_arrays, merged = _decode_outputs(
-            call, source.mesh.topological_dimension, fields, limits, carrier
+            call, source.mesh.topological_dimension, fields, carrier
         )
-        _require_adapted_metric_bounds(metric, merged["metric"])
+        # Ghost copies already matched their owners in _merged; check bounds on owned vertices only.
+        _require_adapted_metric_bounds(metric, merged["metric"][merged["vertex"][2]])
         field_evidence = tuple(
             OmegaHFieldEvidence(
-                field,
+                field.name,
+                field.transfer,
                 entry["method"],
+                field.diffusion_tolerance,
                 entry.get("integral_before"),
                 entry.get("integral_after"),
+                field.field_id,
             )
             for field, entry in zip(fields, record["fields"], strict=True)
         )
         evidence = OmegaHAdaptationEvidence(
-            options, field_evidence, record, call, identity_id
+            options,
+            field_evidence,
+            record,
+            session_id=call.evidence["session_id"],
+            identity_id=identity_id,
+            sequence=call.sequence,
+            peak_rss_bytes=call.evidence["peak_rss_bytes"],
         )
         provider = self._provider(reported)
         runtime = MeshingRuntimeInfo(
@@ -1940,17 +2009,6 @@ class OmegaHProvider:
             provider.version,
             MeshingExecutionMode.SUBPROCESS,
             deterministic=True,
-            enforced_limits=(
-                "wall_seconds",
-                "input_entities",
-                "input_connectivity_entries",
-                "input_bytes",
-                "output_entities",
-                "output_bytes",
-                "aggregate_output_bytes",
-                worker.memory_limit_evidence(),
-            ),
-            unenforced_limits=("native_adaptation_intermediate_entities",),
         )
         provenance = SemanticProvenance(
             {

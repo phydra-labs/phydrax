@@ -4,7 +4,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from enum import StrEnum
+from fractions import Fraction
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -16,6 +20,7 @@ from .._bvh import bvh_nearest_items, prepare_bvh
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from ..geometry.brep._model import BRepModel
 from ..typing import checked
 from ._metric import (
     _grade_scalar_sizes,
@@ -23,7 +28,7 @@ from ._metric import (
     MeshMetricField,
     MetricGradationKind,
 )
-from ._scope import MeshingScope
+from ._scope import MeshingEntityKind, MeshingScope
 
 
 class SizeControlStrength(StrEnum):
@@ -44,6 +49,7 @@ class SizeCombinationPolicy(StrEnum):
     EXPLICIT_PRIORITY = "explicit_priority"
 
 
+@final
 class SizeCompliancePolicy(StrictModule, NonTrainableState):
     absolute_tolerance: float = eqx.field(static=True)
     relative_tolerance: float = eqx.field(static=True)
@@ -90,6 +96,563 @@ class SizeCompliancePolicy(StrictModule, NonTrainableState):
             }
         )
 
+    @classmethod
+    @checked
+    def from_stored_fields(
+        cls: type[SizeCompliancePolicy], value: SizeCompliancePolicy, /
+    ) -> SizeCompliancePolicy:
+        if type(value) is not cls:
+            raise TypeError("value must be SizeCompliancePolicy.")
+        if (
+            type(value.absolute_tolerance) is not float
+            or type(value.relative_tolerance) is not float
+            or type(value.target_statistics) is not tuple
+        ):
+            raise TypeError("Stored size-compliance fields are not canonical.")
+        rebuilt = cls(
+            absolute_tolerance=value.absolute_tolerance,
+            relative_tolerance=value.relative_tolerance,
+            target_statistics=value.target_statistics,
+        )
+        if (
+            rebuilt.policy_id != value.policy_id
+            or rebuilt.absolute_tolerance != value.absolute_tolerance
+            or rebuilt.relative_tolerance != value.relative_tolerance
+            or rebuilt.target_statistics != value.target_statistics
+        ):
+            raise ValueError("Stored size-compliance policy differs from its fields.")
+        return rebuilt
+
+
+class SizeComplianceComparison(StrEnum):
+    """How a route compares its declared size statistic q with the bound b.
+
+    ``AT_MOST``: q <= b (1 + relative_tolerance) + absolute_tolerance.
+    ``TWO_SIDED``: |q - b| <= absolute_tolerance + relative_tolerance * b.
+    ``REPORT_ONLY``: q is reported and never an issue.
+    ``CONSTRUCTION_OBJECTIVE``: the construction searches for q = b exactly.
+    """
+
+    AT_MOST = "at_most"
+    TWO_SIDED = "two_sided"
+    REPORT_ONLY = "report_only"
+    CONSTRUCTION_OBJECTIVE = "construction_objective"
+
+
+# Unit roundoff of float64.
+_UNIT_ROUNDOFF = float(np.finfo(np.float64).eps) / 2.0
+
+
+def _sign(value: Fraction, /) -> int:
+    return int(value > 0) - int(value < 0)
+
+
+def _rational_plus_root(
+    rational: Fraction, coefficient: Fraction, radicand: Fraction
+) -> int:
+    """The exact sign of ``rational + coefficient * sqrt(radicand)``."""
+    if coefficient == 0 or radicand == 0:
+        return _sign(rational)
+    if rational == 0 or _sign(rational) == _sign(coefficient):
+        return _sign(coefficient)
+    return _sign(rational) * _sign(rational * rational - coefficient**2 * radicand)
+
+
+@dataclass(frozen=True, slots=True)
+class SizeMeasures:
+    """Per-entity squared size Q with a float value, its error bound and Q exactly.
+
+    ``squared[i]`` is the float evaluation of Q_i and ``relative_error[i]`` a
+    proved bound on ``|squared[i] - Q_i| / Q_i`` (inf when none is proved);
+    ``exact(i)`` is Q_i as a rational in the stored coordinates, or ``None``
+    for an infinite Q_i (a degenerate triangle).
+    """
+
+    squared: np.ndarray
+    relative_error: np.ndarray
+    exact: Callable[[int], Fraction | None]
+
+
+def edge_length_measures(points: np.ndarray, edges: np.ndarray, /) -> SizeMeasures:
+    """Squared edge lengths |p - q|^2.
+
+    Each component difference and square is one rounding (relative error u
+    each), and the three-term sum adds 2u: the float value is within about 5u
+    of Q relatively; 16u is the stated bound.
+    """
+    stored = np.asarray(points, dtype=np.float64)
+    rows = np.asarray(edges, dtype=np.int64)
+    vectors = stored[rows[:, 1]] - stored[rows[:, 0]]
+    squared = np.sum(vectors * vectors, axis=1)
+
+    def exact(row: int, /) -> Fraction:
+        first, second = (stored[int(index)] for index in rows[row])
+        return sum(
+            (
+                (Fraction(float(b)) - Fraction(float(a))) ** 2
+                for a, b in zip(first, second)
+            ),
+            Fraction(0),
+        )
+
+    return SizeMeasures(squared, np.full(squared.shape, 16.0 * _UNIT_ROUNDOFF), exact)
+
+
+def triangle_circumradius_measures(
+    points: np.ndarray, triangles: np.ndarray, /
+) -> SizeMeasures:
+    """Squared circumradii R^2 = a^2 b^2 c^2 / (4 |e0 x e1|^2).
+
+    Error bound (u the unit roundoff, first order): each squared edge length
+    is within 5u, so the numerator within 17u; each cross component
+    fl(fl(ab) - fl(cd)) of the rounded edges is within 4u (|ab| + |cd|), whose
+    norm is at most 4 sqrt(2) u |e0||e1|, so 4 |cross|^2 is within
+    3u D + 12u |e0|^2 |e1|^2 of D = 4 |cross|^2; the division adds u. The
+    relative bound is thus below 21u + 12u |e0|^2 |e1|^2 / |cross|^2; the
+    stated bound is 64u (1 + |e0|^2 |e1|^2 / |cross|^2) from the float values,
+    inf when that exceeds 1/4 (where first order no longer holds) or the
+    float cross product vanishes.
+    """
+    stored = np.asarray(points, dtype=np.float64)
+    rows = np.asarray(triangles, dtype=np.int64)
+    corners = stored[rows]
+    edges = corners[:, (1, 2, 0)] - corners[:, (2, 0, 1)]
+    lengths = np.sum(edges * edges, axis=2)
+    cross = np.cross(edges[:, 0], edges[:, 1])
+    denominator = 4.0 * np.sum(cross * cross, axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        squared = np.prod(lengths, axis=1) / denominator
+        relative = (
+            64.0
+            * _UNIT_ROUNDOFF
+            * (1.0 + 4.0 * lengths[:, 0] * lengths[:, 1] / denominator)
+        )
+    proved = (denominator > 0.0) & np.isfinite(relative) & (relative <= 0.25)
+    squared = np.where(denominator > 0.0, squared, np.inf)
+    relative = np.where(proved, relative, np.inf)
+
+    def exact(row: int, /) -> Fraction | None:
+        p, q, r = (
+            tuple(Fraction(float(value)) for value in stored[int(index)])
+            for index in rows[row]
+        )
+        sides = [
+            tuple(b - a for a, b in zip(first, second, strict=True))
+            for first, second in ((q, r), (r, p), (p, q))
+        ]
+        u, v = sides[0], sides[1]
+        normal = (
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        )
+        area = 4 * sum((value * value for value in normal), Fraction(0))
+        if area == 0:
+            return None
+        numerator = Fraction(1)
+        for side in sides:
+            numerator *= sum((value * value for value in side), Fraction(0))
+        return numerator / area
+
+    return SizeMeasures(squared, relative, exact)
+
+
+def stored_size_allowance(points: np.ndarray, triangles: np.ndarray, /) -> np.ndarray:
+    """The rounding allowance tau of each stored triangle (cad_stored_size.hpp).
+
+    A triangle within eps of the stored one (every vertex moved by at most
+    eps) with R <= b has stored R^2 <= b^2 (1 + tau). eps = sqrt(3) 4u M, M
+    the largest stored coordinate magnitude of the triangle: per coordinate,
+    the affine chart evaluation o + u e1 + v e2 (gamma_3 of terms at most M)
+    and the rounding of the constructed chart point (u M). Sides change by
+    at most 2 eps and |e0 x e1| by at most d = 2 eps (l0 + l1) + 4 eps^2, so
+    R^2 changes by a factor at most exp(y), y = 4 eps sum 1/l_k + 4 d / |x|
+    (d / |x| <= 1/2), and exp(y) <= 1 + 2y for y <= 1: tau = 2y (1 + 16u),
+    16u covering its own rounding; 0 (no allowance) when y > 1 or the float
+    triangle is degenerate.
+    """
+    stored = np.asarray(points, dtype=np.float64)
+    corners = stored[np.asarray(triangles, dtype=np.int64)]
+    magnitude = np.max(np.abs(corners), axis=(1, 2))
+    eps = np.sqrt(3.0) * 4.0 * _UNIT_ROUNDOFF * magnitude
+    edges = corners[:, (2, 0, 1)] - corners[:, (1, 2, 0)]
+    lengths = np.sqrt(np.sum(edges * edges, axis=2))
+    norm = np.linalg.norm(np.cross(edges[:, 0], edges[:, 1]), axis=1)
+    d = 2.0 * eps * (lengths[:, 0] + lengths[:, 1]) + 4.0 * eps * eps
+    proper = (norm > 0.0) & np.all(lengths > 0.0, axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        y = 4.0 * eps * np.sum(1.0 / lengths, axis=1) + 4.0 * d / norm
+    proved = proper & (d <= 0.5 * norm) & (y <= 1.0)
+    return np.where(proved, 2.0 * y * (1.0 + 16.0 * _UNIT_ROUNDOFF), 0.0)
+
+
+def stored_circumradius_measures(
+    points: np.ndarray, triangles: np.ndarray, /
+) -> SizeMeasures:
+    """Squared circumradii net of the rounding allowance: R^2 / (1 + tau).
+
+    Comparing these with b^2 decides R^2 <= b^2 (1 + tau)
+    (:func:`stored_size_allowance`) exactly; the division adds at most 2u
+    to the float bound.
+    """
+    plain = triangle_circumradius_measures(points, triangles)
+    tau = stored_size_allowance(points, triangles)
+    squared = np.asarray(plain.squared, dtype=np.float64) / (1.0 + tau)
+    relative = np.asarray(plain.relative_error, dtype=np.float64) + 2.0 * _UNIT_ROUNDOFF
+
+    def exact(row: int, /) -> Fraction | None:
+        value = plain.exact(row)
+        if value is None:
+            return None
+        return value / (1 + Fraction(float(tau[row])))
+
+    return SizeMeasures(squared, relative, exact)
+
+
+@dataclass(frozen=True, slots=True)
+class SizeComplianceDeclaration:
+    """The size quantity one route judges and the kernel guarantee behind it.
+
+    ``sqrt(bound_factor_squared)`` times a hard uniform control's
+    ``target_size`` h is the bound b of :class:`SizeComplianceComparison`
+    (held squared so that b is exact: h / sqrt(2) is ``Fraction(1, 2)``);
+    ``statistic`` names the per-entity quantity whose p50/p95
+    (``SizeCompliancePolicy``) is judged.
+    """
+
+    route: str
+    entity: str
+    statistic: str
+    comparison: SizeComplianceComparison
+    bound_factor_squared: Fraction
+    guarantee: str
+
+    @property
+    def bound_factor(self) -> float:
+        """The bound factor as a float (reported requested values)."""
+        return float(np.sqrt(float(self.bound_factor_squared)))
+
+    def exceeds(
+        self,
+        measures: SizeMeasures,
+        statistic: str,
+        target_size: float,
+        policy: SizeCompliancePolicy,
+        /,
+    ) -> bool:
+        """Whether an AT_MOST statistic lies above its tolerated bound, exactly.
+
+        The statistic is :func:`size_statistic` of sqrt(Q) (the order
+        statistics at numpy's linear virtual index (n - 1) q and its float
+        weight g), compared with t = sqrt(F) c + d, F the declared squared
+        factor, c = h (1 + relative_tolerance), d = absolute_tolerance, all
+        rationals of the stored floats. Each entity's side of t is decided in
+        floating point when its value is farther from t^2 than the proved
+        error bounds of both, else exactly; an interpolated statistic between
+        an entity at or below t and one above is decided exactly.
+        """
+        if self.comparison is not SizeComplianceComparison.AT_MOST:
+            raise ValueError(f"{self.route} does not declare an AT_MOST size bound.")
+        factor = self.bound_factor_squared
+        scale = Fraction(target_size) * (1 + Fraction(policy.relative_tolerance))
+        offset = Fraction(policy.absolute_tolerance)
+        squared = np.asarray(measures.squared, dtype=np.float64)
+        relative = np.asarray(measures.relative_error, dtype=np.float64)
+        count = squared.shape[0]
+        if count == 0:
+            raise ValueError("A size statistic needs at least one entity.")
+
+        def side(row: int, /) -> int:
+            # sign(sqrt(Q) - t) = sign(Q - F c^2 - d^2 - 2 c d sqrt(F)).
+            value = measures.exact(row)
+            if value is None:
+                return 1
+            return _rational_plus_root(
+                value - factor * scale**2 - offset**2, -2 * scale * offset, factor
+            )
+
+        threshold = float(np.sqrt(float(factor))) * float(scale) + float(offset)
+        limit = threshold * threshold
+        # |squared - Q| <= rho Q <= 2 rho squared (rho <= 1/4); t^2 in floats
+        # is within ~6u of the exact t^2, 16u is stated.
+        margin = 2.0 * relative * squared + 16.0 * _UNIT_ROUNDOFF * limit
+        with np.errstate(invalid="ignore"):
+            gap = squared - limit
+        decided = np.isfinite(margin) & (np.abs(gap) > margin)
+        above = np.where(decided, gap > 0, False)
+        for row in np.flatnonzero(~decided).tolist():
+            above[row] = side(row) > 0
+        at_most = int(count - np.count_nonzero(above))
+        virtual = (count - 1) * {"p50": 0.5, "p95": 0.95}[statistic]
+        lower = int(np.floor(virtual))
+        weight = Fraction(float(virtual - lower))
+        if lower >= count - 1 or weight == 0:
+            return at_most < lower + 1
+        if at_most >= lower + 2:
+            return False
+        if at_most <= lower:
+            return True
+        # Order statistic lower is the largest Q at or below t; lower + 1 the
+        # smallest above it.
+        below_value = _extreme(measures, np.flatnonzero(~above), largest=True)
+        above_value = _extreme(measures, np.flatnonzero(above), largest=False)
+        if above_value is None:
+            return True
+        if below_value is None:
+            raise RuntimeError(
+                "Finite size-measure order statistic is unexpectedly absent."
+            )
+        # sign((1-g) sqrt(x) + g sqrt(y) - sqrt(F) c - d), both sides >= 0:
+        # sign(r + p sqrt(xy) - q sqrt(F)) with p, q >= 0.
+        alpha, beta = 1 - weight, weight
+        rational = (
+            alpha**2 * below_value + beta**2 * above_value - factor * scale**2 - offset**2
+        )
+        positive = 2 * alpha * beta
+        negative = 2 * scale * offset
+        product = below_value * above_value
+        left = _rational_plus_root(rational, positive, product)
+        if negative == 0 or factor == 0:
+            return left > 0
+        if left <= 0:
+            return False
+        # r + p sqrt(X) > 0: compare its square with q^2 F.
+        return (
+            _rational_plus_root(
+                rational**2 + positive**2 * product - negative**2 * factor,
+                2 * rational * positive,
+                product,
+            )
+            > 0
+        )
+
+
+def _extreme(
+    measures: SizeMeasures, rows: np.ndarray, /, *, largest: bool
+) -> Fraction | None:
+    """The exact largest (or smallest) Q of ``rows``; None for an infinite one."""
+    squared = np.asarray(measures.squared, dtype=np.float64)[rows]
+    relative = np.asarray(measures.relative_error, dtype=np.float64)[rows]
+    finite = np.isfinite(relative)
+    with np.errstate(invalid="ignore"):
+        # Q lies in [squared / (1 + rho), squared / (1 - rho)], inside these.
+        low = np.where(finite, squared * (1.0 - 2.0 * relative), 0.0)
+        high = np.where(finite, squared * (1.0 + 4.0 * relative), np.inf)
+    if largest:
+        candidates = rows[high >= np.max(low)]
+    else:
+        candidates = rows[low <= np.min(high)]
+    values = [measures.exact(int(row)) for row in candidates.tolist()]
+    finite_values = [value for value in values if value is not None]
+    if largest:
+        # Rows at or below t are finite.
+        return max(finite_values)
+    return min(finite_values) if finite_values else None
+
+
+_AT_MOST = SizeComplianceComparison.AT_MOST
+_TWO_SIDED = SizeComplianceComparison.TWO_SIDED
+
+# One row per route that evaluates a size control's p50/p95 statistic: the
+# quantity the route judges, how, and the producing kernel's guarantee it
+# comes from. Only the CAD chart surface and the S3 boundary rows are consumed
+# in code; the others record what their routes already do.
+CAD_CHART_SURFACE_SIZE = SizeComplianceDeclaration(
+    "providers/_native_cad_mesh.py:_size_compliance",
+    "scoped CAD-solid boundary triangles",
+    "triangle circumradius R",
+    _AT_MOST,
+    Fraction(1, 2),
+    "CAD face stage: every emitted triangle's stored R^2 <= (h^2 / 2)(1 + tau/2), "
+    "tau the rounding allowance (stored_size_allowance), decided exactly on the "
+    "stored coordinates, h the face's request size; refinement splits and the "
+    "guarded moves keep it and a remaining failure refuses the face "
+    "(native/meshcore/src/cad_stored_size.hpp, cad_refine2d.hpp stored_size, "
+    "cad_faces.cpp), so R <= h/sqrt(2) up to tau (stored_circumradius_measures)",
+)
+S3_BOUNDARY_EDGE_SIZE = SizeComplianceDeclaration(
+    "providers/_native_volume.py:_volume_compliance",
+    "boundary faces of facet-scoped controls",
+    "edge length",
+    _AT_MOST,
+    Fraction(1),
+    "S3 splits every splittable boundary edge longer than 4/sqrt(6) of its "
+    "stored size (native/meshcore/src/refine3d.cpp:1697-1706, 2655-2690); the "
+    "PLC edge-length convention stores sqrt(6)/4 h "
+    "(phydrax/meshing/_volume_generation.py:79-84), so edge <= h",
+)
+SIZE_COMPLIANCE_DECLARATIONS: tuple[SizeComplianceDeclaration, ...] = (
+    CAD_CHART_SURFACE_SIZE,
+    S3_BOUNDARY_EDGE_SIZE,
+    SizeComplianceDeclaration(
+        "providers/_native_implicit.py:_implicit_volume_compliance",
+        "implicit carrier boundary faces",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "construction stop rule: octree cell diagonal <= h(1+rel)+abs "
+        "(providers/_native_implicit.py:713-729, "
+        "geometry/implicit/_adaptive_discovery.py:2740-2754)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_implicit.py:_compliance",
+        "implicit surface triangles",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "construction stop rule: octree cell diagonal <= h(1+rel)+abs "
+        "(providers/_native_implicit.py:713-729)",
+    ),
+    SizeComplianceDeclaration(
+        "_implicit_volume.py:_compliance",
+        "restricted implicit boundary facets",
+        "edge length",
+        _AT_MOST,
+        Fraction(1),
+        "restricted Delaunay facet longest edge <= min(h, reach diameter) "
+        "(_implicit_volume.py:769, 1060-1072)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_reconstruction.py:_compliance",
+        "reconstructed surface triangles",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "construction stop rule: red refinement until the statistic is met "
+        "(providers/_native_reconstruction.py:340-397, 505)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_planar.py:_compliance",
+        "planar triangle edges",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "construction stop rule: free edges <= local size, h or h(1+rel)+abs "
+        "(providers/_native_planar.py:198-268, "
+        "_native_planar_construction.py:39-50)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_curve.py:_curve_compliance",
+        "curve intervals",
+        "arc length",
+        _TWO_SIDED,
+        Fraction(1),
+        "equidistribution with ceil(length / h) intervals "
+        "(providers/_native_curve.py:1824)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_gmsh_sizing.py:_edge_size_evidence",
+        "Gmsh mesh edges",
+        "edge length",
+        SizeComplianceComparison.REPORT_ONLY,
+        Fraction(1),
+        "Gmsh size fields are target edge lengths without a bound "
+        "(providers/_gmsh_sizing.py:83-193)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_structured.py:_size_compliance",
+        "structured quad/hex physical edges",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "none: the user's divisions are checked against h",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_surface_quad.py:_mapped_size_compliance",
+        "mapped quad edge enclosures",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "none: the user's divisions are checked against h",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_dual.py:_quad_compliance",
+        "dual quad edges",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "pairs or subdivides planar triangles whose free edges are <= h "
+        "(providers/_native_dual.py:2692)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_dual.py:_dual_hex_compliance",
+        "balanced/frame grid hex edges",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "grid knots at spacing h (_hex_cut_preparation.py:211-224)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_dual.py:_mapped_grid_compliance",
+        "mapped grid hex edges",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "ceil(Jacobian length bound / h) divisions (_hex_generation.py:1466-1469)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_polyhedral.py:_polyhedral_compliance",
+        "polyhedral cell edge enclosures",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "construction stop rule: cell diameter <= maximum_size or h(1+rel)+abs "
+        "(_polyhedral_generation.py:136-158)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_voronoi.py:_compliance",
+        "conforming Voronoi cells",
+        "cube root of cell volume",
+        _TWO_SIDED,
+        Fraction(1),
+        "seed placement: body-centered cubic interior lattice of cell volume h^3, "
+        "surface samples at spacing 0.75 h (native/meshcore/src/conforming_voronoi.cpp, "
+        "Seeder)",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_periodic_size.py:periodic_size_compliance",
+        "periodic quotient edges",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "periodic metric I/h^2 from uniform controls "
+        "(providers/_native_periodic_size.py:180-238); exact at zero tolerance",
+    ),
+    SizeComplianceDeclaration(
+        "_device_adaptation.py:_owner_local_periodic_size_epoch",
+        "owner-local periodic quotient edges",
+        "edge length",
+        _TWO_SIDED,
+        Fraction(1),
+        "periodic metric I/h^2; exact rational quantile",
+    ),
+    SizeComplianceDeclaration(
+        "providers/_native_periodic_algebraic.py:construct_exact_algebraic_carrier",
+        "algebraic periodic carrier edges",
+        "edge length",
+        SizeComplianceComparison.CONSTRUCTION_OBJECTIVE,
+        Fraction(1),
+        "the edge-graph search targets the p50/p95 edge quantile exactly "
+        "(providers/_native_periodic_algebraic.py:955-1060, 1721-1725)",
+    ),
+)
+
+
+def size_statistic(values: np.ndarray, statistic: str, /) -> float:
+    """The p50 or p95 (linear interpolation) of per-entity size values."""
+    return float(np.quantile(values, {"p50": 0.5, "p95": 0.95}[statistic]))
+
+
+def triangle_circumradii(points: np.ndarray, triangles: np.ndarray, /) -> np.ndarray:
+    """Circumradius abc / (4 area) of every triangle; inf for a degenerate one."""
+    corners = np.asarray(points, dtype=np.float64)[np.asarray(triangles, dtype=np.int64)]
+    edges = corners[:, (1, 2, 0)] - corners[:, (2, 0, 1)]
+    product = np.prod(np.linalg.norm(edges, axis=2), axis=1)
+    twice_area = np.linalg.norm(np.cross(edges[:, 0], edges[:, 1]), axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        radii = product / (2.0 * twice_area)
+    return np.where(twice_area > 0.0, radii, np.inf)
+
 
 def _size(value: float, name: str, /) -> float:
     result = float(value)
@@ -98,6 +661,7 @@ def _size(value: float, name: str, /) -> float:
     return result
 
 
+@final
 class UniformSizeControl(StrictModule, NonTrainableState):
     scope: MeshingScope
     target_size: float = eqx.field(static=True)
@@ -153,7 +717,53 @@ class UniformSizeControl(StrictModule, NonTrainableState):
             }
         )
 
+    @classmethod
+    @checked
+    def from_stored_fields(
+        cls: type[UniformSizeControl],
+        value: UniformSizeControl,
+        /,
+        *,
+        source_model: BRepModel | None = None,
+    ) -> UniformSizeControl:
+        if type(value) is not cls:
+            raise TypeError("value must be UniformSizeControl.")
+        if (
+            type(value.target_size) is not float
+            or type(value.priority) is not int
+            or any(
+                item is not None and type(item) is not float
+                for item in (
+                    value.minimum_size,
+                    value.maximum_size,
+                    value.maximum_growth_rate,
+                )
+            )
+        ):
+            raise TypeError("Stored uniform size-control fields are not canonical.")
+        rebuilt = cls(
+            MeshingScope.from_stored_fields(value.scope, source_model=source_model),
+            value.target_size,
+            minimum_size=value.minimum_size,
+            maximum_size=value.maximum_size,
+            maximum_growth_rate=value.maximum_growth_rate,
+            strength=value.strength,
+            priority=value.priority,
+        )
+        if (
+            rebuilt.control_id != value.control_id
+            or rebuilt.target_size != value.target_size
+            or rebuilt.minimum_size != value.minimum_size
+            or rebuilt.maximum_size != value.maximum_size
+            or rebuilt.maximum_growth_rate != value.maximum_growth_rate
+            or rebuilt.strength is not value.strength
+            or rebuilt.priority != value.priority
+        ):
+            raise ValueError("Stored uniform size control differs from its fields.")
+        return rebuilt
 
+
+@final
 class CurvatureSizeControl(StrictModule, NonTrainableState):
     scope: MeshingScope
     normal_angle: float = eqx.field(static=True)
@@ -206,7 +816,50 @@ class CurvatureSizeControl(StrictModule, NonTrainableState):
             }
         )
 
+    @classmethod
+    @checked
+    def from_stored_fields(
+        cls: type[CurvatureSizeControl],
+        value: CurvatureSizeControl,
+        /,
+        *,
+        source_model: BRepModel | None = None,
+    ) -> CurvatureSizeControl:
+        if type(value) is not cls:
+            raise TypeError("value must be CurvatureSizeControl.")
+        if (
+            type(value.normal_angle) is not float
+            or type(value.use_faceted_curvature) is not bool
+            or type(value.priority) is not int
+            or any(
+                item is not None and type(item) is not float
+                for item in (value.minimum_size, value.maximum_size)
+            )
+        ):
+            raise TypeError("Stored curvature size-control fields are not canonical.")
+        rebuilt = cls(
+            MeshingScope.from_stored_fields(value.scope, source_model=source_model),
+            value.normal_angle,
+            minimum_size=value.minimum_size,
+            maximum_size=value.maximum_size,
+            use_faceted_curvature=value.use_faceted_curvature,
+            strength=value.strength,
+            priority=value.priority,
+        )
+        if (
+            rebuilt.control_id != value.control_id
+            or rebuilt.normal_angle != value.normal_angle
+            or rebuilt.minimum_size != value.minimum_size
+            or rebuilt.maximum_size != value.maximum_size
+            or rebuilt.use_faceted_curvature != value.use_faceted_curvature
+            or rebuilt.strength is not value.strength
+            or rebuilt.priority != value.priority
+        ):
+            raise ValueError("Stored curvature size control differs from its fields.")
+        return rebuilt
 
+
+@final
 class ProximitySizeControl(StrictModule, NonTrainableState):
     source_scope: MeshingScope
     target_scope: MeshingScope
@@ -282,10 +935,58 @@ class ProximitySizeControl(StrictModule, NonTrainableState):
             }
         )
 
+    @classmethod
+    @checked
+    def from_stored_fields(
+        cls: type[ProximitySizeControl],
+        value: ProximitySizeControl,
+        /,
+        *,
+        source_model: BRepModel | None = None,
+    ) -> ProximitySizeControl:
+        if type(value) is not cls:
+            raise TypeError("value must be ProximitySizeControl.")
+        if (
+            type(value.elements_per_gap) is not int
+            or type(value.opposite_normals_only) is not bool
+            or type(value.priority) is not int
+            or any(
+                item is not None and type(item) is not float
+                for item in (value.minimum_size, value.maximum_size)
+            )
+        ):
+            raise TypeError("Stored proximity size-control fields are not canonical.")
+        rebuilt = cls(
+            MeshingScope.from_stored_fields(
+                value.source_scope, source_model=source_model
+            ),
+            MeshingScope.from_stored_fields(
+                value.target_scope, source_model=source_model
+            ),
+            value.elements_per_gap,
+            minimum_size=value.minimum_size,
+            maximum_size=value.maximum_size,
+            opposite_normals_only=value.opposite_normals_only,
+            strength=value.strength,
+            priority=value.priority,
+        )
+        if (
+            rebuilt.control_id != value.control_id
+            or rebuilt.elements_per_gap != value.elements_per_gap
+            or rebuilt.minimum_size != value.minimum_size
+            or rebuilt.maximum_size != value.maximum_size
+            or rebuilt.opposite_normals_only != value.opposite_normals_only
+            or rebuilt.strength is not value.strength
+            or rebuilt.priority != value.priority
+        ):
+            raise ValueError("Stored proximity size control differs from its fields.")
+        return rebuilt
+
 
 SizeControl = UniformSizeControl | CurvatureSizeControl | ProximitySizeControl
 
 
+@final
 class ResolvedSizeField(StrictModule, NonTrainableState):
     """Isotropic target sizes at explicitly identified sample entities."""
 
@@ -346,6 +1047,7 @@ class ResolvedSizeField(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SizeResolutionReport(StrictModule, NonTrainableState):
     """Resolution decisions, including exact edge-length-aware growth evidence.
 
@@ -422,6 +1124,18 @@ class SizeResolutionReport(StrictModule, NonTrainableState):
         )
 
 
+def _scope_binding(
+    scope: MeshingScope, /
+) -> tuple[str, str, MeshingEntityKind, int, str]:
+    return (
+        scope.source_id,
+        scope.source_revision,
+        scope.entity_kind,
+        scope.entity_dimension,
+        scope.entity_set_id,
+    )
+
+
 def _control_scopes(control: SizeControl, /) -> tuple[MeshingScope, ...]:
     if isinstance(control, ProximitySizeControl):
         return control.source_scope, control.target_scope
@@ -470,7 +1184,10 @@ def _proximity_gaps(
     ):
         nearest, distance = _nearest_rows(points, queries, candidates)
         if control.opposite_normals_only:
-            assert normals is not None
+            if normals is None:
+                raise ValueError(
+                    "Opposite-normal proximity controls require sample normals."
+                )
             facing = np.sum(normals[queries] * normals[nearest], axis=1) < 0.0
             distance = np.where(facing, distance, np.inf)
         gaps[queries] = np.minimum(gaps[queries], distance)
@@ -531,37 +1248,56 @@ def _hard_growth(
     return growth
 
 
-def _select_control(
+def _select_controls(
     candidates: np.ndarray,
-    active_mask: np.ndarray,
+    masks: np.ndarray,
     hard: np.ndarray,
     priorities: np.ndarray,
-    interval: tuple[float, float],
+    lower: np.ndarray,
+    upper: np.ndarray,
     combination: SizeCombinationPolicy,
     /,
-) -> int:
-    """Winning control of one sample under the explicit combination policy."""
-    active = np.flatnonzero(active_mask)
-    if not active.size:
-        raise ValueError("Size controls do not cover every sample.")
-    active_hard = active[hard[active]]
-    pool = active_hard if active_hard.size else active
+) -> np.ndarray:
+    """Winning control of every sample under the explicit combination policy.
+
+    Per sample, the pool is the active hard controls, else every active control;
+    targets are clipped to the sample's hard interval. The first failing sample
+    decides the refusal, as a sample-ordered evaluation would.
+    """
+    hard_active = masks & hard[:, None]
+    has_hard = np.any(hard_active, axis=0)
+    pool = np.where(has_hard[None, :], hard_active, masks)
+    choices = np.clip(candidates, lower[None, :], upper[None, :])
     match combination:
         case SizeCombinationPolicy.REJECT_HARD_CONFLICTS:
-            choices = np.clip(candidates[pool], *interval)
-            if active_hard.size and np.any(choices != choices[0]):
-                raise ValueError("Overlapping hard size-control targets conflict.")
-            return int(pool[int(np.argmin(choices))])
+            finalists = pool
+            checked = has_hard
+            message = "Overlapping hard size-control targets conflict."
         case SizeCombinationPolicy.EXPLICIT_PRIORITY:
-            finalists = pool[priorities[pool] == np.max(priorities[pool])]
-            choices = np.clip(candidates[finalists], *interval)
-            if np.any(choices != choices[0]):
-                raise ValueError(
-                    "Equal-priority size-control targets conflict on one sample."
-                )
-            return int(finalists[0])
+            ranks = np.where(pool, priorities[:, None], np.iinfo(np.int64).min)
+            finalists = pool & (ranks == np.max(ranks, axis=0)[None, :])
+            checked = np.ones(has_hard.shape, dtype=np.bool_)
+            message = "Equal-priority size-control targets conflict on one sample."
         case _:
             raise ValueError(f"Unsupported size combination policy {combination!r}.")
+    first = np.argmax(finalists, axis=0)
+    leading = np.take_along_axis(choices, first[None, :], axis=0)
+    uncovered = ~np.any(masks, axis=0)
+    failed = uncovered | (checked & np.any(finalists & (choices != leading), axis=0))
+    if np.any(failed):
+        if uncovered[int(np.argmax(failed))]:
+            raise ValueError("Size controls do not cover every sample.")
+        raise ValueError(message)
+    if combination is SizeCombinationPolicy.EXPLICIT_PRIORITY:
+        return first
+    # The first least clipped target wins; a NaN target wins as argmin's would.
+    undefined = finalists & np.isnan(choices)
+    least = np.min(np.where(finalists, choices, np.inf), axis=0)
+    return np.where(
+        np.any(undefined, axis=0),
+        np.argmax(undefined, axis=0),
+        np.argmax(finalists & (choices == least[None, :]), axis=0),
+    )
 
 
 def _apply_hard_growth(
@@ -654,6 +1390,20 @@ def resolve_size_controls(
         normal_values.shape != points.shape or not np.all(np.isfinite(normal_values))
     ):
         raise ValueError("Sample normals must be finite and aligned with samples.")
+    bindings = {
+        _scope_binding(scope)
+        for control in controls_
+        for scope in _control_scopes(control)
+    }
+    if len(bindings) != 1:
+        raise ValueError(
+            "Size controls resolved against unqualified sample_entity_ids must share "
+            "one exact entity binding."
+        )
+    sample_binding = next(iter(bindings))
+    sample_keys = {
+        (sample_binding, int(identifier)) for identifier in identifiers.tolist()
+    }
     candidates = []
     masks = []
     lower_bounds = []
@@ -661,17 +1411,25 @@ def resolve_size_controls(
     overlaps = []
     for left, control in enumerate(controls_):
         scopes = _control_scopes(control)
-        entity_ids = np.unique(
-            np.concatenate(
-                tuple(np.asarray(scope.entity_ids, dtype=np.int64) for scope in scopes)
-            )
+        control_keys = {
+            (_scope_binding(scope), int(identifier))
+            for scope in scopes
+            for identifier in np.asarray(scope.entity_ids, dtype=np.int64).tolist()
+        }
+        matched_ids = np.asarray(
+            sorted(
+                identifier
+                for binding, identifier in control_keys
+                if (binding, identifier) in sample_keys
+            ),
+            dtype=np.int64,
         )
-        mask = np.isin(identifiers, entity_ids)
+        mask = np.isin(identifiers, matched_ids)
         if not np.any(mask):
             raise ValueError("A size control resolves to no supplied sample entities.")
         for second in controls_[left + 1 :]:
             if any(
-                first_scope.entity_set_id == second_scope.entity_set_id
+                _scope_binding(first_scope) == _scope_binding(second_scope)
                 and np.intersect1d(first_scope.entity_ids, second_scope.entity_ids).size
                 for first_scope in scopes
                 for second_scope in _control_scopes(second)
@@ -709,22 +1467,21 @@ def resolve_size_controls(
     if np.any(admissible_minimum > admissible_maximum):
         raise ValueError("Active hard size intervals have an empty intersection.")
 
-    preferred = np.empty((points.shape[0],), dtype=np.float64)
-    raw = np.empty((points.shape[0],), dtype=np.float64)
-    winners = []
-    for sample in range(points.shape[0]):
-        interval = (admissible_minimum[sample], admissible_maximum[sample])
-        selected = _select_control(
-            candidate_array[:, sample],
-            mask_array[:, sample],
-            hard_array,
-            priority_array,
-            interval,
-            combination,
-        )
-        preferred[sample] = candidate_array[selected, sample]
-        raw[sample] = np.clip(preferred[sample], *interval)
-        winners.append(controls_[selected].control_id)
+    selected = _select_controls(
+        candidate_array,
+        mask_array,
+        hard_array,
+        priority_array,
+        admissible_minimum,
+        admissible_maximum,
+        combination,
+    )
+    preferred = np.asarray(
+        candidate_array[selected, np.arange(points.shape[0])], dtype=np.float64
+    )
+    raw = np.clip(preferred, admissible_minimum, admissible_maximum)
+    control_ids = tuple(control.control_id for control in controls_)
+    winners = [control_ids[index] for index in selected.tolist()]
     if np.any(~np.isfinite(raw)) or np.any(raw <= 0.0):
         raise ValueError("Resolved size targets must be positive and finite.")
 

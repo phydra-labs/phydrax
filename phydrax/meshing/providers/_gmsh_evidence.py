@@ -19,8 +19,9 @@ from ...discretization._cell_complex import (
     PolyhedralConnectivity,
     TetrahedralConnectivity,
 )
+from ...geometry._meshing_domain import MeshingDomain
 from ...geometry.brep import BRepModel
-from ...geometry.simplicial import TriangleMesh
+from ...geometry.simplicial import TriangleMesh, TriangleMeshQueryIndex
 from ...geometry.surface import SurfaceMetadata, SurfaceModel
 from .._association import GeometryAssociation, GeometryAssociationKind
 from .._contracts import (
@@ -38,8 +39,24 @@ from .._organization import (
 )
 from .._scope import MeshingEntityKind, MeshingScope
 from .._trace import MeshingStageKind
+from ._external_common import _FacetIndex
 from ._gmsh_elements import _curve_corner_rows, _ElementRows, _local_connectivity
-from ._gmsh_import import _CadEntityMap
+from ._gmsh_import import (
+    _CadEntityMap,
+    _scope_indices,
+    _source_domain,
+    _source_entity_bindings,
+)
+
+
+def _group_by_key(keys: np.ndarray, /) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Group row indices by ascending unique key in a single O(N log N) pass."""
+    if keys.size == 0:
+        return np.zeros(0, dtype=keys.dtype), []
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    unique_keys, starts = np.unique(sorted_keys, return_index=True)
+    return unique_keys, list(np.split(order, starts[1:]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +73,11 @@ def _boundary_association(
     boundary: CellMesh,
     tolerance_factor: float,
     /,
+    *,
+    domain: MeshingDomain | None = None,
+    query_index: TriangleMeshQueryIndex | None = None,
 ) -> tuple[GeometryAssociation, tuple[MeshZone, ...], MeshAttribute]:
+    """Associate boundary faces to B-Rep definitions while carrying occurrence paths."""
     points = np.asarray(boundary.coordinates, dtype=np.float64)
     centroids = np.concatenate(
         [
@@ -64,28 +85,36 @@ def _boundary_association(
             for block in boundary.blocks
         ]
     )
-    query_mesh = TriangleMesh(
-        source.mesh_vertices,
-        source.mesh_faces,
-        source_id=f"{source.report.source_id}:association-query",
-    )
-    query = query_mesh.query_index().query(jnp.asarray(centroids))
+    if source.tessellation is None:
+        raise MeshingFailure(
+            MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
+            "Gmsh B-Rep boundary association requires a tessellated BRepModel.",
+            stage=MeshingStageKind.GEOMETRY_ASSOCIATION.value,
+        )
+    tessellation = source.tessellation
+    if query_index is None:
+        query_index = TriangleMesh(
+            tessellation.vertices,
+            tessellation.triangles,
+            source_id=f"{source.report.source_id}:association-query",
+        ).query_index()
+    query = query_index.query(jnp.asarray(centroids))
     triangle_ids = np.asarray(query.face_index, dtype=np.int32)
-    source_faces = np.asarray(source.triangle_face_ids, dtype=np.int32)[triangle_ids]
+    source_faces = np.asarray(tessellation.face_ids, dtype=np.int32)[triangle_ids]
     residuals = np.asarray(query.distance, dtype=np.float64)
     tolerance = max(
-        source.report.linear_deflection * float(tolerance_factor),
+        tessellation.linear_deflection * float(tolerance_factor),
         256.0 * np.finfo(np.float64).eps,
     )
     resolved = residuals <= tolerance
     target_set = boundary.entity_set(2)
-    source_ids = tuple(
-        f"{source.report.source_revision}:face:{int(index)}" for index in source_faces
+    source_ids, source_paths = _source_entity_bindings(
+        source, 2, source_faces, domain=_source_domain(source, domain)
     )
     association = GeometryAssociation(
         GeometryAssociationKind.BREP,
         source.report.source_id,
-        source.report.source_revision,
+        source.source_revision,
         target_set.entity_set_id,
         target_set.entity_ids,
         source_ids,
@@ -94,6 +123,7 @@ def _boundary_association(
         exact=False,
         source_dimensions=np.full(source_faces.shape, 2, dtype=np.int8),
         source_indices=source_faces,
+        source_occurrence_paths=source_paths,
     )
     if not association.complete:
         failed = tuple(np.asarray(target_set.entity_ids)[~resolved])
@@ -103,16 +133,17 @@ def _boundary_association(
             stage=MeshingStageKind.GEOMETRY_ASSOCIATION.value,
             entity_ids=failed,
         )
+    target_ids = np.asarray(target_set.entity_ids)
+    unique_faces, face_groups = _group_by_key(source_faces)
     zones = []
-    for face_id in np.unique(source_faces):
-        selected = np.flatnonzero(source_faces == face_id)
+    for face_id, selected in zip(unique_faces, face_groups, strict=True):
         scope = MeshingScope(
             boundary.mesh_id,
             boundary.numeric_version,
             MeshingEntityKind.MESH,
             2,
             target_set.entity_set_id,
-            np.asarray(target_set.entity_ids)[selected],
+            target_ids[selected],
         )
         zones.append(MeshZone(f"brep-face-{int(face_id)}", MeshZoneRole.BOUNDARY, scope))
     all_scope = MeshingScope(
@@ -189,7 +220,10 @@ def _planar_surface_evidence(
     cad_entities: _CadEntityMap,
     geometry_order: int,
     /,
+    *,
+    domain: MeshingDomain | None = None,
 ) -> _PlanarSurfaceEvidence:
+    domain = _source_domain(source, domain)
     connectivity = mesh.connectivity
     if not isinstance(connectivity, PolygonalConnectivity):
         raise MeshingFailure(
@@ -242,25 +276,23 @@ def _planar_surface_evidence(
             stage=MeshingStageKind.CANONICALIZATION.value,
         )
     edge_rows = np.asarray(connectivity.edges, dtype=np.int32)
-    edge_lookup: dict[tuple[int, int], int] = {}
-    for index in range(edge_rows.shape[0]):
-        first, second = np.take(edge_rows, index, axis=0)
-        first, second = sorted((int(first), int(second)))
-        edge_lookup[(first, second)] = index
+    matched_edges = _FacetIndex.from_rows(edge_rows).locate(corners)
     curve_to_edge = {curve: edge for edge, curve in enumerate(cad_entities.edge_to_curve)}
+    mapped_sources = np.asarray(
+        [curve_to_edge.get(int(tag), -1) for tag in curve_tags.tolist()], dtype=np.int32
+    )
+    if (
+        np.any(matched_edges < 0)
+        or np.any(mapped_sources < 0)
+        or np.unique(matched_edges).size != matched_edges.size
+    ):
+        raise MeshingFailure(
+            MeshingFailureCategory.CONVERSION_FAILED,
+            "A Gmsh curve element does not map uniquely to one canonical mesh edge.",
+            stage=MeshingStageKind.CANONICALIZATION.value,
+        )
     mesh_edge_source = np.full((edge_rows.shape[0],), -1, dtype=np.int32)
-    for row_index in range(corners.shape[0]):
-        first, second = np.take(corners, row_index, axis=0)
-        first, second = sorted((int(first), int(second)))
-        mesh_edge = edge_lookup.get((first, second))
-        source_edge = curve_to_edge.get(int(curve_tags[row_index]))
-        if mesh_edge is None or source_edge is None or mesh_edge_source[mesh_edge] >= 0:
-            raise MeshingFailure(
-                MeshingFailureCategory.CONVERSION_FAILED,
-                "A Gmsh curve element does not map uniquely to one canonical mesh edge.",
-                stage=MeshingStageKind.CANONICALIZATION.value,
-            )
-        mesh_edge_source[mesh_edge] = source_edge
+    mesh_edge_source[matched_edges] = mapped_sources
     if {int(value) for value in mesh_edge_source if value >= 0} != set(
         range(source.report.num_edges)
     ):
@@ -297,43 +329,52 @@ def _planar_surface_evidence(
             stage=MeshingStageKind.CANONICALIZATION.value,
         )
 
+    face_source_ids, face_source_paths = _source_entity_bindings(
+        source, 2, cell_face_ids, domain=domain
+    )
     face_association = GeometryAssociation(
         GeometryAssociationKind.BREP,
         source.report.source_id,
-        source.report.source_revision,
+        source.source_revision,
         cell_entity_set.entity_set_id,
         cell_ids,
-        tuple(
-            f"{source.report.source_revision}:face:{int(face)}" for face in cell_face_ids
-        ),
+        face_source_ids,
         np.zeros(cell_ids.shape, dtype=np.float64),
         exact=True,
         source_dimensions=np.full(cell_ids.shape, 2, dtype=np.int8),
         source_indices=np.asarray(cell_face_ids, dtype=np.int64),
+        source_occurrence_paths=face_source_paths,
     )
     edge_entity_set = mesh.entity_set(1)
     edge_ids = np.asarray(edge_entity_set.entity_ids, dtype=np.int64)
+    edge_source_ids, edge_source_paths = _source_entity_bindings(
+        source, 1, mesh_edge_source[mapped], domain=domain
+    )
     edge_association = GeometryAssociation(
         GeometryAssociationKind.BREP,
         source.report.source_id,
-        source.report.source_revision,
+        source.source_revision,
         edge_entity_set.entity_set_id,
         edge_ids[mapped],
-        tuple(
-            f"{source.report.source_revision}:edge:{int(mesh_edge_source[index])}"
-            for index in mapped
-        ),
+        edge_source_ids,
         np.zeros(mapped.shape, dtype=np.float64),
         exact=True,
         source_dimensions=np.full(mapped.shape, 1, dtype=np.int8),
         source_indices=np.asarray(mesh_edge_source[mapped], dtype=np.int64),
+        source_occurrence_paths=edge_source_paths,
     )
 
     face_regions = np.empty((source.report.num_faces,), dtype=object)
     face_regions[:] = None
     zones = []
     for control in specification.region_controls:
-        source_faces = np.asarray(control.scope.entity_ids, dtype=np.int32)
+        source_faces = _scope_indices(source, control.scope, 2, domain=domain)
+        if source_faces is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Region face scope does not belong to the imported BRep owner and revision.",
+                stage=MeshingStageKind.CONTROL_RESOLUTION.value,
+            )
         face_regions[source_faces] = control.region_name
         selected = np.isin(cell_face_ids, source_faces)
         if not np.any(selected):
@@ -370,7 +411,13 @@ def _planar_surface_evidence(
     patches = []
     claimed: set[int] = set()
     for control in specification.patch_controls:
-        source_edges = np.asarray(control.scope.entity_ids, dtype=np.int32)
+        source_edges = _scope_indices(source, control.scope, 1, domain=domain)
+        if source_edges is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Patch edge scope does not belong to the imported BRep owner and revision.",
+                stage=MeshingStageKind.CONTROL_RESOLUTION.value,
+            )
         selected = np.flatnonzero(np.isin(mesh_edge_source, source_edges))
         if {int(value) for value in mesh_edge_source[selected]} != {
             int(value) for value in source_edges
@@ -523,6 +570,8 @@ class _SemanticSurfaceEvidence:
     zones: tuple[MeshZone, ...]
     attribute: MeshAttribute
     mesh_face_source: np.ndarray
+    face_rows: tuple[np.ndarray, ...] = ()
+    face_incidents: tuple[tuple[int, ...], ...] = ()
 
 
 def _connectivity_face_rows(
@@ -575,6 +624,8 @@ def _semantic_surface_evidence(
     cad_entities: _CadEntityMap,
     plan_id: str,
     /,
+    *,
+    domain: MeshingDomain | None = None,
 ) -> _SemanticSurfaceEvidence:
     connectivity = mesh.connectivity
     if not isinstance(connectivity, (TetrahedralConnectivity, PolyhedralConnectivity)):
@@ -676,7 +727,7 @@ def _semantic_surface_evidence(
     ordered_sources = np.asarray(boundary_sources, dtype=np.int32)[boundary_order]
     boundary_metadata = SurfaceMetadata(
         source_id=source.report.source_id,
-        source_revision=source.report.source_revision,
+        source_revision=source.source_revision,
         coordinate_contract=source.coordinate_contract,
         provenance=("gmsh-occ", plan_id),
         cell_tags=tuple(f"brep-face:{int(value)}" for value in ordered_sources),
@@ -691,24 +742,26 @@ def _semantic_surface_evidence(
         repair_orientation=True,
         orient_closed_outward=True,
     )
+    face_source_ids, face_source_paths = _source_entity_bindings(
+        source, 2, face_source[mapped], domain=_source_domain(source, domain)
+    )
     association = GeometryAssociation(
         GeometryAssociationKind.BREP,
         source.report.source_id,
-        source.report.source_revision,
+        source.source_revision,
         face_entity_set.entity_set_id,
         face_ids[mapped],
-        tuple(
-            f"{source.report.source_revision}:face:{int(face_source[index])}"
-            for index in mapped
-        ),
+        face_source_ids,
         np.zeros((mapped.size,), dtype=np.float64),
         exact=True,
         source_dimensions=np.full((mapped.size,), 2, dtype=np.int8),
         source_indices=np.asarray(face_source[mapped], dtype=np.int64),
+        source_occurrence_paths=face_source_paths,
     )
     zones = []
-    for source_face in np.unique(face_source[exterior]):
-        selected = exterior[face_source[exterior] == source_face]
+    unique_exterior_faces, exterior_groups = _group_by_key(face_source[exterior])
+    for source_face, group in zip(unique_exterior_faces, exterior_groups, strict=True):
+        selected = exterior[group]
         scope = MeshingScope(
             mesh.mesh_id,
             mesh.numeric_version,
@@ -740,6 +793,8 @@ def _semantic_surface_evidence(
         tuple(zones),
         attribute,
         face_source,
+        faces,
+        incidents,
     )
 
 
@@ -747,13 +802,17 @@ def _patch_is_connected(
     connectivity: TetrahedralConnectivity | PolyhedralConnectivity,
     face_indices: np.ndarray,
     /,
+    *,
+    face_edges: tuple[np.ndarray, ...] | None = None,
 ) -> bool:
     if face_indices.size <= 1:
         return True
-    face_edges = _connectivity_face_edge_rows(connectivity)
+    edges_of_face = (
+        _connectivity_face_edge_rows(connectivity) if face_edges is None else face_edges
+    )
     edge_faces: dict[int, set[int]] = {}
     for face_index in face_indices:
-        for edge_index in face_edges[int(face_index)]:
+        for edge_index in edges_of_face[int(face_index)]:
             edge_faces.setdefault(int(edge_index), set()).add(int(face_index))
     pending = [int(face_indices[0])]
     visited = set()
@@ -762,7 +821,7 @@ def _patch_is_connected(
         if face_index in visited:
             continue
         visited.add(face_index)
-        for edge_index in face_edges[face_index]:
+        for edge_index in edges_of_face[face_index]:
             pending.extend(edge_faces[int(edge_index)] - visited)
     return len(visited) == face_indices.size
 
@@ -774,14 +833,25 @@ def _region_evidence(
     cell_solid_ids: np.ndarray,
     mesh_face_source: np.ndarray,
     /,
+    *,
+    domain: MeshingDomain | None = None,
+    face_rows: tuple[np.ndarray, ...] | None = None,
+    incidents: tuple[tuple[int, ...], ...] | None = None,
 ) -> tuple[tuple[MeshZone, ...], tuple[MeshPatch, ...]]:
+    domain = _source_domain(source, domain)
     cell_entity_set = mesh.entity_set(3)
     cell_ids = np.asarray(cell_entity_set.entity_ids, dtype=np.int64)
     solid_regions = np.empty((source.topology.num_solids,), dtype=object)
     solid_regions[:] = None
     zones = []
     for control in specification.region_controls:
-        solid_ids = np.asarray(control.scope.entity_ids, dtype=np.int64)
+        solid_ids = _scope_indices(source, control.scope, 3, domain=domain)
+        if solid_ids is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Region solid scope does not belong to the imported BRep owner and revision.",
+                stage=MeshingStageKind.CONTROL_RESOLUTION.value,
+            )
         solid_regions[solid_ids] = control.region_name
         selected = np.isin(cell_solid_ids, solid_ids)
         if not np.any(selected):
@@ -823,28 +893,37 @@ def _region_evidence(
             stage=MeshingStageKind.CANONICALIZATION.value,
         )
     face_source = np.asarray(mesh_face_source, dtype=np.int32)
-    face_rows = _connectivity_face_rows(connectivity)
-    if face_source.shape != (len(face_rows),):
+    resolved_face_rows = (
+        _connectivity_face_rows(connectivity) if face_rows is None else face_rows
+    )
+    if face_source.shape != (len(resolved_face_rows),):
         raise MeshingFailure(
             MeshingFailureCategory.CONVERSION_FAILED,
             "CAD face evidence does not align with canonical mesh faces.",
             stage=MeshingStageKind.CANONICALIZATION.value,
         )
-    incidents = _connectivity_face_incidents(connectivity)
+    resolved_incidents = (
+        _connectivity_face_incidents(connectivity) if incidents is None else incidents
+    )
+    face_edges = (
+        _connectivity_face_edge_rows(connectivity)
+        if specification.patch_controls
+        else None
+    )
     face_entity_set = mesh.entity_set(2)
     face_ids = np.asarray(face_entity_set.entity_ids, dtype=np.int64)
     claimed: set[int] = set()
     patches = []
     for control in specification.patch_controls:
-        selected = np.flatnonzero(
-            np.isin(
-                face_source,
-                np.asarray(control.scope.entity_ids, dtype=np.int32),
+        source_faces = _scope_indices(source, control.scope, 2, domain=domain)
+        if source_faces is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Patch face scope does not belong to the imported BRep owner and revision.",
+                stage=MeshingStageKind.CONTROL_RESOLUTION.value,
             )
-        )
-        requested_source_faces = {
-            int(value) for value in np.asarray(control.scope.entity_ids)
-        }
+        selected = np.flatnonzero(np.isin(face_source, source_faces))
+        requested_source_faces = {int(value) for value in source_faces}
         mapped_source_faces = {int(value) for value in face_source[selected]}
         if selected.size and mapped_source_faces != requested_source_faces:
             raise MeshingFailure(
@@ -854,7 +933,7 @@ def _region_evidence(
             )
         valid = []
         for face_index in selected:
-            adjacent = incidents[int(face_index)]
+            adjacent = resolved_incidents[int(face_index)]
             actual = tuple(sorted(str(region_by_cell[cell]) for cell in adjacent))
             if (
                 len(adjacent) not in (1, 2)
@@ -890,13 +969,15 @@ def _region_evidence(
             MeshPatch(
                 control.name,
                 scope,
-                connected=_patch_is_connected(connectivity, face_indices),
+                connected=_patch_is_connected(
+                    connectivity, face_indices, face_edges=face_edges
+                ),
                 adjacent_zone_ids=tuple(
                     zone_by_name[name].zone_id for name in control.adjacent_region_names
                 ),
             )
         )
-    for face_index, adjacent in enumerate(incidents):
+    for face_index, adjacent in enumerate(resolved_incidents):
         if len(adjacent) != 2:
             continue
         regions = {

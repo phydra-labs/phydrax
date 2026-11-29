@@ -76,7 +76,8 @@ def _name(value: Any, role: str, /) -> str:
 
 def _payload_digest(array: np.ndarray, /) -> str:
     # Digest the contiguous payload bytes in place (empty arrays included).
-    payload = np.ascontiguousarray(array).reshape(-1).view(np.uint8)
+    contiguous = array if array.flags.c_contiguous else np.ascontiguousarray(array)
+    payload = contiguous.reshape(-1).view(np.uint8)
     return hashlib.sha256(memoryview(payload)).hexdigest()
 
 
@@ -198,7 +199,7 @@ def _load_array(path: Path, record: ExchangeArrayRecord, /) -> np.ndarray:
         if payload == 0
         else np.memmap(path, dtype=dtype, mode="r", offset=offset, shape=record.shape)
     )
-    if _payload_digest(np.ascontiguousarray(array)) != record.sha256:
+    if _payload_digest(array) != record.sha256:
         raise ValueError(f"Exchange checksum mismatch for {record.name!r}.")
     array.flags.writeable = False
     return array

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import final, TYPE_CHECKING
 
 import equinox as eqx
@@ -19,14 +19,9 @@ import phydrax.ein as ein
 from ..._coordinate_measure import CoordinateMeasurePlan
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
-from ...linalg import (
-    ArraySpace,
-    DenseLinearOperator,
-    FactorizationPolicy,
-    factorize,
-    inverse_small_linear,
-    SmallLinearSolvePlan,
-)
+from ...geometry._source_array_identity import source_arrays_equal
+from .._cell_geometry import PerCellRestrictedCellGeometryElement
+from .._cell_geometry_validity import cell_jacobian_inverse_and_measure
 from .._integration_domain import IntegrationDomain
 from .._local_variational import (
     LocalFieldBinding,
@@ -37,20 +32,109 @@ from .._local_variational import (
     LocalVariationalOffer,
     PreparedLocalRegion,
 )
+from ._source_surface import SurfaceFiniteElementGeometry
 
 
 if TYPE_CHECKING:
     from ._generic import FiniteElementDiscretization
-    from ._reference import FiniteElementSpec
+
+# Quadrature-point Jacobians inverted per scanned batch while realizing a
+# local metric. The unrolled small inverse materializes dozens of
+# intermediates per point; batching keeps them this many points wide instead
+# of the whole region (cells x quadrature points).
+_JACOBIAN_INVERSE_BATCH = 1 << 12
 
 
-def _tabulation_hessians(element: FiniteElementSpec, points: Array, /) -> Array:
-    """Differentiate the element's owned reference-gradient action."""
+def _jacobian_inverse_batch(
+    carry: None, jacobian: Array, /
+) -> tuple[None, tuple[Array, Array, Array]]:
+    inverse, _, measure, _, successful = cell_jacobian_inverse_and_measure(jacobian)
+    return carry, (inverse, measure, successful)
+
+
+def _batched_jacobian_inverse(jacobian: Array, /) -> tuple[Array, Array, Array]:
+    """Pseudo-inverse, measure and evidence of ``(..., ambient, reference)`` rows.
+
+    Row by row this is `cell_jacobian_inverse_and_measure`; regions wider than
+    one batch are scanned in batches by a module-level body, the tail padded
+    with exact identity Jacobians whose rows are dropped.
+    """
+    leading = jacobian.shape[:-2]
+    rows = jacobian.reshape((-1,) + jacobian.shape[-2:])
+    count = rows.shape[0]
+    if count <= _JACOBIAN_INVERSE_BATCH:
+        _, (inverse, measure, successful) = _jacobian_inverse_batch(None, rows)
+    else:
+        batches = -(-count // _JACOBIAN_INVERSE_BATCH)
+        padding = jnp.broadcast_to(
+            jnp.eye(rows.shape[1], rows.shape[2], dtype=rows.dtype),
+            (batches * _JACOBIAN_INVERSE_BATCH - count,) + rows.shape[1:],
+        )
+        _, (inverse, measure, successful) = jax.lax.scan(
+            _jacobian_inverse_batch,
+            None,
+            jnp.concatenate((rows, padding)).reshape(
+                (batches, _JACOBIAN_INVERSE_BATCH) + rows.shape[1:]
+            ),
+        )
+        inverse = inverse.reshape((-1,) + inverse.shape[2:])[:count]
+        measure = measure.reshape((-1,))[:count]
+        successful = successful.reshape((-1,))[:count]
+    return (
+        inverse.reshape(leading + inverse.shape[1:]),
+        measure.reshape(leading),
+        successful.reshape(leading),
+    )
+
+
+def _tabulation_hessians(
+    tabulate: Callable[[Array], tuple[Array, Array]], points: Array, /
+) -> Array:
+    """Differentiate an owned reference-gradient tabulation."""
 
     def point_gradient(point: Array) -> Array:
-        return element.tabulate(point[None, :])[1][0]
+        return tabulate(point[None, :])[1][0]
 
     return jax.vmap(jax.jacfwd(point_gradient))(points)
+
+
+def _coordinate_actions(
+    coordinate_element: object,
+    points: Array,
+    cell_rows: np.ndarray,
+    /,
+    *,
+    hessians: bool,
+) -> tuple[Array, Array, Array | None]:
+    """Coordinate basis, gradients and optional Hessians at reference points.
+
+    Shared charts give ``(q, i)``-leading arrays; exact per-cell charts give
+    ``(cell, q, i)``-leading arrays for the block rows ``cell_rows``, tabulated
+    once per distinct chart.
+    """
+    if isinstance(coordinate_element, PerCellRestrictedCellGeometryElement):
+        rows = np.asarray(cell_rows)
+        basis, gradients = coordinate_element.tabulate_cells(rows, points)
+        if not hessians:
+            return basis, gradients, None
+
+        def point_gradients(point: Array) -> Array:
+            return coordinate_element.tabulate_cells(rows, point[None, :])[1][:, 0]
+
+        # (q, cell, i, r, s) -> (cell, q, i, r, s)
+        second = jax.vmap(jax.jacfwd(point_gradients))(points)
+        return basis, gradients, jnp.moveaxis(second, 0, 1)
+    tabulate = getattr(coordinate_element, "tabulate", None)
+    if not callable(tabulate):
+        raise TypeError(
+            f"{type(coordinate_element).__name__} has no scalar coordinate tabulator."
+        )
+    basis, gradients = tabulate(points)
+    return (
+        basis,
+        gradients,
+        _tabulation_hessians(tabulate, points) if hessians else None,
+    )
 
 
 @final
@@ -271,19 +355,23 @@ class FiniteElementGeometryActions(LocalGeometryActions):
         )
         gathers = jnp.asarray(coordinate_gathers, dtype=jnp.int32)
         weights = jnp.asarray(reference_weights)
+        # Shared charts store (q, i)-leading tabulations; exact per-cell charts
+        # store one (cell, q, i)-leading tabulation per gathered cell.
+        per_cell = basis.ndim == 3
         if (
             not layout
             or kind != "cell"
-            or basis.ndim != 2
-            or gradients.ndim != 3
-            or gradients.shape[:2] != basis.shape
+            or basis.ndim not in (2, 3)
+            or gradients.ndim != basis.ndim + 1
+            or gradients.shape[: basis.ndim] != basis.shape
             or (
                 hessians.size
                 and hessians.shape != gradients.shape + (gradients.shape[-1],)
             )
             or gathers.ndim != 2
-            or gathers.shape[1] != basis.shape[1]
-            or weights.shape != (basis.shape[0],)
+            or gathers.shape[1] != basis.shape[-1]
+            or (per_cell and basis.shape[0] != gathers.shape[0])
+            or weights.shape != (basis.shape[-2],)
         ):
             raise ValueError("FE local geometry actions are inconsistent.")
         self.runtime_layout_id = layout
@@ -322,42 +410,21 @@ class FiniteElementGeometryActions(LocalGeometryActions):
         if not isinstance(runtime, FiniteElementRuntimeData):
             raise TypeError("runtime must be FiniteElementRuntimeData.")
         coordinates = jnp.asarray(runtime.coordinates)[self.coordinate_gathers]
-        points = ein.contract("qi,cid->cqd", self.coordinate_basis, coordinates)
-        jacobian = ein.contract("qir,cid->cqdr", self.coordinate_gradients, coordinates)
-        metric = ein.contract("cqdi,cqdj->cqij", jacobian, jacobian)
-        dimension = metric.shape[-1]
-        if dimension <= 4:
-            result = inverse_small_linear(SmallLinearSolvePlan(dimension), metric)
-            inverse_metric = result.value
-            successful = result.successful
-            measure = jnp.sqrt(jnp.where(successful, result.determinant, 0.0))
-        else:
-            space = ArraySpace(
-                (dimension,),
-                dtype=metric.dtype,
-                space_id=f"{self.action_id}:reference-tangent",
-            )
-            operator = DenseLinearOperator(
-                metric,
-                source=space,
-                target=space,
-                operator_id=f"{self.action_id}:metric",
-            )
-            prepared = factorize(operator, FactorizationPolicy("lu"))
-            result = prepared.materialize_inverse()
-            inverse_metric = result.value
-            successful = result.successful & (prepared.determinant_sign() > 0.0)
-            measure = jnp.exp(0.5 * prepared.log_abs_determinant())
+        cells = "c" if self.coordinate_basis.ndim == 3 else ""
+        points = ein.contract(f"{cells}qi,cid->cqd", self.coordinate_basis, coordinates)
+        jacobian = ein.contract(
+            f"{cells}qir,cid->cqdr", self.coordinate_gradients, coordinates
+        )
+        inverse, measure, successful = _batched_jacobian_inverse(jacobian)
         measure = eqx.error_if(
             measure,
             jnp.any(~successful | ~jnp.isfinite(measure) | (measure <= 0.0)),
             "Finite-element metric measure must be positive and finite.",
         )
-        inverse = ein.contract("cqij,cqdj->cqid", inverse_metric, jacobian)
         inverse_hessian = None
         if self.coordinate_hessians.size:
             mapping_hessian = ein.contract(
-                "qirs,cid->cqdrs", self.coordinate_hessians, coordinates
+                f"{cells}qirs,cid->cqdrs", self.coordinate_hessians, coordinates
             )
             inverse_hessian = -ein.contract(
                 "cqrd,cqdst,cqsa,cqtb->cqrab",
@@ -383,6 +450,121 @@ class FiniteElementGeometryActions(LocalGeometryActions):
             jacobian,
             inverse,
             inverse_hessian=inverse_hessian,
+        )
+
+
+@final
+class SourceSurfaceGeometryActions(LocalGeometryActions):
+    """Source immersion evaluated on the selected fixed carrier cell rows."""
+
+    action_id: str = eqx.field(static=True)
+    runtime_layout_id: str = eqx.field(static=True)
+    entity_count: int = eqx.field(static=True)
+    domain_kind: str = eqx.field(static=True)
+    source: SurfaceFiniteElementGeometry
+    block_index: int = eqx.field(static=True)
+    rows: Array
+    reference_points: Array
+    reference_weights: Array
+    cached_points: Array
+    cached_jacobian: Array
+    cached_inverse_jacobian: Array
+    cached_measure: Array
+    cache_reference: tuple[Array, ...]
+
+    def __init__(
+        self,
+        source: SurfaceFiniteElementGeometry,
+        block_index: int,
+        rows: ArrayLike,
+        points: ArrayLike,
+        weights: ArrayLike,
+        /,
+    ) -> None:
+        from ...geometry._brep_capped_material import BRepCappedMaterialMap
+
+        self.source = source
+        self.block_index = int(block_index)
+        self.rows = jnp.asarray(rows, dtype=jnp.int32)
+        self.reference_points = jnp.asarray(points)
+        self.reference_weights = jnp.asarray(weights)
+        host_rows = np.asarray(rows, dtype=np.int32)
+        if (
+            isinstance(source.material_map, BRepCappedMaterialMap)
+            and host_rows.size != source.parameters[block_index].shape[0]
+        ):
+            material_rows = source.material_map.prepare_rows(block_index, host_rows)
+            physical, jacobian = material_rows.evaluate(self.reference_points)
+        else:
+            physical, jacobian = source.evaluate(block_index, self.reference_points)
+            physical, jacobian = physical[self.rows], jacobian[self.rows]
+        inverse, measure, successful = _batched_jacobian_inverse(jacobian)
+        measure = eqx.error_if(
+            measure,
+            jnp.any(~successful | ~jnp.isfinite(measure) | (measure <= 0.0)),
+            "Finite-element source metric must be positive and finite.",
+        )
+        self.cached_points = physical
+        self.cached_jacobian = jacobian
+        self.cached_inverse_jacobian = inverse
+        self.cached_measure = measure
+        self.cache_reference = (
+            physical,
+            jacobian,
+            inverse,
+            measure,
+            self.reference_points,
+            self.reference_weights,
+            self.rows,
+        )
+        self.runtime_layout_id = source.geometry_layout_id
+        self.entity_count = int(self.rows.shape[0])
+        self.domain_kind = "cell"
+        self.action_id = canonical_fingerprint(
+            {
+                "kind": "source-surface-local-geometry",
+                "source": source.source_geometry_id,
+                "block": self.block_index,
+                "rows": array_tree_fingerprint(self.rows),
+                "points": array_tree_fingerprint(self.reference_points),
+                "weights": array_tree_fingerprint(self.reference_weights),
+            }
+        )
+
+    def realize(self, runtime: object, /) -> LocalMetricResult:
+        from ._generic import FiniteElementRuntimeData
+
+        if not isinstance(runtime, FiniteElementRuntimeData):
+            raise TypeError("runtime must be FiniteElementRuntimeData.")
+        if runtime.geometry_layout_id != self.runtime_layout_id:
+            raise ValueError("Source surface runtime has a different carrier layout.")
+        coordinates = self.source.require_carrier(runtime.coordinates)
+        cached = (
+            self.cached_points,
+            self.cached_jacobian,
+            self.cached_inverse_jacobian,
+            self.cached_measure,
+        )
+        changed = self.source.source_changed() | ~source_arrays_equal(
+            coordinates, self.source.carrier_coordinates
+        )
+        current_values = (
+            *cached,
+            self.reference_points,
+            self.reference_weights,
+            self.rows,
+        )
+        for current, original in zip(current_values, self.cache_reference, strict=True):
+            if current.shape != original.shape or current.dtype != original.dtype:
+                raise ValueError(
+                    "Source surface metric cache layout changed after proof."
+                )
+            changed = changed | ~source_arrays_equal(current, original)
+        points, jacobian, inverse, measure = eqx.error_if(
+            cached, changed, "Source surface metric or carrier changed after proof."
+        )
+        return LocalMetricResult(
+            points, measure * self.reference_weights[None, :], jacobian, inverse
         )
 
 
@@ -525,11 +707,23 @@ class FiniteElementLocalProvider(StrictModule):
             raise ValueError("Finite-element cell domain belongs to another support.")
         names = tuple(str(name) for name in field_names)
         if any(
-            element.continuity != "conforming" or element.value_spec.form_type.degree != 0
+            element.value_spec.form_type.degree != 0
+            or (
+                element.continuity != "conforming"
+                and not (
+                    element.continuity == "discontinuous"
+                    and element.form_basis is None
+                    and element.mapping == "identity"
+                    and element.value_spec.form_type.twist == "untwisted"
+                )
+            )
             for name in names
             for element in discretization.elements[discretization._field_index(name)]
         ):
-            raise ValueError("Generic prepared-local FE execution currently requires H1.")
+            raise ValueError(
+                "Generic prepared-local FE execution requires conforming scalar "
+                "or identity-mapped discontinuous scalar elements."
+            )
         mode = "dense" if str(kernel_mode) == "auto" else str(kernel_mode)
         if mode not in ("dense", "partial", "sum_factorized", "collocated"):
             raise ValueError("Unknown FE prepared-local kernel mode.")
@@ -549,8 +743,11 @@ class FiniteElementLocalProvider(StrictModule):
                 ],
                 dtype=np.int32,
             )
-            if selected.size == 0:
+            if selected.size == 0 and entity_set:
                 continue
+            # ``selected`` enumerates distinct block rows in increasing order.
+            # A nonempty full count therefore names exactly the identity route.
+            all_block_rows = bool(block.cell_count and selected.size == block.cell_count)
             entities = block_cells[selected]
             rows_by_entity = {
                 int(entity): row
@@ -571,7 +768,12 @@ class FiniteElementLocalProvider(StrictModule):
                 and discretization.coordinate_measure.kind == "spherical-radial"
             ):
                 degree += 1
-            points, weights = _degree_aware_reference_rule(block.cell_kind, degree)
+            points, weights = _degree_aware_reference_rule(
+                block.cell_kind,
+                degree,
+                # ty: ignore[unresolved-attribute]
+                geometry_degree=discretization.coordinate_elements[block_index].degree,
+            )
             references = []
             gathers = []
             for name in names:
@@ -579,22 +781,23 @@ class FiniteElementLocalProvider(StrictModule):
                 element = discretization.elements[field_index][block_index]
                 basis, gradients = element.tabulate(points)
                 hessians = (
-                    _tabulation_hessians(element, points)
+                    _tabulation_hessians(element.tabulate, points)
                     if maximum_derivative_order == 2
                     else None
                 )
+                coefficient_transform = None
+                if element.form_basis is not None:
+                    coefficient_transform = discretization.dof_maps[
+                        field_index
+                    ].cell_transforms[block_index]
+                    if not all_block_rows:
+                        coefficient_transform = coefficient_transform[selected]
                 references.append(
                     FiniteElementReferenceActions(
                         basis,
                         gradients,
                         basis_hessians=hessians,
-                        coefficient_transform=(
-                            discretization.dof_maps[field_index].cell_transforms[
-                                block_index
-                            ][selected]
-                            if element.form_basis is not None
-                            else None
-                        ),
+                        coefficient_transform=coefficient_transform,
                         maximum_derivative_order=maximum_derivative_order,
                         kernel_modes=(mode,),
                         action_id=canonical_fingerprint(
@@ -612,28 +815,35 @@ class FiniteElementLocalProvider(StrictModule):
                         ),
                     )
                 )
-                gathers.append(
-                    discretization.dof_maps[field_index].cell_dofs[block_index][selected]
+                cell_dofs = discretization.dof_maps[field_index].cell_dofs[block_index]
+                gathers.append(cell_dofs if all_block_rows else cell_dofs[selected])
+            if discretization.source_surface is not None:
+                if maximum_derivative_order == 2:
+                    raise ValueError(
+                        "Source surface local geometry does not provide inverse-map Hessians."
+                    )
+                geometry = SourceSurfaceGeometryActions(
+                    discretization.source_surface, block_index, selected, points, weights
                 )
-            coordinate_element = discretization.coordinate_elements[block_index]
-            # ty: ignore[unresolved-attribute]
-            coordinate_basis, coordinate_gradients = coordinate_element.tabulate(points)
-            coordinate_hessians = (
-                # ty: ignore[invalid-argument-type]
-                _tabulation_hessians(coordinate_element, points)
-                if maximum_derivative_order == 2
-                else None
-            )
-            geometry = FiniteElementGeometryActions(
-                discretization.default_runtime.geometry_layout_id,
-                domain.kind,
-                coordinate_basis,
-                coordinate_gradients,
-                discretization.coordinate_dofs[block_index][selected],
-                weights,
-                coordinate_hessians=coordinate_hessians,
-                coordinate_measure=discretization.coordinate_measure,
-            )
+            else:
+                coordinate_basis, coordinate_gradients, coordinate_hessians = (
+                    _coordinate_actions(
+                        discretization.coordinate_elements[block_index],
+                        points,
+                        selected,
+                        hessians=maximum_derivative_order == 2,
+                    )
+                )
+                geometry = FiniteElementGeometryActions(
+                    discretization.default_runtime.geometry_layout_id,
+                    domain.kind,
+                    coordinate_basis,
+                    coordinate_gradients,
+                    discretization.coordinate_dofs[block_index][selected],
+                    weights,
+                    coordinate_hessians=coordinate_hessians,
+                    coordinate_measure=discretization.coordinate_measure,
+                )
             selected_domain = IntegrationDomain(
                 "cell",
                 entities,

@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import Any, Literal, NoReturn, TypeAlias
+from typing import Any, final, Literal, NoReturn, TypeAlias
 from uuid import uuid4
 
 import equinox as eqx
@@ -19,6 +19,7 @@ from jax import Array
 from jax.scipy.special import logsumexp
 
 import phydrax.ein as ein
+import phydrax.linalg as la
 from phydrax._strict import StrictModule
 
 from ..._mass import EstimatedMass, Mass, scale_mass
@@ -71,6 +72,7 @@ from ..design._schema import (
 )
 
 
+@final
 class RigidFrame(StrictModule):
     """Validated right-handed rigid frame represented by rotation and translation."""
 
@@ -144,6 +146,7 @@ class RigidFrame(StrictModule):
         return RigidFrame(inverse_rotation, -inverse_rotation @ self.translation)
 
 
+@final
 class _AffineBoundaryMap(AbstractBoundaryMap):
     base: AbstractBoundaryMap
     linear: Array
@@ -182,10 +185,17 @@ class _AffineBoundaryMap(AbstractBoundaryMap):
         base_differential = jax.vmap(differential)(flat_indices, flat_reference)
         transformed = ein.contract("ij,njk->nik", self.linear, base_differential)
         gram = jnp.swapaxes(transformed, -1, -2) @ transformed
-        measure = jnp.sqrt(jnp.maximum(jnp.linalg.det(gram), 0.0))
+        if 1 <= self.reference_dimension <= 4:
+            gram_det = la.determinant_small_linear(
+                la.SmallLinearSolvePlan(self.reference_dimension), gram
+            )
+        else:
+            gram_det = jnp.linalg.det(gram)
+        measure = jnp.sqrt(jnp.maximum(gram_det, 0.0))
         return measure.reshape(leading)
 
 
+@final
 class _AffineCubatureMap(AbstractCubatureMap):
     base: AbstractCubatureMap
     linear: Array
@@ -241,13 +251,24 @@ class _AffineCubatureMap(AbstractCubatureMap):
             base_normal = reference_ / normal_norm
 
         normal = None
+        linear_determinant: Array | None = None
         if base_normal is not None:
             flat_normal = base_normal.reshape((-1, self.ambient_dimension))
-            nanson = jax.vmap(lambda value: jnp.linalg.solve(self.linear.T, value))(
-                flat_normal
-            )
+            if 1 <= self.ambient_dimension <= 4:
+                solve = la.solve_small_linear(
+                    la.SmallLinearSolvePlan(self.ambient_dimension),
+                    self.linear.T,
+                    flat_normal.T,
+                )
+                nanson = solve.value.T
+                linear_determinant = solve.determinant
+            else:
+                nanson = jax.vmap(lambda value: jnp.linalg.solve(self.linear.T, value))(
+                    flat_normal
+                )
+                linear_determinant = jnp.linalg.det(self.linear)
             nanson_norm = jnp.linalg.norm(nanson, axis=-1)
-            determinant = jnp.abs(jnp.linalg.det(self.linear))
+            determinant = jnp.abs(linear_determinant)
             measure_scale = (
                 base_evaluation.measure_scale * determinant * nanson_norm.reshape(leading)
             )
@@ -269,7 +290,14 @@ class _AffineCubatureMap(AbstractCubatureMap):
         points = base_evaluation.points @ self.linear.T + self.offset
         orientation = base_evaluation.orientation
         if self.ambient_dimension == self.reference_dimension:
-            orientation = orientation * jnp.sign(jnp.real(jnp.linalg.det(self.linear)))
+            if linear_determinant is None:
+                if 1 <= self.ambient_dimension <= 4:
+                    linear_determinant = la.determinant_small_linear(
+                        la.SmallLinearSolvePlan(self.ambient_dimension), self.linear
+                    )
+                else:
+                    linear_determinant = jnp.linalg.det(self.linear)
+            orientation = orientation * jnp.sign(jnp.real(linear_determinant))
         finite_points = jnp.all(jnp.isfinite(points), axis=-1)
         admissible = (
             base_evaluation.admissible
@@ -287,6 +315,7 @@ class _AffineCubatureMap(AbstractCubatureMap):
         )
 
 
+@final
 class RigidTransform(GeometrySource):
     """Rigid transform expression with trainable frame values."""
 
@@ -326,6 +355,7 @@ class RigidTransform(GeometrySource):
         )
 
 
+@final
 class _RigidTransformKernel(GeometryKernel):
     child: GeometryKernel
     rotation: ParameterBinding = eqx.field(static=True)
@@ -551,6 +581,7 @@ class _RigidTransformKernel(GeometryKernel):
         )
 
 
+@final
 class Scaling(GeometrySource):
     """Positive affine scaling about a fixed or trainable center."""
 
@@ -633,6 +664,7 @@ class Scaling(GeometrySource):
         )
 
 
+@final
 class _ScalingKernel(GeometryKernel):
     child: GeometryKernel
     scale: ParameterBinding = eqx.field(static=True)
@@ -976,6 +1008,7 @@ class _ScalingKernel(GeometryKernel):
 _CSGOperation: TypeAlias = Literal["intersection", "difference"]
 
 
+@final
 class SharpCSG(GeometrySource):
     """Sharp intersection or difference with exact set semantics."""
 
@@ -1006,6 +1039,7 @@ class SharpCSG(GeometrySource):
         return _SharpCSGKernel(children, operation=self.operation)
 
 
+@final
 class _SharpCSGKernel(GeometryKernel):
     children: tuple[GeometryKernel, ...]
     operation: _CSGOperation = eqx.field(static=True)
@@ -1169,6 +1203,7 @@ class _SharpCSGKernel(GeometryKernel):
         raise NotImplementedError("Sharp CSG boundary atlas requires realization.")
 
 
+@final
 class BlendCSG(GeometrySource):
     """Smooth CSG expression with deliberately approximate zero-set semantics."""
 
@@ -1217,6 +1252,7 @@ class BlendCSG(GeometrySource):
         return _BlendCSGKernel(children, width, operation=self.operation)
 
 
+@final
 class _BlendCSGKernel(GeometryKernel):
     children: tuple[GeometryKernel, ...]
     width: ParameterBinding = eqx.field(static=True)

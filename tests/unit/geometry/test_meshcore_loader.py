@@ -9,6 +9,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 # ty: ignore[unresolved-import]
 import numpy._core._multiarray_umath as numpy_extension
 import pytest
@@ -64,6 +66,17 @@ def test_missing_meshcore_path_refuses_packaged_fallback(
         load_meshcore()
 
 
+def test_optional_implicit_proposals_fall_back_without_library(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PHYDRAX_MESHCORE_LIBRARY", str(tmp_path / "missing-meshcore"))
+    coefficients = np.zeros((1, 3, 10), dtype=np.float64)
+    rows = np.zeros((1,), dtype=np.int64)
+    points = np.zeros((1, 3), dtype=np.float64)
+    assert meshcore.implicit_face_proposals(coefficients, rows, points) is None
+    assert not meshcore_available()
+
+
 def test_shared_library_without_the_meshcore_abi_is_unavailable(monkeypatch: Any) -> None:
     # A loadable shared object that exports none of the meshcore C ABI.
     monkeypatch.setenv("PHYDRAX_MESHCORE_LIBRARY", numpy_extension.__file__)
@@ -101,6 +114,55 @@ def test_null_meshcore_identity_is_reported_as_unavailable() -> None:
 
     assert isinstance(unavailable, str)
     assert "returned null from phx_mc_version" in unavailable
+
+
+@pytest.mark.parametrize(
+    ("failed_check", "reason"),
+    [
+        (1, "rounding is not to nearest even"),
+        (2, "fused into one operation"),
+        (3, "flushed to zero"),
+        (4, "differs from its recorded bits"),
+    ],
+    ids=["rounding", "contraction", "underflow", "kernel-bits"],
+)
+def test_meshcore_failing_its_arithmetic_self_test_is_unavailable(
+    failed_check: int, reason: str
+) -> None:
+    release = importlib.metadata.version("phydrax").encode()
+
+    class Function:
+        restype = None
+        argtypes = None
+
+        def __init__(self, value: Any) -> None:
+            self.value = value
+
+        def __call__(self) -> Any:
+            return self.value
+
+    class SelfTest(Function):
+        def __call__(self, failed: Any) -> Any:  # ty: ignore[invalid-method-override]
+            failed._obj.value = failed_check
+            return self.value
+
+    class Library:
+        def __init__(self) -> None:
+            self.functions = {
+                name: Function(release if name == "phx_mc_version" else b"0" * 64)
+                for name in meshcore._SIGNATURES
+            }
+            self.functions["phx_mc_deterministic_float_self_test"] = SelfTest(9)
+
+        def __getitem__(self, name: Any) -> Any:
+            return self.functions[name]
+
+    # ty: ignore[invalid-argument-type]
+    unavailable = meshcore._bind(Library(), Path("other-arithmetic-meshcore"))
+
+    assert isinstance(unavailable, str)
+    assert "deterministic arithmetic self-test" in unavailable
+    assert reason in unavailable
 
 
 @pytest.mark.meshcore

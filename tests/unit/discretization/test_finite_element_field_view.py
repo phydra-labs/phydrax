@@ -18,6 +18,7 @@ from phydrax.discretization import (
     DiscreteFieldFunctionView,
     FieldQueryStatus,
 )
+from phydrax.discretization._mapped_locator import PreparedMappedCellLocator
 from phydrax.discretization.fem import (
     FiniteElementFieldReconstructionKernel,
     prepare_finite_element_field_reconstruction,
@@ -291,9 +292,7 @@ def test_default_location_finds_generic_interior_points_of_small_meshes() -> Non
     assert isinstance(kernel, FiniteElementFieldReconstructionKernel)
     located = kernel.locator.locate(points)
     # Barycentric weights of the located cell's vertices must rebuild each point.
-    corners = np.asarray(kernel.locator.coordinates)[
-        np.asarray(kernel.locator.cell_map.coordinate_dofs)[np.asarray(located.cell_ids)]
-    ]
+    corners = vertices[cells[np.asarray(located.cell_ids)]]
     barycentric = np.asarray(located.barycentric)
     assert np.all(barycentric >= -1e-12)
     np.testing.assert_allclose(
@@ -305,6 +304,53 @@ def test_default_location_finds_generic_interior_points_of_small_meshes() -> Non
         1.0 + 2.0 * points[:, 0] - 3.0 * points[:, 1],
         atol=1e-12,
     )
+
+
+def test_location_and_reconstruction_do_not_depend_on_their_row_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Locator Newton rows and reconstruction basis rows are processed in bounded
+    # chunks; ragged chunks of a few rows must reproduce the single-batch result.
+    import phydrax.discretization._simplicial_locator as locator_module
+    import phydrax.discretization.fem._form_reconstruction as reconstruction_module
+
+    count = 3
+    grid = np.linspace(0.0, 1.0, count + 1)
+    vertices = np.stack(np.meshgrid(grid, grid, indexing="xy"), axis=-1).reshape(-1, 2)
+    corner = np.arange((count + 1) ** 2).reshape(count + 1, count + 1)[:-1, :-1].ravel()
+    a, b, c, d = corner, corner + 1, corner + count + 2, corner + count + 1
+    cells = np.concatenate((np.stack((a, b, c), -1), np.stack((a, c, d), -1)))
+    mesh = phx.discretization.CellMesh(
+        jnp.asarray(vertices),
+        (phx.discretization.CellBlock("cells", "triangle", jnp.asarray(cells)),),
+    )
+    discretization = phx.discretization.FiniteElementPlan(
+        mesh,
+        phx.discretization.FiniteElementFieldSpec(
+            "u", phx.discretization.lagrange_element("triangle", 1)
+        ),
+    ).prepare()
+    points = jnp.asarray(np.random.default_rng(11).uniform(0.02, 0.98, size=(37, 2)))
+    coefficients = _nodal(discretization, lambda x, y: 1.0 + 2.0 * x - 3.0 * y)
+
+    def run() -> tuple[Any, Any]:
+        reconstruction = prepare_finite_element_field_reconstruction(discretization, "u")
+        kernel = reconstruction.kernel
+        assert isinstance(kernel, FiniteElementFieldReconstructionKernel)
+        return (
+            kernel.locator.locate(points),
+            reconstruction.evaluate(coefficients, points).values,
+        )
+
+    whole_location, whole_values = run()
+    monkeypatch.setattr(locator_module, "_RESOLVE_ROW_BUDGET", 5)
+    monkeypatch.setattr(reconstruction_module, "_BASIS_ROW_BUDGET", 7)
+    chunked_location, chunked_values = run()
+    for whole, chunked in zip(
+        jax.tree.leaves(whole_location), jax.tree.leaves(chunked_location), strict=True
+    ):
+        np.testing.assert_array_equal(np.asarray(chunked), np.asarray(whole))
+    np.testing.assert_array_equal(np.asarray(chunked_values), np.asarray(whole_values))
 
 
 def test_location_finds_points_where_curved_cells_bulge_past_their_nodes() -> None:
@@ -324,22 +370,19 @@ def test_location_finds_points_where_curved_cells_bulge_past_their_nodes() -> No
     mesh = phx.discretization.CellMesh.from_triangles(
         jnp.asarray(vertices), jnp.asarray(((0, 1, 2), (3, 4, 5)), dtype=jnp.int32)
     )
-    discretization = phx.discretization.FiniteElementPlan(
+    geometry = phx.discretization.CellGeometrySpec(
+        {"triangles": phx.discretization.lagrange_element("triangle", 2)},
+        {"triangles": jnp.arange(12, dtype=jnp.int32).reshape(2, 6)},
+        jnp.asarray(coordinates),
+    )
+    phx.discretization.FiniteElementPlan(
         mesh,
         phx.discretization.FiniteElementFieldSpec(
             "u", phx.discretization.lagrange_element("triangle", 1)
         ),
-        coordinate_spec=phx.discretization.CellGeometrySpec(
-            {"triangles": phx.discretization.lagrange_element("triangle", 2)},
-            {"triangles": jnp.arange(12, dtype=jnp.int32).reshape(2, 6)},
-            jnp.asarray(coordinates),
-        ),
+        coordinate_spec=geometry,
     ).prepare()
-    locator = phx.discretization.PreparedSimplicialCellLocator(
-        phx.discretization.prepare_finite_element_cell_map(discretization, 0),
-        discretization.default_runtime.coordinates,
-        phx.discretization.SimplicialLocationPolicy(2, 32, 1),
-    )
+    locator = PreparedMappedCellLocator.from_cell_geometry(mesh, geometry, 0)
     reference = np.asarray(((0.2, 0.01), (0.3, 0.005), (0.25, 0.3), (0.6, 0.02)))
     straight = np.asarray(((2.3, 0.2),))
     below_curve = np.asarray(((0.5, 0.0),))
@@ -357,6 +400,92 @@ def test_location_finds_points_where_curved_cells_bulge_past_their_nodes() -> No
         atol=1e-10,
     )
     assert outside.status.tolist() == [int(CellLocationStatus.OUTSIDE)]
+
+
+def test_location_discharges_boxes_beside_an_isolated_root() -> None:
+    # Roots on dyadic bisection planes leave neighboring boxes that interval
+    # tests neither exclude nor isolate; the isolated root's Krawczyk hull
+    # proves they hold no other root.
+    def curve(xi: Any, eta: Any) -> Any:
+        return np.stack((xi, eta + xi**2 - 0.4 * xi), axis=-1)
+
+    nodes = np.asarray(
+        ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5))
+    )
+    coordinates = curve(nodes[:, 0], nodes[:, 1])
+    mesh = phx.discretization.CellMesh.from_triangles(
+        coordinates[:3], np.asarray(((0, 1, 2),), dtype=np.int32)
+    )
+    geometry = phx.discretization.CellGeometrySpec(
+        {"triangles": phx.discretization.lagrange_element("triangle", 2)},
+        {"triangles": np.arange(6, dtype=np.int32)[None]},
+        coordinates,
+    )
+    locator = PreparedMappedCellLocator.from_cell_geometry(mesh, geometry, 0)
+    reference = np.asarray(((0.25, 0.03125), (0.25, 0.0625), (0.75, 0.03125)))
+
+    located = locator.locate(curve(reference[:, 0], reference[:, 1]))
+
+    assert located.status.tolist() == [int(CellLocationStatus.LOCATED)] * 3
+    assert np.all(np.asarray(located.candidates_complete))
+    np.testing.assert_allclose(
+        np.asarray(located.reference_coordinates), reference, atol=1e-12
+    )
+
+
+def test_location_refuses_a_second_tolerance_root_beside_an_isolated_root() -> None:
+    # The fold eta -> (eta - 0.26)(eta + 2.3e-10) has an exact root at
+    # eta = 0.26 and a tolerance root just below eta = 0 in a certified
+    # rootless box; the isolated root must not discharge that box.
+    shift = 0.24999999995 + 2e-11
+
+    def fold(xi: Any, eta: Any) -> Any:
+        return np.stack(
+            (xi, (eta - 0.26) * (eta + 2.3e-10) / 0.26 - (xi - shift)), axis=-1
+        )
+
+    nodes = np.asarray(
+        ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5))
+    )
+    coordinates = fold(nodes[:, 0], nodes[:, 1])
+    mesh = phx.discretization.CellMesh.from_triangles(
+        coordinates[:3], np.asarray(((0, 1, 2),), dtype=np.int32)
+    )
+    geometry = phx.discretization.CellGeometrySpec(
+        {"triangles": phx.discretization.lagrange_element("triangle", 2)},
+        {"triangles": np.arange(6, dtype=np.int32)[None]},
+        coordinates,
+    )
+    locator = PreparedMappedCellLocator.from_cell_geometry(mesh, geometry, 0)
+
+    located = locator.locate(np.asarray(((shift, 0.0),)))
+
+    assert not bool(np.asarray(located.candidates_complete)[0])
+    assert located.status.tolist() != [int(CellLocationStatus.LOCATED)]
+
+
+def test_mapped_host_bvh_traverses_all_leaves_and_respects_masks() -> None:
+    origins = np.column_stack((2.0 * np.arange(20), np.zeros(20)))
+    vertices = (origins[:, None, :] + np.asarray(((0, 0), (1, 0), (0, 1)))).reshape(-1, 2)
+    mesh = phx.discretization.CellMesh.from_triangles(
+        vertices, np.arange(60, dtype=np.int32).reshape(-1, 3)
+    )
+    geometry = phx.discretization.CellGeometrySpec(
+        {"triangles": phx.discretization.lagrange_element("triangle", 1)},
+        {"triangles": np.arange(60, dtype=np.int32).reshape(-1, 3)},
+        vertices,
+    )
+    locator = PreparedMappedCellLocator.from_cell_geometry(mesh, geometry, 0)
+    points = np.concatenate((origins + (0.2, 0.2), [[-1.0, 0.0], [np.nan, 0.0]]))
+    mask = np.arange(20) % 2 == 0
+    result = locator.locate(points, cell_mask=mask)
+    assert result.cell_ids.tolist() == [
+        *(index if mask[index] else -1 for index in range(20)),
+        -1,
+        -1,
+    ]
+    assert np.all(np.asarray(result.candidates_complete)[:-1])
+    assert result.status[-1] == int(CellLocationStatus.NONFINITE)
 
 
 class _TemperatureModel(phx.AbstractArrayModel):

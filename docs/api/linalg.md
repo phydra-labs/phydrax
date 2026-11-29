@@ -567,7 +567,14 @@ which equals the minimum-norm least-squares solution only without preconditionin
 Every native Krylov primal loop (PCG, MINRES, LSMR, FGMRES and the witness
 solves) is a `lax.while_loop` bounded by `max_steps` that exits on the first
 step where every right-hand-side column has stopped, so execution cost follows
-the steps taken rather than `max_steps`.
+the steps taken rather than `max_steps`. Without a declared `max_steps`, the
+other loops keep a dimension-derived bound (`n`; `10 n` for BiCGStab).
+Restarted `GMRES`/`FGMRES` have no `n`-step termination once `restart < n`, so
+their default is no step cap: they run until the true residual is decided —
+converged, stagnant at binary64 resolution for `stagnation_iterations` steps
+(`STAGNATION`), broken down, or nonfinite. Algorithmic differentiation
+(`DifferentiationPolicy("algorithmic")`) needs a static trip count and keeps
+the `n`-step default.
 
 Rank is separate evidence owned by the native SVD lifecycle.
 `certify_rectangular_rank(A, svd.SVDSolvePolicy(...), key=...)` runs one native
@@ -655,6 +662,16 @@ of coefficients; `bind_numeric(template, problem)` then creates the reusable
 share spaces, operator identity, property evidence, and method configuration.
 Binding rejects structural drift rather than silently replanning. The ordinary
 `prepare` entry point performs both stages.
+
+Native coordinate-norm convergence checks and the independent solve certificate
+rescale coordinates before evaluating their declared inner product. Large or small
+finite coordinates therefore do not become an infinite tolerance or a false zero
+through unscaled squaring. Weighted and complex pairings retain their semantics;
+rescaling does not repair nonfinite data or unsafe arithmetic inside a custom
+pairing. Exact-zero norms retain the finite zero derivative used by fixed-trip
+Krylov differentiation. Requested tolerances and iteration limits are unchanged.
+A collective `DistributedPairing` rescales by the largest coordinate magnitude
+over every member (`collective_inner()`), so all members evaluate one norm.
 
 ### Per-invocation Krylov controls
 
@@ -1225,17 +1242,51 @@ a solve plan charges a sparse-factor preconditioner's retained bytes to
 fill insertions are refused before their host dictionaries exceed a ceiling, with
 observed and allowed nonzeros, retained bytes, and logical work in the refusal.
 Admitted plans retain the same three quantities as static resource evidence.
-Numeric diagnostics separately report minimum pivot, dropped entries, replacement
-count, realized factor nonzeros, and fill ratio.
+Numeric diagnostics separately report minimum pivot, rejected pivots (a positive
+count refutes definiteness), dropped entries, replacement count, realized factor
+nonzeros, and fill ratio.
 
-The symbolic plan stores only the factor pattern: the CSR rows of `L + U` and
-a column-major index of the strictly lower entries. The numeric kernel is
-right-looking. For each pivot it derives the update targets at runtime from the
-stored rows through a dense column marker and a fixed `column_width x row_width`
-window. Plan and prepared bytes therefore scale with `nnz(L + U)`, not with the
-number of elimination updates, and `SparseFactorizationPreconditionerBuilder`
-charges exactly those bytes. Every pivot's targets are unique, so the scatter is
-deterministic.
+Complete Cholesky plans (`fill_level=None`, no dropping or per-row cap) are
+supernodal. Symbolic analysis computes the elimination tree of the ordered
+pattern, an elimination-tree postorder (fill-equivalent, composed after the
+ordering), Gilbert–Ng–Peyton column counts, fundamental supernodes, and relaxed
+amalgamation with the CHOLMOD default thresholds, all in O(nnz(A)) work before
+any row structure or value exists; column counts give the exact `factor_nnz`,
+so the caps refuse at that point. The resulting `SupernodalAnalysis` stores one
+dense column-major `rows x columns` panel per supernode (`plan.factor_size`
+values), the input scatter into those panels, the multifrontal parent/child
+relations, and `factor_flops`. Numeric refresh is multifrontal: each front is
+assembled from the input values and its children's update matrices and factored
+with dense LAPACK/BLAS `potrf`, `trsm`, and `syrk`/`herk` blocks; a front whose
+blocked factorization meets a rejected or non-finite pivot is refactored pivot by
+pivot under the policy's tolerance, replacement, and status rules. Triangular
+solves sweep the same panels with dense blocks for all right-hand sides at once.
+Refresh and solve are host kernels reached through `jax.pure_callback` with fixed
+result shapes, so one analysis serves every refreshed value set under JIT and
+`vmap`; the plan identity covers the analysis identity, and equal inputs give
+bit-identical factors.
+
+Supernodal derivatives never differentiate through the factorization and never
+refactor. A solve `x = A⁻¹b` is an implicit linear solve: its tangent
+`A⁻¹(db − dA x)` and its cotangent are solves with the same prepared panels
+(the Cholesky factor is self-adjoint), so forward, reverse, and nested
+derivatives of every order are exact and one numeric factorization serves a whole
+nested derivative evaluation. The panels and minimum pivot carry exact
+forward-mode derivatives of every order: a panel tangent solves the linearized
+identity `tril(dL Lᴴ + L dLᴴ) = dA` by one multifrontal sweep over the stored
+panels (replaced or continued pivots are constants), and each higher order
+solves the same identity with the product of lower-order tangents moved to the
+right-hand side. Reverse mode through the panels or minimum pivot raises
+`SparseFactorDerivativeError` at trace time.
+
+Incomplete factors and static-pivot LU keep a `SparseEliminationSchedule`: the
+CSR rows of `L + U` and a column-major index of the strictly lower entries. That
+numeric kernel is right-looking. For each pivot it derives the update targets at
+runtime from the stored rows through a dense column marker and a fixed
+`column_width x row_width` window. Plan and prepared bytes therefore scale with
+`nnz(L + U)`, not with the number of elimination updates, and
+`SparseFactorizationPreconditionerBuilder` charges exactly those bytes. Every
+pivot's targets are unique, so the scatter is deterministic.
 
 `SparseFactorizationPolicy.ordering` selects one symmetric ordering of the graph
 of `A + Aᵀ`: `"natural"` (identity, no graph work), `"reverse-cuthill-mckee"`,
@@ -1510,7 +1561,10 @@ A solve plan costs a builder through `plan_setup`, which returns a
 `PlannedPreconditionerSetup` carried by the `PreconditionerPlan`; preparation
 calls `prepare_planned` and reuses that construction when the setup operator
 has the planned exact content. Neither hierarchy builder repeats its
-construction between costing and preparation.
+construction between costing and preparation. The construction is a cache of
+the planned content: setups compare and hash by cost and `content_id` alone, so
+identical plans and templates share one compiled program, while flattening a
+setup across a JIT boundary still carries its construction to preparation.
 
 Hierarchy refresh distinguishes full rebuild, aggregate reuse, transfer reuse,
 and symbolic sparse-product reuse. Every numeric refresh recomputes
@@ -3581,6 +3635,10 @@ runtime.
 ---
 
 ::: phydrax.linalg.PreparedSparseFactorization
+
+---
+
+::: phydrax.linalg.SparseFactorDerivativeError
 
 ---
 

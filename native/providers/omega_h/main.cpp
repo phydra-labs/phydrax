@@ -230,13 +230,12 @@ struct ClassificationSummary {
 };
 
 ClassificationSummary classify(oh::Mesh& mesh, double feature_angle,
-                               std::vector<oh::ClassId> const& cell_classes,
+                               std::int32_t const* cell_classes, std::uint64_t ncells,
                                exchange::Array const& facet_vertices,
                                exchange::Array const& facet_classes) {
   int const dim = mesh.dim();
   oh::classify_by_angles(&mesh, feature_angle);
   oh::LO const nsides = mesh.nents(dim - 1);
-  auto const side_verts = host_copy(mesh.ask_verts_of(dim - 1));
   auto const sides2elems = mesh.ask_up(dim - 1, dim);
   auto const side_elem_offsets = host_copy(sides2elems.a2ab);
   auto const side_elems = host_copy(sides2elems.ab2b);
@@ -245,23 +244,32 @@ ClassificationSummary classify(oh::Mesh& mesh, double feature_angle,
   std::vector<oh::I8> side_dims(angle_side_dims);
   std::vector<oh::ClassId> side_ids(static_cast<std::size_t>(nsides), -1);
 
-  std::map<FacetKey, oh::LO> lookup;
-  for (oh::LO side = 0; side < nsides; ++side)
-    lookup.emplace(facet_key(side_verts.data() + side * dim, dim), side);
-  std::int32_t const* requested = facet_vertices.data<std::int32_t>();
-  std::int32_t const* requested_ids = facet_classes.data<std::int32_t>();
   oh::ClassId next_id = 0;
-  for (std::uint64_t row = 0; row < facet_classes.count(); ++row) {
-    auto found = lookup.find(facet_key(requested + row * dim, dim));
-    if (found == lookup.end())
-      throw std::invalid_argument("A classified facet is not a facet of the mesh");
-    if (side_ids[found->second] != -1)
-      throw std::invalid_argument("A facet is classified more than once");
-    if (requested_ids[row] < 0)
-      throw std::invalid_argument("Facet class IDs must be non-negative");
-    side_ids[found->second] = requested_ids[row];
-    side_dims[found->second] = static_cast<oh::I8>(dim - 1);
-    next_id = std::max(next_id, requested_ids[row] + 1);
+  if (facet_classes.count() > 0) {
+    auto const side_verts = host_copy(mesh.ask_verts_of(dim - 1));
+    std::vector<std::pair<FacetKey, oh::LO>> lookup;
+    lookup.reserve(static_cast<std::size_t>(nsides));
+    for (oh::LO side = 0; side < nsides; ++side)
+      lookup.emplace_back(facet_key(side_verts.data() + side * dim, dim), side);
+    std::sort(lookup.begin(), lookup.end(),
+              [](auto const& left, auto const& right) { return left.first < right.first; });
+    std::int32_t const* requested = facet_vertices.data<std::int32_t>();
+    std::int32_t const* requested_ids = facet_classes.data<std::int32_t>();
+    for (std::uint64_t row = 0; row < facet_classes.count(); ++row) {
+      FacetKey const key = facet_key(requested + row * dim, dim);
+      auto found = std::lower_bound(
+          lookup.begin(), lookup.end(), key,
+          [](auto const& entry, FacetKey const& target) { return entry.first < target; });
+      if (found == lookup.end() || found->first != key)
+        throw std::invalid_argument("A classified facet is not a facet of the mesh");
+      if (side_ids[found->second] != -1)
+        throw std::invalid_argument("A facet is classified more than once");
+      if (requested_ids[row] < 0)
+        throw std::invalid_argument("Facet class IDs must be non-negative");
+      side_ids[found->second] = requested_ids[row];
+      side_dims[found->second] = static_cast<oh::I8>(dim - 1);
+      next_id = std::max(next_id, requested_ids[row] + 1);
+    }
   }
 
   // Region key of each side: (smaller, larger) adjacent region, -1 if exposed.
@@ -280,9 +288,10 @@ ClassificationSummary classify(oh::Mesh& mesh, double feature_angle,
   auto const hinge_side_offsets = host_copy(hinges2sides.a2ab);
   auto const hinge_sides = host_copy(hinges2sides.ab2b);
   DisjointSets components(nsides);
+  std::vector<oh::LO> incident;
   for (oh::LO hinge = 0; hinge + 1 < static_cast<oh::LO>(hinge_side_offsets.size()); ++hinge) {
     if (hinge_dims[hinge] < dim - 1) continue;  // sharp by feature angle
-    std::vector<oh::LO> incident;
+    incident.clear();
     for (oh::LO item = hinge_side_offsets[hinge]; item < hinge_side_offsets[hinge + 1]; ++item)
       if (side_dims[hinge_sides[item]] == dim - 1) incident.push_back(hinge_sides[item]);
     if (incident.size() == 2 && side_ids[incident[0]] == -1 &&
@@ -300,8 +309,7 @@ ClassificationSummary classify(oh::Mesh& mesh, double feature_angle,
     }
     side_ids[side] = inserted.first->second;
   }
-  mesh.add_tag<oh::ClassId>(dim, "class_id", 1,
-                            device_copy(cell_classes.data(), cell_classes.size(), "cells"));
+  mesh.add_tag<oh::ClassId>(dim, "class_id", 1, device_copy(cell_classes, ncells, "cells"));
   mesh.set_tag<oh::I8>(dim - 1, "class_dim",
                        device_copy(side_dims.data(), side_dims.size(), "facets"));
   mesh.add_tag<oh::ClassId>(dim - 1, "class_id", 1,
@@ -340,35 +348,39 @@ ImportSummary import_carrier(oh::Library& library, oh::Mesh& mesh,
   if (nverts > adapt.maximum_vertices || ncells > adapt.maximum_cells ||
       cells.count() > adapt.maximum_connectivity_entries)
     throw std::length_error("The carrier exceeds its entity bounds");
-  for (double value : coordinates.to_vector<double>())
-    if (!std::isfinite(value)) throw std::invalid_argument("Coordinates must be finite");
-  for (double value : metric.to_vector<double>())
-    if (!std::isfinite(value)) throw std::invalid_argument("Metric values must be finite");
-  for (std::int32_t vertex : cells.to_vector<std::int32_t>())
-    if (vertex < 0 || static_cast<std::uint64_t>(vertex) >= nverts)
+  double const* coords_data = coordinates.data<double>();
+  for (std::uint64_t index = 0; index < coordinates.count(); ++index)
+    if (!std::isfinite(coords_data[index])) throw std::invalid_argument("Coordinates must be finite");
+  double const* metric_data = metric.data<double>();
+  for (std::uint64_t index = 0; index < metric.count(); ++index)
+    if (!std::isfinite(metric_data[index])) throw std::invalid_argument("Metric values must be finite");
+  std::int32_t const* cells_data = cells.data<std::int32_t>();
+  for (std::uint64_t index = 0; index < cells.count(); ++index)
+    if (cells_data[index] < 0 || static_cast<std::uint64_t>(cells_data[index]) >= nverts)
       throw std::invalid_argument("Cell connectivity references a missing vertex");
-  for (std::int32_t vertex : facet_vertices.to_vector<std::int32_t>())
-    if (vertex < 0 || static_cast<std::uint64_t>(vertex) >= nverts)
+  std::int32_t const* facet_verts_data = facet_vertices.data<std::int32_t>();
+  for (std::uint64_t index = 0; index < facet_vertices.count(); ++index)
+    if (facet_verts_data[index] < 0 || static_cast<std::uint64_t>(facet_verts_data[index]) >= nverts)
       throw std::invalid_argument("Facet connectivity references a missing vertex");
-  std::vector<oh::ClassId> regions = cell_classes.to_vector<std::int32_t>();
-  for (oh::ClassId region : regions)
-    if (region < 0) throw std::invalid_argument("Cell class IDs must be non-negative");
+  std::int32_t const* regions_data = cell_classes.data<std::int32_t>();
+  for (std::uint64_t index = 0; index < ncells; ++index)
+    if (regions_data[index] < 0) throw std::invalid_argument("Cell class IDs must be non-negative");
 
   oh::build_from_elems2verts(
       &mesh, library.self(), OMEGA_H_SIMPLEX, dim,
-      device_copy(cells.data<std::int32_t>(), cells.count(), "connectivity"),
+      device_copy(cells_data, cells.count(), "connectivity"),
       device_copy(vertex_ids.data<std::int64_t>(), nverts, "vertices"));
-  mesh.add_coords(device_copy(coordinates.data<double>(), coordinates.count(), "coordinates"));
+  mesh.add_coords(device_copy(coords_data, coordinates.count(), "coordinates"));
   mesh.set_tag(dim, "global", device_copy(cell_ids.data<std::int64_t>(), ncells, "cells"));
   if (oh::get_min(mesh.ask_sizes()) <= 0.0)
     throw std::invalid_argument("Cells must be positively oriented with positive measure");
   ImportSummary summary;
   summary.classification =
-      classify(mesh, adapt.feature_angle, regions, facet_vertices, facet_classes);
+      classify(mesh, adapt.feature_angle, regions_data, ncells, facet_vertices, facet_classes);
   oh::add_implied_metric_tag(&mesh);
   oh::add_metric_tag(
       &mesh,
-      oh::symms_inria2osh(dim, device_copy(metric.data<double>(), metric.count(), "metric")),
+      oh::symms_inria2osh(dim, device_copy(metric_data, metric.count(), "metric")),
       "target_metric");
   for (std::size_t index = 0; index < adapt.fields.size(); ++index) {
     FieldRequest const& field = adapt.fields[index];
@@ -378,12 +390,13 @@ ImportSummary import_carrier(oh::Library& library, oh::Mesh& mesh,
         {static_cast<std::int64_t>(vertex ? nverts : ncells), -1});
     if (values.shape[1] == 0 || values.shape[1] > 64)
       throw std::invalid_argument("Field '" + field.name + "' needs 1 to 64 components");
-    for (double value : values.to_vector<double>())
-      if (!std::isfinite(value))
+    double const* field_data = values.data<double>();
+    for (std::uint64_t entry = 0; entry < values.count(); ++entry)
+      if (!std::isfinite(field_data[entry]))
         throw std::invalid_argument("Field '" + field.name + "' must be finite");
     mesh.add_tag<oh::Real>(vertex ? 0 : dim, field_tag(index),
                            static_cast<oh::Int>(values.shape[1]),
-                           device_copy(values.data<double>(), values.count(), "field"));
+                           device_copy(field_data, values.count(), "field"));
   }
   return summary;
 }

@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import jax.numpy as jnp
 import numpy as np
 
 from ..._identity import SemanticProvenance
@@ -19,6 +20,8 @@ from ...discretization._cell_complex import (
     TetrahedralConnectivity,
 )
 from ...discretization._hexahedral import HexahedralConnectivity
+from ...geometry.brep import BRepModel
+from ...geometry.simplicial import TriangleMesh, TriangleMeshQueryIndex
 from ...geometry.surface import SurfaceMetadata, SurfaceModel
 from .._association import GeometryAssociation, GeometryAssociationKind
 from .._audit import audit_cell_mesh
@@ -33,7 +36,11 @@ from .._contracts import (
     VolumeMeshingSpec,
 )
 from .._controls import BackgroundMetricControl, BackgroundMetricMode
-from .._organization import MeshAttribute, MeshPatch, MeshZone
+from .._organization import (
+    MeshAttribute,
+    MeshPatch,
+    MeshZone,
+)
 from .._quality import evaluate_cell_quality
 from .._result import CellMeshingResult, MeshingComplianceReport, MeshingRuntimeInfo
 from .._sizing import ProximitySizeControl, SizeControlStrength, UniformSizeControl
@@ -66,9 +73,12 @@ from ._gmsh_evidence import (
     _semantic_surface_evidence,
 )
 from ._gmsh_import import (
+    _CadEntityMap,
     _CadImportCache,
     _resolve_cad_entity_map,
     _resolve_planar_cad_entity_map,
+    _source_domain,
+    _source_entity_bindings,
     _source_scale,
 )
 from ._gmsh_layers import (
@@ -78,9 +88,13 @@ from ._gmsh_layers import (
     _audit_layers,
     _audit_planar_band_fronts,
     _audit_swept_interfaces,
+    _BoundaryLayerField,
     _install_swept_cells,
     _layer_attributes,
+    _LayerAudit,
+    _PlanarBandGeneration,
     _prepare_swept_geometry,
+    _SweepGeneration,
 )
 from ._gmsh_options import GmshHighOrderOptimization
 from ._gmsh_sizing import (
@@ -98,18 +112,17 @@ from ._gmsh_sizing import (
 class _Generation:
     """Gmsh model state installed before mesh generation."""
 
-    shape: object
     dimension: int
     geometry_order: int
     semantic_volume: bool
     semantic_surface: bool
     requested_kinds: set[str]
     target: float | None
-    cad_entities: object
+    cad_entities: _CadEntityMap | None
     size_fields: _SizeFields
-    sweep: object
-    band_generation: object
-    layer_field: object
+    sweep: _SweepGeneration | None
+    band_generation: _PlanarBandGeneration | None
+    layer_field: _BoundaryLayerField | None
     periodic_records: tuple
     protected: tuple
 
@@ -175,16 +188,8 @@ def _prepare_generation(
 ) -> _Generation:
     source = plan.source
     specification = plan.specification
-    report = source.report
     entry = cache.acquire(source)
     shape = entry.shape
-    limits = specification.limits
-    if report.num_faces + report.num_edges + report.num_vertices > limits.maximum_faces:
-        raise MeshingFailure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "BRep entity count exceeds the meshing limit.",
-            stage=MeshingStageKind.SOURCE_INSPECTION.value,
-        )
     _, target, _, _ = _size_values(specification)
     dimension = specification.target.topological_dimension
     semantic_volume = isinstance(specification, VolumeMeshingSpec) and bool(
@@ -202,22 +207,39 @@ def _prepare_generation(
         *family_policy.preferred,
         *family_policy.allowed_transitions,
     }
+    needs_source_map = bool(
+        semantic_volume
+        or semantic_surface
+        or specification.size_controls
+        or specification.protected_features
+        or specification.periodic_constraints
+        or specification.layer_controls
+        or plan.planar_bands is not None
+    )
     _configure_options(gmsh, plan, background, requested_kinds)
-    cache.import_shapes(gmsh, entry)
-    if semantic_volume:
-        cad_entities = cache.entity_map(
-            entry, "volume", lambda: _resolve_cad_entity_map(gmsh, source, shape)
-        )
-    elif semantic_surface:
-        cad_entities = cache.entity_map(
-            entry, "planar", lambda: _resolve_planar_cad_entity_map(gmsh, source, shape)
-        )
+    cache.import_shapes(gmsh, entry, source, needs_source_map)
+    if needs_source_map:
+        if source.topology.num_solids:
+            cad_entities = cache.entity_map(
+                entry,
+                "volume",
+                lambda: _resolve_cad_entity_map(
+                    gmsh, source, shape, entry.source_tag_entities
+                ),
+            )
+        else:
+            cad_entities = cache.entity_map(
+                entry,
+                "planar",
+                lambda: _resolve_planar_cad_entity_map(
+                    gmsh, source, entry.source_tag_entities
+                ),
+            )
     else:
         cad_entities = None
     protected = _apply_protected_features(
         gmsh,
         source,
-        shape,
         specification,
         not (
             semantic_volume
@@ -228,18 +250,18 @@ def _prepare_generation(
                 and specification.layer_controls
             )
         ),
+        cad_entities=cad_entities,
     )
     size_fields = _apply_size_fields(
         gmsh,
         source,
-        shape,
         specification,
         cad_entities,
         1.0e22 if target is None else target,
         background,
     )
     sweep = (
-        _prepare_swept_geometry(gmsh, plan, shape, cad_entities)
+        _prepare_swept_geometry(gmsh, plan, cad_entities)
         if isinstance(specification, VolumeMeshingSpec)
         else None
     )
@@ -254,11 +276,10 @@ def _prepare_generation(
         target,
     )
     layer_field = _apply_boundary_layer_field(
-        gmsh, specification, cad_entities, requested_kinds
+        gmsh, source, specification, cad_entities, requested_kinds
     )
-    periodic_records = _set_periodic(gmsh, plan, shape)
+    periodic_records = _set_periodic(gmsh, plan, cad_entities=cad_entities)
     return _Generation(
-        shape,
         dimension,
         specification.target.geometry_order,
         semantic_volume,
@@ -276,18 +297,12 @@ def _prepare_generation(
 
 
 def _generate(gmsh: Any, plan: Any, generation: _Generation, /) -> None:
-    limits = plan.specification.limits
     top_entities = sorted(gmsh.model.getEntities(generation.dimension))
     if not top_entities:
         raise MeshingFailure(
             MeshingFailureCategory.INVALID_SOURCE,
             "BRep source has no requested top-dimensional entities.",
             stage=MeshingStageKind.SOURCE_INSPECTION.value,
-        )
-    if len(gmsh.model.getEntities()) > limits.maximum_faces:
-        raise MeshingFailure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "Imported Gmsh entities exceed the declared limit.",
         )
     point_entities = gmsh.model.getEntities(0)
     if point_entities and generation.target is not None:
@@ -298,7 +313,6 @@ def _generate(gmsh: Any, plan: Any, generation: _Generation, /) -> None:
         gmsh.model.mesh.generate(generation.dimension)
     else:
         gmsh.model.mesh.generate(2)
-        # ty: ignore[invalid-argument-type]
         _install_swept_cells(gmsh, generation.sweep)
         gmsh.option.setNumber("Mesh.MeshOnlyEmpty", 1)
         gmsh.model.mesh.generate(3)
@@ -313,41 +327,28 @@ class _Extraction:
     cell_count: int
     native: _NativeQuality
     periodic: _EvidenceSection
-    layer_audit: object
+    layer_audit: _LayerAudit
     bands: _EvidenceSection
     layer_field: _EvidenceSection
 
 
 def _extract(gmsh: Any, plan: Any, generation: _Generation, /) -> _Extraction:
-    limits = plan.specification.limits
     node_tags, node_coordinates, _ = gmsh.model.mesh.getNodes()
     node_tags = np.asarray(node_tags, dtype=np.int64)
     order = np.argsort(node_tags, kind="stable")
     node_tags = node_tags[order]
     points = np.asarray(node_coordinates, dtype=np.float64).reshape((-1, 3))[order]
-    if points.shape[0] > limits.maximum_vertices:
-        raise MeshingFailure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "Generated Gmsh mesh exceeds maximum_vertices.",
-        )
     top = _element_rows(gmsh, generation.dimension, generation.geometry_order)
     cell_count = sum(rows.tags.size for rows in top)
-    if cell_count > limits.maximum_cells:
-        raise MeshingFailure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "Generated Gmsh mesh exceeds maximum_cells.",
-        )
     native = _native_quality(gmsh, top)
     periodic = _audit_periodic(gmsh, generation.periodic_records, node_tags, points)
     layer_audit = _audit_layers(generation.sweep, top, node_tags, points)
     band_requested, band_achieved = _audit_planar_band_fronts(
         gmsh,
-        # ty: ignore[invalid-argument-type]
         generation.band_generation,
     )
     field_requested, field_achieved, field_issues = _audit_boundary_layer_field(
         gmsh,
-        # ty: ignore[invalid-argument-type]
         generation.layer_field,
         top,
         node_tags,
@@ -466,7 +467,7 @@ def _canonical_mesh(
         mesh_points,
         tuple(blocks),
         vertex_global_ids=vertex_ids,
-        numeric_version=plan.source.report.source_revision,
+        numeric_version=plan.source.source_revision,
     )
     boundary_rows = (
         _element_rows(gmsh, 2, generation.geometry_order)
@@ -520,7 +521,7 @@ def _boundary_surface(
     )
     boundary_metadata = SurfaceMetadata(
         source_id=report.source_id,
-        source_revision=report.source_revision,
+        source_revision=plan.source.source_revision,
         coordinate_contract=plan.source.coordinate_contract,
         provenance=("gmsh-occ", plan.plan_id),
         cell_tags=("gmsh-occ-surface",) * boundary_triangles.shape[0],
@@ -531,7 +532,7 @@ def _boundary_surface(
         boundary_metadata,
         vertex_global_ids=canonical.vertex_ids,
         cell_global_ids=np.arange(boundary_triangles.shape[0], dtype=np.int64),
-        numeric_version=report.source_revision,
+        numeric_version=plan.source.source_revision,
         repair_orientation=True,
         orient_closed_outward=generation.dimension == 3,
     )
@@ -557,11 +558,14 @@ def _organize(
     extraction: _Extraction,
     canonical: _CanonicalMesh,
     /,
+    *,
+    tessellation_query: TriangleMeshQueryIndex | None = None,
 ) -> _Organization:
     source = plan.source
     specification = plan.specification
     report = source.report
     dimension = generation.dimension
+    domain = _source_domain(source)
     mesh = canonical.mesh
     boundary = None
     if not generation.semantic_volume and specification.target.ambient_dimension == 3:
@@ -577,7 +581,6 @@ def _organize(
         mesh,
         extraction.top,
         canonical.row_orders,
-        # ty: ignore[invalid-argument-type]
         extraction.layer_audit,
     )
     if generation.semantic_volume:
@@ -592,7 +595,6 @@ def _organize(
             mesh,
             extraction.top,
             canonical.row_orders,
-            # ty: ignore[invalid-argument-type]
             cad_entities,
         )
         surface_evidence = _semantic_surface_evidence(
@@ -603,17 +605,18 @@ def _organize(
             extraction.node_tags,
             canonical.source_to_corner,
             cell_solid_ids,
-            # ty: ignore[invalid-argument-type]
             cad_entities,
             plan.plan_id,
+            domain=domain,
         )
         layer_interface_achieved = _audit_swept_interfaces(
             mesh,
             source,
             cell_solid_ids,
             surface_evidence.mesh_face_source,
-            # ty: ignore[invalid-argument-type]
             generation.sweep,
+            face_rows=surface_evidence.face_rows,
+            incidents=surface_evidence.face_incidents,
         )
         region_zones, patches = _region_evidence(
             source,
@@ -621,21 +624,26 @@ def _organize(
             specification,
             cell_solid_ids,
             surface_evidence.mesh_face_source,
+            domain=domain,
+            face_rows=surface_evidence.face_rows,
+            incidents=surface_evidence.face_incidents,
         )
         cell_entity_set = mesh.entity_set(3)
+        cell_source_ids, cell_occurrence_paths = _source_entity_bindings(
+            plan.source, 3, cell_solid_ids, domain=domain
+        )
         cell_association = GeometryAssociation(
             GeometryAssociationKind.BREP,
             report.source_id,
-            report.source_revision,
+            plan.source.source_revision,
             cell_entity_set.entity_set_id,
             cell_entity_set.entity_ids,
-            tuple(
-                f"{report.source_revision}:solid:{int(owner)}" for owner in cell_solid_ids
-            ),
+            cell_source_ids,
             np.zeros((cell_solid_ids.size,), dtype=np.float64),
             exact=True,
             source_dimensions=np.full((cell_solid_ids.size,), 3, dtype=np.int8),
             source_indices=np.asarray(cell_solid_ids, dtype=np.int64),
+            source_occurrence_paths=cell_occurrence_paths,
         )
         return _Organization(
             mesh,
@@ -665,9 +673,9 @@ def _organize(
             canonical.row_orders,
             extraction.node_tags,
             canonical.source_to_corner,
-            # ty: ignore[invalid-argument-type]
             cad_entities,
             generation.geometry_order,
+            domain=domain,
         )
         return _Organization(
             mesh,
@@ -680,17 +688,22 @@ def _organize(
             None,
             _EvidenceSection(),
         )
-    if dimension == 3 and boundary is None:
-        raise MeshingFailure(
-            MeshingFailureCategory.CONVERSION_FAILED,
-            "Volume execution lost its generated boundary mesh.",
-            stage=MeshingStageKind.CANONICALIZATION.value,
-        )
+    if dimension == 2:
+        boundary_mesh = mesh
+    else:
+        if boundary is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.CONVERSION_FAILED,
+                "Volume execution lost its generated boundary mesh.",
+                stage=MeshingStageKind.CANONICALIZATION.value,
+            )
+        boundary_mesh = boundary.mesh
     association, boundary_zones, provider_attribute = _boundary_association(
         source,
-        # ty: ignore[unresolved-attribute]
-        mesh if dimension == 2 else boundary.mesh,
+        boundary_mesh,
         plan.options.association_tolerance_factor,
+        domain=domain,
+        query_index=tessellation_query,
     )
     return _Organization(
         mesh,
@@ -726,6 +739,7 @@ def _mesh_edges(mesh: CellMesh, /) -> np.ndarray:
 
 def _size_compliance(
     specification: Any,
+    source: Any,
     mesh: CellMesh,
     organization: _Organization,
     connectivity_edges: np.ndarray,
@@ -765,11 +779,18 @@ def _size_compliance(
             )
         )
     if semantic_volume:
+        cell_solid_ids = organization.cell_solid_ids
+        if cell_solid_ids is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.CONVERSION_FAILED,
+                "Semantic volume compliance lost its cell solid ownership.",
+                stage=MeshingStageKind.SPECIFICATION_COMPLIANCE.value,
+            )
         size_issues, local_requested, local_achieved = _semantic_size_compliance(
             mesh,
             specification,
-            # ty: ignore[invalid-argument-type]
-            organization.cell_solid_ids,
+            cell_solid_ids,
+            source,
         )
         issues.extend(size_issues)
         requested.extend(local_requested)
@@ -845,8 +866,157 @@ def _size_compliance(
     return _EvidenceSection(tuple(requested), tuple(achieved), tuple(issues))
 
 
+def _surface_normal_deviation(
+    mesh: CellMesh,
+    source: Any,
+    /,
+    *,
+    query_index: TriangleMeshQueryIndex | None = None,
+) -> float | None:
+    """Maximum face-normal angle deviation in radians against the reference surface."""
+    if mesh.topological_dimension != 2 or mesh.ambient_dimension != 3:
+        return None
+    points = np.asarray(mesh.coordinates, dtype=np.float64)
+    normal_chunks: list[np.ndarray] = []
+    centroid_chunks: list[np.ndarray] = []
+    for block in mesh.blocks:
+        vertices = np.asarray(block.vertices, dtype=np.int64)
+        corners = points[vertices]
+        centroid_chunks.append(np.mean(corners, axis=1))
+        if block.cell_kind == "triangle":
+            raw = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        elif block.cell_kind == "quadrilateral":
+            raw = np.cross(corners[:, 2] - corners[:, 0], corners[:, 3] - corners[:, 1])
+        else:
+            return None
+        normal_chunks.append(raw)
+    if not normal_chunks:
+        return None
+    cell_normals = np.concatenate(normal_chunks, axis=0)
+    centroids = np.concatenate(centroid_chunks, axis=0)
+    cell_norms = np.linalg.norm(cell_normals, axis=1, keepdims=True)
+    if np.any(cell_norms <= 0.0) or not np.all(np.isfinite(cell_norms)):
+        return float("nan")
+    cell_normals = cell_normals / cell_norms
+    if isinstance(source, SurfaceModel):
+        ref_points = np.asarray(source.mesh.coordinates, dtype=np.float64)
+        ref_faces = np.concatenate(
+            tuple(
+                np.asarray(block.vertices, dtype=np.int64) for block in source.mesh.blocks
+            )
+        )
+        signed = True
+    elif isinstance(source, BRepModel) and source.tessellation is not None:
+        ref_points = np.asarray(source.tessellation.vertices, dtype=np.float64)
+        ref_faces = np.asarray(source.tessellation.triangles, dtype=np.int64)
+        signed = False
+    else:
+        return None
+    index = (
+        TriangleMesh(
+            ref_points, ref_faces, source_id="gmsh-normal-deviation-reference"
+        ).query_index()
+        if query_index is None
+        else query_index
+    )
+    nearest = np.asarray(
+        index.query(jnp.asarray(centroids)).face_index,
+        dtype=np.int64,
+    )
+    ref_corners = ref_points[ref_faces[nearest]]
+    ref_normals = np.cross(
+        ref_corners[:, 1] - ref_corners[:, 0], ref_corners[:, 2] - ref_corners[:, 0]
+    )
+    ref_norms = np.linalg.norm(ref_normals, axis=1, keepdims=True)
+    if np.any(ref_norms <= 0.0) or not np.all(np.isfinite(ref_norms)):
+        return float("nan")
+    ref_normals = ref_normals / ref_norms
+    dots = np.sum(cell_normals * ref_normals, axis=1)
+    if not signed:
+        dots = np.abs(dots)
+    angles = np.arccos(np.clip(dots, -1.0, 1.0))
+    return float(np.max(angles))
+
+
+def _accuracy_and_quality_compliance(
+    specification: Any,
+    source: Any,
+    organization: _Organization,
+    audit: Any,
+    sections: tuple[_EvidenceSection, ...],
+    /,
+    *,
+    reference_query: TriangleMeshQueryIndex | None = None,
+) -> _EvidenceSection:
+    """Gate quality_target, maximum_deviation, and maximum_normal_deviation."""
+    requested: list[tuple[str, float]] = []
+    achieved: list[tuple[str, float]] = []
+    issues: list[str] = []
+    if (
+        isinstance(specification, SurfaceMeshingSpec)
+        and specification.quality_target is not None
+    ):
+        quality_target = specification.quality_target
+        achieved_angle = float(audit.quality.minimum_angle)
+        requested.append(("quality_target:minimum_angle", quality_target.minimum_angle))
+        achieved.append(("minimum_angle", achieved_angle))
+        if quality_target.hard and (
+            not np.isfinite(achieved_angle)
+            or achieved_angle < quality_target.minimum_angle
+        ):
+            issues.append(f"quality_target:minimum_angle:{quality_target.target_id}")
+    if specification.maximum_deviation is not None:
+        bound = specification.maximum_deviation
+        requested.append(("maximum_deviation", bound))
+        section_achieved = {
+            key: value for section in sections for key, value in section.achieved
+        }
+        remesh_keys = (
+            "surface_maximum_remesh_to_source_distance",
+            "surface_maximum_source_to_remesh_distance",
+        )
+        assoc_residuals = [
+            float(np.max(np.asarray(assoc.residuals, dtype=np.float64), initial=0.0))
+            for assoc in organization.associations
+            if np.asarray(assoc.residuals).size
+        ]
+        if all(key in section_achieved for key in remesh_keys):
+            observed = max(
+                float(section_achieved[remesh_keys[0]]),
+                float(section_achieved[remesh_keys[1]]),
+                *assoc_residuals,
+            )
+            achieved.append(("achieved_maximum_deviation", observed))
+            if bound == 0.0 or not np.isfinite(observed) or observed > bound:
+                issues.append("maximum_deviation")
+        elif assoc_residuals:
+            observed = max(assoc_residuals)
+            achieved.append(("achieved_maximum_deviation", observed))
+            if not np.isfinite(observed) or observed > bound:
+                issues.append("maximum_deviation")
+        else:
+            issues.append("maximum_deviation")
+    if (
+        isinstance(specification, SurfaceMeshingSpec)
+        and specification.maximum_normal_deviation is not None
+    ):
+        bound = specification.maximum_normal_deviation
+        requested.append(("maximum_normal_deviation", bound))
+        measured = _surface_normal_deviation(
+            organization.mesh, source, query_index=reference_query
+        )
+        if measured is None:
+            issues.append("maximum_normal_deviation")
+        else:
+            achieved.append(("achieved_maximum_normal_deviation", measured))
+            if not np.isfinite(measured) or measured > bound:
+                issues.append("maximum_normal_deviation")
+    return _EvidenceSection(tuple(requested), tuple(achieved), tuple(issues))
+
+
 def _audit_gmsh_mesh(
     specification: Any,
+    source: Any,
     specification_id: str,
     geometry: Any,
     organization: _Organization,
@@ -857,6 +1027,8 @@ def _audit_gmsh_mesh(
     size_field_count: int,
     sections: tuple[_EvidenceSection, ...],
     /,
+    *,
+    reference_query: TriangleMeshQueryIndex | None = None,
 ) -> Any:
     mesh = organization.mesh
     quality_evaluation = evaluate_cell_quality(mesh, mesh.coordinates)
@@ -906,6 +1078,7 @@ def _audit_gmsh_mesh(
         compliance_issues.append("cell_family")
     size = _size_compliance(
         specification,
+        source,
         mesh,
         organization,
         connectivity_edges,
@@ -915,7 +1088,16 @@ def _audit_gmsh_mesh(
         semantic_volume,
         size_field_count,
     )
+    accuracy = _accuracy_and_quality_compliance(
+        specification,
+        source,
+        organization,
+        audit,
+        sections,
+        reference_query=reference_query,
+    )
     compliance_issues.extend(size.issues)
+    compliance_issues.extend(accuracy.issues)
     compliance = MeshingComplianceReport(
         specification_id,
         issues=(
@@ -924,6 +1106,7 @@ def _audit_gmsh_mesh(
         ),
         requested=(
             *size.requested,
+            *accuracy.requested,
             *(entry for section in sections for entry in section.requested),
         ),
         achieved=(
@@ -932,6 +1115,7 @@ def _audit_gmsh_mesh(
             ("minimum_curved_jacobian_determinant", minimum_jacobian),
             ("maximum_local_edge_ratio", maximum_local_edge_ratio),
             *size.achieved,
+            *accuracy.achieved,
             *(entry for section in sections for entry in section.achieved),
         ),
     )
@@ -950,7 +1134,6 @@ def _stages(
     /,
 ) -> tuple[MeshingStageReport, ...]:
     specification = plan.specification
-    report = plan.source.report
     mesh = organization.mesh
     options = plan.options
     semantic_control_ids = (
@@ -974,7 +1157,7 @@ def _stages(
         MeshingStageReport(
             MeshingStageKind.SOURCE_INSPECTION,
             MeshingStageStatus.PASSED,
-            input_ids=(report.source_revision,),
+            input_ids=(plan.source.source_revision,),
             output_ids=(plan.support.source_descriptor_id,),
         ),
         MeshingStageReport(
@@ -1117,7 +1300,37 @@ def _execute_brep(
     _generate(gmsh, plan, generation)
     extraction = _extract(gmsh, plan, generation)
     canonical = _canonical_mesh(gmsh, plan, generation, extraction)
-    organization = _organize(gmsh, plan, generation, extraction, canonical)
+    if source.tessellation is None:
+        raise MeshingFailure(
+            MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
+            "Gmsh B-Rep execution requires a tessellated BRepModel; request "
+            "native tessellation explicitly.",
+            stage=MeshingStageKind.SOURCE_INSPECTION.value,
+        )
+    tessellation = source.tessellation
+    needs_tessellation_query = (
+        not generation.semantic_volume and not generation.semantic_surface
+    ) or (
+        isinstance(specification, SurfaceMeshingSpec)
+        and specification.maximum_normal_deviation is not None
+    )
+    tessellation_query = (
+        TriangleMesh(
+            tessellation.vertices,
+            tessellation.triangles,
+            source_id=f"{source.report.source_id}:association-query",
+        ).query_index()
+        if needs_tessellation_query
+        else None
+    )
+    organization = _organize(
+        gmsh,
+        plan,
+        generation,
+        extraction,
+        canonical,
+        tessellation_query=tessellation_query,
+    )
     mesh = organization.mesh
     embedding = (
         specification.planar_embedding
@@ -1147,14 +1360,12 @@ def _execute_brep(
         else np.empty((0, 2), dtype=np.int32)
     )
     metric_tolerance = (
-        report.linear_deflection * plan.options.association_tolerance_factor
+        tessellation.linear_deflection * plan.options.association_tolerance_factor
     )
     sections = (
         extraction.periodic,
         _EvidenceSection(
-            # ty: ignore[unresolved-attribute]
             extraction.layer_audit.requested,
-            # ty: ignore[unresolved-attribute]
             extraction.layer_audit.achieved,
         ),
         extraction.bands,
@@ -1189,6 +1400,7 @@ def _execute_brep(
     )
     audit, compliance = _audit_gmsh_mesh(
         specification,
+        plan.source,
         specification.specification_id,
         geometry,
         organization,
@@ -1198,6 +1410,7 @@ def _execute_brep(
         generation.semantic_volume,
         len(generation.size_fields.field_ids),
         sections,
+        reference_query=tessellation_query,
     )
     if not compliance.passed:
         raise MeshingFailure(
@@ -1222,13 +1435,11 @@ def _execute_brep(
         version,
         MeshingExecutionMode.IN_PROCESS,
         deterministic=plan.options.num_threads == 1,
-        enforced_limits=("entities", "vertices", "cells"),
-        unenforced_limits=("provider_workspace", "converted_arrays", "wall_time"),
     )
     provenance = SemanticProvenance(
         {
             "kind": "gmsh-cell-meshing-result",
-            "source_revision": report.source_revision,
+            "source_revision": plan.source.source_revision,
             "plan": plan.plan_id,
             "mesh": mesh.mesh_id,
             "associations": tuple(
@@ -1256,4 +1467,5 @@ def _execute_brep(
         zones=organization.zones,
         attributes=organization.attributes,
         associations=organization.associations,
+        planar_embedding=embedding,
     )

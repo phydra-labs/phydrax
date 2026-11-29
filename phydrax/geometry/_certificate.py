@@ -132,6 +132,13 @@ class ExactSDFEnclosureCertificate:
         return True
 
 
+# Exact mathematical SDF semantics do not imply exact binary64 evaluation: e.g.,
+# for a ball of radius round(sqrt(2)), fl(||(1, 1, 0)||) - r == 0 while the true
+# value is sqrt(2) - round(sqrt(2)) ~= -9.67e-17. This conservative unit-scale
+# binary64 rounding bound separates mathematical exactness from float error;
+# Lipschitz queries also use outward interval point evaluation when available.
+_EXACT_SDF_BINARY64_EVALUATION_ERROR = 16.0 * math.ulp(1.0)
+
 _EXACT_SDF_CERTIFICATE = FieldCertificate(
     zero_set_accuracy=ZeroSetAccuracy.EXACT,
     sign_reliability=SignReliability.RELIABLE,
@@ -142,7 +149,7 @@ _EXACT_SDF_CERTIFICATE = FieldCertificate(
     parameter_differentiable=True,
     provenance=("analytic",),
     lipschitz_upper_bound=1.0,
-    evaluation_error=0.0,
+    evaluation_error=_EXACT_SDF_BINARY64_EVALUATION_ERROR,
 )
 
 

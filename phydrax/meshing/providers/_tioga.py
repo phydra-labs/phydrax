@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -12,11 +13,16 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
-from ..._external_runtime import NativeWorkerCall, NativeWorkerIdentity
+from ..._external_runtime import (
+    NativeWorkerCall,
+    NativeWorkerIdentity,
+    NativeWorkerPolicy,
+)
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._identity import SemanticProvenance
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...discretization import CellMesh
 from ...typing import checked
 from .._assembly import MeshAssembly, MeshPart
 from .._canonical import certify_cell_mesh
@@ -26,20 +32,25 @@ from .._contracts import (
     MeshingExecutionMode,
     MeshingFailure,
     MeshingFailureCategory,
-    MeshingLimits,
     MeshingOperation,
     MeshingProviderInfo,
     MeshingSourceKind,
 )
 from .._coupling import OversetCoupling
+from .._organization import MeshAttribute, MeshLabel, MeshPatch, MeshZone
 from .._result import CellMeshingResult, MeshingRuntimeInfo
 from .._scope import MeshingScope
+from ._external_common import _conversion, _entity_scope, _rows_of
 from ._worker import ProviderWorker
 
 
 _CELL_KINDS = ("tetrahedron", "pyramid", "prism", "hexahedron")
 _STENCIL_WIDTHS = (4, 5, 6, 8)
 _MAXIMUM_STENCIL = 8
+# Hard ceilings enforced by native/providers/tioga/worker.cpp.
+_HARD_MAX_VERTICES = 10_000_000
+_HARD_MAX_CELLS = 20_000_000
+_HARD_MAX_CONNECTIVITY = 500_000_000
 _RANK_ARRAYS = {
     "parts": np.dtype(np.int64),
     "node_iblank": np.dtype(np.int32),
@@ -55,6 +66,7 @@ _RANK_ARRAYS = {
 _DONOR_ARRAYS = tuple(_RANK_ARRAYS)[3:]
 
 
+@final
 class TiogaOptions(StrictModule, NonTrainableState):
     """Persistent TIOGA worker options; no native dependency is loaded on import.
 
@@ -135,6 +147,7 @@ class TiogaOptions(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TiogaPartBlanking(StrictModule, NonTrainableState):
     """Unmodified TIOGA IBLANK arrays in original mesh row order.
 
@@ -182,6 +195,7 @@ class TiogaPartBlanking(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TiogaDonorEvidence(StrictModule, NonTrainableState):
     """Actual native donor cells and raw weights aligned to coupling receptor rows.
 
@@ -203,6 +217,8 @@ class TiogaDonorEvidence(StrictModule, NonTrainableState):
         raw_weights: ArrayLike,
         /,
     ) -> None:
+        if coupling.donor_weights is None:
+            raise ValueError("TIOGA donor evidence requires an explicit overset stencil.")
         cells, weights = (
             np.asarray(donor_cell_ids),
             np.asarray(raw_weights, dtype=np.float64),
@@ -228,6 +244,7 @@ class TiogaDonorEvidence(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TiogaRegistration(StrictModule, NonTrainableState):
     """Worker-resident TIOGA registration state an assembly result describes.
 
@@ -299,6 +316,7 @@ class TiogaRegistration(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TiogaAssemblyResult(StrictModule, NonTrainableState):
     assembly: MeshAssembly
     blanking: tuple[TiogaPartBlanking, ...]
@@ -364,18 +382,18 @@ class _PartTables:
     """Host row tables of one registered part in original mesh row order."""
 
     vertex_ids: np.ndarray
+    vertex_order: np.ndarray
     cell_ids: np.ndarray
     cell_nodes: np.ndarray
     coordinates: np.ndarray
 
 
-def _conversion(message: str, /) -> MeshingFailure:
-    return MeshingFailure(MeshingFailureCategory.CONVERSION_FAILED, message)
-
-
 def _tables(part: MeshPart, /) -> _PartTables:
-    # ty: ignore[unresolved-attribute]
-    mesh = part.carrier.mesh
+    carrier = part.carrier
+    if not isinstance(carrier, CellMeshingResult):
+        raise TypeError("TIOGA requires certified cell mesh parts.")
+    mesh = carrier.mesh
+    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
     cell_ids = np.concatenate(
         [np.asarray(block.global_ids, dtype=np.int64) for block in mesh.blocks]
     )
@@ -387,25 +405,30 @@ def _tables(part: MeshPart, /) -> _PartTables:
         )
         start += block.cell_count
     return _PartTables(
-        np.asarray(mesh.vertex_global_ids, dtype=np.int64),
+        vertex_ids,
+        np.argsort(vertex_ids, kind="stable"),
         cell_ids,
         cell_nodes,
         np.asarray(mesh.coordinates, dtype=np.float64),
     )
 
 
-def _rows(vertex_ids: np.ndarray, identifiers: np.ndarray, /) -> np.ndarray:
+def _rows(
+    vertex_ids: np.ndarray,
+    identifiers: np.ndarray,
+    /,
+    *,
+    order: np.ndarray | None = None,
+) -> np.ndarray:
     """Rows of known vertex IDs (membership is guaranteed by scope checks)."""
-    order = np.argsort(vertex_ids, kind="stable")
-    return order[np.searchsorted(vertex_ids[order], identifiers)].astype(np.int32)
+    return _rows_of(vertex_ids, identifiers, order=order, verify=False).astype(np.int32)
 
 
-def _admit_parts(assembly: MeshAssembly, limits: MeshingLimits, /) -> None:
+def _admit_parts(assembly: MeshAssembly, /) -> None:
     if len(assembly.parts) < 2:
         raise ValueError("TIOGA requires at least two parts.")
     if any(isinstance(link, OversetCoupling) for link in assembly.couplings):
         raise ValueError("Remove previous overset overlays before reassembling.")
-    totals = np.zeros(3, dtype=np.int64)
     for part in assembly.parts:
         if (
             not isinstance(part.carrier, CellMeshingResult)
@@ -443,20 +466,6 @@ def _admit_parts(assembly: MeshAssembly, limits: MeshingLimits, /) -> None:
                 MeshingFailureCategory.RESOURCE_EXHAUSTED,
                 "Mesh exceeds TIOGA int32 local indexing capacity.",
             )
-        totals += (
-            mesh.coordinates.shape[0],
-            sum(block.cell_count for block in mesh.blocks),
-            connectivity,
-        )
-    if (
-        totals[0] > limits.maximum_vertices
-        or totals[1] > limits.maximum_cells
-        or totals[2] > limits.maximum_connectivity_entries
-    ):
-        raise MeshingFailure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "TIOGA input exceeds configured entity or connectivity limits.",
-        )
 
 
 def _boundaries(
@@ -484,7 +493,7 @@ def _boundary_arrays(
     tables: tuple[_PartTables, ...], identifiers: tuple[np.ndarray, ...], /
 ) -> tuple[np.ndarray, np.ndarray]:
     rows = [
-        _rows(table.vertex_ids, values)
+        _rows(table.vertex_ids, values, order=table.vertex_order)
         for table, values in zip(tables, identifiers, strict=True)
     ]
     offsets = np.concatenate(([0], np.cumsum([row.size for row in rows]))).astype(
@@ -500,12 +509,13 @@ def _registration_arrays(
     overset: tuple[np.ndarray, ...],
     /,
 ) -> dict[str, np.ndarray]:
-    blocks = [
-        (index, block)
-        for index, part in enumerate(assembly.parts)
-        # ty: ignore[unresolved-attribute]
-        for block in part.carrier.mesh.blocks
-    ]
+    blocks = []
+    for index, part in enumerate(assembly.parts):
+        carrier = part.carrier
+        if not isinstance(carrier, CellMeshingResult):
+            raise TypeError("TIOGA requires certified cell mesh parts.")
+        for block in carrier.mesh.blocks:
+            blocks.append((index, block))
     wall_offsets, wall_nodes = _boundary_arrays(tables, walls)
     overset_offsets, overset_nodes = _boundary_arrays(tables, overset)
     return {
@@ -529,16 +539,6 @@ def _registration_arrays(
         "overset_offsets": overset_offsets,
         "overset_nodes": overset_nodes,
     }
-
-
-def _require_input_bytes(
-    arrays: Mapping[str, np.ndarray], limits: MeshingLimits, /
-) -> None:
-    if sum(value.nbytes for value in arrays.values()) > limits.maximum_data_bytes:
-        raise MeshingFailure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "TIOGA input exceeds maximum_data_bytes.",
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -617,7 +617,6 @@ def _donors(
     records: dict[str, np.ndarray],
     tables: tuple[_PartTables, ...],
     node_iblank: list[np.ndarray],
-    limits: MeshingLimits,
     tolerance: float,
     /,
 ) -> _Donors:
@@ -626,14 +625,6 @@ def _donors(
     receptor_nodes, donor_cells = records["receptor_nodes"], records["donor_cells"]
     offsets, stencil_nodes = records["stencil_offsets"], records["stencil_nodes"]
     count = donor_parts.size
-    if (
-        count > limits.maximum_vertices
-        or stencil_nodes.size > limits.maximum_connectivity_entries
-    ):
-        raise MeshingFailure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "TIOGA donor inventory exceeds resource limits.",
-        )
     nodes = np.asarray([table.vertex_ids.size for table in tables], dtype=np.int64)
     cells = np.asarray([table.cell_ids.size for table in tables], dtype=np.int64)
     widths = np.diff(offsets)
@@ -735,33 +726,41 @@ def _assembly_outputs(
     parts: tuple[MeshPart, ...],
     registration: TiogaRegistration,
     options: TiogaOptions,
-    limits: MeshingLimits,
     /,
+    *,
+    tables: tuple[_PartTables, ...] | None = None,
 ) -> tuple[tuple[TiogaPartBlanking, ...], tuple[OversetCoupling, ...], tuple]:
-    tables = tuple(_tables(part) for part in parts)
-    node_iblank, cell_iblank, records = _rank_outputs(call, tables, options.ranks)
-    donors = _donors(records, tables, node_iblank, limits, options.tolerance)
+    part_tables = tuple(_tables(part) for part in parts) if tables is None else tables
+    node_iblank, cell_iblank, records = _rank_outputs(call, part_tables, options.ranks)
+    donors = _donors(records, part_tables, node_iblank, options.tolerance)
     blanking = tuple(
         TiogaPartBlanking(part, nodes, cells)
         for part, nodes, cells in zip(parts, node_iblank, cell_iblank, strict=True)
     )
     for part, table, values, walls, overset in zip(
         parts,
-        tables,
+        part_tables,
         node_iblank,
         registration.wall_node_ids,
         registration.overset_node_ids,
         strict=True,
     ):
-        if np.any(values[_rows(table.vertex_ids, np.asarray(overset))] == 1):
+        overset_rows = _rows(
+            table.vertex_ids, np.asarray(overset), order=table.vertex_order
+        )
+        if np.any(values[overset_rows] >= 0):
             raise _conversion(
-                f"TIOGA left orphan overset boundary receptors in {part.name!r}."
+                f"TIOGA left mandatory overset boundary nodes without donor "
+                f"interpolation in {part.name!r}."
             )
-        if np.any(values[_rows(table.vertex_ids, np.asarray(walls))] == 0):
+        if np.any(
+            values[_rows(table.vertex_ids, np.asarray(walls), order=table.vertex_order)]
+            == 0
+        ):
             raise _conversion(f"TIOGA blanked solid wall nodes in {part.name!r}.")
     holes = tuple(
         part.scope(0, table.vertex_ids[values == 0]) if np.any(values == 0) else None
-        for part, table, values in zip(parts, tables, node_iblank, strict=True)
+        for part, table, values in zip(parts, part_tables, node_iblank, strict=True)
     )
     count = len(parts)
     pairs = donors.donor_parts * count + donors.receptor_parts
@@ -771,8 +770,8 @@ def _assembly_outputs(
         link, record = _coupling(
             parts[source],
             parts[target],
-            tables[source],
-            tables[target],
+            part_tables[source],
+            part_tables[target],
             donors,
             np.flatnonzero(pairs == key),
             holes[target],
@@ -823,13 +822,19 @@ def _provider_info(identity: NativeWorkerIdentity, ranks: int, /) -> MeshingProv
     )
 
 
+def _rebind_scope(mesh: CellMesh, scope: MeshingScope, /) -> MeshingScope:
+    """Rebind a mesh-owned scope onto the moved coordinate revision by entity IDs."""
+    return _entity_scope(mesh, scope.entity_dimension, scope.entity_ids)
+
+
 def _moved_part(part: MeshPart, coordinates: ArrayLike, /) -> MeshPart:
     carrier = part.carrier
+    if not isinstance(carrier, CellMeshingResult):
+        raise TypeError("TIOGA motion requires cell mesh parts.")
     points = np.asarray(coordinates)
     if points.dtype.kind not in "iuf":
         raise TypeError("TIOGA motion coordinates must be real arrays.")
     points = points.astype(np.float64)
-    # ty: ignore[unresolved-attribute]
     current = np.asarray(carrier.mesh.coordinates, dtype=np.float64)
     if points.shape != current.shape or not np.all(np.isfinite(points)):
         raise ValueError(
@@ -837,39 +842,87 @@ def _moved_part(part: MeshPart, coordinates: ArrayLike, /) -> MeshPart:
         )
     if np.array_equal(points, current):
         return part
-    # ty: ignore[unresolved-attribute]
     if carrier.boundary is not None or carrier.associations:
         raise MeshingFailure(
             MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
             f"TIOGA motion cannot carry the geometry-bound boundary or associations of {part.name!r}.",
         )
-    # ty: ignore[unresolved-attribute]
     mesh = carrier.mesh.with_coordinates(
         points,
         numeric_version=canonical_fingerprint(
             {
                 "kind": "tioga-motion",
-                # ty: ignore[unresolved-attribute]
                 "mesh": carrier.mesh.mesh_id,
                 "coordinates": array_tree_fingerprint(points),
             }
         ),
+    )
+    zones: list[MeshZone] = []
+    zone_ids: dict[str, str] = {}
+    for zone in carrier.zones:
+        rebound = MeshZone(
+            zone.name,
+            zone.role,
+            _rebind_scope(mesh, zone.scope),
+            material_id=zone.material_id,
+            region_role=zone.region_role,
+        )
+        zones.append(rebound)
+        zone_ids[zone.zone_id] = rebound.zone_id
+    patches = tuple(
+        MeshPatch(
+            patch.name,
+            _rebind_scope(mesh, patch.scope),
+            connected=patch.connected,
+            adjacent_zone_ids=tuple(
+                zone_ids[identifier] for identifier in patch.adjacent_zone_ids
+            ),
+            source_adjacent_region_ids=patch.source_adjacent_region_ids,
+            source_adjacent_region_occurrence_paths=(
+                patch.source_adjacent_region_occurrence_paths
+            ),
+        )
+        for patch in carrier.patches
+    )
+    labels = tuple(
+        MeshLabel(label.name, _rebind_scope(mesh, label.scope))
+        for label in carrier.labels
+    )
+    attributes = tuple(
+        MeshAttribute(
+            attribute.name,
+            attribute.role,
+            _rebind_scope(mesh, attribute.scope),
+            attribute.values,
+            unit=attribute.unit,
+        )
+        for attribute in carrier.attributes
     )
     return MeshPart(
         part.name,
         certify_cell_mesh(
             mesh,
             part.coordinate_contract,
-            # ty: ignore[unresolved-attribute]
-            patches=carrier.patches,
-            # ty: ignore[unresolved-attribute]
-            zones=carrier.zones,
-            # ty: ignore[unresolved-attribute]
-            labels=carrier.labels,
-            # ty: ignore[unresolved-attribute]
-            attributes=carrier.attributes,
+            patches=patches,
+            zones=tuple(zones),
+            labels=labels,
+            attributes=attributes,
         ),
     )
+
+
+def _registration_limits(policy: NativeWorkerPolicy, /) -> dict[str, int]:
+    """Entity and connectivity limits matching native/providers/tioga/worker.cpp."""
+    exchange_bytes = max(
+        policy.maximum_input_exchange_bytes, policy.maximum_output_exchange_bytes
+    )
+    return {
+        "maximum_vertices": min(_HARD_MAX_VERTICES, max(1, exchange_bytes // 24)),
+        "maximum_cells": min(_HARD_MAX_CELLS, max(1, exchange_bytes // 16)),
+        "maximum_connectivity_entries": min(
+            _HARD_MAX_CONNECTIVITY, max(1, exchange_bytes // 4)
+        ),
+    }
 
 
 class TiogaProvider:
@@ -880,7 +933,12 @@ class TiogaProvider:
     place, so only a result produced by the live session can be moved.
     """
 
-    def __init__(self, options: TiogaOptions | None = None) -> None:
+    def __init__(
+        self,
+        options: TiogaOptions | None = None,
+        *,
+        policy: NativeWorkerPolicy | None = None,
+    ) -> None:
         self.options = TiogaOptions() if options is None else options
         if not isinstance(self.options, TiogaOptions):
             raise TypeError("options must be TiogaOptions.")
@@ -904,6 +962,7 @@ class TiogaProvider:
                 "TiogaOptions.executable."
             ),
             launcher=launcher,
+            policy=policy,
         )
 
     def info(self) -> MeshingProviderInfo:
@@ -918,6 +977,24 @@ class TiogaProvider:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _require_live_session(
+        self, registration: TiogaRegistration, /
+    ) -> tuple[NativeWorkerIdentity, MeshingProviderInfo]:
+        """Verify under the worker lock that ``registration``'s session is still active."""
+        identity = self.worker.active_identity()
+        if (
+            identity is None
+            or identity.session_id != registration.session_id
+            or identity.identity_id != registration.identity_id
+        ):
+            raise MeshingFailure(
+                MeshingFailureCategory.INVALID_SPECIFICATION,
+                "The TIOGA registration belongs to a worker session that is no longer "
+                "active; execute the assembly again instead of moving it.",
+                stage="move",
+            )
+        return identity, _provider_info(identity, self.options.ranks)
+
     @checked
     def execute(
         self,
@@ -926,7 +1003,6 @@ class TiogaProvider:
         *,
         wall_scopes: tuple[MeshingScope, ...] = (),
         overset_scopes: tuple[MeshingScope, ...] = (),
-        limits: MeshingLimits | None = None,
     ) -> TiogaAssemblyResult:
         """Register and assemble 3D vertex-linear cell meshes without altering identities.
 
@@ -937,10 +1013,9 @@ class TiogaProvider:
         Existing non-overset overlays and all input audits are retained
         verbatim. The registration replaces any earlier one of this session.
         """
-        limits_ = _limits(limits)
         if self.options.ranks > len(assembly.parts):
             raise ValueError("TIOGA requires ranks <= part count.")
-        _admit_parts(assembly, limits_)
+        _admit_parts(assembly)
         walls = _boundaries(assembly, wall_scopes)
         overset = _boundaries(assembly, overset_scopes)
         if any(
@@ -950,29 +1025,29 @@ class TiogaProvider:
             raise ValueError("Wall and overset boundary node scopes must be disjoint.")
         tables = tuple(_tables(part) for part in assembly.parts)
         arrays = _registration_arrays(assembly, tables, walls, overset)
-        _require_input_bytes(arrays, limits_)
-        provider = self.info()
-        call = self.worker.call(
-            "register",
-            {
-                "fringe_layers": self.options.fringe_layers,
-                "exclusion_layers": self.options.exclusion_layers,
-                "maximum_vertices": limits_.maximum_vertices,
-                "maximum_cells": limits_.maximum_cells,
-                "maximum_connectivity_entries": limits_.maximum_connectivity_entries,
-            },
-            arrays,
-            limits=limits_,
-        )
+        with self.worker.session_lock():
+            identity = self.worker.identity
+            provider = _provider_info(identity, self.options.ranks)
+            call = self.worker.call(
+                "register",
+                {
+                    "fringe_layers": self.options.fringe_layers,
+                    "exclusion_layers": self.options.exclusion_layers,
+                    **_registration_limits(self.worker.policy),
+                    "session_id": identity.session_id,
+                },
+                arrays,
+            )
         return self._result(
             assembly.parts,
             assembly.couplings,
             walls,
             overset,
             call,
+            identity,
             provider,
-            limits_,
             {"operation": "register", "source_assembly": assembly.assembly_id},
+            tables=tables,
         )
 
     @checked
@@ -981,8 +1056,6 @@ class TiogaProvider:
         previous: TiogaAssemblyResult,
         coordinates: Mapping[str, ArrayLike],
         /,
-        *,
-        limits: MeshingLimits | None = None,
     ) -> TiogaAssemblyResult:
         """Move named parts of a resident registration and rerun connectivity.
 
@@ -995,7 +1068,6 @@ class TiogaProvider:
         """
         if not isinstance(coordinates, Mapping) or not coordinates:
             raise TypeError("coordinates must map moved part names to coordinates.")
-        limits_ = _limits(limits)
         registration = previous.registration
         names = registration.part_names
         if any(name not in names for name in coordinates):
@@ -1017,56 +1089,45 @@ class TiogaProvider:
             raise ValueError(
                 "Non-overset overlays of moved parts cannot follow a TIOGA motion."
             )
-        identity = self.worker.identity
-        if (
-            identity.session_id != registration.session_id
-            or identity.identity_id != registration.identity_id
-        ):
-            raise MeshingFailure(
-                MeshingFailureCategory.INVALID_SPECIFICATION,
-                "The TIOGA registration belongs to a worker session that is no longer "
-                "active; execute the assembly again instead of moving it.",
-                stage="move",
-            )
-        provider = _provider_info(identity, self.options.ranks)
+        with self.worker.session_lock():
+            self._require_live_session(registration)
         parts = tuple(
             _moved_part(part, coordinates[part.name])
             if part.name in coordinates
             else part
             for part in previous.assembly.parts
         )
-        moved_coordinates = []
-        for index in moved.tolist():
-            carrier = parts[int(index)].carrier
-            if not isinstance(carrier, CellMeshingResult):
-                raise TypeError("TIOGA motion requires cell mesh parts.")
-            moved_coordinates.append(
-                np.asarray(carrier.mesh.coordinates, dtype=np.float64)
-            )
+        tables = tuple(_tables(part) for part in parts)
+        moved_coordinates = [tables[int(index)].coordinates for index in moved.tolist()]
         arrays = {
             "moved_parts": moved,
             "coordinates": np.concatenate(moved_coordinates),
         }
-        _require_input_bytes(arrays, limits_)
-        call = self.worker.call(
-            "move",
-            {"registration": registration.registration, "state": registration.state},
-            arrays,
-            limits=limits_,
-        )
+        with self.worker.session_lock():
+            identity, provider = self._require_live_session(registration)
+            call = self.worker.call(
+                "move",
+                {
+                    "session_id": registration.session_id,
+                    "registration": registration.registration,
+                    "state": registration.state,
+                },
+                arrays,
+            )
         return self._result(
             parts,
             retained,
             tuple(np.asarray(values) for values in registration.wall_node_ids),
             tuple(np.asarray(values) for values in registration.overset_node_ids),
             call,
+            identity,
             provider,
-            limits_,
             {
                 "operation": "move",
                 "previous_result": previous.result_id,
                 "moved_parts": sorted(coordinates),
             },
+            tables=tables,
         )
 
     def _result(
@@ -1076,12 +1137,15 @@ class TiogaProvider:
         walls: tuple[np.ndarray, ...],
         overset: tuple[np.ndarray, ...],
         call: NativeWorkerCall,
+        identity: NativeWorkerIdentity,
         provider: MeshingProviderInfo,
-        limits: MeshingLimits,
         content: dict,
         /,
+        *,
+        tables: tuple[_PartTables, ...] | None = None,
     ) -> TiogaAssemblyResult:
-        identity = self.worker.identity
+        if call.evidence.get("session_id") != identity.session_id:
+            raise _conversion("TIOGA call evidence does not match its executing session.")
         result = call.result
         if (
             set(result) != {"registration", "state"}
@@ -1103,7 +1167,7 @@ class TiogaProvider:
         # the explicit checks above did not name is still a conversion failure.
         try:
             blanking, links, evidence = _assembly_outputs(
-                call, parts, registration, self.options, limits
+                call, parts, registration, self.options, tables=tables
             )
             assembly = MeshAssembly(parts, couplings=(*retained, *links))
         except ValueError as error:
@@ -1136,38 +1200,10 @@ class TiogaProvider:
             provider.version,
             MeshingExecutionMode.SUBPROCESS,
             deterministic=False,
-            enforced_limits=(
-                "wall_seconds",
-                "input_entities",
-                "input_connectivity_entries",
-                "input_bytes",
-                "output_bytes",
-                "local_int32_indexing",
-                "global_uint64_node_namespace",
-                self.worker.memory_limit_evidence(),
-            ),
-            unenforced_limits=(
-                "provider_internal_workspace",
-                "native_donor_generation_preallocation",
-            ),
         )
         return TiogaAssemblyResult(
             assembly, blanking, evidence, registration, provider, runtime, provenance
         )
-
-
-def _limits(limits: MeshingLimits | None, /) -> MeshingLimits:
-    limits_ = MeshingLimits() if limits is None else limits
-    if not isinstance(limits_, MeshingLimits):
-        raise TypeError("limits must be MeshingLimits.")
-    if (
-        limits_.maximum_vertices > 10_000_000
-        or limits_.maximum_cells > 20_000_000
-        or limits_.maximum_connectivity_entries > 500_000_000
-        or limits_.maximum_data_bytes > 4_000_000_000
-    ):
-        raise ValueError("limits exceed the TIOGA worker hard bounds.")
-    return limits_
 
 
 __all__ = [

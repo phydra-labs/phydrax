@@ -1,0 +1,185 @@
+// Copyright © 2026 PHYDRA, Inc. All rights reserved.
+//
+// kZeroSetBand admission, the fidelity certificate of zero-set surfaces
+// (surface_certify.hpp): a triangle represents the zero set Z = {f = 0} of a
+// lowered scalar field f when
+//  * distance: every point of the closed triangle T lies within the declared
+//    tolerance of Z. Let F enclose f over T and G enclose grad f over the box B
+//    = bbox(T) widened by r, with m = min |g| over g in G > 0. Following the
+//    normalized gradient flow from x in T, |f| falls at rate >= m while the
+//    path stays in the ball of radius r around x (inside B), so Z is reached
+//    within |f(x)| / m. Hence sup |F| <= r m certifies dist(x, Z) <= sup |F| / m
+//    <= r for every x in T; r is tried at twice the bbox estimate and at the
+//    tolerance itself. F intersects the natural enclosure over bbox(T) with
+//    corner-anchored mean-value forms along the triangle's edges. A second
+//    proof outward-encloses T-d, T+d and their complete extrusion: uniform
+//    opposite endpoint signs and a strict sign of grad f . d throughout it
+//    isolate a zero along every point's segment, at distance <= |d|. Directed
+//    normalization bounds |d| and retains the subdivision-rounding slack.
+//    An undecided piece splits into four until certified, refuted (|f| exceeds
+//    the gradient-norm upper bound times the tolerance), or at binary64
+//    resolution, which refuses. A point that these proofs cannot certify on
+//    its own lies in no certifiable piece, so finding one refuses at once;
+//  * transversality: the triangle normal n satisfies orientation * (n . g) > 0
+//    for every g enclosing grad f over bbox(T). This is the strict-gradient
+//    sign witness the adaptive scaffold carries per leaf cell: T is a local
+//    graph over Z along the gradient lines, with the carrier's orientation.
+// f and grad f are evaluated by the native straight-line interval executor
+// (interval_program.cpp) on one three-dimensional box per call; over any box
+// where the gradient enclosure is finite, f is assumed Lipschitz with its
+// (Clarke) gradient in that enclosure (the caller's assertion, see
+// phx_mc_zero_set_certify; kinks such as max qualify, jumps do not).
+// The admission is sound but incomplete: an undecided enclosure refuses.
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include "directed_interval.hpp"
+#include "interval_program.hpp"
+#include "surface_certify.hpp"
+
+namespace phx::mc::remesh {
+
+// One validated interval program over a single 3-d input box. The workspace
+// template carries the program's constant seeds; entries [0, 3) receive the
+// box and `outputs` name the workspace entries of the result components.
+// Not copyable or movable: require_continuity() keeps a pointer to the
+// evidence program, possibly this one.
+class IntervalBoxProgram {
+ public:
+  IntervalBoxProgram() = default;
+  IntervalBoxProgram(const IntervalBoxProgram&) = delete;
+  IntervalBoxProgram& operator=(const IntervalBoxProgram&) = delete;
+  IntervalBoxProgram(IntervalBoxProgram&&) = delete;
+  IntervalBoxProgram& operator=(IntervalBoxProgram&&) = delete;
+  // PHX_MC_OK, or the refusal status for an invalid program or extent; any
+  // bound events and required continuity are cleared.
+  int32_t bind(const int64_t* instructions, int64_t instruction_count, const int64_t* indices,
+               int64_t index_count, const double* parameters, int64_t parameter_count,
+               const double* workspace_lower, const double* workspace_upper,
+               int64_t workspace_size, const int64_t* outputs, int64_t output_count,
+               const int64_t* guards, int64_t guard_count);
+  // Binds f's branch-evidence events (rows over this program's workspace,
+  // one box) once, validated; PHX_MC_OK or the refusal status.
+  int32_t bind_events(const int64_t* events, int64_t event_count);
+  // From now on, evaluate() refuses (false) every box on which `evidence`
+  // (a program with bound events, possibly this one) does not report f
+  // continuous: the proofs that read this program's enclosures may then
+  // rely on continuity there.
+  void require_continuity(const IntervalBoxProgram* evidence) { evidence_ = evidence; }
+  // Whether evaluate() requires continuity from branch evidence.
+  bool checks_branches() const noexcept { return evidence_ != nullptr; }
+  // Encloses every output over the box; false when execution fails, an
+  // output is NaN, or a required continuity is not reported. `result` must
+  // hold output_count() intervals.
+  bool evaluate(const Point& lower, const Point& upper, Interval* result) const;
+  // The box's branch flags from the bound events (one execution); false when
+  // execution fails.
+  bool flags(const Point& lower, const Point& upper, bool& smooth, bool& continuous) const;
+  int64_t output_count() const { return static_cast<int64_t>(outputs_.size()); }
+  const phx::mc::PreparedIntervalProgram& program() const noexcept { return program_; }
+  const std::vector<int64_t>& outputs() const noexcept { return outputs_; }
+  const std::vector<int64_t>& guards() const noexcept { return guards_; }
+  const std::vector<double>& template_lower() const noexcept { return template_lower_; }
+  const std::vector<double>& template_upper() const noexcept { return template_upper_; }
+
+ private:
+  phx::mc::PreparedIntervalProgram program_;
+  std::vector<int64_t> outputs_, guards_;
+  std::vector<double> template_lower_, template_upper_;
+  mutable std::vector<double> lower_, upper_;  // single-threaded scratch workspace
+  const IntervalBoxProgram* evidence_ = nullptr;
+  // Fills the scratch workspace with the template and the box.
+  bool load(const Point& lower, const Point& upper) const;
+};
+
+// Exact results of earlier admissions of one field and tolerance, keyed by
+// the triangle's corner coordinates and vertex evidence (bitwise). The table
+// is direct-mapped and fixed-size, and a hit returns the stored result of the
+// identical query, so no output depends on what the table holds. The owner
+// keeps one memo per bound field and tolerance.
+class AdmissionMemo {
+ public:
+  using Key = std::array<double, 15>;
+  struct Entry {
+    Key key{};
+    double bound = 0;
+    Point sample{};
+    std::int8_t sign = 0;
+    bool used = false, has_sign = false, has_bound = false, has_sample = false;
+  };
+  AdmissionMemo() : entries_(kEntries) {}
+  // The entry of `key`, reset when the slot held another key.
+  Entry& slot(const Key& key);
+
+ private:
+  static constexpr std::size_t kEntries = std::size_t{1} << 16;
+  std::vector<Entry> entries_;
+};
+
+class ZeroSetBandAdmission final {
+ public:
+  ZeroSetBandAdmission(const IntervalBoxProgram& value, const IntervalBoxProgram& gradient,
+                       double tolerance, int orientation, AdmissionMemo* memo = nullptr)
+      : value_(value),
+        gradient_(gradient),
+        tolerance_(tolerance),
+        orientation_(orientation),
+        memo_(memo) {}
+
+  // Point enclosure of f at the vertex (mean-value anchor for admits()).
+  VertexEvidence evaluate(const Point& position) const;
+  bool admits(const Point& a, const Point& b, const Point& c,
+              const std::array<VertexEvidence, 3>& evidence) const;
+
+  // Certified upper bound on max_{x in T} dist(x, Z), +inf when undecided.
+  double distance_bound(const Point& a, const Point& b, const Point& c,
+                        const std::array<VertexEvidence, 3>& evidence) const;
+  // Certified sign of n . grad f over bbox(T): +1, -1, or 0 when undecided.
+  int transversal_sign(const Point& a, const Point& b, const Point& c) const;
+
+  // Refused admissions by first failing condition (evidence for the caller).
+  struct Refusals {
+    int64_t transversality = 0;
+    int64_t distance = 0;
+  };
+  const Refusals& refusals() const { return refusals_; }
+  // Proposal sample of a refused distance: a point of the triangle that the
+  // proofs cannot certify, else the first rejecting subdivision piece's
+  // centroid, in the original triangle's vertex order. Not a distance
+  // extremum or certificate.
+  const std::optional<Point>& distance_barycentric() const { return distance_barycentric_; }
+
+ private:
+  // One unsplit piece: the residual/gradient bound over its (widened) box.
+  double piece_distance(const Point& a, const Point& b, const Point& c,
+                        const std::array<VertexEvidence, 3>& evidence) const;
+  bool translated_field(const Point& a, const Point& b, const Point& c,
+                        const Point& displacement, double sign, Interval& field) const;
+  double extrusion_distance(const Point& a, const Point& b, const Point& c,
+                            double radius) const;
+  // Certified: no point of the piece lies within the tolerance of Z.
+  bool piece_refuted(const Point& a, const Point& b, const Point& c) const;
+  // No piece proof certifies this single point (see the definition).
+  bool point_uncertifiable(const Point& p, const VertexEvidence& evidence) const;
+  std::optional<Point> uncertifiable_point(const Point& a, const Point& b, const Point& c,
+                                           const std::array<VertexEvidence, 3>& evidence) const;
+  double split_distance(const Point& a, const Point& b, const Point& c,
+                        const std::array<VertexEvidence, 3>& evidence, double slack) const;
+  AdmissionMemo::Entry* memo_entry(const Point& a, const Point& b, const Point& c,
+                                   const std::array<VertexEvidence, 3>& evidence) const;
+
+  const IntervalBoxProgram& value_;
+  const IntervalBoxProgram& gradient_;
+  double tolerance_;
+  int orientation_;
+  AdmissionMemo* memo_;
+  mutable Refusals refusals_;  // single-threaded, like the program scratch
+  mutable std::optional<Point> distance_barycentric_;
+};
+
+}  // namespace phx::mc::remesh

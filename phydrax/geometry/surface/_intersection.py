@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -29,6 +30,7 @@ class PlaneSectionStatus(str, Enum):
     UNRESOLVED_BRANCH = "unresolved_branch"
 
 
+@final
 class PlaneSectionLoop(StrictModule, NonTrainableState):
     """One deterministic closed section loop with segment and edge provenance."""
 
@@ -80,6 +82,7 @@ class PlaneSectionLoop(StrictModule, NonTrainableState):
         )
 
 
+@final
 class PlaneSectionEvidence(StrictModule, NonTrainableState):
     """Immutable source, plane, tolerance, and route evidence for a section."""
 
@@ -173,6 +176,7 @@ class PlaneSectionEvidence(StrictModule, NonTrainableState):
         )
 
 
+@final
 class PlaneSurfaceSection(StrictModule, NonTrainableState):
     """A resolved set of loops or an explicit typed unresolved section."""
 

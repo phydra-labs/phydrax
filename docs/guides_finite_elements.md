@@ -39,6 +39,9 @@ full-dimensional n-D affine simplices with explicit dimension.
 nominal facet descriptor. Generic tensor meshes remain dimension1–3; standalone
 tensor form bases may be n-D. Polygonal meshes order triangle blocks before
 quadrilateral blocks so global cell/facet routes remain canonical.
+Field resolution accepts named and dimension-qualified reference cells when the
+reference topology owner identifies the same canonical family. It preserves
+the declared element and mesh-block identities.
 
 Arbitrary straight-sided polygons have two separate substrates. The
 [explicit polygon H1 method](guides_explicit_polygon_h1.md) constructs a
@@ -56,13 +59,17 @@ requires an explicit curved-geometry witness.
 ## Reference elements and fields
 
 `lagrange_element(cell_kind, degree)` constructs nodal interval, triangle,
-quadrilateral, tetrahedron, and hexahedron elements. Arbitrary-order conforming entity
-numbering is executable for polygonal and hexahedral H1 fields; discontinuous
-fields remain cell-local. `FiniteElementSpec.value_spec` declares canonical form
+quadrilateral, tetrahedron, hexahedron, and prism elements. Arbitrary-order
+conforming entity numbering is executable for polygonal and hexahedral H1
+fields; canonical P1/P2 prism and mixed prism-tetrahedron H1 fields share
+entity-based trace numbering. Discontinuous fields remain cell-local.
+`FiniteElementSpec.value_spec` declares canonical form
 degree, twist and proxy; conformity/mapping are derived, with continuity declared
-separately. `form_element` supplies trimmed/full simplex and tensor-trimmed
-families in canonical n-D references. Physical flux/density requires explicit
-twist, and ambiguous degree1 2-D maps require circulation or flux explicitly.
+separately. `form_element` supplies trimmed/full simplex, tensor-trimmed and
+`prism-trimmed` families. Prism forms are the triangle-times-interval trimmed
+complex; their exact entity trace matrices convert product moments into canonical
+simplex or tensor entity moments. Physical flux/density requires explicit twist,
+and ambiguous degree1 2-D maps require circulation or flux explicitly.
 
 `FiniteElementFieldSpec` supports replicated component shapes and multiple named
 fields. One `CompiledFiniteElementProblem` owns the ordered product space and
@@ -78,6 +85,39 @@ complex order is its top polynomial order, so degree k uses P_(order+n−k)Λk;
 trimmed/tensor-trimmed complexes keep the same order in each degree. Material
 weights are separate coordinate forms, not part of an SPD metric Hodge.
 `hodge_solve` accepts a native `LinearSolvePolicy`, never a string selector.
+`hodge_admission` separately accepts a native `SparseFactorizationPolicy` for
+the SPD proof. Use complete `"cholesky"` with a declared ordering, symbolic-work
+limit, and factor limits. Its `max_factor_bytes` also bounds the complete
+numeric admission working set, including multifrontal workspace—not just the
+stored factor. Incomplete factors, dropping, diagonal shifts, and pivot
+replacement cannot certify the original metric and are refused.
+
+`hodge_resources` controls bounded assembly and the default Riesz solves; it no
+longer implicitly sets the SPD admission budget. A custom `hodge_solve` and
+`hodge_resources` remain mutually exclusive, but either can be combined with
+`hodge_admission`. The lower-level `SparseHodge` accepts the same policy as
+`admission_policy`, replacing the former byte-only `admission_bytes` argument.
+The complete admission policy participates in Hodge layout and native planning
+identity and is preserved by restriction and numeric refresh. The geometric FE
+realization identity remains independent of resource declarations. Cycle archives
+bind their exact declaration and reject a cold reader with a different policy.
+
+```python
+admission = phx.linalg.SparseFactorizationPolicy(
+    "cholesky",
+    ordering="nested-dissection",
+    max_factor_nnz=1 << 27,
+    max_factor_bytes=2 << 30,
+    max_symbolic_work=1 << 33,
+)
+complex_ = phx.discretization.FiniteElementDeRhamComplex(
+    mesh, family="trimmed", order=2, hodge_admission=admission
+)
+```
+
+These are finite declarations, not predictions that a problem fits. Native
+symbolic and numeric-working-set refusal evidence remains authoritative.
+
 Hiptmair–Xu uses native vector/potential corrections; high-order preparation
 composes the low-order auxiliary plan instead of another private solver.
 
@@ -151,6 +191,9 @@ Prepared-local implementations, including IGA, consume the same portable term
 through their interpolation, gradient, geometry, and transpose actions.
 `CellEnergyAction` and `FiniteElementFunctional` remain lower-level adapters for
 representation-specific callbacks.
+Cell-local scalar functional evaluation also admits identity-mapped,
+untwisted discontinuous nodal fields, using their cell-local coefficient
+routes. This volume evaluation does not by itself supply DG facet coupling.
 
 ## Essential constraints
 
@@ -171,6 +214,76 @@ boundary data remains a weak-form term.
 A compiled affine form provides `linear_system()` and explicit nullspace policy.
 General residuals expose `as_nonlinear_problem()`, matrix-free linearization,
 lagged/Picard operator factories, and a scalable adjoint solve.
+
+Outside an enclosing trace, `residual`, `full_residual`, `right_hand_side` and
+the linearization actions (`linearization_operator`,
+`block_linearization_operator` and their transposes) each run as one compiled
+program owned by the compiled problem. The program is traced on the first call,
+reused for later states, lifts and runtimes of the same shapes, and released
+with the problem. Op-by-op execution would keep every unfused quadrature
+intermediate resident and compile a new executable per call for each
+control-flow primitive. Inside `jit`, `grad` or `vmap` the methods run inline.
+
+Hexahedral facet quadrature permutations and hybrid reference-family data are
+prepared on the host before these programs are traced. Hexahedral, prism and
+pyramid worksets do not switch the entire problem to eager execution.
+Exact restricted/composed coordinate charts are tabulated per distinct chart
+before cell/facet execution; runtime coordinate values remain differentiable.
+Per-cell Jacobian evaluation and inversion use the same scanned geometry
+arithmetic as shared charts.
+
+`linear_system(storage="sparse")` hands exact sparse coordinates to
+`phydrax.linalg` instead of a matrix-free action. Strong Dirichlet constraints
+are eliminated exactly: `ConstraintMap.reduce_sparse_operator` keeps the
+free-by-free block `P^T A P` sparse, and the constrained columns enter the
+right-hand side through the lift. Solve it with a sparse direct method, the
+native complete factor (`SparseFactorizationPreconditionerBuilder` under `PCG`
+for declared SPD forms, `GMRES` with an LU factor otherwise), or preconditioned
+Krylov such as `IncompleteCholeskyPreconditionerBuilder`. `linalg.prepare`
+factors once; `right_hand_side(context)` assembles the right-hand side for
+another lift (`FiniteElementExecutionContext(runtime, lift=...)`) and
+`solve_many` reuses the factor for all of them. Solve status, residuals, and
+iterations are in the result diagnostics; factor status and minimum pivot are
+on the prepared preconditioner; `estimate_condition_number(system.operator)`
+gives conditioning bounds. Forms without structural sparse actions,
+matrix-free realization, and constraints that are not coordinate selections
+refuse this route.
+
+Structural sparse actions are constant scalar `DiffusionAction` and
+`MassAction`, `TensorDiffusionAction`, and `linear_elasticity_form`. The
+elasticity residual kernel defines the isotropic stress once; the structural
+lowering assembles its stiffness tensor (the stress of unit displacement
+gradients) as coupled `(cells, d·n, d·n)` vector blocks in node-major
+`(node, component)` order (`FiniteElementDiscretization.assemble_cell_operator(
+..., coupled_components=True)`), so the sparse operator is the residual's exact
+Jacobian. A clamped elastic problem is self-adjoint but declares only
+semidefiniteness, so factor its eliminated block directly with
+`factorize_sparse(system.operator, SparseFactorizationPolicy("cholesky", ...))`;
+a successful factor with no rejected pivots is the SPD evidence.
+
+Independent cell contractions and local orientation transforms are evaluated in
+bounded deterministic blocks. This bounds temporary assembly tensors without
+changing cell ordering or sparse duplicate-accumulation ordering.
+Default sparse assembly limits follow 32-bit index and host-address
+representability, rather than a fixed one-million-nonzero quota. Explicit
+caller-selected `SparseAssemblyPolicy` limits still apply; index and allocation
+overflow checks apply independently of those limits.
+
+```python
+system, rhs = problem.linear_system(storage="sparse")
+policy = phx.linalg.LinearSolvePolicy(
+    phx.linalg.PCG(),
+    preconditioning=phx.linalg.PreconditioningPolicy(
+        phx.linalg.SparseFactorizationPreconditionerBuilder(
+            phx.linalg.SparseFactorizationPolicy(
+                "cholesky", ordering="nested-dissection"
+            )
+        )
+    ),
+)
+prepared = phx.linalg.prepare(system, policy)
+u = problem.expand(phx.linalg.solve(prepared, rhs).value)
+```
 
 `as_dae_system()` includes dynamic geometry, time, lift, and lift-rate terms.
 `as_second_order_system()` adds configuration, velocity, acceleration, and
@@ -240,6 +353,78 @@ lineage that `FiniteElementTopologyTransaction.execute(accepted, mesh,
 adaptation)` consumes as a single-device accepted topology transaction. Failed
 material transfer or certification preserves the accepted state.
 
+`FiniteElementAcceptedState` binds each coefficient array to a
+`FiniteElementAcceptedFieldLayout`, which records its canonical
+`FiniteElementFieldSpec` and storage convention. A form-basis layout must
+explicitly declare `periodic_quotient=True` for quotient coefficients or
+`False` for lifted coefficients; adaptation never infers that distinction from
+array length. Exact topology transitions carry reference-cell maps into the
+finite-element transfer. Periodic quotient fields use the quotient transfer
+and retain its descent proof; unsupported or failed transfer/certification
+leaves the previously accepted state intact. Restart readers receive the same
+field layouts and reject a layout-identity mismatch.
+
+`FiniteElementDeRhamComplex.transfer(...)` returns a
+`FiniteElementTransferResult`: `.complex_map` supplies the action, while sparse
+entry-error and commuting-residual evidence retain the strength of that action.
+Nonconstant-denominator rational reference charts require an explicit
+`CurvedOverlapIntegrationPolicy`; exact polynomial moments do not. Periodic
+transfers retain both their lifted and quotient transfer results, and distributed
+transfers retain the underlying result. None of these algebraic actions alone
+proves physical coverage or conservation.
+
+`FiniteElementTopologyTransaction(..., integration_policy=...)` passes that
+policy to canonical form transfers. Its result retains `field_transfers` on
+commit and on later rollback, so rejecting a candidate does not erase completed
+transfer evidence. A native transfer refusal retains its reason when no explicit
+field-transfer callback is supplied. Accepted-state recipes rebuild the same
+canonical field and element identities; they do not infer lifted versus quotient
+storage from array dimensions.
+
+`CONSERVATIVE_SURFACE_CONTENT` is an explicit field-transfer semantic for
+admitted serial nested scalar P1 surface fields. It is not a relabeling of
+nonconservative interpolation or volume material transport. The owner binds
+the actual canonical basis, source and target spaces, represented geometry,
+and reference partition; its target mass functional composed with the primal
+transfer must equal the source mass functional for every source coefficient
+vector. Positivity and the supported geometry/route conditions remain separate
+checks. A single density vector whose integral happens to agree is not this
+certificate. Unsupported nonlinear geometry, hp, and owner-local routes are
+refused rather than silently downgraded.
+
+`FiniteElementTopologyTransaction.execute(..., reanalysis_action=...)` can
+stage a checked physical reanalysis after field/material transfer and before
+certification and commit. `FiniteElementReanalysisResult` binds the actual
+target program, field, solution, runtime arguments, and current numerical
+check; a detached operator ID or another right-hand side's residual threshold
+is not solve evidence. Reanalysis cannot replace conservative content while
+leaving a certificate for the pre-refresh values. Other fields, histories,
+and material state retain their declared transaction semantics, and failure
+preserves the complete source accepted state.
+
+The global prepared and compilation identities belong to the complete
+promoted field set, not merely a one-field reanalysis program. The latter's
+identities stay with its own evidence. Callback-free transaction structure and
+identity are unchanged; topology results additionally carry dynamic
+`reanalysis` and `surface_conservative_transfers` evidence, which changes their
+canonical PyTree/archive field set.
+
+On an owner group, `adapt_owner_local` and `repartition` run one collective
+transaction per accepted state; every owner takes part, including owners with
+no resident cells. An empty owner compiles the same actions as its peers, using
+kernel identities from the form and space declarations. Keyed field and restart
+bank transfers declare one group-wide structure. Each rank's own shard entry is
+bound by a separate transport, so rank-local revision and dof-map IDs never have
+to agree across ranks. When the topology changes, field and accepted-state
+transports are physical remaps: a conservative P0 field reports its source and
+target integrals summed over the group, together with the rounding bound. A
+restart payload keeps one scientific meaning through every adaptation and
+repartition. Its entry's `semantics_id` is
+`FiniteElementRestartStateLayout.semantics_id` (name, role, row association),
+while `structure_id` is the current `layout_id`, which binds the DOF ownership
+and therefore the topology.
+
+
 `FiniteElementTopologyTransfer` stores the primal coefficient map (target DOFs by
 source DOFs) either as one `SparseLinearMap` with O(targets x stencil width)
 memory or as a linear operator whose action couples every DOF. `apply` is the
@@ -277,9 +462,12 @@ different mesh separates the target from the source:
   construction is refused so a same-shape factor from another geometry cannot
   be substituted.
 - `prepare_l2_projection_transfer(source, prepared_target, refinement,
-  field_name=...)` assembles only the mixed mass `B`, exactly on the overlap
-  simplices of a successful `prepare_common_refinement(source.mesh,
-  target.mesh, policy=CommonRefinementPolicy(overlap_simplices=True))`. The
+  field_name=...)` assembles only the mixed mass `B` from a successful common
+  refinement. For canonical scalar P1 fields on both affine simplex meshes with
+  Cartesian measure, `CommonRefinementPolicy(second_moments=True)` supplies the
+  exact quadratic moments needed for the basis products without constructing
+  overlap simplices. Higher-order fields and non-Cartesian measures require
+  `overlap_simplices=True` and integration on those simplices. The
   primal is the `FiniteElementL2Projection` `M_T^{-1} B` and the pullback is
   `B^T M_T^{-1}`; trailing payload axes are solved as one multi-right-hand-side
   block.
@@ -330,13 +518,14 @@ Rejected attempts do not increment state or material versions.
 
 ## CAD meshing and prepared cell maps
 
-`phydrax.meshing.GmshProvider` owns Gmsh construction from a reopenable,
-revision-checked `BRepModel` or solid `BRepSource`. Native specifications are separate from
-`GmshOptions`. Audited results retain `CellMesh`, independent `CellGeometrySpec`,
-source associations, compliance, and an execution trace; FEM consumes these
-artifacts rather than a solver-specific meshing API. There is no query-
-tessellation fallback or differentiable host remeshing. Provider preflight
-rejects unsupported controls. See [Meshing](guides_meshing.md).
+`phydrax.meshing.NativeMeshingProvider` provides native source-to-mesh routes
+for supported CAD geometry. `GmshProvider` is an optional external comparison,
+not a native fallback; its controls are specified by `GmshOptions`.
+Audited results retain `CellMesh`, independent `CellGeometrySpec`, source
+associations, compliance, and an execution trace; FEM consumes these artifacts
+rather than a solver-specific meshing API. There is no query-tessellation fallback
+or differentiable host remeshing. Provider preflight rejects unsupported controls.
+See [Meshing](guides_meshing.md).
 
 `prepare_finite_element_cell_map(discretization, block_index)` freezes the
 coordinate element and gathers while keeping coordinates, cell indices and
@@ -360,10 +549,18 @@ invalid points and their `FieldQueryStatus`.
 
 Affine interval and n-D simplex queries use `PreparedSimplicialCellLocator`;
 every containing cell is reported, never replaced by a nearest cell.
+Concrete float64 affine tetrahedron locators with meshcore available validate
+and pack their native traversal once. Host buffers that cannot be proven
+immutable are snapshotted before validation. The prepared index belongs to
+the live locator, not its PyTree or persistence data. Traced calls still use
+the JAX route and return the same location evidence.
 Quadrilateral/hexahedral/tensor cells use their native inverse-map locator.
 Support geometry still follows exact region admission: warped hex needs an
 explicit curved witness. Prepared quadrature/node interpolation also supports
 physical derivatives with `derivative_axis=`.
+Compiled support geometry is bound by its content, including its kernel,
+design state, tolerance, and field certificate; finite-element and
+finite-volume reconstruction use the same identity.
 
 A view binds coefficients to an explicit, equivalent `GeometryDomain`:
 

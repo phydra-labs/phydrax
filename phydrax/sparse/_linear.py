@@ -176,6 +176,11 @@ class SparseLinearMap(AbstractSparseLinearOperator):
         safe_target = jnp.where(relation.valid, relation.target_indices, 0)
 
         def materialize_one(values: Array) -> Array:
+            if relation.source_size == 0 or relation.target_size == 0:
+                return jnp.zeros(
+                    (relation.target_size, relation.source_size),
+                    dtype=values.dtype,
+                )
             values = jnp.where(
                 relation.valid,
                 values,
@@ -452,6 +457,11 @@ class SparseCoordinateOperator(AbstractSparseLinearOperator):
     def as_dense(self) -> Array:
         relation, coefficients = self._edge_form()
         coefficients = coefficients.astype(self.accumulation_dtype)
+        if relation.source_size == 0 or relation.target_size == 0:
+            return jnp.zeros(
+                (relation.target_size, relation.source_size),
+                dtype=coefficients.dtype,
+            ).astype(_coordinate_dtype(self.target))
         safe_source = jnp.where(relation.valid, relation.source_indices, 0)
         safe_target = jnp.where(relation.valid, relation.target_indices, 0)
         values = jnp.where(
@@ -539,6 +549,9 @@ def _assemble_relation_diagonal(
     coefficients: Array,
     /,
 ) -> Array:
+    batch_shape = coefficients.shape[: -len(relation.route_shape)]
+    if relation.source_size == 0 or relation.target_size == 0:
+        return jnp.zeros(batch_shape + (relation.target_size,), dtype=coefficients.dtype)
     diagonal_entry = relation.valid & (relation.source_indices == relation.target_indices)
     safe_target = jnp.where(diagonal_entry, relation.target_indices, 0)
 
@@ -554,7 +567,6 @@ def _assemble_relation_diagonal(
             .add(values)
         )
 
-    batch_shape = coefficients.shape[: -len(relation.route_shape)]
     if not batch_shape:
         return assemble_one(coefficients)
     flattened = coefficients.reshape((-1,) + relation.route_shape)
@@ -653,16 +665,20 @@ class _RowGatherLayout(StrictModule):
             products,
             jnp.zeros((), dtype=products.dtype),
         )
-        # The loop-carried sum fixes route order per output; unrolled and
-        # reduce-based sums were not bitwise route-ordered on CPU. A
-        # module-level body keeps eager applies on one cached executable.
-        total, _ = jax.lax.fori_loop(
-            0,
-            products.shape[0],
-            _accumulate_slot,
-            (jnp.zeros(products.shape[1:], dtype=products.dtype), products),
-        )
-        return total
+        # Preserve sequential route order, including in eager execution.
+        return _sum_route_products(products)
+
+
+@jax.jit
+def _sum_route_products(products: Array, /) -> Array:
+    # A stable body alone does not stabilize fori_loop's eager scan wrapper.
+    total, _ = jax.lax.fori_loop(
+        0,
+        products.shape[0],
+        _accumulate_slot,
+        (jnp.zeros(products.shape[1:], dtype=products.dtype), products),
+    )
+    return total
 
 
 def _accumulate_slot(slot: Array, carry: tuple[Array, Array], /) -> tuple[Array, Array]:
@@ -776,7 +792,18 @@ class _SparseStoragePlan(StrictModule):
         positions = np.flatnonzero(valid)
         source, target = source[valid], target[valid]
         shape = (edge.target_size * target_fiber, edge.source_size * source_fiber)
-        order = np.lexsort((source, target))
+        if (
+            np.issubdtype(source.dtype, np.integer)
+            and np.issubdtype(target.dtype, np.integer)
+            and np.all((source >= 0) & (source < 2**32))
+            and np.all((target >= 0) & (target < 2**32))
+        ):
+            # Target is the primary key. Stable sorting retains the original
+            # order of equal keys, which is the coefficient reduction order.
+            keys = (target.astype(np.uint64) << np.uint64(32)) | source.astype(np.uint64)
+            order = np.argsort(keys, kind="stable")
+        else:
+            order = np.lexsort((source, target))
         source, target, positions = source[order], target[order], positions[order]
         if positions.size:
             starts = np.concatenate(

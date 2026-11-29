@@ -176,13 +176,102 @@ Contact-search changes, crack initiation/growth, and undeclared branch changes
 invalidate an ordinary reduced gradient. Learned operators remain proposal-only
 at every design.
 
+## Periodic cell homogenization
+
+`PeriodicCellProblem(mesh, physics="conductivity" | "elasticity")` solves cell
+problems on a periodic tetrahedral quotient mesh (a `CellMesh` with
+`PeriodicMeshTopology` over a fully periodic `PeriodicCell`, for example the
+certified TPMS quotient fill). The unknown is a P1 fluctuation on the vertex
+orbits (`phydrax.discretization.fem.PeriodicSimplexSpace`), so lifted copies
+share one coordinate exactly and the fluctuation is periodic by construction.
+The unit macroscopic loads are `PeriodicHomogenizationCase`s: three unit
+gradients for conductivity, and six unit Voigt strains (engineering shear) for
+elasticity. Unmeshed pores carry zero flux.
+
+The stiffness is assembled on the fixed quotient pattern
+(`PeriodicSimplexOperatorPattern`), whose supernodal Cholesky plan is computed
+once. Each `solve` refreshes the numeric factor once and solves every case as
+one multi-column right-hand side. The constant (rigid-translation) null space of
+each connected quotient component is removed by pinning that component's lowest
+orbit DOF to zero. Effective tensors do not depend on this gauge. Elasticity
+refuses a component that winds along fewer than two lattice directions: its
+periodic rigid rotations would be further null modes.
+
+`PeriodicHomogenizationResult` carries:
+
+- the averaged-flux effective tensor, `(3, 3)` or Voigt `(6, 6)`;
+- the energy-form tensor, with their disagreement (`energy_defect`) and the
+  tensor asymmetry (`symmetry_defect`), both relative to the Voigt average of
+  the material;
+- one `hill_mandel_evidence` audit per case, where the cell-averaged
+  microscopic power must equal the macroscopic power and the relative periodic
+  equilibrium residual must vanish;
+- the solve status.
+
+`cubic_symmetry_defect` measures the distance to the cubic form, and to the
+isotropic form for conductivity. It is reported, never imposed.
+
+The oracle tests check:
+
+- a homogeneous cell returns its material;
+- two-phase laminates match the series/parallel conductivities and the exact
+  layered stiffness, strictly inside the Voigt–Reuss bounds;
+- symmetric Schwarz P composites are cubic and lie inside the
+  Hashin–Shtrikman bounds.
+
+Permeability is not provided: no periodic Stokes cell-problem owner exists.
+
+`PeriodicCellProblem.solve_realization(material, realization)` consumes a
+fixed-topology lattice design realization
+(`phydrax.meshing.prepare_periodic_implicit_realization`). Its level, sheet
+half-width and per-axis cell scale are `DesignState` parameters, and
+`jax.grad`/`jax.jacfwd` of the effective tensor and volume fraction
+differentiate through the factored operator.
+
+Each realization returns its `status`, and consumers must check it. A
+certified critical-gap exit, a sign-pattern change, an inverted cell, or a
+projection failure is an event: it sets `refresh_required` and poisons every
+derivative with NaN. On the host, `realization.require_sensitivities()` raises
+`PeriodicImplicitRealizationEventError` for such a realization.
+
 ## Accepted-step boundary
 
 `FiniteElementAcceptedStepSchedule` promotes fields and material trials exactly
 once after acceptance. Rejected attempts preserve the previous fields,
-material version, schedule cursor, and topology identity. Local mesh changes use
-`FiniteElementTopologyTransaction`; candidate transfer or certification failure
-retains the accepted mesh and state.
+material version, schedule cursor, and topology identity. When the accepted
+state has materials, an accepted candidate must retain the same sites, model
+layouts, versions, and committed values; only trial values may change before
+promotion. Local mesh changes use `FiniteElementTopologyTransaction`; candidate
+transfer or certification failure retains the accepted mesh and state.
+
+Cell-based material sites use `MaterialSiteId.for_cell_quadrature` with a
+stable domain identity, global cell ID, quadrature-rule identity, and stable
+reference-site identity. The reference-site identity is not a local quadrature
+ordinal, so reordering a rule does not change site identity.
+`MaterialSiteOwnership(entries, part_count=...)` declares the global
+site-to-rank table independently for source and target placements. Its
+fingerprint binds the required positive partition count as well as every site
+and owner. An owner-bound `MaterialIntegrationPlan` and its transactions must
+cover exactly the sites assigned to their rank; an in-range rank with no
+assigned sites may have an empty plan and transaction, while an out-of-range
+rank is invalid. Site identity and placement do not by themselves define
+refinement transfer.
+Material checkpoint payloads bind and restore both committed and pending trial
+values with their state versions; rollback remains an explicit operation.
+
+Owner-local topology transactions require source and target material plans whose
+site placements match the owned cells and whose restart layouts use
+`OWNED_SITES`. Fixed-topology repartition migrates each site's committed and
+trial values and version to its new owner. Refinement requires an explicit
+material-transfer policy; the transaction validates the target plan and
+publishes fields, banks, and materials together only after certification.
+Named `payload_transfers` can supply topology actions for history fibers that
+do not obey their associated FE field's default transfer semantics.
+
+The cold owner-local qualification includes independent tetrahedral cone
+domains with native Newmark/J2 dynamics. It compares producer-side uninterrupted
+evolution with a fresh reader after refinement and changed placement, while
+retaining the separate periodic P1/P0 conservation and live-family checks.
 
 ## Design-dependent fixed-topology geometry
 
@@ -195,6 +284,24 @@ Boundary motion is extended to interior vertices along the policy's
 prescribed) and accepted only when provider, route solve, displacement, finiteness,
 and signed corner-Jacobian evidence pass. An invalid trial returns the base runtime
 but remains inadmissible.
+
+Every route solves for the interior displacement divided by the largest prescribed
+boundary displacement; `FiniteElementMotionExtensionResult.displacement_scale` reports
+that scale, and `residual_norm` is the route residual in unnormalized units. The
+solve's relative tolerance and absolute floor (and the nonlinear step criteria)
+therefore act on an O(1) problem: a 1e-9 move converges like a unit move on the
+linear routes, and a 1e-5 move on every route, instead of failing against a fixed
+absolute floor. At moves of order 1e-10 of the coordinate scale, the Winslow
+residual, which is evaluated in absolute coordinates, reaches rounding first and
+reports a failed status.
+
+`FiniteElementMotionExtension(..., periodic_vertex_pairs=(kept, twin, translation))`
+solves every route on the quotient of a lifted periodic patch, where `twin[i]` is
+`kept[i]` at a lattice image. Each twin class has one displacement unknown, the
+element tensors keep their lifted cell geometry, and lattice copies of a seam edge
+enter the harmonic graph once. Moved twins therefore stay exact lattice copies.
+Pairs that are not lattice translates are refused at preparation. Boundary
+displacements that disagree within one class make `extend` report failure.
 
 PDE-constrained workflows must recompute the realization from the same design in
 the residual, objective, `state_admissibility`, and `state_realization` callables.

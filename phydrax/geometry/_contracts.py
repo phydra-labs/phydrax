@@ -8,13 +8,14 @@ from abc import abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, TYPE_CHECKING
+from typing import Any, final, Protocol, runtime_checkable, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._mass import ExactMass, known_mass_value, Mass
 from .._strict import StrictModule
 from ..typing import PRNGKey
@@ -74,6 +75,7 @@ class GeometryTolerance:
         return self.absolute + self.relative * jnp.maximum(scale_, 1.0)
 
 
+@final
 class ClosestPointResult(StrictModule):
     """Closest-point data with pointwise tubular-neighborhood evidence.
 
@@ -181,6 +183,7 @@ class ClosestPointResult(StrictModule):
         return self.margin
 
 
+@final
 class ContactCurvatureResult(StrictModule):
     principal_curvatures: Array
     valid: Array
@@ -324,6 +327,7 @@ class AbstractGeometryKernel(StrictModule):
         )
 
 
+@final
 class CompiledGeometry(StrictModule):
     """JAX-safe kernel, dynamic state, schema, and tolerance bundle."""
 
@@ -531,6 +535,66 @@ class CompiledGeometry(StrictModule):
                 strict=True,
             )
         )
+
+
+@runtime_checkable
+class _HasSourceId(Protocol):
+    source_id: object
+
+
+@runtime_checkable
+class _HasSourceRevision(Protocol):
+    source_revision: object
+
+
+@runtime_checkable
+class _HasModel(Protocol):
+    model: object
+
+
+def compiled_geometry_identity(query: CompiledGeometry, /) -> str:
+    """Fingerprint the complete compiled geometry query and its evidence."""
+    if not isinstance(query, CompiledGeometry):
+        raise TypeError("Original mapped source queries must be CompiledGeometry values.")
+    kernel = query.kernel
+    certificate = query.field_certificate
+    model = kernel.model if isinstance(kernel, _HasModel) else None
+    source_id = (
+        model.source_id
+        if isinstance(model, _HasSourceId)
+        else (kernel.source_id if isinstance(kernel, _HasSourceId) else None)
+    )
+    source_revision = (
+        model.source_revision
+        if isinstance(model, _HasSourceRevision)
+        else (kernel.source_revision if isinstance(kernel, _HasSourceRevision) else None)
+    )
+    return canonical_fingerprint(
+        {
+            "kind": "mapped-support-original-source-query",
+            "kernel": type(kernel).__qualname__,
+            "kernel_kind": kernel.kind.value,
+            "kernel_dimensions": (kernel.ambient_dimension, kernel.intrinsic_dimension),
+            "kernel_arrays": array_tree_fingerprint(kernel),
+            "schema": query.schema.schema_id,
+            "state": array_tree_fingerprint(query.state),
+            "source": (source_id, source_revision),
+            "field_certificate": (
+                certificate.zero_set_accuracy.value,
+                certificate.sign_reliability.value,
+                certificate.distance_semantics.value,
+                certificate.regularity.value,
+                certificate.safe_step_factor,
+                certificate.validity_region,
+                certificate.parameter_differentiable,
+                certificate.provenance,
+                certificate.lipschitz_upper_bound,
+                certificate.evaluation_error,
+                certificate.topology_identity,
+            ),
+            "tolerance": (query.tolerance.absolute, query.tolerance.relative),
+        }
+    )
 
 
 class AbstractGeometrySource(StrictModule):

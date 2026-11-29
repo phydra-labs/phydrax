@@ -1,13 +1,13 @@
 # Installation
 
-Requires Python 3.13 (the standard GIL-enabled CPython build) and JAX 0.12. Select
-CPU dependencies explicitly with:
+Requires Python 3.13 (the standard GIL-enabled CPython build) and JAX
+`>=0.12.0,<0.12.1`. Select CPU dependencies explicitly with:
 
 ```bash
 pip install "phydrax[cpu]"
 ```
 
-The `cpu` extra requests `jax[cpu]>=0.12.0,<0.13`. Plain `pip install phydrax`
+The `cpu` extra requests `jax[cpu]>=0.12.0,<0.12.1`. Plain `pip install phydrax`
 continues to install the base JAX dependency, which also supports CPU execution.
 Neither command removes existing accelerator plugins or forces CPU execution;
 set `JAX_PLATFORMS=cpu` before numerical imports to select CPU at runtime.
@@ -19,7 +19,7 @@ wheels require AVX2 and FMA (Intel Haswell or newer). The NumPy and SciPy
 requirements already exceed JAX 0.12's minimums.
 
 Phydrax installs a source-guarded correction for the premature narrowing of wide
-indexing addresses observed in JAX 0.12.0, without an additional version pin.
+indexing addresses observed in JAX 0.12.0, within the declared version range.
 Compatibility is checked against the audited upstream implementation, not its
 release number. Import Phydrax
 before initializing a JAX backend or tracing numerical functions, and restart
@@ -48,6 +48,26 @@ differ under 3.13. This affects, for example, a `ResidualRelaxationMap` built
 without explicit operator IDs and plain functions passed as operator-training
 `static_callables`. Checkpoints bound to such identities are refused with their
 usual identity-mismatch error; reprepare or restart them under 3.13.
+
+## Native CAD and meshing
+
+The base installation does not require Open CASCADE (OCP), Gmsh, or another
+external CAD or meshing engine. Install the native meshcore companion for native
+CAD and meshing operations:
+
+```bash
+pip install "phydrax[meshcore]"
+```
+
+This selects `phydrax-meshcore==0.2.2`; a compatible companion wheel must be
+available. For local builds, provide its wheel directory with `--find-links`.
+Native archive operations do not require the OCCT reference provider.
+
+For OCCT import, projection, or reference comparisons, explicitly install
+`pip install "phydrax[cad-occt]"`. For Gmsh comparisons, install
+`pip install "phydrax[meshing-gmsh]"`; this extra includes both Gmsh and the
+OCP provider required to validate its CAD imports. Accessing an OCCT-specific
+operation without OCP installed fails at that optional-provider boundary.
 
 ## Apple Silicon GPUs
 
@@ -710,8 +730,12 @@ arrays, host RSS, and compiler estimates retain their separate scopes.
 No multi-GPU, multi-host, RDMA, cross-device bitwise-replay, or general speedup
 claim follows from these checks. Exact evidence and benchmark scopes are in
 [`spark_qualification.json`](https://github.com/phydra-labs/phydrax/blob/dev/benchmarks/spark_qualification.json).
-The checkout benchmark identity requires the local, git-ignored `uv.lock`;
-generate it with `uv lock` before running the recorded benchmark commands.
+The checkout benchmark identity includes the tracked `uv.lock`. `pyproject.toml`
+pins uv `0.13.5`; verify with `uv lock --check` that the lock matches the project
+metadata before running the recorded benchmark commands or any verification
+gate. The universal lock omits `phydrax-rocm-runtime`, which
+`tools/build_rocm_wheels.py` builds and which is not published, so a locked
+`rocm10` environment installs those wheels separately.
 
 For checkout verification on shared-memory Spark hosts, hide CUDA from CPU-only
 test workers with `CUDA_VISIBLE_DEVICES=""`, keep

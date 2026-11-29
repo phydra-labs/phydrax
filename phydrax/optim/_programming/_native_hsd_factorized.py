@@ -13,8 +13,11 @@ unknowns ``(dx, dz_Z)`` satisfy the symmetric quasi-definite system
     [ A_Z               0   ] [dz_Z]
 
 solved for both right-hand sides by one refreshed sparse factorization of its
-statically regularized form plus iterative refinement on the exact operator. The
-scalar ``dtau`` follows from the linearized gap row and ``dkappa`` from the
+statically regularized form plus iterative refinement on the exact operator.
+An unresolved full direction receives one additive correction of its original
+equation defect; bounded native GMRES may resolve that correction's inner solve.
+Accepted directions are retained, and correction structure is host-prepared.
+The scalar ``dtau`` follows from the linearized gap row and ``dkappa`` from the
 ``tau kappa`` row. Each assembled direction is accepted only by its residual in
 the full embedding linearization.
 """
@@ -22,6 +25,7 @@ the full embedding linearization.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 import equinox as eqx
 import jax
@@ -32,21 +36,49 @@ from jax import Array
 from ..._strict import StrictModule
 from ...linalg import (
     AbstractSparseLinearOperator,
+    ArraySpace,
+    DenseLinearOperator,
+    DifferentiationPolicy,
+    FactorizationPolicy,
+    factorize,
+    FailurePolicy,
+    FunctionLinearOperator,
+    GMRES,
+    LinearSolvePolicy,
+    LinearSolveResult,
     LinearSolveStatus,
-    prepare_sparse_factorization,
+    LinearSolveTemplate,
+    LinearSystem,
+    MaterializationPolicy,
+    OperatorPreconditioner,
+    OperatorProperties,
+    PreconditioningPolicy,
+    prepare_template,
+    PreparedFactorization,
+    PreparedPreconditioner,
     PreparedSparseFactorization,
     refresh_sparse_factorization_values,
+    RHSLayout,
+    solve,
+    solve_many,
+    SolveResourcePolicy,
     SparseFactorizationPlan,
     SparseFactorizationPolicy,
+    SparseFactorizationPreconditioner,
+    SparseFactorizationPreconditionerBuilder,
     SparseFactorizationStatus,
+    TolerancePolicy,
 )
+from ...linalg._norm import scaled_norm
+from ...linalg._runtime import _bind_for_template
 from ...sparse import EdgeRelation, SparseCoordinateOperator, SparseLinearMap
 from ._barrier import cone_barrier_oracle
 from ._cones import AbstractConvexCone, NonnegativeCone, ProductCone, ZeroCone
+from ._policy import ConvexSolvePolicy, NativeHomogeneousConic
 from ._problem import (
     _conic_matrix_mv,
     _conic_matrix_transpose_mv,
-    _conic_quadratic_mv,
+    _conic_quadratic_perspective,
     ConicProgram,
 )
 
@@ -84,6 +116,8 @@ class FactorizedNewtonPlan(StrictModule):
     num_zero_rows: int = eqx.field(static=True)
     num_entries: int = eqx.field(static=True)
     multiplier_independent: bool = eqx.field(static=True)
+    operator: SparseCoordinateOperator
+    correction: LinearSolveTemplate
 
 
 class FactorizedNewtonFactor(StrictModule):
@@ -93,6 +127,62 @@ class FactorizedNewtonFactor(StrictModule):
     exact_values: Array
     regularization: Array
     inertia_valid: Array
+
+
+class DenseReducedNewtonPlan(StrictModule):
+    """Cone-row partition of one dense program's reduced quasi-definite system.
+
+    Only zero and nonnegative blocks are admitted, so the block weights never
+    depend on the centering parameter.
+    """
+
+    zero_rows: Array
+    orthant_rows: Array
+    materialization: MaterializationPolicy
+    resources: SolveResourcePolicy
+    num_variables: int = eqx.field(static=True)
+    num_zero_rows: int = eqx.field(static=True)
+
+    @property
+    def multiplier_independent(self) -> bool:
+        return True
+
+
+class DenseReducedNewtonFactor(StrictModule):
+    """Dense reduced-KKT values with the block Cholesky factors of their
+    regularized form; both factors succeeding is the inertia evidence."""
+
+    exact_values: Array
+    hessian_factor: PreparedFactorization
+    schur_factor: PreparedFactorization | None
+    coupling: Array
+    regularization: Array
+    inertia_valid: Array
+
+
+type ReducedNewtonPlan = FactorizedNewtonPlan | DenseReducedNewtonPlan
+type ReducedNewtonFactor = FactorizedNewtonFactor | DenseReducedNewtonFactor
+
+
+class _ReducedNewtonStructure(NamedTuple):
+    operator: SparseCoordinateOperator
+    correction: LinearSolveTemplate
+    factorization: SparseFactorizationPlan
+
+
+class _ReducedNewtonRhs(NamedTuple):
+    residual: Array
+    rhs: Array
+    offset: Array
+    weighted_rhs: Array
+    weighted_rhs_image: Array
+
+
+class _AuditedDirection(NamedTuple):
+    value: Array
+    accepted: Array
+    status: Array
+    defect: Array
 
 
 def _split(cone: AbstractConvexCone, value: Array) -> tuple[Array, ...]:
@@ -156,18 +246,89 @@ def _row_groups(rows: np.ndarray, count: int, /) -> list[np.ndarray]:
     return [order[bounds[row] : bounds[row + 1]] for row in range(count)]
 
 
+def _prepare_reduced_structure(
+    program: ConicProgram,
+    policy: ConvexSolvePolicy,
+    factorization_policy: SparseFactorizationPolicy,
+    rows: np.ndarray,
+    columns: np.ndarray,
+    size: int,
+) -> _ReducedNewtonStructure:
+    """Own canonical sparse storage, shared factor analysis, and admission."""
+    relation = EdgeRelation(
+        jnp.asarray(columns, dtype=jnp.int32),
+        jnp.asarray(rows, dtype=jnp.int32),
+        source_size=size,
+        target_size=size,
+    )
+    coordinates = ArraySpace(
+        (size,),
+        dtype=program.linear.dtype,
+        space_id=f"native-hsd:{program.structure_id}:reduced-coordinates",
+    )
+    operator = SparseCoordinateOperator(
+        relation,
+        jnp.arange(rows.size, dtype=program.linear.dtype),
+        source=coordinates,
+        target=coordinates,
+        operator_id=f"native-hsd:{program.structure_id}:reduced",
+    )
+    # Preserve the row-major assembly order required by numeric factor refresh.
+    storage = operator.sparse_storage()
+    if not np.array_equal(
+        np.asarray(storage.values), np.arange(rows.size, dtype=np.float64)
+    ):
+        raise RuntimeError("Reduced KKT pattern is not in canonical CSR order.")
+    linear_policy = LinearSolvePolicy(
+        GMRES(restart=_REFINEMENT_STEPS),
+        tolerance=TolerancePolicy(
+            relative=16.0 * np.finfo(operator.coefficients.dtype).eps,
+            absolute=0.0,
+            max_steps=_REFINEMENT_STEPS,
+        ),
+        preconditioning=PreconditioningPolicy(
+            SparseFactorizationPreconditionerBuilder(factorization_policy),
+            side="right",
+            refresh="frozen",
+        ),
+        differentiation=DifferentiationPolicy("none"),
+        failure=FailurePolicy("status"),
+        materialization=policy.materialization,
+        resources=policy.resources,
+    )
+    correction = prepare_template(
+        LinearSystem(operator, problem_id=operator.operator_id),
+        linear_policy,
+        rhs_layout=RHSLayout((2,)),
+    )
+    preconditioner_plan = correction.plan.preconditioner_plan
+    if preconditioner_plan is None or preconditioner_plan.setup is None:
+        raise RuntimeError("Reduced Newton correction lost its sparse factor plan.")
+    factorization = preconditioner_plan.setup.construction_for(operator.operator_id)
+    if not isinstance(factorization, SparseFactorizationPlan):
+        raise RuntimeError("Reduced Newton correction requires sparse factorization.")
+    if factorization.factor_bytes > policy.resources.factorization_bytes:
+        raise ValueError("Reduced Newton factor exceeds the factorization byte budget.")
+    return _ReducedNewtonStructure(operator, correction, factorization)
+
+
 def prepare_factorized_newton(
-    program: ConicProgram, policy: SparseFactorizationPolicy, /
+    program: ConicProgram, policy: ConvexSolvePolicy, /
 ) -> FactorizedNewtonPlan:
     """Analyze the reduced quasi-definite Newton pattern once per structure.
 
     Host-only immutable preparation over concrete sparse topology. The pattern
     and its fill-reducing symbolic factorization are bounded by ``policy``;
     exceeding a declared budget refuses instead of switching routes.
+    Explicit block/row/pair enumeration preserves canonical pattern identities
+    and the order of symbolic-budget refusals.
     """
 
     if program.batch_shape:
         raise ValueError("Factorized homogeneous Newton systems require one case.")
+    method = policy.method
+    if not isinstance(method, NativeHomogeneousConic):
+        raise TypeError("Reduced Newton preparation requires NativeHomogeneousConic.")
     n, m = program.num_variables, program.num_constraints
     a_rows, a_columns, a_edges = _host_entries(program.constraint_matrix, m, n)
     q_rows, q_columns, q_edges = _host_entries(program.quadratic, n, n)
@@ -207,7 +368,7 @@ def prepare_factorized_newton(
                 left = groups[row_left]
                 right = groups[row_right]
                 work += left.size * right.size
-                if work > policy.max_symbolic_work:
+                if work > method.factorization.max_symbolic_work:
                     raise ValueError(
                         "Reduced homogeneous KKT assembly exceeds max_symbolic_work; "
                         "select NativeHomogeneousConic(newton='matrix-free') or raise "
@@ -254,21 +415,9 @@ def prepare_factorized_newton(
     )
     entry_rows = keys // size
     entry_columns = keys % size
-    relation = EdgeRelation(
-        jnp.asarray(entry_columns, dtype=jnp.int32),
-        jnp.asarray(entry_rows, dtype=jnp.int32),
-        source_size=size,
-        target_size=size,
+    structure = _prepare_reduced_structure(
+        program, policy, method.factorization, entry_rows, entry_columns, size
     )
-    pattern = SparseLinearMap(relation, jnp.arange(keys.size, dtype=program.linear.dtype))
-    # Row-major unique keys are already canonical CSR order; verify it so the
-    # assembled values can be passed directly to the numeric refresh.
-    storage = pattern.sparse_storage()
-    if not np.array_equal(
-        np.asarray(storage.values), np.arange(keys.size, dtype=np.float64)
-    ):
-        raise RuntimeError("Reduced KKT pattern is not in canonical CSR order.")
-    factorization = prepare_sparse_factorization(pattern, policy)
 
     def positions(selected: np.ndarray) -> Array:
         return jnp.asarray(np.searchsorted(keys, selected), dtype=jnp.int32)
@@ -277,7 +426,7 @@ def prepare_factorized_newton(
         isinstance(block, (ZeroCone, NonnegativeCone)) for block in blocks
     )
     return FactorizedNewtonPlan(
-        factorization,
+        structure.factorization,
         jnp.asarray(entry_rows, dtype=jnp.int32),
         jnp.asarray(entry_columns, dtype=jnp.int32),
         positions(quadratic_keys),
@@ -296,6 +445,68 @@ def prepare_factorized_newton(
         num_zero_rows=zero_rows.size,
         num_entries=keys.size,
         multiplier_independent=multiplier_independent,
+        operator=structure.operator,
+        correction=structure.correction,
+    )
+
+
+def prepare_dense_reduced_newton(
+    program: ConicProgram, policy: ConvexSolvePolicy, /
+) -> DenseReducedNewtonPlan:
+    """Partition a dense program's cone rows for the dense reduced KKT route.
+
+    Static structure only: the plan is identical for every dense program with
+    these cone blocks, so it adds nothing pattern-specific to a compiled solve.
+    """
+    if program.batch_shape:
+        raise ValueError("Reduced homogeneous Newton systems require one case.")
+    if program.constraint_is_sparse or program.quadratic_is_sparse:
+        raise ValueError(
+            "NativeHomogeneousConic(newton='reduced') requires dense program data; "
+            "sparse programs select 'factorized' or 'matrix-free'."
+        )
+    blocks = _blocks(program.cone)
+    if not all(isinstance(block, (ZeroCone, NonnegativeCone)) for block in blocks):
+        raise ValueError(
+            "NativeHomogeneousConic(newton='reduced') requires zero and "
+            "nonnegative cone blocks."
+        )
+    slices = (
+        program.cone.slices
+        if isinstance(program.cone, ProductCone)
+        else (slice(0, program.cone.dimension),)
+    )
+    empty = np.empty((0,), dtype=np.int32)
+    zero_rows = np.concatenate(
+        [
+            np.arange(block_slice.start, block_slice.stop, dtype=np.int32)
+            for block, block_slice in zip(blocks, slices, strict=True)
+            if isinstance(block, ZeroCone)
+        ]
+        or [empty]
+    )
+    orthant_rows = np.concatenate(
+        [
+            np.arange(block_slice.start, block_slice.stop, dtype=np.int32)
+            for block, block_slice in zip(blocks, slices, strict=True)
+            if isinstance(block, NonnegativeCone)
+        ]
+        or [empty]
+    )
+    # Both block factors are retained through the iteration. The factorization
+    # policy admits each on its own, so their combined storage is admitted here.
+    retained = (
+        program.num_variables * program.num_variables + zero_rows.size * zero_rows.size
+    ) * np.dtype(program.linear.dtype).itemsize
+    if retained > policy.resources.factorization_bytes:
+        raise ValueError("Reduced Newton factor exceeds the factorization byte budget.")
+    return DenseReducedNewtonPlan(
+        jnp.asarray(zero_rows, dtype=jnp.int32),
+        jnp.asarray(orthant_rows, dtype=jnp.int32),
+        policy.materialization,
+        policy.resources,
+        num_variables=program.num_variables,
+        num_zero_rows=zero_rows.size,
     )
 
 
@@ -364,10 +575,12 @@ def _scale_centrality(program: ConicProgram, slack: Array, value: Array, /) -> A
 
 
 def factor_reduced_newton(
-    plan: FactorizedNewtonPlan, program: ConicProgram, vector: Array, mu: Array, /
-) -> FactorizedNewtonFactor:
+    plan: ReducedNewtonPlan, program: ConicProgram, vector: Array, mu: Array, /
+) -> ReducedNewtonFactor:
     """Assemble and refresh the regularized reduced KKT factor at one iterate."""
 
+    if isinstance(plan, DenseReducedNewtonPlan):
+        return _factor_dense_reduced(plan, program, vector)
     if plan.structure_id != program.structure_id:
         raise ValueError("Factorized Newton plan does not match the program structure.")
     n, m = program.num_variables, program.num_constraints
@@ -409,9 +622,140 @@ def factor_reduced_newton(
     return FactorizedNewtonFactor(factor, exact, regularization, inertia_valid)
 
 
-def _exact_action(plan: FactorizedNewtonPlan, values: Array, vectors: Array, /) -> Array:
+def _positive_definite_factor(
+    plan: DenseReducedNewtonPlan, matrix: Array, /
+) -> PreparedFactorization:
+    space = ArraySpace((matrix.shape[0],), dtype=matrix.dtype)
+    operator = DenseLinearOperator(
+        matrix,
+        source=space,
+        target=space,
+        properties=OperatorProperties(
+            self_adjoint=True,
+            positive_definite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_definite": "construction",
+            },
+        ),
+    )
+    return factorize(
+        operator,
+        FactorizationPolicy(
+            "cholesky",
+            differentiation=DifferentiationPolicy("none"),
+            failure=FailurePolicy("status"),
+            materialization=plan.materialization,
+            resources=plan.resources,
+        ),
+    )
+
+
+def _factor_solve(factor: PreparedFactorization, rhs: Array, /) -> Array:
+    if rhs.ndim == 1:
+        return jnp.asarray(factor.solve(rhs).value)
+    return jnp.asarray(factor.solve(rhs, rhs_layout=RHSLayout((rhs.shape[1],))).value)
+
+
+def _factor_dense_reduced(
+    plan: DenseReducedNewtonPlan, program: ConicProgram, vector: Array, /
+) -> DenseReducedNewtonFactor:
+    """Assemble the dense reduced KKT matrix and factor it block by block.
+
+    The regularized matrix ``[[H, A_Zᵀ], [A_Z, -δI]]`` is quasi-definite: ``H``
+    and the Schur complement ``δI + A_Z H⁻¹ A_Zᵀ`` are positive definite by
+    construction. Two Cholesky factorizations therefore are its block LDLᵀ,
+    and both succeeding is exactly the inertia ``(n, e)``.
+    """
+    n, m = program.num_variables, program.num_constraints
+    dual = vector[n : n + m]
+    slack = vector[n + m : n + 2 * m]
+    matrix = program.constraint_matrix
+    if isinstance(matrix, AbstractSparseLinearOperator):
+        raise TypeError("Dense reduced Newton systems require a dense constraint matrix.")
+    quadratic = program.quadratic
+    if isinstance(quadratic, AbstractSparseLinearOperator):
+        raise TypeError("Dense reduced Newton systems require a dense quadratic.")
+    orthant = matrix[plan.orthant_rows]
+    weights = dual[plan.orthant_rows] / slack[plan.orthant_rows]
+    hessian = orthant.T @ (weights[:, None] * orthant)
+    if quadratic is not None:
+        hessian = hessian + quadratic
+    coupling = matrix[plan.zero_rows]
+    dtype = vector.dtype
+    root_eps = jnp.sqrt(jnp.finfo(dtype).eps)
+    # The same static primal-dual regularization as the sparse route.
+    primal_shift = root_eps * jnp.maximum(1.0, jnp.abs(jnp.diagonal(hessian)))
+    regularization = jnp.asarray(root_eps, dtype=dtype)
+    hessian_factor = _positive_definite_factor(plan, hessian + jnp.diag(primal_shift))
+    inertia_valid = ~hessian_factor.prepared_solve.state.invalid
+    schur_factor = None
+    if plan.num_zero_rows:
+        image = _factor_solve(hessian_factor, coupling.T)
+        schur = coupling @ image
+        schur_factor = _positive_definite_factor(
+            plan,
+            0.5 * (schur + schur.T)
+            + regularization * jnp.eye(plan.num_zero_rows, dtype=dtype),
+        )
+        inertia_valid = inertia_valid & ~schur_factor.prepared_solve.state.invalid
+    exact = jnp.block(
+        [
+            [hessian, coupling.T],
+            [coupling, jnp.zeros((plan.num_zero_rows, plan.num_zero_rows), dtype=dtype)],
+        ]
+    )
+    return DenseReducedNewtonFactor(
+        exact, hessian_factor, schur_factor, coupling, regularization, inertia_valid
+    )
+
+
+def _dense_regularized_solve(
+    plan: DenseReducedNewtonPlan, factor: DenseReducedNewtonFactor, rhs: Array, /
+) -> Array:
+    n = plan.num_variables
+    first, second = rhs[:n], rhs[n:]
+    if factor.schur_factor is None:
+        return _factor_solve(factor.hessian_factor, first)
+    dual = _factor_solve(
+        factor.schur_factor,
+        factor.coupling @ _factor_solve(factor.hessian_factor, first) - second,
+    )
+    primal = _factor_solve(factor.hessian_factor, first - factor.coupling.T @ dual)
+    return jnp.concatenate((primal, dual))
+
+
+def _factor_valid(factor: ReducedNewtonFactor, /) -> Array:
+    if isinstance(factor, DenseReducedNewtonFactor):
+        return factor.inertia_valid
+    return (
+        factor.factor.status == int(SparseFactorizationStatus.SUCCESS)
+    ) & factor.inertia_valid
+
+
+def _regularized_solve(
+    plan: ReducedNewtonPlan, factor: ReducedNewtonFactor, rhs: Array, /
+) -> Array:
+    if isinstance(plan, DenseReducedNewtonPlan) or isinstance(
+        factor, DenseReducedNewtonFactor
+    ):
+        if not isinstance(plan, DenseReducedNewtonPlan) or not isinstance(
+            factor, DenseReducedNewtonFactor
+        ):
+            raise TypeError("Reduced Newton plan and factor use different routes.")
+        return _dense_regularized_solve(plan, factor, rhs)
+    return factor.factor.solve(rhs).value
+
+
+def _exact_action(
+    plan: ReducedNewtonPlan, factor: ReducedNewtonFactor, vectors: Array, /
+) -> Array:
+    if isinstance(plan, DenseReducedNewtonPlan) or isinstance(
+        factor, DenseReducedNewtonFactor
+    ):
+        return factor.exact_values @ vectors
     return jax.ops.segment_sum(
-        values[:, None] * vectors[plan.entry_columns],
+        factor.exact_values[:, None] * vectors[plan.entry_columns],
         plan.entry_rows,
         num_segments=vectors.shape[0],
         indices_are_sorted=True,
@@ -419,7 +763,7 @@ def _exact_action(plan: FactorizedNewtonPlan, values: Array, vectors: Array, /) 
 
 
 def _reduced_solve(
-    plan: FactorizedNewtonPlan, factor: FactorizedNewtonFactor, rhs: Array, /
+    plan: ReducedNewtonPlan, factor: ReducedNewtonFactor, rhs: Array, /
 ) -> Array:
     """Regularized solve refined toward the exact reduced system.
 
@@ -429,13 +773,13 @@ def _reduced_solve(
     regularized factor then selects the proximal multiplier and refinement keeps
     the null component bounded. Acceptance is decided in the full embedding.
     """
-    rhs_norm = jnp.linalg.norm(rhs)
+    rhs_norm = scaled_norm(rhs)
     floor = 16.0 * jnp.finfo(rhs.dtype).eps * rhs_norm
 
     def defect(value: Array) -> Array:
-        return jnp.linalg.norm(rhs - _exact_action(plan, factor.exact_values, value))
+        return scaled_norm(rhs - _exact_action(plan, factor, value))
 
-    initial = factor.factor.solve(rhs).value
+    initial = _regularized_solve(plan, factor, rhs)
     initial_defect = defect(initial)
 
     def keep_refining(state: tuple[Array, Array, Array, Array]) -> Array:
@@ -446,9 +790,9 @@ def _reduced_solve(
         state: tuple[Array, Array, Array, Array],
     ) -> tuple[Array, Array, Array, Array]:
         value, residual, _, step = state
-        correction = factor.factor.solve(
-            rhs - _exact_action(plan, factor.exact_values, value)
-        ).value
+        correction = _regularized_solve(
+            plan, factor, rhs - _exact_action(plan, factor, value)
+        )
         candidate = value + correction
         candidate_defect = defect(candidate)
         improved = jnp.isfinite(candidate_defect) & (candidate_defect < residual)
@@ -472,30 +816,104 @@ def _reduced_solve(
     return value
 
 
-def factorized_direction(
-    plan: FactorizedNewtonPlan,
-    factor: FactorizedNewtonFactor,
+def _correct_dense_reduced_solve(
+    plan: DenseReducedNewtonPlan,
+    factor: DenseReducedNewtonFactor,
+    rhs: Array,
+    initial: Array,
+) -> LinearSolveResult:
+    """Right-precondition native GMRES on the exact matrix by the block factor."""
+    space = ArraySpace((rhs.shape[0],), dtype=rhs.dtype)
+    preconditioner = OperatorPreconditioner(
+        FunctionLinearOperator(
+            lambda value: _dense_regularized_solve(plan, factor, value),
+            source=space,
+            target=space,
+        )
+    )
+    policy = LinearSolvePolicy(
+        GMRES(restart=_REFINEMENT_STEPS),
+        tolerance=TolerancePolicy(
+            relative=16.0 * np.finfo(rhs.dtype).eps,
+            absolute=0.0,
+            max_steps=_REFINEMENT_STEPS,
+        ),
+        preconditioning=PreconditioningPolicy(preconditioner, side="right"),
+        differentiation=DifferentiationPolicy("none"),
+        failure=FailurePolicy("status"),
+        materialization=plan.materialization,
+        resources=plan.resources,
+    )
+    operator = DenseLinearOperator(factor.exact_values, source=space, target=space)
+    return solve(
+        LinearSystem(operator),
+        rhs,
+        policy=policy,
+        rhs_layout=RHSLayout((rhs.shape[1],)),
+        initial_guess=initial,
+    )
+
+
+def _correct_reduced_solve(
+    plan: ReducedNewtonPlan,
+    factor: ReducedNewtonFactor,
+    rhs: Array,
+    initial: Array,
+) -> LinearSolveResult:
+    """Correct with the existing factor without weakening the roundoff target."""
+    if isinstance(plan, DenseReducedNewtonPlan) or isinstance(
+        factor, DenseReducedNewtonFactor
+    ):
+        if not isinstance(plan, DenseReducedNewtonPlan) or not isinstance(
+            factor, DenseReducedNewtonFactor
+        ):
+            raise TypeError("Reduced Newton plan and factor use different routes.")
+        return _correct_dense_reduced_solve(plan, factor, rhs, initial)
+    operator = eqx.tree_at(
+        lambda value: value.coefficients, plan.operator, factor.exact_values
+    )
+    preconditioner_plan = plan.correction.plan.preconditioner_plan
+    if preconditioner_plan is None:
+        raise RuntimeError("Reduced Newton correction lost its preconditioner plan.")
+    preconditioner = SparseFactorizationPreconditioner(
+        operator,
+        factor.factor,
+        properties=preconditioner_plan.properties,
+        preconditioner_id=f"native-hsd:{plan.structure_id}:regularized-lu",
+    )
+    # The host builder owns symbolic admission. Supply the genuinely refreshed
+    # factor, then reuse that action through the canonical numeric binding.
+    supplied = PreparedPreconditioner(
+        preconditioner,
+        operator,
+        preconditioner_plan,
+        numeric_version=0,
+        built_numeric_version=0,
+        refresh_kind="supplied",
+    )
+    prepared = _bind_for_template(
+        plan.correction,
+        LinearSystem(operator, problem_id=operator.operator_id),
+        previous_preconditioner=supplied,
+    )
+    return solve_many(prepared, rhs, initial_guess=initial)
+
+
+def _reduced_newton_rhs(
+    plan: ReducedNewtonPlan,
     program: ConicProgram,
     vector: Array,
     mu: Array,
-    residual_function: Callable[[Array], Array],
-    row_scale: Array,
-    relative_tolerance: float,
-    absolute_tolerance: float,
-    /,
-) -> tuple[Array, Array, Array]:
-    """Return one embedding Newton direction, acceptance flag, and linear status."""
+    residual: Array,
+) -> _ReducedNewtonRhs:
+    """Eliminate explicit residual data while retaining the original vector."""
 
     n, m = program.num_variables, program.num_constraints
-    x = vector[:n]
     dual = vector[n : n + m]
     slack = vector[n + m : n + 2 * m]
-    tau, kappa = vector[-2], vector[-1]
-    residual = residual_function(vector)
     stationarity = residual[:n]
     primal = residual[n : n + m]
     centrality = residual[n + m : n + 2 * m]
-    gap, scalar = residual[-2], residual[-1]
     zero = plan.zero_rows
     b = program.constraint_rhs
     offset = _apply_weights(program, slack, dual, mu, primal) - _scale_centrality(
@@ -512,12 +930,94 @@ def factorized_direction(
         )
     )
     second = jnp.concatenate((weighted_rhs_image - program.linear, b[zero]))
-    solution = _reduced_solve(plan, factor, jnp.stack((first, second), axis=1))
+    return _ReducedNewtonRhs(
+        residual,
+        jnp.stack((first, second), axis=1),
+        offset,
+        weighted_rhs,
+        weighted_rhs_image,
+    )
+
+
+def _audit_direction(
+    factor: ReducedNewtonFactor,
+    vector: Array,
+    residual_function: Callable[[Array], Array],
+    residual: Array,
+    row_scale: Array,
+    relative_tolerance: float,
+    absolute_tolerance: float,
+    direction: Array,
+) -> _AuditedDirection:
+    """Keep the original Jacobian, requested accuracy, and forcing gate."""
+    _, action = jax.jvp(residual_function, (vector,), (direction,))
+    defect = action + residual
+    norm = scaled_norm(row_scale * defect)
+    scaled_residual = scaled_norm(row_scale * residual)
+    target = absolute_tolerance + relative_tolerance * scaled_residual
+    forcing = target + _INEXACT_FORCING * scaled_residual
+    finite = (
+        jnp.all(jnp.isfinite(direction))
+        & jnp.isfinite(norm)
+        & jnp.isfinite(scaled_residual)
+    )
+    factor_ok = _factor_valid(factor)
+    accepted = finite & factor_ok & (norm <= forcing)
+    status = jnp.where(
+        ~finite,
+        int(LinearSolveStatus.NONFINITE_OUTPUT),
+        jnp.where(
+            ~factor_ok,
+            int(LinearSolveStatus.SINGULAR),
+            jnp.where(
+                norm <= target,
+                int(LinearSolveStatus.SUCCESS),
+                jnp.where(
+                    norm <= forcing,
+                    int(LinearSolveStatus.STAGNATION),
+                    int(LinearSolveStatus.MAXIMUM_STEPS_REACHED),
+                ),
+            ),
+        ),
+    ).astype(jnp.int32)
+    return _AuditedDirection(direction, accepted, status, defect)
+
+
+def _direction_from_reduced(
+    plan: ReducedNewtonPlan,
+    factor: ReducedNewtonFactor,
+    program: ConicProgram,
+    vector: Array,
+    mu: Array,
+    residual_function: Callable[[Array], Array],
+    row_scale: Array,
+    relative_tolerance: float,
+    absolute_tolerance: float,
+    system: _ReducedNewtonRhs,
+    solution: Array,
+) -> _AuditedDirection:
+    """Recover and audit the original full embedding direction."""
+    n, m = program.num_variables, program.num_constraints
+    x = vector[:n]
+    dual = vector[n : n + m]
+    slack = vector[n + m : n + 2 * m]
+    tau, kappa = vector[-2], vector[-1]
+    residual = system.residual
+    primal = residual[n : n + m]
+    gap, scalar = residual[-2], residual[-1]
+    zero = plan.zero_rows
+    b = program.constraint_rhs
+    offset, weighted_rhs, weighted_rhs_image = (
+        system.offset,
+        system.weighted_rhs,
+        system.weighted_rhs_image,
+    )
     dx_first, dz_first = solution[:n, 0], solution[n:, 0]
     dx_second, dz_second = solution[:n, 1], solution[n:, 1]
-    quadratic_x = _conic_quadratic_mv(program.quadratic, x)
-    quadratic_energy = jnp.sum(x * quadratic_x)
-    gap_gradient = 2.0 * quadratic_x / tau + program.linear + weighted_rhs_image
+    _, _, quadratic_gradient, tau_gradient = _conic_quadratic_perspective(
+        program.quadratic, x, tau
+    )
+    gap_gradient = quadratic_gradient + program.linear + weighted_rhs_image
     constant = (
         jnp.sum(gap_gradient * dx_first)
         + jnp.sum(b[zero] * dz_first)
@@ -528,7 +1028,7 @@ def factorized_direction(
         jnp.sum(gap_gradient * dx_second)
         + jnp.sum(b[zero] * dz_second)
         - jnp.sum(b * weighted_rhs)
-        - quadratic_energy / tau**2
+        + tau_gradient
         - kappa / tau
     )
     dtau = (-gap - constant) / coefficient
@@ -539,46 +1039,121 @@ def factorized_direction(
     ds = -primal - image + b * dtau
     dkappa = (-scalar - kappa * dtau) / tau
     direction = jnp.concatenate((dx, dz, ds, dtau[None], dkappa[None]))
-    # Acceptance in the original embedding linearization, row-equilibrated like
-    # the iterative route. ``SUCCESS`` certifies the requested Newton accuracy;
-    # a direction that only meets the inexact-Newton forcing bound (dependent or
-    # numerically rank-deficient zero-cone rows) is still a descent step and is
-    # reported as ``STAGNATION``. Optimality and certificates stay with the
-    # independent original-coordinate audit, never with the Newton solve.
-    _, action = jax.jvp(residual_function, (vector,), (direction,))
-    defect = jnp.linalg.norm(row_scale * (action + residual))
-    scaled_residual = jnp.linalg.norm(row_scale * residual)
-    target = absolute_tolerance + relative_tolerance * scaled_residual
-    forcing = target + _INEXACT_FORCING * scaled_residual
-    finite = jnp.all(jnp.isfinite(direction))
-    factor_ok = (
-        factor.factor.status == int(SparseFactorizationStatus.SUCCESS)
-    ) & factor.inertia_valid
-    accepted = finite & factor_ok & (defect <= forcing)
-    status = jnp.where(
-        ~finite,
-        int(LinearSolveStatus.NONFINITE_OUTPUT),
-        jnp.where(
-            ~factor_ok,
-            int(LinearSolveStatus.SINGULAR),
-            jnp.where(
-                defect <= target,
-                int(LinearSolveStatus.SUCCESS),
-                jnp.where(
-                    defect <= forcing,
-                    int(LinearSolveStatus.STAGNATION),
-                    int(LinearSolveStatus.MAXIMUM_STEPS_REACHED),
-                ),
-            ),
-        ),
-    ).astype(jnp.int32)
-    return direction, accepted, status
+    return _audit_direction(
+        factor,
+        vector,
+        residual_function,
+        residual,
+        row_scale,
+        relative_tolerance,
+        absolute_tolerance,
+        direction,
+    )
+
+
+def factorized_direction(
+    plan: ReducedNewtonPlan,
+    factor: ReducedNewtonFactor,
+    program: ConicProgram,
+    vector: Array,
+    mu: Array,
+    residual_function: Callable[[Array], Array],
+    row_scale: Array,
+    relative_tolerance: float,
+    absolute_tolerance: float,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Retain accepted directions; apply at most one full-equation correction."""
+    system = _reduced_newton_rhs(plan, program, vector, mu, residual_function(vector))
+    solution = _reduced_solve(plan, factor, system.rhs)
+
+    def recover(value: Array, rhs: _ReducedNewtonRhs) -> _AuditedDirection:
+        return _direction_from_reduced(
+            plan,
+            factor,
+            program,
+            vector,
+            mu,
+            residual_function,
+            row_scale,
+            relative_tolerance,
+            absolute_tolerance,
+            rhs,
+            value,
+        )
+
+    initial = recover(solution, system)
+
+    def correct() -> tuple[Array, Array, Array]:
+        # Refine the full original equation, not two large absolute solutions.
+        correction_rhs = _reduced_newton_rhs(plan, program, vector, mu, initial.defect)
+        correction_solution = _reduced_solve(plan, factor, correction_rhs.rhs)
+        delta = recover(correction_solution, correction_rhs)
+
+        def refine_delta() -> _AuditedDirection:
+            reduced = _correct_reduced_solve(
+                plan, factor, correction_rhs.rhs, correction_solution
+            )
+            audited = recover(reduced.value, correction_rhs)
+            status = jnp.where(
+                (audited.status == int(LinearSolveStatus.SUCCESS))
+                & ~jnp.all(reduced.successful),
+                int(LinearSolveStatus.STAGNATION),
+                audited.status,
+            ).astype(jnp.int32)
+            return _AuditedDirection(
+                audited.value, audited.accepted, status, audited.defect
+            )
+
+        delta = jax.lax.cond(
+            ~delta.accepted
+            & jnp.all(jnp.isfinite(correction_solution))
+            & jnp.all(jnp.isfinite(correction_rhs.rhs)),
+            refine_delta,
+            lambda: delta,
+        )
+        total = _audit_direction(
+            factor,
+            vector,
+            residual_function,
+            system.residual,
+            row_scale,
+            relative_tolerance,
+            absolute_tolerance,
+            initial.value + delta.value,
+        )
+        # A strict inner miss is not promoted by a successful total-direction gate.
+        status = jnp.where(
+            (total.status == int(LinearSolveStatus.SUCCESS))
+            & (delta.status != int(LinearSolveStatus.SUCCESS)),
+            int(LinearSolveStatus.STAGNATION),
+            total.status,
+        ).astype(jnp.int32)
+        return total.value, total.accepted, status
+
+    eligible = (
+        ~initial.accepted
+        & _factor_valid(factor)
+        & jnp.all(jnp.isfinite(solution))
+        & jnp.all(jnp.isfinite(system.rhs))
+        & jnp.all(jnp.isfinite(initial.defect))
+    )
+    return jax.lax.cond(
+        eligible,
+        correct,
+        lambda: (initial.value, initial.accepted, initial.status),
+    )
 
 
 __all__ = [
+    "DenseReducedNewtonFactor",
+    "DenseReducedNewtonPlan",
     "FactorizedNewtonFactor",
     "FactorizedNewtonPlan",
+    "ReducedNewtonFactor",
+    "ReducedNewtonPlan",
     "factor_reduced_newton",
     "factorized_direction",
+    "prepare_dense_reduced_newton",
     "prepare_factorized_newton",
 ]

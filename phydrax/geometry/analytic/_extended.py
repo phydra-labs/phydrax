@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any, NoReturn
+from typing import Any, final, NoReturn
 
 import equinox as eqx
 import jax
@@ -205,6 +205,7 @@ def _angle_topology_validity(
     )
 
 
+@final
 class _EllipseBoundaryMap(AbstractBoundaryMap):
     center: Array
     radii: Array
@@ -239,6 +240,7 @@ class _EllipseBoundaryMap(AbstractBoundaryMap):
         return 0.5 * jnp.pi * speed
 
 
+@final
 class Ellipse(GeometrySource):
     """Axis-aligned filled ellipse with an exact signed zero set."""
 
@@ -271,6 +273,7 @@ class Ellipse(GeometrySource):
         return _EllipseKernel(center, radii, source_id=self.feature_id)
 
 
+@final
 class _EllipseKernel(GeometryKernel):
     center: ParameterBinding = eqx.field(static=True)
     radii: ParameterBinding = eqx.field(static=True)
@@ -397,6 +400,7 @@ class _EllipseKernel(GeometryKernel):
         )
 
 
+@final
 class _RectangleBoundaryMap(AbstractBoundaryMap):
     origins: Array
     directions: Array
@@ -442,6 +446,7 @@ class _RectangleBoundaryMap(AbstractBoundaryMap):
         return self.lengths[chart_indices]
 
 
+@final
 class Rectangle(GeometrySource):
     """Axis-aligned filled rectangle."""
 
@@ -468,6 +473,7 @@ def Square(center: Any, side: Any, *, feature_id: str | None = None) -> Rectangl
     return Rectangle(center, jnp.repeat(side_[None], 2), feature_id=feature_id)
 
 
+@final
 class _PolygonBoundaryMap(AbstractBoundaryMap):
     vertices: Array
 
@@ -498,6 +504,7 @@ class _PolygonBoundaryMap(AbstractBoundaryMap):
         return jnp.linalg.norm(end - start, axis=-1)
 
 
+@final
 class Polygon(GeometrySource):
     """Simple counter-clockwise polygonal region."""
 
@@ -540,6 +547,7 @@ class Polygon(GeometrySource):
         )
 
 
+@final
 class _PolygonKernel(GeometryKernel):
     vertices: ParameterBinding = eqx.field(static=True)
     source_id: str = eqx.field(static=True)
@@ -734,6 +742,7 @@ def Triangle(
     return Polygon(vertices, feature_id=feature_id)
 
 
+@final
 class _EllipsoidBoundaryMap(AbstractBoundaryMap):
     center: Array
     radii: Array
@@ -778,6 +787,7 @@ class _EllipsoidBoundaryMap(AbstractBoundaryMap):
         )
 
 
+@final
 class Ellipsoid(GeometrySource):
     """Axis-aligned solid ellipsoid with certified level-set semantics."""
 
@@ -804,6 +814,7 @@ class Ellipsoid(GeometrySource):
         return _EllipsoidKernel(center, radii, source_id=self.feature_id)
 
 
+@final
 class _EllipsoidKernel(GeometryKernel):
     center: ParameterBinding = eqx.field(static=True)
     radii: ParameterBinding = eqx.field(static=True)
@@ -945,6 +956,7 @@ class _EllipsoidKernel(GeometryKernel):
         )
 
 
+@final
 class AxisAlignedEllipsoid(GeometrySource):
     """Axis-aligned ellipsoid with an all-dimensional interior contract."""
 
@@ -988,6 +1000,7 @@ class AxisAlignedEllipsoid(GeometrySource):
                 )
 
 
+@final
 class _AxisAlignedEllipsoidKernel(GeometryKernel):
     center: ParameterBinding = eqx.field(static=True)
     radii: ParameterBinding = eqx.field(static=True)
@@ -1113,6 +1126,7 @@ class _AxisAlignedEllipsoidKernel(GeometryKernel):
         )
 
 
+@final
 class _CylinderBoundaryMap(AbstractBoundaryMap):
     base: Array
     axis: Array
@@ -1185,6 +1199,7 @@ class _CylinderBoundaryMap(AbstractBoundaryMap):
         return value
 
 
+@final
 class Cylinder(GeometrySource):
     """Finite oriented cylinder or cylindrical sector."""
 
@@ -1237,6 +1252,7 @@ class Cylinder(GeometrySource):
         )
 
 
+@final
 class _CylinderKernel(GeometryKernel):
     base: ParameterBinding = eqx.field(static=True)
     axis: ParameterBinding = eqx.field(static=True)
@@ -1412,6 +1428,7 @@ class _CylinderKernel(GeometryKernel):
         )
 
 
+@final
 class _ConeBoundaryMap(AbstractBoundaryMap):
     base: Array
     axis: Array
@@ -1493,6 +1510,7 @@ class _ConeBoundaryMap(AbstractBoundaryMap):
         return value
 
 
+@final
 class Cone(GeometrySource):
     """Finite oriented cone or conical frustum."""
 
@@ -1557,6 +1575,7 @@ class Cone(GeometrySource):
         )
 
 
+@final
 class _ConeKernel(GeometryKernel):
     base: ParameterBinding = eqx.field(static=True)
     axis: ParameterBinding = eqx.field(static=True)
@@ -1732,6 +1751,7 @@ class _ConeKernel(GeometryKernel):
         )
 
 
+@final
 class _TorusBoundaryMap(AbstractBoundaryMap):
     center: Array
     major: Array
@@ -1805,6 +1825,7 @@ class _TorusBoundaryMap(AbstractBoundaryMap):
         return jnp.where(chart_indices == 0, surface, cap)
 
 
+@final
 class Torus(GeometrySource):
     """Solid torus or toroidal sector around the global z axis."""
 
@@ -1867,6 +1888,7 @@ class Torus(GeometrySource):
         )
 
 
+@final
 class _TorusKernel(GeometryKernel):
     center: ParameterBinding = eqx.field(static=True)
     major: ParameterBinding = eqx.field(static=True)
@@ -2026,6 +2048,7 @@ def _sample_boundary_atlas(
     return complete_sampling_result(atlas.map(charts[selected], reference[selected]))
 
 
+@final
 class _TriangleBoundaryMap(AbstractBoundaryMap):
     triangles: Array
 
@@ -2069,6 +2092,7 @@ class _TriangleBoundaryMap(AbstractBoundaryMap):
         )
 
 
+@final
 class Wedge(GeometrySource):
     """Convex right wedge obtained by extruding a quadrilateral ramp."""
 
@@ -2112,6 +2136,7 @@ class Wedge(GeometrySource):
         return _WedgeKernel(corner, extents, top, source_id=self.feature_id)
 
 
+@final
 class _WedgeKernel(GeometryKernel):
     corner: ParameterBinding = eqx.field(static=True)
     extents: ParameterBinding = eqx.field(static=True)

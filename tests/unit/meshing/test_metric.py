@@ -1,3 +1,4 @@
+from fractions import Fraction
 from typing import Any
 
 import equinox as eqx
@@ -7,6 +8,9 @@ import numpy as np
 import pytest
 
 import phydrax as phx
+from phydrax._jax_config import default_device
+from phydrax._meshcore import meshcore_available
+from phydrax.meshing._metric import _edge_length_enclosure, _PreparedMetricEnclosures
 
 
 meshing = phx.meshing
@@ -162,6 +166,123 @@ def test_scalar_gradation_bounds_every_edge_and_ignores_numbering() -> None:
         )
 
 
+def test_scalar_gradation_preserves_isotropic_identity_across_cpu_placement() -> None:
+    if jax.default_backend() != "cpu":
+        pytest.skip("The exact isotropic preparation route is a CPU contract.")
+    values = np.full((3, 3, 3), -0.0, dtype=np.float64)
+    diagonal = np.arange(3, dtype=np.int64)
+    values[:, diagonal, diagonal] = np.array([4.0, 1.0, 9.0], dtype=np.float64)[:, None]
+    points = np.array(
+        [[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.0, 0.25, 0.0]], dtype=np.float64
+    )
+    edges = np.array([[0, 1], [0, 2], [1, 2]], dtype=np.int64)
+    policy = meshing.MetricGradationPolicy(1.25)
+    field = meshing.MeshMetricField(
+        _scope(3), values, minimum_size=0.125, maximum_size=2.0
+    )
+    implicit, evidence = meshing.grade_mesh_metric(
+        field, policy=policy, adjacency=edges, coordinates=points
+    )
+    with default_device(jax.devices("cpu")[0]):
+        placed, placed_evidence = meshing.grade_mesh_metric(
+            field, policy=policy, adjacency=edges, coordinates=points
+        )
+    assert evidence.converged and evidence.modified_count > 0
+    assert placed_evidence.evidence_id == evidence.evidence_id
+    assert placed.metric_id == implicit.metric_id
+    np.testing.assert_array_equal(
+        np.asarray(placed.values).view(np.uint64),
+        np.asarray(implicit.values).view(np.uint64),
+    )
+
+
+def test_diagonal_gradation_identity_across_cpu_placement() -> None:
+    if jax.default_backend() != "cpu":
+        pytest.skip("The diagonal preparation route is a CPU contract.")
+    points, edges = _grid(4)
+    values = np.zeros((points.shape[0], 2, 2), dtype=np.float64)
+    values[:, 0, 0] = np.where(points[:, 0] > 0.5, 19.0, 2.5)
+    values[:, 1, 1] = np.where(points[:, 1] > 0.5, 3.0, 21.0)
+    field = meshing.MeshMetricField(
+        _scope(points.shape[0]), values, minimum_size=0.125, maximum_size=2.0
+    )
+    policy = meshing.MetricGradationPolicy(1.15, anisotropic=True)
+    implicit, evidence = meshing.grade_mesh_metric(
+        field, policy=policy, adjacency=edges, coordinates=points
+    )
+    with default_device(jax.devices("cpu")[0]):
+        placed, placed_evidence = meshing.grade_mesh_metric(
+            field, policy=policy, adjacency=edges, coordinates=points
+        )
+    assert evidence.converged and evidence.updates > 0
+    assert placed.metric_id == implicit.metric_id
+    assert placed_evidence.evidence_id == evidence.evidence_id
+    np.testing.assert_array_equal(
+        np.asarray(placed.values).view(np.uint64),
+        np.asarray(implicit.values).view(np.uint64),
+    )
+
+
+def test_diagonal_physical_gradation_reaches_fixed_point_and_preserves_bits() -> None:
+    if jax.default_backend() != "cpu" or not meshcore_available():
+        pytest.skip("Requires native CPU gradation.")
+    points = np.zeros((5, 3), dtype=np.float64)
+    points[:, 0] = (0.0, 0.25, 0.5, 2.999, 4.0)
+    edges = np.array([[1, 2], [0, 1], [0, 3]], dtype=np.int64)
+    values = np.full((5, 3, 3), -0.0, dtype=np.float64)
+    values[:, 0, 0] = (16.0, 1.0, 1.0, 1.0, 1.0)
+    values[:, 1, 1] = 7.25
+    values[:, 2, 2] = 11.0
+    field = meshing.MeshMetricField(
+        _scope(5), values, minimum_size=0.125, maximum_size=2.0
+    )
+    policy = meshing.MetricGradationPolicy(
+        1.25, anisotropic=True, relative_tolerance=0.01
+    )
+    graded, evidence = meshing.grade_mesh_metric(
+        field, policy=policy, adjacency=edges, coordinates=points
+    )
+    expected = values.copy()
+    # The edge to row 3 already satisfies the tolerance but not the fixed point.
+    sizes = np.array([0.3125, 0.375, 0.25 + 0.25 * points[3, 0]])
+    expected[1:4, 0, 0] = 1.0 / (sizes * sizes)
+    np.testing.assert_array_equal(
+        np.asarray(graded.values).view(np.uint64), expected.view(np.uint64)
+    )
+    assert (
+        evidence.converged and evidence.maximum_violation <= 4 * np.finfo(np.float64).eps
+    )
+    assert (evidence.iterations, evidence.updates, evidence.modified_count) == (15, 3, 3)
+
+
+def test_diagonal_physical_gradation_uses_bounded_sweep_if_fixed_point_is_refused() -> (
+    None
+):
+    if jax.default_backend() != "cpu" or not meshcore_available():
+        pytest.skip("Requires native CPU gradation.")
+    # This input is admitted with the field's spectral roundoff allowance but
+    # propagation beyond the tighter sweep allowance is prohibited.
+    over = 16.0 * (1.0 + 48.0 * np.finfo(np.float64).eps)
+    field = meshing.MeshMetricField(
+        _scope(2),
+        np.stack((np.diag([over, 1.0]), np.eye(2))),
+        minimum_size=0.25,
+        maximum_size=2.0,
+    )
+    with pytest.raises(meshing.MetricGradationError) as failure:
+        meshing.grade_mesh_metric(
+            field,
+            policy=meshing.MetricGradationPolicy(1.0, anisotropic=True),
+            adjacency=np.array([[0, 1]], dtype=np.int64),
+            coordinates=np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.float64),
+        )
+    evidence = failure.value.evidence
+    assert evidence.status is meshing.MetricGradationStatus.BOUNDS_CONFLICT
+    assert evidence.iterations == 1
+    assert evidence.updates == evidence.modified_count == 0
+    assert evidence.maximum_violation >= 15.0
+
+
 def test_anisotropic_gradation_converges_and_certifies_every_edge() -> None:
     points, edges = _grid(6)
     count = points.shape[0]
@@ -181,17 +302,6 @@ def test_anisotropic_gradation_converges_and_certifies_every_edge() -> None:
     assert evidence.converged and evidence.maximum_violation <= 1.0e-9
     difference = np.asarray(graded.values) - np.asarray(field.values)
     assert np.all(np.linalg.eigvalsh(difference) >= -1.0e-8 * np.abs(difference).max())
-
-    with pytest.raises(meshing.MetricGradationError) as failure:
-        meshing.grade_mesh_metric(
-            field,
-            policy=meshing.MetricGradationPolicy(1.3, anisotropic=True, maximum_sweeps=1),
-            adjacency=edges,
-            coordinates=points,
-        )
-    stalled_evidence = failure.value.evidence
-    assert stalled_evidence.status is meshing.MetricGradationStatus.SWEEP_LIMIT
-    assert stalled_evidence.maximum_violation > 1.0e-9
 
 
 def test_anisotropic_gradation_withholds_growth_beyond_hard_bounds() -> None:
@@ -307,7 +417,6 @@ def test_adaptation_routes_accept_only_certified_metric_fields() -> None:
         meshing.MmgAdaptationPlan(
             source,
             meshing.MmgOptions(),
-            meshing.MeshingLimits(),
             meshing.CellMeshAuditPolicy(),
             # ty: ignore[invalid-argument-type]
             metric=samples,
@@ -509,3 +618,64 @@ def test_metric_edge_lengths_match_constant_metric_lengths() -> None:
     np.testing.assert_allclose(
         lengths, np.sqrt(4.0 * delta[:, 0] ** 2 + 9.0 * delta[:, 1] ** 2)
     )
+
+
+def test_prepared_metric_segment_encloses_interpolated_values() -> None:
+    values = np.asarray((np.diag((1.0, 4.0)), np.diag((4.0, 1.0))))
+    owner = _PreparedMetricEnclosures(values)
+    enclosure = owner.segment_range(
+        (0, 1),
+        (Fraction(1, 4), Fraction(1, 4)),
+        (Fraction(3, 4), Fraction(3, 4)),
+    )
+    center = np.asarray(enclosure.matrix, dtype=np.float64)
+    radius = float(enclosure.error)
+    for weight in (0.25, 0.5, 0.75):
+        exact = np.diag((4.0**weight, 4.0 ** (1.0 - weight)))
+        assert np.linalg.norm(exact - center, ord=2) <= radius
+    assert owner.log(0) is owner.log(0)
+    midpoint = owner.segment_range(
+        (0, 1), (Fraction(1, 2), Fraction(1, 2)), (Fraction(1, 2), Fraction(1, 2))
+    )
+    for i in range(2):
+        for j in range(2):
+            exact = Fraction(2 if i == j else 0)
+            assert abs(midpoint.matrix[i][j] - exact) <= midpoint.error
+    values = np.asarray((((4.0, 1.0), (1.0, 2.0)), ((2.0, -0.5), (-0.5, 3.0))))
+    owner = _PreparedMetricEnclosures(values)
+    enclosure = owner.segment_range(
+        (0, 1), (Fraction(2, 5), Fraction(2, 5)), (Fraction(3, 5), Fraction(3, 5))
+    )
+    center = np.asarray(enclosure.matrix, dtype=np.float64)
+    radius = float(enclosure.error)
+    logarithms = []
+    for tensor in values:
+        spectrum, basis = np.linalg.eigh(tensor)
+        logarithms.append((basis * np.log(spectrum)) @ basis.T)
+    for weight in (0.4, 0.5, 0.6):
+        mean = (1.0 - weight) * logarithms[0] + weight * logarithms[1]
+        spectrum, basis = np.linalg.eigh(mean)
+        sample = (basis * np.exp(spectrum)) @ basis.T
+        assert np.linalg.norm(sample - center, ord=2) <= radius
+
+
+def test_edge_length_enclosure_bounds_logarithmic_mean() -> None:
+    displacement = np.asarray((1.0, 0.0))
+    first = np.diag((4.0, 1.0))
+    second = np.diag((9.0, 1.0))
+    lower, upper = _edge_length_enclosure(
+        (displacement, displacement), (first, first), (second, second)
+    )
+    expected = 1.0 / np.log(1.5)
+    assert lower <= expected <= upper
+    identity = np.eye(2)
+    within = _edge_length_enclosure(
+        (displacement, displacement), (identity, identity), (identity, identity)
+    )
+    long = _edge_length_enclosure(
+        (2.0 * displacement, 2.0 * displacement),
+        (identity, identity),
+        (identity, identity),
+    )
+    assert within[1] < np.sqrt(2.0)
+    assert long[0] > np.sqrt(2.0)

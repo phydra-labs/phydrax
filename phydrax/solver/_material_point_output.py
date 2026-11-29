@@ -8,13 +8,11 @@ import json
 from collections import deque
 from importlib import import_module
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
-import numpy.typing as npt
 
 from .._fingerprint import canonical_fingerprint
 from .._mesh_file_profiles import resolve_mesh_file_profile
@@ -23,6 +21,12 @@ from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization.mpm import MPMRuntimeState
 from ..equations import CompiledMaterialPointProblem
+from ..interchange._mesh_table import (
+    decode_native_mesh_bytes,
+    encode_native_mesh_bytes,
+    NativeCellBlock,
+    NativeMeshData,
+)
 from ..typing import checked
 
 
@@ -235,11 +239,10 @@ class MPMOutputPlan(StrictModule):
         )
 
     def write_vtk_snapshot(self, path: str | Path, state: MPMRuntimeState, /) -> Path:
-        meshio = import_module("meshio")
         points = np.asarray(state.particles.position)
         if points.shape[1] < 3:
             points = np.pad(points, ((0, 0), (0, 3 - points.shape[1])))
-        point_data: dict[str, npt.ArrayLike] = {
+        point_data: dict[str, np.ndarray] = {
             "velocity": np.pad(
                 np.asarray(state.particles.velocity),
                 ((0, 0), (0, 3 - state.particles.velocity.shape[1])),
@@ -252,18 +255,20 @@ class MPMOutputPlan(StrictModule):
         profile = resolve_mesh_file_profile(destination, None, direction="write")
         if profile.carrier != "single-file":
             raise ValueError("MPM VTK snapshot requires a single-file profile.")
-        mesh = meshio.Mesh(
-            points,
-            [("vertex", np.arange(points.shape[0], dtype=np.int32)[:, None])],
+        mesh = NativeMeshData(
+            points=points,
+            cells=(
+                NativeCellBlock(
+                    "vertex",
+                    np.arange(points.shape[0], dtype=np.int32)[:, None],
+                ),
+            ),
             point_data=point_data,
         )
-        with TemporaryDirectory(prefix="phydrax-mpm-vtk-") as temporary:
-            staged = Path(temporary) / destination.name
-            meshio.write(staged, mesh, file_format=profile.meshio_format)
-            decoded = meshio.read(staged, file_format=profile.meshio_format)
-            if not np.array_equal(np.asarray(decoded.points), points):
-                raise ValueError("MPM VTK codec changed particle coordinates.")
-            payload = staged.read_bytes()
+        payload = encode_native_mesh_bytes(mesh, profile.profile_id)
+        decoded = decode_native_mesh_bytes(payload, profile.profile_id)
+        if not np.array_equal(np.asarray(decoded.points), points):
+            raise ValueError("MPM VTK codec changed particle coordinates.")
         publish_bytes(
             destination,
             payload,

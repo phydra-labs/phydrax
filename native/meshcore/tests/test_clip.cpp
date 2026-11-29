@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "check.hpp"
+#include "exact_scalar.hpp"
+#include "fp_hazards.hpp"
 #include "phydrax_meshcore.h"
 #include "spatial_sort.hpp"
 
@@ -278,7 +280,9 @@ void test_box_halfplanes() {
   PHX_CHECK(phx_mc_clip_box_halfplanes(1, lower, bad_upper, 0, nullptr, nullptr, &zero, 4, v, l,
                                        &c, &a, m, &s) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(phx_mc_clip_box_halfplanes(1, lower, upper, 0, nullptr, nullptr, &zero, 0, v, l, &c,
-                                       &a, m, &s) == PHX_MC_INVALID_ARGUMENT);
+                                       &a, m, &s) == PHX_MC_OK);
+  PHX_CHECK(s == PHX_MC_CAPACITY_EXCEEDED && c == 0 && a == 0.0 && m[0] == 0.0 &&
+            m[1] == 0.0);
   PHX_CHECK(phx_mc_clip_box_halfplanes(-1, lower, upper, 0, nullptr, nullptr, &zero, 4, v, l, &c,
                                        &a, m, &s) == PHX_MC_INVALID_ARGUMENT);
   const double inf_upper[2] = {INFINITY, 5.0};
@@ -366,23 +370,21 @@ struct Volume {
   int32_t status = -1;
 };
 
-Volume tetrahedra(const std::array<double, 12>& a, const std::array<double, 12>& b,
-                  int32_t capacity = 48) {
+Volume tetrahedra(const std::array<double, 12>& a, const std::array<double, 12>& b) {
   Volume result;
   const int32_t call = phx_mc_tetrahedron_intersection_moments(
-      1, a.data(), b.data(), capacity, &result.volume, result.moment, &result.status);
+      1, a.data(), b.data(), &result.volume, result.moment, &result.status);
   PHX_CHECK(call == PHX_MC_OK);
   return result;
 }
 
 Volume halfspaces(const std::vector<double>& normals, const std::vector<double>& offsets,
-                  const std::array<double, 12>& tet, int32_t capacity = 64) {
+                  const std::array<double, 12>& tet) {
   Volume result;
   const int32_t planes = static_cast<int32_t>(offsets.size());
   const int32_t call =
       phx_mc_polyhedron_clip_moments(1, planes, normals.data(), offsets.data(), &planes,
-                                     tet.data(), capacity, &result.volume, result.moment,
-                                     &result.status);
+                                     tet.data(), &result.volume, result.moment, &result.status);
   PHX_CHECK(call == PHX_MC_OK);
   return result;
 }
@@ -435,9 +437,153 @@ void test_tetrahedron_overlaps() {
     PHX_CHECK_NEAR(via_planes.moment[k], octa.moment[k], 1e-15);
     PHX_CHECK_NEAR(octa.moment[k], octa.volume * 0.3, 1e-15);  // symmetric about (0.3, 0.3, 0.3)
   }
-  // Six vertices after the first clip exceed a capacity of five.
-  const Volume overflow = tetrahedra(kUnitTet, reflected, 5);
-  PHX_CHECK(overflow.status == PHX_MC_CAPACITY_EXCEEDED && overflow.volume == 0.0);
+}
+
+void test_tetrahedron_quadratic_moments() {
+  double volume = -1.0, moment[3] = {}, second[9] = {};
+  int32_t status = -1;
+  PHX_CHECK(phx_mc_tetrahedron_intersection_quadratic_moments(
+                1, kUnitTet.data(), kUnitTet.data(), &volume, moment, second, &status) == PHX_MC_OK);
+  PHX_CHECK(status == PHX_MC_OK);
+  const Volume first = tetrahedra(kUnitTet, kUnitTet);
+  PHX_CHECK(volume == first.volume);
+  for (int j = 0; j < 3; ++j) {
+    PHX_CHECK(moment[j] == first.moment[j]);
+    for (int k = 0; k < 3; ++k) {
+      PHX_CHECK_NEAR(second[3 * j + k], j == k ? 1.0 / 60.0 : 1.0 / 120.0, 1e-16);
+    }
+  }
+  PHX_CHECK(phx_mc_tetrahedron_intersection_quadratic_moments(
+                1, kUnitTet.data(), kUnitTet.data(), &volume, moment, nullptr, &status) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_tetrahedron_intersection_quadratic_moments(
+                0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == PHX_MC_OK);
+}
+
+void test_tetrahedron_sliver_measures() {
+  // The overlap is a tetrahedron of edge length delta. All coordinates and
+  // translations are dyadic, so these are exact rational references.
+  for (double scale : {0.25, 1.0, 4.0}) {
+    const double delta = std::ldexp(scale, -30);
+    const double x = 8.0;
+    const double y = -4.0;
+    const double z = 2.0;
+    const auto a = affine(kUnitTet, scale, x, y, z);
+    const auto b = affine(kUnitTet, scale, x + scale - delta, y, z);
+    const double volume = delta * delta * delta / 6.0;
+    const Volume result = tetrahedra(a, b);
+    PHX_CHECK(result.status == PHX_MC_OK);
+    PHX_CHECK(std::abs(result.volume - volume) <= volume * 1e-14);
+    PHX_CHECK(std::abs(result.moment[0] - volume * (x + scale - 0.75 * delta)) <=
+              volume * 16e-14);
+    PHX_CHECK(std::abs(result.moment[1] - volume * (y + 0.25 * delta)) <= volume * 8e-14);
+    PHX_CHECK(std::abs(result.moment[2] - volume * (z + 0.25 * delta)) <= volume * 4e-14);
+  }
+}
+
+void test_unitbox_overlap_measures() {
+  // Exact rational clipping of these captured binary64 vertices supplies the
+  // independent volume and first-moment references below.
+  const std::array<double, 12> target = {
+      0x1.8fe65498785eap-1, 0x1.6666666666666p-8, 0x1.34fbb62c3b693p-1,
+      0x1.956993c7297ffp-1, 0x0p+0, 0x1.37b2c3108723ep-1,
+      0x1.9a5db12e506e4p-1, 0x1.be61ebc283a9fp-8, 0x1.39755e08ec97bp-1,
+      0x1.96c0c69817ab9p-1, 0x1.be61ebc283a9fp-8, 0x1.3886d41da912fp-1};
+  const std::array<std::array<double, 12>, 2> sources = {{
+      {0x1.998159b62a6b7p-1, 0x0p+0, 0x1.4013b5588f94dp-1,
+       0x1.91cca930f0bd5p-1, 0x0p+0, 0x1.36c43925439f2p-1,
+       0x1.9bb4e3ff3e99dp-1, 0x1.be61ebc283a9fp-7, 0x1.3a496f160e86bp-1,
+       0x1.99067e5d6242ap-1, 0x0p+0, 0x1.38a14cfbcaa8ap-1},
+      {0x1.8e00000000000p-1, 0x1.6666666666666p-7, 0x1.3333333333334p-1,
+       0x1.91cca930f0bd5p-1, 0x0p+0, 0x1.36c43925439f2p-1,
+       0x1.99067e5d6242ap-1, 0x0p+0, 0x1.38a14cfbcaa8ap-1,
+       0x1.9bb4e3ff3e99dp-1, 0x1.be61ebc283a9fp-7, 0x1.3a496f160e86bp-1}}};
+  const double references[2][4] = {
+      {8.893623600176372e-22, 7.080384685354392e-22, 4.347969733964415e-24,
+       5.43018697799541e-22},
+      {2.6297667260072485e-08, 2.083308332828933e-08, 1.2551392002073365e-10,
+       1.6008020250829855e-08}};
+  for (int i = 0; i < 2; ++i) {
+    const Volume result = tetrahedra(sources[i], target);
+    PHX_CHECK(result.status == PHX_MC_OK);
+    PHX_CHECK(std::abs(result.volume - references[i][0]) <= references[i][0] * 1e-14);
+    for (int k = 0; k < 3; ++k) {
+      PHX_CHECK(std::abs(result.moment[k] - references[i][k + 1]) <=
+                references[i][k + 1] * 1e-14);
+    }
+  }
+}
+
+void test_tetrahedron_batch_scratch_reuse() {
+  const std::array<std::array<double, 12>, 4> first = {
+      kUnitTet, kUnitTet, affine(kUnitTet, 1.0, 0.5, 0, 0), kUnitTet};
+  const std::array<std::array<double, 12>, 4> second = {
+      affine(kUnitTet, -1.0, 0.6, 0.6, 0.6), kUnitTet, kUnitTet,
+      affine(kUnitTet, -1.0, 0.6, 0.6, 0.6)};
+  double volumes[4] = {};
+  double moments[12] = {};
+  int32_t statuses[4] = {};
+  PHX_CHECK(phx_mc_tetrahedron_intersection_moments(
+                4, first[0].data(), second[0].data(), volumes, moments, statuses) == PHX_MC_OK);
+  for (int i = 0; i < 4; ++i) {
+    const Volume reference = tetrahedra(first[i], second[i]);
+    PHX_CHECK(statuses[i] == reference.status && volumes[i] == reference.volume);
+    for (int k = 0; k < 3; ++k) PHX_CHECK(moments[3 * i + k] == reference.moment[k]);
+  }
+}
+
+void test_tetrahedron_unrepresentable_overlap() {
+  // Binary64 translation of the captured unit-box pair 0. Independent exact
+  // rational clipping gives positive volume 2.0102052517994655e-48, while
+  // the rounded carrier fan has exactly zero signed volume.
+  const std::array<double, 12> source = {
+      0x1.c5ad1c6273193p+0, 0x1p+0, 0x1.a07e9952a3352p+0,
+      0x1.ccc0acdb1535cp+0, 0x1p+0, 0x1.a009daac47ca6p+0,
+      0x1.c8e65498785eap+0, 0x1p+0, 0x1.9b621c92a1cf9p+0,
+      0x1.cdda71ff9f4cep+0, 0x1.037cc3d785075p+0, 0x1.9d24b78b07436p+0};
+  const std::array<double, 12> target = {
+      0x1.c7f32a4c3c2f5p+0, 0x1.0166666666666p+0, 0x1.9a7ddb161db4ap+0,
+      0x1.cab4c9e394c00p+0, 0x1p+0, 0x1.9bd961884391fp+0,
+      0x1.cd2ed89728372p+0, 0x1.01be61ebc283bp+0, 0x1.9cbaaf04764bep+0,
+      0x1.cb60634c0bd5cp+0, 0x1.01be61ebc283bp+0, 0x1.9c436a0ed4898p+0};
+  const Volume exact = tetrahedra(source, target);
+  PHX_CHECK(exact.status == PHX_MC_OK);
+  PHX_CHECK(std::abs(exact.volume - 2.0102052517994655e-48) < 1e-62);
+  std::array<double, 20 * 12> simplices{};
+  int32_t count = -1, status = -1;
+  double volume = -1.0, moment[3] = {-1.0, -1.0, -1.0};
+  PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(
+                1, source.data(), target.data(), 20, simplices.data(), &count, &volume,
+                moment, &status) == PHX_MC_OK);
+  PHX_CHECK(status == PHX_MC_UNRESOLVED && count == 0 && volume == 0.0);
+  PHX_CHECK(moment[0] == 0.0 && moment[1] == 0.0 && moment[2] == 0.0);
+
+  // Exact overlap is positive but smaller than half the least subnormal
+  // binary64 volume. All input coordinates remain in the native exact domain.
+  const double small = 0x1p-120, large = 0x1p120;
+  const std::array<double, 12> underflow = {
+      small, -large, large, -large, large, 0, 0, small, -small, -large, -large, -large};
+  const Volume underflow_moments = tetrahedra(kUnitTet, underflow);
+  PHX_CHECK(underflow_moments.status == PHX_MC_UNRESOLVED && underflow_moments.volume == 0.0);
+  double quadratic[9];
+  std::fill(quadratic, quadratic + 9, -1.0);
+  PHX_CHECK(phx_mc_tetrahedron_intersection_quadratic_moments(
+                1, kUnitTet.data(), underflow.data(), &volume, moment, quadratic, &status) ==
+            PHX_MC_OK);
+  PHX_CHECK(status == PHX_MC_UNRESOLVED && volume == 0.0);
+  for (double value : quadratic) PHX_CHECK(value == 0.0);
+  PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(
+                1, kUnitTet.data(), underflow.data(), 20, simplices.data(), &count, &volume,
+                moment, &status) == PHX_MC_OK);
+  PHX_CHECK(status == PHX_MC_UNRESOLVED && count == 0 && volume == 0.0);
+
+  // An exact shared-face contact is genuinely empty, not unresolved.
+  const std::array<double, 12> contact = {0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0, 1};
+  check_volume(tetrahedra(kUnitTet, contact), 0, 0, 0, 0);
+  PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(
+                1, kUnitTet.data(), contact.data(), 20, simplices.data(), &count, &volume,
+                moment, &status) == PHX_MC_OK);
+  PHX_CHECK(status == PHX_MC_OK && count == 0 && volume == 0.0);
 }
 
 void test_tetrahedron_contacts() {
@@ -465,12 +611,13 @@ void test_tetrahedron_statuses() {
   PHX_CHECK(tetrahedra(huge, kUnitTet).status == PHX_MC_RANGE_ERROR);
   double v = 0, m[3];
   int32_t s = 0;
-  PHX_CHECK(phx_mc_tetrahedron_intersection_moments(1, kUnitTet.data(), kUnitTet.data(), 0, &v,
-                                                    m, &s) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_tetrahedron_intersection_moments(1, kUnitTet.data(), nullptr, 48, &v, m,
+  PHX_CHECK(phx_mc_tetrahedron_intersection_moments(1, kUnitTet.data(), kUnitTet.data(), &v, m,
+                                                    &s) == PHX_MC_OK);
+  PHX_CHECK(s == PHX_MC_OK && v > 0.0);
+  PHX_CHECK(phx_mc_tetrahedron_intersection_moments(1, kUnitTet.data(), nullptr, &v, m, &s) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_tetrahedron_intersection_moments(-2, kUnitTet.data(), kUnitTet.data(), &v, m,
                                                     &s) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_tetrahedron_intersection_moments(-2, kUnitTet.data(), kUnitTet.data(), 48, &v,
-                                                    m, &s) == PHX_MC_INVALID_ARGUMENT);
 }
 
 std::array<double, 12> permuted(const std::array<double, 12>& tet, const std::array<int, 4>& p) {
@@ -561,10 +708,6 @@ void test_tetrahedron_halfspaces() {
   PHX_CHECK(halfspaces({1e40, 0, 0}, {1.0}, kUnitTet).status == PHX_MC_RANGE_ERROR);
   const std::array<double, 12> flat = {0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0};
   PHX_CHECK(halfspaces({1, 0, 0}, {0.5}, flat).status == PHX_MC_DEGENERATE_INPUT);
-  // Cutting a corner leaves 6 vertices: capacity 5 is exceeded.
-  PHX_CHECK(halfspaces({1, 0, 0}, {0.5}, kUnitTet, 5).status == PHX_MC_CAPACITY_EXCEEDED);
-  PHX_CHECK(halfspaces({1, 0, 0}, {0.5}, kUnitTet, 6).status == PHX_MC_OK);
-  PHX_CHECK(halfspaces({}, {}, kUnitTet, 3).status == PHX_MC_CAPACITY_EXCEEDED);
 }
 
 struct Cell3 {
@@ -839,8 +982,57 @@ void test_determinism() {
             first.moment[1] == second.moment[1] && first.moment[2] == second.moment[2]);
 }
 
-// Simplex partitions reproduce the reported moments term by term, match the
-// moments-only entry points bitwise, and report capacity refusal.
+// Independently integrate the emitted binary64 tetrahedra, including signed
+// terms: rounding the fan origin can put it slightly outside a thin polytope.
+void check_tetrahedron_simplex_integrals(const std::array<double, 12>& a,
+                                         const std::array<double, 12>& b) {
+  std::vector<double> simplices(20 * 12);
+  int32_t simplex_count = -1;
+  double volume = -1.0;
+  double moment[3] = {0.0, 0.0, 0.0};
+  int32_t status = -1;
+  PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(1, a.data(), b.data(), 20,
+                                                      simplices.data(), &simplex_count, &volume,
+                                                      moment, &status) == PHX_MC_OK);
+  PHX_CHECK(status == PHX_MC_OK);
+  PHX_CHECK((volume == 0.0) == (simplex_count == 0));
+  using phx::mc::Dyadic;
+  using phx::mc::exact::rounded_quotient;
+  Dyadic total;
+  Dyadic centroid_sum[3];
+  double absolute_total = 0.0;
+  double absolute_moment[3] = {0.0, 0.0, 0.0};
+  for (int32_t s = 0; s < simplex_count; ++s) {
+    const double* p = simplices.data() + 12 * s;
+    Dyadic edge[3][3];
+    for (int j = 0; j < 3; ++j) {
+      for (int k = 0; k < 3; ++k) {
+        edge[j][k] = Dyadic(p[3 * (j + 1) + k]) - Dyadic(p[k]);
+      }
+    }
+    const auto& u = edge[0];
+    const auto& v = edge[1];
+    const auto& w = edge[2];
+    const Dyadic det = u[0] * (v[1] * w[2] - v[2] * w[1]) -
+                       u[1] * (v[0] * w[2] - v[2] * w[0]) +
+                       u[2] * (v[0] * w[1] - v[1] * w[0]);
+    total = total + det;
+    absolute_total += std::abs(rounded_quotient(det, Dyadic(6.0)));
+    for (int k = 0; k < 3; ++k) {
+      const Dyadic first = det * (Dyadic(p[k]) + Dyadic(p[3 + k]) +
+                                   Dyadic(p[6 + k]) + Dyadic(p[9 + k]));
+      centroid_sum[k] = centroid_sum[k] + first;
+      absolute_moment[k] += std::abs(rounded_quotient(first, Dyadic(24.0)));
+    }
+  }
+  PHX_CHECK(std::abs(rounded_quotient(total, Dyadic(6.0)) - volume) <= 1e-13 * absolute_total);
+  for (int k = 0; k < 3; ++k) {
+    PHX_CHECK(std::abs(rounded_quotient(centroid_sum[k], Dyadic(24.0)) - moment[k]) <=
+              1e-13 * absolute_moment[k]);
+  }
+}
+
+// Simplex partitions reproduce their own integrals and report capacity refusal.
 void test_intersection_simplices() {
   std::uint64_t state = 17;
   for (int trial = 0; trial < 50; ++trial) {
@@ -851,38 +1043,21 @@ void test_intersection_simplices() {
     for (double& x : b) {
       x = 0.2 + uniform(state);
     }
-    std::vector<double> simplices(20 * 12);
-    int32_t simplex_count = -1;
-    double volume = -1.0;
-    double moment[3] = {0.0, 0.0, 0.0};
-    int32_t status = -1;
-    PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(1, a.data(), b.data(), 48, 20,
-                                                        simplices.data(), &simplex_count, &volume,
-                                                        moment, &status) == PHX_MC_OK);
-    PHX_CHECK(status == PHX_MC_OK);
-    const Volume reference = tetrahedra(a, b);
-    PHX_CHECK(reference.volume == volume && reference.moment[0] == moment[0]);
-    PHX_CHECK((volume == 0.0) == (simplex_count == 0));
-    double total = 0.0;
-    double centroid_sum[3] = {0.0, 0.0, 0.0};
-    for (int32_t s = 0; s < simplex_count; ++s) {
-      const double* p = simplices.data() + 12 * s;
-      const double u[3] = {p[3] - p[0], p[4] - p[1], p[5] - p[2]};
-      const double v[3] = {p[6] - p[0], p[7] - p[1], p[8] - p[2]};
-      const double w[3] = {p[9] - p[0], p[10] - p[1], p[11] - p[2]};
-      const double det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) +
-                         u[2] * (v[0] * w[1] - v[1] * w[0]);
-      PHX_CHECK(det >= -1e-15);
-      total += det / 6.0;
-      for (int k = 0; k < 3; ++k) {
-        centroid_sum[k] += det / 6.0 * 0.25 * (p[k] + p[3 + k] + p[6 + k] + p[9 + k]);
-      }
-    }
-    PHX_CHECK_NEAR(total, volume, 1e-14);
-    for (int k = 0; k < 3; ++k) {
-      PHX_CHECK_NEAR(centroid_sum[k], moment[k], 1e-14);
-    }
+    check_tetrahedron_simplex_integrals(a, b);
   }
+  // A non-dyadic, thin captured overlap whose symbolic volume is substantially
+  // different from the volume of its rounded simplex carriers.
+  const std::array<double, 12> thin_source = {
+      0x1.998159b62a6b7p-1, 0x0p+0, 0x1.4013b5588f94dp-1,
+      0x1.91cca930f0bd5p-1, 0x0p+0, 0x1.36c43925439f2p-1,
+      0x1.9bb4e3ff3e99dp-1, 0x1.be61ebc283a9fp-7, 0x1.3a496f160e86bp-1,
+      0x1.99067e5d6242ap-1, 0x0p+0, 0x1.38a14cfbcaa8ap-1};
+  const std::array<double, 12> thin_target = {
+      0x1.8fe65498785eap-1, 0x1.6666666666666p-8, 0x1.34fbb62c3b693p-1,
+      0x1.956993c7297ffp-1, 0x0p+0, 0x1.37b2c3108723ep-1,
+      0x1.9a5db12e506e4p-1, 0x1.be61ebc283a9fp-8, 0x1.39755e08ec97bp-1,
+      0x1.96c0c69817ab9p-1, 0x1.be61ebc283a9fp-8, 0x1.3886d41da912fp-1};
+  check_tetrahedron_simplex_integrals(thin_source, thin_target);
   // The unit tetrahedron against its point reflection has eight faces.
   const auto reflected = affine(kUnitTet, -1.0, 0.6, 0.6, 0.6);
   std::vector<double> simplices(4 * 12);
@@ -890,11 +1065,11 @@ void test_intersection_simplices() {
   double volume = -1.0;
   double moment[3] = {0.0, 0.0, 0.0};
   int32_t status = -1;
-  PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(1, kUnitTet.data(), reflected.data(), 48, 4,
+  PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(1, kUnitTet.data(), reflected.data(), 4,
                                                       simplices.data(), &simplex_count, &volume,
                                                       moment, &status) == PHX_MC_OK);
   PHX_CHECK(status == PHX_MC_CAPACITY_EXCEEDED && simplex_count == 0 && volume == 0.0);
-  PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(1, kUnitTet.data(), reflected.data(), 48, 0,
+  PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(1, kUnitTet.data(), reflected.data(), 0,
                                                       simplices.data(), &simplex_count, &volume,
                                                       moment, &status) ==
             PHX_MC_INVALID_ARGUMENT);
@@ -924,6 +1099,140 @@ void test_intersection_simplices() {
   PHX_CHECK(status == PHX_MC_CAPACITY_EXCEEDED && triangle_count == 0 && area == 0.0);
 }
 
+// Counterclockwise square: quarter-turn images of (x, y) about (cx, cy).
+std::vector<double> rotated_square(double cx, double cy, double x, double y) {
+  return {cx + x, cy + y, cx - y, cy + x, cx - x, cy - y, cx + y, cy - x};
+}
+
+// Random clipping inputs, generated once in the default mode so that every
+// hazard run sees the identical binary64 inputs.
+struct ClipTrial {
+  std::array<double, 12> a{};
+  std::array<double, 12> b{};
+  std::vector<double> normals3;
+  std::vector<double> offsets3;
+  std::vector<double> normals2;
+  std::vector<double> offsets2;
+  std::vector<double> first;
+  std::vector<double> second;
+};
+
+std::vector<ClipTrial> clip_trials() {
+  std::vector<ClipTrial> trials(20);
+  std::uint64_t state = 4242;
+  for (ClipTrial& trial : trials) {
+    for (double& x : trial.a) x = uniform(state);
+    for (double& x : trial.b) x = 0.2 + uniform(state);
+    trial.normals3.resize(9);
+    trial.offsets3.resize(3);
+    for (double& x : trial.normals3) x = 2.0 * uniform(state) - 1.0;
+    for (double& x : trial.offsets3) x = uniform(state) - 0.25;
+    trial.normals2.resize(6);
+    trial.offsets2.resize(3);
+    for (double& x : trial.normals2) x = 2.0 * uniform(state) - 1.0;
+    for (double& x : trial.offsets2) x = uniform(state) - 0.25;
+    trial.first = rotated_square(uniform(state), uniform(state), uniform(state), uniform(state));
+    trial.second = rotated_square(uniform(state), uniform(state), uniform(state), uniform(state));
+  }
+  return trials;
+}
+
+// Every output of the clipping entry points on `trials`, in call order.
+std::vector<double> clip_outputs(const std::vector<ClipTrial>& trials) {
+  std::vector<double> out;
+  const double lower2[2] = {0.0, 0.0};
+  const double upper2[2] = {1.0, 1.0};
+  const double lower3[3] = {0.0, 0.0, 0.0};
+  const double upper3[3] = {1.0, 1.0, 1.0};
+  for (const ClipTrial& trial : trials) {
+    const std::array<double, 12>& a = trial.a;
+    const std::array<double, 12>& b = trial.b;
+    const std::vector<double>& normals3 = trial.normals3;
+    const std::vector<double>& offsets3 = trial.offsets3;
+    const std::vector<double>& normals2 = trial.normals2;
+    const std::vector<double>& offsets2 = trial.offsets2;
+    const std::vector<double>& first = trial.first;
+    const std::vector<double>& second = trial.second;
+    const Volume overlap = tetrahedra(a, b);
+    out.insert(out.end(), {overlap.volume, overlap.moment[0], overlap.moment[1],
+                           overlap.moment[2], static_cast<double>(overlap.status)});
+    std::vector<double> simplices(20 * 12, 0.0);
+    int32_t simplex_count = -1;
+    double volume = -1.0;
+    double moment[3] = {0.0, 0.0, 0.0};
+    int32_t status = -1;
+    PHX_CHECK(phx_mc_tetrahedron_intersection_simplices(1, a.data(), b.data(), 20,
+                                                        simplices.data(), &simplex_count, &volume,
+                                                        moment, &status) == PHX_MC_OK);
+    out.insert(out.end(), simplices.begin(), simplices.end());
+    out.insert(out.end(), {static_cast<double>(simplex_count), volume, moment[0], moment[1],
+                           moment[2], static_cast<double>(status)});
+    const Volume clipped = halfspaces(normals3, offsets3, a);
+    out.insert(out.end(), {clipped.volume, clipped.moment[0], clipped.moment[1],
+                           clipped.moment[2], static_cast<double>(clipped.status)});
+    const Cell3 cell3 = box3(lower3, upper3, normals3, offsets3);
+    out.insert(out.end(), cell3.vertices.begin(), cell3.vertices.end());
+    out.insert(out.end(), cell3.offsets.begin(), cell3.offsets.end());
+    out.insert(out.end(), cell3.labels.begin(), cell3.labels.end());
+    out.insert(out.end(), cell3.loops.begin(), cell3.loops.end());
+    out.insert(out.end(), {static_cast<double>(cell3.vertex_count),
+                           static_cast<double>(cell3.face_count), cell3.volume, cell3.moment[0],
+                           cell3.moment[1], cell3.moment[2], static_cast<double>(cell3.status)});
+    const Cell2 cell2 = box2(lower2, upper2, normals2, offsets2);
+    out.insert(out.end(), cell2.vertices.begin(), cell2.vertices.end());
+    out.insert(out.end(), cell2.labels.begin(), cell2.labels.end());
+    out.insert(out.end(), {static_cast<double>(cell2.count), cell2.area, cell2.moment[0],
+                           cell2.moment[1], static_cast<double>(cell2.status)});
+    const Area area = polygons(first, second);
+    out.insert(out.end(), {area.area, area.moment[0], area.moment[1],
+                           static_cast<double>(area.status)});
+    const int32_t four = 4;
+    std::vector<double> triangles(8 * 6, 0.0);
+    int32_t triangle_count = -1;
+    double triangle_area = -1.0;
+    double area_moment[2] = {0.0, 0.0};
+    PHX_CHECK(phx_mc_polygon_intersection_simplices(1, 4, first.data(), &four, 4, second.data(),
+                                                    &four, 8, triangles.data(), &triangle_count,
+                                                    &triangle_area, area_moment,
+                                                    &status) == PHX_MC_OK);
+    out.insert(out.end(), triangles.begin(), triangles.end());
+    out.insert(out.end(), {static_cast<double>(triangle_count), triangle_area, area_moment[0],
+                           area_moment[1], static_cast<double>(status)});
+  }
+  return out;
+}
+
+// Per-item statuses of inputs with one subnormal coordinate or offset.
+std::vector<int32_t> subnormal_statuses() {
+  const double s = 0x1p-1060;
+  std::array<double, 12> tet = kUnitTet;
+  tet[3] = s;
+  std::vector<double> square = kSquare;
+  square[2] = s;
+  const double lower2[2] = {0.0, 0.0};
+  const double upper2[2] = {1.0, 1.0};
+  const double lower3[3] = {0.0, 0.0, 0.0};
+  const double upper3[3] = {1.0, 1.0, 1.0};
+  return {tetrahedra(tet, kUnitTet).status,
+          halfspaces({1.0, 0.0, 0.0}, {s}, kUnitTet).status,
+          polygons(square, kSquare).status,
+          box2(lower2, upper2, {1.0, 0.0}, {s}).status,
+          box3(lower3, upper3, {1.0, 0.0, 0.0}, {s}).status};
+}
+
+// Clipping gives its round-to-nearest, gradual-underflow result in every
+// caller mode, and a subnormal input stays outside the exact domain.
+void test_floating_point_hazards() {
+  const std::vector<ClipTrial> trials = clip_trials();
+  const std::vector<double> reference = clip_outputs(trials);
+  const std::vector<int32_t> rejected = subnormal_statuses();
+  for (const int32_t status : rejected) PHX_CHECK(status == PHX_MC_RANGE_ERROR);
+  phx::mc::test::under_floating_point_hazards([&](const phx::mc::test::FloatingPointHazard&) {
+    PHX_CHECK(clip_outputs(trials) == reference);
+    PHX_CHECK(subnormal_statuses() == rejected);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -935,6 +1244,11 @@ int main() {
   test_box_halfplanes();
   test_box_halfplanes_voronoi();
   test_tetrahedron_overlaps();
+  test_tetrahedron_quadratic_moments();
+  test_tetrahedron_sliver_measures();
+  test_unitbox_overlap_measures();
+  test_tetrahedron_batch_scratch_reuse();
+  test_tetrahedron_unrepresentable_overlap();
   test_tetrahedron_contacts();
   test_tetrahedron_statuses();
   test_tetrahedron_invariance();
@@ -944,5 +1258,6 @@ int main() {
   test_ulp_planes();
   test_determinism();
   test_intersection_simplices();
+  test_floating_point_hazards();
   return phx::mc::test::finish("test_clip");
 }

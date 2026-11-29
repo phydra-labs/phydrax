@@ -116,9 +116,7 @@ def _plan(
     roles = tuple(
         AtomisticDomainRolePlan(
             requirement,
-            cell.image_stencil(
-                requirement.bounded_cutoff() + SKIN, maximum_image_count=4096
-            ),
+            cell.image_stencil(requirement.bounded_cutoff() + SKIN),
             streaming=StreamedRelationPlan(accumulation="deterministic"),
             skin=SKIN,
             edge_capacity=4096,

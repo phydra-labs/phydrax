@@ -24,7 +24,16 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
+from ._exact_kernels import bvh_pair_blocks
+from ._fixed_order import ordered_sum, product
 from ._jax_config import x64_enabled
+from ._meshcore import (
+    bvh_build,
+    BVH_BUILD_MEDIAN,
+    BVH_BUILD_MORTON,
+    BVH_BUILD_SAH,
+    meshcore_available,
+)
 from ._strict import StrictModule
 from ._trainable import NonTrainableState
 
@@ -446,6 +455,13 @@ def _outward_cast(
     return cast_lower, cast_upper
 
 
+def _transfer_private_indices(values: np.ndarray, /) -> Array:
+    """Stage private int32 BVH indices without shape-specific device casts."""
+    private = values.astype(np.int32)
+    private.setflags(write=False)
+    return jax.device_put(private, may_alias=True)
+
+
 def _pack(
     lower: np.ndarray,
     upper: np.ndarray,
@@ -485,11 +501,11 @@ def _pack(
     return PackedBVH(
         bbox_min=jnp.asarray(node_lower, dtype=dtype),
         bbox_max=jnp.asarray(node_upper, dtype=dtype),
-        left=jnp.asarray(left, dtype=jnp.int32),
-        right=jnp.asarray(right, dtype=jnp.int32),
-        leaf_id=jnp.asarray(leaf_id, dtype=jnp.int32),
-        leaf_items=jnp.asarray(leaf_items, dtype=jnp.int32),
-        leaf_node=jnp.asarray(leaf_node, dtype=jnp.int32),
+        left=_transfer_private_indices(left),
+        right=_transfer_private_indices(right),
+        leaf_id=_transfer_private_indices(leaf_id),
+        leaf_items=_transfer_private_indices(leaf_items),
+        leaf_node=_transfer_private_indices(leaf_node),
         item_bbox_min=jnp.asarray(item_lower, dtype=dtype),
         item_bbox_max=jnp.asarray(item_upper, dtype=dtype),
         leaf_size=policy.leaf_size,
@@ -531,6 +547,8 @@ def prepare_bvh(
         raise ValueError("every item_bbox_min component must be <= item_bbox_max.")
     centers = 0.5 * (lower + upper)
     item_count = lower.shape[0]
+    if meshcore_available():
+        return _pack(lower, upper, _native_levels(lower, upper, policy), policy, storage)
     match policy.kind:
         case BVHBuildKind.MEDIAN:
             levels = _build_split_levels(
@@ -549,6 +567,39 @@ def prepare_bvh(
         case _:
             raise ValueError(f"Unsupported BVH build kind {policy.kind!r}.")
     return _pack(lower, upper, levels, policy, storage)
+
+
+def _native_levels(
+    lower: np.ndarray, upper: np.ndarray, policy: BVHBuildPolicy, /
+) -> _Levels:
+    """The topology of the host builders, built by ``phx_mc_bvh_build``."""
+    codes = None
+    match policy.kind:
+        case BVHBuildKind.MEDIAN:
+            kind = BVH_BUILD_MEDIAN
+        case BVHBuildKind.SAH:
+            kind = BVH_BUILD_SAH
+        case BVHBuildKind.MORTON:
+            if lower.shape[1] > 3:
+                raise ValueError(
+                    "MORTON BVH construction supports dimensions 1, 2, and 3."
+                )
+            kind = BVH_BUILD_MORTON
+            codes = _morton_codes(0.5 * (lower + upper), policy.morton_code_bits)
+        case _:
+            raise ValueError(f"Unsupported BVH build kind {policy.kind!r}.")
+    order, start, stop, left, right, offsets = bvh_build(
+        kind, lower, upper, codes, policy.leaf_size, policy.sah_bins
+    )
+    bounds = offsets.tolist()
+    levels = [slice(first, last) for first, last in zip(bounds, bounds[1:], strict=False)]
+    return (
+        order,
+        [start[level] for level in levels],
+        [stop[level] for level in levels],
+        [left[level] for level in levels],
+        [right[level] for level in levels],
+    )
 
 
 class _MedianBVHLayout(StrictModule):
@@ -767,23 +818,22 @@ def reduce_packed_bvh_nodes(
         case "sum":
             identity = jnp.asarray(0.0, dtype=values.dtype)
             combine = jnp.add
-            reduce = jnp.sum
         case "min":
             identity = jnp.asarray(jnp.inf, dtype=values.dtype)
             combine = jnp.minimum
-            reduce = jnp.min
         case "max":
             identity = jnp.asarray(-jnp.inf, dtype=values.dtype)
             combine = jnp.maximum
-            reduce = jnp.max
         case _:
             raise ValueError(f"Unsupported BVH node reduction {reduction!r}.")
     trailing = (1,) * (values.ndim - 1)
     valid = bvh.leaf_items >= 0
     gathered = values[jnp.maximum(bvh.leaf_items, 0)]
-    leaf_values = reduce(
-        jnp.where(valid.reshape(valid.shape + trailing), gathered, identity), axis=1
-    )
+    masked = jnp.where(valid.reshape(valid.shape + trailing), gathered, identity)
+    # Slots combine left to right so every execution mode rounds sums alike.
+    leaf_values = masked[:, 0]
+    for slot in range(1, masked.shape[1]):
+        leaf_values = combine(leaf_values, masked[:, slot])
     nodes = jnp.full((bvh.node_count,) + values.shape[1:], identity, dtype=values.dtype)
     nodes = nodes.at[bvh.leaf_node].set(leaf_values)
     # Children occupy the level after their parent, so one vectorized update per
@@ -832,9 +882,15 @@ def refit_packed_bvh_bounds(
 
 
 def aabb_dist2(p: Array, bmin: Array, bmax: Array, /) -> Array:
+    """Squared point-box distance in the fixed schedule of the native kernels.
+
+    Squares are rounded on their own and summed left to right over the axes, so
+    every execution mode rounds alike; the computed bound never exceeds the
+    computed squared distance of a point inside the box, ties included.
+    """
     z = jnp.asarray(0.0, dtype=p.dtype)
     d = jnp.maximum(z, jnp.maximum(bmin - p, p - bmax))
-    return jnp.sum(d * d, axis=-1)
+    return ordered_sum(product(d, d))
 
 
 def beam_select_nodes(
@@ -1671,7 +1727,8 @@ def _host_boxes_overlap(
     return np.all(extent >= -(absolute_tolerance + relative_tolerance * scale), axis=-1)
 
 
-def _host_arrays(bvh: PackedBVH, /) -> tuple[np.ndarray, ...]:
+def host_tree_arrays(bvh: PackedBVH, /) -> tuple[np.ndarray, ...]:
+    """The concrete tree as the float64/int64 host arrays of the native tree view."""
     return (
         np.asarray(bvh.bbox_min, dtype=np.float64),
         np.asarray(bvh.bbox_max, dtype=np.float64),
@@ -1688,6 +1745,7 @@ def _host_pair_blocks(
     first: tuple[np.ndarray, ...],
     second: tuple[np.ndarray, ...],
     test: Callable[..., np.ndarray],
+    item_block: int,
     /,
 ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
     first_min, first_max, first_left, first_right, first_leaf, first_items = first[:6]
@@ -1698,9 +1756,7 @@ def _host_pair_blocks(
     second_item_min, second_item_max = second[6:]
     first_size = np.sum(first_max - first_min, axis=-1)
     second_size = np.sum(second_max - second_min, axis=-1)
-    leaf_pair_block = max(
-        1, _HOST_ITEM_PAIR_BLOCK // (first_items.shape[1] * second_items.shape[1])
-    )
+    leaf_pair_block = max(1, item_block // (first_items.shape[1] * second_items.shape[1]))
     root = np.zeros((1,), dtype=np.int64)
     pending = (
         [(root, root)]
@@ -1811,17 +1867,44 @@ def bvh_overlap_pair_blocks(
     include_touching: bool = False,
     absolute_tolerance: float = 0.0,
     relative_tolerance: float = 0.0,
+    item_block: int | None = None,
 ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
     """Enumerate exact overlapping item pairs in bounded host blocks.
 
     Blocks arrive in deterministic traversal order and together contain every
-    overlapping pair exactly once; consumers may stop early to enforce resource
-    limits.  See `bvh_overlap_pairs_host` for the overlap predicate.
+    overlapping pair exactly once. ``item_block`` controls traversal batching,
+    not the set of pairs or a scientific limit. See `bvh_overlap_pairs_host`
+    for the overlap predicate.
     """
+    if item_block is None:
+        item_block = _HOST_ITEM_PAIR_BLOCK
+    if isinstance(item_block, bool) or not isinstance(item_block, (int, np.integer)):
+        raise TypeError("item_block must be an integer.")
+    if item_block < 1:
+        raise ValueError("item_block must be positive.")
     test = _validate_host_pair_arguments(
         first, second, include_touching, absolute_tolerance, relative_tolerance
     )
-    return _host_pair_blocks(_host_arrays(first), _host_arrays(second), test)
+    first_arrays = host_tree_arrays(first)
+    second_arrays = host_tree_arrays(second)
+    if (
+        meshcore_available()
+        and first_arrays[0].shape[0] > 0
+        and second_arrays[0].shape[0] > 0
+        and first_arrays[5].shape[1] > 0
+        and second_arrays[5].shape[1] > 0
+    ):
+        # The native stream repeats this traversal block for block.
+        return bvh_pair_blocks(
+            first_arrays,
+            second_arrays,
+            include_touching=include_touching,
+            absolute_tolerance=float(absolute_tolerance),
+            relative_tolerance=float(relative_tolerance),
+            item_block=int(item_block),
+            node_block=_HOST_NODE_PAIR_BLOCK,
+        )
+    return _host_pair_blocks(first_arrays, second_arrays, test, int(item_block))
 
 
 def bvh_overlap_pairs_host(
@@ -1875,6 +1958,7 @@ __all__ = [
     "bvh_overlap_pair_blocks",
     "bvh_overlap_pairs",
     "bvh_overlap_pairs_host",
+    "host_tree_arrays",
     "point_select_leaf_items",
     "prepare_bvh",
     "ray_select_leaf_items",

@@ -22,6 +22,7 @@ from .._contracts import (
 )
 from .._controls import BackgroundMetricControl, BackgroundMetricMode
 from .._metric import _host_spectrum
+from .._scope import MeshingScope
 from .._sizing import (
     CurvatureSizeControl,
     ProximitySizeControl,
@@ -34,7 +35,13 @@ from .._sizing import (
 )
 from .._trace import MeshingStageKind
 from ._gmsh_evidence import _EvidenceSection
-from ._gmsh_import import _CadEntityMap, _resolve_entities, _source_scale
+from ._gmsh_import import (
+    _CadEntityMap,
+    _resolve_entities,
+    _scope_indices,
+    _source_domain,
+    _source_scale,
+)
 
 
 _LIST_NAMES = {
@@ -103,7 +110,6 @@ def _size_values(specification: SurfaceMeshingSpec | VolumeMeshingSpec, /) -> An
 def _uniform_size_fields(
     gmsh: Any,
     source: BRepModel,
-    shape: Any,
     specification: SurfaceMeshingSpec | VolumeMeshingSpec,
     cad_entities: _CadEntityMap | None,
     outside_size: float,
@@ -119,6 +125,7 @@ def _uniform_size_fields(
     semantic_volume = isinstance(specification, VolumeMeshingSpec) and bool(
         specification.region_controls
     )
+    grouped: list[tuple[float, tuple[int, ...], int]]
     if semantic_volume:
         if cad_entities is None:
             raise MeshingFailure(
@@ -126,7 +133,8 @@ def _uniform_size_fields(
                 "Semantic solid size fields require resolved CAD volume identities.",
                 stage=MeshingStageKind.SCOPE_RESOLUTION.value,
             )
-        solid_ids = np.arange(source.topology.num_solids, dtype=np.int64)
+        solid_scope = MeshingScope.whole(source, 3)
+        solid_ids = np.asarray(solid_scope.entity_ids, dtype=np.int64)
         resolved, _ = resolve_size_controls(
             controls,
             np.zeros((solid_ids.size, 1), dtype=np.float64),
@@ -135,17 +143,20 @@ def _uniform_size_fields(
             combination=specification.size_combination,
         )
         values = np.asarray(resolved.values, dtype=np.float64)
-        groups = tuple(
+        grouped = [
             (
                 float(value),
-                tuple(
-                    cad_entities.solid_to_volume[int(index)]
-                    for index in np.flatnonzero(values == value)
+                _resolve_entities(
+                    source,
+                    MeshingScope.from_geometry(
+                        source, solid_ids[values == value], dimension=3
+                    ),
+                    cad_entities=cad_entities,
                 ),
+                3,
             )
             for value in np.unique(values)
-        )
-        dimension = 3
+        ]
     else:
         top_scope = (
             specification.scope
@@ -153,33 +164,23 @@ def _uniform_size_fields(
             else specification.boundary_scope
         )
         if specification.size_combination is SizeCombinationPolicy.EXPLICIT_PRIORITY:
-            groups = [
+            grouped = [
                 (
                     outside_size,
-                    tuple(
-                        tag
-                        for _, tag in gmsh.model.getEntities(top_scope.entity_dimension)
-                    ),
+                    _resolve_entities(source, top_scope, cad_entities=cad_entities),
                     top_scope.entity_dimension,
                 )
             ]
         else:
-            groups = []
-            for control in controls:
-                dimension = control.scope.entity_dimension
-                tags = (
-                    tuple(tag for _, tag in gmsh.model.getEntities(dimension))
-                    if control.scope.scope_id == top_scope.scope_id
-                    else _resolve_entities(gmsh, source, shape, control.scope)
+            grouped = [
+                (
+                    control.target_size,
+                    _resolve_entities(source, control.scope, cad_entities=cad_entities),
+                    control.scope.entity_dimension,
                 )
-                groups.append((control.target_size, tags, dimension))
+                for control in controls
+            ]
     fields = []
-    if semantic_volume:
-        # ty: ignore[invalid-assignment]
-        grouped = tuple((value, tags, dimension) for value, tags in groups)
-    else:
-        grouped = tuple(groups)
-    # ty: ignore[invalid-assignment]
     for value, tags, entity_dimension in grouped:
         field = gmsh.model.mesh.field.add("Constant")
         gmsh.model.mesh.field.setNumber(field, "VIn", value)
@@ -235,7 +236,12 @@ def _proximity_gap(
                     target,
                     np.asarray(coordinates, dtype=np.float64).reshape((2, 3)),
                 )
-    # ty: ignore[not-iterable]
+    if best is None:
+        raise MeshingFailure(
+            MeshingFailureCategory.INVALID_SPECIFICATION,
+            "ProximitySizeControl scopes have no entity pairs to measure.",
+            stage=MeshingStageKind.SIZE_FIELD_RESOLUTION.value,
+        )
     gap, source, target, points = best
     if not np.isfinite(gap) or gap <= tolerance:
         raise MeshingFailure(
@@ -257,13 +263,17 @@ def _proximity_gap(
 
 
 def _proximity_field(
-    gmsh: Any, source: BRepModel, shape: Any, control: ProximitySizeControl, /
+    gmsh: Any,
+    source: BRepModel,
+    control: ProximitySizeControl,
+    /,
+    cad_entities: _CadEntityMap | None = None,
 ) -> _ProximityField:
     """Local gap width is the sum of distances to both walls; size is gap / count."""
     dimension = control.source_scope.entity_dimension
     scale = _source_scale(source)
-    sources = _resolve_entities(gmsh, source, shape, control.source_scope)
-    targets = _resolve_entities(gmsh, source, shape, control.target_scope)
+    sources = _resolve_entities(source, control.source_scope, cad_entities=cad_entities)
+    targets = _resolve_entities(source, control.target_scope, cad_entities=cad_entities)
     gap = _proximity_gap(
         gmsh,
         dimension,
@@ -341,7 +351,6 @@ class _SizeFields:
 def _apply_size_fields(
     gmsh: Any,
     source: BRepModel,
-    shape: Any,
     specification: SurfaceMeshingSpec | VolumeMeshingSpec,
     cad_entities: _CadEntityMap | None,
     outside_size: float,
@@ -354,15 +363,16 @@ def _apply_size_fields(
     it only as the sole field, with every uniform target dominated by it.
     """
     view = None if background is None else _background_view(gmsh, background)
-    # ty: ignore[unresolved-attribute]
-    if view is not None and background.mode is BackgroundMetricMode.ANISOTROPIC:
+    if (
+        background is not None
+        and view is not None
+        and background.mode is BackgroundMetricMode.ANISOTROPIC
+    ):
         gmsh.model.mesh.field.setAsBackgroundMesh(view.field)
         return _SizeFields((view.field,), (), view)
-    fields = _uniform_size_fields(
-        gmsh, source, shape, specification, cad_entities, outside_size
-    )
+    fields = _uniform_size_fields(gmsh, source, specification, cad_entities, outside_size)
     proximity = tuple(
-        _proximity_field(gmsh, source, shape, control)
+        _proximity_field(gmsh, source, control, cad_entities=cad_entities)
         for control in specification.size_controls
         if isinstance(control, ProximitySizeControl)
     )
@@ -454,9 +464,11 @@ def _semantic_size_compliance(
     mesh: CellMesh,
     specification: VolumeMeshingSpec,
     cell_solid_ids: np.ndarray,
+    source: BRepModel,
     /,
 ) -> tuple[list[str], tuple[tuple[str, float], ...], tuple[tuple[str, float], ...]]:
     points = np.asarray(mesh.coordinates, dtype=np.float64)
+    domain = _source_domain(source)
     issues = []
     requested = []
     achieved = []
@@ -465,7 +477,13 @@ def _semantic_size_compliance(
             continue
         selected_edges = []
         cursor = 0
-        solid_ids = np.asarray(control.scope.entity_ids, dtype=np.int64)
+        solid_ids = _scope_indices(source, control.scope, 3, domain=domain)
+        if solid_ids is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Solid size scope does not belong to the imported BRep owner and revision.",
+                stage=MeshingStageKind.SCOPE_RESOLUTION.value,
+            )
         for block in mesh.blocks:
             stop = cursor + block.cell_count
             selected = np.isin(cell_solid_ids[cursor:stop], solid_ids)

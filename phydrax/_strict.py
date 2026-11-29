@@ -11,14 +11,25 @@ Phydrax-specific deviations (kept intentionally):
   annotation, so without this they silently become concrete dataclass fields.
 - Classes that declare `__strict_contract__ = True` (or inherit it) check their
   `phydrax.typing` field contracts, read-only, after Equinox construction.
+- Binds methods as Equinox `BoundMethod` pytrees without Equinox's construction
+  pass. That pass walks every receiver leaf to warn about JAX-transformed
+  fields, so each method access cost the size of the receiver.
 """
+
+from __future__ import annotations
 
 import abc
 import dataclasses
 import re
-from typing import Any, TYPE_CHECKING, TypeVar
+import types
+from collections.abc import Iterator, Mapping
+from typing import Any, final, TYPE_CHECKING, TypeVar
 
 import equinox as eqx
+import jax
+from equinox._module._flatten import WRAPPER_FIELD_NAMES
+from equinox._module._module import _warn_jax_transformed_function
+from equinox._module._prebuilt import BoundMethod
 
 from ._typing_plan import validate_constructed
 
@@ -171,6 +182,76 @@ def mark_strict_initialized(instance: Any, /) -> None:
         object.__setattr__(instance, "_strict_initialized", True)
 
 
+_reconstructible_strict_types: set[type[StrictModule]] = set()
+_ReconstructedStrict = TypeVar("_ReconstructedStrict", bound="StrictModule")
+
+
+def register_strict_reconstruction(value_type: type[StrictModule], /) -> None:
+    """Admit one exact concrete StrictModule type for structural reconstruction."""
+    if not issubclass(value_type, StrictModule) or value_type._strict_is_abstract_:
+        raise TypeError("Strict reconstruction requires a concrete StrictModule type.")
+    _reconstructible_strict_types.add(value_type)
+
+
+def _warn_reconstructed_callables(
+    value_type: type[StrictModule], values: Mapping[str, Any], /
+) -> None:
+    """Apply Equinox's constructor warnings without materializing numerical leaves."""
+    callbacks: list[Any] = []
+    active: set[int] = set()
+    sentinel = object()
+    stack: list[tuple[Iterator[Any], object]] = [(iter((((), dict(values)),)), sentinel)]
+    while stack:
+        children, owner = stack[-1]
+        try:
+            node = next(children)
+        except StopIteration:
+            stack.pop()
+            if owner is not sentinel:
+                active.remove(id(owner))
+            continue
+        if jax.tree_util.is_tree_node(type(node)):
+            if id(node) in active:
+                raise ValueError("Cannot reconstruct a cyclic PyTree.")
+            active.add(id(node))
+            child_nodes, _ = jax.tree_util.flatten_one_level(node)
+            stack.append((iter(child_nodes), node))
+        elif callable(node):
+            callbacks.append(node)
+    for callback in callbacks:
+        _warn_jax_transformed_function(value_type, callback)
+
+
+def reconstruct_strict(
+    value_type: type[_ReconstructedStrict],
+    values: Mapping[str, Any],
+    /,
+    *,
+    check_transformed_callables: bool = False,
+) -> _ReconstructedStrict:
+    """Reconstruct registered structure, not mathematical proof authority.
+
+    Opt in to Equinox's generated-constructor argument preflight when assembling
+    certified values. The caller still owns field and initialization invariants.
+    """
+    if value_type not in _reconstructible_strict_types:
+        raise TypeError("Strict reconstruction requires an explicitly registered type.")
+    expected = {field.name for field in dataclasses.fields(value_type)}
+    if set(values) != expected:
+        raise ValueError(
+            "Strict reconstruction requires the complete declared field set."
+        )
+    if check_transformed_callables:
+        _warn_reconstructed_callables(value_type, values)
+    result = object.__new__(value_type)
+    for name, value in values.items():
+        object.__setattr__(result, name, value)
+    if value_type._strict_contract_:
+        validate_constructed(result)
+    mark_strict_initialized(result)
+    return result
+
+
 class Strict(metaclass=_StrictMeta):
     """
     Base class for creating immutable objects with Abstract/Final inheritance.
@@ -212,6 +293,28 @@ _STRINGIFIED_ABSTRACT = re.compile(
 )
 
 
+def _bind_method(function: Any, receiver: "StrictModule", /) -> BoundMethod[Any]:
+    """Return Equinox's bound-method pytree of one method without a leaf walk.
+
+    The value is the one `BoundMethod(function, receiver)` builds: the same type,
+    fields, wrapper metadata and PyTree structure, holding the receiver as its
+    subnode. Equinox's module construction would first flatten every receiver
+    leaf to warn about JAX-transformed fields, which the receiver's own
+    construction has already checked, and its remaining checks cannot fail for
+    these two fields.
+    """
+    bound = object.__new__(BoundMethod)
+    object.__setattr__(bound, "__func__", function)
+    object.__setattr__(bound, "__self__", receiver)
+    for name in WRAPPER_FIELD_NAMES:
+        try:
+            value = getattr(function, name)
+        except AttributeError:
+            continue
+        object.__setattr__(bound, name, value)
+    return bound
+
+
 class _StrictEqxMeta(_StrictMeta, type(eqx.Module)):
     def __new__(
         mcs: type[_StrictEqxMetaT],
@@ -238,3 +341,35 @@ class StrictModule(eqx.Module, Strict, metaclass=_StrictEqxMeta):
             f"Cannot delete attribute '{name}' on frozen instance "
             f"of {type(self).__name__}. strict objects are immutable."
         )
+
+    # Every method access returns a `BoundMethod` pytree, as on any Equinox
+    # module, so a bound method still passes through `jit`/`vmap` with its
+    # receiver as a PyTree; binding never flattens the receiver (see `_bind_method`).
+    if not TYPE_CHECKING:
+
+        def __getattribute__(self, name: str, /) -> Any:
+            out = super(eqx.Module, self).__getattribute__(name)
+            if (
+                isinstance(out, types.MethodType)
+                and out.__self__ is self
+                and not (name.startswith("__") and name.endswith("__"))
+                and name != "_abc_impl"
+            ):
+                return _bind_method(out.__func__, self)
+            return out
+
+
+@final
+class StaticRows[RowT](tuple[RowT, ...]):
+    """Immutable host-metadata row bank held as one static PyTree leaf.
+
+    A plain tuple is a PyTree node, so Equinox's construction-time search for
+    JAX arrays in static fields visits every row element. JAX registers node
+    types exactly, so this final tuple subclass is a single leaf. Owners build
+    it only from rows they validated to be host metadata (strings, enums, exact
+    Fractions, integers, ``None`` and their tuples), which already refuses
+    arrays and tracers. Equality, hashing, ordering, iteration and the
+    canonical fingerprint are the tuple's.
+    """
+
+    __slots__ = ()

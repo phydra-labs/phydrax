@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import asdict
 from typing import final, Literal, TypeAlias
 
 import equinox as eqx
@@ -15,7 +16,9 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
+from .._execution_resources import MemoryBudgetError
 from .._fingerprint import canonical_fingerprint
+from .._owned_programs import run_owned_program
 from .._strict import StrictModule
 from ..linalg import (
     AbstractLinearOperator,
@@ -23,10 +26,13 @@ from ..linalg import (
     LinearSolvePolicy,
     OperatorProperties,
     prepare_sparse_factorization,
-    refresh_sparse_factorization_values,
     SparseFactorizationPlan,
     SparseFactorizationPolicy,
     SparseFactorizationStatus,
+)
+from ..linalg._sparse_factorizations import (
+    admit_sparse_factorization_values,
+    numeric_admission_bytes,
 )
 from ..sparse import EdgeRelation, SparseCoordinateOperator
 from ..sparse._linear import _SparseStoragePlan
@@ -111,10 +117,51 @@ class DiagonalHodge(StrictModule):
         return diagonal_gram_space(self.weights, dtype=dtype, space_id=space_id)
 
 
+def _admission_policy(
+    policy: SparseFactorizationPolicy | None, /
+) -> SparseFactorizationPolicy:
+    """Admission must prove the original metric, not a shifted or incomplete one."""
+    if policy is None:
+        default = SparseFactorizationPolicy(
+            "cholesky", ordering="approximate-minimum-degree"
+        )
+        return SparseFactorizationPolicy(
+            "cholesky",
+            ordering=default.ordering,
+            max_factor_nnz=default.max_factor_bytes // np.dtype(np.float64).itemsize,
+            max_factor_bytes=default.max_factor_bytes,
+            max_symbolic_work=default.max_symbolic_work,
+        )
+    if not isinstance(policy, SparseFactorizationPolicy):
+        raise TypeError("admission_policy must be a SparseFactorizationPolicy or None.")
+    if (
+        policy.kind != "cholesky"
+        or policy.fill_level is not None
+        or policy.drop_tolerance != 0.0
+        or policy.maximum_fill_per_row is not None
+        or policy.diagonal_shift != 0.0
+        or policy.allow_pivot_replacement
+    ):
+        raise ValueError(
+            "Hodge admission requires complete Cholesky without dropping, "
+            "diagonal shifts, or pivot replacement."
+        )
+    return policy
+
+
 def _admission_pattern(
-    rows: tuple[int, ...], columns: tuple[int, ...], mirror: tuple[int, ...], size: int, /
+    rows: tuple[int, ...],
+    columns: tuple[int, ...],
+    mirror: tuple[int, ...],
+    size: int,
+    policy: SparseFactorizationPolicy,
+    /,
 ) -> tuple[SparseFactorizationPlan | None, tuple[int, ...], _SparseStoragePlan]:
-    """Prepare reusable storage and native SPD evidence from immutable routes."""
+    """Prepare native SPD evidence under the complete declared factorization policy.
+
+    ``max_factor_bytes`` also bounds the full numeric admission working set:
+    retained factor storage plus multifrontal workspace, before numeric work.
+    """
     row = np.asarray(rows, dtype=np.int32)
     column = np.asarray(columns, dtype=np.int32)
     mirrored = np.asarray(mirror, dtype=np.int32)
@@ -143,20 +190,36 @@ def _admission_pattern(
             operator_id=f"{identifier}:pattern",
             storage_plan=storage_plan,
         )
+        budget = policy.max_factor_bytes
         plan = (
             None
             if size == 0
             else prepare_sparse_factorization(
                 operator,
-                SparseFactorizationPolicy("cholesky", ordering="reverse-cuthill-mckee"),
+                policy,
             )
         )
+        if plan is not None:
+            required = numeric_admission_bytes(plan)
+            if required > budget:
+                raise MemoryBudgetError("admission_bytes", required, budget)
     return plan, tuple(int(index) for index in order), storage_plan
+
+
+def _admission_succeeds(plan: SparseFactorizationPlan, values: Array, /) -> Array:
+    evidence = admit_sparse_factorization_values(plan, values)
+    return (evidence.status == int(SparseFactorizationStatus.SUCCESS)) & evidence.finite
 
 
 @final
 class SparseHodge(StrictModule):
-    """A fixed upper pattern and dynamic real SPD metric, symmetric by construction."""
+    """A fixed upper pattern and dynamic real SPD metric, symmetric by construction.
+
+    ``admission_policy`` owns native complete-Cholesky ordering, symbolic work,
+    factor capacity and strict pivot checks. Its byte limit also bounds the
+    complete numeric admission working set. The complete policy is part of the
+    layout identity; ``None`` selects the canonical bounded AMD default.
+    """
 
     __strict_contract__ = True
     rows: tuple[int, ...] = eqx.field(static=True)
@@ -165,6 +228,7 @@ class SparseHodge(StrictModule):
     size: int = eqx.field(static=True)
     policy: LinearSolvePolicy
     layout_id: str = eqx.field(static=True)
+    admission_policy: SparseFactorizationPolicy
     _mirror: tuple[int, ...] = eqx.field(static=True)
     _admission_plan: SparseFactorizationPlan | None
     _admission_order: tuple[int, ...] = eqx.field(static=True)
@@ -179,6 +243,7 @@ class SparseHodge(StrictModule):
         /,
         *,
         policy: LinearSolvePolicy | None = None,
+        admission_policy: SparseFactorizationPolicy | None = None,
     ) -> None:
         row = np.asarray(rows)
         column = np.asarray(columns)
@@ -193,17 +258,20 @@ class SparseHodge(StrictModule):
             raise TypeError("Hodge pattern must contain integer coordinates.")
         if size < 0 or np.any((row < 0) | (column < row) | (column >= size)):
             raise ValueError("Hodge pattern must be upper triangular and in range.")
-        pairs = tuple((int(r), int(c)) for r, c in zip(row, column, strict=True))
-        if len(set(pairs)) != len(pairs):
+        # Vectorized: per-route Python pairs and their set cost about 0.25 KB
+        # per route, which is gigabytes on a refined order-2 form mass.
+        keys = row.astype(np.int64) * max(size, 1) + column.astype(np.int64)
+        if np.unique(keys).size != keys.size:
             raise ValueError("Hodge upper-triangular routes must be unique.")
-        rows_ = tuple(pair[0] for pair in pairs)
-        columns_ = tuple(pair[1] for pair in pairs)
+        rows_ = tuple(row.tolist())
+        columns_ = tuple(column.tolist())
         selected = gram_solve_policy(size) if policy is None else policy
         if not isinstance(selected, LinearSolvePolicy):
             raise TypeError("policy must be a LinearSolvePolicy or None.")
-        mirror = tuple(index for index, (r, c) in enumerate(pairs) if r != c)
+        admission = _admission_policy(admission_policy)
+        mirror = tuple(np.flatnonzero(row != column).tolist())
         admission_plan, admission_order, storage_plan = _admission_pattern(
-            rows_, columns_, mirror, size
+            rows_, columns_, mirror, size, admission
         )
         layout = canonical_fingerprint(
             {
@@ -212,6 +280,7 @@ class SparseHodge(StrictModule):
                 "rows": rows_,
                 "columns": columns_,
                 "policy_structure": str(jax.tree.structure(selected)),
+                "admission_policy": asdict(admission),
             }
         )
         self.rows = rows_
@@ -220,6 +289,7 @@ class SparseHodge(StrictModule):
         self.size = size
         self.policy = selected
         self.layout_id = layout
+        self.admission_policy = admission
         self._mirror = mirror
         self._admission_plan = admission_plan
         self._admission_order = admission_order
@@ -230,15 +300,18 @@ class SparseHodge(StrictModule):
         plan = self._admission_plan
         if plan is None:
             return jnp.asarray(True)
-        mirror = jnp.asarray(self._mirror, dtype=jnp.int32)
-        order = jnp.asarray(self._admission_order, dtype=jnp.int32)
-        values = jnp.concatenate((self.upper_values, self.upper_values[mirror]))[order]
-        evidence = refresh_sparse_factorization_values(plan, values)
-        return (
-            (evidence.status == int(SparseFactorizationStatus.SUCCESS))
-            & evidence.diagnostics.finite
-            & jnp.all(jnp.isfinite(self.upper_values))
+        mirror = np.asarray(self._mirror, dtype=np.int32)
+        order = np.asarray(self._admission_order, dtype=np.int32)
+        positions = np.concatenate(
+            (np.arange(self.upper_values.shape[0], dtype=np.int32), mirror)
+        )[order]
+        values = jnp.take(self.upper_values, positions)
+        # One compiled factorization per admission plan: run eagerly, its
+        # elimination loop would compile and retain a new executable per call.
+        succeeded = run_owned_program(
+            plan, "hodge-admission", _admission_succeeds, values
         )
+        return succeeded & jnp.all(jnp.isfinite(self.upper_values))
 
     def admit(self) -> SparseHodge:
         if not bool(np.asarray(self.valid)):
@@ -255,9 +328,10 @@ class SparseHodge(StrictModule):
         return SparseHodge(
             row[keep],
             column[keep],
-            self.upper_values[keep],
+            jnp.take(self.upper_values, keep),
             indices.shape[0],
             policy=self.policy,
+            admission_policy=self.admission_policy,
         )
 
     def refresh(self, values: ArrayLike, /) -> SparseHodge:

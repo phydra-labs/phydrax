@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 import phydrax as phx
+from phydrax.interchange._mesh_table import read_native_mesh_file
 
 
 def _unstructured_runtime() -> Any:
@@ -128,6 +129,7 @@ def _moving_sliding_runtime() -> Any:
             face_ids
         ],
         receptor_face_cells=face_cells,
+        receptor_face_orientations=orientation.astype(np.int8),
     )
 
     def translation(time: Any, points: Any, args: Any) -> Any:
@@ -381,8 +383,7 @@ def test_unstructured_hdf5_xdmf_and_vtk_outputs_are_self_describing(
     assert "conservative_state" not in xdmf
 
     vtk_path = output.write_vtk_snapshot(tmp_path / "solution.vtu", discretization, state)
-    meshio = import_module("meshio")
-    mesh = meshio.read(vtk_path)
+    mesh = read_native_mesh_file(vtk_path)
     assert sum(block.data.shape[0] for block in mesh.cells) == discretization.cell_count
     assert "cell_global_id" in mesh.cell_data
     assert "vertex_global_id" in mesh.point_data
@@ -400,18 +401,34 @@ def test_sliding_checkpoint_preserves_successor_identity_and_advance(
     discretization, runtime, initial = _moving_sliding_runtime()
     accepted = runtime.advance(initial, {"sliding_shift": 0.2})
     assert bool(np.asarray(accepted.accepted))
-    assert accepted.successor_runtime is not None
+    successor = accepted.successor_runtime
+    assert successor is not None
     state = accepted.runtime_state
     assert state.sliding_coupling is not None
     assert state.sliding_event_id is not None
+    # The accepted state carries the successor's sliding coupling, so only the
+    # successor runtime can bind it in a checkpoint.
+    with pytest.raises(ValueError, match="accepted successor runtime"):
+        phx.solver.write_finite_volume_checkpoint(
+            tmp_path / "sliding-predecessor.fvckpt",
+            phx.solver.FiniteVolumeCheckpointPlan(
+                phx.solver.FiniteVolumeCaseSpec(
+                    "checkpoint-sliding-motion",
+                    runtime,
+                    phx.solver.FiniteVolumeExecutionSpec(1.0, 1000),
+                ),
+                runtime=runtime,
+            ),
+            state,
+        )
     case = phx.solver.FiniteVolumeCaseSpec(
         "checkpoint-sliding-motion",
-        runtime,
+        successor,
         phx.solver.FiniteVolumeExecutionSpec(1.0, 1000),
     )
     checkpoint_plan = phx.solver.FiniteVolumeCheckpointPlan(
         case,
-        runtime=runtime,
+        runtime=successor,
     )
     path = tmp_path / "sliding.fvckpt"
 
@@ -465,7 +482,6 @@ def test_sliding_checkpoint_preserves_successor_identity_and_advance(
 
 def test_ale_outputs_use_accepted_points_and_reject_stale_geometry(tmp_path: Any) -> None:
     h5py = pytest.importorskip("h5py")
-    meshio = import_module("meshio")
     discretization, runtime, initial = _moving_sliding_runtime()
     accepted = runtime.advance(initial, {"sliding_shift": 0.2})
     assert bool(np.asarray(accepted.accepted))
@@ -525,7 +541,7 @@ def test_ale_outputs_use_accepted_points_and_reject_stale_geometry(tmp_path: Any
         state,
         accepted_geometry=moved_points,
     )
-    vtk = meshio.read(vtk_path)
+    vtk = read_native_mesh_file(vtk_path)
     np.testing.assert_array_equal(vtk.points[:, : moved_points.shape[1]], moved_points)
 
 

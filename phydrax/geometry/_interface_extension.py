@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from typing import Literal, TypeAlias
+from typing import final, Literal, TypeAlias
 
 import equinox as eqx
 
@@ -29,6 +29,7 @@ from ._trace_extension import (
 InterfaceGauge: TypeAlias = Literal["minimum_energy", "minus_only", "plus_only"]
 
 
+@final
 class OrientedInterfaceSupport(StrictModule, NonTrainableState):
     """One physical interface with an authoritative minus-to-plus orientation."""
 
@@ -117,6 +118,7 @@ class OrientedInterfaceSupport(StrictModule, NonTrainableState):
         )
 
 
+@final
 class TwoSidedInterfaceCorrectionProvider(StrictModule, NonTrainableState):
     """Joint plus/minus right inverse for value and flux interface rows.
 

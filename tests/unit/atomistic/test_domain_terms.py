@@ -145,9 +145,7 @@ def _role(term: Any, cell: np.ndarray, *, skin: float = SKIN) -> AtomisticDomain
     (requirement,) = term.requirements.neighborhoods
     return AtomisticDomainRolePlan(
         requirement,
-        PeriodicCell(cell).image_stencil(
-            requirement.bounded_cutoff() + skin, maximum_image_count=4096
-        ),
+        PeriodicCell(cell).image_stencil(requirement.bounded_cutoff() + skin),
         streaming=StreamedRelationPlan(),
         skin=skin,
         edge_capacity=2048,

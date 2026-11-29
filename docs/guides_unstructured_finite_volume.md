@@ -61,6 +61,28 @@ is retained for mapped moments, polynomial reconstruction, and positivity points
 `plan_id` binds both. This distinction allows fixed-connectivity geometry epochs without
 pretending that a new connectivity is the same mesh.
 
+For a three-dimensional polyhedral-connectivity mesh with an authoritative
+`CellGeometrySpec`, pass
+`UnstructuredFiniteVolumePlan.from_cell_mesh(mesh, coordinate_spec=geometry)`.
+An optional current certified `embedding=` reuses the owning geometry proof.
+The prepared cell measures, physical centroids, face metrics and bounded-workset
+quadrature then come from that map, not from its rounded vertex carriers.
+Geometry identities distinguish these meanings even when the carrier coordinates
+coincide. Integration errors and coordinate validity remain available on the
+prepared discretization; quadrature exactness is advertised only when proved.
+`measure_relative_tolerance` defaults to `1e-12` and drives rational cell-volume
+integration without an absolute cutoff. Published `cell_measure_errors` include
+rounding into the prepared array dtype; unrepresentable requested integration
+accuracy is refused.
+
+Face fluxes retain their existing face-averaged scalar convention. An integrated
+face area vector is not a pointwise normal on a curved face. Carrier-only field
+queries and vertex-only motion are refused for this geometry mode rather than
+silently changing its meaning. Static stage evidence measures actual oriented
+face closure; it does not assume a zero defect. Ordinary polyhedral stages retain
+their producer's admitted closure bound in addition to dtype roundoff. This does
+not relax mapped-geometry closure admission.
+
 ## Conservation dynamics
 
 ```python
@@ -245,7 +267,7 @@ stored under its HDF5 geometry epoch and geometry version. Geometry version zero
 the prepared points implicitly; a moved version requires an explicit accepted
 `UnstructuredFiniteVolumeGeometryState` or accepted vertex array. A missing state, or a
 state whose time, version, topology, or geometry-layout identity is stale, is rejected.
-`write_vtk_snapshot()` uses the same accepted-points contract and emits a meshio VTK
+`write_vtk_snapshot()` uses the same accepted-points contract and emits a native VTK/VTU
 sidecar with global IDs; VTK is not a restart format.
 
 ## Fixed-connectivity motion and topology events
@@ -258,9 +280,22 @@ topology events are intentionally host-side and occur between accepted steps.
 Without a `motion_policy` (or with the `PRESCRIBED` route) the motion callable maps
 every vertex. Any other `FiniteElementMeshMotionRoute` makes the callable prescribe only
 the boundary vertices; the interior follows the shared finite-element motion route
-(`monitor(time, points, args)` drives `MMPDE`). Vertex velocity is the exact time JVP of
-the realized vertices either way, so the discrete GCL holds by construction, and trial
-epochs are accepted through the shared `MotionValidityPlan` corner-Jacobian check.
+(`monitor(time, points, args)` drives `MMPDE`). Trial epochs are accepted through the
+shared `MotionValidityPlan` corner-Jacobian check.
+
+The discrete GCL holds for any vertex trajectory, including rotations and routed
+positions from an iterative solve. Each SSPRK(3,3) stage takes its face volume rates
+from exact swept volumes between the realized positions at `t`, `t + dt` and
+`t + dt / 2` (straight vertex paths; midpoint quadrature in 2-D, two-point Gauss in
+3-D). The rates are combined so that the stage volume recurrence reproduces the
+coordinate volumes of those positions at rounding: `v1 = V(t + dt)`,
+`v2 = V(t + dt / 2)` and `vnew = V(t + dt)` when `vn = V(t)`. The flux grid-normal
+velocity is the time-JVP vertex velocity, shifted uniformly on each face so that its
+quadrature equals that swept rate. The JVP velocity itself stays in the stage face
+block (`quadrature_kinematic_grid_normal_velocity`) as the kinematic witness that a
+`MovingSlipWallBoundary` follows its wall-velocity provider. The wall reflects about
+the flux (swept) velocity, so no volume or mass crosses the discrete wall.
+
 `VariablePatchGeometryPlan` takes the same `motion_policy`: its coordinate map then
 prescribes the level-zero grid boundary and every patch vertex interpolates the routed
 level-zero Q1 grid.
@@ -269,6 +304,196 @@ level-zero Q1 grid.
 validates complete source/target coverage and applies conservative cell-integral
 transfer. A remesh is therefore a new topology and geometry plus an auditable remap,
 never an in-place mutation.
+
+`PreparedFiniteVolumeRuntime.commit_remesh(accepted_result, transition,
+successor_dynamics, content_semantics=...)` commits an accepted remesh or adaptation
+transition at the step boundary, and accepts two transfer semantics:
+
+- `"eulerian_physical_overlap"` transfers content by the exact physical overlap of
+  the endpoint geometries.
+- `"material_following_content"` moves extensive content along the transition's
+  accepted volume material chain; it is refused when the transition has no chain.
+
+The topology transaction prepares the transfer, checks coverage and conservation,
+and publishes the successor runtime only on commit.
+
+## Owner-local conservative transfers
+
+`prepare_owner_local_conservative_remap(source_view, target_view, execution_group)`
+builds an owner-routed physical overlap map from accepted
+`OwnerLocalCellGeometry` views. Only candidate source-cell maps, requested source
+values, and target-owned overlap rows are communicated; fields and complete meshes
+are not gathered. The returned plan refreshes target ghosts from their actual
+owners.
+
+`UnstructuredFiniteVolumePlan.from_owner_local_geometry(view, ...)` prepares only
+the compact owned-plus-required-ghost cells already present in an
+`OwnerLocalCellGeometry`; it does not gather a root mesh. Physical-boundary faces
+and artificial owner-local halo faces have separate boundary patches. During
+SSPRK execution the runtime refreshes ghost state from each cell's owner, while
+`FiniteVolumeConservativeContentState.owned_cell_mask` keeps ghost copies out of
+integrals, source totals, and CFL decisions. A rank with no owned cells uses a
+genuine zero-cell plan and state, with no placeholder physical cell, and still
+participates in the same stage collectives.
+
+A periodic view's resident patch is a lifted piece of the quotient mesh. A cell's
+periodic neighbour is often resident at another lattice image, so their shared
+face appears twice and is not welded. The lowering joins these seam faces by
+quotient identity (vertex roots and their windings relative to an anchor, never
+coordinates) into interior faces. A periodic part therefore has no physical
+boundary faces: `__physical_boundary__` is empty, and only artificial halo cuts
+stay open. `periodic_face_translations` records, per FV face, the translation
+from the owner's frame to the neighbour's lifted frame (zero off the seams).
+`face_topology_ids` maps FV faces back to the lifted connectivity, and
+`neighbor_face_topology_ids` names the unwelded twin face the neighbour holds.
+Every operator works in the frame of the cell it evaluates:
+
+- Cell-polynomial and WENO stencils are built from cell images. A stencil
+  member is a `(cell, lattice image)` pair, and `stencil_images` translates
+  each member beside its centre cell. A periodic cell reached at two images is
+  two members, exactly as in the periodic tiling. Within each ring, members
+  are ordered by image (the identity first), then by cell index.
+  Neighbour-side traces, both static (`reconstruct_at`) and stage-evaluated
+  (moving reconstruction), are taken at the face points translated into the
+  neighbour's frame (`neighbor_side_points`).
+- Unstructured viscous gradients and the viscous stability bound take a seam
+  neighbour's centre at its lattice image beside the owner.
+- Side traces publish shared facet sites in the owner's frame. A seam
+  neighbour's trace reads its twin facet, oriented by the twin's vertex
+  parity, and evaluates at those sites translated into its own frame.
+- Continuous ALE (`FixedConnectivityMotionPlan`) evaluates the geometry on
+  every lifted face and reduces it to the joined faces. The prescribed motion
+  must be translation equivariant: each seam twin vertex stays its partner's
+  lattice translate and moves with the same velocity. Otherwise the stage
+  geometry is invalid, and a host epoch
+  (`UnstructuredFiniteVolumePlan.with_periodic_seam_vertices`) refuses it.
+  Routed interior motion (`motion_policy` with a non-`PRESCRIBED` route) is
+  solved on the periodic quotient: the FE extension
+  (`FiniteElementMotionExtension(periodic_vertex_pairs=...)`) gives each seam
+  twin class one displacement unknown, keeps the lifted cell geometry in its
+  element tensors, and counts lattice copies of a seam edge once. Moved twins
+  stay exact lattice copies, so a moving or rotating obstacle inside a periodic
+  box drives the whole quotient mesh, and the swept-volume stage rates keep the
+  ALE GCL at rounding.
+
+Each operator is regression-tested against the same serial operator on a
+5×5 tiling of the single-owner periodic patch, comparing the central rows.
+
+```python
+plan = phx.discretization.finite_volume.prepare_owner_local_conservative_remap(
+    source_view,
+    target_view,
+    execution_group,
+)
+target_averages = plan.apply_averages(
+    source_averages, source_view, target_view, execution_group
+)
+target_contents = plan.apply_content(
+    source_contents, source_view, target_view, execution_group
+)
+```
+
+`apply_averages` uses physical overlap divided by target-cell measure and returns
+cell averages. `apply_content` uses physical overlap divided by source-cell measure
+and returns extensive cell contents. `transpose` is the raw algebraic transpose of
+the average map; `weighted_adjoint` is the distinct adjoint under source/target
+cell-volume pairings.
+
+The plan retains cell measures, overlap moments, coverage defects and tolerances,
+owner routes, accepted global source/part composition IDs, and rank-local carrier
+IDs. An optional `CellGeometryTransition` binds its endpoints to the canonical
+rank-local meshes and coordinate maps; `advance_id` is common to the owner group,
+while transition identities remain rank-local. Straight-sided triangles,
+quadrilaterals, polygons, tetrahedra, and authored polyhedra use the native
+common-refinement path. Nonperiodic curved 3D tetrahedra require complete exact
+transition reference/refinement/coarsening maps to a shared root; overlap measures
+and moments then use the certified curved root Jacobian, retaining integration-error
+and reference-coverage evidence. Curved maps are never replaced by corner geometry.
+
+Incomplete or double coverage remains diagnostic evidence and is not transportable.
+`PreparedOwnerLocalConservativeRemap.from_stored_fields` rebuilds the current
+accepted views, directory routes, and physical overlap evidence, then rejects any
+replay whose recomputed remap identity differs from the stored artifact.
+
+`OwnerLocalCompositeCellGeometry((donor_view, receptor_view), remote_ghosts=...)`
+compiles several owner-local part views into one disjoint local layout. Each part
+keeps its own rows and ownership. `OwnerLocalRemoteGhostCells` are donor cells
+fetched from their owners and placed in this rank's lattice image; their state is
+refreshed by the same per-stage owner exchange. The owner-local overset coupling
+works as follows:
+
+- `prepare_owner_local_finite_volume_overset(connectivity, views, donor, receptor,
+  execution_group, component_names=...)` builds the composite, its FV geometry, and
+  a conservative `UnstructuredOversetPlan` over composite rows.
+- Each rank's owned fringe receptor cells must be covered by live (non-hole) donor
+  cells, summed over every periodic lattice image.
+- A coverage gap expands the donor halo collectively. It first requests the native
+  winners of the fringe points, then the face neighbours of donor cells touching
+  uncovered receptors.
+- The coupling refuses only when no owner can add a cell. Every refusal names each
+  failing owner's reason.
+- A route lives on its fringe receptor's owner. When its donor row there is a
+  ghost, every SSPRK stage returns that donor debit to the donor's owner, so the
+  global ledger balance equals the owned content change.
+- Every certified receptor face artifact includes `receptor_face_orientations`:
+  `+1` identifies the physical face's owner incidence and `-1` its neighbor
+  incidence. This is required even when both incidences have the same periodic
+  cell ID. Quadrature points and normals use the selected receptor image and
+  outward orientation; orientation is part of the artifact identity.
+- Owner-local preparation selects a face with positive outward first-coordinate
+  area using exact source-vertex coordinates and a stable quotient face key.
+  Opposite incidences cannot both select that face, so selection is independent
+  of the rank-local routed-receptor subset. This requires closed,
+  full-dimensional receptor cells with exact periodic source vertices.
+
+`commit_owner_local_repartition(..., owner_local_part_name=...)` migrates one named
+part of a composite runtime through the native graph migration. The owned cells of
+the other parts stay on their owners and keep their exact content.
+Explicitly declared cell-state banks may include typed JAX PRNG keys with the
+`rng` role. Their implementation and key words follow each stable cell ID; the
+repartition does not itself draw random values or advance the key.
+
+Owner-local archive replay rebuilds its source and target contexts through
+`phydrax.solver._finite_volume_archive_context`. A recipe naming a source must be
+replayed with an explicit `sources` mapping from that exact `source_id` to the
+current callable; unknown identifiers are rejected. The callable is bound to both
+source and target dynamics, and its state-dependent inputs remain the caller's
+responsibility. The archive does not serialize Python callables.
+Receptor boundary and wall scopes follow lifted global facet-vertex identities
+across repartition; excluded cells follow global cell IDs. The rebinding keeps
+the declared priority, owner rank, solid index and image transform, and refuses
+scoped source entities missing from the target. Cold archives reject non-None
+solid queries. Live rebinding retains a query on its original owner, but rejects
+the result collectively if that owner has no resident wall: the current part
+specification cannot represent a query without a wall or an empty wall scope.
+
+`DrivenEulerSource` is a cellwise acceleration and decaying heat source with
+explicit `DrivenEulerSourceArgs`: material coefficients, driving history, typed
+cell keys, committed clocks and an active-row mask. Construct keys with
+`driven_euler_cell_keys` from both 32-bit words of each persistent global ID.
+Keep the banks in full dynamics-cell-row order and pass
+`banks.select_rows(runtime.dynamics.source_cell_indices)` as the source
+arguments. This gathers every field, including typed keys, in the order used
+by the native unstructured evaluator. Staged evaluations are pure; accepted
+updates receive and retain the full bank layout.
+`PreparedFiniteVolumeRuntime.advance_with_auxiliary` composes the ordinary FV
+advance with an accepted-only update, such as `advance_driven_euler_banks`.
+On rejection it returns the original banks with the native failure evidence.
+Partitioned callers must migrate the banks by stable cell ID and rebuild the
+row-aligned arguments for the successor runtime.
+
+`commit_moving_overset_update(..., owner_local_part_name=...)` likewise moves one
+named part of a composite runtime. The rebuilt successor coupling binds the moved
+part's successor view and the unchanged views of the other parts. The moved part's
+rows take the owner-routed conservative remap, and rows of the other parts keep
+their content by stable cell ID. Remote donor ghost rows follow the moved overlap and
+are refreshed from their owners before the successor state is admitted. An Eulerian
+commit constrains only the moved part's own physical boundary; a native periodic
+part closes its periodic cell and has none. Accepted Composition entries other than
+the overset registration and the FV state need the caller's explicit dispositions
+(`retained_state_entry_ids`, `reprepare_entries`, `invalidate_entry_ids`), as in
+`commit_owner_local_repartition`.
+
 
 ## Embedded boundaries and VOF
 
@@ -297,7 +522,38 @@ returns a reprepared successor AMR runtime.
 fringe, donor-eligibility, global-ID, coverage, union-volume, and epoch evidence.
 Conservative runtime correction requires a separate certified receptor-face artifact:
 face quadrature points, unit normals, positive face measures, and receptor ownership.
-Volume-overlap CSR entries are never treated as synthetic faces.
+Volume-overlap CSR entries are never treated as synthetic faces. The static
+`receptor_route_faces` map assigns every overlap route to one certified face of its
+receptor cell, and several routes may share a face. That face's exterior trace is
+the overlap-weighted mean of its routes' donor traces. The route fractions of each
+face sum to one exactly; this is checked at preparation. Each route carries its
+fraction of the face flux, from its donor to its receptor. Sliding couplings use
+the same correction, with the interval overlap routes as the route-to-face map.
+
+This is a physical cell-overlap remap: each CSR measure is a donor/receptor
+intersection measure, and the map requires complete coverage evidence before its
+conservative content balance is used. `remap_to_receptors` returns overlap-weighted
+cell averages; this API has no interpolation or bounded-clipping mode. Native assembly
+overset connectivity separately classifies holes/fringes and prepares point-field
+queries through `PreparedFieldQuery`. Those queries preserve the selected FE/FV
+reconstruction, its action and exact transpose, but make no conservation claim. Use
+the common-refinement remap route when conservative transfer is required.
+
+At an accepted finite-volume step, `PreparedFiniteVolumeRuntime.commit_moving_overset_update`
+can rebind a serial native overset mesh. The supplied `MeshMotionAdvance` values are
+checked against `OversetConnectivity.moved_from_advances`; the successor FV map must
+bind that exact connectivity epoch. An Eulerian step permits only a fixed-time rezone
+with unchanged physical boundary coordinates, and transfers the accepted post-step
+content through native physical overlap. A continuously moving boundary instead requires
+accepted ALE geometry whose endpoint exactly matches the native coordinate transition,
+plus successor dynamics with an ALE plan that starts at that endpoint. The ALE transfer
+is formed from the realized endpoint geometry, so it does not replace or reset the
+accepted SSPRK/GCL update. In either mode, the topology event and
+`prepare_overset_motion_rebind` publish together; a failed candidate leaves the accepted
+predecessor state and its runtime executable. The result then carries no
+`successor_runtime` and names the refusal in `topology_event_refusal`
+(`FiniteVolumeTopologyEventRefusal`: failed event status, reason, request and evidence
+IDs). `commit_remesh` reports its refusals the same way.
 
 `PeriodicSlidingInterfacePlan` rebuilds a periodic one-dimensional overlap at accepted
 step boundaries and transfers interface flux with equal-and-opposite integrated budget.
@@ -389,11 +645,12 @@ remain declared discrete derivative events.
 
 ## Automatic common refinement and second-order remap
 
+By default,
 `prepare_unstructured_conservative_remap(source, target, provenance=..., policy=...)`
-intersects the two discretizations' cell meshes with the canonical
-`phydrax.geometry.prepare_common_refinement` (exact meshcore predicates and clipping;
-`CommonRefinementPolicy` sets coverage mode, relative coverage tolerance, and the
-candidate/accepted/memory limits). The returned `PreparedUnstructuredConservativeRemap`
+intersects the two declared carrier meshes with
+`phydrax.geometry.prepare_common_refinement` and native exact predicates/clipping.
+`CommonRefinementPolicy` sets coverage mode, relative coverage tolerance, and
+candidate/accepted/memory limits. The returned `PreparedUnstructuredConservativeRemap`
 carries the `PreparedCommonRefinement`, its `CommonRefinementStatus` and evidence, a
 `reason`, and `plan` (an `UnstructuredConservativeRemapPlan`) only on `SUCCESS`.
 Geometric failures, coverage gaps, double coverage, and resource refusal are returned
@@ -414,8 +671,56 @@ second = phx.discretization.UnstructuredSecondOrderRemapPlan(
 result = second.apply(averages)  # values, limiter and conservation evidence
 ```
 
+### Accepted nested coordinate geometry
+
+An accepted exact `CellGeometryTransition` supplies a different physical overlap
+route. Both FV endpoints must retain their actual coordinate specs:
+
+```python
+source = phx.discretization.UnstructuredFiniteVolumePlan.from_cell_mesh(
+    transition.source_mesh,
+    coordinate_spec=transition.source_geometry,
+    embedding=source_embedding,
+).prepare()
+target = phx.discretization.UnstructuredFiniteVolumePlan.from_cell_mesh(
+    transition.target_mesh,
+    coordinate_spec=transition.target_geometry,
+    embedding=target_embedding,
+).prepare()
+remap = phx.discretization.prepare_unstructured_conservative_remap(
+    source,
+    target,
+    provenance="accepted-material-transition",
+    geometry_transition=transition,
+    source_embedding=source_embedding,
+    target_embedding=target_embedding,
+)
+```
+
+Here `source_embedding` and `target_embedding` are optional current certificates,
+not identifiers substituted for proofs. The owner checks exact map restrictions,
+reference-cell inclusion and disjoint coverage, endpoint currentness, and physical
+embedding before integrating the declared geometry. An ancestry table alone is
+not a conservation proof. Forward refinement and inverse/coarsening use the same
+physical contract, including the requested partial-coverage semantics.
+
+The resulting `refinement.geometry_evidence` retains the endpoint certificates,
+integration errors, partition findings and geometry/transition identities.
+Material labels are not used to discard overlaps; positive carrier crossings are
+not rounded to zero. FV coverage still has to satisfy the original tolerance.
+The nested route budgets rational measure error at
+`min(1e-12, policy.coverage_tolerance / 16)`. Prepare both FV endpoints with
+`measure_relative_tolerance` at least this accurate when requesting tighter
+coverage. Remap admission checks their actual published error arrays, not merely
+the requested preparation setting; insufficient precision returns
+`PREDICATE_UNCERTAIN` without a plan. Neither volumes nor weights are normalized.
+Requests for physical overlap simplices are refused when this mapped route cannot
+represent them faithfully; no weighted or collapsed carrier is presented as
+geometric output.
+
+
 `UnstructuredSecondOrderRemapPlan` reconstructs `u_s + phi_s g_s . (x - c_s)` about
-each source cell's certified decomposition centroid `c_s`. The weighted least-squares
+each source cell's declared-geometry centroid `c_s`. The weighted least-squares
 gradient uses all cells sharing a vertex with `s`, so boundary and corner cells keep a
 full-rank stencil; its normal equations are prepared once with batched
 `phydrax.linalg` small solves (rank and condition evidence is retained; rank-deficient
@@ -451,10 +756,23 @@ and saltation remain owned by the solver hybrid-event APIs.
 canonical root `PolyhedralConnectivity`. Planar outward face loops are certified with
 Newell area vectors, divergence-theorem volume/centroid identities, positive
 star-tetrahedron quadrature, manifold owner/neighbor routes, and per-cell closure
-residuals. Padded face/cell quadrature capacities remain fixed.
+residuals. A face farther than `planarity_tolerance` (relative to its diameter) from
+its Newell plane is warped, for example the bilinear prism sides of boundary-layer
+columns that diverge at a sharp edge. It is split into triangles about its vertex
+centroid, each of which must have positive area along the face normal. The face area
+vector is the sum of the triangle area vectors, and both adjacent cells integrate
+volume, centroid and quadrature over the same triangles. The shared triangulated
+surface therefore keeps per-cell closure and global conservation exact. Planar faces
+keep their first-vertex fan unchanged. Padded face/cell quadrature capacities stay
+fixed per mesh: n - 2 fan slots for a planar n-gon and n slots for a warped n-gon.
 `UnstructuredFiniteVolumePlan.from_cell_mesh(mesh)` wires this certified geometry into
 the ordinary owner/neighbor face block, spaces, quality report, reconstruction, and
 dynamics path without a private polyhedral topology.
+
+This default declares the polyhedral carriers themselves as the integration
+geometry. It is distinct from passing an authoritative `coordinate_spec`; an
+accepted source-supported refinement must not substitute the former for the latter.
+
 
 
 Moving fixed-connectivity execution admits stage-refreshed degree-one WLSQ.

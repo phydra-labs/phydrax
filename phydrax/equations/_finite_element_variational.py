@@ -15,6 +15,7 @@ from typing import (
     Protocol,
     TYPE_CHECKING,
     TypeAlias,
+    TypeGuard,
 )
 
 import equinox as eqx
@@ -22,12 +23,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 from jaxtyping import PyTree
 
 import phydrax.ein as ein
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._owned_programs import run_owned_program
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization import (
@@ -70,10 +72,12 @@ from ..linalg import (
     adjoint,
     ArraySpace,
     assemble_diagonal,
+    assemble_sparse,
     BlockLinearOperator,
     BlockSpace,
     ConstraintMap,
     DualSpace,
+    EuclideanPairing,
     FunctionLinearOperator,
     IdentityLinearOperator,
     KernelCertificate,
@@ -123,6 +127,7 @@ from ._variational import (
 if TYPE_CHECKING:
     import scipy.sparse as sp
 
+    from ..discretization.fem._generic import FiniteElementBlockGeometry
     from ..integration import (
         ReferenceCellData,
         ReferenceHexahedronRule,
@@ -383,6 +388,65 @@ class CellResidualAction(StrictModule, NonTrainableState):
             provider_action_kind="cell-residual",
             evaluator=self.kernel,
             provider_offers=("native", "prepared-local"),
+        )
+
+
+@final
+class LinearElasticityKernel(StrictModule, NonTrainableState):
+    """Isotropic Hooke cell residual ``sigma = lambda tr(eps) I + 2 mu eps``.
+
+    `stress` is the single constitutive definition. The residual program calls
+    the kernel, and the structural sparse lowering assembles `stiffness_tensor`,
+    which is `stress` applied to unit displacement gradients; the assembled
+    operator is therefore the residual's exact Jacobian. Displacement gradients
+    carry ``(..., coordinate, component)`` axes, the layout finite-element
+    residual programs pass to cell kernels.
+    """
+
+    lame_lambda: Array
+    shear_modulus: Array
+
+    def __init__(self, lame_lambda: ArrayLike, shear_modulus: ArrayLike, /) -> None:
+        lambda_ = jnp.asarray(lame_lambda)
+        mu = jnp.asarray(shear_modulus)
+        if lambda_.shape != () or mu.shape != ():
+            raise ValueError("Linear elasticity Lame moduli must be scalars.")
+        self.lame_lambda = lambda_
+        self.shear_modulus = mu
+
+    def stress(self, gradient: Array, /) -> Array:
+        """Stress ``(..., component, coordinate)`` of a displacement gradient."""
+        if gradient.shape[-1] != gradient.shape[-2]:
+            raise ValueError("Linear elasticity requires square displacement gradients.")
+        strain = 0.5 * (gradient + jnp.swapaxes(gradient, -1, -2))
+        trace = jnp.trace(strain, axis1=-2, axis2=-1)
+        identity = jnp.eye(strain.shape[-1], dtype=strain.dtype)
+        return (
+            self.lame_lambda * trace[..., None, None] * identity
+            + 2.0 * self.shear_modulus * strain
+        )
+
+    def stiffness_tensor(self, dimension: int, dtype: DTypeLike, /) -> Array:
+        """``C[a, d, e, b]``: stress ``(a, d)`` of the unit gradient ``(e, b)``."""
+        size = int(dimension)
+        unit = jnp.eye(size * size, dtype=dtype).reshape((size, size, size, size))
+        return jnp.moveaxis(self.stress(unit), (0, 1), (2, 3))
+
+    def __call__(
+        self,
+        values: tuple[Array, ...],
+        gradients: tuple[Array, ...],
+        points: Array,
+        weights: Array,
+        test_basis: Array,
+        test_gradients: Array,
+        context: FiniteElementExecutionContext,
+    ) -> Array:
+        return ein.contract(
+            "cq,cqid,cqad->cia",
+            weights,
+            test_gradients,
+            self.stress(gradients[0]),
         )
 
 
@@ -1476,16 +1540,22 @@ def _rule_coefficient_values(
     return values
 
 
-def _assemble_tensor_diffusion_action(
-    action: TensorDiffusionAction,
+def _assemble_cell_action(
+    action: TensorDiffusionAction | CellResidualAction,
     discretization: FiniteElementDiscretization,
     context: FiniteElementExecutionContext,
+    local_tensor: Callable[
+        [int, ReferenceRule, ReferenceCellData, FiniteElementBlockGeometry, np.ndarray],
+        Array,
+    ],
     /,
+    *,
+    kind: str,
+    coefficient_id: str | None,
+    properties: OperatorProperties,
+    coupled_components: bool,
 ) -> SparseLinearMap:
-    field_index = discretization._field_index(action.field_name)
-    dof_map = discretization.dof_maps[field_index]
-    if dof_map.component_shape:
-        raise ValueError("TensorDiffusionAction requires a scalar finite-element field.")
+    """Assemble one cell action's per-block local tensors on its domain and rules."""
     domain = _action_domain(action, discretization)
     active_cells = np.asarray(domain.entity_indices, dtype=np.int32)
     local_values = []
@@ -1503,6 +1573,44 @@ def _assemble_tensor_diffusion_action(
         entity_indices = np.arange(
             cell_start, cell_start + block.cell_count, dtype=np.int32
         )
+        local = local_tensor(block_index, rule, rule_data, geometry, entity_indices)
+        active = np.isin(entity_indices, active_cells)
+        local_values.append(jnp.where(active[:, None, None], local, 0.0))
+        cell_start += block.cell_count
+    return discretization.assemble_cell_operator(
+        action.field_name,
+        tuple(local_values),
+        operator_id=canonical_fingerprint(
+            {
+                "kind": kind,
+                "action": action.action_id,
+                "coefficient": coefficient_id,
+                "runtime": _runtime_id(context),
+                "domain": domain.domain_id,
+            }
+        ),
+        properties=properties,
+        coupled_components=coupled_components,
+    )
+
+
+def _assemble_tensor_diffusion_action(
+    action: TensorDiffusionAction,
+    discretization: FiniteElementDiscretization,
+    context: FiniteElementExecutionContext,
+    /,
+) -> SparseLinearMap:
+    field_index = discretization._field_index(action.field_name)
+    if discretization.dof_maps[field_index].component_shape:
+        raise ValueError("TensorDiffusionAction requires a scalar finite-element field.")
+
+    def local_tensor(
+        block_index: int,
+        rule: ReferenceRule,
+        rule_data: ReferenceCellData,
+        geometry: FiniteElementBlockGeometry,
+        entity_indices: np.ndarray,
+    ) -> Array:
         coefficient_values = _rule_coefficient_values(
             action.diffusivity,
             discretization,
@@ -1520,29 +1628,123 @@ def _assemble_tensor_diffusion_action(
             dimension,
             leading_shape=point_shape,
         )
-        local = ein.contract(
+        return ein.contract(
             "cq,cqid,cqde,cqje->cij",
             geometry.physical_weights,
             geometry.physical_gradients,
             tensor,
             geometry.physical_gradients,
         )
-        active = np.isin(entity_indices, active_cells)
-        local_values.append(jnp.where(active[:, None, None], local, 0.0))
-        cell_start += block.cell_count
-    return discretization.assemble_cell_operator(
-        action.field_name,
-        tuple(local_values),
-        operator_id=canonical_fingerprint(
-            {
-                "kind": "finite-element-tensor-diffusion",
-                "action": action.action_id,
-                "coefficient": action.diffusivity.coefficient_id,
-                "runtime": _runtime_id(context),
-                "domain": domain.domain_id,
-            }
-        ),
+
+    return _assemble_cell_action(
+        action,
+        discretization,
+        context,
+        local_tensor,
+        kind="finite-element-tensor-diffusion",
+        coefficient_id=action.diffusivity.coefficient_id,
         properties=action.properties,
+        coupled_components=False,
+    )
+
+
+def _is_structural_elasticity(
+    action: FiniteElementAction, /
+) -> TypeGuard[CellResidualAction]:
+    """Whether ``action`` is a single-field `LinearElasticityKernel` residual."""
+    return (
+        isinstance(action, CellResidualAction)
+        and isinstance(action.kernel, LinearElasticityKernel)
+        and action.input_fields == (action.field_name,)
+    )
+
+
+def _assemble_linear_elasticity_action(
+    action: CellResidualAction,
+    discretization: FiniteElementDiscretization,
+    context: FiniteElementExecutionContext,
+    /,
+) -> SparseLinearMap:
+    """Coupled vector stiffness ``K[(i, a), (j, b)]`` of the elasticity residual.
+
+    Local blocks are node-major ``(node, component)``, the global DOF order
+    ``dof * d + component`` of vector finite-element fields.
+    """
+    kernel = action.kernel
+    if not isinstance(kernel, LinearElasticityKernel):
+        raise TypeError("Structural elasticity requires a LinearElasticityKernel.")
+    field_index = discretization._field_index(action.field_name)
+    dimension = discretization.mesh.ambient_dimension
+    if discretization.dof_maps[field_index].component_shape != (dimension,):
+        raise ValueError(
+            "Linear elasticity requires a vector field with one component per "
+            "physical coordinate."
+        )
+
+    def local_tensor(
+        block_index: int,
+        rule: ReferenceRule,
+        rule_data: ReferenceCellData,
+        geometry: FiniteElementBlockGeometry,
+        entity_indices: np.ndarray,
+    ) -> Array:
+        gradients = geometry.physical_gradients
+        local = ein.contract(
+            "cq,cqid,adeb,cqje->ciajb",
+            geometry.physical_weights,
+            gradients,
+            kernel.stiffness_tensor(dimension, gradients.dtype),
+            gradients,
+        )
+        width = local.shape[1] * dimension
+        return local.reshape((local.shape[0], width, width))
+
+    return _assemble_cell_action(
+        action,
+        discretization,
+        context,
+        local_tensor,
+        kind="finite-element-linear-elasticity",
+        coefficient_id=None,
+        properties=OperatorProperties(
+            self_adjoint=True,
+            positive_semidefinite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_semidefinite": "construction",
+            },
+        ),
+        coupled_components=True,
+    )
+
+
+def _merged_properties(
+    declared: OperatorProperties, structural: OperatorProperties, /
+) -> OperatorProperties:
+    """Union of declared and structural claims, keeping the stronger evidence."""
+    names = (
+        "diagonal",
+        "triangular",
+        "self_adjoint",
+        "positive_definite",
+        "positive_semidefinite",
+        "block_diagonal",
+    )
+    claims = {
+        name: True
+        for name in names
+        if getattr(declared, name) or getattr(structural, name)
+    }
+    evidence = {}
+    for name in claims:
+        for source in (declared, structural):
+            if source.certifies(name):
+                evidence[name] = source.evidence_for(name)
+                break
+    return OperatorProperties(
+        **claims,
+        rank=declared.rank if declared.rank is not None else structural.rank,
+        evidence=evidence,
     )
 
 
@@ -1809,6 +2011,8 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
             action_ir,
             workset_program,
             discretization,
+            local_kernel=policy.local_kernel,
+            realization=policy.realization,
         )
         compilation_id = canonical_fingerprint(
             {
@@ -2126,6 +2330,16 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
         return MinimizationProblem(lambda state, args: self.potential(state, args))
 
     def full_residual(self, state: object, args: object = None, /) -> PyTree[Array]:
+        """Weak residual on the full space, one compiled program per problem."""
+        return run_owned_program(
+            self,
+            "full-residual",
+            CompiledFiniteElementProblem._full_residual,
+            state,
+            args,
+        )
+
+    def _full_residual(self, state: object, args: object, /) -> PyTree[Array]:
         from .fem._executor import execute_finite_element_residual
 
         full = self.full_space.validate(state)
@@ -2142,8 +2356,19 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
         )
 
     def residual(self, state: object, args: object = None, /) -> PyTree[Array]:
+        """Reduced weak residual, one compiled program per problem.
+
+        Executed op by op, the quadrature workset keeps every unfused
+        intermediate of the cell metric and kernels resident, and each
+        control-flow primitive compiles a fresh executable per call.
+        """
+        return run_owned_program(
+            self, "residual", CompiledFiniteElementProblem._residual, state, args
+        )
+
+    def _residual(self, state: object, args: object, /) -> PyTree[Array]:
         context = self._execution_context(args)
-        full_residual = self.full_residual(self.expand(state, context), context)
+        full_residual = self._full_residual(self.expand(state, context), context)
         if len(self.form.field_names) == 1:
             constraint = self.constraints[0]
             if constraint is None:
@@ -2446,17 +2671,24 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
             else OperatorProperties()
         )
         return FunctionLinearOperator(
-            lambda direction: jax.jvp(
-                lambda value: self.residual(value, context),
-                (state_,),
-                (direction,),
-            )[1],
+            lambda direction: run_owned_program(
+                self,
+                "linearization-action",
+                CompiledFiniteElementProblem._linearization_action,
+                state_,
+                direction,
+                context,
+            ),
             source=self.state_space,
             target=self.residual_space,
-            transpose_action=lambda cotangent: jax.vjp(
-                lambda value: self.residual(value, context),
+            transpose_action=lambda cotangent: run_owned_program(
+                self,
+                "linearization-transpose-action",
+                CompiledFiniteElementProblem._linearization_transpose_action,
                 state_,
-            )[1](cotangent)[0],
+                cotangent,
+                context,
+            ),
             properties=properties,
             operator_id=canonical_fingerprint(
                 {
@@ -2466,6 +2698,24 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 }
             ),
         )
+
+    def _linearization_action(
+        self, state: PyTree[Array], direction: PyTree[Array], args: object, /
+    ) -> PyTree[Array]:
+        def residual(value: PyTree[Array]) -> PyTree[Array]:
+            return self._residual(value, args)
+
+        _, image = jax.jvp(residual, (state,), (direction,))
+        return image
+
+    def _linearization_transpose_action(
+        self, state: PyTree[Array], cotangent: PyTree[Array], args: object, /
+    ) -> PyTree[Array]:
+        def residual(value: PyTree[Array]) -> PyTree[Array]:
+            return self._residual(value, args)
+
+        _, pullback = jax.vjp(residual, state)
+        return pullback(cotangent)[0]
 
     def block_dependency_graph(self, /) -> tuple[tuple[bool, ...], ...]:
         fields = self.form.field_names
@@ -2512,11 +2762,14 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 ) -> PyTree[Array]:
                     directions = list(self.state_space.zeros())
                     directions[column_index_] = direction
-                    image = jax.jvp(
-                        lambda value: self.residual(value, context),
-                        (state_,),
-                        (tuple(directions),),
-                    )[1]
+                    image = run_owned_program(
+                        self,
+                        "linearization-action",
+                        CompiledFiniteElementProblem._linearization_action,
+                        state_,
+                        tuple(directions),
+                        context,
+                    )
                     return image[row_index_]
 
                 row.append(
@@ -2670,6 +2923,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
             try_affine = all(
                 (
                     isinstance(term, TensorDiffusionAction)
+                    or _is_structural_elasticity(term)
                     or (
                         (
                             (
@@ -2744,10 +2998,45 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
     def _structural_affine_operator(
         self, args: object = None, /
     ) -> AbstractLinearOperator | None:
+        if self.constraint is not None:
+            return None
+        return self._structural_full_operator(args)
+
+    def _sparse_affine_operator(
+        self, args: object = None, /
+    ) -> SparseCoordinateOperator | None:
+        """Exact sparse storage of the affine operator on the state space.
+
+        Strong coordinate-selection (Dirichlet) constraints are eliminated from
+        the structural full operator without densifying it; returns ``None``
+        when no structural sparse lowering or sparse elimination exists.
+        """
+        full = self._structural_full_operator(args)
+        if full is None:
+            return None
+        if self.constraint is None:
+            assembled = assemble_sparse(full)
+            if not isinstance(assembled, SparseCoordinateOperator):
+                raise TypeError("Sparse assembly did not produce coordinate storage.")
+            return assembled
+        if self.constraint.coordinate_selection() is None:
+            return None
+        return self.constraint.reduce_sparse_operator(full)
+
+    def _assembly_operator(self, args: object = None, /) -> AbstractLinearOperator:
+        """Operator for explicit sparse assembly, eliminating selection constraints."""
+        if self.constraint is not None:
+            sparse = self._sparse_affine_operator(args)
+            if sparse is not None:
+                return sparse
+        return self.affine_operator(args)
+
+    def _structural_full_operator(
+        self, args: object = None, /
+    ) -> AbstractLinearOperator | None:
         if (
             self.execution_policy.realization != "sparse"
             or len(self.form.field_names) != 1
-            or self.constraint is not None
         ):
             return None
         # Sparse realization is offered only by finite-element local providers.
@@ -2755,16 +3044,14 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
         context = self._execution_context(args)
         if _runtime_id(context) != discretization.default_runtime.runtime_id:
             return None
-        operators = []
-        mass, stiffness = discretization.assemble_field_operators(
-            self.form.field_name,
-            _finite_element_runtime(context),
-        )
+        # Classify every action before assembling, and assemble only the
+        # structural operators the form uses.
+        terms: list[tuple[bool, Array] | TensorDiffusionAction | CellResidualAction] = []
         for action in self.form.actions:
-            if isinstance(action, TensorDiffusionAction):
-                operators.append(
-                    _assemble_tensor_diffusion_action(action, discretization, context)
-                )
+            if isinstance(action, TensorDiffusionAction) or _is_structural_elasticity(
+                action
+            ):
+                terms.append(action)
             elif (
                 isinstance(action, DiffusionAction)
                 and action.domain is None
@@ -2772,7 +3059,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 and action.diffusivity.constant
                 and action.diffusivity.value.shape == ()
             ):
-                operators.append(action.diffusivity.value * stiffness)
+                terms.append((False, action.diffusivity.value))
             elif (
                 isinstance(action, MassAction)
                 and action.domain is None
@@ -2780,13 +3067,62 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 and action.coefficient.constant
                 and action.coefficient.value.shape == ()
             ):
-                operators.append(action.coefficient.value * mass)
+                terms.append((True, action.coefficient.value))
             elif isinstance(action, (SourceAction, BoundaryLoadAction)):
                 continue
             else:
                 return None
-        if not operators:
+        if not terms:
             return None
+        kinds = tuple(sorted({term[0] for term in terms if isinstance(term, tuple)}))
+        structural = (
+            dict(
+                zip(
+                    kinds,
+                    discretization._field_operators(
+                        self.form.field_name, _finite_element_runtime(context), kinds
+                    ),
+                    strict=True,
+                )
+            )
+            if kinds
+            else {}
+        )
+        full_space = self.full_space
+        shaped = bool(discretization.dof_maps[self.field_index].component_shape)
+
+        def on_field_space(operator: SparseLinearMap, /) -> AbstractLinearOperator:
+            # Structural maps scatter to flat ``dof * C + component`` coordinates;
+            # vector fields act on their ``(dof, component)`` field space.
+            if not shaped:
+                return operator
+            return SparseCoordinateOperator(
+                operator.relation,
+                operator.coefficients,
+                source=full_space,
+                target=full_space,
+                properties=operator.properties,
+                operator_id=canonical_fingerprint(
+                    {
+                        "kind": "finite-element-field-space-operator",
+                        "operator": operator.operator_id,
+                        "space": full_space.space_id,
+                    }
+                ),
+            )
+
+        operators = [
+            on_field_space(
+                _assemble_tensor_diffusion_action(term, discretization, context)
+            )
+            if isinstance(term, TensorDiffusionAction)
+            else on_field_space(
+                _assemble_linear_elasticity_action(term, discretization, context)
+            )
+            if isinstance(term, CellResidualAction)
+            else term[1] * on_field_space(structural[term[0]])
+            for term in terms
+        ]
         result = operators[0]
         for operator in operators[1:]:
             result = result + operator
@@ -2805,10 +3141,14 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
         )
 
     def to_scipy_csr(self, args: object = None, /) -> sp.csr_array:
-        """Assemble exact sparse coordinates and convert them directly to SciPy CSR."""
+        """Assemble exact sparse coordinates and convert them directly to SciPy CSR.
+
+        Strong Dirichlet constraints are eliminated sparsely: the result is the
+        free-by-free block on the state space.
+        """
         import scipy.sparse as sp
 
-        operator = self.affine_operator(args)
+        operator = self._assembly_operator(args)
         plan = plan_sparse_assembly(operator)
         if plan.uses_materialization:
             raise ValueError(
@@ -2838,7 +3178,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
         *,
         policy: SparseAssemblyPolicy | None = None,
     ) -> SparseAssemblyPlan:
-        return plan_sparse_assembly(self.affine_operator(args), policy)
+        return plan_sparse_assembly(self._assembly_operator(args), policy)
 
     def prepare_sparse_assembly(
         self,
@@ -2848,7 +3188,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
         plan: SparseAssemblyPlan | None = None,
         policy: SparseAssemblyPolicy | None = None,
     ) -> PreparedSparseAssembly:
-        operator = self.affine_operator(args)
+        operator = self._assembly_operator(args)
         selected_plan = plan_sparse_assembly(operator, policy) if plan is None else plan
         return prepare_sparse_assembly(selected_plan, operator)
 
@@ -2882,8 +3222,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
             # Rigid-body modes read FE DOF coordinates; this default is FE-only.
             discretization = cast(FiniteElementDiscretization, self.discretization)
             coordinates = discretization.dof_maps[self.field_index].evaluate_coordinates(
-                discretization.mesh,
-                discretization.default_runtime.coordinates,
+                discretization.default_runtime.coordinates
             )
             modes = []
             for component in range(dimension):
@@ -2944,27 +3283,96 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
             )
         return None
 
+    def right_hand_side(self, args: object = None, /) -> PyTree[Array]:
+        """Return ``b`` of the affine system ``A z = b`` on the state space.
+
+        ``b`` is the inverse-Riesz image of ``-R(0)``. Under strong constraints
+        it carries the eliminated lift columns ``-P^T (A g - f)``, so one prepared
+        solve of `linear_system` serves every lift ``g`` supplied through a
+        `FiniteElementExecutionContext`. It runs as one compiled program per
+        problem.
+        """
+        return run_owned_program(
+            self,
+            "right-hand-side",
+            CompiledFiniteElementProblem._right_hand_side,
+            args,
+        )
+
+    def _right_hand_side(self, args: object, /) -> PyTree[Array]:
+        zero = self.state_space.zeros()
+        return self.state_space.inverse_riesz(
+            jax.tree.map(lambda value: -value, self._residual(zero, args))
+        )
+
     def linear_system(
         self,
         args: object = None,
         /,
         *,
         nullspace_policy: NullspacePolicy | None = None,
+        storage: Literal["action", "sparse"] = "action",
     ) -> tuple[LinearSystem, object]:
-        raw_operator = self.affine_operator(args)
+        """Return the affine system ``A z = b`` on the (reduced) state space.
+
+        ``storage="action"`` exposes ``A`` as a matrix-free action.
+        ``storage="sparse"`` hands exact sparse coordinates to the solver: the
+        structural sparse operator, with strong Dirichlet coordinates eliminated
+        (free-by-free block kept sparse, constrained columns moved into ``b``
+        through the lift). It suits sparse direct methods, the native sparse
+        factorization (`SparseFactorizationPreconditionerBuilder`) and
+        preconditioned Krylov methods; prepare it once and reuse the factor for
+        many right-hand sides from `right_hand_side`. It refuses forms without a
+        structural sparse lowering, matrix-free realization, non-Euclidean
+        state spaces, and constraints that are not coordinate selections.
+        """
+        if storage not in ("action", "sparse"):
+            raise ValueError("storage must be 'action' or 'sparse'.")
         properties = self.form.declared_properties
-        primal_operator = FunctionLinearOperator(
-            lambda state: self.state_space.inverse_riesz(raw_operator.mv(state)),
-            source=self.state_space,
-            target=self.state_space,
-            properties=properties,
-            operator_id=canonical_fingerprint(
-                {
-                    "kind": "riesz-finite-element-affine-operator",
-                    "compilation": self.compilation_id,
-                }
-            ),
-        )
+        primal_operator: AbstractLinearOperator
+        if storage == "sparse":
+            state_space = self.state_space
+            if not isinstance(state_space, ArraySpace) or not isinstance(
+                state_space.pairing, EuclideanPairing
+            ):
+                raise ValueError(
+                    "Sparse linear systems require one Euclidean array state space."
+                )
+            sparse = self._sparse_affine_operator(args)
+            if sparse is None:
+                raise ValueError(
+                    "Sparse linear systems require sparse realization of one field "
+                    "with structural sparse actions on the default runtime and, "
+                    "when constrained, a strong coordinate-selection constraint."
+                )
+            primal_operator = SparseCoordinateOperator(
+                sparse.relation,
+                sparse.coefficients,
+                source=state_space,
+                target=state_space,
+                properties=_merged_properties(properties, sparse.properties),
+                operator_id=canonical_fingerprint(
+                    {
+                        "kind": "sparse-finite-element-affine-operator",
+                        "compilation": self.compilation_id,
+                        "operator": sparse.operator_id,
+                    }
+                ),
+            )
+        else:
+            raw_operator = self.affine_operator(args)
+            primal_operator = FunctionLinearOperator(
+                lambda state: self.state_space.inverse_riesz(raw_operator.mv(state)),
+                source=self.state_space,
+                target=self.state_space,
+                properties=properties,
+                operator_id=canonical_fingerprint(
+                    {
+                        "kind": "riesz-finite-element-affine-operator",
+                        "compilation": self.compilation_id,
+                    }
+                ),
+            )
         if nullspace_policy is None and _pure_neumann_sipg(self.form):
             constant_modes = _sipg_constant_subspace(
                 self.form,
@@ -3006,10 +3414,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                     compatibility="error",
                     gauge="minimum-norm",
                 )
-        zero = self.state_space.zeros()
-        right_hand_side = self.state_space.inverse_riesz(
-            jax.tree.map(lambda value: -value, self.residual(zero, args))
-        )
+        right_hand_side = self.right_hand_side(args)
         return (
             LinearSystem(
                 primal_operator,

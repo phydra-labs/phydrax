@@ -36,7 +36,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from enum import IntEnum, StrEnum
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -303,16 +303,42 @@ _INCIRCLE = _Filter("incircle", _incircle_kernel, 2, 4, (10.0, 96.0), 4, 384.0)
 _INSPHERE = _Filter("insphere", _insphere_kernel, 3, 5, (16.0, 224.0), 5, 2880.0)
 
 
+def _filter_bound(
+    xp: ModuleType,
+    spec: _Filter,
+    permanent: Any,
+    largest: Any,
+    dtype: Any,
+    safety: float,
+    /,
+) -> Any:
+    info = np.finfo(dtype)
+    unit = float(info.eps) / 2.0
+    first, second = spec.coefficient
+
+    # The static error estimate is itself an upper bound, not an ordinary
+    # floating-point approximation. Direct every operation upward.
+    def upper(value: Any, /) -> Any:
+        if xp is np:
+            return np.nextafter(value, np.inf)
+        return flush_safe_outward(value, "up")
+
+    unit_value = xp.asarray(unit, dtype=dtype)
+    relative = upper(upper(first + upper(second * unit_value)) * unit_value)
+    largest_upper = upper(largest)
+    base = upper(1.0 + largest_upper)
+    power = base
+    for _ in range(spec.degree - 2):
+        power = upper(power * base)
+    absolute = upper(xp.asarray(spec.multiplier * float(info.tiny), dtype=dtype) * power)
+    return upper(safety * upper(upper(relative * permanent) + absolute))
+
+
 def _filter(
     xp: ModuleType, spec: _Filter, points: tuple, dtype: Any, safety: float, /
 ) -> tuple:
     det, permanent, zero, largest = spec.kernel(xp, *points)
-    info = np.finfo(dtype)
-    unit = float(info.eps) / 2.0
-    first, second = spec.coefficient
-    relative = (first + second * unit) * unit
-    absolute = spec.multiplier * float(info.tiny) * (1.0 + largest) ** (spec.degree - 1)
-    bound = safety * (relative * permanent + absolute)
+    bound = _filter_bound(xp, spec, permanent, largest, dtype, safety)
     finite = xp.isfinite(det) & xp.isfinite(bound)
     decided = finite & (xp.abs(det) > bound)
     for point in points:
@@ -531,16 +557,15 @@ def _host(spec: _Filter, values: tuple, mode: PredicateMode, /) -> PredicateResu
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         signs, certain = _filter(np, spec, flat, np.float64, 1.0)
     if mode is PredicateMode.EXACT:
-        unresolved = np.flatnonzero(~certain)
-        if unresolved.size and native_exact:
-            signs[unresolved] = _EXACT_ROUTES[spec.name](
-                *(array[unresolved] for array in flat)
-            )
-            certain[unresolved] = True
-        elif unresolved.size:
-            exact_signs, exact_certain = _exact_dyadic(spec, flat, unresolved)
-            signs[unresolved] = exact_signs
-            certain[unresolved] = exact_certain
+        if native_exact:
+            signs[:] = _EXACT_ROUTES[spec.name](*flat)
+            certain[:] = True
+        else:
+            unresolved = np.flatnonzero(~certain)
+            if unresolved.size:
+                exact_signs, exact_certain = _exact_dyadic(spec, flat, unresolved)
+                signs[unresolved] = exact_signs
+                certain[unresolved] = exact_certain
     return PredicateResult(signs.reshape(leading), certain.reshape(leading), mode)
 
 
@@ -595,6 +620,52 @@ def _device(spec: _Filter, values: tuple, /) -> PredicateResult:
     certain = certain & ~subnormal
     signs = jnp.where(certain, signs, jnp.int8(PredicateSign.UNCERTAIN)).astype(jnp.int8)
     return PredicateResult(signs, certain, PredicateMode.FILTERED_DEVICE)
+
+
+OutwardDirection: TypeAlias = Literal["down", "up"]
+
+
+def flush_safe_outward(
+    value: Array, direction: OutwardDirection, /, error: Array | None = None
+) -> Array:
+    """Directed bound of one rounded device operation, sound under flush-to-zero.
+
+    ``value`` is the result of one IEEE basic operation evaluated by JAX. XLA
+    CPU flushes subnormal results to zero and reads subnormal operands as zero,
+    in eager and compiled code alike, so a bare ``nextafter`` pad (often itself
+    subnormal) does not bound the exact result there. ``error`` bounds the
+    absolute difference between the exact results on the true and on the
+    flushed operands beyond the two flushed addends of a sum; a product
+    ``a * b`` passes ``tiny * (1 + |a| + |b|)``. ``error`` is zero or at least
+    ``tiny``, as every flushed result is.
+
+    Proof sketch for ``"down"`` (``"up"`` is symmetric). The exact result ``x``
+    satisfies ``x >= value - gap / 2 - 4 tiny - error``, where ``gap`` is the
+    spacing below ``value``: half a spacing or one flushed result (below
+    ``tiny``), two flushed addends, and one flushed read of ``value``. With
+    ``pad = RN(4 error + 8 tiny) >= 2 error + 8 tiny`` the returned
+    ``pred(RN(value - pad))`` is at most ``value - pad`` (``pred`` of a rounded
+    value never exceeds the rounded argument; if the argument flushes,
+    ``value >= 7 tiny`` and the result is not positive) and at most
+    ``pred(value) = value - gap`` (monotone rounding). The larger of ``pad`` and
+    ``gap`` dominates ``gap / 2 + 4 tiny + error`` in every binade. A subnormal
+    bound read as zero by a later operation is covered by that operation's own
+    flushed-operand term. Bounds of normal magnitude above roughly
+    ``2^52 * pad`` equal the plain ``nextafter`` step bit for bit. The pad is
+    capped at the largest finite value so that infinite endpoints keep the
+    plain ``nextafter`` semantics instead of becoming ``inf - inf``.
+    """
+    info = jnp.finfo(value.dtype)
+    tiny = jnp.asarray(info.tiny, dtype=value.dtype)
+    pad = 8.0 * tiny if error is None else 4.0 * error.astype(value.dtype) + 8.0 * tiny
+    pad = jnp.minimum(pad, jnp.asarray(info.max, dtype=value.dtype))
+    match direction:
+        case "down":
+            return jnp.nextafter(value - pad, jnp.asarray(-jnp.inf, dtype=value.dtype))
+        case "up":
+            return jnp.nextafter(value + pad, jnp.asarray(jnp.inf, dtype=value.dtype))
+        case _:
+            raise TypeError("direction must be 'down' or 'up'.")
 
 
 def _evaluate(spec: _Filter, values: tuple, mode: PredicateMode, /) -> PredicateResult:
@@ -696,8 +767,6 @@ class PolygonSimplicityResult(StrictModule, NonTrainableState):
     orientation: Array
     intersecting_pairs: Array
     uncertain_pairs: Array
-    candidate_pair_count: int = eqx.field(static=True)
-    candidate_capacity_exceeded: bool = eqx.field(static=True)
     mode: PredicateMode = eqx.field(static=True)
 
     def __init__(
@@ -707,9 +776,6 @@ class PolygonSimplicityResult(StrictModule, NonTrainableState):
         intersecting_pairs: Array,
         uncertain_pairs: Array,
         mode: PredicateMode,
-        *,
-        candidate_pair_count: int,
-        candidate_capacity_exceeded: bool,
     ) -> None:
         if not isinstance(mode, PredicateMode):
             raise TypeError("mode must be a PredicateMode.")
@@ -724,17 +790,10 @@ class PolygonSimplicityResult(StrictModule, NonTrainableState):
             == uncertain_pairs.shape
         ):
             raise ValueError("Polygon simplicity arrays must share one shape.")
-        count = int(candidate_pair_count)
-        if count < 0:
-            raise ValueError("candidate_pair_count must be non-negative.")
-        if not isinstance(candidate_capacity_exceeded, (bool, np.bool_)):
-            raise TypeError("candidate_capacity_exceeded must be bool.")
         self.status = status
         self.orientation = orientation
         self.intersecting_pairs = intersecting_pairs
         self.uncertain_pairs = uncertain_pairs
-        self.candidate_pair_count = count
-        self.candidate_capacity_exceeded = bool(candidate_capacity_exceeded)
         self.mode = mode
 
 
@@ -817,53 +876,41 @@ def segment_intersections_2d(
 
 
 def _edge_pair_evidence(
-    points: np.ndarray, mode: PredicateMode, maximum_candidate_pairs: int, /
-) -> tuple[np.ndarray, np.ndarray, int, bool]:
-    """Bounded offending and unresolved edge-pair evidence."""
+    points: np.ndarray, mode: PredicateMode, /
+) -> tuple[np.ndarray, np.ndarray]:
+    """Count every certified offending and unresolved edge pair."""
 
     polygon_count, corner_count, _ = points.shape
     intersecting = np.zeros((polygon_count,), dtype=np.int64)
     uncertain = np.zeros((polygon_count,), dtype=np.int64)
     starts = points.reshape((-1, 2))
     stops = np.roll(points, -1, axis=1).reshape((-1, 2))
-    # An exact polygon coordinate axis keeps the broad phase within polygons.
+    # A coordinate axis keeps broad-phase candidates within their polygons.
     group = np.repeat(np.arange(polygon_count, dtype=np.float64), corner_count)
     bvh = prepare_bvh(
         np.column_stack((np.minimum(starts, stops), group)),
         np.column_stack((np.maximum(starts, stops), group)),
         dtype=np.float64,
     )
-    candidate_count = 0
-    exceeded = False
     for first, second in bvh_overlap_pair_blocks(bvh, bvh, include_touching=True):
         keep = first < second
         first = first[keep]
         second = second[keep]
-        remaining = maximum_candidate_pairs - candidate_count
-        if first.size > remaining:
-            first = first[:remaining]
-            second = second[:remaining]
-            exceeded = True
-        candidate_count += first.size
-        if first.size:
-            status = _classify_segments(
-                starts[first], stops[first], starts[second], stops[second], mode
-            )
-            gap = second - first
-            adjacent = (gap == 1) | (gap == corner_count - 1)
-            allowed = (status == SegmentIntersectionStatus.DISJOINT) | (
-                adjacent & (status == SegmentIntersectionStatus.ENDPOINT_CONTACT)
-            )
-            unresolved = status == SegmentIntersectionStatus.UNCERTAIN
-            polygon = first // corner_count
-            np.add.at(intersecting, polygon[~allowed & ~unresolved], 1)
-            np.add.at(uncertain, polygon[unresolved], 1)
-        if exceeded:
-            # A proven crossing remains invalid; every other loop is unresolved
-            # because unvisited candidate pairs may intersect.
-            uncertain += intersecting == 0
-            break
-    return intersecting, uncertain, candidate_count, exceeded
+        if first.size == 0:
+            continue
+        status = _classify_segments(
+            starts[first], stops[first], starts[second], stops[second], mode
+        )
+        gap = second - first
+        adjacent = (gap == 1) | (gap == corner_count - 1)
+        allowed = (status == SegmentIntersectionStatus.DISJOINT) | (
+            adjacent & (status == SegmentIntersectionStatus.ENDPOINT_CONTACT)
+        )
+        unresolved = status == SegmentIntersectionStatus.UNCERTAIN
+        polygon = first // corner_count
+        np.add.at(intersecting, polygon[~allowed & ~unresolved], 1)
+        np.add.at(uncertain, polygon[unresolved], 1)
+    return intersecting, uncertain
 
 
 def _extreme_turn(points: np.ndarray, mode: PredicateMode, /) -> PredicateResult:
@@ -884,30 +931,17 @@ def _extreme_turn(points: np.ndarray, mode: PredicateMode, /) -> PredicateResult
 
 
 def polygon_simplicity_2d(
-    vertices: Any,
-    /,
-    *,
-    mode: PredicateMode,
-    maximum_candidate_pairs: int = 5_000_000,
+    vertices: Any, /, *, mode: PredicateMode
 ) -> PolygonSimplicityResult:
     """Certify that closed vertex loops ``(..., n, 2)`` bound simple polygons.
 
     A loop is simple when non-adjacent edges are disjoint and adjacent edges
-    meet only at their shared vertex; repeated vertices therefore make a loop
-    self-intersecting. Candidate edge pairs come from a bounded BVH block stream
-    over exact edge boxes, partitioned by polygon; exhausting
-    ``maximum_candidate_pairs`` leaves every unproved loop ``UNCERTAIN``.
+    meet only at their shared vertex. Candidate edge pairs are streamed
+    completely from a BVH over exact edge boxes, partitioned by polygon.
     Host-only (``FILTERED`` or ``EXACT``).
     """
 
     _require_host_mode(mode)
-    if isinstance(maximum_candidate_pairs, bool) or not isinstance(
-        maximum_candidate_pairs, (int, np.integer)
-    ):
-        raise TypeError("maximum_candidate_pairs must be an integer.")
-    capacity = int(maximum_candidate_pairs)
-    if capacity <= 0:
-        raise ValueError("maximum_candidate_pairs must be positive.")
     array = np.asarray(vertices)
     if array.ndim < 2 or array.shape[-2] < 3:
         raise ValueError("Polygon vertices must have shape (..., n >= 3, 2).")
@@ -924,12 +958,8 @@ def polygon_simplicity_2d(
             empty,
             empty.copy(),
             mode,
-            candidate_pair_count=0,
-            candidate_capacity_exceeded=False,
         )
-    intersecting, uncertain, candidate_count, exceeded = _edge_pair_evidence(
-        points, mode, capacity
-    )
+    intersecting, uncertain = _edge_pair_evidence(points, mode)
     status = np.where(
         intersecting > 0,
         PolygonSimplicityStatus.SELF_INTERSECTING,
@@ -951,8 +981,6 @@ def polygon_simplicity_2d(
         intersecting.reshape(leading),
         uncertain.reshape(leading),
         mode,
-        candidate_pair_count=candidate_count,
-        candidate_capacity_exceeded=exceeded,
     )
 
 

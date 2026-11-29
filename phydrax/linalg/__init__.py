@@ -676,6 +676,8 @@ from ._sparse_factorizations import (
     PreparedSparseFactorization,
     refresh_sparse_factorization,
     refresh_sparse_factorization_values,
+    SparseEliminationSchedule,
+    SparseFactorDerivativeError,
     SparseFactorizationDiagnostics,
     SparseFactorizationKind,
     SparseFactorizationPlan,
@@ -703,10 +705,13 @@ from ._sparse_providers import (
 )
 from ._sparse_rank import (
     prepare_sparse_row_rank,
+    sparse_support_rank,
     SparseRowRankEvidence,
     SparseRowRankPolicy,
     SparseRowRankRefusal,
+    SparseSupportRank,
 )
+from ._sparse_supernodal import SupernodalAnalysis
 from ._sparse_triangular import (
     analyze_sparse_triangular,
     solve_sparse_triangular,
@@ -1240,7 +1245,9 @@ __all__ = [
     "SparseAssemblyCostEstimate",
     "SparseAssemblyPlan",
     "SparseAssemblyPolicy",
+    "SparseEliminationSchedule",
     "SparseCholesky",
+    "SparseFactorDerivativeError",
     "SparseFactorizationDiagnostics",
     "SparseFactorizationKind",
     "SparseFactorizationPlan",
@@ -1262,6 +1269,8 @@ __all__ = [
     "SparseRowRankEvidence",
     "SparseRowRankPolicy",
     "SparseRowRankRefusal",
+    "sparse_support_rank",
+    "SparseSupportRank",
     "SparseStorage",
     "SparseTriangularAnalysis",
     "SparseTriangularFactor",
@@ -1294,6 +1303,7 @@ __all__ = [
     "SubspaceCorrectionSweep",
     "SubspaceCorrectionTerm",
     "SumLinearOperator",
+    "SupernodalAnalysis",
     "SylvesterSolveResult",
     "SymmetricLowRankLinearOperator",
     "TaylorExponentialPlan",

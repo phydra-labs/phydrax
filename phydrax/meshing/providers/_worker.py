@@ -8,7 +8,8 @@ from __future__ import annotations
 import os
 import shutil
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
@@ -23,8 +24,7 @@ from ..._external_runtime import (
     NativeWorkerPolicy,
 )
 from ...logging import emit
-from ...typing import checked
-from .._contracts import MeshingFailure, MeshingFailureCategory, MeshingLimits
+from .._contracts import MeshingFailure, MeshingFailureCategory
 
 
 _REJECTION_CATEGORIES = {
@@ -150,43 +150,57 @@ class ProviderWorker:
                 raise _failure(self.provider, "startup", error) from error
             return self._worker
 
+    @contextmanager
+    def session_lock(self) -> Iterator[None]:
+        """Serialize compound operations against the active worker session."""
+        with self._lock:
+            yield
+
+    def active_identity(self) -> NativeWorkerIdentity | None:
+        """Return the identity of a live session without launching a new worker."""
+        with self._lock:
+            worker = self._worker
+            if worker is None or worker.closed or worker.exhausted:
+                return None
+            return worker.identity
+
     @property
     def identity(self) -> NativeWorkerIdentity:
         return self.session().identity
 
-    @checked
+    def call_with_identity(
+        self,
+        operation: str,
+        parameters: Mapping[str, Any],
+        arrays: Mapping[str, np.ndarray],
+        /,
+    ) -> tuple[NativeWorkerCall, NativeWorkerIdentity]:
+        """Invoke one operation and return its result with the owning session identity."""
+        # Holding the provider lock across the call keeps a concurrent caller from
+        # replacing or closing this session between its selection and its use.
+        with self._lock:
+            worker = self.session()
+            try:
+                call = worker.call(
+                    operation,
+                    parameters,
+                    arrays,
+                    timeout=self.policy.operation_timeout_seconds,
+                    maximum_input_bytes=self.policy.maximum_input_exchange_bytes,
+                    maximum_output_bytes=self.policy.maximum_output_exchange_bytes,
+                )
+            except NativeWorkerError as error:
+                raise _failure(self.provider, operation, error) from error
+            return call, worker.identity
+
     def call(
         self,
         operation: str,
         parameters: Mapping[str, Any],
         arrays: Mapping[str, np.ndarray],
         /,
-        *,
-        limits: MeshingLimits,
     ) -> NativeWorkerCall:
-        # Holding the provider lock across the call keeps a concurrent caller from
-        # replacing or closing this session between its selection and its use.
-        with self._lock:
-            worker = self.session()
-            try:
-                return worker.call(
-                    operation,
-                    parameters,
-                    arrays,
-                    timeout=limits.maximum_wall_seconds,
-                    maximum_input_bytes=limits.maximum_data_bytes,
-                    maximum_output_bytes=limits.maximum_data_bytes,
-                )
-            except NativeWorkerError as error:
-                raise _failure(self.provider, operation, error) from error
-
-    def memory_limit_evidence(self) -> str:
-        """Enforced-limit label describing how worker memory is bounded."""
-        return (
-            "worker_address_space"
-            if self.identity.memory_enforcement == "address-space-rlimit"
-            else "worker_peak_resident_audit"
-        )
+        return self.call_with_identity(operation, parameters, arrays)[0]
 
     def close(self) -> None:
         with self._lock:

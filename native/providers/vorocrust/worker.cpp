@@ -124,15 +124,22 @@ Value extract(worker::Request const& request) {
     if (!std::isfinite(mesh.vertices[index]))
       throw worker::Failure("library_failure", "VoroCrust output vertex is nonfinite");
 
+  std::uint64_t total_face_vertices = 0;
+  for (std::size_t face = 0; face < mesh.face_count; ++face) {
+    std::size_t const arity = mesh.faces[face][0];
+    if (arity < 3) throw worker::Failure("library_failure", "VoroCrust face has invalid arity");
+    if (arity > static_cast<std::uint64_t>(max_connectivity) - total_face_vertices)
+      throw std::length_error("VoroCrust connectivity exceeds its bound");
+    total_face_vertices += arity;
+  }
+
   std::vector<std::int64_t> offsets{0}, face_vertices, face_seeds;
   offsets.reserve(mesh.face_count + 1);
+  face_vertices.reserve(static_cast<std::size_t>(total_face_vertices));
   face_seeds.reserve(2 * mesh.face_count);
   for (std::size_t face = 0; face < mesh.face_count; ++face) {
     std::size_t const* record = mesh.faces[face];
     std::size_t const arity = record[0];
-    if (arity < 3) throw worker::Failure("library_failure", "VoroCrust face has invalid arity");
-    if (arity > static_cast<std::uint64_t>(max_connectivity) - face_vertices.size())
-      throw std::length_error("VoroCrust connectivity exceeds its bound");
     for (std::size_t entry = 1; entry <= arity; ++entry) {
       if (record[entry] >= mesh.vertex_count)
         throw worker::Failure("library_failure", "VoroCrust face vertex is out of range");

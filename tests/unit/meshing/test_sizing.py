@@ -28,7 +28,7 @@ def _mesh_scope(ids: Any) -> Any:
     )
 
 
-def test_sizing_scenario_1() -> None:
+def test_uniform_size_control_enforces_ordered_bounds() -> None:
     scope = _scope(2)
     control = phx.meshing.UniformSizeControl(
         scope,
@@ -46,6 +46,11 @@ def test_sizing_scenario_1() -> None:
             minimum_size=0.2,
             maximum_size=0.3,
         )
+
+
+def test_resolve_size_controls_rejects_hard_conflicts_and_resolves_mesh_geodesic() -> (
+    None
+):
     scope = phx.meshing.MeshingScope(
         "mesh",
         "r1",
@@ -74,6 +79,9 @@ def test_sizing_scenario_1() -> None:
     )
     assert report.field_id == field.field_id
     np.testing.assert_array_equal(field.sample_entity_ids, scope.entity_ids)
+
+
+def test_boundary_layer_schedule_and_periodic_constraint_invertibility() -> None:
     surface = _scope(2)
     target_surface = _scope(2, ids=(2,))
     volume = _scope(3)
@@ -95,6 +103,9 @@ def test_sizing_scenario_1() -> None:
     singular[0, 0] = 0.0
     with pytest.raises(ValueError, match="invertible"):
         phx.meshing.PeriodicConstraint(surface, surface, singular)
+
+
+def test_resolve_size_controls_grades_explicit_priority_on_mesh_geodesic() -> None:
     vertices = _mesh_scope((10, 20, 30))
     refined = _mesh_scope((10,))
     coarse = phx.meshing.UniformSizeControl(vertices, 1.0, maximum_growth_rate=1.2)
@@ -114,7 +125,7 @@ def test_sizing_scenario_1() -> None:
     assert report.maximum_gradation_violation <= 1.0e-12
 
 
-def test_sizing_scenario_2() -> None:
+def test_proximity_size_control_uses_facing_normals_and_requires_normals() -> None:
     source = _mesh_scope((1,))
     target = _mesh_scope((2,))
     control = phx.meshing.ProximitySizeControl(source, target, 3, maximum_size=1.0)
@@ -149,6 +160,9 @@ def test_sizing_scenario_2() -> None:
         phx.meshing.resolve_size_controls(
             (control,), points, entities, phx.meshing.SizeFieldDomain.SAMPLE_CLOUD
         )
+
+
+def test_size_field_metric_converts_isotropic_sizes_and_checks_entity_ids() -> None:
     scope = _mesh_scope((4, 5))
     field, _ = phx.meshing.resolve_size_controls(
         (phx.meshing.UniformSizeControl(scope, 0.25),),
@@ -160,6 +174,9 @@ def test_sizing_scenario_2() -> None:
     np.testing.assert_allclose(metric.values, np.tile(16.0 * np.eye(2), (2, 1, 1)))
     with pytest.raises(ValueError, match="entity IDs"):
         phx.meshing.size_field_metric(field, _mesh_scope((4, 6)))
+
+
+def test_normalize_mesh_metric_clamps_size_anisotropy_and_gradation() -> None:
     metric = phx.meshing.MeshMetricSamples(
         _mesh_scope((1, 2)),
         np.asarray((np.diag((1.0, 10_000.0)), np.diag((0.01, 1.0)))),

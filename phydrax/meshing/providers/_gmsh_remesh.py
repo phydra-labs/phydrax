@@ -14,9 +14,14 @@ import numpy as np
 
 from ..._identity import SemanticProvenance
 from ..._physical import SpatialCoordinateContract
-from ...discretization import CellMesh
-from ...geometry.simplicial import TriangleMesh
-from ...geometry.surface import SurfaceAuditPolicy, SurfaceMetadata, SurfaceModel
+from ...discretization import CellMesh, PolygonalConnectivity
+from ...geometry.simplicial import TriangleMesh, TriangleMeshQueryIndex
+from ...geometry.surface import (
+    SurfaceAuditPolicy,
+    SurfaceAuditReport,
+    SurfaceMetadata,
+    SurfaceModel,
+)
 from .._association import GeometryAssociation, GeometryAssociationKind
 from .._canonical import canonicalize_cell_mesh
 from .._contracts import (
@@ -88,9 +93,10 @@ def _surface_triangles(mesh: CellMesh, /) -> np.ndarray:
 
 def _euler_characteristic(mesh: CellMesh, /) -> int:
     connectivity = mesh.connectivity
+    if not isinstance(connectivity, PolygonalConnectivity):
+        raise TypeError("Surface Euler characteristic requires PolygonalConnectivity.")
     return (
         mesh.coordinates.shape[0]
-        # ty: ignore[unresolved-attribute]
         - np.asarray(connectivity.edges).shape[0]
         + _surface_triangles(mesh).shape[0]
     )
@@ -183,15 +189,23 @@ def _apply_remeshing_sizes(
     return tuple(fields), view
 
 
-def _nearest_source_cells(
-    source: SurfaceModel, points: np.ndarray, /
-) -> tuple[np.ndarray, np.ndarray]:
-    query_mesh = TriangleMesh(
+def _source_query_index(source: SurfaceModel, /) -> TriangleMeshQueryIndex:
+    return TriangleMesh(
         np.asarray(source.mesh.coordinates, dtype=np.float64),
         _surface_triangles(source.mesh),
         source_id=f"{source.mesh.mesh_id}:remesh-query",
-    )
-    query = query_mesh.query_index().query(jnp.asarray(points))
+    ).query_index()
+
+
+def _nearest_source_cells(
+    source: SurfaceModel,
+    points: np.ndarray,
+    /,
+    *,
+    query_index: TriangleMeshQueryIndex | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    index = _source_query_index(source) if query_index is None else query_index
+    query = index.query(jnp.asarray(points))
     return (
         np.asarray(query.face_index, dtype=np.int64),
         np.asarray(query.distance, dtype=np.float64),
@@ -204,9 +218,12 @@ def _oriented_surface(
     triangles: np.ndarray,
     closed: bool,
     /,
+    *,
+    source_query: TriangleMeshQueryIndex | None = None,
 ) -> tuple[SurfaceModel, float]:
     """Orient the remeshed surface like its source; report the agreement fraction."""
     source = plan.source
+    index = _source_query_index(source) if source_query is None else source_query
     metadata = SurfaceMetadata(
         source_id=source.metadata.source_id,
         source_revision=source.metadata.source_revision,
@@ -230,7 +247,9 @@ def _oriented_surface(
         faces = _surface_triangles(model.mesh)
         corners = mesh_points[faces]
         normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-        nearest, _ = _nearest_source_cells(source, np.mean(corners, axis=1))
+        nearest, _ = _nearest_source_cells(
+            source, np.mean(corners, axis=1), query_index=index
+        )
         source_points = np.asarray(source.mesh.coordinates, dtype=np.float64)
         source_faces = _surface_triangles(source.mesh)[nearest]
         source_corners = source_points[source_faces]
@@ -263,7 +282,14 @@ class _RemeshedSurface:
 
 
 def _canonical_surface(
-    plan: Any, node_tags: Any, points: Any, top: Any, closed: bool, /
+    plan: Any,
+    node_tags: Any,
+    points: Any,
+    top: Any,
+    closed: bool,
+    /,
+    *,
+    source_query: TriangleMeshQueryIndex | None = None,
 ) -> _RemeshedSurface:
     top_vertices = {
         rows.block_name: _local_connectivity(node_tags, rows.vertices) for rows in top
@@ -288,7 +314,11 @@ def _canonical_surface(
     keys = np.sort(corners, axis=1)
     row_order = np.lexsort(tuple(keys[:, column] for column in range(2, -1, -1)))
     surface, agreement = _oriented_surface(
-        plan, points[corner_nodes], corners[row_order], closed
+        plan,
+        points[corner_nodes],
+        corners[row_order],
+        closed,
+        source_query=source_query,
     )
     return _RemeshedSurface(
         surface,
@@ -303,12 +333,20 @@ def _canonical_surface(
 
 
 def _fidelity_section(
-    plan: Any, points: np.ndarray, remeshed: _RemeshedSurface, /
+    plan: Any,
+    points: np.ndarray,
+    remeshed: _RemeshedSurface,
+    /,
+    *,
+    source_query: TriangleMeshQueryIndex | None = None,
+    source_audit: SurfaceAuditReport | None = None,
+    target_audit: SurfaceAuditReport | None = None,
 ) -> tuple[_EvidenceSection, np.ndarray, np.ndarray]:
     """Two-sided vertex deviation and topological invariants against the source."""
     source = plan.source
     reconstruction = plan.reconstruction
-    _, forward = _nearest_source_cells(source, points)
+    index = _source_query_index(source) if source_query is None else source_query
+    _, forward = _nearest_source_cells(source, points, query_index=index)
     remesh_query = TriangleMesh(
         np.asarray(remeshed.mesh.coordinates, dtype=np.float64),
         _surface_triangles(remeshed.mesh),
@@ -321,9 +359,13 @@ def _fidelity_section(
     cell_points = np.asarray(remeshed.mesh.coordinates, dtype=np.float64)[
         _surface_triangles(remeshed.mesh)
     ]
-    nearest, residuals = _nearest_source_cells(source, np.mean(cell_points, axis=1))
-    source_audit = source.audit()
-    target_audit = remeshed.surface.audit()
+    nearest, residuals = _nearest_source_cells(
+        source, np.mean(cell_points, axis=1), query_index=index
+    )
+    resolved_source_audit = source.audit() if source_audit is None else source_audit
+    resolved_target_audit = (
+        remeshed.surface.audit() if target_audit is None else target_audit
+    )
     source_euler = _euler_characteristic(source.mesh)
     target_euler = _euler_characteristic(remeshed.mesh)
     deviation = max(float(np.max(forward)), float(np.max(backward)))
@@ -332,23 +374,30 @@ def _fidelity_section(
         issues.append("surface_deviation")
     if (
         source_euler != target_euler
-        or source_audit.component_count != target_audit.component_count
-        or source_audit.boundary_loop_count != target_audit.boundary_loop_count
+        or resolved_source_audit.component_count != resolved_target_audit.component_count
+        or resolved_source_audit.boundary_loop_count
+        != resolved_target_audit.boundary_loop_count
     ):
         issues.append("surface_topology")
     section = _EvidenceSection(
         (
             ("surface_maximum_deviation", reconstruction.maximum_deviation),
             ("surface_euler_characteristic", float(source_euler)),
-            ("surface_component_count", float(source_audit.component_count)),
-            ("surface_boundary_loop_count", float(source_audit.boundary_loop_count)),
+            ("surface_component_count", float(resolved_source_audit.component_count)),
+            (
+                "surface_boundary_loop_count",
+                float(resolved_source_audit.boundary_loop_count),
+            ),
         ),
         (
             ("surface_maximum_remesh_to_source_distance", float(np.max(forward))),
             ("surface_maximum_source_to_remesh_distance", float(np.max(backward))),
             ("surface_euler_characteristic", float(target_euler)),
-            ("surface_component_count", float(target_audit.component_count)),
-            ("surface_boundary_loop_count", float(target_audit.boundary_loop_count)),
+            ("surface_component_count", float(resolved_target_audit.component_count)),
+            (
+                "surface_boundary_loop_count",
+                float(resolved_target_audit.boundary_loop_count),
+            ),
             ("surface_orientation_agreement", remeshed.orientation_agreement),
         ),
         tuple(issues),
@@ -538,10 +587,11 @@ def _execute_remesh(
 ) -> CellMeshingResult:
     source = plan.source
     surface = plan.specification.surface
-    limits = surface.limits
     background = plan.background_metric
     geometry_order = surface.target.geometry_order
-    closed = bool(source.audit().closed)
+    source_audit = source.audit()
+    closed = bool(source_audit.closed)
+    source_query = _source_query_index(source)
     target = _configure_remeshing(gmsh, plan)
     patch_count = _reconstruct(gmsh, plan)
     size_field_ids, view = _apply_remeshing_sizes(gmsh, target, background)
@@ -551,18 +601,8 @@ def _execute_remesh(
     order = np.argsort(node_tags, kind="stable")
     node_tags = node_tags[order]
     points = np.asarray(node_coordinates, dtype=np.float64).reshape((-1, 3))[order]
-    if points.shape[0] > limits.maximum_vertices:
-        raise MeshingFailure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "Generated Gmsh mesh exceeds maximum_vertices.",
-        )
     top = _element_rows(gmsh, 2, geometry_order)
     cell_count = sum(rows.tags.size for rows in top)
-    if cell_count > limits.maximum_cells:
-        raise MeshingFailure(
-            MeshingFailureCategory.RESOURCE_EXHAUSTED,
-            "Generated Gmsh mesh exceeds maximum_cells.",
-        )
     if len(top) != 1 or top[0].cell_kind != "triangle":
         raise MeshingFailure(
             MeshingFailureCategory.CONVERSION_FAILED,
@@ -570,7 +610,9 @@ def _execute_remesh(
             stage=MeshingStageKind.CANONICALIZATION.value,
         )
     native = _native_quality(gmsh, top)
-    remeshed = _canonical_surface(plan, node_tags, points, top, closed)
+    remeshed = _canonical_surface(
+        plan, node_tags, points, top, closed, source_query=source_query
+    )
     surface_audit = remeshed.surface.audit(
         SurfaceAuditPolicy(require_closed=closed, require_outward_orientation=closed)
     )
@@ -593,7 +635,14 @@ def _execute_remesh(
         geometry_order,
         True,
     )
-    fidelity, nearest, residuals = _fidelity_section(plan, points, remeshed)
+    fidelity, nearest, residuals = _fidelity_section(
+        plan,
+        points,
+        remeshed,
+        source_query=source_query,
+        source_audit=source_audit,
+        target_audit=surface_audit,
+    )
     organization = _organization(plan, remeshed, nearest, residuals)
     corner_points = points[remeshed.corner_nodes]
     sections = (
@@ -611,6 +660,7 @@ def _execute_remesh(
     )
     audit, compliance = _audit_gmsh_mesh(
         surface,
+        plan.source,
         plan.specification.specification_id,
         curved.geometry,
         organization,
@@ -620,6 +670,7 @@ def _execute_remesh(
         False,
         len(size_field_ids),
         sections,
+        reference_query=source_query,
     )
     if not compliance.passed:
         raise MeshingFailure(
@@ -645,8 +696,6 @@ def _execute_remesh(
         version,
         MeshingExecutionMode.IN_PROCESS,
         deterministic=plan.options.num_threads == 1,
-        enforced_limits=("vertices", "cells"),
-        unenforced_limits=("provider_workspace", "converted_arrays", "wall_time"),
     )
     provenance = SemanticProvenance(
         {

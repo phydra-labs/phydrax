@@ -1,11 +1,12 @@
+import hashlib
 from typing import Any
 
-import meshio
 import numpy as np
 import pytest
 
 import phydrax as phx
 from phydrax.discretization._cell_ordering import (
+    is_serendipity_cell_type,
     MESHIO_CELL_TYPES,
     meshio_reference_nodes,
     reference_node_permutation,
@@ -15,6 +16,12 @@ from phydrax.interchange._mesh_arrays import (
     MeshArrayAssociation,
     MeshArrayBlock,
     MeshArrayField,
+)
+from phydrax.interchange._mesh_table import (
+    NativeCellBlock,
+    NativeMeshData,
+    read_native_mesh_file,
+    write_native_mesh_file,
 )
 from phydrax.meshing._interop import export_mesh_array_artifact
 
@@ -44,6 +51,59 @@ def _policy(*, allow_lossy: Any = False) -> Any:
     return phx.meshing.MeshInteropPolicy(
         phx.SpatialCoordinateContract.si(), allow_lossy=allow_lossy
     )
+
+
+@pytest.mark.parametrize(
+    ("extension", "profile"), (("msh", "gmsh"), ("vtk", "vtk"), ("vtu", "vtu"))
+)
+def test_mesh_file_identity_is_location_independent(
+    tmp_path: Any, extension: str, profile: str
+) -> None:
+    left, right = tmp_path / "left", tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    first, second = left / f"a.{extension}", right / f"b.{extension}"
+    points = np.asarray(
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), dtype=np.float64
+    )
+    blocks = (NativeCellBlock("triangle", np.asarray(((0, 1, 2),), dtype=np.int32)),)
+    write_native_mesh_file(first, NativeMeshData(points, blocks), file_profile=profile)
+    second.write_bytes(first.read_bytes())
+    a, report_a = phx.meshing.read_mesh_array_artifact(first, _policy(allow_lossy=True))
+    b, report_b = phx.meshing.read_mesh_array_artifact(second, _policy(allow_lossy=True))
+    assert a.source_id == b.source_id
+    assert a.source_id == (
+        f"{'gmsh' if extension == 'msh' else extension}-"
+        f"{hashlib.sha256(first.read_bytes()).hexdigest()[:16]}"
+    )
+    assert a.artifact_id == b.artifact_id
+    assert report_a.report_id == report_b.report_id
+    assert a.source_path == str(first.absolute())
+    assert b.source_path == str(second.absolute())
+    write_native_mesh_file(
+        second, NativeMeshData(points * 2.0, blocks), file_profile=profile
+    )
+    changed, _ = phx.meshing.read_mesh_array_artifact(second, _policy(allow_lossy=True))
+    assert changed.source_id != a.source_id
+    assert changed.artifact_id != a.artifact_id
+
+
+def test_native_artifact_export_is_not_admitted_by_reader_entity_limits() -> None:
+    mesh = _mesh()
+    geometry = phx.discretization.CellGeometrySpec.affine(mesh)
+    policy = phx.meshing.MeshInteropPolicy(
+        phx.SpatialCoordinateContract.si(),
+        maximum_vertices=1,
+        maximum_cells=1,
+    )
+    artifact, report = export_mesh_array_artifact(mesh, geometry, policy)
+    restored = phx.meshing.import_cell_mesh(artifact, _policy())
+    assert report.status == phx.interchange.AdapterStatus.LOSSLESS
+    np.testing.assert_array_equal(restored.mesh.vertex_global_ids, mesh.vertex_global_ids)
+    np.testing.assert_array_equal(
+        restored.mesh.blocks[0].global_ids, mesh.blocks[0].global_ids
+    )
+    np.testing.assert_array_equal(restored.geometry.coordinates, geometry.coordinates)
 
 
 def test_vtu_roundtrip_preserves_ids_and_attributes_by_entity_identity(
@@ -97,7 +157,7 @@ def test_external_metadata_loss_requires_permission_before_writing(tmp_path: Any
     assert not path.exists()
 
 
-def test_native_contracts() -> None:
+def test_native_artifact_roundtrip_preserves_mesh_and_organization_identities() -> None:
     original = _mesh()
     mesh = phx.discretization.CellMesh(
         original.coordinates,
@@ -158,47 +218,64 @@ def test_native_contracts() -> None:
             restored.mesh.entity_set(dimension).entity_ids,
             mesh.entity_set(dimension).entity_ids,
         )
-    for cell_type in tuple(MESHIO_CELL_TYPES):
-        kind, order, corners = MESHIO_CELL_TYPES[cell_type]
-        points = meshio_reference_nodes(cell_type)
-        vertex_ids = np.arange(corners, dtype=np.int64)[::-1] + 100
-        mesh = phx.discretization.CellMesh(
-            points[:corners],
-            (
-                phx.discretization.CellBlock(
-                    "named-block",
-                    kind,
-                    np.arange(corners, dtype=np.int32)[None, :],
-                    global_ids=np.asarray((500,)),
-                ),
+
+
+@pytest.mark.parametrize(
+    "cell_type",
+    tuple(MESHIO_CELL_TYPES),
+    ids=tuple(MESHIO_CELL_TYPES),
+)
+def test_native_artifact_roundtrip_preserves_cell_type_geometry_and_ids(
+    cell_type: str,
+) -> None:
+    kind, order, corners = MESHIO_CELL_TYPES[cell_type]
+    points = meshio_reference_nodes(cell_type)
+    vertex_ids = np.arange(corners, dtype=np.int64)[::-1] + 100
+    mesh = phx.discretization.CellMesh(
+        points[:corners],
+        (
+            phx.discretization.CellBlock(
+                "named-block",
+                kind,
+                np.arange(corners, dtype=np.int32)[None, :],
+                global_ids=np.asarray((500,)),
             ),
-            vertex_global_ids=vertex_ids,
-        )
+        ),
+        vertex_global_ids=vertex_ids,
+    )
+    if is_serendipity_cell_type(cell_type):
+        element = phx.discretization.serendipity_element(kind, order)
+    elif order >= 3:
+        element = phx.discretization.equispaced_lagrange_element(kind, order)
+    else:
         element = phx.discretization.lagrange_element(kind, order)
-        permutation = reference_node_permutation(cell_type, element.reference_nodes)
-        curved_points = points.copy()
-        if order > 1:
-            curved_points[corners:, 0] += 0.03125
-        geometry = phx.discretization.CellGeometrySpec(
-            {"named-block": element}, {"named-block": permutation[None, :]}, curved_points
-        )
-        point_ids = np.concatenate(
-            (vertex_ids, np.arange(points.shape[0] - corners, dtype=np.int64) + 1000)
-        )
-        artifact, report = export_mesh_array_artifact(
-            mesh, geometry, _policy(), point_global_ids=point_ids
-        )
-        restored = phx.meshing.import_cell_mesh(artifact, _policy())
-        assert report.status == phx.interchange.AdapterStatus.LOSSLESS
-        np.testing.assert_array_equal(
-            artifact.blocks[0].connectivity, np.arange(points.shape[0])[None, :]
-        )
-        np.testing.assert_array_equal(restored.artifact.point_global_ids, point_ids)
-        np.testing.assert_array_equal(
-            restored.geometry.geometry_dofs[0], permutation[None, :]
-        )
-        np.testing.assert_array_equal(restored.geometry.coordinates, curved_points)
-        np.testing.assert_array_equal(restored.mesh.vertex_global_ids, vertex_ids)
+    permutation = reference_node_permutation(cell_type, element.reference_nodes)
+    curved_points = points.copy()
+    if order > 1:
+        curved_points[corners:, 0] += 0.03125
+    geometry = phx.discretization.CellGeometrySpec(
+        {"named-block": element}, {"named-block": permutation[None, :]}, curved_points
+    )
+    point_ids = np.concatenate(
+        (vertex_ids, np.arange(points.shape[0] - corners, dtype=np.int64) + 1000)
+    )
+    artifact, report = export_mesh_array_artifact(
+        mesh, geometry, _policy(), point_global_ids=point_ids
+    )
+    restored = phx.meshing.import_cell_mesh(artifact, _policy())
+    assert report.status == phx.interchange.AdapterStatus.LOSSLESS
+    np.testing.assert_array_equal(
+        artifact.blocks[0].connectivity, np.arange(points.shape[0])[None, :]
+    )
+    np.testing.assert_array_equal(restored.artifact.point_global_ids, point_ids)
+    np.testing.assert_array_equal(
+        restored.geometry.geometry_dofs[0], permutation[None, :]
+    )
+    np.testing.assert_array_equal(restored.geometry.coordinates, curved_points)
+    np.testing.assert_array_equal(restored.mesh.vertex_global_ids, vertex_ids)
+
+
+def test_native_artifact_roundtrip_preserves_permuted_geometry_nodes() -> None:
     mesh = _mesh()
     permutation = np.asarray((2, 0, 3, 1))
     inverse = np.argsort(permutation)
@@ -215,6 +292,9 @@ def test_native_contracts() -> None:
     np.testing.assert_array_equal(restored.mesh.vertex_global_ids, mesh.vertex_global_ids)
     np.testing.assert_array_equal(restored.mesh.coordinates, mesh.coordinates)
     np.testing.assert_array_equal(restored.geometry.coordinates, geometry.coordinates)
+
+
+def test_native_artifact_import_rejects_mismatched_coordinate_contract() -> None:
     mesh = _mesh()
     artifact, _ = export_mesh_array_artifact(
         mesh, phx.discretization.CellGeometrySpec.affine(mesh), _policy()
@@ -319,7 +399,7 @@ def test_partial_attribute_is_preserved_natively_and_reported_externally(
     )
     assert "attribute.selection" in {loss.path for loss in exported.report.losses}
     assert "selection" not in exported.report.preserved_fields
-    assert "selection" not in meshio.read(exported.path).point_data
+    assert "selection" not in read_native_mesh_file(exported.path).point_data
 
 
 def test_external_codec_field_loss_is_reported(tmp_path: Any) -> None:
@@ -339,18 +419,20 @@ def test_import_gmsh_named_regions_require_explicit_loss_permission(
     tmp_path: Any,
 ) -> None:
     path = tmp_path / "regions.msh"
-    meshio.write(
+    write_native_mesh_file(
         path,
-        meshio.Mesh(
-            np.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))),
-            [("triangle", np.asarray(((0, 1, 2),)))],
-            field_data={"wall": np.asarray((7, 2))},
+        NativeMeshData(
+            np.asarray(
+                ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), dtype=np.float64
+            ),
+            (NativeCellBlock("triangle", np.asarray(((0, 1, 2),), dtype=np.int32)),),
+            field_data={"wall": np.asarray((7, 2), dtype=np.int32)},
             cell_data={
-                "gmsh:physical": [np.asarray((7,))],
-                "gmsh:geometrical": [np.asarray((1,))],
+                "gmsh:physical": (np.asarray((7,), dtype=np.int32),),
+                "gmsh:geometrical": (np.asarray((1,), dtype=np.int32),),
             },
         ),
-        file_format="gmsh22",
+        file_profile="gmsh",
     )
     with pytest.raises(ValueError, match="field_data"):
         phx.meshing.read_mesh_array_artifact(path, _policy())
@@ -366,13 +448,14 @@ def test_high_order_point_field_projection_is_not_silently_lossless(
 ) -> None:
     path = tmp_path / "high-order.vtu"
     points = meshio_reference_nodes("triangle6")
-    meshio.write(
+    write_native_mesh_file(
         path,
-        meshio.Mesh(
+        NativeMeshData(
             points,
-            [("triangle6", np.arange(6)[None, :])],
-            point_data={"temperature": np.arange(6, dtype="float64")},
+            (NativeCellBlock("triangle6", np.arange(6, dtype=np.int64)[None, :]),),
+            point_data={"temperature": np.arange(6, dtype=np.float64)},
         ),
+        file_profile="vtu",
     )
     with pytest.raises(ValueError, match="nonvertex_values"):
         phx.meshing.import_cell_mesh(path, _policy())
@@ -387,20 +470,29 @@ def test_import_orders_mixed_surface_blocks_without_changing_cell_fields(
     tmp_path: Any,
 ) -> None:
     path = tmp_path / "mixed.vtu"
-    points = np.asarray(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (2.0, 0.0)))
-    meshio.write(
+    points = np.asarray(
+        ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (2.0, 0.0)), dtype=np.float64
+    )
+    write_native_mesh_file(
         path,
-        meshio.Mesh(
+        NativeMeshData(
             points,
-            [
-                ("quad", np.asarray(((0, 1, 2, 3),))),
-                ("triangle", np.asarray(((1, 4, 2),))),
-            ],
+            (
+                NativeCellBlock("quad", np.asarray(((0, 1, 2, 3),), dtype=np.int64)),
+                NativeCellBlock("triangle", np.asarray(((1, 4, 2),), dtype=np.int64)),
+            ),
             cell_data={
-                "value": [np.asarray((7,)), np.asarray((9,))],
-                "phydrax_cell_global_ids": [np.asarray((80,)), np.asarray((20,))],
+                "value": (
+                    np.asarray((7,), dtype=np.int64),
+                    np.asarray((9,), dtype=np.int64),
+                ),
+                "phydrax_cell_global_ids": (
+                    np.asarray((80,), dtype=np.int64),
+                    np.asarray((20,), dtype=np.int64),
+                ),
             },
         ),
+        file_profile="vtu",
     )
     restored = phx.meshing.import_cell_mesh(path, _policy())
     assert [block.cell_kind for block in restored.mesh.blocks] == [
@@ -428,7 +520,7 @@ def _artifact(blocks: Any, *, fields: Any = ()) -> Any:
     )
 
 
-def test_interop_scenario_1() -> None:
+def test_mesh_array_artifact_rejects_duplicate_block_names_and_cross_block_ids() -> None:
     first = MeshArrayBlock(
         "same", "triangle", "triangle", 1, np.asarray(((0, 1, 2),)), np.asarray((10,))
     )
@@ -442,6 +534,12 @@ def test_interop_scenario_1() -> None:
         _artifact((first, duplicate_name))
     with pytest.raises(ValueError, match="IDs.*across blocks"):
         _artifact((first, duplicate_id))
+
+
+def test_mesh_array_artifact_rejects_undeclared_block_and_duplicate_field_names() -> None:
+    first = MeshArrayBlock(
+        "same", "triangle", "triangle", 1, np.asarray(((0, 1, 2),)), np.asarray((10,))
+    )
     undeclared = MeshArrayField(
         "a", MeshArrayAssociation.CELL, np.asarray((7,)), block_name="missing"
     )
@@ -452,9 +550,24 @@ def test_interop_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="field names"):
         _artifact((first,), fields=(repeated, repeated))
-    for invalid in [np.asarray(((0.0, 1.5, 2.0),)), np.asarray(((False, True, True),))]:
-        with pytest.raises(TypeError, match="integers"):
-            MeshArrayBlock("a", "triangle", "triangle", 1, invalid, np.asarray((10,)))
+
+
+@pytest.mark.parametrize(
+    "invalid_kind",
+    ("float", "bool"),
+    ids=("float-connectivity", "bool-connectivity"),
+)
+def test_mesh_array_block_rejects_non_integer_connectivity(invalid_kind: str) -> None:
+    invalid = (
+        np.asarray(((0.0, 1.5, 2.0),), dtype=np.float64)
+        if invalid_kind == "float"
+        else np.asarray(((False, True, True),), dtype=np.bool_)
+    )
+    with pytest.raises(TypeError, match="integers"):
+        MeshArrayBlock("a", "triangle", "triangle", 1, invalid, np.asarray((10,)))
+
+
+def test_mesh_array_artifact_is_immutable_against_caller_array_mutation() -> None:
     connectivity = np.asarray(((0, 1, 2),))
     ids = np.asarray((10,))
     values = np.asarray((7.0,))
@@ -477,11 +590,19 @@ def test_interop_scenario_1() -> None:
         field.values,
     ):
         assert not array.flags.writeable
+
+
+def test_import_cell_mesh_rejects_malformed_high_order_connectivity_width() -> None:
     malformed = MeshArrayBlock(
         "bad", "triangle", "triangle6", 2, np.asarray(((0, 1, 2),)), np.asarray((1,))
     )
     with pytest.raises(ValueError, match="connectivity width"):
         phx.meshing.import_cell_mesh(_artifact((malformed,)), _policy())
+
+
+def test_export_high_order_mesh_without_point_ids_synthesizes_unique_ids_and_reports_loss() -> (
+    None
+):
     points = meshio_reference_nodes("triangle6")
     mesh = phx.discretization.CellMesh.from_triangles(
         points[:3], np.asarray(((0, 1, 2),)), vertex_global_ids=np.asarray((5, 0, 2))

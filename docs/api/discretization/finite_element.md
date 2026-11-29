@@ -106,6 +106,36 @@ Lowest-order scalar vertices and circulation incidence remain canonical.
 
 ::: phydrax.discretization.CellGeometrySpec
 
+For equations posed on a retained source surface rather than its faceted
+carrier, construct `SurfaceFiniteElementGeometry.from_result(result, source_query)`
+and pass it as `source_surface` to `FiniteElementPlan`. The binding proves the
+current source restrictions, cell admissibility, and pointwise agreement of
+neighboring cell traces. Physical quadrature points, Jacobians, and metric factors
+use this source map in both assembled and local variational actions.
+
+`coordinate_spec` remains the independently retained mesh carrier; it is not
+replaced by flattened parameter coordinates. The source-surface route currently
+accepts triangular cells and untwisted, identity-mapped H1 P1 fields with scalar
+reference bases. Changed carrier coordinates or source-map data invalidate the
+binding. Source-surface facet quadrature and geometry differentiation are
+explicitly unsupported; state-only differentiation remains available. Source
+geometry fidelity and PDE discretization error remain separate scientific claims.
+
+Affine parameter charts retain their exact rational semantics; directed
+coefficient-rounding bounds describe their floating-point realization separately.
+Pole and cross-patch continuity is not inferred from matching vertex coordinates.
+Admitted source-bound sphere and torus maps use radial and normal-fiber charts,
+respectively, with independent embedding and degree/coverage proofs. Capped
+cylinder maps use proved circle-rim fans and matching native rim parameters.
+These routes require their actual source and topology premises; surface names
+or approximately equal dimensions do not establish admission.
+
+A circle-fan apex has a physical point value but no unique Jacobian. Use
+`evaluate_points` for point values, including apex degrees of freedom; derivative
+evaluation at that apex is refused rather than replaced with a fabricated tangent.
+
+::: phydrax.discretization.SurfaceFiniteElementGeometry
+
 ---
 
 ::: phydrax.discretization.FiniteElementFieldSpec
@@ -243,13 +273,18 @@ extends the boundary displacement to the interior along the policy's
 `HARMONIC` (graph-Laplacian extension), `LINEAR_ELASTICITY` (finite-element elasticity
 with Jacobian stiffening `E = (J_max / J)**chi`), `WINSLOW` (inverse harmonic map with
 an inversion barrier), `MMPDE` (steady state of the Huang–Russell moving-mesh PDE for a
-monitor passed to `realize(..., monitor=...)`, relaxation time `tau`), and `PRESCRIBED`
+`AbstractMeshMonitor` passed to `realize(..., monitor=...)`, relaxation time `tau`), and
+`PRESCRIBED`
 (the provider realizes every vertex). Linear routes solve matrix-free element tensors
 through one prepared Krylov solve; nonlinear routes solve their stationarity equations
 through `phydrax.nonlinear` with implicit root derivatives, so realizations are
 differentiable in the boundary design and the monitor parameters.
 `FiniteElementMotionExtension` is the reusable route owner consumed by fixed-connectivity
 finite-volume ALE and variable-patch ALE.
+A monitor is a callable PyTree (`AbstractMeshMonitor` subclass): its array fields are the
+dynamic parameters and its class and other fields the static structure. Outside an
+enclosing trace `extend` runs as one compiled program owned by the extension, so repeated
+solves with new boundary or monitor values reuse it and release it with the extension.
 
 `realize(design, numeric_version=...)` requires a nonempty caller-owned identifier for
 the proposed numeric coordinate state. That version participates in runtime identity
@@ -276,6 +311,10 @@ host-epoch Bernstein certificate of a moved state.
 ---
 
 ::: phydrax.discretization.FiniteElementMotionExtensionResult
+
+---
+
+::: phydrax.discretization.AbstractMeshMonitor
 
 ---
 
@@ -749,6 +788,14 @@ differentiates it by the implicit function theorem.
 ---
 
 ::: phydrax.discretization.prepare_l2_projection_transfer
+
+---
+
+::: phydrax.solver.FiniteElementAcceptedState
+
+---
+
+::: phydrax.solver.FiniteElementAcceptedFieldLayout
 
 ---
 

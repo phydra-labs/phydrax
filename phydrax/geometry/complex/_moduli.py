@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import final
 
 import equinox as eqx
 import jax
@@ -15,6 +16,7 @@ from jax.typing import ArrayLike
 from ..._strict import StrictModule
 
 
+@final
 class TrainableHomogeneousHypersurface(StrictModule):
     """Fixed-support homogeneous polynomial with a declared projective gauge pivot."""
 
@@ -121,6 +123,7 @@ class TrainableHomogeneousHypersurface(StrictModule):
         return jnp.max(jnp.abs(self.pgl_slice @ self.coefficients))
 
 
+@final
 class HypersurfaceEpochEvidence(StrictModule):
     root_residuals: Array
     root_derivative_margins: Array
@@ -147,6 +150,7 @@ class HypersurfaceEpochEvidence(StrictModule):
         self.valid = jnp.asarray(valid, dtype=jnp.bool_)
 
 
+@final
 class PreparedHypersurfaceEpoch(StrictModule):
     """Fixed line/root/chart ancestry for one differentiable moduli epoch."""
 
@@ -209,29 +213,18 @@ class PreparedHypersurfaceEpoch(StrictModule):
     def continue_roots(
         self, hypersurface: TrainableHomogeneousHypersurface, /
     ) -> tuple[Array, HypersurfaceEpochEvidence]:
-        roots = self.roots
+        tangents = jnp.ones_like(self.roots)
 
         def line_value(root: Array) -> Array:
             return hypersurface(self.origins + root[:, None] * self.directions)
 
-        for _ in range(self.newton_iterations):
-            values = line_value(roots)
-            complex_derivatives = jax.vmap(
-                jax.jacfwd(
-                    lambda root, origin, direction: hypersurface(
-                        origin + root * direction
-                    ),
-                    holomorphic=True,
-                )
-            )(roots, self.origins, self.directions)
-            roots = roots - values / complex_derivatives
-        residuals = jnp.abs(line_value(roots))
-        derivatives = jax.vmap(
-            jax.jacfwd(
-                lambda root, origin, direction: hypersurface(origin + root * direction),
-                holomorphic=True,
-            )
-        )(roots, self.origins, self.directions)
+        def newton_step(_: Array, current: Array) -> Array:
+            values, derivatives = jax.jvp(line_value, (current,), (tangents,))
+            return current - values / derivatives
+
+        roots = jax.lax.fori_loop(0, self.newton_iterations, newton_step, self.roots)
+        final_values, derivatives = jax.jvp(line_value, (roots,), (tangents,))
+        residuals = jnp.abs(final_values)
         margins = jnp.abs(derivatives)
         pivot_margin = jnp.abs(hypersurface.coefficients[hypersurface.pivot])
         points = self.points(roots)
@@ -257,6 +250,7 @@ class PreparedHypersurfaceEpoch(StrictModule):
         )
 
 
+@final
 class CalabiYauCertificate(StrictModule):
     exact_degree_hypothesis: Array
     nonzero_polynomial: Array
@@ -326,6 +320,7 @@ class CalabiYauCertificate(StrictModule):
         self.ricci_flat_claim = False
 
 
+@final
 class CalabiYauModuliProblem(StrictModule):
     objective: Callable[[TrainableHomogeneousHypersurface, Array], Array]
     epoch: PreparedHypersurfaceEpoch
@@ -359,6 +354,7 @@ class CalabiYauModuliProblem(StrictModule):
         self.backtracking_steps = int(backtracking_steps)
 
 
+@final
 class CalabiYauModuliResult(StrictModule):
     hypersurface: TrainableHomogeneousHypersurface
     roots: Array
@@ -388,19 +384,22 @@ def solve_calabi_yau_moduli(
     potential_parameters: ArrayLike,
     /,
 ) -> CalabiYauModuliResult:
+    potential_parameters_ = jnp.asarray(potential_parameters)
+
+    def loss(coefficient: Array) -> Array:
+        family = initial.with_coefficients(coefficient)
+        return jnp.real(problem.objective(family, potential_parameters_))
+
+    loss_and_grad = jax.value_and_grad(loss)
     coefficients = initial.coefficients
     roots = problem.epoch.roots
     losses = []
     accepted = []
     evidence = problem.epoch.continue_roots(initial)[1]
     for _ in range(problem.steps):
-
-        def loss(coefficient: Array) -> Array:
-            family = initial.with_coefficients(coefficient)
-            return jnp.real(problem.objective(family, jnp.asarray(potential_parameters)))
-
-        current_loss, gradient = jax.value_and_grad(loss)(coefficients)
+        current_loss, gradient = loss_and_grad(coefficients)
         candidate = coefficients
+        candidate_loss = current_loss
         candidate_roots = roots
         candidate_evidence = evidence
         accepted_step = jnp.asarray(False)
@@ -415,6 +414,7 @@ def solve_calabi_yau_moduli(
                 & (proposed_loss <= current_loss)
             )
             candidate = jnp.where(take, proposed.coefficients, candidate)
+            candidate_loss = jnp.where(take, proposed_loss, candidate_loss)
             candidate_roots = jnp.where(take, proposed_roots, candidate_roots)
             candidate_evidence = jax.tree.map(
                 lambda new, old: jnp.where(take, new, old),
@@ -426,7 +426,7 @@ def solve_calabi_yau_moduli(
         coefficients = candidate
         roots = candidate_roots
         evidence = candidate_evidence
-        losses.append(loss(coefficients))
+        losses.append(candidate_loss)
         accepted.append(accepted_step)
     return CalabiYauModuliResult(
         initial.with_coefficients(coefficients),

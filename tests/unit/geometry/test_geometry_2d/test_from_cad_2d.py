@@ -6,26 +6,26 @@
 from typing import Any
 
 import jax
-import meshio
 import numpy as np
 import pytest
 import trimesh
 from jax import numpy as jnp
-from numpy.typing import ArrayLike
 
 import phydrax as phx
+from phydrax.interchange._mesh_table import NativeCellBlock, NativeMeshData
 
 
 @pytest.fixture
-def simple_square_mesh() -> Any:
-    # Create a simple square mesh using meshio
+def simple_square_mesh() -> NativeMeshData:
+    # Create a simple square mesh using the native mesh carrier
     points = np.array(
-        [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]]
+        [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]],
+        dtype=np.float64,
     )
-    cells: list[tuple[str, ArrayLike] | meshio.CellBlock] = [
-        ("triangle", np.array([[0, 1, 2], [0, 2, 3]]))
-    ]
-    return meshio.Mesh(points=points, cells=cells)
+    cells = (
+        NativeCellBlock("triangle", np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)),
+    )
+    return NativeMeshData(points=points, cells=cells)
 
 
 @pytest.fixture

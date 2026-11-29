@@ -138,8 +138,8 @@ channel=...)` prepares one labeled interior channel as a
 projection of scalar `ConformingH1` fields and `"l2-projection"` the (enhanced)
 L2 projection of every family, vector valued for H(div) and H(curl). The
 reconstruction's `approximation` is the channel, so projected interior values
-stay distinguishable from exact edge traces. Points are located in the
-star-kernel witness fans of the cells; the route is linear in the DOFs
+stay distinguishable from exact edge traces. Points are located in exact
+ear-clipped triangulations of the simple cells; the route is linear in the DOFs
 (projection coefficients, oriented local DOFs, scaled monomials) and is reused
 for every coefficient refresh. Projections are discontinuous across cells, so
 points on shared edges need a bound trace side.
@@ -202,6 +202,10 @@ specifications make mixed-space intent explicit.
 first consumer: it prepares a matrix-free degree-one H1 consistency plus
 projector-kernel stabilization action on star-visible, outward-oriented
 polyhedra, retaining volume, rank-margin, and polynomial-reproduction evidence.
+Shared planar faces are triangulated once by the exact polygon owner, retaining
+collinear boundary vertices as scalar DOFs. This avoids zero-area vertex-fan
+triangles without discarding DOFs or relaxing positive-volume, star-visibility,
+rank, or polynomial-consistency requirements.
 `prepare_polyhedral_polynomial_vem_3d` accepts the exact higher-degree
 face/cell-moment projector and consistency/stabilization tensors produced by
 the root-topology cubature route, and rejects rank loss or failed P_k

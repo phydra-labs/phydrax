@@ -49,7 +49,6 @@ __pycache__
 .DS_Store
 .pytest_cache
 .ruff_cache
-uv.lock
 AGENTS.md
 LLM.md
 scratch.py
@@ -188,6 +187,15 @@ benchmarks/*
 !benchmarks/clustering_minibatch_*.json
 # Accelerator-qualification compiled-region evidence driver (no retained record).
 !benchmarks/accelerator_region_evidence.py
+# Native meshing kernels against measured reference ceilings.
+!benchmarks/native_meshing.py
+!benchmarks/native_meshing_ceilings.json
+!benchmarks/native_meshing_mmg3d.py
+!benchmarks/surface_repair_comparison.py
+!benchmarks/_meshing_surfaces.py
+!benchmarks/native_meshing_inputs/
+!benchmarks/native_meshing_inputs/q2ring_pts.npy
+!benchmarks/native_meshing_inputs/q2ring_seg.npy
 # Unified particle, MPM, and H2/BBFMM benchmark drivers.
 !benchmarks/sph_viscoplastic_rheometry.py
 !benchmarks/mpm_sparse_g2p2g.py

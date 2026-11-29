@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from importlib import import_module, metadata
 
 import jax.numpy as jnp
@@ -36,7 +36,7 @@ from .._contracts import (
     VolumeMeshingSpec,
 )
 from .._result import CellMeshingResult, MeshingComplianceReport, MeshingRuntimeInfo
-from .._scope import MeshingEntityKind, MeshingScope
+from .._scope import MeshingScope
 from .._sizing import SizeControlStrength, UniformSizeControl
 from .._trace import (
     MeshingStageKind,
@@ -44,12 +44,7 @@ from .._trace import (
     MeshingStageStatus,
     MeshingTrace,
 )
-from ._conversion import (
-    _check_arrays,
-    _check_result_limits,
-    _fresh_ids,
-    _identity_report,
-)
+from ._conversion import _check_arrays, _fresh_ids, _identity_report
 
 
 _FTETWILD_LOCK = threading.Lock()
@@ -81,44 +76,54 @@ class FTetWildOptions:
             raise ValueError("maximum_iterations and maximum_threads must be positive.")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class FTetWildMeshingPlan:
     source: SurfaceModel
     specification: VolumeMeshingSpec
     options: FTetWildOptions
     audit_policy: CellMeshAuditPolicy
     support: ProviderSupportReport
-    plan_id: str = field(init=False)
+    plan_id: str
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.options, FTetWildOptions):
+    def __init__(
+        self,
+        source: SurfaceModel,
+        specification: VolumeMeshingSpec,
+        options: FTetWildOptions,
+        audit_policy: CellMeshAuditPolicy,
+        support: ProviderSupportReport | None = None,
+    ) -> None:
+        if not isinstance(options, FTetWildOptions):
             raise TypeError("options must be FTetWildOptions.")
-        if not isinstance(self.audit_policy, CellMeshAuditPolicy):
+        if not isinstance(audit_policy, CellMeshAuditPolicy):
             raise TypeError("audit_policy must be CellMeshAuditPolicy.")
-        actual_support = FTetWildProvider(self.options).validate(
-            self.source, self.specification
-        )
+        actual_support = FTetWildProvider(options).validate(source, specification)
         actual_support.require_supported()
-        if actual_support.report_id != self.support.report_id:
+        if support is not None and actual_support.report_id != support.report_id:
             raise ValueError(
                 "support report is not bound to this source and specification."
             )
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "specification", specification)
+        object.__setattr__(self, "options", options)
+        object.__setattr__(self, "audit_policy", audit_policy)
+        object.__setattr__(self, "support", actual_support)
         object.__setattr__(
             self,
             "plan_id",
             canonical_fingerprint(
                 {
                     "kind": "ftetwild-meshing-plan",
-                    "source_mesh": self.source.mesh.mesh_id,
-                    "source_model": self.source.model_id,
-                    "specification": self.specification.specification_id,
-                    "envelope_distance": self.options.envelope_distance,
-                    "maximum_iterations": self.options.maximum_iterations,
-                    "stop_quality": self.options.stop_quality,
-                    "maximum_threads": self.options.maximum_threads,
-                    "skip_simplify": self.options.skip_simplify,
-                    "coarsen": self.options.coarsen,
-                    "audit_policy": self.audit_policy.policy_id,
+                    "source_mesh": source.mesh.mesh_id,
+                    "source_model": source.model_id,
+                    "specification": specification.specification_id,
+                    "envelope_distance": options.envelope_distance,
+                    "maximum_iterations": options.maximum_iterations,
+                    "stop_quality": options.stop_quality,
+                    "maximum_threads": options.maximum_threads,
+                    "skip_simplify": options.skip_simplify,
+                    "coarsen": options.coarsen,
+                    "audit_policy": audit_policy.policy_id,
                 }
             ),
         )
@@ -127,9 +132,18 @@ class FTetWildMeshingPlan:
         return FTetWildProvider(self.options).execute(self)
 
 
+def _effective_envelope(
+    options: FTetWildOptions, specification: VolumeMeshingSpec, /
+) -> float:
+    if specification.maximum_deviation is None:
+        return options.envelope_distance
+    return min(options.envelope_distance, specification.maximum_deviation)
+
+
 def _boundary(mesh: CellMesh, plan: FTetWildMeshingPlan) -> SurfaceModel:
     connectivity = mesh.connectivity
-    assert isinstance(connectivity, TetrahedralConnectivity)
+    if not isinstance(connectivity, TetrahedralConnectivity):
+        raise TypeError("fTetWild boundary extraction requires TetrahedralConnectivity.")
     boundary_mask = np.asarray(connectivity.boundary_faces)
     faces = np.asarray(connectivity.faces)[boundary_mask].copy()
     signs = np.zeros(len(connectivity.faces))
@@ -185,25 +199,11 @@ class FTetWildProvider:
         )
 
     @staticmethod
-    def whole_scope(source: SurfaceModel, /) -> MeshingScope:
-        if not isinstance(source, SurfaceModel):
-            raise TypeError("source must be SurfaceModel.")
-        faces = source.mesh.entity_set(2)
-        return MeshingScope(
-            source.metadata.source_id,
-            source.metadata.source_revision,
-            MeshingEntityKind.MESH,
-            2,
-            faces.entity_set_id,
-            faces.entity_ids,
-        )
-
-    @staticmethod
+    @checked
     def inspect_source(source: SurfaceModel, /) -> MeshingSourceDescriptor:
-        if not isinstance(source, SurfaceModel):
-            raise TypeError("source must be SurfaceModel.")
         connectivity = source.mesh.connectivity
-        assert isinstance(connectivity, PolygonalConnectivity)
+        if not isinstance(connectivity, PolygonalConnectivity):
+            raise TypeError("SurfaceModel source requires PolygonalConnectivity.")
         return MeshingSourceDescriptor(
             source.metadata.source_id,
             source.metadata.source_revision,
@@ -219,7 +219,7 @@ class FTetWildProvider:
     ) -> ProviderSupportReport:
         descriptor = self.inspect_source(source)
         unsupported = []
-        scope = self.whole_scope(source)
+        scope = MeshingScope.whole(source, 2)
         if specification.boundary_scope.scope_id != scope.scope_id:
             unsupported.append("fTetWild requires the entire exact source surface scope")
         target = specification.target
@@ -267,18 +267,32 @@ class FTetWildProvider:
                     unsupported.append(
                         "fTetWild uniform sizing is a soft target, not hard edge bounds"
                     )
+        if specification.maximum_deviation is not None:
+            if specification.maximum_deviation == 0.0:
+                unsupported.append(
+                    "fTetWild uses an envelope approximation and sampled audit; "
+                    "exact zero maximum_deviation is unsupported"
+                )
+        weakened = [
+            "sampled boundary envelope audit only",
+            "source entity lineage unavailable",
+        ]
+        if (
+            specification.maximum_deviation is not None
+            and specification.maximum_deviation > 0.0
+        ):
+            weakened.append(
+                "requested maximum_deviation audited by sampled boundary envelope only"
+            )
         return ProviderSupportReport(
             self.info,
             descriptor,
             specification,
             unsupported=tuple(unsupported),
-            weakened_guarantees=(
-                "sampled boundary envelope audit only",
-                "source entity lineage unavailable",
-                "native workspace and wall time are not bounded",
-            ),
+            weakened_guarantees=tuple(weakened),
         )
 
+    @checked
     def plan(
         self,
         source: SurfaceModel,
@@ -292,12 +306,11 @@ class FTetWildProvider:
             specification,
             self.options,
             CellMeshAuditPolicy() if audit_policy is None else audit_policy,
-            self.validate(source, specification),
         )
 
     @checked
     def execute(self, plan: FTetWildMeshingPlan, /) -> CellMeshingResult:
-        self.validate(plan.source, plan.specification).require_supported()
+        plan.support.require_supported()
         started = time.perf_counter()
         emit(
             "DEBUG",
@@ -328,8 +341,7 @@ class FTetWildProvider:
         faces = np.concatenate(
             [np.asarray(block.vertices, dtype=np.int32) for block in source.blocks]
         )
-        limits = plan.specification.limits
-        _check_arrays(points, faces, limits)
+        _check_arrays(points, faces)
         diagonal = float(np.linalg.norm(np.ptp(points, axis=0)))
         if diagonal <= 0 or not np.isfinite(diagonal):
             raise MeshingFailure(
@@ -337,7 +349,9 @@ class FTetWildProvider:
                 "Source bounding-box diagonal is invalid.",
             )
         size = plan.specification.size_controls[0]
-        assert isinstance(size, UniformSizeControl)
+        if not isinstance(size, UniformSizeControl):
+            raise TypeError("fTetWild requires UniformSizeControl sizing.")
+        effective_envelope = _effective_envelope(plan.options, plan.specification)
         # Native parameters are relative to the input bounding-box diagonal,
         # while the native contract carries physical coordinate-unit lengths.
         with _FTETWILD_LOCK:
@@ -346,7 +360,7 @@ class FTetWildProvider:
                     stop_quality=plan.options.stop_quality,
                     max_its=plan.options.maximum_iterations,
                     max_threads=plan.options.maximum_threads,
-                    epsilon=plan.options.envelope_distance / diagonal,
+                    epsilon=effective_envelope / diagonal,
                     edge_length_r=size.target_size / diagonal,
                     skip_simplify=plan.options.skip_simplify,
                     coarsen=plan.options.coarsen,
@@ -367,7 +381,7 @@ class FTetWildProvider:
                 ) from error
         points_out = np.asarray(points_out, dtype=np.float64)
         cells = np.asarray(cells)
-        _check_arrays(points_out, cells, limits)
+        _check_arrays(points_out, cells)
         if points_out.shape[1] != 3 or cells.shape[1] != 4:
             raise MeshingFailure(
                 MeshingFailureCategory.CONVERSION_FAILED,
@@ -405,11 +419,11 @@ class FTetWildProvider:
         )
         if (
             not np.all(np.isfinite(distances))
-            or sampled_deviation > plan.options.envelope_distance + tolerance
+            or sampled_deviation > effective_envelope + tolerance
         ):
             raise MeshingFailure(
                 MeshingFailureCategory.COMPLIANCE_FAILED,
-                f"Boundary deviation {sampled_deviation} exceeds envelope {plan.options.envelope_distance}.",
+                f"Boundary deviation {sampled_deviation} exceeds envelope {effective_envelope}.",
             )
         source_face_ids = np.concatenate(
             [np.asarray(block.global_ids) for block in source.blocks]
@@ -436,19 +450,24 @@ class FTetWildProvider:
             audit_policy=plan.audit_policy,
             associations=(association,),
         )
-        _check_result_limits(certified, limits)
         connectivity = mesh.connectivity
-        assert isinstance(connectivity, TetrahedralConnectivity)
+        if not isinstance(connectivity, TetrahedralConnectivity):
+            raise TypeError("fTetWild compliance requires TetrahedralConnectivity.")
         edges = np.asarray(connectivity.edges)
         lengths = np.linalg.norm(
             points_out[edges[:, 1]] - points_out[edges[:, 0]], axis=1
         )
+        requested_entries: list[tuple[str, float]] = [
+            ("soft_target_edge_length", size.target_size),
+            ("boundary_envelope", effective_envelope),
+        ]
+        if plan.specification.maximum_deviation is not None:
+            requested_entries.append(
+                ("requested_maximum_deviation", plan.specification.maximum_deviation)
+            )
         compliance = MeshingComplianceReport(
             plan.specification.specification_id,
-            requested=(
-                ("soft_target_edge_length", size.target_size),
-                ("boundary_envelope", plan.options.envelope_distance),
-            ),
+            requested=tuple(requested_entries),
             achieved=(
                 ("minimum_edge", float(lengths.min())),
                 ("maximum_edge", float(lengths.max())),
@@ -502,13 +521,6 @@ class FTetWildProvider:
                 f"wildmeshing {version}",
                 MeshingExecutionMode.IN_PROCESS,
                 deterministic=False,
-                enforced_limits=(
-                    "output_vertices",
-                    "output_cells",
-                    "output_incidence",
-                    "converted_arrays",
-                ),
-                unenforced_limits=("provider_workspace", "wall_time"),
             ),
             MeshingDerivativeMode.NONDIFFERENTIABLE,
             SemanticProvenance(

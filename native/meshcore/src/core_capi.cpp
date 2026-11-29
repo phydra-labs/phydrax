@@ -1,14 +1,16 @@
 //
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
 //
-// C ABI: library identity, batched predicates, and mesh handle accessors.
-#include <algorithm>
+// Layer 0 C ABI: library identity, parallel dispatch, and batched exact predicates.
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 #include "capi_guard.hpp"
-#include "mesh.hpp"
-#include "phydrax_meshcore.h"
+#include "floating_point_mode.hpp"
+#include "parallel.hpp"
+#include "phx_geom_base.h"
 #include "predicates.hpp"
 
 #ifndef PHX_MC_VERSION
@@ -20,6 +22,7 @@
 
 namespace {
 
+using phx::mc::GradualNearestScope;
 using phx::mc::addressable;
 using phx::mc::coordinate_in_domain;
 using phx::mc::guarded;
@@ -90,9 +93,31 @@ void phx_mc_exact_domain(int32_t* min_exponent, int32_t* max_exponent) {
   }
 }
 
+int32_t phx_mc_parallel_for(int64_t count, int64_t chunk_size, int32_t parallelism,
+                            phx_mc_parallel_chunk_callback callback, void* context) {
+  return guarded([&]() -> int32_t {
+    if (count < 0 || chunk_size <= 0 || parallelism <= 0 || callback == nullptr ||
+        static_cast<uint64_t>(count) > std::numeric_limits<std::size_t>::max() ||
+        static_cast<uint64_t>(chunk_size) > std::numeric_limits<std::size_t>::max()) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    const phx::mc::ParallelRequest request{static_cast<std::size_t>(chunk_size),
+                                           static_cast<uint32_t>(parallelism)};
+    return phx::mc::parallel_for(
+        static_cast<std::size_t>(count), request,
+        [callback, context](std::size_t begin, std::size_t end,
+                            phx::mc::ChunkContext& chunk) -> int32_t {
+          return callback(context, static_cast<int64_t>(begin), static_cast<int64_t>(end),
+                          static_cast<int64_t>(chunk.chunk_index));
+        });
+  });
+}
+
 int32_t phx_mc_orient2d(int64_t count, const double* a, const double* b, const double* c,
                         int8_t* signs) {
   return guarded([&]() -> int32_t {
+    const GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const double* arrays[3] = {a, b, c};
     const int32_t status = validate_batch(count, 2, arrays, 3, signs);
     if (status != PHX_MC_OK) {
@@ -108,6 +133,8 @@ int32_t phx_mc_orient2d(int64_t count, const double* a, const double* b, const d
 int32_t phx_mc_orient3d(int64_t count, const double* a, const double* b, const double* c,
                         const double* d, int8_t* signs) {
   return guarded([&]() -> int32_t {
+    const GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const double* arrays[4] = {a, b, c, d};
     const int32_t status = validate_batch(count, 3, arrays, 4, signs);
     if (status != PHX_MC_OK) {
@@ -121,9 +148,64 @@ int32_t phx_mc_orient3d(int64_t count, const double* a, const double* b, const d
   });
 }
 
+int32_t phx_mc_tetrahedra_positive_orientation(
+    int64_t point_count, const double* points, int64_t cell_count,
+    const int32_t* cells, int32_t parallelism, int8_t* positive) {
+  return guarded([&]() -> int32_t {
+    if (point_count <= 0 || cell_count <= 0 || parallelism < 1 || points == nullptr ||
+        cells == nullptr || positive == nullptr || !addressable(point_count, 3, sizeof(double)) ||
+        !addressable(cell_count, 4, sizeof(int32_t))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    const GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    for (int64_t at = 0; at < 4 * cell_count; ++at) {
+      if (cells[at] < 0 || cells[at] >= point_count) return PHX_MC_INVALID_INPUT;
+    }
+    for (int64_t at = 0; at < 3 * point_count; ++at) {
+      if (!coordinate_in_domain(points[at])) {
+        *positive = 0;
+        return PHX_MC_OK;
+      }
+    }
+    const auto range_positive = [&](std::size_t begin, std::size_t end) {
+      for (std::size_t row = begin; row < end; ++row) {
+        const int32_t* vertex = cells + 4 * row;
+        const auto point = [&](int corner) {
+          return points + 3 * static_cast<std::size_t>(vertex[corner]);
+        };
+        if (phx::mc::orient3d(point(0), point(1), point(2), point(3)) != 1) return false;
+      }
+      return true;
+    };
+    const auto count = static_cast<std::size_t>(cell_count);
+    constexpr std::size_t block = 1024;
+    if (parallelism == 1 || count <= block) {
+      *positive = range_positive(0, count) ? 1 : 0;
+      return PHX_MC_OK;
+    }
+    std::atomic<bool> all_positive{true};
+    const int32_t status = phx::mc::parallel_for(
+        count, phx::mc::ParallelRequest{block, static_cast<uint32_t>(parallelism)},
+        [&](std::size_t begin, std::size_t end, phx::mc::ChunkContext&) -> int32_t {
+          const GradualNearestScope worker_mode;
+          if (!worker_mode.established()) return PHX_MC_INTERNAL_ERROR;
+          if (!range_positive(begin, end)) {
+            all_positive.store(false, std::memory_order_relaxed);
+          }
+          return PHX_MC_OK;
+        });
+    if (status != PHX_MC_OK) return status;
+    *positive = all_positive.load(std::memory_order_relaxed) ? 1 : 0;
+    return PHX_MC_OK;
+  });
+}
+
 int32_t phx_mc_incircle(int64_t count, const double* a, const double* b, const double* c,
                         const double* d, int8_t* signs) {
   return guarded([&]() -> int32_t {
+    const GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const double* arrays[4] = {a, b, c, d};
     const int32_t status = validate_batch(count, 2, arrays, 4, signs);
     if (status != PHX_MC_OK) {
@@ -140,6 +222,8 @@ int32_t phx_mc_incircle(int64_t count, const double* a, const double* b, const d
 int32_t phx_mc_insphere(int64_t count, const double* a, const double* b, const double* c,
                         const double* d, const double* e, int8_t* signs) {
   return guarded([&]() -> int32_t {
+    const GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const double* arrays[5] = {a, b, c, d, e};
     const int32_t status = validate_batch(count, 3, arrays, 5, signs);
     if (status != PHX_MC_OK) {
@@ -156,6 +240,8 @@ int32_t phx_mc_insphere(int64_t count, const double* a, const double* b, const d
 int32_t phx_mc_orient2d_sos(int64_t count, const double* a, const double* b, const double* c,
                             const int64_t* ids, int8_t* signs) {
   return guarded([&]() -> int32_t {
+    const GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const double* arrays[3] = {a, b, c};
     int32_t status = validate_batch(count, 2, arrays, 3, signs);
     if (status == PHX_MC_OK) {
@@ -176,6 +262,8 @@ int32_t phx_mc_orient2d_sos(int64_t count, const double* a, const double* b, con
 int32_t phx_mc_orient3d_sos(int64_t count, const double* a, const double* b, const double* c,
                             const double* d, const int64_t* ids, int8_t* signs) {
   return guarded([&]() -> int32_t {
+    const GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const double* arrays[4] = {a, b, c, d};
     int32_t status = validate_batch(count, 3, arrays, 4, signs);
     if (status == PHX_MC_OK) {
@@ -196,6 +284,8 @@ int32_t phx_mc_orient3d_sos(int64_t count, const double* a, const double* b, con
 int32_t phx_mc_incircle_sos(int64_t count, const double* a, const double* b, const double* c,
                             const double* d, const int64_t* ids, int8_t* signs) {
   return guarded([&]() -> int32_t {
+    const GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const double* arrays[4] = {a, b, c, d};
     int32_t status = validate_batch(count, 2, arrays, 4, signs);
     if (status == PHX_MC_OK) {
@@ -217,6 +307,8 @@ int32_t phx_mc_insphere_sos(int64_t count, const double* a, const double* b, con
                             const double* d, const double* e, const int64_t* ids,
                             int8_t* signs) {
   return guarded([&]() -> int32_t {
+    const GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
     const double* arrays[5] = {a, b, c, d, e};
     int32_t status = validate_batch(count, 3, arrays, 5, signs);
     if (status == PHX_MC_OK) {
@@ -234,37 +326,5 @@ int32_t phx_mc_insphere_sos(int64_t count, const double* a, const double* b, con
     return PHX_MC_OK;
   });
 }
-
-int32_t phx_mc_mesh_dimension(const phx_mc_mesh* mesh) { return mesh->dimension; }
-
-int64_t phx_mc_mesh_point_count(const phx_mc_mesh* mesh) { return mesh->point_count(); }
-
-int64_t phx_mc_mesh_cell_count(const phx_mc_mesh* mesh) { return mesh->cell_count(); }
-
-int64_t phx_mc_mesh_input_point_count(const phx_mc_mesh* mesh) {
-  return mesh->input_point_count;
-}
-
-void phx_mc_mesh_copy_points(const phx_mc_mesh* mesh, double* points) {
-  std::copy(mesh->points.begin(), mesh->points.end(), points);
-}
-
-void phx_mc_mesh_copy_cells(const phx_mc_mesh* mesh, int32_t* cells) {
-  std::copy(mesh->cells.begin(), mesh->cells.end(), cells);
-}
-
-void phx_mc_mesh_copy_vertex_map(const phx_mc_mesh* mesh, int32_t* vertex_map) {
-  std::copy(mesh->vertex_map.begin(), mesh->vertex_map.end(), vertex_map);
-}
-
-void phx_mc_mesh_copy_cell_segments(const phx_mc_mesh* mesh, int32_t* cell_segments) {
-  if (mesh->cell_segments.empty()) {
-    std::fill_n(cell_segments, mesh->cell_count() * 3, -1);
-  } else {
-    std::copy(mesh->cell_segments.begin(), mesh->cell_segments.end(), cell_segments);
-  }
-}
-
-void phx_mc_mesh_free(phx_mc_mesh* mesh) { delete mesh; }
 
 }  // extern "C"

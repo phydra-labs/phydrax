@@ -1,5 +1,6 @@
 """Closed Whitney masses and topology-exact sparse differential contracts."""
 
+from fractions import Fraction
 from itertools import combinations, permutations, product
 from math import factorial
 
@@ -9,11 +10,18 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 from scipy.linalg import eigvalsh
-from scipy.sparse import bmat, coo_matrix, csc_matrix
+from scipy.sparse import bmat, coo_matrix, csc_matrix, csr_matrix
 from scipy.sparse.linalg import spsolve
 
+import phydrax as phx
 from phydrax.discretization import CellBlock, CellMesh
-from phydrax.discretization.fem._de_rham import FiniteElementDeRhamComplex
+from phydrax.discretization.fem._de_rham import (
+    _periodic_quotient_transfer_action,
+    _require_complex_map_commutes,
+    FiniteElementDeRhamComplex,
+    FiniteElementTransferResult,
+    SparseTransferEntryEvidence,
+)
 from phydrax.discretization.fem._form_elements import FormElementFamily
 from phydrax.exterior import hodge_laplacian_eigenbasis
 from phydrax.exterior._algebra import form_to_vector
@@ -654,7 +662,8 @@ def test_order_transfer_reproduces_fields_and_commutes_with_d(
     mesh = _reference_simplex(dimension)
     source = FiniteElementDeRhamComplex(mesh, family=family, order=1)
     target = FiniteElementDeRhamComplex(mesh, family=family, order=2)
-    transfer = source.transfer(target)
+    transfer_result = source.transfer(target)
+    transfer = transfer_result.complex_map
     sites, _ = _integration_sites(mesh)
     for degree in range(dimension + 1):
         count = source.hilbert_complex().space(degree).size
@@ -717,7 +726,8 @@ def test_explicit_nested_refinement_transfer_commutes_with_d(dimension: int) -> 
     refined, parents = _star_refinement(mesh)
     source = FiniteElementDeRhamComplex(mesh, family="trimmed", order=2)
     target = FiniteElementDeRhamComplex(refined, family="trimmed", order=2)
-    transfer = source.transfer(target, parent_cells=parents)
+    transfer_result = source.transfer(target, parent_cells=parents)
+    transfer = transfer_result.complex_map
     for degree in range(dimension):
         count = source.hilbert_complex().space(degree).size
         coefficients = jnp.sin(0.39 * jnp.arange(count, dtype=jnp.float64) + 0.27)
@@ -728,6 +738,233 @@ def test_explicit_nested_refinement_transfer_commutes_with_d(dimension: int) -> 
         np.testing.assert_allclose(left, right, atol=3e-9, rtol=3e-9)
     with pytest.raises(ValueError):
         source.transfer(target)
+
+
+@pytest.mark.parametrize("dimension", (2, 3))
+def test_lowest_order_transfer_commutes_with_d_when_ids_do_not_ascend_with_rows(
+    dimension: int,
+) -> None:
+    """Form DOFs orient by global vertex ID, not by vertex row."""
+    mesh = _simplicial_grid(2, 2) if dimension == 2 else _reference_simplex(dimension)
+    refined, parents = _star_refinement(mesh)
+    count = mesh.coordinates.shape[0]
+    source_ids = 100 - 7 * np.arange(count, dtype=np.int64)
+    created = refined.coordinates.shape[0] - count
+    target_ids = np.concatenate(
+        (source_ids, 1000 - 7 * np.arange(created, dtype=np.int64))
+    )
+    mesh = CellMesh(mesh.coordinates, mesh.blocks, vertex_global_ids=source_ids)
+    refined = CellMesh(refined.coordinates, refined.blocks, vertex_global_ids=target_ids)
+    source = FiniteElementDeRhamComplex(mesh, family="trimmed", order=1)
+    target = FiniteElementDeRhamComplex(refined, family="trimmed", order=1)
+    transfer = source.transfer(target, parent_cells=parents).complex_map
+    for degree in range(dimension):
+        size = source.hilbert_complex().space(degree).size
+        coefficients = jnp.sin(0.39 * jnp.arange(size, dtype=jnp.float64) + 0.27)
+        left = target.exterior_derivative(degree, transfer.map(degree).mv(coefficients))
+        right = transfer.map(degree + 1).mv(
+            source.exterior_derivative(degree, coefficients)
+        )
+        np.testing.assert_allclose(left, right, atol=3e-9, rtol=3e-9)
+
+
+def _bisection_triangle_grid(columns: int, rows: int) -> CellMesh:
+    xs = np.linspace(0.0, 1.0, columns + 1)
+    ys = np.linspace(0.0, 1.0, rows + 1)
+    points = np.stack(np.meshgrid(xs, ys), axis=-1).reshape((-1, 2))
+    cells = []
+    for j, i in product(range(rows), range(columns)):
+        a = j * (columns + 1) + i
+        b, c, d = a + 1, a + columns + 2, a + columns + 1
+        cells.extend(((a, b, c), (a, c, d)))
+    return CellMesh.from_triangles(points, np.asarray(cells, dtype=np.int32))
+
+
+def _native_bisection(
+    source: phx.meshing.CellMeshingResult,
+    refine: npt.ArrayLike = (),
+    coarsen: npt.ArrayLike = (),
+    /,
+    *,
+    hierarchy: phx.meshing.BisectionHierarchy | None = None,
+) -> phx.meshing.MeshAdaptationResult:
+    from phydrax.meshing import (
+        execute_mesh_adaptation,
+        MarkedMeshAdaptation,
+        MeshAdaptationPolicy,
+        MeshAdaptationRoute,
+        prepare_mesh_adaptation,
+    )
+
+    request = MarkedMeshAdaptation(
+        np.asarray(refine, dtype=np.int64),
+        np.asarray(coarsen, dtype=np.int64),
+        hierarchy=hierarchy,
+    )
+    policy = MeshAdaptationPolicy(MeshAdaptationRoute.NATIVE_BISECTION)
+    return execute_mesh_adaptation(
+        prepare_mesh_adaptation(source, request, policy=policy)
+    )
+
+
+def _all_cell_ids(mesh: CellMesh) -> npt.NDArray[np.int64]:
+    return np.sort(
+        np.concatenate(tuple(np.asarray(block.global_ids) for block in mesh.blocks))
+    )
+
+
+@pytest.mark.parametrize("order", (1, 2))
+@pytest.mark.parametrize("descending_ids", (False, True), ids=("ascending", "descending"))
+def test_native_bisection_coarsening_transfer_commutes_and_restores_coarse_fields(
+    order: int, descending_ids: bool
+) -> None:
+    """The exact fine→coarse bisection witness yields canonical coarse moments."""
+    mesh = _bisection_triangle_grid(2, 2)
+    if descending_ids:
+        count = mesh.coordinates.shape[0]
+        mesh = CellMesh(
+            mesh.coordinates,
+            mesh.blocks,
+            vertex_global_ids=100 - 7 * np.arange(count, dtype=np.int64),
+        )
+    source = phx.meshing.certify_cell_mesh(mesh, phx.SpatialCoordinateContract.si())
+    refined = _native_bisection(source, _all_cell_ids(source.mesh))
+    assert isinstance(refined.hierarchy, phx.meshing.BisectionHierarchy)
+    coarsened = _native_bisection(
+        refined.target,
+        (),
+        _all_cell_ids(refined.target.mesh),
+        hierarchy=refined.hierarchy,
+    )
+    restored_mesh = coarsened.target.mesh
+    assert restored_mesh.topology_id == source.mesh.topology_id
+    np.testing.assert_array_equal(restored_mesh.coordinates, source.mesh.coordinates)
+    np.testing.assert_array_equal(
+        restored_mesh.vertex_global_ids, source.mesh.vertex_global_ids
+    )
+    assert refined.transition is not None and coarsened.transition is not None
+    refinement = refined.transition.geometry_transition
+    coarsening = coarsened.transition.geometry_transition
+    assert refinement is not None and coarsening is not None
+    assert coarsening.coarsening is not None
+    assert coarsening.coarsening_partition is None
+
+    def complex_on(endpoint: phx.meshing.CellMeshingResult) -> FiniteElementDeRhamComplex:
+        return FiniteElementDeRhamComplex(
+            endpoint.mesh,
+            family="trimmed",
+            order=order,
+            coordinate_spec=endpoint.geometry,
+        )
+
+    coarse, fine, restored = (
+        complex_on(endpoint) for endpoint in (source, refined.target, coarsened.target)
+    )
+    prolongation = coarse.transfer(fine, geometry_transition=refinement).complex_map
+    restriction = fine.transfer(restored, geometry_transition=coarsening).complex_map
+    for degree in range(3):
+        size = fine.hilbert_complex().space(degree).size
+        fine_field = jnp.sin(0.39 * jnp.arange(size, dtype=jnp.float64) + 0.27)
+        if degree < 2:
+            left = restored.exterior_derivative(
+                degree, restriction.map(degree).mv(fine_field)
+            )
+            right = restriction.map(degree + 1).mv(
+                fine.exterior_derivative(degree, fine_field)
+            )
+            np.testing.assert_allclose(left, right, atol=3e-9, rtol=3e-9)
+        coarse_size = coarse.hilbert_complex().space(degree).size
+        coarse_field = jnp.cos(0.61 * jnp.arange(coarse_size, dtype=jnp.float64) - 0.4)
+        np.testing.assert_allclose(
+            restriction.map(degree).mv(prolongation.map(degree).mv(coarse_field)),
+            coarse_field,
+            atol=1e-12,
+            rtol=1e-12,
+        )
+
+
+@pytest.mark.parametrize("order", (1, 2))
+@pytest.mark.parametrize("degree", range(3))
+def test_triangle_reference_partition_restricts_exactly_and_rejects_bad_covers(
+    order: int, degree: int
+) -> None:
+    from fractions import Fraction
+
+    from phydrax.discretization._nested_reference import nested_cell_reference_maps
+    from phydrax.discretization._nested_reference_types import (
+        ReferenceCellMapWitnesses,
+        ReferenceCellPartition,
+        validate_reference_cell_partition,
+    )
+    from phydrax.discretization.fem._exact_form_moments import (
+        exact_partitioned_reference_form_moments,
+        exact_reference_form_moments,
+    )
+    from phydrax.discretization.fem._form_elements import form_element
+    from phydrax.discretization.fem._partition_form_moments import (
+        prepare_partitioned_reference_entities,
+    )
+
+    zero, one, half = Fraction(0), Fraction(1), Fraction(1, 2)
+    # Bisect the reference triangle at its hypotenuse midpoint.
+    children = (
+        ((zero, zero), (one, zero), (half, half)),
+        ((half, half), (zero, one), (zero, zero)),
+    )
+
+    def partition(
+        cells: tuple[tuple[tuple[Fraction, ...], ...], ...],
+    ) -> ReferenceCellPartition:
+        return ReferenceCellPartition(
+            (
+                ReferenceCellMapWitnesses(
+                    np.arange(len(cells), dtype=np.int64),
+                    np.full((len(cells),), 7, dtype=np.int64),
+                    "triangle",
+                    "triangle",
+                    np.asarray(cells, dtype=np.float64),
+                    cells,
+                ),
+            )
+        )
+
+    with pytest.raises(ValueError, match="cover"):
+        validate_reference_cell_partition(partition(children[:1]))
+    with pytest.raises(ValueError, match="overlapping"):
+        validate_reference_cell_partition(partition((children[0], children[0])))
+    element = form_element(
+        "triangle",
+        degree,
+        order,
+        family="trimmed",
+        twist="untwisted",
+        proxy="components",
+    )
+    assert element.form_basis is not None
+    whole = partition(children)
+    records = prepare_partitioned_reference_entities(whole, 7, element.form_basis)
+    hypotenuse = tuple(
+        piece
+        for record in records
+        for entity, pieces in record.pieces
+        if entity == (1, 2)
+        for piece in pieces
+    )
+    assert sorted(hypotenuse) == [((zero,), (half,)), ((half,), (one,))]
+    identity = np.eye(element.local_dof_count)
+    result = np.zeros_like(identity)
+    for record, reference_map in zip(
+        records, nested_cell_reference_maps(whole.maps[0]), strict=True
+    ):
+        prolong = exact_reference_form_moments(
+            element, element, reference_map, identity, identity, None
+        )
+        restrict = exact_partitioned_reference_form_moments(
+            element, element, record, identity, identity, None
+        )
+        assert np.all(restrict.exact)
+        result += restrict.values @ prolong.values
+    np.testing.assert_allclose(result, identity, atol=2e-11)
 
 
 def test_whole_mesh_reconstruction_crosses_homogeneous_block_boundaries() -> None:
@@ -818,3 +1055,179 @@ def test_order_two_scalar_spectrum_lifts_realization_dofs(
     assert basis.decomposition_id == (
         f"hodge:{realization.realization_id}:0:complete:{boundary}:rank={active_count}"
     )
+
+
+def _coordinate_operator(
+    matrix: npt.NDArray[np.float64],
+    source: phx.linalg.ArraySpace,
+    target: phx.linalg.ArraySpace,
+    identifier: str,
+) -> SparseCoordinateOperator:
+    rows, columns = np.nonzero(matrix)
+    relation = EdgeRelation(
+        jnp.asarray(columns, dtype=jnp.int32),
+        jnp.asarray(rows, dtype=jnp.int32),
+        source_size=source.size,
+        target_size=target.size,
+    )
+    return SparseCoordinateOperator(
+        relation,
+        jnp.asarray(matrix[rows, columns], dtype=jnp.float64),
+        source=source,
+        target=target,
+        operator_id=identifier,
+    )
+
+
+def test_commuting_roundoff_bound_covers_gradual_underflow() -> None:
+    # Normal entries whose products are subnormal: each 1.5 * 2^-1074 product of
+    # the target side rounds to 2^-1073, so the observed defect is 2^-1073 while
+    # the exact defect of the float matrices is zero.
+    unit = 2.0**-537
+
+    spaces = {
+        name: phx.linalg.ArraySpace((size,), dtype=jnp.float64, space_id=name)
+        for name, size in (("s0", 1), ("s1", 1), ("t0", 4), ("t1", 1))
+    }
+    source_differential = np.full((1, 1), unit, dtype=np.float64)
+    target_differential = np.full((1, 4), 1.5 * unit, dtype=np.float64)
+    first_map = np.full((4, 1), unit, dtype=np.float64)
+    second_map = np.full((1, 1), 6.0 * unit, dtype=np.float64)
+    source = phx.linalg.HilbertComplex(
+        (spaces["s0"], spaces["s1"]),
+        (_coordinate_operator(source_differential, spaces["s0"], spaces["s1"], "ds"),),
+        complex_id="underflow-source",
+    )
+    target = phx.linalg.HilbertComplex(
+        (spaces["t0"], spaces["t1"]),
+        (_coordinate_operator(target_differential, spaces["t0"], spaces["t1"], "dt"),),
+        complex_id="underflow-target",
+    )
+    complex_map = phx.linalg.ComplexMap(
+        source,
+        target,
+        (
+            _coordinate_operator(first_map, spaces["s0"], spaces["t0"], "m0"),
+            _coordinate_operator(second_map, spaces["s1"], spaces["t1"], "m1"),
+        ),
+        map_id="underflow-map",
+    )
+    entry_evidence = tuple(
+        SparseTransferEntryEvidence(
+            degree,
+            1,
+            size,
+            np.arange(size, dtype=np.int64),
+            np.zeros((size,), dtype=np.int64),
+            np.zeros((size,), dtype=np.float64),
+            np.ones((size,), dtype=np.int64),
+            np.zeros((size,), dtype=np.int64),
+        )
+        for degree, size in ((0, 4), (1, 1))
+    )
+    exact = sum(
+        Fraction(target_differential[0, index]) * Fraction(first_map[index, 0])
+        for index in range(4)
+    ) - Fraction(second_map[0, 0]) * Fraction(source_differential[0, 0])
+
+    (evidence,) = _require_complex_map_commutes(complex_map, entry_evidence, None)
+
+    assert np.asarray(evidence.target_indices).tolist() == [0]
+    assert np.asarray(evidence.source_indices).tolist() == [0]
+    observed = Fraction(float(np.asarray(evidence.observed_defects)[0]))
+    roundoff = Fraction(float(np.asarray(evidence.roundoff_error_bounds)[0]))
+    assert observed > 0
+    assert abs(observed - exact) <= roundoff
+
+
+def test_periodic_quotient_entry_bounds_cover_gradual_underflow() -> None:
+    # Normal entries whose products are subnormal: each 1.5 * 2^-1074 collapse
+    # product rounds to 2^-1073, and the lift amplifies that loss by 8; the 1/3
+    # lift entry rounds again inside the subnormal range. Every gamma term of
+    # these subnormal magnitudes underflows to zero.
+    unit = 2.0**-537
+    spaces = {
+        name: phx.linalg.ArraySpace((size,), dtype=jnp.float64, space_id=name)
+        for name, size in (
+            ("lifted-source", 1),
+            ("lifted-target", 4),
+            ("quotient-source", 2),
+            ("quotient-target", 1),
+        )
+    }
+    collapse = np.full((1, 4), 1.5 * unit, dtype=np.float64)
+    lifted = np.full((4, 1), unit, dtype=np.float64)
+    lift = np.asarray(((8.0, 1.0 / 3.0),), dtype=np.float64)
+    complex_map = phx.linalg.ComplexMap(
+        phx.linalg.HilbertComplex(
+            (spaces["lifted-source"],), (), complex_id="lifted-source"
+        ),
+        phx.linalg.HilbertComplex(
+            (spaces["lifted-target"],), (), complex_id="lifted-target"
+        ),
+        (
+            _coordinate_operator(
+                lifted, spaces["lifted-source"], spaces["lifted-target"], "lifted"
+            ),
+        ),
+        map_id="underflow-lifted-map",
+    )
+    lifted_result = FiniteElementTransferResult(
+        complex_map,
+        (
+            SparseTransferEntryEvidence(
+                0,
+                1,
+                4,
+                np.arange(4, dtype=np.int64),
+                np.zeros((4,), dtype=np.int64),
+                np.zeros((4,), dtype=np.float64),
+                np.ones((4,), dtype=np.int64),
+                np.zeros((4,), dtype=np.int64),
+            ),
+        ),
+        (),
+        None,
+        4,
+        0,
+    )
+    source_lift = _coordinate_operator(
+        lift, spaces["quotient-source"], spaces["lifted-source"], "lift"
+    )
+    target_collapse = _coordinate_operator(
+        collapse, spaces["lifted-target"], spaces["quotient-target"], "collapse"
+    )
+    quotient_action = csr_matrix(collapse) @ csr_matrix(lifted) @ csr_matrix(lift)
+    exact = [
+        sum(
+            (
+                Fraction(collapse[0, index])
+                * Fraction(lifted[index, 0])
+                * Fraction(lift[0, column])
+                for index in range(4)
+            ),
+            Fraction(0),
+        )
+        for column in range(2)
+    ]
+
+    operator, evidence = _periodic_quotient_transfer_action(
+        lifted_result, 0, source_lift, target_collapse, quotient_action, "quotient"
+    )
+
+    assert np.asarray(evidence.target_indices).tolist() == [0, 0]
+    assert np.asarray(evidence.source_indices).tolist() == [0, 1]
+    relation = operator.relation
+    assert isinstance(relation, EdgeRelation)
+    values = {
+        int(column): Fraction(float(value))
+        for column, value in zip(
+            np.asarray(relation.source_indices),
+            np.asarray(operator.coefficients),
+            strict=True,
+        )
+    }
+    bounds = np.asarray(evidence.absolute_error_bounds).tolist()
+    for column in range(2):
+        assert values[column] != exact[column]
+        assert abs(values[column] - exact[column]) <= Fraction(bounds[column])

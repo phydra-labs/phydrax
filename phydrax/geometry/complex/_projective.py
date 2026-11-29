@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
@@ -25,6 +27,7 @@ from ...metrix import (
 )
 
 
+@final
 class _ProjectiveTransition(StrictModule):
     source_convention: ComplexCoordinateConvention
     target_convention: ComplexCoordinateConvention
@@ -66,6 +69,7 @@ class _ProjectiveTransition(StrictModule):
         return self.target_convention.to_real(target)
 
 
+@final
 class _ProjectiveOverlapPredicate(StrictModule):
     convention: ComplexCoordinateConvention
     complex_dimension: int = eqx.field(static=True)
@@ -99,11 +103,13 @@ class _ProjectiveOverlapPredicate(StrictModule):
         return jnp.abs(local[..., target_position]) > self.tolerance
 
 
+@final
 class _FiniteSupport(StrictModule):
     def __call__(self, coordinates: Array, /) -> Array:
         return jnp.all(jnp.isfinite(coordinates), axis=-1)
 
 
+@final
 class _FubiniStudyMetricMap(StrictModule):
     convention: ComplexCoordinateConvention
 
@@ -124,6 +130,7 @@ class _FubiniStudyMetricMap(StrictModule):
         return jnp.block([[real, -imaginary], [imaginary, real]])
 
 
+@final
 class ComplexProjectiveAtlas(StrictModule):
     """Affine atlas and Fubini–Study references for CP^n."""
 

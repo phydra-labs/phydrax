@@ -7,25 +7,32 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import equinox as eqx
 import jax.numpy as jnp
-import meshio
 import numpy as np
-import numpy.typing as npt
 from jax import Array
 from jax.typing import ArrayLike
 
 import phydrax.ein as ein
 
 from ..._array_archive import read_array_archive, write_array_archive
-from ..._external_resource import open_bounded_resource, ResourceLimits
+from ..._external_resource import (
+    content_source_identity,
+    open_bounded_resource,
+    ResourceLimits,
+)
 from ..._fingerprint import canonical_fingerprint
 from ..._mesh_file_profiles import resolve_mesh_file_profile
 from ..._publication import publish_bytes
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...interchange._mesh_table import (
+    decode_native_mesh_bytes,
+    encode_native_mesh_bytes,
+    NativeCellBlock,
+    NativeMeshData,
+)
 from ...typing import checked
 from .._cell_complex import (
     PolygonalConnectivity,
@@ -190,7 +197,6 @@ def write_adaptive_vtk(
     point_values: ArrayLike | None = None,
     /,
 ) -> None:
-
     mesh = epoch.mesh
     points = np.asarray(mesh.coordinates)
     cell_types = {
@@ -199,11 +205,13 @@ def write_adaptive_vtk(
         "tetrahedron": "tetra",
         "hexahedron": "hexahedron",
     }
-    cells: list[tuple[str, npt.ArrayLike] | meshio.CellBlock] = [
-        (cell_types[block.cell_kind], np.asarray(block.vertices, dtype=np.int32))
+    cells = tuple(
+        NativeCellBlock(
+            cell_types[block.cell_kind], np.asarray(block.vertices, dtype=np.int32)
+        )
         for block in mesh.blocks
-    ]
-    point_data = {}
+    )
+    point_data: dict[str, np.ndarray] = {}
     if point_values is not None:
         values = np.asarray(point_values)
         if values.shape not in ((points.shape[0],), (points.shape[0], 1)):
@@ -213,19 +221,16 @@ def write_adaptive_vtk(
     profile = resolve_mesh_file_profile(destination, None, direction="write")
     if profile.profile_id not in {"vtk", "vtu"}:
         raise ValueError("Adaptive VTK export requires .vtk or .vtu.")
-    target = meshio.Mesh(points, cells, point_data=point_data)
-    with TemporaryDirectory(prefix="phydrax-adaptive-vtk-") as temporary:
-        staged = Path(temporary) / destination.name
-        meshio.write(staged, target, file_format=profile.meshio_format)
-        decoded = meshio.read(staged, file_format=profile.meshio_format)
-        decoded_points = np.asarray(decoded.points)
-        if decoded_points.shape[1] > points.shape[1] and np.all(
-            decoded_points[:, points.shape[1] :] == 0
-        ):
-            decoded_points = decoded_points[:, : points.shape[1]]
-        if not np.array_equal(decoded_points, points):
-            raise ValueError("Adaptive VTK codec changed point coordinates.")
-        payload = staged.read_bytes()
+    target = NativeMeshData(points=points, cells=cells, point_data=point_data)
+    payload = encode_native_mesh_bytes(target, profile.profile_id)
+    decoded = decode_native_mesh_bytes(payload, profile.profile_id)
+    decoded_points = np.asarray(decoded.points)
+    if decoded_points.shape[1] > points.shape[1] and np.all(
+        decoded_points[:, points.shape[1] :] == 0
+    ):
+        decoded_points = decoded_points[:, : points.shape[1]]
+    if not np.array_equal(decoded_points, points):
+        raise ValueError("Adaptive VTK codec changed point coordinates.")
     publish_bytes(
         destination,
         payload,
@@ -454,7 +459,6 @@ class FiniteElementMeshImportReport(StrictModule, NonTrainableState):
                 "volumes": volumes,
                 "boundaries": boundaries,
                 "coordinate_count": int(coordinate_count),
-                "source_path": path,
                 "source_format": format_,
                 "source_metadata": metadata,
                 "losses": losses_,
@@ -567,38 +571,37 @@ def read_finite_element_mesh(
     )
     if profile.carrier != "single-file":
         raise ValueError("Finite-element mesh import requires a single-file profile.")
-    with (
-        open_bounded_resource(
-            source_path,
-            trusted_root=root,
-            limits=ResourceLimits(
-                maximum_file_bytes,
-                64,
-                100_000_000,
-                1_000_000,
-                1024,
-            ),
-        ) as resource,
-        TemporaryDirectory(prefix="phydrax-fe-mesh-read-") as temporary,
-    ):
-        staged = Path(temporary) / source_path.name
-        with staged.open("wb") as output:
-            while chunk := resource.stream.read(1024 * 1024):
-                output.write(chunk)
-        source = meshio.read(staged, file_format=profile.meshio_format)
-        source_manifest_id = resource.manifest.manifest_id
-    # The shared meshio table also lists interval cells; finite-element volume
+    with open_bounded_resource(
+        source_path,
+        trusted_root=root,
+        limits=ResourceLimits(
+            maximum_file_bytes,
+            64,
+            100_000_000,
+            1_000_000,
+            1024,
+        ),
+    ) as resource:
+        chunks: list[bytes] = []
+        while chunk := resource.stream.read(1024 * 1024):
+            chunks.append(chunk)
+        payload = b"".join(chunks)
+        source_id = content_source_identity(
+            profile.profile_id, resource.manifest.content_sha256
+        )
+    source = decode_native_mesh_bytes(payload, profile.profile_id)
+    # The shared cell ordering table also lists interval cells; finite-element volume
     # import admits only two- and three-dimensional cell kinds.
     volume_blocks = [
         (source_index, cell_block)
         for source_index, cell_block in enumerate(source.cells)
-        if cell_block.type in MESHIO_CELL_TYPES
-        and MESHIO_CELL_TYPES[cell_block.type][0] in _VOLUME_CELL_DIMENSIONS
+        if cell_block.cell_type in MESHIO_CELL_TYPES
+        and MESHIO_CELL_TYPES[cell_block.cell_type][0] in _VOLUME_CELL_DIMENSIONS
     ]
     if not volume_blocks:
         raise ValueError("Mesh contains no supported finite-element volume cells.")
     topological_dimensions = {
-        _VOLUME_CELL_DIMENSIONS[MESHIO_CELL_TYPES[block.type][0]]
+        _VOLUME_CELL_DIMENSIONS[MESHIO_CELL_TYPES[block.cell_type][0]]
         for _index, block in volume_blocks
     }
     if len(topological_dimensions) != 1:
@@ -617,7 +620,7 @@ def read_finite_element_mesh(
             int(value)
             for _source_index, cell_block in volume_blocks
             for value in np.asarray(cell_block.data)[
-                :, : MESHIO_CELL_TYPES[cell_block.type][2]
+                :, : MESHIO_CELL_TYPES[cell_block.cell_type][2]
             ].reshape((-1,))
         }
     )
@@ -629,7 +632,7 @@ def read_finite_element_mesh(
     volume_routes: dict[int, np.ndarray] = {}
     next_cell_id = 0
     for block_index, (source_index, cell_block) in enumerate(volume_blocks):
-        cell_kind, order, corner_count = MESHIO_CELL_TYPES[cell_block.type]
+        cell_kind, order, corner_count = MESHIO_CELL_TYPES[cell_block.cell_type]
         name = f"{cell_kind}_{block_index}"
         data = np.asarray(cell_block.data, dtype=np.int32)
         corners = np.asarray(
@@ -648,7 +651,7 @@ def read_finite_element_mesh(
             )
         )
         element = lagrange_element(cell_kind, order)
-        permutation = _geometry_permutation(cell_block.type, cell_kind, order)
+        permutation = _geometry_permutation(cell_block.cell_type, cell_kind, order)
         coordinate_elements[name] = element
         coordinate_routes[name] = data[:, permutation]
     mesh = CellMesh(mesh_coordinates, tuple(blocks))
@@ -711,12 +714,14 @@ def read_finite_element_mesh(
             cell_block = source.cells[source_index]
             boundary_arity = (
                 2
-                if topological_dimension == 2 and cell_block.type in ("line", "line3")
+                if topological_dimension == 2
+                and cell_block.cell_type in ("line", "line3")
                 else 3
                 if topological_dimension == 3
-                and cell_block.type in ("triangle", "triangle6")
+                and cell_block.cell_type in ("triangle", "triangle6")
                 else 4
-                if topological_dimension == 3 and cell_block.type in ("quad", "quad9")
+                if topological_dimension == 3
+                and cell_block.cell_type in ("quad", "quad9")
                 else 0
             )
             if boundary_arity == 0:
@@ -746,10 +751,10 @@ def read_finite_element_mesh(
     source_facet_count = 0
     for cell_block in source.cells:
         is_facet = (
-            topological_dimension == 2 and cell_block.type in ("line", "line3")
+            topological_dimension == 2 and cell_block.cell_type in ("line", "line3")
         ) or (
             topological_dimension == 3
-            and cell_block.type in ("triangle", "triangle6", "quad", "quad9")
+            and cell_block.cell_type in ("triangle", "triangle6", "quad", "quad9")
         )
         if is_facet:
             source_facet_count += np.asarray(cell_block.data).shape[0]
@@ -773,18 +778,18 @@ def read_finite_element_mesh(
     ):
         if values:
             losses.append(f"{name}_not_imported:{','.join(values)}")
-    if source.gmsh_periodic:
-        losses.append(f"gmsh_periodic_not_imported:{len(source.gmsh_periodic)}")
+    if source.periodic:
+        losses.append(f"gmsh_periodic_not_imported:{len(source.periodic)}")
     metadata = {
         "field_data": source.field_data,
         "info": source.info,
-        "gmsh_periodic": source.gmsh_periodic,
+        "gmsh_periodic": source.periodic,
         "cell_set_names": tuple(sorted(str(value) for value in source.cell_sets)),
         "point_set_names": tuple(sorted(str(value) for value in source.point_sets)),
         "point_data_names": tuple(sorted(str(value) for value in source.point_data)),
         "cell_data_names": tuple(sorted(str(value) for value in source.cell_data)),
     }
-    metadata["resource_manifest_id"] = source_manifest_id
+    metadata["source_content_id"] = source_id
     source_counts = {
         "points": points.shape[0],
         "volume_cells": source_volume_count,
@@ -806,7 +811,7 @@ def read_finite_element_mesh(
     report = FiniteElementMeshImportReport(
         tuple(block.name for block in blocks),
         tuple(block.cell_kind for block in blocks),
-        tuple(MESHIO_CELL_TYPES[block.type][1] for _index, block in volume_blocks),
+        tuple(MESHIO_CELL_TYPES[block.cell_type][1] for _index, block in volume_blocks),
         tuple(normalized_boundaries),
         points.shape[0],
         volume_names=tuple(normalized_volumes),

@@ -1049,6 +1049,7 @@ class BlockSparseMPMNodalStoragePlan(AbstractMPMNodalStoragePlan):
             content,
             mapped,
             self.target_measure(topology_),
+            target_valid=topology_.node_valid.reshape((-1,)),
         )
 
     def scatter_route_payload(

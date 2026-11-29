@@ -37,16 +37,25 @@ pipeline returning a `ReconstructedGeometrySource` with an immutable
 `ReconstructionReport`.
 
 ```python
-import meshio
+import numpy as np
+from phydrax.interchange import NativeCellBlock, NativeMeshData
 
-mesh = meshio.Mesh(
-    points=[
-        [-1.0, -1.0, 0.0],
-        [1.0, -1.0, 0.0],
-        [1.0, 1.0, 0.0],
-        [-1.0, 1.0, 0.0],
-    ],
-    cells=[("triangle", [[0, 1, 2], [0, 2, 3]])],
+mesh = NativeMeshData(
+    points=np.array(
+        [
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    ),
+    cells=(
+        NativeCellBlock(
+            "triangle",
+            np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32),
+        ),
+    ),
 )
 points = [
     [-1.0, -1.0],

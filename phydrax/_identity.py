@@ -9,6 +9,7 @@ import dataclasses
 import enum
 import functools
 import hashlib
+import json
 import sys
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
@@ -23,7 +24,7 @@ from jax import core as jax_public_core
 from jax.extend import core as jax_core
 
 from ._fingerprint import canonical_fingerprint, canonical_json
-from ._jax_program import stock_high_operation
+from ._jax_program import custom_jvp_rule_owner, stock_high_operation
 from ._strict import StrictModule
 from ._trainable import _global_reads, _hidden_arrays, NonTrainableState
 
@@ -704,13 +705,10 @@ class _CompilerPayload:
     def rule_owner(self, thunk: Any, path: str, /) -> Any:
         # Unwrap only JAX's owned memoization/thunk protocol. The cache and
         # live tracing context are interpreter state, not executable constants.
-        if (
-            thunk.f.__module__ != "jax._src.interpreters.partial_eval"
-            or thunk.f.__qualname__ != "_memoize.<locals>.memoized"
-        ):
+        owner = custom_jvp_rule_owner(thunk)
+        if owner is None:
             raise TypeError(f"Unsupported custom-JVP thunk at {path}.")
-        function = getclosurevars(thunk.f).nonlocals["fn"]
-        return getclosurevars(function).nonlocals["jvp"]
+        return owner
 
     def rule_selector(self, owner: Any, path: str, /) -> tuple[Any, str]:
         from jax._src.api_util import _prepend_static_args
@@ -1360,6 +1358,68 @@ class SemanticProvenance(StrictModule):
                 "content_id": content_id,
                 "resource_ids": [list(record) for record in resources],
             }
+        )
+
+    @classmethod
+    def from_stored_fields(
+        cls: type[SemanticProvenance], value: SemanticProvenance, /
+    ) -> SemanticProvenance:
+        """Validate encoded identity data without encoding its payload twice."""
+        if type(value) is not cls:
+            raise TypeError("Stored provenance must have the exact registered type.")
+        if any(
+            not isinstance(item, str)
+            for item in (value.content_json, value.content_id, value.semantic_id)
+        ):
+            raise TypeError("Stored provenance content and identities must be strings.")
+        payload = json.loads(value.content_json)
+        if canonical_json(payload) != value.content_json:
+            raise ValueError("Stored provenance content is not canonical JSON.")
+        resources = tuple(
+            (name, _identifier(identifier, f"resource_ids[{name!r}]"))
+            for name, identifier in _named_records(value.resource_ids, "resource_ids")
+        )
+        content_id = canonical_fingerprint(
+            {"kind": "semantic-content", "payload": payload}
+        )
+        semantic_id = canonical_fingerprint(
+            {
+                "kind": "semantic-provenance",
+                "content_id": content_id,
+                "resource_ids": [list(record) for record in resources],
+            }
+        )
+        if (
+            resources != value.resource_ids
+            or content_id != value.content_id
+            or semantic_id != value.semantic_id
+        ):
+            raise ValueError("Stored semantic provenance identities changed.")
+        return value
+
+    def matches_content_fields(self, fields: Mapping[str, Any], /) -> bool:
+        """Compare mapping premises using their canonical static-value encoding."""
+        if not isinstance(fields, Mapping):
+            raise TypeError("Semantic content fields must be a mapping.")
+        payload = json.loads(self.content_json)
+        if not isinstance(payload, dict) or payload.get("kind") != "mapping":
+            return False
+        if set(payload) != {"kind", "items"}:
+            raise ValueError("Stored semantic mapping has invalid fields.")
+        items = payload["items"]
+        if not isinstance(items, list) or any(
+            not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str)
+            for row in items
+        ):
+            raise ValueError("Stored semantic mapping has invalid entries.")
+        rows = tuple((row[0], row[1]) for row in items)
+        if _named_records(rows, "semantic_content") != rows:
+            raise ValueError("Stored semantic mapping entries are not canonical.")
+        actual = dict(rows)
+        expected = _static_payload(fields, "semantic_content")
+        return all(
+            name in actual and canonical_json(actual[name]) == canonical_json(item)
+            for name, item in expected["items"]
         )
 
 

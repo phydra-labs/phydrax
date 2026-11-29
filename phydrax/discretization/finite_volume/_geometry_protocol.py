@@ -11,7 +11,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
@@ -297,7 +297,14 @@ class FiniteVolumeStageFaceLayout(StrictModule, NonTrainableState):
 
 
 class FiniteVolumeStageFaceBlock(StrictModule, NonTrainableState):
-    """Dynamic face geometry bound to one immutable stage-face layout."""
+    """Dynamic face geometry bound to one immutable stage-face layout.
+
+    ``quadrature_grid_normal_velocity`` is the flux grid velocity: its face
+    quadrature is the stage's swept volume rate, so it closes the discrete GCL.
+    ``quadrature_kinematic_grid_normal_velocity`` is the instantaneous mesh
+    velocity at the stage time (the witness that moving walls follow their
+    provider); it defaults to the flux velocity.
+    """
 
     layout: FiniteVolumeStageFaceLayout
     face_centers: Array
@@ -306,6 +313,7 @@ class FiniteVolumeStageFaceBlock(StrictModule, NonTrainableState):
     quadrature_points: Array
     quadrature_weights: Array
     quadrature_grid_normal_velocity: Array
+    quadrature_kinematic_grid_normal_velocity: Array
 
     @checked
     def __init__(
@@ -318,6 +326,7 @@ class FiniteVolumeStageFaceBlock(StrictModule, NonTrainableState):
         quadrature_points: ArrayLike,
         quadrature_weights: ArrayLike,
         quadrature_grid_normal_velocity: ArrayLike,
+        quadrature_kinematic_grid_normal_velocity: ArrayLike | None = None,
     ) -> None:
 
         centers = jnp.asarray(face_centers)
@@ -326,6 +335,11 @@ class FiniteVolumeStageFaceBlock(StrictModule, NonTrainableState):
         points = jnp.asarray(quadrature_points)
         weights = jnp.asarray(quadrature_weights)
         grid_velocity = jnp.asarray(quadrature_grid_normal_velocity)
+        kinematic_velocity = (
+            grid_velocity
+            if quadrature_kinematic_grid_normal_velocity is None
+            else jnp.asarray(quadrature_kinematic_grid_normal_velocity)
+        )
         if centers.shape != layout.spatial_shape:
             raise ValueError("face_centers must match the prepared layout spatial_shape.")
         if vectors.shape != layout.spatial_shape:
@@ -341,6 +355,7 @@ class FiniteVolumeStageFaceBlock(StrictModule, NonTrainableState):
         if (
             weights.shape != layout.quadrature_shape
             or grid_velocity.shape != layout.quadrature_shape
+            or kinematic_velocity.shape != layout.quadrature_shape
         ):
             raise ValueError(
                 "Quadrature weights and grid-normal velocity must match the prepared layout quadrature_shape."
@@ -353,7 +368,8 @@ class FiniteVolumeStageFaceBlock(StrictModule, NonTrainableState):
             | jnp.any(~jnp.isfinite(measures))
             | jnp.any(~jnp.isfinite(points))
             | jnp.any(~jnp.isfinite(weights))
-            | jnp.any(~jnp.isfinite(grid_velocity)),
+            | jnp.any(~jnp.isfinite(grid_velocity))
+            | jnp.any(~jnp.isfinite(kinematic_velocity)),
             "Stage face geometry must be finite.",
         )
         active = jnp.asarray(layout.active_mask, dtype=jnp.bool_)
@@ -401,6 +417,7 @@ class FiniteVolumeStageFaceBlock(StrictModule, NonTrainableState):
         self.quadrature_points = points
         self.quadrature_weights = weights
         self.quadrature_grid_normal_velocity = grid_velocity
+        self.quadrature_kinematic_grid_normal_velocity = kinematic_velocity
 
     @property
     def grid_normal_velocity(self) -> Array:
@@ -463,10 +480,8 @@ class FiniteVolumeStageGeometryEvidence(StrictModule, NonTrainableState):
         closure_tolerance = jnp.asarray(face_closure_tolerance)
         gcl_defect = jnp.asarray(gcl_identity_defect)
         gcl_tolerance = jnp.asarray(gcl_identity_tolerance)
-        if coordinate_defect.ndim != 1 or coordinate_defect.size == 0:
-            raise ValueError(
-                "coordinate_effective_volume_defect must be a non-empty rank-1 array."
-            )
+        if coordinate_defect.ndim != 1:
+            raise ValueError("coordinate_effective_volume_defect must be a rank-1 array.")
         cell_shape = coordinate_defect.shape
         if (
             coordinate_tolerance.shape != cell_shape
@@ -774,8 +789,8 @@ class FiniteVolumeStageMetrics(StrictModule, NonTrainableState):
             "time must be a finite scalar.",
         )
         volumes = jnp.asarray(effective_cell_volumes)
-        if volumes.ndim != 1 or volumes.size == 0:
-            raise ValueError("effective_cell_volumes must be a non-empty rank-1 array.")
+        if volumes.ndim != 1:
+            raise ValueError("effective_cell_volumes must be a rank-1 array.")
         cell_count = volumes.size
         coordinate = jnp.asarray(coordinate_effective_cell_volumes)
         volume_rate = jnp.asarray(mesh_volume_rate)
@@ -788,11 +803,11 @@ class FiniteVolumeStageMetrics(StrictModule, NonTrainableState):
             )
         if (
             vertices_.ndim != 2
-            or vertices_.shape[0] == 0
+            or (vertices_.shape[0] == 0) != (cell_count == 0)
             or vertices_.shape[1] != centers.shape[1]
         ):
             raise ValueError(
-                "vertices must have shape (vertex_count, spatial_dimension)."
+                "vertices must be empty exactly for a zero-cell stage, otherwise have shape (vertex_count, spatial_dimension)."
             )
         vertices_ = eqx.error_if(
             vertices_,
@@ -862,6 +877,8 @@ class FiniteVolumeStageMetrics(StrictModule, NonTrainableState):
             raise TypeError(
                 "face_blocks must contain only FiniteVolumeStageFaceBlock instances."
             )
+        if cell_count == 0 and blocks:
+            raise ValueError("Zero-cell stages cannot contain face blocks.")
         block_ids = tuple(block.layout.block_id for block in blocks)
         if len(set(block_ids)) != len(block_ids):
             raise ValueError("Stage face block IDs must be unique.")
@@ -920,6 +937,79 @@ class FiniteVolumeStageMetrics(StrictModule, NonTrainableState):
     @property
     def cell_count(self) -> int:
         return self.effective_cell_volumes.size
+
+
+def _static_face_closure(
+    blocks: tuple[FiniteVolumeStageFaceBlock, ...],
+    cell_count: int,
+    spatial_dimension: int,
+    dtype: DTypeLike,
+    /,
+) -> tuple[Array, Array]:
+    """Measure the actual owner/neighbor face batch, including seam joins."""
+    closure = np.zeros((cell_count, spatial_dimension), dtype=dtype)
+    reference = np.zeros((cell_count,), dtype=dtype)
+    for block in blocks:
+        active = np.asarray(block.layout.active_mask, dtype=np.bool_)
+        owners = np.asarray(block.layout.owner_cells, dtype=np.int64)[active]
+        neighbors = np.asarray(block.layout.neighbor_cells, dtype=np.int64)[active]
+        vectors = np.asarray(block.area_vectors)[active]
+        measures = np.asarray(block.face_measures)[active]
+        if np.any((owners < 0) | (owners >= cell_count)) or np.any(
+            neighbors >= cell_count
+        ):
+            raise ValueError("Static FV face routes must bind the actual cell bank.")
+        np.add.at(closure, owners, vectors)
+        np.add.at(reference, owners, measures)
+        interior = neighbors >= 0
+        np.add.at(closure, neighbors[interior], -vectors[interior])
+        np.add.at(reference, neighbors[interior], measures[interior])
+    return jnp.asarray(np.linalg.norm(closure, axis=1)), jnp.asarray(reference)
+
+
+def _polyhedral_closure_bound(
+    discretization: UnstructuredFiniteVolumeDiscretization
+    | DyadicFiniteVolumeDiscretization,
+    /,
+) -> tuple[float, str | None]:
+    """Recover the current raw polyhedral producer's admitted closure bound."""
+    from ._polyhedral import (
+        POLYHEDRAL_CLOSURE_TOLERANCE,
+        POLYHEDRAL_PLANARITY_TOLERANCE,
+    )
+    from ._unstructured import UnstructuredFiniteVolumeDiscretization
+
+    if not isinstance(discretization, UnstructuredFiniteVolumeDiscretization):
+        return 0.0, None
+    tolerance = discretization.polyhedral_closure_tolerance
+    identity = discretization.polyhedral_closure_geometry_id
+    if tolerance is None and identity is None:
+        return 0.0, None
+    mesh = discretization.mesh
+    if (
+        tolerance is None
+        or identity is None
+        or mesh is None
+        or discretization.coordinate_spec is not None
+    ):
+        raise ValueError("Raw polyhedral closure evidence is not bound to its producer.")
+    expected = canonical_fingerprint(
+        {
+            "kind": "prepared-polyhedral-finite-volume-geometry",
+            "mesh": mesh.mesh_id,
+            "planarity_tolerance": POLYHEDRAL_PLANARITY_TOLERANCE,
+            "closure_tolerance": POLYHEDRAL_CLOSURE_TOLERANCE,
+        }
+    )
+    admitted = np.asarray(tolerance)
+    represented = np.asarray(POLYHEDRAL_CLOSURE_TOLERANCE, dtype=admitted.dtype)
+    if (
+        admitted.shape != ()
+        or not np.array_equal(admitted, represented)
+        or identity != expected
+    ):
+        raise ValueError("Raw polyhedral closure evidence differs from its producer.")
+    return POLYHEDRAL_CLOSURE_TOLERANCE, identity
 
 
 def lower_static_unstructured_stage_metrics(
@@ -1025,6 +1115,18 @@ def lower_static_unstructured_stage_metrics(
         * jnp.finfo(discretization.cell_volumes.dtype).eps
         * jnp.maximum(jnp.abs(discretization.cell_volumes), 1.0)
     )
+    closure_defect, closure_reference = _static_face_closure(
+        stage_blocks,
+        discretization.cell_volumes.shape[0],
+        discretization.cell_centers.shape[1],
+        discretization.cell_volumes.dtype,
+    )
+    producer_bound, producer_geometry_id = _polyhedral_closure_bound(discretization)
+    closure_tolerance = (
+        producer_bound
+        + roundoff_multiplier * jnp.finfo(discretization.cell_volumes.dtype).eps
+    ) * jnp.maximum(closure_reference, 1.0)
+    passed = jnp.all(closure_defect <= closure_tolerance)
     evidence_policy_id = canonical_fingerprint(
         {
             "kind": "static-unstructured-stage-geometry-evidence-policy",
@@ -1039,6 +1141,9 @@ def lower_static_unstructured_stage_metrics(
                 "rule": "scaled-dtype-roundoff",
                 "roundoff_multiplier": roundoff_multiplier,
                 "reference_floor": 1.0,
+                "face_closure_reference": "incident-face-measures",
+                "polyhedral_closure_bound": producer_bound,
+                "polyhedral_producer_geometry": producer_geometry_id,
             },
             "numeric_version": discretization.numeric_version,
         }
@@ -1047,14 +1152,18 @@ def lower_static_unstructured_stage_metrics(
     evidence = FiniteVolumeStageGeometryEvidence(
         coordinate_effective_volume_defect=zero_cell_defect,
         coordinate_effective_volume_tolerance=roundoff_tolerance,
-        face_closure_defect=zero_cell_defect,
-        face_closure_tolerance=roundoff_tolerance,
+        face_closure_defect=closure_defect,
+        face_closure_tolerance=closure_tolerance,
         gcl_identity_defect=zero_cell_defect,
         gcl_identity_tolerance=roundoff_tolerance,
         expected_order=0,
         proposed_reduction_factor=1.0,
-        passed=True,
-        status=FiniteVolumeGeometryStatus.SUCCESS,
+        passed=passed,
+        status=jnp.where(
+            passed,
+            jnp.asarray(FiniteVolumeGeometryStatus.SUCCESS, dtype=jnp.int32),
+            jnp.asarray(FiniteVolumeGeometryStatus.FAILED, dtype=jnp.int32),
+        ),
         evidence_version=0,
         policy_id=evidence_policy_id,
     )

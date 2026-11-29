@@ -15,6 +15,7 @@ import OCP.BRepAdaptor as _ocp_brep_adaptor
 import OCP.BRepPrimAPI as _ocp_brep_prim_api
 import OCP.gp as _ocp_gp
 import pytest
+from OCP.TopoDS import TopoDS_Shape
 from scipy.interpolate import BSpline as SciPyBSpline
 
 
@@ -30,6 +31,13 @@ gp_Vec = _gp.gp_Vec
 
 import phydrax as phx
 from phydrax.geometry.brep import BRepBoundaryMap
+from phydrax.geometry.brep._constructors import BRepTessellationPolicy
+from phydrax.interchange import (
+    CadImportPolicy,
+    import_occt_shape,
+    persist_occt_shape,
+    read_brep_text,
+)
 
 
 _SI_COORDINATES = phx.SpatialCoordinateContract.si()
@@ -160,12 +168,14 @@ def test_matrix_free_ddg_linear_precision() -> None:
 
 
 def test_occt_brep_import_preserves_topology_patches_and_boundary_identity() -> None:
-    model = phx.geometry.model_from_occt_shape(
+    model = import_occt_shape(
         BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Shape(),
         coordinate_contract=_SI_COORDINATES,
-        linear_deflection=0.1,
-        angular_deflection=0.3,
-    )
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1,
+            angular_deflection=0.3,
+        ),
+    ).model
     assert model.topology.num_faces == 6
     assert model.topology.num_edges == 12
     assert len(model.patches) == model.topology.num_faces
@@ -176,7 +186,7 @@ def test_occt_brep_import_preserves_topology_patches_and_boundary_identity() -> 
     assert model.topology.solid_face_orientations == ((1,) * model.topology.num_faces,)
     assert model.topology.face_solids == ((0,),) * model.topology.num_faces
     assert model.solid_ids == (
-        phx.geometry.BRepEntityId(model.source_revision, "solid", 0),
+        phx.geometry.BRepEntityId(model.source_id, model.source_revision, "solid", 0),
     )
 
     geometry = phx.geometry.BRepSource(model).compile()
@@ -185,7 +195,9 @@ def test_occt_brep_import_preserves_topology_patches_and_boundary_identity() -> 
     selected = geometry.boundary_atlas.select(entity_ids=(0,))
     assert selected.source_id == model.source_id
     assert np.array_equal(np.asarray(selected.source_entity_ids), [0])
-    face_point = jnp.asarray([0.5, 0.0, 0.0])
+    # Interior point of the y=0 face: on the box edge y=z=0 two faces tie at
+    # distance zero and the exact source normal is ambiguous.
+    face_point = jnp.asarray([0.5, 0.0, 1.5])
     direct_gradient = jax.grad(geometry.boundary_field)(face_point)
     assert np.all(np.isfinite(np.asarray(direct_gradient)))
     assert float(jnp.linalg.norm(direct_gradient)) == pytest.approx(1.0)
@@ -203,48 +215,96 @@ def test_occt_brep_import_preserves_topology_patches_and_boundary_identity() -> 
     )
 
 
+def test_brep_source_query_derivatives_match_finite_differences_or_refuse() -> None:
+    from phydrax.geometry.brep import BRepSourceDerivativeError
+    from phydrax.geometry.brep._constructors import brep_box, brep_cylinder
+
+    box = phx.geometry.BRepSource(
+        brep_box((0.0, 0.0, 0.0), (1.0, 2.0, 3.0), coordinate_contract=_SI_COORDINATES)
+    ).compile()
+    step = 1.0e-6
+    for point in ((0.2, 1.1, 1.4), (1.3, 0.9, 1.6)):
+        query = jnp.asarray(point)
+        gradient = np.asarray(jax.grad(box.boundary_field)(query))
+        finite_difference = np.asarray(
+            [
+                (
+                    float(box.boundary_field(query.at[axis].add(step)))
+                    - float(box.boundary_field(query.at[axis].add(-step)))
+                )
+                / (2.0 * step)
+                for axis in range(3)
+            ]
+        )
+        np.testing.assert_allclose(gradient, finite_difference, atol=1.0e-6)
+    # Planar faces: the selected face normal is locally constant.
+    assert np.allclose(
+        np.asarray(jax.jacrev(box.boundary_normal)(jnp.asarray((0.2, 1.1, 1.4)))), 0.0
+    )
+    with pytest.raises(BRepSourceDerivativeError, match="closest_point"):
+        jax.grad(lambda value: jnp.sum(box.closest_point(value).closest_point))(
+            jnp.asarray((0.2, 1.1, 1.4))
+        )
+
+    cylinder = phx.geometry.BRepSource(
+        brep_cylinder(1.0, 2.0, coordinate_contract=_SI_COORDINATES)
+    ).compile()
+    with pytest.raises(BRepSourceDerivativeError, match="boundary_normal"):
+        jax.jacrev(cylinder.boundary_normal)(jnp.asarray((0.5, 0.0, 1.0)))
+
+
 def test_brep_identity_separates_physical_source_from_query_representation() -> None:
     source_digest = hashlib.sha256(b"physical-equivalent-cad").hexdigest()
-    baseline = phx.geometry.model_from_occt_shape(
+    baseline = import_occt_shape(
         bd.Box(1.0, 2.0, 3.0).wrapped,
         coordinate_contract=_SI_COORDINATES,
         source_id="first-location",
         source_digest=source_digest,
-        linear_deflection=0.1,
-        angular_deflection=0.3,
-    )
-    relocated = phx.geometry.model_from_occt_shape(
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1,
+            angular_deflection=0.3,
+        ),
+    ).model
+    relocated = import_occt_shape(
         bd.Box(1.0, 2.0, 3.0).wrapped,
         coordinate_contract=_SI_COORDINATES,
         source_id="second-location",
         source_digest=source_digest,
-        linear_deflection=0.1,
-        angular_deflection=0.3,
-    )
-    refined = phx.geometry.model_from_occt_shape(
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1,
+            angular_deflection=0.3,
+        ),
+    ).model
+    refined = import_occt_shape(
         bd.Box(1.0, 2.0, 3.0).wrapped,
         coordinate_contract=_SI_COORDINATES,
         source_digest=source_digest,
-        linear_deflection=0.05,
-        angular_deflection=0.3,
-    )
-    reframed = phx.geometry.model_from_occt_shape(
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.05,
+            angular_deflection=0.3,
+        ),
+    ).model
+    reframed = import_occt_shape(
         bd.Box(1.0, 2.0, 3.0).wrapped,
         coordinate_contract=phx.SpatialCoordinateContract(
             phx.units.METER,
             reference_frame="body",
         ),
         source_digest=source_digest,
-        linear_deflection=0.1,
-        angular_deflection=0.3,
-    )
-    rescaled = phx.geometry.model_from_occt_shape(
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1,
+            angular_deflection=0.3,
+        ),
+    ).model
+    rescaled = import_occt_shape(
         bd.Box(1.0, 2.0, 3.0).wrapped,
         coordinate_contract=phx.SpatialCoordinateContract(phx.units.MILLIMETER),
         source_digest=source_digest,
-        linear_deflection=0.1,
-        angular_deflection=0.3,
-    )
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1,
+            angular_deflection=0.3,
+        ),
+    ).model
 
     assert baseline.source_digest == source_digest
     assert baseline.coordinate_contract.spatial_id == _SI_COORDINATES.spatial_id
@@ -256,27 +316,31 @@ def test_brep_identity_separates_physical_source_from_query_representation() -> 
     assert baseline.source_revision == relocated.source_revision
     assert baseline.source_revision == refined.source_revision
     assert baseline.model_id != refined.model_id
-    assert baseline.import_policy_id == refined.import_policy_id
+    assert baseline.import_policy_id != refined.import_policy_id
     assert reframed.source_revision != baseline.source_revision
     assert rescaled.source_revision != baseline.source_revision
 
 
 def test_brep_entity_ids_reject_ambiguous_identity_components() -> None:
+    with pytest.raises(ValueError, match="source_id"):
+        phx.geometry.BRepEntityId("", "revision", "face", 0)
     with pytest.raises(ValueError, match="source_revision"):
-        phx.geometry.BRepEntityId("", "face", 0)
+        phx.geometry.BRepEntityId("owner", "", "face", 0)
     with pytest.raises(ValueError, match="kind"):
-        phx.geometry.BRepEntityId("revision", "shell", 0)
+        phx.geometry.BRepEntityId("owner", "revision", "shell", 0)
     with pytest.raises(ValueError, match="non-negative"):
-        phx.geometry.BRepEntityId("revision", "face", -1)
+        phx.geometry.BRepEntityId("owner", "revision", "face", -1)
 
 
 def test_occt_conformal_partition_preserves_shared_face_incidence() -> None:
-    model = phx.geometry.model_from_occt_shape(
+    model = import_occt_shape(
         _conformal_two_box_partition(),
         coordinate_contract=_SI_COORDINATES,
-        linear_deflection=0.1,
-        angular_deflection=0.3,
-    )
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1,
+            angular_deflection=0.3,
+        ),
+    ).model
     topology = model.topology
     shared_faces = tuple(
         face_index
@@ -310,50 +374,131 @@ def test_persist_occt_shape_publishes_native_identity_without_clobbering(
     tmp_path: Any,
 ) -> None:
     destination = tmp_path / "shape.brep"
-    model = phx.geometry.persist_occt_shape(
+    published = persist_occt_shape(
         bd.Box(1.0, 2.0, 3.0).wrapped,
         destination,
         coordinate_contract=_SI_COORDINATES,
-        linear_deflection=0.1,
-        angular_deflection=0.3,
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1,
+            angular_deflection=0.3,
+        ),
     )
+    model = published.model
     published_bytes = destination.read_bytes()
     published_digest = hashlib.sha256(published_bytes).hexdigest()
     published_revision = model.source_revision
 
-    assert model.source_id == str(destination.resolve())
+    assert model.source_id == f"brep-text-{published_digest[:16]}"
+    assert ("source-path", str(destination.resolve())) in published.provenance
     assert model.source_digest == published_digest
+    assert published.source_digest == published_digest
+    assert published.report.target_id == model.model_id
     assert model.coordinate_contract.spatial_id == _SI_COORDINATES.spatial_id
     assert model.report.source_format == "brep"
-    reopened = phx.geometry.import_brep(
+    reopened_result = read_brep_text(
         destination,
-        coordinate_contract=_SI_COORDINATES,
-        linear_deflection=0.1,
-        angular_deflection=0.3,
+        CadImportPolicy(
+            _SI_COORDINATES,
+            tessellation=BRepTessellationPolicy(
+                linear_deflection=0.1,
+                angular_deflection=0.3,
+            ),
+        ),
+        trusted_root=tmp_path,
+        source_length_unit=_SI_COORDINATES.length_unit,
     )
+    reopened = reopened_result.model
+    # The published import carries the same codec evidence as reopening the file.
+    assert [(loss.path, loss.category) for loss in published.report.losses] == [
+        (loss.path, loss.category) for loss in reopened_result.report.losses
+    ]
     assert reopened.source_digest == model.source_digest
     assert reopened.source_revision == published_revision
     assert reopened.model_id == model.model_id
+    other_directory = tmp_path / "other"
+    other_directory.mkdir()
+    copied = persist_occt_shape(
+        bd.Box(1.0, 2.0, 3.0).wrapped,
+        other_directory / "other.brep",
+        coordinate_contract=_SI_COORDINATES,
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1, angular_deflection=0.3
+        ),
+    )
+    assert (other_directory / "other.brep").read_bytes() == published_bytes
+    assert copied.model.source_id == model.source_id
+    assert copied.model.source_revision == model.source_revision
+    assert copied.result_id == published.result_id
+    assert phx.geometry.BRepEntityId(
+        copied.model.source_id, copied.model.source_revision, "face", 0
+    ) == (phx.geometry.BRepEntityId(model.source_id, model.source_revision, "face", 0))
 
     with pytest.raises(FileExistsError):
-        phx.geometry.persist_occt_shape(
+        persist_occt_shape(
             bd.Box(2.0, 2.0, 3.0).wrapped,
             destination,
             coordinate_contract=_SI_COORDINATES,
         )
     assert destination.read_bytes() == published_bytes
 
-    replacement = phx.geometry.persist_occt_shape(
+    replacement = persist_occt_shape(
         bd.Box(2.0, 2.0, 3.0).wrapped,
         destination,
         coordinate_contract=_SI_COORDINATES,
         overwrite=True,
-        linear_deflection=0.1,
-        angular_deflection=0.3,
-    )
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1,
+            angular_deflection=0.3,
+        ),
+    ).model
     replacement_digest = hashlib.sha256(destination.read_bytes()).hexdigest()
     assert replacement.source_digest == replacement_digest
     assert replacement.source_revision != published_revision
+
+
+@pytest.mark.parametrize("count", [0, 1, 8, 9, 64, 65, 512, 513, 4096, 4097, 8201])
+def test_query_padding_preserves_rows_and_fixed_shapes(count: int) -> None:
+    from phydrax.geometry.brep._patches import bucketed_query_rows
+
+    rows = np.arange(count * 2, dtype=np.float64).reshape((count, 2))
+    shapes = []
+
+    def evaluate(values: Any) -> Any:
+        shapes.append(values.shape[0])
+        return values
+
+    np.testing.assert_array_equal(bucketed_query_rows(evaluate, rows), rows)
+    if count:
+        assert set(shapes) <= {8, 64, 512, 4096}
+        assert len(shapes) == (count + 4095) // 4096
+    else:
+        assert shapes == [0]
+
+
+def test_line_query_padding_preserves_traced_parameter_and_operand_derivatives() -> None:
+    from phydrax.geometry.brep._patches import LineCurve
+
+    origin = jnp.asarray([0.25, -0.5, 1.0])
+    direction = jnp.asarray([2.0, -4.0, 0.5])
+    parameters = jnp.arange(65, dtype=jnp.float64) / 64.0
+    curve = LineCurve(origin, direction)
+    expected = origin + parameters[:, None] * direction
+    np.testing.assert_array_equal(curve.evaluate(parameters), expected)
+    np.testing.assert_array_equal(
+        jax.jit(lambda values: curve.evaluate(values))(parameters), expected
+    )
+    np.testing.assert_array_equal(
+        jax.jvp(curve.evaluate, (parameters,), (jnp.ones_like(parameters),))[1],
+        np.broadcast_to(direction, (65, 3)),
+    )
+
+    def displaced(value: Any) -> Any:
+        return eqx.tree_at(lambda line: line.origin, curve, value).evaluate(parameters)
+
+    np.testing.assert_array_equal(
+        jax.jvp(displaced, (origin,), (jnp.ones_like(origin),))[1],
+        np.ones((65, 3)),
+    )
 
 
 def test_rational_bspline_surface_is_jax_differentiable() -> None:
@@ -600,17 +745,27 @@ def test_rational_bspline_curve_matches_scipy_and_endpoint_derivative() -> None:
         atol=1e-9,
     )
 
-    singular = phx.geometry.BSplineCurve(
-        # ty: ignore[invalid-argument-type]
-        [[0.0, 0.0], [1.0, 0.0]],
-        # ty: ignore[invalid-argument-type]
-        [1.0, -1.0],
-        # ty: ignore[invalid-argument-type]
-        [0.0, 0.0, 1.0, 1.0],
-        1,
-    )
-    with pytest.raises(eqx.EquinoxRuntimeError, match="denominator"):
-        jax.block_until_ready(eqx.filter_jit(singular.evaluate)(jnp.asarray(0.5)))
+    # Positive weights are the rational CAD admissibility contract: concrete
+    # weights are refused at construction, traced weights at execution.
+    with pytest.raises(ValueError, match="weights must be positive"):
+        phx.geometry.BSplineCurve(
+            [[0.0, 0.0], [1.0, 0.0]],
+            [1.0, -1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            1,
+        )
+
+    def traced_value(second_weight: Any) -> Any:
+        curve = phx.geometry.BSplineCurve(
+            [[0.0, 0.0], [1.0, 0.0]],
+            jnp.stack((jnp.asarray(1.0), second_weight)),
+            [0.0, 0.0, 1.0, 1.0],
+            1,
+        )
+        return curve.evaluate(jnp.asarray(0.5))
+
+    with pytest.raises(eqx.EquinoxRuntimeError, match="weights must be positive"):
+        jax.block_until_ready(eqx.filter_jit(traced_value)(jnp.asarray(-1.0)))
 
 
 def test_occt_bspline_import_matches_native_surface_differential() -> None:
@@ -633,12 +788,14 @@ def test_occt_bspline_import_matches_native_surface_differential() -> None:
         min_deg=2,
         max_deg=3,
     )
-    model = phx.geometry.model_from_occt_shape(
+    model = import_occt_shape(
         face.wrapped,
         coordinate_contract=_SI_COORDINATES,
-        linear_deflection=0.05,
-        angular_deflection=0.2,
-    )
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.05,
+            angular_deflection=0.2,
+        ),
+    ).model
     assert len(model.patches) == 1
     assert isinstance(model.patches[0], phx.geometry.BSplineSurfacePatch)
     assert model.report.converted_surface_count == 0
@@ -648,9 +805,9 @@ def test_occt_bspline_import_matches_native_surface_differential() -> None:
     assert model.topology.face_solids == ((),)
     assert model.report.num_solids == 0
     assert model.solid_ids == ()
-    with pytest.raises(ValueError, match="watertight query tessellation"):
+    with pytest.raises(ValueError, match="at least one solid"):
         phx.geometry.BRepSource(model)
-    with pytest.raises(ValueError, match="watertight query tessellation"):
+    with pytest.raises(ValueError, match="at least one solid"):
         phx.geometry.FixedTopologyBRepSource(model)
 
     normalized = np.asarray([[0.0, 0.0], [0.2, 0.3], [0.5, 0.5], [1.0, 0.6], [0.4, 1.0]])
@@ -703,7 +860,7 @@ def test_occt_bspline_import_matches_native_surface_differential() -> None:
     assert np.all(np.asarray(frame.jacobian) > 0.0)
 
 
-def test_fixed_topology_bspline_loft_preserves_mixed_patch_dispatch() -> None:
+def _three_section_loft() -> TopoDS_Shape:
     wires = [
         bd.Wire.make_circle(
             1.0,
@@ -718,12 +875,47 @@ def test_fixed_topology_bspline_loft_preserves_mixed_patch_dispatch() -> None:
             plane=bd.Plane(origin=(-0.1, 0.1, 1.7)),
         ),
     ]
-    model = phx.geometry.model_from_occt_shape(
-        bd.Solid.make_loft(wires).wrapped,
+    return bd.Solid.make_loft(wires).wrapped
+
+
+def test_loft_cap_chart_closure_is_declared_import_repair_evidence() -> None:
+    # The in-memory OCCT entry point returns the codec evidence with the model.
+    result = import_occt_shape(
+        _three_section_loft(),
         coordinate_contract=_SI_COORDINATES,
-        linear_deflection=0.1,
-        angular_deflection=0.25,
+        source_id="three-section-loft",
     )
+    assert result.report.target_id == result.model.model_id
+    assert result.report.source_id == "three-section-loft"
+    repairs = [
+        loss
+        for loss in result.report.losses
+        if loss.path.startswith("geometry.chart-closure:")
+    ]
+    assert repairs
+    for loss in repairs:
+        assert loss.direction == "import"
+        assert loss.category == "transformed"
+        assert not loss.changes_interpretation
+        fields = dict(
+            field.split("=", 1)
+            for field in loss.rationale.split(";")[0].split(", ")
+            if "=" in field and not field.startswith(("previous", "moved"))
+        )
+        assert int(fields["pole"]) >= 0
+        assert 0.0 < float(fields["chart-displacement"]) <= 1.0e-12
+        assert float(fields["certified-face-gap"]) <= float(fields["import-tolerance"])
+
+
+def test_fixed_topology_bspline_loft_preserves_mixed_patch_dispatch() -> None:
+    model = import_occt_shape(
+        _three_section_loft(),
+        coordinate_contract=_SI_COORDINATES,
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.1,
+            angular_deflection=0.25,
+        ),
+    ).model
     assert tuple(type(patch).__name__ for patch in model.patches) == (
         "BSplineSurfacePatch",
         "PlanePatch",
@@ -781,12 +973,14 @@ def test_level_set_domain_ansatz_factor_has_unit_boundary_jet() -> None:
 
 
 def test_fixed_topology_brep_preserves_connectivity_and_shape_gradients() -> None:
-    model = phx.geometry.model_from_occt_shape(
+    model = import_occt_shape(
         bd.Sphere(1.0).wrapped,
         coordinate_contract=_SI_COORDINATES,
-        linear_deflection=0.15,
-        angular_deflection=0.3,
-    )
+        tessellation=BRepTessellationPolicy(
+            linear_deflection=0.15,
+            angular_deflection=0.3,
+        ),
+    ).model
     geometry = phx.geometry.FixedTopologyBRepSource(model).compile()
     radius_index = next(
         index
@@ -813,8 +1007,7 @@ def test_sketch_and_design_constraint_solvers_lower_to_geometry() -> None:
         jnp.asarray([[0.0, 0.0], [1.2, 0.1], [1.1, 1.0], [0.0, 0.9]]),
         lines=jnp.asarray([[0, 1], [1, 2], [2, 3], [3, 0]]),
         constraints=(
-            # ty: ignore[invalid-argument-type]
-            phx.geometry.FixedPoint(0, (0.0, 0.0)),
+            phx.geometry.FixedPoint(0, jnp.asarray((0.0, 0.0))),
             phx.geometry.Horizontal(0),
             phx.geometry.Vertical(1),
             phx.geometry.Horizontal(2),

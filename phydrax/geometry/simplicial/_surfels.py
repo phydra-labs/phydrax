@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -26,6 +28,7 @@ from ...typing import checked
 from ._regions import TriangleSurface
 
 
+@final
 class PreparedSimplicialSurfels(StrictModule):
     surface: TriangleSurface
     discretization: PreparedSurfelDiscretization
@@ -33,6 +36,7 @@ class PreparedSimplicialSurfels(StrictModule):
     prepared_id: str = eqx.field(static=True)
 
 
+@final
 class SimplicialSurfelPlan(StrictModule, NonTrainableState):
     """Prepare one oriented quadrature surfel per triangular surface face."""
 

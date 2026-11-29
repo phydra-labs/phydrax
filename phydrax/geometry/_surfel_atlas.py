@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -37,6 +39,7 @@ from ._immersed_markers import (
 )
 
 
+@final
 class BoundaryAtlasSurfelMaterialization(StrictModule):
     geometry: SurfelGeometryState
     velocity: Array
@@ -57,6 +60,7 @@ class BoundaryAtlasSurfelMaterialization(StrictModule):
         return self.marker_materialization.kinematics(markers)
 
 
+@final
 class PreparedBoundaryAtlasSurfels(StrictModule, NonTrainableState):
     plan: BoundaryAtlasSurfelPlan
     discretization: PreparedSurfelDiscretization
@@ -124,6 +128,7 @@ class PreparedBoundaryAtlasSurfels(StrictModule, NonTrainableState):
         )
 
 
+@final
 class BoundaryAtlasSurfelPlan(StrictModule, NonTrainableState):
     """Materialize isotropic surfel footprints from an atlas quadrature."""
 

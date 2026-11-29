@@ -54,6 +54,11 @@ if TYPE_CHECKING:
     from ..sparse._linear import _SparseStoragePlan
 
 
+# Abstract validation and execution share the same trace; coefficients remain
+# dynamic, so no numerical result or certificate is memoized.
+_diagonal_program = eqx.filter_jit(_assemble_operator_diagonal)
+
+
 def assemble_diagonal(
     operator: AbstractLinearOperator,
     /,
@@ -72,14 +77,14 @@ def assemble_diagonal(
 
     if operator.capabilities.diagonal_assembly:
         expected = operator.batch_shape + (operator.source.size,)
-        abstract = jax.eval_shape(lambda: _assemble_operator_diagonal(operator))
+        abstract = eqx.filter_eval_shape(_diagonal_program, operator)
         if not isinstance(abstract, jax.ShapeDtypeStruct):
             raise TypeError("Diagonal assembly must return one array.")
         if abstract.shape != expected:
             raise ValueError(
                 f"Diagonal assembly must have shape {expected}; got {abstract.shape}."
             )
-        diagonal = jnp.asarray(_assemble_operator_diagonal(operator))
+        diagonal = jnp.asarray(_diagonal_program(operator))
         if diagonal.shape != expected or diagonal.dtype != abstract.dtype:
             raise ValueError(
                 "Diagonal assembly changed shape or dtype between abstract evaluation and execution."
@@ -180,7 +185,7 @@ SparseAssemblyKind: TypeAlias = Literal[
 
 
 class SparseAssemblyPolicy(StrictModule):
-    """Explicit output and symbolic-workspace limits for exact sparse assembly."""
+    """Optional caller limits, defaulting to index/address representability."""
 
     max_nnz: int = eqx.field(static=True)
     max_bytes: int = eqx.field(static=True)
@@ -191,10 +196,10 @@ class SparseAssemblyPolicy(StrictModule):
     def __init__(
         self,
         *,
-        max_nnz: int = 1_000_000,
-        max_bytes: int = 128 * 1024 * 1024,
-        max_contributions: int = 4_000_000,
-        max_workspace_bytes: int = 256 * 1024 * 1024,
+        max_nnz: int = int(np.iinfo(np.int32).max) - 1,
+        max_bytes: int = int(np.iinfo(np.intp).max),
+        max_contributions: int = int(np.iinfo(np.int32).max) - 1,
+        max_workspace_bytes: int = int(np.iinfo(np.intp).max),
         materialization: MaterializationPolicy | None = None,
     ) -> None:
         limits = {
@@ -799,6 +804,10 @@ def _canonical_order(
     columns_ = np.asarray(columns, dtype=np.int64).reshape((-1,))
     if rows_.shape != columns_.shape:
         raise ValueError("Sparse contribution rows and columns must match.")
+    if max(shape, default=0) >= np.iinfo(np.int32).max:
+        raise LinearCapabilityError(
+            "Sparse assembly currently requires 32-bit route indices."
+        )
     _check_contribution_budget(policy, rows_.size, arrays=8)
     if rows_.size == 0:
         empty = np.zeros((0,), dtype=np.int64)
@@ -834,11 +843,19 @@ def _check_contribution_budget(
     arrays: int,
 ) -> None:
     count = int(contributions)
+    if count < 0 or count >= np.iinfo(np.int32).max:
+        raise LinearCapabilityError(
+            "Sparse assembly currently requires 32-bit contribution indices."
+        )
     if count > policy.max_contributions:
         raise LinearCapabilityError(
             f"Sparse assembly requires {count} symbolic contributions, exceeding the limit {policy.max_contributions}."
         )
     required = count * int(arrays) * np.dtype(np.int64).itemsize
+    if required > np.iinfo(np.intp).max:
+        raise LinearCapabilityError(
+            "Sparse symbolic construction exceeds addressable workspace."
+        )
     if required > policy.max_workspace_bytes:
         raise LinearCapabilityError(
             f"Sparse symbolic construction requires {required} workspace bytes, "

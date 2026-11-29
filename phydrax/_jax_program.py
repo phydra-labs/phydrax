@@ -116,8 +116,48 @@ def lowered_expansion(equation: jax_core.JaxprEqn, /) -> jax_core.ClosedJaxpr | 
     return stock_high_expansion(equation)
 
 
+def _closure_value(function: Any, name: str, /) -> Any:
+    """Value captured by ``function`` under the free variable ``name``.
+
+    Reads the closure cell directly; ``inspect.getclosurevars`` would also
+    disassemble the bytecode to resolve globals, which dominates interval
+    interpretation of every staged B-spline jet.
+    """
+    return function.__closure__[function.__code__.co_freevars.index(name)].cell_contents
+
+
+def custom_jvp_rule_owner(thunk: Any, /) -> Any | None:
+    """Rule owner (a wrapped function) of a staged ``custom_jvp_call`` thunk.
+
+    Unwraps only JAX's own memoized ``jvp_jaxpr_fun`` protocol; the owner's
+    ``f`` is the declared JVP rule and ``transforms`` its applied wrappers.
+    A call re-bound from a staged equation (for example inside a traced
+    ``jit`` body under ``vmap``) wraps the staged thunk in JAX's ``lift_jvp``
+    rule, which is followed to the declared rule. Returns ``None`` for any
+    other thunk.
+    """
+    function = getattr(thunk, "f", None)
+    if (
+        function is None
+        or function.__module__ != "jax._src.interpreters.partial_eval"
+        or function.__qualname__ != "_memoize.<locals>.memoized"
+    ):
+        return None
+    memoized = _closure_value(function, "fn")
+    owner = _closure_value(memoized, "jvp")
+    rule = getattr(owner, "f", None)
+    if (
+        rule is not None
+        and rule.__module__ == "jax._src.custom_derivatives"
+        and rule.__qualname__ == "lift_jvp.<locals>.jvp"
+    ):
+        return custom_jvp_rule_owner(_closure_value(rule, "jvp_jaxpr_fun"))
+    return owner
+
+
 __all__ = [
     "StockHighOperation",
+    "custom_jvp_rule_owner",
     "is_opaque_high_operation",
     "lowered_expansion",
     "stock_high_expansion",

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 
 from ..._strict import StrictModule
@@ -18,6 +20,7 @@ from ...metrix import (
 )
 
 
+@final
 class FlatComplexTorus(StrictModule):
     """Flat local geometry and explicit periods for a complex torus."""
 

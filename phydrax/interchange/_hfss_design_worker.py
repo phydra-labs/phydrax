@@ -23,12 +23,12 @@ import tomllib
 from functools import partial
 from pathlib import Path
 from types import ModuleType
-from typing import Any, SupportsComplex, SupportsFloat, TypeAlias
+from typing import Any, SupportsComplex, SupportsFloat
 
 
 _MAX_DEPENDENCY_FILES = 100000
 _MAX_DEPENDENCY_BYTES = 2 * 1024 * 1024 * 1024
-_Table: TypeAlias = dict[str, list[str] | list[list[float | str | None]]]
+type _Table = dict[str, list[str] | list[list[float | str | None]]]
 
 
 def _digest(path: str | os.PathLike[str]) -> str:

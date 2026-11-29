@@ -22,7 +22,7 @@ from .._controls import (
     BoundaryLayerRoute,
 )
 from .._organization import MeshAttribute, MeshAttributeRole
-from .._planar_bands import PlanarBandResult
+from .._planar_bands import _PlanarBandLayer, PlanarBandResult
 from .._quality import evaluate_swept_layer_quality
 from .._scope import MeshingEntityKind, MeshingScope
 from .._trace import MeshingStageKind
@@ -31,15 +31,17 @@ from ._gmsh_evidence import _connectivity_face_incidents, _connectivity_face_row
 from ._gmsh_import import (
     _brep_model,
     _CadEntityMap,
-    _entity_scope,
     _resolve_entities,
+    _scope_for_entity,
+    _scope_indices,
+    _source_domain,
     _source_scale,
 )
 
 
 @dataclass(frozen=True, slots=True)
 class _PlanarBandFront:
-    layer: object
+    layer: _PlanarBandLayer
     curves: tuple[int, ...]
 
 
@@ -141,9 +143,8 @@ def _configure_full_quad_band_closure(
     neighbors: dict[int, set[int]] = {
         curve: set() for curves, _ in boundaries.values() for curve in curves
     }
-    # ty: ignore[invalid-assignment]
-    for pairs in parallel_pairs.values():
-        for first, second in pairs:
+    for surface_pairs in parallel_pairs.values():
+        for first, second in surface_pairs:
             neighbors[first].add(second)
             neighbors[second].add(first)
     unresolved = set(neighbors)
@@ -219,7 +220,9 @@ def _apply_planar_band_constraints(
                 "Each exact planar band layer must be one strip face.",
                 stage=MeshingStageKind.LAYER_GENERATION.value,
             )
-        surface = cad_entities.face_to_surface[layer.face_entity_ids[0].index]
+        source = bands.partition.model
+        face_scope = _scope_for_entity(source, 2, layer.face_entity_ids[0])
+        surface = _resolve_entities(source, face_scope, cad_entities=cad_entities)[0]
         boundary = gmsh.model.getBoundary(
             [(2, surface)], combined=False, oriented=False, recursive=False
         )
@@ -276,7 +279,12 @@ def _apply_planar_band_constraints(
             gmsh.model.mesh.setRecombine(2, surface)
         front_patch = bands.partition.patch(layer.front_patch_name)
         front_curves = tuple(
-            cad_entities.edge_to_curve[entity.index] for entity in front_patch.entity_ids
+            _resolve_entities(
+                source,
+                _scope_for_entity(source, 1, entity),
+                cad_entities=cad_entities,
+            )[0]
+            for entity in front_patch.entity_ids
         )
         if not front_curves:
             raise MeshingFailure(
@@ -316,16 +324,12 @@ def _audit_planar_band_fronts(
                 stage=MeshingStageKind.SPECIFICATION_COMPLIANCE.value,
             )
         planar = generation.embedding.to_planar(points)
-        # ty: ignore[unresolved-attribute]
         origin = np.asarray(layer.source_origin, dtype=np.float64)
-        # ty: ignore[unresolved-attribute]
         inward = np.asarray(layer.inward_normal, dtype=np.float64)
         distances = (planar - origin) @ inward
         residual = float(
-            # ty: ignore[unresolved-attribute]
             np.max(np.abs(distances - layer.cumulative_distance), initial=0.0)
         )
-        # ty: ignore[unresolved-attribute]
         tangent = np.asarray(layer.tangent, dtype=np.float64)
         tangential_positions = np.unique((planar - origin) @ tangent)
         if tangential_positions.size < 2:
@@ -337,9 +341,7 @@ def _audit_planar_band_fronts(
         maximum_tangential_spacing = float(np.max(np.diff(tangential_positions)))
         scale = max(
             1.0,
-            # ty: ignore[unresolved-attribute]
             layer.source_length,
-            # ty: ignore[unresolved-attribute]
             layer.cumulative_distance,
             float(np.max(np.abs(planar), initial=0.0)),
         )
@@ -350,20 +352,16 @@ def _audit_planar_band_fronts(
                 "Generated planar band nodes do not lie on the exact requested front.",
                 stage=MeshingStageKind.SPECIFICATION_COMPLIANCE.value,
             )
-        # ty: ignore[unresolved-attribute]
         if maximum_tangential_spacing > layer.tangential_target + tolerance:
             raise MeshingFailure(
                 MeshingFailureCategory.COMPLIANCE_FAILED,
                 "Generated planar band tangential spacing exceeds its target.",
                 stage=MeshingStageKind.SPECIFICATION_COMPLIANCE.value,
             )
-        # ty: ignore[unresolved-attribute]
         key = f"planar_band:{layer.control_id}:{layer.region_name}:front:{layer.layer_index + 1}"
         requested.extend(
             (
-                # ty: ignore[unresolved-attribute]
                 (f"{key}:distance", layer.cumulative_distance),
-                # ty: ignore[unresolved-attribute]
                 (f"{key}:tangential_target", layer.tangential_target),
             )
         )
@@ -467,9 +465,7 @@ def _certify_swept_volume(
     return face_difference, volume_difference
 
 
-def _prepare_swept_geometry(
-    gmsh: Any, plan: Any, shape: Any, cad_entities: Any, /
-) -> Any:
+def _prepare_swept_geometry(gmsh: Any, plan: Any, cad_entities: Any, /) -> Any:
     controls = plan.specification.layer_controls
     if not controls or any(
         control.route is not BoundaryLayerRoute.EXACT_SWEEP for control in controls
@@ -478,26 +474,27 @@ def _prepare_swept_geometry(
     source = _brep_model(plan.source)
     scale = _source_scale(source)
     if cad_entities is None:
-        volume_entities = tuple(gmsh.model.getEntities(3))
-        if source.topology.num_solids != 1 or len(volume_entities) != 1:
-            raise MeshingFailure(
-                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
-                "Non-semantic swept meshing requires one source solid.",
-                stage=MeshingStageKind.SCOPE_RESOLUTION.value,
-            )
-        face_to_surface = tuple(
-            _resolve_entities(gmsh, source, shape, _entity_scope(source, 2, (face,)))[0]
-            for face in range(source.report.num_faces)
+        raise MeshingFailure(
+            MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+            "Exact-sweep generation requires the checked source-to-import correspondence.",
+            stage=MeshingStageKind.SCOPE_RESOLUTION.value,
         )
-        solid_to_volume = (int(volume_entities[0][1]),)
-    else:
-        face_to_surface = cad_entities.face_to_surface
-        solid_to_volume = cad_entities.solid_to_volume
+    face_to_surface = cad_entities.face_to_surface
+    solid_to_volume = cad_entities.solid_to_volume
+    domain = _source_domain(source)
     prepared = []
     for control_index, control in enumerate(controls):
-        solid_ids = np.asarray(control.volume_scope.entity_ids, dtype=np.int64)
-        source_faces = {int(value) for value in np.asarray(control.wall_scope.entity_ids)}
-        target_faces = {int(value) for value in np.asarray(control.cap_scope.entity_ids)}
+        solid_ids = _scope_indices(source, control.volume_scope, 3, domain=domain)
+        source_face_ids = _scope_indices(source, control.wall_scope, 2, domain=domain)
+        target_face_ids = _scope_indices(source, control.cap_scope, 2, domain=domain)
+        if solid_ids is None or source_face_ids is None or target_face_ids is None:
+            raise MeshingFailure(
+                MeshingFailureCategory.SCOPE_RESOLUTION_FAILED,
+                "Exact-sweep scopes do not belong to the supplied BRep owner and revision.",
+                stage=MeshingStageKind.CONTROL_RESOLUTION.value,
+            )
+        source_faces = {int(value) for value in source_face_ids}
+        target_faces = {int(value) for value in target_face_ids}
         thicknesses = np.asarray(control.schedule.thicknesses, dtype=np.float64)
         levels = np.concatenate(([0.0], np.cumsum(thicknesses)))
         for solid_value in solid_ids:
@@ -1042,6 +1039,9 @@ def _audit_swept_interfaces(
     mesh_face_source: np.ndarray,
     sweep: _SweepGeneration | None,
     /,
+    *,
+    face_rows: tuple[np.ndarray, ...] | None = None,
+    incidents: tuple[tuple[int, ...], ...] | None = None,
 ) -> tuple[tuple[str, float], ...]:
     if sweep is None or {block.cell_kind for block in mesh.blocks} != {
         "prism",
@@ -1055,8 +1055,10 @@ def _audit_swept_interfaces(
             "Mixed swept output requires canonical PolyhedralConnectivity.",
             stage=MeshingStageKind.CANONICALIZATION.value,
         )
-    faces = _connectivity_face_rows(connectivity)
-    incidents = _connectivity_face_incidents(connectivity)
+    faces = _connectivity_face_rows(connectivity) if face_rows is None else face_rows
+    resolved_incidents = (
+        _connectivity_face_incidents(connectivity) if incidents is None else incidents
+    )
     cell_kinds = np.concatenate(
         tuple(
             np.full((block.cell_count,), block.cell_kind, dtype=object)
@@ -1071,7 +1073,7 @@ def _audit_swept_interfaces(
         if any(owner not in controlled for owner in source.topology.face_solids[face])
     }
     observed_caps = set()
-    for face_index, adjacent in enumerate(incidents):
+    for face_index, adjacent in enumerate(resolved_incidents):
         kinds = {str(cell_kinds[cell]) for cell in adjacent}
         source_face = int(mesh_face_source[face_index])
         if kinds == {"prism", "tetrahedron"}:
@@ -1170,6 +1172,7 @@ def _wall_fan_points(
 
 def _apply_boundary_layer_field(
     gmsh: Any,
+    source: BRepModel,
     specification: Any,
     cad_entities: _CadEntityMap | None,
     requested_kinds: set[str],
@@ -1189,12 +1192,7 @@ def _apply_boundary_layer_field(
             stage=MeshingStageKind.SCOPE_RESOLUTION.value,
         )
     curves = tuple(
-        sorted(
-            {
-                int(cad_entities.edge_to_curve[int(edge)])
-                for edge in np.asarray(control.wall_scope.entity_ids)
-            }
-        )
+        sorted(_resolve_entities(source, control.wall_scope, cad_entities=cad_entities))
     )
     thicknesses = np.asarray(control.schedule.thicknesses, dtype=np.float64)
     rates = thicknesses[1:] / thicknesses[:-1]

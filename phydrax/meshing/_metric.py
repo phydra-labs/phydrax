@@ -16,6 +16,7 @@ from __future__ import annotations
 import heapq
 import math
 from enum import StrEnum
+from fractions import Fraction
 from functools import partial
 from typing import Any, final, NamedTuple
 
@@ -29,16 +30,32 @@ from jax.typing import ArrayLike
 
 from phydrax.ein import contract
 
+from .._exact_kernels import exact_kernel_parallelism
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._jax_config import default_device_selection
+from .._meshcore import (
+    _raise_for_call,
+    meshcore_available,
+    metric_grade_physical,
+    parallel_for,
+)
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from .._validation import finite_real_scalar
+from ..config import x64_enabled
+from ..geometry.brep._model import BRepModel
 from ..linalg import (
     DensePropertyVerificationPolicy,
     hermitian_exp,
     hermitian_log,
     HermitianSpectrum,
     verify_dense_properties,
+)
+from ..linalg._hermitian_spectral import (
+    hermitian_exp_enclosure,
+    hermitian_log_enclosure,
+    HermitianFunctionEnclosure,
+    matrix_norm_enclosure,
 )
 from ..nonlinear import Brent, NonlinearTermination, scalar_root, ScalarRootProblem
 from ..typing import checked, Dim, Float64, Identifier
@@ -47,6 +64,7 @@ from ._scope import MeshingScope
 
 _SYMMETRY_POLICY = DensePropertyVerificationPolicy(require_hermitian=True)
 _SPD_POLICY = DensePropertyVerificationPolicy(require_positive_definite=True)
+_SCALAR_GRADATION_EDGE_BLOCK = 65_536
 # Residual of log(complexity): a relative complexity error of 1e-11. Bracket
 # width never terminates the solve early; only the residual certifies it.
 _COMPLEXITY_TERMINATION = NonlinearTermination(
@@ -56,6 +74,108 @@ _COMPLEXITY_TERMINATION = NonlinearTermination(
     relative_step=0.0,
     maximum_steps=200,
 )
+
+
+class _PreparedMetricEnclosures:
+    """Source-owned reusable rational log enclosures for SPD metric samples."""
+
+    def __init__(self, values: np.ndarray, /) -> None:
+        self.values = np.asarray(values, dtype=np.float64)
+        self._logs: dict[int, HermitianFunctionEnclosure] = {}
+
+    def log(self, row: int, /) -> HermitianFunctionEnclosure:
+        if row not in self._logs:
+            self._logs[row] = hermitian_log_enclosure(self.values[row])
+        return self._logs[row]
+
+    def segment_range(
+        self,
+        rows: tuple[int, ...],
+        lower: tuple[Fraction, ...],
+        upper: tuple[Fraction, ...],
+        /,
+    ) -> HermitianFunctionEnclosure:
+        """Enclose log-Euclidean interpolation for all supplied weight ranges."""
+        if not (len(rows) == len(lower) == len(upper)) or not rows:
+            raise ValueError("Metric rows and coefficient intervals must align.")
+        if any(a > b for a, b in zip(lower, upper, strict=True)):
+            raise ValueError("Metric coefficient intervals must be ordered.")
+        logs = tuple(self.log(row) for row in rows)
+        weights = tuple((a + b) / 2 for a, b in zip(lower, upper, strict=True))
+        dimension = len(logs[0].matrix)
+        center = tuple(
+            tuple(
+                sum(
+                    (
+                        weight * log.matrix[i][j]
+                        for weight, log in zip(weights, logs, strict=True)
+                    ),
+                    Fraction(0),
+                )
+                for j in range(dimension)
+            )
+            for i in range(dimension)
+        )
+        radius = sum(
+            (
+                abs(weight) * log.error
+                + (b - a) / 2 * (matrix_norm_enclosure(log.matrix) + log.error)
+                for weight, log, a, b in zip(weights, logs, lower, upper, strict=True)
+            ),
+            Fraction(0),
+        )
+        matrix, error = hermitian_exp_enclosure(
+            HermitianFunctionEnclosure(center, radius)
+        )
+        return HermitianFunctionEnclosure(matrix, error)
+
+
+def _edge_length_enclosure(
+    displacement: tuple[np.ndarray, np.ndarray],
+    first_metric: tuple[np.ndarray, np.ndarray],
+    second_metric: tuple[np.ndarray, np.ndarray],
+    /,
+) -> tuple[float, float]:
+    """Enclose the logarithmic mean of endpoint metric lengths."""
+    from ..geometry._interval_enclosure import (
+        interval_add,
+        interval_divide,
+        interval_log,
+        interval_multiply,
+        interval_sqrt,
+        interval_square,
+        interval_subtract,
+    )
+
+    def directional(
+        metric: tuple[np.ndarray, np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        total = (np.asarray(0.0), np.asarray(0.0))
+        for i in range(displacement[0].size):
+            for j in range(displacement[0].size):
+                delta_i = (displacement[0][i], displacement[1][i])
+                delta_j = (displacement[0][j], displacement[1][j])
+                tensor = (metric[0][i, j], metric[1][i, j])
+                product = (
+                    interval_square(delta_i)
+                    if i == j
+                    else interval_multiply(delta_i, delta_j)
+                )
+                total = interval_add(total, interval_multiply(product, tensor))
+        result = interval_sqrt(total)
+        return np.asarray(np.maximum(result[0], 0.0)), np.asarray(result[1])
+
+    first, second = directional(first_metric), directional(second_metric)
+    lower = float(np.minimum(first[0], second[0]))
+    upper = float(np.maximum(first[1], second[1]))
+    if lower <= 0.0:
+        return lower, upper
+    log_difference = interval_subtract(interval_log(first), interval_log(second))
+    if float(log_difference[0]) > 0.0 or float(log_difference[1]) < 0.0:
+        quotient = interval_divide(interval_subtract(first, second), log_difference)
+        lower = max(lower, float(quotient[0]))
+        upper = min(upper, float(quotient[1]))
+    return lower, upper
 
 
 class _MetricEntityDim(Dim):
@@ -95,13 +215,45 @@ def _tensor_array(values: ArrayLike, rows: int, /) -> np.ndarray:
     return tensors
 
 
+def _exact_cpu_isotropic_scalars(tensors: np.ndarray, /) -> np.ndarray | None:
+    """Scalar eigenvalues of a bank of exact positive multiples of identity."""
+    dimension = tensors.shape[1]
+    if (
+        dimension == 1
+        or not tensors.shape[0]
+        or not x64_enabled()
+        or default_device_selection() is not None
+        or jax.default_backend() != "cpu"
+    ):
+        return None
+    scalars = tensors[:, 0, 0]
+    # Stay strictly within the binary64 LAPACK non-rescaling range so the
+    # literal diagonal agrees with the general CPU solver's rounded spectrum.
+    if not np.all((scalars >= 2.0**-400) & (scalars <= 2.0**400)):
+        return None
+    for row in range(1, dimension):
+        if not np.array_equal(tensors[:, row, row], scalars):
+            return None
+        for column in range(row):
+            if np.any(tensors[:, row, column]) or np.any(tensors[:, column, row]):
+                return None
+    return scalars
+
+
+@jax.jit
+def _project_admitted_metric(values: Array, /) -> Array:
+    # The field has already passed the SPD check. Only the rounded
+    # Hermitian projection is needed, not another property eigensolve.
+    return verify_dense_properties(values, policy=_SYMMETRY_POLICY).matrix
+
+
 @jax.jit
 def _symmetric_spectrum(values: Array, /) -> tuple[Array, Array, Array]:
     spectrum = HermitianSpectrum(values)
     return spectrum.eigenvalues, spectrum.eigenvectors, spectrum.valid
 
 
-def _host_spectrum(values: np.ndarray, /) -> tuple[np.ndarray, np.ndarray]:
+def _host_spectrum(values: np.ndarray | Array, /) -> tuple[np.ndarray, np.ndarray]:
     """Host eigenpairs of exactly symmetric tensors, ascending eigenvalues."""
     eigenvalues, eigenvectors, valid = _symmetric_spectrum(
         jnp.asarray(values, dtype=jnp.float64)
@@ -144,6 +296,19 @@ class _BoundViolations(NamedTuple):
     maximum_anisotropy: np.ndarray
 
 
+def _metric_bound_witness(values: Array, /) -> tuple[Array, Array, Array, Array]:
+    evidence = verify_dense_properties(values, policy=_SPD_POLICY)
+    return (
+        evidence.hermitian,
+        evidence.positive_definite,
+        evidence.eigenvalues,
+        evidence.tolerance,
+    )
+
+
+_scalar_bound_witness = jax.jit(_metric_bound_witness)
+
+
 def _bound_violations(
     metric: np.ndarray,
     minimum_size: float,
@@ -161,13 +326,20 @@ def _bound_violations(
     estimate, so the admitted anisotropy roundoff is condition-scaled. Only
     violations beyond that roundoff are reported.
     """
-    evidence = verify_dense_properties(jnp.asarray(metric), policy=_SPD_POLICY)
-    if not np.all(np.asarray(evidence.hermitian)):
+    scalars = _exact_cpu_isotropic_scalars(metric)
+    # This proof uses the spectrum endpoints, not rank: every eigenvalue is
+    # the same positive scalar, so verify the equivalent one-entry spectrum.
+    verification_bank = metric if scalars is None else scalars[:, None, None]
+    prove = _metric_bound_witness if scalars is None else _scalar_bound_witness
+    hermitian, positive_definite, spectrum, rounding = prove(
+        jnp.asarray(verification_bank)
+    )
+    if not np.all(np.asarray(hermitian)):
         raise ValueError("Mesh metrics must be symmetric.")
-    if not np.all(np.asarray(evidence.positive_definite)):
+    if not np.all(np.asarray(positive_definite)):
         raise ValueError("Mesh metrics must be positive definite.")
-    eigenvalues = np.asarray(evidence.eigenvalues)
-    tolerance = np.asarray(evidence.tolerance)
+    eigenvalues = np.asarray(spectrum)
+    tolerance = np.asarray(rounding)
     smallest, largest = eigenvalues[:, 0], eigenvalues[:, -1]
     return _BoundViolations(
         largest - tolerance > minimum_size**-2,
@@ -176,6 +348,7 @@ def _bound_violations(
     )
 
 
+@final
 class MeshMetricField(StrictModule, NonTrainableState):
     """Vertex-associated SPD Riemannian metric within its declared hard bounds.
 
@@ -242,7 +415,40 @@ class MeshMetricField(StrictModule, NonTrainableState):
             }
         )
 
+    @classmethod
+    @checked
+    def from_stored_fields(
+        cls: type[MeshMetricField],
+        value: MeshMetricField,
+        /,
+        *,
+        source_model: BRepModel | None = None,
+    ) -> MeshMetricField:
+        if type(value) is not cls:
+            raise TypeError("value must be MeshMetricField.")
+        scope = MeshingScope.from_stored_fields(value.scope, source_model=source_model)
+        rebuilt = cls(
+            scope,
+            value.values,
+            minimum_size=value.minimum_size,
+            maximum_size=value.maximum_size,
+            maximum_anisotropy=value.maximum_anisotropy,
+        )
+        stored_values = np.asarray(value.values)
+        rebuilt_values = np.asarray(rebuilt.values)
+        if (
+            rebuilt.metric_id != value.metric_id
+            or rebuilt_values.shape != stored_values.shape
+            or rebuilt_values.dtype != stored_values.dtype
+            or not np.array_equal(rebuilt_values, stored_values)
+        ):
+            raise ValueError(
+                "Stored metric field differs from its exact validated tensor bank."
+            )
+        return rebuilt
 
+
+@final
 class MeshMetricSamples(StrictModule, NonTrainableState):
     """Untrusted square tensors bound to one scope.
 
@@ -287,31 +493,26 @@ class MetricGradationStatus(StrEnum):
 
     CONVERGED = "converged"
     BOUNDS_CONFLICT = "bounds_conflict"
-    SWEEP_LIMIT = "sweep_limit"
+    NUMERICAL_STOP = "numerical_stop"
 
 
+@final
 class MetricGradationPolicy(StrictModule, NonTrainableState):
-    """Scalar or anisotropic gradation with an explicit convergence budget.
+    """Scalar or anisotropic metric gradation to convergence or a true stop.
 
-    Scalar gradation bounds the determinant size ``det(M)**(-1/(2d))`` by an
-    exact minimum-first relaxation and realizes it by uniform log-eigenvalue
-    shifts saturated at the field's upper eigenvalue bound, which never
-    increases anisotropy. Anisotropic gradation (Alauzet 2010) grows every metric
-    along each incident edge and intersects the grown metric at the neighbor; an
-    intersection outside the field's hard size or anisotropy bounds is withheld
-    (the hard bounds win, every row keeps dominating its input, and the
-    a-posteriori ``maximum_violation`` reports the growth the bounds prevent).
-    Sweeps repeat until no admissible metric grows by more than
-    ``relative_tolerance`` or ``maximum_sweeps`` is exhausted; exhaustion is
-    reported as non-convergence, never hidden. The policy owns the requested
-    gradation: metric fields carry no gradation bound.
+    Scalar gradation bounds determinant size by an exact minimum-first
+    relaxation and realizes it by uniform log-eigenvalue shifts, which never
+    increase anisotropy. Coordinate-diagonal physical gradation independently
+    solves the fixed point of each axis size when the result respects hard
+    bounds. Other anisotropic gradation grows and intersects metrics along
+    each edge subject to the bounds. ``relative_tolerance`` sets the residual
+    allowed at certification; no sweep quota truncates the update process.
     """
 
     maximum_gradation: float = eqx.field(static=True)
     kind: MetricGradationKind = eqx.field(static=True)
     anisotropic: bool = eqx.field(static=True)
     relative_tolerance: float = eqx.field(static=True)
-    maximum_sweeps: int = eqx.field(static=True)
     policy_id: str = eqx.field(static=True)
 
     def __init__(
@@ -322,7 +523,6 @@ class MetricGradationPolicy(StrictModule, NonTrainableState):
         kind: MetricGradationKind = MetricGradationKind.PHYSICAL,
         anisotropic: bool = False,
         relative_tolerance: float = 1.0e-10,
-        maximum_sweeps: int = 1024,
     ) -> None:
         gradation = _at_least_one(maximum_gradation, "maximum_gradation")
         if not isinstance(kind, MetricGradationKind):
@@ -332,13 +532,10 @@ class MetricGradationPolicy(StrictModule, NonTrainableState):
         tolerance = finite_real_scalar(relative_tolerance, "relative_tolerance")
         if tolerance < 0.0:
             raise ValueError("relative_tolerance must be non-negative.")
-        if not isinstance(maximum_sweeps, (int, np.integer)) or maximum_sweeps <= 0:
-            raise ValueError("maximum_sweeps must be a positive integer.")
         self.maximum_gradation = gradation
         self.kind = kind
         self.anisotropic = bool(anisotropic)
         self.relative_tolerance = tolerance
-        self.maximum_sweeps = int(maximum_sweeps)
         self.policy_id = canonical_fingerprint(
             {
                 "kind": "metric-gradation-policy",
@@ -346,21 +543,19 @@ class MetricGradationPolicy(StrictModule, NonTrainableState):
                 "law": kind.value,
                 "anisotropic": bool(anisotropic),
                 "relative_tolerance": tolerance,
-                "maximum_sweeps": int(maximum_sweeps),
             }
         )
 
 
+@final
 class MetricGradationEvidence(StrictModule, NonTrainableState):
     """Termination and a-posteriori edge certification of one gradation.
 
     ``CONVERGED`` requires ``maximum_violation <= relative_tolerance``.
-    ``BOUNDS_CONFLICT`` means the hard size or anisotropy bounds withheld every
-    remaining update; ``SWEEP_LIMIT`` means admissible updates remained at the
-    execution bound. ``maximum_violation`` is measured independently after
-    termination over every directed edge: the relative excess of a size over its
-    growth bound (scalar) or the largest eigenvalue of
-    ``M_q**(-1/2) G_(p->q) M_q**(-1/2)`` minus one (anisotropic), clipped at zero.
+    ``BOUNDS_CONFLICT`` records a required increase withheld by hard metric
+    bounds; ``NUMERICAL_STOP`` records representability stagnation while a
+    residual remains. ``maximum_violation`` is measured independently after
+    termination over every directed edge.
     """
 
     policy_id: str = eqx.field(static=True)
@@ -429,6 +624,7 @@ class MetricComplexityStatus(StrEnum):
     ROOT_FAILED = "root_failed"
 
 
+@final
 class MetricNormalizationPolicy(StrictModule, NonTrainableState):
     """Explicit size, anisotropy, complexity, repair, and gradation controls.
 
@@ -501,6 +697,7 @@ class MetricNormalizationPolicy(StrictModule, NonTrainableState):
         )
 
 
+@final
 class MetricNormalizationEvidence(StrictModule, NonTrainableState):
     """Every repair, clamp, complexity, and gradation decision of one normalization."""
 
@@ -622,6 +819,7 @@ class _ComplexityArguments(NamedTuple):
     log_target: Array
 
 
+@final
 class _ComplexityResidual(StrictModule):
     lower: float = eqx.field(static=True)
     upper: float = eqx.field(static=True)
@@ -688,9 +886,15 @@ def _complexity_scale(
     # Beyond these endpoints every eigenvalue saturates at one size bound.
     low = math.log(lower / float(np.max(positive))) - 1.0
     high = math.log(upper / float(np.min(positive))) + 1.0
-    if float(residual(jnp.asarray(low), arguments)) >= 0.0:
+    low_residual = float(residual(jnp.asarray(low), arguments))
+    if abs(low_residual) <= _COMPLEXITY_TERMINATION.absolute_residual:
+        return low, MetricComplexityStatus.MET
+    if low_residual > 0.0:
         return low, MetricComplexityStatus.TARGET_BELOW_MINIMUM
-    if float(residual(jnp.asarray(high), arguments)) <= 0.0:
+    high_residual = float(residual(jnp.asarray(high), arguments))
+    if abs(high_residual) <= _COMPLEXITY_TERMINATION.absolute_residual:
+        return high, MetricComplexityStatus.MET
+    if high_residual < 0.0:
         return high, MetricComplexityStatus.TARGET_ABOVE_MAXIMUM
     result = scalar_root(
         ScalarRootProblem(
@@ -735,7 +939,8 @@ def _bound_spectrum(
     if target_complexity is None:
         scale_log, status = 0.0, MetricComplexityStatus.NOT_REQUESTED
     else:
-        assert volumes is not None
+        if volumes is None:
+            raise ValueError("Metric complexity requires vertex_volumes.")
         scale_log, status = _complexity_scale(
             raw, volumes, target_complexity, lower, upper, anisotropy
         )
@@ -794,20 +999,34 @@ def _grade_scalar_sizes(
     values never relax each other), so the result is independent of numbering.
     Per-edge growth rates are supported for size-control resolution.
     """
+    sizes = np.asarray(sizes, dtype=np.float64)
     count = sizes.shape[0]
-    values = sizes.astype(np.float64).tolist()
     if edges.shape[0] == 0:
-        return np.asarray(values, dtype=np.float64), 0, 0
+        return sizes.copy(), 0, 0
+    physical = kind is MetricGradationKind.PHYSICAL
+    if physical:
+        step = (growth - 1.0) * lengths
+        if meshcore_available():
+            graded, pops, updates, _, _, _ = metric_grade_physical(sizes, edges, step)
+            return graded, pops, updates
+        first_size = sizes[edges[:, 0]]
+        second_size = sizes[edges[:, 1]]
+        # Growth is nonnegative, so only the larger endpoint could be reduced.
+        if np.all(
+            np.minimum(first_size, second_size) + step
+            >= np.maximum(first_size, second_size)
+        ):
+            # The label-setting route would finalize every vertex without updates.
+            return sizes.copy(), count, 0
+    else:
+        step = np.log(growth) * lengths
+    values = sizes.tolist()
     first = np.concatenate((edges[:, 0], edges[:, 1]))
     second = np.concatenate((edges[:, 1], edges[:, 0]))
     order = np.argsort(first, kind="stable")
     offsets = np.searchsorted(first[order], np.arange(count + 1)).tolist()
     targets = second[order].tolist()
-    lengths_ = np.concatenate((lengths, lengths))[order]
-    rates = np.concatenate((growth, growth))[order]
-    physical = kind is MetricGradationKind.PHYSICAL
-    increments = ((rates - 1.0) * lengths_).tolist()
-    log_rates = (np.log(rates) * lengths_).tolist()
+    steps = np.concatenate((step, step))[order].tolist()
     heap = [(value, row) for row, value in enumerate(values)]
     heapq.heapify(heap)
     pops = 0
@@ -821,12 +1040,12 @@ def _grade_scalar_sizes(
             neighbor = targets[slot]
             current = values[neighbor]
             if physical:
-                candidate = value + increments[slot]
+                candidate = value + steps[slot]
                 if candidate >= current:
                     continue
             else:
                 # Compare in log space: beta**(l/h) overflows for tiny sizes.
-                exponent = log_rates[slot] / value
+                exponent = steps[slot] / value
                 if math.log(value) + exponent >= math.log(current):
                     continue
                 candidate = value * math.exp(exponent)
@@ -834,6 +1053,37 @@ def _grade_scalar_sizes(
             updates += 1
             heapq.heappush(heap, (candidate, neighbor))
     return np.asarray(values, dtype=np.float64), pops, updates
+
+
+def _physical_scalar_violation(
+    sizes: np.ndarray,
+    edges: np.ndarray,
+    lengths: np.ndarray,
+    growth: np.ndarray,
+    /,
+) -> float:
+    """Certify physical growth with bounded host scratch."""
+    maximum = np.float64(0.0)
+    block_size = _SCALAR_GRADATION_EDGE_BLOCK
+    for begin in range(0, edges.shape[0], block_size):
+        end = min(begin + block_size, edges.shape[0])
+        block = edges[begin:end]
+        first = sizes[block[:, 0]]
+        target = sizes[block[:, 1]]
+        limit = growth[begin:end] - 1.0
+        limit *= lengths[begin:end]
+        limit += np.minimum(first, target)
+        np.maximum(first, target, out=target)
+        # Nonnegative growth makes the larger-to-smaller direction
+        # nonpositive. Exact equality in the rounded bound needs no logs.
+        if np.all(target <= limit):
+            continue
+        np.log(limit, out=limit)
+        np.log(target, out=target)
+        target -= limit
+        np.expm1(target, out=target)
+        maximum = np.maximum(maximum, np.max(target))
+    return float(max(0.0, maximum))
 
 
 def _scalar_violation(
@@ -846,21 +1096,26 @@ def _scalar_violation(
 ) -> float:
     if edges.shape[0] == 0:
         return 0.0
+    if kind is MetricGradationKind.PHYSICAL:
+        return _physical_scalar_violation(sizes, edges, lengths, growth)
     first = np.concatenate((edges[:, 0], edges[:, 1]))
     second = np.concatenate((edges[:, 1], edges[:, 0]))
     lengths_ = np.concatenate((lengths, lengths))
     rates = np.concatenate((growth, growth))
     source = sizes[first]
-    if kind is MetricGradationKind.PHYSICAL:
-        log_bound = np.log(source + (rates - 1.0) * lengths_)
-    else:
-        log_bound = np.log(source) + np.log(rates) * lengths_ / source
+    log_bound = np.log(source) + np.log(rates) * lengths_ / source
     excess = np.expm1(np.log(sizes[second]) - log_bound)
     return float(max(0.0, np.max(excess)))
 
 
 def _realize_mean_sizes(
-    eigenvalues: np.ndarray, sizes: np.ndarray, upper: float, /
+    logarithms: np.ndarray,
+    mean_logarithms: np.ndarray,
+    sizes: np.ndarray,
+    upper: float,
+    /,
+    *,
+    isotropic: bool,
 ) -> np.ndarray:
     """Uniform log-eigenvalue shifts reaching ``det(M)**(-1/(2d)) = size``.
 
@@ -868,32 +1123,48 @@ def _realize_mean_sizes(
     raised above the upper bound, and anisotropy never increases. The piecewise
     linear mean is solved exactly for each saturation count.
     """
-    dimension = eigenvalues.shape[1]
-    logarithms = np.log(eigenvalues)
-    caps = np.maximum(logarithms, math.log(upper))
+    log_upper = math.log(upper)
     target = -2.0 * np.log(sizes)
-    thresholds = caps - logarithms
-    order = np.argsort(thresholds, axis=1, kind="stable")
-    sorted_thresholds = np.take_along_axis(thresholds, order, axis=1)
-    sorted_logarithms = np.take_along_axis(logarithms, order, axis=1)
-    sorted_caps = np.take_along_axis(caps, order, axis=1)
-    shift = np.full(sizes.shape, sorted_thresholds[:, -1])
-    solved = np.zeros(sizes.shape, dtype=np.bool_)
-    for saturated in range(dimension):
-        candidate = (
-            dimension * target
-            - np.sum(sorted_caps[:, :saturated], axis=1)
-            - np.sum(sorted_logarithms[:, saturated:], axis=1)
-        ) / (dimension - saturated)
-        lower_threshold = 0.0 if saturated == 0 else sorted_thresholds[:, saturated - 1]
-        accept = (
-            ~solved
-            & (candidate >= lower_threshold)
-            & (candidate <= sorted_thresholds[:, saturated])
+    unshifted = target <= mean_logarithms
+    if np.all(unshifted):
+        # Match the zero-shift reconstruction, including its log/exp rounding.
+        return np.exp(logarithms)
+    dimension = logarithms.shape[1]
+    caps = np.maximum(logarithms, log_upper)
+    if isotropic:
+        # All saturation thresholds in a row coincide. An unsaturated
+        # solution must use the same ordered sum as the general solver;
+        # every other saturation count can only return the common cap shift.
+        threshold = caps[:, 0] - logarithms[:, 0]
+        candidate = (dimension * target - np.sum(logarithms, axis=1)) / dimension
+        shift = np.where(
+            (candidate >= 0.0) & (candidate <= threshold), candidate, threshold
         )
-        shift = np.where(accept, candidate, shift)
-        solved |= accept
-    shift = np.where(target <= np.mean(logarithms, axis=1), 0.0, shift)
+    else:
+        thresholds = caps - logarithms
+        order = np.argsort(thresholds, axis=1, kind="stable")
+        sorted_thresholds = np.take_along_axis(thresholds, order, axis=1)
+        sorted_logarithms = np.take_along_axis(logarithms, order, axis=1)
+        sorted_caps = np.take_along_axis(caps, order, axis=1)
+        shift = np.full(sizes.shape, sorted_thresholds[:, -1])
+        solved = np.zeros(sizes.shape, dtype=np.bool_)
+        for saturated in range(dimension):
+            candidate = (
+                dimension * target
+                - np.sum(sorted_caps[:, :saturated], axis=1)
+                - np.sum(sorted_logarithms[:, saturated:], axis=1)
+            ) / (dimension - saturated)
+            lower_threshold = (
+                0.0 if saturated == 0 else sorted_thresholds[:, saturated - 1]
+            )
+            accept = (
+                ~solved
+                & (candidate >= lower_threshold)
+                & (candidate <= sorted_thresholds[:, saturated])
+            )
+            shift = np.where(accept, candidate, shift)
+            solved |= accept
+    shift = np.where(unshifted, 0.0, shift)
     return np.exp(np.minimum(logarithms + shift[:, None], caps))
 
 
@@ -920,28 +1191,52 @@ def _intersect(first: Array, second: Array, /) -> Array:
     return 0.5 * (combined + jnp.swapaxes(combined, -1, -2))
 
 
+def _inverse_diagonal_root(root: Array, /) -> Array:
+    # Keep the division by the rounded square root, not an rsqrt rewrite.
+    return 1.0 / jax.lax.optimization_barrier(root)
+
+
+def _intersect_diagonal(first: Array, second: Array, /) -> Array:
+    # A coordinate eigenbasis removes the zero terms in the dense products.
+    # The two ordered products on each side of the maximum still round.
+    root = jnp.sqrt(first)
+    inverse = _inverse_diagonal_root(root)
+    reduced = (inverse * second) * inverse
+    combined = (root * jnp.maximum(reduced, 1.0)) * root
+    return 0.5 * (combined + combined)
+
+
 def _canonical_intersection(candidates: Array, valid: Array, /) -> Array:
-    """Order-independent fold of ``(n, k, d, d)`` metrics under row validity.
+    """Canonical fold of dense or coordinate-diagonal metrics under slot validity.
 
     The binary intersection is not associative, so candidates are folded in the
     canonical lexicographic order of their upper-triangular entries (invalid
     slots last). Permuting the inputs therefore cannot change the result.
     """
-    dimension = candidates.shape[-1]
-    rows, columns = np.triu_indices(dimension)
-    entries = candidates[..., rows, columns]
+    diagonal = candidates.ndim == 3
+    if diagonal:
+        # Every omitted upper-triangular key was the same zero.
+        entries = candidates
+    else:
+        rows, columns = np.triu_indices(candidates.shape[-1])
+        entries = candidates[..., rows, columns]
+    extra_axes = (Ellipsis, None) if diagonal else (Ellipsis, None, None)
     keys = tuple(
         jnp.where(valid, entries[..., index], jnp.inf)
-        for index in reversed(range(rows.size))
+        for index in reversed(range(entries.shape[-1]))
     ) + (~valid,)
     order = jnp.lexsort(keys, axis=-1)
-    ordered = jnp.take_along_axis(candidates, order[..., None, None], axis=1)
+    ordered = jnp.take_along_axis(candidates, order[extra_axes], axis=1)
     ordered_valid = jnp.take_along_axis(valid, order, axis=1)
 
     def fold(accumulated: Any, slot: Any) -> Any:
         tensor, active = slot
-        combined = _intersect(accumulated, tensor)
-        return jnp.where(active[:, None, None], combined, accumulated), None
+        combined = (
+            _intersect_diagonal(accumulated, tensor)
+            if diagonal
+            else _intersect(accumulated, tensor)
+        )
+        return jnp.where(active[extra_axes], combined, accumulated), None
 
     result, _ = jax.lax.scan(
         fold,
@@ -1001,7 +1296,7 @@ def _within_bounds(metrics: Array, bounds: Array, /) -> Array:
     )
 
 
-@partial(jax.jit, static_argnames=("kind", "maximum_sweeps"))
+@partial(jax.jit, static_argnames=("kind",))
 def _anisotropic_gradation_kernel(
     metrics: Array,
     sources: Array,
@@ -1014,16 +1309,22 @@ def _anisotropic_gradation_kernel(
     bounds: Array,
     *,
     kind: str,
-    maximum_sweeps: int,
 ) -> tuple[Array, Array, Array, Array, Array]:
     rows = metrics.shape[0]
     always = jnp.ones((rows, 1), dtype=jnp.bool_)
     candidate_valid = jnp.concatenate((always, slot_valid), axis=1)
+    diagonal = metrics.ndim == 2
+    metric_axes = (1,) if diagonal else (1, 2)
+    extra_axes = (Ellipsis, None) if diagonal else (Ellipsis, None, None)
 
-    def body(state: Any) -> Any:
-        current, sweeps, updates, _ = state
+    def dense(bank: Array) -> Array:
+        if not diagonal:
+            return bank
+        return bank[..., None, :] * jnp.eye(bank.shape[-1], dtype=bank.dtype)
+
+    def grow_dense(current: Array) -> Array:
         spectrum = HermitianSpectrum(current)
-        grown = _grow_metrics(
+        return _grow_metrics(
             spectrum.eigenvalues,
             spectrum.eigenvectors,
             current,
@@ -1032,50 +1333,54 @@ def _anisotropic_gradation_kernel(
             log_growth,
             kind,
         )
+
+    def body(state: Any) -> Any:
+        current, sweeps, updates, _, _ = state
+        current_dense = dense(current)
+        grown = grow_dense(current_dense)
+        if diagonal:
+            grown = jnp.diagonal(grown, axis1=-2, axis2=-1)
         candidates = jnp.concatenate((current[:, None], grown[slots]), axis=1)
         combined = _canonical_intersection(candidates, candidate_valid)
-        # Only admissible growth is accepted, so every row keeps dominating its
-        # input; an intersection outside the hard bounds is withheld and the
-        # a-posteriori violation reports the gradation the bounds prevent.
-        accept = (_maximum_growth(current, combined) > 1.0 + tolerance) & (
-            _within_bounds(combined, bounds)
+        # Only the candidate fold is compact. Use the original dense growth
+        # quotient and bounds witness for every threshold decision.
+        combined_dense = dense(combined)
+        needs_growth = _maximum_growth(current_dense, combined_dense) > 1.0 + tolerance
+        within_bounds = _within_bounds(combined_dense, bounds)
+        accept = (
+            needs_growth & within_bounds & jnp.any(combined != current, axis=metric_axes)
         )
-        updated = jnp.where(accept[:, None, None], combined, current)
+        updated = jnp.where(accept[extra_axes], combined, current)
+        blocked = jnp.any(needs_growth & ~within_bounds)
         return (
             updated,
             sweeps + 1,
-            updates + jnp.sum(accept, dtype=jnp.int32),
+            updates + jnp.sum(accept, dtype=jnp.int64),
             jnp.any(accept),
+            blocked,
         )
 
     def condition(state: Any) -> Any:
-        return state[3] & (state[1] < maximum_sweeps)
+        return state[3]
 
-    final, sweeps, updates, changed = jax.lax.while_loop(
+    final, sweeps, updates, changed, bounds_conflict = jax.lax.while_loop(
         condition,
         body,
         (
             metrics,
-            jnp.asarray(0, dtype=jnp.int32),
-            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int64),
+            jnp.asarray(0, dtype=jnp.int64),
             jnp.asarray(True),
+            jnp.asarray(False),
         ),
     )
-    spectrum = HermitianSpectrum(final)
-    grown = _grow_metrics(
-        spectrum.eigenvalues,
-        spectrum.eigenvectors,
-        final,
-        sources,
-        deltas,
-        log_growth,
-        kind,
-    )
+    final = dense(final)
+    grown = grow_dense(final)
     violation = jnp.max(
         jnp.maximum(_maximum_growth(final[targets], grown) - 1.0, 0.0),
         initial=0.0,
     )
-    return final, sweeps, updates, ~changed, violation
+    return final, sweeps, updates, bounds_conflict, violation
 
 
 def _incoming_slots(targets: np.ndarray, rows: int, /) -> tuple[np.ndarray, np.ndarray]:
@@ -1091,10 +1396,47 @@ def _incoming_slots(targets: np.ndarray, rows: int, /) -> tuple[np.ndarray, np.n
     return slots, valid
 
 
+def _scalar_gradation_edge_lengths(
+    points: np.ndarray, edges: np.ndarray, /
+) -> np.ndarray:
+    """Euclidean lengths in coordinate order with bounded host gathers."""
+    count = edges.shape[0]
+    lengths = np.empty((count,), dtype=np.float64)
+
+    def measure(begin: int, end: int, /) -> None:
+        first, second = edges[begin:end].T
+        squared = points[second, 0] - points[first, 0]
+        np.square(squared, out=squared)
+        for axis in range(1, points.shape[1]):
+            delta = points[second, axis] - points[first, axis]
+            np.square(delta, out=delta)
+            squared += delta
+        np.sqrt(squared, out=lengths[begin:end])
+
+    block = _SCALAR_GRADATION_EDGE_BLOCK
+    if count > block:
+        workers = exact_kernel_parallelism()
+        if workers > 1 and np.geterrcall() is None and meshcore_available():
+            numerical_policy = np.geterr()
+
+            def measure_chunk(begin: int, end: int, _chunk: int, /) -> None:
+                with np.errstate(**numerical_policy):
+                    measure(begin, end)
+
+            status = parallel_for(
+                count, measure_chunk, chunk_size=block, parallelism=workers
+            )
+            _raise_for_call(status, "scalar gradation edge lengths")
+            return lengths
+    for begin in range(0, count, block):
+        measure(begin, min(begin + block, count))
+    return lengths
+
+
 def _grade_eigenpairs(
     bounds: tuple[float, float, float],
     eigenvalues: np.ndarray,
-    eigenvectors: np.ndarray,
+    eigenvectors: np.ndarray | None,
     edges: np.ndarray,
     points: np.ndarray,
     policy: MetricGradationPolicy,
@@ -1102,13 +1444,21 @@ def _grade_eigenpairs(
 ) -> tuple[np.ndarray, MetricGradationEvidence]:
     rows = eigenvalues.shape[0]
     if not policy.anisotropic:
-        sizes = np.exp(-0.5 * np.mean(np.log(eigenvalues), axis=1))
-        lengths = np.linalg.norm(points[edges[:, 1]] - points[edges[:, 0]], axis=1)
+        logarithms = np.log(eigenvalues)
+        mean_logarithms = np.mean(logarithms, axis=1)
+        sizes = np.exp(-0.5 * mean_logarithms)
+        lengths = _scalar_gradation_edge_lengths(points, edges)
         growth = np.full((edges.shape[0],), policy.maximum_gradation)
         graded, pops, updates = _grade_scalar_sizes(
             sizes, edges, lengths, growth, policy.kind
         )
-        realized = _realize_mean_sizes(eigenvalues, graded, bounds[0] ** -2)
+        realized = _realize_mean_sizes(
+            logarithms,
+            mean_logarithms,
+            graded,
+            bounds[0] ** -2,
+            isotropic=eigenvectors is None,
+        )
         achieved = np.exp(-0.5 * np.mean(np.log(realized), axis=1))
         violation = _scalar_violation(achieved, edges, lengths, growth, policy.kind)
         evidence = MetricGradationEvidence(
@@ -1121,12 +1471,22 @@ def _grade_eigenpairs(
             modified_count=int(np.count_nonzero(graded < sizes)),
             maximum_violation=violation,
         )
-        return _compose(realized, eigenvectors), evidence
+        if eigenvectors is not None:
+            return _compose(realized, eigenvectors), evidence
+        # The admitted isotropic spectrum already has the coordinate basis.
+        dimension = realized.shape[1]
+        diagonal = np.arange(dimension, dtype=np.int64)
+        tensors = np.zeros((rows, dimension, dimension), dtype=np.float64)
+        tensors[:, diagonal, diagonal] = 0.5 * (realized + realized)
+        return tensors, evidence
     sources = np.concatenate((edges[:, 0], edges[:, 1]))
     targets = np.concatenate((edges[:, 1], edges[:, 0]))
     slots, slot_valid = _incoming_slots(targets, rows)
-    initial = _compose(eigenvalues, eigenvectors)
-    final, sweeps, updates, fixed_point, violation = _anisotropic_gradation_kernel(
+    # An admitted diagonal bank carries its values in coordinate order, with
+    # the exact coordinate eigenbasis implicit.
+    initial = eigenvalues if eigenvectors is None else _compose(eigenvalues, eigenvectors)
+    diagonal = eigenvectors is None
+    final, sweeps, updates, bounds_conflict, violation = _anisotropic_gradation_kernel(
         jnp.asarray(initial),
         jnp.asarray(sources, dtype=jnp.int32),
         jnp.asarray(targets, dtype=jnp.int32),
@@ -1137,18 +1497,17 @@ def _grade_eigenpairs(
         jnp.asarray(policy.relative_tolerance),
         jnp.asarray((bounds[1] ** -2, bounds[0] ** -2, bounds[2]), dtype=jnp.float64),
         kind=policy.kind.value,
-        maximum_sweeps=policy.maximum_sweeps,
     )
     graded = np.asarray(final)
-    modified = np.any(graded != initial, axis=(1, 2))
+    observed = graded.diagonal(axis1=1, axis2=2) if diagonal else graded
+    modified = np.any(observed != initial, axis=1 if diagonal else (1, 2))
     maximum_violation = float(np.asarray(violation))
-    reached_fixed_point = bool(np.asarray(fixed_point))
     status = (
         MetricGradationStatus.CONVERGED
         if maximum_violation <= policy.relative_tolerance
         else MetricGradationStatus.BOUNDS_CONFLICT
-        if reached_fixed_point
-        else MetricGradationStatus.SWEEP_LIMIT
+        if bool(np.asarray(bounds_conflict))
+        else MetricGradationStatus.NUMERICAL_STOP
     )
     evidence = MetricGradationEvidence(
         policy,
@@ -1159,6 +1518,85 @@ def _grade_eigenpairs(
         maximum_violation=maximum_violation,
     )
     return graded, evidence
+
+
+def _exact_cpu_physical_diagonal(
+    tensors: np.ndarray,
+    points: np.ndarray,
+    placement: jax.Device | str | None,
+    bounds: tuple[float, float, float],
+    policy: MetricGradationPolicy,
+    /,
+) -> np.ndarray | None:
+    dimension = tensors.shape[1]
+    if (
+        not policy.anisotropic
+        or policy.kind is not MetricGradationKind.PHYSICAL
+        or dimension not in (2, 3)
+        or not tensors.shape[0]
+        or not x64_enabled()
+        or (
+            (placement is None and jax.default_backend() != "cpu")
+            or (isinstance(placement, str) and placement != "cpu")
+            or (isinstance(placement, jax.Device) and placement.platform != "cpu")
+        )
+    ):
+        return None
+    lower, upper = bounds[1] ** -2, bounds[0] ** -2
+    # Keep both the grown and reduced diagonal spectra inside CPU LAPACK's
+    # non-rescaling range, including every accepted update. The lower-to-upper
+    # ratio keeps the bounds slack from masking a near-zero eigenvalue.
+    if (
+        not (2.0**-80 <= lower <= upper <= 2.0**80)
+        or lower < 2.0**-44 * upper
+        or policy.maximum_gradation > 2.0**40
+    ):
+        return None
+    diagonal = tensors.diagonal(axis1=1, axis2=2)
+    if not np.all((diagonal >= 2.0**-80) & (diagonal <= 2.0**80)):
+        return None
+    for row in range(1, dimension):
+        for column in range(row):
+            if np.any(tensors[:, row, column]) or np.any(tensors[:, column, row]):
+                return None
+    if np.any(np.abs(points) > 2.0**40):
+        return None
+    return diagonal
+
+
+def _grade_physical_diagonal(
+    values: np.ndarray,
+    diagonal: np.ndarray,
+    edges: np.ndarray,
+    points: np.ndarray,
+    bounds: tuple[float, float, float],
+    policy: MetricGradationPolicy,
+    /,
+) -> tuple[np.ndarray, MetricGradationEvidence] | None:
+    """Solve the axis sizes independently, then certify the realized metric."""
+    steps = _scalar_gradation_edge_lengths(points, edges)
+    steps *= policy.maximum_gradation - 1.0
+    realized, pops, updates, modified, admitted, violation = metric_grade_physical(
+        diagonal, edges, steps, (bounds[1] ** -2, bounds[0] ** -2, bounds[2])
+    )
+    if not admitted:
+        # Bounds couple the otherwise independent axes. Use the existing
+        # constrained sweep to decide whether a bounded result can converge.
+        return None
+    if modified:
+        values = values.copy()
+        axes = np.arange(diagonal.shape[1], dtype=np.int64)
+        values[:, axes, axes] = realized
+    return values, MetricGradationEvidence(
+        policy,
+        status=MetricGradationStatus.CONVERGED
+        if violation <= policy.relative_tolerance
+        else MetricGradationStatus.NUMERICAL_STOP,
+        iterations=pops,
+        updates=updates,
+        modified_count=modified,
+        maximum_violation=violation,
+    )
 
 
 def grade_mesh_metric(
@@ -1174,6 +1612,14 @@ def grade_mesh_metric(
     ``adjacency`` holds undirected edges between metric rows and ``coordinates``
     the row-aligned vertex positions. The returned evidence certifies every edge
     a posteriori and reports convergence.
+
+    On CPU with native meshcore, coordinate-diagonal physical growth adds
+    ``(maximum_gradation - 1) * edge_length`` to each size ``1 / sqrt(lambda)``.
+    Diagonal intersection takes the minimum size per axis, so each axis
+    reaches its own greatest graded size field (up to floating-point rounding)
+    instead of stopping at the sweep tolerance. Iterations and updates count
+    scalar label-setting work summed over the axes. If the result violates the
+    declared bounds, the bounded sweep still determines the termination.
     """
     if not isinstance(metric, MeshMetricField):
         raise TypeError("metric must be MeshMetricField.")
@@ -1183,17 +1629,38 @@ def grade_mesh_metric(
     rows, dimension = values.shape[0], values.shape[-1]
     edges = _edges(adjacency, rows)
     points = _points(coordinates, rows, dimension)
-    eigenvalues, eigenvectors = _host_spectrum(_tensor_properties(values).symmetric)
-    graded, evidence = _grade_eigenpairs(
-        (metric.minimum_size, metric.maximum_size, metric.maximum_anisotropy),
-        eigenvalues,
-        eigenvectors,
-        edges,
-        points,
-        policy,
+    bounds = (metric.minimum_size, metric.maximum_size, metric.maximum_anisotropy)
+    diagonal = (
+        _exact_cpu_physical_diagonal(
+            values, points, default_device_selection(), bounds, policy
+        )
+        if 0 < edges.shape[0] <= np.iinfo(np.int32).max // 2
+        else None
     )
+    result = (
+        _grade_physical_diagonal(values, diagonal, edges, points, bounds, policy)
+        if diagonal is not None and meshcore_available()
+        else None
+    )
+    if result is None:
+        scalars = None if policy.anisotropic else _exact_cpu_isotropic_scalars(values)
+        if diagonal is not None:
+            eigenvalues, eigenvectors = diagonal, None
+        elif scalars is None:
+            projected = _project_admitted_metric(jnp.asarray(values))
+            eigenvalues, eigenvectors = _host_spectrum(projected)
+        else:
+            eigenvalues = np.broadcast_to(scalars[:, None], (rows, dimension))
+            eigenvectors = None
+        graded, evidence = _grade_eigenpairs(
+            bounds, eigenvalues, eigenvectors, edges, points, policy
+        )
+    else:
+        graded, evidence = result
     if not evidence.converged:
         raise MetricGradationError(evidence)
+    if result is not None and not evidence.modified_count:
+        return metric, evidence
     field = MeshMetricField(
         metric.scope,
         graded,
@@ -1297,6 +1764,7 @@ def normalize_mesh_metric(
     return field, evidence
 
 
+@final
 class MetricCombinationEvidence(StrictModule, NonTrainableState):
     """Conflicts between one metric intersection and the combined hard bounds.
 
@@ -1481,6 +1949,23 @@ def combine_mesh_metrics(
     return MetricCombinationResult(field, evidence)
 
 
+# Row buckets of the metric programs: every call compiles one executable per
+# power-of-two row count (at least the floor) instead of one per row count.
+# Each output row depends only on its own input row.
+_MINIMUM_ROW_BUCKET = 8
+
+
+def _row_bucket(count: int, /) -> int:
+    return max(_MINIMUM_ROW_BUCKET, 1 << (count - 1).bit_length())
+
+
+def _pad_rows(values: Array, bucket: int, /) -> Array:
+    """Pad axis 0 to ``bucket`` rows with copies of the last row."""
+    return jnp.concatenate(
+        (values, jnp.repeat(values[-1:], bucket - values.shape[0], axis=0))
+    )
+
+
 @jax.jit
 def _log_euclidean_mean(tensors: Array, weights: Array, /) -> Array:
     logarithm = hermitian_log(tensors)
@@ -1501,6 +1986,15 @@ def _log_euclidean_mean(tensors: Array, weights: Array, /) -> Array:
     )
 
 
+def _constant_preserving_metric_mean(tensors: Array, weights: Array, /) -> Array:
+    """Internal point value for prevalidated SPD samples and convex weights."""
+    logarithm = hermitian_log(tensors).value
+    mean = hermitian_exp(contract("...k,...kij->...ij", weights, logarithm)).value
+    first = tensors[..., 0, :, :]
+    identical = jnp.all(tensors == first[..., None, :, :], axis=(-3, -2, -1))
+    return jnp.where(identical[..., None, None], first, mean)
+
+
 def interpolate_mesh_metric(values: ArrayLike, weights: ArrayLike, /) -> Array:
     """Log-Euclidean interpolation ``exp(sum_k w_k log M_k)`` (Arsigny et al. 2006).
 
@@ -1508,6 +2002,10 @@ def interpolate_mesh_metric(values: ArrayLike, weights: ArrayLike, /) -> Array:
     with non-negative weights summing to one. The result is SPD, preserves
     determinant interpolation ``log det = sum_k w_k log det M_k``, and is
     invariant under reordering of the ``k`` samples.
+
+    The values are those of the executing device's JAX kernels and are not
+    bit-identical across devices. `NATIVE_METRIC_3D` adaptation evaluates its
+    own deterministic kernels and reads no value from this routine.
     """
     tensors = jnp.asarray(values)
     if not jnp.issubdtype(tensors.dtype, jnp.floating):
@@ -1519,7 +2017,16 @@ def interpolate_mesh_metric(values: ArrayLike, weights: ArrayLike, /) -> Array:
         or coefficients.shape != tensors.shape[:-2]
     ):
         raise ValueError("values must be (..., k, d, d) and weights (..., k).")
-    return _log_euclidean_mean(tensors, coefficients)
+    batch = tensors.shape[:-3]
+    count = math.prod(batch)
+    if count == 0 or not batch:
+        return _log_euclidean_mean(tensors, coefficients)
+    bucket = _row_bucket(count)
+    mean = _log_euclidean_mean(
+        _pad_rows(tensors.reshape((count, *tensors.shape[-3:])), bucket),
+        _pad_rows(coefficients.reshape((count, coefficients.shape[-1])), bucket),
+    )
+    return mean[:count].reshape((*batch, *mean.shape[1:]))
 
 
 @jax.jit
@@ -1542,6 +2049,10 @@ def metric_edge_lengths(
 
     ``l_p`` is the length of ``pq`` in the endpoint metric ``M_p``; the log-mean is
     the exact length when the size varies geometrically along the edge.
+
+    The values are those of the executing device's JAX kernels and are not
+    bit-identical across devices. `NATIVE_METRIC_3D` adaptation evaluates its
+    own deterministic kernels and reads no value from this routine.
     """
     tensors = jnp.asarray(values)
     points = jnp.asarray(coordinates, dtype=tensors.dtype)
@@ -1557,9 +2068,13 @@ def metric_edge_lengths(
         raise ValueError(
             "values (n, d, d), coordinates (n, d), and integer edges (e, 2) are required."
         )
-    return _edge_lengths(tensors, points, pairs)
+    count = pairs.shape[0]
+    if count == 0:
+        return _edge_lengths(tensors, points, pairs)
+    return _edge_lengths(tensors, points, _pad_rows(pairs, _row_bucket(count)))[:count]
 
 
+@final
 class HessianMetricEvidence(StrictModule, NonTrainableState):
     """Spectral handling of one Hessian field before Lp normalization.
 

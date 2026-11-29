@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax
@@ -80,6 +80,7 @@ def _revolution_certificate(certificate: FieldCertificate) -> FieldCertificate:
     )
 
 
+@final
 class Extrusion(GeometrySource):
     """Centered straight extrusion of a full-dimensional region into one higher dimension."""
 
@@ -120,6 +121,7 @@ class Extrusion(GeometrySource):
         return _ExtrusionKernel(profile, height)
 
 
+@final
 class _ExtrusionKernel(GeometryKernel):
     profile: GeometryKernel
     height: ParameterBinding = eqx.field(static=True)
@@ -337,6 +339,7 @@ class _ExtrusionKernel(GeometryKernel):
         )
 
 
+@final
 class Revolution(GeometrySource):
     """Axisymmetric revolution of a radial/axial profile around local z."""
 
@@ -364,6 +367,7 @@ class Revolution(GeometrySource):
         return _RevolutionKernel(profile)
 
 
+@final
 class _RevolutionKernel(GeometryKernel):
     profile: GeometryKernel
 

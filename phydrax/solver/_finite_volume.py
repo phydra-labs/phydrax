@@ -10,7 +10,7 @@ from typing import Any, Literal, TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jax import Array
+from jax import Array, core as jax_core
 from jax.typing import ArrayLike
 
 from .._fingerprint import canonical_fingerprint
@@ -44,6 +44,24 @@ from ..discretization.finite_volume._unstructured_motion import (
 )
 from ..typing import checked, parse
 from ._finite_volume_content import FiniteVolumeConservativeContentState
+
+
+def collective_branch(
+    predicate: ArrayLike,
+    true_branch: Callable[[None], Any],
+    false_branch: Callable[[None], Any],
+    /,
+) -> Any:
+    """Run one branch: eagerly for a concrete predicate, traced otherwise.
+
+    Owner-local stage providers run eager group collectives that cannot be
+    traced into a ``lax.cond`` branch. Their predicates are already reduced
+    over the owner group, so every owner selects the same eager branch. Inside
+    a traced program the selection stays a ``lax.cond``.
+    """
+    if isinstance(predicate, jax_core.Tracer):
+        return jax.lax.cond(predicate, true_branch, false_branch, operand=None)
+    return true_branch(None) if bool(jnp.asarray(predicate)) else false_branch(None)
 
 
 PreparedFVDynamics: TypeAlias = (
@@ -82,6 +100,99 @@ class FiniteVolumeStageStateProvider(StrictModule, NonTrainableState):
         if provided.shape != state.shape:
             raise ValueError("Stage-state provider output must match the state shape.")
         return provided
+
+
+class FiniteVolumeStageDecisionProvider(StrictModule, NonTrainableState):
+    """Collective decision hook used before distributed SSPRK branch points."""
+
+    callback: Callable[[Array], ArrayLike]
+    provider_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        callback: Callable[[Array], ArrayLike],
+        /,
+        *,
+        provider_id: str,
+    ) -> None:
+        identity = str(provider_id)
+        if not callable(callback):
+            raise TypeError("callback must be callable.")
+        if not identity:
+            raise ValueError("provider_id must be non-empty.")
+        self.callback = callback
+        self.provider_id = identity
+
+    def __call__(self, decision: Array, /) -> Array:
+        value = jnp.asarray(decision)
+        if value.shape != () or value.dtype != jnp.bool_:
+            raise TypeError("Stage decision input must be a scalar bool.")
+        result = jnp.asarray(self.callback(value))
+        if result.shape != () or result.dtype != jnp.bool_:
+            raise TypeError("Stage decision callback must return a scalar bool.")
+        return result
+
+
+class FiniteVolumeStageRouteProvider(StrictModule, NonTrainableState):
+    """Collective hook routing ghost-row interface debits to their cell owners.
+
+    The callback receives one limited stage ledger and returns, in ledger cell
+    rows, the content rates this rank's owned cells receive from routes other
+    ranks evaluated against their ghost copies of those cells. The local ledger
+    keeps those routes, so the global ledger balance equals the owned change.
+    """
+
+    callback: Callable[[ConservationStageLedger], ArrayLike]
+    provider_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        callback: Callable[[ConservationStageLedger], ArrayLike],
+        /,
+        *,
+        provider_id: str,
+    ) -> None:
+        identity = str(provider_id)
+        if not callable(callback):
+            raise TypeError("callback must be callable.")
+        if not identity:
+            raise ValueError("provider_id must be non-empty.")
+        self.callback = callback
+        self.provider_id = identity
+
+    def __call__(self, ledger: ConservationStageLedger, /) -> Array:
+        routed = jnp.asarray(self.callback(ledger))
+        if routed.shape != (ledger.cell_count, *ledger.component_shape):
+            raise ValueError("Stage-route provider output must match the ledger cells.")
+        return routed
+
+
+def _routed_stage_content(
+    provider: FiniteVolumeStageRouteProvider | None,
+    system: Any,
+    euler_content: Array,
+    ledger: ConservationStageLedger,
+    increment: Array,
+    target_volumes: Array,
+    owned_cell_mask: Array | None,
+    /,
+) -> tuple[Array, Array]:
+    """Add routed owner debits to one limited Euler stage and recheck its cells."""
+    if provider is None:
+        return euler_content, jnp.asarray(True)
+    content = euler_content + (increment * provider(ledger)).astype(euler_content.dtype)
+    if ledger.cell_count == 0:
+        return content, jnp.asarray(True)
+    active = ledger.active_cell_mask
+    decision = active if owned_cell_mask is None else active & owned_cell_mask
+    volumes = jnp.where(active, target_volumes, jnp.ones_like(target_volumes))
+    average = content / volumes.reshape((-1,) + (1,) * (content.ndim - 1))
+    seed = average[jnp.argmax(decision.astype(jnp.int32))]
+    safe_average = jnp.where(
+        decision.reshape((-1,) + (1,) * (content.ndim - 1)), average, seed[None, ...]
+    )
+    valid = jnp.all(jnp.where(decision, system.admissible(safe_average), True))
+    return content, valid & jnp.all(jnp.isfinite(content))
 
 
 SplittingKind: TypeAlias = Literal["godunov", "strang"]
@@ -151,6 +262,7 @@ def _content_at_metrics(
         evidence_policy_id=metrics.evidence.policy_id,
         evidence_version=metrics.evidence.evidence_version,
         precision=reference.precision,
+        owned_cell_mask=reference.owned_cell_mask,
     )
 
 
@@ -220,6 +332,8 @@ def unstructured_ssprk33_content_candidate(
     cfl: float,
     redistribution: ConservativeSmallCellRedistributionPlan | None = None,
     stage_state_provider: FiniteVolumeStageStateProvider | None = None,
+    stage_decision_provider: FiniteVolumeStageDecisionProvider | None = None,
+    stage_route_provider: FiniteVolumeStageRouteProvider | None = None,
 ) -> FiniteVolumeSSPRK3ContentCandidate:
     """Form Shu--Osher content combinations over certified stage metrics."""
 
@@ -241,6 +355,18 @@ def unstructured_ssprk33_content_candidate(
     ):
         raise TypeError(
             "stage_state_provider must be FiniteVolumeStageStateProvider or None."
+        )
+    if stage_decision_provider is not None and not isinstance(
+        stage_decision_provider, FiniteVolumeStageDecisionProvider
+    ):
+        raise TypeError(
+            "stage_decision_provider must be FiniteVolumeStageDecisionProvider or None."
+        )
+    if stage_route_provider is not None and not isinstance(
+        stage_route_provider, FiniteVolumeStageRouteProvider
+    ):
+        raise TypeError(
+            "stage_route_provider must be FiniteVolumeStageRouteProvider or None."
         )
     if (
         not isinstance(stage_metrics, tuple)
@@ -282,6 +408,14 @@ def unstructured_ssprk33_content_candidate(
             "stage_state_provider": (
                 None if stage_state_provider is None else stage_state_provider.provider_id
             ),
+            "stage_route_provider": (
+                None if stage_route_provider is None else stage_route_provider.provider_id
+            ),
+            "stage_decision_provider": (
+                None
+                if stage_decision_provider is None
+                else stage_decision_provider.provider_id
+            ),
             "redistribution": (
                 None if redistribution is None else redistribution.plan_id
             ),
@@ -298,6 +432,8 @@ def unstructured_ssprk33_content_candidate(
         accepted_step,
         redistribution=redistribution,
         stage_state_provider=stage_state_provider,
+        stage_decision_provider=stage_decision_provider,
+        stage_route_provider=stage_route_provider,
     )
     high_1 = dynamics.evaluate_stage(
         stage_initial, stage_1, args, cfl=cfl, redistribution=redistribution
@@ -312,16 +448,27 @@ def unstructured_ssprk33_content_candidate(
         fallback_1.ledger,
         dt,
         stage_2.effective_cell_volumes,
+        owned_cell_mask=stage_initial.owned_cell_mask,
     )
-    finite_1 = jnp.all(jnp.isfinite(limited_1.euler_content))
+    routed_1, routed_1_valid = _routed_stage_content(
+        stage_route_provider,
+        dynamics.system,
+        limited_1.euler_content,
+        limited_1.ledger,
+        dt,
+        stage_2.effective_cell_volumes,
+        stage_initial.owned_cell_mask,
+    )
+    finite_1 = jnp.all(jnp.isfinite(routed_1))
     safe_q1_content = jnp.where(
         finite_1,
-        limited_1.euler_content,
+        routed_1,
         stage_initial.conservative_content,
     )
     q1 = _content_at_metrics(stage_initial, safe_q1_content, stage_2)
     stage_1_valid = (
         limited_1.report.limited_state_valid
+        & routed_1_valid
         & finite_1
         & (
             jnp.minimum(
@@ -331,6 +478,8 @@ def unstructured_ssprk33_content_candidate(
             >= dt
         )
     )
+    if stage_decision_provider is not None:
+        stage_1_valid = stage_decision_provider(stage_1_valid)
 
     def continue_after_stage_1(_: None) -> FiniteVolumeSSPRK3ContentCandidate:
         stage_q1 = _provided_content_at_metrics(stage_state_provider, q1, stage_2)
@@ -355,16 +504,27 @@ def unstructured_ssprk33_content_candidate(
             fallback_2.ledger,
             0.25 * dt,
             stage_3.effective_cell_volumes,
+            owned_cell_mask=stage_initial.owned_cell_mask,
         )
-        finite_2 = jnp.all(jnp.isfinite(limited_2.euler_content))
+        routed_2, routed_2_valid = _routed_stage_content(
+            stage_route_provider,
+            dynamics.system,
+            limited_2.euler_content,
+            limited_2.ledger,
+            0.25 * dt,
+            stage_3.effective_cell_volumes,
+            stage_initial.owned_cell_mask,
+        )
+        finite_2 = jnp.all(jnp.isfinite(routed_2))
         safe_q2_content = jnp.where(
             finite_2,
-            limited_2.euler_content,
+            routed_2,
             stage_initial.conservative_content,
         )
         q2 = _content_at_metrics(stage_initial, safe_q2_content, stage_3)
         stage_2_valid = (
             limited_2.report.limited_state_valid
+            & routed_2_valid
             & finite_2
             & (
                 jnp.minimum(
@@ -374,6 +534,8 @@ def unstructured_ssprk33_content_candidate(
                 >= dt
             )
         )
+        if stage_decision_provider is not None:
+            stage_2_valid = stage_decision_provider(stage_2_valid)
 
         def continue_after_stage_2(
             _: None,
@@ -399,11 +561,21 @@ def unstructured_ssprk33_content_candidate(
                 fallback_3.ledger,
                 (2.0 / 3.0) * dt,
                 accepted_metrics.effective_cell_volumes,
+                owned_cell_mask=stage_initial.owned_cell_mask,
             )
-            finite_3 = jnp.all(jnp.isfinite(limited_3.euler_content))
+            routed_3, routed_3_valid = _routed_stage_content(
+                stage_route_provider,
+                dynamics.system,
+                limited_3.euler_content,
+                limited_3.ledger,
+                (2.0 / 3.0) * dt,
+                accepted_metrics.effective_cell_volumes,
+                stage_initial.owned_cell_mask,
+            )
+            finite_3 = jnp.all(jnp.isfinite(routed_3))
             safe_qnew_content = jnp.where(
                 finite_3,
-                limited_3.euler_content,
+                routed_3,
                 stage_initial.conservative_content,
             )
             accepted_content = _content_at_metrics(
@@ -411,6 +583,7 @@ def unstructured_ssprk33_content_candidate(
             )
             stage_3_valid = (
                 limited_3.report.limited_state_valid
+                & routed_3_valid
                 & finite_3
                 & (
                     jnp.minimum(
@@ -420,6 +593,8 @@ def unstructured_ssprk33_content_candidate(
                     >= dt
                 )
             )
+            if stage_decision_provider is not None:
+                stage_3_valid = stage_decision_provider(stage_3_valid)
             ledgers = (
                 limited_1.ledger,
                 limited_2.ledger,
@@ -481,25 +656,22 @@ def unstructured_ssprk33_content_candidate(
                 relative_cfl_step=relative_cfl_step,
                 candidate_id=candidate_id,
             )
-            return jax.lax.cond(
+            return collective_branch(
                 stage_3_valid,
                 lambda _: candidate,
                 lambda _: zero_candidate,
-                operand=None,
             )
 
-        return jax.lax.cond(
+        return collective_branch(
             stage_2_valid,
             continue_after_stage_2,
             lambda _: zero_candidate,
-            operand=None,
         )
 
-    return jax.lax.cond(
+    return collective_branch(
         stage_1_valid,
         continue_after_stage_1,
         lambda _: zero_candidate,
-        operand=None,
     )
 
 
@@ -516,6 +688,8 @@ def unstructured_ale_ssprk33_candidate(
     *,
     cfl: float,
     stage_state_provider: FiniteVolumeStageStateProvider | None = None,
+    stage_decision_provider: FiniteVolumeStageDecisionProvider | None = None,
+    stage_route_provider: FiniteVolumeStageRouteProvider | None = None,
 ) -> FiniteVolumeALESSPRK3Candidate:
     """Form exact Shu--Osher content and volume combinations for ALE."""
 
@@ -539,6 +713,8 @@ def unstructured_ale_ssprk33_candidate(
         args,
         cfl=cfl,
         stage_state_provider=stage_state_provider,
+        stage_decision_provider=stage_decision_provider,
+        stage_route_provider=stage_route_provider,
     )
     return FiniteVolumeALESSPRK3Candidate(
         content_state=content.content_state,
@@ -568,8 +744,14 @@ def zero_unstructured_ssprk33_content_candidate(
     *,
     redistribution: ConservativeSmallCellRedistributionPlan | None = None,
     stage_state_provider: FiniteVolumeStageStateProvider | None = None,
+    stage_decision_provider: FiniteVolumeStageDecisionProvider | None = None,
+    stage_route_provider: FiniteVolumeStageRouteProvider | None = None,
 ) -> FiniteVolumeSSPRK3ContentCandidate:
-    """Build a no-physics, zero-integral candidate over fixed stage routes."""
+    """Build a no-physics, zero-integral candidate over fixed stage routes.
+
+    Its identity matches the physical candidate of the same providers, so the
+    two are interchangeable branches of one collective decision.
+    """
 
     if (
         not isinstance(stage_metrics, tuple)
@@ -592,12 +774,26 @@ def zero_unstructured_ssprk33_content_candidate(
         raise TypeError(
             "stage_state_provider must be FiniteVolumeStageStateProvider or None."
         )
+    if stage_decision_provider is not None and not isinstance(
+        stage_decision_provider, FiniteVolumeStageDecisionProvider
+    ):
+        raise TypeError(
+            "stage_decision_provider must be FiniteVolumeStageDecisionProvider or None."
+        )
     candidate_id = canonical_fingerprint(
         {
+            "stage_decision_provider": (
+                None
+                if stage_decision_provider is None
+                else stage_decision_provider.provider_id
+            ),
             "kind": "unstructured-ssprk33-content-candidate",
             "dynamics": dynamics.dynamics_id,
             "stage_state_provider": (
                 None if stage_state_provider is None else stage_state_provider.provider_id
+            ),
+            "stage_route_provider": (
+                None if stage_route_provider is None else stage_route_provider.provider_id
             ),
             "redistribution": (
                 None if redistribution is None else redistribution.plan_id
@@ -626,8 +822,9 @@ def zero_unstructured_ssprk33_content_candidate(
         accepted_step=accepted_step,
     )
     dtype = initial.effective_cell_volumes.dtype
-    average = initial.cell_average()
+    average = dynamics.precision.reduction(initial.cell_average())
     zero = jnp.asarray(0.0, dtype=dtype)
+    blend_zero = jnp.asarray(0.0, dtype=initial.conservative_content.dtype)
     active_density = jnp.where(
         initial.active_cell_mask,
         average[..., 0],
@@ -636,12 +833,16 @@ def zero_unstructured_ssprk33_content_candidate(
     report = FiniteVolumeAdmissibilityReport(
         high_order_valid=jnp.asarray(False),
         fallback_valid=jnp.asarray(False),
-        blend_factor=zero,
+        blend_factor=blend_zero,
         activated=jnp.asarray(False),
-        minimum_density=jnp.min(active_density),
+        minimum_density=(
+            jnp.asarray(jnp.inf, dtype=average.dtype)
+            if average.shape[0] == 0
+            else jnp.min(active_density)
+        ),
         limited_state_valid=jnp.asarray(False),
         secondary_reduction_applied=jnp.asarray(False),
-        secondary_reduction_factor=zero,
+        secondary_reduction_factor=blend_zero,
     )
     return FiniteVolumeSSPRK3ContentCandidate(
         content_state=initial,
@@ -664,6 +865,8 @@ def zero_unstructured_ale_ssprk33_candidate(
     /,
     *,
     stage_state_provider: FiniteVolumeStageStateProvider | None = None,
+    stage_decision_provider: FiniteVolumeStageDecisionProvider | None = None,
+    stage_route_provider: FiniteVolumeStageRouteProvider | None = None,
 ) -> FiniteVolumeALESSPRK3Candidate:
     """Build a no-physics, zero-integral candidate for rejected ALE geometry."""
 
@@ -675,6 +878,8 @@ def zero_unstructured_ale_ssprk33_candidate(
         step_size,
         accepted_step,
         stage_state_provider=stage_state_provider,
+        stage_decision_provider=stage_decision_provider,
+        stage_route_provider=stage_route_provider,
     )
     return FiniteVolumeALESSPRK3Candidate(
         content_state=content.content_state,
@@ -873,6 +1078,8 @@ __all__ = [
     "FiniteVolumeSSPRK3ContentCandidate",
     "FiniteVolumeStepResult",
     "FiniteVolumeStageStateCallback",
+    "FiniteVolumeStageDecisionProvider",
+    "FiniteVolumeStageRouteProvider",
     "FiniteVolumeStageStateProvider",
     "SplittingKind",
     "UnsplitFiniteVolumeSSPRK3Plan",

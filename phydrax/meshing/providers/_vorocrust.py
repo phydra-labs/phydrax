@@ -3,26 +3,30 @@
 #
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import shutil
-import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
 
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
-from scipy.spatial import cKDTree
 
-from ..._external_runtime import NativeWorkerIdentity
+from ..._external_runtime import (
+    NativeWorkerIdentity,
+    NativeWorkerPolicy,
+    run_bounded_process,
+)
+from ..._host_io import open_regular_file
 from ..._identity import SemanticProvenance
 from ...discretization import CellMesh
 from ...geometry.surface import SurfaceModel
 from ...logging import emit
+from ...typing import checked
 from .._canonical import certify_cell_mesh
 from .._contracts import (
     MeshingCapability,
@@ -30,7 +34,6 @@ from .._contracts import (
     MeshingExecutionMode,
     MeshingFailure,
     MeshingFailureCategory,
-    MeshingLimits,
     MeshingOperation,
     MeshingProviderInfo,
     MeshingSourceKind,
@@ -42,11 +45,17 @@ from .._trace import (
     MeshingStageStatus,
     MeshingTrace,
 )
+from ._external_common import _conversion
 from ._worker import ProviderWorker
 
 
 _SEED_HEADER = b"x1coord, x2coord, x3coord, radius"
 _DIGESTS = ("source_sha256", "config_sha256", "library_sha256")
+_EXECUTABLE_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
+# Hard ceilings enforced by native/providers/vorocrust/worker.cpp.
+_HARD_MAX_VERTICES = 10_000_000
+_HARD_MAX_FACES = 50_000_000
+_HARD_MAX_CONNECTIVITY = 500_000_000
 _OUTPUT_ARRAYS = frozenset(
     (
         "vertices",
@@ -63,17 +72,18 @@ _OUTPUT_ARRAYS = frozenset(
 class VoroCrustOptions:
     """VoroCrust sampling controls and extraction acceptance tolerances.
 
-    ``relative_merge_tolerance`` (times the output bounding-box diagonal) merges
-    backend vertex aliases; VoroCrust leaves some shared cell corners unwelded
-    about 1e-11 relative apart, which the 1e-9 default closes. Merging never
-    moves retained coordinates and transitive alias chains are refused.
+    The relative-volume tolerance bounds source-volume error after assembling
+    provider-indexed polyhedral output. Vertex identity follows the IDs in the
+    packed VoroCrust connectivity; coordinate proximity never merges vertices.
+    Upstream VoroCrust exposes no bounded native output preallocator; setting
+    ``require_native_output_preallocation=True`` fails closed with
+    ``UNSUPPORTED_CAPABILITY`` rather than claiming preallocation enforcement.
     """
 
     maximum_radius: float
     lipschitz_constant: float = 0.25
     feature_angle_degrees: float = 60.0
     relative_volume_tolerance: float = 1e-6
-    relative_merge_tolerance: float = 1e-9
     require_native_output_preallocation: bool = False
 
     def __post_init__(self) -> None:
@@ -94,21 +104,8 @@ class VoroCrustOptions:
             or not 0 < self.relative_volume_tolerance < 1
         ):
             raise ValueError("relative_volume_tolerance must lie in (0, 1).")
-        if (
-            not np.isfinite(self.relative_merge_tolerance)
-            or not 0 <= self.relative_merge_tolerance <= 1e-8
-        ):
-            raise ValueError("relative_merge_tolerance must lie in [0, 1e-8].")
-        if type(self.require_native_output_preallocation) is not bool:
-            raise TypeError("require_native_output_preallocation must be a Boolean.")
-
-
-def _conversion(message: str, /) -> MeshingFailure:
-    return MeshingFailure(MeshingFailureCategory.CONVERSION_FAILED, message)
-
-
-def _resource(message: str, /) -> MeshingFailure:
-    return MeshingFailure(MeshingFailureCategory.RESOURCE_EXHAUSTED, message)
+        if not isinstance(self.require_native_output_preallocation, bool):
+            raise TypeError("require_native_output_preallocation must be a bool.")
 
 
 def _executable(value: str | Path) -> str:
@@ -121,13 +118,60 @@ def _executable(value: str | Path) -> str:
     return str(Path(path).resolve())
 
 
-def _run(command: list[str], directory: Path, deadline: float) -> None:
-    remaining = deadline - monotonic()
-    if remaining <= 0:
-        raise MeshingFailure(
-            MeshingFailureCategory.TIMED_OUT, "VoroCrust deadline expired."
+def _executable_sha256(path: str, /) -> str:
+    stat = os.stat(path)
+    key = (path, stat.st_mtime_ns, stat.st_size)
+    cached = _EXECUTABLE_DIGEST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with open_regular_file(path) as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    _EXECUTABLE_DIGEST_CACHE[key] = digest
+    return digest
+
+
+def _extraction_limits(policy: NativeWorkerPolicy, /) -> dict[str, int]:
+    """Entity and connectivity limits matching native/providers/vorocrust/worker.cpp."""
+    output_bytes = policy.maximum_output_exchange_bytes
+    return {
+        "maximum_vertices": min(_HARD_MAX_VERTICES, max(1, output_bytes // 24)),
+        "maximum_faces": min(_HARD_MAX_FACES, max(1, output_bytes // 24)),
+        "maximum_connectivity_entries": min(
+            _HARD_MAX_CONNECTIVITY, max(1, output_bytes // 8)
+        ),
+    }
+
+
+def _closed_surface_volume(points: np.ndarray, faces: np.ndarray, /) -> float:
+    """Signed volume of a closed triangle mesh, shifted per connected component.
+
+    Translating each closed component to one of its own vertices eliminates
+    origin-dependent catastrophic cancellation while preserving exact closed-shell
+    volume algebraically.
+    """
+    rows = np.repeat(np.arange(faces.shape[0], dtype=np.int64), 3)
+    graph = coo_matrix(
+        (
+            np.ones(rows.size, dtype=np.int8),
+            (rows, faces.reshape(-1) + faces.shape[0]),
+        ),
+        shape=(faces.shape[0] + points.shape[0], faces.shape[0] + points.shape[0]),
+    )
+    _, labels = connected_components(graph, directed=False)
+    face_labels = labels[: faces.shape[0]]
+    total = 0.0
+    for component in np.unique(face_labels):
+        component_faces = faces[face_labels == component]
+        origin = points[component_faces[0, 0]]
+        shifted = points[component_faces] - origin
+        total += float(
+            np.sum(np.sum(shifted[:, 0] * np.cross(shifted[:, 1], shifted[:, 2]), axis=1))
+            / 6.0
         )
-    started = monotonic()
+    return total
+
+
+def _run(command: list[str], directory: Path, policy: NativeWorkerPolicy, /) -> None:
     emit(
         "DEBUG",
         "provider.process.started",
@@ -135,62 +179,74 @@ def _run(command: list[str], directory: Path, deadline: float) -> None:
         executable=Path(command[0]).name,
         provider="vorocrust",
     )
-    with (directory / "provider.log").open("ab") as log:
-        try:
-            result = subprocess.run(
-                command,
-                cwd=directory,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                timeout=remaining,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as error:
-            emit(
-                "ERROR",
-                "provider.process.failed",
-                "VoroCrust process timed out",
-                elapsed_seconds=monotonic() - started,
-                failure_category="timed_out",
-                provider="vorocrust",
-            )
-            raise MeshingFailure(
-                MeshingFailureCategory.TIMED_OUT, "VoroCrust execution timed out."
-            ) from error
-        except OSError as error:
-            emit(
-                "ERROR",
-                "provider.process.failed",
-                "VoroCrust process was unavailable",
-                elapsed_seconds=monotonic() - started,
-                failure_category="provider_unavailable",
-                provider="vorocrust",
-            )
-            raise MeshingFailure(
-                MeshingFailureCategory.PROVIDER_UNAVAILABLE,
-                "VoroCrust process could not be launched.",
-            ) from error
-    if result.returncode:
+    try:
+        outcome = run_bounded_process(
+            command,
+            cwd=directory,
+            timeout=policy.operation_timeout_seconds,
+            maximum_log_bytes=policy.maximum_log_bytes,
+        )
+    except OSError as error:
+        emit(
+            "ERROR",
+            "provider.process.failed",
+            "VoroCrust process was unavailable",
+            failure_category="provider_unavailable",
+            provider="vorocrust",
+        )
+        raise MeshingFailure(
+            MeshingFailureCategory.PROVIDER_UNAVAILABLE,
+            "VoroCrust process could not be launched.",
+        ) from error
+    if outcome.timed_out:
+        emit(
+            "ERROR",
+            "provider.process.failed",
+            "VoroCrust process timed out",
+            elapsed_seconds=outcome.elapsed_seconds,
+            failure_category="timeout",
+            provider="vorocrust",
+        )
+        raise MeshingFailure(
+            MeshingFailureCategory.TIMED_OUT,
+            "VoroCrust sampler exceeded operation_timeout_seconds.",
+            stage="sampling",
+        )
+    if outcome.log_exceeded:
+        emit(
+            "ERROR",
+            "provider.process.failed",
+            "VoroCrust sampler log exceeded bound",
+            elapsed_seconds=outcome.elapsed_seconds,
+            failure_category="resource_exhausted",
+            provider="vorocrust",
+        )
+        raise MeshingFailure(
+            MeshingFailureCategory.RESOURCE_EXHAUSTED,
+            "VoroCrust sampler log exceeded maximum_log_bytes.",
+            stage="sampling",
+        )
+    if outcome.returncode:
         emit(
             "ERROR",
             "provider.process.failed",
             "VoroCrust process failed",
-            elapsed_seconds=monotonic() - started,
+            elapsed_seconds=outcome.elapsed_seconds,
             failure_category="nonzero_exit",
             provider="vorocrust",
-            return_code=result.returncode,
+            return_code=outcome.returncode,
         )
         raise MeshingFailure(
             MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-            f"VoroCrust process exited with code {result.returncode}.",
+            f"VoroCrust process exited with code {outcome.returncode}.",
         )
     emit(
         "DEBUG",
         "provider.process.completed",
         "VoroCrust process completed",
-        elapsed_seconds=monotonic() - started,
+        elapsed_seconds=outcome.elapsed_seconds,
         provider="vorocrust",
-        return_code=result.returncode,
+        return_code=outcome.returncode,
     )
 
 
@@ -200,7 +256,15 @@ def _provider_info(
     """Provider identity from the worker's hello record, probed once per session."""
     reported = identity.reported
     revision = reported.get("revision")
-    digests = {name: reported.get(name) for name in _DIGESTS}
+    raw_digests = {name: reported.get(name) for name in _DIGESTS}
+    validated_digests: dict[str, str] = {}
+    for name, value in raw_digests.items():
+        if (
+            isinstance(value, str)
+            and len(value) == 64
+            and all(character in "0123456789abcdef" for character in value)
+        ):
+            validated_digests[name] = value
     if (
         reported.get("provider") != "vorocrust"
         or not isinstance(revision, str)
@@ -208,12 +272,7 @@ def _provider_info(
         or any(character.isspace() for character in revision)
         or not isinstance(reported.get("operations"), list)
         or "extract" not in reported["operations"]
-        or any(
-            not isinstance(value, str)
-            or len(value) != 64
-            or any(character not in "0123456789abcdef" for character in value)
-            for value in digests.values()
-        )
+        or len(validated_digests) != len(_DIGESTS)
     ):
         raise MeshingFailure(
             MeshingFailureCategory.PROVIDER_UNAVAILABLE,
@@ -221,7 +280,6 @@ def _provider_info(
             "revision and source/configuration/library SHA-256 identities.",
             stage="startup",
         )
-    # ty: ignore[invalid-return-type]
     return (
         MeshingProviderInfo(
             "vorocrust",
@@ -234,25 +292,34 @@ def _provider_info(
             dimensions=(3,),
             execution_modes=(MeshingExecutionMode.SUBPROCESS,),
         ),
-        {"revision": revision, **digests},
+        {"revision": revision, **validated_digests},
     )
 
 
-def _read_seeds(
-    path: Path, limits: MeshingLimits, /
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Parse vc_mesh seeds.csv into coordinates, sizing radii, and region IDs."""
-    if path.stat().st_size > limits.maximum_data_bytes:
-        raise _resource("VoroCrust seeds exceed transfer budget.")
-    header, _, body = path.read_bytes().partition(b"\n")
-    if header.rstrip(b"\r") != _SEED_HEADER:
+def _read_seeds_with_digest(
+    path: Path, /, *, maximum_bytes: int | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+    """Read, hash, and parse vc_mesh seeds.csv in a single bounded pass."""
+    if maximum_bytes is not None and path.stat().st_size > maximum_bytes:
+        raise MeshingFailure(
+            MeshingFailureCategory.RESOURCE_EXHAUSTED,
+            "VoroCrust seeds.csv exceeds the configured input exchange byte bound.",
+            stage="sampling",
+        )
+    with open_regular_file(path) as stream:
+        raw = stream.read()
+    if maximum_bytes is not None and len(raw) > maximum_bytes:
+        raise MeshingFailure(
+            MeshingFailureCategory.RESOURCE_EXHAUSTED,
+            "VoroCrust seeds.csv exceeds the configured input exchange byte bound.",
+            stage="sampling",
+        )
+    digest = hashlib.sha256(raw).hexdigest()
+    newline = raw.find(b"\n")
+    header = (raw if newline < 0 else raw[:newline]).rstrip(b"\r\n")
+    if header != _SEED_HEADER:
         raise _conversion("Unexpected VoroCrust seed CSV header.")
-    maximum = min(2 * limits.maximum_cells, 40_000_000)
-    if body.count(b"\n") > maximum:
-        raise _resource("VoroCrust seed count exceeds its bound.")
-    if not body.strip():
-        raise _conversion("VoroCrust produced no seeds.")
-    # Ragged or non-numeric rows are external-format violations.
+    body = b"" if newline < 0 else raw[newline + 1 :]
     try:
         table = np.loadtxt(
             io.BytesIO(body), delimiter=",", dtype=np.float64, ndmin=2, encoding=None
@@ -261,8 +328,6 @@ def _read_seeds(
         raise _conversion(f"Invalid VoroCrust seed rows: {error}") from error
     if table.shape[0] == 0:
         raise _conversion("VoroCrust produced no seeds.")
-    if table.shape[0] > maximum:
-        raise _resource("VoroCrust seed count exceeds its bound.")
     if table.shape[1] != 5:
         raise _conversion("VoroCrust seed rows require five columns.")
     points, radii, regions = table[:, :3], table[:, 3], table[:, 4]
@@ -277,61 +342,19 @@ def _read_seeds(
         np.ascontiguousarray(points),
         np.ascontiguousarray(radii),
         regions.astype(np.int64),
+        digest,
     )
 
 
-def _preflight_native_output(
-    seed_count: int, interior_count: int, limits: MeshingLimits, /
-) -> None:
-    """Refuse before extraction whenever VoroCrust's output could exceed the limits.
-
-    VoroCrust emits one convex Voronoi polytope per interior (nonzero-region)
-    seed, and each polytope has at most F = n - 1 facets for n seeds. By Euler's
-    formula a convex polytope with F facets has at most 2F - 4 vertices and
-    3F - 6 edges, so its face loops hold at most 6F - 12 vertex entries. Every
-    face is emitted by one cell, and connectivity is counted from both sides.
-    """
-    facets = max(seed_count - 1, 0)
-    if (
-        interior_count > limits.maximum_cells
-        or interior_count * max(2 * facets - 4, 0) > limits.maximum_vertices
-        or interior_count * facets > limits.maximum_faces
-        or 2 * interior_count * max(6 * facets - 12, 0)
-        > limits.maximum_connectivity_entries
-    ):
-        raise _resource(
-            "Conservative VoroCrust output bounds exceed configured limits before native extraction."
-        )
+def _read_seeds(
+    path: Path, /, *, maximum_bytes: int | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Parse vc_mesh seeds.csv into coordinates, sizing radii, and region IDs."""
+    points, radii, regions, _ = _read_seeds_with_digest(path, maximum_bytes=maximum_bytes)
+    return points, radii, regions
 
 
-def _vertex_aliases(points: np.ndarray, relative_tolerance: float) -> np.ndarray:
-    """Normalize backend vertex aliases without changing retained coordinates.
-
-    Vertices within the tolerance are connected; every connected component is
-    represented by its lowest vertex index, and no member may lie farther than
-    the tolerance from that representative (transitive chains are refused).
-    """
-    count = points.shape[0]
-    tolerance = relative_tolerance * float(np.linalg.norm(np.ptp(points, axis=0)))
-    pairs = cKDTree(points).query_pairs(tolerance, output_type="ndarray")
-    graph = coo_matrix(
-        (np.ones(pairs.shape[0], dtype=np.int8), (pairs[:, 0], pairs[:, 1])),
-        shape=(count, count),
-    )
-    components, labels = connected_components(graph, directed=False)
-    representatives = np.full(components, count, dtype=np.int64)
-    np.minimum.at(representatives, labels, np.arange(count, dtype=np.int64))
-    aliases = representatives[labels]
-    if np.any(np.linalg.norm(points - points[aliases], axis=1) > tolerance):
-        raise _conversion(
-            "Transitive vertex aliases exceed the requested merge tolerance."
-        )
-    return aliases
-
-
-def _extraction_arrays(
-    arrays: Mapping[str, np.ndarray], limits: MeshingLimits, /
-) -> tuple[np.ndarray, ...]:
+def _extraction_arrays(arrays: Mapping[str, np.ndarray], /) -> tuple[np.ndarray, ...]:
     """Validate the extraction worker's packed output before any assembly."""
     if set(arrays) != _OUTPUT_ARRAYS:
         raise _conversion("VoroCrust extraction output arrays are incomplete.")
@@ -342,14 +365,6 @@ def _extraction_arrays(
     seeds = np.asarray(arrays["seed_points"], dtype=np.float64)
     regions = np.asarray(arrays["seed_regions"], dtype=np.int64)
     vertex_count, face_count, seed_count = points.shape[0], pairs.shape[0], seeds.shape[0]
-    if (
-        vertex_count > limits.maximum_vertices
-        or face_count > limits.maximum_faces
-        or seed_count > 2 * limits.maximum_cells
-    ):
-        raise _resource("VoroCrust output exceeds entity budgets.")
-    if 2 * loops.size > limits.maximum_connectivity_entries:
-        raise _resource("VoroCrust connectivity exceeds budget.")
     if (
         points.ndim != 2
         or points.shape[1] != 3
@@ -379,31 +394,30 @@ def _extraction_arrays(
 
 def _polyhedra(
     arrays: Mapping[str, np.ndarray],
-    limits: MeshingLimits,
-    relative_merge_tolerance: float,
     /,
-) -> tuple[CellMesh, int, int]:
-    """Assemble outward-oriented polyhedra from packed VoroCrust output.
+) -> tuple[CellMesh, int]:
+    """Assemble polyhedra using VoroCrust's provider-declared vertex identity.
 
-    Face loops are alias-normalized; consecutive repeated vertices are removed
-    and faces left with fewer than three vertices are counted as collapsed.
-    Every face bounds each of its interior seeds, oriented away from that seed.
-    Returns the mesh, the merged alias count, and the collapsed face count.
+    Face loops retain their packed vertex indices; consecutive repeated indices
+    are removed and faces left with fewer than three vertices are counted as
+    collapsed. Every face bounds each of its interior seeds, oriented away from
+    that seed. Separate vertex IDs are never merged by coordinate proximity, so
+    cell connectivity that is not closed as supplied is refused.
+
+    Returns the mesh and the collapsed face count.
     """
-    points, offsets, loops, pairs, seeds, regions = _extraction_arrays(arrays, limits)
+    points, offsets, loops, pairs, seeds, regions = _extraction_arrays(arrays)
     interior = np.flatnonzero(regions > 0)
-    if interior.size == 0 or interior.size > limits.maximum_cells:
-        raise _resource("Invalid VoroCrust interior cell count.")
-    aliases = _vertex_aliases(points, relative_merge_tolerance)
+    if interior.size == 0:
+        raise _conversion("VoroCrust produced no interior cells.")
     widths = np.diff(offsets)
     entry_faces = np.repeat(np.arange(widths.size), widths)
     previous = np.arange(loops.size) - 1
     previous[offsets[:-1]] = offsets[1:] - 1
-    loops = aliases[loops]
     keep = loops != loops[previous]
     kept = np.bincount(entry_faces[keep], minlength=widths.size)
     retained = kept >= 3
-    collapsed_faces = np.count_nonzero(~retained)
+    collapsed_faces = int(np.count_nonzero(~retained))
     keep &= retained[entry_faces]
     if not np.any(retained):
         raise _conversion("VoroCrust interior cells must be bounded by faces.")
@@ -468,34 +482,13 @@ def _polyhedra(
         )
     except ValueError as error:
         raise _conversion(f"VoroCrust cells are not closed polytopes: {error}") from error
-    if mesh.entity_set(1).count > limits.maximum_edges:
-        raise _resource("VoroCrust edges exceed the entity budget.")
-    # ty: ignore[invalid-return-type]
-    return mesh, points.shape[0] - np.unique(aliases).size, collapsed_faces
-
-
-def _remaining_limits(limits: MeshingLimits, deadline: float, /) -> MeshingLimits:
-    remaining = deadline - monotonic()
-    if remaining <= 0:
-        raise MeshingFailure(
-            MeshingFailureCategory.TIMED_OUT, "VoroCrust deadline expired."
-        )
-    return MeshingLimits(
-        maximum_vertices=limits.maximum_vertices,
-        maximum_edges=limits.maximum_edges,
-        maximum_faces=limits.maximum_faces,
-        maximum_cells=limits.maximum_cells,
-        maximum_connectivity_entries=limits.maximum_connectivity_entries,
-        maximum_data_bytes=limits.maximum_data_bytes,
-        maximum_wall_seconds=remaining,
-    )
+    return mesh, collapsed_faces
 
 
 class VoroCrustProvider:
     """Real VoroCrust sampling and public-API packed polyhedron extraction.
 
     ``executable`` is the upstream ``vc_mesh`` CLI, run once per call as a
-    bounded subprocess. Extraction runs in one persistent
     ``phydrax-vorocrust-worker`` session (explicit ``worker`` path, else native
     ``ProviderConfig.workers`` or PHYDRAX_VOROCRUST_WORKER, else PATH), launched
     lazily with identity probed once.
@@ -507,6 +500,8 @@ class VoroCrustProvider:
         self,
         executable: str | Path = "vc_mesh",
         worker: str | os.PathLike[str] | None = None,
+        *,
+        policy: NativeWorkerPolicy | None = None,
     ) -> None:
         self.executable = _executable(executable)
         self.worker = ProviderWorker(
@@ -518,6 +513,7 @@ class VoroCrustProvider:
                 "Build native/providers/vorocrust and set PHYDRAX_VOROCRUST_WORKER "
                 "or pass worker."
             ),
+            policy=policy,
         )
 
     def info(self) -> MeshingProviderInfo:
@@ -532,52 +528,24 @@ class VoroCrustProvider:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    @checked
     def execute(
         self,
         surface: SurfaceModel,
         options: VoroCrustOptions,
         /,
-        *,
-        limits: MeshingLimits | None = None,
     ) -> CellMeshingResult:
-        if not isinstance(surface, SurfaceModel) or not isinstance(
-            options, VoroCrustOptions
-        ):
-            raise TypeError("Expected SurfaceModel and VoroCrustOptions.")
+        if options.require_native_output_preallocation:
+            raise MeshingFailure(
+                MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
+                "Upstream VoroCrust exposes no bounded native output preallocator; "
+                "only pre-call Euler bounds and exchange byte limits are enforced.",
+            )
         if surface.selections or surface.interfaces or surface.metadata.cell_tags:
             raise MeshingFailure(
                 MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
                 "VoroCrust does not transfer source selections, interfaces, or material tags.",
             )
-        limits = MeshingLimits() if limits is None else limits
-        if not isinstance(limits, MeshingLimits):
-            raise TypeError("limits must be MeshingLimits.")
-        if options.require_native_output_preallocation:
-            raise MeshingFailure(
-                MeshingFailureCategory.UNSUPPORTED_CAPABILITY,
-                "VoroCrust exposes no bounded native output allocator or callback.",
-            )
-        if (
-            limits.maximum_vertices > 10_000_000
-            or limits.maximum_faces > 50_000_000
-            or limits.maximum_connectivity_entries > 500_000_000
-            or limits.maximum_data_bytes > 4_000_000_000
-            or 2 * limits.maximum_cells > 40_000_000
-        ):
-            raise ValueError("limits exceed the VoroCrust worker hard bounds.")
-        point_count = surface.mesh.coordinates.shape[0]
-        face_count = sum(block.cell_count for block in surface.mesh.blocks)
-        connectivity_count = sum(block.vertices.size for block in surface.mesh.blocks)
-        estimated_input_bytes = (
-            point_count * 80 + face_count * 24 + connectivity_count * 12 + 4_096
-        )
-        if (
-            point_count > limits.maximum_vertices
-            or face_count > limits.maximum_faces
-            or connectivity_count > limits.maximum_connectivity_entries
-            or estimated_input_bytes > limits.maximum_data_bytes
-        ):
-            raise _resource("VoroCrust source exceeds configured entity or byte limits.")
         faces = np.concatenate(
             [np.asarray(block.vertices) for block in surface.mesh.blocks]
         )
@@ -591,63 +559,57 @@ class VoroCrustProvider:
                 MeshingFailureCategory.INVALID_SOURCE,
                 "VoroCrust requires a closed manifold surface.",
             )
-        triangles = points[faces]
-        source_volume = float(
-            np.sum(
-                np.sum(
-                    triangles[:, 0] * np.cross(triangles[:, 1], triangles[:, 2]), axis=1
-                )
-            )
-            / 6
-        )
+        source_volume = _closed_surface_volume(points, faces)
         if not np.isfinite(source_volume) or source_volume <= 0:
             raise MeshingFailure(
                 MeshingFailureCategory.INVALID_SOURCE,
                 "VoroCrust requires outward-oriented positive-volume input.",
             )
-        provider, extractor_identity = _provider_info(self.worker.identity)
-        deadline = monotonic() + limits.maximum_wall_seconds
+        sampler_executable_sha256 = _executable_sha256(self.executable)
         with TemporaryDirectory(prefix="phydrax-vorocrust-") as temporary:
             directory = Path(temporary)
             with (directory / "surface.obj").open("w") as stream:
-                np.savetxt(stream, points, fmt="v %.17g %.17g %.17g")
-                np.savetxt(stream, faces.astype(np.int64) + 1, fmt="f %d %d %d")
+                stream.writelines(
+                    f"v {x:.17g} {y:.17g} {z:.17g}\n" for x, y, z in points.tolist()
+                )
+                stream.writelines(
+                    f"f {a + 1} {b + 1} {c + 1}\n"
+                    for a, b, c in faces.astype(np.int64, copy=False).tolist()
+                )
             (directory / "vc.in").write_text(
                 f"INPUT_MESH_FILE = surface.obj\nR_MAX = {options.maximum_radius:.17g}\n"
                 f"LIP_CONST = {options.lipschitz_constant:.17g}\n"
                 f"VC_ANGLE = {options.feature_angle_degrees:.17g}\nNUM_THREADS = 1\n"
             )
-            _run([self.executable, "-vc", "vc.in"], directory, deadline)
+            _run([self.executable, "-vc", "vc.in"], directory, self.worker.policy)
             seeds = directory / "seeds.csv"
             if not seeds.is_file():
                 raise MeshingFailure(
                     MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
                     "VoroCrust produced no seeds.",
                 )
-            seed_points, seed_radii, seed_regions = _read_seeds(seeds, limits)
-        _preflight_native_output(
-            seed_regions.size,
-            # ty: ignore[invalid-argument-type]
-            np.count_nonzero(seed_regions),
-            limits,
-        )
-        call = self.worker.call(
-            "extract",
-            {
-                "maximum_vertices": limits.maximum_vertices,
-                "maximum_faces": limits.maximum_faces,
-                "maximum_connectivity_entries": limits.maximum_connectivity_entries,
-            },
-            {
-                "seeds": seed_points,
-                "seed_radii": seed_radii,
-                "seed_regions": seed_regions,
-            },
-            limits=_remaining_limits(limits, deadline),
-        )
-        mesh, merged_vertices, collapsed_faces = _polyhedra(
-            call.arrays, limits, options.relative_merge_tolerance
-        )
+            seed_points, seed_radii, seed_regions, sampler_seeds_sha256 = (
+                _read_seeds_with_digest(
+                    seeds, maximum_bytes=self.worker.policy.maximum_input_exchange_bytes
+                )
+            )
+        with self.worker.session_lock():
+            identity = self.worker.identity
+            provider, extractor_identity = _provider_info(identity)
+            call = self.worker.call(
+                "extract",
+                _extraction_limits(self.worker.policy),
+                {
+                    "seeds": seed_points,
+                    "seed_radii": seed_radii,
+                    "seed_regions": seed_regions,
+                },
+            )
+        if call.evidence.get("session_id") != identity.session_id:
+            raise _conversion(
+                "VoroCrust call evidence does not match its executing session."
+            )
+        mesh, collapsed_faces = _polyhedra(call.arrays)
         native = certify_cell_mesh(mesh, surface.metadata.coordinate_contract)
         volume = float(np.sum(np.asarray(native.quality.evaluation.measures)))
         error = abs(volume - source_volume) / source_volume
@@ -656,20 +618,23 @@ class VoroCrustProvider:
                 MeshingFailureCategory.COMPLIANCE_FAILED,
                 "VoroCrust output does not preserve source enclosed volume.",
             )
-        identity = self.worker.identity
         provenance = SemanticProvenance(
             {
                 "kind": "vorocrust-volume",
                 "source": surface.mesh.mesh_id,
+                "sampler_executable": Path(self.executable).name,
+                "sampler_executable_sha256": sampler_executable_sha256,
+                "sampler_seeds_sha256": sampler_seeds_sha256,
                 "extractor_identity": tuple(
                     extractor_identity[name] for name in _DIGESTS
                 ),
+                "exchange_size_limits_enforced": True,
+                "native_output_preallocation_enforced": False,
                 "options": (
                     options.maximum_radius,
                     options.lipschitz_constant,
                     options.feature_angle_degrees,
                     options.relative_volume_tolerance,
-                    options.relative_merge_tolerance,
                     options.require_native_output_preallocation,
                 ),
                 "input_manifest_sha256": call.evidence["input_manifest_sha256"],
@@ -686,7 +651,6 @@ class VoroCrustProvider:
             provenance.semantic_id,
             achieved=(
                 ("relative_volume_error", error),
-                ("merged_vertex_aliases", float(merged_vertices)),
                 ("collapsed_zero_area_faces", float(collapsed_faces)),
             ),
         )
@@ -715,19 +679,6 @@ class VoroCrustProvider:
                 provider.version,
                 MeshingExecutionMode.SUBPROCESS,
                 deterministic=False,
-                enforced_limits=(
-                    "wall_seconds",
-                    "input_entities",
-                    "seed_rows",
-                    "input_bytes",
-                    "serialized_output_bytes",
-                    self.worker.memory_limit_evidence(),
-                ),
-                unenforced_limits=(
-                    "provider_internal_workspace",
-                    "native_output_entities_preallocation",
-                    "native_output_connectivity_preallocation",
-                ),
             ),
             MeshingDerivativeMode.NONDIFFERENTIABLE,
             provenance,

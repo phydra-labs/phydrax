@@ -1,0 +1,302 @@
+{
+  "provenance": {
+    "machine": "Apple M1 Max, 64 GB, macOS 15, one thread",
+    "measured": "2026-11-19",
+    "source": "native kernel throughput baseline (independent drivers through each tool's API; minimum of three runs; uniform random points in the unit square and cube); implicit rows: external implicit comparison (meshing-call CPU of the fastest tool whose sampled distances meet the tolerance in both directions); recovery rows: CGAL CDT_3 on the benchmark icosphere and grid torus surfaces (the generators of this benchmark); refinement rows: Gmsh HXT generate(3) wall time, minimum of three, on the same generated surface given as a discrete surface with MeshSizeMin = MeshSizeMax = the mean surface edge (element counts within 1% of this benchmark's); surface remesh rows: surface remeshing baseline, MMGS library time (MMGS_mmgslib) on the same generated surfaces with -hsiz h -hausd h^2/4; improve rows: MMG3D -optim -nosurf library time (MMG3DLIB elapsed, minimum of four runs interleaved with the row) on the TetGen inputs of benchmarks/native_meshing_mmg3d.py prepare (byte-identical improvement inputs); MMG3D reaches minimum dihedral 21.97 / 19.29 / 19.74 degrees; the row targets these rounded up to 0.1 degree (minimum_dihedral_degrees); query rows: query throughput baseline on the reference inputs (99,856-triangle torus, 930,942-tet sphere; 1e5 and 1e6 queries), acceleration-structure build excluded; layer rows: boundary-layer baseline (5 layers, first 0.01, growth 1.2, inward), the fastest valid reference per row on the same Gmsh surface meshes: Gmsh's whole classify + extrude + generate(3), else cfMesh's generateBoundaryLayers alone (its tetMesh untimed); the row times the larger scope, surface in to layers plus core out; metric rows: metric adaptation baseline, MMG3D library time (MMG3DLIB elapsed, minimum of three) on the same Gmsh cube and sampled targets",
+    "metric_rows": "Gmsh 4.15.2 source banks regenerated with the reference recipe: 3D cubes (10,452 / 98,932 / 965,817 tetrahedra, 2026-11-24) and 2D square (99,954 triangles, 2026-11-25, target h = min(0.0005 + 0.3 |r - 0.3|, 0.02) about (0.5, 0.5)). Every metric row ceiling is the faster of quiet single-threaded MMG 5.8.0 (mmg3d_O3 / mmg2d_O3) and serial Omega_h 9.34.13 on the identical byte-verified input digests, with allowed_ratio 1.0 on all ten rows (retaining the tighter 2026-11-24 MMG3D minima on the seven MMG3D-fastest 3D rows, tightening metric-3d-aniso 10000 and metric-3d-coarsen 10000 to serial Omega_h's 0.935 s and 0.1177 s, and registering metric-2d-iso 100000 at MMG2D's 0.345 s).",
+    "tools": {"cgal": "6.2.1 Delaunay_triangulation_2/3 range constructor with spatial sort; make_mesh_3 on the implicit function", "cgal-regular": "6.2.1 Regular_triangulation_3 range constructor (spatially sorted) on weights uniform in [0, (0.5 n^-1/3)^2)", "cgal-periodic": "6.2.1 Periodic_3_Delaunay_triangulation_3 on the unit cube, range insert with large_point_set", "cgal-cdt3": "6.2.1 Conforming constrained Delaunay triangulation 3", "gmsh": "4.15.2 OpenCASCADE sphere and torus, Delaunay 3D, default optimizer", "gmsh-hxt": "4.15.2 Mesh.Algorithm3D=10 with one thread, default optimizer (Mesh.Optimize 1)", "mmgs": "5.8.0 surface remesher, -hsiz h -hausd h^2/4", "mmg2d": "5.8.0; metric-2d-iso row: mmg2d_O3 with -sol (scalar size), defaults (-hgrad 1.3, -hausd 0.01), -m 3800", "mmg3d": "5.8.0; improve rows: -optim -nosurf on the given mesh; metric rows: mmg3d_O3 with -sol (scalar size or tensor), defaults (-hgrad 1.3, -hausd 0.01), -m 3800", "omega_h": "9.34.13 serial (one thread); metric rows: osh_adapt_drv with gradation (1.3) and approach/adapt on the exact input mesh and target bank", "libigl": "2.6.3 Python bindings, one thread (IGL_NUM_THREADS=1): AABB squared_distance, signed_distance pseudonormal (build in the call), FastWindingNumberBVH winding_number, AABB in_element"}
+  },
+  "rows": {
+    "delaunay-2d": {
+      "1000": {"tool": "cgal", "seconds": 0.00035, "allowed_ratio": 1.0},
+      "10000": {"tool": "cgal", "seconds": 0.00364, "allowed_ratio": 1.0},
+      "100000": {"tool": "cgal", "seconds": 0.038, "allowed_ratio": 1.0},
+      "1000000": {"tool": "cgal", "seconds": 0.410, "allowed_ratio": 1.0}
+    },
+    "delaunay-3d": {
+      "1000": {"tool": "cgal", "seconds": 0.0028, "allowed_ratio": 1.0},
+      "10000": {"tool": "cgal", "seconds": 0.031, "allowed_ratio": 1.0},
+      "100000": {"tool": "cgal", "seconds": 0.322, "allowed_ratio": 1.0},
+      "1000000": {"tool": "cgal", "seconds": 3.26, "allowed_ratio": 1.0}
+    },
+    "regular-3d": {
+      "1000": {"tool": "cgal-regular", "seconds": 0.0027, "allowed_ratio": 1.0},
+      "10000": {"tool": "cgal-regular", "seconds": 0.031, "allowed_ratio": 1.0},
+      "100000": {"tool": "cgal-regular", "seconds": 0.321, "allowed_ratio": 1.0},
+      "1000000": {"tool": "cgal-regular", "seconds": 3.27, "allowed_ratio": 1.0}
+    },
+    "periodic-3d": {
+      "1000": {"tool": "cgal-periodic", "seconds": 0.0109, "allowed_ratio": 1.0},
+      "10000": {"tool": "cgal-periodic", "seconds": 0.1075, "allowed_ratio": 1.0},
+      "100000": {"tool": "cgal-periodic", "seconds": 1.272, "allowed_ratio": 1.0},
+      "1000000": {"tool": "cgal-periodic", "seconds": 13.95, "allowed_ratio": 1.0}
+    },
+    "implicit-sphere": {
+      "20": {"tool": "cgal", "seconds": 0.001394, "allowed_ratio": 1.0},
+      "10": {"tool": "cgal", "seconds": 0.002506, "allowed_ratio": 1.0}
+    },
+    "implicit-torus": {
+      "20": {"tool": "gmsh", "seconds": 0.090405, "allowed_ratio": 1.0},
+      "10": {"tool": "gmsh", "seconds": 0.224389, "allowed_ratio": 1.0}
+    },
+    "recover-sphere": {
+      "5120": {"tool": "cgal-cdt3", "seconds": 0.088, "allowed_ratio": 1.0},
+      "20480": {"tool": "cgal-cdt3", "seconds": 0.348, "allowed_ratio": 1.0},
+      "81920": {"tool": "cgal-cdt3", "seconds": 1.36, "allowed_ratio": 1.0},
+      "327680": {"tool": "cgal-cdt3", "seconds": 5.55, "allowed_ratio": 1.0}
+    },
+    "recover-torus": {
+      "10000": {"tool": "cgal-cdt3", "seconds": 0.300, "allowed_ratio": 1.0},
+      "90000": {"tool": "cgal-cdt3", "seconds": 2.74, "allowed_ratio": 1.0}
+    },
+    "surface-to-tets-sphere": {
+      "20480": {"tool": "gmsh-hxt", "seconds": 0.9382, "allowed_ratio": 1.0},
+      "81920": {"tool": "gmsh-hxt", "seconds": 5.5248, "allowed_ratio": 1.0}
+    },
+    "surface-to-tets-torus": {
+      "72": {"tool": "gmsh-hxt", "seconds": 0.1997, "allowed_ratio": 1.0},
+      "25": {"tool": "gmsh-hxt", "seconds": 4.584, "allowed_ratio": 1.0}
+    },
+    "surface-to-tets-grid-torus": {
+      "10000": {"tool": "gmsh-hxt", "seconds": 0.722, "allowed_ratio": 1.0},
+      "90000": {"tool": "gmsh-hxt", "seconds": 11.4079, "allowed_ratio": 1.0}
+    },
+    "surface-remesh-sphere-1e3": {
+      "20480": {"tool": "mmgs", "seconds": 0.037, "allowed_ratio": 1.0},
+      "81920": {"tool": "mmgs", "seconds": 0.095, "allowed_ratio": 1.0}
+    },
+    "surface-remesh-sphere": {
+      "81920": {"tool": "mmgs", "seconds": 0.237, "allowed_ratio": 1.0},
+      "327680": {"tool": "mmgs", "seconds": 0.607, "allowed_ratio": 1.0}
+    },
+    "surface-remesh-sphere-1e5": {
+      "327680": {"tool": "mmgs", "seconds": 3.82, "allowed_ratio": 1.0},
+      "1310720": {"tool": "mmgs", "seconds": 6.90, "allowed_ratio": 1.0}
+    },
+    "surface-remesh-torus": {
+      "90000": {"tool": "mmgs", "seconds": 0.274, "allowed_ratio": 1.0}
+    },
+    "mesh-remesh-torus-1e3": {
+      "1000000": {"tool": "mmgs", "seconds": 0.600, "allowed_ratio": 1.0}
+    },
+    "mesh-remesh-torus": {
+      "1000000": {"tool": "mmgs", "seconds": 0.775, "allowed_ratio": 1.0}
+    },
+    "mesh-remesh-torus-1e5": {
+      "1000000": {"tool": "mmgs", "seconds": 2.95, "allowed_ratio": 1.0}
+    },
+    "mesh-remesh-noisy-torus-1e3": {
+      "1000000": {"tool": "cgal", "seconds": 6.98, "allowed_ratio": 1.0}
+    },
+    "mesh-remesh-noisy-torus": {
+      "1000000": {"tool": "cgal", "seconds": 7.01, "allowed_ratio": 1.0}
+    },
+    "mesh-remesh-noisy-torus-1e5": {
+      "1000000": {"tool": "cgal", "seconds": 6.89, "allowed_ratio": 1.0}
+    },
+    "metric-3d-iso": {
+      "10000": {
+        "tool": "mmg3d",
+        "seconds": 2.02,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "2d1433ca4f32731a6a97e22e5e24d189dea3e15080a9c38ae0025c6489a09c05",
+          "cells": "931bb935201bb671634d994f9bf1b8514dddffe4c9ef059ce89ca8676a1604b4",
+          "target_metric": "e445c1a05ee0d33d8266fb8b6039f51640ea5ac1504c783d0e3677fe7e3cd373"
+        }
+      },
+      "100000": {
+        "tool": "mmg3d",
+        "seconds": 3.317,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "31168d176c63681011e50793da58248ad836a548933ab6823b461eb836fb5f8f",
+          "cells": "e9403110fda57255759d864cd5960794abb94e27d32f3145ba45f16840798e9b",
+          "target_metric": "557e28d5467e0cad06b77c36fe62dd8f32f783ba8e4710b54ca85a842b6a8728"
+        }
+      },
+      "1000000": {
+        "tool": "mmg3d",
+        "seconds": 13.826,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "60dde4f1778b215030d911ed8ebf55c72589ab8272c4a8268b50e7357e3a3c96",
+          "cells": "8d11d3d5fbe1deb6dfb344d5ed4e48b0a96540837240bcd6b170ee49e0271dc2",
+          "target_metric": "b2c347492ee0d41c28b6f69ee09cd277722242f810d4e9e515551ab43accdc0d"
+        }
+      }
+    },
+    "metric-3d-aniso": {
+      "10000": {
+        "tool": "omega_h",
+        "seconds": 0.935,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "2d1433ca4f32731a6a97e22e5e24d189dea3e15080a9c38ae0025c6489a09c05",
+          "cells": "931bb935201bb671634d994f9bf1b8514dddffe4c9ef059ce89ca8676a1604b4",
+          "target_metric": "159df805868bb78cef5eae7f5ac0a546ae2a75c45ccaed0638c018e9c55d684c"
+        }
+      },
+      "100000": {
+        "tool": "mmg3d",
+        "seconds": 3.455,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "31168d176c63681011e50793da58248ad836a548933ab6823b461eb836fb5f8f",
+          "cells": "e9403110fda57255759d864cd5960794abb94e27d32f3145ba45f16840798e9b",
+          "target_metric": "921ec889a899e6e6bc2ed13aba74bd0a875686be87d436efe8d56f330bfa70e1"
+        }
+      },
+      "1000000": {
+        "tool": "mmg3d",
+        "seconds": 20.244,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "60dde4f1778b215030d911ed8ebf55c72589ab8272c4a8268b50e7357e3a3c96",
+          "cells": "8d11d3d5fbe1deb6dfb344d5ed4e48b0a96540837240bcd6b170ee49e0271dc2",
+          "target_metric": "ebb3e72d1009d5e139fc51a9b5a3c0dc65158cf4867eb9617822699fd5e7803a"
+        }
+      }
+    },
+    "metric-3d-coarsen": {
+      "10000": {
+        "tool": "omega_h",
+        "seconds": 0.1177,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "2d1433ca4f32731a6a97e22e5e24d189dea3e15080a9c38ae0025c6489a09c05",
+          "cells": "931bb935201bb671634d994f9bf1b8514dddffe4c9ef059ce89ca8676a1604b4",
+          "target_metric": "548ff4c83d8d94e18d07d34dd267bf4e0d62e3a88c19ef84c40e3ddcf963cc5e"
+        }
+      },
+      "100000": {
+        "tool": "mmg3d",
+        "seconds": 1.161,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "31168d176c63681011e50793da58248ad836a548933ab6823b461eb836fb5f8f",
+          "cells": "e9403110fda57255759d864cd5960794abb94e27d32f3145ba45f16840798e9b",
+          "target_metric": "ceb67e3c87cc32b6a3705a6591bac4c6353146a3a5d497e0ad49de42d85291ad"
+        }
+      },
+      "1000000": {
+        "tool": "mmg3d",
+        "seconds": 14.124,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "60dde4f1778b215030d911ed8ebf55c72589ab8272c4a8268b50e7357e3a3c96",
+          "cells": "8d11d3d5fbe1deb6dfb344d5ed4e48b0a96540837240bcd6b170ee49e0271dc2",
+          "target_metric": "a0ca01f1ebaa51af16ddf065b88f1809d790c4c2bb928cfcf5f58d60039ad653"
+        }
+      }
+    },
+    "metric-2d-iso": {
+      "100000": {
+        "tool": "mmg2d",
+        "seconds": 0.345,
+        "allowed_ratio": 1.0,
+        "input_sha256": {
+          "points": "e6aa510656de54e8a755151a03ecdaf45f17fb10f6899f194a1e805eb71f8af7",
+          "cells": "7bb499638a84515296cbbb6665a73473c9d21d73333003131b3e7cfe88b189a9",
+          "target_metric": "81ffbb3e124f0d30bcd3085b6d89430c54e72bed0e4d57f31469f21eb5a14045"
+        }
+      }
+    },
+    "cad-quadric": {
+      "22930": {"tool": "gmsh 4.15.2 OCC quadric, Algorithm 6 / HXT 10, generate(2)+generate(3), MeshSizeMax=h", "seconds": 0.0215, "allowed_ratio": 1.0},
+      "10610": {"tool": "gmsh 4.15.2 OCC quadric, Algorithm 6 / HXT 10, generate(2)+generate(3), MeshSizeMax=h", "seconds": 0.0653, "allowed_ratio": 1.0},
+      "4925": {"tool": "gmsh 4.15.2 OCC quadric, Algorithm 6 / HXT 10, generate(2)+generate(3), MeshSizeMax=h", "seconds": 0.303, "allowed_ratio": 1.0},
+      "2286": {"tool": "gmsh 4.15.2 OCC quadric, Algorithm 6 / HXT 10, generate(2)+generate(3), MeshSizeMax=h", "seconds": 2.0, "allowed_ratio": 1.0}
+    },
+    "cad-step-washer": {
+      "39663": {"tool": "gmsh 4.15.2 OCC NIST FTC-11 AP203 literal STEP washer, Algorithm 6 / HXT 10, Mesh.Optimize 1, generate(2)+generate(3), h=.39663 mm, one thread", "seconds": 1.931871209293604, "allowed_ratio": 1.0}
+    },
+    "improve-sphere": {
+      "17274": {"tool": "mmg3d", "seconds": 0.26, "minimum_dihedral_degrees": 22.0, "allowed_ratio": 1.0},
+      "142911": {"tool": "mmg3d", "seconds": 0.84, "minimum_dihedral_degrees": 19.3, "allowed_ratio": 1.0},
+      "1163771": {"tool": "mmg3d", "seconds": 9.787, "minimum_dihedral_degrees": 19.8, "allowed_ratio": 1.0}
+    },
+    "cad-quadric-p2": {
+      "22859": {"tool": "netgen 6.2.2608 Curve(2) on the optimized linear mesh", "seconds": 0.00347, "allowed_ratio": 1.0},
+      "10610": {"tool": "netgen 6.2.2608 Curve(2) on the optimized linear mesh", "seconds": 0.0125, "allowed_ratio": 1.0},
+      "4925": {"tool": "netgen 6.2.2608 Curve(2) on the optimized linear mesh", "seconds": 0.0751, "allowed_ratio": 1.0}
+    },
+    "cad-quadric-p3": {
+      "22859": {"tool": "netgen 6.2.2608 Curve(3) on the optimized linear mesh", "seconds": 0.00823, "allowed_ratio": 1.0},
+      "10610": {"tool": "netgen 6.2.2608 Curve(3) on the optimized linear mesh", "seconds": 0.0341, "allowed_ratio": 1.0},
+      "4925": {"tool": "netgen 6.2.2608 Curve(3) on the optimized linear mesh", "seconds": 0.171, "allowed_ratio": 1.0}
+    },
+    "cad-sphere-p2": {
+      "27572": {"tool": "netgen 6.2.2608 Curve(2) on the optimized linear mesh", "seconds": 0.0015, "allowed_ratio": 1.0},
+      "12798": {"tool": "netgen 6.2.2608 Curve(2) on the optimized linear mesh", "seconds": 0.009, "allowed_ratio": 1.0},
+      "5940": {"tool": "netgen 6.2.2608 Curve(2) on the optimized linear mesh", "seconds": 0.0887, "allowed_ratio": 1.0}
+    },
+    "cad-sphere-p3": {
+      "27572": {"tool": "netgen 6.2.2608 Curve(3) on the optimized linear mesh", "seconds": 0.00726, "allowed_ratio": 1.0},
+      "12798": {"tool": "netgen 6.2.2608 Curve(3) on the optimized linear mesh", "seconds": 0.0345, "allowed_ratio": 1.0},
+      "5940": {"tool": "netgen 6.2.2608 Curve(3) on the optimized linear mesh", "seconds": 0.199, "allowed_ratio": 1.0}
+    },
+    "query-closest": {
+      "100000": {"tool": "libigl", "elements_per_second": 95630, "allowed_ratio": 1.0},
+      "1000000": {"tool": "libigl", "elements_per_second": 92096, "allowed_ratio": 1.0}
+    },
+    "query-signed": {
+      "100000": {"tool": "libigl", "elements_per_second": 85378, "allowed_ratio": 1.0},
+      "1000000": {"tool": "libigl", "elements_per_second": 89662, "allowed_ratio": 1.0}
+    },
+    "query-winding": {
+      "100000": {"tool": "libigl", "elements_per_second": 587547, "allowed_ratio": 1.0},
+      "1000000": {"tool": "libigl", "elements_per_second": 573727, "allowed_ratio": 1.0}
+    },
+    "query-locate": {
+      "100000": {"tool": "libigl", "elements_per_second": 810258, "allowed_ratio": 1.0},
+      "1000000": {"tool": "libigl", "elements_per_second": 793931, "allowed_ratio": 1.0}
+    },
+    "overset-hex": {
+      "10000": {"tool": "TIOGA 6c72637 one rank (profile + performConnectivity, mexclude 3, nfringe 1)", "seconds": 0.265, "allowed_ratio": 1.0},
+      "100000": {"tool": "TIOGA 6c72637 one rank (profile + performConnectivity, mexclude 3, nfringe 1)", "seconds": 0.430, "allowed_ratio": 1.0},
+      "1000000": {"tool": "TIOGA 6c72637 one rank (profile + performConnectivity, mexclude 3, nfringe 1)", "seconds": 1.377, "allowed_ratio": 1.0}
+    },
+    "overset-tet": {
+      "10000": {"tool": "TIOGA 6c72637 one rank (tetrahedral variant, z-sorted cells)", "seconds": 0.053, "allowed_ratio": 1.0},
+      "100000": {"tool": "TIOGA 6c72637 one rank (tetrahedral variant, z-sorted cells)", "seconds": 0.496, "allowed_ratio": 1.0},
+      "1000000": {"tool": "TIOGA 6c72637 one rank (tetrahedral variant, z-sorted cells)", "seconds": 0.871, "allowed_ratio": 1.0}
+    },
+    "layers-sphere": {
+      "100": {"tool": "Gmsh 4.15.2 classifySurfaces + geo.extrudeBoundaryLayer + generate(3), inward (cfMesh generateBoundaryLayers alone 0.545 s after a 3.81 s tetMesh)", "seconds": 0.309, "allowed_ratio": 1.0},
+      "50": {"tool": "cfMesh (OpenFOAM v2606) generateBoundaryLayers on its tetMesh, layer step only (Gmsh whole call 2.39 s)", "seconds": 1.77, "allowed_ratio": 1.0}
+    },
+    "layers-quadric": {
+      "100": {"tool": "cfMesh (OpenFOAM v2606) generateBoundaryLayers on its tetMesh, layer step only (Gmsh fails inward; Netgen limit_growth_vectors 0.75 s thinned to 17 %)", "seconds": 0.456, "allowed_ratio": 1.0},
+      "50": {"tool": "cfMesh (OpenFOAM v2606) generateBoundaryLayers on its tetMesh, layer step only (Netgen limit_growth_vectors 6.02 s)", "seconds": 1.09, "allowed_ratio": 1.0}
+    },
+    "voronoi-sphere": {
+      "1000": {"tool": "VoroCrust-Meshing b5e0859 vc_mesh, R_MAX 0.1714, one thread (945 cells, total 'Mission Accomplished' time, minimum of three)", "seconds": 11.30, "allowed_ratio": 1.0},
+      "10000": {"tool": "VoroCrust-Meshing b5e0859 vc_mesh, R_MAX 0.0898, one thread (4,854 cells, its largest sphere within the 60 s cap)", "seconds": 40.50, "allowed_ratio": 1.0}
+    },
+    "voronoi-cube": {
+      "1000": {"tool": "VoroCrust-Meshing b5e0859 vc_mesh, R_MAX 0.3194, one thread (1,205 cells)", "seconds": 5.20, "allowed_ratio": 1.0},
+      "10000": {"tool": "VoroCrust-Meshing b5e0859 vc_mesh, R_MAX 0.0557, one thread (11,405 cells)", "seconds": 18.50, "allowed_ratio": 1.0}
+    },
+    "voronoi-torus": {
+      "1000": {"tool": "VoroCrust-Meshing b5e0859 vc_mesh, R_MAX 0.1516, one thread (971 cells)", "seconds": 6.62, "allowed_ratio": 1.0},
+      "10000": {"tool": "VoroCrust-Meshing b5e0859 vc_mesh, R_MAX 0.0581, one thread (9,276 cells)", "seconds": 31.82, "allowed_ratio": 1.0}
+    },
+    "voronoi-steinmetz": {
+      "1000": {"tool": "VoroCrust-Meshing b5e0859 vc_mesh, R_MAX 0.1677, one thread (1,327 cells)", "seconds": 8.93, "allowed_ratio": 1.0},
+      "10000": {"tool": "VoroCrust-Meshing b5e0859 vc_mesh, R_MAX 0.0487, one thread (7,609 cells)", "seconds": 31.72, "allowed_ratio": 1.0}
+    },
+    "hexdom-sphere-L0": {
+      "100000": {"tool": "cfMesh (OpenFOAM v2606) cartesianMesh, maxCellSize 0.05464, boundaryCellSize h/2 (77,896 cells, hex 0.945, wall time, OpenMP)", "seconds": 8.59, "allowed_ratio": 1.0}
+    },
+    "hexdom-sphere-L2": {
+      "100000": {"tool": "cfMesh (OpenFOAM v2606) cartesianMesh, maxCellSize 0.06035, boundaryCellSize h/2, nLayers 2, thicknessRatio 1.2 (82,232 cells, hex 0.959, wall time, OpenMP)", "seconds": 8.23, "allowed_ratio": 1.0}
+    },
+    "hexdom-quadric-L0": {
+      "100000": {"tool": "cfMesh (OpenFOAM v2606) cartesianMesh, maxCellSize 0.04597, boundaryCellSize h/2, feature edges at 45 degrees (69,408 cells, hex 0.911, wall time, OpenMP)", "seconds": 6.28, "allowed_ratio": 1.0}
+    },
+    "hexdom-quadric-L2": {
+      "100000": {"tool": "cfMesh (OpenFOAM v2606) cartesianMesh, maxCellSize 0.0513, boundaryCellSize h/2, feature edges at 45 degrees, nLayers 2, thicknessRatio 1.2 (73,056 cells, hex 0.928, wall time, OpenMP)", "seconds": 5.77, "allowed_ratio": 1.0}
+    }
+  }
+}

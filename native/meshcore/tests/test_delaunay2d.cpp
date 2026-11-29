@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "check.hpp"
+#include "fp_hazards.hpp"
 #include "phydrax_meshcore.h"
 #include "predicates.hpp"
 #include "spatial_sort.hpp"
@@ -39,49 +40,62 @@ Result collect(int32_t status, phx_mc_mesh* mesh) {
     return result;
   }
   PHX_CHECK(phx_mc_mesh_dimension(mesh) == 2);
-  result.points.resize(static_cast<std::size_t>(2 * phx_mc_mesh_point_count(mesh)));
-  result.cells.resize(static_cast<std::size_t>(3 * phx_mc_mesh_cell_count(mesh)));
-  result.vertex_map.resize(static_cast<std::size_t>(phx_mc_mesh_input_point_count(mesh)));
-  phx_mc_mesh_copy_points(mesh, result.points.data());
-  phx_mc_mesh_copy_cells(mesh, result.cells.data());
-  phx_mc_mesh_copy_vertex_map(mesh, result.vertex_map.data());
+  const int64_t point_count = phx_mc_mesh_point_count(mesh);
+  const int64_t cell_count = phx_mc_mesh_cell_count(mesh);
+  const int64_t input_count = phx_mc_mesh_input_point_count(mesh);
+  result.points.resize(static_cast<std::size_t>(2 * point_count));
+  result.cells.resize(static_cast<std::size_t>(3 * cell_count));
+  result.vertex_map.resize(static_cast<std::size_t>(input_count));
+  PHX_CHECK(phx_mc_mesh_copy_points(mesh, point_count, result.points.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_mesh_copy_cells(mesh, cell_count, result.cells.data()) == PHX_MC_OK);
+  PHX_CHECK(phx_mc_mesh_copy_vertex_map(mesh, input_count, result.vertex_map.data()) ==
+            PHX_MC_OK);
   std::vector<int32_t> segments(result.cells.size());
-  phx_mc_mesh_copy_cell_segments(mesh, segments.data());
+  PHX_CHECK(phx_mc_mesh_copy_cell_segments(
+                mesh, cell_count, segments.data()) == PHX_MC_OK);
   PHX_CHECK(std::all_of(segments.begin(), segments.end(), [](int32_t s) { return s == -1; }));
   phx_mc_mesh_free(mesh);
   return result;
 }
 
-Result delaunay(const std::vector<double>& points, int64_t max_triangles = 1 << 30) {
+Result delaunay(const std::vector<double>& points) {
   phx_mc_mesh* mesh = nullptr;
-  const int32_t status = phx_mc_delaunay_2d(static_cast<int64_t>(points.size() / 2),
-                                            points.data(), max_triangles, &mesh);
+  const int32_t status = phx_mc_delaunay_2d(
+      static_cast<int64_t>(points.size() / 2), points.data(), &mesh);
   PHX_CHECK((status == PHX_MC_OK) == (mesh != nullptr));
   return collect(status, mesh);
 }
 
 Result regular(const std::vector<double>& points, const std::vector<double>& weights) {
   phx_mc_mesh* mesh = nullptr;
-  const int32_t status = phx_mc_regular_2d(static_cast<int64_t>(points.size() / 2),
-                                           points.data(), weights.data(), 1 << 30, &mesh);
+  const int32_t status = phx_mc_regular_2d(
+      static_cast<int64_t>(points.size() / 2), points.data(), weights.data(), &mesh);
   PHX_CHECK((status == PHX_MC_OK) == (mesh != nullptr));
   return collect(status, mesh);
 }
 
 const double* at(const std::vector<double>& points, int32_t v) { return points.data() + 2 * v; }
 
+struct HullPoint {
+  double first;
+  double second;
+  bool operator<(const HullPoint& other) const noexcept {
+    return first < other.first || (first == other.first && second < other.second);
+  }
+  bool operator==(const HullPoint& other) const noexcept = default;
+};
+
 // Twice the area of the convex hull (Andrew's monotone chain, exact turns).
 double hull_twice_area(const std::vector<double>& points) {
-  std::vector<std::pair<double, double>> p;
+  std::vector<HullPoint> p;
   for (std::size_t k = 0; k < points.size() / 2; ++k) {
-    p.emplace_back(points[2 * k], points[2 * k + 1]);
+    p.push_back({points[2 * k], points[2 * k + 1]});
   }
   std::sort(p.begin(), p.end());
   p.erase(std::unique(p.begin(), p.end()), p.end());
-  std::vector<std::pair<double, double>> hull(2 * p.size());
+  std::vector<HullPoint> hull(2 * p.size());
   std::size_t count = 0;
-  auto turn = [](const std::pair<double, double>& a, const std::pair<double, double>& b,
-                 const std::pair<double, double>& c) {
+  auto turn = [](const HullPoint& a, const HullPoint& b, const HullPoint& c) {
     const double pa[2] = {a.first, a.second}, pb[2] = {b.first, b.second},
                  pc[2] = {c.first, c.second};
     return orient2d(pa, pb, pc);
@@ -215,28 +229,62 @@ void test_degenerate_and_arguments() {
   PHX_CHECK(delaunay({}).status == PHX_MC_DEGENERATE_INPUT);
   phx_mc_mesh* mesh = reinterpret_cast<phx_mc_mesh*>(&mesh);
   const double pts[6] = {0, 0, 1, 0, 0, 1};
-  PHX_CHECK(phx_mc_delaunay_2d(-1, pts, 10, &mesh) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_delaunay_2d(-1, pts, &mesh) == PHX_MC_INVALID_ARGUMENT);
   PHX_CHECK(mesh == nullptr);
-  PHX_CHECK(phx_mc_delaunay_2d(3, pts, 10, nullptr) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_delaunay_2d(3, nullptr, 10, &mesh) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_delaunay_2d(3, pts, -1, &mesh) == PHX_MC_INVALID_ARGUMENT);
-  PHX_CHECK(phx_mc_regular_2d(3, pts, nullptr, 10, &mesh) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_delaunay_2d(3, pts, nullptr) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_delaunay_2d(3, nullptr, &mesh) == PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_regular_2d(3, pts, nullptr, &mesh) == PHX_MC_INVALID_ARGUMENT);
   const double nan_pts[6] = {0, 0, 1, std::nan(""), 0, 1};
-  PHX_CHECK(phx_mc_delaunay_2d(3, nan_pts, 10, &mesh) == PHX_MC_NONFINITE_INPUT);
+  PHX_CHECK(phx_mc_delaunay_2d(3, nan_pts, &mesh) == PHX_MC_NONFINITE_INPUT);
   const double big_pts[6] = {0, 0, 1e300, 0, 0, 1};
-  PHX_CHECK(phx_mc_delaunay_2d(3, big_pts, 10, &mesh) == PHX_MC_RANGE_ERROR);
+  PHX_CHECK(phx_mc_delaunay_2d(3, big_pts, &mesh) == PHX_MC_RANGE_ERROR);
   const double weights[3] = {0, 1e-200, 0};
-  PHX_CHECK(phx_mc_regular_2d(3, pts, weights, 10, &mesh) == PHX_MC_RANGE_ERROR);
+  PHX_CHECK(phx_mc_regular_2d(3, pts, weights, &mesh) == PHX_MC_RANGE_ERROR);
   PHX_CHECK(mesh == nullptr);
 }
 
-void test_capacity() {
-  const std::vector<double> points = random_points(200, 11);
-  const Result full = delaunay(points);
-  const int64_t count = static_cast<int64_t>(full.cells.size() / 3);
-  PHX_CHECK(delaunay(points, count).status == PHX_MC_OK);
-  PHX_CHECK(delaunay(points, count - 1).status == PHX_MC_CAPACITY_EXCEEDED);
-  PHX_CHECK(delaunay(points, 0).status == PHX_MC_CAPACITY_EXCEEDED);
+bool same_result(const Result& left, const Result& right) {
+  return left.status == right.status && left.points == right.points &&
+         left.cells == right.cells && left.vertex_map == right.vertex_map;
+}
+
+// Quarter-turn images of random points: every orbit is exactly cocircular
+// about the origin while coordinate differences are inexact.
+std::vector<double> rotated_orbits(std::size_t orbits, std::uint64_t seed) {
+  std::vector<double> points;
+  for (std::size_t orbit = 0; orbit < orbits; ++orbit) {
+    const double x = 2.0 * uniform(seed) - 1.0;
+    const double y = 2.0 * uniform(seed) - 1.0;
+    const double images[4][2] = {{x, y}, {-y, x}, {-x, -y}, {y, -x}};
+    for (const auto& image : images) points.insert(points.end(), image, image + 2);
+  }
+  return points;
+}
+
+// The Delaunay and regular triangulations of exactly cocircular orbits, and the
+// rejection of a subnormal coordinate or weight, do not depend on the caller's
+// floating-point mode.
+void test_floating_point_hazards() {
+  const std::vector<double> points = rotated_orbits(40, 2026);
+  const std::vector<double> zero_weights(points.size() / 2, 0.0);
+  const Result reference = delaunay(points);
+  PHX_CHECK(reference.status == PHX_MC_OK);
+  check_triangulation(points, reference);
+  check_empty_circles(points, reference);
+  const Result weighted = regular(points, zero_weights);
+  PHX_CHECK(weighted.status == PHX_MC_OK);
+  check_triangulation(points, weighted);
+  const std::vector<double> subnormal = {0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0x1p-1060, 0.5};
+  const std::vector<double> subnormal_weights = {0.0, 0.0, 0x1p-1060, 0.0};
+  const std::vector<double> square = {0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0};
+  PHX_CHECK(delaunay(subnormal).status == PHX_MC_RANGE_ERROR);
+  PHX_CHECK(regular(square, subnormal_weights).status == PHX_MC_RANGE_ERROR);
+  phx::mc::test::under_floating_point_hazards([&](const phx::mc::test::FloatingPointHazard&) {
+    PHX_CHECK(same_result(delaunay(points), reference));
+    PHX_CHECK(same_result(regular(points, zero_weights), weighted));
+    PHX_CHECK(delaunay(subnormal).status == PHX_MC_RANGE_ERROR);
+    PHX_CHECK(regular(square, subnormal_weights).status == PHX_MC_RANGE_ERROR);
+  });
 }
 
 void test_duplicates() {
@@ -352,6 +400,28 @@ void test_regular_random() {
   }
 }
 
+void test_caller_owned_cells_refuse_insufficient_capacity_atomically() {
+  const double points[]{0, 0, 2, 0, 0, 2, 0.5, 0.5, 0, 0};
+  std::array<int32_t, 9> cells;
+  std::array<int32_t, 5> vertex_map;
+  cells.fill(-1);
+  vertex_map.fill(-1);
+  int64_t count = -1;
+  PHX_CHECK(phx_mc_delaunay_2d_into(5, points, 2, cells.data(), vertex_map.data(), &count) ==
+            PHX_MC_CAPACITY_EXCEEDED);
+  PHX_CHECK(count == -1);
+  PHX_CHECK(std::all_of(cells.begin(), cells.end(), [](int32_t value) { return value == -1; }));
+  PHX_CHECK(std::all_of(vertex_map.begin(), vertex_map.end(),
+                        [](int32_t value) { return value == -1; }));
+  PHX_CHECK(phx_mc_delaunay_2d_into(5, points, 3, cells.data(), vertex_map.data(), &count) ==
+            PHX_MC_OK);
+  PHX_CHECK(count == 3);
+  const std::array<int32_t, 9> expected_cells{0, 1, 3, 0, 3, 2, 1, 2, 3};
+  const std::array<int32_t, 5> expected_vertex_map{0, 1, 2, 3, 0};
+  PHX_CHECK(cells == expected_cells);
+  PHX_CHECK(vertex_map == expected_vertex_map);
+}
+
 void test_performance() {
   const std::vector<double> points = random_points(100000, 1234);
   const auto start = std::chrono::steady_clock::now();
@@ -374,12 +444,13 @@ int main() {
   test_lattice();
   test_cocircular();
   test_degenerate_and_arguments();
-  test_capacity();
   test_duplicates();
+  test_caller_owned_cells_refuse_insufficient_capacity_atomically();
   test_determinism();
   test_regular_zero_weights_is_delaunay();
   test_regular_redundant();
   test_regular_random();
   test_performance();
+  test_floating_point_hazards();
   return phx::mc::test::finish("test_delaunay2d");
 }
