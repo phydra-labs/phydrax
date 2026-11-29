@@ -1446,32 +1446,6 @@ wheels = [
 ]
 
 [[package]]
-name = "griffe"
-version = "2.4.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "griffecli" },
-    { name = "griffelib" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/33/a4/be055b9ced02e39ac0ab85960e0ed3d8c6017c03e90965e77ff276684418/griffe-2.4.1.tar.gz", hash = "sha256:766123e26ec35b2ead63202e9e43ec309d876085d571b7df288256cd6fe4a3ef", size = 450805, upload-time = "2026-10-22T11:20:02.532Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/29/93/67a1814b4b13e9a5cc02510dbfa1d3937603140192a701c96d861b272611/griffe-2.4.1-py3-none-any.whl", hash = "sha256:ca58ccdb1d8590ad062fad837a875dd704f94acf7a0104795a098a991ceaf728", size = 5100, upload-time = "2026-10-22T11:19:58.365Z" },
-]
-
-[[package]]
-name = "griffecli"
-version = "2.4.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "colorama" },
-    { name = "griffelib" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/c9/8e/d3130e17ae27c900f8f76c96ceb2f02edfe0c7db0366b49e033f81ff81d7/griffecli-2.4.1.tar.gz", hash = "sha256:6db9acad984990b08c833ab5ec73d5a604e317b2290074d04c91ca9e52d35a7b", size = 61762, upload-time = "2026-10-22T11:20:01.054Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/dc/5cdbbbfd1a9e8c0e9b6b8b6e6d839e67f82cb138b77cf74856e5b80527de/griffecli-2.4.1-py3-none-any.whl", hash = "sha256:1678938e7b75a0aa34d3e408d550707a192f5297c3005aa0f92660648c30bc0a", size = 11774, upload-time = "2026-10-22T11:19:57.134Z" },
-]
-
-[[package]]
 name = "griffelib"
 version = "2.4.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1607,21 +1581,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/48/77/886f09e91a5eadb054ce03b8855323cd2a72f20db76ab4119e0ecda65eef/hf_xet-1.8.0-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:1ebaf248c9bef8bb0c9d1d8d71db1fdf0cac14f922cc7a936a81adbf12eb5f01", size = 4500689, upload-time = "2026-10-30T10:04:28.394Z" },
     { url = "https://files.pythonhosted.org/packages/97/4d/2c76a992b370ff77d0b5219275779f8c9a7dabb8ee649deb265dfed84d0f/hf_xet-1.8.0-cp38-abi3-win_amd64.whl", hash = "sha256:92188598dedc1e1f5609bd718d4db8687a6c89915553912571e2f587892eecec", size = 3911559, upload-time = "2026-10-30T10:04:30.165Z" },
     { url = "https://files.pythonhosted.org/packages/87/91/fdb1454a43eff8011047d176ada2f0fb4926cf3d74b87357ff35793f6d98/hf_xet-1.8.0-cp38-abi3-win_arm64.whl", hash = "sha256:42b66fdc688eaa4ff3eb77dc9275e5a0f1258ecc9fdd083ddaf43bb49bec925b", size = 3738458, upload-time = "2026-10-30T10:04:31.882Z" },
-]
-
-[[package]]
-name = "hippogriffe"
-version = "0.2.2"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "griffe" },
-    { name = "mkdocs" },
-    { name = "mkdocstrings", extra = ["python"] },
-    { name = "wadler-lindig" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/fd/e9/12cf378552b8ec916901bd3e04910bc4fceb1a8f94cfddc61ad1f9afc51e/hippogriffe-0.2.2.tar.gz", hash = "sha256:9bb59c1277959bedc94baadc8a2933121c4e838dc3237b81f95864f2b509068d", size = 13988, upload-time = "2025-04-21T16:13:49.941Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f7/d6/c087b990a3299d5d4c46a26f7b927bff000f7ec11a0dd607b8334b0ee2d1/hippogriffe-0.2.2-py3-none-any.whl", hash = "sha256:61f38bad68eeefcf175fb5436070519b1dcda7bef52e49c0d69f0723b4de07d9", size = 19454, upload-time = "2025-04-21T16:13:48.657Z" },
 ]
 
 [[package]]
@@ -2704,19 +2663,6 @@ wheels = [
 ]
 
 [[package]]
-name = "meshio"
-version = "5.3.5"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy" },
-    { name = "rich" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/20/1e/caa4f15c020de3e3486b4133ca689236bd3863a3d6dd0f58e97ce86a296a/meshio-5.3.5.tar.gz", hash = "sha256:f21f01abd9f29ba06ea119304b3d39e610421cfe93b9dd23362834919f87586d", size = 490922, upload-time = "2024-01-31T15:09:41.731Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/89/5f/39cbadc320cd78f4834b0a9f7a2fa3c980dca942bf193f315837eacb8870/meshio-5.3.5-py3-none-any.whl", hash = "sha256:0736c6e34ecc768f62f2cde5d8233a3529512a9399b25c68ea2ca0d5900cdc10", size = 166162, upload-time = "2024-01-31T15:09:36.691Z" },
-]
-
-[[package]]
 name = "mkdocs"
 version = "1.6.1"
 source = { registry = "https://pypi.org/simple" }
@@ -2769,18 +2715,6 @@ wheels = [
 ]
 
 [[package]]
-name = "mkdocs-include-exclude-files"
-version = "0.1.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "mkdocs" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d3/24/5fce6ec44bf80421f5106494da0e8f9de9ec7cd68eed8058989cab341774/mkdocs_include_exclude_files-0.1.0.tar.gz", hash = "sha256:12070405b70ac4c142b25054423be191b6dc183c0a4699889d147ba18b655864", size = 6729, upload-time = "2025-03-09T11:51:00.716Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/47/97/c40c82bc7843715f55d4a0c2e9b02fbe8197a1c64703b7633c759fe8395d/mkdocs_include_exclude_files-0.1.0-py3-none-any.whl", hash = "sha256:b1d49d8127a8eb1a061b4482174380566b6075d98e028404ef00a912dcabf00b", size = 6949, upload-time = "2025-03-09T11:50:59.292Z" },
-]
-
-[[package]]
 name = "mkdocs-material"
 version = "9.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2826,11 +2760,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/27/cc/e3ed8b16851f5d664dffcf8f55fc60d0d3f736a3edca21d1508105d1255a/mkdocstrings-1.0.8.tar.gz", hash = "sha256:b50fc326230906425c82ee9ec59b80e5db00892b2b593d4d0b841a0d4acf537b", size = 107444, upload-time = "2026-10-19T15:43:02.157Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/19/5e/4df7a2290e97c60a3ba410084966e5ab84aa89d15c8c98c195acbaefa8f4/mkdocstrings-1.0.8-py3-none-any.whl", hash = "sha256:4b03ed2b863009f1153f0d04aacb22a85b92afc28a0636d85717c92eecca638c", size = 42209, upload-time = "2026-10-19T15:43:00.65Z" },
-]
-
-[package.optional-dependencies]
-python = [
-    { name = "mkdocstrings-python" },
 ]
 
 [[package]]
@@ -4130,7 +4059,6 @@ dependencies = [
     { name = "jaxtyping" },
     { name = "lineax" },
     { name = "loguru" },
-    { name = "meshio" },
     { name = "mpmath" },
     { name = "numpy" },
     { name = "opt-einsum" },
@@ -4194,10 +4122,8 @@ cutensornet = [
     { name = "cutensornet-cu13", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or sys_platform == 'win32'" },
 ]
 docs = [
-    { name = "griffe" },
-    { name = "hippogriffe" },
+    { name = "griffelib" },
     { name = "mkdocs" },
-    { name = "mkdocs-include-exclude-files" },
     { name = "mkdocs-material" },
     { name = "mkdocstrings" },
     { name = "mkdocstrings-python" },
@@ -4317,7 +4243,6 @@ qa = [
     { name = "cadquery-ocp-stubs" },
     { name = "ruff" },
     { name = "scikit-build-core" },
-    { name = "scikit-learn" },
     { name = "scipy-stubs" },
     { name = "ty" },
 ]
@@ -4343,6 +4268,9 @@ rosbag = [
 ]
 scip = [
     { name = "pyscipopt" },
+]
+sklearn-interop = [
+    { name = "scikit-learn" },
 ]
 sonar-xtf = [
     { name = "pyxtf" },
@@ -4402,12 +4330,11 @@ requires-dist = [
     { name = "gdstk", marker = "extra == 'layout-interop'", specifier = ">=1.0.1,<2" },
     { name = "georinex", marker = "extra == 'geophysics-io'", specifier = ">=1.16.2,<2" },
     { name = "gmsh", marker = "extra == 'meshing-gmsh'", specifier = ">=4.15.2,<5" },
-    { name = "griffe", marker = "extra == 'docs'", specifier = ">=2.3.0,<3" },
+    { name = "griffelib", marker = "extra == 'docs'", specifier = ">=2.3.0,<3" },
     { name = "h5netcdf", marker = "extra == 'geophysics-io'", specifier = ">=1.8.1,<2" },
     { name = "h5netcdf", extras = ["h5py"], marker = "extra == 'geophysical-data'", specifier = ">=1.8.1,<2" },
     { name = "h5py", specifier = ">=3.16.0,<4" },
     { name = "helics", marker = "extra == 'helics'", specifier = ">=3.6.1,<4" },
-    { name = "hippogriffe", marker = "extra == 'docs'", specifier = ">=0.2.2,<0.3" },
     { name = "hypothesis", marker = "extra == 'tests'", specifier = ">=6.168.1,<7" },
     { name = "imageio", marker = "extra == 'velocimetry-images'", specifier = ">=2.37.4,<3" },
     { name = "iree-base-compiler", marker = "extra == 'iree'", specifier = "==3.11.0" },
@@ -4420,7 +4347,7 @@ requires-dist = [
     { name = "jax", extras = ["cuda13"], marker = "sys_platform == 'linux' and extra == 'cuda13'", specifier = "==0.12.0" },
     { name = "jax", extras = ["tpu"], marker = "extra == 'tpu'", specifier = "==0.12.0" },
     { name = "jax-oneapi-plugin", extras = ["with-oneapi"], marker = "extra == 'oneapi'", specifier = "==0.11.2" },
-    { name = "jax-privacy", marker = "extra == 'privacy-jax'", specifier = ">=2.0.0,<3" },
+    { name = "jax-privacy", marker = "extra == 'privacy-jax'", specifier = "==2.0.0" },
     { name = "jax-rocm10-plugin", marker = "extra == 'rocm10'", specifier = "==0.12.0" },
     { name = "jax2onnx", marker = "extra == 'onnx-export'", specifier = ">=0.16.1,<0.17" },
     { name = "jaxlib", marker = "sys_platform == 'linux' and extra == 'cuda13'", specifier = "==0.12.0" },
@@ -4436,9 +4363,7 @@ requires-dist = [
     { name = "marimo", marker = "extra == 'notebooks'", specifier = ">=0.25.0,<0.26" },
     { name = "matplotlib", marker = "extra == 'notebooks'", specifier = ">=3.11.2,<4" },
     { name = "mdanalysis", marker = "extra == 'atomistic-interop'", specifier = ">=2.10.0,<3" },
-    { name = "meshio", specifier = ">=5.3.5,<6" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6.1,<2" },
-    { name = "mkdocs-include-exclude-files", marker = "extra == 'docs'", specifier = ">=0.1.0,<0.2" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.7.7,<10" },
     { name = "mkdocstrings", marker = "extra == 'docs'", specifier = ">=1.0.6,<2" },
     { name = "mkdocstrings-python", marker = "extra == 'docs'", specifier = ">=2.0.9,<3" },
@@ -4493,7 +4418,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'qa'", specifier = "==0.16.9" },
     { name = "s2fft", specifier = ">=1.5.0,<2" },
     { name = "scikit-build-core", marker = "extra == 'qa'", specifier = ">=1.1.0,<2" },
-    { name = "scikit-learn", marker = "extra == 'qa'", specifier = ">=1.9.1,<2" },
+    { name = "scikit-learn", marker = "extra == 'sklearn-interop'", specifier = ">=1.9.1,<1.11" },
     { name = "scipy", specifier = ">=1.18.1,<2" },
     { name = "scipy-stubs", marker = "extra == 'qa'", specifier = ">=1.18.1.1,<1.19" },
     { name = "tensorboard", marker = "extra == 'tests'", specifier = ">=2.21.0,<3" },
@@ -4514,7 +4439,7 @@ requires-dist = [
     { name = "zarr", marker = "extra == 'geophysics-io'", specifier = ">=3.4.0,<4" },
     { name = "zospy", marker = "sys_platform == 'win32' and extra == 'opticstudio'", specifier = ">=2.2.0,<3" },
 ]
-provides-extras = ["cad-occt", "geophysical-data", "atomistic-interop", "atomistic-data", "chemistry-qcschema", "chemistry-qcengine", "chemistry-pyscf", "clarabel", "scip", "commercial", "cpu", "cuda13", "cutensor", "cutensornet", "cuest", "metal", "oneapi", "rocm10", "tpu", "fmi", "hep-columnar", "onnx-export", "onnx-inference", "privacy-jax", "geospatial-render", "geodesy", "geometry-pyvista", "geophysics-io", "helics", "opendss", "mpi", "imaging-dicom", "imaging-nifti", "lidar-las", "e57", "radar-cfradial", "rosbag", "sonar-xtf", "ipopt", "iree", "kinetic-interop", "layout-interop", "meshcore", "meshing-manifold", "meshing-gmsh", "meshing-ftetwild", "meshing-poisson", "uq-arviz", "docs", "notebooks", "opticstudio", "radiation-interop", "robotics-mjx", "wandb", "tests", "velocimetry-images", "velocimetry-xarray", "qa"]
+provides-extras = ["cpu", "cuda13", "cutensor", "cutensornet", "cuest", "metal", "mpi", "oneapi", "rocm10", "tpu", "cad-occt", "geometry-pyvista", "meshcore", "meshing-ftetwild", "meshing-gmsh", "meshing-manifold", "meshing-poisson", "atomistic-data", "atomistic-interop", "chemistry-pyscf", "chemistry-qcengine", "chemistry-qcschema", "clarabel", "fmi", "helics", "ipopt", "opendss", "opticstudio", "robotics-mjx", "scip", "uq-arviz", "e57", "geodesy", "geophysical-data", "geophysics-io", "geospatial-render", "hep-columnar", "imaging-dicom", "imaging-nifti", "kinetic-interop", "layout-interop", "lidar-las", "radar-cfradial", "radiation-interop", "rosbag", "sonar-xtf", "velocimetry-images", "velocimetry-xarray", "commercial", "iree", "onnx-export", "onnx-inference", "privacy-jax", "sklearn-interop", "wandb", "docs", "notebooks", "qa", "tests"]
 
 [[package]]
 name = "phydrax-cuda-major"

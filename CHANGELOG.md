@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Fixed
+- Align the frozen base dependencies with the native mesh codecs: `meshio` is
+  no longer installed by the root lock. Admit JAX-compatible libtpu patches
+  while retaining the exact observed build in qualification evidence. Keep
+  JAX Privacy pinned to the version admitted by its DP-SGD profile.
+- Drop unused MkDocs plugins and depend directly on `griffelib` for API docs.
 - Deliver the PNPL notice and applicable third-party texts with each distribution.
   Restore the upstream notices for the wavelet catalog and host SGP4 routines;
   keep dataset attributions with the fixtures rather than in the root `NOTICE`.
@@ -14,6 +19,8 @@
   (74/74 native CTest, zero warnings/notes/errors).
 
 ### Added
+- `phydrax[sklearn-interop]` installs the supported scikit-learn converter
+  dependency independently of the `qa` extra.
 - Native certified surface mesh repair (`phydrax.geometry.surface.repair_surface_mesh`,
   `repair_surface_arrays`, `SurfaceRepairArrays`,
   `SurfaceRepairPolicy`, `SurfaceRepairResult`, `SurfaceRepairEvidence`,

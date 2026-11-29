@@ -49,7 +49,7 @@ extra when this route is needed:
 python -m pip install -e '.[radiation-interop]'
 ```
 
-The extra is `radiation-interop`, with `uproot>=5.6,<6`. `uproot` is imported only
+The extra is `radiation-interop`, with `uproot>=5.7.6,<6`. `uproot` is imported only
 inside the ROOT reader, after source-rights and file-byte admission. Importing the
 application or its interchange facade does not import an optional ROOT provider.
 No Geant4 execution or PyROOT installation is supplied by this extra.

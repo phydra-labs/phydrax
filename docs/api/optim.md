@@ -2257,8 +2257,9 @@ custom JVPs differentiate the locally regular projection KKT system rather than 
 finite root iteration schedule. Axis, face, spectral-zero, and region-transition points
 have zero smoothness margin and are not ordinary differentiability claims.
 
-Clarabel 0.11.1 is an optional explicit host backend selected with
-`ConvexSolvePolicy(ClarabelInteriorPoint())`. PSD, EXP, and POW blocks map directly to
+The optional [Clarabel host backend](backends.md#clarabel-conic-programming) is
+selected explicitly with `ConvexSolvePolicy(ClarabelInteriorPoint())`.
+PSD, EXP, and POW blocks map directly to
 the provider's native coordinates; rotated cones alone use a documented SOC isometry.
 Native variable bounds are represented separately in the public result. Clarabel is
 not a JIT or differentiation boundary and is never selected automatically. Its public

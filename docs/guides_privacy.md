@@ -6,7 +6,8 @@ not implement new privacy mathematics. The initial mechanism is assembled from
 [JAX Privacy](https://github.com/google-deepmind/jax_privacy) and accounted by
 [Google DP Accounting](https://github.com/google/differential-privacy/tree/main/python/dp_accounting).
 
-Install the exact private-training provider with:
+The admitted DP-SGD profile requires `jax-privacy==2.0.0`. Install that pinned
+provider and its accounting dependency with:
 
 ```bash
 uv sync --extra privacy-jax

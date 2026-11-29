@@ -1421,9 +1421,10 @@ product-cone programs live in `phydrax.optim`. PSD uses scaled upper-column symm
 coordinates; EXP and POW use safeguarded JAX-native projectors and Moreau duals. Native
 bounds remain separate from user constraint axes; typed methods, reusable
 plan/prepare/bind/refresh lifecycles, strict warm starts, independent KKT/ray audits,
-status, provenance, and regular projection-KKT sensitivities share one contract. Native
-dense, the native dense primal-dual solver, optional MPAX 0.2.4, and optional Clarabel 0.11.1 methods remain
-explicit choices with no automatic fallback or universal differentiability claim.
+status, provenance, and regular projection-KKT sensitivities share one contract.
+The native dense primal-dual solver, optional MPAX 0.2.4, and optional Clarabel
+methods remain explicit choices with no automatic fallback or universal
+differentiability claim.
 
 General nonlinear optimization lives in `phydrax.optim`. Scalar, block-residual,
 proximal-composite, constrained, state/design, stochastic, manifold, factor

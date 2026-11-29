@@ -24,4 +24,11 @@ A ray support retains normalized direction, origin, bounds, acquisition time, va
 
 ## LAS boundary
 
-`LasPointProvider` is optional and bounded. LAS stores derived Cartesian point products, not authoritative pulse origins or time-of-flight. The adapter therefore returns `LidarPointProduct` and an `AdapterReport` declaring unavailable raw beam semantics. A coordinate contract is required explicitly; missing CRS is never guessed.
+Install `phydrax[lidar-las]` for uncompressed LAS (`.las`) through
+`LasPointProvider`. Compressed LAZ (`.laz`) also needs a separately installed
+laspy-compatible decoder such as `lazrs` or `laszip`; the extra installs neither.
+
+LAS stores derived Cartesian point products, not authoritative pulse origins or
+time-of-flight. The bounded adapter returns a `LidarPointProduct` and an
+`AdapterReport` declaring unavailable raw beam semantics. A coordinate contract is
+required explicitly; missing CRS is never guessed.

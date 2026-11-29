@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
 from pathlib import Path
 from typing import Any
 
@@ -151,10 +149,10 @@ _ALLOWED_CASE_KEYS = frozenset(
 
 
 def read_compressible_kinetic_yaml(path: str | Path, /) -> CompressibleKineticCaseIR:
+    """Read one compressible kinetic case mapping from YAML."""
+    import yaml
+
     source = Path(path).expanduser().absolute()
-    if importlib.util.find_spec("yaml") is None:
-        raise RuntimeError("YAML import requires the optional PyYAML dependency.")
-    yaml = importlib.import_module("yaml")
     document = yaml.safe_load(source.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise TypeError("Compressible kinetic YAML must contain one mapping.")

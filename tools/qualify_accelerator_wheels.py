@@ -624,6 +624,31 @@ def _distribution_record_valid(record: object) -> bool:
     return record["installed_sha256"] == hashlib.sha256(canonical).hexdigest()
 
 
+def _tpu_diagnostics_match(
+    distributions: dict[str, Any], runtime: dict[str, Any], facts: dict[str, Any]
+) -> bool:
+    """Bind the probed TPU to the exact installed distributions and library bytes."""
+    names = ("jax", "jaxlib", "libtpu", "phydrax")
+    versions = facts.get("versions")
+    if (
+        not isinstance(versions, list)
+        or len(versions) != len(names)
+        or any([name, distributions[name]["version"]] not in versions for name in names)
+    ):
+        return False
+    library_digests = [
+        digest
+        for path, digest in distributions["libtpu"]["files"].items()
+        if PurePosixPath(path).name == "libtpu.so"
+    ]
+    return (
+        len(library_digests) == 1
+        and facts.get("library_from_distribution") is True
+        and facts.get("library_sha256") == library_digests[0]
+        and facts.get("runtime_version") == runtime.get("platform_version")
+    )
+
+
 def _bundle_record_valid(provenance: dict[str, Any], diagnostics: dict[str, Any]) -> bool:
     """Validate Linux-produced ROCm paths independently of the inspecting host."""
     try:
@@ -781,9 +806,10 @@ def probe_record(path: Path, accelerator: Accelerator) -> dict[str, Any] | None:
     ):
         return None
     distributions = provenance["distributions"]
+    expected = accelerator.distributions
     if (
         not isinstance(distributions, dict)
-        or not {"phydrax", *accelerator.distributions} <= distributions.keys()
+        or not {"phydrax", *expected} <= distributions.keys()
     ):
         return None
     if any(
@@ -792,8 +818,8 @@ def probe_record(path: Path, accelerator: Accelerator) -> dict[str, Any] | None:
     ):
         return None
     if any(
-        distributions[name]["version"] != version
-        for name, version in accelerator.distributions.items()
+        not accelerator.accepts_distribution_version(name, distributions[name]["version"])
+        for name in expected
     ):
         return None
     patch = provenance["frontend_index_patch"]
@@ -810,8 +836,7 @@ def probe_record(path: Path, accelerator: Accelerator) -> dict[str, Any] | None:
         ):
             return None
     if accelerator is Accelerator.ROCM10 and any(
-        name.startswith("jax-rocm") and name not in accelerator.distributions
-        for name in distributions
+        name.startswith("jax-rocm") and name not in expected for name in distributions
     ):
         return None
     facts = diagnostics.get("facts")
@@ -822,6 +847,10 @@ def probe_record(path: Path, accelerator: Accelerator) -> dict[str, Any] | None:
     ):
         return None
     if runtime_errors(runtime, accelerator):
+        return None
+    if accelerator is Accelerator.TPU and not _tpu_diagnostics_match(
+        distributions, runtime, facts
+    ):
         return None
     if (
         accelerator.rocm_major is not None

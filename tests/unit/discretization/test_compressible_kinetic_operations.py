@@ -3,10 +3,12 @@
 #
 
 
+from pathlib import Path
 from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from phydrax.discretization.discrete_velocity import (
     CompressibleKineticRuntimePlan,
@@ -20,6 +22,7 @@ from phydrax.discretization.lattice_boltzmann._checkpoint import (
 from phydrax.interchange import (
     CompressibleKineticCaseIR,
     import_packed_kinetic_boundary,
+    read_compressible_kinetic_yaml,
 )
 from phydrax.rendering import KineticVolumeRenderPlan
 from phydrax.solver import write_compressible_kinetic_vti
@@ -61,6 +64,40 @@ def test_runtime_checkpoint_continuation_preserves_dual_and_stabilizer(
         restored.state.kinetic.stabilizer,
         first.accepted.kinetic.stabilizer,
     )
+
+
+def test_read_compressible_kinetic_yaml_preserves_case_mapping(tmp_path: Path) -> None:
+    source = tmp_path / "case.yaml"
+    mapping = (
+        "grid_shape: [8, 8, 8]\n"
+        "model: guided-d3q39\n"
+        "collision: quasi-equilibrium\n"
+        "gamma: 1.4\n"
+        "gas_constant: 1.0\n"
+        "prandtl_number: 0.72\n"
+        "relaxation_rate: 1.0\n"
+        "time_step: 1.0\n"
+    )
+    source.write_text(mapping + "dtype: float32\n", encoding="utf-8")
+    expected = CompressibleKineticCaseIR(
+        grid_shape=(8, 8, 8),
+        model="guided-d3q39",
+        collision="quasi-equilibrium",
+        gamma=1.4,
+        gas_constant=1.0,
+        prandtl_number=0.72,
+        relaxation_rate=1.0,
+        time_step=1.0,
+        dtype="float32",
+    )
+    assert read_compressible_kinetic_yaml(source).case_id == expected.case_id
+
+    source.write_text("- not a mapping\n", encoding="utf-8")
+    with pytest.raises(TypeError, match="one mapping"):
+        read_compressible_kinetic_yaml(source)
+    source.write_text(mapping + "unknown: true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"missing=\['dtype'\], unknown=\['unknown'\]"):
+        read_compressible_kinetic_yaml(source)
 
 
 def test_case_ir_boundary_import_render_and_vtk_output(tmp_path: Any) -> None:

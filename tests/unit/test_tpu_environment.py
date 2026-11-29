@@ -65,6 +65,27 @@ def test_host_success_is_not_hardware_qualification() -> None:
     assert tuple(issue.code for issue in report.issues) == ("precision-limitations",)
 
 
+@pytest.mark.parametrize("release", ["0.0.50.1", "0.0.50.12", "0.0.50.post1"])
+def test_compatible_libtpu_patch_retains_exact_observed_identity(release: str) -> None:
+    facts = replace(
+        _facts(), versions=(("jax", "0.12.0"), ("jaxlib", "0.12.0"), ("libtpu", release))
+    )
+    report = assess_tpu_environment(facts)
+    assert report.successful and not report.hardware_qualified
+    assert dict(report.facts.versions)["libtpu"] == release
+    assert report.facts.library_sha256 == facts.library_sha256
+
+
+@pytest.mark.parametrize("release", ["0.0.51", "0.0.500", "0.0.50rc1", "0.0.50.invalid"])
+def test_tpu_refuses_versions_outside_stable_patch_family(release: str) -> None:
+    facts = replace(
+        _facts(), versions=(("jax", "0.12.0"), ("jaxlib", "0.12.0"), ("libtpu", release))
+    )
+    report = assess_tpu_environment(facts)
+    assert not report.successful
+    assert any(issue.code == "libtpu-version-mismatch" for issue in report.issues)
+
+
 @pytest.mark.parametrize(
     ("facts", "code"),
     [

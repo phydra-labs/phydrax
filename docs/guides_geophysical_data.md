@@ -13,15 +13,20 @@ unverified rather than inferred.
 
 ## Optional dependencies
 
-Nothing imports xarray, a NetCDF backend, Zarr, or a GRIB decoder until the host
-interoperability function is called.
+The host interoperability functions load xarray and the selected storage
+providers at call time.
 
-| Route | Optional dependencies | API |
+Install `phydrax[geophysical-data]` for xarray, h5netcdf, Zarr, and GRIB support.
+SciPy and h5py are part of the base installation. The alternate `netcdf4` engine
+requires `netCDF4` to be installed separately; the extra does not provide it.
+Select the NetCDF engine with `read_cf` or `write_cf`.
+
+| Route | Dependencies | API |
 | --- | --- | --- |
 | Host dataset | `xarray` | `from_cf_dataset`, `to_cf_dataset` |
-| NetCDF3 | `xarray`, `scipy` | `read_cf(..., format="netcdf")`, `write_cf` |
+| NetCDF3 (default) | `xarray`, `scipy` | `engine="scipy"` |
 | NetCDF4/HDF5 | `xarray`, `h5netcdf`, `h5py` | `engine="h5netcdf"` |
-| NetCDF4 alternate backend | `xarray`, `netCDF4` | `engine="netcdf4"` |
+| NetCDF4 alternate engine | `xarray`, separately installed `netCDF4` | `engine="netcdf4"` |
 | Zarr | `xarray`, `zarr` | `format="zarr"` |
 | GRIB decoding | `xarray`, `cfgrib`, `eccodes` and ecCodes runtime | `read_cf(..., format="grib")` |
 | Native persistence | Existing PHYDRAX dependencies only | `write_geophysical_archive`, `read_geophysical_archive` |

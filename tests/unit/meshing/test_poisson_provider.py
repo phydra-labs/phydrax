@@ -1,13 +1,22 @@
+import sys
+
 import numpy as np
 import pytest
 
 from phydrax import SpatialCoordinateContract
-from phydrax.meshing import MeshingDerivativeMode
+from phydrax.meshing import MeshingDerivativeMode, MeshingFailure, MeshingFailureCategory
 from phydrax.meshing.providers._poisson import (
     OrientedPointCloud,
     PoissonProvider,
     PoissonReconstructionSpec,
 )
+
+
+def test_missing_open3d_recommends_poisson_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "open3d", None)
+    with pytest.raises(MeshingFailure, match=r"phydrax\[meshing-poisson\]") as failure:
+        PoissonProvider.info()
+    assert failure.value.category is MeshingFailureCategory.PROVIDER_UNAVAILABLE
 
 
 def test_poisson_contracts() -> None:
