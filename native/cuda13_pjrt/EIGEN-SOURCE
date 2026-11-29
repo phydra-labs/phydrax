@@ -1,0 +1,14 @@
+This wheel includes code compiled from Eigen revision
+ea13a98decd497a8c5588fb5de71b57bcf10d864, modified for Windows CUDA.
+
+Obtain the unchanged upstream source files from:
+https://storage.googleapis.com/mirror.tensorflow.org/gitlab.com/libeigen/eigen/-/archive/ea13a98decd497a8c5588fb5de71b57bcf10d864/eigen-ea13a98decd497a8c5588fb5de71b57bcf10d864.tar.gz
+Archive SHA-256: 35c6126e246585d9cf6600b65471582c2701aae64b784a6fd19168a90cfc841e
+
+Replace Eigen/src/Core/Fill.h in the extracted tree with the modified file
+shipped alongside this notice at eigen-sources/Eigen/src/Core/Fill.h. The wheel
+contains the patched header from the build, not the pristine upstream header.
+
+Eigen source remains available under the upstream terms in the accompanying
+Eigen license files, including eigen-COPYING.MPL2. The Phydrax license does
+not replace those terms.

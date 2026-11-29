@@ -26,6 +26,12 @@ exclude = [
 [tool.hatch.build.targets.wheel.force-include]
 "native/providers" = "phydrax/native/providers"
 
+# Source recipients get the legal collection for the bundled ROCm recipes,
+# including verbatim upstream files excluded by the repository's VCS ignores.
+[tool.hatch.build.targets.sdist.force-include]
+"packaging/rocm/NOTICE.txt" = "packaging/rocm/NOTICE.txt"
+"packaging/rocm/licenses" = "packaging/rocm/licenses"
+
 [project]
 authors = [
   {email = "leonard@phydra.ai", name = "Phydra Labs"}
@@ -33,7 +39,43 @@ authors = [
 name = "phydrax"
 version = "0.2.2"
 requires-python = ">=3.13,<3.14"
-license-files = ["LICENSE", "LICENSES/*", "NOTICE"]
+license-files = [
+  "LICENSE",
+  "LICENSES/AIMNETCENTRAL-MIT.txt",
+  "LICENSES/ASDEX-MIT.txt",
+  "LICENSES/BEMPP-CL-MIT.txt",
+  "LICENSES/CEPHES-BSD-3-CLAUSE.txt",
+  "LICENSES/E3NN-MIT.txt",
+  "LICENSES/ELK-BSD-3-CLAUSE.txt",
+  "LICENSES/EXPAX-BSD-3-CLAUSE.txt",
+  "LICENSES/FAIRCHEM-MIT.txt",
+  "LICENSES/FMMAX-MIT.txt",
+  "LICENSES/IPC-TOOLKIT-MIT.txt",
+  "LICENSES/JAX-APACHE-2.0.txt",
+  "LICENSES/JAXWAVELETS-MIT.txt",
+  "LICENSES/JNKEPLER-MIT.txt",
+  "LICENSES/MACE-MIT.txt",
+  "LICENSES/MODEPY-MIT.txt",
+  "LICENSES/NUMERAX-MIT.txt",
+  "LICENSES/NVALCHEMI-TOOLKIT-APACHE-2.0.txt",
+  "LICENSES/NVALCHEMI-TOOLKIT-OPS-APACHE-2.0.txt",
+  "LICENSES/PARALLEL-MCMC-BSD-3-CLAUSE.txt",
+  "LICENSES/PETSC-BSD-2-CLAUSE.txt",
+  "LICENSES/PYTHON-SGP4-MIT.txt",
+  "LICENSES/PYWAVELETS-MIT.txt",
+  "LICENSES/QUADAX-MIT.txt",
+  "LICENSES/RIPPLE-MIT.txt",
+  "LICENSES/ROBERT-PARRISH-LEBEDEV-BSD-2-CLAUSE.txt",
+  "LICENSES/SCIPY-BSD-3-CLAUSE.txt",
+  "LICENSES/SCIPY-XSF-BSD-3-CLAUSE.txt",
+  "LICENSES/SEQJAX-MIT.txt",
+  "LICENSES/SING-MIT.txt",
+  "LICENSES/SPEXIAL-MIT.txt",
+  "LICENSES/SPGLIB-BSD-3-CLAUSE.txt",
+  "LICENSES/SPINEAX-MIT.txt",
+  "LICENSES/SYMMETRIX-MIT.txt",
+  "NOTICE",
+]
 
 dependencies = [
     "blackjax>=1.6.2,<2",

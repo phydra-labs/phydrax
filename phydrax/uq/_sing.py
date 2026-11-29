@@ -1,6 +1,10 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# SDE Inference via Natural Gradients (Hu, Smith, and Linderman, NeurIPS 2025).
+# See LICENSES/SING-MIT.txt for the upstream SING implementation's terms
+# (lindermanlab/sing e154962ce9b2b84e66ff330b90623497cd43bded).
+#
 
 from __future__ import annotations
 

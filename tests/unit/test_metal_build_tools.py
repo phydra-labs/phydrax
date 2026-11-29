@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
 import json
 import shutil
 import subprocess
 import sys
 import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -103,18 +106,19 @@ def staged_wheel(
     spec.loader.exec_module(backend)
     monkeypatch.setattr(backend, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(backend.platform, "machine", lambda: "arm64")
-    (root / "LICENSE").write_text("Unit-test packaging license fixture.\n")
+    repo = Path(__file__).resolve().parents[2]
+    for relative in ("LICENSE", "NOTICE", "native/metal/MODIFICATIONS"):
+        shutil.copyfile(repo / relative, root / relative)
     stage = root / "stage"
     package = stage / "phydrax_metal"
     (package / "lib").mkdir(parents=True)
     (package / "lib/libpjrt_plugin_mps.dylib").write_bytes(b"inert packaging fixture")
     (package / "lib/mlx.metallib").write_bytes(b"inert packaging fixture")
-    for relative in backend._license_names():
-        if relative == "Phydrax-LICENSE":
-            continue
-        target = stage / "licenses" / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("Unit-test packaging license fixture.\n")
+    for source in build.read_lock().sources.values():
+        for relative in source.license_files:
+            target = stage / "licenses" / source.name / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("Unit-test packaging license fixture.\n")
     trees = {"xla": root / "xla", "stablehlo": root / "stablehlo"}
     headers = {
         trees["xla"] / "xla/pjrt/c/pjrt_c_api.h": (
@@ -156,6 +160,60 @@ def staged_wheel(
         source_id,
     )
     return backend, stage
+
+
+def test_companion_wheel_delivers_declared_notices(
+    staged_wheel: tuple[Any, Path], tmp_path: Path
+) -> None:
+    backend, stage = staged_wheel
+    metadata_dir = tmp_path / "metadata"
+    info = backend.prepare_metadata_for_build_wheel(str(metadata_dir))
+    prepared = metadata_dir / info
+    wheel = tmp_path / backend.build_wheel(
+        str(tmp_path), {"staging": str(stage)}, str(prepared)
+    )
+    repo = Path(__file__).resolve().parents[2]
+    expected = {
+        "NOTICE": (repo / "packaging/cuda-major/13/NOTICE").read_bytes(),
+        "Phydrax-LICENSE": (repo / "LICENSE").read_bytes(),
+        "MODIFICATIONS": (repo / "native/metal/MODIFICATIONS").read_bytes(),
+    }
+    for source in build.read_lock().sources.values():
+        for relative in source.license_files:
+            name = f"{source.name}/{relative}"
+            expected[name] = (stage / "licenses" / name).read_bytes()
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = archive.read(f"{info}/METADATA")
+        assert metadata == (prepared / "METADATA").read_bytes()
+        assert BytesParser().parsebytes(metadata).get_all("License-File") == sorted(
+            expected
+        )
+        records = archive.read(f"{info}/RECORD").splitlines()
+        for name, data in expected.items():
+            member = f"{info}/licenses/{name}"
+            assert archive.read(member) == data
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=")
+            record = member.encode() + b",sha256=" + digest + f",{len(data)}".encode()
+            assert record in records
+
+
+@pytest.mark.parametrize("name", ["NOTICE", "Phydrax-LICENSE", "MODIFICATIONS"])
+def test_companion_refuses_staged_first_party_override(
+    staged_wheel: tuple[Any, Path], tmp_path: Path, name: str
+) -> None:
+    backend, stage = staged_wheel
+    (stage / "licenses" / name).write_bytes(b"untrusted override\n")
+    with pytest.raises(backend.StagingError, match="may not override"):
+        backend.build_wheel(str(tmp_path), {"staging": str(stage)})
+
+
+def test_companion_refuses_missing_notice(
+    staged_wheel: tuple[Any, Path], tmp_path: Path
+) -> None:
+    backend, stage = staged_wheel
+    (build.ROOT / "NOTICE").unlink()
+    with pytest.raises(FileNotFoundError, match="NOTICE"):
+        backend.build_wheel(str(tmp_path), {"staging": str(stage)})
 
 
 def test_companion_wheel_binds_and_imports_private_standalone_indexing(

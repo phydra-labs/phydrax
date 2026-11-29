@@ -263,12 +263,20 @@ parallel code generation must not discover a linker in a build-machine CUDA tree
 No end-user nvcc dependency is introduced. Assets are authenticated by SHA-256,
 PE machine (`0x8664`), `GetPjrtApi`, and each kernel's real `PyInit_*` export.
 The stage consists exactly of manifest-declared assets and locked licenses.
-The 46 locked notices include JAX's native aggregate and the materialized
-transitive dependency notices. Stripped zstd/NVTX archive-root licenses are read
-from authenticated repository-cache archives. ducc's complete BSD-3-Clause
-header notice is retained under the build's BSD license choice, not mislabeled
-as its alternative GPL license. Manifest license-source records preserve these
-paths, archive identities, and the exact selected header range.
+Locked legal files include the exact root `NOTICE`, JAX's native aggregate,
+and the materialized transitive and vendor notices. Stripped zstd/NVTX
+archive-root licenses are read from authenticated repository-cache archives.
+ducc's complete BSD-3-Clause header notice is retained under the build's BSD
+license choice, not mislabeled as its alternative GPL license. Manifest
+license-source records preserve these paths, archive identities, and the
+exact selected header range.
+
+The wheel's `.dist-info/licenses/EIGEN-SOURCE` identifies the pinned Eigen
+archive and the replacement header at `eigen-sources/Eigen/src/Core/Fill.h`.
+Staging takes that header from the actual Bazel external source tree after
+`patches/eigen_archive/windows-port.patch` was applied, not from the pristine
+archive. Missing or different bytes prevent packaging.
+
 The manifest separately records native-build command/source-receipt hashes and
 the native source-lock identity, so license-only restaging does not pretend that
 native code was recompiled with a newer packaging recipe.

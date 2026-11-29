@@ -56,6 +56,12 @@ _REQUIRED_NON_CLAIMS = (
 
 _NOASSERTION_VALUES = frozenset({"", "NOASSERTION", "NONE", "UNKNOWN", "UNRESOLVED"})
 _DISTRIBUTION_ARTIFACT_KINDS = frozenset({"wheel", "sdist", "container"})
+_PNPL_HEADING = "PHYDRA NON-PRODUCTION LICENSE"
+_PNPL_NOTICE = (
+    "Licensed by PHYDRA, Inc. under the Phydra Non-Production License (PNPL).\n"
+)
+# Exact PNPL v1.0 bytes, also shipped by the standalone CUDA major marker.
+_PNPL_LICENSE_SHA256 = "fb10f93ec0caaaaa4ba15d619484757464db11bbbd65ada2a5707e46ee18c3d6"
 _EXTERNAL_RECORD_KINDS = {
     "commercial-license": "cardiovascular-commercial-license-authorization",
     "data-rights": "cardiovascular-data-rights-determination",
@@ -114,6 +120,131 @@ def _inspect_record(path: Path, /) -> tuple[dict[str, object], tuple[str, ...]]:
     result["status"] = "present"
     result["sha256"] = _sha256(path)
     return result, tuple(blockers)
+
+
+def _inspect_utf8_file(path: Path, /) -> tuple[dict[str, object], str | None]:
+    """Inspect a text file at the repository root or one directory below it."""
+    record: dict[str, object] = {"path": str(path)}
+    try:
+        if path.parent.is_symlink() or path.is_symlink():
+            record["status"] = "not-regular-file"
+            return record, None
+        if not path.is_file():
+            record["status"] = "not-regular-file" if path.exists() else "missing"
+            return record, None
+        contents = path.read_bytes()
+    except OSError:
+        record["status"] = "unreadable"
+        return record, None
+    record["byte_size"] = len(contents)
+    record["sha256"] = hashlib.sha256(contents).hexdigest()
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError:
+        record["status"] = "invalid-encoding"
+        return record, None
+    if not text.strip():
+        record["status"] = "empty"
+        return record, None
+    if "\0" in text:
+        record["status"] = "invalid-content"
+        return record, None
+    record["status"] = "present"
+    return record, text
+
+
+def _inspect_repository_legal_records(
+    root: Path, /, *, alternate_terms_allowed: bool
+) -> tuple[dict[str, dict[str, object]], str | None]:
+    license_record, license_text = _inspect_utf8_file(root / "LICENSE")
+    notice_record, notice_text = _inspect_utf8_file(root / "NOTICE")
+    pnpl_heading = _PNPL_HEADING in (license_text or "")
+    pnpl_notice = _PNPL_NOTICE.rstrip("\n") in (notice_text or "")
+    if not alternate_terms_allowed or pnpl_heading or pnpl_notice:
+        if license_text is not None and license_record["sha256"] != _PNPL_LICENSE_SHA256:
+            license_record["status"] = "invalid-content"
+        if notice_text is not None and notice_text != _PNPL_NOTICE:
+            notice_record["status"] = "invalid-content"
+    elif notice_text is not None and len(notice_text.splitlines()) != 1:
+        notice_record["status"] = "invalid-content"
+    restriction = None
+    if pnpl_heading:
+        restriction = "repository-license-is-pnpl"
+    elif "Commercial Use requires a separate license" in (license_text or ""):
+        restriction = "repository-license-is-non-production-only"
+    return {"license": license_record, "notice": notice_record}, restriction
+
+
+def _notice_donor_paths(value: object, /) -> list[str] | None:
+    if (
+        not isinstance(value, list)
+        or len(value) < 3
+        or value[0] != "LICENSE"
+        or value[-1] != "NOTICE"
+    ):
+        return None
+    donors: list[str] = []
+    for item in value[1:-1]:
+        if not isinstance(item, str) or not re.fullmatch(
+            r"LICENSES/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.txt", item
+        ):
+            return None
+        donors.append(item)
+    unique_donors = {item.casefold() for item in donors}
+    if donors != sorted(donors) or len(unique_donors) != len(donors):
+        return None
+    return donors
+
+
+def _audit_core_notice(
+    root: Path,
+    inventory: object,
+    project_sha: str,
+    /,
+    *,
+    alternate_terms_allowed: bool,
+) -> tuple[dict[str, object], list[str]]:
+    records, restriction = _inspect_repository_legal_records(
+        root, alternate_terms_allowed=alternate_terms_allowed
+    )
+    failures: list[str] = []
+    for field, label in (("notice", "notice"), ("license", "repository-license")):
+        status = records[field]["status"]
+        if status in ("missing", "empty", "not-regular-file"):
+            failures.append(f"{label}:missing-or-invalid")
+        elif status != "present":
+            failures.append(f"{label}:{status}")
+
+    entries: list[dict[str, object]] = []
+    donors = _notice_donor_paths(inventory)
+    if donors is None:
+        failures.append("project-metadata:license-files-invalid")
+    else:
+        for relative in donors:
+            path = root / relative
+            record, _ = _inspect_utf8_file(path)
+            status = record["status"]
+            present = status == "present"
+            entry: dict[str, object] = {"file": path.name, "present": present}
+            if present:
+                entry["sha256"] = record["sha256"]
+            elif status in ("missing", "empty", "not-regular-file"):
+                failures.append(f"notice-license-text-missing:{path.name}")
+            else:
+                failures.append(f"notice-license-text-{status}:{path.name}")
+            entries.append(entry)
+
+    audit = {
+        "kind": "cardiovascular-notice-audit",
+        "project_metadata_sha256": project_sha,
+        "license_sha256": records["license"].get("sha256", "unavailable"),
+        "notice_sha256": records["notice"].get("sha256", "unavailable"),
+        "referenced_license_texts": entries,
+        "complete": not failures,
+    }
+    if restriction == "repository-license-is-pnpl":
+        failures.append(f"commercial-license-grant-absent:{restriction}")
+    return audit, failures
 
 
 def _inspect_signed_record(
@@ -432,16 +563,8 @@ def build_cardiovascular_release_artifacts(
     blockers: list[str] = []
     lock_path = root / "uv.lock"
     project_path = root / "pyproject.toml"
-    notice_path = root / "NOTICE"
-    license_path = root / "LICENSE"
-    for label, path in (
-        ("dependency-lock", lock_path),
-        ("project-metadata", project_path),
-        ("notice", notice_path),
-        ("repository-license", license_path),
-    ):
-        if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
-            blockers.append(f"{label}:missing-or-invalid")
+    if not lock_path.is_file() or lock_path.is_symlink() or lock_path.stat().st_size == 0:
+        blockers.append("dependency-lock:missing-or-invalid")
 
     try:
         head = subprocess.run(
@@ -475,11 +598,8 @@ def build_cardiovascular_release_artifacts(
         if lock_path.is_file() and not lock_path.is_symlink()
         else "unavailable"
     )
-    project_sha = (
-        _sha256(project_path)
-        if project_path.is_file() and not project_path.is_symlink()
-        else "unavailable"
-    )
+    project_record, project_text = _inspect_utf8_file(project_path)
+    project_sha = str(project_record.get("sha256", "unavailable"))
     lock: Mapping[str, object] = {}
     if lock_sha != "unavailable":
         try:
@@ -489,13 +609,15 @@ def build_cardiovascular_release_artifacts(
         else:
             lock = parsed_lock
     project: Mapping[str, object] = {}
-    if project_sha != "unavailable":
+    if project_text is not None:
         try:
-            parsed_project = tomllib.loads(project_path.read_text(encoding="utf-8"))
-        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+            project = tomllib.loads(project_text)
+        except tomllib.TOMLDecodeError:
             blockers.append("project-metadata:invalid-toml")
-        else:
-            project = parsed_project
+    elif project_record["status"] in ("invalid-encoding", "invalid-content"):
+        blockers.append("project-metadata:invalid-toml")
+    else:
+        blockers.append("project-metadata:missing-or-invalid")
 
     project_table = project.get("project", {})
     if not isinstance(project_table, Mapping):
@@ -1008,61 +1130,20 @@ def build_cardiovascular_release_artifacts(
         },
     }
 
-    notice_entries: list[dict[str, object]] = []
-    if notice_path.is_file() and not notice_path.is_symlink():
-        try:
-            notice_text = notice_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            blockers.append("notice:invalid-encoding")
-        else:
-            filenames = sorted(
-                set(re.findall(r"LICENSES/([A-Za-z0-9_-]+\.txt)", notice_text))
-            )
-            for filename in filenames:
-                path = root / "LICENSES" / filename
-                present = (
-                    path.is_file() and not path.is_symlink() and path.stat().st_size > 0
-                )
-                entry: dict[str, object] = {"file": filename, "present": present}
-                if present:
-                    entry["sha256"] = _sha256(path)
-                else:
-                    blockers.append(f"notice-license-text-missing:{filename}")
-                notice_entries.append(entry)
-    for required in ("SING-MIT.txt", "ASDEX-MIT.txt"):
-        required_path = root / "LICENSES" / required
-        if (
-            not required_path.is_file()
-            or required_path.is_symlink()
-            or required_path.stat().st_size == 0
-        ):
-            blocker = f"notice-license-text-missing:{required}"
-            if blocker not in blockers:
-                blockers.append(blocker)
-    notice_audit = {
-        "kind": "cardiovascular-notice-audit",
-        "notice_sha256": (
-            _sha256(notice_path)
-            if notice_path.is_file() and not notice_path.is_symlink()
-            else "unavailable"
+    commercial_record = external["commercial-license"]
+    commercial_document = external_documents["commercial-license"]
+    notice_audit, notice_blockers = _audit_core_notice(
+        root,
+        project_table.get("license-files"),
+        project_sha,
+        alternate_terms_allowed=(
+            isinstance(commercial_record, Mapping)
+            and commercial_record.get("status") == "valid-bound-signed-record"
+            and commercial_document is not None
+            and commercial_document.get("authorization_status") == "authorized"
         ),
-        "referenced_license_texts": notice_entries,
-        "complete": not any(
-            blocker.startswith("notice-license-text-missing:")
-            or blocker == "notice:invalid-encoding"
-            for blocker in blockers
-        ),
-    }
-    if license_path.is_file() and not license_path.is_symlink():
-        try:
-            repository_license = license_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            blockers.append("repository-license:invalid-encoding")
-        else:
-            if "PHYDRA NON-PRODUCTION LICENSE" in repository_license:
-                blockers.append(
-                    "commercial-license-grant-absent:repository-license-is-pnpl"
-                )
+    )
+    blockers.extend(notice_blockers)
 
     blockers = list(dict.fromkeys(blockers))
     g5_evidence_ready = not blockers
@@ -1178,20 +1259,16 @@ def cardiovascular_release_preflight(
         raise TypeError("artifact_paths must be a mapping.")
     blockers: list[str] = []
 
-    repository_records: dict[str, object] = {}
-    for name in ("LICENSE", "NOTICE"):
-        record, failures = _inspect_record(root / name)
-        repository_records[name.lower()] = record
-        blockers.extend(f"repository-{name.lower()}:{failure}" for failure in failures)
-    license_path = root / "LICENSE"
-    if license_path.is_file() and not license_path.is_symlink():
-        license_text = license_path.read_text(encoding="utf-8")
-        if "PHYDRA NON-PRODUCTION LICENSE" in license_text or (
-            "Commercial Use requires a separate license" in license_text
-        ):
-            blockers.append(
-                "commercial-license-grant-absent:repository-license-is-non-production-only"
-            )
+    repository_records, restriction = _inspect_repository_legal_records(
+        root, alternate_terms_allowed=True
+    )
+    for name, record in repository_records.items():
+        if record["status"] != "present":
+            blockers.append(f"repository-{name}:{record['status']}")
+    if restriction is not None:
+        blockers.append(
+            "commercial-license-grant-absent:repository-license-is-non-production-only"
+        )
 
     artifacts: dict[str, object] = {}
     paths = _normalize_artifact_paths(

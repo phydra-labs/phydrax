@@ -38,6 +38,9 @@ from ._potential import PreparedConvergentContactPotential, require_mesh_contact
 type FrictionCouplingMode = Literal["lagged", "fully-implicit"]
 
 
+# The scalar smoothing polynomial follows IPC Toolkit 2.0.0
+# src/ipc/friction/smooth_friction_mollifier.cpp at
+# bb36e293f03f0d9e179f1e7243aa5d8322ccaad6. See LICENSES/IPC-TOOLKIT-MIT.txt.
 def smooth_coulomb_potential(speed: ArrayLike, threshold: ArrayLike, /) -> Array:
     magnitude = jnp.asarray(speed)
     epsilon = jnp.asarray(threshold, dtype=magnitude.dtype)

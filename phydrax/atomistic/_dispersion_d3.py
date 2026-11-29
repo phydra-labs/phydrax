@@ -1,6 +1,14 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# The conventional relative-threshold D3 definition follows NVIDIA
+# nvalchemi-toolkit-ops (pinned below).
+# Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# See LICENSES/NVALCHEMI-TOOLKIT-OPS-APACHE-2.0.txt and the full Apache-2.0
+# terms in LICENSES/NVALCHEMI-TOOLKIT-APACHE-2.0.txt.
+# Modifications: native JAX with separate neighborhood roles; a coincident
+# counted pair is a geometry failure rather than skipped.
+#
 
 """Conventional two-body DFT-D3(BJ) dispersion with truncated coordination numbers.
 

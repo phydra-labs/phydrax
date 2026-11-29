@@ -25,9 +25,10 @@
     },
     {
       "bytes": 6742,
-      "license": "Metadata reports open-access fulltext; no dataset redistribution license supplied.",
+      "license": "Open access to the linked full text is not a license for the exact institutional API response or an underlying scientific dataset.",
       "outcome": "Institutional API lists exactly one file, Doutoramento_PedroDiniz.pdf; no mesh, DICOM, segmentation, orientations or Abaqus input deck.",
       "raw_file": "diniz_record.json",
+      "release_hold": "Do not redistribute this raw response in source archives or snapshots until its reuse rights and personal-data scope are established.",
       "sha256": "14aa6dd68c6522c0a53c7df485a4b9c899cd30a282223157fd11426c18eafd6a",
       "url": "https://scholar.tecnico.ulisboa.pt/api/records/7-10KzyaL4fn04EshUvlxQL7922ep_LpkwbV"
     },

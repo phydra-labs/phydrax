@@ -16,7 +16,7 @@
 # limitations under the License.
 #
 # The Faddeeva kernel is adapted from JAX 0.11.0.
-# See NOTICE and LICENSES/JAX-APACHE-2.0.txt.
+# See LICENSES/JAX-APACHE-2.0.txt.
 #
 
 """Faddeeva, Dawson, and Voigt functions."""

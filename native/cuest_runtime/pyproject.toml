@@ -42,6 +42,6 @@ cmake.source-dir = "."
 wheel.py-api = "py3"
 wheel.platlib = true
 wheel.packages = ["python/phydrax_cuest"]
-# CMake retains the complete fetched NVIDIA license (including MPL and other
-# third-party terms), and repository application notices, in dist-info/licenses.
+# CMake installs the complete NVIDIA license, the separate cuEST disclaimer,
+# and the repository's first-party license and notice in dist-info/licenses.
 wheel.license-files = []

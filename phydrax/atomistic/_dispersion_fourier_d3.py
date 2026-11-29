@@ -1,6 +1,13 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# The FourierD3 modified counting rule follows NVIDIA nvalchemi-toolkit-ops
+# (pinned below).
+# Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# See LICENSES/NVALCHEMI-TOOLKIT-OPS-APACHE-2.0.txt and the full Apache-2.0
+# terms in LICENSES/NVALCHEMI-TOOLKIT-APACHE-2.0.txt.
+# Modifications: native JAX with explicit units, site validity and mesh policy.
+#
 
 """FourierD3: periodic particle-mesh D3(BJ) with the modified coordination number.
 

@@ -75,8 +75,19 @@ No disagreement is concealed by relabeling one model as another.
 
 ## Evaluated nuclear data
 
-`tools/extract_fission_gas_yields.py` regenerates
-`phydrax/nuclear/data/fission_gas_yields.json` from ENDF/B-VIII.0 evaluated files.
+`tools/extract_fission_gas_yields.py` regenerates the derived
+`phydrax/nuclear/data/fission_gas_yields.json`:
+
+- [CSEWG's ENDF/B-VIII.0 release](https://www.nndc.bnl.gov/endf-b8.0/)
+  supplies the evaluated yields and energy-release inputs through NNDC and
+  the IAEA Nuclear Data Section. Cite D. A. Brown et al., *Nuclear Data Sheets*
+  148 (2018), 1–142, [DOI 10.1016/j.nds.2018.02.001](https://doi.org/10.1016/j.nds.2018.02.001).
+- The [Atomic Mass Data Center distribution](https://www-nds.iaea.org/amdc/)
+  supplies NUBASE2020 half-lives to check the gas-nuclide selection. As
+  requested by the AMDC, cite F. G. Kondev et al., *Chinese Physics C* 45
+  (2021), 030001, [DOI 10.1088/1674-1137/abddae](https://doi.org/10.1088/1674-1137/abddae).
+
+The original evaluated libraries and NUBASE2020 table are not bundled.
 The reader verifies the packaged byte count/digest through native reference
 artifact admission. Per-system incident energy, MT459 cumulative isotope
 selection, MT454 checks, MT458 energy definition, source files/digests, and
@@ -241,7 +252,9 @@ evaluation remain external scientific-release blockers.
 
 No BISON/FAST/FRAPCON/SCIANTIX source text is translated into package code. A
 publication/reference license does not automatically cover embedded data or a
-benchmark deck. Packaged evaluated data retain exact source/processing and
-artifact rights; experimental histories require their own originator agreement.
-Any redistributed artifact is admitted through the native source/reference
-manifest and rights review.
+benchmark deck. Distribution of source archives and wheels containing
+`fission_gas_yields.json` is blocked pending a source-specific redistribution
+basis for the retained ENDF/B-VIII.0 extracts and review of NUBASE2020's use
+in the selection. Public downloads and the loader's legacy admission
+metadata do not establish those rights. Experimental histories require their
+own originator agreement.

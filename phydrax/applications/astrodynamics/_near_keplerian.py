@@ -1,6 +1,11 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# The third-order map corrector follows jnkepler's
+# src/jnkepler/jaxttv/symplectic.py at 6858d957d98175395dcd9a9456fd8d380ed20cb0.
+# Copyright (c) 2022 Kento Masuda. See LICENSES/JNKEPLER-MIT.txt.
+# Here the map uses native universal Kepler drift and reports validity.
+#
 
 from __future__ import annotations
 

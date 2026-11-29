@@ -90,6 +90,7 @@ def staged(
     shutil.copyfile(NATIVE / "pyproject.toml", root / "pyproject.toml")
     shutil.copyfile(REPO / "pyproject.toml", root.parents[1] / "pyproject.toml")
     shutil.copyfile(REPO / "LICENSE", root.parents[1] / "LICENSE")
+    shutil.copyfile(REPO / "NOTICE", root.parents[1] / "NOTICE")
     _write(
         root.parents[1] / "phydrax/_pe_dependencies.py",
         (REPO / "phydrax/_pe_dependencies.py").read_bytes(),
@@ -143,16 +144,22 @@ def staged(
                 "role": role,
             }
         )
-    license_data = (REPO / "LICENSE").read_bytes()
-    license_path = "licenses/Phydrax-LICENSE"
-    _write(stage / license_path, license_data)
-    licenses = [
-        {
-            "path": license_path,
-            "sha256": hashlib.sha256(license_data).hexdigest(),
-            "size": len(license_data),
-        }
-    ]
+    license_files = {
+        "licenses/NOTICE": (REPO / "NOTICE").read_bytes(),
+        "licenses/Phydrax-LICENSE": (REPO / "LICENSE").read_bytes(),
+        "licenses/EIGEN-SOURCE": (NATIVE / "EIGEN-SOURCE").read_bytes(),
+        "licenses/eigen-sources/Eigen/src/Core/Fill.h": b"// Modified Eigen header fixture.\n",
+    }
+    licenses = []
+    for path, data in sorted(license_files.items()):
+        _write(stage / path, data)
+        licenses.append(
+            {
+                "path": path,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+            }
+        )
     lock = {
         "sources": [
             {"name": "jax", "revision": "8dcb7aeced770bd22531b42d0b925c7342787c27"},
@@ -160,7 +167,14 @@ def staged(
         ],
         "patches": [],
         "toolchain": {"bazel_version": "9.2.0"},
-        "licenses": {license_path: licenses[0]["sha256"]},
+        "license_sources": [
+            entry
+            for entry in json.loads((NATIVE / "sources.lock.json").read_bytes())[
+                "license_sources"
+            ]
+            if entry["path"] in license_files
+        ],
+        "licenses": {entry["path"]: entry["sha256"] for entry in licenses},
         "required_kernels": ["_solver"],
     }
     recipe_data = b"# Synthetic build recipe for packaging tests.\n"
@@ -189,6 +203,7 @@ def staged(
         "toolchain": lock["toolchain"],
         "capabilities": [],
         "assets": assets,
+        "license_sources": lock["license_sources"],
         "licenses": licenses,
     }
     record["kernel_wheel"] = {
@@ -204,7 +219,10 @@ def test_staged_wheel_metadata_assets_record_and_licenses(
 ) -> None:
     backend, stage, record = staged
     output = tmp_path / "wheels"
-    filename = backend.build_wheel(str(output), _settings(stage))
+    metadata_dir = tmp_path / "metadata"
+    metadata_name = backend.prepare_metadata_for_build_wheel(str(metadata_dir))
+    prepared = metadata_dir / metadata_name
+    filename = backend.build_wheel(str(output), _settings(stage), str(prepared))
     first = (output / filename).read_bytes()
     assert filename.endswith("-cp313-cp313-win_amd64.whl")
     backend.build_wheel(str(output), _settings(stage))
@@ -214,7 +232,9 @@ def test_staged_wheel_metadata_assets_record_and_licenses(
         info = next(
             name.rsplit("/", 1)[0] for name in names if name.endswith("/METADATA")
         )
-        metadata = BytesParser().parsebytes(wheel.read(f"{info}/METADATA"))
+        metadata_bytes = wheel.read(f"{info}/METADATA")
+        assert metadata_bytes == (prepared / "METADATA").read_bytes()
+        metadata = BytesParser().parsebytes(metadata_bytes)
         assert metadata["Name"] == "phydrax-cuda13-pjrt"
         assert metadata["Version"] == record["version"]
         dependencies = metadata.get_all("Requires-Dist")
@@ -224,7 +244,19 @@ def test_staged_wheel_metadata_assets_record_and_licenses(
             any(word in dependency for word in ("nccl", "nvshmem", "nvcc", "winjax"))
             for dependency in dependencies
         )
-        assert metadata.get_all("License-File") == ["Phydrax-LICENSE"]
+        assert metadata.get_all("License-File") == [
+            "EIGEN-SOURCE",
+            "NOTICE",
+            "Phydrax-LICENSE",
+            "eigen-sources/Eigen/src/Core/Fill.h",
+        ]
+        for entry in record["licenses"]:
+            path = entry["path"]
+            assert wheel.read(f"{info}/{path}") == (stage / path).read_bytes()
+        assert (
+            wheel.read(f"{info}/licenses/NOTICE")
+            == (REPO / "packaging/cuda-major/13/NOTICE").read_bytes()
+        )
         assert (
             wheel.read(f"{info}/licenses/Phydrax-LICENSE")
             == (REPO / "LICENSE").read_bytes()
@@ -253,6 +285,66 @@ def test_staged_wheel_metadata_assets_record_and_licenses(
                 )
 
 
+@pytest.mark.parametrize("change", ["omitted", "overridden", "canonical"])
+def test_rejects_missing_or_overridden_notice(
+    staged: tuple[ModuleType, Path, dict[str, Any]], tmp_path: Path, change: str
+) -> None:
+    backend, stage, record = staged
+    notice = "licenses/NOTICE"
+    entry = next(item for item in record["licenses"] if item["path"] == notice)
+    data = b"Not the canonical PNPL notice.\n"
+    if change == "omitted":
+        (stage / notice).unlink()
+        record["licenses"].remove(entry)
+        match = "License inventory differs from source lock"
+    elif change == "overridden":
+        _write(stage / notice, data)
+        entry.update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+        match = "License identity mismatch: licenses/NOTICE"
+    else:
+        (backend.ROOT.parents[1] / "NOTICE").write_bytes(data)
+        match = "Phydrax NOTICE identity mismatch"
+    _seal(stage, record)
+    with pytest.raises(backend.StagingError, match=match):
+        backend.build_wheel(str(tmp_path / "wheel"), _settings(stage))
+
+
+def test_rejects_substitute_eigen_source(
+    staged: tuple[ModuleType, Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    backend, stage, record = staged
+    header = "licenses/eigen-sources/Eigen/src/Core/Fill.h"
+    entry = next(item for item in record["licenses"] if item["path"] == header)
+    data = b"// Pristine or unrelated Eigen header.\n"
+    _write(stage / header, data)
+    entry.update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+    _seal(stage, record)
+    with pytest.raises(
+        backend.StagingError, match=f"License identity mismatch: {header}"
+    ):
+        backend.build_wheel(str(tmp_path / "wheel"), _settings(stage))
+
+
+def test_production_notice_and_eigen_source_are_locked() -> None:
+    lock = json.loads((NATIVE / "sources.lock.json").read_bytes())
+    entries = {entry["path"]: entry for entry in lock["license_sources"]}
+    note = "licenses/NOTICE"
+    source_note = "licenses/EIGEN-SOURCE"
+    header = "licenses/eigen-sources/Eigen/src/Core/Fill.h"
+    assert entries[note] == {"path": note, "source": "phydrax", "source_path": "NOTICE"}
+    notice_bytes = (REPO / "NOTICE").read_bytes()
+    assert lock["licenses"][note] == hashlib.sha256(notice_bytes).hexdigest()
+    assert (
+        lock["licenses"][source_note]
+        == hashlib.sha256((NATIVE / "EIGEN-SOURCE").read_bytes()).hexdigest()
+    )
+    assert entries[header]["build_path"].endswith("+eigen_archive/Eigen/src/Core/Fill.h")
+    pristine = next(source for source in lock["sources"] if source["name"] == "eigen")
+    access = (NATIVE / "EIGEN-SOURCE").read_text(encoding="utf-8")
+    assert pristine["url"] in access and pristine["sha256"] in access
+    assert header.removeprefix("licenses/") in access
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -264,6 +356,7 @@ def test_staged_wheel_metadata_assets_record_and_licenses(
         "escape",
         "duplicate",
         "license",
+        "license_sources",
         "runtime",
         "parser",
         "export",
@@ -314,6 +407,8 @@ def test_refuses_invalid_staging(
             record["assets"].append(dict(pjrt))
         elif change == "license":
             record["licenses"] = []
+        elif change == "license_sources":
+            record["license_sources"] = []
         elif change == "unlisted":
             _write(stage / "jax_plugins/cuda/__init__.py", b"")
         else:

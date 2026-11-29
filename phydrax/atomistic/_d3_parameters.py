@@ -1,6 +1,13 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# The relative interpolation threshold, FourierD3 count regularizer, and
+# signed C6 decomposition follow NVIDIA nvalchemi-toolkit-ops (pinned below).
+# Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# See LICENSES/NVALCHEMI-TOOLKIT-OPS-APACHE-2.0.txt and the full Apache-2.0
+# terms in LICENSES/NVALCHEMI-TOOLKIT-APACHE-2.0.txt.
+# Modifications: native definitions expose the choices and units explicitly.
+#
 
 """Authenticated DFT-D3 reference tables, damping/coordination policies and signed C6 factors.
 

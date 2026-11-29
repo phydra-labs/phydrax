@@ -117,6 +117,7 @@ def test_snm_capability_closure_scenario_3() -> None:
     result = jax.jit(lambda values: fno.predict(values, 24))(jnp.ones((16, 1)))
     assert result.shape == (24, 1)
     deeponet = load_pretrained_operator("deeponet-antiderivative-1d")
+    assert fno.descriptor.license == deeponet.descriptor.license == "LicenseRef-PHYDRA"
     independent = jax.jit(deeponet.predict)(
         jnp.ones((32, 1)),
         jnp.linspace(0.0, 1.0, 7)[:, None],

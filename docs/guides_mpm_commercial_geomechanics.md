@@ -270,7 +270,10 @@ qualification uses step refinement rather than assuming second-order error.
 `tests/fixtures/geomechanics/norsand4ai.json` credits Ozelim, Casagrande and
 Cavalcante, dataset DOI [10.5281/zenodo.8170537](https://doi.org/10.5281/zenodo.8170537),
 article DOI [10.5194/gmd-17-3175-2024](https://doi.org/10.5194/gmd-17-3175-2024).
-It records the exact member paths, zero-based row selection, attributes,
+The accompanying `tests/fixtures/geomechanics/norsand4ai.ATTRIBUTION.md`
+describes the selection and format conversion. Both ship as source fixtures,
+not in the wheel.
+The JSON records the exact member paths, zero-based row selection, attributes,
 units and retrieval command. The 19.9 GB archive was not downloaded:
 HTTP Range reads fetched its ZIP64 directory and selected compressed HDF5 members.
 The independent NumPy rate-form driver solves TC consistency and drained

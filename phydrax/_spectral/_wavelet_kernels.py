@@ -16,6 +16,9 @@ from ._wavelet_catalog import get_wavelet
 WaveletBoundary = Literal["periodization", "symmetric", "constant"]
 
 _FilterTaps = tuple[float, ...]
+# These five tap sets also appear in the jaxwavelets 0.1.13 filter catalog,
+# which extracts them from PyWavelets. See LICENSES/JAXWAVELETS-MIT.txt and
+# LICENSES/PYWAVELETS-MIT.txt; this attribution is for the tap data only.
 _FILTERS: dict[str, tuple[_FilterTaps, _FilterTaps, _FilterTaps, _FilterTaps]] = {
     "haar": (
         (0.7071067811865476, 0.7071067811865476),

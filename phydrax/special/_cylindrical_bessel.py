@@ -3,7 +3,7 @@
 #
 # The large-order asymptotic methods are adapted from SciPy XSF, and the jv/yv
 # kernels from its bundled Cephes sources. Both are licensed under BSD-3-Clause.
-# See NOTICE, LICENSES/SCIPY-XSF-BSD-3-CLAUSE.txt, and
+# See LICENSES/SCIPY-XSF-BSD-3-CLAUSE.txt and
 # LICENSES/CEPHES-BSD-3-CLAUSE.txt.
 #
 

@@ -53,7 +53,5 @@ phx_cuda_add_component(cuest
 # is additional protection, not a replacement for a relocatable dependency edge.
 set_property(TARGET phydrax_cuda_cuest APPEND PROPERTY
   INSTALL_RPATH "$ORIGIN/../../phydrax_cuest/lib")
-# Shared packaging owns runtime dependency copying and RECORD generation.
-# Keep NVIDIA's license, including third-party notices, beside the component.
-install(FILES "${PHX_CUEST_ROOT}/LICENSE"
-  DESTINATION "phydrax_cuda13/licenses" RENAME "cuEST-LICENSE.txt")
+# Keep the vendor agreement and the separate disclaimer beside this component.
+phx_install_cuest_licenses("phydrax_cuda13/licenses" "${PHX_CUEST_ROOT}/LICENSE")

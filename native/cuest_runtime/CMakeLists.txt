@@ -84,9 +84,6 @@ file(WRITE "${_phx_manifest}"
 install(FILES "${PHX_CUEST_ROOT}/lib/libcuest.so.0.2.2"
   DESTINATION "phydrax_cuest/lib" RENAME "libcuest.so.0")
 install(FILES "${_phx_manifest}" DESTINATION "phydrax_cuest" RENAME "build.json")
-# Preserve the complete vendor document, including all third-party terms.
-install(FILES "${PHX_CUEST_ROOT}/LICENSE"
-  DESTINATION "${SKBUILD_METADATA_DIR}/licenses" RENAME "cuEST-LICENSE.txt")
-get_filename_component(_phx_repo "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-install(FILES "${_phx_repo}/LICENSE" "${_phx_repo}/NOTICE"
-  DESTINATION "${SKBUILD_METADATA_DIR}/licenses")
+include("${CMAKE_CURRENT_LIST_DIR}/../cuda/cmake/PhxCudaLicenses.cmake")
+phx_install_cuda_licenses("${SKBUILD_METADATA_DIR}/licenses" "")
+phx_install_cuest_licenses("${SKBUILD_METADATA_DIR}/licenses" "${PHX_CUEST_ROOT}/LICENSE")

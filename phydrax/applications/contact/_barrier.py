@@ -1,6 +1,10 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# The scalar barrier and derivative formulas follow IPC Toolkit 2.0.0
+# src/ipc/barrier/barrier.cpp at bb36e293f03f0d9e179f1e7243aa5d8322ccaad6.
+# Copyright (c) 2020–2025 Zachary Ferguson. See LICENSES/IPC-TOOLKIT-MIT.txt.
+#
 
 from __future__ import annotations
 

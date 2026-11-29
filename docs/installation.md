@@ -12,6 +12,12 @@ continues to install the base JAX dependency, which also supports CPU execution.
 Neither command removes existing accelerator plugins or forces CPU execution;
 set `JAX_PLATFORMS=cpu` before numerical imports to select CPU at runtime.
 
+The core wheel carries the PNPL `LICENSE`, its one-line `NOTICE`, and applicable
+third-party license texts in `.dist-info/licenses/`. A source distribution also
+includes notices for its fixtures and native build sources. Accelerator
+companions carry the notices for their own payloads; installing an extra does
+not license externally supplied datasets, checkpoints, or vendor runtimes.
+
 The default checkout stack selects matching JAX and JAXlib 0.12.0 releases.
 The explicitly selected oneAPI extra instead pins the experimental
 JAX 0.12.0 / JAXlib 0.11.2 combination described below. On x86-64, upstream

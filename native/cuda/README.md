@@ -108,6 +108,14 @@ Host development wheels receive the host-compatible manylinux tag and do not
 claim manylinux_2_28 compatibility unless their actual symbol requirements
 satisfy it. Source distributions are deliberately refused; publish wheels only.
 
+Every companion carries Phydrax's `LICENSE` and one-line `NOTICE`. The installed
+license directory includes `LICENSES/SPINEAX-MIT.txt` for `cudss`,
+the AmgX license and upstream `NOTICES` for `amgx`, and the QUDA and Trove
+notices plus the Eigen MPL-2.0 terms and exact covered-source access for `quda`.
+An omitted component does not pull in its license files. These texts live under
+`.dist-info/licenses/` in a wheel and `phydrax_cuda13/licenses/` in a direct
+CMake installation. CUDA libraries supplied by other wheels are not bundled.
+
 ### Windows toolchain and audit
 
 Use standard CPython 3.13 x64, stock JAX/JAXlib 0.12.0, and the lockstep
@@ -255,15 +263,29 @@ Preserve explicit computation precision, descriptor/workspace bounds, the exact
 imported path, and version/build evidence.
 
 `native/cuest_runtime` builds the optional platform wheel `phydrax-cuest`.
-It redistributes the checksum-verified cuEST C library and the complete NVIDIA
-license, including third-party notices; it does not ship the vendor SDK headers.
-The small core companion wrapper links that C ABI but does not duplicate the
-runtime into every core CUDA installation. Build the optional runtime wheel with
-`uv build --wheel native/cuest_runtime` and include it in the consumer wheelhouse.
+It packages the checksum-verified cuEST C library without the vendor SDK
+headers. The complete `cuEST-LICENSE.txt`, including Libxc and other third-party
+terms, and the separate `CUEST-NOTICE.txt` go in `.dist-info/licenses/`.
+A companion with `cuest` selected retains both texts under
+`phydrax_cuda13/licenses/` but does not include the CUDA library itself.
+For an authorized local build, use `uv build --wheel native/cuest_runtime`.
 The runtime recipe is compiler-free and does not discover a system CUDA toolkit.
 It accepts only Linux x86-64/SBSA native builds, verifies the complete archive
 before each fresh extraction, and installs only the runtime SONAME plus complete
 license material.
+
+The runtime wheel is private and must not be published without confirming that
+the split-wheel integration satisfies the
+[cuEST license](https://docs.nvidia.com/cuda/cuest/0.2.2/license.html)
+§1.1(d) requirements for material additional functionality and application-only
+access, or obtaining NVIDIA's permission. Redistribution also requires making
+the exact Libxc source used in `libcuest.so.0`, including any modifications,
+available under MPL-2.0 §3.2 and giving recipients verified access instructions.
+The pinned vendor license does not identify that source or how to obtain it;
+obtain the exact source and document access before distributing the runtime.
+Separately, §2.12 requires NVIDIA's prior written permission for covered
+performance disclosures, including `benchmarks/a100_cuest_capacity.json`.
+Packaging notices or passing qualification does not resolve either permission.
 
 Site MPI integration is deliberately separate:
 
@@ -288,6 +310,19 @@ wheel-owned CUDA toolkit. Its JSON build record and the actual resulting shared
 object hash supply the parent component's three communication inputs. This shim
 uses MPI communicators for both host and device operations; an arbitrary NCCL
 shim with a matching filename is not interchangeable.
+
+For authorized site distribution, use `cmake --install` on the standalone
+shim build. It stages the shim with `communication-build.json` and the
+BSD-3-Clause terms for the pinned NVIDIA source, without MPI or the CUDA
+runtime. The record describes the originating build; use the hash and path of
+the actual installed shim when provisioning the wrapper.
+
+The site companion expects shared MPI and cuDecomp libraries supplied by the
+site; it does not bundle those libraries or the independently loaded cuDSS
+communication shim. If a separate site bundle carries MPI or cuDecomp itself,
+preserve that exact build's upstream license, applicable notices, and provenance
+in the bundle (cuDecomp is Apache-2.0 at the pinned revision). This is distinct
+from building or distributing the Phydrax wrappers that load those libraries.
 
 The native collective bridge owns communicator creation, ordered call tickets,
 supervision, and coordinated retirement. It has no fake FFI handlers or local

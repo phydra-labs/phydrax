@@ -21,9 +21,8 @@ software and documentation:
   transient catalog” (2020),
   [doi:10.1093/mnras/staa2850](https://doi.org/10.1093/mnras/staa2850)
 
-Bilby is MIT-licensed, copyright 2018 Paul D. Lasky. Its license is reproduced at
-`LICENSES/BILBY-MIT.txt`. Phydrax does not import or depend on Bilby at runtime. The
-bounded JSON reader is format interoperability, not embedded upstream execution.
+Phydrax does not import or depend on Bilby at runtime. The bounded JSON reader
+provides format interoperability, not embedded upstream execution.
 
 ## Scientific references
 
@@ -90,11 +89,9 @@ the artifact contract does not claim stored-value or global higher-order derivat
 This normalized array contract was informed by the useful static-shape and
 mode-reconstruction patterns in
 [JaxNRSur](https://github.com/kazewong/JaxNRSur) at commit
-`6839d7c491b3b81b12a8739ec05d05119677bd0e`. JaxNRSur source is MIT-licensed,
-copyright Kaze Wong 2023; its license is reproduced at
-`LICENSES/JAXNRSUR-MIT.txt`. Phydrax does not import that runtime or reproduce its
-implicit downloader, mutable HDF5 dictionaries, spline, harmonic implementation,
-or FFT wrapper.
+`6839d7c491b3b81b12a8739ec05d05119677bd0e`. Phydrax does not import that runtime
+or reproduce its implicit downloader, mutable HDF5 dictionaries, spline,
+harmonic implementation, or FFT wrapper.
 
 The numerical model data are separate from the source license. Zenodo record
 [3348115](https://doi.org/10.5281/zenodo.3348115) declares CC-BY-4.0:
@@ -129,11 +126,12 @@ interior derivative validity.
 These additions were informed by
 [Ripple](https://github.com/tedwards2412/ripple) at commit
 `58c53024718697e0430b666ef5dd40ff3c2e029d`, MIT-licensed, copyright Adam Coogan
-and Thomas Edwards 2022; see `LICENSES/RIPPLE-MIT.txt`. The UIB2016v2 coefficient
-algebra is adapted under that notice, while the typed domain/status contract and
-canonical-grid comparison API are Phydrax-owned. No upstream source file, runtime,
-PSD data, QNM table, fixture, or phenomenological waveform coefficient table is
-bundled. Ripple's IMRPhenomD, IMRPhenomXAS, IMRPhenomPv2, TaylorF2, and
+and Thomas Edwards 2022; the license is shipped as `LICENSES/RIPPLE-MIT.txt`.
+The UIB2016v2 coefficient algebra is adapted under that notice, while the typed
+domain/status contract and canonical-grid comparison API are Phydrax-owned.
+No upstream source file, runtime, PSD data, QNM table, fixture, or
+phenomenological waveform coefficient table is bundled. Ripple's IMRPhenomD,
+IMRPhenomXAS, IMRPhenomPv2, TaylorF2, and
 IMRPhenomD_NRTidalv2 implementations remain external references, not Phydrax
 support claims.
 

@@ -28,6 +28,11 @@ from typing import Any, NotRequired, Protocol, TypedDict
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LOCK = ROOT / "packaging/rocm/sources.lock.json"
+LICENSE_FILES = (
+    ("NOTICE", "NOTICE"),
+    ("NOTICE.txt", "packaging/rocm/NOTICE.txt"),
+    ("PHYDRAX-LICENSE.txt", "LICENSE"),
+)
 ARCHITECTURES = ("gfx1250", "gfx942", "gfx950")
 COMPONENTS = ("core", "libraries", *(f"device_{arch}" for arch in ARCHITECTURES))
 COMPONENT_PAYLOAD_ROOTS = {
@@ -303,8 +308,7 @@ def metadata(
         "Summary: Phydrax packaging of unchanged AMD ROCm userspace payloads",
         f"Requires-Python: {requires_python}",
         "Platform: Linux x86_64",
-        "License-File: licenses/NOTICE.txt",
-        "License-File: licenses/PHYDRAX-LICENSE.txt",
+        *(f"License-File: {name}" for name, _ in LICENSE_FILES),
     ]
     lines.extend(f"Requires-Dist: {dependency}" for dependency in dependencies)
     return (
@@ -331,14 +335,8 @@ def add_metadata(
         dist_info + "/WHEEL",
         f"Wheel-Version: 1.0\nGenerator: phydrax-rocm-repack\nRoot-Is-Purelib: false\nTag: {TAG}\n".encode(),
     )
-    writer.text(
-        dist_info + "/licenses/NOTICE.txt",
-        (ROOT / "packaging/rocm/NOTICE.txt").read_bytes(),
-    )
-    writer.text(
-        dist_info + "/licenses/PHYDRAX-LICENSE.txt",
-        (ROOT / "LICENSE").read_bytes(),
-    )
+    for name, source in LICENSE_FILES:
+        writer.text(dist_info + "/licenses/" + name, (ROOT / source).read_bytes())
     legal_root = ROOT / "packaging/rocm"
     for path in sorted((legal_root / "licenses").rglob("*")):
         if path.is_file():

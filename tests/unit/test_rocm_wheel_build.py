@@ -48,6 +48,7 @@ def upstream(
         0o644,
     )
     files[dist + "/WHEEL"] = (b"Wheel-Version: 1.0\nTag: py3-none-linux_x86_64\n", 0o644)
+    files[dist + "/licenses/LICENSE"] = (b"original upstream dist-info terms\n", 0o644)
     record = io.StringIO(newline="")
     writer = csv.writer(record, lineterminator="\n")
     for name, (data, _) in sorted(files.items()):
@@ -79,6 +80,64 @@ def lock() -> dict[str, str | list[str]]:
     }
 
 
+def assert_wheel_licenses(archive: zipfile.ZipFile, dist: str) -> None:
+    legal_root = builder.ROOT / "packaging/rocm"
+    licenses = dist + "/licenses/"
+    expected = {
+        "NOTICE": builder.ROOT / "packaging/cuda-major/13/NOTICE",
+        "NOTICE.txt": legal_root / "NOTICE.txt",
+        "PHYDRAX-LICENSE.txt": builder.ROOT / "LICENSE",
+    }
+    metadata = archive.read(dist + "/METADATA").decode()
+    names = [
+        line.removeprefix("License-File: ")
+        for line in metadata.splitlines()
+        if line.startswith("License-File: ")
+    ]
+    assert sorted(names) == sorted(expected)
+    for name in names:
+        assert archive.read(licenses + name) == expected[name].read_bytes()
+
+    for filename in (
+        "license_sources.json",
+        "source-notice-audit.json",
+        "architecture-coverage.json",
+    ):
+        assert archive.read(licenses + filename) == (legal_root / filename).read_bytes()
+    inventory = json.loads(archive.read(licenses + "license_sources.json"))
+    status = inventory["publication_status"]
+    assert status == "blocked-pending-source-and-license-scope-review"
+    assert len(inventory["components"]) == 95
+    assert len(inventory["files"]) == 462
+    upstream_prefix = licenses + "upstream/"
+    assert {name for name in archive.namelist() if name.startswith(upstream_prefix)} == {
+        upstream_prefix + entry["path"].removeprefix("licenses/")
+        for entry in inventory["files"]
+    }
+    for entry in inventory["files"]:
+        data = archive.read(upstream_prefix + entry["path"].removeprefix("licenses/"))
+        assert len(data) == entry["size_bytes"]
+        assert hashlib.sha256(data).hexdigest() == entry["sha256"]
+
+
+def assert_wheel_record(archive: zipfile.ZipFile, dist: str) -> None:
+    rows = list(csv.reader(io.StringIO(archive.read(dist + "/RECORD").decode())))
+    assert {row[0] for row in rows} == set(archive.namelist())
+    for path, digest, size in rows:
+        if not digest:
+            assert path == dist + "/RECORD"
+            continue
+        data = archive.read(path)
+        assert len(data) == int(size)
+        assert (
+            digest
+            == "sha256="
+            + base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+            .rstrip(b"=")
+            .decode()
+        )
+
+
 @pytest.mark.parametrize(
     "name", ["core", "libraries", "device_gfx1250", "device_gfx942", "device_gfx950"]
 )
@@ -101,10 +160,10 @@ def test_repack_preserves_bytes_modes_notices_and_original_metadata(
                 stat.S_IMODE(new.getinfo(entry["path"]).external_attr >> 16)
                 == entry["mode"]
             )
-        upstream_metadata = f"rocm_sdk_{name}-10.1.0.dist-info/METADATA"
-        assert new.read(dist + "/upstream/" + upstream_metadata) == old.read(
-            upstream_metadata
-        )
+        upstream_dist = f"rocm_sdk_{name}-10.1.0.dist-info/"
+        for member in old.namelist():
+            if member.startswith(upstream_dist):
+                assert new.read(dist + "/upstream/" + member) == old.read(member)
         payload = new.read(dist + "/phydrax-payload.json")
         assert json.loads(payload) == inventory
         assert hashlib.sha256(payload).hexdigest() == component["payload_sha256"]
@@ -112,26 +171,13 @@ def test_repack_preserves_bytes_modes_notices_and_original_metadata(
         assert f"Name: phydrax-rocm-{name.replace('_', '-')}\n" in metadata
         assert "Requires-Python: >=3.13,<3.14\n" in metadata
         assert "Requires-Dist:" not in metadata
+        assert_wheel_licenses(new, dist)
         evidence = json.loads(new.read(dist + "/licenses/architecture-coverage.json"))
         assert evidence["targets"]["gfx1250"]["vendor_release_ready"] is False
         assert (
             evidence["targets"]["gfx1250"]["phydrax_hardware_validation"] == "not tested"
         )
-        rows = list(csv.reader(io.StringIO(new.read(dist + "/RECORD").decode())))
-        assert {row[0] for row in rows} == set(new.namelist())
-        for path, digest, size in rows:
-            if not digest:
-                assert path == dist + "/RECORD"
-                continue
-            data = new.read(path)
-            assert len(data) == int(size)
-            assert (
-                digest
-                == "sha256="
-                + base64.urlsafe_b64encode(hashlib.sha256(data).digest())
-                .rstrip(b"=")
-                .decode()
-            )
+        assert_wheel_record(new, dist)
 
 
 @pytest.mark.parametrize("architecture", ["gfx1250", "gfx942", "gfx950"])
@@ -433,7 +479,10 @@ def test_all_component_payloads_reach_runtime_wheel(tmp_path: Path) -> None:
     with zipfile.ZipFile(runtime_path) as archive:
         installed = json.loads(archive.read("phydrax_rocm_runtime/runtime.json"))
         assert installed["architectures"] == ["gfx1250", "gfx942", "gfx950"]
-        metadata = archive.read("phydrax_rocm_runtime-10.1.0.dist-info/METADATA").decode()
+        dist = "phydrax_rocm_runtime-10.1.0.dist-info"
+        assert_wheel_licenses(archive, dist)
+        assert_wheel_record(archive, dist)
+        metadata = archive.read(dist + "/METADATA").decode()
         assert [
             line.removeprefix("Requires-Dist: ")
             for line in metadata.splitlines()

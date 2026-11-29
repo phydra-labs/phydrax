@@ -1,0 +1,7 @@
+Eigen 3.4 headers are compiled into the QUDA component of the CUDA 13
+companion. The covered source is licensed under the Mozilla Public License
+2.0; see EIGEN-MPL-2.0.txt in this directory.
+
+Obtain the exact unmodified source used by this component at:
+https://gitlab.com/libeigen/eigen/-/archive/e67c494cba7180066e73b9f6234d0b2129f1cdf5.tar.bz2
+SHA256: 98d244932291506b75c4ae7459af29b1112ea3d2f04660686a925d9ef6634583

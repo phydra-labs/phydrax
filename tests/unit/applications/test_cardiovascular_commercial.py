@@ -945,6 +945,43 @@ def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+_CORE_NOTICE_PATHS = (
+    "LICENSE",
+    "LICENSES/ASDEX-MIT.txt",
+    "LICENSES/JAX-APACHE-2.0.txt",
+    "NOTICE",
+)
+_PNPL_NOTICE = (
+    "Licensed by PHYDRA, Inc. under the Phydra Non-Production License (PNPL).\n"
+)
+
+
+def _write_core_notice_inputs(root: Path, /, *, pnpl: bool = True) -> None:
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "phydrax"\nversion = "0.2.2"\n'
+        f"license-files = {json.dumps(_CORE_NOTICE_PATHS)}\n",
+        encoding="utf-8",
+    )
+    if pnpl:
+        canonical = Path(__file__).resolve().parents[3] / "LICENSE"
+        (root / "LICENSE").write_bytes(canonical.read_bytes())
+        (root / "NOTICE").write_bytes(_PNPL_NOTICE.encode("utf-8"))
+    else:
+        (root / "LICENSE").write_text(
+            "Synthetic test-only commercial terms.\n", encoding="utf-8"
+        )
+        (root / "NOTICE").write_text(
+            "Licensed under separately authorized test terms.\n", encoding="utf-8"
+        )
+    (root / "LICENSES").mkdir()
+    (root / "LICENSES" / "ASDEX-MIT.txt").write_text(
+        "Synthetic ASDEX grant.\n", encoding="utf-8"
+    )
+    (root / "LICENSES" / "JAX-APACHE-2.0.txt").write_text(
+        "Synthetic JAX grant.\n", encoding="utf-8"
+    )
+
+
 def _synthetic_supply_chain_dossier(
     root: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -991,21 +1028,7 @@ def _synthetic_supply_chain_dossier(
         'dependencies = [{ name = "alpha" }]\n',
         encoding="utf-8",
     )
-    (root / "pyproject.toml").write_text(
-        '[project]\nname = "phydrax"\nversion = "0.2.2"\n',
-        encoding="utf-8",
-    )
-    (root / "LICENSE").write_text(
-        "Synthetic test-only commercial terms.\n", encoding="utf-8"
-    )
-    (root / "NOTICE").write_text(
-        "SING\nSee LICENSES/SING-MIT.txt.\nASDEX\nSee LICENSES/ASDEX-MIT.txt.\n",
-        encoding="utf-8",
-    )
-    licenses = root / "LICENSES"
-    licenses.mkdir()
-    (licenses / "SING-MIT.txt").write_text("Synthetic SING notice.\n", encoding="utf-8")
-    (licenses / "ASDEX-MIT.txt").write_text("Synthetic ASDEX notice.\n", encoding="utf-8")
+    _write_core_notice_inputs(root, pnpl=False)
     wheel = root / "phydrax-0.2.2-py3-none-any.whl"
     sdist = root / "phydrax-0.2.2.tar.gz"
     container = root / "phydrax-0.2.2.oci.tar"
@@ -1180,6 +1203,24 @@ def test_release_artifact_builder_emits_dependency_complete_g5_evidence(
     assert report["g5_evidence_ready"]
     assert not report["commercial_ready"]
     assert not report["grants_commercial_license"]
+    audit = json.loads(
+        (tmp_path / "derived-release" / "notice-audit.json").read_text(encoding="utf-8")
+    )
+    assert audit == {
+        "kind": "cardiovascular-notice-audit",
+        "project_metadata_sha256": _file_sha256(tmp_path / "pyproject.toml"),
+        "license_sha256": _file_sha256(tmp_path / "LICENSE"),
+        "notice_sha256": _file_sha256(tmp_path / "NOTICE"),
+        "referenced_license_texts": [
+            {
+                "file": Path(relative).name,
+                "present": True,
+                "sha256": _file_sha256(tmp_path / relative),
+            }
+            for relative in _CORE_NOTICE_PATHS[1:-1]
+        ],
+        "complete": True,
+    }
     # ty: ignore[invalid-argument-type]
     assert set(report["distribution_artifacts"]) == {"wheel", "sdist", "container"}
     # ty: ignore[unresolved-attribute]
@@ -1302,14 +1343,144 @@ def test_release_artifact_builder_rejects_mismatched_bound_supply_chain_inputs(
     )
 
 
-def test_repository_preflight_refuses_nonproduction_license_and_missing_dossier(
-    tmp_path: Any,
+def test_release_artifact_builder_requires_authority_for_alternate_terms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "LICENSE").write_text(
-        "PHYDRA NON-PRODUCTION LICENSE\nCommercial Use requires a separate license\n",
+    inputs = _synthetic_supply_chain_dossier(tmp_path, monkeypatch)
+    inputs.pop("commercial_license_record")
+    output = tmp_path / "derived-release"
+    report = build_cardiovascular_release_artifacts(
+        tmp_path,
+        output,
+        # ty: ignore[invalid-argument-type]
+        **inputs,
+    )
+    blockers = report["blockers"]
+    assert isinstance(blockers, list)
+    assert "external-commercial-license-record:missing" in blockers
+    assert "repository-license:invalid-content" in blockers
+    assert "notice:invalid-content" in blockers
+    assert not report["g5_evidence_ready"]
+    audit = json.loads((output / "notice-audit.json").read_text(encoding="utf-8"))
+    assert audit["complete"] is False
+
+
+def test_release_artifact_builder_audits_complete_pnpl_notice_without_granting_rights(
+    tmp_path: Path,
+) -> None:
+    _write_core_notice_inputs(tmp_path)
+    output = tmp_path / "derived-release"
+    report = build_cardiovascular_release_artifacts(tmp_path, output)
+    assert not report["g5_evidence_ready"]
+    assert not report["commercial_ready"]
+    blockers = report["blockers"]
+    assert isinstance(blockers, list)
+    assert "commercial-license-grant-absent:repository-license-is-pnpl" in blockers
+    audit = json.loads((output / "notice-audit.json").read_text(encoding="utf-8"))
+    assert audit["complete"] is True
+
+
+@pytest.mark.parametrize(
+    ("name", "replacement", "blocker"),
+    [
+        ("NOTICE", "missing", "notice:missing-or-invalid"),
+        ("NOTICE", "symlink", "notice:missing-or-invalid"),
+        ("NOTICE", b"", "notice:missing-or-invalid"),
+        ("NOTICE", b"\xff", "notice:invalid-encoding"),
+        ("NOTICE", b"An unrelated one-line notice.\n", "notice:invalid-content"),
+        ("NOTICE", _PNPL_NOTICE.encode() + b"Extra line.\n", "notice:invalid-content"),
+        (
+            "LICENSE",
+            b"PHYDRA NON-PRODUCTION LICENSE\n",
+            "repository-license:invalid-content",
+        ),
+        ("LICENSE", "symlink", "repository-license:missing-or-invalid"),
+        ("LICENSE", b"", "repository-license:missing-or-invalid"),
+        ("LICENSE", b"\xff", "repository-license:invalid-encoding"),
+        ("pyproject.toml", "missing", "project-metadata:license-files-invalid"),
+        ("pyproject.toml", "symlink", "project-metadata:license-files-invalid"),
+        ("pyproject.toml", b"\xff", "project-metadata:license-files-invalid"),
+        ("LICENSES", "symlink", "notice-license-text-missing:ASDEX-MIT.txt"),
+        (
+            "LICENSES/ASDEX-MIT.txt",
+            "symlink",
+            "notice-license-text-missing:ASDEX-MIT.txt",
+        ),
+        ("LICENSES/ASDEX-MIT.txt", b" \n", "notice-license-text-missing:ASDEX-MIT.txt"),
+        (
+            "LICENSES/ASDEX-MIT.txt",
+            b"\xff",
+            "notice-license-text-invalid-encoding:ASDEX-MIT.txt",
+        ),
+    ],
+)
+def test_release_artifact_builder_fails_closed_for_invalid_notice_material(
+    tmp_path: Path, name: str, replacement: bytes | str, blocker: str
+) -> None:
+    root = tmp_path / "source"
+    root.mkdir()
+    _write_core_notice_inputs(root)
+    path = root / name
+    if isinstance(replacement, bytes):
+        path.write_bytes(replacement)
+    elif replacement == "symlink":
+        target = tmp_path / "outside-source"
+        path.rename(target)
+        path.symlink_to(target, target_is_directory=target.is_dir())
+    else:
+        path.unlink()
+
+    output = tmp_path / "derived-release"
+    report = build_cardiovascular_release_artifacts(root, output)
+    blockers = report["blockers"]
+    assert isinstance(blockers, list)
+    assert blocker in blockers
+    assert not report["g5_evidence_ready"]
+    audit = json.loads((output / "notice-audit.json").read_text(encoding="utf-8"))
+    assert audit["complete"] is False
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "",
+        "license-files = [",
+        'license-files = "LICENSE"',
+        "license-files = []",
+        'license-files = ["LICENSE", "NOTICE"]',
+        'license-files = ["LICENSES/ASDEX-MIT.txt", "NOTICE"]',
+        'license-files = ["LICENSE", "LICENSES/ASDEX-MIT.txt"]',
+        'license-files = ["LICENSE", "LICENSES/*", "NOTICE"]',
+        'license-files = ["LICENSE", "LICENSES/ASDEX-MIT.txt", "LICENSES/ASDEX-MIT.txt", "NOTICE"]',
+        'license-files = ["LICENSE", "LICENSES/JAX-APACHE-2.0.txt", "LICENSES/ASDEX-MIT.txt", "NOTICE"]',
+        'license-files = ["LICENSE", "LICENSES/../outside.txt", "NOTICE"]',
+        'license-files = ["LICENSE", "/LICENSES/ASDEX-MIT.txt", "NOTICE"]',
+        r'license-files = ["LICENSE", "LICENSES\\ASDEX-MIT.txt", "NOTICE"]',
+        'license-files = ["LICENSE", 3, "NOTICE"]',
+    ],
+)
+def test_release_artifact_builder_requires_explicit_sorted_license_inventory(
+    tmp_path: Path, declaration: str
+) -> None:
+    _write_core_notice_inputs(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "phydrax"\nversion = "0.2.2"\n{declaration}\n',
         encoding="utf-8",
     )
-    (tmp_path / "NOTICE").write_text("Release notice.\\n", encoding="utf-8")
+    output = tmp_path / "derived-release"
+    report = build_cardiovascular_release_artifacts(tmp_path, output)
+    blockers = report["blockers"]
+    assert isinstance(blockers, list)
+    assert "project-metadata:license-files-invalid" in blockers
+    audit = json.loads((output / "notice-audit.json").read_text(encoding="utf-8"))
+    assert audit["complete"] is False
+    assert audit["referenced_license_texts"] == []
+
+
+def test_repository_preflight_refuses_nonproduction_license_and_missing_dossier(
+    tmp_path: Path,
+) -> None:
+    _write_core_notice_inputs(tmp_path)
 
     report = cardiovascular_release_preflight(tmp_path)
 
@@ -1331,23 +1502,36 @@ def test_repository_preflight_refuses_nonproduction_license_and_missing_dossier(
     )
 
 
+@pytest.mark.parametrize(
+    ("name", "content", "blocker"),
+    [
+        ("LICENSE", b"\xff", "repository-license:invalid-encoding"),
+        ("NOTICE", b"\xff", "repository-notice:invalid-encoding"),
+        ("NOTICE", b"Unrelated notice.\n", "repository-notice:invalid-content"),
+    ],
+)
+def test_repository_preflight_rejects_invalid_root_legal_material(
+    tmp_path: Path, name: str, content: bytes, blocker: str
+) -> None:
+    _write_core_notice_inputs(tmp_path)
+    (tmp_path / name).write_bytes(content)
+    report = cardiovascular_release_preflight(tmp_path)
+    blockers = report["preflight_blockers"]
+    assert isinstance(blockers, list)
+    assert blocker in blockers
+    assert not report["preflight_passed"]
+    assert not report["commercial_ready"]
+
+
 def test_release_artifact_builder_derives_unsigned_records_and_keeps_authority_external(
-    tmp_path: Any,
+    tmp_path: Path,
 ) -> None:
     (tmp_path / "uv.lock").write_text(
         'version = 1\n[[package]]\nname = "asdex"\nversion = "0.5.1"\n',
         encoding="utf-8",
     )
-    (tmp_path / "pyproject.toml").write_text(
-        '[project]\nname = "phydrax"\nversion = "0.2.2"\n',
-        encoding="utf-8",
-    )
-    (tmp_path / "LICENSE").write_text("PHYDRA NON-PRODUCTION LICENSE\n", encoding="utf-8")
-    (tmp_path / "NOTICE").write_text(
-        "SING\nSee LICENSES/SING-MIT.txt.\nASDEX\nSee LICENSES/ASDEX-MIT.txt.\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "LICENSES").mkdir()
+    _write_core_notice_inputs(tmp_path)
+    (tmp_path / "LICENSES" / "ASDEX-MIT.txt").unlink()
 
     report = build_cardiovascular_release_artifacts(
         tmp_path, tmp_path / "derived-release"
@@ -1370,8 +1554,15 @@ def test_release_artifact_builder_derives_unsigned_records_and_keeps_authority_e
     for record in report["generated"].values():
         assert Path(record["path"]).is_file()
         assert len(record["sha256"]) == 64
-    # ty: ignore[unsupported-operator]
-    assert "notice-license-text-missing:SING-MIT.txt" in report["blockers"]
+    audit = json.loads(
+        (tmp_path / "derived-release" / "notice-audit.json").read_text(encoding="utf-8")
+    )
+    assert audit["complete"] is False
+    assert audit["notice_sha256"] == _file_sha256(tmp_path / "NOTICE")
+    assert audit["referenced_license_texts"][0] == {
+        "file": "ASDEX-MIT.txt",
+        "present": False,
+    }
     # ty: ignore[unsupported-operator]
     assert "notice-license-text-missing:ASDEX-MIT.txt" in report["blockers"]
     assert (

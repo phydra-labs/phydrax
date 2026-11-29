@@ -190,7 +190,7 @@ def _identity(
     for key, value in expected.items():
         if record.get(key) != value:
             raise StagingError(f"Manifest {key} mismatch")
-    for key in ("sources", "patches", "toolchain"):
+    for key in ("sources", "patches", "toolchain", "license_sources"):
         if record.get(key) != lock[key]:
             raise StagingError(f"Manifest {key} differs from source lock")
     for patch in lock["patches"]:
@@ -248,11 +248,12 @@ def _assets(
     for name in license_names:
         if _digest(files[name]) != lock["licenses"][name]:
             raise StagingError(f"License identity mismatch: {name}")
-    if (
-        files.get("licenses/Phydrax-LICENSE")
-        != (ROOT.parents[1] / "LICENSE").read_bytes()
+    for name, canonical in (
+        ("Phydrax-LICENSE", "LICENSE"),
+        ("NOTICE", "NOTICE"),
     ):
-        raise StagingError("Phydrax license identity mismatch")
+        if files.get(f"licenses/{name}") != _read(ROOT.parents[1], canonical):
+            raise StagingError(f"Phydrax {canonical} identity mismatch")
     staged: set[str] = set()
     for path in staging.rglob("*"):
         if path.is_symlink() or path.is_junction():
