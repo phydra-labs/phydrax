@@ -385,6 +385,13 @@ electrostatics, or molecular-dynamics stability.
   reference energies;
 - optional ZBL and Agnesi transforms.
 
+The native ZBL and Agnesi paths use covalent radii in atomic-number order
+matching the numerical values MACE reads from `ase.data.covalent_radii`.
+ASE cites [Cordero et al., *Covalent radii revisited*](https://doi.org/10.1039/B801115J)
+and uses a `2.0 Å` placeholder where it does not tabulate a radius for the
+heaviest elements. This table is not ASE implementation code; ASE's
+software license is not a grant for the underlying published measurements.
+
 It uses the same prepared topologies, prediction, training, dynamics, and
 artifact boundaries as PaiNN and NequIP.
 

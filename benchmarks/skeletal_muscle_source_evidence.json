@@ -1011,9 +1011,10 @@
       "license": {
         "evidence_uri": "https://scholar.tecnico.ulisboa.pt/api/records/7-10KzyaL4fn04EshUvlxQL7922ep_LpkwbV",
         "expression": null,
-        "notice": "Metadata reports open-access fulltext; no dataset redistribution license supplied."
+        "notice": "Open access to the linked full text is not a license for the exact institutional API response or an underlying scientific dataset."
       },
       "related_source_id": "doi:10.1002/jor.25408",
+      "release_hold": "Do not redistribute the raw response in source archives or snapshots until its reuse rights and personal-data scope are established.",
       "source_audit": [
         "Institutional API lists exactly one file, Doutoramento_PedroDiniz.pdf; no mesh, DICOM, segmentation, orientations or Abaqus input deck."
       ],

@@ -7,13 +7,15 @@ runtime, or a generic muscle force law.
 
 ## Source identity and the 56/57-state question
 
-The implementation is independently transcribed from the Physiome Model
-Repository workspace changeset
-`637da9ef28f7992e40fe79947364a51a38ec818c`, file
-`shorten_ocallaghan_davidson_soboleva_2007.cellml`. The exact raw file is
-184,890 bytes and has SHA-256
-`e14e2aeffeb7b935017414a5ef53c06e43ed6b5fd4d7a92f07e0518b48b413c1`.
-The PMR file is licensed under Creative Commons Attribution 3.0 Unported. The
+The native JAX implementation transcribes the mathematics from the [pinned
+Physiome Model Repository CellML file](https://models.physiomeproject.org/workspace/shorten_ocallaghan_davidson_soboleva_2007/file/637da9ef28f7992e40fe79947364a51a38ec818c/shorten_ocallaghan_davidson_soboleva_2007.cellml),
+*A mathematical model of fatigue in skeletal muscle force contraction:
+fast-twitch muscle*. The pinned file credits John Davidson and the model
+documentation credits Catherine Lloyd. The raw file is 184,890 bytes and has
+SHA-256 `e14e2aeffeb7b935017414a5ef53c06e43ed6b5fd4d7a92f07e0518b48b413c1`.
+The repository's [license and citation page](https://models.physiomeproject.org/exposure/159ba2f081022ca651284404f39eeb40/shorten_ocallaghan_davidson_soboleva_2007.cellml/license_citation)
+specifies [Creative Commons Attribution 3.0 Unported](https://creativecommons.org/licenses/by/3.0/).
+Phydrax does not ship the original CellML or generated CellML code. The
 model implements the equations reported in P. R. Shorten, P. O'Callaghan,
 J. B. Davidson, and T. K. Soboleva, “A mathematical model of fatigue in
 skeletal muscle force contraction,” *Journal of Muscle Research and Cell

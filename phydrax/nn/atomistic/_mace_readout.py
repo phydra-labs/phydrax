@@ -64,11 +64,12 @@ class _ZBLScreeningDim(Dim):
     """ZBL screening-length exponent and prefactor."""
 
 
-# Covalent radii in angstrom indexed by atomic number (index 0 is the dummy
-# element). Values are Cordero et al., Dalton Trans. (2008) 2832, in the exact
-# tabulation the MACE source family consumes, including 2.0 placeholders for
-# Z >= 97. Agnesi transforms and ZBL envelopes of imported checkpoints depend
-# on these exact values.
+# Covalent radii in angstrom, in atomic-number order, matching the
+# ase.data.covalent_radii table that MACE 0.3.16 reads (verified against ASE
+# 3.29.0). ASE cites Cordero et al., Dalton Trans. (2008), doi:10.1039/B801115J,
+# and fills missing values at Z >= 97 with 2.0. Phydrax uses 0.2 as its index-0
+# sentinel. Imported checkpoint Agnesi transforms and ZBL envelopes depend
+# on the exact values for real elements.
 _COVALENT_RADII_ANGSTROM = (
     0.2, 0.31, 0.28, 1.28, 0.96, 0.84, 0.76, 0.71, 0.66, 0.57, 0.58, 1.66, 1.41,
     1.21, 1.11, 1.07, 1.05, 1.02, 1.06, 2.03, 1.76, 1.7, 1.6, 1.53, 1.39, 1.39,

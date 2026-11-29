@@ -3,7 +3,7 @@
 #
 # The normalized reduced-Legendre recurrence and Cartesian formulation are
 # adapted from spexial at commit 6946494322d105edf84490529460553ac7c79b09,
-# licensed under MIT. See NOTICE and LICENSES/SPEXIAL-MIT.txt.
+# licensed under MIT. See LICENSES/SPEXIAL-MIT.txt.
 #
 
 """Normalized spherical Legendre functions and spherical harmonics."""

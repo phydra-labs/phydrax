@@ -2,7 +2,7 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 # The asymptotic regime structure is adapted from SciPy XSF, licensed under
-# BSD-3-Clause. See NOTICE and LICENSES/SCIPY-XSF-BSD-3-CLAUSE.txt.
+# BSD-3-Clause. See LICENSES/SCIPY-XSF-BSD-3-CLAUSE.txt.
 #
 
 """Real Airy functions and their exponentially scaled variants."""

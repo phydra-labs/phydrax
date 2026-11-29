@@ -1,5 +1,6 @@
 """CUDA 13 build and resolver gates refuse incompatible runtime artifacts."""
 
+import hashlib
 import json
 import os
 import platform
@@ -15,6 +16,142 @@ import pytest
 from packaging.requirements import Requirement
 
 from tools import build_cuda_wheels as build, check_cuda_extras as extras
+
+
+@pytest.fixture
+def cuda_license_project(tmp_path: Path) -> tuple[str, Path]:
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        pytest.skip("CUDA license staging coverage requires CMake")
+    repo = Path(__file__).resolve().parents[2]
+    project = tmp_path / "source"
+    module = Path("native/cuda/cmake/PhxCudaLicenses.cmake")
+    (project / module).parent.mkdir(parents=True)
+    shutil.copyfile(repo / module, project / module)
+    for name in ("LICENSE", "NOTICE"):
+        shutil.copyfile(repo / name, project / name)
+    shutil.copytree(repo / "LICENSES", project / "LICENSES")
+    return cmake, project
+
+
+def _install_cuda_license_project(
+    cmake: str, project: Path, stage: Path, rules: str
+) -> subprocess.CompletedProcess[str]:
+    (project / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.28)\n"
+        "project(cuda_license_staging LANGUAGES NONE)\n"
+        'include("${CMAKE_CURRENT_SOURCE_DIR}/native/cuda/cmake/PhxCudaLicenses.cmake")\n'
+        f"{rules}\n",
+        encoding="utf-8",
+    )
+    binary = project.parent / "build"
+    subprocess.run(
+        [cmake, "-S", str(project), "-B", str(binary)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return subprocess.run(
+        [cmake, "--install", str(binary), "--prefix", str(stage)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("components", "destination", "missing", "licenses"),
+    [
+        ("", "companion.dist-info/licenses", None, ()),
+        ("cudss", "companion.dist-info/licenses", "QUDA-MIT.txt", ("SPINEAX-MIT.txt",)),
+        (
+            "cudss;amgx;quda;cutensor;cutensornet;cuest",
+            "companion.dist-info/licenses",
+            None,
+            (
+                "AMGX-BSD-3-CLAUSE.txt",
+                "AMGX-NOTICES.txt",
+                "EIGEN-MPL-2.0.txt",
+                "EIGEN-SOURCE.txt",
+                "QUDA-MIT.txt",
+                "QUDA-TROVE-BSD-3-CLAUSE.txt",
+                "SPINEAX-MIT.txt",
+            ),
+        ),
+        ("collective;cudecomp;cudss_mgmn", "phydrax_cuda13/licenses", None, ()),
+        ("amgx", "companion.dist-info/licenses", "AMGX-NOTICES.txt", None),
+        ("quda", "companion.dist-info/licenses", "EIGEN-SOURCE.txt", None),
+    ],
+    ids=["empty", "minimal", "full", "site-wrappers", "missing-amgx", "missing-eigen"],
+)
+def test_cuda_license_profile_install(
+    cuda_license_project: tuple[str, Path],
+    tmp_path: Path,
+    components: str,
+    destination: str,
+    missing: str | None,
+    licenses: tuple[str, ...] | None,
+) -> None:
+    cmake, project = cuda_license_project
+    if missing is not None:
+        (project / "LICENSES" / missing).unlink()
+    stage = tmp_path / "stage"
+    result = _install_cuda_license_project(
+        cmake,
+        project,
+        stage,
+        f'phx_install_cuda_licenses("{destination}" "{components}")',
+    )
+    if licenses is None:
+        assert result.returncode != 0
+        assert missing is not None and missing in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    legal = stage / destination
+    members = {
+        path.relative_to(legal): path.read_bytes()
+        for path in legal.rglob("*")
+        if path.is_file()
+    }
+    expected = ("LICENSE", "NOTICE", *(f"LICENSES/{name}" for name in licenses))
+    assert members == {Path(name): (project / name).read_bytes() for name in expected}
+    assert members[Path("NOTICE")] == (
+        b"Licensed by PHYDRA, Inc. under the Phydra Non-Production License (PNPL).\n"
+    )
+    if "EIGEN-SOURCE.txt" in licenses:
+        assert (
+            b"https://gitlab.com/libeigen/eigen/-/archive/"
+            b"e67c494cba7180066e73b9f6234d0b2129f1cdf5.tar.bz2"
+            in members[Path("LICENSES/EIGEN-SOURCE.txt")]
+        )
+
+
+@pytest.mark.parametrize(
+    "destination", ["cuest.dist-info/licenses", "phydrax_cuda13/licenses"]
+)
+def test_cuest_license_and_notice_install(
+    cuda_license_project: tuple[str, Path], tmp_path: Path, destination: str
+) -> None:
+    cmake, project = cuda_license_project
+    vendor = project / "vendor-license"
+    vendor.write_bytes(b"Vendor agreement, including third-party terms.\n")
+    stage = tmp_path / "stage"
+    result = _install_cuda_license_project(
+        cmake,
+        project,
+        stage,
+        f'phx_install_cuest_licenses("{destination}" "{vendor.as_posix()}")',
+    )
+    assert result.returncode == 0, result.stderr
+    legal = stage / destination
+    assert {path.name for path in legal.iterdir()} == {
+        "CUEST-NOTICE.txt",
+        "cuEST-LICENSE.txt",
+    }
+    assert (legal / "cuEST-LICENSE.txt").read_bytes() == vendor.read_bytes()
+    assert hashlib.sha256((legal / "CUEST-NOTICE.txt").read_bytes()).hexdigest() == (
+        "aacb7b35475ed529b3b2bdb4eb3f6fd2c932c97af5a2d8d9f18297f8829013b0"
+    )
 
 
 @pytest.mark.parametrize("failure", ["architecture", "archive-hash"])

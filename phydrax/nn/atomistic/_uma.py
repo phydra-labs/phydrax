@@ -1,6 +1,11 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# UMA/eSCN-MD source reference: fairchem bb0a062a9a08d8b3ad3995aca5b9765e07804990,
+# src/fairchem/core/models/uma/. Copyright (c) Meta Platforms, Inc. and affiliates.
+# See LICENSES/FAIRCHEM-MIT.txt for the source terms. This native JAX model resolves
+# mixtures into per-case linear operators and uses the native O(3) recurrence.
+#
 
 """Native UMA/eSCN-MD scalar-energy potential (fairchem ``bb0a062`` algorithms).
 

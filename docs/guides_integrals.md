@@ -177,6 +177,27 @@ Duffy--Gauss fallback by default; set `allow_duffy_fallback=False` to require a
 tabulated rule. Circle, disk, and ball rules use positive periodic/radial product
 constructions. Sphere rules use only positive-weight Lebedev formulas.
 
+The sphere table expands Robert Parrish's `getLebedevSphere` rules from
+SciPy 1.18.0. See the bundled SciPy BSD-3-Clause and Parrish BSD-2-Clause
+notices. For scientific citation use V. I. Lebedev and D. N. Laikov,
+*A quadrature formula for the sphere of the 131st algebraic order of accuracy*,
+Doklady Mathematics 59(3) (1999), 477–481.
+
+The simplex tables map nodes and weights from ModePy 2026.1 into the unit
+simplex. The underlying rules are by H. Xiao and Z. Gimbutas
+([DOI 10.1016/j.camwa.2009.10.027](https://doi.org/10.1016/j.camwa.2009.10.027)).
+ModePy's extraction script names `triasymq_table.txt` and
+`tetraarbq_table.txt`. Every retained source row (triangle degrees 1–30 and
+tetrahedron degrees 1–15) matches the same row in the
+[`triasymq` 1.7 snapshot](https://github.com/zgimbutas/triasymq/tree/26850dc26d0b69a6963e67c7e6d6398b46581bb6).
+Neither table has its own license header; the corresponding Fortran
+routines declare GPL-2.0-or-later. The authors' later
+[BSD-licensed release 1.8](https://github.com/zgimbutas/triasymq/blob/7cc61227a347dd334bf328c667b2dd1681f04386/COPYING)
+changes both tables, including the node counts of several tetrahedron rules.
+Neither that later release nor ModePy's MIT license establishes a grant for
+the exact historical rows. Distribution containing the frozen simplex
+tables is blocked pending confirmation of the applicable terms.
+
 ```python
 mapping = lambda reference: reference
 jacobian = lambda reference: jnp.ones((reference.shape[0],))

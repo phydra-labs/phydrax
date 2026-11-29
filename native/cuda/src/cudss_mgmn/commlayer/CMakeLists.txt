@@ -30,6 +30,9 @@ endif()
 find_path(PHX_COMM_MPI_INCLUDE mpi.h PATHS "${PHX_SITE_MPI_ROOT}/include" NO_DEFAULT_PATH REQUIRED)
 find_library(PHX_COMM_MPI_LIBRARY NAMES mpi PATHS "${PHX_SITE_MPI_ROOT}/lib" "${PHX_SITE_MPI_ROOT}/lib64" NO_DEFAULT_PATH REQUIRED)
 get_filename_component(PHX_COMM_MPI_LIBRARY "${PHX_COMM_MPI_LIBRARY}" REALPATH)
+if(NOT PHX_COMM_MPI_LIBRARY MATCHES "\\.so(\\.[0-9]+)*$")
+  message(FATAL_ERROR "The communication layer requires a site-owned shared MPI runtime")
+endif()
 get_filename_component(_phx_mpi_libdir "${PHX_COMM_MPI_LIBRARY}" DIRECTORY)
 file(SHA256 "${PHX_COMM_MPI_LIBRARY}" _phx_mpi_sha)
 file(SHA256 "${PHX_COMM_MPI_INCLUDE}/mpi.h" _phx_mpi_header_sha)
@@ -48,4 +51,10 @@ set_target_properties(cudss_commlayer_openmpi PROPERTIES
 target_link_options(cudss_commlayer_openmpi PRIVATE "LINKER:-z,defs" "LINKER:--enable-new-dtags")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/communication-build.json" CONTENT
 "{\n  \"source_sha256\": \"${_phx_source_sha}\",\n  \"vendor_interface_sha256\": \"${_phx_interface_sha}\",\n  \"mpi_library\": \"${PHX_COMM_MPI_LIBRARY}\",\n  \"mpi_library_sha256\": \"${_phx_mpi_sha}\",\n  \"mpi_header_sha256\": \"${_phx_mpi_header_sha}\",\n  \"build_identity\": \"${PHX_CUDSS_COMM_BUILD_IDENTITY}\",\n  \"library_path\": \"$<TARGET_FILE:cudss_commlayer_openmpi>\",\n  \"communicators\": [\"host-mpi\", \"device-mpi\"]\n}\n")
+# The shim contains NVIDIA's compiled code; MPI and CUDA remain site dependencies.
+install(FILES "${CMAKE_CURRENT_LIST_DIR}/../../../../../LICENSES/CUDSS-COMMLAYER-BSD-3-CLAUSE.txt"
+  DESTINATION share/phydrax-cudss-commlayer)
+install(TARGETS cudss_commlayer_openmpi LIBRARY DESTINATION lib)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/communication-build.json"
+  DESTINATION share/phydrax-cudss-commlayer)
 message(STATUS "PHX_CUDSS_COMM_BUILD_IDENTITY=${PHX_CUDSS_COMM_BUILD_IDENTITY}")

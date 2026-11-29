@@ -220,6 +220,15 @@
       "source_path": "LICENSE"
     },
     {
+      "path": "licenses/EIGEN-SOURCE",
+      "source": "phydrax",
+      "source_path": "native/cuda13_pjrt/EIGEN-SOURCE"
+    },
+    {
+      "build_path": "bazel-output/external/xla++third_party_ext+eigen_archive/Eigen/src/Core/Fill.h",
+      "path": "licenses/eigen-sources/Eigen/src/Core/Fill.h"
+    },
+    {
       "path": "licenses/jax-LICENSE",
       "source": "jax",
       "source_path": "LICENSE"
@@ -235,6 +244,11 @@
       "source_path": "LICENSE"
     },
     {
+      "path": "licenses/NOTICE",
+      "source": "phydrax",
+      "source_path": "NOTICE"
+    },
+    {
       "path": "licenses/CUDA-LICENSE",
       "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/LICENSE.txt"
     },
@@ -246,7 +260,9 @@
   "licenses": {
     "licenses/CCCL-LICENSE": "f96f51edda77fb9897de29d924d615e6bd153f4969db85fc6b7a22d7a624631e",
     "licenses/CUDA-LICENSE": "e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07",
+    "licenses/EIGEN-SOURCE": "443a0b37dc753ef522e8c638f388c204606ad0f7479c24f799bf6d82db2c8490",
     "licenses/LLVM-LICENSE": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee",
+    "licenses/NOTICE": "6eaf761e9cf382949f85ea805488e09fdddb7c07bb63b9a695730eb2840cda95",
     "licenses/NVTX-LICENSE.txt": "abdfd8a6738b27cd1504e091f77b682dbae928339f040b8a6f59a548245991a0",
     "licenses/Phydrax-LICENSE": "fb10f93ec0caaaaa4ba15d619484757464db11bbbd65ada2a5707e46ee18c3d6",
     "licenses/XNNPACK-LICENSE": "63f519e15726f4c4f830bd958f694c84fecb4e0a4cacc527d2696bb71ef95ada",
@@ -262,6 +278,7 @@
     "licenses/eigen-COPYING.MPL2": "66a3107d5ad6a058aab753eaac2047ccb2ed0e39465dd0fe5844da3e300d5172",
     "licenses/eigen-COPYING.README": "0aafdc086877b9f6cdded871bfbe6b3947306c9fb91f0354d4876179b675a943",
     "licenses/eigen-LICENSE": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
+    "licenses/eigen-sources/Eigen/src/Core/Fill.h": "aedc5b8da61667cd976dd63d27d6dce3e9f6536d37e0aa4a8fd4577daa1c3522",
     "licenses/fmt-LICENSE.rst": "825c9324e70f8c839c8ba910543dd4a7daee243b86ef960594c11381a19980b8",
     "licenses/gRPC-NOTICE.txt": "693ff28ec216d5112ac1bbfe64ef539005867d1c7bd427b57d579683293b947f",
     "licenses/highway-LICENSE": "e340270d4f64384569a91d546acb5b094d69ce47f0c015db77abb74dc6f815af",

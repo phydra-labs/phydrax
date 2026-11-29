@@ -20,6 +20,9 @@ find_path(PHX_CUDECOMP_INCLUDE cudecomp.h
 find_library(PHX_CUDECOMP_LIBRARY NAMES cudecomp
   PATHS "${PHX_CUDECOMP_ROOT}/lib" "${PHX_CUDECOMP_ROOT}/lib64" NO_DEFAULT_PATH REQUIRED)
 get_filename_component(PHX_CUDECOMP_LIBRARY "${PHX_CUDECOMP_LIBRARY}" REALPATH)
+if(NOT PHX_CUDECOMP_LIBRARY MATCHES "\\.so(\\.[0-9]+)*$")
+  message(FATAL_ERROR "cudecomp requires a site-owned shared cuDecomp runtime")
+endif()
 foreach(_header cudecomp.h cudecomp_config.h cudecomp_version.h)
   if(NOT EXISTS "${PHX_CUDECOMP_INCLUDE}/${_header}")
     message(FATAL_ERROR "PHX_CUDECOMP_ROOT must include the installed generated ${_header}")

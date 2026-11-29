@@ -1,6 +1,11 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# Host initialization and portions of the transformed propagation algebra
+# are adapted from python-sgp4, sgp4/propagation.py at revision
+# 7181221353dda36893a661ef874333973cfa9468.
+# Copyright © 2012–2016 Brandon Rhodes. See LICENSES/PYTHON-SGP4-MIT.txt.
+#
 """Host-side Vallado SGP4 initialization formulas.
 
 The equations follow Vallado et al. (2006) and are used only while preparing

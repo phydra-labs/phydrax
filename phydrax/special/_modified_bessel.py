@@ -2,7 +2,7 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 # The numerical regime structure is adapted from Numerax 1.4.0, licensed under
-# MIT. See NOTICE and LICENSES/NUMERAX-MIT.txt.
+# MIT. See LICENSES/NUMERAX-MIT.txt.
 #
 
 """Real-order modified Bessel functions on the nonnegative real axis."""

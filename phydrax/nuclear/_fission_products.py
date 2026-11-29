@@ -61,8 +61,8 @@ _ARTIFACT_SIZE_BYTES = 16333
 
 
 def _packaged_manifest() -> ReferenceArtifactManifest:
-    # ENDF/B-VIII.0 and NUBASE2020 are released publicly by NNDC (BNL, US DOE)
-    # and the IAEA Nuclear Data Section without a restrictive license.
+    # Retain the identity-bearing legacy admission fields. They do not
+    # establish upstream permission, export status, or release authorization.
     return ReferenceArtifactManifest(
         f"phydrax/nuclear/data/{_ARTIFACT_NAME}",
         checksum_algorithm="sha256",

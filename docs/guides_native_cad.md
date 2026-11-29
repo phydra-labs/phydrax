@@ -52,6 +52,24 @@ uv build --wheel --python .venv-cad/bin/python3.13 --out-dir .tmp/matched-meshco
   --meshcore-wheel .tmp/matched-meshcore/phydrax_meshcore-*.whl --all-native
 ```
 
+The standalone Meshcore sdist contains its C++ sources and build configuration,
+Python package, full PNPL `LICENSE`, and `NOTICE`. It does not need the Phydrax
+checkout to build a wheel. The wheel declares both legal files in `METADATA`
+and stores them under `.dist-info/licenses/`.
+
+To verify the standalone distribution, enable the native rebuild regression:
+
+```sh
+PHYDRAX_MESHCORE_PACKAGING_SMOKE=1 python -m pytest --noconftest \
+  tests/unit/test_meshcore_packaging.py
+```
+
+Run it with CPython 3.13, pytest, scikit-build-core 1.1 or newer (below 2),
+CMake 4.4.3 or newer (below 5), Ninja 1.13.2 or newer (below 2), and a C++20
+compiler. The test rebuilds only from the extracted archive in a temporary
+directory; leave `PHYDRAX_MESHCORE_PACKAGING_SMOKE` unset for the sdist-only
+check, which does not require the native toolchain.
+
 Use fresh output directories containing exactly one wheel each. The driver
 creates a fresh environment, installs the wheels there, and copies only the
 qualification runner outside the checkout. The NIST STEP input is embedded in

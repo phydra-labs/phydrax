@@ -139,11 +139,11 @@ Run:
 python tools/cardiovascular_release_qualification.py
 ```
 
-The tool audits regular, non-empty on-disk records for the repository license and notice; six artifact kinds; eight reviewer-signed gate evidence files; four signed non-claims; and the separately signed decision. For signed JSON it also requires signer and algorithm fields, hexadecimal signature encoding, gate dossier/reviewer/evidence bindings, and reviewer/signer equality. It records SHA-256 for every present file, prints deterministic JSON, and exits 2 while preflight blockers exist.
+The tool audits regular, non-empty on-disk records for the repository license and notice; six artifact kinds; eight reviewer-signed gate evidence files; four signed non-claims; and the separately signed decision. For a PNPL source tree it checks the full root license and exact one-line notice. For signed JSON it also requires signer and algorithm fields, hexadecimal signature encoding, gate dossier/reviewer/evidence bindings, and reviewer/signer equality. It records SHA-256 for every present file, prints deterministic JSON, and exits 2 while preflight blockers exist.
 
 Expected default release records are below `release/cardiovascular/`. Sealed records may be supplied with `--artifact KIND=PATH`, `--gate-evidence-directory`, `--non-claim-directory`, and `--release-decision`. The tool does not mutate the dossier.
 
-Preflight checks file identity and presence only. It deliberately never sets `commercial_ready` true. After preflight, the typed evaluation must reconstruct and content-verify records, apply trust and freshness policy, evaluate the candidate, and bind the independent decision.
+Preflight checks file identity and structure, not signature authenticity, license authority, or the contents of packaged archives. It deliberately never sets `commercial_ready` true. After preflight, the typed evaluation must reconstruct and content-verify records, apply trust and freshness policy, evaluate the candidate, and bind the independent decision.
 
 ### Derived artifact build
 
@@ -177,16 +177,96 @@ missing signature metadata, or mismatched verified/attested subject is a
 blocker and leaves `g5_evidence_ready` false. The builder hashes and references
 external records but never creates commercial license authority, data rights,
 scanner results, signatures, verification, attestations, notices, or release approval.
-The SING and ASDEX MIT notices are now present; PNPL authorization and the
-remaining signed evidence still block commercial release.
-Even a complete build only supplies evidence for G5: `commercial_ready`
-remains false until the typed evaluation and independent release decision.
+
+The derived notice audit reads the core package's sorted, explicit
+`[project].license-files` in `pyproject.toml`. It checks `LICENSE`, `NOTICE`,
+and each individually declared `LICENSES/` text and hashes their source-tree
+bytes. Missing, empty, malformed, or symlinked files, invalid inventory paths,
+and a mismatched PNPL license or notice make that audit incomplete. The
+one-line root `NOTICE` is not a list of third-party grants. Alternate terms
+require separate external authorization; a complete notice audit is not
+authorization. Even a complete build only supplies evidence for G5:
+`commercial_ready` remains false until the typed evaluation and independent
+release decision.
+
+### Distribution notice boundaries
+
+The core wheel's legal inventory is the project metadata. The core sdist also
+carries the legal material for the source, patches, and fixtures it includes,
+including the ROCm recipes' tracked license collection. Fixture-side terms
+remain with their material; the root PNPL notice does not replace them. Native
+companions own the legal files for what they actually deliver: CUDA's built
+components, the locked Metal and Windows CUDA PJRT payloads, the ROCm wheel
+inventory, and Meshcore and the CUDA marker's standalone artifacts.
+
+The derived audit is source-tree evidence only. For a candidate, inspect the
+actual sdist and the wheel built from that extracted sdist, and inspect each
+companion archive separately. Verify full notice and license bytes, license
+metadata, wheel `RECORD`, and any required access to exact covered source.
+The five audited historical PyPI core wheels (0.1.0 through 0.2.2) shipped
+`LICENSE` but omitted `NOTICE`; those sdists contained both. A later candidate's
+corrected packaging neither changes those published bytes nor grants a release
+decision for the next candidate. Do not rewrite historical artifacts or evidence.
 
 ## Current source-distribution status
 
 The current repository `LICENSE` is the Phydra Non-Production License and explicitly requires a separate license for commercial or production use. The source distribution does not contain the sealed cardiovascular commercial-license authorization, signed G0–G7 dossier, signed non-claims, or supply-chain release attestations expected by the preflight tool. Therefore the current source distribution is **not commercial-ready**. This is an intentional, deterministic refusal, not an incomplete implied approval.
 
 Do not add synthetic attestations, placeholder signatures, empty records, unchecked fallback evidence, or a hard-coded pass to change that result.
+
+### Open distribution holds
+
+Keep each affected candidate artifact blocked until the relevant rightsholder
+decision or source-delivery obligation is documented. A successful archive
+check or cardiovascular preflight does not close these holds:
+
+- **Pretrained operator checkpoints:** obtain the rightsholder's confirmation
+  of the first-party BSD-3-Clause grants for `fno_diffusion_1d.npz` and
+  `deeponet_antiderivative_1d.npz` before distributing them in the core wheel
+  or sdist. Deliver the exact terms scoped to those files, not another
+  project's BSD text.
+- **Diniz acquisition evidence:** the source tree contains the raw
+  `tests/fixtures/continuum_acquisition/diniz_record.json`, not the underlying
+  scientific dataset. Confirm the exact redistribution and privacy scope
+  before releasing the record or an archive containing it; changing the
+  evidence is a separate decision.
+- **Evaluated nuclear data:** require a source-specific redistribution
+  determination for the ENDF/NUBASE inputs represented in
+  `phydrax/nuclear/data/fission_gas_yields.json` before releasing the source,
+  sdist, or wheel that includes it. Public availability and local permission
+  fields are not a grant.
+- **Frozen simplex cubature tables:** distribution of source or core archives
+  containing `phydrax/_polynomial/_simplex_cubature_data.py` remains blocked
+  pending confirmation of the terms for the exact historical `triasymq` 1.7
+  rows. Neither the intermediate ModePy MIT grant nor the later BSD release
+  with different table data resolves this hold. See the
+  [cubature source evidence](guides_integrals.md).
+- **Flexodeal reference archives:** before releasing the main sdist containing
+  `tests/fixtures/flexodeal_0698e3d/reference_outputs/`, review the modified
+  inputs in those archives for any required in-file LGPL-2.1 §2 change
+  notices. The adjacent fixture license does not resolve that separate
+  question and does not apply to the generated numerical outputs themselves.
+- **cuEST:** confirm rights for the standalone runtime wheel and affected CUDA
+  integration, including any needed permissions under §§1.1(d) and 2.12 of
+  the vendor terms. Authorization of performance disclosures such as
+  `benchmarks/a100_cuest_capacity.json` is separate. Preserve the vendor
+  notice and required Libxc source access; including them does not clear
+  vendor rights.
+- **Windows CUDA PJRT:** keep the WinJAX wrapper-source and patch redistribution
+  question open for source releases containing that material. The absence of
+  those files from a built wheel does not clear source redistribution.
+  Distributing modified Eigen also requires access to the exact covered
+  source with the Windows patch applied.
+- **ROCm companions:** the
+  [ROCm ledger](../packaging/rocm/license_sources.json) still blocks
+  publication. Close the exact Corresponding Source obligations, including ROCgdb,
+  determine the shipped CHOLMOD module and GPL-dependent work scope, and
+  resolve the remaining ledger requirements. The full notice collection,
+  upstream URLs, and the inclusion of build recipes in the main sdist do not
+  constitute Corresponding Source delivery.
+
+Worktree-only fonts and palettes have their own scope and are not cleared
+by a release decision for these artifacts.
 
 ## Publication and post-release
 

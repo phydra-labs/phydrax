@@ -4,11 +4,15 @@
 
 """Shorten--O'Callaghan--Davidson--Soboleva fast-twitch muscle cell.
 
-The equations are an independent transcription of the CellML mathematics at
-PMR changeset ``637da9ef28f7992e40fe79947364a51a38ec818c``.  The source is
-CC BY 3.0 and its exact 184890-byte payload has SHA-256
-``e14e2aeffeb7b935017414a5ef53c06e43ed6b5fd4d7a92f07e0518b48b413c1``.
-The implementation is not generated CellML code and has no CellML runtime.
+The source is the Physiome Model Repository's ``A mathematical model of
+fatigue in skeletal muscle force contraction: fast-twitch muscle`` (John
+Davidson; source documentation by Catherine Lloyd), based on Shorten,
+O'Callaghan, Davidson, and Soboleva (2007), doi:10.1007/s10974-007-9125-6.
+The CellML source is licensed under https://creativecommons.org/licenses/by/3.0/.
+Its archived revision and SHA-256 are pinned below in SOURCE_REVISION and
+SOURCE_SHA256. Phydrax transcribes the CellML mathematics into native JAX
+equations and adds solver and transaction interfaces; it does not include the
+CellML file, generated CellML code, or a CellML runtime.
 
 Current is positive outward except ``stimulus_current_uA_per_cm2``, which is
 positive inward as in source algebraic ``wal_environment/I_HH``.  Time is ms,

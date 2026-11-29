@@ -107,7 +107,10 @@ the repository's optional dependency to be resolved before compilation.
 Wheel construction requires `config_settings={"staging": ...}` supplied by the
 build tool. Source distributions and editable installs are refused. The wheel
 contains the package-local PJRT library, its Metal library, source/build manifest,
-Python registration boundary, and all required third-party license texts.
+Python registration boundary, and all required third-party license texts. Its
+`.dist-info/licenses/` directory includes the exact repository `NOTICE`, the
+Phydrax license, and the `MODIFICATIONS` notice for the patched sources. Legal
+files supplied by the checkout cannot be overridden by native staging.
 
 The Mach-O audit checks architecture, deployment target, exported entry points,
 system-only dependencies, signatures, and embedded build-prefix leakage. Native

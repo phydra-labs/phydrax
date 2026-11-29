@@ -756,6 +756,10 @@ site recipe records source/interface/MPI hashes and build identity. It neither
 copies vendor source into the repository nor accepts a prebuilt shim merely
 because its SONAME is compatible.
 
+For authorized distribution, the standalone shim install stages the NVIDIA
+source's BSD-3-Clause terms and `communication-build.json` alongside the shim,
+without bundling the site MPI runtime.
+
 `memory_mode="hybrid"` remains the existing vendor hybrid-memory choice.
 `CudssMemoryPolicy(hybrid_device_limit_bytes=...)` applies a checked
 factorization/solve device limit after analysis; it does not bound analysis,

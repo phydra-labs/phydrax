@@ -98,7 +98,9 @@ derivatives are those of the converged linear field, not of source-switch events
 The included unit-cube source asset and drivers are **manufactured numerical
 verification only**, with deliberately nonphysiological coefficients.
 The unmodified [Gagnon 2025 workbook](https://data.mendeley.com/datasets/bdkhkmy4xm/1)
-is retained under CC-BY-4.0 as an unconsumed held-out candidate. It has no complete
+is retained in the source distribution as an unconsumed held-out candidate
+under CC BY 4.0, with attribution beside it in
+`tests/data/skeletal_muscle/thermal/ATTRIBUTION.md`. It has no complete
 unit/participant/spatial registration dictionary and contains raw anomalies;
 no units are inferred, values repaired, or human validation claimed.
 [González-Alonso 2000](https://pmc.ncbi.nlm.nih.gov/articles/PMC2269891/) distinguishes

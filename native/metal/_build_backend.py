@@ -40,7 +40,11 @@ __all__ = [
 ROOT = Path(__file__).resolve().parent
 PACKAGE = "phydrax_metal"
 PLATFORM = "mps"
-PHYDRAX_LICENSE = ROOT.parents[1] / "LICENSE"
+LOCAL_LICENSES = {
+    "MODIFICATIONS": ROOT / "MODIFICATIONS",
+    "NOTICE": ROOT.parents[1] / "NOTICE",
+    "Phydrax-LICENSE": ROOT.parents[1] / "LICENSE",
+}
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 
 type ConfigSettings = Mapping[str, str | list[str]] | None
@@ -70,7 +74,7 @@ def _project() -> tuple[str, str, str, list[str], str, str]:
 
 def _license_names() -> tuple[str, ...]:
     lock = json.loads((ROOT / "sources.lock.json").read_text(encoding="utf-8"))
-    names = {"Phydrax-LICENSE"}
+    names = set(LOCAL_LICENSES)
     for source in lock["sources"]:
         for relative in source["license_files"]:
             path = PurePosixPath(source["name"], relative)
@@ -236,10 +240,12 @@ def build_wheel(
             mode,
         )
 
-    licenses: dict[str, bytes] = {"Phydrax-LICENSE": PHYDRAX_LICENSE.read_bytes()}
+    licenses = {name: path.read_bytes() for name, path in LOCAL_LICENSES.items()}
     for path in sorted((staging / "licenses").rglob("*")):
         if path.is_file():
             relative = PurePosixPath(*path.relative_to(staging / "licenses").parts)
+            if relative.as_posix() in LOCAL_LICENSES:
+                raise StagingError(f"Staging may not override {relative}.")
             licenses[str(relative)] = path.read_bytes()
 
     declared_licenses = _license_names()

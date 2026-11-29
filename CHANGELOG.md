@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Fixed
+- Deliver the PNPL notice and applicable third-party texts with each distribution.
+  Restore the upstream notices for the wavelet catalog and host SGP4 routines;
+  keep dataset attributions with the fixtures rather than in the root `NOTICE`.
 - Eliminated MSVC `C4805` warnings in `native/meshcore/src/metric_gradation.cpp`
   and all GCC 10.1 `aarch64` `std::pair<double, double>` psABI notes across
   `native/meshcore` (`cdt2d.cpp`, `cad_faces.cpp`, `metric_layer_grid.cpp`,

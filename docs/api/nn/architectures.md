@@ -3620,6 +3620,11 @@ Pretrained weights are catalog-derived with checksums, license, corpus,
 provenance, dtype, and task semantics. `load_pretrained_operator` performs host
 resource verification once; the returned FNO or DeepONet predictor is pure JAX.
 Bundling does not change architecture tier or recommendation eligibility.
+The two manufactured FNO/DeepONet checkpoints are first-party assets.
+Their catalog license identifiers do not replace an asset-scoped grant.
+Distribution of artifacts containing these `.npz` files is blocked until the
+rightsholder confirms the declared BSD-3-Clause terms and supplies their
+exact copyright and license notices.
 
 ## Trainable and adaptive KAN spline topology
 

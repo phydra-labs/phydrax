@@ -1,9 +1,10 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
-# Donor/acceptor contact rules adapted from NVIDIA nvalchemi-toolkit:
+# Donor/acceptor contact rules adapted from nvalchemi/csp/_chem/_contacts.py
+# in NVIDIA nvalchemi-toolkit f59e28dc6701583a13bb294e536076c2a7379e98:
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Apache-2.0; see LICENSES/NVALCHEMI-TOOLKIT-APACHE-2.0.txt and NOTICE.
+# Apache-2.0; see LICENSES/NVALCHEMI-TOOLKIT-APACHE-2.0.txt.
 # Modifications: explicit native molecular graphs replace RDKit objects.
 
 """Explicit molecular crystal input: chemistry, conformer pools, contacts and volume.

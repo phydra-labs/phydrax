@@ -1,3 +1,8 @@
+/LICENSE text eol=lf
+/NOTICE text eol=lf
+/LICENSES/CUEST-NOTICE.txt text eol=lf
+/packaging/cuda-major/13/LICENSE text eol=lf
+/packaging/cuda-major/13/NOTICE text eol=lf
 /native/cuda/** text eol=lf
 /native/cuda13/** text eol=lf
 /native/cuda13_pjrt/** text eol=lf

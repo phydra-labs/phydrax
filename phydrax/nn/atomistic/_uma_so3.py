@@ -1,6 +1,9 @@
 #
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
+# Sphere-grid conventions follow e3nn 0.6.0, e3nn/o3/_s2grid.py.
+# See LICENSES/E3NN-MIT.txt for the upstream terms.
+#
 
 """UMA/eSCN-MD coefficient layouts, source basis, edge frames and sphere grids.
 

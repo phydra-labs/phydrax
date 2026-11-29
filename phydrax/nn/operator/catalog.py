@@ -539,6 +539,9 @@ def _status(
     )
 
 
+# The two shipped checkpoint descriptors record their existing BSD-3-Clause
+# declaration. Release requires the rightsholder's confirmed, asset-scoped
+# copyright and license text; the descriptor is not a substitute for it.
 _OPERATOR_ARCHITECTURE_STATUSES = {
     "FNO": _status(
         "FNO",
