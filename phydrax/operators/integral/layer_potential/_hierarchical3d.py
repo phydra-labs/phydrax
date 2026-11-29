@@ -4,21 +4,29 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import product
-from math import pi
-from typing import Literal
+from math import comb, pi, sqrt
+from typing import assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+import phydrax.ein as ein
+
 from ...._fingerprint import canonical_fingerprint
 from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
-from ....linalg import ArraySpace, FunctionLinearOperator, OperatorProperties
+from ....linalg import (
+    ArraySpace,
+    FunctionLinearOperator,
+    OperatorProperties,
+)
 from ....typing import parse
 from ._fast_provider import (
     BEMExecutionEnvelope,
@@ -29,9 +37,403 @@ from ._fast_provider import (
 from ._galerkin3d import LaplaceSingleLayerDP0Galerkin3D
 
 
-ScalarFastAlgorithm3D = Literal["fmm", "h-matrix", "h2-matrix"]
+ScalarFastAlgorithm3D: TypeAlias = Literal["fmm", "h-matrix", "h2-matrix"]
+
+_NEAR_CHUNK_SIZE = 32
+_H_CHUNK_SIZE = 32
+_M2L_CHUNK_SIZE = 64
+_ACA_PROBE_LIMIT = 4
 
 
+@final
+class ACAFactorizationResult(StrictModule, NonTrainableState):
+    """Rank-revealing ``U @ V.T`` factorization produced by partially-pivoted ACA."""
+
+    left_factor: Array
+    right_factor: Array
+    singular_values: Array
+    rank: int = eqx.field(static=True)
+    aca_rank: int = eqx.field(static=True)
+    row_evaluations: int = eqx.field(static=True)
+    column_evaluations: int = eqx.field(static=True)
+    estimated_relative_error: float = eqx.field(static=True)
+    converged: bool = eqx.field(static=True)
+
+
+def _qr_orthonormal_factor(matrix: Array, /) -> tuple[Array, Array]:
+    """Return thin ``(Q, R)`` via reduced QR when tall or thin SVD otherwise."""
+    rows, cols = matrix.shape
+    if rows >= cols:
+        q_mat, r_mat = jnp.linalg.qr(matrix, mode="reduced")
+        if not bool(jnp.all(jnp.isfinite(q_mat)) & jnp.all(jnp.isfinite(r_mat))):
+            raise ValueError("QR factorization produced non-finite factors.")
+        return q_mat, r_mat
+    u_mat, s_vals, vh_mat = jnp.linalg.svd(matrix, full_matrices=False)
+    if not bool(jnp.all(jnp.isfinite(s_vals))):
+        raise ValueError("SVD factorization produced non-finite singular values.")
+    r_factor = s_vals.astype(matrix.dtype)[:, None] * vh_mat
+    return u_mat, r_factor
+
+
+def _core_svd_factors(matrix: Array, /) -> tuple[Array, Array, Array]:
+    """Return thin ``(U, singular_values, Vh)`` with finiteness validation."""
+    u_mat, s_vals, vh_mat = jnp.linalg.svd(matrix, full_matrices=False)
+    if not bool(jnp.all(jnp.isfinite(s_vals))):
+        raise ValueError("Core SVD recompression produced non-finite singular values.")
+    return u_mat, s_vals, vh_mat
+
+
+def _recompress_low_rank_factors(
+    u_host: np.ndarray,
+    v_host: np.ndarray,
+    recompression_tolerance: float,
+    maximum_rank: int,
+    /,
+) -> tuple[Array, Array, Array, float]:
+    """Recompress ``U @ V.T`` via thin QR and rank-revealing core SVD in ``phydrax.linalg``."""
+    u = jnp.asarray(u_host)
+    v = jnp.asarray(v_host)
+    raw_rank = u.shape[1]
+    q_u, r_u = _qr_orthonormal_factor(u)
+    q_v, r_v = _qr_orthonormal_factor(v)
+    core = ein.contract("ik,jk->ij", r_u, r_v, backend="jax")
+    u_core, singular_values, vh_core = _core_svd_factors(core)
+    sv_host = np.asarray(singular_values, dtype=np.float64)
+    total_sq = float(np.sum(sv_host**2))
+    if total_sq <= 0.0:
+        empty_u = jnp.zeros((u.shape[0], 0), dtype=u.dtype)
+        empty_v = jnp.zeros((v.shape[0], 0), dtype=v.dtype)
+        empty_s = jnp.zeros((0,), dtype=singular_values.dtype)
+        return empty_u, empty_v, empty_s, 0.0
+
+    tail_sq = np.cumsum(sv_host[::-1] ** 2)[::-1]
+    limit = min(raw_rank, maximum_rank)
+    keep = limit
+    truncation_rel = 0.0
+    threshold_sq = (recompression_tolerance**2) * total_sq
+    for candidate in range(1, limit + 1):
+        rem_sq = float(tail_sq[candidate]) if candidate < raw_rank else 0.0
+        if rem_sq <= threshold_sq:
+            keep = candidate
+            truncation_rel = sqrt(max(rem_sq, 0.0) / total_sq)
+            break
+    else:
+        rem_sq = float(tail_sq[keep]) if keep < raw_rank else 0.0
+        truncation_rel = sqrt(max(rem_sq, 0.0) / total_sq)
+
+    kept_sv = singular_values[:keep]
+    left_factor = (
+        ein.contract("mi,ij->mj", q_u, u_core[:, :keep], backend="jax")
+        * kept_sv.astype(u.dtype)[None, :]
+    )
+    right_factor = ein.contract("ni,ji->nj", q_v, vh_core[:keep, :], backend="jax")
+    return left_factor, right_factor, kept_sv, truncation_rel
+
+
+def _probe_candidate_rows(
+    preferred_row: int,
+    used_rows: np.ndarray,
+    limit: int,
+    /,
+) -> tuple[int, ...]:
+    candidates: list[int] = []
+    if not bool(used_rows[preferred_row]):
+        candidates.append(preferred_row)
+    remaining = np.flatnonzero(~used_rows)
+    extras = remaining[remaining != preferred_row]
+    if extras.size == 0:
+        return tuple(candidates)
+    sample_count = min(limit, extras.size)
+    positions = (
+        np.arange(sample_count, dtype=np.int64)
+        if sample_count == extras.size
+        else np.linspace(0, extras.size - 1, num=sample_count, dtype=np.int64)
+    )
+    for pos in positions:
+        candidates.append(int(extras[pos]))
+    return tuple(candidates)
+
+
+@dataclass(slots=True)
+class _ACARunState:
+    u_buf: np.ndarray
+    v_buf: np.ndarray
+    used_rows: np.ndarray
+    used_cols: np.ndarray
+    cached_row0: np.ndarray | None
+    work_dtype: np.dtype
+    rows: int
+    cols: int
+    rank: int
+    row_evals: int
+    col_evals: int
+    frobenius_sq: float
+
+
+def _aca_residual_row(
+    state: _ACARunState,
+    evaluate_row: Callable[[int], ArrayLike],
+    row_index: int,
+    /,
+) -> np.ndarray:
+    if row_index == 0 and state.cached_row0 is not None:
+        raw = state.cached_row0
+        state.cached_row0 = None
+    else:
+        raw = np.asarray(evaluate_row(row_index), dtype=state.work_dtype)
+        state.row_evals += 1
+        if raw.shape != (state.cols,) or not np.all(np.isfinite(raw)):
+            raise ValueError("ACA row evaluation returned invalid or non-finite data.")
+    if state.rank == 0:
+        return raw.copy()
+    return raw - state.v_buf[:, : state.rank] @ state.u_buf[row_index, : state.rank]
+
+
+def _aca_residual_column(
+    state: _ACARunState,
+    evaluate_column: Callable[[int], ArrayLike],
+    col_index: int,
+    /,
+) -> np.ndarray:
+    raw = np.asarray(evaluate_column(col_index), dtype=state.work_dtype)
+    state.col_evals += 1
+    if raw.shape != (state.rows,) or not np.all(np.isfinite(raw)):
+        raise ValueError("ACA column evaluation returned invalid or non-finite data.")
+    if state.rank == 0:
+        return raw.copy()
+    return raw - state.u_buf[:, : state.rank] @ state.v_buf[col_index, : state.rank]
+
+
+def _select_aca_pivot(
+    state: _ACARunState,
+    evaluate_row: Callable[[int], ArrayLike],
+    preferred_row: int,
+    pivot_threshold: float,
+    /,
+) -> tuple[int, np.ndarray | None, float]:
+    candidates = _probe_candidate_rows(preferred_row, state.used_rows, _ACA_PROBE_LIMIT)
+    max_probe_norm = 0.0
+    for cand_row in candidates:
+        res_row = _aca_residual_row(state, evaluate_row, cand_row)
+        state.used_rows[cand_row] = True
+        abs_row = np.where(state.used_cols, -1.0, np.abs(res_row))
+        cand_col = int(np.argmax(abs_row))
+        if float(abs_row[cand_col]) > pivot_threshold:
+            return cand_col, res_row, max_probe_norm
+        max_probe_norm = max(max_probe_norm, float(np.linalg.norm(res_row)))
+    return -1, None, max_probe_norm
+
+
+def _append_aca_cross(
+    state: _ACARunState,
+    col_index: int,
+    res_row: np.ndarray,
+    evaluate_column: Callable[[int], ArrayLike],
+    /,
+) -> tuple[np.ndarray, float]:
+    state.used_cols[col_index] = True
+    v_k = res_row / res_row[col_index]
+    u_k = _aca_residual_column(state, evaluate_column, col_index)
+    u_norm_sq = float(np.real(np.vdot(u_k, u_k)))
+    v_norm_sq = float(np.real(np.vdot(v_k, v_k)))
+    uv_norm_sq = u_norm_sq * v_norm_sq
+    if state.rank > 0:
+        u_dots = np.conj(state.u_buf[:, : state.rank]).T @ u_k
+        v_dots = np.conj(state.v_buf[:, : state.rank]).T @ v_k
+        cross = float(np.real(np.dot(u_dots, v_dots)))
+    else:
+        cross = 0.0
+    state.frobenius_sq = max(state.frobenius_sq + 2.0 * cross + uv_norm_sq, 0.0)
+    state.u_buf[:, state.rank] = u_k
+    state.v_buf[:, state.rank] = v_k
+    state.rank += 1
+    return u_k, sqrt(max(uv_norm_sq, 0.0))
+
+
+def _finalize_aca_result(
+    state: _ACARunState,
+    real_dtype: np.dtype,
+    tolerance: float,
+    maximum_rank: int,
+    recompress: bool,
+    estimated_rel_err: float,
+    converged: bool,
+    /,
+) -> ACAFactorizationResult:
+    if state.rank == 0:
+        return ACAFactorizationResult(
+            left_factor=jnp.zeros((state.rows, 0), dtype=state.work_dtype),
+            right_factor=jnp.zeros((state.cols, 0), dtype=state.work_dtype),
+            singular_values=jnp.zeros((0,), dtype=real_dtype),
+            rank=0,
+            aca_rank=0,
+            row_evaluations=state.row_evals,
+            column_evaluations=state.col_evals,
+            estimated_relative_error=0.0,
+            converged=True,
+        )
+
+    u_used = state.u_buf[:, : state.rank]
+    v_used = state.v_buf[:, : state.rank]
+    if recompress:
+        left_factor, right_factor, singular_values, truncation_rel = (
+            _recompress_low_rank_factors(u_used, v_used, 0.25 * tolerance, maximum_rank)
+        )
+        final_rank = left_factor.shape[1]
+        total_rel_err = estimated_rel_err + truncation_rel
+    else:
+        left_factor = jnp.asarray(u_used)
+        right_factor = jnp.asarray(v_used)
+        singular_values = jnp.sqrt(
+            jnp.sum(jnp.abs(left_factor) ** 2, axis=0)
+            * jnp.sum(jnp.abs(right_factor) ** 2, axis=0)
+        )
+        final_rank = state.rank
+        total_rel_err = estimated_rel_err
+
+    return ACAFactorizationResult(
+        left_factor=left_factor,
+        right_factor=right_factor,
+        singular_values=singular_values,
+        rank=final_rank,
+        aca_rank=state.rank,
+        row_evaluations=state.row_evals,
+        column_evaluations=state.col_evals,
+        estimated_relative_error=total_rel_err,
+        converged=converged,
+    )
+
+
+def _validate_aca_inputs(
+    row_count: int,
+    column_count: int,
+    evaluate_row: Callable[[int], ArrayLike],
+    evaluate_column: Callable[[int], ArrayLike],
+    tolerance: float,
+    maximum_rank: int,
+    /,
+) -> tuple[int, int, float, int]:
+    rows = int(row_count)
+    cols = int(column_count)
+    tol = float(tolerance)
+    max_rank = int(maximum_rank)
+    if rows <= 0 or cols <= 0:
+        raise ValueError("ACA matrix dimensions must be positive.")
+    if not np.isfinite(tol) or tol <= 0.0:
+        raise ValueError("ACA tolerance must be finite and positive.")
+    if max_rank <= 0:
+        raise ValueError("ACA maximum_rank must be positive.")
+    if not callable(evaluate_row) or not callable(evaluate_column):
+        raise TypeError("ACA row and column evaluators must be callable.")
+    return rows, cols, tol, max_rank
+
+
+def partially_pivoted_aca(
+    row_count: int,
+    column_count: int,
+    evaluate_row: Callable[[int], ArrayLike],
+    evaluate_column: Callable[[int], ArrayLike],
+    /,
+    *,
+    tolerance: float = 1.0e-6,
+    maximum_rank: int = 32,
+    recompress: bool = True,
+) -> ACAFactorizationResult:
+    """Compute a low-rank ``U @ V.T`` approximation in ``O(r (m + n))`` kernel evaluations.
+
+    Evaluates only pivot rows and columns of the target block, never materializing
+    the full ``(row_count, column_count)`` matrix. When ``recompress=True``, applies
+    thin QR and rank-revealing core SVD via ``phydrax.linalg``.
+    """
+    rows, cols, tol, max_rank = _validate_aca_inputs(
+        row_count, column_count, evaluate_row, evaluate_column, tolerance, maximum_rank
+    )
+    first_raw = np.asarray(evaluate_row(0))
+    if first_raw.shape != (cols,):
+        raise ValueError(
+            "ACA evaluate_row must return a 1-D array of length column_count."
+        )
+    work_dtype = (
+        first_raw.dtype
+        if np.issubdtype(first_raw.dtype, np.inexact)
+        else np.dtype(np.float64)
+    )
+    real_dtype = np.real(np.zeros((), dtype=work_dtype)).dtype
+    eps = float(np.finfo(real_dtype).eps)
+    tiny = float(np.finfo(real_dtype).tiny)
+    first_row = np.asarray(first_raw, dtype=work_dtype)
+    if not np.all(np.isfinite(first_row)):
+        raise ValueError("ACA row evaluation produced non-finite values.")
+
+    rank_cap = min(rows, cols, max_rank)
+    state = _ACARunState(
+        u_buf=np.empty((rows, rank_cap), dtype=work_dtype),
+        v_buf=np.empty((cols, rank_cap), dtype=work_dtype),
+        used_rows=np.zeros((rows,), dtype=np.bool_),
+        used_cols=np.zeros((cols,), dtype=np.bool_),
+        cached_row0=first_row,
+        work_dtype=work_dtype,
+        rows=rows,
+        cols=cols,
+        rank=0,
+        row_evals=1,
+        col_evals=0,
+        frobenius_sq=0.0,
+    )
+    aca_tol = min(0.25 * tol, 0.5)
+    estimated_rel_err = 1.0
+    converged = False
+    consecutive_small = 0
+    next_row = 0
+
+    for _ in range(rank_cap):
+        scale = sqrt(max(state.frobenius_sq, 0.0))
+        pivot_threshold = (
+            max(eps * scale, (aca_tol / sqrt(max(rows * cols, 1))) * scale)
+            if state.rank > 0
+            else 0.0
+        )
+        col_index, res_row, max_probe_norm = _select_aca_pivot(
+            state, evaluate_row, next_row, pivot_threshold
+        )
+        if res_row is None or col_index < 0:
+            converged = True
+            estimated_rel_err = (
+                0.0
+                if state.rank == 0
+                else min(
+                    estimated_rel_err,
+                    sqrt(max(rows - state.rank, 1)) * max_probe_norm / max(scale, tiny),
+                )
+            )
+            break
+        u_k, step_norm = _append_aca_cross(state, col_index, res_row, evaluate_column)
+        approx_norm = sqrt(max(state.frobenius_sq, tiny))
+        estimated_rel_err = step_norm / approx_norm
+        if state.rank == min(rows, cols):
+            converged = True
+            estimated_rel_err = 0.0
+            break
+        if step_norm <= aca_tol * approx_norm:
+            consecutive_small += 1
+            if consecutive_small >= 2:
+                converged = True
+                break
+        else:
+            consecutive_small = 0
+        unused_u = np.where(state.used_rows, -1.0, np.abs(u_k))
+        next_row = int(np.argmax(unused_u))
+        if float(unused_u[next_row]) < 0.0:
+            converged = True
+            estimated_rel_err = 0.0
+            break
+
+    return _finalize_aca_result(
+        state, real_dtype, tol, max_rank, recompress, estimated_rel_err, converged
+    )
+
+
+@final
 class ScalarFastPolicy3D(StrictModule, NonTrainableState):
     """Static accuracy and resource envelope for a 3-D scalar fast provider."""
 
@@ -78,8 +480,7 @@ class ScalarFastPolicy3D(StrictModule, NonTrainableState):
             raise ValueError("Fast-provider admissibility must be finite and positive.")
         if any(value <= 0 for value in integers):
             raise ValueError("Fast-provider resource bounds must be positive.")
-        formulation_ = str(formulation)
-        formulation_ = parse(formulation_, BoundaryGalerkinFormulation, "formulation_")
+        formulation_ = parse(str(formulation), BoundaryGalerkinFormulation, "formulation")
         self.tolerance = tolerance_
         self.leaf_size = integers[0]
         self.admissibility = eta
@@ -107,6 +508,7 @@ class ScalarFastPolicy3D(StrictModule, NonTrainableState):
         )
 
 
+@final
 class ScalarFastEvidence3D(StrictModule, NonTrainableState):
     algorithm: ScalarFastAlgorithm3D = eqx.field(static=True)
     cluster_count: int = eqx.field(static=True)
@@ -122,37 +524,64 @@ class ScalarFastEvidence3D(StrictModule, NonTrainableState):
     evidence_id: str = eqx.field(static=True)
 
 
-class ScalarFastCluster3D(StrictModule, NonTrainableState):
-    indices: Array
-    basis: Array
-    center: Array
-    children: tuple[int, ...] = eqx.field(static=True)
-    depth: int = eqx.field(static=True)
-    diameter: float = eqx.field(static=True)
+@final
+class ScalarH2TransferLevel3D(StrictModule, NonTrainableState):
+    """Batched child-to-parent transfer matrices at one cluster-tree depth."""
+
+    child_clusters: Array
+    parent_clusters: Array
+    transfer_matrices: Array
 
 
-class ScalarHBlock3D(StrictModule, NonTrainableState):
+@final
+class ScalarH2ExecutionPlan3D(StrictModule, NonTrainableState):
+    """Level-batched nested H² / FMM execution plan (O(log N) XLA trace depth)."""
+
+    leaf_cluster_ids: Array
+    leaf_face_indices: Array
+    leaf_bases: Array
+    transfer_levels: tuple[ScalarH2TransferLevel3D, ...]
+    m2l_target_clusters: Array
+    m2l_source_clusters: Array
+    m2l_matrices: Array
+    cluster_count: int = eqx.field(static=True)
+    rank: int = eqx.field(static=True)
+
+
+@final
+class ScalarHBucket3D(StrictModule, NonTrainableState):
+    """Chunked batched H-matrix far blocks for one tree-level bucket."""
+
     target_indices: Array
     source_indices: Array
-    left_factor: Array
-    right_factor: Array
-    relative_error: float = eqx.field(static=True)
+    left_factors: Array
+    right_factors: Array
 
 
-class ScalarH2Coupling3D(StrictModule, NonTrainableState):
-    matrix: Array
-    target_cluster: int = eqx.field(static=True)
-    source_cluster: int = eqx.field(static=True)
-    relative_error: float = eqx.field(static=True)
+@final
+class ScalarHExecutionPlan3D(StrictModule, NonTrainableState):
+    """Level-bucketed H-matrix execution plan (O(log N) XLA trace depth)."""
+
+    buckets: tuple[ScalarHBucket3D, ...]
 
 
+@final
+class ScalarNearExecutionPlan3D(StrictModule, NonTrainableState):
+    """Chunked exact near-field P2P execution plan (O(1) XLA trace depth)."""
+
+    target_indices: Array
+    source_indices: Array
+    values: Array
+
+
+@final
 class PreparedScalarFastProvider3D(StrictModule, NonTrainableState):
     """No-global-dense DP0 Galerkin fast action with exact prepared near blocks."""
 
-    clusters: tuple[ScalarFastCluster3D, ...]
-    h_blocks: tuple[ScalarHBlock3D, ...]
-    h2_couplings: tuple[ScalarH2Coupling3D, ...]
-    near_blocks: tuple[BEMLocalBlock3D, ...]
+    h_plan: ScalarHExecutionPlan3D | None
+    h2_plan: ScalarH2ExecutionPlan3D | None
+    near_plan: ScalarNearExecutionPlan3D | None
+    inverse_areas: Array
     evidence: ScalarFastEvidence3D
     envelope: BEMExecutionEnvelope
     algorithm: ScalarFastAlgorithm3D = eqx.field(static=True)
@@ -172,44 +601,183 @@ class PreparedScalarFastProvider3D(StrictModule, NonTrainableState):
             "Fast BEM input must have shape (face_count,) or (face_count, rhs)."
         )
 
-    def apply(self, values: ArrayLike, /, *, transpose: bool = False) -> Array:
-        state, squeeze = self._matrix_input(values)
-        result = jnp.zeros_like(state)
-        if self.algorithm == "h-matrix":
-            for block in self.h_blocks:
+    def _apply_h_plan(
+        self,
+        x_padded: Array,
+        y_padded: Array,
+        /,
+        *,
+        transpose: bool,
+    ) -> Array:
+        if self.h_plan is None:
+            return y_padded
+        for bucket in self.h_plan.buckets:
+
+            def chunk_step(
+                acc: Array,
+                chunk: tuple[Array, Array, Array, Array],
+            ) -> tuple[Array, None]:
+                tgt_idx, src_idx, left_f, right_f = chunk
                 if transpose:
-                    local = block.left_factor.T @ state[block.target_indices]
-                    contribution = block.right_factor @ local
-                    result = result.at[block.source_indices].add(contribution)
-                else:
-                    local = block.right_factor.T @ state[block.source_indices]
-                    contribution = block.left_factor @ local
-                    result = result.at[block.target_indices].add(contribution)
-        else:
-            coefficients = tuple(
-                cluster.basis.T @ state[cluster.indices] for cluster in self.clusters
+                    gathered = x_padded[tgt_idx]
+                    coeffs = ein.contract("bmk,bmr->bkr", left_f, gathered, backend="jax")
+                    contrib = ein.contract("bnk,bkr->bnr", right_f, coeffs, backend="jax")
+                    return acc.at[src_idx].add(contrib), None
+                gathered = x_padded[src_idx]
+                coeffs = ein.contract("bnk,bnr->bkr", right_f, gathered, backend="jax")
+                contrib = ein.contract("bmk,bkr->bmr", left_f, coeffs, backend="jax")
+                return acc.at[tgt_idx].add(contrib), None
+
+            y_padded, _ = jax.lax.scan(
+                chunk_step,
+                y_padded,
+                (
+                    bucket.target_indices,
+                    bucket.source_indices,
+                    bucket.left_factors,
+                    bucket.right_factors,
+                ),
             )
-            for coupling in self.h2_couplings:
-                if transpose:
-                    target = self.clusters[coupling.target_cluster]
-                    source = self.clusters[coupling.source_cluster]
-                    contribution = source.basis @ (
-                        coupling.matrix.T @ coefficients[coupling.target_cluster]
-                    )
-                    result = result.at[source.indices].add(contribution)
-                else:
-                    target = self.clusters[coupling.target_cluster]
-                    contribution = target.basis @ (
-                        coupling.matrix @ coefficients[coupling.source_cluster]
-                    )
-                    result = result.at[target.indices].add(contribution)
-        for block in self.near_blocks:
+        return y_padded
+
+    def _apply_h2_plan(
+        self,
+        state: Array,
+        x_padded: Array,
+        y_padded: Array,
+        /,
+        *,
+        transpose: bool,
+    ) -> Array:
+        plan = self.h2_plan
+        if plan is None:
+            return y_padded
+        rhs = state.shape[1]
+        result_dtype = state.dtype
+        if self.formulation == "strong" and transpose:
+            scaled = state * self.inverse_areas.astype(result_dtype)[:, None]
+            x_far_padded = jnp.concatenate(
+                (scaled, jnp.zeros((1, rhs), dtype=result_dtype)), axis=0
+            )
+        else:
+            x_far_padded = x_padded
+
+        # Stage 1: Batched P2M across all leaf clusters.
+        leaf_values = x_far_padded[plan.leaf_face_indices]
+        leaf_multipoles = ein.contract(
+            "lmk,lmr->lkr", plan.leaf_bases, leaf_values, backend="jax"
+        )
+        multipoles = jnp.zeros((plan.cluster_count, plan.rank, rhs), dtype=result_dtype)
+        multipoles = multipoles.at[plan.leaf_cluster_ids].add(leaf_multipoles)
+
+        # Stage 2: Level-batched upward M2M sweep from deepest level to root.
+        for level in reversed(plan.transfer_levels):
+            child_m = multipoles[level.child_clusters]
+            translated = ein.contract(
+                "eij,eir->ejr", level.transfer_matrices, child_m, backend="jax"
+            )
+            multipoles = multipoles.at[level.parent_clusters].add(translated)
+
+        # Stage 3: Chunked batched M2L sweep via jax.lax.scan.
+        multipoles_padded = jnp.concatenate(
+            (multipoles, jnp.zeros((1, plan.rank, rhs), dtype=result_dtype)), axis=0
+        )
+        locals_padded = jnp.zeros(
+            (plan.cluster_count + 1, plan.rank, rhs), dtype=result_dtype
+        )
+
+        def m2l_step(
+            acc: Array,
+            chunk: tuple[Array, Array, Array],
+        ) -> tuple[Array, None]:
+            tgt_c, src_c, coupling = chunk
             if transpose:
-                contribution = block.values.T @ state[block.target_indices]
-                result = result.at[block.source_indices].add(contribution)
-            else:
-                contribution = block.values @ state[block.source_indices]
-                result = result.at[block.target_indices].add(contribution)
+                src_m = multipoles_padded[tgt_c]
+                contrib = ein.contract("bij,bir->bjr", coupling, src_m, backend="jax")
+                return acc.at[src_c].add(contrib), None
+            src_m = multipoles_padded[src_c]
+            contrib = ein.contract("bij,bjr->bir", coupling, src_m, backend="jax")
+            return acc.at[tgt_c].add(contrib), None
+
+        locals_padded, _ = jax.lax.scan(
+            m2l_step,
+            locals_padded,
+            (plan.m2l_target_clusters, plan.m2l_source_clusters, plan.m2l_matrices),
+        )
+        locals_arr = locals_padded[: plan.cluster_count]
+
+        # Stage 4: Level-batched downward L2L sweep from root to leaves.
+        for level in plan.transfer_levels:
+            parent_l = locals_arr[level.parent_clusters]
+            translated = ein.contract(
+                "eij,ejr->eir", level.transfer_matrices, parent_l, backend="jax"
+            )
+            locals_arr = locals_arr.at[level.child_clusters].add(translated)
+
+        # Stage 5: Batched L2P across all leaf clusters.
+        leaf_locals = locals_arr[plan.leaf_cluster_ids]
+        leaf_output = ein.contract(
+            "lmk,lkr->lmr", plan.leaf_bases, leaf_locals, backend="jax"
+        )
+        far_padded = jnp.zeros((self.face_count + 1, rhs), dtype=result_dtype)
+        far_padded = far_padded.at[plan.leaf_face_indices].add(leaf_output)
+        far_output = far_padded[: self.face_count]
+        if self.formulation == "strong" and not transpose:
+            far_output = far_output * self.inverse_areas.astype(result_dtype)[:, None]
+        return y_padded.at[: self.face_count].add(far_output)
+
+    def _apply_near_plan(
+        self,
+        x_padded: Array,
+        y_padded: Array,
+        /,
+        *,
+        transpose: bool,
+    ) -> Array:
+        plan = self.near_plan
+        if plan is None:
+            return y_padded
+
+        def near_step(
+            acc: Array,
+            chunk: tuple[Array, Array, Array],
+        ) -> tuple[Array, None]:
+            tgt_idx, src_idx, values = chunk
+            if transpose:
+                gathered = x_padded[tgt_idx]
+                contrib = ein.contract("bmn,bmr->bnr", values, gathered, backend="jax")
+                return acc.at[src_idx].add(contrib), None
+            gathered = x_padded[src_idx]
+            contrib = ein.contract("bmn,bnr->bmr", values, gathered, backend="jax")
+            return acc.at[tgt_idx].add(contrib), None
+
+        y_padded, _ = jax.lax.scan(
+            near_step,
+            y_padded,
+            (plan.target_indices, plan.source_indices, plan.values),
+        )
+        return y_padded
+
+    def apply(self, values: ArrayLike, /, *, transpose: bool = False) -> Array:
+        raw_state, squeeze = self._matrix_input(values)
+        result_dtype = jnp.result_type(raw_state.dtype, self.inverse_areas.dtype)
+        state = raw_state.astype(result_dtype)
+        rhs = state.shape[1]
+        x_padded = jnp.concatenate(
+            (state, jnp.zeros((1, rhs), dtype=result_dtype)), axis=0
+        )
+        y_padded = jnp.zeros((self.face_count + 1, rhs), dtype=result_dtype)
+        match self.algorithm:
+            case "h-matrix":
+                y_padded = self._apply_h_plan(x_padded, y_padded, transpose=transpose)
+            case "fmm" | "h2-matrix":
+                y_padded = self._apply_h2_plan(
+                    state, x_padded, y_padded, transpose=transpose
+                )
+            case unknown:
+                assert_never(unknown)
+        y_padded = self._apply_near_plan(x_padded, y_padded, transpose=transpose)
+        result = y_padded[: self.face_count]
         return result[:, 0] if squeeze else result
 
     def mv(self, values: ArrayLike, /) -> Array:
@@ -223,8 +791,7 @@ class PreparedScalarFastProvider3D(StrictModule, NonTrainableState):
         return jnp.conj(self.transpose_mv(jnp.conj(value)))
 
     def as_linear_operator(self, /) -> FunctionLinearOperator:
-        dtype = self.clusters[0].basis.dtype
-        space = ArraySpace((self.face_count,), dtype=dtype)
+        space = ArraySpace((self.face_count,), dtype=self.inverse_areas.dtype)
         return FunctionLinearOperator(
             self.mv,
             source=space,
@@ -241,14 +808,19 @@ class _HostCluster:
     indices: np.ndarray
     center: np.ndarray
     diameter: float
+    basis_scale: float
     depth: int
     children: tuple[int, ...]
 
 
 def _cluster_tree(
-    points: np.ndarray, policy: ScalarFastPolicy3D, /
+    points: np.ndarray,
+    regular_points: np.ndarray,
+    policy: ScalarFastPolicy3D,
+    /,
 ) -> tuple[list[_HostCluster], int]:
     clusters: list[_HostCluster] = []
+    eps = float(np.finfo(np.float64).eps)
 
     def build(indices: np.ndarray, depth: int) -> int:
         selected = points[indices]
@@ -256,8 +828,11 @@ def _cluster_tree(
         upper = np.max(selected, axis=0)
         center = 0.5 * (lower + upper)
         diameter = float(np.linalg.norm(upper - lower))
+        quad = regular_points[indices].reshape((-1, 3))
+        quad_diameter = float(np.linalg.norm(np.max(quad, axis=0) - np.min(quad, axis=0)))
+        basis_scale = max(0.5 * quad_diameter, 0.5 * diameter, eps)
         cluster_index = len(clusters)
-        clusters.append(_HostCluster(indices, center, diameter, depth, ()))
+        clusters.append(_HostCluster(indices, center, diameter, basis_scale, depth, ()))
         if indices.size <= policy.leaf_size:
             return cluster_index
         if depth >= policy.maximum_depth:
@@ -269,6 +844,9 @@ def _cluster_tree(
         left = build(ordered[:midpoint], depth + 1)
         right = build(ordered[midpoint:], depth + 1)
         clusters[cluster_index].children = (left, right)
+        clusters[cluster_index].indices = np.concatenate(
+            (clusters[left].indices, clusters[right].indices)
+        )
         return cluster_index
 
     root = build(np.arange(points.shape[0], dtype=np.int32), 0)
@@ -323,51 +901,653 @@ def _block_partition(
 def _monomial_exponents(
     order: int, maximum_rank: int, /
 ) -> tuple[tuple[int, int, int], ...]:
-    values = tuple(
-        (x, y, z) for x, y, z in product(range(order + 1), repeat=3) if x + y + z <= order
+    """Return total-degree-complete 3-D monomial exponents fitting within maximum_rank."""
+    selected_degree = 0
+    for degree in range(order + 1):
+        if comb(degree + 3, 3) <= maximum_rank:
+            selected_degree = degree
+        else:
+            break
+    values = sorted(
+        (
+            (x, y, z)
+            for x, y, z in product(range(selected_degree + 1), repeat=3)
+            if x + y + z <= selected_degree
+        ),
+        key=lambda exp: (exp[0] + exp[1] + exp[2], exp),
     )
-    return values[:maximum_rank]
+    return tuple(values)
 
 
-def _cluster_basis(
-    points: np.ndarray,
+def _monomial_shift_matrix(
+    child: _HostCluster,
+    parent: _HostCluster,
+    exponents: tuple[tuple[int, int, int], ...],
+    /,
+) -> np.ndarray:
+    """Return exact shift matrix ``C`` such that ``P_parent|_child = P_child @ C``."""
+    count = len(exponents)
+    lookup = {exp: idx for idx, exp in enumerate(exponents)}
+    alpha = child.basis_scale / parent.basis_scale
+    delta = (child.center - parent.center) / parent.basis_scale
+    matrix = np.zeros((count, count), dtype=np.float64)
+    for col_a, (a0, a1, a2) in enumerate(exponents):
+        for b0 in range(a0 + 1):
+            c0 = comb(a0, b0) * (delta[0] ** (a0 - b0))
+            for b1 in range(a1 + 1):
+                c1 = c0 * comb(a1, b1) * (delta[1] ** (a1 - b1))
+                for b2 in range(a2 + 1):
+                    col_b = lookup[(b0, b1, b2)]
+                    matrix[col_b, col_a] = (
+                        c1
+                        * comb(a2, b2)
+                        * (delta[2] ** (a2 - b2))
+                        * (alpha ** (b0 + b1 + b2))
+                    )
+    return matrix
+
+
+def _leaf_moment_matrix(
+    regular_points: np.ndarray,
+    regular_weights: np.ndarray,
     cluster: _HostCluster,
     exponents: tuple[tuple[int, int, int], ...],
     /,
 ) -> np.ndarray:
-    scale = max(0.5 * cluster.diameter, np.finfo(np.float64).eps)
-    local = (points[cluster.indices] - cluster.center[None, :]) / scale
-    vandermonde = np.stack(
-        tuple(
-            local[:, 0] ** exponent[0]
-            * local[:, 1] ** exponent[1]
-            * local[:, 2] ** exponent[2]
-            for exponent in exponents
-        ),
-        axis=1,
+    pts = regular_points[cluster.indices]
+    wts = regular_weights[cluster.indices]
+    local = (pts - cluster.center[None, None, :]) / cluster.basis_scale
+    columns = tuple(
+        np.sum(
+            wts
+            * (local[:, :, 0] ** exp[0])
+            * (local[:, :, 1] ** exp[1])
+            * (local[:, :, 2] ** exp[2]),
+            axis=1,
+        )
+        for exp in exponents
     )
-    basis, _ = np.linalg.qr(vandermonde, mode="reduced")
-    return basis
+    return np.stack(columns, axis=1)
 
 
-def _laplace_block(
-    centroids: np.ndarray,
-    areas: np.ndarray,
-    target_indices: np.ndarray,
-    source_indices: np.ndarray,
-    formulation: BoundaryGalerkinFormulation,
+@dataclass(slots=True)
+class _NestedBasisHostData:
+    leaf_bases: dict[int, np.ndarray]
+    child_transfers: dict[int, np.ndarray]
+    cluster_ranks: list[int]
+    nested_defect: float
+
+
+def _build_nested_h2_bases(
+    clusters: list[_HostCluster],
+    regular_points: np.ndarray,
+    regular_weights: np.ndarray,
+    exponents: tuple[tuple[int, int, int], ...],
+    /,
+) -> _NestedBasisHostData:
+    leaf_bases: dict[int, np.ndarray] = {}
+    child_transfers: dict[int, np.ndarray] = {}
+    r_factors: dict[int, np.ndarray] = {}
+    cluster_ranks = [0] * len(clusters)
+    nested_defect = 0.0
+    tiny = float(np.finfo(np.float64).tiny)
+
+    order = sorted(range(len(clusters)), key=lambda idx: (-clusters[idx].depth, idx))
+    for cluster_index in order:
+        cluster = clusters[cluster_index]
+        if not cluster.children:
+            moments = _leaf_moment_matrix(
+                regular_points, regular_weights, cluster, exponents
+            )
+            q_leaf, r_leaf = _qr_orthonormal_factor(
+                jnp.asarray(moments, dtype=jnp.float64)
+            )
+            q_host = np.asarray(q_leaf, dtype=np.float64)
+            r_host = np.asarray(r_leaf, dtype=np.float64)
+            leaf_bases[cluster_index] = q_host
+            r_factors[cluster_index] = r_host
+            cluster_ranks[cluster_index] = q_host.shape[1]
+            continue
+
+        blocks: list[np.ndarray] = []
+        child_sizes: list[int] = []
+        for child_index in cluster.children:
+            shift = _monomial_shift_matrix(clusters[child_index], cluster, exponents)
+            blocks.append(r_factors[child_index] @ shift)
+            child_sizes.append(cluster_ranks[child_index])
+        stacked = np.vstack(blocks)
+        q_int, r_int = _qr_orthonormal_factor(jnp.asarray(stacked, dtype=jnp.float64))
+        q_host = np.asarray(q_int, dtype=np.float64)
+        r_host = np.asarray(r_int, dtype=np.float64)
+        reconstructed = q_host @ r_host
+        scale = max(float(np.max(np.abs(stacked))), tiny)
+        moment_defect = float(np.max(np.abs(stacked - reconstructed))) / scale
+        orth_defect = float(
+            np.max(np.abs(q_host.T @ q_host - np.eye(q_host.shape[1], dtype=np.float64)))
+        )
+        nested_defect = max(nested_defect, moment_defect, orth_defect)
+
+        offset = 0
+        for child_index, child_rank in zip(cluster.children, child_sizes, strict=True):
+            child_transfers[child_index] = q_host[offset : offset + child_rank]
+            offset += child_rank
+        r_factors[cluster_index] = r_host
+        cluster_ranks[cluster_index] = q_host.shape[1]
+
+    return _NestedBasisHostData(
+        leaf_bases=leaf_bases,
+        child_transfers=child_transfers,
+        cluster_ranks=cluster_ranks,
+        nested_defect=nested_defect,
+    )
+
+
+def _project_onto_cluster(
+    cluster_index: int,
+    values: np.ndarray,
+    clusters: list[_HostCluster],
+    nested: _NestedBasisHostData,
     /,
 ) -> np.ndarray:
-    differences = centroids[target_indices, None, :] - centroids[None, source_indices, :]
-    radii = np.linalg.norm(differences, axis=-1)
-    if np.any(radii <= 0.0):
-        raise ValueError("Admissible scalar blocks cannot contain coincident centroids.")
-    matrix = (
-        areas[target_indices, None] * areas[None, source_indices] / (4.0 * pi * radii)
+    """Compute ``V_cluster.T @ values`` recursively without materializing internal bases."""
+    cluster = clusters[cluster_index]
+    if not cluster.children:
+        return nested.leaf_bases[cluster_index].T @ values
+    offset = 0
+    total = np.zeros(
+        (nested.cluster_ranks[cluster_index], values.shape[1]), dtype=values.dtype
     )
-    if formulation == "strong":
-        matrix = matrix / areas[target_indices, None]
-    return matrix
+    for child_index in cluster.children:
+        child_size = clusters[child_index].indices.size
+        child_proj = _project_onto_cluster(
+            child_index,
+            values[offset : offset + child_size],
+            clusters,
+            nested,
+        )
+        total = total + nested.child_transfers[child_index].T @ child_proj
+        offset += child_size
+    return total
+
+
+def _lift_from_cluster(
+    cluster_index: int,
+    coefficients: np.ndarray,
+    clusters: list[_HostCluster],
+    nested: _NestedBasisHostData,
+    /,
+) -> np.ndarray:
+    """Compute ``V_cluster @ coefficients`` recursively without materializing internal bases."""
+    cluster = clusters[cluster_index]
+    if not cluster.children:
+        return nested.leaf_bases[cluster_index] @ coefficients
+    pieces = tuple(
+        _lift_from_cluster(
+            child_index,
+            nested.child_transfers[child_index] @ coefficients,
+            clusters,
+            nested,
+        )
+        for child_index in cluster.children
+    )
+    return np.vstack(pieces)
+
+
+@dataclass(slots=True)
+class _GalerkinBlockEvaluator3D:
+    regular_points: np.ndarray
+    regular_weights: np.ndarray
+    exception_keys: np.ndarray
+    exception_values: np.ndarray
+    areas: np.ndarray
+    face_count: int
+
+    def evaluate_row(
+        self,
+        target_indices: np.ndarray,
+        source_indices: np.ndarray,
+        local_row: int,
+        formulation: BoundaryGalerkinFormulation,
+        /,
+    ) -> np.ndarray:
+        target_face = int(target_indices[local_row])
+        tp = self.regular_points[target_face]
+        tw = self.regular_weights[target_face]
+        sp = self.regular_points[source_indices]
+        sw = self.regular_weights[source_indices]
+        pair_keys = np.int64(target_face) * self.face_count + source_indices.astype(
+            np.int64
+        )
+        is_exc, safe_pos = self._lookup_exceptions(pair_keys)
+        diff = tp[None, :, None, :] - sp[:, None, :, :]
+        radii = np.linalg.norm(diff, axis=-1)
+        safe_radii = np.where(is_exc[:, None, None], 1.0, radii)
+        if np.any(safe_radii <= 0.0):
+            raise ValueError("Admissible scalar blocks cannot contain coincident points.")
+        kernel = 1.0 / (4.0 * pi * safe_radii)
+        regular = np.sum(tw[None, :, None] * sw[:, None, :] * kernel, axis=(1, 2))
+        values = (
+            np.where(is_exc, self.exception_values[safe_pos], regular)
+            if self.exception_keys.size > 0
+            else regular
+        )
+        if formulation == "strong":
+            values = values / self.areas[target_face]
+        return values
+
+    def evaluate_column(
+        self,
+        target_indices: np.ndarray,
+        source_indices: np.ndarray,
+        local_col: int,
+        formulation: BoundaryGalerkinFormulation,
+        /,
+    ) -> np.ndarray:
+        source_face = int(source_indices[local_col])
+        tp = self.regular_points[target_indices]
+        tw = self.regular_weights[target_indices]
+        sp = self.regular_points[source_face]
+        sw = self.regular_weights[source_face]
+        pair_keys = target_indices.astype(np.int64) * self.face_count + np.int64(
+            source_face
+        )
+        is_exc, safe_pos = self._lookup_exceptions(pair_keys)
+        diff = tp[:, :, None, :] - sp[None, None, :, :]
+        radii = np.linalg.norm(diff, axis=-1)
+        safe_radii = np.where(is_exc[:, None, None], 1.0, radii)
+        if np.any(safe_radii <= 0.0):
+            raise ValueError("Admissible scalar blocks cannot contain coincident points.")
+        kernel = 1.0 / (4.0 * pi * safe_radii)
+        regular = np.sum(tw[:, :, None] * sw[None, None, :] * kernel, axis=(1, 2))
+        values = (
+            np.where(is_exc, self.exception_values[safe_pos], regular)
+            if self.exception_keys.size > 0
+            else regular
+        )
+        if formulation == "strong":
+            values = values / self.areas[target_indices]
+        return values
+
+    def _lookup_exceptions(
+        self, pair_keys: np.ndarray, /
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if self.exception_keys.size == 0:
+            zeros = np.zeros((pair_keys.size,), dtype=np.int64)
+            return np.zeros((pair_keys.size,), dtype=np.bool_), zeros
+        positions = np.searchsorted(self.exception_keys, pair_keys)
+        safe_positions = np.minimum(positions, self.exception_keys.size - 1)
+        matched = (positions < self.exception_keys.size) & (
+            self.exception_keys[safe_positions] == pair_keys
+        )
+        return matched, safe_positions
+
+
+def _pack_near_plan(
+    near_blocks: tuple[BEMLocalBlock3D, ...],
+    face_count: int,
+    dtype: np.dtype,
+    /,
+) -> ScalarNearExecutionPlan3D | None:
+    count = len(near_blocks)
+    if count == 0:
+        return None
+    max_m = max(block.values.shape[0] for block in near_blocks)
+    max_n = max(block.values.shape[1] for block in near_blocks)
+    chunk_size = min(count, _NEAR_CHUNK_SIZE)
+    num_chunks = (count + chunk_size - 1) // chunk_size
+    padded_count = num_chunks * chunk_size
+    target_indices = np.full((padded_count, max_m), face_count, dtype=np.int32)
+    source_indices = np.full((padded_count, max_n), face_count, dtype=np.int32)
+    values = np.zeros((padded_count, max_m, max_n), dtype=dtype)
+    for idx, block in enumerate(near_blocks):
+        m, n = block.values.shape
+        target_indices[idx, :m] = np.asarray(block.target_indices, dtype=np.int32)
+        source_indices[idx, :n] = np.asarray(block.source_indices, dtype=np.int32)
+        values[idx, :m, :n] = np.asarray(block.values, dtype=dtype)
+    return ScalarNearExecutionPlan3D(
+        target_indices=jnp.asarray(
+            target_indices.reshape((num_chunks, chunk_size, max_m))
+        ),
+        source_indices=jnp.asarray(
+            source_indices.reshape((num_chunks, chunk_size, max_n))
+        ),
+        values=jnp.asarray(values.reshape((num_chunks, chunk_size, max_m, max_n))),
+    )
+
+
+def _pack_h_plan(
+    h_entries: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    face_count: int,
+    dtype: np.dtype,
+    /,
+) -> ScalarHExecutionPlan3D | None:
+    if not h_entries:
+        return None
+    grouped: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
+    for depth_key, tgt_idx, src_idx, left_f, right_f in h_entries:
+        grouped.setdefault(depth_key, []).append((tgt_idx, src_idx, left_f, right_f))
+    buckets: list[ScalarHBucket3D] = []
+    for depth_key in sorted(grouped):
+        items = grouped[depth_key]
+        count = len(items)
+        max_m = max(item[0].size for item in items)
+        max_n = max(item[1].size for item in items)
+        max_r = max(1, max(item[2].shape[1] for item in items))
+        chunk_size = min(count, _H_CHUNK_SIZE)
+        num_chunks = (count + chunk_size - 1) // chunk_size
+        padded = num_chunks * chunk_size
+        tgt_arr = np.full((padded, max_m), face_count, dtype=np.int32)
+        src_arr = np.full((padded, max_n), face_count, dtype=np.int32)
+        left_arr = np.zeros((padded, max_m, max_r), dtype=dtype)
+        right_arr = np.zeros((padded, max_n, max_r), dtype=dtype)
+        for idx, (tgt_idx, src_idx, left_f, right_f) in enumerate(items):
+            m, r = left_f.shape
+            n = right_f.shape[0]
+            tgt_arr[idx, :m] = tgt_idx
+            src_arr[idx, :n] = src_idx
+            if r > 0:
+                left_arr[idx, :m, :r] = left_f
+                right_arr[idx, :n, :r] = right_f
+        buckets.append(
+            ScalarHBucket3D(
+                target_indices=jnp.asarray(
+                    tgt_arr.reshape((num_chunks, chunk_size, max_m))
+                ),
+                source_indices=jnp.asarray(
+                    src_arr.reshape((num_chunks, chunk_size, max_n))
+                ),
+                left_factors=jnp.asarray(
+                    left_arr.reshape((num_chunks, chunk_size, max_m, max_r))
+                ),
+                right_factors=jnp.asarray(
+                    right_arr.reshape((num_chunks, chunk_size, max_n, max_r))
+                ),
+            )
+        )
+    return ScalarHExecutionPlan3D(buckets=tuple(buckets))
+
+
+def _pack_h2_plan(
+    clusters: list[_HostCluster],
+    nested: _NestedBasisHostData,
+    couplings: list[tuple[int, int, np.ndarray]],
+    face_count: int,
+    dtype: np.dtype,
+    /,
+) -> ScalarH2ExecutionPlan3D | None:
+    if not couplings:
+        return None
+    cluster_count = len(clusters)
+    max_rank = max(1, max(nested.cluster_ranks))
+    leaf_ids = sorted(nested.leaf_bases)
+    max_leaf_size = max(clusters[idx].indices.size for idx in leaf_ids)
+    leaf_face_indices = np.full(
+        (len(leaf_ids), max_leaf_size), face_count, dtype=np.int32
+    )
+    leaf_bases = np.zeros((len(leaf_ids), max_leaf_size, max_rank), dtype=dtype)
+    for pos, leaf_id in enumerate(leaf_ids):
+        basis = nested.leaf_bases[leaf_id]
+        m, k = basis.shape
+        leaf_face_indices[pos, :m] = clusters[leaf_id].indices
+        leaf_bases[pos, :m, :k] = basis
+
+    edges_by_depth: dict[int, list[tuple[int, int, np.ndarray]]] = {}
+    for parent_id, parent in enumerate(clusters):
+        for child_id in parent.children:
+            child_depth = clusters[child_id].depth
+            edges_by_depth.setdefault(child_depth, []).append(
+                (child_id, parent_id, nested.child_transfers[child_id])
+            )
+    transfer_levels: list[ScalarH2TransferLevel3D] = []
+    for depth in sorted(edges_by_depth):
+        edges = edges_by_depth[depth]
+        child_ids = np.asarray([edge[0] for edge in edges], dtype=np.int32)
+        parent_ids = np.asarray([edge[1] for edge in edges], dtype=np.int32)
+        matrices = np.zeros((len(edges), max_rank, max_rank), dtype=dtype)
+        for pos, (_, _, mat) in enumerate(edges):
+            k_c, k_p = mat.shape
+            matrices[pos, :k_c, :k_p] = mat
+        transfer_levels.append(
+            ScalarH2TransferLevel3D(
+                child_clusters=jnp.asarray(child_ids),
+                parent_clusters=jnp.asarray(parent_ids),
+                transfer_matrices=jnp.asarray(matrices),
+            )
+        )
+
+    m2l_count = len(couplings)
+    chunk_size = min(m2l_count, _M2L_CHUNK_SIZE)
+    num_chunks = (m2l_count + chunk_size - 1) // chunk_size
+    padded = num_chunks * chunk_size
+    m2l_tgt = np.full((padded,), cluster_count, dtype=np.int32)
+    m2l_src = np.full((padded,), cluster_count, dtype=np.int32)
+    m2l_mat = np.zeros((padded, max_rank, max_rank), dtype=dtype)
+    for pos, (tgt_id, src_id, mat) in enumerate(couplings):
+        k_t, k_s = mat.shape
+        m2l_tgt[pos] = tgt_id
+        m2l_src[pos] = src_id
+        m2l_mat[pos, :k_t, :k_s] = mat
+
+    return ScalarH2ExecutionPlan3D(
+        leaf_cluster_ids=jnp.asarray(np.asarray(leaf_ids, dtype=np.int32)),
+        leaf_face_indices=jnp.asarray(leaf_face_indices),
+        leaf_bases=jnp.asarray(leaf_bases),
+        transfer_levels=tuple(transfer_levels),
+        m2l_target_clusters=jnp.asarray(m2l_tgt.reshape((num_chunks, chunk_size))),
+        m2l_source_clusters=jnp.asarray(m2l_src.reshape((num_chunks, chunk_size))),
+        m2l_matrices=jnp.asarray(
+            m2l_mat.reshape((num_chunks, chunk_size, max_rank, max_rank))
+        ),
+        cluster_count=cluster_count,
+        rank=max_rank,
+    )
+
+
+def _plan_resident_bytes(
+    near_plan: ScalarNearExecutionPlan3D | None,
+    h_plan: ScalarHExecutionPlan3D | None,
+    h2_plan: ScalarH2ExecutionPlan3D | None,
+    inverse_areas: Array,
+    /,
+) -> int:
+    total = inverse_areas.size * inverse_areas.dtype.itemsize
+    if near_plan is not None:
+        total += (
+            near_plan.values.size * near_plan.values.dtype.itemsize
+            + near_plan.target_indices.size * near_plan.target_indices.dtype.itemsize
+            + near_plan.source_indices.size * near_plan.source_indices.dtype.itemsize
+        )
+    if h_plan is not None:
+        for bucket in h_plan.buckets:
+            total += (
+                bucket.left_factors.size * bucket.left_factors.dtype.itemsize
+                + bucket.right_factors.size * bucket.right_factors.dtype.itemsize
+                + bucket.target_indices.size * bucket.target_indices.dtype.itemsize
+                + bucket.source_indices.size * bucket.source_indices.dtype.itemsize
+            )
+    if h2_plan is not None:
+        total += (
+            h2_plan.leaf_bases.size * h2_plan.leaf_bases.dtype.itemsize
+            + h2_plan.leaf_face_indices.size * h2_plan.leaf_face_indices.dtype.itemsize
+            + h2_plan.leaf_cluster_ids.size * h2_plan.leaf_cluster_ids.dtype.itemsize
+            + h2_plan.m2l_matrices.size * h2_plan.m2l_matrices.dtype.itemsize
+            + h2_plan.m2l_target_clusters.size
+            * h2_plan.m2l_target_clusters.dtype.itemsize
+            + h2_plan.m2l_source_clusters.size
+            * h2_plan.m2l_source_clusters.dtype.itemsize
+        )
+        for level in h2_plan.transfer_levels:
+            total += (
+                level.transfer_matrices.size * level.transfer_matrices.dtype.itemsize
+                + level.child_clusters.size * level.child_clusters.dtype.itemsize
+                + level.parent_clusters.size * level.parent_clusters.dtype.itemsize
+            )
+    return total
+
+
+def _provider_name(algorithm: ScalarFastAlgorithm3D, /) -> str:
+    match algorithm:
+        case "fmm":
+            return "laplace-fmm-3d"
+        case "h-matrix":
+            return "scalar-h-matrix-3d"
+        case "h2-matrix":
+            return "scalar-h2-matrix-3d"
+        case unknown:
+            assert_never(unknown)
+
+
+def _compress_h_blocks(
+    clusters: list[_HostCluster],
+    far_pairs: list[tuple[int, int]],
+    evaluator: _GalerkinBlockEvaluator3D,
+    policy: ScalarFastPolicy3D,
+    /,
+) -> tuple[
+    list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    int,
+    float,
+]:
+    entries: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    maximum_rank = 0
+    maximum_error = 0.0
+    for target_index, source_index in far_pairs:
+        target = clusters[target_index]
+        source = clusters[source_index]
+        t_idx = target.indices
+        s_idx = source.indices
+
+        def eval_row(
+            row: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx
+        ) -> np.ndarray:
+            return evaluator.evaluate_row(ti, si, row, policy.formulation)
+
+        def eval_col(
+            col: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx
+        ) -> np.ndarray:
+            return evaluator.evaluate_column(ti, si, col, policy.formulation)
+
+        aca = partially_pivoted_aca(
+            t_idx.size,
+            s_idx.size,
+            eval_row,
+            eval_col,
+            tolerance=policy.tolerance,
+            maximum_rank=policy.maximum_rank,
+            recompress=True,
+        )
+        if not aca.converged:
+            raise ValueError(
+                "H-matrix far block exhausted maximum_rank without meeting tolerance."
+            )
+        if aca.estimated_relative_error > policy.tolerance:
+            raise ValueError("H-matrix far block did not meet tolerance.")
+        left_host = np.asarray(aca.left_factor, dtype=np.float64)
+        right_host = np.asarray(aca.right_factor, dtype=np.float64)
+        depth_key = max(target.depth, source.depth)
+        entries.append((depth_key, t_idx, s_idx, left_host, right_host))
+        maximum_rank = max(maximum_rank, aca.rank)
+        maximum_error = max(maximum_error, aca.estimated_relative_error)
+    return entries, maximum_rank, maximum_error
+
+
+def _compress_h2_couplings(
+    clusters: list[_HostCluster],
+    far_pairs: list[tuple[int, int]],
+    nested: _NestedBasisHostData,
+    evaluator: _GalerkinBlockEvaluator3D,
+    areas: np.ndarray,
+    policy: ScalarFastPolicy3D,
+    algorithm: ScalarFastAlgorithm3D,
+    /,
+) -> tuple[list[tuple[int, int, np.ndarray]], int, float]:
+    couplings: list[tuple[int, int, np.ndarray]] = []
+    maximum_rank = 0
+    maximum_error = 0.0
+    tiny = float(np.finfo(np.float64).tiny)
+    aca_tol = min(0.25 * policy.tolerance, policy.tolerance)
+
+    for target_index, source_index in far_pairs:
+        target = clusters[target_index]
+        source = clusters[source_index]
+        t_idx = target.indices
+        s_idx = source.indices
+
+        def eval_row(
+            row: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx
+        ) -> np.ndarray:
+            return evaluator.evaluate_row(ti, si, row, "weak")
+
+        def eval_col(
+            col: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx
+        ) -> np.ndarray:
+            return evaluator.evaluate_column(ti, si, col, "weak")
+
+        aca = partially_pivoted_aca(
+            t_idx.size,
+            s_idx.size,
+            eval_row,
+            eval_col,
+            tolerance=aca_tol,
+            maximum_rank=policy.maximum_rank,
+            recompress=True,
+        )
+        if not aca.converged:
+            raise ValueError(
+                f"{algorithm} far block exhausted maximum_rank during ACA compression."
+            )
+        u_aca = np.asarray(aca.left_factor, dtype=np.float64)
+        v_aca = np.asarray(aca.right_factor, dtype=np.float64)
+        if aca.rank == 0:
+            coupling = np.zeros(
+                (
+                    nested.cluster_ranks[target_index],
+                    nested.cluster_ranks[source_index],
+                ),
+                dtype=np.float64,
+            )
+            relative_error = 0.0
+        else:
+            c_u = _project_onto_cluster(target_index, u_aca, clusters, nested)
+            c_v = _project_onto_cluster(source_index, v_aca, clusters, nested)
+            coupling = c_u @ c_v.T
+            u_par = _lift_from_cluster(target_index, c_u, clusters, nested)
+            v_par = _lift_from_cluster(source_index, c_v, clusters, nested)
+            u_perp = u_aca - u_par
+            v_perp = v_aca - v_par
+            if policy.formulation == "strong":
+                inv_a = 1.0 / areas[t_idx]
+                u_scale = u_aca * inv_a[:, None]
+                u_par_scale = u_par * inv_a[:, None]
+                u_perp_scale = u_perp * inv_a[:, None]
+            else:
+                u_scale = u_aca
+                u_par_scale = u_par
+                u_perp_scale = u_perp
+            block_norm_sq = max(
+                float(np.sum((u_scale.T @ u_scale) * (v_aca.T @ v_aca))),
+                tiny * tiny,
+            )
+            a_err = np.hstack((u_par_scale, u_perp_scale))
+            b_err = np.hstack((v_perp, v_aca))
+            err_norm_sq = max(
+                float(np.sum((a_err.T @ a_err) * (b_err.T @ b_err))),
+                0.0,
+            )
+            proj_rel_error = sqrt(err_norm_sq / block_norm_sq)
+            relative_error = aca.estimated_relative_error + proj_rel_error
+        if relative_error > policy.tolerance:
+            raise ValueError(
+                f"{algorithm} interpolation order did not meet the block tolerance."
+            )
+        couplings.append((target_index, source_index, coupling))
+        maximum_rank = max(
+            maximum_rank,
+            nested.cluster_ranks[target_index],
+            nested.cluster_ranks[source_index],
+        )
+        maximum_error = max(maximum_error, relative_error)
+    return couplings, maximum_rank, maximum_error
 
 
 def _prepare_scalar_fast_provider_3d(
@@ -378,22 +1558,32 @@ def _prepare_scalar_fast_provider_3d(
 ) -> PreparedScalarFastProvider3D:
     if not isinstance(prepared, LaplaceSingleLayerDP0Galerkin3D):
         raise TypeError("3-D scalar fast providers require Laplace DP0 Galerkin data.")
+    algorithm = parse(algorithm, ScalarFastAlgorithm3D, "algorithm")
     selected = ScalarFastPolicy3D() if policy is None else policy
     if not isinstance(selected, ScalarFastPolicy3D):
         raise TypeError("policy must be ScalarFastPolicy3D or None.")
+
     triangle_mesh = prepared._binding.region.triangle_mesh
     vertices = np.asarray(triangle_mesh.vertices, dtype=np.float64)
     faces = np.asarray(triangle_mesh.faces, dtype=np.int32)
     centroids = np.mean(vertices[faces], axis=1)
     areas = np.asarray(prepared.face_areas, dtype=np.float64)
-    clusters_host, root = _cluster_tree(centroids, selected)
-    far_pairs, near_pairs = _block_partition(clusters_host, root, selected)
+    operator_dtype = np.dtype(prepared.face_areas.dtype)
+
     exact = LaplaceDP0ExactNearProvider3D(
         prepared,
         formulation=selected.formulation,
         max_block_entries=selected.maximum_block_entries,
         max_block_workspace_bytes=selected.maximum_resident_bytes,
     )
+    pair_data = exact.weak.pair_data
+    regular_points = np.asarray(pair_data.regular_points, dtype=np.float64)
+    regular_weights = np.asarray(pair_data.regular_weights, dtype=np.float64)
+    exception_keys = np.asarray(pair_data.exception_keys, dtype=np.int64)
+    exception_values = np.asarray(pair_data.values, dtype=np.float64)
+
+    clusters_host, root = _cluster_tree(centroids, regular_points, selected)
+    far_pairs, near_pairs = _block_partition(clusters_host, root, selected)
     near_blocks = tuple(
         exact.local_block(
             clusters_host[target].indices,
@@ -401,128 +1591,62 @@ def _prepare_scalar_fast_provider_3d(
         )
         for target, source in near_pairs
     )
+    near_plan = _pack_near_plan(near_blocks, prepared.face_count, operator_dtype)
+    evaluator = _GalerkinBlockEvaluator3D(
+        regular_points=regular_points,
+        regular_weights=regular_weights,
+        exception_keys=exception_keys,
+        exception_values=exception_values,
+        areas=areas,
+        face_count=prepared.face_count,
+    )
 
-    exponents = _monomial_exponents(selected.interpolation_order, selected.maximum_rank)
-    bases_host = tuple(
-        _cluster_basis(centroids, cluster, exponents) for cluster in clusters_host
-    )
-    clusters = tuple(
-        ScalarFastCluster3D(
-            indices=jnp.asarray(cluster.indices),
-            basis=jnp.asarray(basis),
-            center=jnp.asarray(cluster.center),
-            children=cluster.children,
-            depth=cluster.depth,
-            diameter=cluster.diameter,
-        )
-        for cluster, basis in zip(clusters_host, bases_host, strict=True)
-    )
+    h_plan: ScalarHExecutionPlan3D | None = None
+    h2_plan: ScalarH2ExecutionPlan3D | None = None
     nested_defect = 0.0
-    for parent_index, parent in enumerate(clusters_host):
-        for child_index in parent.children:
-            parent_positions = {
-                int(index): position for position, index in enumerate(parent.indices)
-            }
-            rows = np.asarray(
-                [
-                    parent_positions[int(index)]
-                    for index in clusters_host[child_index].indices
-                ],
-                dtype=np.int32,
+    match algorithm:
+        case "h-matrix":
+            h_entries, maximum_rank, maximum_error = _compress_h_blocks(
+                clusters_host, far_pairs, evaluator, selected
             )
-            restricted = bases_host[parent_index][rows]
-            child_basis = bases_host[child_index]
-            transfer = child_basis.T @ restricted
-            nested_defect = max(
-                nested_defect,
-                float(np.linalg.norm(restricted - child_basis @ transfer, ord=np.inf)),
+            h_plan = _pack_h_plan(h_entries, prepared.face_count, operator_dtype)
+        case "fmm" | "h2-matrix":
+            exponents = _monomial_exponents(
+                selected.interpolation_order, selected.maximum_rank
             )
+            nested = _build_nested_h2_bases(
+                clusters_host, regular_points, regular_weights, exponents
+            )
+            nested_defect = nested.nested_defect
+            couplings, maximum_rank, maximum_error = _compress_h2_couplings(
+                clusters_host,
+                far_pairs,
+                nested,
+                evaluator,
+                areas,
+                selected,
+                algorithm,
+            )
+            h2_plan = _pack_h2_plan(
+                clusters_host, nested, couplings, prepared.face_count, operator_dtype
+            )
+        case unknown:
+            assert_never(unknown)
 
-    h_blocks: list[ScalarHBlock3D] = []
-    h2_couplings: list[ScalarH2Coupling3D] = []
-    maximum_error = 0.0
-    maximum_rank = 0
-    resident_bytes = sum(
-        block.values.size * block.values.dtype.itemsize for block in near_blocks
-    )
-    for target_index, source_index in far_pairs:
-        target = clusters_host[target_index]
-        source = clusters_host[source_index]
-        matrix = _laplace_block(
-            centroids,
-            areas,
-            target.indices,
-            source.indices,
-            selected.formulation,
-        )
-        norm = max(float(np.linalg.norm(matrix)), np.finfo(np.float64).tiny)
-        if algorithm == "h-matrix":
-            left, singular_values, right_transpose = np.linalg.svd(
-                matrix, full_matrices=False
-            )
-            threshold = selected.tolerance * norm
-            rank = int(np.sum(singular_values > threshold))
-            rank = max(rank, 1)
-            if rank > selected.maximum_rank:
-                raise ValueError(
-                    "H-matrix far block exhausted maximum_rank without meeting tolerance."
-                )
-            left_factor = left[:, :rank] * singular_values[:rank][None, :]
-            right_factor = right_transpose[:rank].T
-            approximation = left_factor @ right_factor.T
-            relative_error = float(np.linalg.norm(matrix - approximation) / norm)
-            if relative_error > selected.tolerance:
-                raise ValueError("H-matrix far block did not meet tolerance.")
-            h_blocks.append(
-                ScalarHBlock3D(
-                    target_indices=jnp.asarray(target.indices),
-                    source_indices=jnp.asarray(source.indices),
-                    left_factor=jnp.asarray(left_factor),
-                    right_factor=jnp.asarray(right_factor),
-                    relative_error=relative_error,
-                )
-            )
-            maximum_rank = max(maximum_rank, rank)
-            resident_bytes += left_factor.nbytes + right_factor.nbytes
-        else:
-            target_basis = bases_host[target_index]
-            source_basis = bases_host[source_index]
-            coupling = target_basis.T @ matrix @ source_basis
-            approximation = target_basis @ coupling @ source_basis.T
-            relative_error = float(np.linalg.norm(matrix - approximation) / norm)
-            if relative_error > selected.tolerance:
-                raise ValueError(
-                    f"{algorithm} interpolation order did not meet the block tolerance."
-                )
-            h2_couplings.append(
-                ScalarH2Coupling3D(
-                    matrix=jnp.asarray(coupling),
-                    target_cluster=target_index,
-                    source_cluster=source_index,
-                    relative_error=relative_error,
-                )
-            )
-            maximum_rank = max(maximum_rank, target_basis.shape[1], source_basis.shape[1])
-            resident_bytes += coupling.nbytes
-        maximum_error = max(maximum_error, relative_error)
-    resident_bytes += sum(basis.nbytes for basis in bases_host)
+    inverse_areas = jnp.reciprocal(prepared.face_areas)
+    resident_bytes = _plan_resident_bytes(near_plan, h_plan, h2_plan, inverse_areas)
     if resident_bytes > selected.maximum_resident_bytes:
         raise ValueError("Fast BEM prepared storage exceeds maximum_resident_bytes.")
 
-    provider_name = {
-        "fmm": "laplace-fmm-3d",
-        "h-matrix": "scalar-h-matrix-3d",
-        "h2-matrix": "scalar-h2-matrix-3d",
-    }[algorithm]
     envelope = BEMExecutionEnvelope(
         ambient_dimension=3,
         pde="laplace",
         geometry="closed-oriented-triangular-surface",
         formulation=f"dp0-galerkin-single-layer-{selected.formulation}",
-        provider=provider_name,
-        precision=np.dtype(areas.dtype).name,
+        provider=_provider_name(algorithm),
+        precision=operator_dtype.name,
         resource_evidence=(
-            f"clusters={len(clusters)}",
+            f"clusters={len(clusters_host)}",
             f"far-blocks={len(far_pairs)}",
             f"exact-near-blocks={len(near_blocks)}",
             f"resident-bytes={resident_bytes}",
@@ -530,6 +1654,7 @@ def _prepare_scalar_fast_provider_3d(
         error_evidence=(
             f"maximum-independent-block-relative-error={maximum_error}",
             "exact-near-prepared-quadrature-parity",
+            "partially-pivoted-aca-far-compression",
         ),
         non_goals=(
             "continuum-error-certification",
@@ -544,7 +1669,7 @@ def _prepare_scalar_fast_provider_3d(
             "algorithm": algorithm,
             "policy": selected.policy_id,
             "envelope": envelope.envelope_id,
-            "clusters": len(clusters),
+            "clusters": len(clusters_host),
             "far": len(far_pairs),
             "near": len(near_blocks),
             "rank": maximum_rank,
@@ -555,7 +1680,7 @@ def _prepare_scalar_fast_provider_3d(
     )
     evidence = ScalarFastEvidence3D(
         algorithm=algorithm,
-        cluster_count=len(clusters),
+        cluster_count=len(clusters_host),
         far_block_count=len(far_pairs),
         exact_near_block_count=len(near_blocks),
         maximum_depth=max(cluster.depth for cluster in clusters_host),
@@ -578,10 +1703,10 @@ def _prepare_scalar_fast_provider_3d(
         }
     )
     return PreparedScalarFastProvider3D(
-        clusters=clusters,
-        h_blocks=tuple(h_blocks),
-        h2_couplings=tuple(h2_couplings),
-        near_blocks=near_blocks,
+        h_plan=h_plan,
+        h2_plan=h2_plan,
+        near_plan=near_plan,
+        inverse_areas=inverse_areas,
         evidence=evidence,
         envelope=envelope,
         algorithm=algorithm,
@@ -622,10 +1747,12 @@ def prepare_scalar_h2_matrix_provider_3d(
 
 
 __all__ = [
+    "ACAFactorizationResult",
     "PreparedScalarFastProvider3D",
     "ScalarFastAlgorithm3D",
     "ScalarFastEvidence3D",
     "ScalarFastPolicy3D",
+    "partially_pivoted_aca",
     "prepare_scalar_fmm_provider_3d",
     "prepare_scalar_h_matrix_provider_3d",
     "prepare_scalar_h2_matrix_provider_3d",

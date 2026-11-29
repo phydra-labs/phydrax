@@ -270,8 +270,13 @@ class MortonAddressPlan(StrictModule):
         upper = jnp.asarray(self.upper)
         extent = upper - lower
         resolution = jnp.asarray(self.resolution, dtype=extent.dtype)
-        physical_lower = lower + extent * integer_lower.astype(extent.dtype) / resolution
-        widths = extent * jnp.exp2(-level_values.astype(extent.dtype))[..., None]
+        lead = (1,) * (integer_lower.ndim - 1)
+        lower_b = lower.reshape(lead + (self.dimension,))
+        extent_b = extent.reshape(lead + (self.dimension,))
+        physical_lower = (
+            lower_b + extent_b * integer_lower.astype(extent.dtype) / resolution
+        )
+        widths = extent_b * jnp.exp2(-level_values.astype(extent.dtype))[..., None]
         physical_upper = physical_lower + widths
         return MortonCellGeometry(
             lower=physical_lower,
