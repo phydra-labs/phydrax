@@ -305,11 +305,13 @@ def _stencil_spans(
     depth = address_plan.maximum_depth
     coordinates = rows.coordinates
     dtype = coordinates.dtype
-    offsets = jnp.asarray(_stencil_offsets(dimension))
-    lower = jnp.asarray(address_plan.lower, dtype=dtype)
-    extent = jnp.asarray(address_plan.upper, dtype=dtype) - lower
-    periodic = jnp.asarray(address_plan.periodic_axes, dtype=jnp.bool_)
+    offsets = jnp.asarray(_stencil_offsets(dimension), dtype=jnp.int64)[None, :, :]
+    lower = jnp.asarray(address_plan.lower, dtype=dtype)[None, :]
+    extent = jnp.asarray(address_plan.upper, dtype=dtype)[None, :] - lower
+    periodic_2d = jnp.asarray(address_plan.periodic_axes, dtype=jnp.bool_)[None, :]
+    periodic_3d = periodic_2d[:, None, :]
     infinity = jnp.asarray(jnp.inf, dtype=dtype)
+    zero = jnp.asarray(0.0, dtype=dtype)
 
     shift = (depth - level).astype(jnp.int64)
     cells = rows.integer_coordinates >> shift[:, None]
@@ -317,11 +319,11 @@ def _stencil_spans(
     scale = jnp.exp2(-level.astype(dtype))[:, None]
     width = extent * scale
     cell_lower = lower + extent * (cells.astype(dtype) * scale)
-    below = jnp.maximum(coordinates - cell_lower, 0)
-    above = jnp.maximum(cell_lower + width - coordinates, 0)
+    below = jnp.maximum(coordinates - cell_lower, zero)
+    above = jnp.maximum(cell_lower + width - coordinates, zero)
     # A periodic axis with at most three cells is covered completely by the
     # distinct stencil offsets; its neighbor distances are bounded below by 0.
-    wraps = periodic & (resolution <= 3)
+    wraps = periodic_2d & (resolution <= 3)
 
     neighbors = cells[:, None, :] + offsets
     axis_resolution = resolution[:, None, :]
@@ -331,14 +333,14 @@ def _stencil_spans(
         | ((offsets == -1) & (axis_resolution >= 2))
         | ((offsets == 1) & (axis_resolution >= 3))
     )
-    axis_valid = jnp.where(periodic, distinct, in_range)
-    neighbors = jnp.where(periodic, jnp.mod(neighbors, axis_resolution), neighbors)
+    axis_valid = jnp.where(periodic_3d, distinct, in_range)
+    neighbors = jnp.where(periodic_3d, jnp.mod(neighbors, axis_resolution), neighbors)
     axis_distance = jnp.where(
         offsets < 0,
         below[:, None, :],
-        jnp.where(offsets > 0, above[:, None, :], 0),
+        jnp.where(offsets > 0, above[:, None, :], zero),
     )
-    axis_distance = jnp.where(wraps[:, None, :], 0, axis_distance)
+    axis_distance = jnp.where(wraps[:, None, :], zero, axis_distance)
     cell_valid = jnp.all(axis_valid, axis=-1)
     box_distance = jnp.sqrt(jnp.sum(axis_distance * axis_distance, axis=-1))
     visited = cell_valid & (box_distance - margin <= prune[:, None])
@@ -346,8 +348,8 @@ def _stencil_spans(
         jnp.where(cell_valid & ~visited, box_distance, infinity), axis=1
     )
 
-    lower_open = jnp.where(periodic, wraps, cells <= 1)
-    upper_open = jnp.where(periodic, wraps, cells >= resolution - 2)
+    lower_open = jnp.where(periodic_2d, wraps, cells <= 1)
+    upper_open = jnp.where(periodic_2d, wraps, cells >= resolution - 2)
     lower_gap = jnp.where(lower_open, infinity, below + width)
     upper_gap = jnp.where(upper_open, infinity, above + width)
     block_radius = jnp.min(jnp.minimum(lower_gap, upper_gap), axis=1)
