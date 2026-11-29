@@ -18,9 +18,10 @@ run with the system ``PATH`` and explicit tool paths, CMake ignores those
 prefixes, and MLX's network ``FetchContent`` steps are replaced by locked
 archives. ``--python`` is only used to run the companion's PEP 517 backend.
 
-Dependency builds (LLVM/MLIR, MLX) are reused only when their recorded input key
-is identical. ``--dependencies-only`` stops after them; it never produces a
-wheel. Evidence is written to ``--output`` on success and on failure.
+Dependency builds (LLVM/MLIR, MLX) are reused only when their input key and
+installed file inventory still match. ``--dependencies-only`` stops after them;
+it never produces a wheel. Evidence is written to ``--output`` on success and
+on failure.
 
 The canonical ``phydrax/_jax_indexing.py`` is a build input and is packaged as
 ``phydrax_metal/_jax_indexing.py`` with its own asset hash. The companion remains
@@ -36,6 +37,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -557,6 +559,86 @@ def prepare_sources(
     return trees
 
 
+def _installed_link_destination(
+    prefix: Path, directories: set[Path], link: Path, target: str
+) -> str:
+    destination = link.parent / target
+    if destination.is_relative_to(prefix):
+        parts = destination.relative_to(prefix).parts
+        directory = prefix
+        for part in parts[:-1]:
+            directory = directory.parent if part == ".." else directory / part
+            if directory not in directories:
+                break
+        else:
+            if parts and parts[-1] != "..":
+                return (directory / parts[-1]).relative_to(prefix).as_posix()
+    raise BuildFailure(f"Install link leaves its owned prefix: {link} -> {target}")
+
+
+def _dependency_stamp_payload(prefix: Path, stamp: Path, key: str) -> bytes:
+    if not stat.S_ISDIR(prefix.lstat().st_mode):
+        raise BuildFailure(f"Install prefix is not a directory: {prefix}")
+    inventory: dict[str, Json] = {}
+    links: dict[Path, str] = {}
+    directories = {prefix}
+    pending = [prefix]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if path == stamp:
+                    continue
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    directories.add(path)
+                    pending.append(path)
+                    continue
+                relative = path.relative_to(prefix).as_posix()
+                if stat.S_ISREG(mode):
+                    inventory[relative] = {
+                        "mode": stat.S_IMODE(mode),
+                        "sha256": file_hash(path),
+                    }
+                elif stat.S_ISLNK(mode):
+                    target = os.readlink(path)
+                    links[path] = target
+                    inventory[relative] = {"target": target}
+                else:
+                    raise BuildFailure(f"Unsupported installed file type: {path}")
+    if not inventory:
+        raise BuildFailure(f"Empty dependency install: {prefix}")
+
+    # Check every hop before following any link. Real directories are the only
+    # supported intermediate components; chains must end at an installed file.
+    for link, target in links.items():
+        destination = _installed_link_destination(prefix, directories, link, target)
+        if destination not in inventory:
+            raise BuildFailure(f"Install link lacks a file target: {link} -> {target}")
+    for link in links:
+        if not stat.S_ISREG(link.stat().st_mode):
+            raise BuildFailure(f"Install link does not resolve to a regular file: {link}")
+    return canonical({"input_key": key, "inventory": inventory})
+
+
+def _reuse_dependency_install(prefix: Path, stamp: Path, key: str) -> bool:
+    try:
+        if not stat.S_ISDIR(prefix.lstat().st_mode) or not stat.S_ISREG(
+            stamp.lstat().st_mode
+        ):
+            return False
+        previous = stamp.read_bytes()
+        record = json.loads(previous)
+        return (
+            isinstance(record, dict)
+            and record.get("input_key") == key
+            and isinstance(record.get("inventory"), dict)
+            and previous == _dependency_stamp_payload(prefix, stamp, key)
+        )
+    except (BuildFailure, OSError, RecursionError, ValueError):
+        return False
+
+
 def dependency(
     config: Configuration,
     evidence: Evidence,
@@ -567,16 +649,20 @@ def dependency(
     key_material: Json,
 ) -> Path:
     prefix = config.build_dir / "prefix" / name
-    stamp = prefix / ".phydrax-metal-input"
+    work = config.build_dir / "work" / name
+    if prefix.parent.is_symlink() or work.parent.is_symlink():
+        raise BuildFailure(f"{name} dependency roots must not be symlinks")
+    stamp = prefix / ".phydrax-metal-install.json"
     key = digest(canonical({"arguments": list(arguments), "inputs": key_material}))
-    if stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == key:
+    if _reuse_dependency_install(prefix, stamp, key):
         evidence.add(
             "steps", {"step": "reuse-dependency", "name": name, "input_key": key}
         )
         return prefix
-    work = config.build_dir / "work" / name
     for stale in (work, prefix):
-        if stale.exists():
+        if stale.is_symlink() or not stale.is_dir():
+            stale.unlink(missing_ok=True)
+        else:
             shutil.rmtree(stale)
     run(
         evidence,
@@ -607,7 +693,13 @@ def dependency(
         environment,
         cwd=config.build_dir,
     )
-    stamp.write_text(key + "\n", encoding="utf-8")
+    if stamp.is_symlink() or stamp.exists():
+        raise BuildFailure(f"Install used the reserved dependency stamp path: {stamp}")
+    payload = _dependency_stamp_payload(prefix, stamp, key)
+    with tempfile.TemporaryDirectory(dir=prefix) as directory:
+        pending = Path(directory) / stamp.name
+        pending.write_bytes(payload)
+        pending.replace(stamp)
     evidence.add("steps", {"step": "built-dependency", "name": name, "input_key": key})
     return prefix
 

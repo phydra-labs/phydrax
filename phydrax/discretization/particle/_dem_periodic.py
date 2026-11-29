@@ -15,6 +15,7 @@ from jax.typing import ArrayLike, DTypeLike
 
 from phydrax.ein import contract
 
+from ..._exact_kernels import exact_kernel_parallelism
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._meshcore import delaunay_3d
 from ..._strict import StrictModule
@@ -1174,7 +1175,7 @@ class AlphaShapeMembraneConfinementPlan(StrictModule, NonTrainableState):
         if not np.isfinite(p_conf) or p_conf < 0.0:
             raise ValueError("confining_pressure must be finite and nonnegative.")
 
-        tetrahedra, _ = delaunay_3d(pts)
+        tetrahedra, _ = delaunay_3d(pts, parallelism=exact_kernel_parallelism())
         circumradii = _tetrahedron_circumradii(pts, tetrahedra)
         kept = tetrahedra[circumradii < self.alpha]
         triangles = _extract_alpha_boundary_triangles(pts, kept)

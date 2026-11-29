@@ -41,6 +41,30 @@ An unavailable or conflicting MPS runtime is an error, not permission to fall
 back to CPU. Pure inspection uses `metal_environment(initialize_backend=False)`;
 it does not discover devices. The default inspection explicitly probes MPS.
 
+## Source-build dependency cache
+
+A dependency cache hit requires both matching build inputs and matching files
+under that dependency's install prefix. The builder checks regular-file
+contents and permissions, and accepts symlinks only to files within the prefix.
+Missing, changed, or unrecorded files trigger a rebuild of that dependency.
+Interrupted installs do not leave a reusable stamp.
+
+To measure warm cache validation without building LLVM or MLX, run this from
+the checkout with CMake, Ninja, and pytest available. Each repeat installs a
+tiny CMake project during setup; the timed operation only validates and reuses it.
+
+```sh
+python -m timeit -n 100 -r 5 -s '
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from tests.unit.test_metal_build_tools import _install_tiny_dependency, _tiny_cmake_project
+temporary = TemporaryDirectory()
+project = _tiny_cmake_project(Path(temporary.name))
+_install_tiny_dependency(*project)
+assert _install_tiny_dependency(*project)[1].record["commands"] == []
+' '_install_tiny_dependency(*project)'
+```
+
 ## Numerical precision is distinct from index width
 
 Apple GPU arithmetic in this profile is float32 or complex64. Exact int64 and

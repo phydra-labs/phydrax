@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from phydrax._meshcore import MeshcoreError, MeshcoreStatus
 from phydrax.discretization.particle import (
     advance_capillary_invasion,
     build_dfn_facet_bond_map,
@@ -138,6 +139,31 @@ def test_bounded_topology_determinism_and_face_classification() -> None:
     epoch_hull = build_pfv_topology(pts, radii)
     assert epoch_hull.boundary_mode == "convex_hull"
     assert epoch_hull.cell_count >= epoch_a.cell_count
+
+
+@pytest.mark.meshcore
+def test_pfv_tetrahedron_limit_counts_virtual_wall_cells() -> None:
+    pts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    radii = np.full(4, 0.1, dtype=np.float64)
+    hull = build_pfv_topology(pts, radii, max_tetrahedra=1)
+    assert hull.cell_count == 1
+    np.testing.assert_array_equal(np.sort(np.asarray(hull.tetrahedra)[0]), [0, 1, 2, 3])
+    bounds = (np.full(3, -1.0, dtype=np.float64), np.full(3, 2.0, dtype=np.float64))
+    with pytest.raises(MeshcoreError, match="max_tetrahedra=1") as failure:
+        build_pfv_topology(pts, radii, bounds=bounds, max_tetrahedra=1)
+    assert failure.value.status == MeshcoreStatus.CAPACITY_EXCEEDED
+
+
+@pytest.mark.meshcore
+def test_pfv_tetrahedron_limit_counts_periodic_images() -> None:
+    pts, radii, box = _periodic_packing()
+    epoch = build_pfv_topology(pts, radii, periodic_box=box)
+    with pytest.raises(MeshcoreError) as failure:
+        build_pfv_topology(pts, radii, periodic_box=box, max_tetrahedra=epoch.cell_count)
+    assert failure.value.status == MeshcoreStatus.CAPACITY_EXCEEDED
 
 
 @pytest.mark.meshcore

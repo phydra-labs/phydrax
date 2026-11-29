@@ -5814,10 +5814,11 @@ class PreparedAtomisticCampaign:
         maximum_rounds: int,
         session: IterationSession | None = None,
     ) -> AtomisticCampaignState:
-        """Run rounds until every task is terminal and every output is durable."""
+        """Run full rounds from a refilled state of this campaign."""
         rounds = int(maximum_rounds)
         if rounds < 1:
             raise ValueError("maximum_rounds must be positive.")
+        self._require(state, _Phase.REFILLED)
         for _ in range(rounds):
             if state.complete:
                 break

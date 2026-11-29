@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 from collections.abc import Callable
 from fractions import Fraction
@@ -26,7 +27,7 @@ from phydrax._external_resource import (
     ResourceLimits,
     ResourceReadError,
 )
-from phydrax._external_runtime import pin_executable
+from phydrax._external_runtime import ExternalRuntimeError, pin_executable
 from phydrax.interchange import (
     OpenPMDADIOS2Provider,
     OpenPMDMeshError,
@@ -477,6 +478,74 @@ def test_stream_writer_refuses_the_total_byte_budget_before_publishing(
     with pytest.raises(ResourceReadError, match="maximum_total_bytes"):
         writer.write(_reduced_state(plan, dt), step_size=dt)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_stream_writer_adios2_admits_actual_artifact_bytes(tmp_path: Path) -> None:
+    executable = tmp_path / "openpmd-pipe"
+    launches = tmp_path / "launches"
+    executable.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "set -- pic_*.h5\n"
+        'test "$(/usr/bin/wc -c < "$1")" -gt 18\n'
+        "member=${1%.h5}\n"
+        f"""printf '%s\\n' "$member" >> {shlex.quote(str(launches))}\n"""
+        "printf 'provider diagnostic larger than the stream budget\\n'\n"
+        'bp="$member.bp"\n'
+        '/bin/mkdir "$bp"\n'
+        "chunk=abc\n"
+        'if [ "$member" = pic_2 ]; then chunk=abcd; fi\n'
+        """for file in data.0 md.0 md.idx; do printf '%s' "$chunk" > "$bp/$file"; done\n"""
+    )
+    executable.chmod(0o755)
+    provider = OpenPMDADIOS2Provider(
+        pin_executable(executable, version="test", license_id="MIT")
+    )
+    destination = tmp_path / "stream"
+    destination.mkdir()
+    plan = _reduced_plan()
+    dt = 0.5 * plan.solver.field.stable_dt
+    writer = OpenPMDPICStreamWriter(
+        destination,
+        OpenPMDPICLayout(plan, _code_scale(), _MASSES),
+        limits=_limits(),
+        maximum_iterations=3,
+        maximum_total_bytes=18,
+        provider=provider,
+    )
+    initial = _reduced_state(plan, dt)
+    step_one = plan.step_detailed(initial, dt)
+    assert step_one.successful
+    step_two = plan.step_detailed(step_one.accepted_state, dt)
+    assert step_two.successful
+
+    first = writer.write(initial, step_size=dt)
+    assert first is not None
+    assert first.path == destination / "pic_0.bp"
+    assert first.size_bytes == writer.total_bytes == 9
+
+    with pytest.raises(ExternalRuntimeError, match="maximum_total_bytes"):
+        writer.write(step_two, step_size=dt)
+    assert list(destination.iterdir()) == [first.path]
+    assert writer.receipts == (first,)
+    assert writer.total_bytes == 9
+
+    # An earlier step can still be published, using exactly the bytes remaining.
+    second = writer.write(step_one, step_size=dt)
+    assert second is not None
+    assert second.path == destination / "pic_1.bp"
+    assert second.size_bytes == 9
+    assert writer.total_bytes == 18
+
+    with pytest.raises(ResourceReadError, match="maximum_total_bytes"):
+        writer.write(step_two, step_size=dt)
+    assert launches.read_text() == "pic_0\npic_2\npic_1\n"
+    assert sorted(destination.iterdir()) == [first.path, second.path]
+    assert writer.receipts == (first, second)
+    assert writer.total_bytes == sum(
+        path.stat().st_size for path in destination.glob("*.bp/*")
+    )
+    assert writer.write(step_one, step_size=dt) is None
 
 
 def test_stream_writer_adios2_provider_route(tmp_path: Path) -> None:

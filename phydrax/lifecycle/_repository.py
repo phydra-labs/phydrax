@@ -604,26 +604,8 @@ class POSIXArtifactRepository:
         metadata: Mapping[str, str] | Sequence[tuple[str, str]] = (),
         committed_at: int | None = None,
     ) -> ArtifactManifest:
-        self._validate_transaction(transaction)
-        manifest = ArtifactManifest(
-            self.provider_id,
-            transaction.artifact_id,
-            transaction.transaction_id,
-            transaction.base_manifest_id,
-            chunks,
-            metadata=metadata,
-            committed_at=_now() if committed_at is None else committed_at,
-        )
-        self._validate_staged_manifest(transaction, manifest)
-        manifest_payload = _json_bytes(manifest.to_record(), self.maximum_metadata_bytes)
-        manifest_sha = hashlib.sha256(manifest_payload).hexdigest()
-        marker = _commit_marker(transaction, manifest, manifest_sha)
-        marker_payload = _json_bytes(marker, self.maximum_metadata_bytes)
-        pointer = _pointer_record(transaction, manifest, manifest_sha)
-        pointer_payload = _json_bytes(pointer, _POINTER_LIMIT)
-        attempt = self._attempt_path(transaction.attempt_id)
-
         with self._exclusive_lock():
+            self._validate_transaction(transaction)
             current = self._read_pointer_optional(transaction.artifact_id)
             if (
                 current is not None
@@ -635,13 +617,32 @@ class POSIXArtifactRepository:
                 raise RepositoryConflictError(
                     "Artifact pointer changed after this transaction began."
                 )
+            attempt = self._attempt_path(transaction.attempt_id)
+            manifest_path = attempt / "manifest.json"
+            marker_path = attempt / "COMMIT"
+            staged_manifest = self._read_commit_file_optional(manifest_path)
+            staged_marker = self._read_commit_file_optional(marker_path)
+            manifest, manifest_payload, marker_payload, pointer_payload = _prepare_commit(
+                transaction,
+                chunks,
+                metadata,
+                committed_at,
+                staged_manifest,
+                staged_marker,
+                self.maximum_metadata_bytes,
+            )
+            self._validate_staged_manifest(transaction, manifest)
             self._fail("before_manifest")
-            self._create_or_verify_immutable(attempt / "manifest.json", manifest_payload)
-            _fsync_directory(attempt)
+            if staged_manifest is None:
+                self._atomic_create_immutable(manifest_path, manifest_payload)
+            else:
+                self._fsync_repository_directory(attempt)
             self._fail("after_manifest")
             self._fail("before_commit_marker")
-            self._create_or_verify_immutable(attempt / "COMMIT", marker_payload)
-            _fsync_directory(attempt)
+            if staged_marker is None:
+                self._atomic_create_immutable(marker_path, marker_payload)
+            else:
+                self._fsync_repository_directory(attempt)
             self._fail("after_commit_marker")
             self._fail("before_pointer")
             self._replace_pointer(transaction.artifact_id, pointer_payload)
@@ -1559,29 +1560,11 @@ class POSIXArtifactRepository:
             finally:
                 os.unlink(temporary_name, dir_fd=parent)
 
-    def _create_or_verify_immutable(self, path: Path, payload: bytes, /) -> None:
-        temporary_name = f".{path.name}.{secrets.token_hex(16)}.immutable.tmp"
-        with self._open_parent_descriptor(path) as (parent, name):
-            self._create_immutable_at(parent, temporary_name, payload)
-            try:
-                try:
-                    os.link(
-                        temporary_name,
-                        name,
-                        src_dir_fd=parent,
-                        dst_dir_fd=parent,
-                        follow_symlinks=False,
-                    )
-                except FileExistsError:
-                    existing = self._read_bounded_file(path, len(payload))
-                    if existing != payload:
-                        raise RepositoryConflictError(
-                            f"Immutable repository object {name!r} conflicts."
-                        )
-                else:
-                    os.fsync(parent)
-            finally:
-                os.unlink(temporary_name, dir_fd=parent)
+    def _read_commit_file_optional(self, path: Path, /) -> bytes | None:
+        try:
+            return self._read_bounded_file(path, self.maximum_metadata_bytes)
+        except FileNotFoundError:
+            return None
 
     def _unlink_existing(self, path: Path, /) -> None:
         with self._open_parent_descriptor(path) as (parent, name):
@@ -1695,6 +1678,7 @@ class S3ArtifactRepository:
         *,
         encoding: ChunkEncoding = "identity",
     ) -> ChunkRecord:
+        self._validate_transaction_provider(transaction)
         self._validate_transaction(transaction)
         logical = _identifier(logical_name, "logical_name")
         index_ = _nonnegative(index, "index")
@@ -1728,38 +1712,52 @@ class S3ArtifactRepository:
         metadata: Mapping[str, str] | Sequence[tuple[str, str]] = (),
         committed_at: int | None = None,
     ) -> ArtifactManifest:
-        self._validate_transaction(transaction)
-        manifest = ArtifactManifest(
-            self.provider_id,
-            transaction.artifact_id,
-            transaction.transaction_id,
-            transaction.base_manifest_id,
-            chunks,
-            metadata=metadata,
-            committed_at=_now() if committed_at is None else committed_at,
-        )
-        self._validate_staged_manifest(transaction, manifest)
-        manifest_payload = _json_bytes(manifest.to_record(), self.maximum_metadata_bytes)
-        manifest_sha = hashlib.sha256(manifest_payload).hexdigest()
-        marker_payload = _json_bytes(
-            _commit_marker(transaction, manifest, manifest_sha),
-            self.maximum_metadata_bytes,
-        )
-        pointer_payload = _json_bytes(
-            _pointer_record(transaction, manifest, manifest_sha), _POINTER_LIMIT
-        )
-        self._fail("before_manifest")
-        self._create_or_verify_object(
-            self._manifest_key(transaction.attempt_id), manifest_payload
-        )
-        self._fail("after_manifest")
-        self._fail("before_commit_marker")
-        self._create_or_verify_object(
-            self._commit_key(transaction.attempt_id), marker_payload
-        )
-        self._fail("after_commit_marker")
+        self._validate_transaction_provider(transaction)
         guard = self._acquire_artifact_guard(transaction.artifact_id)
         try:
+            self._validate_transaction(transaction)
+            current = self._read_pointer_optional(transaction.artifact_id)
+            pointer = None if current is None else _json_record(current.data)
+            if (
+                pointer is not None
+                and pointer["transaction_id"] == transaction.transaction_id
+            ):
+                raise ObjectPreconditionError("Transaction is already committed.")
+            current_token = None if current is None else current.metadata.etag
+            current_manifest_id = None if pointer is None else pointer["manifest_id"]
+            if (
+                current_token != transaction.base_pointer_token
+                or current_manifest_id != transaction.base_manifest_id
+            ):
+                raise ObjectPreconditionError(
+                    "Artifact pointer changed after this transaction began."
+                )
+            manifest_key = self._manifest_key(transaction.attempt_id)
+            marker_key = self._commit_key(transaction.attempt_id)
+            staged_manifest = self._read_object_optional(
+                manifest_key, self.maximum_metadata_bytes
+            )
+            staged_marker = self._read_object_optional(
+                marker_key, self.maximum_metadata_bytes
+            )
+            manifest, manifest_payload, marker_payload, pointer_payload = _prepare_commit(
+                transaction,
+                chunks,
+                metadata,
+                committed_at,
+                None if staged_manifest is None else staged_manifest.data,
+                None if staged_marker is None else staged_marker.data,
+                self.maximum_metadata_bytes,
+            )
+            self._validate_staged_manifest(transaction, manifest)
+            self._fail("before_manifest")
+            if staged_manifest is None:
+                self.client.create_object(manifest_key, manifest_payload)
+            self._fail("after_manifest")
+            self._fail("before_commit_marker")
+            if staged_marker is None:
+                self.client.create_object(marker_key, marker_payload)
+            self._fail("after_commit_marker")
             self._fail("before_pointer")
             pointer_key = self._pointer_key(transaction.artifact_id)
             if transaction.base_pointer_token is None:
@@ -2123,11 +2121,15 @@ class S3ArtifactRepository:
         return report
 
     @checked
-    def _validate_transaction(self, transaction: RepositoryTransaction, /) -> None:
+    def _validate_transaction_provider(
+        self, transaction: RepositoryTransaction, /
+    ) -> None:
         if transaction.provider_id != self.provider_id:
             raise RepositoryConflictError(
                 "Transaction provider does not match repository."
             )
+
+    def _validate_transaction(self, transaction: RepositoryTransaction, /) -> None:
         persisted = RepositoryTransaction.from_record(
             _json_record(
                 self.client.read_object(
@@ -2170,15 +2172,6 @@ class S3ArtifactRepository:
             raise RepositoryConflictError("Manifest provider does not match repository.")
         if chunk.chunk_id not in {item.chunk_id for item in manifest.chunks}:
             raise RepositoryConflictError("Chunk is not present in the manifest.")
-
-    def _create_or_verify_object(self, key: str, payload: bytes, /) -> None:
-        existing = self._read_object_optional(key, len(payload))
-        if existing is None:
-            self.client.create_object(key, payload)
-        elif existing.data != payload:
-            raise RepositoryConflictError(
-                f"Immutable repository object {key!r} conflicts."
-            )
 
     def _read_pointer_optional(self, artifact: str, /) -> ObjectValue | None:
         value = self._read_object_optional(self._pointer_key(artifact), _POINTER_LIMIT)
@@ -2451,6 +2444,64 @@ class S3ArtifactRepository:
     def _fail(self, point: str, /) -> None:
         if self.failure_injector is not None:
             self.failure_injector(point)
+
+
+def _prepare_commit(
+    transaction: RepositoryTransaction,
+    chunks: Sequence[ChunkRecord],
+    metadata: Mapping[str, str] | Sequence[tuple[str, str]],
+    committed_at: int | None,
+    staged_manifest: bytes | None,
+    staged_marker: bytes | None,
+    maximum_metadata_bytes: int,
+    /,
+) -> tuple[ArtifactManifest, bytes, bytes, bytes]:
+    staged = None
+    if staged_manifest is not None:
+        record = _json_record(staged_manifest)
+        try:
+            staged = ArtifactManifest.from_record(record)
+        except (KeyError, TypeError, ValueError) as error:
+            raise RepositoryCorruptionError("Staged manifest is invalid.") from error
+        if (
+            staged.provider_id != transaction.provider_id
+            or staged.artifact_id != transaction.artifact_id
+            or staged.transaction_id != transaction.transaction_id
+            or staged.base_manifest_id != transaction.base_manifest_id
+        ):
+            raise RepositoryCorruptionError(
+                "Staged manifest does not match its transaction."
+            )
+    elif staged_marker is not None:
+        raise RepositoryCorruptionError("Commit marker has no manifest.")
+
+    if committed_at is None:
+        committed_at = _now() if staged is None else staged.committed_at
+    manifest = ArtifactManifest(
+        transaction.provider_id,
+        transaction.artifact_id,
+        transaction.transaction_id,
+        transaction.base_manifest_id,
+        chunks,
+        metadata=metadata,
+        committed_at=committed_at,
+    )
+    manifest_payload = _json_bytes(manifest.to_record(), maximum_metadata_bytes)
+    if staged is not None and staged_manifest != manifest_payload:
+        if staged_manifest != _json_bytes(staged.to_record(), maximum_metadata_bytes):
+            raise RepositoryCorruptionError("Staged manifest bytes are not canonical.")
+        raise RepositoryConflictError("Staged manifest conflicts with this commit.")
+
+    manifest_sha = hashlib.sha256(manifest_payload).hexdigest()
+    marker_payload = _json_bytes(
+        _commit_marker(transaction, manifest, manifest_sha), maximum_metadata_bytes
+    )
+    if staged_marker is not None and staged_marker != marker_payload:
+        raise RepositoryCorruptionError("Staged commit marker and manifest disagree.")
+    pointer_payload = _json_bytes(
+        _pointer_record(transaction, manifest, manifest_sha), _POINTER_LIMIT
+    )
+    return manifest, manifest_payload, marker_payload, pointer_payload
 
 
 def _published_manifest_ids(

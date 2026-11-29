@@ -317,11 +317,17 @@ adds typed `checkpoint`, `publish`, or `stop` actions through
 `ProductionTriggerBinding`. Scalar moments bind directly; each trigger consuming a
 vector moment must declare its flattened component explicitly. Inactive capacity at
 the end of a compiled segment never invokes the numerical method.
+A value exactly at the trigger threshold activates it. With zero hysteresis it
+rearms only on the inactive side; rejected steps neither fire nor rearm it.
 `ByteBoundedAsyncPublisher` copies immutable host
 snapshots, enforces count and byte backpressure, rejects duplicate event IDs within
-the publisher, and surfaces writer/drain failures as production failures. Scheduled
-outputs use deterministic run/schedule/cursor event IDs and checkpoint commits wait
-for earlier publications to drain.
+the publisher, and stops accepting work after observing a writer failure. Closing
+settles submitted work and releases the executor even when a writer fails.
+Scheduled outputs use deterministic run/schedule/cursor event IDs. A repository
+outbox publishes only events included in a committed checkpoint. Delivery and
+its durable acknowledgment are distinct: retrying the acknowledgment with the
+same run-owned publisher need not repeat the write, but a fresh process may
+redeliver an unacknowledged ID. Use an idempotent external sink for those IDs.
 
 `ProductionRunPlan(evidence_retention="terminal")` keeps the method evidence of the
 last accepted step and of the most recent refused retry attempt, with their step and

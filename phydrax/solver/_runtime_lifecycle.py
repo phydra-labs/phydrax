@@ -8,7 +8,7 @@ import math
 import os
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextvars import copy_context
 from pathlib import Path
 from types import MappingProxyType, TracebackType
@@ -1538,9 +1538,8 @@ class AcceptedStepTrigger(StrictModule, NonTrainableState):
             else value_ >= self.threshold + self.hysteresis
         )
         fire = accepted_ & active & ~state.latched
-        latched = jnp.where(
-            accepted_, jnp.where(release, False, state.latched | active), state.latched
-        )
+        # At coincident activation and release thresholds, activation wins.
+        latched = jnp.where(accepted_, active | (state.latched & ~release), state.latched)
         return fire, AcceptedStepTriggerState(
             latched,
             state.fire_count + fire.astype(jnp.int64),
@@ -1684,6 +1683,7 @@ class ByteBoundedAsyncPublisher:
         self._pending_bytes = 0
         self._submitted: set[str] = set()
         self._acknowledged: set[str] = set()
+        self._failure: BaseException | None = None
         self._closed = False
 
     @staticmethod
@@ -1703,10 +1703,16 @@ class ByteBoundedAsyncPublisher:
         return frozenset(self._acknowledged)
 
     def _complete_oldest(self) -> None:
-        future, byte_count, event_id = self._pending.popleft()
+        future, byte_count, event_id = self._pending[0]
         try:
-            future.result()
-        except Exception as error:
+            error = future.exception()
+        except CancelledError as canceled:
+            error = canceled
+        self._pending.popleft()
+        self._pending_bytes -= byte_count
+        if error is not None:
+            if self._failure is None:
+                self._failure = error
             emit(
                 "ERROR",
                 "output.publication.failed",
@@ -1714,8 +1720,7 @@ class ByteBoundedAsyncPublisher:
                 event_id=event_id,
                 failure_category=type(error).__name__,
             )
-            raise
-        self._pending_bytes -= byte_count
+            return
         self._acknowledged.add(event_id)
         emit(
             "DEBUG",
@@ -1727,6 +1732,8 @@ class ByteBoundedAsyncPublisher:
         )
 
     def publish(self, event_id: str, value: Any, /) -> Future:
+        if self._failure is not None:
+            raise self._failure
         identifier = str(event_id)
         if self._closed:
             raise RuntimeError("Async publisher is closed.")
@@ -1738,6 +1745,8 @@ class ByteBoundedAsyncPublisher:
             or self._pending_bytes + byte_count > self._maximum_pending_bytes
         ):
             self._complete_oldest()
+            if self._failure is not None:
+                raise self._failure
         snapshot, copied_bytes = self._snapshot(value, byte_count)
         if copied_bytes != byte_count:
             raise ValueError("Output snapshot byte preflight changed.")
@@ -1765,12 +1774,19 @@ class ByteBoundedAsyncPublisher:
     def drain(self) -> None:
         while self._pending:
             self._complete_oldest()
+        if self._failure is not None:
+            self._shutdown()
+            raise self._failure
+
+    def _shutdown(self) -> None:
+        if not self._closed:
+            self._executor.shutdown(wait=True)
+            self._closed = True
 
     def close(self) -> None:
         if not self._closed:
             self.drain()
-            self._executor.shutdown(wait=True)
-            self._closed = True
+            self._shutdown()
 
     def __enter__(self) -> ByteBoundedAsyncPublisher:
         return self
@@ -1781,8 +1797,16 @@ class ByteBoundedAsyncPublisher:
         exception: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        del exception_type, exception, traceback
-        self.close()
+        del exception_type, traceback
+        try:
+            self.close()
+        except BaseException as cleanup_error:
+            if exception is None:
+                raise
+            if cleanup_error is not exception:
+                exception.add_note(
+                    f"Async publication cleanup also failed: {cleanup_error!r}"
+                )
 
 
 MomentWeighting: TypeAlias = Literal["sample", "time"]

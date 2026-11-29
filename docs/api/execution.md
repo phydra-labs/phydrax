@@ -620,6 +620,13 @@ exceptions into JAX, MPI, FFI, external solvers, or repository transactions.
 Coupled groups fail together. Independent work items retain isolated attempt
 boundaries and stable logical IDs.
 
+The bounded thread and spawned process executors wait for both a pending slot
+and the declared byte budget before admitting a task. A duplicate live task ID
+is refused rather than queued. Capacity waiters also refuse IDs that are live
+when they wake. Closing the executor rejects capacity waiters.
+A task's ID can be reused once its reservation is released. Release occurs on
+task completion, or immediately if the underlying pool fails to submit it.
+
 ## Iteration observation and control
 
 `phydrax.execution` also owns the common lifecycle for solver-controlled

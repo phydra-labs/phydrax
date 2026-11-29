@@ -4,6 +4,7 @@ import base64
 import importlib.metadata
 import json
 import os
+import subprocess
 import sys
 import types
 import zipfile
@@ -45,6 +46,7 @@ def evidence(tmp_path: Path) -> qualification.Evidence:
         "harness": {},
         "identity": {},
         "installation_checks": [],
+        "refusal_installation": None,
     }
 
 
@@ -424,87 +426,285 @@ def test_identity_probe_compares_installed_asset_bytes(
     monkeypatch.setattr(importlib.metadata, "distribution", lambda name: distribution)
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(sys, "prefix", str(tmp_path))
-    monkeypatch.setattr(sys, "argv", ["-c", str(selected), str(observed)])
+    monkeypatch.setattr(sys, "argv", ["-c", str(selected), str(observed), str(tmp_path)])
     exec(qualification.IDENTITY, {})
     assert (
         capsys.readouterr().out.strip()
         == "IDENTITY " + sha256(observed.read_bytes()).hexdigest()
     )
+    monkeypatch.setattr(sys, "prefix", str(tmp_path.parent))
+    with pytest.raises(RuntimeError, match="unexpected environment"):
+        exec(qualification.IDENTITY, {})
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
     asset.write_bytes(b"tampered")
     with pytest.raises(RuntimeError, match="differs from selected wheel"):
         exec(qualification.IDENTITY, {})
+
+
+def _windows_fixture_wheels(root: Path) -> dict[str, Path]:
+    wheels = {
+        "phydrax": root / "phydrax-0.2.2-py3-none-any.whl",
+        "phydrax-cuda13": root / "phydrax_cuda13-0.2.2-cp313-cp313-win_amd64.whl",
+        "phydrax-cuda13-pjrt": root
+        / "phydrax_cuda13_pjrt-0.2.2-cp313-cp313-win_amd64.whl",
+    }
+    for name, wheel in wheels.items():
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr(
+                f"{name.replace('-', '_')}-0.2.2.dist-info/METADATA",
+                f"Name: {name}\nVersion: 0.2.2\nProvides-Extra: cuda13\n",
+            )
+            if name == "phydrax-cuda13-pjrt":
+                archive.writestr("phydrax_cuda13_pjrt/manifest.json", b'{"valid": true}')
+                archive.writestr("phydrax_cuda13_pjrt/pjrt.dll", b"fixture PJRT bytes")
+    return wheels
 
 
 def test_selected_windows_identity_requires_both_binary_wheels(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
-    core = tmp_path / "phydrax-0.2.2-py3-none-any.whl"
-    for name, wheel in (
-        ("phydrax", core),
-        ("phydrax-cuda13", tmp_path / "phydrax_cuda13-0.2.2-cp313-cp313-win_amd64.whl"),
-        (
-            "phydrax-cuda13-pjrt",
-            tmp_path / "phydrax_cuda13_pjrt-0.2.2-cp313-cp313-win_amd64.whl",
-        ),
-    ):
-        with zipfile.ZipFile(wheel, "w") as archive:
-            archive.writestr(
-                f"{name.replace('-', '_')}-0.2.2.dist-info/METADATA",
-                f"Name: {name}\nVersion: 0.2.2\n",
-            )
-            archive.writestr(f"{name.replace('-', '_')}/asset.dll", name.encode())
-    identity = qualification.selected_identity(core, tmp_path)
-    assert set(identity) == {"phydrax", "phydrax-cuda13", "phydrax-cuda13-pjrt"}
-    (tmp_path / "phydrax_cuda13_pjrt-0.2.2-cp313-cp313-win_amd64.whl").unlink()
+    wheels = _windows_fixture_wheels(tmp_path)
+    assert qualification._selected_wheels(wheels["phydrax"], tmp_path) == wheels
+    wheels["phydrax-cuda13-pjrt"].unlink()
     with pytest.raises(ValueError, match="phydrax_cuda13_pjrt"):
-        qualification.selected_identity(core, tmp_path)
+        qualification._selected_wheels(wheels["phydrax"], tmp_path)
 
 
-def test_installation_refusal_mode_never_runs_hardware(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    wheel = tmp_path / "core.whl"
-    wheel.write_bytes(b"fixture")
-    output = tmp_path / "result.json"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "qualifier",
-            "--python",
-            sys.executable,
-            "--work-root",
-            str(tmp_path),
-            "--venv",
-            str(tmp_path / "venv"),
-            "--reuse-venv",
-            "--phydrax-wheel",
-            str(wheel),
-            "--wheelhouse",
-            str(tmp_path),
-            "--evidence",
-            str(output),
-            "--mode",
-            "installation-refusal",
-        ],
-    )
-    monkeypatch.setattr(qualification, "install", lambda *args: True)
-    identity = Mock()
-    refusal = Mock()
-    hardware = Mock(side_effect=AssertionError("No hardware in installation mode"))
-    monkeypatch.setattr(qualification, "check_identity", identity)
-    monkeypatch.setattr(qualification, "installation_refusal_checks", refusal)
-    monkeypatch.setattr(qualification, "audit", hardware)
-    monkeypatch.setattr(qualification, "run_tests", hardware)
-    assert qualification.main() == 0
-    identity.assert_called_once()
-    refusal.assert_called_once()
-    report = json.loads(output.read_text())
+def _install_fixture_wheels(venv: Path, wheels: dict[str, Path]) -> Path:
+    installed = venv / "Lib" / "site-packages"
+    installed.mkdir(parents=True)
+    for wheel in wheels.values():
+        with zipfile.ZipFile(wheel) as archive:
+            archive.extractall(installed)
+    return installed
+
+
+def _fixture_runtime_identity(installed: Path) -> dict[str, object]:
+    runtime = installed / "phydrax_cuda13_pjrt"
+    library = runtime / "pjrt.dll"
+    digest = sha256(library.read_bytes()).hexdigest()
+    return {
+        "manifest_path": str(runtime / "manifest.json"),
+        "assets": [[str(library), digest, library.stat().st_size, "pjrt"]],
+    }
+
+
+def _run_refusal_campaign(root: Path, *, abrupt: bool = False) -> int:
+    """Exercise the launcher and real file faults without CUDA or dependency downloads."""
+    output = root / "result.json"
+    selected = root / "venv"
+    core = root / "phydrax-0.2.2-py3-none-any.whl"
+    wheels = {
+        wheel.name.split("-")[0].replace("_", "-"): wheel for wheel in root.glob("*.whl")
+    }
+
+    def run(command: list[str], **kwargs: object) -> qualification.CommandEvidence:
+        stdout = ""
+        if command[:3] == ["uv", "--no-config", "venv"]:
+            venv = Path(command[-1])
+            assert venv != selected
+            assert venv.parent.name.startswith("wheel-qualification-")
+            incomplete = json.loads(output.read_bytes())
+            assert not incomplete["successful"] and not incomplete["completed_at"]
+            assert not incomplete["hardware_qualified"]
+            venv.mkdir()
+        elif command[:3] == ["uv", "pip", "install"]:
+            venv = Path(command[command.index("--python") + 1]).parent.parent
+            if venv != selected:
+                assert command[command.index("--link-mode") + 1] == "copy"
+                assert f"phydrax[cuda13] @ {core.as_uri()}" in command
+                for name in ("phydrax-cuda13", "phydrax-cuda13-pjrt"):
+                    assert f"{name} @ {wheels[name].as_uri()}" in command
+                _install_fixture_wheels(venv, wheels)
+        else:
+            venv = Path(command[0]).parent.parent
+            assert command[1:3] == ["-I", "-c"]
+            if command[3] == qualification.IDENTITY:
+                assert venv == Path(command[6])
+                observed = json.loads(Path(command[4]).read_text(encoding="utf-8"))
+                installed = venv / "Lib" / "site-packages"
+                for record in observed.values():
+                    assert all(
+                        sha256((installed / member).read_bytes()).hexdigest() == digest
+                        for member, digest in record["files"].items()
+                    )
+                    record["installed_root"] = str(installed)
+                observed["runtime"] = _fixture_runtime_identity(installed)
+                payload = json.dumps(observed).encode()
+                Path(command[5]).write_bytes(payload)
+                stdout = "IDENTITY " + sha256(payload).hexdigest()
+            elif "INSTALLATION_FAULT_REFUSED" in command[3]:
+                assert venv != selected
+                if abrupt:
+                    # Exit without unwinding the mutation's finally block.
+                    os._exit(42)
+                stdout = "INSTALLATION_FAULT_REFUSED fixture"
+            else:
+                assert venv == selected and "INSTALLATION_CHECK " in command[3]
+                stdout = "INSTALLATION_CHECK fixture"
+        return {
+            "command": command,
+            "cwd": str(kwargs["cwd"]),
+            "returncode": 0,
+            "timed_out": False,
+            "stdout": stdout,
+            "stderr": "",
+            "stdout_path": "",
+            "stderr_path": "",
+            "stdout_sha256": "",
+            "stderr_sha256": "",
+        }
+
+    def forbid_hardware(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError("No hardware in installation mode")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "platform", "win32")
+        patch.setattr(Path, "home", lambda: root)
+        patch.setattr(qualification, "run", run)
+        patch.setattr(qualification, "audit", forbid_hardware)
+        patch.setattr(qualification, "run_tests", forbid_hardware)
+        patch.setattr(
+            sys,
+            "argv",
+            [
+                "qualifier",
+                "--python",
+                sys.executable,
+                "--work-root",
+                str(root),
+                "--venv",
+                str(selected),
+                "--reuse-venv",
+                "--phydrax-wheel",
+                str(core),
+                "--wheelhouse",
+                str(root),
+                "--evidence",
+                str(output),
+                "--mode",
+                "installation-refusal",
+            ],
+        )
+        return qualification.main()
+
+
+def test_installation_refusal_mode_never_runs_hardware(tmp_path: Path) -> None:
+    _install_fixture_wheels(tmp_path / "venv", _windows_fixture_wheels(tmp_path))
+    assert _run_refusal_campaign(tmp_path) == 0
+    report = json.loads((tmp_path / "result.json").read_bytes())
     assert report["successful"] and not report["hardware_qualified"]
     assert report["selected_devices"] == []
+    refusal = report["refusal_installation"]
+    assert len(refusal["checks"]) == 9
+    assert len(refusal["targets"]) == 8
+    assert len(report["installation_checks"]) == 5
+    assert report["identity"]["runtime"] != refusal["identity"]["runtime"]
+    artifact = Path(report["artifact_directory"])
+    for file, identity in (
+        ("installed-wheel-identity.json", report["identity"]),
+        ("refusal-installed-wheel-identity.json", refusal["identity"]),
+    ):
+        assert json.loads((artifact / file).read_bytes()) == identity
+    assert all(
+        Path(path).is_relative_to(refusal["venv"]) for path in refusal["targets"].values()
+    )
+
+
+def test_interrupted_refusal_run_is_isolated_and_never_recovers_its_backup(
+    tmp_path: Path,
+) -> None:
+    wheels = _windows_fixture_wheels(tmp_path)
+    selected = _install_fixture_wheels(tmp_path / "venv", wheels)
+    selected_backup = selected / "phydrax_cuda13_pjrt/manifest.json.qualification-backup"
+    selected_backup.write_bytes(b"unknown backup in reusable installation")
+    unchanged = {
+        path: path.read_bytes()
+        for path in (*selected.rglob("*"), *wheels.values())
+        if path.is_file()
+    }
+    output = tmp_path / "result.json"
+    output.write_text(
+        json.dumps(
+            {"successful": True, "hardware_qualified": True, "completed_at": "old"}
+        ),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from pathlib import Path; "
+            "from tests.unit.test_cuda_wheel_qualification import _run_refusal_campaign; "
+            "_run_refusal_campaign(Path(sys.argv[1]), abrupt=True)",
+            str(tmp_path),
+        ],
+        cwd=qualification.ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 42, result.stderr
+    interrupted = json.loads(output.read_bytes())
+    assert interrupted["successful"] is False
+    assert interrupted["hardware_qualified"] is False
+    assert interrupted["completed_at"] == ""
+    refusal = interrupted["refusal_installation"]
+    manifest = Path(refusal["targets"]["missing-manifest"])
+    assert manifest.is_relative_to(interrupted["artifact_directory"])
+    backup = manifest.with_name("manifest.json.qualification-backup")
+    old_bytes = backup.read_bytes()
+    assert not manifest.exists()
+    assert all(path.read_bytes() == data for path, data in unchanged.items())
+
+    assert _run_refusal_campaign(tmp_path) == 0
+    completed = json.loads(output.read_bytes())
+    assert completed["completed_at"]
+    assert completed["artifact_directory"] != interrupted["artifact_directory"]
+    assert not manifest.exists()
+    assert backup.read_bytes() == old_bytes
+    assert all(path.read_bytes() == data for path, data in unchanged.items())
+
+
+def test_wheel_fingerprint_interruption_invalidates_stale_success(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _windows_fixture_wheels(tmp_path)
+    output = tmp_path / "result.json"
+    output.write_text('{"successful": true, "completed_at": "old"}', encoding="utf-8")
+
+    def interrupt(path: Path) -> NoReturn:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(qualification, "sha256", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _run_refusal_campaign(tmp_path)
+    report = json.loads(output.read_bytes())
+    assert not report["successful"]
+    assert not report["hardware_qualified"]
+    assert not report["completed_at"]
+
+
+def test_report_publication_preserves_previous_document_until_replacement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, evidence: qualification.Evidence
+) -> None:
+    output = tmp_path / "evidence.json"
+    qualification._publish_report(output, evidence)
+    evidence["successful"] = True
+
+    def failed_replace(source: Path, dest: Path) -> NoReturn:
+        assert source.parent == dest.parent
+        assert json.loads(source.read_bytes())["successful"]
+        assert not json.loads(dest.read_bytes())["successful"]
+        raise OSError("interrupted replacement")
+
+    monkeypatch.setattr(qualification.os, "replace", failed_replace)
+    with pytest.raises(OSError, match="interrupted replacement"):
+        qualification._publish_report(output, evidence)
+    assert not json.loads(output.read_bytes())["successful"]
+    assert tuple(tmp_path.iterdir()) == (output,)
 
 
 @pytest.mark.parametrize("mode", ["hardware", "installation-refusal"])
@@ -539,40 +739,45 @@ def test_zero_gpus_is_never_a_qualification_shortcut(
     assert error.value.code == 2
 
 
+@pytest.fixture
+def refusal_installation(tmp_path: Path) -> qualification.RefusalInstallation:
+    venv = tmp_path / "refusal-venv"
+    wheel_dir = tmp_path / "wheels"
+    wheel_dir.mkdir()
+    wheels = _windows_fixture_wheels(wheel_dir)
+    installed = _install_fixture_wheels(venv, wheels)
+    identity: dict[str, object] = {
+        name: dict(record) | {"installed_root": str(installed)}
+        for name, record in qualification.selected_identity(wheels).items()
+    }
+    identity["runtime"] = _fixture_runtime_identity(installed)
+    return {
+        "venv": str(venv),
+        "identity": identity,
+        "install": [],
+        "checks": [],
+        "targets": {},
+    }
+
+
 @pytest.mark.parametrize("outcome", ["passed", "timeout", "spawn-error"])
 def test_installed_faults_restore_real_bytes_after_every_child_outcome(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     evidence: qualification.Evidence,
+    refusal_installation: qualification.RefusalInstallation,
     outcome: str,
 ) -> None:
-    manifest = tmp_path / "manifest.json"
-    manifest.write_bytes(b'{"valid": true}')
-    library = tmp_path / "pjrt.dll"
-    library.write_bytes(b"real fixture payload")
-    evidence["identity"] = {
-        "runtime": {
-            "manifest_path": str(manifest),
-            "assets": [[str(library), "digest", library.stat().st_size, "pjrt"]],
-        },
-    }
-    originals = {manifest: manifest.read_bytes(), library: library.read_bytes()}
-    for name in ("phydrax-cuda13", "phydrax-cuda13-pjrt"):
-        member = f"{name}.dist-info/METADATA"
-        path = tmp_path / member
-        path.parent.mkdir()
-        path.write_bytes(b"Name: fixture\nVersion: 0.2.2\n")
-        originals[path] = path.read_bytes()
-        evidence["identity"][name] = {
-            "installed_root": str(tmp_path),
-            "files": {member: "digest"},
-            "version": "0.2.2",
-        }
+    venv = Path(refusal_installation["venv"])
+    evidence["refusal_installation"] = refusal_installation
+    output = tmp_path / "result.json"
+    originals = {path: path.read_bytes() for path in venv.rglob("*") if path.is_file()}
     calls = []
 
     def runner(command: list[str], **kwargs: object) -> dict[str, object]:
         calls.append(command)
         assert command[1:3] == ["-I", "-c"]
+        assert Path(command[0]).is_relative_to(venv)
         assert any(
             not path.exists() or path.read_bytes() != data
             for path, data in originals.items()
@@ -588,13 +793,48 @@ def test_installed_faults_restore_real_bytes_after_every_child_outcome(
     monkeypatch.setattr(qualification, "run", runner)
     if outcome == "spawn-error":
         with pytest.raises(OSError, match="creation"):
-            qualification.installed_fault_checks(tmp_path / "python", evidence)
+            qualification.installed_fault_checks(refusal_installation, evidence, output)
     else:
-        qualification.installed_fault_checks(tmp_path / "python", evidence)
+        qualification.installed_fault_checks(refusal_installation, evidence, output)
         assert len(calls) == 8
         assert bool(evidence["errors"]) == (outcome == "timeout")
     assert all(path.read_bytes() == data for path, data in originals.items())
     assert not tuple(tmp_path.rglob("*.qualification-backup"))
+
+
+@pytest.mark.parametrize("hazard", ["unknown-backup", "hardlink", "outside-venv"])
+def test_installed_faults_reject_unowned_targets_without_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    evidence: qualification.Evidence,
+    refusal_installation: qualification.RefusalInstallation,
+    hazard: str,
+) -> None:
+    venv = Path(refusal_installation["venv"])
+    manifest = venv / "Lib/site-packages/phydrax_cuda13_pjrt/manifest.json"
+    outside = tmp_path / "manifest.json"
+    runner = Mock(side_effect=AssertionError("Cannot run an unowned fault"))
+    monkeypatch.setattr(qualification, "run", runner)
+    match hazard:
+        case "unknown-backup":
+            backup = manifest.with_name("manifest.json.qualification-backup")
+            backup.write_bytes(b"unknown backup")
+        case "hardlink":
+            os.link(manifest, outside)
+        case "outside-venv":
+            outside.write_bytes(manifest.read_bytes())
+            runtime = refusal_installation["identity"]["runtime"]
+            assert isinstance(runtime, dict)
+            runtime["manifest_path"] = str(outside)
+    originals = {
+        path: path.read_bytes() for path in (*venv.rglob("*"), outside) if path.is_file()
+    }
+    qualification.installed_fault_checks(
+        refusal_installation, evidence, tmp_path / "result.json"
+    )
+    runner.assert_not_called()
+    assert "Installed refusal targets rejected" in evidence["errors"][0]
+    assert all(path.read_bytes() == data for path, data in originals.items())
 
 
 @pytest.mark.parametrize(

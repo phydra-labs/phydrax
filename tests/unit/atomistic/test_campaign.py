@@ -536,6 +536,59 @@ def test_interruption_at_every_boundary_resumes_without_duplicates(
     assert len(list(directory.glob("*.output"))) == len(reference)
 
 
+def test_run_requires_refilled_state_even_when_complete(tmp_path: Path) -> None:
+    plan = AtomisticCampaignPlan(
+        "final-round",
+        (AtomisticStagePlan("label", {"pair": _label(_system(2, 4.0))}),),
+        (
+            AtomisticCampaignTask(
+                "walker",
+                "pair",
+                _packet([[1.4, 2.0, 2.0], [2.6, 2.0, 2.0]]),
+                material_id="pair",
+            ),
+        ),
+    )
+    prepared = plan.prepare()
+    sink = AtomisticDirectorySink(tmp_path / "outputs")
+    store = AtomisticCampaignStore(tmp_path / "campaign.ckpt")
+    admitted = prepared.run_round(prepared.start(jr.key(3)), sink, store)
+    published = prepared.publish(
+        prepared.stage_outputs(prepared.evaluate(admitted)), sink
+    )
+    assert published.complete
+    _assert_exactly_once(published, sink, expected=1)
+    previous_checkpoint = store.path.read_bytes()
+
+    with pytest.raises(ValueError, match="published.*refilled"):
+        prepared.run(published, sink, store, maximum_rounds=1)
+    assert store.path.read_bytes() == previous_checkpoint
+    _assert_exactly_once(published, sink, expected=1)
+
+    refilled = prepared.refill(prepared.commit(published, store))
+    assert refilled.complete
+    assert refilled.round_index == published.round_index + 1
+    assert refilled.task("walker").outcome == AtomisticStageOutcome.COMPLETED
+    final_checkpoint = store.path.read_bytes()
+    assert final_checkpoint != previous_checkpoint
+    assert prepared.run(refilled, sink, store, maximum_rounds=1) is refilled
+
+    fresh = plan.prepare()
+    resumed = fresh.resume(AtomisticCampaignStore(store.path))
+    assert resumed.complete
+    assert resumed.round_index == refilled.round_index
+    assert resumed.commit == refilled.commit
+    assert resumed.task("walker").outcome == refilled.task("walker").outcome
+    assert resumed.receipts == refilled.receipts
+    assert fresh.run(resumed, sink, store, maximum_rounds=1) is resumed
+
+    foreign = AtomisticCampaignPlan("foreign", plan.stages, plan.tasks).prepare()
+    with pytest.raises(ValueError, match="belongs to another plan"):
+        foreign.run(resumed, sink, store, maximum_rounds=1)
+    assert store.path.read_bytes() == final_checkpoint
+    _assert_exactly_once(resumed, sink, expected=1)
+
+
 def test_corrupt_or_foreign_envelope_is_refused(tmp_path: Path) -> None:
     prepared = _small_plan().prepare()
     store = AtomisticCampaignStore(tmp_path / "campaign.ckpt")

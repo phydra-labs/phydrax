@@ -22,6 +22,7 @@ from ._runtime import (
     _int32_argument,
     _load_library,
     _native_integer_array,
+    _nonnegative_capacity,
     _P,
     _points,
     _raise_for_call,
@@ -949,6 +950,14 @@ def _triangulate(
         )
     operation = name.removeprefix("phx_mc_")
     if status != MeshcoreStatus.OK:
+        if (
+            name == "phx_mc_regular_3d_bounded"
+            and status == MeshcoreStatus.CAPACITY_EXCEEDED
+        ):
+            raise MeshcoreError(
+                MeshcoreStatus.CAPACITY_EXCEEDED,
+                f"{operation}: finite tetrahedron count exceeds max_tetrahedra={trailing[0]}.",
+            )
         _raise_for_call(status, operation)
     if not handle.value:
         raise MeshcoreError(MeshcoreStatus.INTERNAL_ERROR, f"{operation}: missing mesh")
@@ -1001,13 +1010,27 @@ def regular_2d(points: object, weights: object, /) -> tuple[np.ndarray, np.ndarr
 
 
 def regular_3d(
-    points: object, weights: object, /, *, parallelism: int
+    points: object,
+    weights: object,
+    /,
+    *,
+    parallelism: int,
+    max_tetrahedra: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact regular (weighted Delaunay) tetrahedralization; redundant points map to -1.
 
     ``parallelism`` workers insert in rounds; the result does not depend on it.
+    A finite-cell limit requires serial insertion and refuses the first
+    intermediate triangulation that exceeds it.
     """
 
+    if max_tetrahedra is not None:
+        if parallelism != 1:
+            raise ValueError("A finite tetrahedron limit requires parallelism=1.")
+        limit = _nonnegative_capacity(
+            max_tetrahedra, "max_tetrahedra", np.iinfo(np.int64).max
+        )
+        return _triangulate("phx_mc_regular_3d_bounded", points, weights, 3, (limit,))
     return _triangulate("phx_mc_regular_3d", points, weights, 3, (parallelism,))
 
 
@@ -1791,6 +1814,7 @@ register_signatures(
         "phx_mc_regular_2d": (_I32, (_I64, _P, _P, _P)),
         "phx_mc_delaunay_3d": (_I32, (_I64, _P, _P, _I32)),
         "phx_mc_regular_3d": (_I32, (_I64, _P, _P, _P, _I32)),
+        "phx_mc_regular_3d_bounded": (_I32, (_I64, _P, _P, _P, _I64)),
         "phx_mc_constrained_delaunay_2d": (
             _I32,
             (_I64, _P, _I64, _P, _I64, _P, _I32, _F64, _F64, _P),

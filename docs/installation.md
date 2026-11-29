@@ -403,6 +403,12 @@ lifecycle execution. A hostile-DLL challenge must exercise competing NVIDIA
 userland DLLs while retaining wheel ownership and the same driver cohort; it
 does not demand a fictitious wheel-owned cudart DLL. Metadata-only installation
 and no-GPU refusal campaigns remain distinct and never set `hardware_qualified`.
+The no-GPU campaign injects file faults only into a fresh copy of the selected
+wheels under that run's artifact directory, not the selected environment or
+wheel cache. The report retains the separate installation identity and fault
+paths. An interrupted run leaves an incomplete, unsuccessful report and may
+leave faulted files in its disposable environment; the next run creates a new
+one and does not recover old backups.
 
 The Windows performance campaign disables JAX's persistent compilation cache.
 Its dense derivative rows explicitly reuse prepared primal factors with the same

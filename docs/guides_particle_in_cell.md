@@ -581,7 +581,10 @@ state that continues the run (wall charge is `rho` minus the deposited particle 
 bookkeeping, charge-transition history, boundary ledgers, and recorder states restart and are
 reported as losses, so bitwise restarts remain the job of `ElectromagneticPICPlan.checkpoint`.
 With `provider=OpenPMDADIOS2Provider(...)` the writer publishes ADIOS2 BP4 directories through a
-pinned openPMD-api `openpmd-pipe`.
+pinned openPMD-api `openpmd-pipe`. `maximum_total_bytes` counts the actual files in each published
+BP4 directory, not the intermediate HDF5 image. The HDF5 input, provider logs, and individual
+artifacts remain subject to `limits.max_bytes`. A conversion that exceeds the remaining stream
+budget publishes no iteration and leaves the receipts and byte count unchanged.
 
 ## External PIC oracles
 

@@ -64,8 +64,8 @@ from ._openpmd_base import (
     write_series_root,
 )
 from ._openpmd_mesh import (
+    _convert_openpmd_hdf5_to_adios2,
     CARTESIAN_AXES,
-    convert_openpmd_hdf5_to_adios2,
     decode_mesh_record,
     MESHES_PATH,
     open_iteration,
@@ -1322,6 +1322,8 @@ class OpenPMDPICStreamWriter:
     atomically, so a reader of the series never sees a partial iteration. The
     iteration count and the total published bytes are bounded; a write that
     would exceed either is refused before anything is published.
+    For BP4, the total counts the published artifact files, not the
+    intermediate HDF5 input to the provider.
     """
 
     __slots__ = (
@@ -1416,10 +1418,15 @@ class OpenPMDPICStreamWriter:
             return None
         if len(self._receipts) >= self._maximum_iterations:
             raise ResourceReadError("limit", "The PIC stream reached maximum_iterations.")
+        remaining_bytes = self._maximum_total_bytes - self._total_bytes
+        if remaining_bytes == 0:
+            raise ResourceReadError(
+                "limit", "The PIC stream reached maximum_total_bytes."
+            )
         encoded = _encode_state(
             self._layout, state, step_size, current, self._limits, self._series
         )
-        if self._total_bytes + len(encoded.data) > self._maximum_total_bytes:
+        if self._provider is None and len(encoded.data) > remaining_bytes:
             raise ResourceReadError(
                 "limit", "The PIC stream would exceed maximum_total_bytes."
             )
@@ -1437,8 +1444,12 @@ class OpenPMDPICStreamWriter:
             size = len(encoded.data)
             report = _export_report(encoded, resource.manifest.manifest_id, _FORMAT)
         else:
-            artifact = convert_openpmd_hdf5_to_adios2(
-                self._provider, resource, self._directory, limits=self._limits
+            artifact = _convert_openpmd_hdf5_to_adios2(
+                self._provider,
+                resource,
+                self._directory,
+                limits=self._limits,
+                maximum_total_bytes=remaining_bytes,
             )
             path, size = artifact.path, artifact.size_bytes
             report = AdapterReport(

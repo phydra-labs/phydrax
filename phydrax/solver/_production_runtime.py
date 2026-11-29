@@ -11,7 +11,8 @@ import os
 import secrets
 import stat
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeAlias
@@ -66,6 +67,7 @@ from ..lifecycle._chunk_repository import (
     ChunkRecord,
     RepositoryConflictError,
     RepositoryCorruptionError,
+    RepositoryTransaction,
 )
 from ..lifecycle._migration import MigrationReport
 from ..lifecycle._repository import ObjectNotFoundError
@@ -888,6 +890,15 @@ class _RepositoryOutboxEvent:
     delivered: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _CheckpointSidecars:
+    """Outbox, terminal and lineage published by one repository pointer."""
+
+    events: tuple[_RepositoryOutboxEvent, ...] = ()
+    terminal: Mapping[str, Any] | None = None
+    lineage: tuple[CheckpointMigrationRecord, ...] = ()
+
+
 class ArtifactCheckpointStore:
     """Repository-backed logical checkpoints with a transactional output outbox."""
 
@@ -1011,12 +1022,13 @@ class ArtifactCheckpointStore:
         self._migration_report: MigrationReport | None = None
         self._events: tuple[_RepositoryOutboxEvent, ...] = ()
         self._last_envelope: RuntimeCheckpointEnvelope | None = None
-        self._last_repository_manifest: ArtifactManifest | None = None
-        self._last_generation = -1
+        self._committed = _CheckpointSidecars()
+        self._unconfirmed_delivery: (
+            tuple[ByteBoundedAsyncPublisher, str, tuple[_RepositoryOutboxEvent, ...]]
+            | None
+        ) = None
         self._last_receipt: CheckpointCommitReceipt | None = None
-        self._terminal_payload: Mapping[str, Any] | None = None
         self.last_replay_classification: str | None = None
-        self._lineage: tuple[CheckpointMigrationRecord, ...] = ()
 
     def bind_runtime(
         self,
@@ -1082,7 +1094,7 @@ class ArtifactCheckpointStore:
 
     def _write_payload(
         self,
-        transaction: Any,
+        transaction: RepositoryTransaction,
         logical_name: str,
         payload: bytes,
         /,
@@ -1141,6 +1153,7 @@ class ArtifactCheckpointStore:
         self,
         envelope: RuntimeCheckpointEnvelope,
         generation: int,
+        view: _CheckpointSidecars,
         /,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         state_plaintext = sum(
@@ -1149,12 +1162,12 @@ class ArtifactCheckpointStore:
         )
         outbox_plaintext = sum(
             leaf.size * np.dtype(leaf.dtype).itemsize
-            for event in self._events
+            for event in view.events
             for leaf in jax.tree.leaves(event.state)
         )
         lineage_arrays = {
             name: value
-            for record in self._lineage
+            for record in view.lineage
             for name, value in record.state_arrays.items()
         }
         lineage_plaintext = sum(
@@ -1177,7 +1190,7 @@ class ArtifactCheckpointStore:
         }
         outbox_arrays: dict[str, Any] = {}
         outbox_records = []
-        for event in self._events:
+        for event in view.events:
             specification = pack_array_tree(
                 f"outbox/{event.cursor:016d}",
                 event.state,
@@ -1218,8 +1231,8 @@ class ArtifactCheckpointStore:
             "outbox_collection_id": outbox_collection_id,
             "outbox": outbox_records,
             "lineage_collection_id": lineage_collection_id,
-            "lineage": [record.to_record() for record in self._lineage],
-            "terminal": self._terminal_payload,
+            "lineage": [record.to_record() for record in view.lineage],
+            "terminal": view.terminal,
             "resolved_run_spec": self.resolved_run_spec.to_record(),
             "repository_support_tuple_id": self.repository_support_tuple_id,
             "deployment_support_tuple_ids": list(self.deployment_support_tuple_ids),
@@ -1244,31 +1257,110 @@ class ArtifactCheckpointStore:
         self._validate_payloads(payloads)
         return payloads, runtime_record
 
+    def _current_manifest(self) -> ArtifactManifest | None:
+        try:
+            return self.repository.get_manifest(self.artifact_id)
+        except ObjectNotFoundError:
+            return None
+
+    def _matches_snapshot(
+        self,
+        manifest: ArtifactManifest,
+        base_id: str | None,
+        metadata: Mapping[str, str],
+        payloads: Mapping[str, bytes],
+        /,
+    ) -> bool:
+        if (
+            base_id not in (manifest.base_manifest_id, manifest.manifest_id)
+            or dict(manifest.metadata) != metadata
+        ):
+            return False
+        self.checkpoint_resources.validate_manifest(manifest)
+        sizes: dict[str, int] = {}
+        for chunk in manifest.chunks:
+            name = chunk.logical_name
+            payload = payloads.get(name)
+            end = chunk.offset + chunk.plaintext_size
+            if (
+                payload is None
+                or sizes.get(name, 0) != chunk.offset
+                or end > len(payload)
+                or hashlib.sha256(memoryview(payload)[chunk.offset : end]).hexdigest()
+                != chunk.plaintext_sha256
+            ):
+                return False
+            sizes[name] = end
+        return len(sizes) == len(payloads) and all(
+            size == len(payloads[name]) for name, size in sizes.items()
+        )
+
+    def _publish_snapshot(
+        self,
+        attempt_id: str,
+        base_id: str | None,
+        metadata: Mapping[str, str],
+        payloads: Mapping[str, bytes],
+        /,
+    ) -> ArtifactManifest:
+        try:
+            transaction = self.repository.begin(
+                self.artifact_id, self.writer_id, attempt_id=attempt_id
+            )
+        except RepositoryConflictError:
+            current = self._current_manifest()
+            if current is not None and self._matches_snapshot(
+                current, base_id, metadata, payloads
+            ):
+                return current
+            if (None if current is None else current.manifest_id) != base_id:
+                raise
+            # An unpublished attempt can own the deterministic name indefinitely.
+            # Retry in a new private root, never rebasing onto a competing commit.
+            transaction = self.repository.begin(self.artifact_id, self.writer_id)
+        if transaction.base_manifest_id != base_id:
+            raise RepositoryConflictError("Checkpoint parent changed before staging.")
+        chunks = tuple(
+            chunk
+            for name, payload in sorted(payloads.items())
+            for chunk in self._write_payload(transaction, name, payload)
+        )
+        try:
+            return self.repository.commit(transaction, chunks, metadata=metadata)
+        except Exception:
+            # A provider can fail after replacing the pointer. Only the exact
+            # visible child resolves that ambiguity; otherwise retain the failure.
+            current = self._current_manifest()
+            if current is not None and self._matches_snapshot(
+                current, base_id, metadata, payloads
+            ):
+                return current
+            raise
+
     def _write_snapshot(
         self,
         envelope: RuntimeCheckpointEnvelope,
+        view: _CheckpointSidecars,
         /,
         *,
         phase: str,
-        generation: int | None = None,
-    ) -> ArtifactManifest:
-        generation_ = self._last_generation if generation is None else int(generation)
-        if generation_ < 0:
-            raise ValueError("Repository checkpoint generation is unavailable.")
-        payloads, runtime_record = self._snapshot_payloads(envelope, generation_)
+        generation: int,
+        parent: CheckpointCommitReceipt | None,
+    ) -> tuple[ArtifactManifest, CheckpointCommitReceipt]:
+        payloads, runtime_record = self._snapshot_payloads(envelope, generation, view)
         attempt_id = canonical_fingerprint(
             {
                 "kind": "production-repository-attempt",
                 "checkpoint": envelope.checkpoint_id,
-                "generation": generation_,
+                "generation": generation,
                 "phase": phase,
                 "outbox": tuple(
                     (event.event_id, event.cursor, event.delivered)
-                    for event in self._events
+                    for event in view.events
                 ),
                 "terminal": None
-                if self._terminal_payload is None
-                else self._terminal_payload.get("terminal_id"),
+                if view.terminal is None
+                else view.terminal.get("terminal_id"),
             }
         )
         relation = self._restart_relation
@@ -1279,7 +1371,7 @@ class ArtifactCheckpointStore:
             "phase": phase,
             "checkpoint_id": envelope.checkpoint_id,
             "content_digest": envelope.content_digest,
-            "generation": str(generation_),
+            "generation": str(generation),
             "accepted_step": str(int(np.asarray(envelope.step_index))),
             "runtime_id": envelope.runtime_id,
             "resolved_run_spec_id": self.resolved_run_spec.spec_id,
@@ -1288,35 +1380,14 @@ class ArtifactCheckpointStore:
             "relation_id": relation.relation_id,
             "state_collection_id": runtime_record["state_collection_id"],
         }
-        try:
-            transaction = self.repository.begin(
-                self.artifact_id,
-                self.writer_id,
-                attempt_id=attempt_id,
-            )
-            chunks = tuple(
-                chunk
-                for logical_name, payload in sorted(payloads.items())
-                for chunk in self._write_payload(transaction, logical_name, payload)
-            )
-            committed = self.repository.commit(
-                transaction,
-                chunks,
-                metadata=metadata,
-            )
-        except RepositoryConflictError:
-            committed = self.repository.get_manifest(self.artifact_id)
-            committed_metadata = dict(committed.metadata)
-            if any(
-                committed_metadata.get(name) != value for name, value in metadata.items()
-            ):
-                raise
-        self.checkpoint_resources.validate_manifest(committed)
+        committed = self._publish_snapshot(
+            attempt_id, None if parent is None else parent.commit_id, metadata, payloads
+        )
+        receipt = self.verify_commit(self._receipt_from_manifest(committed))
         self._last_envelope = envelope
-        self._last_repository_manifest = committed
-        self._last_generation = generation_
-        self._last_receipt = self._receipt_from_manifest(committed)
-        return committed
+        self._last_receipt = receipt
+        self._committed = view
+        return committed, receipt
 
     def _read_payloads(self, manifest: ArtifactManifest, /) -> dict[str, bytes]:
         self.checkpoint_resources.validate_manifest(manifest)
@@ -1479,8 +1550,6 @@ class ArtifactCheckpointStore:
             except ObjectNotFoundError:
                 return 0
             current = self._receipt_from_manifest(manifest)
-            self._last_repository_manifest = manifest
-            self._last_generation = current.generation
             self._last_receipt = current
         if (
             current.checkpoint_id == envelope.checkpoint_id
@@ -1532,12 +1601,14 @@ class ArtifactCheckpointStore:
                 return self.verify_commit(current)
             if generation_ <= current.generation:
                 raise ValueError("Checkpoint generations must increase monotonically.")
-        committed = self._write_snapshot(
-            envelope, phase="checkpoint", generation=generation_
+        _, receipt = self._write_snapshot(
+            envelope,
+            replace(self._committed, events=self._events),
+            phase="checkpoint",
+            generation=generation_,
+            parent=current,
         )
-        receipt = self._receipt_from_manifest(committed)
-        self._last_receipt = receipt
-        return self.verify_commit(receipt)
+        return receipt
 
     def stage_output(
         self,
@@ -1600,8 +1671,8 @@ class ArtifactCheckpointStore:
         committed with (``None`` while the run had not ended, and after a
         restore through a non-identity relation, which starts a new lineage).
         """
-        payload = self._terminal_payload
-        return None if payload is None else MappingProxyType(dict(payload))
+        payload = self._committed.terminal
+        return None if payload is None else MappingProxyType(deepcopy(dict(payload)))
 
     def migration_lineage(self) -> tuple[CheckpointMigrationRecord, ...]:
         """Committed migrations the artifact's latest checkpoint crossed, oldest first.
@@ -1665,13 +1736,11 @@ class ArtifactCheckpointStore:
         accepted_step: int,
         specification: Mapping[str, Any],
         arrays: Mapping[str, np.ndarray],
+        slot: int,
         /,
     ) -> CheckpointMigrationRecord:
         """The transported source state, renamed into the next lineage slot."""
-        names = {
-            name: f"lineage/{len(self._lineage):06d}/{name}"
-            for name in specification["arrays"]
-        }
+        names = {name: f"lineage/{slot:06d}/{name}" for name in specification["arrays"]}
         return CheckpointMigrationRecord(
             receipt,
             source_checkpoint_id,
@@ -1693,28 +1762,42 @@ class ArtifactCheckpointStore:
         was pending and no commit was written).
         """
 
-        pending = tuple(event for event in self._events if not event.delivered)
+        events = self._committed.events
+        pending = tuple(event for event in events if not event.delivered)
         if not pending:
             return None
         if publisher is None:
             raise ValueError("A publisher is required to dispatch repository outputs.")
-        if self._last_envelope is None:
+        parent = self._last_receipt
+        if self._last_envelope is None or parent is None:
             raise RuntimeError("Outbox entries cannot dispatch before checkpoint commit.")
+        # A writer's global ID set is not proof that it wrote *this* outbox's
+        # payload. Retain the drained prefix until its acknowledgment is durable.
+        drained = self._unconfirmed_delivery
         for event in pending:
+            if drained is not None and drained[0] is publisher:
+                _, commit_id, prefix = drained
+                if commit_id == parent.commit_id or (
+                    event.cursor < len(prefix) and prefix[event.cursor] is event
+                ):
+                    continue
             publisher.publish(event.event_id, event.state)
         publisher.drain()
-        delivered_ids = {event.event_id for event in pending}
-        self._events = tuple(
-            _RepositoryOutboxEvent(
-                event.event_id,
-                event.cursor,
-                event.state,
-                event.delivered or event.event_id in delivered_ids,
-            )
-            for event in self._events
+        self._unconfirmed_delivery = (publisher, parent.commit_id, events)
+        delivered = tuple(
+            event if event.delivered else replace(event, delivered=True)
+            for event in events
         )
-        committed = self._write_snapshot(self._last_envelope, phase="outbox-ack")
-        return self.verify_commit(self._receipt_from_manifest(committed))
+        _, receipt = self._write_snapshot(
+            self._last_envelope,
+            replace(self._committed, events=delivered),
+            phase="outbox-ack",
+            generation=parent.generation,
+            parent=parent,
+        )
+        self._unconfirmed_delivery = None
+        self._events = delivered + self._events[len(events) :]
+        return receipt
 
     def _restore_outbox_state(
         self,
@@ -1947,40 +2030,55 @@ class ArtifactCheckpointStore:
             )
             seen_ids.add(event_id)
         lineage = self._decode_lineage(runtime_record, payloads)
-        self._events = tuple(events)
-        self._last_envelope = envelope
-        self._last_repository_manifest = repository_manifest
-        self._last_generation = committed_receipt.generation
-        self._last_receipt = committed_receipt
-        self._lineage = lineage
         terminal = runtime_record.get("terminal")
-        self._terminal_payload = terminal if isinstance(terminal, Mapping) else None
-        self.last_replay_classification = self._restart_relation.classification
+        if terminal is not None and not isinstance(terminal, Mapping):
+            raise ValueError("Repository checkpoint terminal record is invalid.")
+        view = _CheckpointSidecars(tuple(events), terminal, lineage)
         if envelope.checkpoint_id != source_checkpoint_id:
             migration = self._restart_relation.migration
             if migration is not None:
                 # The receipt and the source state it transported commit
                 # atomically with the first snapshot of the destination.
-                self._lineage = lineage + (
+                lineage = lineage + (
                     self._lineage_record(
                         migration,
                         source_checkpoint_id,
                         committed_receipt.accepted_step,
                         checkpoint_manifest["state"],
                         state_arrays,
+                        len(lineage),
                     ),
                 )
-            self._terminal_payload = None
-            self._write_snapshot(envelope, phase="restart-lineage")
+            view = replace(view, lineage=lineage, terminal=None)
+            self._write_snapshot(
+                envelope,
+                view,
+                phase="restart-lineage",
+                generation=committed_receipt.generation,
+                parent=committed_receipt,
+            )
+        else:
+            self._last_envelope = envelope
+            self._last_receipt = committed_receipt
+            self._committed = view
+        self._events = view.events
+        self.last_replay_classification = self._restart_relation.classification
         return envelope
 
     def commit_terminal(self, payload: Mapping[str, Any], /) -> ArtifactManifest:
         """Commit terminal metadata against the last complete logical checkpoint."""
 
-        if self._last_envelope is None:
+        parent = self._last_receipt
+        if self._last_envelope is None or parent is None:
             raise RuntimeError("Terminal metadata requires a committed checkpoint.")
-        self._terminal_payload = dict(payload)
-        return self._write_snapshot(self._last_envelope, phase="terminal")
+        committed, _ = self._write_snapshot(
+            self._last_envelope,
+            replace(self._committed, terminal=deepcopy(dict(payload))),
+            phase="terminal",
+            generation=parent.generation,
+            parent=parent,
+        )
+        return committed
 
 
 _FAILURE_CODES = {

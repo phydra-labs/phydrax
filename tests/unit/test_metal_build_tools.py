@@ -92,6 +92,181 @@ def test_changed_native_patch_cannot_reuse_locked_identity(
         build.source_identity(lock)
 
 
+def _tiny_cmake_project(
+    root: Path, *, link_target: str = "first.dat"
+) -> tuple[build.Configuration, Path]:
+    cmake = shutil.which("cmake")
+    ninja = shutil.which("ninja")
+    if cmake is None or ninja is None:
+        pytest.skip("Metal dependency cache coverage requires CMake and Ninja")
+    config = build.Configuration(
+        python=Path(sys.executable),
+        cmake=Path(cmake).absolute(),
+        ninja=Path(ninja).absolute(),
+        build_dir=root / "build",
+        wheelhouse=root / "wheelhouse",
+        output=root / "evidence.json",
+        download_dir=root / "downloads",
+        jobs=1,
+        dependencies_only=True,
+    )
+    config.build_dir.mkdir()
+    source = root / "source"
+    source.mkdir()
+    for file in ("first.dat", "second.dat"):
+        (source / file).write_bytes(b"payload\n")
+    (source / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(metal_cache LANGUAGES NONE)\n"
+        "install(FILES first.dat DESTINATION share/tiny)\n"
+        "install(CODE [[\n"
+        '  if("$ENV{PHYDRAX_TEST_INTERRUPT_INSTALL}" STREQUAL "1")\n'
+        '    message(FATAL_ERROR "fixture install interrupted")\n'
+        "  endif()\n"
+        "]])\n"
+        "install(FILES second.dat DESTINATION share/tiny)\n"
+        "install(CODE [[\n"
+        f'  file(CREATE_LINK "{link_target}" '
+        '"${CMAKE_INSTALL_PREFIX}/share/tiny/current.dat" SYMBOLIC)\n'
+        "]])\n",
+        encoding="utf-8",
+    )
+    return config, source
+
+
+def _install_tiny_dependency(
+    config: build.Configuration,
+    source: Path,
+    *,
+    name: str = "tiny",
+    key: str = "tiny-source",
+    interrupt: bool = False,
+) -> tuple[Path, build.Evidence]:
+    environment = {"PATH": build.SYSTEM_PATH}
+    if interrupt:
+        environment["PHYDRAX_TEST_INTERRUPT_INSTALL"] = "1"
+    evidence = build.Evidence(config)
+    prefix = build.dependency(
+        config,
+        evidence,
+        environment,
+        name,
+        source,
+        ("-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={config.ninja}"),
+        key,
+    )
+    return prefix, evidence
+
+
+@pytest.fixture
+def tiny_cmake_project(tmp_path: Path) -> tuple[build.Configuration, Path]:
+    return _tiny_cmake_project(tmp_path)
+
+
+def test_dependency_install_refuses_escaping_links(tmp_path: Path) -> None:
+    external = tmp_path / "external.dat"
+    external.write_bytes(b"outside\n")
+    config, source = _tiny_cmake_project(tmp_path, link_target=str(external))
+    with pytest.raises(build.BuildFailure, match="Install link leaves its owned prefix"):
+        _install_tiny_dependency(config, source)
+    prefix = config.build_dir / "prefix/tiny"
+    assert not (prefix / ".phydrax-metal-install.json").exists()
+    assert external.read_bytes() == b"outside\n"
+
+
+def test_intact_dependency_cache_reuses_install(
+    tiny_cmake_project: tuple[build.Configuration, Path],
+) -> None:
+    prefix, _ = _install_tiny_dependency(*tiny_cmake_project)
+    assert (prefix / "share/tiny/current.dat").read_bytes() == b"payload\n"
+    observed, warm = _install_tiny_dependency(*tiny_cmake_project)
+    assert observed == prefix
+    assert warm.record["commands"] == []
+    assert (prefix / "share/tiny/current.dat").read_bytes() == b"payload\n"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    (
+        "missing-file",
+        "same-size-content-change",
+        "mode-change",
+        "retargeted-link",
+        "dangling-link",
+        "escaping-link",
+        "unrecorded-file",
+        "corrupt-stamp",
+    ),
+)
+def test_damaged_dependency_cache_rebuilds_install(
+    tiny_cmake_project: tuple[build.Configuration, Path], damage: str
+) -> None:
+    prefix, _ = _install_tiny_dependency(*tiny_cmake_project)
+    assets = prefix / "share/tiny"
+    first = assets / "first.dat"
+    link = assets / "current.dat"
+    extra = assets / "stale.dat"
+    stamp = prefix / ".phydrax-metal-install.json"
+    original = stamp.read_bytes()
+    match damage:
+        case "missing-file":
+            (assets / "second.dat").unlink()
+        case "same-size-content-change":
+            first.write_bytes(b"mutated\n")
+        case "mode-change":
+            first.chmod(0o700)
+        case "retargeted-link":
+            link.unlink()
+            link.symlink_to("second.dat")
+        case "dangling-link":
+            link.unlink()
+            link.symlink_to("missing.dat")
+        case "escaping-link":
+            link.unlink()
+            link.symlink_to(tiny_cmake_project[1] / "first.dat")
+        case "unrecorded-file":
+            extra.write_bytes(b"stale\n")
+        case "corrupt-stamp":
+            stamp.write_bytes(b"\xff")
+        case _:
+            pytest.fail(f"Unknown cache damage: {damage}")
+    repaired_prefix, repair = _install_tiny_dependency(*tiny_cmake_project)
+    assert repaired_prefix == prefix
+    assert repair.record["commands"] != []
+    assert first.read_bytes() == b"payload\n"
+    assert (assets / "second.dat").read_bytes() == b"payload\n"
+    assert link.readlink() == Path("first.dat")
+    assert not extra.exists()
+    assert stamp.read_bytes() == original
+
+
+def test_interrupted_dependency_install_is_not_published(
+    tiny_cmake_project: tuple[build.Configuration, Path],
+) -> None:
+    prefix, _ = _install_tiny_dependency(*tiny_cmake_project)
+    sibling, _ = _install_tiny_dependency(*tiny_cmake_project, name="sibling")
+    stamp = prefix / ".phydrax-metal-install.json"
+    assert stamp.is_file()
+
+    with pytest.raises(build.BuildFailure, match="tiny-install failed"):
+        _install_tiny_dependency(*tiny_cmake_project, key="stale-input", interrupt=True)
+    assert (prefix / "share/tiny/first.dat").is_file()
+    assert not (prefix / "share/tiny/second.dat").exists()
+    assert not stamp.exists()
+
+    observed_sibling, warm = _install_tiny_dependency(*tiny_cmake_project, name="sibling")
+    assert observed_sibling == sibling
+    assert warm.record["commands"] == []
+
+    repaired_prefix, repair = _install_tiny_dependency(
+        *tiny_cmake_project, key="stale-input"
+    )
+    assert repaired_prefix == prefix
+    assert repair.record["commands"] != []
+    assert (prefix / "share/tiny/second.dat").is_file()
+    assert stamp.is_file()
+
+
 @pytest.fixture
 def staged_wheel(
     native_tree: tuple[Path, str], monkeypatch: pytest.MonkeyPatch

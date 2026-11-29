@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -22,7 +23,10 @@ import phydrax._host_io as host_io
 import phydrax.solver._production_runtime as production_runtime
 from phydrax._array_archive import ArrayArchiveCorruptionError
 from phydrax.lifecycle._archive import migrate_configuration, rollback_configuration
-from phydrax.lifecycle._chunk_repository import CheckpointResourcePolicy
+from phydrax.lifecycle._chunk_repository import (
+    CheckpointResourcePolicy,
+    RepositoryConflictError,
+)
 from phydrax.lifecycle._migration import CompatibilityRegistry, MigrationEdge
 from phydrax.lifecycle._repository import (
     HPCFilesystemProfile,
@@ -583,6 +587,170 @@ def _repository_plan(
         checkpoint_interval=1,
         segment_steps=1,
         output_schedule=output_schedule,
+    )
+
+
+def _outbox_runtime(
+    root: Path,
+    method: phx.solver.SSPRK33FixedStepMethod,
+    publisher: phx.solver.ByteBoundedAsyncPublisher | None = None,
+) -> tuple[
+    POSIXArtifactRepository, ArtifactCheckpointStore, phx.solver.PreparedProductionRun
+]:
+    repository, manifest, store, resolved, _, _ = _artifact_bindings(root, method)
+    runtime = phx.solver.PreparedProductionRun(
+        manifest,
+        _repository_plan(method),
+        store,
+        resolved_run_spec=resolved,
+        publisher=publisher,
+    )
+    return repository, store, runtime
+
+
+@pytest.mark.parametrize(
+    ("point", "reopen", "writes"),
+    (
+        pytest.param("before_pointer", False, 1, id="retry-ack-live-writer"),
+        pytest.param("before_pointer", True, 2, id="redeliver-after-restart"),
+        pytest.param("after_pointer", True, 1, id="resolve-published-ack"),
+    ),
+)
+def test_outbox_acknowledgment_follows_the_repository_pointer(
+    tmp_path: Path,
+    point: str,
+    reopen: bool,
+    writes: int,
+) -> None:
+    method = phx.solver.SSPRK33FixedStepMethod(lambda t, y, args: jnp.ones_like(y))
+    calls: list[str] = []
+
+    def write(event_id: str, snapshot: Any) -> None:
+        calls.append(event_id)
+        np.testing.assert_array_equal(snapshot, [1.0])
+
+    def interrupt(boundary: str) -> None:
+        if boundary == point:
+            raise OSError("ack interrupted")
+
+    with phx.solver.ByteBoundedAsyncPublisher(
+        write, maximum_pending_bytes=64
+    ) as publisher:
+        repository, store, runtime = _outbox_runtime(tmp_path, method, publisher)
+        initial = runtime.initial_state(jnp.ones((1,)))
+        store.stage_output("durable", 0, initial.accepted_state)
+        state = eqx.tree_at(
+            lambda value: value.output_cursor,
+            initial,
+            jnp.ones_like(initial.output_cursor),
+        )
+        _, base = runtime.commit_checkpoint(state)
+        store.stage_output("only-staged", 1, initial.accepted_state)
+        repository.failure_injector = interrupt
+        if point == "before_pointer":
+            with pytest.raises(OSError, match="ack interrupted"):
+                store.dispatch_outbox(publisher)
+            assert store.verify_commit(base) == base
+        else:
+            receipt = store.dispatch_outbox(publisher)
+            assert receipt is not None and store.verify_commit(receipt) == receipt
+        repository.failure_injector = None
+        if not reopen:
+            retry = store.dispatch_outbox(publisher)
+            assert retry is not None and store.verify_commit(retry) == retry
+            assert store.outbox_cursor == 2
+            assert store.dispatch_outbox(publisher) is None
+
+    with phx.solver.ByteBoundedAsyncPublisher(write, maximum_pending_bytes=64) as fresh:
+        _, recovered_store, recovered_runtime = _outbox_runtime(tmp_path, method, fresh)
+        restored = recovered_runtime.resume(initial)
+        assert int(restored.output_cursor) == recovered_store.outbox_cursor == 1
+        assert recovered_store.dispatch_outbox(fresh) is None
+    assert calls == ["durable"] * writes
+
+
+def test_unrelated_writer_ack_cannot_mark_an_outbox_event_delivered(
+    tmp_path: Path,
+) -> None:
+    method = phx.solver.SSPRK33FixedStepMethod(lambda t, y, args: jnp.ones_like(y))
+    written: list[float] = []
+
+    def write(event_id: str, snapshot: Any) -> None:
+        written.append(float(snapshot[0]))
+
+    with phx.solver.ByteBoundedAsyncPublisher(
+        write, maximum_pending_bytes=64
+    ) as publisher:
+        _, store, runtime = _outbox_runtime(tmp_path, method, publisher)
+        initial = runtime.initial_state(jnp.ones((1,)))
+        store.stage_output("event", 0, initial.accepted_state)
+        state = eqx.tree_at(
+            lambda value: value.output_cursor,
+            initial,
+            jnp.ones_like(initial.output_cursor),
+        )
+        _, base = runtime.commit_checkpoint(state)
+        publisher.publish("event", jnp.zeros_like(initial.accepted_state))
+        publisher.drain()
+        with pytest.raises(ValueError, match="unique"):
+            store.dispatch_outbox(publisher)
+        assert store.verify_commit(base) == base
+    with phx.solver.ByteBoundedAsyncPublisher(write, maximum_pending_bytes=64) as fresh:
+        assert store.dispatch_outbox(fresh) is not None
+    assert written == [0.0, 1.0]
+
+
+def test_terminal_record_is_not_visible_before_pointer_commit(tmp_path: Path) -> None:
+    method = phx.solver.SSPRK33FixedStepMethod(lambda t, y, args: jnp.ones_like(y))
+    repository, store, runtime = _outbox_runtime(tmp_path, method)
+    initial = runtime.initial_state(jnp.ones((1,)))
+    _, base = runtime.commit_checkpoint(initial)
+    payload = {"terminal_id": "one", "detail": {"reason": "stopped"}}
+
+    def interrupt(boundary: str) -> None:
+        if boundary == "before_pointer":
+            raise OSError("terminal interrupted")
+
+    repository.failure_injector = interrupt
+    with pytest.raises(OSError, match="terminal interrupted"):
+        store.commit_terminal(payload)
+    assert store.terminal_record is None
+    assert store.verify_commit(base) == base
+    _, fresh_store, fresh_runtime = _outbox_runtime(tmp_path, method)
+    fresh_runtime.resume(initial)
+    assert fresh_store.terminal_record is None
+
+    repository.failure_injector = None
+    published = store.commit_terminal(payload)
+    fresh_runtime.resume(initial)
+    assert published.manifest_id == repository.get_manifest(store.artifact_id).manifest_id
+    assert fresh_store.terminal_record == store.terminal_record == payload
+
+
+@pytest.mark.parametrize(
+    "exact", (False, True), ids=("different-content", "same-content")
+)
+def test_competing_terminal_attempt_requires_exact_visible_content(
+    tmp_path: Path,
+    exact: bool,
+) -> None:
+    method = phx.solver.SSPRK33FixedStepMethod(lambda t, y, args: jnp.ones_like(y))
+    repository, primary, runtime = _outbox_runtime(tmp_path, method)
+    initial = runtime.initial_state(jnp.ones((1,)))
+    runtime.commit_checkpoint(initial)
+    _, other, other_runtime = _outbox_runtime(tmp_path, method)
+    other_runtime.resume(initial)
+    winning = {"terminal_id": "shared", "diagnostic": "winner"}
+    manifest = primary.commit_terminal(winning)
+    if exact:
+        assert other.commit_terminal(winning).manifest_id == manifest.manifest_id
+        assert other.terminal_record == winning
+    else:
+        with pytest.raises(RepositoryConflictError):
+            other.commit_terminal({**winning, "diagnostic": "different"})
+        assert other.terminal_record is None
+    assert (
+        repository.get_manifest(primary.artifact_id).manifest_id == manifest.manifest_id
     )
 
 
@@ -1304,16 +1472,15 @@ def test_lineage_is_admitted_before_checkpoint_encoding(
         prepared.initial_state(jnp.zeros(1, dtype=jnp.float64))
     )
     envelope = prepared._envelope(state)
-    store._lineage = (
-        store._lineage_record(
-            migration,
-            source.checkpoint_id,
-            0,
-            source.tree_specs_record()["state"],
-            source.archive_arrays,
-        ),
+    lineage_record = store._lineage_record(
+        migration,
+        source.checkpoint_id,
+        0,
+        source.tree_specs_record()["state"],
+        source.archive_arrays,
+        0,
     )
-    lineage_record = store._lineage[0]
+    view = production_runtime._CheckpointSidecars(lineage=(lineage_record,))
     restored_record = CheckpointMigrationRecord.from_record(
         lineage_record.to_record(),
         lineage_record.state_arrays,
@@ -1323,7 +1490,7 @@ def test_lineage_is_admitted_before_checkpoint_encoding(
     np.testing.assert_array_equal(
         restored_record.source_state(source.state), source.state
     )
-    payloads, snapshot = store._snapshot_payloads(envelope, receipt.generation + 1)
+    payloads, snapshot = store._snapshot_payloads(envelope, receipt.generation + 1, view)
     assert snapshot["lineage"][0]["receipt_id"] == migration.receipt_id
     assert snapshot["lineage_collection_id"] is not None
     assert "lineage-manifest" in payloads
@@ -1367,7 +1534,7 @@ def test_lineage_is_admitted_before_checkpoint_encoding(
         else "aggregate plaintext resource limit"
     )
     with pytest.raises(ValueError, match=refusal):
-        store._snapshot_payloads(envelope, receipt.generation + 1)
+        store._snapshot_payloads(envelope, receipt.generation + 1, view)
     assert repository.get_manifest(store.artifact_id).manifest_id == receipt.commit_id
 
 

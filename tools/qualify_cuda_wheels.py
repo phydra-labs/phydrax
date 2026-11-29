@@ -16,8 +16,8 @@ mapped dispatch markers and static-runtime exclusion accompany driver identity;
 manifest declarations or matching version numbers alone never prove linkage.
 ``--mode installation-refusal`` exercises CPU selection, default-platform
 no-GPU refusal and actual missing/corrupt installed files on Windows, and never
-sets hardware_qualified. It restores injected installed-file faults after each
-bounded child. Do not use that environment concurrently with other processes.
+sets hardware_qualified. File faults run only in a separately verified, disposable
+installation under this run's artifact directory.
 """
 
 from __future__ import annotations
@@ -179,6 +179,20 @@ sys.exit(0 if report.successful and bool(solved.successful) and not failures and
 )
 
 
+class SelectedWheel(TypedDict):
+    version: str
+    wheel_sha256: str
+    files: dict[str, str]
+
+
+class RefusalInstallation(TypedDict):
+    venv: str
+    install: list[CommandEvidence]
+    identity: dict[str, object]
+    checks: list[CommandEvidence]
+    targets: dict[str, str]
+
+
 class Evidence(TypedDict):
     timestamp: str
     completed_at: str
@@ -204,6 +218,31 @@ class Evidence(TypedDict):
     harness: dict[str, str]
     identity: dict[str, object]
     installation_checks: list[CommandEvidence]
+    refusal_installation: RefusalInstallation | None
+
+
+def _publish_report(path: Path, evidence: Evidence) -> None:
+    """Replace the report only after a complete JSON document is on disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(evidence, stream, indent=2, sort_keys=True, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def run(
@@ -373,6 +412,9 @@ IDENTITY = (
     + """
 import hashlib, importlib.metadata as metadata, json, sys
 from pathlib import Path
+prefix = Path(sys.prefix).resolve()
+if prefix != Path(sys.argv[3]).resolve():
+    raise RuntimeError(f"Identity probe ran in an unexpected environment: {prefix}")
 expected = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 observed = {}
 for name, record in expected.items():
@@ -381,7 +423,7 @@ for name, record in expected.items():
         raise RuntimeError(f"Installed {name} version differs from selected wheel")
     for member, digest in record["files"].items():
         path = Path(distribution.locate_file(member)).resolve()
-        if not path.is_relative_to(Path(sys.prefix).resolve()):
+        if not path.is_relative_to(prefix):
             raise RuntimeError(f"Installed asset escapes environment: {path}")
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise RuntimeError(f"Installed asset differs from selected wheel: {member}")
@@ -411,8 +453,8 @@ print("IDENTITY " + hashlib.sha256(payload).hexdigest(), flush=True)
 )
 
 
-def selected_identity(core: Path, wheelhouse: Path) -> dict[str, object]:
-    wheels = [core]
+def _selected_wheels(core: Path, wheelhouse: Path) -> dict[str, Path]:
+    wheels = {"phydrax": core}
     for name in (
         "phydrax_cuda13",
         *(("phydrax_cuda13_pjrt",) if sys.platform == "win32" else ()),
@@ -429,9 +471,13 @@ def selected_identity(core: Path, wheelhouse: Path) -> dict[str, object]:
             raise ValueError(
                 f"Require exactly one selected {name} wheel, got {candidates}"
             )
-        wheels.extend(candidates)
-    identity: dict[str, object] = {}
-    for wheel in wheels:
+        wheels[name.replace("_", "-")] = candidates[0]
+    return wheels
+
+
+def selected_identity(wheels: dict[str, Path]) -> dict[str, SelectedWheel]:
+    identity: dict[str, SelectedWheel] = {}
+    for name, wheel in wheels.items():
         with zipfile.ZipFile(wheel) as archive:
             metadata_path = next(
                 name
@@ -441,7 +487,11 @@ def selected_identity(core: Path, wheelhouse: Path) -> dict[str, object]:
             metadata = BytesParser(policy=email.policy.default).parsebytes(
                 archive.read(metadata_path)
             )
-            identity[str(metadata["Name"])] = {
+            if metadata["Name"] != name:
+                raise ValueError(
+                    f"Expected {name} metadata in {wheel}, got {metadata['Name']}"
+                )
+            identity[name] = {
                 "version": str(metadata["Version"]),
                 "wheel_sha256": sha256(wheel),
                 "files": {
@@ -454,26 +504,26 @@ def selected_identity(core: Path, wheelhouse: Path) -> dict[str, object]:
 
 
 def check_identity(
-    python: Path, core: Path, wheelhouse: Path, evidence: Evidence
+    python: Path, evidence: Evidence, *, refusal: RefusalInstallation | None = None
 ) -> None:
-    try:
-        expected = selected_identity(core, wheelhouse)
-    except (ValueError, OSError, zipfile.BadZipFile) as error:
-        evidence["errors"].append(f"Wheel identity refused: {error}")
-        return
     root = Path(evidence["artifact_directory"])
     path = root / "selected-wheel-identity.json"
-    observed = root / "installed-wheel-identity.json"
-    path.write_text(json.dumps(expected, sort_keys=True), encoding="utf-8")
+    observed = root / (
+        "installed-wheel-identity.json"
+        if refusal is None
+        else "refusal-installed-wheel-identity.json"
+    )
+    target = evidence["venv"] if refusal is None else refusal["venv"]
     result = run(
-        [str(python), "-I", "-c", IDENTITY, str(path), str(observed)],
+        [str(python), "-I", "-c", IDENTITY, str(path), str(observed), target],
         cwd=root,
         environment=clean_environment(
             library_path=None, work_root=Path(evidence["work_root"])
         ),
         timeout=evidence["command_timeout_seconds"],
     )
-    evidence["installation_checks"].append(result)
+    checks = evidence["installation_checks"] if refusal is None else refusal["checks"]
+    checks.append(result)
     records = [
         line[9:] for line in result["stdout"].splitlines() if line.startswith("IDENTITY ")
     ]
@@ -483,15 +533,45 @@ def check_identity(
     try:
         if sha256(observed) != records[0]:
             raise ValueError("Installed identity sidecar hash mismatch")
-        evidence["identity"] = json.loads(observed.read_text(encoding="utf-8"))
+        identity = json.loads(observed.read_text(encoding="utf-8"))
+        if not isinstance(identity, dict):
+            raise ValueError("Installed identity sidecar is not an object")
+        if refusal is None:
+            evidence["identity"] = identity
+        else:
+            refusal["identity"] = identity
     except (OSError, ValueError):
         evidence["errors"].append("Invalid installed identity evidence")
 
 
+def _create_venv(
+    venv: Path,
+    base_python: Path,
+    evidence: Evidence,
+    commands: list[CommandEvidence],
+) -> None:
+    root = Path(evidence["work_root"])
+    result = run(
+        ["uv", "--no-config", "venv", "--python", str(base_python), str(venv)],
+        timeout=evidence["command_timeout_seconds"],
+        cwd=root,
+        environment=clean_environment(library_path=None, work_root=root),
+    )
+    commands.append(result)
+    if result["returncode"] or result["timed_out"]:
+        evidence["errors"].append(f"venv creation failed: {result['stderr']}")
+
+
 def install(
-    python: Path, phydrax_wheel: Path, wheelhouse: Path, evidence: Evidence
+    python: Path,
+    wheels: dict[str, Path],
+    wheelhouse: Path,
+    evidence: Evidence,
+    *,
+    refusal: RefusalInstallation | None = None,
 ) -> bool:
     extras = tuple(sorted(("cuda13", *evidence["libraries"])))
+    phydrax_wheel = wheels["phydrax"]
     try:
         runners = test_requirements(phydrax_wheel, required_extras=extras)
     except ValueError as error:
@@ -516,6 +596,9 @@ def install(
         str(python),
         "--find-links",
         str(wheelhouse),
+        # Refusal targets must be private files, never cache links. Pin the
+        # companion URLs too, so this install consumes the selected archives.
+        *(["--link-mode", "copy"] if refusal is not None else []),
         "--reinstall-package",
         "phydrax",
         "--reinstall-package",
@@ -526,6 +609,11 @@ def install(
             else []
         ),
         f"phydrax[{','.join(extras)}] @ {phydrax_wheel.as_uri()}",
+        *(
+            f"{name} @ {wheel.as_uri()}"
+            for name, wheel in wheels.items()
+            if refusal is not None and name != "phydrax"
+        ),
         *runners,
         *references,
     ]
@@ -537,7 +625,8 @@ def install(
             library_path=None, work_root=Path(evidence["work_root"])
         ),
     )
-    evidence["install"].append(result)
+    commands = evidence["install"] if refusal is None else refusal["install"]
+    commands.append(result)
     if result["returncode"] or result["timed_out"]:
         evidence["errors"].append(f"Installation failed: {result['stderr']}")
         return False
@@ -823,61 +912,95 @@ else:
             evidence["errors"].append(
                 f"Installation/refusal {selected_platform} check failed"
             )
-    if not evidence["errors"]:
-        installed_fault_checks(python, evidence)
 
 
-def installed_fault_checks(python: Path, evidence: Evidence) -> None:
-    """Exercise real installed-file failures; restore bytes after each bounded child."""
-    identity = evidence["identity"]
-    runtime = identity.get("runtime")
-    if not isinstance(runtime, dict):
-        evidence["errors"].append("Missing runtime identity for installed fault checks")
-        return
-    root = Path(evidence["work_root"])
-    manifest = validate_work_path(Path(str(runtime["manifest_path"])), root)
-    faults: list[tuple[str, Path, bytes | None]] = [
-        ("missing-manifest", manifest, None),
-        ("corrupt-manifest", manifest, b"{"),
-    ]
+def _fault_target(path: Path, venv: Path, root: Path, files: dict[str, str]) -> Path:
+    """Bind a mutation to one private file in the verified installation."""
+    path = validate_work_path(path, venv)
+    member = path.relative_to(root).as_posix()
+    details = path.stat()
+    if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+        raise ValueError(f"Refusal target is not a private regular file: {path}")
+    if member not in files or sha256(path) != files[member]:
+        raise ValueError(f"Refusal target differs from the pinned wheel: {path}")
+    backup = validate_work_path(path.with_name(path.name + ".qualification-backup"), venv)
+    if backup.exists():
+        raise FileExistsError(f"Refuse overwriting existing backup: {backup}")
+    return path
+
+
+def _fault_plan(refusal: RefusalInstallation) -> list[tuple[str, Path, bytes | None]]:
+    venv = Path(refusal["venv"])
+    identity = refusal["identity"]
+    metadata_faults: list[tuple[str, Path, bytes | None]] = []
     for distribution in ("phydrax-cuda13", "phydrax-cuda13-pjrt"):
         record = identity.get(distribution)
-        if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
-            evidence["errors"].append(f"Missing identity for {distribution} refusal")
-            return
-        member = next(
-            name for name in record["files"] if name.endswith(".dist-info/METADATA")
-        )
-        path = validate_work_path(Path(str(record["installed_root"])) / member, root)
-        faults.append((f"missing-{distribution}-metadata", path, None))
+        if not isinstance(record, dict):
+            raise ValueError(f"Missing identity for {distribution} refusal")
+        root = validate_work_path(Path(record["installed_root"]), venv)
+        files = record["files"]
+        members = [name for name in files if name.endswith(".dist-info/METADATA")]
+        if len(members) != 1:
+            raise ValueError(f"Expected one METADATA member for {distribution} refusal")
+        path = _fault_target(root / members[0], venv, root, files)
+        version = record["version"].encode()
         original = path.read_bytes()
-        version = str(record["version"]).encode()
-        faults.append(
+        changed, count = re.subn(
+            rb"(?m)^Version: " + re.escape(version) + rb"(?=\r?$)",
+            b"Version: 0.0.0",
+            original,
+        )
+        if count != 1 or changed == original:
+            raise ValueError(f"Cannot inject version mismatch into {path}")
+        metadata_faults.extend(
             (
-                f"mismatched-{distribution}-version",
-                path,
-                original.replace(b"Version: " + version, b"Version: 0.0.0"),
+                (f"missing-{distribution}-metadata", path, None),
+                (f"mismatched-{distribution}-version", path, changed),
             )
         )
-    assets = runtime.get("assets")
-    if not isinstance(assets, list):
-        evidence["errors"].append("Missing runtime assets for installed fault checks")
+
+    runtime = identity.get("runtime")
+    if not isinstance(runtime, dict) or not isinstance(runtime.get("assets"), list):
+        raise ValueError("Missing runtime identity for installed fault checks")
+    assets = [
+        asset
+        for asset in runtime["assets"]
+        if isinstance(asset, list) and len(asset) == 4 and asset[3] == "pjrt"
+    ]
+    if len(assets) != 1:
+        raise ValueError("Expected exactly one verified PJRT asset")
+    record = identity["phydrax-cuda13-pjrt"]
+    if not isinstance(record, dict):
+        raise ValueError("Missing PJRT distribution identity")
+    root = validate_work_path(Path(record["installed_root"]), venv)
+    files = record["files"]
+    manifest = _fault_target(Path(runtime["manifest_path"]), venv, root, files)
+    pjrt = _fault_target(Path(assets[0][0]), venv, root, files)
+    return [
+        ("missing-manifest", manifest, None),
+        ("corrupt-manifest", manifest, b"{"),
+        *metadata_faults,
+        ("missing-pjrt", pjrt, None),
+        ("corrupt-pjrt", pjrt, b"invalid PE"),
+    ]
+
+
+def installed_fault_checks(
+    refusal: RefusalInstallation, evidence: Evidence, evidence_path: Path
+) -> None:
+    """Exercise real installed-file failures; never recover a previous run."""
+    root = Path(evidence["artifact_directory"])
+    venv = validate_work_path(Path(refusal["venv"]), root)
+    if venv != root / "refusal-venv":
+        raise ValueError(f"Refusal installation is not owned by this run: {venv}")
+    python = validate_work_path(interpreter_path(venv), venv)
+    try:
+        faults = _fault_plan(refusal)
+    except (OSError, ValueError) as error:
+        evidence["errors"].append(f"Installed refusal targets rejected: {error}")
         return
-    pjrt = next(
-        (
-            asset
-            for asset in assets
-            if isinstance(asset, list) and len(asset) == 4 and asset[3] == "pjrt"
-        ),
-        None,
-    )
-    if pjrt is None:
-        evidence["errors"].append("Missing PJRT asset identity")
-        return
-    faults.append(("missing-pjrt", validate_work_path(Path(pjrt[0]), root), None))
-    faults.append(
-        ("corrupt-pjrt", validate_work_path(Path(pjrt[0]), root), b"invalid PE")
-    )
+    refusal["targets"] = {label: str(path) for label, path, _ in faults}
+    _publish_report(evidence_path, evidence)
     script = """
 import json, sys
 try:
@@ -892,14 +1015,16 @@ else:
 """
     for label, path, replacement in faults:
         backup = path.with_name(path.name + ".qualification-backup")
-        validate_work_path(backup, root)
+        # Restore only the file moved by this invocation, never an unknown backup.
         if backup.exists():
             raise FileExistsError(f"Refuse overwriting existing backup: {backup}")
         path.rename(backup)
         try:
             if replacement is not None:
                 path.write_bytes(replacement)
-            environment = clean_environment(library_path=None, work_root=root)
+            environment = clean_environment(
+                library_path=None, work_root=Path(evidence["work_root"])
+            )
             environment["CUDA_VISIBLE_DEVICES"] = "-1"
             reasons = (
                 ["version", "0.0.0"]
@@ -913,11 +1038,11 @@ else:
             )
             result = run(
                 [str(python), "-I", "-c", script, json.dumps(reasons)],
-                cwd=Path(evidence["artifact_directory"]),
+                cwd=root,
                 environment=environment,
                 timeout=evidence["command_timeout_seconds"],
             )
-            evidence["installation_checks"].append(result)
+            refusal["checks"].append(result)
             if (
                 result["returncode"]
                 or result["timed_out"]
@@ -932,7 +1057,40 @@ else:
             backup.rename(path)
 
 
-def main() -> int:
+def _qualify_installation_refusals(
+    python: Path,
+    base_python: Path,
+    wheels: dict[str, Path],
+    wheelhouse: Path,
+    evidence: Evidence,
+    evidence_path: Path,
+) -> None:
+    installation_refusal_checks(python, evidence)
+    if evidence["errors"]:
+        return
+    root = Path(evidence["artifact_directory"])
+    venv = validate_work_path(root / "refusal-venv", root)
+    if venv.exists():
+        evidence["errors"].append(f"Refusal installation already exists: {venv}")
+        return
+    refusal: RefusalInstallation = {
+        "venv": str(venv),
+        "install": [],
+        "identity": {},
+        "checks": [],
+        "targets": {},
+    }
+    evidence["refusal_installation"] = refusal
+    _create_venv(venv, base_python, evidence, refusal["install"])
+    if not evidence["errors"]:
+        disposable_python = validate_work_path(interpreter_path(venv), venv)
+        if install(disposable_python, wheels, wheelhouse, evidence, refusal=refusal):
+            check_identity(disposable_python, evidence, refusal=refusal)
+    if not evidence["errors"]:
+        installed_fault_checks(refusal, evidence, evidence_path)
+
+
+def _parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--venv", type=Path, required=True, help="Qualification venv")
     parser.add_argument(
@@ -1002,9 +1160,10 @@ def main() -> int:
         work_root = validate_work_path(args.work_root, args.work_root)
         if sys.platform == "win32":
             validate_work_path(work_root, Path.home())
-        for path in (args.venv, args.evidence, args.extras_gate_work_dir):
-            if path is not None:
-                validate_work_path(path, work_root)
+        evidence_path = validate_work_path(args.evidence, work_root)
+        args.venv = validate_work_path(args.venv, work_root)
+        if args.extras_gate_work_dir is not None:
+            validate_work_path(args.extras_gate_work_dir, work_root)
     except ValueError as error:
         parser.error(str(error))
     if not args.python.is_file():
@@ -1031,10 +1190,16 @@ def main() -> int:
             args.hostile_library_path = (
                 args.hostile_library_path or DEFAULT_HOSTILE_LIBRARY_PATH
             )
-    work_root.mkdir(parents=True, exist_ok=True)
-    venv: Path = args.venv.resolve()
-    phydrax_wheel: Path = args.phydrax_wheel.resolve()
-    wheelhouse: Path = args.wheelhouse.resolve()
+    args.work_root = work_root
+    args.evidence = evidence_path
+    return args
+
+
+def main() -> int:
+    args = _parse_arguments()
+    work_root: Path = args.work_root
+    evidence_path: Path = args.evidence
+    venv: Path = args.venv
     evidence: Evidence = {
         "timestamp": datetime.now(UTC).isoformat(),
         "completed_at": "",
@@ -1044,15 +1209,10 @@ def main() -> int:
         "selected_devices": [],
         "libraries": sorted(args.libraries),
         "library_qualification": None,
-        "artifact_directory": str(
-            Path(tempfile.mkdtemp(prefix="wheel-qualification-", dir=work_root))
-        ),
+        "artifact_directory": "",
         "coverage": {},
         "venv": str(venv),
-        "wheels": {
-            path.name: sha256(path)
-            for path in (*sorted(wheelhouse.glob("*.whl")), phydrax_wheel)
-        },
+        "wheels": {},
         "install": [],
         "tests": None,
         "audits": {},
@@ -1065,7 +1225,21 @@ def main() -> int:
         "harness": {},
         "identity": {},
         "installation_checks": [],
+        "refusal_installation": None,
     }
+    # Admit this run before any wheel hashing, environment setup, or child work.
+    _publish_report(evidence_path, evidence)
+    artifact_directory = Path(
+        tempfile.mkdtemp(prefix="wheel-qualification-", dir=work_root)
+    )
+    evidence["artifact_directory"] = str(artifact_directory)
+    phydrax_wheel: Path = args.phydrax_wheel.resolve()
+    wheelhouse: Path = args.wheelhouse.resolve()
+    evidence["wheels"] = {
+        path.name: sha256(path)
+        for path in (*sorted(wheelhouse.glob("*.whl")), phydrax_wheel)
+    }
+    base_python = args.python.resolve()
     python = interpreter_path(venv)
     unavailable = unavailable_libraries(tuple(evidence["libraries"]))
     if unavailable:
@@ -1081,32 +1255,32 @@ def main() -> int:
         if venv.exists():
             evidence["errors"].append(f"{venv} exists; pass --reuse-venv or remove it")
         else:
-            created = run(
-                [
-                    "uv",
-                    "--no-config",
-                    "venv",
-                    "--python",
-                    str(args.python.resolve()),
-                    str(venv),
-                ],
-                timeout=args.timeout,
-                cwd=work_root,
-                environment=clean_environment(library_path=None, work_root=work_root),
+            _create_venv(venv, base_python, evidence, evidence["install"])
+    if not evidence["errors"]:
+        try:
+            wheels = _selected_wheels(phydrax_wheel, wheelhouse)
+            expected = selected_identity(wheels)
+            if any(
+                expected[name]["wheel_sha256"] != evidence["wheels"].get(wheel.name)
+                for name, wheel in wheels.items()
+            ):
+                raise ValueError("Selected wheel changed after initial fingerprinting")
+            (artifact_directory / "selected-wheel-identity.json").write_text(
+                json.dumps(expected, sort_keys=True), encoding="utf-8"
             )
-            evidence["install"].append(created)
-            if created["returncode"] or created["timed_out"]:
-                evidence["errors"].append(f"venv creation failed: {created['stderr']}")
-    if not evidence["errors"] and install(python, phydrax_wheel, wheelhouse, evidence):
-        check_identity(python, phydrax_wheel, wheelhouse, evidence)
-    if not evidence["errors"] and args.mode == "installation-refusal":
-        installation_refusal_checks(python, evidence)
+        except (ValueError, OSError, zipfile.BadZipFile) as error:
+            evidence["errors"].append(f"Wheel identity refused: {error}")
+        else:
+            if install(python, wheels, wheelhouse, evidence):
+                check_identity(python, evidence)
+            if not evidence["errors"] and args.mode == "installation-refusal":
+                _qualify_installation_refusals(
+                    python, base_python, wheels, wheelhouse, evidence, evidence_path
+                )
     if not evidence["errors"] and args.mode == "hardware":
         # Gate hardware availability before tests can skip.
         audit(python, "clean", None, evidence)
     if not evidence["errors"] and args.mode == "hardware":
-        evidence_path: Path = args.evidence.resolve()
-        evidence_path.parent.mkdir(parents=True, exist_ok=True)
         tests_root = Path(evidence["artifact_directory"])
         evidence["harness"] = copy_harness(tests_root)
         run_tests(
@@ -1115,9 +1289,7 @@ def main() -> int:
             evidence,
             hostile_library_path=args.hostile_library_path,
         )
-        evidence_path.write_text(
-            json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        _publish_report(evidence_path, evidence)
         if not evidence["errors"] and evidence["libraries"]:
             optional, failures = qualify_libraries(
                 python,
@@ -1169,11 +1341,7 @@ def main() -> int:
     evidence["successful"] = not evidence["errors"]
     evidence["hardware_qualified"] = evidence["successful"] and args.mode == "hardware"
     evidence["completed_at"] = datetime.now(UTC).isoformat()
-    evidence_path: Path = args.evidence.resolve()
-    evidence_path.parent.mkdir(parents=True, exist_ok=True)
-    evidence_path.write_text(
-        json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    _publish_report(evidence_path, evidence)
     for error in evidence["errors"]:
         print(error, file=sys.stderr)
     print(f"Evidence: {evidence_path}")
