@@ -632,23 +632,23 @@ def test_source_regions_require_declared_opposite_interface_incidence() -> None:
     assert certify_source_regions(inward_domain) is None
 
 
-def test_source_regions_refuse_imported_interface_without_exact_vertex_bindings() -> None:
-    pytest.importorskip("OCP")
-    from OCP.BOPAlgo import BOPAlgo_Splitter
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
-    from OCP.gp import gp_Pnt
+def test_source_regions_refuse_imported_interface_without_exact_vertex_bindings(
+    tmp_path: Path,
+) -> None:
+    from phydrax.interchange import CadImportPolicy, read_brep_text, write_brep_text
 
-    from phydrax.interchange import import_occt_shape
-
-    splitter = BOPAlgo_Splitter()
-    for x in (0.0, 1.0):
-        splitter.AddArgument(
-            BRepPrimAPI_MakeBox(gp_Pnt(x, 0.0, 0.0), 1.0, 1.0, 1.0).Shape()
-        )
-    splitter.Perform()
-    assert not splitter.HasErrors()
-    model = import_occt_shape(
-        splitter.Shape(), coordinate_contract=SpatialCoordinateContract.si()
+    source = _partition_region_boxes(
+        ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),
+        ((1.0, 0.0, 0.0), (2.0, 1.0, 1.0)),
+    )
+    contract = source.coordinate_contract
+    path = tmp_path / "shared-interface.brep"
+    write_brep_text(source, path)
+    model = read_brep_text(
+        path,
+        CadImportPolicy(contract),
+        trusted_root=tmp_path,
+        source_length_unit=contract.length_unit,
     ).model
     assert sum(len(owners) == 2 for owners in model.topology.face_solids) == 1
     assert all(point is None for point in model.geometry.vertex_exact_points)

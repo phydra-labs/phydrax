@@ -1195,7 +1195,6 @@ _ADDITIONAL_CAPABILITIES = (
         CarrierKind.SEEKABLE_FILE,
         ("read", "write"),
         revision="occt-native",
-        dependency="cad",
         capabilities=("exact-topology", "surface-patches"),
     ),
     _capability(

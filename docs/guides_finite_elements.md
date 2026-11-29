@@ -519,13 +519,12 @@ Rejected attempts do not increment state or material versions.
 ## CAD meshing and prepared cell maps
 
 `phydrax.meshing.NativeMeshingProvider` provides native source-to-mesh routes
-for supported CAD geometry. `GmshProvider` is an optional external comparison,
-not a native fallback; its controls are specified by `GmshOptions`.
+for supported CAD geometry.
 Audited results retain `CellMesh`, independent `CellGeometrySpec`, source
 associations, compliance, and an execution trace; FEM consumes these artifacts
-rather than a solver-specific meshing API. There is no query-tessellation fallback
-or differentiable host remeshing. Provider preflight rejects unsupported controls.
-See [Meshing](guides_meshing.md).
+rather than a solver-specific meshing API. Native preflight rejects unsupported
+controls. There is no external mesher or query-tessellation fallback, and host
+remeshing is not differentiable. See [Meshing](guides_meshing.md).
 
 `prepare_finite_element_cell_map(discretization, block_index)` freezes the
 coordinate element and gathers while keeping coordinates, cell indices and

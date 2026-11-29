@@ -1,6 +1,6 @@
 # Meshing
 
-See the [meshing guide](../guides_meshing.md) for identity, provider,
+See the [meshing guide](../guides_meshing.md) for native planning, identity,
 certification, and topology-transition contracts.
 
 ## Coupled tetrahedral relocation
@@ -45,7 +45,6 @@ constructed outside the already-compiled native solve.
         - CellMeshingTarget
         - CellFamilyPolicy
         - SurfaceMeshingSpec
-        - SurfaceRemeshingSpec
         - VolumeMeshingSpec
         - MeshPatch
         - MeshZoneRole
@@ -67,9 +66,6 @@ constructed outside the already-compiled native solve.
         - BoundaryLayerExtrusion
         - prepare_boundary_layer_extrusion
         - ProtectedFeature
-        - BackgroundMetricMode
-        - BackgroundMetricControl
-        - SurfaceReconstructionControl
         - PlanarBandControl
         - PlanarBandPlan
         - PlanarBandResult
@@ -182,14 +178,6 @@ constructed outside the already-compiled native solve.
         - MeshMotionAssessment
         - MeshMotionAdvance
         - advance_mesh_motion
-        - GmshProvider
-        - GmshOptions
-        - GmshSurfaceAlgorithm
-        - GmshVolumeAlgorithm
-        - GmshHighOrderOptimization
-        - GmshMeshingPlan
-        - GmshRemeshingPlan
-        - GmshSession
         - NativeMeshingProvider
         - NativeMeshingPlan
         - NativeMeshingOptions
@@ -199,43 +187,6 @@ constructed outside the already-compiled native solve.
         - NativeMeshingRoute
         - NativeMeshingSource
         - SurfaceEnvelopeSource
-        - ManifoldProvider
-        - SurfaceBooleanOperation
-        - MmgProvider
-        - MmgOptions
-        - MmgAdaptationPlan
-        - MmgAdaptationResult
-        - MmgLevelSet
-        - MmgLagrangianMotion
-        - MmgLagrangianMode
-        - MmgFieldTransfer
-        - MmgReference
-        - MmgReferenceRetention
-        - MmgSessionEvidence
-        - FTetWildProvider
-        - FTetWildOptions
-        - OrientedPointCloud
-        - PoissonProvider
-        - PoissonReconstructionSpec
-        - PoissonBoundaryCondition
-        - OpenVDBProvider
-        - OpenVDBMeshingSpec
-        - OpenVDBLevelSetRebuild
-        - OmegaHProvider
-        - OmegaHOptions
-        - OmegaHField
-        - OmegaHFieldTransfer
-        - OmegaHClassification
-        - OmegaHAdaptationResult
-        - OmegaHAdaptationEvidence
-        - OmegaHFieldEvidence
-        - OmegaHTransferredField
-        - OmegaHPartition
-        - VoroCrustProvider
-        - VoroCrustOptions
-        - TiogaProvider
-        - TiogaOptions
-        - TiogaRegistration
         - MeshPart
         - MeshAssembly
         - MeshInterfaceAttachment
@@ -246,8 +197,6 @@ constructed outside the already-compiled native solve.
         - prepare_mesh_distribution
         - MeshDistributionTransition
         - prepare_distribution_transition
-        - MetisUnavailableError
-        - MetisPartitionError
         - ConformalCoupling
         - PeriodicCoupling
         - ContactCoupling

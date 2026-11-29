@@ -787,9 +787,6 @@ def _check_route_request(
                     raise ValueError("Native adaptation requires Cartesian coordinates.")
             else:
                 _require_native_source(source, policy.association_transfer)
-        case MeshAdaptationRoute.MMG | MeshAdaptationRoute.OMEGA_H:
-            if not isinstance(request, MetricMeshAdaptation):
-                raise TypeError("Provider routes require a metric request.")
         case MeshAdaptationRoute.HP:
             if not isinstance(request, MarkedMeshAdaptation) or not isinstance(
                 request.hierarchy, FiniteElementHPEpoch
@@ -981,8 +978,7 @@ def prepare_mesh_adaptation(
     if _computed_layer_root is not None and (
         type(policy.association_transfer) is not NativeLayerCoreAssociationTransfer
         or not source.associations
-        or policy.route
-        in (MeshAdaptationRoute.MMG, MeshAdaptationRoute.OMEGA_H, MeshAdaptationRoute.HP)
+        or policy.route is MeshAdaptationRoute.HP
     ):
         raise ValueError(
             "Computed layer root requires its native-layer association route."
@@ -1048,20 +1044,6 @@ def prepare_mesh_adaptation(
                 raise ValueError(
                     "A prior material-reference seed must bind the exact current source configuration."
                 )
-    if policy.route in (MeshAdaptationRoute.MMG, MeshAdaptationRoute.OMEGA_H) and (
-        _has_retained_source_claims(source)
-        or material_reference is not None
-        or (
-            prior_transition is not None
-            and (
-                prior_transition.volume_material_chain is not None
-                or prior_transition.material_reference is not None
-            )
-        )
-    ):
-        raise ValueError(
-            "Provider remeshing has unknown lineage and cannot renew retained source claims."
-        )
     source.audit.require_passed()
     _check_route_request(source, request, policy)
     if policy.distribution is not None:
@@ -1082,9 +1064,7 @@ def prepare_mesh_adaptation(
             constraints = _resolve_constraints(
                 source, request, policy, computed_layer_root=_computed_layer_root
             )
-        case (
-            MeshAdaptationRoute.MMG | MeshAdaptationRoute.OMEGA_H | MeshAdaptationRoute.HP
-        ):
+        case MeshAdaptationRoute.HP:
             for scope in policy.protected_scopes:
                 resolve_mesh_scope(source.mesh, scope)
             constraints = _empty_constraints(source.mesh)

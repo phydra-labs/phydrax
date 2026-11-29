@@ -34,7 +34,7 @@ from .._cell_complex import (
 )
 from .._cell_geometry import CellGeometrySpec
 from .._cell_geometry_validity import cell_geometry_id, CellValidityCertificate
-from .._cell_mesh import CellBlock, CellMesh
+from .._cell_mesh import CellBlock, CellMesh, SimplicialConnectivity
 from .._conservation_ledger import (
     ConservationStageFluxRateBlock,
     ConservationStageLedger,
@@ -375,9 +375,7 @@ def _normalized_quadrilaterals(vertices: np.ndarray, cells: np.ndarray, /) -> np
     return normalized
 
 
-def _normalized_tetrahedra(vertices: np.ndarray, cells: np.ndarray, /) -> np.ndarray:
-    if cells.shape[0] == 0:
-        return cells
+def _reversed_tetrahedra(vertices: np.ndarray, cells: np.ndarray, /) -> np.ndarray:
     points = vertices[cells]
     matrix = np.stack(
         (
@@ -392,8 +390,14 @@ def _normalized_tetrahedra(vertices: np.ndarray, cells: np.ndarray, /) -> np.nda
     tolerance = 128.0 * np.finfo(np.float64).eps * scale**3
     if np.any(~np.isfinite(determinant)) or np.any(np.abs(determinant) <= tolerance):
         raise ValueError("Tetrahedral cells must have nonzero finite volume.")
+    return determinant < 0.0
+
+
+def _normalized_tetrahedra(vertices: np.ndarray, cells: np.ndarray, /) -> np.ndarray:
+    if cells.shape[0] == 0:
+        return cells
+    reverse = _reversed_tetrahedra(vertices, cells)
     normalized = cells.copy()
-    reverse = determinant < 0.0
     normalized[reverse, 1], normalized[reverse, 2] = (
         normalized[reverse, 2].copy(),
         normalized[reverse, 1].copy(),
@@ -401,6 +405,32 @@ def _normalized_tetrahedra(vertices: np.ndarray, cells: np.ndarray, /) -> np.nda
     if np.unique(np.sort(normalized, axis=1), axis=0).shape[0] != normalized.shape[0]:
         raise ValueError("Tetrahedral cells contain duplicates.")
     return normalized
+
+
+def _simplex_tetrahedral_incidence(
+    mesh: CellMesh, connectivity: SimplicialConnectivity, /
+) -> TetrahedralConnectivity:
+    """View the source rows in FV's opposite-local-vertex convention."""
+    faces = connectivity.entities[2]
+    edge_face = mesh.topology.incidences[1]
+    face_incidence = connectivity.cell_entities[2]
+    counts = np.bincount(np.asarray(face_incidence).reshape(-1), minlength=faces.shape[0])
+    signs = connectivity.cell_entity_signs[2]
+    # Simplex combination order lists the omitted local vertex from 3 to 0.
+    return TetrahedralConnectivity(
+        edges=connectivity.entities[1],
+        faces=faces,
+        face_edges=edge_face.relation.source_indices.reshape((-1, 3)),
+        face_edge_signs=edge_face.signs.reshape((-1, 3)),
+        cell_faces=face_incidence[:, ::-1],
+        cell_face_signs=signs[:, ::-1] * jnp.asarray((1, -1, 1, -1), dtype=signs.dtype),
+        face_cell_counts=jnp.asarray(counts, dtype=jnp.int32),
+        boundary_vertices=connectivity.boundary_vertices,
+        boundary_edges=connectivity.boundary_edges,
+        boundary_faces=connectivity.boundary_faces,
+        vertex_count=connectivity.vertex_count,
+        cell_count=connectivity.cell_count,
+    )
 
 
 def _owner_neighbor(connectivity: Connectivity, cell_count: int, /) -> Any:
@@ -1684,11 +1714,47 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
         embedding: GlobalEmbeddingCertificate | None = None,
         measure_relative_tolerance: float = _DEFAULT_MAPPED_MEASURE_RELATIVE_TOLERANCE,
     ) -> "UnstructuredFiniteVolumePlan":
-        """Construct directly from canonical polyhedral CellMesh."""
-        if not isinstance(mesh.connectivity, PolyhedralConnectivity):
+        """Retain a canonical polyhedral or positively oriented tetrahedral CellMesh.
+
+        Boundary face groups name rows in the supplied mesh's facet layout.
+        Explicit coordinate maps are supported only for polyhedral connectivity.
+        """
+        connectivity = mesh.connectivity
+        if isinstance(connectivity, PolyhedralConnectivity):
+            cell_global_ids = connectivity.cell_global_ids
+            boundary_mask = np.asarray(connectivity.face_neighbor) < 0
+            cell_type = "Polyhedral"
+            tetrahedra = jnp.empty((0, 4), dtype=jnp.int32)
+        elif mesh.topological_dimension == mesh.ambient_dimension == 3 and isinstance(
+            connectivity, (SimplicialConnectivity, TetrahedralConnectivity)
+        ):
+            if coordinate_spec is not None or embedding is not None:
+                raise ValueError(
+                    "Tetrahedral CellMesh FV does not lower an explicit coordinate_spec "
+                    "or embedding; only the affine source mesh is supported."
+                )
+            if mesh.periodic_topology is not None:
+                raise ValueError(
+                    "Tetrahedral CellMesh FV does not lower periodic topology."
+                )
+            if isinstance(connectivity, SimplicialConnectivity):
+                tetrahedra = connectivity.cells
+            else:
+                block = mesh.blocks[0]
+                assert isinstance(block, CellBlock)
+                tetrahedra = block.vertices
+            if tetrahedra.shape[0] == 0 or np.any(
+                _reversed_tetrahedra(
+                    np.asarray(mesh.coordinates, dtype=np.float64), np.asarray(tetrahedra)
+                )
+            ):
+                raise ValueError("CellMesh FV requires positively oriented tetrahedra.")
+            cell_global_ids = mesh.entity_set(3).entity_ids
+            boundary_mask = np.asarray(connectivity.boundary_faces)
+            cell_type = "Tetrahedral"
+        else:
             raise ValueError(
-                "CellMesh FV cutover currently targets polyhedral connectivity; "
-                "legacy tetrahedral callers use the direct constructor."
+                "CellMesh FV requires polyhedral or tetrahedral connectivity."
             )
         relative_tolerance = float(measure_relative_tolerance)
         if not np.isfinite(relative_tolerance) or relative_tolerance <= 0.0:
@@ -1716,12 +1782,9 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
         if not field:
             raise ValueError("field_name must be non-empty.")
         components = _component_names(component_names)
-        connectivity = mesh.connectivity
-        cell_ids = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
+        cell_ids = np.asarray(cell_global_ids, dtype=np.int64)
         vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
-        face_owner = np.asarray(connectivity.face_owner, dtype=np.int32)
-        face_neighbor = np.asarray(connectivity.face_neighbor, dtype=np.int32)
-        boundary_faces = np.flatnonzero(face_neighbor < 0).astype(np.int32)
+        boundary_faces = np.flatnonzero(boundary_mask).astype(np.int32)
         if boundary_face_groups is None:
             patch_names = ("boundary",)
             patch_faces = (boundary_faces,)
@@ -1733,27 +1796,27 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
             patch_names = tuple(sorted(groups))
             if not patch_names or any(not name for name in patch_names):
                 raise ValueError(
-                    "Polyhedral boundary face-group names must be non-empty."
+                    f"{cell_type} boundary face-group names must be non-empty."
                 )
             patch_faces = tuple(groups[name] for name in patch_names)
-            assigned = np.zeros((face_owner.size,), dtype=np.int32)
+            assigned = np.zeros(boundary_mask.shape, dtype=np.int32)
             for indices in patch_faces:
                 if (
                     indices.ndim != 1
                     or np.any(indices < 0)
-                    or np.any(indices >= face_owner.size)
+                    or np.any(indices >= boundary_mask.size)
                     or np.unique(indices).size != indices.size
-                    or np.any(face_neighbor[indices] >= 0)
+                    or np.any(~boundary_mask[indices])
                 ):
                     raise ValueError(
-                        "Polyhedral boundary groups require unique in-range boundary faces."
+                        f"{cell_type} boundary groups require unique in-range boundary faces."
                     )
                 assigned[indices] += 1
-            if np.any(assigned[boundary_faces] != 1) or np.any(
-                assigned[face_neighbor >= 0] != 0
+            if np.any(assigned[boundary_mask] != 1) or np.any(
+                assigned[~boundary_mask] != 0
             ):
                 raise ValueError(
-                    "Polyhedral boundary groups must partition every boundary face exactly."
+                    f"{cell_type} boundary groups must partition every boundary face exactly."
                 )
         topology_id = canonical_fingerprint(
             {
@@ -1797,7 +1860,6 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
                 for capability in capabilities
                 if capability is not DiscretizationCapability.DIFFERENTIABLE_GEOMETRY
             )
-        tetrahedra = jnp.empty((0, 4), dtype=jnp.int32)
         key = DiscretizationKey(
             "unstructured_finite_volume",
             DiscretizationRole.PHYSICAL,
@@ -2287,7 +2349,13 @@ class UnstructuredFiniteVolumePlan(AbstractDiscretizationPlan):
             moved, self.owner_local_view, joins_host, translations_host
         )
 
-    def prepare(self, /, *, numeric_version: str = "0") -> Any:
+    def prepare(self, /, *, numeric_version: str | None = None) -> Any:
+        if numeric_version is None:
+            numeric_version = (
+                self.mesh.numeric_version
+                if self.mesh is not None and self.tetrahedra.shape[0]
+                else "0"
+            )
         return UnstructuredFiniteVolumeDiscretization(
             self, numeric_version=numeric_version
         )
@@ -2477,6 +2545,8 @@ class UnstructuredFiniteVolumeDiscretization(AbstractPreparedDiscretization):
             return
         points = np.asarray(mesh.coordinates)
         connectivity = mesh.connectivity
+        if isinstance(connectivity, SimplicialConnectivity):
+            connectivity = _simplex_tetrahedral_incidence(mesh, connectivity)
         topology = mesh.topology
         moments = None
         mapped_quadrature_degree = -1

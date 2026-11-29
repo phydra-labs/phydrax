@@ -171,8 +171,6 @@ def reconstructed_surface_support_issues(
         unsupported.append("explicit-priority size-control resolution")
     if specification.planar_embedding is not None:
         unsupported.append("planar embeddings")
-    if specification.background_metric is not None:
-        unsupported.append("background metrics")
     if specification.maximum_normal_deviation is not None:
         unsupported.append("maximum-normal-deviation controls")
     if specification.protected_features:
@@ -183,8 +181,6 @@ def reconstructed_surface_support_issues(
         unsupported.append("patch controls")
     if specification.periodic_constraints:
         unsupported.append("periodic constraints")
-    if specification.layer_controls:
-        unsupported.append("boundary-layer controls")
 
     identifiers = _scope_ids(source)
     if not _scope_matches(specification.scope, source, identifiers):

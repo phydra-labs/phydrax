@@ -526,7 +526,7 @@ numerically refreshed ILU of the assembled block operator.
 `auxiliary=MeshfreeNearNullspace(...)` selects the auxiliary-space route:
 `meshfree_auxiliary_stiffness` assembles the SPD linear-simplex stiffness of the
 same coefficient on a Delaunay triangulation of the same points (canonical
-`DelaunayTriangulation` with `provider="qhull"`, screened by
+native `DelaunayTriangulation`, screened by
 `SimplexQualitySubcomplex(minimum_quality=0.1)`: 3-D slivers, whose P1 energy
 grossly overestimates the continuum energy, are excluded unless needed for
 coverage or facet connectivity, and `MeshfreeAuxiliaryStiffness.quality` reports

@@ -625,17 +625,21 @@ python examples/adaptive_bisection_heat.py
 python examples/adaptive_device_simplex.py
 python examples/anisotropic_metric_adaptation.py
 python examples/ale_conservative_remesh.py
-python examples/cad_high_order_curving.py
 python examples/boundary_layer_core_mesh.py
 python examples/delaunay_voronoi.py
 python examples/native_brep_workflow.py
 python examples/native_tspline_cad_analysis.py
+python -m tools.meshing_qualification --scenario native-high-order-curving
+python -m tools.meshing_qualification --scenario native-hybrid-layer-matrix
 python -m tools.meshing_qualification --scenario native-corpus
 python tools/check_native_dependency_isolation.py --python 3.13 --all-native
 python -m tools.meshing_benchmarks --case host-bisection --resolution 64 --repeats 1
 ```
 
-The [meshing guide](../guides_meshing.md#workflows) and [native CAD guide](../guides_native_cad.md) describe the independent acceptance each workflow requires. The installed isolation gate runs the actual wheels outside the source checkout and refuses optional engine imports. Optional comparison scenarios remain explicit and report missing dependencies rather than passing.
+The [meshing guide](../guides_meshing.md#workflows) and
+[native CAD guide](../guides_native_cad.md) describe each workflow's acceptance
+checks. The installed isolation gate runs the actual wheels outside the source
+checkout and refuses external CAD or meshing engine imports.
 
 ## Medical imaging and neurofluid transport
 

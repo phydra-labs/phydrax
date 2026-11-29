@@ -634,8 +634,8 @@ ties have false flags and zero margin, not a regular projection certificate.
 
 `discrete_operators(...)` constructs matrix-free DDG incidence, mass, Laplacian,
 and gradient operators from the same topology. Mesh adapters accept native
-triangle arrays, `TriangleMesh`, Meshio data, or Meshio-supported paths through
-the canonical import functions.
+triangle arrays, `TriangleMesh`, `NativeMeshData`, and paths accepted by native
+single-file mesh readers.
 
 ## Boundary atlases and measure partitions
 
@@ -672,11 +672,11 @@ contracts can be represented without approximation.
 
 ## CAD B-Reps
 
-`read_step`, `read_iges`, and `read_brep_text` decode native CAD carriers into
-`BRepModel` using an explicit `CadImportPolicy`; native import does not require
-OCP. The policy is source-only by default. Supplying a `BRepTessellationPolicy`
-explicitly requests a derived triangle realization with physical deviation
-bounds. A positive `maximum_placement_deviation` admits a rounded STEP pose only
+`read_step`, `read_iges`, and `read_brep_text` decode supported CAD carriers
+into `BRepModel` using an explicit `CadImportPolicy`. The policy is source-only
+by default. Supplying a `BRepTessellationPolicy` explicitly requests a derived
+triangle realization with physical deviation bounds.
+A positive `maximum_placement_deviation` admits a rounded STEP pose only
 when its per-occurrence rotation and translation errors, scaled by that local
 solid's extent, fit the requested target-length bound. The resulting
 `BRepAssemblyOccurrence.placement_evidence` retains the certificate. BRep-text
@@ -691,11 +691,6 @@ Location does not affect source, entity, or import identities; the import
 result retains the read path in its `source-path` provenance entry. Import
 policies remain part of the resulting model identity.
 
-
-In-memory `TopoDS_Shape` conversion is a separate optional operation through
-`phydrax.interchange.import_occt_shape`; OCP is loaded only when
-that adapter is called. The adapter serializes the exact shape as BRep text and
-uses the native decoder, never an OCCT mesh as source geometry.
 
 `BRepModel` keeps stable vertex/edge/wire/face/solid incidence, one parametric
 surface patch per face, trim loops, optional tessellation-to-face identities, and
@@ -716,8 +711,8 @@ lazily; source identity and queries do not cache an expanded instance model.
 Occurrence-qualified CAD revisions enumerate their requested complete
 inventories from that graph.
 Native STEP, IGES, and BRep-text writers preserve supported exact carriers and
-assembly sharing without loading OCP. Their reports declare external renumbering
-of native assembly identifiers. A one-piece full-domain T-spline has an exact
+assembly sharing. Their reports declare external renumbering of native assembly
+identifiers. A one-piece full-domain T-spline has an exact
 rational B-spline realization; export proceeds only when source topology
 tolerances are also certified. The report declares the omitted T-mesh refinement
 and transfer structure. A native intersection branch remains exact by default;
@@ -753,7 +748,7 @@ isolated zero of `S_u x S_v` (`singular_cells`, `singularities`,
 Rational spline evaluation uses the shared span-local B-spline kernel. Each
 curve query gathers `degree + 1` controls; each surface query gathers only the
 tensor product of the active controls in its two parameter axes. Expanded
-nonuniform and repeated OCCT knot vectors are preserved. At an exact chart
+nonuniform and repeated source knot vectors are preserved. At an exact chart
 endpoint the final polynomial span supplies the one-sided differential, so
 surface Jacobians and boundary frames remain finite instead of collapsing to a
 constant endpoint branch.
@@ -783,34 +778,26 @@ enclosures, not sampled estimates or budget-limited subdivision results.
 facade: it intersects the query box with each knot span and outwardly unions the
 per-span Jacobian intervals. Only first-derivative bounds are admitted.
 
+For example, read a supported standard STEP file under an explicit trusted
+root, then compile its closed solid as native geometry:
+
 ```python
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+import phydrax as phx
+from phydrax.interchange import CadImportPolicy, read_step
 
-from phydrax.geometry.brep import BRepTessellationPolicy
-from phydrax.interchange import import_occt_shape
-
-coordinate_contract = phx.SpatialCoordinateContract(phx.units.MILLIMETER)
-imported = import_occt_shape(
-    BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Shape(),
-    coordinate_contract=coordinate_contract,
-    tessellation=BRepTessellationPolicy(
-        linear_deflection=0.1,
-        angular_deflection=0.1,
-    ),
+imported = read_step(
+    "part.step",
+    CadImportPolicy(phx.SpatialCoordinateContract(phx.units.MILLIMETER)),
+    trusted_root="inputs",
 )
 print(imported.report.losses)
 source = phx.geometry.BRepSource(imported.model)
 geometry = source.compile()
-print(source.model.report)
 ```
 
-`import_occt_shape` is an explicit optional OCCT adapter. It routes source
-carriers through the native BRep-text codec and returns the codec's
-`CadImportResult`: the model together with its adapter report, so dropped
-derived records, synthesized natural boundaries, chart-closure repairs and
-source tolerances reach the caller. `persist_occt_shape` returns the same
-result for the published carrier. OCP is loaded only when the adapter is
-called. Native STEP, IGES, and BRep-text file readers do not require OCP.
+The import report records adapter losses and repairs. Unsupported source
+carriers are refused rather than converted to triangles in place of the
+source geometry.
 
 `FixedTopologyBRepSource` reevaluates an imported tessellation from trainable
 patch parameters while preserving face topology, boundary entity identity, knot
@@ -822,9 +809,8 @@ requires unchanged topology, positive surface Jacobians, and compatible seams;
 `BRepSeamCompatibility` makes the last condition an explicit design constraint.
 
 `prepare_brep_projection(model)` prepares source-native queries against the
-model's physical source revision. It does not require a tessellation, an OCCT
-shape, or a live external engine. The returned `NativeBRepProjection` implements
-`AbstractBRepProjection`; consumers use that engine-neutral contract.
+model's physical source revision. It returns a `NativeBRepProjection` and does
+not require a tessellation or an external CAD engine.
 
 `project` accepts explicit entity dimensions, indices, and optional occurrence
 paths. Results retain source entity indices, source parameters, distance bounds,
@@ -1277,10 +1263,8 @@ resolved by index-ordered symbolic perturbation. `VoronoiDiagram` and
 convex domain with exactly classified clipping and store the cells as
 `DiagramCells` CSR with measures and centroids. Each result carries
 `TriangulationEvidence` (route, provider, status, provider identity, counts).
-`DelaunayTriangulation(points, provider="qhull")` selects SciPy's Qhull with
-recorded options instead (predicate mode `filtered`: deterministic, not
-certified, no optional provider required) for auxiliary constructions such as
-meshfree auxiliary-space preconditioning.
+These triangulations use native Meshcore. An unavailable companion or a
+refused input does not select another triangulator.
 
 `SimplexQualitySubcomplex(points, simplices, minimum_quality=q)` screens a
 triangulation by normalized volume-length ratio `|T| / v_d(l_rms)` (1 for the

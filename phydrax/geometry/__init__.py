@@ -216,7 +216,6 @@ _DEFERRED_EXPORTS = {
     "SimplexQualityEvidence": "._triangulation",
     "SimplexQualitySubcomplex": "._triangulation",
     "TriangulationEvidence": "._triangulation",
-    "TriangulationProvider": "._triangulation",
     "VoronoiDiagram": "._triangulation",
     "GeometryValidityDisposition": "._validity",
     "GeometryValidityEvidence": "._validity",
@@ -760,7 +759,6 @@ if TYPE_CHECKING:
         SimplexQualityEvidence,
         SimplexQualitySubcomplex,
         TriangulationEvidence,
-        TriangulationProvider,
         VoronoiDiagram,
     )
     from ._validity import (
@@ -1534,7 +1532,6 @@ __all__ = [
     "TriangleSurface",
     "TriangleTopology",
     "TriangulationEvidence",
-    "TriangulationProvider",
     "TrimDomain",
     "Union",
     "Vertical",

@@ -59,7 +59,6 @@ from phydrax.geometry._volume_material_map import prepare_eulerian_volume_overla
 from phydrax.geometry.brep._patches import BSplineSurfacePatch, LineCurve
 from phydrax.meshing._adaptation import (
     _renew_transition_certification_inputs,
-    _unknown_lineage,
     execute_mesh_adaptation,
     MarkedMeshAdaptation,
     MeshAdaptationPolicy,
@@ -76,7 +75,12 @@ from phydrax.meshing._contracts import (
     CellMeshingTarget,
     SurfaceMeshingSpec,
 )
-from phydrax.meshing._lineage import CellMeshTransition, MeshTransitionKind
+from phydrax.meshing._lineage import (
+    CellMeshTransition,
+    EntityLineage,
+    MeshLineage,
+    MeshTransitionKind,
+)
 from phydrax.meshing._motion import advance_mesh_motion
 from phydrax.meshing._result import CellMeshingResult
 from phydrax.meshing._scope import MeshingEntityKind, MeshingScope
@@ -266,11 +270,31 @@ def _curved_material_refinement_case() -> tuple[
         policy=MaterialReferencePolicy.ACCEPTED_CONFIGURATION,
         occurrence_paths=(occurrence, occurrence),
     )
+    # The synthetic prior remesh asserts no entity correspondence.
+    records = []
+    empty_ids = np.empty(0, dtype=np.int64)
+    empty_kinds = np.empty(0, dtype=np.int32)
+    for dimension in range(root_mesh.topological_dimension + 1):
+        root_entities = root_mesh.entity_set(dimension)
+        source_entities = source.mesh.entity_set(dimension)
+        records.append(
+            EntityLineage(
+                dimension,
+                root_entities.entity_set_id,
+                source_entities.entity_set_id,
+                empty_ids,
+                empty_ids,
+                empty_kinds,
+                created_target_ids=np.sort(np.asarray(source_entities.entity_ids)),
+                deleted_source_ids=np.sort(np.asarray(root_entities.entity_ids)),
+            )
+        )
+    lineage = MeshLineage(root_mesh.topology_id, source.mesh.topology_id, tuple(records))
     prior = CellMeshTransition(
         root_mesh.mesh_id,
         root_mesh.topology_id,
         source,
-        _unknown_lineage(root_mesh, source.mesh),
+        lineage,
         MeshTransitionKind.REMESH,
         material_reference=reference,
     )

@@ -80,24 +80,21 @@ def test_recovered_face_orientation_rejects_other_vertex_identity() -> None:
 
 
 @pytest.fixture(scope="module")
-def split_box_model() -> BRepModel:
-    pytest.importorskip("OCP")
-    from OCP.BOPAlgo import BOPAlgo_Splitter
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
-    from OCP.gp import gp_Pnt
+def split_box_model(
+    authored_split_box_model: BRepModel,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> BRepModel:
+    from phydrax.interchange import CadImportPolicy, read_brep_text, write_brep_text
 
-    from phydrax._physical import SpatialCoordinateContract
-    from phydrax.interchange import import_occt_shape
-
-    splitter = BOPAlgo_Splitter()
-    for x in (0.0, 1.0):
-        splitter.AddArgument(
-            BRepPrimAPI_MakeBox(gp_Pnt(x, 0.0, 0.0), 1.0, 1.0, 1.0).Shape()
-        )
-    splitter.Perform()
-    assert not splitter.HasErrors()
-    return import_occt_shape(
-        splitter.Shape(), coordinate_contract=SpatialCoordinateContract.si()
+    directory = tmp_path_factory.mktemp("shared-interface")
+    path = directory / "split-box.brep"
+    source = authored_split_box_model
+    write_brep_text(source, path)
+    return read_brep_text(
+        path,
+        CadImportPolicy(source.coordinate_contract),
+        trusted_root=directory,
+        source_length_unit=source.coordinate_contract.length_unit,
     ).model
 
 

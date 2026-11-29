@@ -8,20 +8,15 @@ from dataclasses import dataclass
 import jax.random as jr
 import numpy as np
 import pytest
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
-from OCP.gp import gp_Pnt
-from OCP.TopoDS import TopoDS_Face
 
 import phydrax as phx
-from phydrax.geometry.brep._constructors import BRepTessellationPolicy
+from phydrax.geometry.brep import BRepModel
 from phydrax.geometry.multiregion_surface import (
     multiregion_sheet_views,
     PreparedMultiRegionSurface,
     seed_double_bubble,
 )
 from phydrax.geometry.surface import InterfaceSide
-from phydrax.interchange import import_occt_shape
 from phydrax.meshing import MeshInterfaceAttachment, MeshPart
 from phydrax.meshing._association import _compose, GeometryAssociationArchiveRecipe
 from phydrax.meshing._association_routes import incidence_pairs
@@ -40,26 +35,28 @@ _EMBEDDING = phx.geometry.PlanarEmbedding((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0
 _TOLERANCE = 1e-9
 
 
-def _rectangle(x0: float, x1: float) -> TopoDS_Face:
-    polygon = BRepBuilderAPI_MakePolygon()
-    for x, y in ((x0, 0.0), (x1, 0.0), (x1, 1.0), (x0, 1.0)):
-        polygon.Add(gp_Pnt(x, y, 0.0))
-    polygon.Close()
-    return BRepBuilderAPI_MakeFace(polygon.Wire()).Face()
-
-
-def _plate_projection(width: float) -> phx.geometry.AbstractBRepProjection:
-    """Two rectangles sharing the B-Rep edge x = 0; ``width`` sets the right one."""
-    shape = BRepAlgoAPI_Fuse(_rectangle(-1.0, 0.0), _rectangle(0.0, width)).Shape()
-    model = import_occt_shape(
-        shape,
-        coordinate_contract=_CONTRACT,
-        tessellation=BRepTessellationPolicy(
-            linear_deflection=0.05,
-            angular_deflection=0.2,
-        ),
+def _plate_model() -> BRepModel:
+    """Two native rectangles sharing the B-Rep edge x = 0."""
+    regions = tuple(
+        phx.geometry.PlanarPartitionOperand(
+            name,
+            phx.geometry.PlanarMeshRegion(
+                np.asarray(((x0, 0.0), (x1, 0.0), (x1, 1.0), (x0, 1.0))),
+                ((0, 1, 2, 3),),
+                feature_id=name,
+            ),
+            phx.geometry.BRepPartitionRole.REGION,
+        )
+        for name, x0, x1 in (("left", -1.0, 0.0), ("right", 0.0, 1.0))
+    )
+    return phx.geometry.partition_planar(
+        phx.geometry.PlanarPartitionPlan(
+            _CONTRACT,
+            _EMBEDDING,
+            regions,
+            phx.geometry.BRepPartitionPolicy(("left", "right")),
+        )
     ).model
-    return phx.geometry.prepare_brep_projection(model, embedding=_EMBEDDING)
 
 
 def _entity_index_at(
@@ -183,6 +180,7 @@ def _wall(side: PlateSide, wall_entity: str) -> MeshInterfaceAttachment:
 class Plate:
     """Two independently meshed parts of one two-face B-Rep revision."""
 
+    model: BRepModel
     projection: phx.geometry.AbstractBRepProjection
     wall_entity: str
     left_face: str
@@ -208,11 +206,13 @@ class Plate:
 
 @pytest.fixture(scope="module")
 def plate() -> Plate:
-    projection = _plate_projection(1.0)
+    model = _plate_model()
+    projection = phx.geometry.prepare_brep_projection(model, embedding=_EMBEDDING)
     wall_entity = _entity_at(projection, 1, (0.0, 0.5))
     left = _plate_side(projection, "left", (-1.0, 0.0), 3, wall_entity)
     right = _plate_side(projection, "right", (0.0, 1.0), 4, wall_entity)
     return Plate(
+        model,
         projection,
         wall_entity,
         _entity_at(projection, 2, (-0.5, 0.5)),
@@ -282,12 +282,24 @@ def _uncertified_association(plate: Plate) -> MeshInterfaceAttachment:
 
 
 def _other_revision(plate: Plate) -> InterfaceBinding:
-    # Same topology, same wall geometry, same entity index: only the revision differs.
-    other = _plate_projection(1.5)
+    # Revise one authoritative face tag without changing the owner or wall.
+    model = plate.model
+    revised = BRepModel(
+        geometry=model.geometry,
+        patches=model.patches,
+        parameter_bounds=model.parameter_bounds,
+        orientation=model.orientation,
+        physical_tags=(*model.physical_tags[:-1], f"{model.physical_tags[-1]}:revised"),
+        coordinate_contract=model.coordinate_contract,
+        report=model.report,
+        trim_domains=model.trim_domains,
+    )
+    other = phx.geometry.prepare_brep_projection(revised, embedding=_EMBEDDING)
     entity = _entity_at(other, 1, (0.0, 0.5))
     assert _entity_index_at(other, 1, (0.0, 0.5)) == _entity_index_at(
         plate.projection, 1, (0.0, 0.5)
     )
+    assert other.source_id == plate.projection.source_id
     assert other.source_revision != plate.projection.source_revision
     source = InterfaceSource(other.source_id, other.source_revision, (entity,))
     minus, plus = _oriented(plate)
@@ -464,7 +476,7 @@ def test_moved_endpoint_invalidates_binding_but_not_interface_identity(
 
 def test_ownership_redistribution_keeps_the_bound_interface(plate: Plate) -> None:
     binding = plate.binding(*_oriented(plate))
-    policy = phx.meshing.MeshPartitionPolicy(phx.meshing.MeshPartitionKind.PROVIDER, 2)
+    policy = phx.meshing.MeshPartitionPolicy(phx.meshing.MeshPartitionKind.SUPPLIED, 2)
     cells = np.asarray(plate.left.region.scope.entity_ids).size
     first = phx.meshing.prepare_mesh_distribution(
         plate.left.part, policy=policy, ownership=np.arange(cells) % 2
@@ -717,7 +729,9 @@ def test_law_sides_must_lie_on_the_attached_mesh_wall(plate: Plate) -> None:
 
 
 def test_plate_entity_associations_match_independent_centroid_classification() -> None:
-    projection = _plate_projection(1.0)
+    projection = phx.geometry.prepare_brep_projection(
+        _plate_model(), embedding=_EMBEDDING
+    )
     mesh = _grid_mesh(-1.0, 0.0, 4)
     vertices = phx.meshing.associate_mesh_vertices(mesh, projection, policy=_POLICY)
     points = np.asarray(mesh.coordinates, dtype=np.float64)

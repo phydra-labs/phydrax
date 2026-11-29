@@ -220,52 +220,6 @@ def test_generic_semantic_controls_reject_wrong_scope_overlap_and_unknown_region
         )
 
 
-def test_provider_support_report_fails_before_execution() -> None:
-    scope = _scope()
-    target = phx.meshing.CellMeshingTarget(
-        2,
-        3,
-        phx.meshing.CellFamilyPolicy(required=("triangle",)),
-    )
-    specification = phx.meshing.SurfaceMeshingSpec(
-        target,
-        scope,
-        size_controls=(phx.meshing.UniformSizeControl(scope, 0.1),),
-    )
-    provider = phx.meshing.MeshingProviderInfo(
-        "unit-provider",
-        "1",
-        "MIT",
-        operations=(phx.meshing.MeshingOperation.MESH_SURFACE,),
-        source_kinds=(phx.meshing.MeshingSourceKind.BREP,),
-        capabilities=(),
-        cell_kinds=("triangle",),
-        dimensions=(2,),
-        execution_modes=(phx.meshing.MeshingExecutionMode.IN_PROCESS,),
-    )
-    source = phx.meshing.MeshingSourceDescriptor(
-        "shape",
-        "revision-1",
-        phx.meshing.MeshingSourceKind.BREP,
-        2,
-        3,
-        closed=False,
-    )
-    report = phx.meshing.ProviderSupportReport(
-        provider,
-        source,
-        specification,
-        unsupported=("periodic surface meshing",),
-    )
-
-    with pytest.raises(phx.meshing.MeshingFailure) as captured:
-        report.require_supported()
-    assert (
-        captured.value.category
-        is phx.meshing.MeshingFailureCategory.UNSUPPORTED_COMBINATION
-    )
-
-
 def test_layer_schedule_geometric_constructor_has_explicit_schedule_identity() -> None:
     explicit = phx.meshing.LayerSchedule((0.125, 0.25, 0.5))
     geometric = phx.meshing.LayerSchedule.geometric(
@@ -509,13 +463,14 @@ def test_face_bounded_volume_spec_rejects_foreign_or_misdimensioned_layers() -> 
                 route=phx.meshing.BoundaryLayerRoute.ADVANCING,
             ),
         )
-    with pytest.raises(ValueError, match="need a solid scope"):
+    with pytest.raises(ValueError, match="geometry-bound wall faces"):
         _face_bounded_volume_spec(
             boundary_scope,
             phx.meshing.BoundaryLayerControl(
                 _scope(1, (20,)),
                 phx.meshing.LayerSchedule((0.05,)),
-                route=phx.meshing.BoundaryLayerRoute.PROVIDER,
+                route=phx.meshing.BoundaryLayerRoute.OCTREE_HEX,
+                volume_scope=volume_scope,
             ),
         )
 

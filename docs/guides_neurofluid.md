@@ -19,24 +19,24 @@ application package.
 Create the bulk mesh from `CompartmentMeshingSource` with `NativeMeshingProvider`
 using the explicit `image_material_tetrahedral` route. Supply a `VolumeMeshingSpec`
 with a complete source-bound facet scope, size control, and a `RegionSeed` for each
-declared source region. The provider uses `NativeMeshingOptions` with the selected route
-and a native volume schedule; execute the plan with the source's physical coordinate
-contract. Region seed material IDs and roles bind to source region IDs. Result cell
-associations, material zones, and interface patches retain those bindings. Zone
-display names are not used to infer compartment identity.
+declared source region. Select the route and native volume schedule through
+`NativeMeshingOptions`, bind the source's physical coordinate contract in the
+plan, and execute with `prove=True`. Region seed material IDs and roles bind to
+source region IDs. Cell associations, material zones, and interface patches
+retain those bindings. Zone display names do not establish compartment
+identity.
 
 Construct the case as `NeurofluidCase(case_id, compartment_source, bulk_mesh, network)`.
 The case verifies the exact segmentation/source revision, every cell's source-region
 and material assignment, interface endpoint orientation, and one physical coordinate
 contract for the source, bulk mesh, network, and optional images.
-The native `CellMeshingResult` is consumed directly; there is no compartment-
-specific result wrapper or mandatory external meshing engine. It must retain passed
+The case consumes the native `CellMeshingResult` directly. It must retain passed
 volume-coverage certification; the case compares its dense per-cell region table with
 source associations and material-zone scopes.
 
-An explicitly extracted label-field surface is a distinct source interpretation; do
-not treat its triangles as a signed implicit field. fTetWild remains available through
-its explicit optional provider for independent comparison workflows.
+An explicitly extracted label-field surface is a distinct source interpretation.
+Its triangles are not a signed implicit field and cannot stand in for categorical
+volume-coverage evidence.
 
 ## Tracer concentration
 

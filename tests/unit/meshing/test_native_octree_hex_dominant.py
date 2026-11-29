@@ -112,7 +112,7 @@ def _specification(
                     LayerSchedule.geometric(
                         len(layers), layers[0], growth_rate=layers[1] / layers[0]
                     ),
-                    route=BoundaryLayerRoute.PROVIDER,
+                    route=BoundaryLayerRoute.OCTREE_HEX,
                     volume_scope=solid,
                 ),
             )

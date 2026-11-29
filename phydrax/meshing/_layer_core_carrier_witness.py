@@ -349,7 +349,7 @@ class NativeLayerCoreCarrierWitness(StrictModule, NonTrainableState):
         computed_root: ComputedLayerCoreRoot | None,
         preparation: _LayerImageSupportPreparation | None,
     ) -> NativeLayerCoreCarrierWitness:
-        """Private provider worker sharing only a live, operand-bound preparation."""
+        """Reuse only a live, operand-bound native preparation."""
         from ._layer_core_execution import LayerCoreExecution
         from ._layer_core_topology import LayerCoreConstruction
         from ._volume_generation import VolumeConstruction

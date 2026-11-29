@@ -92,8 +92,6 @@ from phydrax.meshing._canonical import certify_cell_mesh
 from phydrax.meshing._contracts import (
     CellFamilyPolicy,
     CellMeshingTarget,
-    MeshingSourceDescriptor,
-    MeshingSourceKind,
 )
 from phydrax.meshing._interop import (
     export_cell_mesh,
@@ -1175,17 +1173,3 @@ def test_meshing_contracts_reject_fractional_floats_and_booleans() -> None:
         CellMeshingTarget(2.5, 3, families)  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError, match="integer"):
         CellMeshingTarget(2, True, families)
-
-    with pytest.raises(TypeError, match="integer"):
-        MeshingSourceDescriptor(
-            "src",
-            "rev",
-            MeshingSourceKind.BREP,
-            2.5,  # ty: ignore[invalid-argument-type]
-            3,
-            closed=True,
-        )
-    with pytest.raises(TypeError, match="integer"):
-        MeshingSourceDescriptor(
-            "src", "rev", MeshingSourceKind.BREP, True, 3, closed=True
-        )

@@ -1423,7 +1423,7 @@ def test_octree_hex_rejects_edge_size_control_enforces_bounds_and_core_cap() -> 
     layer_capped = BoundaryLayerControl(
         wall,
         LayerSchedule((0.02, 0.024)),
-        route=BoundaryLayerRoute.PROVIDER,
+        route=BoundaryLayerRoute.OCTREE_HEX,
         volume_scope=solid,
         core_maximum_size=0.25,
     )
@@ -1449,7 +1449,7 @@ def test_octree_hex_rejects_edge_size_control_enforces_bounds_and_core_cap() -> 
     layer_too_small = BoundaryLayerControl(
         wall,
         LayerSchedule((0.02, 0.024)),
-        route=BoundaryLayerRoute.PROVIDER,
+        route=BoundaryLayerRoute.OCTREE_HEX,
         volume_scope=solid,
         core_maximum_size=0.0625,
     )
@@ -1476,7 +1476,7 @@ def test_octree_hex_compliance_rejects_nan_degenerate_wall_heights() -> None:
     layer = BoundaryLayerControl(
         wall,
         LayerSchedule((0.1,)),
-        route=BoundaryLayerRoute.PROVIDER,
+        route=BoundaryLayerRoute.OCTREE_HEX,
         volume_scope=solid,
     )
     spec = VolumeMeshingSpec(

@@ -4,6 +4,9 @@
 
 This was prepared as an implementation plan through source reads, static searches, and parent-owned LSP references, before any program ran. The initial substrate has since been implemented; section 12 records that outcome. A subsequent review found correctness defects; [native-configuration-remediation.md](native-configuration-remediation.md) plans their fixes, which are implemented, and supersedes this file's remediation verification instructions.
 
+The worker settings described below are historical. For current configuration
+records and selectors, see the [configuration API](../api/configuration.md).
+
 Goal: make `phydrax.config` the canonical substrate for Phydrax configuration, including typed Python composition, overrides, process/library settings, effective configuration reads, scoped numerical settings, and configuration records. First-party code must not access upstream JAX configuration directly outside one narrowly owned adapter.
 
 The change includes package code, callers, embedded worker scripts, test setup, tools, benchmarks, examples, executable documentation, typing fixtures, architecture enforcement, and generated public API data. It is not complete if only `phydrax/__init__.py` stops calling `jax.config.update`.

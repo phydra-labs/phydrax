@@ -28,7 +28,6 @@ from ..geometry._planar_embedding import PlanarEmbedding
 from ..geometry.brep._model import BRepModel
 from ..typing import checked, parse
 from ._controls import (
-    BackgroundMetricControl,
     BoundaryLayerControl,
     FeatureKind,
     HoleSeed,
@@ -110,8 +109,6 @@ class MeshingDerivativeMode(StrEnum):
 
 class MeshingExecutionMode(StrEnum):
     IN_PROCESS = "in_process"
-    SUBPROCESS = "subprocess"
-    REMOTE = "remote"
 
 
 class VolumeFillStrategy(StrEnum):
@@ -530,14 +527,12 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
     region_controls: tuple[RegionControl, ...]
     patch_controls: tuple[PatchControl, ...]
     periodic_constraints: tuple[PeriodicConstraint, ...]
-    layer_controls: tuple[BoundaryLayerControl, ...]
     size_combination: SizeCombinationPolicy = eqx.field(static=True)
     size_compliance: SizeCompliancePolicy
     maximum_deviation: float | None = eqx.field(static=True)
     maximum_normal_deviation: float | None = eqx.field(static=True)
     quality_target: MeshQualityTarget | None
     cross_field: SurfaceCrossField | None
-    background_metric: BackgroundMetricControl | None
     deterministic: bool = eqx.field(static=True)
     specification_id: str = eqx.field(static=True)
 
@@ -553,13 +548,11 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
         region_controls: tuple[RegionControl, ...] = (),
         patch_controls: tuple[PatchControl, ...] = (),
         periodic_constraints: tuple[PeriodicConstraint, ...] = (),
-        layer_controls: tuple[BoundaryLayerControl, ...] = (),
         size_combination: SizeCombinationPolicy = SizeCombinationPolicy.REJECT_HARD_CONFLICTS,
         size_compliance: SizeCompliancePolicy | None = None,
         maximum_deviation: float | None = None,
         maximum_normal_deviation: float | None = None,
         quality_target: MeshQualityTarget | None = None,
-        background_metric: BackgroundMetricControl | None = None,
         cross_field: SurfaceCrossField | None = None,
         deterministic: bool = True,
     ) -> None:
@@ -593,24 +586,6 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
             size_combination,
             size_compliance,
         )
-        layers = tuple(layer_controls)
-        if not all(isinstance(control, BoundaryLayerControl) for control in layers):
-            raise TypeError(
-                "layer_controls must contain only BoundaryLayerControl values."
-            )
-        if any(
-            control.wall_scope.entity_dimension != 1
-            or (
-                control.wall_scope.source_id,
-                control.wall_scope.source_revision,
-                control.wall_scope.entity_kind,
-            )
-            != (scope.source_id, scope.source_revision, scope.entity_kind)
-            for control in layers
-        ):
-            raise ValueError(
-                "Surface boundary layers grow from wall curves of the meshed source."
-            )
         deviation = _source_deviation(maximum_deviation)
         normal_deviation = (
             None
@@ -623,19 +598,6 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
             quality_target, MeshQualityTarget
         ):
             raise TypeError("quality_target must be MeshQualityTarget or None.")
-        if background_metric is not None:
-            if not isinstance(background_metric, BackgroundMetricControl):
-                raise TypeError(
-                    "background_metric must be BackgroundMetricControl or None."
-                )
-            if (
-                background_metric.mesh.ambient_dimension != target.ambient_dimension
-                or background_metric.metric.values.shape[1:]
-                != (target.ambient_dimension, target.ambient_dimension)
-            ):
-                raise ValueError(
-                    "The background metric must use the target ambient space."
-                )
         if cross_field is not None:
             if not isinstance(cross_field, SurfaceCrossField):
                 raise TypeError("cross_field must be SurfaceCrossField or None.")
@@ -653,13 +615,11 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
         self.region_controls = regions
         self.patch_controls = patches
         self.periodic_constraints = periodic
-        self.layer_controls = layers
         self.size_combination = size_combination
         self.size_compliance = compliance
         self.maximum_deviation = deviation
         self.maximum_normal_deviation = normal_deviation
         self.quality_target = quality_target
-        self.background_metric = background_metric
         self.cross_field = cross_field
         self.deterministic = bool(deterministic)
         self.specification_id = canonical_fingerprint(
@@ -677,15 +637,11 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
                 "regions": [value.control_id for value in regions],
                 "patches": [value.control_id for value in patches],
                 "periodic": [value.constraint_id for value in periodic],
-                "layers": [value.control_id for value in layers],
                 "maximum_deviation": deviation,
                 "maximum_normal_deviation": normal_deviation,
                 "quality_target": None
                 if quality_target is None
                 else quality_target.target_id,
-                "background_metric": (
-                    None if background_metric is None else background_metric.control_id
-                ),
                 "cross_field": None if cross_field is None else cross_field.field_id,
                 "deterministic": bool(deterministic),
             }
@@ -726,22 +682,11 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
             PeriodicConstraint.from_stored_fields(item, source_model=source_model)
             for item in _stored_tuple(value.periodic_constraints, "periodic_constraints")
         )
-        layer_controls = tuple(
-            BoundaryLayerControl.from_stored_fields(item, source_model=source_model)
-            for item in _stored_tuple(value.layer_controls, "layer_controls")
-        )
         size_compliance = SizeCompliancePolicy.from_stored_fields(value.size_compliance)
         quality_target = (
             None
             if value.quality_target is None
             else MeshQualityTarget.from_stored_fields(value.quality_target)
-        )
-        background_metric = (
-            None
-            if value.background_metric is None
-            else BackgroundMetricControl.from_stored_fields(
-                value.background_metric, source_model=source_model
-            )
         )
         cross_field = (
             None
@@ -757,13 +702,11 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
             region_controls=region_controls,
             patch_controls=patch_controls,
             periodic_constraints=periodic_constraints,
-            layer_controls=layer_controls,
             size_combination=value.size_combination,
             size_compliance=size_compliance,
             maximum_deviation=value.maximum_deviation,
             maximum_normal_deviation=value.maximum_normal_deviation,
             quality_target=quality_target,
-            background_metric=background_metric,
             cross_field=cross_field,
             deterministic=value.deterministic,
         )
@@ -797,8 +740,6 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
             != tuple(
                 constraint.constraint_id for constraint in value.periodic_constraints
             )
-            or tuple(control.control_id for control in rebuilt.layer_controls)
-            != tuple(control.control_id for control in value.layer_controls)
             or rebuilt.maximum_deviation != value.maximum_deviation
             or rebuilt.maximum_normal_deviation != value.maximum_normal_deviation
             or (
@@ -807,16 +748,6 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
                 else rebuilt.quality_target.target_id
             )
             != (None if value.quality_target is None else value.quality_target.target_id)
-            or (
-                None
-                if rebuilt.background_metric is None
-                else rebuilt.background_metric.control_id
-            )
-            != (
-                None
-                if value.background_metric is None
-                else value.background_metric.control_id
-            )
             or (None if rebuilt.cross_field is None else rebuilt.cross_field.field_id)
             != (None if value.cross_field is None else value.cross_field.field_id)
             or rebuilt.deterministic is not value.deterministic
@@ -825,30 +756,6 @@ class SurfaceMeshingSpec(StrictModule, NonTrainableState):
                 "Stored SurfaceMeshingSpec differs from its canonical fields."
             )
         return rebuilt
-
-
-@final
-class SurfaceRemeshingSpec(StrictModule, NonTrainableState):
-    """Surface remeshing bound to one existing source mesh identity."""
-
-    surface: SurfaceMeshingSpec
-    source_mesh_id: str = eqx.field(static=True)
-    specification_id: str = eqx.field(static=True)
-
-    @checked
-    def __init__(self, surface: SurfaceMeshingSpec, source_mesh_id: str, /) -> None:
-        mesh_id = str(source_mesh_id).strip()
-        if not mesh_id:
-            raise ValueError("source_mesh_id must be non-empty.")
-        self.surface = surface
-        self.source_mesh_id = mesh_id
-        self.specification_id = canonical_fingerprint(
-            {
-                "kind": "surface-remeshing-spec",
-                "surface": surface.specification_id,
-                "source_mesh_id": mesh_id,
-            }
-        )
 
 
 def _require_source_layer_scopes(
@@ -1270,11 +1177,6 @@ class CurveMeshingSpec(StrictModule, NonTrainableState):
         )
 
 
-MeshingSpecification = (
-    CurveMeshingSpec | SurfaceMeshingSpec | SurfaceRemeshingSpec | VolumeMeshingSpec
-)
-
-
 @final
 class MeshingProviderInfo(StrictModule, NonTrainableState):
     name: str = eqx.field(static=True)
@@ -1339,104 +1241,6 @@ class MeshingProviderInfo(StrictModule, NonTrainableState):
         )
 
 
-@final
-class MeshingSourceDescriptor(StrictModule, NonTrainableState):
-    source_id: str = eqx.field(static=True)
-    source_revision: str = eqx.field(static=True)
-    source_kind: MeshingSourceKind = eqx.field(static=True)
-    topological_dimension: int = eqx.field(static=True)
-    ambient_dimension: int = eqx.field(static=True)
-    closed: bool = eqx.field(static=True)
-    source_descriptor_id: str = eqx.field(static=True)
-
-    def __init__(
-        self,
-        source_id: str,
-        source_revision: str,
-        source_kind: MeshingSourceKind,
-        topological_dimension: int,
-        ambient_dimension: int,
-        /,
-        *,
-        closed: bool,
-    ) -> None:
-        source = str(source_id).strip()
-        revision = str(source_revision).strip()
-        topological = integer(topological_dimension, "topological_dimension")
-        ambient = integer(ambient_dimension, "ambient_dimension")
-        if not source or not revision:
-            raise ValueError("Meshing source identities must be non-empty.")
-        if not isinstance(source_kind, MeshingSourceKind):
-            raise TypeError("source_kind must be MeshingSourceKind.")
-        if topological <= 0 or ambient < topological:
-            raise ValueError("Source dimensions must satisfy 0 < topological <= ambient.")
-        self.source_id = source
-        self.source_revision = revision
-        self.source_kind = source_kind
-        self.topological_dimension = topological
-        self.ambient_dimension = ambient
-        self.closed = bool(closed)
-        self.source_descriptor_id = canonical_fingerprint(
-            {
-                "kind": "meshing-source-descriptor",
-                "source_id": source,
-                "source_revision": revision,
-                "source_kind": source_kind.value,
-                "dimensions": [topological, ambient],
-                "closed": bool(closed),
-            }
-        )
-
-
-@final
-class ProviderSupportReport(StrictModule, NonTrainableState):
-    provider_id: str = eqx.field(static=True)
-    source_descriptor_id: str = eqx.field(static=True)
-    specification_id: str = eqx.field(static=True)
-    supported: bool = eqx.field(static=True)
-    unsupported: tuple[str, ...] = eqx.field(static=True)
-    weakened_guarantees: tuple[str, ...] = eqx.field(static=True)
-    report_id: str = eqx.field(static=True)
-
-    @checked
-    def __init__(
-        self,
-        provider: MeshingProviderInfo,
-        source: MeshingSourceDescriptor,
-        specification: MeshingSpecification,
-        /,
-        *,
-        unsupported: tuple[str, ...] = (),
-        weakened_guarantees: tuple[str, ...] = (),
-    ) -> None:
-        unsupported_ = tuple(str(value) for value in unsupported)
-        weakened = tuple(str(value) for value in weakened_guarantees)
-        self.provider_id = provider.provider_id
-        self.source_descriptor_id = source.source_descriptor_id
-        self.specification_id = specification.specification_id
-        self.supported = not unsupported_
-        self.unsupported = unsupported_
-        self.weakened_guarantees = weakened
-        self.report_id = canonical_fingerprint(
-            {
-                "kind": "provider-support-report",
-                "provider": provider.provider_id,
-                "source": source.source_descriptor_id,
-                "specification": specification.specification_id,
-                "unsupported": unsupported_,
-                "weakened_guarantees": weakened,
-            }
-        )
-
-    def require_supported(self, /) -> None:
-        if not self.supported:
-            raise MeshingFailure(
-                MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-                "; ".join(self.unsupported),
-                provider_code="preflight",
-            )
-
-
 __all__ = [
     "CellFamilyPolicy",
     "CellMeshingTarget",
@@ -1452,12 +1256,8 @@ __all__ = [
     "MeshingFailureCategory",
     "MeshingOperation",
     "MeshingProviderInfo",
-    "MeshingSourceDescriptor",
     "MeshingSourceKind",
-    "MeshingSpecification",
-    "ProviderSupportReport",
     "SurfaceMeshingSpec",
-    "SurfaceRemeshingSpec",
     "VolumeFillStrategy",
     "VolumeMeshingSpec",
 ]

@@ -12,15 +12,10 @@ from .._deferred_exports import deferred_exports
 from .._external_runtime import __all__ as _external_runtime_all
 
 
-_OCCT_PROJECTION_EXPORTS = {"PreparedOcctProjection", "prepare_occt_projection"}
-
-
 def _facade_getattr(name: str) -> Any:
     if name in ("cosmology", "hep"):
         # Cosmology interchange depends on application products; both load on use.
         value = import_module(f".{name}", __name__)
-    elif name in _OCCT_PROJECTION_EXPORTS:
-        value = getattr(import_module("._cad_occt_projection", __name__), name)
     elif name in _external_runtime_all:
         value = external_runtime.__dict__[name]
     else:
@@ -30,12 +25,7 @@ def _facade_getattr(name: str) -> Any:
 
 
 def _facade_dir() -> list[str]:
-    return sorted(
-        set(globals())
-        | {"cosmology", "hep"}
-        | set(_external_runtime_all)
-        | _OCCT_PROJECTION_EXPORTS
-    )
+    return sorted(set(globals()) | {"cosmology", "hep"} | set(_external_runtime_all))
 
 
 # Re-exports load on first use, so importing one owner never imports the
@@ -110,12 +100,6 @@ _DEFERRED_EXPORTS = {
     "encode_dxf": "._dxf",
     "read_dxf": "._dxf",
     "write_dxf": "._dxf",
-    "explore_unique": "._cad_occt",
-    "shape_index": "._cad_occt",
-    "shape_digest": "._cad_occt",
-    "read_occt_shape": "._cad_occt",
-    "import_occt_shape": "._cad_occt",
-    "persist_occt_shape": "._cad_occt",
     "decode_json_resource": ".._document_resource",
     "decode_text_resource": ".._document_resource",
     "decode_xml_resource": ".._document_resource",
@@ -481,15 +465,6 @@ if TYPE_CHECKING:
         write_brep_text,
     )
     from ._cad_io import decode_cad_bytes, read_cad, read_cad_file
-    from ._cad_occt import (
-        explore_unique,
-        import_occt_shape,
-        persist_occt_shape,
-        read_occt_shape,
-        shape_digest,
-        shape_index,
-    )
-    from ._cad_occt_projection import prepare_occt_projection, PreparedOcctProjection
     from ._catalog import (
         CarrierKind,
         format_capabilities,
@@ -812,7 +787,6 @@ __all__ = [
     "DxfImportError",
     "DxfImportPolicy",
     "DxfImportResult",
-    "PreparedOcctProjection",
     "STEP_ENTITY_COVERAGE",
     "StepEntityLabels",
     "StepEntityMetadata",
@@ -834,24 +808,17 @@ __all__ = [
     "decode_step_resource",
     "decode_step_tessellated_bytes",
     "encode_dxf",
-    "explore_unique",
-    "import_occt_shape",
     "load_brep_archive",
     "load_composition_archive",
-    "persist_occt_shape",
-    "prepare_occt_projection",
     "read_brep_text",
     "read_cad",
     "read_cad_file",
     "read_dxf",
     "read_iges",
-    "read_occt_shape",
     "read_step",
     "read_step_tessellated",
     "save_brep_archive",
     "save_composition_archive",
-    "shape_digest",
-    "shape_index",
     "write_brep_text",
     "write_dxf",
     "write_iges",

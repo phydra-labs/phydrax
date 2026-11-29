@@ -1,5 +1,3 @@
-import ctypes.util
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +7,6 @@ import numpy as np
 import pytest
 
 import phydrax as phx
-from phydrax import _config_state
 from phydrax._execution_resources import ExecutionGroupSpec
 from phydrax._execution_runtime import ExecutionGroup
 from phydrax._fingerprint import canonical_fingerprint
@@ -27,18 +24,6 @@ from phydrax.meshing._distribution import (
     OwnerLocalGraphMigrationEvidence,
     ShardedOwnerDirectoryWitness,
 )
-
-
-@pytest.fixture(autouse=True)
-def restore_metis_setting() -> Iterator[None]:
-    """Own METIS test overrides without changing other provider settings."""
-    previous = _config_state._STATE.libraries.copy()
-    _config_state._STATE.libraries.pop("metis", None)
-    try:
-        yield
-    finally:
-        _config_state._STATE.libraries.clear()
-        _config_state._STATE.libraries.update(previous)
 
 
 def _cell_part(name: Any = "cells", scale: Any = 1.0, single: Any = False) -> Any:
@@ -419,58 +404,24 @@ def _brute_force_halos(part: Any, owner: Any, part_count: Any, width: Any) -> An
     return halos
 
 
-def test_provider_and_native_graph_routes_take_explicit_ownership_or_fail_closed(
-    monkeypatch: Any,
-) -> None:
+def test_supplied_and_native_graph_routes_take_explicit_ownership_or_fail_closed() -> (
+    None
+):
     part, _ = _quad_mesh(4, 4)
-    provider = phx.meshing.MeshPartitionPolicy(phx.meshing.MeshPartitionKind.PROVIDER, 2)
+    supplied = phx.meshing.MeshPartitionPolicy(phx.meshing.MeshPartitionKind.SUPPLIED, 2)
     owners = np.arange(32) % 2
     distribution = phx.meshing.prepare_mesh_distribution(
-        part, policy=provider, ownership=owners
+        part, policy=supplied, ownership=owners
     )
     np.testing.assert_array_equal(distribution.partition.cell_owner, owners)
-    assert distribution.evidence.kind is phx.meshing.MeshPartitionKind.PROVIDER
+    assert distribution.evidence.kind is phx.meshing.MeshPartitionKind.SUPPLIED
     with pytest.raises(ValueError, match="requires ownership"):
-        phx.meshing.prepare_mesh_distribution(part, policy=provider)
+        phx.meshing.prepare_mesh_distribution(part, policy=supplied)
     graph = phx.meshing.MeshPartitionPolicy(phx.meshing.MeshPartitionKind.GRAPH, 2)
-    with pytest.raises(ValueError, match="PROVIDER"):
+    with pytest.raises(ValueError, match="SUPPLIED"):
         phx.meshing.prepare_mesh_distribution(part, policy=graph, ownership=owners)
-    with monkeypatch.context() as patched:
-        patched.setenv("PHYDRAX_METIS_LIBRARY", "/nonexistent/libmetis.dylib")
-        native = phx.meshing.prepare_mesh_distribution(part, policy=graph)
+    native = phx.meshing.prepare_mesh_distribution(part, policy=graph)
     assert native.evidence.provenance.startswith("phydrax-meshcore ")
-
-
-@pytest.mark.parametrize("path", (None, "", " \t "))
-def test_absent_or_blank_metis_path_uses_platform_fallback(
-    monkeypatch: pytest.MonkeyPatch, path: str | None
-) -> None:
-    if path is None:
-        monkeypatch.delenv("PHYDRAX_METIS_LIBRARY", raising=False)
-    else:
-        monkeypatch.setenv("PHYDRAX_METIS_LIBRARY", path)
-    monkeypatch.setattr(ctypes.util, "find_library", lambda name: None)
-    part, _ = _quad_mesh(4, 4)
-    policy = phx.meshing.MeshPartitionPolicy(phx.meshing.MeshPartitionKind.METIS, 2)
-    with pytest.raises(
-        phx.meshing.MetisUnavailableError,
-        match="explicit METIS comparison requires a METIS library",
-    ):
-        phx.meshing.prepare_mesh_distribution(part, policy=policy)
-
-
-def test_configured_missing_metis_path_refuses_platform_fallback(tmp_path: Path) -> None:
-    phx.config.configure(
-        phx.config.ProviderConfig(
-            library_paths={"metis": str(tmp_path / "missing-metis")}
-        )
-    )
-    part, _ = _quad_mesh(4, 4)
-    policy = phx.meshing.MeshPartitionPolicy(phx.meshing.MeshPartitionKind.METIS, 2)
-    with pytest.raises(
-        phx.meshing.MetisUnavailableError, match="PHYDRAX_METIS_LIBRARY names a missing"
-    ):
-        phx.meshing.prepare_mesh_distribution(part, policy=policy)
 
 
 def test_graph_route_partitions_with_native_meshcore_deterministically() -> None:
@@ -499,21 +450,6 @@ def test_owner_local_geometry_selector_compacts_cells_and_coordinate_routes() ->
     for block in local["blocks"]:
         routes = np.asarray(block["coordinate_routes"])
         assert np.all((routes < 0) | (routes < local["coordinates"].shape[0]))
-
-
-def test_metis_route_remains_an_explicit_optional_comparison() -> None:
-    part, _ = _quad_mesh(10, 10)
-    policy = phx.meshing.MeshPartitionPolicy(
-        phx.meshing.MeshPartitionKind.METIS, 4, maximum_imbalance=1.1
-    )
-    try:
-        first = phx.meshing.prepare_mesh_distribution(part, policy=policy)
-    except phx.meshing.MetisUnavailableError:
-        pytest.skip("METIS is not installed.")
-    second = phx.meshing.prepare_mesh_distribution(part, policy=policy)
-    np.testing.assert_array_equal(first.partition.cell_owner, second.partition.cell_owner)
-    assert np.unique(np.asarray(first.partition.cell_owner)).size == 4
-    assert first.evidence.provenance.startswith("metis:")
 
 
 def _check_migration(transition: Any, parents: Any, source_values: Any) -> None:
@@ -628,7 +564,7 @@ def test_transition_contracts() -> None:
         phx.meshing.prepare_distribution_transition(
             distribution, source, lineage, policy=policy
         )
-    with pytest.raises(ValueError, match="PROVIDER"):
+    with pytest.raises(ValueError, match="SUPPLIED"):
         phx.meshing.prepare_distribution_transition(
             distribution, target, lineage, policy=policy, ownership=np.zeros(parents.size)
         )
@@ -648,7 +584,7 @@ def _cell_state(distribution: Any, values: Any) -> Any:
 
 def _repartition() -> Any:
     part, parents = _quad_mesh(4, 4)
-    policy = phx.meshing.MeshPartitionPolicy(phx.meshing.MeshPartitionKind.PROVIDER, 2)
+    policy = phx.meshing.MeshPartitionPolicy(phx.meshing.MeshPartitionKind.SUPPLIED, 2)
     cells = np.arange(parents.size)
     distribution = phx.meshing.prepare_mesh_distribution(
         part, policy=policy, ownership=cells % 2

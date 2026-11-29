@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Removed
+- CAD and meshing now use Phydrax's native substrate exclusively. Removed the
+  optional external CAD/meshing engines, bundled worker sources, and their
+  install extras. `phydrax[meshcore]` remains the compiled native route.
+  Reading supported mesh and CAD file formats does not require their vendors'
+  modeling or meshing engines.
+
 ### Fixed
 - Align the frozen base dependencies with the native mesh codecs: `meshio` is
   no longer installed by the root lock. Admit JAX-compatible libtpu patches

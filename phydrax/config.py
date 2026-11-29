@@ -48,7 +48,6 @@ from ._config_types import (
     RuntimeBootstrap,
     RuntimeConfig,
     TransferGuard,
-    WorkerSetting,
 )
 from ._jax_config import (
     compilation_cache_enabled,
@@ -76,7 +75,6 @@ __all__ = [
     "RuntimeBootstrap",
     "RuntimeConfig",
     "TransferGuard",
-    "WorkerSetting",
     "compilation_cache_enabled",
     "configure",
     "context",

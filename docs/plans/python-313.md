@@ -4,6 +4,9 @@
 
 Implemented on branch `python-313`; section 13 records the delivered changes, observed evidence, and deviations from this plan. Sections 0–12 are the original plan.
 
+Historical CAD dependencies and provider checks below describe that migration's
+baseline, not current installation or usage. See [Installation](../installation.md).
+
 The plan implements a **clean replacement of Python 3.12 with ordinary, GIL-enabled CPython 3.13**:
 
 - The main and native companion distributions and the standalone Taylor-threshold generator use `requires-python = ">=3.13,<3.14"`. The separate CUDA-major intent marker is unchanged.

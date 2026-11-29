@@ -176,8 +176,6 @@ def size_control_issues(
         issues.append("patch/interface controls not represented by the planar source")
     if specification.periodic_constraints:
         issues.append("periodic constraints not represented by this planar source")
-    if specification.layer_controls:
-        issues.append("boundary-layer controls not represented by this planar route")
     return issues
 
 

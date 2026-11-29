@@ -1,13 +1,10 @@
 from collections.abc import Callable
 from math import pi
 from pathlib import Path
+from typing import Any
 
-import build123d as bd
 import numpy as np
 import pytest
-from OCP.BRepGProp import BRepGProp
-from OCP.GProp import GProp_GProps
-from OCP.TopoDS import TopoDS_Shape
 
 from phydrax._mass import EstimatedMass, ExactMass
 from phydrax._physical import SpatialCoordinateContract
@@ -41,7 +38,8 @@ from phydrax.geometry.brep._patches import (
     RevolutionSurface,
 )
 from phydrax.geometry.brep._source import BRepSource
-from phydrax.interchange import import_occt_shape
+from phydrax.interchange import CadImportPolicy, read_brep_text
+from tests._support.cad_fixtures import occt_circle_loft, write_occt_reference_brep
 
 
 _COORDINATES = SpatialCoordinateContract.si()
@@ -125,20 +123,12 @@ def test_curved_shell_volume_sign_resolves_trims_along_chart_edges(
     )
 
 
-def _occt_volume(shape: TopoDS_Shape, /) -> tuple[float, float]:
+def _occt_volume(shape: Any, /) -> tuple[float, float]:
     """OCCT's independent adaptive volume and its reported error estimate."""
-    properties = GProp_GProps()
-    error = BRepGProp.VolumeProperties_s(shape, properties, 1e-12, True)
+    integration = pytest.importorskip("OCP.BRepGProp")
+    properties = pytest.importorskip("OCP.GProp").GProp_GProps()
+    error = integration.BRepGProp.VolumeProperties_s(shape, properties, 1e-12, True)
     return float(properties.Mass()), float(error)
-
-
-def _three_section_loft() -> TopoDS_Shape:
-    wires = [
-        bd.Wire.make_circle(1.0, plane=bd.Plane(origin=(0.0, 0.0, 0.0))),
-        bd.Wire.make_circle(1.25, plane=bd.Plane(origin=(0.15, -0.05, 0.8))),
-        bd.Wire.make_circle(0.9, plane=bd.Plane(origin=(-0.1, 0.1, 1.7))),
-    ]
-    return bd.Solid.make_loft(wires).wrapped
 
 
 def _assert_certified(
@@ -166,17 +156,8 @@ def _assert_certified(
             lambda: brep_torus(2.0, 0.5, coordinate_contract=_COORDINATES),
             2.0 * pi**2 * 2.0 * 0.5**2,
         ),
-        (
-            # Planar caps trimmed by circle p-curves integrate their Green area.
-            lambda: (
-                import_occt_shape(
-                    bd.Cylinder(1.0, 2.0).wrapped, coordinate_contract=_COORDINATES
-                ).model
-            ),
-            2.0 * pi,
-        ),
     ),
-    ids=("cylinder", "sphere", "torus", "occt-cylinder"),
+    ids=("cylinder", "sphere", "torus"),
 )
 def test_curved_volume_meets_requested_certified_half_width(
     build: Callable[[], BRepModel], reference: float
@@ -187,9 +168,32 @@ def test_curved_volume_meets_requested_certified_half_width(
     assert measured.exact == (False,)
 
 
-def test_bspline_loft_volume_matches_independent_occt_integration() -> None:
-    shape = _three_section_loft()
-    model = import_occt_shape(shape, coordinate_contract=_COORDINATES).model
+def test_imported_cylinder_integrates_the_planar_caps(tmp_path: Path) -> None:
+    # The independently authored planar caps are trimmed by circular p-curves.
+    primitives = pytest.importorskip("OCP.BRepPrimAPI")
+    path = tmp_path / "reference-cylinder.brep"
+    write_occt_reference_brep(primitives.BRepPrimAPI_MakeCylinder(1.0, 2.0).Shape(), path)
+    model = read_brep_text(
+        path,
+        CadImportPolicy(_COORDINATES),
+        trusted_root=tmp_path,
+        source_length_unit=_COORDINATES.length_unit,
+    ).model
+    measured = brep_mass_properties(model, relative_tolerance=1e-4)
+    _assert_certified(measured, 2.0 * pi, 1e-4)
+    assert measured.exact == (False,)
+
+
+def test_bspline_loft_volume_matches_independent_occt_integration(tmp_path: Path) -> None:
+    shape = occt_circle_loft()
+    path = tmp_path / "reference-loft.brep"
+    write_occt_reference_brep(shape, path)
+    model = read_brep_text(
+        path,
+        CadImportPolicy(_COORDINATES),
+        trusted_root=tmp_path,
+        source_length_unit=_COORDINATES.length_unit,
+    ).model
     assert isinstance(model.patches[0], BSplineSurfacePatch)
     reference, error = _occt_volume(shape)
 

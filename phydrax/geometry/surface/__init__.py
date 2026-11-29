@@ -99,7 +99,6 @@ _EXPORT_GROUPS = (
             "SurfaceInteropReport",
             "SurfaceLossyOperationError",
             "SurfaceOrientationPolicy",
-            "SurfaceProviderUnavailableError",
             "SurfaceResourceLimitError",
             "SurfaceSolidCertificateError",
             "SurfaceUnsupportedFormatError",

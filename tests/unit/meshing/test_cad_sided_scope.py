@@ -45,6 +45,9 @@ from phydrax.meshing._model_codec import (
 )
 
 
+_TRACE_TOLERANCE = 1e-8
+
+
 class _SharedFaceCase(NamedTuple):
     model: BRepModel
     face: int
@@ -139,7 +142,9 @@ def _specifications(
             size_controls=(phx.meshing.UniformSizeControl(boundary, 0.5),),
             region_controls=regions,
             patch_controls=(PatchControl("interface", scope, ("region-0", "region-1")),),
-            maximum_deviation=0.05,
+            # Native associations retain the certified deviation budget. The
+            # planar interface can meet the trace consumer's stricter budget.
+            maximum_deviation=_TRACE_TOLERANCE,
         )
 
     return specification(complete), specification(scopes[0])
@@ -334,20 +339,6 @@ def test_sided_patch_restore_refuses_missing_or_foreign_source(
         phx.meshing.VolumeMeshingSpec.from_stored_fields(spec, source_model=source)
 
 
-def test_gmsh_patch_preflight_preserves_interface_side(
-    shared_face: _SharedFaceCase,
-) -> None:
-    from phydrax.meshing.providers._gmsh_preflight import _semantic_region_issues
-
-    complete, one_sided = _specifications(shared_face)
-    issues: list[str] = []
-    _semantic_region_issues(one_sided, shared_face.model, issues)
-    assert any("individual incident side" in issue for issue in issues)
-    complete_issues: list[str] = []
-    _semantic_region_issues(complete, shared_face.model, complete_issues)
-    assert not complete_issues
-
-
 def test_native_patch_preflight_refuses_single_interface_side(
     shared_face: _SharedFaceCase,
 ) -> None:
@@ -364,7 +355,7 @@ def test_native_patch_preflight_refuses_single_interface_side(
 def test_source_association_selects_the_shared_interface(
     shared_face: _SharedFaceCase, shared_volume: CellMeshingResult
 ) -> None:
-    model, _, _, scopes, _ = shared_face
+    model, face, _, scopes, _ = shared_face
     domain = MeshingDomain.from_brep(model)
     associations = tuple(
         association
@@ -405,6 +396,37 @@ def test_source_association_selects_the_shared_interface(
     vertices = np.asarray(shared_volume.mesh.connectivity.entities[2])[face_rows]
     np.testing.assert_allclose(
         np.asarray(shared_volume.mesh.coordinates)[vertices, 0], 1.0, atol=1e-10
+    )
+    certificate = shared_volume.certification
+    assert certificate is not None and certificate.inputs.native_cad_surface is not None
+    chart = certificate.inputs.native_cad_surface
+    patch_rows = np.asarray(
+        [
+            row
+            for row, (index, path) in enumerate(
+                zip(domain.source_indices[2], domain.source_occurrences[2], strict=True)
+            )
+            if index == face and path == face_path
+        ],
+        dtype=np.int64,
+    )
+    assert patch_rows.size == 1
+    chart_rows = np.flatnonzero(np.isin(chart.chart_patches, patch_rows))
+    chart_triangles = chart.chart_triangles[chart_rows]
+    assert chart_triangles.shape == vertices.shape
+    np.testing.assert_array_equal(
+        np.unique(np.sort(chart_triangles, axis=1), axis=0),
+        np.unique(np.sort(vertices, axis=1), axis=0),
+    )
+    lifted = domain.evaluate(
+        np.repeat(chart.chart_patches[chart_rows], 3),
+        chart.chart_uv[chart_rows].reshape(-1, 2),
+    )
+    np.testing.assert_allclose(
+        lifted,
+        np.asarray(shared_volume.mesh.coordinates)[chart_triangles.reshape(-1)],
+        rtol=0.0,
+        atol=1e-10,
     )
     assert {_expected_side_value(shared_volume, model, scope) for scope in scopes} == {
         -1.0,
@@ -515,7 +537,7 @@ def test_shared_face_drives_sided_fe_trace(
     scope = scopes[side_index]
     expected = _expected_side_value(shared_volume, model, scope)
     domains = phx.meshing.resolve_sided_integration_domains(
-        shared_volume, model, scope, prepared, tolerance=1e-8
+        shared_volume, model, scope, prepared, tolerance=_TRACE_TOLERANCE
     )
     assert domains
     for integration_domain, side in domains:
@@ -543,17 +565,21 @@ def test_shared_face_drives_sided_fv_trace(
 ) -> None:
     model, _, _, scopes, _ = shared_face
     mesh = _permuted_mesh(shared_volume.mesh) if reverse else shared_volume.mesh
-    prepared = phx.discretization.UnstructuredFiniteVolumePlan(
-        np.asarray(mesh.coordinates),
-        tetrahedra=np.asarray(mesh.blocks[0].vertices),
-        vertex_global_ids=np.asarray(mesh.vertex_global_ids),
-        cell_global_ids=np.asarray(mesh.blocks[0].global_ids),
-    ).prepare(numeric_version=mesh.numeric_version)
+    prepared = phx.discretization.UnstructuredFiniteVolumePlan.from_cell_mesh(
+        mesh
+    ).prepare()
+    assert prepared.mesh is mesh
+    assert prepared.numeric_version == mesh.numeric_version
+    assert isinstance(mesh.connectivity, SimplicialConnectivity)
+    np.testing.assert_array_equal(
+        prepared.connectivity.faces, mesh.connectivity.entities[2]
+    )
+    np.testing.assert_array_equal(prepared.cell_global_ids, mesh.entity_set(3).entity_ids)
     values = np.where(np.asarray(prepared.cell_centers)[:, 0] < 1.0, -1.0, 1.0)[:, None]
     scope = scopes[side_index]
     expected = _expected_side_value(shared_volume, model, scope)
     domains = phx.meshing.resolve_sided_integration_domains(
-        shared_volume, model, scope, prepared, tolerance=1e-8
+        shared_volume, model, scope, prepared, tolerance=_TRACE_TOLERANCE
     )
     assert domains
     if prepared.cell_space is None:
@@ -571,6 +597,15 @@ def test_shared_face_drives_sided_fv_trace(
         np.testing.assert_allclose(trace.normals[..., 1:], 0.0, atol=1e-10)
 
 
+def test_sided_fv_handoff_refuses_unrepresentable_coordinate_spec(
+    shared_volume: CellMeshingResult,
+) -> None:
+    with pytest.raises(ValueError, match="does not lower an explicit coordinate_spec"):
+        phx.discretization.UnstructuredFiniteVolumePlan.from_cell_mesh(
+            shared_volume.mesh, coordinate_spec=shared_volume.geometry
+        )
+
+
 def test_sided_route_refuses_mixed_intent(
     shared_face: _SharedFaceCase, shared_volume: CellMeshingResult
 ) -> None:
@@ -582,7 +617,11 @@ def test_sided_route_refuses_mixed_intent(
     whole = MeshingScope.from_geometry(model, model.face_ids[face])
     with pytest.raises(ValueError):
         phx.meshing.resolve_sided_integration_domains(
-            shared_volume, model, scopes[0].union(whole), prepared, tolerance=1e-8
+            shared_volume,
+            model,
+            scopes[0].union(whole),
+            prepared,
+            tolerance=_TRACE_TOLERANCE,
         )
 
 
@@ -662,72 +701,3 @@ def test_coincident_repeated_shared_copies_refuse_ordinal_pairing(
                 repeated,
                 CADSelectionSet.from_revision(revision, (_entity_occurrence_id(member),)),
             )
-
-
-def test_gmsh_periodic_preflight_preserves_cad_sides_without_gmsh(
-    shared_face: _SharedFaceCase,
-) -> None:
-    from types import SimpleNamespace
-
-    from phydrax.meshing.providers._gmsh_preflight import _validate_gmsh_periodicity
-
-    model, face, _, shared_sides, _ = shared_face
-    exterior = next(
-        index
-        for index, owners in enumerate(model.topology.face_solids)
-        if len(owners) == 1
-    )
-    revision = cad_revision_from_brep_model(model)
-    incidence = model.geometry.qualified_entity_incidence(
-        model.source_id, model.source_revision
-    )
-    exterior_sides = tuple(
-        MeshingScope.from_geometry(
-            model,
-            CADSelectionSet(
-                revision.revision_id,
-                (revision.select(_entity_occurrence_id(use.member)),),
-            ),
-        )
-        for use in incidence
-        if use.container.kind == "solid"
-        and use.member.kind == "face"
-        and use.member.index == exterior
-    )
-    assert len(shared_sides) == 2 and len(exterior_sides) == 1
-    whole = MeshingScope.from_geometry(model, model.face_ids[face])
-    both = shared_sides[0].union(shared_sides[1])
-    record = shared_sides[0].side_records[0]
-    forged = MeshingScope(
-        shared_sides[0].source_id,
-        shared_sides[0].source_revision,
-        shared_sides[0].entity_kind,
-        2,
-        shared_sides[0].entity_set_id,
-        shared_sides[0].entity_ids,
-        side_records=(dataclasses.replace(record, orientation=-record.orientation),),
-        unqualified_entity_ids=(),
-    )
-
-    def periodic_issues(left: MeshingScope, right: MeshingScope) -> list[str]:
-        constraint = phx.meshing.PeriodicConstraint(left, right, np.eye(4))
-        issues: list[str] = []
-        _validate_gmsh_periodicity(
-            SimpleNamespace(periodic_constraints=(constraint,)), model, issues
-        )
-        return issues
-
-    assert any(
-        "individual incident side" in issue
-        for issue in periodic_issues(shared_sides[0], whole)
-    )
-    assert any(
-        "individual incident side" in issue
-        for issue in periodic_issues(whole, shared_sides[0])
-    )
-    assert not periodic_issues(both, whole)
-    assert not periodic_issues(exterior_sides[0], whole)
-    assert any(
-        "source BRep curves or surfaces" in issue
-        for issue in periodic_issues(forged, whole)
-    )

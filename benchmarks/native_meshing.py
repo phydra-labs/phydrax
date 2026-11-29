@@ -4003,7 +4003,7 @@ def _hexdom_case(
                     LayerSchedule.geometric(
                         layers, _F8_FIRST_LAYER * boundary_size, growth_rate=1.2
                     ),
-                    route=BoundaryLayerRoute.PROVIDER,
+                    route=BoundaryLayerRoute.OCTREE_HEX,
                     volume_scope=solid,
                 ),
             )

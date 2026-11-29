@@ -6,9 +6,9 @@
 
 `prepare_mesh_adaptation` binds one request to one certified source result under
 one explicit `MeshAdaptationRoute` and resolves protection and organization into
-route constraints. `execute_mesh_adaptation` runs exactly that route (there is no
-automatic provider fallback) and returns the certified target with its complete
-lineage, sparse vertex stencil and FE transfer, route evidence, and compliance.
+route constraints. `execute_mesh_adaptation` runs exactly that route and returns
+the certified target with lineage, sparse vertex stencil and FE transfer, route
+evidence, and compliance.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from .._marker_transfer import transfer_cell_markers as transfer_cell_markers
 from ._contracts import (
     _AdaptationConstraints as _AdaptationConstraints,
     _cell_ids as _cell_ids,
-    _check_provider as _check_provider,
     _count as _count,
     _DEVICE_ROUTES as _DEVICE_ROUTES,
     _empty_constraints as _empty_constraints,
@@ -38,7 +37,6 @@ from ._contracts import (
     _INHERITING_KINDS as _INHERITING_KINDS,
     _layer_core_transfer_owner as _layer_core_transfer_owner,
     _NativeTarget as _NativeTarget,
-    _provider_options_record as _provider_options_record,
     _resolved_predicate_mode as _resolved_predicate_mode,
     _RouteOutcome as _RouteOutcome,
     _StoredAdaptationBinding as _StoredAdaptationBinding,
@@ -146,8 +144,6 @@ from ._routes import (
     _execute_hp_route as _execute_hp_route,
     _execute_metric_route as _execute_metric_route,
     _execute_mixed_route as _execute_mixed_route,
-    _execute_mmg_route as _execute_mmg_route,
-    _execute_omega_h_route as _execute_omega_h_route,
     _execute_polyhedral_route as _execute_polyhedral_route,
     _execute_surface_metric_route as _execute_surface_metric_route,
     _execute_tetra_metric_route as _execute_tetra_metric_route,
@@ -160,11 +156,8 @@ from ._routes import (
     _mixed_transition_kind as _mixed_transition_kind,
     _plain_tetra_metric_controls as _plain_tetra_metric_controls,
     _prepare_exact_source_2d as _prepare_exact_source_2d,
-    _provider_association_transfer as _provider_association_transfer,
-    _provider_outcome as _provider_outcome,
     _resume_certified_mixed_outcome as _resume_certified_mixed_outcome,
     _target_metric as _target_metric,
-    _unknown_lineage as _unknown_lineage,
     execute_mesh_adaptation as execute_mesh_adaptation,
     project_hp_lineage as project_hp_lineage,
 )

@@ -93,8 +93,9 @@ recover regions from geometry proximity or raw CAD importer tags.
 
 ## Hand off to meshing
 
-Meshing retains the stack result's coordinate contract. Create scopes only through
-the meshing provider's exact B-Rep entity-scope API, bind `RegionControl` to solid
-identities and `PatchControl` to face identities, then place a `UniformSizeControl`
-on the complete meshing scope. A subsequent provider preflight decides whether its
-specific backend can honor the requested controls.
+Meshing retains the stack result's coordinate contract. Use
+`MeshingScope.from_geometry` to bind `RegionControl` to solid identities and
+`PatchControl` to face identities. Use `MeshingScope.whole` for a size control
+on the complete meshing scope, then prepare the request with
+`NativeMeshingProvider`. Unsupported controls are refused at preflight.
+See [Meshing](guides_meshing.md#scopes-and-organization).

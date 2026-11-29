@@ -326,8 +326,8 @@ gradients and weights span the block.
 See [Finite elements](guides_finite_elements.md) for reference tabulation,
 DOF maps, constraints, functionals, sparse lowering, and DAE integration.
 
-Mesh construction, certification, provider execution, and general topology
-transitions belong to [Meshing](guides_meshing.md). `CellGeometrySpec` is the
+Mesh construction, certification, and general topology transitions belong to
+[Native meshing](guides_meshing.md). `CellGeometrySpec` is the
 shared geometry-node contract; it is independent of finite-element fields.
 
 ## Explicit polygon H1 elements

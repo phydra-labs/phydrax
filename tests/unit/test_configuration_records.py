@@ -17,7 +17,7 @@ def test_snapshot_record_is_json_compatible_and_contains_only_declared_inputs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("CONFIGURATION_PRIVATE_SECRET", "must-not-be-captured")
-    monkeypatch.setenv("PHYDRAX_METIS_LIBRARY", "/declared/metis")
+    monkeypatch.setenv("PHYDRAX_MESHCORE_LIBRARY", "/declared/meshcore")
     monkeypatch.setenv("PHYDRAX_CUDA_CUDSS_LIBRARY", "/declared/cudss")
     monkeypatch.setenv("PHYDRAX_CUDA_AMGX_LIBRARY", "/declared/amgx")
     monkeypatch.setenv("PHYDRAX_CUDA_QUDA_LIBRARY", "/declared/quda")
@@ -28,8 +28,7 @@ def test_snapshot_record_is_json_compatible_and_contains_only_declared_inputs(
     assert "CONFIGURATION_PRIVATE_SECRET" not in encoded
     assert "must-not-be-captured" not in encoded
     assert record["library_paths"] == dict(snapshot.library_paths)
-    assert record["workers"] == dict(snapshot.workers)
-    assert snapshot.library_paths["metis"] == "/declared/metis"
+    assert snapshot.library_paths["meshcore"] == "/declared/meshcore"
     assert snapshot.library_paths["cuda_cudss"] == "/declared/cudss"
     assert snapshot.library_paths["cuda_amgx"] == "/declared/amgx"
     assert snapshot.library_paths["cuda_quda"] == "/declared/quda"
@@ -47,7 +46,6 @@ def test_snapshot_record_is_json_compatible_and_contains_only_declared_inputs(
         "default_prng_implementation",
         "logging_enabled",
         "library_paths",
-        "workers",
         "backends_initialized",
         "distributed_initialized",
     }

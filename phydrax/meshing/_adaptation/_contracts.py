@@ -97,16 +97,6 @@ from .._scope import MeshingScope
 from .._surface_association_transfer import SurfaceAssociationTransfer
 from .._surface_metric import SurfaceMetricOutcome
 from .._tetra_metric import TetraMetricEvidence
-from ..providers._mmg import (
-    MmgAdaptationResult,
-    MmgOptions,
-    MmgProvider,
-)
-from ..providers._omega_h import (
-    OmegaHAdaptationResult,
-    OmegaHOptions,
-    OmegaHProvider,
-)
 
 
 class MeshAdaptationStatus(StrEnum):
@@ -140,9 +130,8 @@ class MeshAdaptationRoute(StrEnum):
     relocation-only r-adaptation). ``DEVICE_BISECTION`` and ``DEVICE_METRIC_2D``:
     the same requests executed as compiled fixed-capacity device passes (see
     `prepare_adaptive_simplex`); device bisection commits the meshes of the host
-    bisection route byte for byte. ``MMG`` and ``OMEGA_H``: metric adaptation by
-    the configured provider. ``HP``: marked tensor-product h-refinement or
-    coarsening of one prepared `FiniteElementHPEpoch`.
+    bisection route byte for byte. ``HP`` performs marked tensor-product
+    h-refinement or coarsening of one prepared `FiniteElementHPEpoch`.
     ``NATIVE_METRIC_3D``: native 3D tetrahedral metric adaptation.
     ``NATIVE_METRIC_SURFACE``: source-chart surface metric
     adaptation. ``NATIVE_MIXED``: face-signature-closed mixed-family adaptation.
@@ -157,8 +146,6 @@ class MeshAdaptationRoute(StrEnum):
     NATIVE_POLYHEDRAL = "native_polyhedral"
     DEVICE_BISECTION = "device_bisection"
     DEVICE_METRIC_2D = "device_metric_2d"
-    MMG = "mmg"
-    OMEGA_H = "omega_h"
     HP = "hp"
 
 
@@ -387,65 +374,6 @@ def _hierarchy_id(
             raise TypeError("Unsupported adaptation hierarchy.")
 
 
-def _provider_options_record(options: MmgOptions | OmegaHOptions | None, /) -> Any:
-    match options:
-        case None:
-            return None
-        case MmgOptions():
-            return {"mmg": dataclasses.asdict(options)}
-        case OmegaHOptions():
-            return {"omega_h": options.worker_record()}
-        case _:
-            raise TypeError("provider_options must be MmgOptions or OmegaHOptions.")
-
-
-def _check_provider(
-    route: MeshAdaptationRoute,
-    provider: MmgProvider | OmegaHProvider | None,
-    options: MmgOptions | OmegaHOptions | None,
-    protected: tuple[MeshingScope, ...],
-    distribution: MeshDistribution | None,
-    /,
-) -> None:
-    match route:
-        case MeshAdaptationRoute.MMG:
-            if not isinstance(provider, MmgProvider) or not isinstance(
-                options, (MmgOptions, type(None))
-            ):
-                raise TypeError("The MMG route requires an MmgProvider and MmgOptions.")
-        case MeshAdaptationRoute.OMEGA_H:
-            if not isinstance(provider, OmegaHProvider) or not isinstance(
-                options, (OmegaHOptions, type(None))
-            ):
-                raise TypeError(
-                    "The OMEGA_H route requires an OmegaHProvider and OmegaHOptions."
-                )
-            if protected:
-                raise ValueError("Omega_h adaptation cannot pin protected scopes.")
-        case (
-            MeshAdaptationRoute.NATIVE_BISECTION
-            | MeshAdaptationRoute.NATIVE_METRIC_2D
-            | MeshAdaptationRoute.NATIVE_METRIC_3D
-            | MeshAdaptationRoute.NATIVE_METRIC_SURFACE
-            | MeshAdaptationRoute.NATIVE_MIXED
-            | MeshAdaptationRoute.NATIVE_POLYHEDRAL
-            | MeshAdaptationRoute.DEVICE_BISECTION
-            | MeshAdaptationRoute.DEVICE_METRIC_2D
-            | MeshAdaptationRoute.HP
-        ):
-            if provider is not None or options is not None:
-                raise ValueError("Native routes take no provider or provider options.")
-        case _:
-            raise TypeError("route must be MeshAdaptationRoute.")
-    if distribution is not None and route in (
-        MeshAdaptationRoute.MMG,
-        MeshAdaptationRoute.OMEGA_H,
-    ):
-        raise ValueError(
-            "Provider remeshing has unknown lineage; it cannot carry a distribution."
-        )
-
-
 def _resolved_predicate_mode(
     route: MeshAdaptationRoute, mode: PredicateMode | None, /
 ) -> PredicateMode:
@@ -499,12 +427,12 @@ class MeshAdaptationPolicy(StrictModule, NonTrainableState):
     ``relocation`` enables vertex relocation in metric passes. Native operations
     continue to their mathematical criterion or an explicit unresolved/stalled
     outcome. ``device_policy`` selects an initial execution bucket, not a
-    scientific problem-size ceiling. ``distribution`` with ``partition_policy`` carries
-    ``association_transfer`` validates source identity, provides entity-class
-    evidence for native closure, and propagates target associations through
-    lineage. Provider routes accept only the B-Rep adapter and rederive its
-    classes on output. Nonconforming HP active meshes require an ``audit_policy``
-    that records rather than rejects nonmanifold (hanging) vertices.
+    scientific problem-size ceiling. ``distribution`` with ``partition_policy``
+    carries ownership through lineage. ``association_transfer`` validates source
+    identity, provides entity-class evidence for native closure, and propagates
+    target associations through lineage. Nonconforming HP active meshes require
+    an ``audit_policy`` that records rather than rejects nonmanifold (hanging)
+    vertices.
     """
 
     route: MeshAdaptationRoute = eqx.field(static=True)
@@ -514,8 +442,6 @@ class MeshAdaptationPolicy(StrictModule, NonTrainableState):
     relocation: bool = eqx.field(static=True)
     audit_policy: CellMeshAuditPolicy
     device_policy: AdaptiveSimplexPolicy | None
-    provider: MmgProvider | OmegaHProvider | None = eqx.field(static=True)
-    provider_options: MmgOptions | OmegaHOptions | None
     distribution: MeshDistribution | None
     partition_policy: MeshPartitionPolicy | None
     association_transfer: AssociationTransfer | None
@@ -532,8 +458,6 @@ class MeshAdaptationPolicy(StrictModule, NonTrainableState):
         relocation: bool = True,
         audit_policy: CellMeshAuditPolicy | None = None,
         device_policy: AdaptiveSimplexPolicy | None = None,
-        provider: MmgProvider | OmegaHProvider | None = None,
-        provider_options: MmgOptions | OmegaHOptions | None = None,
         distribution: MeshDistribution | None = None,
         partition_policy: MeshPartitionPolicy | None = None,
         association_transfer: AssociationTransfer | None = None,
@@ -593,14 +517,6 @@ class MeshAdaptationPolicy(StrictModule, NonTrainableState):
                 )
             if route is MeshAdaptationRoute.HP:
                 raise ValueError("HP adaptation cannot carry source associations.")
-            if route in (
-                MeshAdaptationRoute.MMG,
-                MeshAdaptationRoute.OMEGA_H,
-            ) and not isinstance(association_transfer, BRepAssociationTransfer):
-                raise ValueError(
-                    "MMG and OMEGA_H routes require BRepAssociationTransfer."
-                )
-        _check_provider(route, provider, provider_options, protected, distribution)
         self.route = route
         self.protected_scopes = protected
         self.compatibility = compatibility
@@ -608,8 +524,6 @@ class MeshAdaptationPolicy(StrictModule, NonTrainableState):
         self.relocation = relocate
         self.audit_policy = audit
         self.device_policy = device_policy
-        self.provider = provider
-        self.provider_options = provider_options
         self.distribution = distribution
         self.partition_policy = partition_policy
         self.association_transfer = association_transfer
@@ -622,8 +536,6 @@ class MeshAdaptationPolicy(StrictModule, NonTrainableState):
                 "predicate_mode": mode.value,
                 "relocation": relocate,
                 "audit": audit.policy_id,
-                "provider": None if provider is None else type(provider).__name__,
-                "provider_options": _provider_options_record(provider_options),
                 "distribution": None
                 if distribution is None
                 else distribution.distribution_id,
@@ -796,8 +708,6 @@ type MeshAdaptationEvidence = (
     | MixedAdaptationEvidence
     | PolyhedralAdaptationEvidence
     | SurfaceMetricOutcome
-    | MmgAdaptationResult
-    | OmegaHAdaptationResult
     | HPAdaptationEvidence
 )
 
@@ -829,7 +739,7 @@ def _evidence_id(evidence: MeshAdaptationEvidence | None, /) -> Any:
             | PolyhedralAdaptationEvidence()
         ):
             return evidence.evidence_id
-        case MmgAdaptationResult() | OmegaHAdaptationResult() | HPAdaptationEvidence():
+        case HPAdaptationEvidence():
             return evidence.result_id
         case _:
             raise TypeError("Unsupported adaptation evidence.")

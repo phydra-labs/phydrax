@@ -10,11 +10,11 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, TextIO
 
-from ._registry import NATIVE_CASE_REGISTRY, NATIVE_SCENARIOS, OPTIONAL_SCENARIOS
+from . import SCENARIOS
+from ._registry import NATIVE_CASE_REGISTRY, NATIVE_SCENARIOS
 from ._runtime import runtime_identity
 
 
-SCENARIOS = (*NATIVE_SCENARIOS, *OPTIONAL_SCENARIOS, "native-corpus")
 # Scenarios whose independent profiles can run as explicit subsets, with the
 # owner function that combines the records of such runs.
 _PROFILE_MERGERS = {
@@ -40,7 +40,6 @@ _PROFILE_SELECTABLE = tuple(_PROFILE_MERGERS)
 
 def _invoke(
     name: str,
-    arguments: argparse.Namespace,
     /,
     *,
     checkpoint: Callable[[dict[str, object]], None] | None = None,
@@ -83,10 +82,6 @@ def _invoke(
                 )
             else:
                 record = function()
-        elif name in OPTIONAL_SCENARIOS:
-            from .scenarios.providers import run_optional
-
-            record = run_optional(name, arguments)
         else:
             raise ValueError(f"Unknown meshing qualification scenario {name!r}.")
         status = record.get("status")
@@ -134,7 +129,6 @@ def _write_event(stream: TextIO, event: dict[str, object], /, *, durable: bool) 
 
 def run(
     scenarios: tuple[str, ...],
-    arguments: argparse.Namespace,
     /,
     *,
     checkpoint: Callable[[dict[str, object]], None] | None = None,
@@ -157,7 +151,7 @@ def run(
             continue
         if checkpoint is not None:
             checkpoint({"event": "scenario-start", "scenario": name})
-        record = _invoke(name, arguments, checkpoint=checkpoint, profiles=profiles)
+        record = _invoke(name, checkpoint=checkpoint, profiles=profiles)
         records[name] = record
         if checkpoint is not None:
             checkpoint({"event": "scenario-complete", "scenario": name, "record": record})
@@ -239,11 +233,9 @@ def merge_selections(name: str, paths: Sequence[Path], /) -> dict[str, object]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run scientific native meshing qualification or an explicit optional-provider comparison."
+        description="Run scientific native meshing qualification."
     )
     parser.add_argument("--scenario", action="append", choices=SCENARIOS)
-    parser.add_argument("--executable", default="vc_mesh")
-    parser.add_argument("--worker", default=None)
     parser.add_argument("--output", type=Path)
     parser.add_argument(
         "--events",
@@ -297,7 +289,6 @@ def main(argv: list[str] | None = None) -> int:
 
             record = run(
                 selected,
-                arguments,
                 checkpoint=checkpoint,
                 profiles=frozenset(arguments.profile) if arguments.profile else None,
             )

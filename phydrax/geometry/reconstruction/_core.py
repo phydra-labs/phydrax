@@ -1135,7 +1135,6 @@ def _planar_triangulation(
     vertices = points[retained]
     if vertices.shape[0] < 3:
         raise ValueError("Planar reconstruction retained fewer than three points.")
-    # Direct native entry avoids importing the optional Qhull provider.
     faces, _ = delaunay_2d(vertices)
     triangles = vertices[faces]
     doubled_area = np.abs(

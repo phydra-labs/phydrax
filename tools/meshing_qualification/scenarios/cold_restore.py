@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 _BLOCK_ENGINE_IMPORTS = r"""
 import importlib.abc, sys
-blocked = ("OCP", "gmsh", "manifold3d", "open3d", "pyvista", "pymeshlab", "vtk")
+blocked = ("OCP", "gmsh", "manifold3d", "open3d", "pyvista", "pymeshlab", "vtk", "wildmeshing")
 attempted = []
 class _RejectEngine(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -77,7 +77,9 @@ contract = phx.SpatialCoordinateContract.si()
 model = brep_box(np.asarray((0.0, 0.0, 0.0)), np.asarray((1.0, 1.0, 1.0)), coordinate_contract=contract, source_id="qualification:cold-brep-source")
 save_brep_archive(model, {str(source_archive)!r})
 boundary = MeshingScope.whole(model, 2)
-specification = VolumeMeshingSpec(CellMeshingTarget(3, 3, CellFamilyPolicy(required=("tetrahedron",))), boundary, VolumeFillStrategy.SIMPLEX, size_controls=(UniformSizeControl(boundary, 0.5),), maximum_deviation=0.02)
+# This target gives the unit box an interior P1 node; a boundary-only
+# tetrahedralization would leave no unknown in the full-Dirichlet solve.
+specification = VolumeMeshingSpec(CellMeshingTarget(3, 3, CellFamilyPolicy(required=("tetrahedron",))), boundary, VolumeFillStrategy.SIMPLEX, size_controls=(UniformSizeControl(boundary, 0.35),), maximum_deviation=0.02)
 plan = NativeMeshingProvider().plan(model, specification, coordinate_contract=contract)
 result = plan.execute(prove=True)
 result.audit.require_passed()

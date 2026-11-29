@@ -298,23 +298,6 @@ def register_archive_types() -> None:
         SharedFaceWitnesses,
         TopologyEditBlock,
     )
-    from ..providers._mmg import (
-        MmgAdaptationResult,
-        MmgFieldTransfer,
-        MmgReference,
-        MmgReferenceRetention,
-        MmgSessionEvidence,
-    )
-    from ..providers._omega_h import (
-        OmegaHAdaptationEvidence,
-        OmegaHAdaptationResult,
-        OmegaHClassification,
-        OmegaHFieldEvidence,
-        OmegaHFieldTransfer,
-        OmegaHOptions,
-        OmegaHPartition,
-        OmegaHTransferredField,
-    )
 
     _register_artifact_types(
         (
@@ -350,19 +333,6 @@ def register_archive_types() -> None:
             ("phydrax.meshing", TetraMetricUnmetEdge),
             ("phydrax.meshing", TetraMetricUnmetKind),
             ("phydrax.meshing", MeshDistributionTransition),
-            ("phydrax.meshing", MmgAdaptationResult),
-            ("phydrax.meshing", MmgFieldTransfer),
-            ("phydrax.meshing", MmgReference),
-            ("phydrax.meshing", MmgReferenceRetention),
-            ("phydrax.meshing", MmgSessionEvidence),
-            ("phydrax.meshing", OmegaHAdaptationResult),
-            ("phydrax.meshing", OmegaHAdaptationEvidence),
-            ("phydrax.meshing", OmegaHOptions),
-            ("phydrax.meshing", OmegaHFieldEvidence),
-            ("phydrax.meshing", OmegaHFieldTransfer),
-            ("phydrax.meshing", OmegaHClassification),
-            ("phydrax.meshing", OmegaHPartition),
-            ("phydrax.meshing", OmegaHTransferredField),
             ("phydrax.meshing", SurfaceMetricOutcome),
             ("phydrax.meshing", SurfaceMetricGeometryWitness),
             ("phydrax.meshing", SurfaceMetricStatus),

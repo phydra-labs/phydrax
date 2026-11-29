@@ -124,15 +124,16 @@ needs a decoder beyond the `lidar-las` extra, and the alternate
 
 ## Mesh and visualization files
 
-Meshio-backed routes use explicit `MeshFileProfile` values. The declared matrix covers
-provider-supported Abaqus, ANSYS, AVS-UCD, CGNS, DOLFIN XML, Exodus, FLAC3D, Gmsh,
-H5M, HMF, Kratos MDPA, MED, Medit, Nastran, Netgen, Neuroglancer, OBJ, OFF, PERMAS,
-PLY, STL, SU2, SVG, Tecplot, TetGen, UGRID, legacy VTK, VTU, WKT, and XDMF profiles.
+`MeshFileProfile` declares the supported native mesh codecs and their directions.
+Phydrax reads and writes supported profiles of CGNS/HDF5, Exodus II, Gmsh MSH,
+OBJ, OFF, OpenFOAM `polyMesh`, PLY, STL, legacy VTK, VTKHDF, VTU, and XDMF.
+TetGen resource sets are read-only. Gmsh MSH and TetGen identify file formats;
+neither codec invokes a mesher.
 
-Single-file mesh exports are written to staging, decoded again through the declared
-codec, compared against coordinates, connectivity, and fields, and then published.
-Resource-set formats such as XDMF and TetGen require a resource-set writer rather than
-silently publishing only one member.
+Single-file mesh exports are staged, decoded again through the declared codec,
+and compared against coordinates, connectivity, and fields before publication.
+Multi-file profiles such as XDMF and OpenFOAM `polyMesh` publish a complete
+bounded resource set. An unsupported profile does not select another codec.
 
 Use geometry-appropriate VTK-family products:
 

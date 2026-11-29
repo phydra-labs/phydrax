@@ -2509,9 +2509,6 @@ _RUNTIME_TELEMETRY_FIELDS: dict[tuple[str, str], frozenset[str]] = {
     ("phydrax.meshing._adaptation", "MeshAdaptationResult"): frozenset(
         {"elapsed_seconds"}
     ),
-    ("phydrax.meshing.providers._mmg", "MmgSessionEvidence"): frozenset(
-        {"elapsed_seconds"}
-    ),
 }
 
 

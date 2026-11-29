@@ -39,10 +39,7 @@ from ...geometry.implicit._tubular_projection_coverage import (
     TubularProjectionBoundaryWitness,
     TubularProjectionCoverageTransportWitness,
 )
-from .._association import (
-    AssociationTransfer,
-    BRepAssociationTransfer,
-)
+from .._association import BRepAssociationTransfer
 from .._bisection import BisectionHierarchy
 from .._canonical import certify_cell_mesh
 from .._device_metric import DeviceMetricEvidence
@@ -92,8 +89,6 @@ from .._topology_edit import (
     CellTopologyEdit,
     entity_keys,
 )
-from ..providers._mmg import MmgAdaptationResult
-from ..providers._omega_h import OmegaHAdaptationResult
 from ._contracts import (
     _AdaptationConstraints,
     _ExactSourceVertices2D,
@@ -746,66 +741,6 @@ def _execute_surface_metric_route(prepared: PreparedMeshAdaptation, /) -> _Route
     )
 
 
-def _unknown_lineage(source: CellMesh, target: CellMesh, /) -> MeshLineage:
-    """Provider remeshing: every target entity created, every source entity deleted."""
-
-    records = []
-    for dimension in range(source.topological_dimension + 1):
-        source_entities = source.entity_set(dimension)
-        target_entities = target.entity_set(dimension)
-        empty = np.zeros((0,), dtype=np.int64)
-        records.append(
-            EntityLineage(
-                dimension,
-                source_entities.entity_set_id,
-                target_entities.entity_set_id,
-                empty,
-                empty,
-                np.zeros((0,), dtype=np.int32),
-                created_target_ids=np.sort(np.asarray(target_entities.entity_ids)),
-                deleted_source_ids=np.sort(np.asarray(source_entities.entity_ids)),
-            )
-        )
-    return MeshLineage(source.topology_id, target.topology_id, tuple(records))
-
-
-def _provider_outcome(
-    prepared: PreparedMeshAdaptation,
-    target: CellMeshingResult,
-    metric: MeshMetricField | None,
-    evidence: MmgAdaptationResult | OmegaHAdaptationResult,
-    /,
-) -> _RouteOutcome:
-    source = prepared.source
-    lineage = _unknown_lineage(source.mesh, target.mesh)
-    transition = CellMeshTransition(
-        source.mesh.mesh_id,
-        source.mesh.topology_id,
-        target,
-        lineage,
-        MeshTransitionKind.REMESH,
-    )
-    return _RouteOutcome(
-        MeshAdaptationStatus.COMPLETE,
-        target,
-        transition,
-        lineage,
-        None,
-        None,
-        metric,
-        evidence,
-        None,
-    )
-
-
-def _provider_association_transfer(
-    transfer: AssociationTransfer | None, /
-) -> BRepAssociationTransfer | None:
-    if transfer is None or isinstance(transfer, BRepAssociationTransfer):
-        return transfer
-    raise TypeError("Provider routes require BRepAssociationTransfer.")
-
-
 def _is_power_provider_label(name: str, /) -> bool:
     return name in ("interface", "internal_sheet", "internal_curve") or name.startswith(
         ("power-site:", "power-site-parent:", "power-component:")
@@ -1024,46 +959,6 @@ def _execute_polyhedral_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutc
         None,
         outcome.conservative_remap,
     )
-
-
-def _execute_mmg_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutcome:
-    policy = prepared.policy
-    provider = policy.provider
-    # ty: ignore[unresolved-attribute]
-    plan = provider.plan(
-        prepared.source,
-        # ty: ignore[unresolved-attribute]
-        metric=prepared.request.metric,
-        required=policy.protected_scopes,
-        # ty: ignore[invalid-argument-type]
-        options=policy.provider_options,
-        audit_policy=policy.audit_policy,
-        association_transfer=_provider_association_transfer(policy.association_transfer),
-    )
-    # ty: ignore[invalid-argument-type, missing-argument, unresolved-attribute]
-    result = provider.execute(plan)
-    # ty: ignore[unresolved-attribute]
-    return _provider_outcome(prepared, result.mesh, result.metric, result)
-
-
-def _execute_omega_h_route(prepared: PreparedMeshAdaptation, /) -> _RouteOutcome:
-    policy = prepared.policy
-    # ty: ignore[unresolved-attribute]
-    result = policy.provider.execute(
-        # ty: ignore[invalid-argument-type]
-        prepared.source,
-        # ty: ignore[too-many-positional-arguments, unresolved-attribute]
-        prepared.request.metric,
-        # ty: ignore[invalid-argument-type, unknown-argument]
-        options=policy.provider_options,
-        # ty: ignore[unknown-argument]
-        association_transfer=_provider_association_transfer(policy.association_transfer),
-    )
-    # ty: ignore[unresolved-attribute]
-    if result.target is None:
-        raise ValueError("A serial Omega_h adaptation must return its target.")
-    # ty: ignore[unresolved-attribute]
-    return _provider_outcome(prepared, result.target, result.metric, result)
 
 
 def project_hp_lineage(
@@ -1348,10 +1243,6 @@ def execute_mesh_adaptation(prepared: PreparedMeshAdaptation, /) -> MeshAdaptati
             from .._device_metric import _execute_device_metric_route
 
             outcome = _execute_device_metric_route(prepared)
-        case MeshAdaptationRoute.MMG:
-            outcome = _execute_mmg_route(prepared)
-        case MeshAdaptationRoute.OMEGA_H:
-            outcome = _execute_omega_h_route(prepared)
         case MeshAdaptationRoute.HP:
             outcome = _execute_hp_route(prepared)
         case _:

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import importlib
 import json
-from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,7 +26,7 @@ def _invoke_with_result(
         lambda _module, _package: SimpleNamespace(run=lambda: result),
     )
     monkeypatch.setattr(cli, "runtime_identity", lambda: {"engine": "unit-test"})
-    return cli._invoke(_TEST_SCENARIO, Namespace())
+    return cli._invoke(_TEST_SCENARIO)
 
 
 def test_dispatch_rejects_missing_explicit_status(
@@ -144,7 +143,30 @@ def test_event_receipts_cannot_be_overwritten_by_final_result(tmp_path: Path) ->
 
 def test_run_rejects_empty_scenario_selection() -> None:
     with pytest.raises(ValueError):
-        cli.run((), Namespace())
+        cli.run(())
+
+
+def test_cli_lists_only_native_scenarios(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["--list"]) == 0
+    listed = capsys.readouterr().out.splitlines()
+    assert "native-brep-workflow" in listed
+    assert "native-high-order-curving" in listed
+    assert all(name.startswith("native-") for name in listed)
+    assert set(listed) == {*cli.NATIVE_CASE_REGISTRY, "native-corpus"}
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    (("--scenario", "gmsh"), ("--worker", "/unused"), ("--executable", "/unused")),
+)
+def test_cli_refuses_retired_provider_arguments(
+    arguments: tuple[str, ...],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        cli.main([*arguments, "--list"])
+    assert caught.value.code == 2
+    assert arguments[0] in capsys.readouterr().err
 
 
 def _run_cad_matrix(tmp_path: Path, name: str, *extra: str) -> tuple[int, Path]:
