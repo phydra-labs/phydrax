@@ -128,10 +128,26 @@ momentum and barotropic reset energy have explicit cumulative ledgers. Activity
 changes occur only at the accepted event boundary and invalidate cached
 neighborhood/splat routes before the next epoch.
 
-## Current limits
+## Extended viscosity, schemes, walls, and open boundaries
 
-The method has one barotropic material, fixed smoothing length, periodic or
-unbounded interactions, and optional Morris physical viscosity. It does not yet
-include wall particles, free-surface correction, delta-SPH, artificial
-viscosity, density renormalization, transport velocity, adaptive h, multiphase
-flow, IISPH, or DFSPH.
+Alongside `MorrisViscosityPlan` and `TaitBarotropicMaterial`, the weakly compressible
+and particle-hydrodynamics stack exposes:
+
+- **Barotropic closures & rheology:** `LinearBarotropicMaterial` alongside `TaitBarotropicMaterial`,
+  plus `HarmonicApparentViscosityPlan`, `DeviatoricStressDivergencePlan` (generalized Newtonian,
+  `MuILaw`, viscoelastic, and corrected Smagorinsky/SPS-LES), `ImplicitWeilerViscosityPlan`
+  (matrix-free SPD CG with 3×3 block-Jacobi preconditioning and implicit differentiation),
+  and `MicropolarSPHPlan`.
+- **Density stabilization & transport:** `FourtakasDensityDiffusionPlan` for arbitrary gravity
+  vectors, Padé(1,1) strictly positive density updates, Marrone umbrella-scan free-surface
+  detection with hysteresis, `EDACSPHPlan`, `GTVFTransportPlan`, `ImplicitParticleShiftingPlan`,
+  and `ALEShiftingFluxPlan`.
+- **High-throughput & Riemann variants:** `DualCriteriaWCSPHPlan` (frozen-neighbor inner
+  acoustic substepping with outer advection rebuilds), `AcousticRiemannSPHPlan`,
+  `OneSidedRiemannWallPlan`, and `PolydisperseWCSPHPlan` on `HierarchicalRadiusParticleNeighborhoodPlan`.
+- **Walls, open boundaries, and surface tension:** optional `WallBoundaryState` forwarding on
+  `compile_weakly_compressible_sph_problem`, rotating wall motions with torque observables,
+  analytic curvature-corrected SDF tube maps (`TubeMapBoundaryPlan`), `MDBC2BoundaryPlan`,
+  `HybridCharacteristicOutletPlan`, `WaveRelaxationZonePlan`, `VacondioAdaptiveParticlePlan`,
+  `He2014SurfaceTensionPlan`, `Jeske2023ImplicitSurfaceTensionPlan`, and resolved/semi-resolved
+  SPH–DEM couplings (`ResolvedSPHDEMCouplingPlan`, `SemiResolvedSPHDEMCouplingPlan`).

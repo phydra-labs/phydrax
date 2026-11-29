@@ -278,6 +278,24 @@ separates preparation/search, participant residual, contact/pullback, CCD/domain
 bounds, JVP, native Newton, friction refresh, and full-step timing. Capacity bytes
 and compiler memory estimates are distinguished from measured peak device memory.
 
+## Direct NURBS contact, fully implicit friction, and convergence controls
+
+In addition to triangulated mesh surfaces and lagged friction, `MonolithicContactPlan`
+and `phydrax.applications.contact` support:
+
+- **Direct point–NURBS contact (`ImplicitIGAContactParticipant` & `project_point_onto_nurbs`):**
+  exact closest-point projection onto clamped B-spline/NURBS surfaces via `VectorLocalRootPlan`,
+  analytic Schur-complement contact Hessians with exact low-rank spectral PSD projection, and
+  convex-hull ACCD step limits.
+- **Fully implicit nonsymmetric friction:** setting `friction_coupling="fully-implicit"` on
+  `ContactSolvePolicy` differentiates normal forces, contact normals, closest-point parameters,
+  and slip velocities directly inside Newton–Krylov GMRES iterations, avoiding outer friction-lag
+  loops and yielding exact implicit sensitivities in `monolithic_contact_solution_jvp`/`vjp`.
+- **Axisymmetric/F-bar MPM participants, pressure platens, and inexact Newton controls:**
+  `AxisymmetricFBarMPMContactParticipant`, pressure-controlled affine-body platens,
+  particle-referenced physical step convergence norms (`particle_physical_step_norm`), and
+  Eisenstat–Walker inexact Newton forcing (`eisenstat_walker_forcing_term`).
+
 ## Primary references
 
 - Lei Lan, Danny M. Kaufman, Minchen Li, Chenfanfu Jiang, and Yin Yang (2022),

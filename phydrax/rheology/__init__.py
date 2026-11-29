@@ -12,6 +12,7 @@ from ._core import (
     ThixotropicLaw,
     ViscoelasticKind,
     ViscoelasticLaw,
+    YieldStressRegularization,
 )
 from ._mu_i import (
     MuILaw,
@@ -41,6 +42,7 @@ __all__ = [
     "ThixotropicLaw",
     "ViscoelasticKind",
     "ViscoelasticLaw",
+    "YieldStressRegularization",
     "exp_conformation",
     "log_conformation",
     "rheology_candidate_profiles",

@@ -10,10 +10,17 @@ from ._assignment import (
     SplatAssignmentCapabilities,
     SplatAssignmentState,
 )
-from ._bspline import cardinal_bspline_periodic_symbol, TensorBSplineSplatAssignment
+from ._bspline import (
+    BoundaryModifiedBSplineBasis,
+    cardinal_bspline_periodic_symbol,
+    QuadraticBernsteinBasis,
+    TensorBSplineSplatAssignment,
+)
 from ._cpdi import (
     AffineCPDISplatAssignment,
+    cpdi2_cell_geometry,
     CPDI2AssignmentInput,
+    CPDI2CellGeometry,
     CPDI2SplatAssignment,
     CPDIAssignmentInput,
 )
@@ -56,11 +63,15 @@ __all__ = [
     "cardinal_bspline_periodic_symbol",
     "AbstractStructuredSplatAssignment",
     "AffineCPDISplatAssignment",
+    "BoundaryModifiedBSplineBasis",
     "CPDI2AssignmentInput",
+    "CPDI2CellGeometry",
     "CPDI2SplatAssignment",
     "CPDIAssignmentInput",
+    "cpdi2_cell_geometry",
     "GIMPAssignmentInput",
     "MultilinearSplatAssignment",
+    "QuadraticBernsteinBasis",
     "MeshCompactKernelSplatAssignment",
     "MeshPartitionPolicy",
     "MeshSplatBoundaryPolicy",

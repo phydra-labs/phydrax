@@ -32,10 +32,12 @@ qualification compares that gradient with automatic differentiation of V.
 
 ## Kernels
 
-`WendlandC2SPHKernel` and `CubicSplineSPHKernel` use q = r/h and support radius
-2h. Both expose value, radial derivative, spatial gradient, smoothing-length
-derivative, normalization dimension, support factor, and cutoff regularity.
-Coincident-particle gradients are finite and exactly zero.
+`WendlandC2SPHKernel`, `WendlandC4SPHKernel`, `WendlandC6SPHKernel`,
+`CubicSplineSPHKernel`, `QuinticSplineSPHKernel`, `B7SPHKernel`,
+`CohesionSPHKernel`, and `AdhesionSPHKernel` expose value, radial derivative,
+spatial gradient, regularized NaN-free Hessian, smoothing-length derivative,
+normalization dimension, support factor, and cutoff regularity. Coincident-particle
+gradients and Hessians are finite and well-behaved.
 
 ## Compilation and integration
 
@@ -146,13 +148,26 @@ Frozen successful resets may differentiate continuous flux/velocity/density
 leaves; threshold ties, changed allocation, or growth have invalid event
 derivatives.
 
-## Current limits
+## Related particle-hydrodynamics and solid-SPH paths
 
-This method has one barotropic material, one particle set, fixed h, summation
-density, no viscosity, and no walls or free-surface correction. Neighborhoods
-are rebuilt for every evaluation; cached Verlet lists and fused cell traversal
-are not yet implemented. First-order summation/continuity density and Morris
-physical viscosity are provided by the distinct
-[weakly compressible SPH](guides_wcsph.md) contract. Neither method claims
-delta-SPH, adaptive h, compressible-energy SPH, IISPH/DFSPH, or an implicit
-negative-flux sink policy.
+The fixed-h barotropic path remains the minimal conservative Hamiltonian baseline.
+Extended SPH, meshfree, and astrophysical hydrodynamics capabilities live in dedicated
+plans on `phydrax.discretization`:
+
+- [weakly compressible SPH](guides_wcsph.md): continuity/summation density, Padé(1,1)
+  positive density updates, Fourtakas arbitrary-gravity δ-SPH, non-Newtonian harmonic,
+  deviatoric-stress, and implicit Weiler viscosity, dual-criteria acoustic substepping,
+  Mach-limited acoustic Riemann SPH, EDAC/GTVF/implicit shifting, analytic SDF tube maps,
+  mDBC2 boundaries, non-reflecting characteristic outlets, and diffuse/implicit surface tension;
+- incompressible SPH (`IISPHMethodPlan`, `DFSPHMethodPlan`, `IISPHMatrixFreeOperator`,
+  windowed Anderson acceleration, and frozen-active-set implicit differentiation);
+- total-Lagrangian solid SPH (`TotalLagrangianSPHPlan`, `Kee2023ImplicitElasticSPHPlan`,
+  pullback and Ganzenmüller hourglass stabilization, `HolzapfelOgdenActiveCardiacLaw`,
+  and `InverseCholeskyAnisotropicDiffusionPlan`);
+- compressible, meshless finite-mass/volume, MHD, and dust hydrodynamics
+  (`PressureEnergySPHPlan`, `CompSPHPlan`, `CRKSPHPlan`, `REMIXGDFRSPHPlan`,
+  `MAGMA2EntropyTrigger`, `GizmoMFMPlan`, `GizmoMFVPlan`, `ParticleSPMHDPlan`,
+  `MultiGrainOneFluidDustPlan`, `SemiImplicitTwoFluidDragPlan`,
+  `CoupledSummationSmoothingLengthPlan`, and `OwenASPHTensorPlan`);
+- single-pass weighted-SVD GMLS deviatoric viscoplastic stress (`GMLSDeviatoricStressOperator`)
+  and smooth cubic-ridge moment regularization (`regularize_moment_matrix_cubic`).
