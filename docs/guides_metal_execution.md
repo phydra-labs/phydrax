@@ -351,6 +351,19 @@ trace timings are excluded from the table. Each benchmark process used a fresh
 JAX cache; the MLX cache was not reset. There is no cold Metal compiler-cache
 claim, and unsupported compiler estimates remain unknown.
 
+### Scientific-kernel companion
+
+The scientific-kernel wheel pair is qualified for the 32-core Apple M1 Max
+on macOS 26.1 with JAX/JAXlib 0.12.0. The installed-wheel receipt records
+412 mandatory passes and the standalone scientific example on the physical
+`mps` device. Its build ID is
+`6dcde7619e9b9c2453a74ac474c80b3cb3489cd2cacb62f40aa888f33708f96a`.
+`benchmarks/metal_scientific_build.json` and
+`benchmarks/metal_scientific_qualification.json` contain the build inputs,
+wheel digests, precision profile, and device-bound evidence. This record does
+not extend to another wheel with the same version string or to a different
+device or operating-system stack.
+
 ### Runtime-completion companion
 
 `benchmarks/metal_runtime_completion.json` binds the companion containing the
