@@ -31,6 +31,12 @@
 - Backport the CUDA driver attribute ABI correction to the Windows PJRT
   recipe and scaled complex arithmetic and singleton real FFT corrections to
   the Metal recipe. These corrections require rebuilt companions.
+- Analytic ellipse and ellipsoid measures prepare their Gauss–Legendre tables
+  on the host and materialize them only during evaluation. Importing unrelated
+  scientific workflows no longer requests float64 quadrature on the Apple GPU.
+- Scale-safe norms retain the input's real precision in eager batched
+  reductions. The Metal companion remaps returned scalar outputs when the
+  MLX compiler deduplicates constants, preserving callback execution.
 - Restore native triangulation for alpha-shape membranes and pore-flow topology.
   PFV tetrahedron limits apply during insertion, including virtual walls and periodic images.
 - Checkpoint retries retain staged commit times. Production outbox acknowledgments

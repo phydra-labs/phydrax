@@ -297,6 +297,13 @@
       "upstream": "https://github.com/ml-explore/mlx/commit/34635d4f1b3dbbed2b1eac5c2d90748e8d070d6c",
       "sha256": "25198fe80d0808a0ec3643c8fb27ee60130ee2ec10f9fee46a67ce841d4c78b3",
       "strip": 1
+    },
+    {
+      "target": "mlx",
+      "origin": "native/metal",
+      "path": "patches/20-mlx-compiled-scalar-output-aliases.patch",
+      "sha256": "4828c4c4e29e765234155a6965a853af103e3db24b9f522ae7c6540e4bc64f41",
+      "strip": 1
     }
   ]
 }

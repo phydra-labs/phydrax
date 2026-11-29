@@ -711,6 +711,38 @@ def test_ordered_host_callbacks_preserve_effects_and_errors(
     record_metal_execution(record_property, first, second)
 
 
+def test_compiled_scalar_output_alias_preserves_ordered_callback(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    observed: list[list[int]] = []
+    signature = jax.ShapeDtypeStruct((3,), np.int32)
+
+    def echo(value: np.ndarray) -> np.ndarray:
+        observed.append(value.tolist())
+        return value
+
+    @jax.jit
+    def program(values: jax.Array) -> tuple[jax.Array, jax.Array]:
+        # A separate equal scalar in the callback input graph must not let MLX
+        # discard the scalar result while simplifying its execution tape.
+        shifted = values + jnp.full((3,), 7, dtype=jnp.int32)
+        return io_callback(echo, signature, shifted, ordered=True), jnp.int32(7)
+
+    first_input = _put(np.asarray([1, 2, 3], np.int32), device)
+    second_input = _put(np.asarray([4, 5, 6], np.int32), device)
+    compiled = program.lower(first_input).compile()
+    assert observed == []
+
+    first, first_scalar = jax.block_until_ready(compiled(first_input))
+    second, second_scalar = jax.block_until_ready(compiled(second_input))
+    assert observed == [[8, 9, 10], [11, 12, 13]]
+    np.testing.assert_array_equal(first, np.asarray([8, 9, 10], np.int32))
+    np.testing.assert_array_equal(second, np.asarray([11, 12, 13], np.int32))
+    assert first_scalar.dtype == second_scalar.dtype == np.int32
+    assert first_scalar.item() == second_scalar.item() == 7
+    record_metal_execution(record_property, first, first_scalar, second, second_scalar)
+
+
 def test_bfloat16_host_callback_preserves_dtype_and_strided_result(
     device: jax.Device, record_property: RecordProperty
 ) -> None:

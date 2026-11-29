@@ -18,7 +18,7 @@ from jax import Array
 from phydrax._interpolation import linear_interpolate
 
 from ..._mass import EstimatedMass
-from ..._numerics._quadrature_rules import gauss_legendre_data
+from ..._polynomial._orthogonal import _gauss_legendre_host_table
 from ...typing import PRNGKey
 from .._atlas import AbstractBoundaryMap, BoundaryAtlas
 from .._capabilities import GeometryCapability
@@ -80,12 +80,33 @@ _LEVEL_SET_CERTIFICATE = FieldCertificate(
     provenance=("analytic_level_set",),
 )
 _TWO_PI = 2.0 * jnp.pi
-_GL_RULE = gauss_legendre_data(48)
-_GL_NODES = jnp.asarray(_GL_RULE.nodes, dtype=jnp.float64)
-_GL_WEIGHTS = jnp.asarray(_GL_RULE.weights, dtype=jnp.float64)
-_GL_LOW_RULE = gauss_legendre_data(24)
-_GL_LOW_NODES = jnp.asarray(_GL_LOW_RULE.nodes, dtype=jnp.float64)
-_GL_LOW_WEIGHTS = jnp.asarray(_GL_LOW_RULE.weights, dtype=jnp.float64)
+_GL_ORDER = 48
+_GL_LOW_ORDER = 24
+
+
+def _ellipse_boundary_measure(radii: Array, order: int, /) -> Array:
+    nodes, weights = _gauss_legendre_host_table(order)
+    theta = jnp.pi * (jnp.asarray(nodes, dtype=jnp.float64) + 1.0)
+    speed = jnp.sqrt((radii[0] * jnp.sin(theta)) ** 2 + (radii[1] * jnp.cos(theta)) ** 2)
+    return jnp.pi * jnp.sum(jnp.asarray(weights, dtype=jnp.float64) * speed)
+
+
+def _ellipsoid_boundary_measure(radii: Array, order: int, /) -> Array:
+    nodes, weights_host = _gauss_legendre_host_table(order)
+    z = jnp.asarray(nodes, dtype=jnp.float64)
+    weights = jnp.asarray(weights_host, dtype=jnp.float64)
+    phi = jnp.pi * (z + 1.0)
+    radial = jnp.sqrt(jnp.maximum(1.0 - z[:, None] ** 2, 0.0))
+    direction = jnp.stack(
+        (
+            radial * jnp.cos(phi)[None, :],
+            radial * jnp.sin(phi)[None, :],
+            jnp.broadcast_to(z[:, None], (z.shape[0], phi.shape[0])),
+        ),
+        axis=-1,
+    )
+    density = jnp.prod(radii) * jnp.linalg.norm(direction / radii, axis=-1)
+    return jnp.pi * jnp.sum(weights[:, None] * weights[None, :] * density)
 
 
 def _validate_positive_vector(value: Any, dimension: int, *, name: str) -> Array:
@@ -330,24 +351,16 @@ class _EllipseKernel(GeometryKernel):
 
     def boundary_measure(self, state: DesignState, /) -> Array:
         _, radii = self._parameters(state)
-        theta = jnp.pi * (_GL_NODES + 1.0)
-        speed = jnp.sqrt(
-            (radii[0] * jnp.sin(theta)) ** 2 + (radii[1] * jnp.cos(theta)) ** 2
-        )
-        return jnp.pi * jnp.sum(_GL_WEIGHTS * speed)
+        return _ellipse_boundary_measure(radii, _GL_ORDER)
 
     def boundary_mass(self, state: DesignState, /) -> EstimatedMass:
         _, radii = self._parameters(state)
-        theta = jnp.pi * (_GL_LOW_NODES + 1.0)
-        speed = jnp.sqrt(
-            (radii[0] * jnp.sin(theta)) ** 2 + (radii[1] * jnp.cos(theta)) ** 2
-        )
-        low = jnp.pi * jnp.sum(_GL_LOW_WEIGHTS * speed)
-        high = self.boundary_measure(state)
+        low = _ellipse_boundary_measure(radii, _GL_LOW_ORDER)
+        high = _ellipse_boundary_measure(radii, _GL_ORDER)
         return EstimatedMass(
             high,
             jnp.abs(high - low),
-            evaluations=_GL_NODES.size + _GL_LOW_NODES.size,
+            evaluations=_GL_ORDER + _GL_LOW_ORDER,
             provenance="ellipse_boundary_gauss_legendre",
         )
 
@@ -871,42 +884,16 @@ class _EllipsoidKernel(GeometryKernel):
 
     def boundary_measure(self, state: DesignState, /) -> Array:
         _, radii = self._parameters(state)
-        z = _GL_NODES
-        phi = jnp.pi * (_GL_NODES + 1.0)
-        radial = jnp.sqrt(jnp.maximum(1.0 - z[:, None] ** 2, 0.0))
-        direction = jnp.stack(
-            (
-                radial * jnp.cos(phi)[None, :],
-                radial * jnp.sin(phi)[None, :],
-                jnp.broadcast_to(z[:, None], (z.shape[0], phi.shape[0])),
-            ),
-            axis=-1,
-        )
-        density = jnp.prod(radii) * jnp.linalg.norm(direction / radii, axis=-1)
-        return jnp.pi * jnp.sum(_GL_WEIGHTS[:, None] * _GL_WEIGHTS[None, :] * density)
+        return _ellipsoid_boundary_measure(radii, _GL_ORDER)
 
     def boundary_mass(self, state: DesignState, /) -> EstimatedMass:
         _, radii = self._parameters(state)
-        z = _GL_LOW_NODES
-        phi = jnp.pi * (_GL_LOW_NODES + 1.0)
-        radial = jnp.sqrt(jnp.maximum(1.0 - z[:, None] ** 2, 0.0))
-        direction = jnp.stack(
-            (
-                radial * jnp.cos(phi)[None, :],
-                radial * jnp.sin(phi)[None, :],
-                jnp.broadcast_to(z[:, None], (z.shape[0], phi.shape[0])),
-            ),
-            axis=-1,
-        )
-        density = jnp.prod(radii) * jnp.linalg.norm(direction / radii, axis=-1)
-        low = jnp.pi * jnp.sum(
-            _GL_LOW_WEIGHTS[:, None] * _GL_LOW_WEIGHTS[None, :] * density
-        )
-        high = self.boundary_measure(state)
+        low = _ellipsoid_boundary_measure(radii, _GL_LOW_ORDER)
+        high = _ellipsoid_boundary_measure(radii, _GL_ORDER)
         return EstimatedMass(
             high,
             jnp.abs(high - low),
-            evaluations=_GL_NODES.size**2 + _GL_LOW_NODES.size**2,
+            evaluations=_GL_ORDER**2 + _GL_LOW_ORDER**2,
             provenance="ellipsoid_boundary_tensor_gauss_legendre",
         )
 

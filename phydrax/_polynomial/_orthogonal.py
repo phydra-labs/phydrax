@@ -467,6 +467,15 @@ def _lobatto_host_table(count: int, /) -> tuple[tuple[float, ...], tuple[float, 
         bits *= 2
 
 
+@host_table_cache(max_entries=32, max_bytes=1 << 20)
+def _gauss_legendre_host_table(count: int, /) -> tuple[np.ndarray, np.ndarray]:
+    """Keep the raw binary64 Lebesgue rule on the host, never a traced array."""
+    nodes, weights = np.polynomial.legendre.leggauss(count)
+    nodes.setflags(write=False)
+    weights.setflags(write=False)
+    return nodes, weights
+
+
 def legendre_rule_data(
     num_nodes: int,
     kind: LegendreRuleKind = "gauss",
@@ -481,7 +490,7 @@ def legendre_rule_data(
         raise ValueError("Legendre Lobatto rules require at least two nodes.")
 
     if kind == "gauss":
-        nodes, weights = np.polynomial.legendre.leggauss(count)
+        nodes, weights = _gauss_legendre_host_table(count)
         backend = "numpy"
         endpoint_policy = "none"
         exact_degree = 2 * count - 1

@@ -167,6 +167,7 @@ REQUIRED_FILES: Mapping[str, RequiredFile] = {
                 "zero-trip",
                 "six-steps",
             ),
+            "test_compiled_scalar_output_alias_preserves_ordered_callback",
             "test_bfloat16_host_callback_preserves_dtype_and_strided_result",
             "test_explicit_float32_literal_cast_preserves_rounding_and_ieee_classes",
         ),
