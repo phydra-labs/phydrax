@@ -1410,7 +1410,9 @@ def read_cf(
 ) -> tuple[GeophysicalData, AdapterReport]:
     """Snapshot bounded local NetCDF, Zarr, or GRIB resources before decoding.
 
-    NetCDF defaults to the scipy NetCDF3 engine; select h5netcdf for NetCDF4.
+    NetCDF defaults to ``scipy`` for NetCDF3. For NetCDF4, use ``h5netcdf``
+    from the ``geophysical-data`` extra, or install ``netCDF4`` separately
+    and select ``engine="netcdf4"``.
     GRIB uses real cfgrib/ecCodes, with sidecar index writes disabled.
     """
     xr = _require("xarray")
@@ -1513,7 +1515,11 @@ def write_cf(
     format: str = "netcdf",
     engine: str = "scipy",
 ) -> Path:
-    """Write actual NetCDF or Zarr via optional host dependencies; GRIB is decode-only."""
+    """Write actual NetCDF or Zarr via optional host dependencies; GRIB is decode-only.
+
+    For NetCDF4 output, select ``h5netcdf`` from the ``geophysical-data`` extra,
+    or install ``netCDF4`` separately and select ``engine="netcdf4"``.
+    """
     dataset, _ = to_cf_dataset(data)
     destination = Path(path)
     if format == "netcdf":

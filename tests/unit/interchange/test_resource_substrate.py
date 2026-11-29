@@ -806,6 +806,31 @@ def test_format_catalog_is_deterministic_and_non_dispatching() -> None:
     )
 
 
+def test_format_catalog_reports_owning_provider_extras() -> None:
+    dependencies = {
+        capability.profile.format: capability.optional_dependency
+        for capability in format_capabilities()
+    }
+    expected = {
+        "cf-netcdf": "geophysical-data",
+        "zarr": "geophysical-data",
+        "grib": "geophysical-data",
+        "geotiff": "geophysics-io",
+        "miniseed3": "geophysics-io",
+        "sac": "geophysics-io",
+        "stationxml": "geophysics-io",
+        "rinex": "geophysics-io",
+        "las-well-log": "geophysics-io",
+        "pygmt-render": "geospatial-render",
+        "las-point-cloud": "lidar-las",
+        "root-tree": "hep-columnar",
+        "dna-damage-root": "radiation-interop",
+        "segy-rev1-ieee": None,
+        "sinex": None,
+    }
+    assert {name: dependencies[name] for name in expected} == expected
+
+
 @pytest.mark.parametrize("fortran", [False, True], ids=["C", "F"])
 def test_npy_decoding_owns_a_readonly_immutable_resource_view(fortran: bool) -> None:
     original = np.arange(12, dtype=np.float64).reshape(3, 4)

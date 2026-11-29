@@ -174,6 +174,12 @@ Provider tests consume each owner's availability evidence and retain real-provid
 coverage. A fake may test process containment, timeout, or failure parsing, but never
 stand in for a claimed scientific provider result.
 
+For the real scikit-learn conversion tests, select the provider extra explicitly:
+
+```bash
+uv run --extra tests --extra sklearn-interop pytest tests/unit/ml/interop/test_sklearn.py
+```
+
 Ordinary tests use the natural device topology. Multi-device tests run in a fresh
 subprocess whose startup environment configures the requested devices. The root
 conftest never changes the global device count.

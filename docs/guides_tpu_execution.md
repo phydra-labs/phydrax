@@ -1,7 +1,7 @@
 # TPU execution
 
 `phydrax[tpu]` selects the upstream JAX TPU stack: JAX 0.12.0, JAXlib 0.12.0,
-and libtpu 0.0.50. There is no Phydrax-owned TPU companion, patched native
+and a stable libtpu release matching `0.0.50.*`. There is no Phydrax-owned TPU companion, patched native
 runtime, or second array API. Scientific operations use their canonical JAX
 routes. The supported wheel host is native Linux x86_64 with glibc 2.31 or newer
 and standard-GIL CPython 3.13. WSL, free-threaded builds, and other Python minor
@@ -21,6 +21,13 @@ Install into a fresh environment on the supported worker:
 ```sh
 python -m pip install 'phydrax[tpu]'
 ```
+
+Phydrax requests `jax[tpu]==0.12.0` without a host marker. JAX owns the
+`libtpu==0.0.50.*` requirement: both `0.0.50` and compatible patches such as
+`0.0.50.1` are admitted. If no compatible wheel exists, resolution fails
+rather than installing a CPU-only environment. The environment report
+retains the exact installed version and library digest; a different patch
+does not inherit scientific qualification from another build.
 
 Select TPU before arrays, numerical imports, or device discovery initialize JAX:
 

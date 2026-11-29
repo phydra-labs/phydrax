@@ -2463,6 +2463,8 @@ def _convert_gradient_boosting_classifier(
 def from_sklearn(estimator: object, /) -> ConversionResult:
     """Convert one explicitly supported fitted sklearn estimator into frozen native state.
 
+    Install ``phydrax[sklearn-interop]`` to use this converter.
+
     The dispatch is by exact public estimator class. Conversion is a one-time,
     fail-closed boundary: prediction on the returned model never calls sklearn and
     retains no reference to the source estimator.

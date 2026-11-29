@@ -12,6 +12,11 @@ continues to install the base JAX dependency, which also supports CPU execution.
 Neither command removes existing accelerator plugins or forces CPU execution;
 set `JAX_PLATFORMS=cpu` before numerical imports to select CPU at runtime.
 
+Install `phydrax[sklearn-interop]` to convert fitted scikit-learn estimators with
+`phydrax.ml.interop.from_sklearn`. The converter admits scikit-learn 1.9.1 through
+1.10.x. This is a host-side import feature, not a requirement for running the
+converted model or for the `qa` tooling.
+
 The core wheel carries the PNPL `LICENSE`, its one-line `NOTICE`, and applicable
 third-party license texts in `.dist-info/licenses/`. A source distribution also
 includes notices for its fixtures and native build sources. Accelerator
@@ -137,10 +142,14 @@ These extras use upstream binaries, not Phydrax-owned Intel or TPU companions.
 The provider requirement is unconditional: unsupported hosts must fail
 resolution instead of silently receiving an empty accelerator extra.
 
-| Extra | Exact selected stack | Boundary |
+| Extra | Selected stack | Boundary |
 | --- | --- | --- |
 | `oneapi` | JAX 0.12.0, JAXlib 0.11.2, oneAPI plugin/PJRT 0.11.2 | JAX's minimum-JAXlib combination; not Intel's documented all-0.11.2 release |
-| `tpu` | JAX/JAXlib 0.12.0, libtpu 0.0.50 | Upstream TPU runtime; requires actual TPU hardware |
+| `tpu` | JAX/JAXlib 0.12.0, stable libtpu `0.0.50.*` | Upstream TPU runtime; requires actual TPU hardware |
+
+JAX owns the libtpu install requirement. Host diagnostics admit compatible
+patch releases and retain the exact installed version and library digest.
+Hardware qualification applies only to the actual stack observed.
 
 The oneAPI plugin installs its pinned user-space SDK through `with-oneapi`.
 The Intel GPU compute driver remains a system prerequisite. Its JAXlib pin

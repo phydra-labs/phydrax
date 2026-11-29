@@ -2,7 +2,8 @@
 """Inspect upstream accelerator extras and resolve their cross-platform matrix.
 
 No JAX or accelerator provider is imported. Run against an actual built core
-wheel; unsupported hosts must refuse rather than resolve an empty GPU extra.
+wheel; unsupported hosts must refuse rather than resolve an empty extra.
+Resolution is not runtime or hardware qualification.
 """
 
 from __future__ import annotations
@@ -20,10 +21,15 @@ from typing import Any
 
 from packaging.markers import default_environment
 from packaging.requirements import Requirement
+from packaging.specifiers import InvalidSpecifier, Specifier, SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 from tools._accelerator_process import run
 from tools.check_cuda_extras import resolved_distributions, wheel_metadata
+
+
+_LIBTPU_FAMILY = Specifier("==0.0.50.*")
 
 
 class Accelerator(StrEnum):
@@ -74,6 +80,7 @@ class Accelerator(StrEnum):
 
     @property
     def distributions(self) -> dict[str, str]:
+        """Concrete reference releases; inspect installed versions separately."""
         match self:
             case Accelerator.ONEAPI:
                 return {
@@ -93,6 +100,17 @@ class Accelerator(StrEnum):
                     **self.runtime_distributions,
                 }
         raise ValueError(f"Unsupported accelerator {self!r}")
+
+    def accepts_distribution_version(self, name: str, version: str, /) -> bool:
+        """Admit the JAX TPU release family without relaxing other pins."""
+        if self is Accelerator.TPU and name == "libtpu":
+            try:
+                parsed = Version(version)
+            except ValueError:
+                return False
+            return _LIBTPU_FAMILY.contains(parsed, prereleases=False)
+        reference = self.distributions.get(name)
+        return reference is not None and version == reference
 
     @property
     def requirement(self) -> str:
@@ -218,6 +236,10 @@ def metadata_errors(metadata: Message) -> list[str]:
     requirements = [
         Requirement(str(text)) for text in metadata.get_all("Requires-Dist", [])
     ]
+    if any(canonicalize_name(req.name) == "libtpu" for req in requirements):
+        errors.append(
+            "tpu: libtpu must be provided by jax[tpu], not a direct requirement"
+        )
     for accelerator in Accelerator:
         if accelerator.value not in extras:
             errors.append(f"Missing {accelerator} extra")
@@ -259,6 +281,8 @@ def metadata_errors(metadata: Message) -> list[str]:
                     f"{accelerator}: missing {expected} on {system}/{machine}; an empty extra is forbidden"
                 )
             for name, version in accelerator.distributions.items():
+                if name == "libtpu":
+                    continue  # Direct requirements were rejected above.
                 direct = [req for req in active if canonicalize_name(req.name) == name]
                 if any(
                     not req.specifier.contains(version, prereleases=True)
@@ -295,9 +319,11 @@ def resolution_errors(
 ) -> list[str]:
     expected = {} if accelerator is None else accelerator.distributions
     errors = [
-        f"{name}: expected {version}, resolved {resolved.get(name)!r}"
+        f"{name}: expected {_LIBTPU_FAMILY.version if name == 'libtpu' else version}, "
+        f"resolved {resolved.get(name)!r}"
         for name, version in expected.items()
-        if resolved.get(name) != version
+        if accelerator is not None
+        and not accelerator.accepts_distribution_version(name, resolved.get(name, ""))
     ]
     optional = {
         name
@@ -314,6 +340,67 @@ def resolution_errors(
     return errors
 
 
+def _tpu_wheel_tag_refusal(
+    text: str, target_tag: str, baseline_version: str, wheel_version: str
+) -> bool:
+    # Ignore hints and anything after the derivation. The tag must occur in
+    # the cause for libtpu, not in a hint listing another platform's wheels.
+    proof = text.split("requirements are unsatisfiable", 1)[0].split("hint:", 1)[0]
+    jax = re.escape(Accelerator.TPU.requirement)
+    family = re.escape(f"libtpu{_LIBTPU_FAMILY}")
+    wheel = rf"phydrax\[tpu\](?:=={re.escape(wheel_version)})?"
+    if not (
+        re.search(rf"(?<![\w.-]){jax} depends on {family}(?=[ ,])", proof)
+        and re.search(rf"(?<![\w.-]){wheel} depends on {jax}(?=[ ,])", proof)
+    ):
+        return False
+
+    observed = Version(baseline_version)
+    causes = re.finditer(
+        rf"\b(?:because|and) (libtpu\S+|all of: (?:libtpu\S+ )+libtpu\S+) "
+        rf"(?:has|have) no wheels with a matching platform tag "
+        rf"\(e\.g\., (?:`{target_tag}`|{target_tag})\)",
+        proof,
+    )
+    for cause in causes:
+        subjects = cause[1].removeprefix("all of: ").split()
+        if subjects == [f"libtpu{_LIBTPU_FAMILY}"]:
+            return True
+        # uv may name one release, a bounded run of releases, or an "all of"
+        # list. A partial set must include the observed baseline and lead to
+        # an explicit conclusion excluding the whole JAX requirement.
+        specs = [subject.removeprefix("libtpu") for subject in subjects]
+        if _libtpu_refusal_covers_baseline(specs, observed) and re.search(
+            rf"\bwe can conclude that {family} cannot be used\b",
+            proof[cause.end() :],
+        ):
+            return True
+    return False
+
+
+def _libtpu_refusal_covers_baseline(specs: list[str], observed: Version) -> bool:
+    contains_baseline = False
+    accepts = Accelerator.TPU.accepts_distribution_version
+    for spec in specs:
+        if spec.startswith("==") and accepts("libtpu", spec[2:]):
+            contains_baseline |= Version(spec[2:]) == observed
+            continue
+        bounds = re.fullmatch(r">=?([^,]+),(<=?)([^,]+)", spec)
+        if not (
+            bounds
+            and accepts("libtpu", bounds[1])
+            and (
+                accepts("libtpu", bounds[3]) or (bounds[2], bounds[3]) == ("<", "0.0.51")
+            )
+        ):
+            return False
+        try:
+            contains_baseline |= SpecifierSet(spec).contains(observed)
+        except InvalidSpecifier:
+            return False
+    return contains_baseline
+
+
 def refusal_errors(
     case: ResolutionCase,
     stderr: str,
@@ -321,7 +408,7 @@ def refusal_errors(
     metadata: Message | None = None,
     baseline: dict[str, str] | None = None,
 ) -> list[str]:
-    """Bind refusal to wheel intent and a successful exact-stack baseline.
+    """Bind refusal to wheel intent and a successful selected-stack baseline.
 
     Dependency contradictions come from requirements, not the resolver's choice
     of explanation wording. Operational failures never establish incompatibility.
@@ -390,6 +477,7 @@ def refusal_errors(
         version = case.extra.distributions.get(name)
         if (
             version is not None
+            and (case.extra is not Accelerator.TPU or name != "libtpu")
             and not constraint.specifier.contains(version, prereleases=True)
             and name in text
             and str(constraint.specifier) in text
@@ -428,13 +516,6 @@ def refusal_errors(
         return [
             "Wheel requirements do not establish the selected extras' JAXlib contradiction"
         ]
-    match case.extra:
-        case Accelerator.ONEAPI:
-            provider, version = "jax-oneapi-plugin", "0.11.2"
-        case Accelerator.TPU:
-            provider, version = "libtpu", "0.0.50"
-        case Accelerator.ROCM10:
-            provider, version = f"jax-{case.extra}-plugin", "0.12.0"
     platform_tags = {
         "aarch64-manylinux_2_31": r"manylinux_2_31_aarch64",
         "aarch64-apple-darwin": r"macosx_\d+_\d+_arm64",
@@ -442,6 +523,17 @@ def refusal_errors(
         "x86_64-manylinux_2_28": r"manylinux_2_28_x86_64",
     }
     target_tag = platform_tags.get(case.platform)
+    if case.extra is Accelerator.TPU:
+        if target_tag and _tpu_wheel_tag_refusal(
+            text, target_tag, baseline["libtpu"], str(metadata["Version"]).lower()
+        ):
+            return []
+        return [f"Missing libtpu{_LIBTPU_FAMILY} wheel-tag refusal for {case.platform}"]
+    match case.extra:
+        case Accelerator.ONEAPI:
+            provider, version = "jax-oneapi-plugin", "0.11.2"
+        case Accelerator.ROCM10:
+            provider, version = f"jax-{case.extra}-plugin", "0.12.0"
     providers = {provider: version}
     if case.extra is Accelerator.ROCM10:
         providers.update(case.extra.runtime_distributions)

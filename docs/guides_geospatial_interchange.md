@@ -84,6 +84,12 @@ Additional bounded adapters cover:
 - SINEX positions and RINEX observation arrays;
 - selected LAS curves tied to a qualified borehole trajectory.
 
+Use `phydrax[geophysics-io]` for GeoTIFF, miniSEED 3, SAC, StationXML, RINEX,
+and LAS well logs. The CF-NetCDF and ZIP-Zarr grid readers use xarray with
+the corresponding engines, also available in `phydrax[geophysical-data]`.
+See the [geophysical data guide](guides_geophysical_data.md) for engine selection
+in the separate `read_cf` and `write_cf` APIs.
+
 Optional parsers are imported only at the host boundary. Every normalized result
 retains exact source bytes, a `ResourceManifest`, format profile, assumptions,
 preserved fields, capabilities, and declared losses. Unselected headers or curves are
