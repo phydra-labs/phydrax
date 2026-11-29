@@ -3616,15 +3616,11 @@ isotropy, coercivity, orientation margin, positive reference determinant, and
 the numerical reference stress/tangent audit. Generic `PolyconvexPotential`
 continues to make only its original lifted-convexity claim.
 
-Pretrained weights are catalog-derived with checksums, license, corpus,
-provenance, dtype, and task semantics. `load_pretrained_operator` performs host
-resource verification once; the returned FNO or DeepONet predictor is pure JAX.
+`load_pretrained_operator` verifies the catalog checksum before returning a pure
+JAX predictor. The bundled FNO and DeepONet weights are seeded, first-party
+demo arrays, not fitted models. Their `LicenseRef-PHYDRA` identifier refers
+to the Phydra Non-Production License in the distribution's `LICENSE` file.
 Bundling does not change architecture tier or recommendation eligibility.
-The two manufactured FNO/DeepONet checkpoints are first-party assets.
-Their catalog license identifiers do not replace an asset-scoped grant.
-Distribution of artifacts containing these `.npz` files is blocked until the
-rightsholder confirms the declared BSD-3-Clause terms and supplies their
-exact copyright and license notices.
 
 ## Trainable and adaptive KAN spline topology
 

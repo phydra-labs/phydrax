@@ -220,11 +220,6 @@ Keep each affected candidate artifact blocked until the relevant rightsholder
 decision or source-delivery obligation is documented. A successful archive
 check or cardiovascular preflight does not close these holds:
 
-- **Pretrained operator checkpoints:** obtain the rightsholder's confirmation
-  of the first-party BSD-3-Clause grants for `fno_diffusion_1d.npz` and
-  `deeponet_antiderivative_1d.npz` before distributing them in the core wheel
-  or sdist. Deliver the exact terms scoped to those files, not another
-  project's BSD text.
 - **Diniz acquisition evidence:** the source tree contains the raw
   `tests/fixtures/continuum_acquisition/diniz_record.json`, not the underlying
   scientific dataset. Confirm the exact redistribution and privacy scope

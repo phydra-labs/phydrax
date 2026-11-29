@@ -539,9 +539,6 @@ def _status(
     )
 
 
-# The two shipped checkpoint descriptors record their existing BSD-3-Clause
-# declaration. Release requires the rightsholder's confirmed, asset-scoped
-# copyright and license text; the descriptor is not a substitute for it.
 _OPERATOR_ARCHITECTURE_STATUSES = {
     "FNO": _status(
         "FNO",
@@ -553,8 +550,8 @@ _OPERATOR_ARCHITECTURE_STATUSES = {
                 "fno-diffusion-1d",
                 "pretrained/fno_diffusion_1d.npz",
                 "07eda2f48ff2889b58392c04835c3c05319313dd39e747f70cdebba27cedff5c",
-                "BSD-3-Clause",
-                "first-party manufactured periodic diffusion fields",
+                "LicenseRef-PHYDRA",
+                "no training corpus; seeded first-party demo weights",
                 "PhydraX deterministic seed 20260901 portable baseline",
                 "float32",
                 "one-dimensional periodic diffusion resolution transfer",
@@ -592,8 +589,8 @@ _OPERATOR_ARCHITECTURE_STATUSES = {
                 "deeponet-antiderivative-1d",
                 "pretrained/deeponet_antiderivative_1d.npz",
                 "51ff85feaf0591115ecbca0af04a5c7d8e82fa3c37ab98cbd9c9981e9d5c6ac0",
-                "BSD-3-Clause",
-                "first-party manufactured antiderivative functions",
+                "LicenseRef-PHYDRA",
+                "no training corpus; seeded first-party demo weights",
                 "PhydraX deterministic seed 20260901 portable baseline",
                 "float32",
                 "one-dimensional independent-query antiderivative",
