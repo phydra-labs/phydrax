@@ -108,6 +108,26 @@ def _outgoing_longitudinal_wavenumber(
     return jnp.where(reverse, -candidate, candidate)
 
 
+def _propagation_transfer(
+    wavenumber: Array, transverse_squared: Array, distance: Array, /
+) -> Array:
+    kz = _outgoing_longitudinal_wavenumber(wavenumber, transverse_squared)
+    kt2 = transverse_squared.astype(wavenumber.real.dtype)
+    # Below half the squared carrier magnitude the two roots are well
+    # separated from cutoff. kz can round to k there, even when the small
+    # difference accumulates an order-one relative phase over this distance.
+    near_axis = kt2 <= 0.5 * (wavenumber.real**2 + wavenumber.imag**2)
+    denominator = jnp.where(near_axis, kz + wavenumber, jnp.ones((), kz.dtype))
+    numerator = jnp.where(near_axis, kt2, jnp.zeros((), kt2.dtype)).astype(kz.dtype)
+    detuning = -numerator / denominator
+    phase = jnp.where(near_axis, detuning.real, kz.real) * distance
+    # Keep physical attenuation in a *single* exponential: separately
+    # exponentiating complex carrier/detuning could multiply zero by infinity.
+    transfer = jnp.exp(-kz.imag * distance + 1j * phase)
+    carrier = jnp.exp(1j * (wavenumber.real * distance))
+    return transfer * jnp.where(near_axis, carrier, jnp.ones((), transfer.dtype))
+
+
 class AngularSpectrumEvidence(StrictModule):
     """Energy and validity evidence from one fixed-shape propagation."""
 
@@ -323,11 +343,9 @@ class PreparedAngularSpectrum(StrictModule, NonTrainableState):
         tangential = isinstance(field, TangentialPlaneField)
         pad_width = self.padding + (((0, 0),) if tangential else ())
         working_values = jnp.pad(field.values.astype(complex_dtype), pad_width)
-        longitudinal_wavenumber = _outgoing_longitudinal_wavenumber(
-            wavenumber,
-            self.transverse_wavenumber_squared,
+        transfer = _propagation_transfer(
+            wavenumber, self.transverse_wavenumber_squared, distance_
         )
-        transfer = jnp.exp(1j * longitudinal_wavenumber * distance_)
         spectrum = jnp.fft.fftn(working_values, axes=(0, 1))
         multiplier = transfer[..., None] if tangential else transfer
         propagated = jnp.fft.ifftn(spectrum * multiplier, axes=(0, 1))

@@ -167,6 +167,7 @@ REQUIRED_FILES: Mapping[str, RequiredFile] = {
                 "zero-trip",
                 "six-steps",
             ),
+            "test_compiled_scalar_output_alias_preserves_ordered_callback",
             "test_bfloat16_host_callback_preserves_dtype_and_strided_result",
             "test_explicit_float32_literal_cast_preserves_rounding_and_ieee_classes",
         ),
@@ -272,6 +273,7 @@ REQUIRED_FILES: Mapping[str, RequiredFile] = {
                 "int64",
                 "uint64",
             ),
+            "test_metal_narrow_signed_index_normalization",
             *_cases(
                 "test_metal_scatter_partial_windows_match_independent_cpu",
                 "int64",
@@ -610,6 +612,17 @@ REQUIRED_FILES: Mapping[str, RequiredFile] = {
                 "entry",
                 "selected-cond-branch",
             ),
+            "test_scaled_complex_division",
+            "test_complex_division_signed_zero_and_nonfinite_policy",
+            "test_scaled_complex_magnitude",
+            "test_scaled_magnitude_complex_consumers",
+            *_cases("test_scaled_complex_triangular_solve", "large", "small"),
+            *_cases(
+                "test_singleton_real_fft_dtype_and_components",
+                "batched-1d",
+                "trailing-nd",
+            ),
+            "test_singleton_complex_fft_same_dtype",
         ),
     ),
     "tests/integration/test_metal_optimized_program.py": RequiredFile(

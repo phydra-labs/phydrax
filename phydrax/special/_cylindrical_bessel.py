@@ -20,7 +20,7 @@ from jax import Array
 from jax.custom_derivatives import SymbolicZero
 from jax.typing import ArrayLike
 
-from ._airy import airy
+from ._airy import airy, airye
 from ._dtype import (
     _exact_zero,
     _positive_log,
@@ -29,7 +29,7 @@ from ._dtype import (
     complex_from_parts,
     promote_real,
 )
-from ._gamma import log_gamma_one_plus_minus_difference
+from ._gamma import _EULER_GAMMA, log_gamma_one_plus_minus_difference
 from ._modified_bessel import _DEBYE_POLYNOMIALS
 
 
@@ -287,14 +287,15 @@ def _transition(v: Array, x: Array) -> tuple[Array, Array]:
     )
 
 
-def _uniform(v: Array, x: Array) -> tuple[Array, Array]:
+def _uniform(v: Array, x: Array) -> tuple[Array, Array, Array]:
     ratio = x / v
     zz = 1.0 - ratio * ratio
     root_abs_zz = jnp.sqrt(jnp.abs(zz))
     below = zz > 0.0
     safe_ratio = jnp.where(ratio > 0.0, ratio, jnp.ones_like(ratio))
     positive_t = 1.5 * (jnp.log((1.0 + root_abs_zz) / safe_ratio) - root_abs_zz)
-    negative_t = 1.5 * (root_abs_zz - jnp.arccos(1.0 / safe_ratio))
+    inverse_ratio = 1.0 / jnp.where(below, 2.0, safe_ratio)
+    negative_t = 1.5 * (root_abs_zz - jnp.arccos(inverse_ratio))
     t = jnp.where(below, positive_t, negative_t)
     zeta = jnp.where(below, jnp.cbrt(t * t), -jnp.cbrt(t * t))
     inverse_t = jnp.abs(1.0 / t)
@@ -325,37 +326,86 @@ def _uniform(v: Array, x: Array) -> tuple[Array, Array]:
         order_power = order_power * inverse_order_squared
 
     airy_argument = jnp.power(v, 2.0 / 3.0) * zeta
-    ai, aip, bi, bip = airy(airy_argument)
+    ai, aip, _, _ = airy(airy_argument)
+    _, _, bi, bip = airye(airy_argument)
+    positive_airy = jnp.maximum(airy_argument, 0.0)
+    log_y_scale = 2.0 * positive_airy * jnp.sqrt(positive_airy) / 3.0
     prefactor = jnp.sqrt(jnp.sqrt(4.0 * zeta / zz))
     first_scale = prefactor / jnp.cbrt(v)
     second_scale = prefactor / jnp.power(v, 5.0 / 3.0)
     return (
         first_scale * ai * p + second_scale * aip * q,
         -(first_scale * bi * p + second_scale * bip * q),
+        log_y_scale,
     )
 
 
-def _small_x_base_y(order: Array, x: Array) -> tuple[Array, Array]:
-    log_half_x = _positive_log(x) - math.log(2.0)
-    log_j = order * log_half_x - jsp.gammaln(order + 1.0)
-    log_negative_j = -order * log_half_x - jsp.gammaln(1.0 - order)
-    gamma_difference = log_gamma_one_plus_minus_difference(order)
-    delta = -2.0 * order * log_half_x + gamma_difference
-    cosine = jnp.cos(math.pi * order)
-    sine = jnp.sin(math.pi * order)
-    cosine_minus_one = -2.0 * jnp.sin(0.5 * math.pi * order) ** 2
-    cancellation_safe = jnp.exp(log_j) * (cosine_minus_one - jnp.expm1(delta))
-    direct = cosine * jnp.exp(log_j) - jnp.exp(log_negative_j)
-    numerator = jnp.where(jnp.abs(delta) < 0.5, cancellation_safe, direct)
-    zero_order = _exact_zero(order)
-    safe_sine = jnp.where(zero_order, jnp.ones_like(sine), sine)
-    y_value = numerator / safe_sine
-    y_zero = (2.0 / math.pi) * (log_half_x + 0.577215664901532860606512090082402431)
-    y_value = jnp.where(zero_order, y_zero, y_value)
-    next_log_magnitude = (
-        jsp.gammaln(order + 1.0) - (order + 1.0) * log_half_x - math.log(math.pi)
+def _small_x_y(v: Array, x: Array) -> tuple[Array, Array]:
+    """Leading Frobenius terms for Y and Y', without materializing either power."""
+    log_x = _positive_log(x)
+    log_half_x = log_x - math.log(2.0)
+    log_pi = math.log(math.pi)
+    # The larger-order branch needs just the singular power. At v = 1 the
+    # correction is O(x² |log x|); for v > 1 its first term is x²/(4(v-1)).
+    high = v >= 1.0
+    high_order = jnp.where(high, v, 1.0)
+    high_log_half = jnp.where(high, log_half_x, 0.0)
+    log_next = jsp.gammaln(high_order + 1.0) - high_order * high_log_half - log_pi
+    high_value = -jnp.exp(log_next - jnp.log(high_order))
+    high_derivative = jnp.exp(log_next - jnp.where(high, log_x, 0.0))
+
+    # Below order one keep both powers. Subtract their logarithms with expm1
+    # near zero order; use gamma reflection near one, avoiding a tiny sine
+    # in the dominant amplitude. x <= eps/4 bounds the first omitted Bessel
+    # series coefficient x²/(4(1-v)) by eps/32 for representable v < 1.
+    order = jnp.where(high, 0.0, v)
+    tiny_order = order < jnp.finfo(x.dtype).eps
+    division_order = jnp.where(tiny_order, 1.0, order)
+    gamma_ratio = jnp.where(
+        tiny_order,
+        -2.0 * _EULER_GAMMA,
+        log_gamma_one_plus_minus_difference(order) / division_order,
     )
-    return y_value, -jnp.exp(next_log_magnitude)
+    delta_ratio = -2.0 * log_half_x + gamma_ratio
+    delta = order * delta_ratio
+    near_zero = delta < 0.5
+    near_order = jnp.where(near_zero, order, 0.0)
+    near_delta = jnp.where(near_zero, delta, 0.0)
+    nonzero_delta = near_delta != 0.0
+    safe_delta = jnp.where(nonzero_delta, near_delta, 1.0)
+    expm1_ratio = jnp.where(nonzero_delta, jnp.expm1(safe_delta) / safe_delta, 1.0)
+    half_sine = jnp.sin(0.5 * math.pi * near_order)
+    cosine_defect = 2.0 * half_sine * half_sine / division_order
+    inverse_sinc = 1.0 / (math.pi * jnp.sinc(near_order))
+    near_j = near_order * log_half_x - jsp.gammaln(near_order + 1.0)
+    near_value = (
+        -jnp.exp(near_j) * inverse_sinc * (delta_ratio * expm1_ratio + cosine_defect)
+    )
+    near_derivative = jnp.exp(
+        near_j
+        - jnp.where(near_zero & ~high, log_x, 0.0)
+        + jnp.log(inverse_sinc * (jnp.exp(near_delta) + 1.0 - 2.0 * half_sine**2))
+    )
+
+    far_order = jnp.where(near_zero, 0.5, order)
+    gamma = jsp.gammaln(far_order + 1.0)
+    far_log_half = jnp.where(near_zero, -1.0, log_half_x)
+    log_singular = gamma - far_order * far_log_half - log_pi
+    far_j = far_order * far_log_half - gamma
+    sine = jnp.sin(math.pi * jnp.minimum(far_order, 1.0 - far_order))
+    relative_j = (
+        jnp.cos(math.pi * far_order) / (sine / far_order) * jnp.exp(far_j - log_singular)
+    )
+    far_value = -jnp.exp(log_singular - jnp.log(far_order) + jnp.log1p(-relative_j))
+    far_derivative = jnp.exp(
+        log_singular - jnp.where(near_zero, 0.0, log_x) + jnp.log1p(relative_j)
+    )
+    return (
+        jnp.where(high, high_value, jnp.where(near_zero, near_value, far_value)),
+        jnp.where(
+            high, high_derivative, jnp.where(near_zero, near_derivative, far_derivative)
+        ),
+    )
 
 
 def _base_pair_values(order: Array, x: Array) -> tuple[Array, Array, Array, Array]:
@@ -381,10 +431,7 @@ def _base_pair_values(order: Array, x: Array) -> tuple[Array, Array, Array, Arra
     j_value = jnp.where(hankel_region, asymptotic[0], j_value)
     y_value = jnp.where(hankel_region, asymptotic[1], integral_y)
     next_j_value = jnp.where(hankel_region, next_asymptotic[0], next_j_value)
-    small_y, small_next_y = _small_x_base_y(order, x)
-    y_value = jnp.where(small_x, small_y, y_value)
     next_y_value = jnp.where(hankel_region, next_asymptotic[1], next_integral_y)
-    next_y_value = jnp.where(small_x, small_next_y, next_y_value)
     return j_value, y_value, next_j_value, next_y_value
 
 
@@ -394,34 +441,48 @@ def _forward_pair(
     x: Array,
     first_j: Array,
     second_j: Array,
+    y_x: Array,
     first_y: Array,
     second_y: Array,
-) -> tuple[Array, Array]:
-    initial = (first_j, second_j, first_y, second_y)
+) -> tuple[Array, Array, Array, Array]:
+    initial = (first_j, second_j, first_y, second_y, jnp.zeros(x.shape, jnp.int32))
+    # On this route x >= eps/4, so 2*(v+1)/x is bounded by 2**36 (f32)
+    # or 2**65 (f64). Two half-range mantissas can be multiplied and
+    # subtracted before the next exact power-of-two rescaling.
+    scale_bits = jnp.finfo(x.dtype).maxexp // 2
+    limit = math.ldexp(1.0, scale_bits)
 
     def body(
-        index: int, state: tuple[Array, Array, Array, Array]
-    ) -> tuple[Array, Array, Array, Array]:
-        previous_j, current_j, previous_y, current_y = state
+        index: int, state: tuple[Array, Array, Array, Array, Array]
+    ) -> tuple[Array, Array, Array, Array, Array]:
+        previous_j, current_j, previous_y, current_y, exponent = state
         index_value = jnp.asarray(index, dtype=x.dtype)
         order = fractional_order + index_value + 1.0
         active = index < integer_order - 1
         recurrence_x = jnp.where(active, x, jnp.ones_like(x))
         coefficient = 2.0 * order / recurrence_x
         following_j = coefficient * current_j - previous_j
-        following_y = coefficient * current_y - previous_y
+        active_y = index < integer_order
+        following_y = (2.0 * order / y_x) * current_y - previous_y
+        rescale = jnp.maximum(jnp.abs(current_y), jnp.abs(following_y)) >= limit
+        factor = jnp.where(rescale, 1.0 / limit, 1.0)
         return (
             jnp.where(active, current_j, previous_j),
             jnp.where(active, following_j, current_j),
-            jnp.where(active, current_y, previous_y),
-            jnp.where(active, following_y, current_y),
+            jnp.where(active_y, current_y * factor, previous_y),
+            jnp.where(active_y, following_y * factor, current_y),
+            jnp.where(active_y & rescale, exponent + scale_bits, exponent),
         )
 
-    def run(maximum: int) -> tuple[Array, Array]:
-        _, result_j, _, result_y = jax.lax.fori_loop(0, maximum, body, initial)
+    def run(maximum: int) -> tuple[Array, Array, Array, Array]:
+        _, result_j, result_y, next_y, exponent = jax.lax.fori_loop(
+            0, maximum, body, initial
+        )
         return (
             jnp.where(integer_order == 0, first_j, result_j),
-            jnp.where(integer_order == 0, first_y, result_y),
+            result_y,
+            next_y,
+            exponent,
         )
 
     largest_order = jnp.max(integer_order)
@@ -493,24 +554,62 @@ def _backward_j(
     return relative_target * normalization
 
 
-def _jy_primal(v: Array, x: Array) -> tuple[Array, Array]:
-    negative_v = _signbit(v) & (~_exact_zero(v))
-    negative_x = _signbit(x) & (~_exact_zero(x))
+def _large_jy(v: Array, x: Array) -> tuple[Array, Array, Array]:
+    hankel_region = x > 0.3 * v * v
+    transition_region = jnp.abs(x - v) / jnp.cbrt(v) <= 0.7
+    uniform_x = jnp.where(~transition_region & ~hankel_region, x, 0.5 * v)
+    uniform_j, uniform_y, log_scale = _uniform(v, uniform_x)
+    transition_j, transition_y = _transition(v, jnp.where(transition_region, x, v))
+    asymptotic_x = jnp.where(hankel_region, x, jnp.full_like(x, 100.0))
+    hankel_j, hankel_y = _hankel_asymptotic(v, asymptotic_x)
+    return (
+        jnp.where(
+            hankel_region, hankel_j, jnp.where(transition_region, transition_j, uniform_j)
+        ),
+        jnp.where(
+            hankel_region, hankel_y, jnp.where(transition_region, transition_y, uniform_y)
+        ),
+        jnp.where(hankel_region | transition_region, 0.0, log_scale),
+    )
+
+
+def _materialize_y(value: Array, log_scale: Array) -> Array:
+    scaled = log_scale > 1.0
+    magnitude = jnp.where(scaled, jnp.abs(value), jnp.ones_like(value))
+    large = jnp.copysign(jnp.exp(log_scale + jnp.log(magnitude)), value)
+    return jnp.where(scaled, large, value * jnp.exp(jnp.where(scaled, 0.0, log_scale)))
+
+
+def _jy_primal(
+    v: Array, x: Array, *, y_derivative: bool = False
+) -> tuple[Array, Array, Array]:
+    # Keep subnormal inputs distinct from either signed zero, even when the
+    # backend rewrites a fused zero selection as a flushing float comparison.
+    zero = _exact_zero(x) & ~_positive_subnormal(jnp.abs(x))
+    negative_v = _signbit(v) & (~_exact_zero(v) | _positive_subnormal(-v))
+    negative_x = _signbit(x) & ~zero
     invalid = negative_v | negative_x | jnp.isnan(v) | jnp.isnan(x) | jnp.isinf(v)
-    zero = _exact_zero(x)
     infinity = jnp.isposinf(x)
     safe_v = jnp.where(invalid, jnp.ones_like(v), v)
     safe_x = jnp.where(invalid | zero | infinity, jnp.ones_like(x), x)
 
     integer_order = jnp.floor(safe_v).astype(jnp.int32)
     fractional_order = safe_v - integer_order.astype(safe_v.dtype)
-    base_j, base_y, base_j_next, base_y_next = _base_pair_values(fractional_order, safe_x)
-    forward_j, forward_y = _forward_pair(
+    small_limit = jnp.finfo(x.dtype).eps / 4.0
+    small_y_region = safe_x <= small_limit
+    large_order = safe_v >= 500.0
+    y_x = jnp.where(small_y_region | large_order, jnp.ones_like(safe_x), safe_x)
+    # Only the Y seeds need masking above the old integral cutoff. On these
+    # lanes both J seeds already come from the power series.
+    base_x = jnp.where(small_y_region, jnp.ones_like(safe_x), safe_x)
+    base_j, base_y, base_j_next, base_y_next = _base_pair_values(fractional_order, base_x)
+    forward_j, scaled_y, scaled_next_y, exponent = _forward_pair(
         fractional_order,
         integer_order,
         safe_x,
         base_j,
         base_j_next,
+        y_x,
         base_y,
         base_y_next,
     )
@@ -530,36 +629,54 @@ def _jy_primal(v: Array, x: Array) -> tuple[Array, Array]:
     recurrent_j = jnp.where(safe_x >= safe_v, forward_j, backward_j)
     moderate_j = jnp.where(power_region, target_series, recurrent_j)
 
-    large_order = safe_v >= 500.0
+    large_v = jnp.where(large_order, safe_v, 500.0)
+    large_x = jnp.where(large_order, safe_x, 0.5 * large_v)
+    large_y_x = jnp.where(small_y_region, 0.5 * large_v, large_x)
+    large_j, _, _ = _large_jy(large_v, large_x)
+    _, large_y, log_scale = _large_jy(large_v, large_y_x)
     hankel_region = large_order & (safe_x > 0.3 * safe_v * safe_v)
-    transition_region = jnp.abs(safe_x - safe_v) / jnp.cbrt(safe_v) <= 0.7
-    uniform_v = jnp.where(large_order, safe_v, jnp.full_like(safe_v, 500.0))
-    uniform_x = jnp.where(
-        large_order & (~transition_region) & (~hankel_region),
-        safe_x,
-        0.5 * uniform_v,
-    )
-    uniform = _uniform(uniform_v, uniform_x)
-    transition_x = jnp.where(large_order & transition_region, safe_x, uniform_v)
-    transition = _transition(uniform_v, transition_x)
-    large_j = jnp.where(transition_region, transition[0], uniform[0])
-    large_y = jnp.where(transition_region, transition[1], uniform[1])
-
-    asymptotic_x = jnp.where(hankel_region, safe_x, jnp.full_like(safe_x, 100.0))
-    asymptotic = _hankel_asymptotic(safe_v, asymptotic_x)
 
     j_value = jnp.where(large_order, large_j, moderate_j)
-    y_value = jnp.where(large_order, large_y, forward_y)
-    j_value = jnp.where(large_order & power_region, target_series, j_value)
-    j_value = jnp.where(hankel_region, asymptotic[0], j_value)
-    y_value = jnp.where(hankel_region, asymptotic[1], y_value)
+    j_value = jnp.where(
+        large_order & power_region & ~hankel_region, target_series, j_value
+    )
+    small_x = jnp.where(small_y_region, safe_x, small_limit)
+    small_v = jnp.where(small_y_region, safe_v, jnp.zeros_like(safe_v))
+    small_y, small_derivative = _small_x_y(small_v, small_x)
+    y_value = jnp.where(
+        large_order, _materialize_y(large_y, log_scale), jnp.ldexp(scaled_y, exponent)
+    )
+    y_value = jnp.where(small_y_region, small_y, y_value)
+
+    derivative = jnp.zeros_like(y_value)
+    if y_derivative:
+        regular = jnp.ldexp((safe_v / y_x) * scaled_y - scaled_next_y, exponent)
+        _, next_large_y, next_log_scale = _large_jy(large_v + 1.0, large_y_x)
+        log_first_scale = log_scale + jnp.log(large_v) - jnp.log(large_y_x)
+        common = jnp.maximum(log_first_scale, next_log_scale)
+        scaled = (
+            jnp.exp(log_first_scale - common) * large_y
+            - jnp.exp(next_log_scale - common) * next_large_y
+        )
+        derivative = jnp.where(large_order, _materialize_y(scaled, common), regular)
+        derivative = jnp.where(small_y_region, small_derivative, derivative)
+        # Retain the differentiable one-sided limit at the origin (also
+        # needed for the sign of the second derivative there).
+        origin_x = jnp.where(zero, x, jnp.ones_like(x))
+        origin = jnp.exp(-_positive_log(origin_x))
+        derivative = jnp.where(zero, origin, derivative)
+        derivative = jnp.where(infinity, 0.0, derivative)
 
     j_value = jnp.where(zero, jnp.where(v == 0.0, 1.0, 0.0), j_value)
     y_value = jnp.where(zero, jnp.full_like(y_value, -jnp.inf), y_value)
     j_value = jnp.where(infinity & jnp.isfinite(v), 0.0, j_value)
     y_value = jnp.where(infinity & jnp.isfinite(v), 0.0, y_value)
     nan = jnp.full_like(j_value, jnp.nan)
-    return jnp.where(invalid, nan, j_value), jnp.where(invalid, nan, y_value)
+    return (
+        jnp.where(invalid, nan, j_value),
+        jnp.where(invalid, nan, y_value),
+        jnp.where(invalid, nan, derivative),
+    )
 
 
 @jax.custom_jvp
@@ -597,23 +714,6 @@ def _j_zero_derivative(v: Array, x: Array) -> Array:
     return jnp.where(jnp.isposinf(v), jnp.zeros_like(derivative), derivative)
 
 
-def _y_zero_derivative(v: Array, x: Array) -> Array:
-    exact_zero_order = _exact_zero(v)
-    positive_finite_order = (~_signbit(v)) & (~exact_zero_order) & jnp.isfinite(v)
-    safe_v = jnp.where(positive_finite_order, v, jnp.ones_like(v))
-    general_x = jnp.where(positive_finite_order, x, jnp.ones_like(x))
-    coefficient = jnp.exp(
-        jsp.gammaln(safe_v) + safe_v * math.log(2.0) - math.log(math.pi)
-    )
-    derivative = (
-        safe_v * coefficient * jnp.exp((-safe_v - 1.0) * _positive_log(general_x))
-    )
-    zero_x = jnp.where(exact_zero_order, x, jnp.ones_like(x))
-    zero_derivative = (2.0 / math.pi) * jnp.exp(-_positive_log(zero_x))
-    derivative = jnp.where(exact_zero_order, zero_derivative, derivative)
-    return jnp.where(jnp.isposinf(v), jnp.full_like(derivative, jnp.inf), derivative)
-
-
 def _jv_jvp(
     primals: tuple[Array, Array],
     tangents: tuple[Array | SymbolicZero, Array | SymbolicZero],
@@ -649,26 +749,12 @@ def _yv_jvp(
 ) -> tuple[Array, Array]:
     v, x = primals
     v_tangent, x_tangent = tangents
-    value = _yv_array(v, x)
-    zero = _exact_zero(x)
-    subnormal = _positive_subnormal(x)
-    small_x = zero | subnormal
-    regular_positive = (~_signbit(x)) & (~small_x) & jnp.isfinite(x)
-    safe_x = jnp.where(regular_positive, x, jnp.ones_like(x))
-    safe_value = _yv_array(v, safe_x)
-    zero_order = _exact_zero(v)
-    ratio_x = jnp.where(zero_order, jnp.ones_like(safe_x), safe_x)
-    order_term = jnp.where(
-        zero_order, jnp.zeros_like(safe_value), v * safe_value / ratio_x
-    )
-    derivative = order_term - _yv_array(v + 1.0, safe_x)
-    derivative = jnp.where(small_x, _y_zero_derivative(v, x), derivative)
-    derivative = jnp.where(jnp.isposinf(x), 0.0, derivative)
-    tangent = (
-        jnp.zeros_like(value)
-        if isinstance(x_tangent, SymbolicZero)
-        else derivative * x_tangent
-    )
+    if isinstance(x_tangent, SymbolicZero):
+        value = _yv_array(v, x)
+        tangent = jnp.zeros_like(value)
+    else:
+        _, value, derivative = _jy_primal(v, x, y_derivative=True)
+        tangent = derivative * x_tangent
     if not isinstance(v_tangent, SymbolicZero):
         from ._continuation import yv_order_derivative
 

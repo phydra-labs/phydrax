@@ -57,16 +57,20 @@ def scaled_norm(
     vector = jax.lax.optimization_barrier(vector)
     # Component magnitudes avoid overflowing complex abs before scaling.
     real = jnp.real(vector)
-    scale = jnp.max(jnp.abs(real), initial=0.0)
+    # Eager JAX lowers weak scalars as parameters before NumPy promotion.
+    zero = jnp.asarray(0, dtype=real.dtype)
+    scale = jnp.max(jnp.abs(real), initial=zero)
     if jnp.iscomplexobj(vector):
         imaginary = jnp.imag(vector)
-        scale = jnp.maximum(scale, jnp.max(jnp.abs(imaginary), initial=0.0))
+        scale = jnp.maximum(scale, jnp.max(jnp.abs(imaginary), initial=zero))
     if isinstance(inner, CollectiveInner):
         scale = inner.scale_all(scale)
+        zero = jnp.asarray(zero, dtype=scale.dtype)
     scale = jax.lax.stop_gradient(scale)
     # A nonfinite coordinate must reach the inner product rather than being
     # hidden by division by infinity; zero similarly needs a safe divisor.
-    divisor = jnp.where((scale == 0) | ~jnp.isfinite(scale), 1.0, scale)
+    one = jnp.asarray(1, dtype=scale.dtype)
+    divisor = jnp.where((scale == zero) | ~jnp.isfinite(scale), one, scale)
     if jnp.iscomplexobj(vector):
         normalized = jax.lax.complex(real / divisor, imaginary / divisor)
     else:
@@ -76,8 +80,10 @@ def scaled_norm(
         if inner is None
         else inner(normalized, normalized)
     )
-    squared = jnp.maximum(squared, 0.0)
-    zero = squared == 0.0
+    zero = jnp.asarray(zero, dtype=squared.dtype)
+    one = jnp.asarray(one, dtype=squared.dtype)
+    squared = jnp.maximum(squared, zero)
+    is_zero = squared == zero
     # Avoid sqrt's singular derivative at exact zero in both JVP and VJP.
-    magnitude = jnp.where(zero, 0.0, jnp.sqrt(jnp.where(zero, 1.0, squared)))
+    magnitude = jnp.where(is_zero, zero, jnp.sqrt(jnp.where(is_zero, one, squared)))
     return divisor * magnitude

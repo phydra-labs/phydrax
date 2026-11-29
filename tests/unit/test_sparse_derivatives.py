@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -687,6 +687,210 @@ def _traced_pattern(plan: phx.sparse.SparseDerivativePlan, shape: tuple[int, int
     return pattern
 
 
+def _assert_compressed_actions(
+    plan: phx.sparse.SparseDerivativePlan, point: jax.Array, dense: jax.Array
+) -> None:
+    operator = plan.operator(point)
+    direction = jnp.arange(1, dense.shape[1] + 1, dtype=point.dtype)
+    cotangent = jnp.arange(2, dense.shape[0] + 2, dtype=point.dtype)
+    np.testing.assert_array_equal(operator.mv(direction), dense @ direction)
+    np.testing.assert_array_equal(operator.transpose_mv(cotangent), dense.T @ cotangent)
+
+
+@pytest.mark.parametrize("differentiate", ("fwd", "rev"))
+@pytest.mark.parametrize("operation", ("set", "add"))
+@pytest.mark.parametrize(
+    ("start", "mode", "written_at"),
+    (
+        (4, "drop", None),
+        (4, "clip", 3),
+        (3, "drop", 3),
+        (3, "clip", 3),
+        (-1, "drop", None),
+        (-1, "clip", 0),
+    ),
+    ids=(
+        "upper-drop",
+        "upper-clip",
+        "boundary-drop",
+        "boundary-clip",
+        "lower-drop",
+        "lower-clip",
+    ),
+)
+def test_structural_scatter_whole_window_exact_actions(
+    start: int,
+    mode: str,
+    written_at: int | None,
+    operation: str,
+    differentiate: Literal["fwd", "rev"],
+) -> None:
+    point = jnp.arange(1, 8, dtype=jnp.float64)
+    source = phx.linalg.ArraySpace((7,), dtype=point.dtype)
+    target = phx.linalg.ArraySpace((5,), dtype=point.dtype)
+    # Raw lax scatter keeps -1 negative instead of wrapping it like .at.
+    indices = jnp.asarray([start], dtype=jnp.int32)
+    window_dims = jax.lax.ScatterDimensionNumbers((0,), (), (0,))
+    scatter = jax.lax.scatter if operation == "set" else jax.lax.scatter_add
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        return scatter(value[:5], indices, value[5:], window_dims, mode=mode)
+
+    expected = np.eye(5, 7, dtype=np.bool_)
+    if written_at is not None:
+        rows = [written_at, written_at + 1]
+        expected[rows, rows] = operation == "add"
+        expected[rows, [5, 6]] = True
+
+    plan = phx.sparse.compile_sparse_jacobian(
+        function, point, source=source, target=target, mode=differentiate, compiler="auto"
+    )
+    np.testing.assert_array_equal(_traced_pattern(plan, expected.shape), expected)
+    dense = jax.jacfwd(function)(point, None)
+    np.testing.assert_array_equal(dense != 0, expected)
+    _assert_compressed_actions(plan, point, dense)
+
+
+@pytest.mark.parametrize(
+    ("mode", "writes"),
+    (
+        ("drop", ((3, 34), (6, 36), (20, 31), (23, 33))),
+        (
+            "clip",
+            (
+                (3, 34),
+                (6, 36),
+                (10, 30),
+                (13, 32),
+                (18, 35),
+                (20, 31),
+                (21, 37),
+                (23, 33),
+            ),
+        ),
+    ),
+)
+def test_structural_scatter_with_interleaved_batch_and_window_axes(
+    mode: str, writes: tuple[tuple[int, int], ...]
+) -> None:
+    point = jnp.arange(1, 39, dtype=jnp.float64)
+    source = phx.linalg.ArraySpace((38,), dtype=point.dtype)
+    target = phx.linalg.ArraySpace((30,), dtype=point.dtype)
+    # Indices are indexed by (window number, lane, component), while updates
+    # are (window number, row within window, lane). The last operand axis is
+    # inserted, so only one column is written per window.
+    indices = jnp.asarray([[[4, 1], [1, 2]], [[1, 0], [1, -1]]], dtype=jnp.int32)
+    dims = jax.lax.ScatterDimensionNumbers((1,), (2,), (1, 2), (0,), (1,))
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        operand = value[:30].reshape((2, 5, 3))
+        updates = value[30:].reshape((2, 2, 2))
+        return jax.lax.scatter(operand, indices, updates, dims, mode=mode).ravel()
+
+    expected = np.eye(30, 38, dtype=np.bool_)
+    for row, column in writes:
+        expected[row, row] = False
+        expected[row, column] = True
+    plan = phx.sparse.compile_sparse_jacobian(
+        function, point, source=source, target=target, compiler="auto"
+    )
+    np.testing.assert_array_equal(_traced_pattern(plan, expected.shape), expected)
+    dense = jax.jacfwd(function)(point, None)
+    np.testing.assert_array_equal(dense != 0, expected)
+    _assert_compressed_actions(plan, point, dense)
+
+
+@pytest.mark.parametrize("mode", ("drop", "clip", "promise_in_bounds"))
+def test_structural_scatter_bounded_dynamic_windows(mode: str) -> None:
+    point = jnp.arange(1, 13, dtype=jnp.float64)
+    source = phx.linalg.ArraySpace((12,), dtype=point.dtype)
+    target = phx.linalg.ArraySpace((5,), dtype=point.dtype)
+    dims = jax.lax.ScatterDimensionNumbers((0,), (), (0,))
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        index = jnp.argmax(value[7:])[None]
+        return jax.lax.scatter(value[:5], index, value[5:7], dims, mode=mode)
+
+    expected = np.eye(5, 12, dtype=np.bool_)
+    if mode == "promise_in_bounds":
+        # Candidate 4 violates the promise; retain conservative evidence,
+        # but only execute inputs that honor the promise.
+        expected[:, :7] = True
+        starts = (0, 3)
+    else:
+        expected[:4, 5] = True
+        expected[1:, 6] = True
+        starts = (0, 3, 4)
+    point = point.at[7].set(20.0)
+    plan = phx.sparse.compile_sparse_jacobian(
+        function, point, source=source, target=target, compiler="auto"
+    )
+    np.testing.assert_array_equal(_traced_pattern(plan, expected.shape), expected)
+    observed = np.zeros_like(expected)
+    for start in starts:
+        sample = jnp.arange(1, 13, dtype=point.dtype).at[7 + start].set(20.0)
+        dense = jax.jacfwd(function)(sample, None)
+        observed |= np.asarray(dense != 0)
+        _assert_compressed_actions(plan, sample, dense)
+    assert not np.any(observed & ~expected)
+
+
+@pytest.mark.parametrize("differentiate", ("fwd", "rev"))
+@pytest.mark.parametrize("operation", ("set", "add"))
+def test_structural_scatter_duplicate_writers_and_identity(
+    operation: str, differentiate: Literal["fwd", "rev"]
+) -> None:
+    point = jnp.arange(1, 8, dtype=jnp.float64)
+    source = phx.linalg.ArraySpace((7,), dtype=point.dtype)
+    target = phx.linalg.ArraySpace((5,), dtype=point.dtype)
+    indices = jnp.asarray([3, 3], dtype=jnp.int32)
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        destination = value[:5].at[indices]
+        if operation == "set":
+            return destination.set(value[5:], mode="drop")
+        return destination.add(value[5:], mode="drop")
+
+    def compile_at(sample: jax.Array) -> phx.sparse.SparseDerivativePlan:
+        return phx.sparse.compile_sparse_jacobian(
+            function,
+            sample,
+            source=source,
+            target=target,
+            mode=differentiate,
+            compiler="auto",
+        )
+
+    expected = np.eye(5, 7, dtype=np.bool_)
+    expected[3, 3] = operation == "add"
+    expected[3, 5:] = True
+    plan = compile_at(point)
+    again = compile_at(point[::-1])
+    np.testing.assert_array_equal(_traced_pattern(plan, expected.shape), expected)
+    assert bool(jnp.all(plan.coloring.pattern.relation.valid))
+    assert plan.coloring.pattern.pattern_id == again.coloring.pattern.pattern_id
+    assert plan.coloring.coloring_id == again.coloring.coloring_id
+    assert plan.plan_id == again.plan_id
+
+    dense = jax.jacfwd(function)(point, None)
+    if operation == "add":
+        np.testing.assert_array_equal(dense != 0, expected)
+        _assert_compressed_actions(plan, point, dense)
+    else:
+        # Different lowerings may select either writer. Check support
+        # containment and actions without assuming a common winning route.
+        operator = plan.operator(point)
+        assert not np.any(np.asarray(dense != 0) & ~expected)
+        assert not np.any(np.asarray(operator.as_dense() != 0) & ~expected)
+        direction = jnp.asarray([1, 2, 3, 4, 5, 6, 6], dtype=point.dtype)
+        np.testing.assert_array_equal(operator.mv(direction), dense @ direction)
+        cotangent = jnp.arange(2, 7, dtype=point.dtype)
+        actual = operator.transpose_mv(cotangent)
+        oracle = dense.T @ cotangent
+        np.testing.assert_array_equal(actual[:5], oracle[:5])
+        np.testing.assert_array_equal(jnp.sort(actual[5:]), jnp.sort(oracle[5:]))
+
+
 @jax.jit
 def _take(values: Any, index: Any) -> Any:
     return values[index]
@@ -783,6 +987,76 @@ def test_structural_scan_without_samples_threads_captured_parameters() -> None:
     )
     expected = np.asarray(jax.jacfwd(scanned)(point, None)) != 0
     assert np.array_equal(_traced_pattern(plan, (4, 3)), expected)
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+@pytest.mark.parametrize("samples_shape", ((0, 2), (0, 0), (2, 0), None))
+def test_structural_scan_empty_extents_and_explicit_zero_length(
+    reverse: bool, samples_shape: tuple[int, int] | None
+) -> None:
+    point = jnp.arange(1, 5, dtype=jnp.float64)
+    source = phx.linalg.ArraySpace((4,), dtype=point.dtype)
+    target = phx.linalg.ArraySpace((3,), dtype=point.dtype)
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        gain = value[3]
+        samples = None if samples_shape is None else value[:0].reshape(samples_shape)
+
+        def step(
+            carry: tuple[jax.Array, tuple[jax.Array]], sample: jax.Array | None
+        ) -> tuple[tuple[jax.Array, tuple[jax.Array]], jax.Array]:
+            current, (total,) = carry
+            history = gain[None] if sample is None else sample * gain
+            return (gain * current[::-1], (total + gain,)), history
+
+        (final, (total,)), history = jax.lax.scan(
+            step,
+            (value[:2], (value[2],)),
+            samples,
+            reverse=reverse,
+            length=0 if samples_shape is None else None,
+        )
+        return jnp.concatenate((final, total[None], history.ravel()))
+
+    expected = np.eye(3, 4, dtype=np.bool_)
+    if samples_shape == (2, 0):
+        # Two steps reverse the vector twice and make each carry leaf depend
+        # on the captured gain; the empty inner slices still stack no rows.
+        expected[:, 3] = True
+    plan = phx.sparse.compile_sparse_jacobian(
+        function, point, source=source, target=target, compiler="auto"
+    )
+    np.testing.assert_array_equal(_traced_pattern(plan, expected.shape), expected)
+    dense = jax.jacfwd(function)(point, None)
+    np.testing.assert_array_equal(dense != 0, expected)
+    _assert_compressed_actions(plan, point, dense)
+
+
+@pytest.mark.parametrize("length", (0, 1), ids=("unexecuted-body", "unsupported-body"))
+def test_structural_scan_does_not_admit_unknown_body_primitives(length: int) -> None:
+    point = jnp.arange(1, 3, dtype=jnp.float64)
+    space = phx.linalg.ArraySpace((2,), dtype=point.dtype)
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        def step(carry: jax.Array, _: None) -> tuple[jax.Array, None]:
+            transformed = jax.lax.fft(carry, jax.lax.FftType.RFFT, (2,))
+            return jnp.real(transformed), None
+
+        final, _ = jax.lax.scan(step, value, None, length=length)
+        return final
+
+    if length:
+        with pytest.raises(NotImplementedError, match="structural sparsity handler.*fft"):
+            phx.sparse.compile_sparse_jacobian(
+                function, point, source=space, target=space, compiler="auto"
+            )
+        return
+    plan = phx.sparse.compile_sparse_jacobian(
+        function, point, source=space, target=space, compiler="auto"
+    )
+    np.testing.assert_array_equal(
+        _traced_pattern(plan, (2, 2)), np.eye(2, dtype=np.bool_)
+    )
 
 
 def test_structural_while_binds_condition_and_body_constants_in_their_own_lanes() -> None:

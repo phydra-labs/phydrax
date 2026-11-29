@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import h5py
 import numpy as np
@@ -577,6 +578,289 @@ def test_vtkhdf_transient_evolving_topology_steps(tmp_path: Path) -> None:
         np.asarray(imported.time_steps[1].attributes[0].values),
         np.asarray([2.1, 2.2, 2.3], dtype=np.float64),
     )
+
+
+def _write_external_temporal_vtkhdf(path: Path, *, moving: bool) -> None:
+    """Independent layout: two unequal partitions, with one shared point ID."""
+    geometry_count = 3 if moving else 1
+    points = np.asarray(
+        [
+            [0, 0, 0],
+            [1, 0, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [0, 0, 0],
+            [-1, 0, 0],
+            [0, -1, 0],
+            [0, 0, -1],
+            [-1, -1, 0],
+        ],
+        dtype=np.float64,
+    )
+    point_ids = np.asarray([80, 20, 60, 40, 80, 10, 90, 70, 30], dtype=np.int64)
+    cell_ids = np.asarray([130, 110, 120], dtype=np.int64)
+    with h5py.File(path, "w") as handle:
+        root = handle.create_group("VTKHDF")
+        root.attrs["Version"] = [2, 1]
+        root.attrs["Type"] = np.bytes_("UnstructuredGrid")
+        root.create_dataset("NumberOfPoints", data=[4, 5] * geometry_count)
+        root.create_dataset("NumberOfCells", data=[1, 2] * geometry_count)
+        root.create_dataset("NumberOfConnectivityIds", data=[4, 8] * geometry_count)
+        root.create_dataset(
+            "Points",
+            data=np.concatenate([points + [10 * i, 0, 0] for i in range(geometry_count)]),
+        )
+        root.create_dataset("Types", data=np.full(3 * geometry_count, 10, np.uint8))
+        root.create_dataset("Offsets", data=[0, 4, 0, 4, 8] * geometry_count)
+        # Both tetrahedra in partition 1 have positive volume. Their shared
+        # face (local points 1, 2, 3) is traversed in opposite directions.
+        root.create_dataset(
+            "Connectivity", data=[0, 1, 2, 3, 0, 2, 1, 3, 4, 1, 2, 3] * geometry_count
+        )
+        point_data = root.create_group("PointData")
+        cell_data = root.create_group("CellData")
+        point_data.create_dataset(
+            "phydrax_point_global_ids",
+            data=np.concatenate([point_ids + 100 * i for i in range(geometry_count)]),
+        )
+        cell_data.create_dataset(
+            "phydrax_cell_global_ids",
+            data=np.concatenate([cell_ids + 200 * i for i in range(geometry_count)]),
+        )
+        point_rows = np.arange(20, dtype=np.float64)
+        velocity = np.column_stack((point_rows, point_rows + 100, -point_rows))
+        velocity[:2, :] = np.nan  # Unselected leading rows do not affect field loss.
+        point_data.create_dataset("velocity", data=velocity)
+        point_data.create_dataset("temperature", data=np.arange(9 * geometry_count))
+        cell_rows = np.arange(7, dtype=np.float64)
+        cell_data.create_dataset(
+            "traction", data=np.column_stack((cell_rows, 50 - cell_rows))
+        )
+        cell_data.create_dataset("pressure", data=np.arange(3 * geometry_count))
+        # Only the middle time step sees the non-finite value.
+        cell_data.create_dataset("quality", data=[1.0, 2.0, 3.0, np.nan, 5.0, 6.0])
+
+        steps = root.create_group("Steps")
+        steps.attrs["NSteps"] = 3
+        steps.create_dataset("Values", data=[0.0, 0.25, 2.5])
+        geometry_indices = np.arange(3) if moving else np.zeros(3, dtype=np.int64)
+        steps.create_dataset("NumberOfParts", data=[2, 2, 2])
+        for name, stride in (
+            ("PartOffsets", 2),
+            ("PointOffsets", 9),
+            ("CellOffsets", 3),
+            ("ConnectivityIdOffsets", 12),
+        ):
+            steps.create_dataset(name, data=stride * geometry_indices)
+        steps.create_group("PointDataOffsets").create_dataset(
+            "velocity", data=[11, 2, 11]
+        )
+        cell_offsets = steps.create_group("CellDataOffsets")
+        cell_offsets.create_dataset("traction", data=[1, 4, 1])
+        cell_offsets.create_dataset("quality", data=[0, 3, 0])
+
+
+@pytest.mark.parametrize("moving", [False, True], ids=["static", "moving"])
+def test_vtkhdf_external_temporal_spans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moving: bool
+) -> None:
+    path = tmp_path / "external-temporal.vtkhdf"
+    _write_external_temporal_vtkhdf(path, moving=moving)
+
+    selections: dict[str, list[Any]] = {}
+    getitem = h5py.Dataset.__getitem__
+
+    def track_selection(dataset: h5py.Dataset, key: Any) -> Any:
+        name = dataset.name
+        if name.startswith(
+            (
+                "/VTKHDF/PointData/",
+                "/VTKHDF/CellData/",
+                "/VTKHDF/Steps/PointDataOffsets/",
+                "/VTKHDF/Steps/CellDataOffsets/",
+            )
+        ):
+            selections.setdefault(name.removeprefix("/VTKHDF/"), []).append(key)
+        return getitem(dataset, key)
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", track_selection)
+    imported = read_vtkhdf(
+        path, VtkHdfInteropPolicy(allow_lossy=True), trusted_root=tmp_path
+    )
+    assert imported.report.status is AdapterStatus.DECLARED_LOSS
+    assert [loss.path for loss in imported.report.losses] == ["CellData.quality"]
+    assert [waiver.loss_id for waiver in imported.report.waivers] == [
+        imported.report.losses[0].loss_id
+    ]
+    assert len(imported.time_steps) == 3
+    assert imported.mesh.mesh_id == imported.time_steps[0].mesh.mesh_id
+    assert [attr.attribute_id for attr in imported.attributes] == [
+        attr.attribute_id for attr in imported.time_steps[0].attributes
+    ]
+
+    # Mesh IDs follow the first occurrence; PointData dedup selects the last
+    # raw tuple for a shared ID, then fields are sorted by scope ID.
+    point_ids = np.asarray([80, 20, 60, 40, 10, 90, 70, 30])
+    point_rows = np.asarray([5, 1, 8, 3, 2, 7, 4, 6])
+    cell_ids = np.asarray([110, 120, 130])
+    cell_rows = np.asarray([1, 2, 0])
+    for i, step in enumerate(imported.time_steps):
+        assert step.time == [0.0, 0.25, 2.5][i]
+        assert [(part.point_count, part.cell_count) for part in step.partitions] == [
+            (4, 1),
+            (5, 2),
+        ]
+        geometry_index = i if moving else 0
+        np.testing.assert_array_equal(
+            step.mesh.coordinates[0], [10 * geometry_index, 0, 0]
+        )
+        np.testing.assert_array_equal(
+            step.mesh.vertex_global_ids, point_ids + 100 * geometry_index
+        )
+        np.testing.assert_array_equal(
+            np.sort(np.concatenate([block.global_ids for block in step.mesh.blocks])),
+            cell_ids + 200 * geometry_index,
+        )
+        attrs = {attr.name: attr for attr in step.attributes}
+        if i != 1:
+            np.testing.assert_array_equal(attrs.pop("quality").values, [2.0, 3.0, 1.0])
+        assert set(attrs) == {"temperature", "velocity", "pressure", "traction"}
+        for name in ("temperature", "velocity"):
+            np.testing.assert_array_equal(
+                attrs[name].scope.entity_ids, np.sort(point_ids) + 100 * geometry_index
+            )
+        for name in ("pressure", "traction"):
+            np.testing.assert_array_equal(
+                attrs[name].scope.entity_ids, cell_ids + 200 * geometry_index
+            )
+        rows_v = point_rows + [11, 2, 11][i]
+        rows_t = cell_rows + [1, 4, 1][i]
+        np.testing.assert_array_equal(
+            attrs["velocity"].values, np.column_stack((rows_v, rows_v + 100, -rows_v))
+        )
+        np.testing.assert_array_equal(
+            attrs["traction"].values, np.column_stack((rows_t, 50 - rows_t))
+        )
+        np.testing.assert_array_equal(
+            attrs["temperature"].values, point_rows + 9 * geometry_index
+        )
+        np.testing.assert_array_equal(
+            attrs["pressure"].values, cell_rows + 3 * geometry_index
+        )
+
+    assert selections["Steps/PointDataOffsets/velocity"] == [()]
+    assert selections["Steps/CellDataOffsets/traction"] == [()]
+    assert selections["PointData/velocity"] == [
+        (slice(start, start + 9), Ellipsis) for start in [11, 2, 11]
+    ]
+    assert selections["CellData/traction"] == [
+        (slice(start, start + 3), Ellipsis) for start in [1, 4, 1]
+    ]
+    for fallback_field, id_field, count in (
+        ("PointData/temperature", "PointData/phydrax_point_global_ids", 9),
+        ("CellData/pressure", "CellData/phydrax_cell_global_ids", 3),
+    ):
+        geometry_spans = [(slice(i * count, (i + 1) * count), Ellipsis) for i in range(3)]
+        assert selections[fallback_field] == (geometry_spans if moving else [()])
+        assert selections[id_field] == (
+            [geometry_spans[0], *geometry_spans] if moving else [()]
+        )
+
+
+@pytest.mark.parametrize(
+    ("dataset_path", "replacement", "diagnostic"),
+    [
+        (
+            "Steps/PointDataOffsets/velocity",
+            [11, 2],
+            "PointDataOffsets/velocity.*must have shape",
+        ),
+        (
+            "Steps/CellDataOffsets/traction",
+            [[1], [4], [1]],
+            "CellDataOffsets/traction.*must have shape",
+        ),
+        (
+            "Steps/PointDataOffsets/velocity",
+            [11.0, 2.0, 11.0],
+            "PointDataOffsets/velocity.*must be integer",
+        ),
+        (
+            "Steps/PointDataOffsets/velocity",
+            np.asarray([11, 2**64 - 20, 11], dtype=np.uint64),
+            "PointDataOffsets/velocity.*exceeds signed int64 range",
+        ),
+        (
+            "Steps/PointDataOffsets/velocity",
+            [-20, 2, 11],
+            r"PointData/velocity.*span \[-20, -11\)",
+        ),
+        (
+            "Steps/PointDataOffsets/velocity",
+            [12, 2, 11],
+            r"PointData/velocity.*span \[12, 21\)",
+        ),
+        ("PointData/velocity", 0.0, "PointData/velocity.*outside its row extent"),
+        ("CellData/pressure", np.arange(8), r"CellData/pressure.*span \[6, 9\)"),
+        (
+            "PointData/phydrax_point_global_ids",
+            np.arange(27.0),
+            "PointData/phydrax_point_global_ids.*must be integer",
+        ),
+        (
+            "PointData/phydrax_point_global_ids",
+            np.arange(27).reshape(27, 1),
+            "PointData/phydrax_point_global_ids.*must be 1D",
+        ),
+        (
+            "CellData/phydrax_cell_global_ids",
+            np.arange(2),
+            r"CellData/phydrax_cell_global_ids.*span \[0, 3\)",
+        ),
+        (
+            "CellData/phydrax_cell_global_ids",
+            np.arange(8),
+            r"CellData/phydrax_cell_global_ids.*span \[6, 9\)",
+        ),
+    ],
+)
+def test_vtkhdf_external_temporal_malformed_spans(
+    tmp_path: Path, dataset_path: str, replacement: Any, diagnostic: str
+) -> None:
+    path = tmp_path / "external-temporal-invalid.vtkhdf"
+    _write_external_temporal_vtkhdf(path, moving=True)
+    with h5py.File(path, "r+") as handle:
+        root = handle["VTKHDF"]
+        del root[dataset_path]
+        root.create_dataset(dataset_path, data=replacement)
+    with pytest.raises(ResourceReadError, match=diagnostic) as error:
+        read_vtkhdf(path, VtkHdfInteropPolicy(), trusted_root=tmp_path)
+    assert error.value.reason == "malformed"
+
+
+@pytest.mark.parametrize("virtual", [False, True], ids=["external-link", "virtual"])
+def test_vtkhdf_external_temporal_link_and_virtual_refusal(
+    tmp_path: Path, virtual: bool
+) -> None:
+    path = tmp_path / "external-temporal.vtkhdf"
+    source = tmp_path / "external-source.h5"
+    _write_external_temporal_vtkhdf(path, moving=True)
+    with h5py.File(source, "w") as handle:
+        handle.create_dataset("vectors", data=np.zeros((20, 3)))
+    with h5py.File(path, "r+") as handle:
+        point_data = handle["VTKHDF/PointData"]
+        del point_data["velocity"]
+        if virtual:
+            layout = h5py.VirtualLayout(shape=(20, 3), dtype=np.float64)
+            layout[:, :] = h5py.VirtualSource(str(source), "vectors", shape=(20, 3))
+            point_data.create_virtual_dataset("velocity", layout)
+        else:
+            point_data["velocity"] = h5py.ExternalLink(str(source), "/vectors")
+    with pytest.raises(
+        ResourceReadError, match="virtual datasets|external links"
+    ) as error:
+        read_vtkhdf(path, VtkHdfInteropPolicy(), trusted_root=tmp_path)
+    assert error.value.reason == "policy"
 
 
 def test_vtkhdf_coordinate_contract_and_organization_lossless_roundtrip(

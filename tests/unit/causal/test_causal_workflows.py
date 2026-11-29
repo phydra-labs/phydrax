@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import Any
 
 import jax
@@ -353,6 +354,251 @@ def test_pc_stable_returns_equivalence_class() -> None:
             causal.FisherZTest(alpha=0.001),
         ).status
         is causal.GraphFalsificationStatus.REJECTED
+    )
+
+
+def _discovery_noise(dimensions: int) -> tuple[jax.Array, ...]:
+    # Balanced sign columns have zero cross-covariance without sampling noise.
+    signs = np.asarray(
+        tuple(itertools.product((-1.0, 1.0), repeat=dimensions)), dtype=np.float32
+    )
+    return tuple(jnp.asarray(row) for row in np.tile(signs.T, (1, 16)))
+
+
+def _discover_fixture(
+    dataset: causal.CausalDataset,
+    knowledge: causal.DiscoveryBackgroundKnowledge,
+    *,
+    depth: int = 1,
+) -> causal.DiscoveryResult:
+    return causal.discover_pc_stable(
+        dataset,
+        causal.PCStablePlan(
+            ci_test=causal.FisherZTest(alpha=0.001),
+            knowledge=knowledge,
+            resources=causal.DiscoveryResourcePolicy(maximum_conditioning_depth=depth),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("premise", "forbid_gap"),
+    (("required", True), ("tier", True), ("required", False)),
+)
+def test_pc_meek_r1_requires_observed_noncollider(premise: str, forbid_gap: bool) -> None:
+    schema = causal.CausalSchema(
+        tuple(
+            causal.CausalVariable(
+                name=name, temporal_tier=tier if premise == "tier" else None
+            )
+            for name, tier in (("x", 0), ("y", 1), ("z", 1))
+        )
+    )
+    x, noise_y, noise_z = _discovery_noise(3)
+    y = x + noise_y
+    dataset = causal.CausalDataset(schema=schema, values=(x, y, y + noise_z))
+    result = _discover_fixture(
+        dataset,
+        causal.DiscoveryBackgroundKnowledge(
+            schema=schema,
+            required_orientations=(("x", "y"),) if premise == "required" else (),
+            forbidden_adjacencies=(("x", "z"),) if forbid_gap else (),
+        ),
+    )
+    rule = "background_knowledge" if premise == "required" else "temporal_tier"
+    knowledge_orientation = causal.OrientationEvidence("x", "y", rule, ())
+    if forbid_gap:
+        assert result.status is causal.DiscoveryStatus.AMBIGUOUS
+        assert "lacks separation evidence" in result.reason
+        assert isinstance(result.graph, causal.CausalPDAG)
+        assert result.graph.directed_edges == (("x", "y"),)
+        assert result.graph.undirected_edges == (("y", "z"),)
+        assert result.separation_evidence == ()
+        assert result.orientation_evidence == (knowledge_orientation,)
+        assert result.ci_tests == (2 if premise == "required" else 4)
+    else:
+        assert result.status is causal.DiscoveryStatus.SUCCESS
+        assert isinstance(result.graph, causal.CausalCPDAG)
+        assert result.graph.directed_edges == (("x", "y"), ("y", "z"))
+        assert result.graph.undirected_edges == ()
+        (separation,) = result.separation_evidence
+        assert (separation.left, separation.right, separation.conditioned) == (
+            "x",
+            "z",
+            ("y",),
+        )
+        assert result.orientation_evidence == (
+            knowledge_orientation,
+            causal.OrientationEvidence("y", "z", "meek_r1", ("x",)),
+        )
+        assert result.ci_tests == 4
+
+
+@pytest.mark.parametrize("constraint", ("reverse_required", "forbidden", "opposing_tier"))
+def test_pc_refuses_entire_conflicting_collider_proposal(constraint: str) -> None:
+    temporal = constraint == "opposing_tier"
+    schema = causal.CausalSchema(
+        tuple(
+            causal.CausalVariable(name=name, temporal_tier=tier if temporal else None)
+            for name, tier in (("x", 1), ("y", 0), ("z", 0))
+        )
+    )
+    x, noise, z = _discovery_noise(3)
+    dataset = causal.CausalDataset(schema=schema, values=(x, x + z + noise, z))
+    result = _discover_fixture(
+        dataset,
+        causal.DiscoveryBackgroundKnowledge(
+            schema=schema,
+            required_orientations=(("y", "x"),)
+            if constraint == "reverse_required"
+            else (),
+            forbidden_orientations=(("x", "y"),) if constraint == "forbidden" else (),
+        ),
+        depth=0,
+    )
+    assert result.status is causal.DiscoveryStatus.AMBIGUOUS
+    assert "inconsistent" in result.reason
+    assert isinstance(result.graph, causal.CausalPDAG)
+    (separation,) = result.separation_evidence
+    assert (separation.left, separation.right, separation.conditioned) == ("x", "z", ())
+    assert result.ci_tests == (2 if constraint == "reverse_required" else 3)
+    if constraint == "forbidden":
+        assert result.graph.directed_edges == ()
+        assert result.graph.undirected_edges == (("x", "y"), ("y", "z"))
+        assert result.orientation_evidence == ()
+    else:
+        assert result.graph.directed_edges == (("y", "x"),)
+        assert result.graph.undirected_edges == (("y", "z"),)
+        rule = "temporal_tier" if temporal else "background_knowledge"
+        assert result.orientation_evidence == (
+            causal.OrientationEvidence("y", "x", rule, ()),
+        )
+
+
+@pytest.mark.parametrize("forbid_gap", (True, False))
+def test_pc_keeps_required_marks_distinct_from_noncollider_evidence(
+    forbid_gap: bool,
+) -> None:
+    schema = causal.CausalSchema(
+        tuple(causal.CausalVariable(name=name) for name in ("x", "y", "z"))
+    )
+    x, noise_y, noise_z = _discovery_noise(3)
+    y = x + noise_y
+    dataset = causal.CausalDataset(schema=schema, values=(x, y, y + noise_z))
+    required = (("x", "y"), ("z", "y"))
+    result = _discover_fixture(
+        dataset,
+        causal.DiscoveryBackgroundKnowledge(
+            schema=schema,
+            required_orientations=required,
+            forbidden_adjacencies=(("x", "z"),) if forbid_gap else (),
+        ),
+    )
+    assert isinstance(result.graph, (causal.CausalCPDAG, causal.CausalPDAG))
+    assert result.graph.directed_edges == required
+    assert result.graph.undirected_edges == ()
+    assert result.orientation_evidence == tuple(
+        causal.OrientationEvidence(left, right, "background_knowledge", ())
+        for left, right in required
+    )
+    if forbid_gap:
+        assert result.status is causal.DiscoveryStatus.SUCCESS
+        assert isinstance(result.graph, causal.CausalCPDAG)
+        assert result.ci_tests == 0
+        assert result.separation_evidence == ()
+    else:
+        assert result.status is causal.DiscoveryStatus.AMBIGUOUS
+        assert "inconsistent" in result.reason
+        assert isinstance(result.graph, causal.CausalPDAG)
+        assert result.ci_tests == 2
+        (separation,) = result.separation_evidence
+        assert (separation.left, separation.right, separation.conditioned) == (
+            "x",
+            "z",
+            ("y",),
+        )
+
+
+@pytest.mark.parametrize("forbid_gap", (True, False))
+def test_pc_meek_r3_requires_observed_noncollider(forbid_gap: bool) -> None:
+    schema = causal.CausalSchema(
+        tuple(causal.CausalVariable(name=name) for name in ("x", "t", "d", "c"))
+    )
+    x, noise_c, noise_d, noise_t = _discovery_noise(4)
+    c, d = x + noise_c, x + noise_d
+    dataset = causal.CausalDataset(schema=schema, values=(x, c + d + noise_t, d, c))
+    result = _discover_fixture(
+        dataset,
+        causal.DiscoveryBackgroundKnowledge(
+            schema=schema,
+            required_adjacencies=(("x", "t"), ("x", "d"), ("x", "c")),
+            required_orientations=(("c", "t"), ("d", "t")),
+            forbidden_adjacencies=(("c", "d"),) if forbid_gap else (),
+        ),
+    )
+    background = (
+        causal.OrientationEvidence("d", "t", "background_knowledge", ()),
+        causal.OrientationEvidence("c", "t", "background_knowledge", ()),
+    )
+    if forbid_gap:
+        assert result.status is causal.DiscoveryStatus.AMBIGUOUS
+        assert "lacks separation evidence" in result.reason
+        assert isinstance(result.graph, causal.CausalPDAG)
+        assert result.graph.directed_edges == (("d", "t"), ("c", "t"))
+        assert result.graph.undirected_edges == (("x", "t"), ("x", "d"), ("x", "c"))
+        assert result.separation_evidence == ()
+        assert result.orientation_evidence == background
+        assert result.ci_tests == 0
+    else:
+        # t -> x would force d -> x and c -> x to avoid cycles, violating
+        # the observed noncollider. R3 can orient x -> t without necessarily
+        # obtaining a completion certificate for the remaining partial graph.
+        assert result.status is causal.DiscoveryStatus.AMBIGUOUS
+        assert "did not produce a completed PDAG" in result.reason
+        assert isinstance(result.graph, causal.CausalPDAG)
+        assert result.graph.directed_edges == (("x", "t"), ("d", "t"), ("c", "t"))
+        assert result.graph.undirected_edges == (("x", "d"), ("x", "c"))
+        (separation,) = result.separation_evidence
+        assert (separation.left, separation.right, separation.conditioned) == (
+            "d",
+            "c",
+            ("x",),
+        )
+        triple = ("d", "t", "c")
+        assert result.orientation_evidence == (
+            *background,
+            causal.OrientationEvidence("d", "t", "unshielded_collider", triple),
+            causal.OrientationEvidence("c", "t", "unshielded_collider", triple),
+            causal.OrientationEvidence("x", "t", "meek_r3", ("d", "c")),
+        )
+        assert result.ci_tests == 2
+
+
+def test_pc_meek_r2_path_survives_an_unresolved_triple() -> None:
+    schema = causal.CausalSchema(
+        tuple(causal.CausalVariable(name=name) for name in ("x", "y", "z", "w"))
+    )
+    dataset = causal.CausalDataset(schema=schema, values=_discovery_noise(4))
+    result = _discover_fixture(
+        dataset,
+        causal.DiscoveryBackgroundKnowledge(
+            schema=schema,
+            required_adjacencies=(("x", "z"), ("y", "w")),
+            required_orientations=(("x", "y"), ("y", "z")),
+            forbidden_adjacencies=(("x", "w"), ("z", "w")),
+        ),
+    )
+    assert result.status is causal.DiscoveryStatus.AMBIGUOUS
+    assert "lacks separation evidence" in result.reason
+    assert isinstance(result.graph, causal.CausalPDAG)
+    assert result.graph.directed_edges == (("x", "y"), ("x", "z"), ("y", "z"))
+    assert result.graph.undirected_edges == (("y", "w"),)
+    assert result.ci_tests == 0
+    assert result.separation_evidence == ()
+    assert result.orientation_evidence == (
+        causal.OrientationEvidence("x", "y", "background_knowledge", ()),
+        causal.OrientationEvidence("y", "z", "background_knowledge", ()),
+        causal.OrientationEvidence("x", "z", "meek_r2", ("y",)),
     )
 
 

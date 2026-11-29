@@ -1,0 +1,65 @@
+Adapted from MLX 90846adf0766785fb6560a6dedd32b1557b5794c for the pinned
+complex64_t kernels. Scale by the larger lane before forming the norm.
+
+diff --git a/mlx/backend/metal/kernels/utils.h b/mlx/backend/metal/kernels/utils.h
+--- a/mlx/backend/metal/kernels/utils.h
++++ b/mlx/backend/metal/kernels/utils.h
+@@ -357,6 +357,23 @@ inline complex64_t log1p(complex64_t in) {
+   }
+ }
+ 
++inline float scaled_complex_magnitude(float x, float y) {
++  if (metal::isinf(x) || metal::isinf(y)) {
++    return metal::numeric_limits<float>::infinity();
++  }
++  if (metal::isnan(x) || metal::isnan(y)) {
++    return metal::numeric_limits<float>::quiet_NaN();
++  }
++  const float ax = metal::fabs(x);
++  const float ay = metal::fabs(y);
++  const float hi = metal::fmax(ax, ay);
++  if (hi == 0.0f) {
++    return 0.0f;
++  }
++  const float ratio = metal::fmin(ax, ay) / hi;
++  return hi * metal::precise::sqrt(1.0f + ratio * ratio);
++}
++
+ ///////////////////////////////////////////////////////////////////////////////
+ // SIMD shuffle ops
+ ///////////////////////////////////////////////////////////////////////////////
+diff --git a/mlx/backend/metal/kernels/unary_ops.h b/mlx/backend/metal/kernels/unary_ops.h
+--- a/mlx/backend/metal/kernels/unary_ops.h
++++ b/mlx/backend/metal/kernels/unary_ops.h
+@@ -34,7 +34,7 @@ struct Abs {
+     return x;
+   };
+   complex64_t operator()(complex64_t x) {
+-    return {metal::precise::sqrt(x.real * x.real + x.imag * x.imag), 0};
++    return {scaled_complex_magnitude(x.real, x.imag), 0};
+   };
+ };
+ 
+@@ -325,8 +325,8 @@ struct Sign {
+     if (x == complex64_t(0)) {
+       return x;
+     }
+-    return x /
+-        (complex64_t)metal::precise::sqrt(x.real * x.real + x.imag * x.imag);
++    const float r = scaled_complex_magnitude(x.real, x.imag);
++    return {x.real / r, x.imag / r};
+   };
+ };
+ 
+diff --git a/mlx/backend/metal/kernels/binary_ops.h b/mlx/backend/metal/kernels/binary_ops.h
+--- a/mlx/backend/metal/kernels/binary_ops.h
++++ b/mlx/backend/metal/kernels/binary_ops.h
+@@ -252,7 +252,7 @@ struct Power {
+       return {0.0, 0.0};
+     }
+     auto x_theta = metal::atan2(x.imag, x.real);
+-    auto x_ln_r = 0.5 * metal::log(x.real * x.real + x.imag * x.imag);
++    auto x_ln_r = metal::log(scaled_complex_magnitude(x.real, x.imag));
+     auto mag = metal::exp(y.real * x_ln_r - y.imag * x_theta);
+     auto phase = y.imag * x_ln_r + y.real * x_theta;
+     return {mag * metal::cos(phase), mag * metal::sin(phase)};

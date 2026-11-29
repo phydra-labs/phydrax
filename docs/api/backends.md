@@ -356,9 +356,10 @@ poisons the partition so later admission cannot report clean reuse.
 
 ::: phydrax.backends.CudaIssueSeverity
 
-`frontend_index_patch_identity()` returns detached source-qualified frontend
-evidence without initializing a device. It is diagnostic provenance, not proof
-of GPU execution.
+`frontend_index_patch_identity()` returns detached evidence for the authenticated
+JAX NumPy indexing, lax slicing, and index-width sources and the Phydrax patch.
+It does not initialize a device. A source match records frontend compatibility,
+not GPU execution or physical qualification.
 
 ::: phydrax.backends.frontend_index_patch_identity
 

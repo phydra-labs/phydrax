@@ -88,10 +88,9 @@ def _ordered_squared_norm(relative: Array) -> Array:
     optimization barriers: no FMA or reassociation can change the schedule.
     Correctly rounded subtraction is monotone; on a non-periodic axis the
     nearest box endpoint has no larger absolute rounded displacement than any
-    contained point. Squaring and the identical ordered positive additions
-    preserve that inequality (including underflow). Periodic axes contribute
-    zero to bounds. Thus the computed bound <= the computed candidate distance,
-    without an epsilon, even at a one-ulp tied boundary.
+    contained point. Given componentwise bounds, squaring and the identical
+    ordered positive additions preserve the inequality, including underflow.
+    This requires no epsilon, even at a one-ulp tied boundary.
     """
     total = jnp.zeros(relative.shape[:-1], dtype=relative.dtype)
     for axis in range(relative.shape[-1]):
@@ -99,6 +98,30 @@ def _ordered_squared_norm(relative: Array) -> Array:
         square = jax.lax.optimization_barrier(component * component)
         total = jax.lax.optimization_barrier(total + square)
     return total
+
+
+def _periodic_interval_bound(
+    point: Array, lower: Array, upper: Array, periods: Array
+) -> Array:
+    """Bound the executed CPU wrap on axes with a normal represented period."""
+    # The candidate rounds target-minus-source before wrapping. Monotone
+    # subtraction encloses that *rounded* displacement in [first, last].
+    first = jax.lax.optimization_barrier(point - upper)
+    last = jax.lax.optimization_barrier(point - lower)
+    zero = jnp.asarray(0, dtype=point.dtype)
+    reach = jnp.maximum(-first, last)
+    # If reach <= period, division has magnitude <= 1 (also < 1.5 if lowered
+    # to a rounded reciprocal and multiply; the reciprocal is finite normal).
+    # The only possible rounded multipliers are -1, 0, +1. Their products with
+    # period are exact, so contraction cannot change the residual. The minimum
+    # rounded distance from the interval to any of those centers is safe even
+    # when rounding selects either side of a half-box tie.
+    to_zero = jnp.maximum(jnp.maximum(first, -last), zero)
+    # For reach > period no image bound is certified: this term clips to zero.
+    # FTZ preserves monotonicity (signed zero squares to zero); a flushed
+    # residual cannot have a nonzero bound squared from a smaller residual.
+    to_seam = jnp.maximum(periods - reach, zero)
+    return jnp.minimum(to_zero, to_seam)
 
 
 @final
@@ -283,8 +306,9 @@ class BVHNeighborQueryResult(NonTrainableState, StrictModule):
 class BVHNeighborQueryPlan(StrictModule):
     """Exact logical point neighbors ordered by (distance, full stable ID).
 
-    Periodic pruning uses zero on periodic axes and is exact but weak. Selection
-    is nondifferentiable; consumers recompute geometry from live sources.points.
+    CPU pruning also uses a periodic axis when its rounded box displacements
+    fit within one normal period of zero; otherwise that axis contributes zero.
+    Selection is nondifferentiable; consumers recompute live geometry.
     """
 
     source_plan: BVHSourcePlan = eqx.field(static=True)
@@ -377,7 +401,14 @@ def _bvh_query(
     targets = jax.lax.stop_gradient(targets)
     points = jax.lax.stop_gradient(sources.points)
     radii = jax.lax.stop_gradient(radii)
-    lengths = plan.source_plan.periodic_lengths
+    lengths = plan.source_plan.periodic_lengths or ()
+    periods = np.asarray(
+        tuple(1.0 if length is None else length for length in lengths),
+        dtype=targets.dtype,
+    )
+    periodic = np.asarray(tuple(length is not None for length in lengths), dtype=np.bool_)
+    bounded_axes = periodic & (periods >= np.finfo(targets.dtype).tiny)
+    use_periodic_bound = bool(np.any(bounded_axes))
     valid_target = _geometry_valid(targets) & (radii >= 0) & ~jnp.isnan(radii)
 
     def node_distance(point: Array, node: Array) -> Array:
@@ -385,11 +416,20 @@ def _bvh_query(
         relative = jnp.where(
             point < lower, lower - point, jnp.where(point > upper, upper - point, 0)
         )
-        if lengths is not None:
-            periodic = jnp.asarray(
-                tuple(length is not None for length in lengths), dtype=jnp.bool_
-            )
-            relative = jnp.where(periodic, jnp.asarray(0, dtype=point.dtype), relative)
+        if lengths:
+            fallback = jnp.where(periodic, jnp.asarray(0, dtype=point.dtype), relative)
+            relative = fallback
+            if use_periodic_bound:
+                relative = jax.lax.platform_dependent(
+                    cpu=lambda: jnp.where(
+                        bounded_axes,
+                        _periodic_interval_bound(
+                            point, lower, upper, jnp.asarray(periods)
+                        ),
+                        fallback,
+                    ),
+                    default=lambda: fallback,
+                )
         return _ordered_squared_norm(relative)
 
     def query(
@@ -399,15 +439,9 @@ def _bvh_query(
         def distance(value: Array, items: Array) -> Array:
             # Same target-minus-source minimum image as the Morton and graph routes.
             relative = jax.lax.optimization_barrier(value - points[items])
-            if lengths is not None:
-                periods = jnp.asarray(
-                    tuple(1.0 if length is None else length for length in lengths),
-                    dtype=value.dtype,
-                )
-                periodic = jnp.asarray(
-                    tuple(length is not None for length in lengths), dtype=jnp.bool_
-                )
-                wrapped = relative - jnp.round(relative / periods) * periods
+            if lengths:
+                periods_array = jnp.asarray(periods)
+                wrapped = relative - jnp.round(relative / periods_array) * periods_array
                 relative = jnp.where(periodic, wrapped, relative)
             return _ordered_squared_norm(relative)
 

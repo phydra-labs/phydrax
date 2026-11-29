@@ -82,6 +82,25 @@ structure. JAX's stock high-level `jax.numpy` operations (`searchsorted`,
 `nonzero`, `ldexp`, `frexp`) are admitted by exact operation type with their
 mathematical derivative structure; any other high-level operation fails.
 
+For a scatter, `clip` clamps each window's start so the whole window fits;
+`drop` (or `fill`) skips the whole window if it does not fit. A dropped
+window leaves the operand dependencies intact. An in-range replacement drops
+the corresponding operand dependency but retains every possible writer when
+updates overlap; their storage order does not determine which value JAX selects.
+Combining scatters retain dependencies on the operand and all possible updates.
+Small bounded sets of runtime indices are enumerated; when their destinations
+cannot be resolved within the tracing limit, every output conservatively
+includes the dependencies of the operand and updates. An index operand carrying
+nonzero derivative dependencies is not admitted by this rule.
+
+An out-of-range window with statically known indices and `promise_in_bounds`
+is rejected. If bounded runtime indices might violate the promise, tracing
+does not use it to infer a precise pattern. Neither conservative tracing nor
+compression makes an invalid promise safe to execute.
+
+A scan of length zero preserves the initial carry dependencies and contributes
+no structural rows for the empty stacked outputs.
+
 ```python
 space = phx.linalg.ArraySpace((4,), dtype=jnp.float64)
 

@@ -49,6 +49,7 @@ from phydrax.atomistic.interchange import (
     TrustedTorchPickleSource,
 )
 from phydrax.interchange import pin_executable
+from tests._support.atomistic_periodic import assert_partial_periodic_response
 from tests._support.mace_source import (
     admitted_source,
     assert_matches_oracle,
@@ -2164,6 +2165,19 @@ def test_committed_family_fixture_matches_its_provider_evaluation(
                 -fixture[prefix + "virials"][0],
                 FLOAT64_GATES["stress"],
             )
+
+
+def test_native_mace_slab_stress_is_tensile_and_rotates_with_cartesian_geometry() -> None:
+    # The pinned provider worker takes a single periodic flag, not mixed axes.
+    # Only the parameter fixture comes from mace-torch; this geometry is native.
+    model = committed_source_potential("two_scale_shift")
+    assert_partial_periodic_response(
+        model,
+        np.asarray([8, 1, 1], dtype=np.int32),
+        np.asarray([[0.2, 0.7, 0.3], [2.1, 0.93, 0.46], [0.79, 0.21, 2.15]]),
+        np.asarray([[2.65, 0.26, -0.17], [0.41, 6.2, 0.29], [0.72, -0.21, 2.51]]),
+        np.asarray([True, False, True]),
+    )
 
 
 @pytest.mark.parametrize("release", sorted(_COMMITTED_FAMILY_CASES))

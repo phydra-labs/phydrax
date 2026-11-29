@@ -26,7 +26,12 @@ def loader_tree(tmp_path: Path) -> Path:
 
 
 def _run(
-    script: str, cwd: Path, *, pythonpath: Path | None = None, platforms: str = ""
+    script: str,
+    cwd: Path,
+    *,
+    pythonpath: Path | None = None,
+    platforms: str = "",
+    script_args: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     environment = dict(os.environ)
     environment["JAX_PLATFORMS"] = platforms
@@ -34,8 +39,9 @@ def _run(
         environment["PYTHONPATH"] = str(pythonpath)
     else:
         environment.pop("PYTHONPATH", None)
+    interpreter_flags = ["-I"] if pythonpath is None else []
     return subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, *interpreter_flags, "-c", script, *script_args],
         cwd=cwd,
         env=environment,
         capture_output=True,
@@ -125,7 +131,10 @@ def test_installed_runtime_registers_before_callbacks_and_executes(
 ) -> None:
     completed = _run(
         """
+import hashlib
+import json
 import sys
+from pathlib import Path
 import jax
 from jax._src import xla_bridge
 seen = []
@@ -135,29 +144,78 @@ xla_bridge.register_plugin_callbacks(callback)
 from phydrax_cuda13_pjrt import plugin, runtime
 record = runtime.installation_record()
 assert record.jax_version == record.jaxlib_version == "0.12.0"
+lock_bytes = Path(sys.argv[1]).read_bytes()
+lock = json.loads(lock_bytes)
+lock_sha256 = hashlib.sha256(lock_bytes).hexdigest()
+manifest = json.loads(Path(record.manifest_path).read_bytes())
+assert manifest["sources_lock_sha256"] == lock_sha256
+assert manifest["native_build"]["sources_lock_sha256"] == lock_sha256
+for field in ("sources", "patches", "toolchain"):
+    assert manifest[field] == lock[field], field
+assert record.capabilities == tuple(lock["capabilities"])
 assert not xla_bridge.backends_are_initialized()
 devices = jax.devices("cuda")
-assert len(devices) == 1 and devices[0].platform == "gpu"
+assert len(devices) == 1
+device = devices[0]
+assert device.platform == "gpu"
+assert device.device_kind == "NVIDIA GeForce RTX 5090 Laptop GPU"
 assert plugin.bootstrap_state().status == "registered"
 assert len(seen) == 1 and seen[0] is xla_bridge._backend_factories["cuda"].c_api
 assert "phydrax" not in sys.modules
 import jax.numpy as jnp
+import numpy as np
 value = jax.jit(lambda x: x @ x)(jnp.eye(16, dtype=jnp.float32))
 value.block_until_ready()
-assert all(device.platform == "gpu" for device in value.devices())
+assert value.devices() == {device}
 assert float(jnp.trace(value)) == 16.0
-assert any(item.distribution == "phydrax-cuda13-pjrt" for item in runtime.mapped_libraries())
+
+# A non-aliasing copy of an already resident buffer, not a fresh host upload
+# or a JIT identity that the compiler can eliminate.
+expected = np.arange(257, dtype=np.int32) * np.int32(13) - np.int32(128)
+source = jax.device_put(expected, device).block_until_ready()
+assert source.devices() == {device}
+with jax.transfer_guard("disallow"):
+    copied = jax.device_put(source, device, may_alias=False).block_until_ready()
+assert copied is not source
+assert copied.devices() == {device}
+assert (
+    source.sharding.memory_kind
+    == copied.sharding.memory_kind
+    == device.default_memory().kind
+)
+readback = jax.device_get(copied)
+np.testing.assert_array_equal(readback, expected, strict=True)
+
+plugin_path = Path(next(asset.path for asset in record.assets if asset.role == "pjrt")).resolve()
+assert any(
+    item.distribution == record.distribution and Path(item.path) == plugin_path
+    for item in runtime.mapped_libraries()
+)
+driver_version = runtime.driver_version()
+identity = runtime.runtime_identity()
+print(json.dumps({
+    "build_id": record.build_id,
+    "sources_lock_sha256": lock_sha256,
+    "kernel_wheel": manifest["kernel_wheel"],
+    "driver_api_version": driver_version,
+    "runtime_identity": identity._asdict(),
+    "device": device.device_kind,
+    "device_id": device.id,
+    "memory_kind": copied.sharding.memory_kind,
+    "copy_bytes": readback.nbytes,
+    "readback_sha256": hashlib.sha256(readback.tobytes()).hexdigest(),
+}, sort_keys=True))
 """,
         tmp_path,
         platforms="cuda",
+        script_args=(str(ROOT / "native/cuda13_pjrt/sources.lock.json"),),
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+    print(completed.stdout, end="")
 
 
 @pytest.mark.parametrize("hook", ["backends", "register_backend_factory", "source"])
-def test_hook_admission_failure_repeatedly_refuses(
-    loader_tree: Path, hook: str
-) -> None:
+def test_hook_admission_failure_repeatedly_refuses(loader_tree: Path, hook: str) -> None:
     completed = _run(
         f"""
 import functools

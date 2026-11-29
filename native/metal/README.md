@@ -33,6 +33,15 @@ retain the exact build and hardware qualification reports for each artifact.
   and admitted GPU custom calls remain. This is not a GPU factorization claim.
   Shape-derived immutable FFT planning tables are host preparation, not execution
   of the caller's numerical arrays on CPU.
+- Metal complex64 division scales intermediate products when necessary to avoid
+  overflow and underflow before rounding the result. Zero divisors and nonfinite
+  operands keep the prior direct complex division formula. Complex magnitude
+  uses the larger component as a scale; it returns positive zero for zero and
+  positive infinity if either component is infinite, even if the other is NaN.
+- For an FFT axis of length one, complex-to-complex transforms share the input
+  buffer; real transforms use a typed GPU copy. RFFT produces complex64 with a
+  zero imaginary component on that step, and IRFFT takes the real component
+  of the inverse result on that step. This applies inside multi-axis FFTs too.
 - Bitwise XOR reductions are exact at the declared bool or integer width through
   the strict custom reduction shader; they are not a parallel-reduction or
   performance claim.
@@ -147,6 +156,11 @@ branches), XOR and lineage, and optimized-program inspection cases. Each device
 file runs in its own process with `JAX_PLATFORMS=mps` and `JAX_ENABLE_X64=1`;
 host-only import cases run separately. Do not switch backends after numerical
 imports have initialized JAX.
+
+The required Metal math cases cover wide-range complex64 arithmetic and a
+scaled triangular solve, plus real and complex singleton FFTs. These cases
+must run on the rebuilt companion with a fresh source and build identity;
+historical wheel receipts are not evidence for the backports.
 
 Run performance campaigns only after numerical and lifecycle qualification,
 without concurrent builds or tests. Preserve preparation, lowering, compilation,

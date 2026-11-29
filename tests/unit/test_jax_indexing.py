@@ -204,6 +204,48 @@ for size in (1, 3):
     )
 
 
+def test_normalized_narrow_indices_keep_fill_drop_and_transpose_on_shared_lowerings() -> (
+    None
+):
+    _run_contract(
+        _INSTALL_FRONTEND
+        + """
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+module.register_gather_lowering("cpu")
+module.register_scatter_lowering("cpu")
+jax.config.update("jax_numpy_dtype_promotion", "strict")
+values = np.arange(800, dtype=np.float32).reshape(200, 4)
+rows = np.asarray([-1, -128, -1, 127], np.int8)
+cols = np.asarray([-1, 0, -5, 2], np.int8)
+updates = np.asarray([20, 30, 50, 70], np.float32)
+valid = ([199, 72, 127], [3, 0, 2])
+seed = np.asarray([2, 3, 5, 7], np.float32)
+
+@jax.jit
+def project(a, u, r, c):
+    at = a.at[r, c]
+    return at.get(mode="fill", fill_value=-99), at.set(u, mode="drop")
+
+def with_indices(a, u):
+    return project(a, u, rows, cols)
+
+(read, written), transpose = jax.vjp(with_indices, jnp.asarray(values), jnp.asarray(updates))
+np.testing.assert_array_equal(read, [799, 288, -99, 510])
+expected = values.copy()
+expected[valid] = updates[[0, 1, 3]]
+np.testing.assert_array_equal(written, expected)
+da, du = transpose((jnp.asarray(seed), jnp.asarray(values)))
+expected = values.copy()
+expected[valid] = seed[[0, 1, 3]]
+np.testing.assert_array_equal(da, expected)
+np.testing.assert_array_equal(du, [799, 288, 0, 510])
+"""
+    )
+
+
 def test_other_modes_extended_dtypes_and_empty_shapes_keep_jax_semantics() -> None:
     _run_contract("""
 import jax

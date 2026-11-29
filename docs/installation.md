@@ -29,16 +29,22 @@ JAX 0.12.0 / JAXlib 0.11.2 combination described below. On x86-64, upstream
 wheels require AVX2 and FMA (Intel Haswell or newer). The NumPy and SciPy
 requirements already exceed JAX 0.12's minimums.
 
-Phydrax installs a source-guarded correction for the premature narrowing of wide
-indexing addresses observed in JAX 0.12.0, within the declared version range.
-Compatibility is checked against the audited upstream implementation, not its
-release number. Import Phydrax
-before initializing a JAX backend or tracing numerical functions, and restart
-the process after changing either package. The correction preserves public JAX
-callables and delegates indexing layout to the original private frontend;
-unknown upstream source or a conflicting patch is refused. Its identity is
-recorded in installed-wheel and benchmark evidence. Reprepare compiler-bound
-artifacts rather than reusing evidence from an unpatched frontend.
+Phydrax authenticates the JAX 0.12.0 indexing sources before repairing premature
+address narrowing and negative-index normalization. A signed array index is
+widened before wrapping when the axis length cannot fit its dtype: for example,
+`int8(-1)` selects element 199 on an axis of length 200. This covers array
+indexing, `.at` updates, `jnp.take` in fill/wrap modes, and raw lax dynamic
+slices and updates when negative indexing is enabled. `jnp.take(mode="clip")`
+still does not wrap. `jnp.take_along_axis` already widens in the audited JAX
+source and is not patched.
+
+Import Phydrax before initializing a JAX backend or tracing numerical
+functions, and restart the process after changing either package. Public JAX
+callables are retained; unknown source, foreign route bindings, and conflicting
+patches are refused. The expanded frontend identity changes benchmark and
+installed-wheel fingerprints. Old snapshots remain historical evidence;
+reprepare compiler-bound artifacts and rerun device qualification rather than
+relabeling earlier evidence for the new frontend.
 
 GPU and MPI qualification is specific to the recorded software and hardware
 stack. The JAX/JAXlib 0.11.2 results below remain historical evidence, not

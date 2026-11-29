@@ -67,6 +67,50 @@ as exhausting candidate storage; capacity failures retain their own evidence.
 Conditioned source mixtures and other discrete selections are fixed for a
 continuous derivative request.
 
+### AIMNet2 features without energy
+
+Call `AIMNet2Potential.evaluate_features(inputs, request)` with an
+`AtomisticGraphInputs` and an explicit `AtomisticObservableRequest`. For example:
+
+```python
+from phydrax.atomistic import (
+    AtomisticGraphInputs,
+    AtomisticObservable,
+    AtomisticObservableRequest,
+)
+
+graph = payload.graph(cutoff=model.configuration.aev_cutoff)
+inputs = AtomisticGraphInputs(
+    graph,
+    model.scale,
+    species_kind=model.capabilities.species_kind,
+    conditioning=conditioning,
+)
+features = model.evaluate_features(
+    inputs,
+    AtomisticObservableRequest(
+        (AtomisticObservable.NODE_EMBEDDINGS, AtomisticObservable.CHARGES)
+    ),
+)
+charges = features.observable(AtomisticObservable.CHARGES)
+```
+
+Prepare `payload` to cover at least `model.configuration.aev_cutoff`. This path
+executes the same AEV, message-passing, and charge-equilibration passes as full
+inference, but no energy, pair, moment, or dispersion output heads. It accepts
+`NODE_EMBEDDINGS`, `CHARGES`, `CHARGE_RESIDUAL`, and `SPIN_CHARGES` (two-channel
+models only). `charges.available` is per case; use `inputs.atom_mask` for atom
+padding. The model's scale, species, conditioning, graph validity, and
+noncoincident-geometry requirements still apply.
+
+The result has `energy_available=False` and `atom_energy_complete=False`.
+Energy, atom energy, and all other non-feature ports refuse, as do nonempty
+`request.derivatives`. You can use JAX transformations on the numerical feature
+values on fixed admitted routes; that does not declare derivative admission or
+extend the scalar-potential regularity contract. `evaluate_graph` still always
+computes energy and requires a graph covering `model.configuration.cutoff`,
+which can exceed the AEV cutoff.
+
 ## Higher-order response
 
 `prepare_atomistic_hessian` is the host identity/preparation boundary;
@@ -158,6 +202,10 @@ Coulomb radius stays declared, so an AEV radius below it is refused. Each row
 records the realized local radius and every distinct declared radius. Missing
 source-build attestation or provider/hardware prerequisites remain explicit rather
 than being replaced by an invented identity or a random fixture.
+
+For AIMNet2, the opt-in `--workloads aimnet2-features` compares feature-only
+lowering and execution with full energy plus the same properties on one graph,
+so topology changes do not account for differences in compiler work.
 
 Each measured workload retains the canonical `PhaseMemoryEvidence` payload:
 bracketing RSS and device allocator observations, interval-sampled peaks, sample

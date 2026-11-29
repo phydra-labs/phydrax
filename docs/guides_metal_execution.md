@@ -265,7 +265,8 @@ The installed-wheel qualifier in `tools/qualify_metal_wheels.py` creates a fresh
 environment outside the checkout, verifies installed-file hashes and the current
 native source closure, and runs the mandatory primitive, scientific, import,
 lifetime, custom-call admission, XOR and lineage, and optimized-program
-inspection cases (401 installed-wheel cases) in isolated processes. Missing,
+inspection cases in isolated processes. The current inventory includes scaled
+complex arithmetic, singleton real FFTs, and narrow signed indexing. Missing,
 skipped, duplicated, stale, or failed cases cannot produce a successful
 campaign. Its source/build and hardware identities are necessary to interpret
 any results.
@@ -349,6 +350,19 @@ policy was not bypassed, and no launch-count speedup is claimed. Instrumented
 trace timings are excluded from the table. Each benchmark process used a fresh
 JAX cache; the MLX cache was not reset. There is no cold Metal compiler-cache
 claim, and unsupported compiler estimates remain unknown.
+
+### Scientific-kernel companion
+
+The scientific-kernel wheel pair is qualified for the 32-core Apple M1 Max
+on macOS 26.1 with JAX/JAXlib 0.12.0. The installed-wheel receipt records
+412 mandatory passes and the standalone scientific example on the physical
+`mps` device. Its build ID is
+`6dcde7619e9b9c2453a74ac474c80b3cb3489cd2cacb62f40aa888f33708f96a`.
+`benchmarks/metal_scientific_build.json` and
+`benchmarks/metal_scientific_qualification.json` contain the build inputs,
+wheel digests, precision profile, and device-bound evidence. This record does
+not extend to another wheel with the same version string or to a different
+device or operating-system stack.
 
 ### Runtime-completion companion
 

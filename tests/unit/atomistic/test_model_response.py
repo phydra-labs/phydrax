@@ -21,6 +21,8 @@ from phydrax.atomistic import (
     AtomisticGraphPayload,
     AtomisticObservable,
     AtomisticObservableRequest,
+    AtomisticStressConvention,
+    energy_and_forces,
 )
 from phydrax.atomistic._distillation import ATOMISTIC_HVP_TRAINING_REQUEST
 from phydrax.atomistic._hessian import (
@@ -28,7 +30,8 @@ from phydrax.atomistic._hessian import (
     bind_atomistic_hessian,
     prepare_atomistic_hessian,
 )
-from phydrax.nn.atomistic import PreparedUMAMergedModel, UMAPotential
+from phydrax.discretization import ParticleImageCapacity
+from phydrax.nn.atomistic import PaiNNPotential, PreparedUMAMergedModel, UMAPotential
 from tests._support.atomistic_model_families import (
     family_scenario,
     finite_execution,
@@ -221,3 +224,91 @@ def test_frozen_merged_hessian_is_traceable_and_has_no_trainable_surface() -> No
             request=MIXED,
             policy=AE,
         )
+
+
+def test_stress_is_available_only_for_requested_nonsingular_periodic_cases() -> None:
+    coordinates = np.asarray([[0.2, 0.24, 0.3], [0.9, 0.3, 0.4], [0.12, 1.03, 0.44]])
+    finite = water_batch(coordinates[None])
+    cell = np.asarray([[2.3, 0.3, 0.1], [0.4, 5.7, -0.15], [0.71, -0.23, 2.4]])
+    collapsed = cell.copy()
+    collapsed[1] = 0
+    positions = np.stack(
+        (coordinates, coordinates, coordinates, coordinates + [6.0, -3.2, 2.1])
+    )
+    batch = AtomisticBatch(
+        np.broadcast_to(np.asarray(finite.atomic_numbers), positions.shape[:2]),
+        positions,
+        np.broadcast_to(np.asarray(finite.masses), positions.shape[:2]),
+        finite.scale,
+        cells=np.stack((cell, np.zeros_like(cell), collapsed, cell)),
+        periodic_axes=np.asarray(
+            [
+                [True, False, True],
+                [False, False, False],
+                [True, False, True],
+                [False, False, False],
+            ]
+        ),
+    )
+    model = PaiNNPotential(
+        batch.scale,
+        cutoff=2.6,
+        feature_count=4,
+        interaction_count=1,
+        radial_basis_count=3,
+    )
+    execution = AtomisticGraphExecutionPlan(
+        32,
+        maximum_dense_atoms=3,
+        image_capacity=ParticleImageCapacity(
+            maximum_particles_per_cell=8,
+            maximum_edges=128,
+            maximum_degree=32,
+            maximum_images=125,
+        ),
+    )
+    payload = AtomisticGraphLayout.for_batch(
+        batch, execution, cutoff=model.configuration.cutoff
+    ).prepare(batch)
+    prediction = energy_and_forces(
+        model,
+        batch,
+        execution,
+        payload=payload,
+        compute_stress=True,
+        stress_case_mask=np.asarray([True, False, False, False]),
+    )
+    np.testing.assert_array_equal(prediction.successful, [True, True, True, True])
+    np.testing.assert_array_equal(
+        prediction.stress_available, [True, False, False, False]
+    )
+    assert prediction.stress is not None
+    stress = np.asarray(prediction.stress)
+    assert np.all(np.isfinite(stress[0])) and np.all(np.isnan(stress[1:]))
+    assert prediction.provenance.stress_conventions == (
+        AtomisticStressConvention.CAUCHY_TENSION_POSITIVE_EMBEDDING_VOLUME,
+        None,
+        None,
+        None,
+    )
+    # A collapsed nonperiodic row does not change the slab interactions;
+    # likewise a finite molecule neither sees the embedding nor its origin.
+    np.testing.assert_allclose(prediction.energy[0], prediction.energy[2], atol=1e-12)
+    np.testing.assert_allclose(prediction.forces[0], prediction.forces[2], atol=1e-12)
+    np.testing.assert_allclose(prediction.energy[1], prediction.energy[3], atol=1e-12)
+    np.testing.assert_allclose(prediction.forces[1], prediction.forces[3], atol=1e-12)
+
+    refused = atomistic_energy_derivatives(
+        model,
+        payload,
+        batch.positions,
+        compute_stress=True,
+        stress_case_mask=np.asarray([True, True, True, True]),
+    )
+    np.testing.assert_array_equal(refused.successful, [True, False, False, False])
+    np.testing.assert_array_equal(refused.stress_available, [True, False, False, False])
+    assert refused.stress is not None
+    assert np.all(np.isnan(np.asarray(refused.stress)[1:]))
+    np.testing.assert_allclose(refused.stress[0], stress[0], rtol=0, atol=1e-12)
+    with pytest.raises(ValueError, match="requires explicit periodic cell data"):
+        energy_and_forces(model, finite, finite_execution(3), compute_stress=True)

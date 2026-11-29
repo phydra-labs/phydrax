@@ -3,13 +3,14 @@
 #
 
 from fractions import Fraction
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
 import mpmath
 import numpy as np
 import pytest
+from jax.typing import DTypeLike
 
 import phydrax as phx
 
@@ -149,3 +150,120 @@ def test_integer_index_arithmetic_folds_with_lax_semantics(case: str) -> None:
     assert np.array_equal(_traced_pattern(plan, (_SIZE, _SIZE)), expected)
     runtime = np.asarray(jax.jacfwd(function)(point, None))
     assert np.array_equal(runtime != 0, expected)
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("differentiate", ("fwd", "rev"))
+@pytest.mark.parametrize("mode", ("drop", "clip"))
+@pytest.mark.parametrize(
+    ("start", "dtype"),
+    (
+        (2**63 - 1, jnp.int64),
+        (2**63, jnp.uint64),
+        (2**64 - 1, jnp.uint64),
+    ),
+)
+def test_structural_scatter_checks_full_width_starts_before_narrowing(
+    start: int, dtype: DTypeLike, mode: str, differentiate: Literal["fwd", "rev"]
+) -> None:
+    indices = jnp.asarray([start], dtype=dtype)
+    dims = jax.lax.ScatterDimensionNumbers((0,), (), (0,))
+    point = jnp.arange(1, 8, dtype=jnp.float64)
+    source = phx.linalg.ArraySpace((7,), dtype=point.dtype)
+    target = phx.linalg.ArraySpace((5,), dtype=point.dtype)
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        return jax.lax.scatter_add(value[:5], indices, value[5:], dims, mode=mode)
+
+    expected = np.eye(5, 7, dtype=np.float64)
+    if mode == "clip":
+        expected[3, 5] = expected[4, 6] = 1.0
+    plan = phx.sparse.compile_sparse_jacobian(
+        function, point, source=source, target=target, mode=differentiate, compiler="auto"
+    )
+    np.testing.assert_array_equal(_traced_pattern(plan, expected.shape), expected != 0)
+    direction = point[::-1]
+    value, jvp = jax.jvp(lambda x: function(x, None), (point,), (direction,))
+    np.testing.assert_array_equal(value, expected @ np.asarray(point))
+    np.testing.assert_array_equal(jvp, expected @ np.asarray(direction))
+    operator = plan.operator(point)
+    np.testing.assert_array_equal(operator.mv(direction), jvp)
+    cotangent = jnp.arange(2, 7, dtype=point.dtype)
+    # The exact transpose of the closed-form Jacobian is independent of
+    # backend gather behavior in raw JAX's scatter-add transpose.
+    np.testing.assert_array_equal(
+        operator.transpose_mv(cotangent), expected.T @ np.asarray(cotangent)
+    )
+
+
+@pytest.mark.parametrize("start", (3, 4, 2**64 - 1))
+def test_structural_scatter_checks_static_in_bounds_promise(start: int) -> None:
+    point = jnp.arange(1, 8, dtype=jnp.float64)
+    source = phx.linalg.ArraySpace((7,), dtype=point.dtype)
+    target = phx.linalg.ArraySpace((5,), dtype=point.dtype)
+    indices = jnp.asarray([start], dtype=jnp.uint64)
+    dims = jax.lax.ScatterDimensionNumbers((0,), (), (0,))
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        return jax.lax.scatter(
+            value[:5], indices, value[5:], dims, mode="promise_in_bounds"
+        )
+
+    if start != 3:
+        with pytest.raises(ValueError, match="PROMISE_IN_BOUNDS"):
+            phx.sparse.compile_sparse_jacobian(
+                function, point, source=source, target=target, compiler="auto"
+            )
+        return
+    plan = phx.sparse.compile_sparse_jacobian(
+        function, point, source=source, target=target, compiler="auto"
+    )
+    expected = np.zeros((5, 7), dtype=np.bool_)
+    expected[np.arange(5), [0, 1, 2, 5, 6]] = True
+    np.testing.assert_array_equal(_traced_pattern(plan, expected.shape), expected)
+
+
+@pytest.mark.strict_jax
+def test_structural_scatter_falls_back_for_uint64_interval_over_capacity() -> None:
+    point = jnp.arange(1, 9, dtype=jnp.float64)
+    source = phx.linalg.ArraySpace((8,), dtype=point.dtype)
+    target = phx.linalg.ArraySpace((5,), dtype=point.dtype)
+    dims = jax.lax.ScatterDimensionNumbers((0,), (), (0,))
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        index = jnp.where(value[7] > 0, jnp.uint64(2**64 - 1), jnp.uint64(3))
+        return jax.lax.scatter(value[:5], index[None], value[5:7], dims, mode="drop")
+
+    plan = phx.sparse.compile_sparse_jacobian(
+        function, point, source=source, target=target, compiler="auto"
+    )
+    expected = np.ones((5, 8), dtype=np.bool_)
+    expected[:, 7] = False
+    np.testing.assert_array_equal(_traced_pattern(plan, expected.shape), expected)
+    for sample in (point, -point):
+        dense = jax.jacfwd(function)(sample, None)
+        np.testing.assert_array_equal(plan.operator(sample).as_dense(), dense)
+
+
+def test_structural_scatter_preserves_scalar_and_zero_sized_updates() -> None:
+    point = jnp.arange(1, 4, dtype=jnp.float64)
+    source = phx.linalg.ArraySpace((3,), dtype=point.dtype)
+    target = phx.linalg.ArraySpace((3,), dtype=point.dtype)
+    empty_vector = jnp.empty((0,), dtype=jnp.int32)
+    scalar_dims = jax.lax.ScatterDimensionNumbers((), (), ())
+    vector_dims = jax.lax.ScatterDimensionNumbers((0,), (), (0,))
+
+    def function(value: jax.Array, _: None) -> jax.Array:
+        scalar = jax.lax.scatter(value[0], empty_vector, value[1], scalar_dims)
+        index = jnp.floor(value[2]).astype(jnp.int32)[None]
+        identity = jax.lax.scatter(value[1:], index, value[:0], vector_dims, mode="drop")
+        return jnp.concatenate((scalar[None], identity))
+
+    expected = np.asarray([[0, 1, 0], [0, 1, 0], [0, 0, 1]], dtype=np.bool_)
+    plan = phx.sparse.compile_sparse_jacobian(
+        function, point, source=source, target=target, compiler="auto"
+    )
+    np.testing.assert_array_equal(_traced_pattern(plan, expected.shape), expected)
+    dense = jax.jacfwd(function)(point, None)
+    np.testing.assert_array_equal(dense != 0, expected)
+    np.testing.assert_array_equal(plan.operator(point).as_dense(), dense)

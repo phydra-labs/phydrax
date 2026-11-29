@@ -8,15 +8,18 @@ import numpy as np
 import pytest
 
 import phydrax as phx
+from phydrax._differentiation import DerivativeSurface, DifferentiationRequest
 from phydrax.atomistic import (
     AtomicStructure,
     AtomisticBatch,
     AtomisticGraphExecutionPlan,
     AtomisticScaleContract,
+    AtomisticSpeciesKind,
     energy_and_forces,
 )
 from phydrax.atomistic._conditioning import (
     AtomisticConditioning,
+    AtomisticModelOutputs,
     AtomisticObservable,
     AtomisticObservableRequest,
 )
@@ -43,7 +46,7 @@ from phydrax.nn.atomistic._aimnet2_source import (
     externalize_source_long_range,
     SOURCE_COULOMB_CONSTANT,
 )
-from phydrax.units import ANGSTROM, ELECTRONVOLT
+from phydrax.units import ANGSTROM, BOHR, ELECTRONVOLT, ELEMENTARY_CHARGE
 from tests._support.aimnet2_source import (
     RC_S,
     reference_forward,
@@ -64,6 +67,7 @@ ALL = (
     AtomisticObservable.CHARGE_RESIDUAL,
     AtomisticObservable.NODE_EMBEDDINGS,
 )
+FEATURES = ALL[1:]
 
 
 def _reconstruct(
@@ -132,6 +136,292 @@ def _evaluate(
     return model.evaluate_graph(
         inputs, None if request is None else AtomisticObservableRequest(request)
     )
+
+
+def _feature_inputs(
+    graph: AtomisticGraph,
+    conditioning: AtomisticConditioning | None = None,
+    /,
+    *,
+    scale: AtomisticScaleContract = SCALE,
+    species_kind: AtomisticSpeciesKind = AtomisticSpeciesKind.ATOMIC_NUMBER,
+) -> AtomisticGraphInputs:
+    return AtomisticGraphInputs(
+        graph, scale, species_kind=species_kind, conditioning=conditioning
+    )
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_feature_route_short_graph_and_coordinate_jvp(channels: int) -> None:
+    model, _, _ = _model(channels=channels, dispersion=True, moments=True)
+    # Only the full graph contains pairs between the distant atom and the rest.
+    displaced = POSITIONS.copy()
+    displaced[-1, 0] = 4.0
+    batch = AtomisticBatch.from_structure(_structure(positions=displaced))
+    conditions = {"charge": [1.0]}
+    observables: tuple[AtomisticObservable, ...] = FEATURES
+    if channels == 2:
+        conditions["multiplicity"] = [3.0]
+        observables = (*observables, AtomisticObservable.SPIN_CHARGES)
+    conditioning = _conditioning(model, batch, **conditions)
+    request = AtomisticObservableRequest(observables)
+    short_radius = model.configuration.aev_cutoff
+    full_radius = model.configuration.cutoff
+    assert short_radius < full_radius
+    short_payload = AtomisticGraphLayout.for_batch(
+        batch, EXECUTION, cutoff=short_radius
+    ).prepare(batch)
+    full_payload = AtomisticGraphLayout.for_batch(
+        batch, EXECUTION, cutoff=full_radius
+    ).prepare(batch)
+
+    @eqx.filter_jit
+    def short_evaluation(positions: jax.Array, /) -> AtomisticModelOutputs:
+        graph = short_payload.graph(cutoff=short_radius, positions=positions)
+        return model.evaluate_features(_feature_inputs(graph, conditioning), request)
+
+    short = short_evaluation(batch.positions)
+    assert bool(short.successful[0])
+    assert not short.energy_available
+    assert not short.atom_energy_complete
+    assert {field.observable for field in short.additional} == set(observables)
+    with pytest.raises(ValueError, match="no scalar potential energy"):
+        _ = short.energy
+    with pytest.raises(ValueError, match="no atomic energy"):
+        _ = short.atom_energy
+    short_graph = short_payload.graph(cutoff=short_radius)
+    assert int(short_graph.maximum_neighbor_count[0]) == 2
+    with pytest.raises(ValueError, match="does not cover the AIMNet2 radius"):
+        model.evaluate_graph(_feature_inputs(short_graph, conditioning), request)
+
+    full_graph = full_payload.graph(cutoff=full_radius)
+    assert int(full_graph.maximum_neighbor_count[0]) == 3
+    full = model.evaluate_graph(_feature_inputs(full_graph, conditioning), request)
+    assert full.energy_available and full.atom_energy_complete
+    assert bool(full.successful[0])
+    for observable in observables:
+        actual, expected = short.observable(observable), full.observable(observable)
+        assert actual.port.port_id == expected.port.port_id
+        assert actual.level is expected.level
+        np.testing.assert_array_equal(actual.available, [True])
+        np.testing.assert_array_equal(actual.successful, [True])
+        np.testing.assert_allclose(actual.values, expected.values, rtol=1e-12, atol=1e-13)
+        if observable is AtomisticObservable.NODE_EMBEDDINGS:
+            assert actual.unit is None
+        else:
+            assert actual.unit == ELEMENTARY_CHARGE
+    residual = short.observable(AtomisticObservable.CHARGE_RESIDUAL)
+    assert residual.values.shape == (1, channels)
+    assert residual.port.component_ids == (
+        ("charge",) if channels == 1 else ("alpha", "beta")
+    )
+
+    def feature_values(
+        positions: jax.Array, /, *, feature_only: bool
+    ) -> tuple[jax.Array, ...]:
+        graph = full_payload.graph(cutoff=full_radius, positions=positions)
+        inputs = _feature_inputs(graph, conditioning)
+        evaluate = model.evaluate_features if feature_only else model.evaluate_graph
+        output = evaluate(inputs, request)
+        return tuple(output.observable(observable).values for observable in observables)
+
+    positions = batch.positions
+    direction = (
+        jnp.arange(positions.size, dtype=positions.dtype).reshape(positions.shape) / 10
+    )
+    actual, tangent = jax.jvp(
+        lambda x: feature_values(x, feature_only=True), (positions,), (direction,)
+    )
+    expected, full_tangent = jax.jvp(
+        lambda x: feature_values(x, feature_only=False), (positions,), (direction,)
+    )
+    assert (
+        float(
+            jnp.linalg.norm(
+                tangent[observables.index(AtomisticObservable.NODE_EMBEDDINGS)]
+            )
+        )
+        > 0.0
+    )
+    for primal, full_primal, derivative, full_derivative in zip(
+        actual, expected, tangent, full_tangent, strict=True
+    ):
+        np.testing.assert_allclose(primal, full_primal, rtol=1e-12, atol=1e-13)
+        np.testing.assert_allclose(derivative, full_derivative, rtol=1e-12, atol=1e-13)
+
+
+def test_feature_route_refuses_nonfeature_ports_and_incompatible_inputs() -> None:
+    model, _, _ = _model(dispersion=True, moments=True)
+    batch = AtomisticBatch.from_structure(_structure())
+    graph = _graph(model, batch)
+    conditioning = _conditioning(model, batch, charge=[0.0])
+    inputs = _feature_inputs(graph, conditioning)
+    for observable in (
+        AtomisticObservable.ENERGY,
+        AtomisticObservable.ATOM_ENERGY,
+        AtomisticObservable.SPIN_CHARGES,
+        AtomisticObservable.DIPOLE,
+        AtomisticObservable.QUADRUPOLE,
+        AtomisticObservable.ATOMIC_C6,
+        AtomisticObservable.ATOMIC_POLARIZABILITY,
+    ):
+        with pytest.raises(ValueError, match=f"does not provide.*{observable.value}"):
+            model.evaluate_features(inputs, AtomisticObservableRequest((observable,)))
+
+    charged = (AtomisticObservable.CHARGES,)
+    request = AtomisticObservableRequest(charged)
+    assert (
+        tuple(
+            field.observable
+            for field in model.evaluate_features(inputs, request).additional
+        )
+        == charged
+    )
+    with pytest.raises(ValueError, match="derivative-unsupported.*primal-only"):
+        model.evaluate_features(
+            inputs,
+            AtomisticObservableRequest(
+                charged,
+                derivatives=(
+                    DifferentiationRequest((DerivativeSurface.INPUT,), order=1),
+                ),
+            ),
+        )
+    with pytest.raises(ValueError, match="total-charge conditioning"):
+        model.evaluate_features(_feature_inputs(graph), request)
+    spin_model, _, _ = _model(channels=2)
+    wrong_conditioning = _conditioning(
+        spin_model, batch, charge=[0.0], multiplicity=[1.0]
+    )
+    with pytest.raises(ValueError, match="conditioning specification"):
+        model.evaluate_features(_feature_inputs(graph, wrong_conditioning), request)
+    with pytest.raises(ValueError, match="scale contracts differ"):
+        model.evaluate_features(
+            _feature_inputs(
+                graph, conditioning, scale=AtomisticScaleContract(BOHR, ELECTRONVOLT)
+            ),
+            request,
+        )
+    with pytest.raises(ValueError, match="species identities differ"):
+        model.evaluate_features(
+            _feature_inputs(
+                graph, conditioning, species_kind=AtomisticSpeciesKind.ATOM_TYPE_ID
+            ),
+            request,
+        )
+    radius = model.configuration.aev_cutoff / 2
+    short = AtomisticGraphLayout.for_batch(batch, EXECUTION, cutoff=radius).prepare(batch)
+    with pytest.raises(ValueError, match="does not cover the AIMNet2 AEV radius"):
+        model.evaluate_features(
+            _feature_inputs(short.graph(cutoff=radius), conditioning), request
+        )
+
+
+def test_feature_route_preserves_case_isolation_padding_and_failure_evidence() -> None:
+    model, declaration, tensors = _model(channels=2)
+    small = _structure(NUMBERS[:3], POSITIONS[:3])
+    batch = AtomisticBatch.from_structures(
+        (
+            _structure(),
+            small,
+            _structure([8, 1, 1, 26], POSITIONS),
+            _structure([1, 1], np.zeros((2, 3))),
+            _structure(NUMBERS, POSITIONS + 0.1),
+        )
+    )
+    request = AtomisticObservableRequest((*FEATURES, AtomisticObservable.SPIN_CHARGES))
+    conditioning = _conditioning(
+        model,
+        batch,
+        charge=[1.0, -1.0, 0.0, 0.0, 0.0],
+        multiplicity=[3.0, 1.0, 1.0, 1.0, 0.5],
+    )
+    graph = _graph(model, batch)
+    result = model.evaluate_features(_feature_inputs(graph, conditioning), request)
+    expected_success = [True, True, False, False, False]
+    np.testing.assert_array_equal(graph.valid, [True] * batch.case_count)
+    np.testing.assert_array_equal(result.successful, expected_success)
+    names = {
+        AtomisticObservable.CHARGES: "charges",
+        AtomisticObservable.SPIN_CHARGES: "spin_charges",
+        AtomisticObservable.NODE_EMBEDDINGS: "aim",
+        AtomisticObservable.CHARGE_RESIDUAL: "residual",
+    }
+    for field in result.additional:
+        np.testing.assert_array_equal(field.available, expected_success)
+        np.testing.assert_array_equal(field.successful, expected_success)
+    for case, (n_atoms, charge, multiplicity) in enumerate(
+        ((4, 1.0, 3.0), (3, -1.0, 1.0))
+    ):
+        reference = reference_forward(
+            declaration,
+            tensors,
+            NUMBERS[:n_atoms],
+            POSITIONS[:n_atoms],
+            charge,
+            multiplicity,
+        )
+        first = case * batch.atom_capacity
+        for observable, name in names.items():
+            values = result.observable(observable).values
+            if observable is AtomisticObservable.CHARGE_RESIDUAL:
+                actual = values[case]
+            else:
+                actual = values[first : first + n_atoms]
+                if n_atoms < batch.atom_capacity:
+                    np.testing.assert_array_equal(values[first + n_atoms], 0.0)
+            np.testing.assert_allclose(actual, reference[name], rtol=1e-10, atol=1e-12)
+
+    limited_batch = AtomisticBatch.from_structures(
+        (_structure(NUMBERS[:2], POSITIONS[:2]), small)
+    )
+    radius = model.configuration.aev_cutoff
+    limited = (
+        AtomisticGraphLayout.for_batch(
+            limited_batch,
+            AtomisticGraphExecutionPlan(1, maximum_dense_atoms=8),
+            cutoff=radius,
+        )
+        .prepare(limited_batch)
+        .graph(cutoff=radius)
+    )
+    inputs = _feature_inputs(
+        limited,
+        _conditioning(model, limited_batch, charge=[0.0, 0.0], multiplicity=[1.0, 1.0]),
+    )
+    np.testing.assert_array_equal(limited.overflow, [False, True])
+    limited_features = model.evaluate_features(inputs, request)
+    np.testing.assert_array_equal(limited_features.successful, [True, False])
+    for field in limited_features.additional:
+        np.testing.assert_array_equal(field.available, [True, False])
+
+
+def test_feature_route_is_invariant_to_rigid_motion_and_equivariant_to_permutation() -> (
+    None
+):
+    model, _, _ = _model(channels=2)
+    request = AtomisticObservableRequest((*FEATURES, AtomisticObservable.SPIN_CHARGES))
+
+    def evaluate(numbers: np.ndarray, positions: np.ndarray, /) -> AtomisticModelOutputs:
+        batch = AtomisticBatch.from_structure(_structure(numbers, positions))
+        conditions = _conditioning(model, batch, charge=[1.0], multiplicity=[3.0])
+        return model.evaluate_features(
+            _feature_inputs(_graph(model, batch), conditions), request
+        )
+
+    baseline = evaluate(NUMBERS, POSITIONS)
+    permutation = np.asarray([2, 0, 3, 1], dtype=np.intp)
+    rotation = np.asarray([[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]])
+    moved = evaluate(
+        NUMBERS[permutation],
+        POSITIONS[permutation] @ rotation.T + np.asarray([1.0, -2.0, 0.5]),
+    )
+    assert bool(baseline.successful[0]) and bool(moved.successful[0])
+    for field in moved.additional:
+        expected = baseline.observable(field.observable).values
+        if field.observable is not AtomisticObservable.CHARGE_RESIDUAL:
+            expected = expected[permutation]
+        np.testing.assert_allclose(field.values, expected, rtol=1e-10, atol=1e-12)
 
 
 def test_feature_equations_match_the_source_scalar_vector_aev() -> None:

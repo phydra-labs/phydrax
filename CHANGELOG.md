@@ -10,6 +10,33 @@
   modeling or meshing engines.
 
 ### Fixed
+- Sparse derivative plans now account for whole scatter windows and coincident
+  replacement writers; empty scans preserve carry dependencies.
+- Normalize narrow signed indices before wrapping against a longer axis on
+  the pinned JAX frontend. `take` in clip mode still does not wrap negatives.
+- PC and conservative FCI no longer use an untested gap as an observed empty
+  separator. PC withholds equivalence-class certification when the orientation
+  evidence is incomplete.
+- Preserve signed overflow in real cylindrical Bessel Y and its argument
+  derivative. Evaluate large complex Hankel waves directly, including the
+  principal cut limits, instead of subtracting unstable series.
+- Angular-spectrum propagation preserves the relative phase of near-axis
+  modes on long paths without changing the outgoing or evanescent convention.
+- Periodic BVH nearest queries now prune certified one-image intervals
+  without changing radius inclusion, stable-ID ties, or out-of-box behavior.
+- Fast single-case atomistic image displacements contract with the cell once
+  without gathering one lattice matrix per edge. Ordered reductions are unchanged.
+- VTKHDF temporal readers reuse validated offset vectors and read bounded
+  point and cell field slices rather than materializing every step for each read.
+- Backport the CUDA driver attribute ABI correction to the Windows PJRT
+  recipe and scaled complex arithmetic and singleton real FFT corrections to
+  the Metal recipe. These corrections require rebuilt companions.
+- Analytic ellipse and ellipsoid measures prepare their Gauss–Legendre tables
+  on the host and materialize them only during evaluation. Importing unrelated
+  scientific workflows no longer requests float64 quadrature on the Apple GPU.
+- Scale-safe norms retain the input's real precision in eager batched
+  reductions. The Metal companion remaps returned scalar outputs when the
+  MLX compiler deduplicates constants, preserving callback execution.
 - Restore native triangulation for alpha-shape membranes and pore-flow topology.
   PFV tetrahedron limits apply during insertion, including virtual walls and periodic images.
 - Checkpoint retries retain staged commit times. Production outbox acknowledgments
@@ -38,6 +65,8 @@
   (74/74 native CTest, zero warnings/notes/errors).
 
 ### Added
+- `AIMNet2Potential.evaluate_features` evaluates the requested embedding and
+  charge observables on the short-range graph without running energy heads.
 - `phydrax[sklearn-interop]` installs the supported scikit-learn converter
   dependency independently of the `qa` extra.
 - Native certified surface mesh repair (`phydrax.geometry.surface.repair_surface_mesh`,

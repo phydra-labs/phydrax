@@ -12,6 +12,7 @@ import phydrax.atomistic._graph as graph_module
 from phydrax.atomistic import (
     AtomicStructure,
     AtomisticBatch,
+    AtomisticGraph,
     AtomisticGraphExecutionPlan,
     AtomisticGraphLayout,
     AtomisticGraphPayload,
@@ -331,40 +332,56 @@ def _periodic_structure(
     )
 
 
+type ImageRoute = tuple[int, int, tuple[int, ...]]
+
+
 def _lattice_routes(
-    positions: np.ndarray, cell: np.ndarray, periodic: Any, radius: float
-) -> set[tuple[int, int, tuple[int, ...]]]:
-    choices = [range(-6, 7) if axis else (0,) for axis in periodic]
-    routes = set()
-    for shift in product(*choices):
-        translation = np.asarray(shift, dtype=np.float64) @ cell
-        for source, receiver in product(range(positions.shape[0]), repeat=2):
+    positions: np.ndarray, cell: np.ndarray, periodic: np.ndarray, radius: float
+) -> dict[ImageRoute, np.ndarray]:
+    """Enumerate explicit Cartesian routes without wrapping or search metadata."""
+    periodic_rows = cell[periodic]
+    sigma_min = (
+        np.linalg.svd(periodic_rows, compute_uv=False)[-1] if periodic_rows.size else 1.0
+    )
+    assert sigma_min > 0
+    routes = {}
+    for source, receiver in product(range(positions.shape[0]), repeat=2):
+        delta = positions[receiver] - positions[source]
+        # For an admitted shift n, sigma_min * |n| <= |n @ H| <= R + |delta|.
+        # Round the outer box outward; its size depends on the unwrapped pair.
+        extent = int(np.ceil((radius + np.linalg.norm(delta)) / sigma_min))
+        assert extent <= 32, "keep the exhaustive fixture bounded"
+        choices = [range(-extent, extent + 1) if axis else (0,) for axis in periodic]
+        for shift in product(*choices):
             if source == receiver and not any(shift):
                 continue
-            if (
-                np.linalg.norm(positions[receiver] - positions[source] + translation)
-                < radius
-            ):
-                routes.add((source, receiver, shift))
+            displacement = delta + np.asarray(shift, dtype=np.float64) @ cell
+            if np.linalg.norm(displacement) < radius:
+                routes[source, receiver, shift] = displacement
     return routes
 
 
-def _graph_routes(graph: Any, case: int, atom_capacity: int) -> set:
+def _graph_displacements(
+    graph: AtomisticGraph, case: int, atom_capacity: int
+) -> dict[ImageRoute, np.ndarray]:
     topology = graph.topology
     mask = np.asarray(graph.graph.edge_mask) & (np.asarray(topology.edge_cases) == case)
-    return {
+    routes = {
         (
             int(sender) - case * atom_capacity,
             int(receiver) - case * atom_capacity,
             tuple(int(value) for value in shift),
-        )
-        for sender, receiver, shift in zip(
+        ): displacement
+        for sender, receiver, shift, displacement in zip(
             np.asarray(topology.senders)[mask],
             np.asarray(topology.receivers)[mask],
             np.asarray(topology.image_shifts)[mask],
+            np.asarray(graph.graph.edges["displacement"])[mask],
             strict=True,
         )
     }
+    assert len(routes) == np.count_nonzero(mask)
+    return routes
 
 
 @pytest.mark.parametrize("backend", ["particle", "dense"])
@@ -372,22 +389,41 @@ def test_periodic_batch_topology_matches_lattice_oracle_with_case_isolation(
     backend: str,
 ) -> None:
     triclinic = np.asarray([[2.2, 0.0, 0.0], [0.6, 2.0, 0.0], [0.2, -0.3, 2.4]])
-    slab = np.asarray([[2.5, 0.0, 0.0], [0.0, 2.3, 0.0], [0.0, 0.0, 9.0]])
-    first = _periodic_structure(
-        [8, 1, 1],
-        np.asarray([[0.1, 0.2, 0.3], [0.9, 0.95, 0.1], [0.5, 0.5, 0.7]]),
-        triclinic,
-        (True, True, True),
-        [10, 11, 12],
+    slab = np.asarray([[2.5, 0.2, 0.1], [0.3, 6.3, -0.2], [0.75, -0.45, 2.3]])
+    wire = np.asarray([[5.2, 0.3, -0.1], [0.49, 2.15, 0.35], [0.44, 0.22, 6.1]])
+    reflected = wire * np.asarray([1.0, -1.0, 1.0])[:, None]
+    wire_fractional = np.asarray(
+        [[0.32, 0.06, 0.24], [0.35, 1.84, 0.29], [0.41, 0.55, 0.19]]
     )
-    second = _periodic_structure(
-        [6, 6],
-        np.asarray([[0.2, 0.3, 0.4], [0.7, 0.6, 0.45]]),
-        slab,
-        (True, True, False),
-        [3, 4],
+    finite = np.asarray([[0.2, 0.3, 0.4], [0.7, 0.6, 0.45]]) + [7.0, -4.0, 3.0]
+    structures = (
+        _periodic_structure(
+            [8, 1, 1],
+            np.asarray([[0.1, 0.2, 0.3], [0.9, 0.95, 0.1], [0.5, 0.5, 0.7]]),
+            triclinic,
+            (True, True, True),
+            [10, 11, 12],
+        ),
+        _periodic_structure(
+            [6, 6],
+            np.asarray([[0.2, 0.3, 0.2], [8.7, 0.45, -0.4]]) + [0.37, -0.61, 0.21],
+            slab,
+            (True, False, True),
+            [3, 4],
+        ),
+        _periodic_structure(
+            [8, 1, 1], wire_fractional, wire, (False, True, False), [10, 11, 12]
+        ),
+        _periodic_structure(
+            [8, 1, 1],
+            wire_fractional * np.asarray([1.0, -1.0, 1.0]),
+            reflected,
+            (False, True, False),
+            [10, 11, 12],
+        ),
+        _periodic_structure([6, 6], finite, triclinic, (False, False, False), [3, 4]),
     )
-    batch = AtomisticBatch.from_structures((first, second))
+    batch = AtomisticBatch.from_structures(structures)
     execution = (
         AtomisticGraphExecutionPlan(
             512, backend="particle", image_capacity=IMAGE_CAPACITY
@@ -401,33 +437,37 @@ def test_periodic_batch_topology_matches_lattice_oracle_with_case_isolation(
     payload = _payload(batch, execution, cutoff=cutoff)
     topology = payload.topology
     graph = payload.graph(cutoff=cutoff)
-    assert not bool(jnp.any(graph.overflow))
-    positions = np.asarray(batch.positions)
-    assert _graph_routes(graph, 0, 3) == _lattice_routes(
-        positions[0], triclinic, (True, True, True), cutoff
-    )
-    assert _graph_routes(graph, 1, 3) == _lattice_routes(
-        positions[1, :2], slab, (True, True, False), cutoff
-    )
+    np.testing.assert_array_equal(graph.valid, np.ones(len(structures), dtype=np.bool_))
+    actual = []
+    for case, structure in enumerate(structures):
+        routes = _graph_displacements(graph, case, batch.atom_capacity)
+        oracle = _lattice_routes(
+            np.asarray(structure.positions),
+            np.asarray(structure.cell),
+            np.asarray(structure.periodic_axes),
+            cutoff,
+        )
+        assert routes.keys() == oracle.keys()
+        for route, displacement in routes.items():
+            np.testing.assert_allclose(displacement, oracle[route], rtol=0, atol=1e-12)
+        actual.append(routes)
+    # The slab would fail a fixed [-6, 6] stencil around the origin.
+    assert any(abs(shift[0]) > 6 for _, _, shift in actual[1])
+    # Reflect a *lattice row*, not the Cartesian geometry. Its integer index
+    # reverses sign, including on self images, while the vector stays the same.
+    assert np.linalg.det(wire) > 0 > np.linalg.det(reflected)
+    assert any(source == receiver and shift[1] for source, receiver, shift in actual[2])
+    mapped = {
+        (source, receiver, (i, -j, k)): displacement
+        for (source, receiver, (i, j, k)), displacement in actual[2].items()
+    }
+    assert mapped.keys() == actual[3].keys()
+    for route, displacement in mapped.items():
+        np.testing.assert_allclose(displacement, actual[3][route], rtol=0, atol=1e-12)
     candidate = np.asarray(topology.candidate_mask)
     np.testing.assert_array_equal(
-        np.asarray(topology.senders)[candidate] // 3,
-        np.asarray(topology.receivers)[candidate] // 3,
-    )
-    shifts = np.asarray(topology.image_shifts)
-    cases = np.asarray(topology.edge_cases)
-    cells = np.stack((triclinic, slab))
-    flat = positions.reshape((-1, 3))
-    active = np.asarray(graph.graph.edge_mask)
-    expected = (
-        flat[np.asarray(topology.receivers)]
-        - flat[np.asarray(topology.senders)]
-        + np.einsum("ei,eij->ej", shifts, cells[cases])
-    )
-    np.testing.assert_allclose(
-        np.asarray(graph.graph.edges["displacement"])[active],
-        expected[active],
-        atol=1e-12,
+        np.asarray(topology.senders)[candidate] // batch.atom_capacity,
+        np.asarray(topology.receivers)[candidate] // batch.atom_capacity,
     )
 
 
@@ -981,11 +1021,11 @@ def test_image_layout_covers_closed_selection_boundary(
     )
     closed = payload.graph(cutoff=cutoff, selection=selection)
     np.testing.assert_array_equal(closed.valid, [True])
-    assert _graph_routes(closed, 0, 2) == {
+    assert set(_graph_displacements(closed, 0, 2)) == {
         (0, 1, (0, 0, 0)),
         (1, 0, (0, 0, 0)),
     }
     # Padding belongs only to candidate storage, not the physical open cutoff.
     opened = payload.graph(cutoff=cutoff)
     np.testing.assert_array_equal(opened.valid, [True])
-    assert _graph_routes(opened, 0, 2) == set()
+    assert not _graph_displacements(opened, 0, 2)

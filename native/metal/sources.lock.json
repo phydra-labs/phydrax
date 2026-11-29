@@ -273,6 +273,37 @@
       "path": "patches/16-optimized-custom-call-namespace.patch",
       "sha256": "7bc76b152615a4967d232e1bb6ef7a4ec8a09501875586b27f82c2fa11193822",
       "strip": 1
+    },
+    {
+      "target": "mlx",
+      "origin": "native/metal",
+      "path": "patches/17-mlx-scaled-complex-division.patch",
+      "upstream": "https://github.com/ml-explore/mlx/commit/4089fd56ff29c74bfce68bc753b003cd74c896be",
+      "sha256": "68764fef51fc190052fc797e17e6677a53866cf7a5f9feb7f12690cd503fcdb3",
+      "strip": 1
+    },
+    {
+      "target": "mlx",
+      "origin": "native/metal",
+      "path": "patches/18-mlx-scaled-complex-magnitude.patch",
+      "upstream": "https://github.com/ml-explore/mlx/commit/90846adf0766785fb6560a6dedd32b1557b5794c",
+      "sha256": "ff014a9f31c3b2c5027adee81cd6e4ab8dcce8b8f0c2fe95b2534c60cfcff98a",
+      "strip": 1
+    },
+    {
+      "target": "mlx",
+      "origin": "native/metal",
+      "path": "patches/19-mlx-singleton-real-fft-copy.patch",
+      "upstream": "https://github.com/ml-explore/mlx/commit/34635d4f1b3dbbed2b1eac5c2d90748e8d070d6c",
+      "sha256": "25198fe80d0808a0ec3643c8fb27ee60130ee2ec10f9fee46a67ce841d4c78b3",
+      "strip": 1
+    },
+    {
+      "target": "mlx",
+      "origin": "native/metal",
+      "path": "patches/20-mlx-compiled-scalar-output-aliases.patch",
+      "sha256": "4828c4c4e29e765234155a6965a853af103e3db24b9f522ae7c6540e4bc64f41",
+      "strip": 1
     }
   ]
 }

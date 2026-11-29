@@ -30,7 +30,8 @@ Each row separately records:
   first update and continued update through the canonical loader; compilation
   is inside the trainer's first call and is not separable there) and
   ``merge-refresh`` (UMA merged staleness refusal after a parameter change and
-  explicit re-preparation).
+  explicit re-preparation). Opt-in ``aimnet2-features`` compares native features
+  alone with full energy plus those same features on the identical bound graph.
 
 Fit rows declare scale 1 in each objective's canonical label unit, rather than
 estimating a variance from the single-case default. The loss definition stays
@@ -100,9 +101,13 @@ from phydrax.atomistic import (
     atomistic_model_revision,
     atomistic_training_loader,
     AtomisticBatch,
+    AtomisticConditioning,
     AtomisticEnergyObjective,
     AtomisticForceObjective,
+    AtomisticGraphInputs,
     AtomisticGraphLayout,
+    AtomisticGraphPayload,
+    AtomisticModelOutputs,
     AtomisticObservable,
     AtomisticObservableRequest,
     AtomisticStressObjective,
@@ -112,7 +117,11 @@ from phydrax.atomistic import (
 )
 from phydrax.atomistic._hessian import ATOMISTIC_HESSIAN_REQUEST, bind_atomistic_hessian
 from phydrax.execution import PhaseMemorySampler
-from phydrax.nn.atomistic import prepare_mace_potential, StaleUMAMergeError
+from phydrax.nn.atomistic import (
+    AIMNet2Potential,
+    prepare_mace_potential,
+    StaleUMAMergeError,
+)
 from phydrax.sparse import StreamedRelationPlan
 from tests._support.aimnet2_source import RC_S
 from tests._support.atomistic_model_families import (
@@ -137,7 +146,12 @@ Family: TypeAlias = Literal[
     "mace", "mace-prepared", "maceles", "aimnet2", "aimnet2-nse", "uma", "uma-merged"
 ]
 Workload: TypeAlias = Literal[
-    "efs", "force-loss-gradient", "hvp-loss-gradient", "fit-step", "merge-refresh"
+    "efs",
+    "force-loss-gradient",
+    "hvp-loss-gradient",
+    "fit-step",
+    "merge-refresh",
+    "aimnet2-features",
 ]
 HVPPolicy: TypeAlias = Literal["strict", "almost-everywhere"]
 _FAMILIES: tuple[str, ...] = get_args(Family)
@@ -560,8 +574,40 @@ def _hvp_loss_gradient(
     return jax.value_and_grad(loss)(lane)
 
 
+def _aimnet2_features(
+    model: AIMNet2Potential,
+    payload: AtomisticGraphPayload,
+    positions: Array,
+    cells: Array,
+    conditioning: AtomisticConditioning,
+    feature_only: bool,
+) -> tuple[AtomisticModelOutputs, Array]:
+    observables: tuple[AtomisticObservable, ...] = (
+        AtomisticObservable.NODE_EMBEDDINGS,
+        AtomisticObservable.CHARGES,
+        AtomisticObservable.CHARGE_RESIDUAL,
+    )
+    if model.configuration.charge_channels == 2:
+        observables = (*observables, AtomisticObservable.SPIN_CHARGES)
+    request = AtomisticObservableRequest(observables)
+    graph = payload.graph(
+        cutoff=model.configuration.cutoff, positions=positions, cell_vectors=cells
+    )
+    inputs = AtomisticGraphInputs(
+        graph,
+        model.scale,
+        species_kind=model.capabilities.species_kind,
+        conditioning=conditioning,
+    )
+    if feature_only:
+        return model.evaluate_features(inputs, request), graph.overflow
+    # Return both energy arrays as well as the properties so XLA cannot remove the heads.
+    return model.evaluate_graph(inputs, request), graph.overflow
+
+
 _KERNELS: dict[str, Callable[..., Any]] = {
     "efs": eqx.filter_jit(_efs),
+    "aimnet2-features": eqx.filter_jit(_aimnet2_features),
     "force-loss-gradient": eqx.filter_jit(_force_loss_gradient),
     "hvp-loss-gradient": eqx.filter_jit(_hvp_loss_gradient),
 }
@@ -667,6 +713,63 @@ def _efs_workload(prepared: PreparedCase) -> dict[str, Any]:
             np.max(np.abs(np.asarray(exact) - energy))
         )
     return record
+
+
+def _aimnet2_features_workload(prepared: PreparedCase) -> dict[str, Any]:
+    if not isinstance(prepared.form, AIMNet2Potential):
+        raise ValueError("aimnet2-features requires a native AIMNet2 family.")
+    positions, cells = _arguments(prepared)
+    arguments = (prepared.form, prepared.payload, positions, cells, prepared.conditioning)
+    (features, feature_overflow), features_record = _measure(
+        "aimnet2-features", (*arguments, True), prepared.case.repeats
+    )
+    (full, full_overflow), full_record = _measure(
+        "aimnet2-features", (*arguments, False), prepared.case.repeats
+    )
+    if features.energy_available or not full.energy_available:
+        raise RuntimeError(
+            "AIMNet2 feature/energy workload violated its output contract."
+        )
+    for output, overflow, record in (
+        (features, feature_overflow, features_record),
+        (full, full_overflow, full_record),
+    ):
+        successful = np.asarray(output.successful)
+        capacity_failure = np.asarray(overflow)
+        record["status"] = (
+            "capacity-overflow"
+            if np.any(capacity_failure)
+            else "scientific-failure"
+            if not np.all(successful)
+            else "measured"
+        )
+        record["outputs"] = {
+            "energy_available": output.energy_available,
+            "successful": successful.tolist(),
+            "overflow": capacity_failure.tolist(),
+        }
+    statuses = {features_record["status"], full_record["status"]}
+    if "capacity-overflow" in statuses:
+        status = "capacity-overflow"
+    elif "scientific-failure" in statuses:
+        status = "scientific-failure"
+    else:
+        status = "measured"
+    differences = None
+    if status == "measured":
+        differences = {}
+        for field in features.additional:
+            baseline = full.observable(field.observable)
+            differences[field.observable.value] = _finite(
+                np.max(np.abs(np.asarray(field.values) - np.asarray(baseline.values)))
+            )
+    return {
+        "status": status,
+        "graph_cutoff": prepared.form.configuration.cutoff,
+        "features": features_record,
+        "full_energy": full_record,
+        "max_abs_feature_difference": differences,
+    }
 
 
 def _not_a_training_form(prepared: PreparedCase) -> dict[str, Any] | None:
@@ -855,6 +958,8 @@ def measure_case(case: FamilyCase, /) -> dict[str, Any]:
             match name:
                 case "efs":
                     record = _efs_workload(prepared)
+                case "aimnet2-features":
+                    record = _aimnet2_features_workload(prepared)
                 case "force-loss-gradient" | "hvp-loss-gradient":
                     record = _gradient_workload(prepared, name)
                 case "fit-step":
@@ -912,7 +1017,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--uma-max-neighbors", nargs="+", type=int, default=[30])
     parser.add_argument("--neighbor-capacities", nargs="+", type=int, default=[128])
     parser.add_argument(
-        "--workloads", nargs="+", choices=_WORKLOADS, default=list(_WORKLOADS)
+        "--workloads",
+        nargs="+",
+        choices=_WORKLOADS,
+        default=[name for name in _WORKLOADS if name != "aimnet2-features"],
     )
     parser.add_argument("--hvp-policy", choices=get_args(HVPPolicy), default="strict")
     parser.add_argument("--repeats", type=int, default=3)

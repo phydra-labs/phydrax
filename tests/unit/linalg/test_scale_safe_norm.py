@@ -14,6 +14,40 @@ from phydrax.linalg._norm import scaled_norm
 pytestmark = pytest.mark.strict_jax
 
 
+@pytest.mark.parametrize("complex_input", [False, True], ids=["real", "complex"])
+def test_eager_batched_norm_does_not_dispatch_float64_parameters(
+    caplog: pytest.LogCaptureFixture, complex_input: bool
+) -> None:
+    with jax.enable_x64(True):
+        vectors = (
+            jnp.asarray([[3.0 + 4.0j, 0.0], [0.0, 0.0]], dtype=jnp.complex64)
+            if complex_input
+            else jnp.asarray([[3.0, 4.0], [0.0, 0.0]], dtype=jnp.float32)
+        )
+        empty_vectors = jnp.empty((2, 0), dtype=vectors.dtype)
+        # An outer jit can fold away weak scalar operands. Capture the
+        # individually compiled calls of the eager batched norm instead.
+        jax.clear_caches()
+        caplog.clear()
+        with jax.log_compiles(True):
+            norm = jax.vmap(scaled_norm)
+            values = norm(vectors)
+            empty_values = norm(empty_vectors)
+
+    dispatches = [
+        message for message in caplog.messages if message.startswith("Compiling ")
+    ]
+    assert dispatches
+    assert not [
+        message
+        for message in dispatches
+        if "float64" in message or "complex128" in message
+    ]
+    assert values.dtype == empty_values.dtype == jnp.float32
+    np.testing.assert_array_equal(values, [5.0, 0.0])
+    np.testing.assert_array_equal(empty_values, [0.0, 0.0])
+
+
 @pytest.mark.parametrize("scale", [1e200, 1e-200], ids=["overflow", "underflow"])
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "jit"])
 def test_frobenius_norm_at_extreme_scales(scale: float, compiled: bool) -> None:

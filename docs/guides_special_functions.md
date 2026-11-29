@@ -186,7 +186,34 @@ radial_gradient = jax.vmap(jax.grad(lambda r: phx.special.jv(0.0, r)))(radius)
 ```
 
 `J_0(0) = 1`, positive-real-order `J_v(0) = 0`, and `Y_v(0) = -inf` on the
-real domain. Complex arguments follow the principal cut convention.
+real domain. In the real upward Y recurrence the same binary scale is
+carried for adjacent orders. The argument JVP subtracts those terms before
+converting back to the output dtype, so a finite value can have an infinite
+derivative, and overflow near the origin has the correct sign. At
+`0 < x <= eps/4` (output-dtype epsilon), logarithmic Frobenius terms avoid
+overflowing the seeds. For fractional orders below one the first omitted
+power-series coefficient is bounded by `eps/32`; at order one the
+integer correction is of order `x² |log(x)|`. Large-order uniform
+expansions likewise combine scaled Airy terms before exponentiation.
+
+Complex Hankel functions follow the principal cut convention, including
+the two signed-zero limits on the negative real axis. The large-argument
+path evaluates the incoming or outgoing exponential directly in the
+closed right half-plane, then uses the corresponding upper or lower
+connection identity on the left. Write `R = max(abs(Re z), abs(Im z))`.
+The path applies for `R >= 8` in complex64 or `R >= 16` in complex128,
+`abs(v)^2 <= R/4`, and `abs(Im v) <= 8`. Decreasing-term bounds at the
+first omitted coefficient are `9e-7` and `6e-13`, respectively; these
+are coefficient bounds, not uniform relative error on near-canceling
+connections. Growth and decay are applied after phase and amplitude
+assembly. The phase is for the represented argument, not the
+unrounded input that may have produced it.
+
+Outside that envelope, the existing `J ± iY` continuation is retained.
+It is intended for small arguments and can lose digits to cancellation
+near overlap or for very different wave scales. The new path does not
+provide a uniform complex turning-point expansion.
+
 `jv_order_derivative` and `yv_order_derivative` support noninteger,
 near-integer, exact-integer, negative, and mixed order/argument tangents.
 

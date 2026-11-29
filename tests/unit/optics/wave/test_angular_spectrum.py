@@ -8,6 +8,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from phydrax.discretization import FourierAxisSpec, TensorGridPlan, UniformAxisSpec
@@ -169,5 +170,41 @@ def test_dynamic_distance_gradient_and_scalar_tangential_parity() -> None:
         return jnp.real(prepared.execute(scalar, distance, 7.0).field.values[0, 0])
 
     derivative = jax.grad(propagated_real)(jnp.asarray(0.2))
-    assert jnp.isfinite(derivative)
-    assert jnp.abs(derivative) > 0.0
+    kz = np.sqrt(7.0**2 - 2.0**2)
+    exact = np.real(1j * kz * np.asarray(values)[0, 0] * np.exp(0.2j * kz))
+    np.testing.assert_allclose(derivative, exact, rtol=2e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("loss", [0.0, 0.125], ids=["lossless", "passive"])
+def test_near_axis_carrier_and_sideband_keep_their_relative_phase(loss: float) -> None:
+    n = 8
+    period = 2.0 * np.pi / 2.0**13
+    space = _periodic_space((n, n), ((0.0, 0.0), (period, period)))
+    prepared = AngularSpectrumPlan().prepare(space)
+    mode = np.exp(2j * np.pi * np.arange(n) / n)
+    values = np.broadcast_to(1.0 + mode[:, None], space.shape).astype(np.complex64)
+    field = ScalarPlaneField(space, values, 10.0, 0.0)
+    k = complex(2.0**27, loss)
+    distance = 4.0
+    result = prepared.execute(field, jnp.float32(distance), jnp.complex64(k))
+    assert result.successful and result.field.values.dtype == jnp.complex64
+    spectrum = np.fft.fftn(np.asarray(result.field.values, dtype=np.complex128))
+    kt2 = float(prepared.transverse_wavenumber_squared[1, 0])
+    delta = -kt2 / (np.sqrt(k * k - kt2) + k)
+    np.testing.assert_allclose(
+        spectrum[1, 0] / spectrum[0, 0], np.exp(1j * delta * distance), atol=3e-6
+    )
+    np.testing.assert_allclose(
+        abs(spectrum[0, 0]) / n**2, np.exp(-loss * distance), atol=3e-6
+    )
+
+
+def test_angular_spectrum_cutoff_bin_has_unit_transfer() -> None:
+    space = _periodic_space((8, 8))
+    prepared = AngularSpectrumPlan().prepare(space)
+    mode = np.broadcast_to(np.exp(2j * np.pi * np.arange(8)[:, None] / 8), space.shape)
+    field = ScalarPlaneField(space, mode, 1.0, 0.0)
+    transverse = jnp.sqrt(prepared.transverse_wavenumber_squared[1, 0])
+    result = prepared.execute(field, 4.0, transverse)
+    assert result.successful
+    np.testing.assert_allclose(result.field.values, mode, atol=1e-12)

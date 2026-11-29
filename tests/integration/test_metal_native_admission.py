@@ -1,4 +1,4 @@
-"""Static custom-call admission on the real, explicitly selected MPS device.
+"""Native admission and numerical regression on the explicitly selected MPS device.
 
 Inherited CPU LAPACK custom-call targets are refused when the program is
 compiled, wherever they appear (entry, unselected branch, branch nested in a
@@ -184,3 +184,187 @@ def test_admitted_gpu_custom_call_executes_in_branches(
     np.testing.assert_array_equal(np.asarray(first), expected[:, 0])
     np.testing.assert_array_equal(np.asarray(second), expected[:, 1])
     record_metal_execution(record_property, first, second)
+
+
+_F32_EPS = float(np.finfo(np.float32).eps)
+
+
+def test_scaled_complex_division(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    lhs = np.asarray(
+        [
+            1e20 + 1e20j,
+            1e-30 + 1e-30j,
+            3e38 + 3e38j,
+            3e-30 - 2e-30j,
+            1e38 + 0j,
+            1e38 + 1e-30j,
+        ],
+        dtype=np.complex64,
+    )
+    rhs = np.asarray(
+        [1e20 + 1e20j, 1e-30 + 1e-30j, 3e38 + 3e38j, 1e-30 + 4e-30j, 1e10 + 1e-36j, 1],
+        dtype=np.complex64,
+    )
+    result = jax.jit(lax.div)(_put(lhs, device), _put(rhs, device))
+    assert result.dtype == np.complex64
+    actual = np.asarray(result)
+    # Compare the two components independently: a normwise complex comparison
+    # would pass even when the representable cross term in lane 4 is lost.
+    expected = lhs.astype(np.complex128) / rhs.astype(np.complex128)
+    np.testing.assert_allclose(actual.real, expected.real, rtol=12 * _F32_EPS, atol=0)
+    np.testing.assert_allclose(actual.imag, expected.imag, rtol=12 * _F32_EPS, atol=0)
+    np.testing.assert_array_equal(actual[:3], np.ones(3, dtype=np.complex64))
+    record_metal_execution(record_property, result)
+
+
+def test_complex_division_signed_zero_and_nonfinite_policy(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    lhs = np.asarray(
+        [complex(2, -0.0), 1 + 2j, 1 + 2j, 1 + 2j, 1e38 + 1e-30j],
+        dtype=np.complex64,
+    )
+    rhs = np.asarray(
+        [1 + 0j, complex(0, -0.0), complex(np.inf, 0), complex(np.nan, 1), 1e-10],
+        dtype=np.complex64,
+    )
+    result = jax.jit(lax.div)(_put(lhs, device), _put(rhs, device))
+    assert result.dtype == np.complex64
+    actual = np.asarray(result)
+    assert actual.real[0] == 2
+    assert actual.imag[0] == 0 and np.signbit(actual.imag[0])
+    # The prior complex formula yields NaN in both components for these
+    # divisors. The last lane instead has genuine overflow only in the real part.
+    assert np.all(np.isnan(actual.real[1:4])) and np.all(np.isnan(actual.imag[1:4]))
+    assert np.isposinf(actual.real[-1])
+    np.testing.assert_allclose(actual.imag[-1], 1e-20, rtol=12 * _F32_EPS, atol=0)
+    record_metal_execution(record_property, result)
+
+
+def test_scaled_complex_magnitude(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    values = np.asarray(
+        [
+            1e20 - 1e20j,
+            -2.5e-30 + 3e-30j,
+            3e38 + 0j,
+            1e-19j,
+            complex(-0.0, -0.0),
+            complex(np.inf, np.nan),
+            complex(np.nan, -np.inf),
+            complex(np.nan, 1),
+            3e38 + 3e38j,
+        ],
+        dtype=np.complex64,
+    )
+    result = jax.jit(lax.abs)(_put(values, device))
+    assert result.dtype == np.float32
+    actual = np.asarray(result)
+    with np.errstate(over="ignore"):
+        expected = np.abs(values.astype(np.complex128)).astype(np.float32)
+    np.testing.assert_allclose(
+        actual, expected, rtol=8 * _F32_EPS, atol=0, equal_nan=True
+    )
+    assert actual[4] == 0 and not np.signbit(actual[4])
+    record_metal_execution(record_property, result)
+
+
+def test_scaled_magnitude_complex_consumers(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    values = np.asarray([1e20 - 1e20j, -2.5e-30 + 3e-30j, 3e38 + 0j], dtype=np.complex64)
+    exponents = np.full(values.shape, 0.5 + 0.25j, dtype=np.complex64)
+
+    @jax.jit
+    def evaluate(z: jax.Array, p: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return lax.log(z), lax.sign(z), lax.pow(z, p)
+
+    logarithm, direction, power = evaluate(_put(values, device), _put(exponents, device))
+    host = values.astype(np.complex128)
+    assert logarithm.dtype == direction.dtype == power.dtype == np.complex64
+    np.testing.assert_allclose(logarithm, np.log(host), rtol=12 * _F32_EPS, atol=0)
+    np.testing.assert_allclose(direction, host / np.abs(host), rtol=12 * _F32_EPS, atol=0)
+    np.testing.assert_allclose(
+        power, host ** exponents.astype(np.complex128), rtol=3e-5, atol=0
+    )
+    record_metal_execution(record_property, logarithm, direction, power)
+
+
+@pytest.mark.parametrize("scale", [1e20, 1e-30], ids=["large", "small"])
+def test_scaled_complex_triangular_solve(
+    device: jax.Device, record_property: RecordProperty, scale: float
+) -> None:
+    t = scale * np.asarray([[1 + 1j, 0], [0.25 - 0.5j, 2 - 1j]], dtype=np.complex128)
+    matrix = t.astype(np.complex64)
+    expected = np.asarray([[1 + 2j, -1j], [2 - 1j, -0.5 + 0.25j]], dtype=np.complex128)
+    rhs = (matrix.astype(np.complex128) @ expected).astype(np.complex64)
+
+    @jax.jit
+    def solve(a: jax.Array, b: jax.Array) -> jax.Array:
+        return lax.linalg.triangular_solve(a, b, left_side=True, lower=True)
+
+    result = solve(_put(matrix, device), _put(rhs, device))
+    assert result.dtype == np.complex64
+    actual = np.asarray(result, dtype=np.complex128)
+    np.testing.assert_allclose(actual, expected, rtol=16 * _F32_EPS, atol=0)
+    # Compute the forward residual at the represented inputs in higher precision.
+    a, b = matrix.astype(np.complex128), rhs.astype(np.complex128)
+    residual = np.linalg.norm(a @ actual - b, ord=np.inf)
+    denominator = np.linalg.norm(a, ord=np.inf) * np.linalg.norm(
+        actual, ord=np.inf
+    ) + np.linalg.norm(b, ord=np.inf)
+    assert residual <= 32 * _F32_EPS * denominator
+    record_metal_execution(record_property, result)
+
+
+@pytest.mark.parametrize("lengths", [(1,), (4, 1)], ids=["batched-1d", "trailing-nd"])
+def test_singleton_real_fft_dtype_and_components(
+    device: jax.Device, record_property: RecordProperty, lengths: tuple[int, ...]
+) -> None:
+    time = np.asarray([[1], [-2], [4], [9]], dtype=np.float32)
+    # Intentionally not a valid Hermitian spectrum. IRFFT length one must take
+    # the real component after any preceding inverse axes, not reinterpret bytes.
+    spectrum = np.asarray([[3 + 9j], [-4 + 2j], [5 - 7j], [1 - 3j]], dtype=np.complex64)
+
+    @jax.jit
+    def transform(x: jax.Array, y: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return lax.fft(x, lax.FftType.RFFT, lengths), lax.fft(
+            y, lax.FftType.IRFFT, lengths
+        )
+
+    forward, inverse = transform(_put(time, device), _put(spectrum, device))
+    assert forward.dtype == np.complex64 and inverse.dtype == np.float32
+    assert forward.shape == inverse.shape == time.shape
+    axes = tuple(range(-len(lengths), 0))
+    np.testing.assert_allclose(
+        forward, np.fft.rfftn(time, axes=axes), rtol=8 * _F32_EPS, atol=8 * _F32_EPS
+    )
+    np.testing.assert_allclose(
+        inverse,
+        np.fft.irfftn(spectrum, s=lengths, axes=axes),
+        rtol=8 * _F32_EPS,
+        atol=8 * _F32_EPS,
+    )
+    if len(lengths) == 1:
+        np.testing.assert_array_equal(np.asarray(forward).imag, np.zeros_like(time))
+        np.testing.assert_array_equal(inverse, spectrum.real)
+    record_metal_execution(record_property, forward, inverse)
+
+
+def test_singleton_complex_fft_same_dtype(
+    device: jax.Device, record_property: RecordProperty
+) -> None:
+    values = np.asarray([[3 + 9j], [5 - 7j], [-8 + 2j], [6 - 4j]], dtype=np.complex64)
+
+    @jax.jit
+    def transform(z: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return lax.fft(z, lax.FftType.FFT, (1,)), lax.fft(z, lax.FftType.IFFT, (1,))
+
+    forward, inverse = transform(_put(values, device))
+    assert forward.dtype == inverse.dtype == np.complex64
+    np.testing.assert_array_equal(forward, values)
+    np.testing.assert_array_equal(inverse, values)
+    record_metal_execution(record_property, forward, inverse)
