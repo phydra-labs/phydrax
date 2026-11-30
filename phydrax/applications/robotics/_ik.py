@@ -8,7 +8,6 @@ from collections.abc import Sequence
 from enum import IntEnum
 from math import isfinite
 from numbers import Integral
-from typing import TypeAlias
 
 import equinox as eqx
 import jax
@@ -271,7 +270,7 @@ class FramePoseTask(StrictModule, NonTrainableState):
         self.task_id = _nonempty_identifier(task_id, "task_id")
 
 
-FrameTask: TypeAlias = FramePositionTask | FrameOrientationTask | FramePoseTask
+type FrameTask = FramePositionTask | FrameOrientationTask | FramePoseTask
 
 
 @jax.custom_jvp
@@ -377,6 +376,15 @@ class FrameInverseKinematicsResult(StrictModule):
     successful: Array
     plan_id: str = eqx.field(static=True)
 
+    @property
+    def residual_norm(self) -> Array:
+        """Euclidean norm of the final weighted IK residual."""
+        residual = self.optimizer.residual
+        squared = jnp.sum(residual * residual)
+        return jnp.where(
+            squared > 0.0, jnp.sqrt(jnp.where(squared > 0.0, squared, 1.0)), 0.0
+        )
+
 
 class _FrameIKEvaluation(StrictModule):
     kinematics: ArticulationKinematics
@@ -388,12 +396,18 @@ class _FrameIKEvaluation(StrictModule):
 class _LocalFrameIKResidual(StrictModule):
     plan: "FrameInverseKinematicsPlan"
     reference_configuration: Array
+    tangent_chart: bool = eqx.field(static=True)
 
     def __call__(self, candidate: Array, args: object = None, /) -> Array:
         del args
-        configuration = self.plan.canonical_configuration(
-            self.reference_configuration, candidate
-        )
+        if self.tangent_chart:
+            configuration = self.plan.articulation.integrate_configuration(
+                self.reference_configuration, candidate, 1.0
+            )
+        else:
+            configuration = self.plan.canonical_configuration(
+                self.reference_configuration, candidate
+            )
         return self.plan.residual(configuration)
 
 
@@ -490,6 +504,12 @@ class FrameInverseKinematicsPlan(StrictModule, NonTrainableState):
             generated_id if plan_id is None else _nonempty_identifier(plan_id, "plan_id")
         )
 
+    @property
+    def _uses_tangent_chart(self) -> bool:
+        return self.articulation.nq != self.articulation.nv or bool(
+            self.articulation.quaternion_q_slices
+        )
+
     def _require_configuration(self, configuration: ArrayLike, /) -> Array:
         return _floating_vector(configuration, self.articulation.nq, "configuration")
 
@@ -578,7 +598,10 @@ class FrameInverseKinematicsPlan(StrictModule, NonTrainableState):
             posture_residual = jnp.zeros((0,), dtype=configuration_.dtype)
         else:
             posture_weight = self.posture_weight
-            assert posture_weight is not None
+            if posture_weight is None:
+                raise RuntimeError(
+                    "FrameInverseKinematicsPlan posture_weight is missing for a configured posture."
+                )
             difference = self.articulation.configuration_difference(
                 self.posture_configuration.astype(configuration_.dtype), configuration_
             )
@@ -607,10 +630,16 @@ class FrameInverseKinematicsPlan(StrictModule, NonTrainableState):
         reference = self._require_configuration(reference_configuration)
         if joint_bounds is not None and not isinstance(joint_bounds, Bounds):
             raise TypeError("joint_bounds must be Bounds or None.")
+        tangent_chart = self._uses_tangent_chart
         if joint_bounds is not None:
-            joint_bounds.materialize(reference)
+            template = (
+                jnp.zeros((self.articulation.nv,), dtype=reference.dtype)
+                if tangent_chart
+                else reference
+            )
+            joint_bounds.materialize(template)
         return NonlinearLeastSquaresProblem(
-            _LocalFrameIKResidual(self, reference),
+            _LocalFrameIKResidual(self, reference, tangent_chart),
             bounds=joint_bounds,
             problem_id=self.plan_id,
         )
@@ -632,6 +661,15 @@ class FrameInverseKinematicsPlan(StrictModule, NonTrainableState):
             raise ValueError("method does not support implicit differentiation.")
         initial = self._require_configuration(initial_configuration)
         problem = self.least_squares_problem(initial)
+        if self._uses_tangent_chart:
+            zero_step = jnp.zeros((self.articulation.nv,), dtype=initial.dtype)
+            step = implicit_least_squares(
+                problem,
+                zero_step,
+                method=method,
+                termination=termination,
+            )
+            return self.articulation.integrate_configuration(initial, step, 1.0)
         candidate = implicit_least_squares(
             problem,
             initial,
@@ -639,6 +677,53 @@ class FrameInverseKinematicsPlan(StrictModule, NonTrainableState):
             termination=termination,
         )
         return self.canonical_configuration(initial, candidate)
+
+    def _chart_evidence(
+        self,
+        initial: Array,
+        parameters: Array,
+        configuration: Array,
+        task_residuals: tuple[FrameTaskResidual, ...],
+        /,
+    ) -> IKChartEvidence:
+        if self._uses_tangent_chart:
+            roundtrip_step = self.articulation.configuration_difference(
+                initial, configuration
+            )
+            local_roundtrip_error = jnp.max(jnp.abs(roundtrip_step - parameters))
+        else:
+            local_roundtrip_error = jnp.max(jnp.abs(configuration - parameters))
+        if self.posture_configuration is None:
+            posture_roundtrip_error = jnp.asarray(0.0, dtype=configuration.dtype)
+        else:
+            posture_roundtrip = self.canonical_configuration(
+                self.posture_configuration, configuration
+            )
+            posture_roundtrip_error = jnp.max(jnp.abs(posture_roundtrip - configuration))
+        roundtrip_error = jnp.maximum(local_roundtrip_error, posture_roundtrip_error)
+        configuration_chart_valid = jnp.isfinite(roundtrip_error) & (
+            roundtrip_error <= self.configuration_chart_tolerance
+        )
+        task_charts_valid = jnp.all(
+            jnp.stack(tuple(value.chart_valid for value in task_residuals))
+        )
+        rotation_margins = tuple(
+            jnp.pi - value.rotation_angle
+            for value in task_residuals
+            if value.task_kind != "position"
+        )
+        minimum_rotation_margin = (
+            jnp.asarray(jnp.pi, dtype=configuration.dtype)
+            if not rotation_margins
+            else jnp.min(jnp.stack(rotation_margins))
+        )
+        return IKChartEvidence(
+            configuration_chart_valid,
+            task_charts_valid,
+            roundtrip_error,
+            minimum_rotation_margin,
+            configuration_chart_valid & task_charts_valid,
+        )
 
     @checked
     def solve(
@@ -659,13 +744,23 @@ class FrameInverseKinematicsPlan(StrictModule, NonTrainableState):
             )
         initial = self._require_configuration(initial_configuration)
         problem = self.least_squares_problem(initial, joint_bounds=joint_bounds)
+        tangent_chart = self._uses_tangent_chart
+        guess = (
+            jnp.zeros((self.articulation.nv,), dtype=initial.dtype)
+            if tangent_chart
+            else initial
+        )
         optimizer = least_squares(
             problem,
-            initial,
+            guess,
             method=method,
             termination=termination,
         )
-        configuration = self.canonical_configuration(initial, optimizer.parameters)
+        configuration = (
+            self.articulation.integrate_configuration(initial, optimizer.parameters, 1.0)
+            if tangent_chart
+            else self.canonical_configuration(initial, optimizer.parameters)
+        )
         evaluation = self.evaluate(configuration)
         task_feasible = jnp.all(
             jnp.stack(tuple(value.feasible for value in evaluation.task_residuals))
@@ -677,8 +772,9 @@ class FrameInverseKinematicsPlan(StrictModule, NonTrainableState):
             joint_feasible = jnp.asarray(True)
             joint_violation = jnp.asarray(0.0, dtype=configuration.dtype)
         else:
-            joint_feasible = joint_bounds.contains(configuration)
-            joint_violation = joint_bounds.violation(configuration)
+            bound_target = optimizer.parameters if tangent_chart else configuration
+            joint_feasible = joint_bounds.contains(bound_target)
+            joint_violation = joint_bounds.violation(bound_target)
         feasibility = IKFeasibilityEvidence(
             task_feasible,
             joint_feasible,
@@ -686,37 +782,8 @@ class FrameInverseKinematicsPlan(StrictModule, NonTrainableState):
             joint_violation,
             task_feasible & joint_feasible,
         )
-        local_roundtrip_error = jnp.max(jnp.abs(configuration - optimizer.parameters))
-        if self.posture_configuration is None:
-            posture_roundtrip_error = jnp.asarray(0.0, dtype=configuration.dtype)
-        else:
-            posture_roundtrip = self.canonical_configuration(
-                self.posture_configuration, configuration
-            )
-            posture_roundtrip_error = jnp.max(jnp.abs(posture_roundtrip - configuration))
-        roundtrip_error = jnp.maximum(local_roundtrip_error, posture_roundtrip_error)
-        configuration_chart_valid = jnp.isfinite(roundtrip_error) & (
-            roundtrip_error <= self.configuration_chart_tolerance
-        )
-        task_charts_valid = jnp.all(
-            jnp.stack(tuple(value.chart_valid for value in evaluation.task_residuals))
-        )
-        rotation_margins = tuple(
-            jnp.pi - value.rotation_angle
-            for value in evaluation.task_residuals
-            if value.task_kind != "position"
-        )
-        minimum_rotation_margin = (
-            jnp.asarray(jnp.pi, dtype=configuration.dtype)
-            if not rotation_margins
-            else jnp.min(jnp.stack(rotation_margins))
-        )
-        chart = IKChartEvidence(
-            configuration_chart_valid,
-            task_charts_valid,
-            roundtrip_error,
-            minimum_rotation_margin,
-            configuration_chart_valid & task_charts_valid,
+        chart = self._chart_evidence(
+            initial, optimizer.parameters, configuration, evaluation.task_residuals
         )
         finite_initial = jnp.all(jnp.isfinite(initial))
         finite_optimizer_parameters = jnp.all(jnp.isfinite(optimizer.parameters))

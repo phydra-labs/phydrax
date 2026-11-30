@@ -9,11 +9,11 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import cos, inf, isfinite, isnan, sin
 from pathlib import Path
-from typing import assert_never, cast, Literal, Never
+from typing import assert_never, get_args, Literal, Never
 
 import equinox as eqx
 import numpy as np
@@ -32,11 +32,17 @@ from ..._physical import DimensionalScaleContract
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...discretization.contact._articulated_geometry import ArticulatedPrimitiveKind
+from ...discretization.particle._articulated_kinematics import ArticulationRootMotion
 from ...discretization.particle._rigid_joint_laws import (
+    JointFrictionPlan,
     ScalarJointDampingPlan,
     ScalarJointMotorPlan,
 )
-from ...discretization.particle._rigid_unilateral import ReducedJointStopPlan
+from ...discretization.particle._rigid_joints import MimicJointCouplingPlan
+from ...discretization.particle._rigid_unilateral import (
+    JointVelocityLimitPlan,
+    ReducedJointStopPlan,
+)
 from ...interchange._report import (
     _AdapterLossCategory,
     AdapterCapability,
@@ -53,8 +59,8 @@ from ...typing import parse
 from ._native_model import (
     AbstractRobotSourceEvidence,
     lower_native_robot_tree,
+    NativeRobotModel,
     NativeTreeJoint,
-    NativeTreeJointKind,
     RobotAdaptation,
     RobotCollisionGeometryPlan,
     RobotContactMaterialTable,
@@ -80,10 +86,13 @@ _XML_DECLARATION = re.compile(
     r"(?:\s+standalone\s*=\s*(['\"])(?:yes|no)\3)?\s*\?>",
     re.IGNORECASE,
 )
-_SUPPORTED_JOINT_KINDS = frozenset(("fixed", "revolute", "continuous", "prismatic"))
-_URDFRootPolicy = Literal["fixed_world", "reject_unpinned"]
+type _URDFJointKind = Literal[
+    "fixed", "revolute", "continuous", "prismatic", "floating", "planar"
+]
+_SUPPORTED_JOINT_KINDS: frozenset[str] = frozenset(get_args(_URDFJointKind.__value__))
+type _URDFRootPolicy = Literal["fixed_world", "floating", "reject_unpinned"]
 type URDFJointStopPolicy = Literal["evidence-only", "native-unilateral-stops"]
-_URDF_CAPABILITIES = (
+_URDF_BASE_CAPABILITIES = (
     AdapterCapability("robot.connected-oriented-tree"),
     AdapterCapability("robot.inertial-rigid-links"),
     AdapterCapability("robot.fixed-hinge-prismatic-kinematics"),
@@ -92,10 +101,24 @@ _URDF_CAPABILITIES = (
     AdapterCapability("robot.executed-joint-damping"),
     AdapterCapability("robot.si-dimensional-contract"),
     AdapterCapability("robot.stable-int64-name-maps"),
-    AdapterCapability("robot.fixed-world-root"),
 )
+_FIXED_ROOT_CAPABILITY = AdapterCapability("robot.fixed-world-root")
+_FLOATING_ROOT_CAPABILITY = AdapterCapability("robot.floating-root")
+_D6_CAPABILITY = AdapterCapability("robot.d6-kinematics")
+_MIMIC_CAPABILITY = AdapterCapability("robot.mimic-coupling")
+_FRICTION_CAPABILITY = AdapterCapability("robot.joint-friction")
+_VELOCITY_LIMIT_CAPABILITY = AdapterCapability("robot.velocity-limits")
 _URDF_CAPABILITY_IDS = {
-    capability.semantic_id: capability.capability_id for capability in _URDF_CAPABILITIES
+    capability.semantic_id: capability.capability_id
+    for capability in (
+        *_URDF_BASE_CAPABILITIES,
+        _FIXED_ROOT_CAPABILITY,
+        _FLOATING_ROOT_CAPABILITY,
+        _D6_CAPABILITY,
+        _MIMIC_CAPABILITY,
+        _FRICTION_CAPABILITY,
+        _VELOCITY_LIMIT_CAPABILITY,
+    )
 }
 _EXTENSION_CAPABILITY_ID = AdapterCapability(
     "robot.source-extension-semantics"
@@ -106,7 +129,8 @@ _ACTUATION_CAPABILITY = AdapterCapability("robot.actuation-mapping")
 _STOP_CAPABILITY = AdapterCapability("robot.unilateral-joint-stops")
 _COLLISION_CAPABILITY_ID = _COLLISION_CAPABILITY.capability_id
 _ACTUATION_CAPABILITY_ID = _ACTUATION_CAPABILITY.capability_id
-_FRICTION_CAPABILITY_ID = AdapterCapability("robot.joint-friction").capability_id
+_FRICTION_CAPABILITY_ID = _FRICTION_CAPABILITY.capability_id
+_MIMIC_CAPABILITY_ID = _MIMIC_CAPABILITY.capability_id
 _IDENTITY_ORIENTATION = (1.0, 0.0, 0.0, 0.0)
 
 
@@ -127,7 +151,7 @@ class URDFLinkEvidence(StrictModule, NonTrainableState):
 
 
 class URDFJointEvidence(StrictModule, NonTrainableState):
-    """URDF joint data, including limits and damping not owned by tree topology."""
+    """URDF joint data, including limits, dynamics, and mimic declarations."""
 
     name: str = eqx.field(static=True)
     joint_id: int = eqx.field(static=True)
@@ -146,6 +170,10 @@ class URDFJointEvidence(StrictModule, NonTrainableState):
     effort_limit: float | None = eqx.field(static=True)
     velocity_limit: float | None = eqx.field(static=True)
     damping: float | None = eqx.field(static=True)
+    friction: float | None = eqx.field(static=True, default=None)
+    mimic_joint: str | None = eqx.field(static=True, default=None)
+    mimic_multiplier: float | None = eqx.field(static=True, default=None)
+    mimic_offset: float | None = eqx.field(static=True, default=None)
 
 
 class URDFCollisionEvidence(StrictModule, NonTrainableState):
@@ -274,11 +302,15 @@ class URDFCollisionPolicy(StrictModule, NonTrainableState):
         if len(set(pairs)) != len(pairs) or any(
             first == second for first, second in pairs
         ):
-            raise ValueError("excluded_link_pairs must be unique pairs of distinct links.")
+            raise ValueError(
+                "excluded_link_pairs must be unique pairs of distinct links."
+            )
         self.materials = materials
         self.planes = tuple(sorted(planes_, key=lambda plane: plane.name))
         self.link_materials = tuple(
-            sorted((str(link), int(material)) for link, material in link_materials.items())
+            sorted(
+                (str(link), int(material)) for link, material in link_materials.items()
+            )
         )
         self.excluded_link_pairs = pairs
         self.exclude_jointed_links = bool(exclude_jointed_links)
@@ -387,9 +419,7 @@ class URDFFormatEvidence(AbstractRobotSourceEvidence):
                 "joint_mapping": joint_ids.mapping_id,
                 "links": [_link_evidence_payload(item) for item in links_],
                 "joints": [_joint_evidence_payload(item) for item in joints_],
-                "collisions": [
-                    _collision_evidence_payload(item) for item in collisions_
-                ],
+                "collisions": [_collision_evidence_payload(item) for item in collisions_],
                 "motors": [_motor_evidence_payload(item) for item in motors_],
                 "execution_policy": list(policies),
                 "loss_paths": list(paths),
@@ -442,7 +472,7 @@ class _LinkRecord:
 @dataclass(frozen=True, slots=True)
 class _JointRecord:
     name: str
-    kind: str
+    kind: _URDFJointKind
     parent: str
     child: str
     origin_xyz: np.ndarray
@@ -453,6 +483,10 @@ class _JointRecord:
     effort: float | None
     velocity: float | None
     damping: float | None
+    friction: float | None
+    mimic_joint: str | None
+    mimic_multiplier: float | None
+    mimic_offset: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -777,7 +811,8 @@ def _parse_link(
         element, frozenset(("inertial", "visual", "collision")), path, losses
     )
     inertial = _single_child(element, "inertial", path, required=True)
-    assert inertial is not None
+    if inertial is None:
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"{path}/inertial is required.")
     inertial_path = f"{path}/inertial"
     _check_leaf_text(inertial, inertial_path)
     _attribute_losses(inertial, frozenset(), inertial_path, losses)
@@ -787,7 +822,10 @@ def _parse_link(
     inertial_xyz, inertial_rpy = _parse_origin(inertial, inertial_path, losses)
     mass_element = _single_child(inertial, "mass", inertial_path, required=True)
     inertia_element = _single_child(inertial, "inertia", inertial_path, required=True)
-    assert mass_element is not None and inertia_element is not None
+    if mass_element is None or inertia_element is None:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE, f"{inertial_path} requires mass and inertia."
+        )
     _attribute_losses(
         mass_element, frozenset(("value",)), f"{inertial_path}/mass", losses
     )
@@ -872,25 +910,45 @@ def _parse_link(
 def _parse_limit(
     joint: ET.Element,
     path: str,
-    kind: str,
+    kind: _URDFJointKind,
     losses: _LossAccumulator,
     /,
 ) -> tuple[float | None, float | None, float | None, float | None]:
-    limit = _single_child(joint, "limit", path, required=kind != "fixed")
-    if kind == "fixed":
-        if limit is not None:
-            losses.append(
-                _loss(
-                    f"{path}/limit",
-                    "A fixed-joint limit has no native interpretation and is not lowered.",
-                    changes_interpretation=True,
-                    affected_capability_ids=(
-                        _URDF_CAPABILITY_IDS["robot.joint-limit-evidence"],
-                    ),
+    match kind:
+        case "fixed":
+            limit = _single_child(joint, "limit", path, required=False)
+            if limit is not None:
+                losses.append(
+                    _loss(
+                        f"{path}/limit",
+                        "A fixed-joint limit has no native interpretation and is not lowered.",
+                        changes_interpretation=True,
+                        affected_capability_ids=(
+                            _URDF_CAPABILITY_IDS["robot.joint-limit-evidence"],
+                        ),
+                    )
                 )
-            )
-        return None, None, None, None
-    assert limit is not None
+            return None, None, None, None
+        case "floating" | "planar":
+            limit = _single_child(joint, "limit", path, required=False)
+            if limit is not None:
+                losses.append(
+                    _loss(
+                        f"{path}/limit",
+                        "Multi-DOF URDF joint limits have no scalar native limit equivalent and are not lowered.",
+                        changes_interpretation=True,
+                        affected_capability_ids=(
+                            _URDF_CAPABILITY_IDS["robot.joint-limit-evidence"],
+                        ),
+                    )
+                )
+            return None, None, None, None
+        case "continuous" | "revolute" | "prismatic":
+            limit = _single_child(joint, "limit", path, required=True)
+            if limit is None:
+                _fail(AdapterStatus.MALFORMED_SOURCE, f"{path}/limit is required.")
+        case unknown:
+            assert_never(unknown)
     limit_path = f"{path}/limit"
     allowed = frozenset(("lower", "upper", "effort", "velocity"))
     _attribute_losses(limit, allowed, limit_path, losses)
@@ -934,33 +992,35 @@ def _parse_limit(
     return lower, upper, effort, velocity
 
 
-def _parse_damping(
+def _parse_dynamics(
     joint: ET.Element,
     path: str,
-    kind: str,
+    kind: _URDFJointKind,
     losses: _LossAccumulator,
     /,
-) -> float | None:
+) -> tuple[float | None, float | None]:
     dynamics = _single_child(joint, "dynamics", path, required=False)
     if dynamics is None:
-        return None
+        return None, None
     dynamics_path = f"{path}/dynamics"
-    if kind == "fixed":
+    if kind in ("fixed", "floating", "planar"):
         losses.append(
             _loss(
                 dynamics_path,
-                "Fixed-joint dynamics has no free coordinate and is not lowered.",
+                f"{kind.capitalize()}-joint dynamics has no scalar native damping/friction "
+                "equivalent and is not lowered.",
                 changes_interpretation=True,
                 affected_capability_ids=(
                     _URDF_CAPABILITY_IDS["robot.executed-joint-damping"],
                 ),
             )
         )
-        return None
+        return None, None
     _attribute_losses(dynamics, frozenset(("damping", "friction")), dynamics_path, losses)
     _unknown_child_losses(dynamics, frozenset(), dynamics_path, losses)
     _check_leaf_text(dynamics, dynamics_path)
-    damping = None
+    damping: float | None = None
+    friction: float | None = None
     if "damping" in dynamics.attrib:
         damping = _float(dynamics.attrib["damping"], f"{dynamics_path}/@damping")
         if damping < 0.0:
@@ -975,38 +1035,105 @@ def _parse_damping(
                 AdapterStatus.MALFORMED_SOURCE,
                 f"{dynamics_path}/@friction must be nonnegative.",
             )
+    return damping, friction
+
+
+def _parse_mimic(
+    joint: ET.Element,
+    path: str,
+    kind: _URDFJointKind,
+    losses: _LossAccumulator,
+    /,
+) -> tuple[str | None, float | None, float | None]:
+    mimic = _single_child(joint, "mimic", path, required=False)
+    if mimic is None:
+        return None, None, None
+    mimic_path = f"{path}/mimic"
+    if kind not in ("revolute", "continuous", "prismatic"):
         losses.append(
             _loss(
-                f"{dynamics_path}/@friction",
-                "URDF joint friction is not represented by the native articulation target.",
+                mimic_path,
+                "Mimic coupling is admitted only for revolute, continuous, and prismatic joints.",
                 changes_interpretation=True,
-                category="dropped",
-                affected_capability_ids=(_FRICTION_CAPABILITY_ID,),
+                affected_capability_ids=(_MIMIC_CAPABILITY_ID,),
             )
         )
-    return damping
+        return None, None, None
+    _attribute_losses(
+        mimic, frozenset(("joint", "multiplier", "offset")), mimic_path, losses
+    )
+    _unknown_child_losses(mimic, frozenset(), mimic_path, losses)
+    _check_leaf_text(mimic, mimic_path)
+    leader = _required_attribute(mimic, "joint", mimic_path)
+    multiplier = (
+        1.0
+        if "multiplier" not in mimic.attrib
+        else _float(mimic.attrib["multiplier"], f"{mimic_path}/@multiplier")
+    )
+    offset = (
+        0.0
+        if "offset" not in mimic.attrib
+        else _float(mimic.attrib["offset"], f"{mimic_path}/@offset")
+    )
+    return leader, multiplier, offset
+
+
+def _parse_joint_axis(
+    element: ET.Element,
+    path: str,
+    kind: _URDFJointKind,
+    losses: _LossAccumulator,
+    /,
+) -> np.ndarray:
+    axis_element = _single_child(element, "axis", path, required=False)
+    if kind in ("fixed", "floating"):
+        if axis_element is not None:
+            losses.append(
+                _loss(
+                    f"{path}/axis",
+                    f"A {kind}-joint axis has no native interpretation and is not lowered.",
+                    changes_interpretation=True,
+                    affected_capability_ids=(
+                        _URDF_CAPABILITY_IDS["robot.fixed-hinge-prismatic-kinematics"],
+                    ),
+                )
+            )
+        return np.asarray((1.0, 0.0, 0.0), dtype=np.float64)
+    if axis_element is None:
+        return np.asarray((1.0, 0.0, 0.0), dtype=np.float64)
+    axis_path = f"{path}/axis"
+    _attribute_losses(axis_element, frozenset(("xyz",)), axis_path, losses)
+    _unknown_child_losses(axis_element, frozenset(), axis_path, losses)
+    _check_leaf_text(axis_element, axis_path)
+    axis = _vector(axis_element.attrib.get("xyz", "1 0 0"), 3, f"{axis_path}/@xyz")
+    norm = float(np.linalg.norm(axis))
+    if norm <= np.finfo(np.float64).eps:
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"{axis_path} must be nonzero.")
+    return axis / norm
 
 
 def _parse_joint(element: ET.Element, losses: _LossAccumulator, /) -> _JointRecord:
     name = _required_attribute(element, "name", "/robot/joint")
     path = f"/robot/joints/{_pointer(name)}"
     _check_leaf_text(element, path)
-    kind = _required_attribute(element, "type", path)
-    if kind not in _SUPPORTED_JOINT_KINDS:
+    raw_kind = _required_attribute(element, "type", path)
+    if raw_kind not in _SUPPORTED_JOINT_KINDS:
         _fail(
             AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
-            f"{path} has unsupported joint type {kind!r}.",
+            f"{path} has unsupported joint type {raw_kind!r}.",
         )
+    kind = parse(raw_kind, _URDFJointKind, "type")
     _attribute_losses(element, frozenset(("name", "type")), path, losses)
     _unknown_child_losses(
         element,
-        frozenset(("origin", "parent", "child", "axis", "limit", "dynamics")),
+        frozenset(("origin", "parent", "child", "axis", "limit", "dynamics", "mimic")),
         path,
         losses,
     )
     parent_element = _single_child(element, "parent", path, required=True)
     child_element = _single_child(element, "child", path, required=True)
-    assert parent_element is not None and child_element is not None
+    if parent_element is None or child_element is None:
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"{path} requires parent and child links.")
     _attribute_losses(parent_element, frozenset(("link",)), f"{path}/parent", losses)
     _attribute_losses(child_element, frozenset(("link",)), f"{path}/child", losses)
     _unknown_child_losses(parent_element, frozenset(), f"{path}/parent", losses)
@@ -1018,37 +1145,12 @@ def _parse_joint(element: ET.Element, losses: _LossAccumulator, /) -> _JointReco
     if parent == child:
         _fail(AdapterStatus.INCONSISTENT_SOURCE, f"{path} cannot join a link to itself.")
     origin_xyz, origin_rpy = _parse_origin(element, path, losses)
-    axis_element = _single_child(element, "axis", path, required=False)
-    if kind == "fixed":
-        if axis_element is not None:
-            losses.append(
-                _loss(
-                    f"{path}/axis",
-                    "A fixed-joint axis has no native interpretation and is not lowered.",
-                    changes_interpretation=True,
-                    affected_capability_ids=(
-                        _URDF_CAPABILITY_IDS["robot.fixed-hinge-prismatic-kinematics"],
-                    ),
-                )
-            )
-        axis = np.asarray((1.0, 0.0, 0.0))
-    else:
-        if axis_element is None:
-            axis = np.asarray((1.0, 0.0, 0.0))
-        else:
-            axis_path = f"{path}/axis"
-            _attribute_losses(axis_element, frozenset(("xyz",)), axis_path, losses)
-            _unknown_child_losses(axis_element, frozenset(), axis_path, losses)
-            _check_leaf_text(axis_element, axis_path)
-            axis = _vector(
-                axis_element.attrib.get("xyz", "1 0 0"), 3, f"{axis_path}/@xyz"
-            )
-            norm = float(np.linalg.norm(axis))
-            if norm <= np.finfo(np.float64).eps:
-                _fail(AdapterStatus.MALFORMED_SOURCE, f"{axis_path} must be nonzero.")
-            axis = axis / norm
+    axis = _parse_joint_axis(element, path, kind, losses)
     lower, upper, effort, velocity = _parse_limit(element, path, kind, losses)
-    damping = _parse_damping(element, path, kind, losses)
+    damping, friction = _parse_dynamics(element, path, kind, losses)
+    mimic_joint, mimic_multiplier, mimic_offset = _parse_mimic(
+        element, path, kind, losses
+    )
     return _JointRecord(
         name,
         kind,
@@ -1062,39 +1164,53 @@ def _parse_joint(element: ET.Element, losses: _LossAccumulator, /) -> _JointReco
         effort,
         velocity,
         damping,
+        friction,
+        mimic_joint,
+        mimic_multiplier,
+        mimic_offset,
     )
 
 
-def _parse_tree(
-    root: ET.Element, max_losses: int, collision_requested: bool, /
-) -> _ParsedURDF:
-    if _tag_name(root) != "robot":
-        _fail(
-            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
-            "URDF 1.0 input must have an unnamespaced <robot> document element.",
-        )
-    robot_name = _required_attribute(root, "name", "/robot")
-    _check_leaf_text(root, "/robot")
-    losses = _LossAccumulator(max_losses)
-    _attribute_losses(root, frozenset(("name", "version")), "/robot", losses)
-    if "version" in root.attrib and root.attrib["version"] != "1.0":
-        _fail(
-            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
-            "Only the URDF 1.0 format version is supported.",
-        )
-    _unknown_child_losses(
-        root, frozenset(("link", "joint", "material", "transmission")), "/robot", losses
-    )
-    link_elements = _children(root, "link")
-    joint_elements = _children(root, "joint")
-    if not link_elements:
-        _fail(
-            AdapterStatus.MALFORMED_SOURCE, "URDF robot must contain at least one link."
-        )
-    links = tuple(
-        _parse_link(element, losses, collision_requested) for element in link_elements
-    )
-    joints = tuple(_parse_joint(element, losses) for element in joint_elements)
+def _validate_mimic_graph(joints: tuple[_JointRecord, ...], /) -> None:
+    by_name = {joint.name: joint for joint in joints}
+    leaders: dict[str, str] = {}
+    for joint in joints:
+        if joint.mimic_joint is None:
+            continue
+        leader = by_name.get(joint.mimic_joint)
+        if leader is None or leader.kind not in ("revolute", "continuous", "prismatic"):
+            _fail(
+                AdapterStatus.INCONSISTENT_SOURCE,
+                f"Joint {joint.name!r} mimics unknown or non-scalar joint {joint.mimic_joint!r}.",
+            )
+        if leader.name == joint.name:
+            _fail(
+                AdapterStatus.INCONSISTENT_SOURCE,
+                f"Joint {joint.name!r} cannot mimic itself.",
+            )
+        leaders[joint.name] = leader.name
+    state: dict[str, int] = {}
+    for start in leaders:
+        if state.get(start, 0) != 0:
+            continue
+        node = start
+        chain: list[str] = []
+        while node in leaders and state.get(node, 0) == 0:
+            state[node] = 1
+            chain.append(node)
+            node = leaders[node]
+        if state.get(node, 0) == 1:
+            _fail(
+                AdapterStatus.INCONSISTENT_SOURCE,
+                "URDF mimic coupling graph must be acyclic.",
+            )
+        for visited in chain:
+            state[visited] = 2
+
+
+def _validate_tree_topology(
+    links: tuple[_LinkRecord, ...], joints: tuple[_JointRecord, ...], /
+) -> tuple[str, tuple[_JointRecord, ...]]:
     link_names = tuple(record.name for record in links)
     joint_names = tuple(record.name for record in joints)
     if len(set(link_names)) != len(link_names):
@@ -1156,6 +1272,41 @@ def _parse_tree(
             AdapterStatus.INCONSISTENT_SOURCE,
             "Every URDF link must belong to one connected tree.",
         )
+    return root_name, tuple(traversal)
+
+
+def _parse_tree(
+    root: ET.Element, max_losses: int, collision_requested: bool, /
+) -> _ParsedURDF:
+    if _tag_name(root) != "robot":
+        _fail(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "URDF 1.0 input must have an unnamespaced <robot> document element.",
+        )
+    robot_name = _required_attribute(root, "name", "/robot")
+    _check_leaf_text(root, "/robot")
+    losses = _LossAccumulator(max_losses)
+    _attribute_losses(root, frozenset(("name", "version")), "/robot", losses)
+    if "version" in root.attrib and root.attrib["version"] != "1.0":
+        _fail(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "Only the URDF 1.0 format version is supported.",
+        )
+    _unknown_child_losses(
+        root, frozenset(("link", "joint", "material", "transmission")), "/robot", losses
+    )
+    link_elements = _children(root, "link")
+    joint_elements = _children(root, "joint")
+    if not link_elements:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE, "URDF robot must contain at least one link."
+        )
+    links = tuple(
+        _parse_link(element, losses, collision_requested) for element in link_elements
+    )
+    joints = tuple(_parse_joint(element, losses) for element in joint_elements)
+    root_name, traversal = _validate_tree_topology(links, joints)
+    _validate_mimic_graph(joints)
     for index, material in enumerate(_children(root, "material")):
         del material
         losses.append(
@@ -1183,12 +1334,12 @@ def _parse_tree(
         tuple(sorted(links, key=lambda item: item.name)),
         tuple(sorted(joints, key=lambda item: item.name)),
         root_name,
-        tuple(traversal),
+        traversal,
         tuple(sorted(losses.items, key=lambda item: (item.path, item.loss_id))),
     )
 
 
-def _validated_xml(resource: BoundedResource, /) -> tuple[ET.Element, str, int, int, int]:
+def _decode_and_check_xml_preamble(resource: BoundedResource, /) -> str:
     try:
         text = resource.data.decode("utf-8", errors="strict")
     except UnicodeDecodeError as error:
@@ -1217,6 +1368,31 @@ def _validated_xml(resource: BoundedResource, /) -> tuple[ET.Element, str, int, 
                 AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
                 "Only a standard UTF-8 XML 1.0 declaration is accepted.",
             )
+    return text
+
+
+def _enforce_xml_counts(
+    observed_depth: int, nodes: int, attributes: int, limits: ResourceLimits, /
+) -> None:
+    if observed_depth > limits.max_depth:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"URDF XML exceeds the configured {limits.max_depth}-level depth limit.",
+        )
+    if nodes > limits.max_nodes:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"URDF XML exceeds the configured {limits.max_nodes}-node limit.",
+        )
+    if attributes > limits.max_attributes:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"URDF XML exceeds the configured {limits.max_attributes}-attribute limit.",
+        )
+
+
+def _validated_xml(resource: BoundedResource, /) -> tuple[ET.Element, str, int, int, int]:
+    text = _decode_and_check_xml_preamble(resource)
     limits = resource.manifest.limits
     parser = ET.XMLPullParser(events=("start", "end"))
     root: ET.Element | None = None
@@ -1227,8 +1403,18 @@ def _validated_xml(resource: BoundedResource, /) -> tuple[ET.Element, str, int, 
 
     def consume_events() -> None:
         nonlocal root, current_depth, observed_depth, nodes, attributes
-        events = cast(Iterator[tuple[str, ET.Element]], parser.read_events())
-        for event, element in events:
+        for raw_event in parser.read_events():
+            if not isinstance(raw_event, tuple) or len(raw_event) != 2:
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    "URDF XML pull-parser yielded a malformed event.",
+                )
+            event, element = raw_event
+            if not isinstance(element, ET.Element):
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    "URDF XML pull-parser yielded a non-element event.",
+                )
             if event == "start":
                 if root is None:
                     root = element
@@ -1236,21 +1422,7 @@ def _validated_xml(resource: BoundedResource, /) -> tuple[ET.Element, str, int, 
                 observed_depth = max(observed_depth, current_depth)
                 nodes += 1
                 attributes += len(element.attrib)
-                if observed_depth > limits.max_depth:
-                    _fail(
-                        AdapterStatus.MALFORMED_SOURCE,
-                        f"URDF XML exceeds the configured {limits.max_depth}-level depth limit.",
-                    )
-                if nodes > limits.max_nodes:
-                    _fail(
-                        AdapterStatus.MALFORMED_SOURCE,
-                        f"URDF XML exceeds the configured {limits.max_nodes}-node limit.",
-                    )
-                if attributes > limits.max_attributes:
-                    _fail(
-                        AdapterStatus.MALFORMED_SOURCE,
-                        f"URDF XML exceeds the configured {limits.max_attributes}-attribute limit.",
-                    )
+                _enforce_xml_counts(observed_depth, nodes, attributes, limits)
                 _reject_external_execution(element)
             else:
                 current_depth -= 1
@@ -1316,13 +1488,8 @@ def _resource_failure(error: ResourceReadError, /) -> Never:
     raise URDFImportError(status, str(error)) from error
 
 
-def _root_policy(value: str, /) -> _URDFRootPolicy:
-    value_ = str(value).strip()
-    if value_ == "fixed_world":
-        return "fixed_world"
-    if value_ == "reject_unpinned":
-        return "reject_unpinned"
-    raise ValueError("root_policy must be 'fixed_world' or 'reject_unpinned'.")
+def _root_policy(value: _URDFRootPolicy, /) -> _URDFRootPolicy:
+    return parse(value, _URDFRootPolicy, "root_policy")
 
 
 def _world_link_frames(
@@ -1375,6 +1542,10 @@ def _joint_evidence_payload(item: URDFJointEvidence, /) -> dict[str, object]:
         "effort_limit": item.effort_limit,
         "velocity_limit": item.velocity_limit,
         "damping": item.damping,
+        "friction": item.friction,
+        "mimic_joint": item.mimic_joint,
+        "mimic_multiplier": item.mimic_multiplier,
+        "mimic_offset": item.mimic_offset,
     }
 
 
@@ -1452,12 +1623,98 @@ def _waivers_for_losses(
     return combined
 
 
-_NATIVE_JOINT_KINDS: dict[str, NativeTreeJointKind] = {
-    "fixed": "fixed",
-    "revolute": "hinge",
-    "continuous": "hinge",
-    "prismatic": "prismatic",
-}
+def _orthonormal_frame_from_z(z_axis: np.ndarray, /) -> np.ndarray:
+    """Right-handed SO(3) frame whose local z-axis aligns with ``z_axis``."""
+    z = np.asarray(z_axis, dtype=np.float64)
+    z = z / float(np.linalg.norm(z))
+    basis = np.eye(3, dtype=np.float64)
+    candidate = basis[int(np.argmin(np.abs(z)))]
+    x = candidate - float(np.dot(candidate, z)) * z
+    x = x / float(np.linalg.norm(x))
+    y = np.cross(z, x)
+    y = y / float(np.linalg.norm(y))
+    return np.column_stack((x, y, z))
+
+
+def _lower_tree_joint(
+    joint: _JointRecord,
+    frames: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    /,
+) -> NativeTreeJoint:
+    anchor, joint_rotation = frames[joint.child]
+    world_axis = joint_rotation @ joint.axis
+    match joint.kind:
+        case "fixed":
+            return NativeTreeJoint(
+                joint.name,
+                "fixed",
+                joint.parent,
+                joint.child,
+                anchor=_tuple3(anchor),
+            )
+        case "revolute" | "continuous":
+            return NativeTreeJoint(
+                joint.name,
+                "hinge",
+                joint.parent,
+                joint.child,
+                anchor=_tuple3(anchor),
+                axis=_tuple3(world_axis),
+            )
+        case "prismatic":
+            return NativeTreeJoint(
+                joint.name,
+                "prismatic",
+                joint.parent,
+                joint.child,
+                anchor=_tuple3(anchor),
+                axis=_tuple3(world_axis),
+            )
+        case "floating":
+            return NativeTreeJoint(
+                joint.name,
+                "d6",
+                joint.parent,
+                joint.child,
+                anchor=_tuple3(anchor),
+                translation_mask=(True, True, True),
+                rotation_mode="spherical",
+                reference_frame=joint_rotation,
+            )
+        case "planar":
+            return NativeTreeJoint(
+                joint.name,
+                "d6",
+                joint.parent,
+                joint.child,
+                anchor=_tuple3(anchor),
+                translation_mask=(True, True, False),
+                rotation_mode="axial-1",
+                reference_frame=_orthonormal_frame_from_z(world_axis),
+            )
+        case unknown:
+            assert_never(unknown)
+
+
+def _lower_tree_joints(
+    parsed: _ParsedURDF,
+    frames: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    /,
+) -> tuple[NativeTreeJoint, ...]:
+    tree_joints = tuple(_lower_tree_joint(joint, frames) for joint in parsed.traversal)
+    d6_signatures = {
+        (joint.translation_mask, joint.rotation_mode)
+        for joint in tree_joints
+        if joint.kind == "d6"
+    }
+    if len(d6_signatures) > 1:
+        _fail(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "URDF models mixing multiple D6-lowered joint kinds (such as floating "
+            "and planar joints with distinct translation_mask/rotation_mode "
+            "signatures) cannot be lowered into one native D6 joint set.",
+        )
+    return tree_joints
 
 
 def _motor_components(
@@ -1465,7 +1722,9 @@ def _motor_components(
     parsed: _ParsedURDF,
     joint_ids: RobotNameIDMap,
     /,
-) -> tuple[RobotNameIDMap | None, ScalarJointMotorPlan | None, tuple[URDFJointMotor, ...]]:
+) -> tuple[
+    RobotNameIDMap | None, ScalarJointMotorPlan | None, tuple[URDFJointMotor, ...]
+]:
     supplied = tuple(motors)
     if not all(isinstance(motor, URDFJointMotor) for motor in supplied):
         raise TypeError("motors must contain URDFJointMotor values.")
@@ -1477,7 +1736,11 @@ def _motor_components(
     efforts: list[float] = []
     for motor in ordered:
         joint = by_name.get(motor.joint)
-        if joint is None or joint.kind == "fixed" or joint.effort is None:
+        if (
+            joint is None
+            or joint.kind not in ("revolute", "continuous", "prismatic")
+            or joint.effort is None
+        ):
             raise ValueError(
                 f"URDF motor {motor.name!r} must map to a revolute, continuous, or "
                 "prismatic joint."
@@ -1503,13 +1766,81 @@ def _damping_plan(
     damped = tuple(
         joint
         for joint in parsed.joints
-        if joint.kind != "fixed" and joint.damping is not None
+        if joint.kind in ("revolute", "continuous", "prismatic")
+        and joint.damping is not None
     )
     if not damped:
         return None
     return ScalarJointDampingPlan(
         np.asarray([joint_ids.id_for_name(joint.name) for joint in damped], np.int64),
         np.asarray([joint.damping for joint in damped], dtype=np.float64),
+    )
+
+
+def _friction_plan(
+    parsed: _ParsedURDF, joint_ids: RobotNameIDMap, /
+) -> JointFrictionPlan | None:
+    entries = tuple(
+        joint
+        for joint in parsed.joints
+        if joint.kind in ("revolute", "continuous", "prismatic")
+        and joint.friction is not None
+    )
+    if not entries:
+        return None
+    return JointFrictionPlan(
+        np.asarray([joint_ids.id_for_name(joint.name) for joint in entries], np.int64),
+        np.asarray([joint.friction for joint in entries], dtype=np.float64),
+    )
+
+
+def _mimic_plan(
+    parsed: _ParsedURDF, joint_ids: RobotNameIDMap, /
+) -> MimicJointCouplingPlan | None:
+    entries = tuple(joint for joint in parsed.joints if joint.mimic_joint is not None)
+    if not entries:
+        return None
+    followers = np.asarray(
+        [joint_ids.id_for_name(joint.name) for joint in entries], dtype=np.int64
+    )
+    leaders = np.asarray(
+        [
+            joint_ids.id_for_name(joint.mimic_joint)
+            for joint in entries
+            if joint.mimic_joint is not None
+        ],
+        dtype=np.int64,
+    )
+    multipliers = np.asarray(
+        [
+            1.0 if joint.mimic_multiplier is None else joint.mimic_multiplier
+            for joint in entries
+        ],
+        dtype=np.float64,
+    )
+    offsets = np.asarray(
+        [0.0 if joint.mimic_offset is None else joint.mimic_offset for joint in entries],
+        dtype=np.float64,
+    )
+    return MimicJointCouplingPlan(followers, leaders, multipliers, offsets)
+
+
+def _velocity_limit_plan(
+    parsed: _ParsedURDF, joint_ids: RobotNameIDMap, /
+) -> JointVelocityLimitPlan | None:
+    entries = tuple(
+        joint
+        for joint in parsed.joints
+        if joint.kind in ("revolute", "continuous", "prismatic")
+        and joint.velocity is not None
+    )
+    if not entries:
+        return None
+    velocities = np.asarray([joint.velocity for joint in entries], dtype=np.float64)
+    return JointVelocityLimitPlan(
+        np.asarray([joint_ids.id_for_name(joint.name) for joint in entries], np.int64),
+        -velocities,
+        velocities,
     )
 
 
@@ -1597,9 +1928,7 @@ def _collision_components(
         plane_names=RobotNameIDMap(tuple(plane.name for plane in planes)),
         plane_normals=np.asarray([plane.normal for plane in planes]).reshape((-1, 3)),
         plane_offsets=np.asarray([plane.offset for plane in planes], np.float64),
-        plane_material_ids=np.asarray(
-            [plane.material_id for plane in planes], np.int64
-        ),
+        plane_material_ids=np.asarray([plane.material_id for plane in planes], np.int64),
         excluded_body_pairs=np.asarray(
             [
                 [link_ids.id_for_name(first), link_ids.id_for_name(second)]
@@ -1627,38 +1956,46 @@ def _collision_components(
 
 
 def _requirements_and_capabilities(
-    *, motors: bool, stops: bool, collision: bool
+    *,
+    root_motion: ArticulationRootMotion,
+    d6_joints: bool,
+    mimics: bool,
+    joint_friction: bool,
+    velocity_limits: bool,
+    motors: bool,
+    stops: bool,
+    collision: bool,
 ) -> tuple[tuple[AdapterRequirement, ...], tuple[AdapterCapability, ...]]:
-    capabilities = list(_URDF_CAPABILITIES)
-    if motors:
-        capabilities.append(_ACTUATION_CAPABILITY)
-    if stops:
-        capabilities.append(_STOP_CAPABILITY)
-    if collision:
-        capabilities.append(_COLLISION_CAPABILITY)
+    capabilities = list(_URDF_BASE_CAPABILITIES)
+    match root_motion:
+        case "fixed":
+            capabilities.append(_FIXED_ROOT_CAPABILITY)
+        case "free":
+            capabilities.append(_FLOATING_ROOT_CAPABILITY)
+        case unknown:
+            assert_never(unknown)
+    optional = (
+        (d6_joints, _D6_CAPABILITY),
+        (mimics, _MIMIC_CAPABILITY),
+        (joint_friction, _FRICTION_CAPABILITY),
+        (velocity_limits, _VELOCITY_LIMIT_CAPABILITY),
+        (motors, _ACTUATION_CAPABILITY),
+        (stops, _STOP_CAPABILITY),
+        (collision, _COLLISION_CAPABILITY),
+    )
+    capabilities.extend(cap for present, cap in optional if present)
     requirements = tuple(
         AdapterRequirement(capability.semantic_id) for capability in capabilities
     )
     return requirements, tuple(capabilities)
 
 
-def _adapt(
+def _build_link_kinematics_and_evidence(
     parsed: _ParsedURDF,
-    source_id: str,
-    resource: BoundedResource,
-    root_policy: _URDFRootPolicy,
-    joint_stop_policy: URDFJointStopPolicy,
-    motors: Sequence[URDFJointMotor],
-    collision_policy: URDFCollisionPolicy | None,
-    waivers: Sequence[AdapterWaiver],
-    waived_loss_paths: Sequence[str],
+    frames: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    link_id: Mapping[str, int],
     /,
-) -> RobotAdaptation[URDFFormatEvidence]:
-    link_ids = RobotNameIDMap(tuple(link.name for link in parsed.links))
-    joint_ids = RobotNameIDMap(tuple(joint.name for joint in parsed.joints))
-    link_id = {name: int(identifier) for name, identifier in link_ids.name_to_id}
-    joint_id = {name: int(identifier) for name, identifier in joint_ids.name_to_id}
-    frames = _world_link_frames(parsed)
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[URDFLinkEvidence, ...]]:
     count = len(parsed.links)
     masses = np.asarray([link.mass for link in parsed.links], dtype=np.float64)
     inertias = np.stack([link.inertia_body for link in parsed.links], axis=0)
@@ -1686,6 +2023,16 @@ def _adapt(
                 _tuple4(quaternion),
             )
         )
+    return masses, inertias, positions, orientations, tuple(link_evidence)
+
+
+def _build_joint_evidence(
+    parsed: _ParsedURDF,
+    frames: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    link_id: Mapping[str, int],
+    joint_id: Mapping[str, int],
+    /,
+) -> tuple[URDFJointEvidence, ...]:
     joint_evidence: list[URDFJointEvidence] = []
     for joint in parsed.joints:
         anchor, joint_rotation = frames[joint.child]
@@ -1709,86 +2056,39 @@ def _adapt(
                 joint.effort,
                 joint.velocity,
                 joint.damping,
+                joint.friction,
+                joint.mimic_joint,
+                joint.mimic_multiplier,
+                joint.mimic_offset,
             )
         )
-    tree_joints = tuple(
-        NativeTreeJoint(
-            joint.name,
-            _NATIVE_JOINT_KINDS[joint.kind],
-            joint.parent,
-            joint.child,
-            anchor=_tuple3(frames[joint.child][0]),
-            axis=_tuple3(frames[joint.child][1] @ joint.axis),
-        )
-        for joint in parsed.traversal
-    )
-    # URDF body axes are the link axes, so the link frame sits at minus the
-    # inertial origin in the COM-centered body frame.
-    frame_plan = RobotFramePlan(
-        link_ids,
-        np.asarray(link_ids.ids, dtype=np.int64),
-        np.stack([-link.inertial_xyz for link in parsed.links], axis=0),
-        np.tile(np.asarray(_IDENTITY_ORIENTATION, dtype=np.float64), (count, 1)),
-    )
-    actuator_names, motor_plan, mapped_motors = _motor_components(
-        motors, parsed, joint_ids
-    )
-    collision, collision_evidence = _collision_components(
-        collision_policy, parsed, link_ids
-    )
-    model = lower_native_robot_tree(
-        parsed.robot_name,
-        link_ids,
-        masses,
-        inertias,
-        positions,
-        orientations,
-        parsed.root_link,
-        tree_joints,
-        DimensionalScaleContract.si(),
-        frame_plan,
-        actuator_names=actuator_names,
-        motors=motor_plan,
-        damping=_damping_plan(parsed, joint_ids),
-        stops=_stop_plan(parsed, joint_ids, joint_stop_policy),
-        collision=collision,
-    )
-    target_id = model.model_id
-    applied_waivers = _waivers_for_losses(parsed.losses, waivers, waived_loss_paths)
-    evidence = URDFFormatEvidence(
-        parsed.robot_name,
-        resource,
-        root_policy,
-        joint_stop_policy,
-        parsed.root_link,
-        link_ids,
-        joint_ids,
-        link_evidence,
-        joint_evidence,
-        collision_evidence,
-        mapped_motors,
-        tuple(loss.path for loss in parsed.losses),
-        source_id,
-        target_id,
-    )
-    requirements, capabilities = _requirements_and_capabilities(
-        motors=motor_plan is not None,
-        stops=joint_stop_policy == "native-unilateral-stops",
-        collision=collision_policy is not None,
-    )
-    negotiation = negotiate_adapter(
-        requirements, capabilities, losses=parsed.losses, waivers=applied_waivers
-    )
+    return tuple(joint_evidence)
+
+
+def _build_urdf_report(
+    *,
+    status: AdapterStatus,
+    source_id: str,
+    target_id: str,
+    root_policy: _URDFRootPolicy,
+    root_motion: ArticulationRootMotion,
+    joint_stop_policy: URDFJointStopPolicy,
+    collision: RobotCollisionGeometryPlan | None,
+    losses: tuple[AdapterLoss, ...],
+    requirements: tuple[AdapterRequirement, ...],
+    capabilities: tuple[AdapterCapability, ...],
+    applied_waivers: tuple[AdapterWaiver, ...],
+) -> AdapterReport:
     target_qualifiers = {
-        "base": "fixed",
+        "base": "fixed" if root_motion == "fixed" else "floating",
         "body-frame": "center-of-mass",
         "coordinates": "SI",
         "joint-stops": joint_stop_policy,
     }
     if collision is not None:
         target_qualifiers["contact-law"] = collision.contact_law
-    report = AdapterReport(
-        negotiation.status,
+    return AdapterReport(
+        status,
         "URDF 1.0",
         "phydrax-native-robot-model",
         source_id=source_id,
@@ -1810,6 +2110,8 @@ def _adapt(
             "URDF parent-link joint origin -> zero-configuration world anchor",
             "URDF joint-frame axis -> zero-configuration world reference axis",
             "URDF joint position -> native lifted coordinate (zero at the URDF origin)",
+            "URDF planar joint -> D6(translation_mask=(True, True, False), rotation_mode='axial-1') with local z aligned to axis",
+            "URDF floating joint -> D6(translation_mask=(True, True, True), rotation_mode='spherical')",
             "URDF link origin -> COM-centered body position with the link frame "
             "retained as a named native frame",
             "URDF inertial-frame tensor -> body-frame tensor by R_link_inertial I R_link_inertial^T",
@@ -1822,9 +2124,10 @@ def _adapt(
             "link masses and COM positions",
             "link inertial-frame rotations and tensors",
             "link frames",
-            "fixed, revolute, continuous, and prismatic joint kinematics",
+            "fixed, revolute, continuous, prismatic, planar, and floating joint kinematics",
             "joint position, effort, and velocity limits",
-            "joint viscous damping (executed)",
+            "joint viscous damping and dry friction (executed)",
+            "affine mimic joint couplings",
             "zero-configuration reference kinematics",
         ),
         assumptions=(
@@ -1833,15 +2136,73 @@ def _adapt(
             "URDF angles are radians",
             "URDF inertia components are kg*m^2 about the link COM",
             "URDF damping is linear viscous joint damping",
-            "the caller explicitly selected fixed_world root attachment",
+            "URDF friction is dry Coulomb joint friction",
+            f"the caller explicitly selected {root_policy} root attachment",
             f"the caller explicitly selected {joint_stop_policy} for position limits",
             "motors and contact materials are explicit caller declarations, not URDF semantics",
             "external macros, includes, resources, networks, and plugins are rejected",
         ),
-        losses=parsed.losses,
+        losses=losses,
         requirements=requirements,
         capabilities=capabilities,
         waivers=applied_waivers,
+    )
+
+
+def _build_urdf_frame_plan(
+    parsed: _ParsedURDF, link_ids: RobotNameIDMap, /
+) -> RobotFramePlan:
+    # URDF body axes are the link axes, so the link frame sits at minus the
+    # inertial origin in the COM-centered body frame.
+    return RobotFramePlan(
+        link_ids,
+        np.asarray(link_ids.ids, dtype=np.int64),
+        np.stack([-link.inertial_xyz for link in parsed.links], axis=0),
+        np.tile(
+            np.asarray(_IDENTITY_ORIENTATION, dtype=np.float64),
+            (len(parsed.links), 1),
+        ),
+    )
+
+
+def _finalize_urdf_adaptation(
+    *,
+    parsed: _ParsedURDF,
+    model: NativeRobotModel,
+    evidence: URDFFormatEvidence,
+    source_id: str,
+    root_policy: _URDFRootPolicy,
+    root_motion: ArticulationRootMotion,
+    joint_stop_policy: URDFJointStopPolicy,
+    collision: RobotCollisionGeometryPlan | None,
+    collision_requested: bool,
+    applied_waivers: tuple[AdapterWaiver, ...],
+) -> RobotAdaptation[URDFFormatEvidence]:
+    requirements, capabilities = _requirements_and_capabilities(
+        root_motion=root_motion,
+        d6_joints=any(joint.kind in ("floating", "planar") for joint in parsed.joints),
+        mimics=model.mimics is not None,
+        joint_friction=model.joint_friction is not None,
+        velocity_limits=model.velocity_limits is not None,
+        motors=model.motors is not None,
+        stops=joint_stop_policy == "native-unilateral-stops",
+        collision=collision_requested,
+    )
+    negotiation = negotiate_adapter(
+        requirements, capabilities, losses=parsed.losses, waivers=applied_waivers
+    )
+    report = _build_urdf_report(
+        status=negotiation.status,
+        source_id=source_id,
+        target_id=model.model_id,
+        root_policy=root_policy,
+        root_motion=root_motion,
+        joint_stop_policy=joint_stop_policy,
+        collision=collision,
+        losses=parsed.losses,
+        requirements=requirements,
+        capabilities=capabilities,
+        applied_waivers=applied_waivers,
     )
     if not negotiation.valid:
         raise URDFImportError(
@@ -1858,6 +2219,88 @@ def _adapt(
             evidence=evidence,
         )
     return RobotAdaptation(model, report, evidence)
+
+
+def _adapt(
+    parsed: _ParsedURDF,
+    source_id: str,
+    resource: BoundedResource,
+    root_policy: _URDFRootPolicy,
+    root_motion: ArticulationRootMotion,
+    joint_stop_policy: URDFJointStopPolicy,
+    motors: Sequence[URDFJointMotor],
+    collision_policy: URDFCollisionPolicy | None,
+    waivers: Sequence[AdapterWaiver],
+    waived_loss_paths: Sequence[str],
+    /,
+) -> RobotAdaptation[URDFFormatEvidence]:
+    link_ids = RobotNameIDMap(tuple(link.name for link in parsed.links))
+    joint_ids = RobotNameIDMap(tuple(joint.name for joint in parsed.joints))
+    link_id = {name: int(identifier) for name, identifier in link_ids.name_to_id}
+    joint_id = {name: int(identifier) for name, identifier in joint_ids.name_to_id}
+    frames = _world_link_frames(parsed)
+    masses, inertias, positions, orientations, link_evidence = (
+        _build_link_kinematics_and_evidence(parsed, frames, link_id)
+    )
+    joint_evidence = _build_joint_evidence(parsed, frames, link_id, joint_id)
+    tree_joints = _lower_tree_joints(parsed, frames)
+    frame_plan = _build_urdf_frame_plan(parsed, link_ids)
+    actuator_names, motor_plan, mapped_motors = _motor_components(
+        motors, parsed, joint_ids
+    )
+    collision, collision_evidence = _collision_components(
+        collision_policy, parsed, link_ids
+    )
+    model = lower_native_robot_tree(
+        parsed.robot_name,
+        link_ids,
+        masses,
+        inertias,
+        positions,
+        orientations,
+        parsed.root_link,
+        tree_joints,
+        DimensionalScaleContract.si(),
+        frame_plan,
+        root_motion=root_motion,
+        actuator_names=actuator_names,
+        motors=motor_plan,
+        damping=_damping_plan(parsed, joint_ids),
+        stops=_stop_plan(parsed, joint_ids, joint_stop_policy),
+        collision=collision,
+        mimics=_mimic_plan(parsed, joint_ids),
+        joint_friction=_friction_plan(parsed, joint_ids),
+        velocity_limits=_velocity_limit_plan(parsed, joint_ids),
+    )
+    applied_waivers = _waivers_for_losses(parsed.losses, waivers, waived_loss_paths)
+    evidence = URDFFormatEvidence(
+        parsed.robot_name,
+        resource,
+        root_policy,
+        joint_stop_policy,
+        parsed.root_link,
+        link_ids,
+        joint_ids,
+        link_evidence,
+        joint_evidence,
+        collision_evidence,
+        mapped_motors,
+        tuple(loss.path for loss in parsed.losses),
+        source_id,
+        model.model_id,
+    )
+    return _finalize_urdf_adaptation(
+        parsed=parsed,
+        model=model,
+        evidence=evidence,
+        source_id=source_id,
+        root_policy=root_policy,
+        root_motion=root_motion,
+        joint_stop_policy=joint_stop_policy,
+        collision=collision,
+        collision_requested=collision_policy is not None,
+        applied_waivers=applied_waivers,
+    )
 
 
 def _adapt_resource(
@@ -1884,11 +2327,18 @@ def _adapt_resource(
         )
     except ResourceReadError as error:
         _resource_failure(error)
-    if root_policy == "reject_unpinned":
-        _fail(
-            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
-            "URDF does not encode a world attachment for its root link; reject_unpinned forbids synthesizing one.",
-        )
+    match root_policy:
+        case "reject_unpinned":
+            _fail(
+                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                "URDF does not encode a world attachment for its root link; reject_unpinned forbids synthesizing one.",
+            )
+        case "fixed_world":
+            root_motion: ArticulationRootMotion = "fixed"
+        case "floating":
+            root_motion = "free"
+        case unknown:
+            assert_never(unknown)
     source_id = canonical_fingerprint(
         {
             "kind": "urdf-source",
@@ -1902,6 +2352,7 @@ def _adapt_resource(
         source_id,
         accounted,
         root_policy,
+        root_motion,
         joint_stop_policy,
         motors,
         collision,

@@ -56,7 +56,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from functools import cache, lru_cache, partial
-from typing import Any, final, NamedTuple, Protocol, TYPE_CHECKING
+from typing import Any, assert_never, final, Literal, NamedTuple, Protocol, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -66,11 +66,12 @@ from jax import Array
 from jax._src.core import ShapedArray
 from jax.extend import core
 from jax.interpreters import ad, batching
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 
 from phydrax.ein import contract
 
 from ..._strict import StrictModule
+from ...typing import parse
 from ._articulated_sweeps import (
     _admitted,
     _Emitter,
@@ -79,6 +80,7 @@ from ._articulated_sweeps import (
     _primitive,
     _reference_jvp,
     _require,
+    _require_placeholder,
     _require_real,
     _Role,
     _spans_worlds,
@@ -91,7 +93,7 @@ from ._rigid_body import (
     _quaternion_multiply,
     quaternion_rotation_matrix,
 )
-from ._rigid_joints import RigidJointKind
+from ._rigid_joints import _d6_rotation_widths, D6RotationMode, RigidJointKind
 
 
 if TYPE_CHECKING:
@@ -100,9 +102,13 @@ if TYPE_CHECKING:
 
 type Tangent = Array | ad.Zero
 type Primal = Array | ad.UndefinedPrimal
+type ArticulationRootMotion = Literal["fixed", "free"]
 
+_KIND_FIXED = int(RigidJointKind.FIXED)
+_KIND_BALL = int(RigidJointKind.BALL)
 _KIND_HINGE = int(RigidJointKind.HINGE)
 _KIND_PRISMATIC = int(RigidJointKind.PRISMATIC)
+_KIND_D6 = int(RigidJointKind.D6)
 # Step branches; every kind other than hinge and prismatic is fixed.
 _FIXED = 0
 _HINGE = 1
@@ -120,19 +126,191 @@ def _branch(kind: int, /) -> int:
     return _FIXED
 
 
+def _require_int_tuple(value: object, name: str, /) -> tuple[int, ...]:
+    if not isinstance(value, tuple) or not all(type(item) is int for item in value):
+        raise TypeError(f"{name} must be a tuple of Python ints.")
+    return value
+
+
+def _validate_d6_topology_metadata(
+    edge_count: int,
+    d6_translation_masks: tuple[tuple[bool, bool, bool], ...] | None,
+    d6_rotation_modes: tuple[D6RotationMode, ...] | None,
+    /,
+) -> tuple[tuple[tuple[bool, bool, bool], ...], tuple[D6RotationMode, ...]]:
+    if d6_translation_masks is None:
+        masks: tuple[tuple[bool, bool, bool], ...] = ((False, False, False),) * edge_count
+    else:
+        if (
+            not isinstance(d6_translation_masks, tuple)
+            or len(d6_translation_masks) != edge_count
+        ):
+            raise ValueError(
+                "d6_translation_masks must be a tuple with one 3-bool entry per edge."
+            )
+        checked_masks: list[tuple[bool, bool, bool]] = []
+        for entry in d6_translation_masks:
+            if (
+                not isinstance(entry, tuple)
+                or len(entry) != 3
+                or not all(isinstance(flag, bool) for flag in entry)
+            ):
+                raise TypeError(
+                    "Each d6_translation_masks entry must be a 3-tuple of bools."
+                )
+            checked_masks.append((entry[0], entry[1], entry[2]))
+        masks = tuple(checked_masks)
+    if d6_rotation_modes is None:
+        modes: tuple[D6RotationMode, ...] = ("none",) * edge_count
+    else:
+        if (
+            not isinstance(d6_rotation_modes, tuple)
+            or len(d6_rotation_modes) != edge_count
+        ):
+            raise ValueError("d6_rotation_modes must have one entry per edge.")
+        modes = tuple(
+            parse(mode, D6RotationMode, "d6_rotation_modes") for mode in d6_rotation_modes
+        )
+    return masks, modes
+
+
+def _validate_root_topology_metadata(
+    root_indices: tuple[int, ...],
+    root_motions: tuple[ArticulationRootMotion, ...],
+    root_q_offsets: tuple[int, ...],
+    root_v_offsets: tuple[int, ...],
+    /,
+) -> tuple[
+    tuple[int, ...],
+    tuple[ArticulationRootMotion, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+]:
+    indices = _require_int_tuple(root_indices, "root_indices")
+    count = len(indices)
+    if not isinstance(root_motions, tuple):
+        raise TypeError("root_motions must be a tuple of ArticulationRootMotion.")
+    if count > 0 and len(root_motions) == 0:
+        motions: tuple[ArticulationRootMotion, ...] = ("fixed",) * count
+    elif len(root_motions) != count:
+        raise ValueError("root_motions must match root_indices length.")
+    else:
+        motions = tuple(
+            parse(motion, ArticulationRootMotion, "root_motions")
+            for motion in root_motions
+        )
+    q_off = _require_int_tuple(root_q_offsets, "root_q_offsets")
+    v_off = _require_int_tuple(root_v_offsets, "root_v_offsets")
+    if count > 0 and len(q_off) == 0 and len(v_off) == 0:
+        q_list: list[int] = []
+        v_list: list[int] = []
+        q_cursor = 0
+        v_cursor = 0
+        for motion in motions:
+            q_list.append(q_cursor)
+            v_list.append(v_cursor)
+            match motion:
+                case "fixed":
+                    pass
+                case "free":
+                    q_cursor += 7
+                    v_cursor += 6
+                case unknown:
+                    assert_never(unknown)
+        q_off = tuple(q_list)
+        v_off = tuple(v_list)
+    elif len(q_off) != count or len(v_off) != count:
+        raise ValueError(
+            "root_q_offsets and root_v_offsets must match root_indices length."
+        )
+    return indices, motions, q_off, v_off
+
+
+def _resolve_edge_dof_slices(
+    kinds: tuple[int, ...],
+    coordinates: tuple[int, ...],
+    q_offsets: tuple[int, ...] | None,
+    q_widths: tuple[int, ...] | None,
+    v_offsets: tuple[int, ...] | None,
+    v_widths: tuple[int, ...] | None,
+    /,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    edge_count = len(kinds)
+    if q_offsets is None and q_widths is None and v_offsets is None and v_widths is None:
+        scalar_widths = tuple(
+            1 if kind in (_KIND_HINGE, _KIND_PRISMATIC) else 0 for kind in kinds
+        )
+        scalar_offsets = tuple(
+            coord if width == 1 else 0
+            for coord, width in zip(coordinates, scalar_widths, strict=True)
+        )
+        return scalar_offsets, scalar_widths, scalar_offsets, scalar_widths
+    if q_offsets is None or q_widths is None or v_offsets is None or v_widths is None:
+        raise ValueError(
+            "q_offsets, q_widths, v_offsets, and v_widths must be supplied together."
+        )
+    resolved = (
+        _require_int_tuple(q_offsets, "q_offsets"),
+        _require_int_tuple(q_widths, "q_widths"),
+        _require_int_tuple(v_offsets, "v_offsets"),
+        _require_int_tuple(v_widths, "v_widths"),
+    )
+    if any(len(group) != edge_count for group in resolved):
+        raise ValueError("Edge offset and width tuples must have one entry per edge.")
+    return resolved
+
+
+def _validate_edge_widths(
+    kinds: tuple[int, ...],
+    q_widths: tuple[int, ...],
+    v_widths: tuple[int, ...],
+    masks: tuple[tuple[bool, bool, bool], ...],
+    modes: tuple[D6RotationMode, ...],
+    /,
+) -> None:
+    for kind, qw, vw, mask, mode in zip(
+        kinds, q_widths, v_widths, masks, modes, strict=True
+    ):
+        if qw < 0 or vw < 0:
+            raise ValueError("Kinematic topology edge widths must be non-negative.")
+        if kind == _KIND_D6:
+            q_rot, v_rot = _d6_rotation_widths(mode)
+            n_t = sum(mask)
+            if (qw, vw) != (n_t + q_rot, n_t + v_rot):
+                raise ValueError(
+                    f"D6 edge width ({qw}, {vw}) does not match mask {mask} and mode {mode!r}."
+                )
+        elif kind == _KIND_BALL and (qw, vw) not in ((0, 0), (4, 3)):
+            raise ValueError(f"BALL edge width ({qw}, {vw}) must be (4, 3) or (0, 0).")
+        elif kind in (_KIND_HINGE, _KIND_PRISMATIC) and (qw, vw) != (1, 1):
+            raise ValueError(f"Scalar edge width ({qw}, {vw}) must be (1, 1).")
+
+
 @final
 class KinematicTopology(StrictModule):
-    """Static fixed-base tree in topological edge storage order.
+    """Static tree or forest in topological edge storage order.
 
-    ``kinds`` are rigid-joint kinds, ``coordinates`` the configuration (and
-    velocity) index of each hinge or prismatic edge — ignored on fixed
-    edges — and ``parents``/``children`` body storage indices.
+    ``kinds`` are rigid-joint kinds, ``coordinates`` the scalar configuration
+    index of each hinge or prismatic edge — ignored on fixed edges — and
+    ``parents``/``children`` body storage indices. Multi-DOF edges and
+    floating/multi-root forests populate ``q_offsets``, ``q_widths``,
+    ``v_offsets``, ``v_widths``, root tuples, and D6 metadata.
     """
 
     kinds: tuple[int, ...] = eqx.field(static=True)
     coordinates: tuple[int, ...] = eqx.field(static=True)
     parents: tuple[int, ...] = eqx.field(static=True)
     children: tuple[int, ...] = eqx.field(static=True)
+    q_offsets: tuple[int, ...] = eqx.field(static=True)
+    q_widths: tuple[int, ...] = eqx.field(static=True)
+    v_offsets: tuple[int, ...] = eqx.field(static=True)
+    v_widths: tuple[int, ...] = eqx.field(static=True)
+    root_indices: tuple[int, ...] = eqx.field(static=True)
+    root_motions: tuple[ArticulationRootMotion, ...] = eqx.field(static=True)
+    root_q_offsets: tuple[int, ...] = eqx.field(static=True)
+    root_v_offsets: tuple[int, ...] = eqx.field(static=True)
+    d6_translation_masks: tuple[tuple[bool, bool, bool], ...] = eqx.field(static=True)
+    d6_rotation_modes: tuple[D6RotationMode, ...] = eqx.field(static=True)
 
     def __init__(
         self,
@@ -140,6 +318,17 @@ class KinematicTopology(StrictModule):
         coordinates: tuple[int, ...],
         parents: tuple[int, ...],
         children: tuple[int, ...],
+        *,
+        q_offsets: tuple[int, ...] | None = None,
+        q_widths: tuple[int, ...] | None = None,
+        v_offsets: tuple[int, ...] | None = None,
+        v_widths: tuple[int, ...] | None = None,
+        root_indices: tuple[int, ...] = (),
+        root_motions: tuple[ArticulationRootMotion, ...] = (),
+        root_q_offsets: tuple[int, ...] = (),
+        root_v_offsets: tuple[int, ...] = (),
+        d6_translation_masks: tuple[tuple[bool, bool, bool], ...] | None = None,
+        d6_rotation_modes: tuple[D6RotationMode, ...] | None = None,
     ) -> None:
         values = (kinds, coordinates, parents, children)
         if not all(
@@ -149,10 +338,31 @@ class KinematicTopology(StrictModule):
             raise TypeError("Kinematic topology entries must be tuples of Python ints.")
         if len({len(group) for group in values}) != 1:
             raise ValueError("Kinematic topology tuples must have one entry per edge.")
+        edge_count = len(kinds)
+        q_off, q_wid, v_off, v_wid = _resolve_edge_dof_slices(
+            kinds, coordinates, q_offsets, q_widths, v_offsets, v_widths
+        )
+        r_idx, r_mot, r_q, r_v = _validate_root_topology_metadata(
+            root_indices, root_motions, root_q_offsets, root_v_offsets
+        )
+        masks, modes = _validate_d6_topology_metadata(
+            edge_count, d6_translation_masks, d6_rotation_modes
+        )
+        _validate_edge_widths(kinds, q_wid, v_wid, masks, modes)
         self.kinds = kinds
         self.coordinates = coordinates
         self.parents = parents
         self.children = children
+        self.q_offsets = q_off
+        self.q_widths = q_wid
+        self.v_offsets = v_off
+        self.v_widths = v_wid
+        self.root_indices = r_idx
+        self.root_motions = r_mot
+        self.root_q_offsets = r_q
+        self.root_v_offsets = r_v
+        self.d6_translation_masks = masks
+        self.d6_rotation_modes = modes
 
     @property
     def edge_count(self) -> int:
@@ -162,9 +372,20 @@ class KinematicTopology(StrictModule):
     def branches(self) -> tuple[int, ...]:
         return tuple(_branch(kind) for kind in self.kinds)
 
-    def require(self, bodies: int, edges: int, *sizes: int) -> None:
-        """Refuse a tree that does not index the given body and coordinate extents."""
+    @property
+    def is_scalar_fixed_tree(self) -> bool:
+        return all(motion == "fixed" for motion in self.root_motions) and all(
+            kind in (_KIND_FIXED, _KIND_HINGE, _KIND_PRISMATIC) for kind in self.kinds
+        )
 
+    @property
+    def has_quaternions(self) -> bool:
+        return any(motion == "free" for motion in self.root_motions) or any(
+            qw == vw + 1 and qw >= 4
+            for qw, vw in zip(self.q_widths, self.v_widths, strict=True)
+        )
+
+    def _require_bodies(self, bodies: int, edges: int, /) -> None:
         if self.edge_count != edges:
             raise ValueError(
                 f"Kinematic topology has {self.edge_count} edges; operands have {edges}."
@@ -172,11 +393,51 @@ class KinematicTopology(StrictModule):
         for parent, child in zip(self.parents, self.children, strict=True):
             if not (0 <= parent < bodies and 0 <= child < bodies):
                 raise ValueError("Kinematic topology body indices must be in range.")
-        for branch, coordinate in zip(self.branches, self.coordinates, strict=True):
-            if branch != _FIXED and not all(0 <= coordinate < size for size in sizes):
+        for root in self.root_indices:
+            if not (0 <= root < bodies):
+                raise ValueError("Kinematic topology root indices must be in range.")
+
+    def require_q(self, bodies: int, edges: int, q_size: int, /) -> None:
+        """Refuse a topology whose configuration slices fall outside ``q_size``."""
+
+        self._require_bodies(bodies, edges)
+        for motion, rq in zip(self.root_motions, self.root_q_offsets, strict=True):
+            if motion == "free" and not (0 <= rq and rq + 7 <= q_size):
                 raise ValueError(
-                    "Moving kinematic edges must index an existing coordinate."
+                    "Free root configuration slice must lie within configuration size."
                 )
+        for q0, qw in zip(self.q_offsets, self.q_widths, strict=True):
+            if qw > 0 and not (0 <= q0 and q0 + qw <= q_size):
+                raise ValueError(
+                    "Moving kinematic edges must index existing configuration coordinates."
+                )
+
+    def require_v(self, bodies: int, edges: int, v_size: int, /) -> None:
+        """Refuse a topology whose velocity slices fall outside ``v_size``."""
+
+        self._require_bodies(bodies, edges)
+        for motion, rv in zip(self.root_motions, self.root_v_offsets, strict=True):
+            if motion == "free" and not (0 <= rv and rv + 6 <= v_size):
+                raise ValueError(
+                    "Free root velocity slice must lie within velocity size."
+                )
+        for v0, vw in zip(self.v_offsets, self.v_widths, strict=True):
+            if vw > 0 and not (0 <= v0 and v0 + vw <= v_size):
+                raise ValueError(
+                    "Moving kinematic edges must index existing velocity coordinates."
+                )
+
+    def require(self, bodies: int, edges: int, *sizes: int) -> None:
+        """Refuse a tree that does not index the given body and coordinate extents."""
+
+        self._require_bodies(bodies, edges)
+        if len(sizes) == 2:
+            self.require_q(bodies, edges, sizes[0])
+            self.require_v(bodies, edges, sizes[1])
+            return
+        for size in sizes:
+            self.require_q(bodies, edges, size)
+            self.require_v(bodies, edges, size)
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +465,8 @@ def _pose_step(
 
     parent_rotation = quaternion_rotation_matrix(parent_orientation)
     if branch == _HINGE:
-        assert coordinate is not None
+        if coordinate is None:
+            raise RuntimeError("Hinge pose step requires a scalar coordinate.")
         joint_orientation = _quaternion_increment(axis * coordinate)
         joint_rotation = quaternion_rotation_matrix(joint_orientation)
         arm = translation - anchor
@@ -213,7 +475,8 @@ def _pose_step(
             joint_orientation, relative_orientation
         )
     elif branch == _PRISMATIC:
-        assert coordinate is not None
+        if coordinate is None:
+            raise RuntimeError("Prismatic pose step requires a scalar coordinate.")
         translation = translation + axis * coordinate
     child_position = parent_position + contract("ij,j->i", parent_rotation, translation)
     child_orientation = _normalize_preserving_sign(
@@ -238,7 +501,8 @@ def _velocity_step(
 
     parent_rotation = quaternion_rotation_matrix(parent_orientation)
     if branch == _HINGE:
-        assert rate is not None
+        if rate is None:
+            raise RuntimeError("Hinge velocity step requires a scalar rate.")
         axis_world = contract("ij,j->i", parent_rotation, axis)
         anchor_world = parent_position + contract("ij,j->i", parent_rotation, anchor)
         child_angular = parent_angular + rate * axis_world
@@ -249,7 +513,8 @@ def _velocity_step(
             child_angular, child_position - anchor_world
         )
     elif branch == _PRISMATIC:
-        assert rate is not None
+        if rate is None:
+            raise RuntimeError("Prismatic velocity step requires a scalar rate.")
         axis_world = contract("ij,j->i", parent_rotation, axis)
         child_angular = parent_angular
         child_linear = (
@@ -266,8 +531,321 @@ def _velocity_step(
 
 
 # ---------------------------------------------------------------------------
+# Multi-DOF per-edge steps (BALL and D6) and tangent-to-configuration map.
+# ---------------------------------------------------------------------------
+
+
+def _d6_translation_shift(
+    frame: Array, values: Array, mask: tuple[bool, bool, bool], /
+) -> tuple[Array, int]:
+    shift = jnp.zeros((3,), dtype=jnp.result_type(frame, values))
+    cursor = 0
+    for axis_idx, enabled in enumerate(mask):
+        if enabled:
+            shift = shift + frame[:, axis_idx] * values[cursor]
+            cursor += 1
+    return shift, cursor
+
+
+def _d6_joint_orientation(frame: Array, q_rot: Array, mode: D6RotationMode, /) -> Array:
+    match mode:
+        case "none":
+            return jnp.asarray([1.0, 0.0, 0.0, 0.0], dtype=frame.dtype)
+        case "axial-1":
+            return _quaternion_increment(frame[:, 2] * q_rot[0])
+        case "euler-2":
+            q_x = _quaternion_increment(frame[:, 0] * q_rot[0])
+            q_y = _quaternion_increment(frame[:, 1] * q_rot[1])
+            return _quaternion_multiply(q_x, q_y)
+        case "spherical":
+            q_rel = _normalize_preserving_sign(q_rot)
+            rotated_vec = contract("ij,j->i", frame, q_rel[1:])
+            return jnp.concatenate((q_rel[:1], rotated_vec))
+        case unknown:
+            assert_never(unknown)
+
+
+def _pose_step_ball(
+    parent_position: Array,
+    parent_orientation: Array,
+    translation: Array,
+    relative_orientation: Array,
+    anchor: Array,
+    q_edge: Array,
+    /,
+) -> tuple[Array, Array]:
+    parent_rotation = quaternion_rotation_matrix(parent_orientation)
+    joint_orientation = _normalize_preserving_sign(q_edge)
+    joint_rotation = quaternion_rotation_matrix(joint_orientation)
+    arm = translation - anchor
+    shifted = anchor + contract("ij,j->i", joint_rotation, arm)
+    rel_orient = _quaternion_multiply(joint_orientation, relative_orientation)
+    child_position = parent_position + contract("ij,j->i", parent_rotation, shifted)
+    child_orientation = _normalize_preserving_sign(
+        _quaternion_multiply(parent_orientation, rel_orient)
+    )
+    return child_position, child_orientation
+
+
+def _pose_step_d6(
+    parent_position: Array,
+    parent_orientation: Array,
+    translation: Array,
+    relative_orientation: Array,
+    anchor: Array,
+    frame: Array,
+    q_edge: Array,
+    mask: tuple[bool, bool, bool],
+    mode: D6RotationMode,
+    /,
+) -> tuple[Array, Array]:
+    parent_rotation = quaternion_rotation_matrix(parent_orientation)
+    shift, n_t = _d6_translation_shift(frame, q_edge, mask)
+    joint_orientation = _d6_joint_orientation(frame, q_edge[n_t:], mode)
+    joint_rotation = quaternion_rotation_matrix(joint_orientation)
+    arm = translation - anchor
+    shifted = anchor + shift + contract("ij,j->i", joint_rotation, arm)
+    rel_orient = _quaternion_multiply(joint_orientation, relative_orientation)
+    child_position = parent_position + contract("ij,j->i", parent_rotation, shifted)
+    child_orientation = _normalize_preserving_sign(
+        _quaternion_multiply(parent_orientation, rel_orient)
+    )
+    return child_position, child_orientation
+
+
+def _velocity_step_ball(
+    rate_edge: Array,
+    parent_linear: Array,
+    parent_angular: Array,
+    parent_position: Array,
+    child_position: Array,
+    parent_orientation: Array,
+    anchor: Array,
+    /,
+) -> tuple[Array, Array]:
+    parent_rotation = quaternion_rotation_matrix(parent_orientation)
+    omega_joint_world = contract("ij,j->i", parent_rotation, rate_edge)
+    anchor_world = parent_position + contract("ij,j->i", parent_rotation, anchor)
+    child_angular = parent_angular + omega_joint_world
+    anchor_velocity = parent_linear + jnp.cross(
+        parent_angular, anchor_world - parent_position
+    )
+    child_linear = anchor_velocity + jnp.cross(
+        child_angular, child_position - anchor_world
+    )
+    return child_linear, child_angular
+
+
+def _d6_joint_omega_parent(
+    frame: Array, v_rot: Array, q_rot: Array | None, mode: D6RotationMode, /
+) -> Array:
+    match mode:
+        case "none":
+            return jnp.zeros((3,), dtype=jnp.result_type(frame, v_rot))
+        case "axial-1":
+            return frame[:, 2] * v_rot[0]
+        case "euler-2":
+            if q_rot is None:
+                raise ValueError(
+                    "articulated_body_velocity requires configuration for D6 euler-2 edges."
+                )
+            q_x = _quaternion_increment(frame[:, 0] * q_rot[0])
+            r_x = quaternion_rotation_matrix(q_x)
+            axis_y = contract("ij,j->i", r_x, frame[:, 1])
+            return frame[:, 0] * v_rot[0] + axis_y * v_rot[1]
+        case "spherical":
+            return contract("ij,j->i", frame, v_rot)
+        case unknown:
+            assert_never(unknown)
+
+
+def _velocity_step_d6(
+    rate_edge: Array,
+    q_edge: Array | None,
+    parent_linear: Array,
+    parent_angular: Array,
+    parent_position: Array,
+    child_position: Array,
+    parent_orientation: Array,
+    anchor: Array,
+    frame: Array,
+    mask: tuple[bool, bool, bool],
+    mode: D6RotationMode,
+    /,
+) -> tuple[Array, Array]:
+    parent_rotation = quaternion_rotation_matrix(parent_orientation)
+    v_shift_local, n_t = _d6_translation_shift(frame, rate_edge, mask)
+    v_shift_world = contract("ij,j->i", parent_rotation, v_shift_local)
+    q_rot = None if q_edge is None else q_edge[n_t:]
+    omega_parent = _d6_joint_omega_parent(frame, rate_edge[n_t:], q_rot, mode)
+    omega_joint_world = contract("ij,j->i", parent_rotation, omega_parent)
+    if mode != "none":
+        if n_t > 0:
+            if q_edge is None:
+                raise ValueError(
+                    "articulated_body_velocity requires configuration for D6 edges "
+                    "combining translation and rotation."
+                )
+            q_shift_local, _ = _d6_translation_shift(frame, q_edge, mask)
+            moved_anchor_local = anchor + q_shift_local
+        else:
+            moved_anchor_local = anchor
+        moved_anchor_world = parent_position + contract(
+            "ij,j->i", parent_rotation, moved_anchor_local
+        )
+        rot_linear = jnp.cross(omega_joint_world, child_position - moved_anchor_world)
+    else:
+        rot_linear = jnp.zeros((3,), dtype=jnp.result_type(parent_linear, v_shift_world))
+    child_angular = parent_angular + omega_joint_world
+    child_linear = (
+        parent_linear
+        + jnp.cross(parent_angular, child_position - parent_position)
+        + v_shift_world
+        + rot_linear
+    )
+    return child_linear, child_angular
+
+
+def _quaternion_time_derivative(quaternion: Array, angular_velocity: Array, /) -> Array:
+    pure = jnp.concatenate(
+        (jnp.zeros((1,), dtype=angular_velocity.dtype), angular_velocity)
+    )
+    return 0.5 * _quaternion_multiply(pure, quaternion)
+
+
+def _configuration_velocity_map_topology(
+    topology: KinematicTopology,
+    configuration: Array,
+    velocity: Array,
+    /,
+) -> Array:
+    """Map generalized velocity ``v`` ``(nv,)`` to configuration derivative ``q_dot`` ``(nq,)``."""
+
+    if not topology.has_quaternions:
+        return velocity
+    dtype = jnp.result_type(configuration, velocity)
+    q_dot = jnp.zeros(configuration.shape, dtype=dtype)
+    for motion, rq, rv in zip(
+        topology.root_motions,
+        topology.root_q_offsets,
+        topology.root_v_offsets,
+        strict=True,
+    ):
+        if motion == "free":
+            q_dot = q_dot.at[rq : rq + 3].set(velocity[rv : rv + 3])
+            quat_dot = _quaternion_time_derivative(
+                configuration[rq + 3 : rq + 7], velocity[rv + 3 : rv + 6]
+            )
+            q_dot = q_dot.at[rq + 3 : rq + 7].set(quat_dot)
+    for q0, qw, v0, vw in zip(
+        topology.q_offsets,
+        topology.q_widths,
+        topology.v_offsets,
+        topology.v_widths,
+        strict=True,
+    ):
+        if qw == 0:
+            continue
+        if qw == vw:
+            q_dot = q_dot.at[q0 : q0 + qw].set(velocity[v0 : v0 + vw])
+        else:
+            n_t = qw - 4
+            if n_t > 0:
+                q_dot = q_dot.at[q0 : q0 + n_t].set(velocity[v0 : v0 + n_t])
+            quat_dot = _quaternion_time_derivative(
+                configuration[q0 + n_t : q0 + qw], velocity[v0 + n_t : v0 + vw]
+            )
+            q_dot = q_dot.at[q0 + n_t : q0 + qw].set(quat_dot)
+    return q_dot
+
+
+def _edge_frame(frames: Array | None, edge: int, dtype: np.dtype, /) -> Array:
+    if frames is None:
+        return jnp.eye(3, dtype=dtype)
+    return frames[edge]
+
+
+# ---------------------------------------------------------------------------
 # Canonical single-world references: the unrolled recursion.
 # ---------------------------------------------------------------------------
+
+
+def _apply_free_root_poses(
+    position: Array,
+    orientation: Array,
+    configuration: Array,
+    topology: KinematicTopology,
+    /,
+) -> tuple[Array, Array]:
+    for root_idx, motion, rq in zip(
+        topology.root_indices,
+        topology.root_motions,
+        topology.root_q_offsets,
+        strict=True,
+    ):
+        match motion:
+            case "fixed":
+                pass
+            case "free":
+                root_pos = configuration[rq : rq + 3]
+                root_quat = _normalize_preserving_sign(configuration[rq + 3 : rq + 7])
+                position = position.at[root_idx].set(root_pos.astype(position.dtype))
+                orientation = orientation.at[root_idx].set(
+                    root_quat.astype(orientation.dtype)
+                )
+            case unknown:
+                assert_never(unknown)
+    return position, orientation
+
+
+def _pose_edge_general(
+    kind: int,
+    qw: int,
+    q0: int,
+    parent_position: Array,
+    parent_orientation: Array,
+    translation: Array,
+    relative_orientation: Array,
+    axis: Array,
+    anchor: Array,
+    frame: Array,
+    configuration: Array,
+    mask: tuple[bool, bool, bool],
+    mode: D6RotationMode,
+    /,
+) -> tuple[Array, Array]:
+    if kind == _KIND_BALL and qw == 4:
+        return _pose_step_ball(
+            parent_position,
+            parent_orientation,
+            translation,
+            relative_orientation,
+            anchor,
+            configuration[q0 : q0 + 4],
+        )
+    if kind == _KIND_D6:
+        return _pose_step_d6(
+            parent_position,
+            parent_orientation,
+            translation,
+            relative_orientation,
+            anchor,
+            frame,
+            configuration[q0 : q0 + qw],
+            mask,
+            mode,
+        )
+    branch = _branch(kind) if qw > 0 else _FIXED
+    return _pose_step(
+        branch,
+        parent_position,
+        parent_orientation,
+        translation,
+        relative_orientation,
+        axis,
+        anchor,
+        None if branch == _FIXED else configuration[q0],
+    )
 
 
 def _poses_world(
@@ -281,35 +859,152 @@ def _poses_world(
     /,
     *,
     topology: KinematicTopology,
+    frames: Array | None = None,
 ) -> tuple[Array, Array]:
     """Forward pose recursion; bodies that are never a child keep their pose."""
 
     position = reference_position
     orientation = reference_orientation
-    for edge, (branch, coordinate, parent, child) in enumerate(
-        zip(
-            topology.branches,
-            topology.coordinates,
-            topology.parents,
-            topology.children,
-            strict=True,
-        )
-    ):
-        child_position, child_orientation = _pose_step(
-            branch,
+    if topology.is_scalar_fixed_tree and frames is None:
+        for edge, (branch, coordinate, parent, child) in enumerate(
+            zip(
+                topology.branches,
+                topology.coordinates,
+                topology.parents,
+                topology.children,
+                strict=True,
+            )
+        ):
+            child_position, child_orientation = _pose_step(
+                branch,
+                position[parent],
+                orientation[parent],
+                translation[edge],
+                relative_orientation[edge],
+                axes[edge],
+                anchors[edge],
+                None if branch == _FIXED else configuration[coordinate],
+            )
+            position = position.at[child].set(child_position.astype(position.dtype))
+            orientation = orientation.at[child].set(
+                child_orientation.astype(orientation.dtype)
+            )
+        return position, orientation
+
+    position, orientation = _apply_free_root_poses(
+        position, orientation, configuration, topology
+    )
+    frame_dtype = np.dtype(position.dtype)
+    for edge in range(topology.edge_count):
+        parent = topology.parents[edge]
+        child = topology.children[edge]
+        child_position, child_orientation = _pose_edge_general(
+            topology.kinds[edge],
+            topology.q_widths[edge],
+            topology.q_offsets[edge],
             position[parent],
             orientation[parent],
             translation[edge],
             relative_orientation[edge],
             axes[edge],
             anchors[edge],
-            None if branch == _FIXED else configuration[coordinate],
+            _edge_frame(frames, edge, frame_dtype),
+            configuration,
+            topology.d6_translation_masks[edge],
+            topology.d6_rotation_modes[edge],
         )
         position = position.at[child].set(child_position.astype(position.dtype))
         orientation = orientation.at[child].set(
             child_orientation.astype(orientation.dtype)
         )
     return position, orientation
+
+
+def _apply_free_root_velocities(
+    linear: Array,
+    angular: Array,
+    velocity: Array,
+    topology: KinematicTopology,
+    /,
+) -> tuple[Array, Array]:
+    for root_idx, motion, rv in zip(
+        topology.root_indices,
+        topology.root_motions,
+        topology.root_v_offsets,
+        strict=True,
+    ):
+        match motion:
+            case "fixed":
+                pass
+            case "free":
+                linear = linear.at[root_idx].set(
+                    velocity[rv : rv + 3].astype(linear.dtype)
+                )
+                angular = angular.at[root_idx].set(
+                    velocity[rv + 3 : rv + 6].astype(angular.dtype)
+                )
+            case unknown:
+                assert_never(unknown)
+    return linear, angular
+
+
+def _velocity_edge_general(
+    kind: int,
+    qw: int,
+    q0: int,
+    vw: int,
+    v0: int,
+    parent_linear: Array,
+    parent_angular: Array,
+    parent_position: Array,
+    child_position: Array,
+    parent_orientation: Array,
+    axis: Array,
+    anchor: Array,
+    frame: Array,
+    velocity: Array,
+    configuration: Array | None,
+    mask: tuple[bool, bool, bool],
+    mode: D6RotationMode,
+    /,
+) -> tuple[Array, Array]:
+    if kind == _KIND_BALL and vw == 3:
+        return _velocity_step_ball(
+            velocity[v0 : v0 + 3],
+            parent_linear,
+            parent_angular,
+            parent_position,
+            child_position,
+            parent_orientation,
+            anchor,
+        )
+    if kind == _KIND_D6:
+        q_edge = None if configuration is None else configuration[q0 : q0 + qw]
+        return _velocity_step_d6(
+            velocity[v0 : v0 + vw],
+            q_edge,
+            parent_linear,
+            parent_angular,
+            parent_position,
+            child_position,
+            parent_orientation,
+            anchor,
+            frame,
+            mask,
+            mode,
+        )
+    branch = _branch(kind) if vw > 0 else _FIXED
+    return _velocity_step(
+        branch,
+        None if branch == _FIXED else velocity[v0],
+        parent_linear,
+        parent_angular,
+        parent_position,
+        child_position,
+        parent_orientation,
+        axis,
+        anchor,
+    )
 
 
 def _velocity_column(
@@ -321,23 +1016,49 @@ def _velocity_column(
     /,
     *,
     topology: KinematicTopology,
+    frames: Array | None = None,
+    configuration: Array | None = None,
 ) -> Array:
     """``(C, 6)`` world twists of one generalized-velocity column."""
 
     linear = jnp.zeros_like(position)
     angular = jnp.zeros_like(position)
-    for edge, (branch, coordinate, parent, child) in enumerate(
-        zip(
-            topology.branches,
-            topology.coordinates,
-            topology.parents,
-            topology.children,
-            strict=True,
-        )
-    ):
-        child_linear, child_angular = _velocity_step(
-            branch,
-            None if branch == _FIXED else velocity[coordinate],
+    if topology.is_scalar_fixed_tree and frames is None and configuration is None:
+        for edge, (branch, coordinate, parent, child) in enumerate(
+            zip(
+                topology.branches,
+                topology.coordinates,
+                topology.parents,
+                topology.children,
+                strict=True,
+            )
+        ):
+            child_linear, child_angular = _velocity_step(
+                branch,
+                None if branch == _FIXED else velocity[coordinate],
+                linear[parent],
+                angular[parent],
+                position[parent],
+                position[child],
+                orientation[parent],
+                axes[edge],
+                anchors[edge],
+            )
+            linear = linear.at[child].set(child_linear.astype(linear.dtype))
+            angular = angular.at[child].set(child_angular.astype(angular.dtype))
+        return jnp.concatenate((linear, angular), axis=-1)
+
+    linear, angular = _apply_free_root_velocities(linear, angular, velocity, topology)
+    frame_dtype = np.dtype(position.dtype)
+    for edge in range(topology.edge_count):
+        parent = topology.parents[edge]
+        child = topology.children[edge]
+        child_linear, child_angular = _velocity_edge_general(
+            topology.kinds[edge],
+            topology.q_widths[edge],
+            topology.q_offsets[edge],
+            topology.v_widths[edge],
+            topology.v_offsets[edge],
             linear[parent],
             angular[parent],
             position[parent],
@@ -345,6 +1066,11 @@ def _velocity_column(
             orientation[parent],
             axes[edge],
             anchors[edge],
+            _edge_frame(frames, edge, frame_dtype),
+            velocity,
+            configuration,
+            topology.d6_translation_masks[edge],
+            topology.d6_rotation_modes[edge],
         )
         linear = linear.at[child].set(child_linear.astype(linear.dtype))
         angular = angular.at[child].set(child_angular.astype(angular.dtype))
@@ -360,13 +1086,22 @@ def _velocity_world(
     /,
     *,
     topology: KinematicTopology,
+    frames: Array | None = None,
+    configuration: Array | None = None,
 ) -> tuple[Array]:
     """``(K, C, 6)`` twists of ``(K, V)`` independent velocity columns."""
 
     if velocity.shape[0] == 0:
         return (jnp.zeros((0, position.shape[0], 6), dtype=position.dtype),)
     column = partial(
-        _velocity_column, axes, anchors, position, orientation, topology=topology
+        _velocity_column,
+        axes,
+        anchors,
+        position,
+        orientation,
+        topology=topology,
+        frames=frames,
+        configuration=configuration,
     )
     return (jax.vmap(column)(velocity),)
 
@@ -382,6 +1117,8 @@ def _velocity_transpose_world(
     topology: KinematicTopology,
     velocity_size: int,
     velocity_dtype: np.dtype,
+    frames: Array | None = None,
+    configuration: Array | None = None,
 ) -> tuple[Array]:
     """Linear transpose of ``_velocity_world`` in its velocity columns."""
 
@@ -389,7 +1126,14 @@ def _velocity_transpose_world(
 
     def action(velocity: Array) -> Array:
         return _velocity_world(
-            axes, anchors, position, orientation, velocity, topology=topology
+            axes,
+            anchors,
+            position,
+            orientation,
+            velocity,
+            topology=topology,
+            frames=frames,
+            configuration=configuration,
         )[0]
 
     (result,) = jax.linear_transpose(action, template)(cotangent)
@@ -409,11 +1153,13 @@ def _motion_world(
     /,
     *,
     topology: KinematicTopology,
+    frames: Array | None = None,
 ) -> tuple[Array, Array, Array, Array]:
     """Shared poses, twist columns ``J(q) u_k`` and their directional derivatives.
 
     Column ``k`` is one ``jax.jvp`` of ``q -> J(q) rates[k]`` (pose recursion
-    followed by the twist recursion) along ``directions[k]``.
+    followed by the twist recursion) along ``directions[k]`` (mapped via the
+    configuration velocity map when ``topology`` has quaternion slices).
     """
 
     geometry = (
@@ -424,19 +1170,36 @@ def _motion_world(
         axes,
         anchors,
     )
-    position, orientation = _poses_world(*geometry, configuration, topology=topology)
+    position, orientation = _poses_world(
+        *geometry, configuration, topology=topology, frames=frames
+    )
     if rates.shape[0] == 0:
         empty = jnp.zeros((0, position.shape[0], 6), dtype=position.dtype)
         return position, orientation, empty, empty
 
+    pass_config = not topology.is_scalar_fixed_tree
+
     def column(rate: Array, direction: Array) -> tuple[Array, Array]:
+        direction_q = _configuration_velocity_map_topology(
+            topology, configuration, direction
+        )
+
         def action(point: Array) -> Array:
-            position_, orientation_ = _poses_world(*geometry, point, topology=topology)
+            position_, orientation_ = _poses_world(
+                *geometry, point, topology=topology, frames=frames
+            )
             return _velocity_column(
-                axes, anchors, position_, orientation_, rate, topology=topology
+                axes,
+                anchors,
+                position_,
+                orientation_,
+                rate,
+                topology=topology,
+                frames=frames,
+                configuration=point if pass_config else None,
             )
 
-        return jax.jvp(action, (configuration,), (direction,))
+        return jax.jvp(action, (configuration,), (direction_q,))
 
     twists, derivatives = jax.vmap(column)(rates, directions)
     return position, orientation, twists, derivatives
@@ -446,6 +1209,24 @@ def _motion_world(
 # World-axis references bound by the primitives.
 # ---------------------------------------------------------------------------
 
+
+def _pose_roles(*, has_frames: bool = False) -> tuple[_Role, ...]:
+    return (_Role.WORLD,) * 7 + (_Role.WORLD if has_frames else _Role.PLACEHOLDER,)
+
+
+def _velocity_roles(
+    *, has_frames: bool = False, has_configuration: bool = False
+) -> tuple[_Role, ...]:
+    return (_Role.WORLD,) * 5 + (
+        _Role.WORLD if has_frames else _Role.PLACEHOLDER,
+        _Role.WORLD if has_configuration else _Role.PLACEHOLDER,
+    )
+
+
+def _motion_roles(*, has_frames: bool = False) -> tuple[_Role, ...]:
+    return (_Role.WORLD,) * 9 + (_Role.WORLD if has_frames else _Role.PLACEHOLDER,)
+
+
 _POSE_ROLES = (_Role.WORLD,) * 7
 _VELOCITY_ROLES = (_Role.WORLD,) * 5
 _MOTION_ROLES = (_Role.WORLD,) * 9
@@ -453,15 +1234,145 @@ _MOTION_ROLES = (_Role.WORLD,) * 9
 _LINEAR = 4
 
 
-def _poses_reference(*operands: Array, topology: KinematicTopology) -> tuple[Array, ...]:
-    return _map_worlds(partial(_poses_world, topology=topology), _POSE_ROLES, operands)
+def _poses_world_bound(
+    reference_position: Array,
+    reference_orientation: Array,
+    translation: Array,
+    relative_orientation: Array,
+    axes: Array,
+    anchors: Array,
+    configuration: Array,
+    frames: Array,
+    /,
+    *,
+    topology: KinematicTopology,
+    has_frames: bool,
+) -> tuple[Array, Array]:
+    return _poses_world(
+        reference_position,
+        reference_orientation,
+        translation,
+        relative_orientation,
+        axes,
+        anchors,
+        configuration,
+        topology=topology,
+        frames=frames if has_frames else None,
+    )
+
+
+def _velocity_world_bound(
+    axes: Array,
+    anchors: Array,
+    position: Array,
+    orientation: Array,
+    velocity: Array,
+    frames: Array,
+    configuration: Array,
+    /,
+    *,
+    topology: KinematicTopology,
+    has_frames: bool,
+    has_configuration: bool,
+) -> tuple[Array]:
+    return _velocity_world(
+        axes,
+        anchors,
+        position,
+        orientation,
+        velocity,
+        topology=topology,
+        frames=frames if has_frames else None,
+        configuration=configuration if has_configuration else None,
+    )
+
+
+def _velocity_transpose_world_bound(
+    axes: Array,
+    anchors: Array,
+    position: Array,
+    orientation: Array,
+    cotangent: Array,
+    frames: Array,
+    configuration: Array,
+    /,
+    *,
+    topology: KinematicTopology,
+    velocity_size: int,
+    velocity_dtype: np.dtype,
+    has_frames: bool,
+    has_configuration: bool,
+) -> tuple[Array]:
+    return _velocity_transpose_world(
+        axes,
+        anchors,
+        position,
+        orientation,
+        cotangent,
+        topology=topology,
+        velocity_size=velocity_size,
+        velocity_dtype=velocity_dtype,
+        frames=frames if has_frames else None,
+        configuration=configuration if has_configuration else None,
+    )
+
+
+def _motion_world_bound(
+    reference_position: Array,
+    reference_orientation: Array,
+    translation: Array,
+    relative_orientation: Array,
+    axes: Array,
+    anchors: Array,
+    configuration: Array,
+    rates: Array,
+    directions: Array,
+    frames: Array,
+    /,
+    *,
+    topology: KinematicTopology,
+    has_frames: bool,
+) -> tuple[Array, Array, Array, Array]:
+    return _motion_world(
+        reference_position,
+        reference_orientation,
+        translation,
+        relative_orientation,
+        axes,
+        anchors,
+        configuration,
+        rates,
+        directions,
+        topology=topology,
+        frames=frames if has_frames else None,
+    )
+
+
+def _poses_reference(
+    *operands: Array, topology: KinematicTopology, has_frames: bool = False
+) -> tuple[Array, ...]:
+    return _map_worlds(
+        partial(_poses_world_bound, topology=topology, has_frames=has_frames),
+        _pose_roles(has_frames=has_frames),
+        operands,
+    )
 
 
 def _velocity_reference(
-    *operands: Array, topology: KinematicTopology
+    *operands: Array,
+    topology: KinematicTopology,
+    has_frames: bool = False,
+    has_configuration: bool = False,
 ) -> tuple[Array, ...]:
     return _map_worlds(
-        partial(_velocity_world, topology=topology), _VELOCITY_ROLES, operands
+        partial(
+            _velocity_world_bound,
+            topology=topology,
+            has_frames=has_frames,
+            has_configuration=has_configuration,
+        ),
+        _velocity_roles(has_frames=has_frames, has_configuration=has_configuration),
+        operands,
     )
 
 
@@ -470,21 +1381,31 @@ def _velocity_transpose_reference(
     topology: KinematicTopology,
     velocity_size: int,
     velocity_dtype: np.dtype,
+    has_frames: bool = False,
+    has_configuration: bool = False,
 ) -> tuple[Array, ...]:
     return _map_worlds(
         partial(
-            _velocity_transpose_world,
+            _velocity_transpose_world_bound,
             topology=topology,
             velocity_size=velocity_size,
             velocity_dtype=velocity_dtype,
+            has_frames=has_frames,
+            has_configuration=has_configuration,
         ),
-        _VELOCITY_ROLES,
+        _velocity_roles(has_frames=has_frames, has_configuration=has_configuration),
         operands,
     )
 
 
-def _motion_reference(*operands: Array, topology: KinematicTopology) -> tuple[Array, ...]:
-    return _map_worlds(partial(_motion_world, topology=topology), _MOTION_ROLES, operands)
+def _motion_reference(
+    *operands: Array, topology: KinematicTopology, has_frames: bool = False
+) -> tuple[Array, ...]:
+    return _map_worlds(
+        partial(_motion_world_bound, topology=topology, has_frames=has_frames),
+        _motion_roles(has_frames=has_frames),
+        operands,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -560,30 +1481,63 @@ def _require_poses(operands: Sequence[ShapedArray], worlds: int, /) -> tuple[int
     return bodies, edges
 
 
+def _require_optional_frames(
+    frames: ShapedArray, worlds: int, edges: int, has_frames: bool, /
+) -> None:
+    if has_frames:
+        _require(frames, worlds, (edges, 3, 3), "joint frames")
+    else:
+        _require_placeholder(frames, "joint frames")
+
+
 def _poses_abstract(
-    *operands: ShapedArray, topology: KinematicTopology
+    *operands: ShapedArray, topology: KinematicTopology, has_frames: bool = False
 ) -> tuple[ShapedArray, ...]:
     topology = _require_topology(topology)
-    configuration = operands[6]
+    configuration, frames = operands[6], operands[7]
     _require_rank(configuration, 2, "configuration")
-    worlds = _world_count([value.shape for value in operands], _POSE_ROLES)
+    worlds = _world_count(
+        [value.shape for value in operands], _pose_roles(has_frames=has_frames)
+    )
     bodies, edges = _require_tree(operands, worlds)
     _require(configuration, worlds, configuration.shape[1:], "configuration")
-    topology.require(bodies, edges, configuration.shape[1])
-    return _result_avals(_poses_reference, operands, topology=topology)
+    _require_optional_frames(frames, worlds, edges, has_frames)
+    topology.require_q(bodies, edges, configuration.shape[1])
+    return _result_avals(
+        _poses_reference, operands, topology=topology, has_frames=has_frames
+    )
 
 
 def _velocity_abstract(
-    *operands: ShapedArray, topology: KinematicTopology
+    *operands: ShapedArray,
+    topology: KinematicTopology,
+    has_frames: bool = False,
+    has_configuration: bool = False,
 ) -> tuple[ShapedArray, ...]:
     topology = _require_topology(topology)
-    velocity = operands[_LINEAR]
+    velocity, frames, configuration = operands[_LINEAR], operands[5], operands[6]
     _require_rank(velocity, 3, "generalized velocity")
-    worlds = _world_count([value.shape for value in operands], _VELOCITY_ROLES)
+    worlds = _world_count(
+        [value.shape for value in operands],
+        _velocity_roles(has_frames=has_frames, has_configuration=has_configuration),
+    )
     bodies, edges = _require_poses(operands, worlds)
     _require(velocity, worlds, velocity.shape[1:], "generalized velocity")
-    topology.require(bodies, edges, velocity.shape[2])
-    return _result_avals(_velocity_reference, operands, topology=topology)
+    _require_optional_frames(frames, worlds, edges, has_frames)
+    if has_configuration:
+        _require_rank(configuration, 2, "configuration")
+        _require(configuration, worlds, configuration.shape[1:], "configuration")
+        topology.require_q(bodies, edges, configuration.shape[1])
+    else:
+        _require_placeholder(configuration, "configuration")
+    topology.require_v(bodies, edges, velocity.shape[2])
+    return _result_avals(
+        _velocity_reference,
+        operands,
+        topology=topology,
+        has_frames=has_frames,
+        has_configuration=has_configuration,
+    )
 
 
 def _velocity_transpose_abstract(
@@ -591,50 +1545,72 @@ def _velocity_transpose_abstract(
     topology: KinematicTopology,
     velocity_size: int,
     velocity_dtype: np.dtype,
+    has_frames: bool = False,
+    has_configuration: bool = False,
 ) -> tuple[ShapedArray, ...]:
     topology = _require_topology(topology)
-    cotangent = operands[_LINEAR]
+    cotangent, frames, configuration = operands[_LINEAR], operands[5], operands[6]
     _require_rank(cotangent, 4, "body cotangent")
     if type(velocity_size) is not int or velocity_size < 0:
         raise ValueError("Articulated velocity size must be a non-negative integer.")
     if not jnp.issubdtype(velocity_dtype, jnp.floating):
         raise TypeError("Articulated velocity dtype must be real floating.")
-    worlds = _world_count([value.shape for value in operands], _VELOCITY_ROLES)
+    worlds = _world_count(
+        [value.shape for value in operands],
+        _velocity_roles(has_frames=has_frames, has_configuration=has_configuration),
+    )
     bodies, edges = _require_poses(operands, worlds)
     _require(cotangent, worlds, (cotangent.shape[1], bodies, 6), "body cotangent")
     if cotangent.dtype != operands[2].dtype:
         raise TypeError("Articulated body cotangents must have the position dtype.")
-    topology.require(bodies, edges, velocity_size)
+    _require_optional_frames(frames, worlds, edges, has_frames)
+    if has_configuration:
+        _require_rank(configuration, 2, "configuration")
+        _require(configuration, worlds, configuration.shape[1:], "configuration")
+        topology.require_q(bodies, edges, configuration.shape[1])
+    else:
+        _require_placeholder(configuration, "configuration")
+    topology.require_v(bodies, edges, velocity_size)
     return _result_avals(
         _velocity_transpose_reference,
         operands,
         topology=topology,
         velocity_size=velocity_size,
         velocity_dtype=velocity_dtype,
+        has_frames=has_frames,
+        has_configuration=has_configuration,
     )
 
 
 def _motion_abstract(
-    *operands: ShapedArray, topology: KinematicTopology
+    *operands: ShapedArray, topology: KinematicTopology, has_frames: bool = False
 ) -> tuple[ShapedArray, ...]:
     topology = _require_topology(topology)
-    configuration, rates, directions = operands[6:]
+    configuration, rates, directions, frames = operands[6:]
     _require_rank(configuration, 2, "configuration")
     _require_rank(rates, 3, "rates")
     _require_rank(directions, 3, "directions")
-    worlds = _world_count([value.shape for value in operands], _MOTION_ROLES)
+    worlds = _world_count(
+        [value.shape for value in operands], _motion_roles(has_frames=has_frames)
+    )
     bodies, edges = _require_tree(operands, worlds)
     coordinates = configuration.shape[1]
     columns = rates.shape[1]
+    velocity_width = rates.shape[2]
+    direction_width = velocity_width if topology.has_quaternions else coordinates
     _require(configuration, worlds, (coordinates,), "configuration")
-    _require(rates, worlds, (columns, rates.shape[2]), "rates")
-    _require(directions, worlds, (columns, coordinates), "directions")
+    _require(rates, worlds, (columns, velocity_width), "rates")
+    _require(directions, worlds, (columns, direction_width), "directions")
+    _require_optional_frames(frames, worlds, edges, has_frames)
     if directions.dtype != configuration.dtype:
         raise TypeError(
             "Articulated motion directions must have the configuration dtype."
         )
-    topology.require(bodies, edges, coordinates, rates.shape[2])
-    return _result_avals(_motion_reference, operands, topology=topology)
+    topology.require_q(bodies, edges, coordinates)
+    topology.require_v(bodies, edges, velocity_width)
+    return _result_avals(
+        _motion_reference, operands, topology=topology, has_frames=has_frames
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1113,13 +2089,11 @@ def _dot_general(
     return result.reshape(tuple(batch_shape + left_shape + right_shape))
 
 
-def _apply(ops: _Scalars, eqn: core.JaxprEqn, inputs: list[_Values], /) -> list[_Values]:
-    """Scalarize one equation over object arrays of scalar values."""
-
+def _apply_elementwise(
+    ops: _Scalars, eqn: core.JaxprEqn, inputs: list[_Values], /
+) -> list[_Values] | None:
     name = eqn.primitive.name
     params = eqn.params
-    for atom in (*eqn.invars, *eqn.outvars):
-        _scalar_dtype(atom)
     if name in _BINARY:
         operation = _BINARY[name]
         return [_elementwise(lambda a, b: ops.binary(operation, a, b), *inputs)]
@@ -1147,6 +2121,14 @@ def _apply(ops: _Scalars, eqn: core.JaxprEqn, inputs: list[_Values], /) -> list[
         return [_elementwise(lambda a: ops.convert(a, source, target), inputs[0])]
     if name in ("copy", "copy_p"):
         return [inputs[0]]
+    return None
+
+
+def _apply_structural(
+    ops: _Scalars, eqn: core.JaxprEqn, inputs: list[_Values], /
+) -> list[_Values] | None:
+    name = eqn.primitive.name
+    params = eqn.params
     if name == "broadcast_in_dim":
         operand = inputs[0]
         shape = tuple(params["shape"])
@@ -1184,22 +2166,42 @@ def _apply(ops: _Scalars, eqn: core.JaxprEqn, inputs: list[_Values], /) -> list[
     if name == "pad":
         operand, fill = inputs
         return [_pad(operand, fill[()], params["padding_config"])]
-    if name == "reduce_sum":
-        (operand,) = inputs
-        dtype = _scalar_dtype(eqn.outvars[0])
-        axes = tuple(params["axes"])
-        kept = [d for d in range(operand.ndim) if d not in axes]
-        moved = np.transpose(operand, kept + list(axes))
-        rows = moved.reshape(
-            (
-                math.prod(operand.shape[d] for d in kept),
-                math.prod(operand.shape[d] for d in axes),
-            )
+    return None
+
+
+def _apply_reduce_sum(
+    ops: _Scalars, eqn: core.JaxprEqn, operand: _Values, /
+) -> list[_Values]:
+    dtype = _scalar_dtype(eqn.outvars[0])
+    axes = tuple(eqn.params["axes"])
+    kept = [d for d in range(operand.ndim) if d not in axes]
+    moved = np.transpose(operand, kept + list(axes))
+    rows = moved.reshape(
+        (
+            math.prod(operand.shape[d] for d in kept),
+            math.prod(operand.shape[d] for d in axes),
         )
-        result = _object_array((rows.shape[0],))
-        for row in range(rows.shape[0]):
-            result[row] = _sum(ops, list(rows[row]), dtype)
-        return [result.reshape(tuple(operand.shape[d] for d in kept))]
+    )
+    result = _object_array((rows.shape[0],))
+    for row in range(rows.shape[0]):
+        result[row] = _sum(ops, list(rows[row]), dtype)
+    return [result.reshape(tuple(operand.shape[d] for d in kept))]
+
+
+def _apply(ops: _Scalars, eqn: core.JaxprEqn, inputs: list[_Values], /) -> list[_Values]:
+    """Scalarize one equation over object arrays of scalar values."""
+
+    for atom in (*eqn.invars, *eqn.outvars):
+        _scalar_dtype(atom)
+    elementwise = _apply_elementwise(ops, eqn, inputs)
+    if elementwise is not None:
+        return elementwise
+    structural = _apply_structural(ops, eqn, inputs)
+    if structural is not None:
+        return structural
+    name = eqn.primitive.name
+    if name == "reduce_sum":
+        return _apply_reduce_sum(ops, eqn, inputs[0])
     if name == "dot_general":
         return [_dot_general(ops, eqn, *inputs)]
     inner = _call_jaxpr(eqn)
@@ -1351,17 +2353,22 @@ def _is_zero(emit: _Emitter, value: ir.Value, /) -> ir.Value:
     return arith.cmpi(arith.CmpIPredicate.eq, value, emit.constant(0))
 
 
-def _poses_native(*operands: Array, topology: KinematicTopology) -> tuple[Array, ...]:
-    configuration = operands[6]
-    worlds = _world_count([operand.shape for operand in operands], _POSE_ROLES)
-    bodies = operands[0].shape[1]
-    edges = operands[2].shape[1]
+def _poses_native(
+    *operands: Array, topology: KinematicTopology, has_frames: bool = False
+) -> tuple[Array, ...]:
+    if not topology.is_scalar_fixed_tree or has_frames:
+        return _poses_reference(*operands, topology=topology, has_frames=has_frames)
+    scalar_operands = operands[:7]
+    configuration = scalar_operands[6]
+    worlds = _world_count([operand.shape for operand in scalar_operands], _POSE_ROLES)
+    bodies = scalar_operands[0].shape[1]
+    edges = scalar_operands[2].shape[1]
     size = configuration.shape[1]
-    dtype = np.dtype(operands[0].dtype)
+    dtype = np.dtype(scalar_operands[0].dtype)
     branches = topology.branches
     edge_arrays = _edge_arrays(topology, branches)
     if not _admitted(
-        floating=operands,
+        floating=scalar_operands,
         indices=edge_arrays,
         worlds=worlds,
         bodies=bodies,
@@ -1370,9 +2377,9 @@ def _poses_native(*operands: Array, topology: KinematicTopology) -> tuple[Array,
         columns=1,
         buffers=(worlds * bodies * 4, worlds * edges * 4, worlds * size),
     ):
-        return _poses_reference(*operands, topology=topology)
-    spans = _spans_worlds(operands, _POSE_ROLES, worlds)
-    numeric = operands[:6] + ((configuration,) if size else ())
+        return _poses_reference(*operands, topology=topology, has_frames=has_frames)
+    spans = _spans_worlds(scalar_operands, _POSE_ROLES, worlds)
+    numeric = scalar_operands[:6] + ((configuration,) if size else ())
     kernel_operands = numeric + edge_arrays
 
     def body(emit: _Emitter, world: ir.Value, refs: tuple[ir.Value, ...]) -> None:
@@ -1445,17 +2452,30 @@ def _poses_native(*operands: Array, topology: KinematicTopology) -> tuple[Array,
     )
 
 
-def _velocity_native(*operands: Array, topology: KinematicTopology) -> tuple[Array, ...]:
-    velocity = operands[_LINEAR]
-    worlds = _world_count([operand.shape for operand in operands], _VELOCITY_ROLES)
-    bodies = operands[2].shape[1]
-    edges = operands[0].shape[1]
+def _velocity_native(
+    *operands: Array,
+    topology: KinematicTopology,
+    has_frames: bool = False,
+    has_configuration: bool = False,
+) -> tuple[Array, ...]:
+    if not topology.is_scalar_fixed_tree or has_frames or has_configuration:
+        return _velocity_reference(
+            *operands,
+            topology=topology,
+            has_frames=has_frames,
+            has_configuration=has_configuration,
+        )
+    scalar_operands = operands[:5]
+    velocity = scalar_operands[_LINEAR]
+    worlds = _world_count([operand.shape for operand in scalar_operands], _VELOCITY_ROLES)
+    bodies = scalar_operands[2].shape[1]
+    edges = scalar_operands[0].shape[1]
     _, columns, size = velocity.shape
-    dtype = np.dtype(operands[2].dtype)
+    dtype = np.dtype(scalar_operands[2].dtype)
     branches = topology.branches
     edge_arrays = _edge_arrays(topology, branches)
     if not _admitted(
-        floating=operands,
+        floating=scalar_operands,
         indices=edge_arrays,
         worlds=worlds,
         bodies=bodies,
@@ -1468,9 +2488,14 @@ def _velocity_native(*operands: Array, topology: KinematicTopology) -> tuple[Arr
             worlds * bodies * 4,
         ),
     ):
-        return _velocity_reference(*operands, topology=topology)
-    spans = _spans_worlds(operands, _VELOCITY_ROLES, worlds)
-    numeric = operands[:4] + ((velocity,) if size else ())
+        return _velocity_reference(
+            *operands,
+            topology=topology,
+            has_frames=has_frames,
+            has_configuration=has_configuration,
+        )
+    spans = _spans_worlds(scalar_operands, _VELOCITY_ROLES, worlds)
+    numeric = scalar_operands[:4] + ((velocity,) if size else ())
     kernel_operands = numeric + edge_arrays
 
     def body(emit: _Emitter, lane: ir.Value, refs: tuple[ir.Value, ...]) -> None:
@@ -1533,20 +2558,32 @@ def _velocity_transpose_native(
     topology: KinematicTopology,
     velocity_size: int,
     velocity_dtype: np.dtype,
+    has_frames: bool = False,
+    has_configuration: bool = False,
 ) -> tuple[Array, ...]:
-    cotangent = operands[_LINEAR]
-    worlds = _world_count([operand.shape for operand in operands], _VELOCITY_ROLES)
-    bodies = operands[2].shape[1]
-    edges = operands[0].shape[1]
+    if not topology.is_scalar_fixed_tree or has_frames or has_configuration:
+        return _velocity_transpose_reference(
+            *operands,
+            topology=topology,
+            velocity_size=velocity_size,
+            velocity_dtype=velocity_dtype,
+            has_frames=has_frames,
+            has_configuration=has_configuration,
+        )
+    scalar_operands = operands[:5]
+    cotangent = scalar_operands[_LINEAR]
+    worlds = _world_count([operand.shape for operand in scalar_operands], _VELOCITY_ROLES)
+    bodies = scalar_operands[2].shape[1]
+    edges = scalar_operands[0].shape[1]
     columns = cotangent.shape[1]
-    dtype = np.dtype(operands[2].dtype)
+    dtype = np.dtype(scalar_operands[2].dtype)
     branches = topology.branches
     edge_arrays = _edge_arrays(topology, branches)
     if (
         np.dtype(velocity_dtype) != dtype
         or velocity_size == 0
         or not _admitted(
-            floating=operands,
+            floating=scalar_operands,
             indices=edge_arrays,
             worlds=worlds,
             bodies=bodies,
@@ -1565,9 +2602,11 @@ def _velocity_transpose_native(
             topology=topology,
             velocity_size=velocity_size,
             velocity_dtype=velocity_dtype,
+            has_frames=has_frames,
+            has_configuration=has_configuration,
         )
-    spans = _spans_worlds(operands, _VELOCITY_ROLES, worlds)
-    kernel_operands = tuple(operands) + edge_arrays
+    spans = _spans_worlds(scalar_operands, _VELOCITY_ROLES, worlds)
+    kernel_operands = tuple(scalar_operands) + edge_arrays
 
     def body(emit: _Emitter, lane: ir.Value, refs: tuple[ir.Value, ...]) -> None:
         world, column = emit.split(lane, columns)
@@ -1664,17 +2703,153 @@ def _velocity_transpose_native(
     return (result,)
 
 
-def _motion_native(*operands: Array, topology: KinematicTopology) -> tuple[Array, ...]:
-    configuration, rates, directions = operands[6:]
-    worlds = _world_count([operand.shape for operand in operands], _MOTION_ROLES)
-    bodies = operands[0].shape[1]
-    edges = operands[2].shape[1]
+def _emit_motion_pose_stage(
+    emit: _Emitter,
+    ops: _MosaicScalars,
+    zero: _Values,
+    edges: int,
+    pose_stage: _Stage,
+    at: Callable[[int], ir.Value],
+    operand: Callable[[int], ir.Value],
+    refs: tuple[ir.Value, ...],
+    edge_refs: tuple[ir.Value, ...],
+    pose_ref: ir.Value,
+    lane_prefix: tuple[ir.Value, ir.Value],
+    column: ir.Value,
+    /,
+) -> None:
+    @emit.loop(edges)
+    def _(edge_index: ir.Value) -> None:
+        edge = _edge(emit, edge_refs, edge_index)
+        parent = (*lane_prefix, edge.parent)
+        child = (*lane_prefix, edge.child)
+        primals = (
+            _load(emit, pose_ref, parent, 0, 3),
+            _load(emit, pose_ref, parent, 3, 4),
+            _load(emit, refs[2], (at(2), edge_index), 0, 3),
+            _load(emit, refs[3], (at(3), edge_index), 0, 4),
+            _load(emit, refs[4], (at(4), edge_index), 0, 3),
+            _load(emit, refs[5], (at(5), edge_index), 0, 3),
+        )
+        for code, (program, carries, branch) in enumerate(
+            zip(
+                pose_stage.programs,
+                pose_stage.carries,
+                pose_stage.branches,
+                strict=True,
+            )
+        ):
+            with emit.when(_is(emit, edge.code, code)):
+                if branch == _FIXED:
+                    coordinate, coordinate_dot = zero, zero
+                else:
+                    coordinate = _scalar(emit.load(operand(6), at(6), edge.coordinate))
+                    coordinate_dot = _scalar(
+                        emit.load(operand(8), at(8), column, edge.coordinate)
+                    )
+                tangents: list[_Values] = []
+                if program.inputs[0]:
+                    tangents.append(_load(emit, pose_ref, parent, 7, 3))
+                if program.inputs[1]:
+                    tangents.append(_load(emit, pose_ref, parent, 10, 4))
+                if program.inputs[6]:
+                    tangents.append(coordinate_dot)
+                values = _evaluate(program.closed, ops, *primals, coordinate, *tangents)
+                _store(emit, values[0], pose_ref, child, 0)
+                _store(emit, values[1], pose_ref, child, 3)
+                for output, (offset, width) in enumerate(((7, 3), (10, 4))):
+                    if program.outputs[output]:
+                        _store(emit, values[2 + output], pose_ref, child, offset)
+                    elif carries[output]:
+                        _zero(emit, pose_ref, child, offset, width)
+
+
+def _emit_motion_twist_stage(
+    emit: _Emitter,
+    ops: _MosaicScalars,
+    zero: _Values,
+    edges: int,
+    twist_stage: _Stage,
+    at: Callable[[int], ir.Value],
+    operand: Callable[[int], ir.Value],
+    refs: tuple[ir.Value, ...],
+    edge_refs: tuple[ir.Value, ...],
+    twist_code_ref: ir.Value,
+    pose_ref: ir.Value,
+    twist_ref: ir.Value,
+    derivative_ref: ir.Value,
+    lane_prefix: tuple[ir.Value, ir.Value],
+    column: ir.Value,
+    /,
+) -> None:
+    @emit.loop(edges)
+    def _(edge_index: ir.Value) -> None:
+        edge = _edge(emit, edge_refs, edge_index)
+        code_value = emit.load(twist_code_ref, edge_index)
+        parent = (*lane_prefix, edge.parent)
+        child = (*lane_prefix, edge.child)
+        primals = (
+            _load(emit, twist_ref, parent, 0, 3),
+            _load(emit, twist_ref, parent, 3, 3),
+            _load(emit, pose_ref, parent, 0, 3),
+            _load(emit, pose_ref, child, 0, 3),
+            _load(emit, pose_ref, parent, 3, 4),
+            _load(emit, refs[4], (at(4), edge_index), 0, 3),
+            _load(emit, refs[5], (at(5), edge_index), 0, 3),
+        )
+        for code, (program, carries, branch) in enumerate(
+            zip(
+                twist_stage.programs,
+                twist_stage.carries,
+                twist_stage.branches,
+                strict=True,
+            )
+        ):
+            with emit.when(_is(emit, code_value, code)):
+                rate = (
+                    zero
+                    if branch == _FIXED
+                    else _scalar(emit.load(operand(7), at(7), column, edge.coordinate))
+                )
+                tangents: list[_Values] = []
+                for position, (source, prefix, first, width) in enumerate(
+                    (
+                        (derivative_ref, parent, 0, 3),
+                        (derivative_ref, parent, 3, 3),
+                        (pose_ref, parent, 7, 3),
+                        (pose_ref, child, 7, 3),
+                        (pose_ref, parent, 10, 4),
+                    ),
+                    start=1,
+                ):
+                    if program.inputs[position]:
+                        tangents.append(_load(emit, source, prefix, first, width))
+                values = _evaluate(program.closed, ops, rate, *primals, *tangents)
+                _store(emit, values[0], twist_ref, child, 0)
+                _store(emit, values[1], twist_ref, child, 3)
+                for output, offset in enumerate((0, 3)):
+                    if program.outputs[output]:
+                        _store(emit, values[2 + output], derivative_ref, child, offset)
+                    elif carries[output]:
+                        _zero(emit, derivative_ref, child, offset, 3)
+
+
+def _motion_native(
+    *operands: Array, topology: KinematicTopology, has_frames: bool = False
+) -> tuple[Array, ...]:
+    if not topology.is_scalar_fixed_tree or has_frames:
+        return _motion_reference(*operands, topology=topology, has_frames=has_frames)
+    scalar_operands = operands[:9]
+    configuration, rates, directions = scalar_operands[6:]
+    worlds = _world_count([operand.shape for operand in scalar_operands], _MOTION_ROLES)
+    bodies = scalar_operands[0].shape[1]
+    edges = scalar_operands[2].shape[1]
     size = configuration.shape[1]
     _, columns, rate_size = rates.shape
-    dtype = np.dtype(operands[0].dtype)
+    dtype = np.dtype(scalar_operands[0].dtype)
     probe = _edge_arrays(topology, topology.branches)
     if not _admitted(
-        floating=operands,
+        floating=scalar_operands,
         indices=probe,
         worlds=worlds,
         bodies=bodies,
@@ -1687,15 +2862,17 @@ def _motion_native(*operands: Array, topology: KinematicTopology) -> tuple[Array
             worlds * edges * 4,
         ),
     ):
-        return _motion_reference(*operands, topology=topology)
+        return _motion_reference(*operands, topology=topology, has_frames=has_frames)
     pose_stage, twist_stage = _motion_schedule(topology, dtype)
     pose_arrays = _edge_arrays(topology, pose_stage.codes)
     twist_codes = jnp.asarray(np.asarray(twist_stage.codes, dtype=np.int32))
-    spans = _spans_worlds(operands, _MOTION_ROLES, worlds)
+    spans = _spans_worlds(scalar_operands, _MOTION_ROLES, worlds)
     present = tuple(
         position for position, used in ((6, size), (7, rate_size), (8, size)) if used
     )
-    numeric = operands[:6] + tuple(operands[position] for position in present)
+    numeric = scalar_operands[:6] + tuple(
+        scalar_operands[position] for position in present
+    )
     kernel_operands = numeric + pose_arrays + (twist_codes,)
     slot = {position: 6 + offset for offset, position in enumerate(present)}
 
@@ -1725,55 +2902,20 @@ def _motion_native(*operands: Array, topology: KinematicTopology) -> tuple[Array
             )
             _zero(emit, pose_ref, pose, 7, _POSE_WIDTH - 7)
 
-        # Pose recursion and its activity-specialized tangent.
-        @emit.loop(edges)
-        def _(edge_index: ir.Value) -> None:
-            edge = _edge(emit, edge_refs, edge_index)
-            parent = (*lane_prefix, edge.parent)
-            child = (*lane_prefix, edge.child)
-            primals = (
-                _load(emit, pose_ref, parent, 0, 3),
-                _load(emit, pose_ref, parent, 3, 4),
-                _load(emit, refs[2], (at(2), edge_index), 0, 3),
-                _load(emit, refs[3], (at(3), edge_index), 0, 4),
-                _load(emit, refs[4], (at(4), edge_index), 0, 3),
-                _load(emit, refs[5], (at(5), edge_index), 0, 3),
-            )
-            for code, (program, carries, branch) in enumerate(
-                zip(
-                    pose_stage.programs,
-                    pose_stage.carries,
-                    pose_stage.branches,
-                    strict=True,
-                )
-            ):
-                with emit.when(_is(emit, edge.code, code)):
-                    if branch == _FIXED:
-                        coordinate, coordinate_dot = zero, zero
-                    else:
-                        coordinate = _scalar(
-                            emit.load(operand(6), at(6), edge.coordinate)
-                        )
-                        coordinate_dot = _scalar(
-                            emit.load(operand(8), at(8), column, edge.coordinate)
-                        )
-                    tangents: list[_Values] = []
-                    if program.inputs[0]:
-                        tangents.append(_load(emit, pose_ref, parent, 7, 3))
-                    if program.inputs[1]:
-                        tangents.append(_load(emit, pose_ref, parent, 10, 4))
-                    if program.inputs[6]:
-                        tangents.append(coordinate_dot)
-                    values = _evaluate(
-                        program.closed, ops, *primals, coordinate, *tangents
-                    )
-                    _store(emit, values[0], pose_ref, child, 0)
-                    _store(emit, values[1], pose_ref, child, 3)
-                    for output, (offset, width) in enumerate(((7, 3), (10, 4))):
-                        if program.outputs[output]:
-                            _store(emit, values[2 + output], pose_ref, child, offset)
-                        elif carries[output]:
-                            _zero(emit, pose_ref, child, offset, width)
+        _emit_motion_pose_stage(
+            emit,
+            ops,
+            zero,
+            edges,
+            pose_stage,
+            at,
+            operand,
+            refs,
+            edge_refs,
+            pose_ref,
+            lane_prefix,
+            column,
+        )
 
         # Every lane of a world traverses the same poses; column zero publishes.
         with emit.when(_is_zero(emit, column)):
@@ -1801,61 +2943,23 @@ def _motion_native(*operands: Array, topology: KinematicTopology) -> tuple[Array
             _zero(emit, twist_ref, (*lane_prefix, body_index), 0, 6)
             _zero(emit, derivative_ref, (*lane_prefix, body_index), 0, 6)
 
-        # Twist recursion and its activity-specialized tangent.
-        @emit.loop(edges)
-        def _(edge_index: ir.Value) -> None:
-            edge = _edge(emit, edge_refs, edge_index)
-            code_value = emit.load(twist_code_ref, edge_index)
-            parent = (*lane_prefix, edge.parent)
-            child = (*lane_prefix, edge.child)
-            primals = (
-                _load(emit, twist_ref, parent, 0, 3),
-                _load(emit, twist_ref, parent, 3, 3),
-                _load(emit, pose_ref, parent, 0, 3),
-                _load(emit, pose_ref, child, 0, 3),
-                _load(emit, pose_ref, parent, 3, 4),
-                _load(emit, refs[4], (at(4), edge_index), 0, 3),
-                _load(emit, refs[5], (at(5), edge_index), 0, 3),
-            )
-            for code, (program, carries, branch) in enumerate(
-                zip(
-                    twist_stage.programs,
-                    twist_stage.carries,
-                    twist_stage.branches,
-                    strict=True,
-                )
-            ):
-                with emit.when(_is(emit, code_value, code)):
-                    rate = (
-                        zero
-                        if branch == _FIXED
-                        else _scalar(
-                            emit.load(operand(7), at(7), column, edge.coordinate)
-                        )
-                    )
-                    tangents: list[_Values] = []
-                    for position, (source, prefix, first, width) in enumerate(
-                        (
-                            (derivative_ref, parent, 0, 3),
-                            (derivative_ref, parent, 3, 3),
-                            (pose_ref, parent, 7, 3),
-                            (pose_ref, child, 7, 3),
-                            (pose_ref, parent, 10, 4),
-                        ),
-                        start=1,
-                    ):
-                        if program.inputs[position]:
-                            tangents.append(_load(emit, source, prefix, first, width))
-                    values = _evaluate(program.closed, ops, rate, *primals, *tangents)
-                    _store(emit, values[0], twist_ref, child, 0)
-                    _store(emit, values[1], twist_ref, child, 3)
-                    for output, offset in enumerate((0, 3)):
-                        if program.outputs[output]:
-                            _store(
-                                emit, values[2 + output], derivative_ref, child, offset
-                            )
-                        elif carries[output]:
-                            _zero(emit, derivative_ref, child, offset, 3)
+        _emit_motion_twist_stage(
+            emit,
+            ops,
+            zero,
+            edges,
+            twist_stage,
+            at,
+            operand,
+            refs,
+            edge_refs,
+            twist_code_ref,
+            pose_ref,
+            twist_ref,
+            derivative_ref,
+            lane_prefix,
+            column,
+        )
 
     itemsize = dtype.itemsize
     lanes = worlds * columns
@@ -1910,13 +3014,14 @@ _motion_p = _primitive(
 def _jvp_rule(
     primitive: core.Primitive,
     reference: Callable[..., tuple[Array, ...]],
-    roles: tuple[_Role, ...],
+    roles_for: Callable[..., tuple[_Role, ...]],
 ) -> Callable[..., tuple[tuple[Array, ...], tuple[Tangent, ...]]]:
     """Native primal; tangents differentiate the unrolled reference."""
 
     def rule(
         primals: tuple[Array, ...], tangents: tuple[Tangent, ...], **params: object
     ) -> tuple[tuple[Array, ...], tuple[Tangent, ...]]:
+        roles = roles_for(**params)
         return _reference_jvp(primitive, reference, roles, primals, tangents, **params)
 
     return rule
@@ -1936,7 +3041,10 @@ def _linear_operand(operands: Sequence[Primal], /) -> ShapedArray:
             "cotangent columns; poses and geometry cannot be transposed."
         )
     linear = operands[_LINEAR]
-    assert isinstance(linear, ad.UndefinedPrimal)
+    if not isinstance(linear, ad.UndefinedPrimal):
+        raise TypeError(
+            "Articulated velocity transpose linear operand must be undefined."
+        )
     aval = linear.aval
     if not isinstance(aval, ShapedArray):
         raise TypeError("Articulated velocity transposes need array operands.")
@@ -1951,7 +3059,11 @@ def _world_sum(value: Array, aval: ShapedArray, /) -> Array:
 
 
 def _velocity_transpose_rule(
-    cotangents: Sequence[Tangent], *operands: Primal, topology: KinematicTopology
+    cotangents: Sequence[Tangent],
+    *operands: Primal,
+    topology: KinematicTopology,
+    has_frames: bool = False,
+    has_configuration: bool = False,
 ) -> tuple[Tangent | None, ...]:
     velocity = _linear_operand(operands)
     (cotangent,) = cotangents
@@ -1961,12 +3073,16 @@ def _velocity_transpose_rule(
         (value,) = _velocity_transpose_p.bind(
             *operands[:_LINEAR],
             cotangent,
+            *operands[_LINEAR + 1 :],
             topology=topology,
             velocity_size=velocity.shape[-1],
             velocity_dtype=np.dtype(velocity.dtype),
+            has_frames=has_frames,
+            has_configuration=has_configuration,
         )
         result = _world_sum(value, velocity)
-    return (None,) * _LINEAR + (result,)
+    trailing = len(operands) - _LINEAR - 1
+    return (None,) * _LINEAR + (result,) + (None,) * trailing
 
 
 def _velocity_transpose_transpose(
@@ -1975,6 +3091,8 @@ def _velocity_transpose_transpose(
     topology: KinematicTopology,
     velocity_size: int,
     velocity_dtype: np.dtype,
+    has_frames: bool = False,
+    has_configuration: bool = False,
 ) -> tuple[Tangent | None, ...]:
     """Transpose of the pullback: the linear part ``J u`` of the twist action.
 
@@ -1987,51 +3105,76 @@ def _velocity_transpose_transpose(
 
     body_cotangent = _linear_operand(operands)
     (cotangent,) = cotangents
+    trailing = len(operands) - _LINEAR - 1
     if isinstance(cotangent, ad.Zero):
-        return (None,) * _LINEAR + (ad.Zero(body_cotangent),)
-    fixed = tuple(
+        return (None,) * _LINEAR + (ad.Zero(body_cotangent),) + (None,) * trailing
+    fixed_before = tuple(
         value for value in operands[:_LINEAR] if not isinstance(value, ad.UndefinedPrimal)
+    )
+    fixed_after = tuple(
+        value
+        for value in operands[_LINEAR + 1 :]
+        if not isinstance(value, ad.UndefinedPrimal)
     )
 
     def pullback(value: Array) -> Array:
         return _velocity_transpose_reference(
-            *fixed,
+            *fixed_before,
             value,
+            *fixed_after,
             topology=topology,
             velocity_size=velocity_size,
             velocity_dtype=velocity_dtype,
+            has_frames=has_frames,
+            has_configuration=has_configuration,
         )[0]
 
     (result,) = jax.linear_transpose(
         pullback, jax.ShapeDtypeStruct(body_cotangent.shape, body_cotangent.dtype)
     )(cotangent)
-    return (None,) * _LINEAR + (result,)
+    return (None,) * _LINEAR + (result,) + (None,) * trailing
 
 
 def _batch_rule(
     primitive: core.Primitive,
     reference: Callable[..., tuple[Array, ...]],
-    roles: tuple[_Role, ...],
+    roles_for: Callable[..., tuple[_Role, ...]],
 ) -> Callable[..., tuple[tuple[Array, ...], tuple[int | None, ...]]]:
     def rule(
         operands: tuple[Array, ...], axes: tuple[int | None, ...], **params: object
     ) -> tuple[tuple[Array, ...], tuple[int | None, ...]]:
+        roles = roles_for(**params)
         return _world_batch(primitive, reference, roles, operands, axes, **params)
 
     return rule
 
 
-for _p, _reference, _roles in (
-    (_poses_p, _poses_reference, _POSE_ROLES),
-    (_velocity_p, _velocity_reference, _VELOCITY_ROLES),
-    (_velocity_transpose_p, _velocity_transpose_reference, _VELOCITY_ROLES),
-    (_motion_p, _motion_reference, _MOTION_ROLES),
+def _pose_param_roles(**params: object) -> tuple[_Role, ...]:
+    return _pose_roles(has_frames=bool(params.get("has_frames", False)))
+
+
+def _velocity_param_roles(**params: object) -> tuple[_Role, ...]:
+    return _velocity_roles(
+        has_frames=bool(params.get("has_frames", False)),
+        has_configuration=bool(params.get("has_configuration", False)),
+    )
+
+
+def _motion_param_roles(**params: object) -> tuple[_Role, ...]:
+    return _motion_roles(has_frames=bool(params.get("has_frames", False)))
+
+
+for _p, _reference, _roles_for in (
+    (_poses_p, _poses_reference, _pose_param_roles),
+    (_velocity_p, _velocity_reference, _velocity_param_roles),
+    (_velocity_transpose_p, _velocity_transpose_reference, _velocity_param_roles),
+    (_motion_p, _motion_reference, _motion_param_roles),
 ):
-    ad.primitive_jvps[_p] = _jvp_rule(_p, _reference, _roles)
-    batching.primitive_batchers[_p] = _batch_rule(_p, _reference, _roles)
+    ad.primitive_jvps[_p] = _jvp_rule(_p, _reference, _roles_for)
+    batching.primitive_batchers[_p] = _batch_rule(_p, _reference, _roles_for)
 ad.primitive_transposes[_velocity_p] = _velocity_transpose_rule
 ad.primitive_transposes[_velocity_transpose_p] = _velocity_transpose_transpose
-del _p, _reference, _roles
+del _p, _reference, _roles_for
 
 
 # ---------------------------------------------------------------------------
@@ -2070,6 +3213,23 @@ def _tree_geometry(
     )
 
 
+def _optional_frames(frames: ArrayLike | None, dtype: np.dtype, /) -> tuple[Array, bool]:
+    if frames is None:
+        return jnp.zeros((), dtype=dtype), False
+    return _real(frames, "frames")[None], True
+
+
+def _optional_configuration(
+    configuration: ArrayLike | None, dtype: np.dtype, /
+) -> tuple[Array, bool]:
+    if configuration is None:
+        return jnp.zeros((), dtype=dtype), False
+    point = _real(configuration, "configuration")
+    if point.ndim != 1:
+        raise ValueError("configuration must be a rank-1 coordinate array.")
+    return point[None], True
+
+
 def articulated_poses(
     topology: KinematicTopology,
     reference_position: ArrayLike,
@@ -2080,30 +3240,36 @@ def articulated_poses(
     anchors: ArrayLike,
     configuration: ArrayLike,
     /,
+    *,
+    frames: ArrayLike | None = None,
 ) -> tuple[Array, Array]:
-    """Forward pose recursion of one tree.
+    """Forward pose recursion of one tree or forest.
 
     Shapes: reference pose ``(C, 3)``/``(C, 4)``, parent-frame edge
     translation ``(E, 3)``, relative orientation ``(E, 4)``, joint axes and
-    anchors ``(E, 3)`` and configuration ``(Q,)``. Returns body positions
-    ``(C, 3)`` and orientations ``(C, 4)``; bodies that are never a child keep
-    their reference pose.
+    anchors ``(E, 3)``, optional joint frames ``(E, 3, 3)``, and configuration
+    ``(Q,)``. Returns body positions ``(C, 3)`` and orientations ``(C, 4)``;
+    bodies that are never a child or free root keep their reference pose.
     """
 
     point = _real(configuration, "configuration")
     if point.ndim != 1:
         raise ValueError("configuration must be a rank-1 coordinate array.")
+    geometry = _tree_geometry(
+        reference_position,
+        reference_orientation,
+        translation,
+        relative_orientation,
+        axes,
+        anchors,
+    )
+    frames_operand, has_frames = _optional_frames(frames, np.dtype(geometry[0].dtype))
     position, orientation = _poses_p.bind(
-        *_tree_geometry(
-            reference_position,
-            reference_orientation,
-            translation,
-            relative_orientation,
-            axes,
-            anchors,
-        ),
+        *geometry,
         point[None],
+        frames_operand,
         topology=_require_topology(topology),
+        has_frames=has_frames,
     )
     return position[0], orientation[0]
 
@@ -2116,6 +3282,9 @@ def articulated_body_velocity(
     orientation: ArrayLike,
     generalized_velocity: ArrayLike,
     /,
+    *,
+    frames: ArrayLike | None = None,
+    configuration: ArrayLike | None = None,
 ) -> Array:
     """``(K, C, 6)`` world twists of ``(K, V)`` generalized-velocity columns.
 
@@ -2126,15 +3295,64 @@ def articulated_body_velocity(
     velocity = _real(generalized_velocity, "generalized_velocity")
     if velocity.ndim != 2:
         raise ValueError("generalized_velocity must have (column, velocity) shape.")
+    pos = _real(position, "position")
+    dtype = np.dtype(pos.dtype)
+    frames_operand, has_frames = _optional_frames(frames, dtype)
+    config_operand, has_configuration = _optional_configuration(configuration, dtype)
     (twists,) = _velocity_p.bind(
         _real(axes, "axes")[None],
         _real(anchors, "anchors")[None],
-        _real(position, "position")[None],
+        pos[None],
         _real(orientation, "orientation")[None],
         velocity[None],
+        frames_operand,
+        config_operand,
         topology=_require_topology(topology),
+        has_frames=has_frames,
+        has_configuration=has_configuration,
     )
     return twists[0]
+
+
+def articulated_body_velocity_transpose(
+    topology: KinematicTopology,
+    axes: ArrayLike,
+    anchors: ArrayLike,
+    position: ArrayLike,
+    orientation: ArrayLike,
+    body_cotangent: ArrayLike,
+    /,
+    *,
+    velocity_size: int,
+    velocity_dtype: DTypeLike | None = None,
+    frames: ArrayLike | None = None,
+    configuration: ArrayLike | None = None,
+) -> Array:
+    """``(K, V)`` generalized loads pulled back from ``(K, C, 6)`` body wrenches."""
+
+    cotangent = _real(body_cotangent, "body_cotangent")
+    if cotangent.ndim != 3:
+        raise ValueError("body_cotangent must have (column, body, 6) shape.")
+    pos = _real(position, "position")
+    dtype = np.dtype(pos.dtype)
+    resolved_dtype = dtype if velocity_dtype is None else np.dtype(velocity_dtype)
+    frames_operand, has_frames = _optional_frames(frames, dtype)
+    config_operand, has_configuration = _optional_configuration(configuration, dtype)
+    (generalized,) = _velocity_transpose_p.bind(
+        _real(axes, "axes")[None],
+        _real(anchors, "anchors")[None],
+        pos[None],
+        _real(orientation, "orientation")[None],
+        cotangent[None],
+        frames_operand,
+        config_operand,
+        topology=_require_topology(topology),
+        velocity_size=velocity_size,
+        velocity_dtype=resolved_dtype,
+        has_frames=has_frames,
+        has_configuration=has_configuration,
+    )
+    return generalized[0]
 
 
 def articulated_motion(
@@ -2149,14 +3367,17 @@ def articulated_motion(
     rates: ArrayLike,
     directions: ArrayLike,
     /,
+    *,
+    frames: ArrayLike | None = None,
 ) -> tuple[Array, Array, Array, Array]:
     """Shared poses with independent twist and directional-derivative columns.
 
     Operands are those of :func:`articulated_poses` plus ``(K, V)`` rate and
-    ``(K, Q)`` direction columns in the configuration dtype. Returns positions
-    ``(C, 3)``, orientations ``(C, 4)``, twists ``(K, C, 6)`` with
-    ``twists[k] = J(q) rates[k]`` and derivatives ``(K, C, 6)`` equal to
-    ``jax.jvp`` of ``q -> J(q) rates[k]`` along ``directions[k]``.
+    ``(K, V)`` (or ``(K, Q)`` when ``Q == V``) direction columns in the
+    configuration dtype. Returns positions ``(C, 3)``, orientations ``(C, 4)``,
+    twists ``(K, C, 6)`` with ``twists[k] = J(q) rates[k]`` and derivatives
+    ``(K, C, 6)`` equal to ``jax.jvp`` of ``q -> J(q) rates[k]`` along the
+    configuration tangent of ``directions[k]``.
     """
 
     point = _real(configuration, "configuration")
@@ -2164,26 +3385,32 @@ def articulated_motion(
     direction = _real(directions, "directions")
     if point.ndim != 1 or rate.ndim != 2 or direction.ndim != 2:
         raise ValueError("configuration must be (Q,) and rates/directions (K, V)/(K, Q).")
+    geometry = _tree_geometry(
+        reference_position,
+        reference_orientation,
+        translation,
+        relative_orientation,
+        axes,
+        anchors,
+    )
+    frames_operand, has_frames = _optional_frames(frames, np.dtype(geometry[0].dtype))
     position, orientation, twists, derivatives = _motion_p.bind(
-        *_tree_geometry(
-            reference_position,
-            reference_orientation,
-            translation,
-            relative_orientation,
-            axes,
-            anchors,
-        ),
+        *geometry,
         point[None],
         rate[None],
         direction[None],
+        frames_operand,
         topology=_require_topology(topology),
+        has_frames=has_frames,
     )
     return position[0], orientation[0], twists[0], derivatives[0]
 
 
 __all__ = [
+    "ArticulationRootMotion",
     "KinematicTopology",
     "articulated_body_velocity",
+    "articulated_body_velocity_transpose",
     "articulated_motion",
     "articulated_poses",
 ]

@@ -2,12 +2,12 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Body-attached analytic collision geometry and lifted articulated paths.
+"""Body-attached analytic collision geometry and articulated trajectories.
 
-The first native articulated hard-contact profile admits positive-radius
-spheres and capsules attached to the bodies of one prepared fixed-base reduced
-articulation, plus static planes. Geometry positions are exactly native forward
-kinematics evaluated on the binding lifted path ``q(s) = q0 + s h v1``.
+Admits positive-radius spheres and capsules attached to the bodies of one
+prepared reduced articulation (fixed-base trees, floating-base trees,
+multi-root forests, and scalar/ball/D6 joints), plus static planes. Geometry
+positions are exact native forward kinematics evaluated on the binding path.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from __future__ import annotations
 from enum import IntEnum
 from math import pi
 from numbers import Integral
-from typing import NamedTuple
+from typing import assert_never, NamedTuple
 
 import equinox as eqx
 import jax
@@ -28,9 +28,10 @@ from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...typing import ConvertibleToArray
+from ..particle._articulated_kinematics import _d6_translation_shift
 from ..particle._reduced_articulation import PreparedReducedArticulation
-from ..particle._rigid_body import quaternion_rotation_matrix
-from ..particle._rigid_joints import RigidJointKind
+from ..particle._rigid_body import _quaternion_retract, quaternion_rotation_matrix
+from ..particle._rigid_joints import D6RotationMode, RigidJointKind
 from ._guarantee import ContactGuaranteeLevel
 from ._implicit_geometry import PlaneContactGeometry
 from ._surface import (
@@ -119,6 +120,8 @@ class _HostBodies(NamedTuple):
     index_by_body: dict[int, int]
     root_index: int
     root_body_id: int
+    plane_body_id: int
+    fixed_root_indices: frozenset[int]
 
 
 class _HostPlanes(NamedTuple):
@@ -223,6 +226,27 @@ def _declared_primitives(
     )
 
 
+def _static_plane_body_id(
+    articulation: PreparedReducedArticulation,
+    index_by_body: dict[int, int],
+    /,
+) -> int:
+    """Return a fixed root body ID when present, else a disjoint nonnegative sentinel."""
+    for root_body_id, motion in zip(
+        articulation.root_body_ids, articulation.root_motions, strict=True
+    ):
+        if motion == "fixed":
+            return int(root_body_id)
+    used = set(index_by_body)
+    candidate = max(max(used, default=-1) + 1, 0)
+    if candidate <= np.iinfo(np.int64).max and candidate not in used:
+        return candidate
+    candidate = 0
+    while candidate in used:
+        candidate += 1
+    return candidate
+
+
 def _articulation_bodies(
     articulation: PreparedReducedArticulation, primitive_bodies: np.ndarray, /
 ) -> _HostBodies:
@@ -236,7 +260,17 @@ def _articulation_bodies(
         raise ValueError(f"Primitive body IDs are not articulation bodies: {missing}.")
     root_index = int(articulation.root_index)
     root_body_id = int(body_ids[body_indices == root_index][0])
-    return _HostBodies(index_by_body, root_index, root_body_id)
+    fixed_root_indices = frozenset(
+        int(index)
+        for index, motion in zip(
+            articulation.root_indices, articulation.root_motions, strict=True
+        )
+        if motion == "fixed"
+    )
+    plane_body_id = _static_plane_body_id(articulation, index_by_body)
+    return _HostBodies(
+        index_by_body, root_index, root_body_id, plane_body_id, fixed_root_indices
+    )
 
 
 def _declared_planes(
@@ -345,7 +379,7 @@ def _surface_plan(
     layout: _HostLayout,
     excluded: tuple[tuple[int, int], ...],
     participant: int,
-    root_index: int,
+    fixed_root_indices: frozenset[int],
     /,
 ) -> tuple[CollisionSurfacePlan, str]:
     """Collision surface plan and feature provenance of the primitive scene."""
@@ -361,6 +395,12 @@ def _surface_plan(
             "primitive_body_ids": primitives.body_ids.tolist(),
         }
     )
+    if fixed_root_indices:
+        static_mask = np.isin(
+            layout.vertex_body_indices, tuple(sorted(fixed_root_indices))
+        )
+    else:
+        static_mask = np.zeros((vertex_count,), dtype=np.bool_)
     surface_plan = CollisionSurfacePlan(
         _FEATURE_STRIDE * primitives.ids[vertices] + layout.vertex_roles,
         ambient_dimension=3,
@@ -374,7 +414,7 @@ def _surface_plan(
         participant_ids=participant,
         body_ids=vertex_body_ids,
         material_ids=primitives.materials[vertices],
-        static_mask=layout.vertex_body_indices == root_index,
+        static_mask=static_mask,
         physical_radius=primitives.radii[vertices],
         feature_provenance_id=provenance,
         allow_isolated_vertices=True,
@@ -383,9 +423,9 @@ def _surface_plan(
 
 
 def _static_planes(
-    planes: _HostPlanes, participant: int, root_body_id: int, provenance: str, /
+    planes: _HostPlanes, participant: int, plane_body_id: int, provenance: str, /
 ) -> tuple[PlaneContactGeometry, ...]:
-    """Static world planes as analytic features attached to the fixed root."""
+    """Static world planes attached to a fixed root or disjoint world body ID."""
     return tuple(
         PlaneContactGeometry(
             planes.normals[index],
@@ -394,7 +434,7 @@ def _static_planes(
                 np.asarray((planes.ids[index],), dtype=np.int64),
                 np.asarray((int(CollisionFeatureKind.ANALYTIC),), dtype=np.int32),
                 participant_ids=participant,
-                body_ids=root_body_id,
+                body_ids=plane_body_id,
                 material_ids=int(planes.materials[index]),
                 patch_ids=0,
                 static_mask=True,
@@ -508,14 +548,12 @@ class ArticulatedCollisionGeometry(StrictModule, NonTrainableState):
             layout,
             excluded,
             participant,
-            bodies.root_index,
+            bodies.fixed_root_indices,
         )
         planes = _static_planes(
-            planes_declared, participant, bodies.root_body_id, provenance
+            planes_declared, participant, bodies.plane_body_id, provenance
         )
         topology = _articulation_topology(articulation)
-        if articulation.nq != articulation.nv:
-            raise ValueError("Lifted articulated paths require scalar joint coordinates.")
         self.surface_plan = surface_plan
         self.planes = planes
         self.primitive_body_indices = jnp.asarray(body_index, dtype=jnp.int32)
@@ -711,8 +749,6 @@ class ArticulatedLiftedPath(StrictModule):
         )
         rate = jnp.asarray(velocity, dtype=start.dtype)
         step = jnp.asarray(step_size, dtype=start.dtype)
-        if articulation.nq != articulation.nv:
-            raise ValueError("Lifted articulated paths require scalar joint coordinates.")
         if start.shape != (articulation.nq,) or rate.shape != (articulation.nv,):
             raise ValueError("Lifted path configuration/velocity shapes are invalid.")
         if step.shape != ():
@@ -729,7 +765,35 @@ class ArticulatedLiftedPath(StrictModule):
 
     def configuration(self, time: ArrayLike, /) -> Array:
         time_ = jnp.asarray(time, dtype=self.start_configuration.dtype)
-        return self.start_configuration + time_ * self.increment
+        if not self.articulation.quaternion_q_slices:
+            return self.start_configuration + time_ * self.increment
+        dt = time_ * self.step_size
+        point = jnp.zeros_like(self.start_configuration)
+        q_cursor = 0
+        v_cursor = 0
+        for (qs, qe), (vs, ve) in zip(
+            self.articulation.quaternion_q_slices,
+            self.articulation.quaternion_v_slices,
+            strict=True,
+        ):
+            if qs > q_cursor:
+                point = point.at[q_cursor:qs].set(
+                    self.start_configuration[q_cursor:qs]
+                    + dt * self.velocity[v_cursor:vs]
+                )
+            point = point.at[qs:qe].set(
+                _quaternion_retract(
+                    self.start_configuration[qs:qe], dt * self.velocity[vs:ve]
+                )
+            )
+            q_cursor = qe
+            v_cursor = ve
+        if q_cursor < self.articulation.nq:
+            point = point.at[q_cursor : self.articulation.nq].set(
+                self.start_configuration[q_cursor : self.articulation.nq]
+                + dt * self.velocity[v_cursor : self.articulation.nv]
+            )
+        return point
 
     def end_configuration(self) -> Array:
         return self.configuration(1.0)
@@ -797,6 +861,94 @@ def _skew(vector: Array, /) -> Array:
     x, y, z = vector[0], vector[1], vector[2]
     zero = jnp.zeros_like(x)
     return jnp.stack((zero, -z, y, z, zero, -x, -y, x, zero)).reshape((3, 3))
+
+
+def _safe_norm(vector: Array, /) -> Array:
+    squared = jnp.sum(vector * vector, axis=-1)
+    return jnp.where(squared > 0.0, jnp.sqrt(jnp.where(squared > 0.0, squared, 1.0)), 0.0)
+
+
+def _chordal_scale(angle: Array, /) -> Array:
+    """Exact SO(3) operator-norm bound ``2 sin(min(pi, angle) / 2)``."""
+    clamped = jnp.minimum(jnp.asarray(pi, dtype=angle.dtype), jnp.maximum(angle, 0.0))
+    return 2.0 * jnp.sin(0.5 * clamped)
+
+
+def _d6_edge_motion(
+    q_edge_mid: Array,
+    v_edge: Array,
+    tau: Array,
+    reference_translation: Array,
+    anchor: Array,
+    frame: Array,
+    mask: tuple[bool, bool, bool],
+    mode: D6RotationMode,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    dtype = tau.dtype
+    zero = jnp.zeros((), dtype=dtype)
+    shift_mid, n_t = _d6_translation_shift(frame, q_edge_mid, mask)
+    delta_trans = tau * _safe_norm(v_edge[:n_t]) if n_t > 0 else zero
+    v_rot = v_edge[n_t:]
+    match mode:
+        case "none":
+            return (
+                delta_trans,
+                zero,
+                reference_translation + shift_mid,
+                jnp.zeros((3,), dtype=dtype),
+            )
+        case "axial-1":
+            delta_angle = tau * jnp.abs(v_rot[0])
+        case "euler-2":
+            delta_angle = tau * (jnp.abs(v_rot[0]) + jnp.abs(v_rot[1]))
+        case "spherical":
+            delta_angle = tau * _safe_norm(v_rot)
+        case unknown:
+            assert_never(unknown)
+    return delta_trans, delta_angle, anchor + shift_mid, reference_translation - anchor
+
+
+def _edge_motion_bounds(
+    kind: int,
+    q_edge_mid: Array,
+    v_edge: Array,
+    tau: Array,
+    reference_translation: Array,
+    anchor: Array,
+    axis: Array,
+    frame: Array,
+    mask: tuple[bool, bool, bool],
+    mode: D6RotationMode,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    """Conservative ``(delta_trans, delta_angle, u_mid, arm)`` for one edge."""
+    dtype = tau.dtype
+    zero = jnp.zeros((), dtype=dtype)
+    zero3 = jnp.zeros((3,), dtype=dtype)
+    if kind == int(RigidJointKind.FIXED):
+        return zero, zero, reference_translation, zero3
+    if kind == int(RigidJointKind.HINGE):
+        delta_angle = tau * jnp.abs(v_edge[0]) * _safe_norm(axis)
+        return zero, delta_angle, anchor, reference_translation - anchor
+    if kind == int(RigidJointKind.PRISMATIC):
+        delta_trans = tau * jnp.abs(v_edge[0]) * _safe_norm(axis)
+        return delta_trans, zero, reference_translation + axis * q_edge_mid[0], zero3
+    if kind == int(RigidJointKind.BALL):
+        delta_angle = tau * _safe_norm(v_edge)
+        return zero, delta_angle, anchor, reference_translation - anchor
+    if kind == int(RigidJointKind.D6):
+        return _d6_edge_motion(
+            q_edge_mid,
+            v_edge,
+            tau,
+            reference_translation,
+            anchor,
+            frame,
+            mask,
+            mode,
+        )
+    raise ValueError(f"Unsupported articulation edge joint kind: {kind}.")
 
 
 class ArticulatedPathFrames(StrictModule):
@@ -879,6 +1031,11 @@ class ArticulatedContactTrajectory(AbstractContactTrajectory):
     ) -> ArticulatedPathFrames:
         """Enclose every body frame and joint anchor over ``[lower, upper]``."""
         articulation = self.path.articulation
+        if not articulation.is_scalar_fixed_tree:
+            raise ValueError(
+                "Interval frame enclosures are defined for scalar fixed-base trees; "
+                "use interval_bounds for general articulations."
+            )
         geometry = self.geometry
         dtype = self.path.start_configuration.dtype
         lower, upper, _ = _interval_times(lower_time, upper_time, dtype)
@@ -1082,12 +1239,146 @@ class ArticulatedContactTrajectory(AbstractContactTrajectory):
             rotating = rotating.at[child].set(child_rotating)
         return _PathAncestry(prismatic, hinge, moment, rotating, coordinate_error)
 
+    def _manifold_body_bounds(
+        self, q_mid: Array, tau: Array, /
+    ) -> tuple[Array, Array, Array]:
+        """Conservative per-body ``(vec_disp, iso_disp, geodesic_angle)`` over ``tau``."""
+        articulation = self.path.articulation
+        geometry = self.geometry
+        velocity = self.path.velocity
+        dtype = q_mid.dtype
+        capacity = articulation.reference_position.shape[0]
+        body_vec_disp = jnp.zeros((capacity, 3), dtype=dtype)
+        body_iso_disp = jnp.zeros((capacity,), dtype=dtype)
+        body_angle = jnp.zeros((capacity,), dtype=dtype)
+        for root_idx, motion, rv in zip(
+            articulation.root_indices,
+            articulation.root_motions,
+            articulation.root_v_slices,
+            strict=True,
+        ):
+            match motion:
+                case "fixed":
+                    pass
+                case "free":
+                    v_lin = velocity[rv.start : rv.start + 3]
+                    v_ang = velocity[rv.start + 3 : rv.stop]
+                    body_vec_disp = body_vec_disp.at[root_idx].set(tau * jnp.abs(v_lin))
+                    body_angle = body_angle.at[root_idx].set(tau * _safe_norm(v_ang))
+                case unknown:
+                    assert_never(unknown)
+        for edge, (parent, child, kind) in enumerate(
+            zip(
+                geometry.edge_parents,
+                geometry.edge_children,
+                geometry.edge_kinds,
+                strict=True,
+            )
+        ):
+            q_slice = articulation.joint_configuration_slices[edge]
+            v_slice = articulation.joint_velocity_slices[edge]
+            delta_trans, delta_angle, u_mid, arm_vec = _edge_motion_bounds(
+                kind,
+                q_mid[q_slice],
+                velocity[v_slice],
+                tau,
+                articulation.parent_reference_translation[edge],
+                articulation.parent_anchors[edge],
+                articulation.parent_axes[edge],
+                articulation.parent_frames[edge],
+                articulation.edge_d6_translation_masks[edge],
+                articulation.edge_d6_rotation_modes[edge],
+            )
+            parent_angle = body_angle[parent]
+            child_angle = parent_angle + delta_angle
+            child_iso = (
+                body_iso_disp[parent]
+                + delta_trans
+                + _chordal_scale(parent_angle) * _safe_norm(u_mid)
+                + _chordal_scale(child_angle) * _safe_norm(arm_vec)
+            )
+            body_vec_disp = body_vec_disp.at[child].set(body_vec_disp[parent])
+            body_iso_disp = body_iso_disp.at[child].set(child_iso)
+            body_angle = body_angle.at[child].set(child_angle)
+        return body_vec_disp, body_iso_disp, body_angle
+
+    def _manifold_interval_bounds(
+        self, lower: Array, upper: Array, interval_valid: Array, /
+    ) -> tuple[ContactPathEnclosure, ContactPathMidpointBound]:
+        """Conservative midpoint-ball + SO(3) chordal enclosure for general articulations."""
+        articulation = self.path.articulation
+        geometry = self.geometry
+        dtype = self.path.start_configuration.dtype
+        eps = jnp.finfo(dtype).eps
+        midpoint = 0.5 * (lower + upper)
+        tau = 0.5 * jnp.maximum(upper - lower, 0.0) * jnp.abs(self.path.step_size)
+        q_mid = self.path.configuration(midpoint)
+        positions = geometry.vertex_positions(articulation, q_mid)
+        body_vec_disp, body_iso_disp, body_angle = self._manifold_body_bounds(q_mid, tau)
+        bodies = geometry.vertex_body_indices
+        local = geometry.vertex_local_positions.astype(dtype)
+        local_norm = _safe_norm(local)
+        iso_part = body_iso_disp[bodies] + _chordal_scale(body_angle[bodies]) * local_norm
+        vec_part = body_vec_disp[bodies]
+        raw_displacement = _safe_norm(vec_part) + iso_part
+        raw_radius = vec_part + iso_part[:, None]
+        edge_count = len(geometry.edge_kinds)
+        scale = (
+            jnp.max(jnp.abs(positions), axis=-1)
+            + local_norm
+            + jnp.max(jnp.abs(articulation.reference_position))
+            + 1.0
+        )
+        allowance = 64.0 * (edge_count + len(articulation.root_indices) + 1) * eps * scale
+        displacement = raw_displacement * (1.0 + 16.0 * eps) + 2.0 * allowance
+        radius = raw_radius * (1.0 + 16.0 * eps) + 2.0 * allowance[:, None]
+        enclosure_lower = positions - radius
+        enclosure_upper = positions + radius
+        finite = (
+            jnp.all(jnp.isfinite(enclosure_lower))
+            & jnp.all(jnp.isfinite(enclosure_upper))
+            & jnp.all(jnp.isfinite(positions))
+            & jnp.all(jnp.isfinite(displacement))
+        )
+        successful = finite & interval_valid & jnp.all(enclosure_lower <= enclosure_upper)
+        level = jnp.asarray(int(self.guarantee_level), dtype=jnp.int32)
+        return (
+            ContactPathEnclosure(
+                enclosure_lower,
+                enclosure_upper,
+                lower,
+                upper,
+                level,
+                self.revision,
+                finite,
+                successful,
+                self.trajectory_id,
+            ),
+            ContactPathMidpointBound(
+                midpoint,
+                positions,
+                displacement,
+                lower,
+                upper,
+                level,
+                self.revision,
+                finite,
+                successful,
+                self.trajectory_id,
+            ),
+        )
+
     def interval_bounds(
         self, lower_time: ArrayLike = 0.0, upper_time: ArrayLike = 1.0, /
     ) -> tuple[ContactPathEnclosure, ContactPathMidpointBound]:
+        articulation = self.path.articulation
         geometry = self.geometry
         dtype = self.path.start_configuration.dtype
         lower, upper, interval_valid = _interval_times(lower_time, upper_time, dtype)
+        if not (
+            articulation.is_scalar_fixed_tree and len(articulation.root_indices) == 1
+        ):
+            return self._manifold_interval_bounds(lower, upper, interval_valid)
         eps = jnp.finfo(dtype).eps
         frames = self.frames(lower, upper)
         bodies = geometry.vertex_body_indices
