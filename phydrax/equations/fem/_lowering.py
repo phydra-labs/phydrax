@@ -9,16 +9,18 @@ from typing import Any, cast, TYPE_CHECKING
 import jax.numpy as jnp
 import numpy as np
 
-from ..._fingerprint import canonical_fingerprint
+from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ...discretization._cell_complex import (
     PolygonalConnectivity,
     TetrahedralConnectivity,
 )
 from ...discretization._hexahedral import HexahedralConnectivity
+from ...discretization._integration_domain import IntegrationDomain
 from ...discretization._local_variational import (
     AbstractPreparedLocalDiscretization,
 )
 from ...discretization.fem import FiniteElementDiscretization
+from ...discretization.fem._embedded import EmbeddedQuadrature
 from ...discretization.fem._high_order import ReferenceNodalFamily
 from ...discretization.fem._mortar import (
     FiniteElementMortarMetricData,
@@ -28,6 +30,7 @@ from ...discretization.fem._reference_operator import (
     PreparedFiniteElementReference,
     ReferenceAction,
 )
+from ._exterior_nitsche import ExteriorNitscheAction
 from ._ir import (
     ActionKind,
     DifferentialOperator,
@@ -46,7 +49,7 @@ if TYPE_CHECKING:
     from jax import Array
 
     from ...discretization._cell_mesh import CellBlock, CellMesh, PolyhedralBlock
-    from ...discretization.fem import FiniteElementSpec, IntegrationDomain
+    from ...discretization.fem import FiniteElementSpec
     from ...discretization.fem._precision import FiniteElementPrecisionPolicy
     from ...integration import (
         ReferenceIntervalRule,
@@ -72,6 +75,11 @@ def _domain_for_action(
 ) -> IntegrationDomain:
     if action.domain is not None:
         return action.domain
+    if (
+        isinstance(action, ExteriorNitscheAction)
+        and action.surface_quadrature is not None
+    ):
+        return action.surface_quadrature.domain
     return discretization.integration_domain(_descriptor(action).default_domain_kind)
 
 
@@ -125,6 +133,14 @@ def _rule_ids(
 
     domain = _domain_for_action(action, discretization)
     if isinstance(discretization, FiniteElementDiscretization):
+        if (
+            isinstance(action, ExteriorNitscheAction)
+            and action.surface_quadrature is not None
+        ):
+            return tuple(
+                (block.name, action.surface_quadrature.quadrature_id)
+                for block in discretization.mesh.blocks
+            )
         explicit = dict(action.rules)
         result = []
         for block in discretization.mesh.blocks:
@@ -199,8 +215,18 @@ def _prepared_reference(
     precision: FiniteElementPrecisionPolicy,
     domain_kind: str,
 ) -> tuple[PreparedFiniteElementReference | None, str]:
+    is_embedded_surface = (
+        isinstance(action, ExteriorNitscheAction)
+        and action.surface_quadrature is not None
+    )
+    is_embedded_volume = domain_kind == "cell" and isinstance(
+        dict(action.rules).get(block.name), EmbeddedQuadrature
+    )
     if (
-        block.cell_kind not in ("triangle", "quadrilateral", "tetrahedron", "hexahedron")
+        is_embedded_surface
+        or is_embedded_volume
+        or block.cell_kind
+        not in ("triangle", "quadrilateral", "tetrahedron", "hexahedron")
         or element.representation != "point_value"
         or element.value_shape
         or (
@@ -297,6 +323,11 @@ def _rule_ids_for_block(
 ) -> tuple[str, ...]:
     from .._finite_element_variational import _action_rule, _rule_id
 
+    if (
+        isinstance(action, ExteriorNitscheAction)
+        and action.surface_quadrature is not None
+    ):
+        return (action.surface_quadrature.quadrature_id,)
     domain_kind = (
         _descriptor(action).default_domain_kind
         if action.domain is None
@@ -307,6 +338,69 @@ def _rule_ids_for_block(
     else:
         rule = dict(action.rules).get(block.name, _default_facet_rule(block.cell_kind))
     return (_rule_id(rule),)
+
+
+def _slice_embedded_quadrature(
+    quadrature: EmbeddedQuadrature, entity_indices: np.ndarray, /
+) -> EmbeddedQuadrature:
+    domain_entities = np.asarray(quadrature.domain.entity_indices, dtype=np.int32)
+    if np.array_equal(domain_entities, entity_indices):
+        return quadrature
+    position_by_entity = {
+        int(entity): idx for idx, entity in enumerate(domain_entities.tolist())
+    }
+    positions = []
+    for entity in entity_indices.tolist():
+        if int(entity) not in position_by_entity:
+            raise ValueError(
+                f"EmbeddedQuadrature is missing selected cell {int(entity)}."
+            )
+        positions.append(position_by_entity[int(entity)])
+    rows = np.asarray(positions, dtype=np.int32)
+    sliced_domain = IntegrationDomain(
+        "cell",
+        entity_indices,
+        quadrature.domain.support_id,
+        quadrature.domain.entity_set_id,
+        selection_id=canonical_fingerprint(
+            {
+                "kind": "embedded-quadrature-workset-slice",
+                "source_domain": quadrature.domain.domain_id,
+                "entities": array_tree_fingerprint(entity_indices),
+            }
+        ),
+    )
+    return EmbeddedQuadrature(
+        sliced_domain,
+        np.asarray(quadrature.reference_points)[rows],
+        np.asarray(quadrature.reference_weights)[rows],
+        np.asarray(quadrature.valid)[rows],
+        classification_version=quadrature.classification_version,
+    )
+
+
+def _resolve_dense_cell_quadrature(
+    action: FiniteElementAction,
+    block: CellBlock | PolyhedralBlock,
+    domain_kind: str,
+    reference: PreparedFiniteElementReference | None,
+    entity_indices: np.ndarray,
+    /,
+) -> tuple[Array | None, Array | None, EmbeddedQuadrature | None]:
+    if domain_kind != "cell" or reference is not None:
+        return None, None, None
+    if (
+        isinstance(action, ExteriorNitscheAction)
+        and action.surface_quadrature is not None
+    ):
+        return None, None, None
+    from .._finite_element_variational import _action_rule, _reference_rule_data
+
+    rule = _action_rule(action, block.name, block.cell_kind)
+    if isinstance(rule, EmbeddedQuadrature):
+        return None, None, _slice_embedded_quadrature(rule, entity_indices)
+    volume_data = _reference_rule_data(rule)
+    return volume_data.points, volume_data.weights, None
 
 
 def _collocated(reference: PreparedFiniteElementReference | None) -> bool:
@@ -919,16 +1013,11 @@ def compile_workset_program(
                     None if neighbor_block is None else neighbor_block.name
                 ),
             )
-            volume_data = None
-            if domain.kind == "cell" and reference is None:
-                from .._finite_element_variational import (
-                    _action_rule,
-                    _reference_rule_data,
+            volume_points, volume_weights, embedded_quadrature = (
+                _resolve_dense_cell_quadrature(
+                    action, block, domain.kind, reference, entity_indices
                 )
-
-                volume_data = _reference_rule_data(
-                    _action_rule(action, block.name, block.cell_kind)
-                )
+            )
             worksets.append(
                 CompiledWorkset(
                     signature,
@@ -938,8 +1027,8 @@ def compile_workset_program(
                     neighbor_cells,
                     gathers,
                     reference=reference,
-                    volume_points=None if volume_data is None else volume_data.points,
-                    volume_weights=None if volume_data is None else volume_data.weights,
+                    volume_points=volume_points,
+                    volume_weights=volume_weights,
                     neighbor_reference=neighbor_reference,
                     neighbor_gathers=neighbor_gathers,
                     owner_local_entities=owner_local_entities,
@@ -977,6 +1066,7 @@ def compile_workset_program(
                         if neighbor_block_index is not None
                         else ()
                     ),
+                    embedded_quadrature=embedded_quadrature,
                 )
             )
     return WorksetProgram(ir, worksets)

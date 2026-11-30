@@ -7,8 +7,8 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from enum import IntEnum
-from math import isfinite, prod
-from typing import Any, Literal, TYPE_CHECKING, TypeAlias, TypedDict
+from math import floor, isfinite, log10, prod
+from typing import Any, assert_never, Literal, TYPE_CHECKING, TypeAlias, TypedDict
 
 import equinox as eqx
 import jax
@@ -24,6 +24,7 @@ from .._strict import StrictModule
 from ..linalg._problems import LinearSystem
 from ..linalg._spaces import AbstractVectorSpace
 from ..linalg._sparse_contract import AbstractSparseLinearOperator, SparseStorage
+from ..typing import parse
 from ._availability import import_backend_module, probe_backend, probe_cuda_component
 from ._types import (
     AbstractExternalBackend,
@@ -41,6 +42,11 @@ if TYPE_CHECKING:
 
 
 AMGBackendName: TypeAlias = Literal["pyamgcl", "amgx"]
+type AmgXNoiseGuardMode = Literal[
+    "none",
+    "component-relative",
+    "block-zero-noise",
+]
 CanonicalConfig: TypeAlias = tuple[Literal["mapping"], tuple[tuple[str, Any], ...]]
 
 
@@ -164,6 +170,10 @@ class AmgXPolicy(StrictModule):
     config: CanonicalConfig = eqx.field(static=True)
     hierarchy_cache_capacity: int = eqx.field(static=True)
     policy_id: str = eqx.field(static=True)
+    block_size: int = eqx.field(static=True)
+    noise_guard: AmgXNoiseGuardMode = eqx.field(static=True)
+    component_noise_floor: float = eqx.field(static=True)
+    quantize_tolerance_decade: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -171,6 +181,10 @@ class AmgXPolicy(StrictModule):
         /,
         *,
         hierarchy_cache_capacity: int = 2,
+        block_size: int = 1,
+        noise_guard: AmgXNoiseGuardMode = "none",
+        component_noise_floor: float = 1e-12,
+        quantize_tolerance_decade: bool = False,
     ) -> None:
         if isinstance(hierarchy_cache_capacity, bool) or not isinstance(
             hierarchy_cache_capacity, int
@@ -178,16 +192,41 @@ class AmgXPolicy(StrictModule):
             raise TypeError("AmgX hierarchy_cache_capacity must be an integer.")
         if hierarchy_cache_capacity < 1:
             raise ValueError("AmgX hierarchy_cache_capacity must be positive.")
+        if isinstance(block_size, bool) or not isinstance(block_size, int):
+            raise TypeError("AmgX block_size must be an integer.")
+        if block_size < 1:
+            raise ValueError("AmgX block_size must be positive.")
+        noise_guard_ = parse(noise_guard, AmgXNoiseGuardMode, "noise_guard")
+        if isinstance(component_noise_floor, bool) or not isinstance(
+            component_noise_floor, (int, float, np.floating)
+        ):
+            raise TypeError("AmgX component_noise_floor must be a real number.")
+        noise_floor = float(component_noise_floor)
+        if not isfinite(noise_floor) or noise_floor < 0.0:
+            raise ValueError("AmgX component_noise_floor must be finite and nonnegative.")
+        if not isinstance(quantize_tolerance_decade, bool):
+            raise TypeError("AmgX quantize_tolerance_decade must be a bool.")
         config_ = _canonical_config(_DEFAULT_AMGX_CONFIG if config is None else config)
+        payload: dict[str, Any] = {
+            "kind": "amgx-policy",
+            "config": config_,
+            "hierarchy_cache_capacity": hierarchy_cache_capacity,
+        }
+        if block_size != 1:
+            payload["block_size"] = block_size
+        if noise_guard_ != "none":
+            payload["noise_guard"] = noise_guard_
+        if noise_floor != 1e-12:
+            payload["component_noise_floor"] = noise_floor
+        if quantize_tolerance_decade:
+            payload["quantize_tolerance_decade"] = True
         self.config = config_
         self.hierarchy_cache_capacity = hierarchy_cache_capacity
-        self.policy_id = canonical_fingerprint(
-            {
-                "kind": "amgx-policy",
-                "config": config_,
-                "hierarchy_cache_capacity": hierarchy_cache_capacity,
-            }
-        )
+        self.policy_id = canonical_fingerprint(payload)
+        self.block_size = block_size
+        self.noise_guard = noise_guard_
+        self.component_noise_floor = noise_floor
+        self.quantize_tolerance_decade = quantize_tolerance_decade
 
 
 class AMGSolveStatus(IntEnum):
@@ -474,6 +513,55 @@ def plan_pyamgcl(
     )
 
 
+def _quantize_tolerance_decade(tolerance: float, /) -> float:
+    if not isfinite(tolerance) or tolerance <= 0.0:
+        raise ValueError("AmgX tolerance must be finite and positive.")
+    exp = floor(log10(tolerance))
+    if exp < 308 and 10.0 ** (exp + 1) <= tolerance:
+        exp += 1
+    elif 10.0**exp > tolerance:
+        exp -= 1
+    quantized = float(10.0**exp)
+    if quantized <= 0.0:
+        return float(np.finfo(np.float64).tiny)
+    return quantized
+
+
+def _amgx_effective_config(policy: AmgXPolicy, /) -> CanonicalConfig:
+    if not policy.quantize_tolerance_decade:
+        return policy.config
+    config = _config_dict(policy.config)
+    solver = config.get("solver")
+    if isinstance(solver, dict) and "tolerance" in solver:
+        raw_tolerance = solver["tolerance"]
+        if (
+            not isinstance(raw_tolerance, bool)
+            and isinstance(raw_tolerance, (int, float))
+            and isfinite(raw_tolerance)
+            and raw_tolerance > 0.0
+        ):
+            solver["tolerance"] = _quantize_tolerance_decade(float(raw_tolerance))
+    return _canonical_config(config)
+
+
+def _amgx_setup_policy_id(policy: AmgXPolicy, /) -> str:
+    if not policy.quantize_tolerance_decade:
+        return policy.policy_id
+    payload: dict[str, Any] = {
+        "kind": "amgx-policy",
+        "config": _amgx_effective_config(policy),
+        "hierarchy_cache_capacity": policy.hierarchy_cache_capacity,
+        "quantize_tolerance_decade": True,
+    }
+    if policy.block_size != 1:
+        payload["block_size"] = policy.block_size
+    if policy.noise_guard != "none":
+        payload["noise_guard"] = policy.noise_guard
+    if policy.component_noise_floor != 1e-12:
+        payload["component_noise_floor"] = policy.component_noise_floor
+    return canonical_fingerprint(payload)
+
+
 def plan_amgx(
     problem: LinearSystem,
     policy: AmgXPolicy | None = None,
@@ -503,10 +591,21 @@ def plan_amgx(
         )
     else:
         storage_plan = None
+    fields = _plan_fields(
+        problem,
+        _amgx_setup_policy_id(policy_),
+        "amgx",
+        storage_plan=storage_plan,
+    )
+    if policy_.block_size > 1 and fields["shape"][0] % policy_.block_size != 0:
+        raise ValueError(
+            f"AmgX block_size ({policy_.block_size}) must divide system dimension "
+            f"({fields['shape'][0]})."
+        )
     return AmgXPlan(
         policy=policy_,
         storage_plan=storage_plan,
-        **_plan_fields(problem, policy_.policy_id, "amgx", storage_plan=storage_plan),
+        **fields,
     )
 
 
@@ -587,7 +686,9 @@ def _amgx_attributes(plan: AmgXPlan, partition: int, /) -> dict[str, Any]:
         "partition": np.int64(partition),
         "capacity": np.int64(plan.policy.hierarchy_cache_capacity),
         "config": json.dumps(
-            _config_dict(plan.policy.config), sort_keys=True, separators=(",", ":")
+            _config_dict(_amgx_effective_config(plan.policy)),
+            sort_keys=True,
+            separators=(",", ":"),
         ),
     }
 
@@ -786,20 +887,22 @@ def _provider_metadata(
     return iterations, reasons
 
 
-def _residual_diagnostics(
+def _residual_diagnostics_with_vectors(
     problem: LinearSystem,
     rhs: Array,
     solution: Array,
     rhs_shape: tuple[int, ...],
     /,
-) -> tuple[Array, Array]:
+) -> tuple[Array, Array, Array]:
     count = rhs.shape[1]
     residuals = []
     relatives = []
+    vectors = []
     for index in range(count):
         value = problem.operator.source.unflatten(jnp.asarray(solution[:, index]))
         image = problem.operator.target.flatten(problem.operator.mv(value))
         residual = rhs[:, index] - image
+        vectors.append(residual)
         residual_norm = jnp.linalg.norm(residual)
         residuals.append(residual_norm)
         relatives.append(
@@ -808,6 +911,20 @@ def _residual_diagnostics(
     target_shape = tuple(rhs_shape)
     residual_array = jnp.stack(residuals).reshape(target_shape or ())
     relative_array = jnp.stack(relatives).reshape(target_shape or ())
+    residual_vectors = jnp.stack(vectors, axis=1)
+    return residual_array, relative_array, residual_vectors
+
+
+def _residual_diagnostics(
+    problem: LinearSystem,
+    rhs: Array,
+    solution: Array,
+    rhs_shape: tuple[int, ...],
+    /,
+) -> tuple[Array, Array]:
+    residual_array, relative_array, _ = _residual_diagnostics_with_vectors(
+        problem, rhs, solution, rhs_shape
+    )
     return residual_array, relative_array
 
 
@@ -819,6 +936,194 @@ def _configured_tolerance(policy: Any, backend: AMGBackendName, /) -> float | No
     key = "tol" if backend == "pyamgcl" else "tolerance"
     value = solver.get(key)
     return None if value is None else float(value)
+
+
+def _configured_max_iters(policy: AmgXPolicy, /) -> int | None:
+    config = _config_dict(policy.config)
+    solver = config.get("solver")
+    if not isinstance(solver, Mapping):
+        return None
+    value = solver.get("max_iters")
+    if value is None or isinstance(value, bool):
+        return None
+    return int(value)
+
+
+def _apply_amgx_component_noise_guard(
+    rhs: Array,
+    /,
+    *,
+    block_size: int,
+    noise_guard: AmgXNoiseGuardMode,
+    component_noise_floor: float,
+) -> tuple[Array, Array]:
+    """Inspect per-component RHS norms and optionally zero noise-only components."""
+    rhs_array = jnp.asarray(rhs)
+    if rhs_array.ndim != 2:
+        raise ValueError("Packed RHS coordinates must have shape (dimension, num_rhs).")
+    if block_size < 1:
+        raise ValueError("AmgX block_size must be positive.")
+    num_rhs = rhs_array.shape[1]
+    match noise_guard:
+        case "none":
+            return rhs_array, jnp.ones((block_size, num_rhs), dtype=jnp.bool_)
+        case "component-relative":
+            if rhs_array.shape[0] % block_size != 0:
+                raise ValueError(
+                    f"AmgX block_size ({block_size}) must divide RHS dimension "
+                    f"({rhs_array.shape[0]})."
+                )
+            grouped = rhs_array.reshape((-1, block_size, num_rhs))
+            comp_norms = jnp.linalg.norm(grouped, axis=0)
+            global_norms = jnp.linalg.norm(rhs_array, axis=0)
+            floor = jnp.asarray(component_noise_floor, dtype=comp_norms.dtype)
+            active = (comp_norms > floor * global_norms[None, :]) & (comp_norms > 0)
+            return rhs_array, active
+        case "block-zero-noise":
+            if rhs_array.shape[0] % block_size != 0:
+                raise ValueError(
+                    f"AmgX block_size ({block_size}) must divide RHS dimension "
+                    f"({rhs_array.shape[0]})."
+                )
+            grouped = rhs_array.reshape((-1, block_size, num_rhs))
+            comp_norms = jnp.linalg.norm(grouped, axis=0)
+            global_norms = jnp.linalg.norm(rhs_array, axis=0)
+            floor = jnp.asarray(component_noise_floor, dtype=comp_norms.dtype)
+            active = (comp_norms > floor * global_norms[None, :]) & (comp_norms > 0)
+            guarded = jnp.where(
+                active[None, :, :],
+                grouped,
+                jnp.zeros((), dtype=rhs_array.dtype),
+            ).reshape(rhs_array.shape)
+            return guarded, active
+        case _:
+            assert_never(noise_guard)
+
+
+def _amgx_provider_reasons(
+    status: Array,
+    native_status: Array,
+    iterations: Array,
+    global_ok: Array,
+    components_ok: Array,
+    /,
+    *,
+    max_iters: int | None,
+) -> tuple[str | None, ...]:
+    status_host = np.asarray(status, dtype=np.int32)
+    native_host = np.asarray(native_status, dtype=np.int32)
+    iters_host = np.asarray(iterations, dtype=np.int32)
+    global_host = np.asarray(global_ok, dtype=np.bool_)
+    comp_host = np.asarray(components_ok, dtype=np.bool_)
+    reasons: list[str | None] = []
+    for index in range(status_host.size):
+        code = int(status_host[index])
+        if code == int(AMGSolveStatus.NONFINITE):
+            reasons.append("nonfinite-output")
+        elif code == int(AMGSolveStatus.SUCCESS):
+            reasons.append(
+                "verified-under-noise-guard" if int(native_host[index]) != 0 else None
+            )
+        elif max_iters is not None and int(iters_host[index]) >= max_iters:
+            reasons.append("iteration-cap-exhausted")
+        elif not bool(global_host[index]):
+            reasons.append("stalled-before-iteration-cap")
+        elif not bool(comp_host[index]):
+            reasons.append("component-residual-above-tolerance")
+        elif max_iters is not None and int(iters_host[index]) < max_iters:
+            reasons.append("stalled-before-iteration-cap")
+        else:
+            reasons.append("provider-status-failure")
+    return tuple(reasons)
+
+
+def _classify_amgx_convergence(
+    rhs: Array,
+    residual_vectors: Array,
+    solution: Array,
+    native_status: Array,
+    iterations: Array,
+    rhs_shape: tuple[int, ...],
+    /,
+    *,
+    tolerance: float | None,
+    max_iters: int | None,
+    block_size: int = 1,
+    noise_guard: AmgXNoiseGuardMode = "none",
+    active_components: Array | None = None,
+) -> tuple[Array, tuple[str | None, ...]]:
+    """Verify true unscaled and active-component residuals and classify failure modes."""
+    num_rhs = rhs.shape[1]
+    finite = jnp.all(jnp.isfinite(solution), axis=0) & jnp.all(
+        jnp.isfinite(residual_vectors), axis=0
+    )
+    res_norms = jnp.linalg.norm(residual_vectors, axis=0)
+    rhs_norms = jnp.linalg.norm(rhs, axis=0)
+    rel_res = res_norms / jnp.maximum(rhs_norms, 1.0e-30)
+    global_ok = (
+        jnp.ones((num_rhs,), dtype=jnp.bool_)
+        if tolerance is None
+        else (rel_res <= tolerance)
+    )
+    match noise_guard:
+        case "none":
+            components_ok = jnp.ones((num_rhs,), dtype=jnp.bool_)
+            converged = global_ok & (native_status == 0)
+        case "component-relative" | "block-zero-noise":
+            if (
+                block_size > 1
+                and rhs.shape[0] % block_size == 0
+                and tolerance is not None
+            ):
+                grouped_res = residual_vectors.reshape((-1, block_size, num_rhs))
+                grouped_rhs = rhs.reshape((-1, block_size, num_rhs))
+                comp_res = jnp.linalg.norm(grouped_res, axis=0)
+                comp_rhs = jnp.linalg.norm(grouped_rhs, axis=0)
+                comp_rel = comp_res / jnp.maximum(comp_rhs, 1.0e-30)
+                active = (
+                    jnp.ones((block_size, num_rhs), dtype=jnp.bool_)
+                    if active_components is None
+                    else active_components
+                )
+                components_ok = jnp.all(
+                    jnp.where(active, comp_rel <= tolerance, True),
+                    axis=0,
+                )
+            else:
+                components_ok = jnp.ones((num_rhs,), dtype=jnp.bool_)
+            converged = (
+                (global_ok & components_ok)
+                if tolerance is not None
+                else (native_status == 0)
+            )
+        case _:
+            assert_never(noise_guard)
+    status_flat = jnp.where(
+        ~finite,
+        int(AMGSolveStatus.NONFINITE),
+        jnp.where(
+            converged,
+            int(AMGSolveStatus.SUCCESS),
+            int(AMGSolveStatus.PROVIDER_FAILURE),
+        ),
+    ).astype(jnp.int32)
+    traced = any(
+        isinstance(arr, Tracer)
+        for arr in (status_flat, native_status, iterations, global_ok, components_ok)
+    )
+    reasons: tuple[str | None, ...] = (
+        ()
+        if traced
+        else _amgx_provider_reasons(
+            status_flat,
+            native_status,
+            iterations,
+            global_ok,
+            components_ok,
+            max_iters=max_iters,
+        )
+    )
+    return status_flat.reshape(rhs_shape or ()), reasons
 
 
 def _solve_status(
@@ -923,7 +1228,14 @@ def solve_amgx(
     guess = _initial_coordinates(
         prepared.problem.operator.source, initial_guess, rhs_shape
     )
-    native_rhs = rhs.T.astype(jnp.float64)
+    policy = prepared.plan.policy
+    guarded_rhs, active_components = _apply_amgx_component_noise_guard(
+        rhs,
+        block_size=policy.block_size,
+        noise_guard=policy.noise_guard,
+        component_noise_floor=policy.component_noise_floor,
+    )
+    native_rhs = guarded_rhs.T.astype(jnp.float64)
     native_guess = (
         jnp.zeros_like(native_rhs) if guess is None else guess.T.astype(jnp.float64)
     )
@@ -950,21 +1262,23 @@ def solve_amgx(
         **_amgx_attributes(prepared.plan, prepared.partition),
     )
     coordinates = solution.T.astype(rhs.dtype)
-    residual, relative = _residual_diagnostics(
+    residual, relative, residual_vectors = _residual_diagnostics_with_vectors(
         prepared.problem, rhs, coordinates, rhs_shape
     )
-    status = _solve_status(
+    status, provider_reasons = _classify_amgx_convergence(
+        rhs,
+        residual_vectors,
         coordinates,
-        relative,
+        native_status,
+        iterations,
         rhs_shape,
-        _configured_tolerance(prepared.plan.policy, "amgx"),
+        tolerance=_configured_tolerance(policy, "amgx"),
+        max_iters=_configured_max_iters(policy),
+        block_size=policy.block_size,
+        noise_guard=policy.noise_guard,
+        active_components=active_components,
     )
     provider_status = native_status.reshape(rhs_shape or ())
-    status = jnp.where(
-        (status == int(AMGSolveStatus.SUCCESS)) & (provider_status != 0),
-        int(AMGSolveStatus.PROVIDER_FAILURE),
-        status,
-    ).astype(jnp.int32)
     return AMGSolveResult(
         value=_unpack_rhs(coordinates, rhs_shape, treedef, specifications),
         status=status,
@@ -972,7 +1286,7 @@ def solve_amgx(
             residual_norm=residual,
             relative_residual_norm=relative,
             iterations=iterations.reshape(rhs_shape or ()),
-            provider_reasons=(),
+            provider_reasons=provider_reasons,
             native_status=provider_status,
             native_residual_norm=native_residual.reshape(rhs_shape or ()),
             native_rebuilds=rebuilt[0],
@@ -1015,6 +1329,7 @@ __all__ = [
     "AMGSolveResult",
     "AMGSolveStatus",
     "AmgXBackend",
+    "AmgXNoiseGuardMode",
     "AmgXPlan",
     "AmgXPolicy",
     "PreparedAmgX",

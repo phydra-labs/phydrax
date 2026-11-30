@@ -3,8 +3,12 @@
 #
 
 from ._airfoil import (
+    AirfoilOGridBlending,
     AirfoilOGridPlan,
     AirfoilSectionPlan,
+    closest_distance_to_loop,
+    kulfan_cst_coordinates,
+    naca4_coordinates,
     PreparedAirfoilOGrid,
     RAE2822CasePlan,
     RAE2822QualificationEvidence,
@@ -92,6 +96,15 @@ from ._slow_growth import (
     SpatialSlowGrowthModelPlan,
     TemporalSlowGrowthModelPlan,
 )
+from ._steady_rans import (
+    AdjointPreconditionerSource,
+    CompressibleUpdateRelaxationPlan,
+    EquationScalingPlan,
+    FiniteVolumeLocalCFLMassFactory,
+    SteadyCompressibleFVPlan,
+    SteadyCompressibleFVResult,
+    SteadyLinearizationMode,
+)
 from ._surface import (
     AerodynamicCADSurfaceFunctional,
     AerodynamicSurfaceLoads,
@@ -116,10 +129,15 @@ from ._unsteady import (
 
 
 __all__ = [
+    "AdjointPreconditionerSource",
     "AerodynamicCADSurfaceFunctional",
     "AerodynamicSurfaceLoads",
+    "AirfoilOGridBlending",
     "AirfoilOGridPlan",
     "AirfoilSectionPlan",
+    "closest_distance_to_loop",
+    "kulfan_cst_coordinates",
+    "naca4_coordinates",
     "AdditiveIMEXCompressibleFixedStepAdapter",
     "AllSpeedCompressiblePolicy",
     "AllSpeedHLLFluxPlan",
@@ -152,7 +170,10 @@ __all__ = [
     "CompressibleSurfaceObservationPlan",
     "CompressibleSurfacePatchObservation",
     "CompressibleSurfacePatchPlan",
+    "CompressibleUpdateRelaxationPlan",
+    "EquationScalingPlan",
     "ExplicitCompressibleFixedStepAdapter",
+    "FiniteVolumeLocalCFLMassFactory",
     "FlatWallDistancePlan",
     "FiniteVolumeRuntimeFixedStepAdapter",
     "FiniteXBoundaryLayerCaseSpec",
@@ -194,6 +215,9 @@ __all__ = [
     "TransonicSmallDisturbancePlan",
     "TransonicSmallDisturbanceResult",
     "SpatialSlowGrowthModelPlan",
+    "SteadyCompressibleFVPlan",
+    "SteadyCompressibleFVResult",
+    "SteadyLinearizationMode",
     "StructuredFVCompressibleProductionPlan",
     "SurfaceNormalOrientation",
     "TemporalSlowGrowthModelPlan",

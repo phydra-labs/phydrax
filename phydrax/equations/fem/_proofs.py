@@ -48,24 +48,28 @@ from .._finite_element_variational import (
     SIPGPenaltyPolicy,
     SourceAction,
 )
-from .._variational import VariationalCoefficient
+from .._variational import _CoefficientInput, VariationalCoefficient
 from ._operators import form_derivative, symmetric_gradient
+from ._volumetric import FiniteElementVolumetricStabilizationPlan
 
 
 def linear_elasticity_form(
     field_name: str,
-    lame_lambda: ArrayLike,
-    shear_modulus: ArrayLike,
+    lame_lambda: _CoefficientInput,
+    shear_modulus: _CoefficientInput,
     /,
     *,
     form_id: str = "linear-elasticity",
+    stabilization: FiniteElementVolumetricStabilizationPlan | None = None,
 ) -> FiniteElementForm:
     """Isotropic linear elasticity with a structural sparse lowering.
 
     The residual and the assembled stiffness share one constitutive law,
-    `LinearElasticityKernel`; under sparse realization the operator is the
-    coupled vector stiffness, so constrained problems reach
-    ``linear_system(storage="sparse")`` and sparse Cholesky.
+    `LinearElasticityKernel`, supporting scalar or spatially varying Lame
+    moduli and optional Hughes (1980) B-bar volumetric stabilization; under
+    sparse realization the operator is the coupled vector stiffness, so
+    constrained problems reach ``linear_system(storage="sparse")`` and sparse
+    Cholesky.
     """
     return FiniteElementForm(
         form_id,
@@ -74,7 +78,11 @@ def linear_elasticity_form(
             CellResidualAction(
                 field_name,
                 (field_name,),
-                LinearElasticityKernel(lame_lambda, shear_modulus),
+                LinearElasticityKernel(
+                    lame_lambda,
+                    shear_modulus,
+                    stabilization=stabilization,
+                ),
                 action_id="elasticity",
             ),
         ),

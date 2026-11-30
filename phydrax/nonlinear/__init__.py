@@ -138,7 +138,12 @@ from ._prepared import (
     solve_prepared_nonlinear,
     step_prepared_nonlinear,
 )
-from ._pseudo_transient import PseudoTransient
+from ._pseudo_transient import (
+    ObservableSettledPolicy,
+    PseudoTransient,
+    PseudoTransientAcceptance,
+    PseudoTransientNormReference,
+)
 from ._quasi_newton import Broyden, BroydenKind, Chord
 from ._richardson import NonlinearRichardson
 from ._scalar import (
@@ -338,8 +343,11 @@ __all__ = [
     "NonlinearUpdateProvenance",
     "NonlinearUpdateResult",
     "NonlinearUpdateStatus",
+    "ObservableSettledPolicy",
     "PicardIteration",
     "PseudoTransient",
+    "PseudoTransientAcceptance",
+    "PseudoTransientNormReference",
     "PicardUpdate",
     "PreparedJacobian",
     "PreparedNonlinearSolve",

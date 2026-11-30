@@ -361,8 +361,8 @@ def test_sparse_route_refuses_without_structural_sparse_storage() -> None:
 
 
 def test_constraint_map_elimination_refuses_non_selection_prolongation() -> None:
-    full = la.ArraySpace((3,))
-    reduced = la.ArraySpace((2,))
+    full = la.ArraySpace((3,), dtype=jnp.float64)
+    reduced = la.ArraySpace((2,), dtype=jnp.float64)
     prolongation = phx.sparse.SparseCoordinateOperator(
         phx.sparse.EdgeRelation(
             np.asarray([0, 1, 1], dtype=np.int32),
@@ -370,14 +370,318 @@ def test_constraint_map_elimination_refuses_non_selection_prolongation() -> None
             source_size=2,
             target_size=3,
         ),
-        jnp.ones((3,)),
+        jnp.ones((3,), dtype=jnp.float64),
         source=reduced,
         target=full,
     )
     hanging = la.ConstraintMap(full, reduced, prolongation)
     assert hanging.coordinate_selection() is None
-    with pytest.raises(la.LinearCapabilityError, match="coordinate-selection"):
-        hanging.reduce_sparse_operator(la.IdentityLinearOperator(full))
+
+    reduced_identity = hanging.reduce_sparse_operator(la.IdentityLinearOperator(full))
+    dense_policy = la.MaterializationPolicy(max_entries=9, max_bytes=72)
+    np.testing.assert_allclose(
+        np.asarray(la.materialize(reduced_identity, dense_policy)),
+        np.asarray([[1.0, 0.0], [0.0, 2.0]]),
+    )
+    assert reduced_identity.properties.certifies("self_adjoint")
+    assert reduced_identity.properties.certifies("positive_semidefinite")
+    assert reduced_identity.properties.certifies("positive_definite")
+    assert not reduced_identity.properties.diagonal
+
+    # Weighted hanging-node MPC: u2 = 0.5 u0 + 0.5 u1.
+    weighted_p = phx.sparse.SparseCoordinateOperator(
+        phx.sparse.EdgeRelation(
+            np.asarray([0, 1, 0, 1], dtype=np.int32),
+            np.asarray([0, 1, 2, 2], dtype=np.int32),
+            source_size=2,
+            target_size=3,
+        ),
+        jnp.asarray([1.0, 1.0, 0.5, 0.5], dtype=jnp.float64),
+        source=reduced,
+        target=full,
+    )
+    mpc = la.ConstraintMap(full, reduced, weighted_p)
+    stiffness_matrix = jnp.asarray(
+        [[4.0, -1.0, 0.0], [-1.0, 5.0, -2.0], [0.0, -2.0, 6.0]],
+        dtype=jnp.float64,
+    )
+    rows, cols = np.nonzero(np.asarray(stiffness_matrix))
+    stiffness = phx.sparse.SparseCoordinateOperator(
+        phx.sparse.EdgeRelation(
+            cols.astype(np.int32),
+            rows.astype(np.int32),
+            source_size=3,
+            target_size=3,
+        ),
+        stiffness_matrix[rows, cols],
+        source=full,
+        target=full,
+        properties=_SPD,
+    )
+    reduced_stiffness = mpc.reduce_sparse_operator(stiffness)
+    p_dense = np.asarray([[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]])
+    expected = p_dense.T @ np.asarray(stiffness_matrix) @ p_dense
+    np.testing.assert_allclose(
+        np.asarray(la.materialize(reduced_stiffness, dense_policy)),
+        expected,
+        rtol=0.0,
+        atol=1e-13,
+    )
+    assert reduced_stiffness.properties.certifies("positive_definite")
+    assert not reduced_stiffness.properties.diagonal
+
+    # Opaque matrix-free FunctionLinearOperator prolongation still fails closed.
+    opaque_prolongation = la.FunctionLinearOperator(
+        lambda value: jnp.asarray([value[0], value[1], 0.5 * (value[0] + value[1])]),
+        source=reduced,
+        target=full,
+        transpose_action=lambda value: jnp.asarray(
+            [value[0] + 0.5 * value[2], value[1] + 0.5 * value[2]]
+        ),
+    )
+    opaque_mpc = la.ConstraintMap(full, reduced, opaque_prolongation)
+    with pytest.raises(la.LinearCapabilityError):
+        opaque_mpc.reduce_sparse_operator(stiffness)
+    with pytest.raises(la.LinearCapabilityError, match="densely materialized"):
+        opaque_mpc.reduce_sparse_operator(
+            stiffness,
+            policy=la.SparseAssemblyPolicy(
+                materialization=la.MaterializationPolicy(max_entries=16, max_bytes=128)
+            ),
+        )
+
+
+def test_constraint_map_general_mpc_dual_space_and_property_propagation() -> None:
+    full = la.ArraySpace((3,), dtype=jnp.float64)
+    reduced = la.ArraySpace((2,), dtype=jnp.float64)
+    dense_policy = la.MaterializationPolicy(max_entries=9, max_bytes=72)
+    k_dense = np.asarray([[5.0, -1.0, 0.5], [-1.0, 4.0, -1.5], [0.5, -1.5, 6.0]])
+    rows, cols = np.nonzero(k_dense)
+    edge = phx.sparse.EdgeRelation(
+        cols.astype(np.int32), rows.astype(np.int32), source_size=3, target_size=3
+    )
+    k_dual = phx.sparse.SparseCoordinateOperator(
+        edge,
+        jnp.asarray(k_dense[rows, cols]),
+        source=full,
+        target=la.DualSpace(full),
+    )
+    k_spd = phx.sparse.SparseCoordinateOperator(
+        edge,
+        jnp.asarray(k_dense[rows, cols]),
+        source=full,
+        target=full,
+        properties=_SPD,
+    )
+
+    p_edge = phx.sparse.EdgeRelation(
+        np.asarray([0, 1, 0, 1], dtype=np.int32),
+        np.asarray([0, 1, 2, 2], dtype=np.int32),
+        source_size=2,
+        target_size=3,
+    )
+    p_hanging = phx.sparse.SparseCoordinateOperator(
+        p_edge,
+        jnp.asarray([1.0, 1.0, 0.5, 0.5], dtype=jnp.float64),
+        source=reduced,
+        target=full,
+    )
+    mpc = la.ConstraintMap(full, reduced, p_hanging)
+
+    reduced_dual = mpc.reduce_sparse_operator(k_dual)
+    assert isinstance(reduced_dual.target, la.DualSpace)
+    assert reduced_dual.target.compatible(la.DualSpace(reduced))
+    p_mat = np.asarray([[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]])
+    np.testing.assert_allclose(
+        np.asarray(la.materialize(reduced_dual, dense_policy)),
+        p_mat.T @ k_dense @ p_mat,
+        atol=1e-13,
+    )
+
+    # Rank-deficient / non-pivot prolongation preserves SA & PSD, NOT PD.
+    all_edge = phx.sparse.EdgeRelation(
+        np.asarray([0, 1, 0, 1, 0, 1], dtype=np.int32),
+        np.asarray([0, 0, 1, 1, 2, 2], dtype=np.int32),
+        source_size=2,
+        target_size=3,
+    )
+    p_rank_deficient = phx.sparse.SparseCoordinateOperator(
+        all_edge,
+        jnp.full((6,), 0.5, dtype=jnp.float64),
+        source=reduced,
+        target=full,
+    )
+    deficient_reduced = la.ConstraintMap(
+        full, reduced, p_rank_deficient
+    ).reduce_sparse_operator(k_spd)
+    assert deficient_reduced.properties.certifies("self_adjoint")
+    assert deficient_reduced.properties.certifies("positive_semidefinite")
+    assert not deficient_reduced.properties.positive_definite
+    assert not deficient_reduced.properties.diagonal
+
+    # Certified full column rank without unit pivots propagates PD.
+    p_certified = phx.sparse.SparseCoordinateOperator(
+        all_edge,
+        jnp.asarray([2.0, 1.0, 1.0, 2.0, 0.5, -0.5], dtype=jnp.float64),
+        source=reduced,
+        target=full,
+        properties=la.OperatorProperties(rank=2, evidence={"rank": "verified"}),
+    )
+    certified_reduced = la.ConstraintMap(
+        full, reduced, p_certified
+    ).reduce_sparse_operator(k_spd)
+    assert certified_reduced.properties.certifies("positive_definite")
+    assert not certified_reduced.properties.diagonal
+
+    # Uncertified positive_definite on A is NOT propagated as positive_definite.
+    k_uncertified = phx.sparse.SparseCoordinateOperator(
+        edge,
+        jnp.asarray(k_dense[rows, cols]),
+        source=full,
+        target=full,
+        properties=la.OperatorProperties(self_adjoint=True, positive_definite=True),
+    )
+    uncertified_reduced = mpc.reduce_sparse_operator(k_uncertified)
+    assert not uncertified_reduced.properties.positive_definite
+    assert uncertified_reduced.properties.positive_semidefinite
+
+    # Composed Dirichlet + hanging-node MPC solves cleanly through sparse Cholesky.
+    sub_reduced = la.ArraySpace((1,), dtype=jnp.float64)
+    dirichlet_inner = la.ConstraintMap(
+        reduced,
+        sub_reduced,
+        phx.sparse.SparseCoordinateOperator(
+            phx.sparse.EdgeRelation(
+                np.asarray([0], dtype=np.int32),
+                np.asarray([1], dtype=np.int32),
+                source_size=1,
+                target_size=2,
+            ),
+            jnp.ones((1,), dtype=jnp.float64),
+            source=sub_reduced,
+            target=reduced,
+        ),
+    )
+    composed = la.compose_constraint_maps(mpc, dirichlet_inner)
+    composed_reduced = composed.reduce_sparse_operator(k_spd)
+    p_composed = p_mat @ np.asarray([[0.0], [1.0]])
+    np.testing.assert_allclose(
+        np.asarray(la.materialize(composed_reduced, dense_policy)),
+        p_composed.T @ k_dense @ p_composed,
+        atol=1e-13,
+    )
+    assert composed_reduced.properties.certifies("positive_definite")
+
+
+@pytest.mark.parametrize("mode", ("selection", "mpc", "mpc-dual"))
+def test_constraint_map_prepared_sparse_reduction_refreshes_across_newton_steps(
+    mode: str,
+) -> None:
+    full = la.ArraySpace((3,), dtype=jnp.float64)
+    reduced = la.ArraySpace((2,), dtype=jnp.float64)
+    if mode == "selection":
+        p_op = phx.sparse.SparseCoordinateOperator(
+            phx.sparse.EdgeRelation(
+                np.asarray([0, 1], dtype=np.int32),
+                np.asarray([0, 2], dtype=np.int32),
+                source_size=2,
+                target_size=3,
+            ),
+            jnp.ones((2,), dtype=jnp.float64),
+            source=reduced,
+            target=full,
+        )
+        p_mat = np.asarray([[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]])
+    else:
+        p_op = phx.sparse.SparseCoordinateOperator(
+            phx.sparse.EdgeRelation(
+                np.asarray([0, 1, 0, 1], dtype=np.int32),
+                np.asarray([0, 1, 2, 2], dtype=np.int32),
+                source_size=2,
+                target_size=3,
+            ),
+            jnp.asarray([1.0, 1.0, 0.5, 0.5], dtype=jnp.float64),
+            source=reduced,
+            target=full,
+        )
+        p_mat = np.asarray([[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]])
+    cmap = la.ConstraintMap(full, reduced, p_op)
+    target = la.DualSpace(full) if mode == "mpc-dual" else full
+    props = la.OperatorProperties() if mode == "mpc-dual" else _SPD
+    edge = phx.sparse.EdgeRelation(
+        np.asarray([0, 1, 0, 1, 2, 1, 2], dtype=np.int32),
+        np.asarray([0, 0, 1, 1, 1, 2, 2], dtype=np.int32),
+        source_size=3,
+        target_size=3,
+    )
+
+    def make_operator(values: jax.Array, *, properties: Any = props) -> Any:
+        return phx.sparse.SparseCoordinateOperator(
+            edge, values, source=full, target=target, properties=properties
+        )
+
+    v0 = jnp.asarray([4.0, -1.0, -1.0, 5.0, -0.5, -0.5, 6.0])
+    v1 = jnp.asarray([7.0, -0.25, -0.25, 8.0, -1.5, -1.5, 9.0])
+    v2 = jnp.asarray([-2.0, 0.5, 0.5, -3.0, 0.25, 0.25, -4.0])
+    k0 = make_operator(v0)
+    plan = cmap.plan_sparse_reduction(k0)
+    assert not plan.uses_materialization
+    prepared = cmap.prepare_sparse_reduction(k0, plan=plan)
+    assert isinstance(prepared, la.PreparedConstraintReduction)
+    assert int(prepared.numeric_version) == 0
+
+    dense_policy = la.MaterializationPolicy(max_entries=9, max_bytes=72)
+    direct = cmap.reduce_sparse_operator(k0)
+    np.testing.assert_allclose(
+        np.asarray(la.materialize(prepared.operator, dense_policy)),
+        np.asarray(la.materialize(direct, dense_policy)),
+        atol=1e-13,
+    )
+
+    refreshed_1 = jax.jit(lambda state, op: cmap.refresh_sparse_reduction(state, op))(
+        prepared, make_operator(v1)
+    )
+    assert int(refreshed_1.numeric_version) == 1
+    assert refreshed_1.plan.plan_id == prepared.plan.plan_id
+    s0 = prepared.operator.sparse_storage()
+    s1 = refreshed_1.operator.sparse_storage()
+    assert jnp.array_equal(s0.indptr, s1.indptr)
+    assert jnp.array_equal(s0.indices, s1.indices)
+    k1_dense = np.asarray(la.materialize(make_operator(v1), dense_policy))
+    np.testing.assert_allclose(
+        np.asarray(la.materialize(refreshed_1.operator, dense_policy)),
+        p_mat.T @ k1_dense @ p_mat,
+        atol=1e-13,
+    )
+
+    # Property downgrade across Newton step is respected.
+    indef_props = (
+        la.OperatorProperties()
+        if mode == "mpc-dual"
+        else la.OperatorProperties(
+            self_adjoint=True, evidence={"self_adjoint": "construction"}
+        )
+    )
+    refreshed_2 = cmap.refresh_sparse_reduction(
+        refreshed_1, make_operator(v2, properties=indef_props)
+    )
+    assert int(refreshed_2.numeric_version) == 2
+    assert not refreshed_2.operator.properties.positive_definite
+
+    # Changed sparsity pattern is rejected on refresh.
+    changed_edge = phx.sparse.EdgeRelation(
+        np.asarray([0, 2, 0, 1, 2, 1, 2], dtype=np.int32),
+        np.asarray([0, 0, 1, 1, 1, 2, 2], dtype=np.int32),
+        source_size=3,
+        target_size=3,
+    )
+    with pytest.raises(ValueError, match="unchanged relation routes"):
+        cmap.refresh_sparse_reduction(
+            prepared,
+            phx.sparse.SparseCoordinateOperator(
+                changed_edge, v1, source=full, target=target, properties=props
+            ),
+        )
 
 
 def test_large_dirichlet_laplace_stays_sparse() -> None:

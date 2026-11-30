@@ -506,3 +506,528 @@ def test_cut_embedding_assigns_components_to_containing_leaves() -> None:
     assert np.all(centers <= upper[slots[active]] + 1e-12)
     fluid = 0.5 * (lower + upper)[: topology.leaf_count, 0] > 0.4
     assert set(slots[active].tolist()) >= set(np.flatnonzero(fluid).tolist())
+
+
+def test_forest_feature_anchor_policy_validation_and_fingerprint() -> None:
+    from phydrax.discretization.amr import ForestFeatureAnchorPolicy
+
+    scalar = ForestFeatureAnchorPolicy(0.25, 3)
+    assert scalar.radii == (0.25,)
+    assert scalar.target_levels == (3,)
+    assert not scalar.coarsen_outside
+    assert scalar.minimum_level == 0
+    assert scalar.policy_id == ForestFeatureAnchorPolicy(0.25, 3).policy_id
+
+    broadcast_r = ForestFeatureAnchorPolicy(0.2, (2, 3))
+    assert broadcast_r.radii == (0.2, 0.2)
+    assert broadcast_r.target_levels == (2, 3)
+    broadcast_l = ForestFeatureAnchorPolicy(
+        (0.1, 0.3), 2, coarsen_outside=True, minimum_level=1
+    )
+    assert broadcast_l.radii == (0.1, 0.3)
+    assert broadcast_l.target_levels == (2, 2)
+    assert broadcast_l.coarsen_outside
+    assert broadcast_l.minimum_level == 1
+    assert broadcast_l.policy_id != broadcast_r.policy_id
+
+    empty = ForestFeatureAnchorPolicy((), ())
+    assert empty.radii == ()
+    assert empty.target_levels == ()
+
+    with pytest.raises(ValueError, match="nonnegative"):
+        ForestFeatureAnchorPolicy(-0.1, 2)
+    with pytest.raises(ValueError, match="nonnegative"):
+        ForestFeatureAnchorPolicy(float("nan"), 2)
+    with pytest.raises(TypeError, match="real numeric"):
+        ForestFeatureAnchorPolicy(True, 2)
+    with pytest.raises(ValueError, match="admitted levels"):
+        ForestFeatureAnchorPolicy(0.1, -1)
+    with pytest.raises(TypeError, match="integers"):
+        ForestFeatureAnchorPolicy(0.1, 1.5)
+    with pytest.raises(TypeError, match="integers"):
+        ForestFeatureAnchorPolicy(0.1, True)
+    with pytest.raises(ValueError, match="nonnegative"):
+        ForestFeatureAnchorPolicy(0.1, 2, minimum_level=-1)
+    with pytest.raises(TypeError, match="boolean"):
+        ForestFeatureAnchorPolicy(0.1, 2, coarsen_outside=1)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="matching lengths"):
+        ForestFeatureAnchorPolicy((0.1, 0.2), (1, 2, 3))
+
+
+@pytest.mark.parametrize(
+    ("shape", "maximum_level", "stencil", "anchors", "radii", "target_levels"),
+    [
+        (
+            (2, 2),
+            4,
+            "face",
+            ((0.35, 0.35), (1.65, 1.65)),
+            (0.12, 0.2),
+            (4, 2),
+        ),
+        (
+            (2, 2),
+            3,
+            "corner",
+            ((0.5, 0.5),),
+            (0.15,),
+            (3,),
+        ),
+        (
+            (2, 2, 2),
+            3,
+            "edge",
+            ((0.4, 0.4, 0.4), (1.6, 1.6, 1.6)),
+            (0.18, 0.2),
+            (3, 2),
+        ),
+    ],
+    ids=["2d-face", "2d-corner", "3d-edge"],
+)
+def test_feature_anchor_marking_and_adaptation_2d_and_3d_with_balance_closure(
+    shape: tuple[int, ...],
+    maximum_level: int,
+    stencil: str,
+    anchors: tuple[tuple[float, ...], ...],
+    radii: tuple[float, ...],
+    target_levels: tuple[int, ...],
+) -> None:
+    from phydrax.discretization.amr import (
+        adapt_forest_to_feature_anchors,
+        mark_forest_feature_anchors,
+    )
+
+    plan = _plan(shape, maximum_level=maximum_level, balance=stencil)
+    compiler = phx.discretization.ForestTopologyCompiler(plan)
+    source = compiler.initialize(0).topology
+
+    marks = mark_forest_feature_anchors(
+        source, anchors, radii=radii, target_levels=target_levels
+    )
+    assert marks.dtype == jnp.int32
+    assert marks.shape == (source.signature.leaf_capacity,)
+    assert np.all(np.asarray(marks)[source.leaf_count :] == 0)
+    assert np.any(np.asarray(marks)[: source.leaf_count] == 1)
+
+    # Single-round budget advances by at most 1 level
+    one_round = compiler.adapt_to_feature_anchors(
+        source, anchors, radii=radii, target_levels=target_levels, max_rounds=1
+    )
+    assert one_round.status.code == "success"
+    assert int(one_round.topology.leaf_levels().max()) == 1
+
+    # Full iterative adaptation converges with 2:1 balance closure
+    result = compiler.adapt_to_feature_anchors(
+        source, anchors, radii=radii, target_levels=target_levels
+    )
+    assert result.status.code == "success"
+    assert result.status.successful
+    assert result.status.changed
+    assert result.evidence.balance_refinements > 0
+    assert result.evidence.source_leaf_count == source.leaf_count
+    assert result.evidence.target_leaf_count == result.topology.leaf_count
+
+    adapted = result.topology
+    levels = adapted.leaf_levels()
+    assert int(levels.max()) == max(target_levels)
+    lower, upper = adapted.reference_bounds()
+    active_lower = lower[: adapted.leaf_count]
+    active_upper = upper[: adapted.leaf_count]
+    for point, radius, target_level in zip(anchors, radii, target_levels, strict=True):
+        pt = np.asarray(point, dtype=np.float64)
+        gap = np.maximum(np.maximum(active_lower - pt, 0.0), pt - active_upper)
+        hits = np.sum(gap * gap, axis=-1) <= radius**2
+        assert np.any(hits)
+        assert np.all(levels[hits] >= target_level)
+
+    # Independent 2:1 balance verification against exact contact dimension
+    codimension = {
+        "face": 1,
+        "edge": min(2, plan.dimension),
+        "corner": plan.dimension,
+    }[stencil]
+    for first, second in itertools.combinations(range(adapted.leaf_count), 2):
+        if abs(int(levels[first]) - int(levels[second])) > 1:
+            assert _contact_dimension(adapted, first, second) < (
+                plan.dimension - codimension
+            )
+
+    # Converged forest reports unchanged with zero inactive marks
+    converged_marks = mark_forest_feature_anchors(
+        adapted, anchors, radii=radii, target_levels=target_levels
+    )
+    assert converged_marks.dtype == jnp.int32
+    assert np.all(np.asarray(converged_marks) == 0)
+    second = adapt_forest_to_feature_anchors(
+        compiler, adapted, anchors, radii=radii, target_levels=target_levels
+    )
+    assert second.status.code == "unchanged"
+    assert second.status.successful
+    assert not second.status.changed
+    assert second.topology.topology_id == adapted.topology_id
+
+
+def test_feature_anchor_periodic_wraparound_coarsen_outside_and_empty_anchors() -> None:
+    from phydrax.discretization.amr import (
+        adapt_forest_to_feature_anchors,
+        mark_forest_feature_anchors,
+    )
+
+    # Periodic x-axis [0, 2], non-periodic y-axis [0, 2]:
+    # Anchor near x = 1.96 with r = 0.1 wraps across x = 2.0 == 0.0 into [0.0, 0.06].
+    periodic_plan = _plan((2, 2), maximum_level=3, periodic=(True, False))
+    periodic_compiler = phx.discretization.ForestTopologyCompiler(periodic_plan)
+    periodic_source = periodic_compiler.initialize(0).topology
+    periodic_result = adapt_forest_to_feature_anchors(
+        periodic_compiler,
+        periodic_source,
+        ((1.96, 1.0),),
+        radii=0.1,
+        target_levels=3,
+    )
+    assert periodic_result.status.code == "success"
+    p_top = periodic_result.topology
+    p_levels = p_top.leaf_levels()
+    p_lower, p_upper = p_top.reference_bounds()
+    p_centers = 0.5 * (p_lower + p_upper)[: p_top.leaf_count]
+    near_left = (p_centers[:, 0] < 0.15) & (np.abs(p_centers[:, 1] - 1.0) < 0.15)
+    near_right = (p_centers[:, 0] > 1.85) & (np.abs(p_centers[:, 1] - 1.0) < 0.15)
+    assert np.any(near_left) and np.all(p_levels[near_left] == 3)
+    assert np.any(near_right) and np.all(p_levels[near_right] == 3)
+
+    # Coarsen outside with minimum_level=1 from uniform level-3 forest
+    plan = _plan((2, 2), maximum_level=3)
+    compiler = phx.discretization.ForestTopologyCompiler(plan)
+    fine_source = compiler.initialize(3).topology
+    coarsened = adapt_forest_to_feature_anchors(
+        compiler,
+        fine_source,
+        ((0.25, 0.25),),
+        radii=0.1,
+        target_levels=3,
+        coarsen_outside=True,
+        minimum_level=1,
+    )
+    assert coarsened.status.code == "success"
+    assert coarsened.evidence.coarsened_families > 0
+    c_levels = coarsened.topology.leaf_levels()
+    assert int(c_levels.min()) == 1
+    assert int(c_levels.max()) == 3
+    assert coarsened.topology.leaf_count < fine_source.leaf_count
+
+    # Empty anchors (0, d): keep when coarsen_outside=False, coarsen to 0 when True
+    empty_anchors = np.empty((0, 2), dtype=np.float64)
+    keep_marks = mark_forest_feature_anchors(
+        coarsened.topology, empty_anchors, radii=0.1, target_levels=2
+    )
+    assert keep_marks.dtype == jnp.int32
+    assert np.all(np.asarray(keep_marks) == 0)
+    coarsen_marks = mark_forest_feature_anchors(
+        coarsened.topology,
+        empty_anchors,
+        radii=0.1,
+        target_levels=2,
+        coarsen_outside=True,
+        minimum_level=0,
+    )
+    assert coarsen_marks.dtype == jnp.int32
+    assert np.all(np.asarray(coarsen_marks)[coarsened.topology.leaf_count :] == 0)
+    assert np.all(np.asarray(coarsen_marks)[: coarsened.topology.leaf_count] == -1)
+    fully_coarse = adapt_forest_to_feature_anchors(
+        compiler,
+        coarsened.topology,
+        empty_anchors,
+        radii=0.1,
+        target_levels=2,
+        coarsen_outside=True,
+        minimum_level=0,
+    )
+    assert fully_coarse.status.code == "success"
+    assert fully_coarse.topology.leaf_count == 4
+    assert np.all(fully_coarse.topology.leaf_levels() == 0)
+
+
+def test_feature_anchor_mapped_coordinates_capacity_exceeded_and_validation() -> None:
+    from phydrax.discretization.amr import (
+        adapt_forest_to_feature_anchors,
+        mark_forest_feature_anchors,
+    )
+
+    def shear(points: Any, time: Any, args: Any) -> Any:
+        del time, args
+        values = jnp.asarray(points)
+        return jnp.stack(
+            (2.0 * values[..., 0], 3.0 * values[..., 1] + 0.5 * values[..., 0]),
+            axis=-1,
+        )
+
+    maps = phx.discretization.PatchCoordinateMapSet(shear, "shear-anchors")
+    mapped_plan = _plan((1, 1), maximum_level=3, maps=maps)
+    mapped_compiler = phx.discretization.ForestTopologyCompiler(mapped_plan)
+    mapped_source = mapped_compiler.initialize(1).topology
+    # Physical anchor in upper-right mapped region (outside [0, 1]^2 reference box)
+    anchor_phys = np.asarray(((1.75, 2.8),), dtype=np.float64)
+    mapped_result = adapt_forest_to_feature_anchors(
+        mapped_compiler, mapped_source, anchor_phys, radii=0.15, target_levels=3
+    )
+    assert mapped_result.status.code == "success"
+    m_top = mapped_result.topology
+    geom = phx.discretization.forest_leaf_geometry(m_top)
+    assert bool(geom.valid)
+    centers = np.asarray(geom.centers)[: m_top.leaf_count]
+    m_levels = m_top.leaf_levels()
+    near_anchor = np.linalg.norm(centers - anchor_phys[0], axis=-1) < 0.25
+    near_origin = np.linalg.norm(centers, axis=-1) < 1.2
+    assert np.any(near_anchor) and np.all(m_levels[near_anchor] == 3)
+    assert np.any(near_origin) and int(m_levels[near_origin].min()) == 1
+
+    # Tight capacity triggers atomic rollback to source with capacity_exceeded
+    tight_plan = phx.discretization.ForestPlan(
+        _grid((2, 2)),
+        maximum_level=3,
+        minimum_leaf_capacity=4,
+        maximum_leaf_capacity=10,
+    )
+    tight_compiler = phx.discretization.ForestTopologyCompiler(tight_plan)
+    tight_source = tight_compiler.initialize(0).topology
+    overflow = adapt_forest_to_feature_anchors(
+        tight_compiler, tight_source, ((0.25, 0.25),), radii=0.2, target_levels=3
+    )
+    assert overflow.status.code == "capacity_exceeded"
+    assert not overflow.status.successful
+    assert not overflow.status.changed
+    assert overflow.topology.topology_id == tight_source.topology_id
+    assert overflow.evidence.source_leaf_count == tight_source.leaf_count
+    assert overflow.evidence.target_leaf_count > 10
+
+    # Validation refusals
+    with pytest.raises(ValueError, match="shape"):
+        mark_forest_feature_anchors(
+            tight_source, ((0.1, 0.2, 0.3),), radii=0.1, target_levels=1
+        )
+    with pytest.raises(ValueError, match="finite"):
+        mark_forest_feature_anchors(
+            tight_source, ((float("inf"), 0.2),), radii=0.1, target_levels=1
+        )
+    with pytest.raises(ValueError, match="admitted levels"):
+        mark_forest_feature_anchors(
+            tight_source, ((0.2, 0.2),), radii=0.1, target_levels=4
+        )
+    with pytest.raises(ValueError, match="admitted levels"):
+        mark_forest_feature_anchors(
+            tight_source, ((0.2, 0.2),), radii=0.1, target_levels=2, minimum_level=4
+        )
+    with pytest.raises(ValueError, match="positive integer"):
+        adapt_forest_to_feature_anchors(
+            tight_compiler,
+            tight_source,
+            ((0.2, 0.2),),
+            radii=0.1,
+            target_levels=2,
+            max_rounds=0,
+        )
+    with pytest.raises(ValueError, match="match its plan"):
+        adapt_forest_to_feature_anchors(
+            tight_compiler, mapped_source, ((0.2, 0.2),), radii=0.1, target_levels=2
+        )
+    with pytest.raises(TypeError):
+        mark_forest_feature_anchors(
+            "not-a-topology",  # ty: ignore[invalid-argument-type]
+            ((0.2, 0.2),),
+            radii=0.1,
+            target_levels=1,
+        )
+
+
+def test_feature_anchor_anisotropic_map_non_oscillation_periodic_refusal_and_policy_wiring() -> (
+    None
+):
+    from phydrax.discretization.amr import (
+        adapt_forest_to_feature_anchors,
+        ForestFeatureAnchorPolicy,
+        mark_forest_feature_anchors,
+    )
+
+    # 1. Anisotropic stretched map (10*x, 0.1*y): anchor near stretched tip (9.5, 0.05)
+    def stretched(points: Any, time: Any, args: Any) -> Any:
+        del time, args
+        values = jnp.asarray(points)
+        return jnp.stack((10.0 * values[..., 0], 0.1 * values[..., 1]), axis=-1)
+
+    stretch_plan = _plan(
+        (1, 1),
+        maximum_level=3,
+        maps=phx.discretization.PatchCoordinateMapSet(stretched, "stretched-10-0.1"),
+    )
+    stretch_compiler = phx.discretization.ForestTopologyCompiler(stretch_plan)
+    stretch_source = stretch_compiler.initialize(0).topology
+    stretch_res = adapt_forest_to_feature_anchors(
+        stretch_compiler,
+        stretch_source,
+        ((9.5, 0.05),),
+        radii=0.01,
+        target_levels=2,
+    )
+    assert stretch_res.status.code == "success"
+    s_top = stretch_res.topology
+    s_geom = phx.discretization.forest_leaf_geometry(s_top)
+    s_centers = np.asarray(s_geom.centers)[: s_top.leaf_count]
+    s_levels = s_top.leaf_levels()
+    near_tip = (s_centers[:, 0] > 7.5) & (np.abs(s_centers[:, 1] - 0.05) < 0.05)
+    assert np.any(near_tip)
+    assert int(s_levels[near_tip].max()) == 2
+
+    # 2. Mapped + periodic must fail closed with ValueError.
+    mapped_periodic_plan = _plan(
+        (2, 2),
+        maximum_level=2,
+        periodic=(True, False),
+        maps=phx.discretization.PatchCoordinateMapSet(stretched, "stretched-periodic"),
+    )
+    mp_source = (
+        phx.discretization.ForestTopologyCompiler(mapped_periodic_plan)
+        .initialize(0)
+        .topology
+    )
+    with pytest.raises(ValueError, match="periodic"):
+        mark_forest_feature_anchors(mp_source, ((1.0, 0.05),), radii=0.1, target_levels=1)
+
+    # 3. Non-oscillation with coarsen_outside=True across max_rounds=6 and max_rounds=7
+    # (both near-boundary mapped anchor (0.5, 1.1) and sheared AABB-corner anchor).
+    def identity_map(points: Any, time: Any, args: Any) -> Any:
+        del time, args
+        return jnp.asarray(points)
+
+    id_plan = _plan(
+        (1, 1),
+        maximum_level=2,
+        maps=phx.discretization.PatchCoordinateMapSet(identity_map, "id-no-osc"),
+    )
+    id_compiler = phx.discretization.ForestTopologyCompiler(id_plan)
+    id_source = id_compiler.initialize(0).topology
+    id_r6 = adapt_forest_to_feature_anchors(
+        id_compiler,
+        id_source,
+        ((0.5, 1.1),),
+        radii=0.01,
+        target_levels=1,
+        coarsen_outside=True,
+        max_rounds=6,
+    )
+    id_r7 = adapt_forest_to_feature_anchors(
+        id_compiler,
+        id_source,
+        ((0.5, 1.1),),
+        radii=0.01,
+        target_levels=1,
+        coarsen_outside=True,
+        max_rounds=7,
+    )
+    assert id_r6.topology.topology_id == id_r7.topology.topology_id
+    assert id_r6.status.code == id_r7.status.code
+
+    def unit_shear(points: Any, time: Any, args: Any) -> Any:
+        del time, args
+        values = jnp.asarray(points)
+        return jnp.stack((values[..., 0] + values[..., 1], values[..., 1]), axis=-1)
+
+    shear_plan = _plan(
+        (1, 1),
+        maximum_level=2,
+        maps=phx.discretization.PatchCoordinateMapSet(unit_shear, "shear-no-osc"),
+    )
+    shear_compiler = phx.discretization.ForestTopologyCompiler(shear_plan)
+    shear_source = shear_compiler.initialize(0).topology
+    shear_r6 = adapt_forest_to_feature_anchors(
+        shear_compiler,
+        shear_source,
+        ((0.1, 0.9),),
+        radii=0.01,
+        target_levels=1,
+        coarsen_outside=True,
+        max_rounds=6,
+    )
+    shear_r7 = adapt_forest_to_feature_anchors(
+        shear_compiler,
+        shear_source,
+        ((0.1, 0.9),),
+        radii=0.01,
+        target_levels=1,
+        coarsen_outside=True,
+        max_rounds=7,
+    )
+    assert shear_r6.status.code == "success"
+    assert shear_r6.topology.topology_id == shear_r7.topology.topology_id
+    assert shear_r6.status.code == shear_r7.status.code
+    stable_marks = mark_forest_feature_anchors(
+        shear_r6.topology,
+        ((0.1, 0.9),),
+        radii=0.01,
+        target_levels=1,
+        coarsen_outside=True,
+    )
+    assert np.all(np.asarray(stable_marks) == 0)
+
+    # 4. ForestFeatureAnchorPolicy scalar+empty alignment and full API wiring.
+    empty_from_scalar_r = ForestFeatureAnchorPolicy(0.1, [])
+    empty_from_scalar_l = ForestFeatureAnchorPolicy([], 2)
+    assert empty_from_scalar_r.radii == ()
+    assert empty_from_scalar_r.target_levels == ()
+    assert empty_from_scalar_l.radii == ()
+    assert empty_from_scalar_l.target_levels == ()
+
+    base_policy = ForestFeatureAnchorPolicy(
+        0.15, 2, coarsen_outside=True, minimum_level=1
+    )
+    capped_policy = ForestFeatureAnchorPolicy(
+        0.15, 2, coarsen_outside=True, minimum_level=1, max_rounds=1
+    )
+    assert base_policy.max_rounds is None
+    assert capped_policy.max_rounds == 1
+    assert capped_policy.policy_id != base_policy.policy_id
+
+    cart_plan = _plan((2, 2), maximum_level=3)
+    cart_compiler = phx.discretization.ForestTopologyCompiler(cart_plan)
+    cart_source = cart_compiler.initialize(0).topology
+    anchors_2 = ((0.35, 0.35), (1.65, 1.65))
+    marks_policy = mark_forest_feature_anchors(cart_source, anchors_2, policy=base_policy)
+    marks_explicit = mark_forest_feature_anchors(
+        cart_source,
+        anchors_2,
+        radii=0.15,
+        target_levels=2,
+        coarsen_outside=True,
+        minimum_level=1,
+    )
+    np.testing.assert_array_equal(np.asarray(marks_policy), np.asarray(marks_explicit))
+
+    adapted_policy = adapt_forest_to_feature_anchors(
+        cart_compiler, cart_source, anchors_2, policy=base_policy
+    )
+    adapted_method = cart_compiler.adapt_to_feature_anchors(
+        cart_source, anchors_2, policy=base_policy
+    )
+    adapted_explicit = cart_compiler.adapt_to_feature_anchors(
+        cart_source,
+        anchors_2,
+        radii=0.15,
+        target_levels=2,
+        coarsen_outside=True,
+        minimum_level=1,
+    )
+    assert adapted_policy.topology.topology_id == adapted_explicit.topology.topology_id
+    assert adapted_method.topology.topology_id == adapted_explicit.topology.topology_id
+
+    capped_res = cart_compiler.adapt_to_feature_anchors(
+        cart_source, anchors_2, policy=capped_policy
+    )
+    assert int(capped_res.topology.leaf_levels().max()) == 1
+
+    with pytest.raises(ValueError, match="not both"):
+        mark_forest_feature_anchors(cart_source, anchors_2, radii=0.2, policy=base_policy)
+    with pytest.raises(ValueError, match="not both"):
+        adapt_forest_to_feature_anchors(
+            cart_compiler, cart_source, anchors_2, max_rounds=3, policy=base_policy
+        )
+    with pytest.raises(ValueError, match="either policy or both"):
+        mark_forest_feature_anchors(cart_source, anchors_2)

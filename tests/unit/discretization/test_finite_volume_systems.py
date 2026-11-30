@@ -933,3 +933,585 @@ def test_stationary_polygonal_fv_executes_arbitrary_normal_non_ale_flux(
     np.testing.assert_allclose(
         result.runtime_state.cell_average(), uniform, rtol=1e-12, atol=1e-12
     )
+
+
+def _ideal_mixture_model() -> phx.equations.HomogeneousHelmholtzPlan:
+    r_gas = phx.equations.UNIVERSAL_GAS_CONSTANT
+    schema = phx.equations.ChemicalSpeciesSchema.from_unique_species(
+        ("N2", "O2"),
+        (
+            phx.equations.ChemicalPhaseKind.GAS,
+            phx.equations.ChemicalPhaseKind.GAS,
+        ),
+        jnp.asarray((0.0280134, 0.0319988)),
+        ("N", "O"),
+        jnp.asarray(((2, 0), (0, 2)), dtype=jnp.int32),
+        jnp.asarray((0, 0), dtype=jnp.int32),
+        gas_standard_pressure=1.0e5,
+    )
+    calorics = phx.equations.PolynomialSpeciesThermodynamicsPlan(
+        schema,
+        jnp.asarray(((2.5 * r_gas,), (2.5 * r_gas,))),
+        jnp.asarray((0.0, 0.0)),
+        reference_temperature=300.0,
+        minimum_temperature=100.0,
+        maximum_temperature=3000.0,
+    )
+    return phx.equations.HomogeneousHelmholtzPlan(
+        phx.equations.IdealGasReferenceHelmholtzTerm(schema, calorics),
+        phx.equations.ZeroResidualHelmholtzTerm(schema),
+    )
+
+
+def test_hllc_preserves_contact_and_upwinds_multispecies_and_sa_scalars() -> None:
+    model = _ideal_mixture_model()
+    mixture = phx.equations.HomogeneousMixtureEulerSystem(model, 2)
+    hllc = phx.discretization.HLLCFluxPlan()
+    u_contact = 12.0
+    t_left, t_right = 300.0, 450.0
+    p_target = 1.0e5
+    m_n2, m_o2 = 0.0280134, 0.0319988
+    r_gas = phx.equations.UNIVERSAL_GAS_CONSTANT
+    # Left: 80% N2 / 20% O2 by mole; Right: 20% N2 / 80% O2 by mole at equal pressure.
+    c_left = p_target / (r_gas * t_left)
+    c_right = p_target / (r_gas * t_right)
+    left_prim = jnp.asarray(
+        ((0.8 * c_left * m_n2, 0.2 * c_left * m_o2, u_contact, 5.0, t_left),)
+    )
+    right_prim = jnp.asarray(
+        ((0.2 * c_right * m_n2, 0.8 * c_right * m_o2, u_contact, -3.0, t_right),)
+    )
+    left = mixture.primitive_to_conserved(left_prim)
+    right = mixture.primitive_to_conserved(right_prim)
+
+    axis_res = hllc.face_flux(mixture, left, right, 0)
+    expected_mass_flux = mixture.density(left) * u_contact
+    expected_species_flux = left[..., :2] * u_contact
+    np.testing.assert_allclose(
+        axis_res.normal_flux[..., :2], expected_species_flux, rtol=1e-11
+    )
+    np.testing.assert_allclose(
+        jnp.sum(axis_res.normal_flux[..., :2], axis=-1),
+        expected_mass_flux,
+        rtol=1e-11,
+    )
+    normal = jnp.asarray(((0.6, 0.8),))
+    normal_res = hllc.normal_face_flux(mixture, left, right, normal)
+    ale_zero = hllc.normal_ale_face_flux(
+        mixture, left, right, normal, jnp.zeros((1,), dtype=left.dtype)
+    )
+    np.testing.assert_array_equal(ale_zero.normal_flux, normal_res.normal_flux)
+    np.testing.assert_array_equal(ale_zero.max_speed, normal_res.max_speed)
+
+    # Spalart-Allmaras compressible system: exact passive scalar upwinding across contact.
+    ns_base = phx.equations.HomogeneousMixtureCompressibleNavierStokesSystem(
+        model, phx.equations.ConstantTransport(1.8e-5, 0.026), 2
+    )
+    sa_system = phx.equations.SpalartAllmarasCompressibleSystem(ns_base)
+    sa_left = sa_system.primitive_to_conserved(
+        jnp.concatenate((left_prim, jnp.asarray(((2.0e-4,),))), axis=-1)
+    )
+    sa_right = sa_system.primitive_to_conserved(
+        jnp.concatenate((right_prim, jnp.asarray(((8.0e-4,),))), axis=-1)
+    )
+    sa_res = hllc.face_flux(sa_system, sa_left, sa_right, 0)
+    mass_flux = jnp.sum(sa_res.normal_flux[..., :2], axis=-1)
+    np.testing.assert_allclose(
+        sa_res.normal_flux[..., -1],
+        2.0e-4 * mass_flux,
+        rtol=1e-11,
+    )
+    # Reverse contact direction: right scalar must be upwinded.
+    sa_left_neg = sa_system.primitive_to_conserved(
+        jnp.concatenate(
+            (left_prim.at[..., 2].set(-u_contact), jnp.asarray(((2.0e-4,),))), axis=-1
+        )
+    )
+    sa_right_neg = sa_system.primitive_to_conserved(
+        jnp.concatenate(
+            (right_prim.at[..., 2].set(-u_contact), jnp.asarray(((8.0e-4,),))), axis=-1
+        )
+    )
+    sa_res_neg = hllc.face_flux(sa_system, sa_left_neg, sa_right_neg, 0)
+    mass_flux_neg = jnp.sum(sa_res_neg.normal_flux[..., :2], axis=-1)
+    np.testing.assert_allclose(
+        sa_res_neg.normal_flux[..., -1],
+        8.0e-4 * mass_flux_neg,
+        rtol=1e-11,
+    )
+
+
+def test_hllc_ad_is_finite_at_zero_contact_identical_states_and_zero_normal() -> None:
+    system = phx.equations.EulerSystem(2)
+    hllc = phx.discretization.HLLCFluxPlan()
+    state = system.primitive_to_conserved(jnp.asarray(((1.0, 0.0, 0.2, 1.0),)))
+    other = system.primitive_to_conserved(jnp.asarray(((0.4, 0.0, -0.3, 1.0),)))
+    normal = jnp.asarray(((1.0, 0.0),))
+
+    for left, right, n_vec in (
+        (state, state, normal),
+        (state, other, normal),
+        (state, other, jnp.zeros((1, 2))),
+    ):
+        grad_left = jax.grad(
+            lambda l_val: jnp.sum(
+                hllc.normal_face_flux(system, l_val, right, n_vec).normal_flux
+            )
+        )(left)
+        assert jnp.all(jnp.isfinite(grad_left))
+        _, jvp_val = jax.jvp(
+            lambda l_val: hllc.normal_face_flux(system, l_val, right, n_vec).normal_flux,
+            (left,),
+            (jnp.ones_like(left),),
+        )
+        assert jnp.all(jnp.isfinite(jvp_val))
+
+
+def test_roe_normal_face_flux_matches_rotated_axis_and_preserves_3d_mapped_freestream() -> (
+    None
+):
+    system, left, right, normals = _two_dimensional_euler_faces()
+    roe = phx.discretization.RoeFluxPlan()
+    assert isinstance(roe, phx.discretization.AbstractArbitraryNormalNumericalFluxPlan)
+
+    # Exact parity on Cartesian normals.
+    axis0 = roe.face_flux(system, left, right, 0)
+    normal0 = roe.normal_face_flux(
+        system, left, right, jnp.broadcast_to(jnp.asarray((1.0, 0.0)), normals.shape)
+    )
+    np.testing.assert_allclose(
+        normal0.normal_flux, axis0.normal_flux, rtol=1e-11, atol=1e-11
+    )
+    np.testing.assert_allclose(normal0.max_speed, axis0.max_speed, rtol=1e-11)
+
+    # Rotational invariance on oblique normal.
+    theta = 0.65
+    n_vec = jnp.asarray((jnp.cos(theta), jnp.sin(theta)))
+    local_l = system.primitive_to_conserved(jnp.asarray((1.1, 0.4, -0.2, 1.2)))
+    local_r = system.primitive_to_conserved(jnp.asarray((0.8, -0.1, 0.3, 0.9)))
+    rot_l = _rotate_two_dimensional_euler_values_to_global(local_l, n_vec)
+    rot_r = _rotate_two_dimensional_euler_values_to_global(local_r, n_vec)
+    expected = _rotate_two_dimensional_euler_values_to_global(
+        roe.face_flux(system, local_l, local_r, 0).normal_flux, n_vec
+    )
+    got = roe.normal_face_flux(system, rot_l, rot_r, n_vec)
+    np.testing.assert_allclose(got.normal_flux, expected, rtol=1e-11, atol=1e-11)
+
+    # Free-stream preservation on a warped 3D mapped hexahedral mesh with RoeFluxPlan.
+    euler3 = phx.equations.EulerSystem(3)
+    ref3 = phx.discretization.FiniteVolumePlan(
+        _cell_grid((4, 4, 4)), component_names=euler3.component_names
+    ).prepare()
+
+    def warp3(point: jax.Array) -> jax.Array:
+        x, y, z = point[0], point[1], point[2]
+        return jnp.stack(
+            (
+                x + 0.08 * jnp.sin(jnp.pi * y) * jnp.sin(jnp.pi * z),
+                y + 0.06 * x * z,
+                z + 0.05 * x * y,
+            )
+        )
+
+    mapped3 = phx.discretization.MappedFiniteVolumePlan(
+        ref3, warp3, mapping_id="warped-3d-roe"
+    ).prepare()
+    pair = phx.discretization.FiniteVolumeBoundaryPair(
+        phx.discretization.ExtrapolationBoundary(),
+        phx.discretization.ExtrapolationBoundary(),
+    )
+    boundaries = phx.discretization.FiniteVolumeBoundarySet(
+        ("x", "y", "z"), (pair, pair, pair)
+    )
+    problem = phx.equations.ConservationProblemIR("roe-3d", "state", euler3, boundaries)
+    method = phx.discretization.FiniteVolumeMethodPlan(
+        phx.discretization.PiecewiseConstantReconstruction(), roe
+    )
+    compiled = phx.equations.compile_conservation_problem(problem, mapped3, method)
+    uniform = euler3.primitive_to_conserved(
+        jnp.broadcast_to(jnp.asarray((1.2, 0.3, -0.2, 0.15, 1.1)), mapped3.state_shape)
+    )
+    residual = compiled(jnp.asarray(0.0), uniform)
+    np.testing.assert_allclose(residual, 0.0, atol=1e-11)
+
+
+def test_van_albada_kappa_third_order_and_primitive_index_muscl() -> None:
+    va = phx.discretization.VanAlbadaLimiter()
+    sva = phx.discretization.SmoothVanAlbadaLimiter()
+    assert va.differentiability is phx.BranchDifferentiationPolicy.FROZEN_DECISION
+    assert sva.differentiability is phx.BranchDifferentiationPolicy.SMOOTH
+    # Exact on linear slope; clipped at extremum for VanAlbadaLimiter.
+    np.testing.assert_allclose(
+        va.limit(jnp.asarray(2.5), jnp.asarray(2.5)), 2.5, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        va.limit(jnp.asarray(2.0), jnp.asarray(-2.0)), 0.0, atol=1e-15
+    )
+    np.testing.assert_allclose(
+        sva.limit(jnp.asarray(2.5), jnp.asarray(2.5)), 2.5, rtol=1e-12
+    )
+
+    # KappaReconstruction(1/3) achieves third-order accuracy on smooth cell averages.
+    kappa_plan = phx.discretization.KappaReconstruction(1.0 / 3.0)
+    assert kappa_plan.formal_order == 3
+    assert kappa_plan.differentiability is phx.BranchDifferentiationPolicy.SMOOTH
+    errors: list[float] = []
+    for cells in (32, 64, 128):
+        edges = jnp.linspace(0.0, 1.0, cells + 1)
+        averages = _sine_cell_averages(edges)[:, None]
+        left, _ = kappa_plan.reconstruct_axis(averages, 0, periodic=True)
+        exact = jnp.sin(2.0 * jnp.pi * edges[:-1])[:, None]
+        errors.append(float(jnp.sqrt(jnp.mean((left - exact) ** 2))))
+    rate = np.log2(errors[-2] / errors[-1])
+    assert rate > 2.9
+
+    # Index-space primitive MUSCL preserves uniform pressure & velocity across density jump.
+    euler = phx.equations.EulerSystem(1)
+    grid = _cell_grid((16,), periodic=(True,))
+    discretization = phx.discretization.FiniteVolumePlan(
+        grid, component_names=euler.component_names
+    ).prepare()
+    muscl_prim = phx.discretization.MUSCLReconstruction(
+        phx.discretization.VanAlbadaLimiter(),
+        spacing_mode="index",
+        variable_space="primitive",
+    )
+    muscl_cons = phx.discretization.MUSCLReconstruction(
+        phx.discretization.VanAlbadaLimiter(),
+        spacing_mode="physical",
+        variable_space="conserved",
+    )
+    assert muscl_prim.plan_id != muscl_cons.plan_id
+    method = phx.discretization.FiniteVolumeMethodPlan(
+        muscl_prim, phx.discretization.HLLCFluxPlan()
+    )
+    dynamics = phx.discretization.PreparedFiniteVolumeDynamics(
+        euler,
+        discretization,
+        method,
+        phx.discretization.FiniteVolumeBoundarySet.periodic(("x",)),
+    )
+    x = grid.structured_axes[0].interval_centers
+    rho = 1.0 + 0.5 * jnp.sin(2.0 * jnp.pi * x)
+    u_const = 0.8
+    p_const = 1.5
+    primitive = jnp.stack(
+        (rho, jnp.full_like(x, u_const), jnp.full_like(x, p_const)), axis=-1
+    )
+    state = euler.primitive_to_conserved(primitive)
+    fluxes, _ = dynamics.face_fluxes(jnp.asarray(0.0), state)
+    # Uniform (u, p) with varying density: primitive reconstruction keeps exact p=p_const, u=u_const
+    # at every face, so momentum flux satisfies F_mom - u_const * F_mass == p_const exactly.
+    np.testing.assert_allclose(
+        fluxes[0][:, 1] - u_const * fluxes[0][:, 0], p_const, rtol=1e-12
+    )
+
+
+def test_3d_trilinear_hex_volume_exact_gcl_and_multispecies_periodic_seam() -> None:
+    # Single twisted non-planar 3D hex cell: compare against 3x3x3 Gauss quadrature of det(J).
+    ref = phx.discretization.FiniteVolumePlan(_cell_grid((3, 3, 3))).prepare()
+
+    def twisted_cube(point: jax.Array) -> jax.Array:
+        u, v, w = point[0], point[1], point[2]
+        # Maps [0,1]^3 onto itself on the boundary while twisting interior vertices.
+        bubble = u * (1.0 - u) * v * (1.0 - v) * w * (1.0 - w)
+        return jnp.stack(
+            (
+                u + 0.35 * bubble + 0.08 * v * (1.0 - v) * w,
+                v + 0.25 * bubble + 0.07 * u * (1.0 - u) * w,
+                w + 0.20 * bubble,
+            )
+        )
+
+    mapped = phx.discretization.MappedFiniteVolumePlan(
+        ref, twisted_cube, mapping_id="twisted-3d-gcl"
+    ).prepare()
+    # Exact Gauss-Legendre integration over each trilinear hex cell.
+    xi, wi = np.polynomial.legendre.leggauss(3)
+    xi = 0.5 * (xi + 1.0)
+    wi = 0.5 * wi
+    verts = np.asarray(mapped.mapped_vertices)
+    quad_volumes = np.zeros((3, 3, 3), dtype=np.float64)
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                c = verts[i : i + 2, j : j + 2, k : k + 2]
+                vol = 0.0
+                for a_i, wa in zip(xi, wi, strict=True):
+                    for b_i, wb in zip(xi, wi, strict=True):
+                        for g_i, wg in zip(xi, wi, strict=True):
+                            d_u = (
+                                (1 - b_i) * (1 - g_i) * (c[1, 0, 0] - c[0, 0, 0])
+                                + b_i * (1 - g_i) * (c[1, 1, 0] - c[0, 1, 0])
+                                + (1 - b_i) * g_i * (c[1, 0, 1] - c[0, 0, 1])
+                                + b_i * g_i * (c[1, 1, 1] - c[0, 1, 1])
+                            )
+                            d_v = (
+                                (1 - a_i) * (1 - g_i) * (c[0, 1, 0] - c[0, 0, 0])
+                                + a_i * (1 - g_i) * (c[1, 1, 0] - c[1, 0, 0])
+                                + (1 - a_i) * g_i * (c[0, 1, 1] - c[0, 0, 1])
+                                + a_i * g_i * (c[1, 1, 1] - c[1, 0, 1])
+                            )
+                            d_w = (
+                                (1 - a_i) * (1 - b_i) * (c[0, 0, 1] - c[0, 0, 0])
+                                + a_i * (1 - b_i) * (c[1, 0, 1] - c[1, 0, 0])
+                                + (1 - a_i) * b_i * (c[0, 1, 1] - c[0, 1, 0])
+                                + a_i * b_i * (c[1, 1, 1] - c[1, 1, 0])
+                            )
+                            vol += wa * wb * wg * float(np.dot(d_u, np.cross(d_v, d_w)))
+                quad_volumes[i, j, k] = vol
+    np.testing.assert_allclose(mapped.cell_volumes, quad_volumes, rtol=1e-12, atol=1e-12)
+
+    # Multi-species MappedPeriodicSeam rotates momentum_slice without touching species.
+    model = _ideal_mixture_model()
+    mixture = phx.equations.HomogeneousMixtureEulerSystem(model, 2)
+    ref2 = phx.discretization.FiniteVolumePlan(
+        _cell_grid((4, 4), periodic=(False, True)),
+        component_names=mixture.component_names,
+    ).prepare()
+    angle = 0.5 * jnp.pi
+    rot = jnp.asarray(((0.0, -1.0), (1.0, 0.0)))
+
+    # Quarter annulus r in [1, 2] (axis 0), theta in [0, pi/2] (periodic axis 1).
+    def quarter_annulus(point: jax.Array) -> jax.Array:
+        radius = 1.0 + point[0]
+        theta = angle * point[1]
+        return jnp.stack((radius * jnp.cos(theta), radius * jnp.sin(theta)))
+
+    seam_plan = phx.discretization.MappedPeriodicSeamPlan(
+        1, rot, jnp.zeros((2,)), tolerance=1e-10
+    )
+    annulus = phx.discretization.MappedFiniteVolumePlan(
+        ref2,
+        quarter_annulus,
+        mapping_id="quarter-annulus-mixture",
+        periodic_seams=(seam_plan,),
+    ).prepare()
+    pair = phx.discretization.FiniteVolumeBoundaryPair(
+        phx.discretization.ExtrapolationBoundary(),
+        phx.discretization.ExtrapolationBoundary(),
+    )
+    halo = phx.discretization.FiniteVolumeHaloPlan(
+        annulus,
+        phx.discretization.PiecewiseConstantReconstruction(),
+        phx.discretization.FiniteVolumeBoundarySet(("x", "y"), (pair, None)),
+    ).prepare()
+    prim = jnp.broadcast_to(jnp.asarray((0.9, 0.3, 1.5, 0.5, 300.0)), annulus.state_shape)
+    state = mixture.primitive_to_conserved(prim)
+    ghosted = halo.materialize_axis(mixture, jnp.asarray(0.0), state, 1)
+    # Upper ghost rotated by +90 deg: (px, py) -> (-py, px), species unchanged.
+    np.testing.assert_allclose(ghosted.values[:, -1, :2], state[:, 0, :2], rtol=1e-12)
+    np.testing.assert_allclose(
+        ghosted.values[:, -1, mixture.momentum_slice],
+        state[:, 0, mixture.momentum_slice] @ rot.T,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(ghosted.values[:, -1, -1], state[:, 0, -1], rtol=1e-12)
+
+
+def test_roe_preserves_stationary_contact_and_smooths_transonic_rarefaction() -> None:
+    euler = phx.equations.EulerSystem(2)
+    roe = phx.discretization.RoeFluxPlan(entropy_fix=0.1)
+    # Stationary contact & shear discontinuity (u = 0, p_L = p_R, rho & v jump).
+    left = euler.primitive_to_conserved(jnp.asarray(((1.0, 0.0, 0.6, 1.5),)))
+    right = euler.primitive_to_conserved(jnp.asarray(((0.25, 0.0, -0.4, 1.5),)))
+    res = roe.face_flux(euler, left, right, 0)
+    expected = jnp.asarray(((0.0, 1.5, 0.0, 0.0),))
+    np.testing.assert_allclose(res.normal_flux, expected, atol=1e-13)
+
+    # Transonic sonic expansion straddling u - c = 0 activates acoustic entropy fix.
+    sonic_left = euler.primitive_to_conserved(jnp.asarray(((1.0, 0.8, 0.0, 1.0),)))
+    sonic_right = euler.primitive_to_conserved(jnp.asarray(((0.5, 1.5, 0.0, 0.35),)))
+    res_fix = roe.face_flux(euler, sonic_left, sonic_right, 0)
+    res_tiny = phx.discretization.RoeFluxPlan(entropy_fix=1e-12).face_flux(
+        euler, sonic_left, sonic_right, 0
+    )
+    assert jnp.all(jnp.isfinite(res_fix.normal_flux))
+    assert float(jnp.max(jnp.abs(res_fix.normal_flux - res_tiny.normal_flux))) > 1e-3
+
+
+def test_shallow_water_reconstruction_refuses_primitive_variable_space() -> None:
+    system = phx.equations.ShallowWaterSystem(1)
+    grid = _cell_grid((6,), periodic=(True,))
+    disc = phx.discretization.FiniteVolumePlan(
+        grid, component_names=system.component_names
+    ).prepare()
+    bathymetry = phx.discretization.ShallowWaterBathymetryPlan(
+        evaluator=lambda coords: jnp.zeros(coords.shape[:-1]), field_id="sw-flat"
+    ).prepare(disc)
+    state = jnp.ones(disc.state_shape)
+    for recon in (
+        phx.discretization.MUSCLReconstruction(variable_space="primitive"),
+        phx.discretization.KappaReconstruction(1.0 / 3.0, variable_space="primitive"),
+    ):
+        method = phx.discretization.FiniteVolumeMethodPlan(
+            recon, phx.discretization.ShallowWaterHydrostaticHLLPlan()
+        )
+        dynamics = phx.discretization.PreparedFiniteVolumeDynamics(
+            system,
+            disc,
+            method,
+            phx.discretization.FiniteVolumeBoundarySet.periodic(("x",)),
+            bathymetry=bathymetry,
+        )
+        with pytest.raises(ValueError, match="variable_space='primitive'"):
+            dynamics.balanced_face_contributions(jnp.asarray(0.0), state)
+
+
+def test_primitive_reconstruction_positivity_guards_before_conserved_conversion() -> None:
+    # Steep jump where unlimited primitive reconstruction overshoots to negative rho/p/T.
+    grid = _cell_grid((8,), periodic=(False,))
+    pair = phx.discretization.FiniteVolumeBoundaryPair(
+        phx.discretization.ExtrapolationBoundary(),
+        phx.discretization.ExtrapolationBoundary(),
+    )
+    boundaries = phx.discretization.FiniteVolumeBoundarySet(("x",), (pair,))
+    method = phx.discretization.FiniteVolumeMethodPlan(
+        phx.discretization.MUSCLReconstruction(
+            phx.discretization.UnlimitedLimiter(), variable_space="primitive"
+        ),
+        phx.discretization.HLLCFluxPlan(),
+        positivity=phx.discretization.ConvexStateLimiterPlan(),
+    )
+
+    euler = phx.equations.EulerSystem(1)
+    euler_disc = phx.discretization.FiniteVolumePlan(
+        grid, component_names=euler.component_names
+    ).prepare()
+    euler_dyn = phx.discretization.PreparedFiniteVolumeDynamics(
+        euler, euler_disc, method, boundaries
+    )
+    prim = jnp.asarray(
+        (
+            (1.0, 0.0, 1.0),
+            (1.0, 0.0, 1.0),
+            (1.0, 0.0, 1.0),
+            (1.0, 0.0, 1.0),
+            (1e-3, 0.0, 1e-3),
+            (1e-3, 0.0, 1e-3),
+            (1e-3, 0.0, 1e-3),
+            (1e-3, 0.0, 1e-3),
+        )
+    )
+    conserved = euler.primitive_to_conserved(prim)
+    fluxes, _ = euler_dyn.face_fluxes(jnp.asarray(0.0), conserved)
+    residual = euler_dyn(jnp.asarray(0.0), conserved)
+    assert jnp.all(jnp.isfinite(fluxes[0]))
+    assert jnp.all(jnp.isfinite(residual))
+
+    # Same check on 2-species HomogeneousMixtureEulerSystem (guards negative rho_s / T).
+    mixture = phx.equations.HomogeneousMixtureEulerSystem(_ideal_mixture_model(), 1)
+    mix_disc = phx.discretization.FiniteVolumePlan(
+        grid, component_names=mixture.component_names
+    ).prepare()
+    mix_dyn = phx.discretization.PreparedFiniteVolumeDynamics(
+        mixture, mix_disc, method, boundaries
+    )
+    mix_prim = jnp.asarray(
+        (
+            (1.0, 0.5, 0.0, 800.0),
+            (1.0, 0.5, 0.0, 800.0),
+            (1.0, 0.5, 0.0, 800.0),
+            (1.0, 0.5, 0.0, 800.0),
+            (1e-3, 1e-3, 0.0, 120.0),
+            (1e-3, 1e-3, 0.0, 120.0),
+            (1e-3, 1e-3, 0.0, 120.0),
+            (1e-3, 1e-3, 0.0, 120.0),
+        )
+    )
+    mix_cons = mixture.primitive_to_conserved(mix_prim)
+    mix_fluxes, _ = mix_dyn.face_fluxes(jnp.asarray(0.0), mix_cons)
+    mix_res = mix_dyn(jnp.asarray(0.0), mix_cons)
+    assert jnp.all(jnp.isfinite(mix_fluxes[0]))
+    assert jnp.all(jnp.isfinite(mix_res))
+
+
+def test_mapped_periodic_seam_prepares_with_degenerate_pinched_faces() -> None:
+    # 3D wedge r in [0, 1], theta in [0, pi/2] (periodic axis 1), z in [0, 1].
+    # At r = 0, the periodic seam has zero-area pinched faces along the axis.
+    grid = _cell_grid((3, 4, 2), periodic=(False, True, False))
+    ref = phx.discretization.FiniteVolumePlan(grid).prepare()
+    rot = jnp.asarray(((0.0, -1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)))
+
+    def wedge(point: jax.Array) -> jax.Array:
+        r = point[0]
+        theta = 0.5 * jnp.pi * point[1]
+        z = point[2]
+        return jnp.stack((r * jnp.cos(theta), r * jnp.sin(theta), z))
+
+    seam_plan = phx.discretization.MappedPeriodicSeamPlan(
+        1, rot, jnp.zeros((3,)), tolerance=1e-10
+    )
+    mapped = phx.discretization.MappedFiniteVolumePlan(
+        ref,
+        wedge,
+        mapping_id="pinched-3d-wedge",
+        periodic_seams=(seam_plan,),
+        allow_degenerate_faces=True,
+    ).prepare()
+    assert len(mapped.periodic_seams) == 1
+    assert jnp.all(mapped.cell_volumes > 0.0)
+    np.testing.assert_allclose(mapped.face_measures[0][0, :, :], 0.0, atol=1e-15)
+
+
+def test_with_discretization_refuses_nonuniform_weno_and_shallow_water_bathymetry() -> (
+    None
+):
+    edges = jnp.asarray((0.0, 0.1, 0.25, 0.45, 0.65, 0.85, 1.0))
+    widths = edges[1:] - edges[:-1]
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    axis = phx.discretization.AxisDiscretization(
+        nodes=centers,
+        quad_weights=widths,
+        basis="uniform",
+        domain=phx.discretization.AxisDomain.interval(0.0, 1.0),
+        primary_entity="interval",
+        lower_endpoint_included=False,
+        upper_endpoint_included=False,
+    )
+    grid = phx.discretization.PreparedTensorGrid((axis,), axis_names=("x",))
+    disc = phx.discretization.FiniteVolumePlan(grid).prepare()
+    system = phx.equations.ScalarConservationSystem(
+        1,
+        lambda state, ax, args: state,
+        lambda left, right, ax, args: jnp.ones(left.shape[:-1]),
+        system_id="nonuniform-weno-rebind",
+    )
+    pair = phx.discretization.FiniteVolumeBoundaryPair(
+        phx.discretization.ExtrapolationBoundary(),
+        phx.discretization.ExtrapolationBoundary(),
+    )
+    method = phx.discretization.FiniteVolumeMethodPlan(
+        phx.discretization.NonuniformWENOReconstructionPlan(edges),
+        phx.discretization.RusanovFluxPlan(),
+    )
+    dynamics = phx.discretization.PreparedFiniteVolumeDynamics(
+        system,
+        disc,
+        method,
+        phx.discretization.FiniteVolumeBoundarySet(("x",), (pair,)),
+    )
+    with pytest.raises(ValueError, match="NonuniformWENOReconstructionPlan"):
+        dynamics.with_discretization(disc)
+
+    sw = phx.equations.ShallowWaterSystem(1)
+    sw_grid = _cell_grid((6,), periodic=(True,))
+    sw_disc = phx.discretization.FiniteVolumePlan(
+        sw_grid, component_names=sw.component_names
+    ).prepare()
+    sw_method = phx.discretization.FiniteVolumeMethodPlan(
+        phx.discretization.PiecewiseConstantReconstruction(),
+        phx.discretization.ShallowWaterHydrostaticHLLPlan(),
+    )
+    bathymetry = phx.discretization.ShallowWaterBathymetryPlan(
+        evaluator=lambda coords: jnp.zeros(coords.shape[:-1]), field_id="flat-bed"
+    ).prepare(sw_disc)
+    sw_dynamics = phx.discretization.PreparedFiniteVolumeDynamics(
+        sw,
+        sw_disc,
+        sw_method,
+        phx.discretization.FiniteVolumeBoundarySet.periodic(("x",)),
+        bathymetry=bathymetry,
+    )
+    with pytest.raises(ValueError, match="bathymetry"):
+        sw_dynamics.with_discretization(sw_disc)

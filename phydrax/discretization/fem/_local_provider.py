@@ -358,6 +358,9 @@ class FiniteElementGeometryActions(LocalGeometryActions):
         # Shared charts store (q, i)-leading tabulations; exact per-cell charts
         # store one (cell, q, i)-leading tabulation per gathered cell.
         per_cell = basis.ndim == 3
+        valid_weights = weights.shape == (basis.shape[-2],) or (
+            per_cell and weights.shape == (basis.shape[0], basis.shape[-2])
+        )
         if (
             not layout
             or kind != "cell"
@@ -371,7 +374,7 @@ class FiniteElementGeometryActions(LocalGeometryActions):
             or gathers.ndim != 2
             or gathers.shape[1] != basis.shape[-1]
             or (per_cell and basis.shape[0] != gathers.shape[0])
-            or weights.shape != (basis.shape[-2],)
+            or not valid_weights
         ):
             raise ValueError("FE local geometry actions are inconsistent.")
         self.runtime_layout_id = layout
@@ -433,7 +436,11 @@ class FiniteElementGeometryActions(LocalGeometryActions):
                 inverse,
                 inverse,
             )
-        weights = measure * self.reference_weights[None, :]
+        weights = measure * (
+            self.reference_weights
+            if self.reference_weights.ndim == 2
+            else self.reference_weights[None, :]
+        )
         if self.coordinate_measure is not None:
             weights = self.coordinate_measure.weight(
                 points, weights, frame=runtime.coordinate_frame

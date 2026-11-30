@@ -637,6 +637,45 @@ and gradient operators from the same topology. Mesh adapters accept native
 triangle arrays, `TriangleMesh`, `NativeMeshData`, and paths accepted by native
 single-file mesh readers.
 
+### Surface facet selectors and quadrature mapping
+
+Host-side surface facet selection and quadrature projection live in
+`phydrax.geometry.surface` (and are re-exported from `phydrax.geometry`).
+`select_surface_facets_by_predicate` builds a `SurfaceSelection` from a
+vectorized boolean predicate over `(face_centroids, face_normals)` and refuses
+empty matches. Geometric convenience selectors cover planar bands
+(`select_surface_facets_by_plane`), axis-aligned boxes
+(`select_surface_facets_by_box`), and outward normal cones
+(`select_surface_facets_by_normal_cone`).
+`map_quadrature_to_surface_selection(bvh, selection, points, *,
+maximum_distance)` projects `(Q, 3)` quadrature points onto a `TriangleBVH` and
+returns an immutable `SurfaceQuadratureMapping` with `nearest_face_indices`,
+`distances`, `normals`, `in_selection_mask` (true when the nearest face belongs
+to `selection` and `distance <= maximum_distance`), and deterministic
+`mapping_id`.
+
+::: phydrax.geometry.surface.SurfaceQuadratureMapping
+
+---
+
+::: phydrax.geometry.surface.select_surface_facets_by_predicate
+
+---
+
+::: phydrax.geometry.surface.select_surface_facets_by_plane
+
+---
+
+::: phydrax.geometry.surface.select_surface_facets_by_box
+
+---
+
+::: phydrax.geometry.surface.select_surface_facets_by_normal_cone
+
+---
+
+::: phydrax.geometry.surface.map_quadrature_to_surface_selection
+
 ## Boundary atlases and measure partitions
 
 `BoundaryAtlas` is the common boundary-integration structure. A chart maps a
@@ -1381,6 +1420,85 @@ signed corner-Jacobian evidence.
 
 See [Differentiable fixed-topology geometry](../guides_differentiable_geometry.md)
 for contracts, nonclaims, and a complete workflow.
+
+## Signed-distance reinitialization, boundary blending, and trust gating
+
+`SDFReinitializationMethod` selects between `"exact_surface"` and
+`"russo_smereka_pde"` signed-distance reinitialization, both returning
+`(values, SDFReinitializationEvidence)` with zero-set drift, L2 and maximum
+Eikonal residuals, iteration counts, acceptance status, and an honest
+`FieldCertificate`:
+
+- `reinitialize_sdf_exact(geometry, query_points, /, *, domain,
+  discovery_policy=None, source_id, sign="winding_number")` adaptively
+  discovers the 3D zero set without allocating a dense Cartesian grid, builds a
+  `TriangleBVH`, and evaluates signed distances directly at arbitrary
+  `query_points` using the declared `SignedDistanceSign`.
+- `reinitialize_sdf_pde(phi, spacing, /, *, policy=None, active_mask=None)`
+  executes pure-JAX Russo–Smereka (2000) subcell-corrected upwind PDE
+  reinitialization on 2D `(nx, ny)` or 3D `(nx, ny, nz)` uniform grids under
+  `RussoSmerekaPolicy` (`steps`, `cfl`, `interface_tolerance`,
+  `eikonal_tolerance`), running inside `jax.jit` with zero host synchronization
+  and clean masking of inactive cells.
+
+`ImplicitBoundaryPatchBlend(patch_bvh, inner_radius, outer_radius, *,
+profile="cubic_smoothstep")` locks an implicit design field near a preserved
+boundary patch (`TriangleBVH` or `SegmentBVH`) using a `C^1`
+(`"cubic_smoothstep"`) or `C^2` (`"quintic_smoothstep"`)
+`BoundaryPatchBlendProfile`. `.weights(points)` evaluates smoothstep weights in
+`[0, 1]` transitioning from `0` inside `inner_radius` to `1` outside
+`outer_radius`; `.blend(points, reference_values, design_values)` computes
+`(1 - alpha) * reference + alpha * design` differentiably; and
+`.certificate(reference, design)` honestly downgrades combined distance
+semantics to `LEVEL_SET` across the transition band.
+
+`audit_surface_distance_trust(proposed_mesh, reference_mesh, /, *, policy)`
+implements a host-only surface-displacement trust gate governed by
+`SurfaceDistanceTrustPolicy` (`max_percentile_distance`, `percentile=0.99`,
+`max_hausdorff_distance`, `certify_hausdorff_bounds`). It computes symmetric
+directed `TriangleBVH` distances at vertices and face centroids for the
+percentile bound, and when `certify_hausdorff_bounds=True` or
+`max_hausdorff_distance` is given, computes rigorous directed triangle-to-triangle
+Hausdorff enclosures (`hausdorff_lower`, `hausdorff_upper`,
+`hausdorff_certified=True`), returning `SurfaceDistanceTrustEvidence`.
+
+::: phydrax.geometry.SDFReinitializationMethod
+
+---
+
+::: phydrax.geometry.BoundaryPatchBlendProfile
+
+---
+
+::: phydrax.geometry.SDFReinitializationEvidence
+
+---
+
+::: phydrax.geometry.RussoSmerekaPolicy
+
+---
+
+::: phydrax.geometry.reinitialize_sdf_exact
+
+---
+
+::: phydrax.geometry.reinitialize_sdf_pde
+
+---
+
+::: phydrax.geometry.ImplicitBoundaryPatchBlend
+
+---
+
+::: phydrax.geometry.SurfaceDistanceTrustPolicy
+
+---
+
+::: phydrax.geometry.SurfaceDistanceTrustEvidence
+
+---
+
+::: phydrax.geometry.audit_surface_distance_trust
 
 ## Reconstruction with provenance
 

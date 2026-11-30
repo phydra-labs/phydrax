@@ -456,6 +456,164 @@ host-epoch Bernstein certificate of a moved state.
 
 ::: phydrax.equations.fem.solve_hdg_poisson
 
+## Trace-inverse stability
+
+`certify_trace_inverse` solves the local generalized Hermitian pencils
+`(B_F, A_K)` on the complement of a certified `K`-dimensional cell energy
+kernel, returning `TraceInverseEvidence` with the sharp constant
+`C_F = max ||q(v)||^2_{L2(F)} / a_K(v, v)`, `cell_multiplicity`,
+`relative_residuals`, `kernel_dimension`, and `rank_deficient_facets`.
+`moments=None` (or shape `(F, 0, L)`) certifies a strictly positive definite
+cell energy (`K = 0`), `(F, L)` certifies scalar constants (`K = 1`), and
+`(F, K, L)` certifies general `K`-dimensional kernels such as 2D (`K = 3`) or
+3D (`K = 6`) linear-elasticity rigid-body modes constructed by
+`rigid_body_moment_rows`. The cell energy kernel is solved first, and
+non-PSD energies, sliver rank deficiencies (`k_obs > K`), missing kernel modes
+(`k_obs < K`), rank-deficient or kernel-blind moments, and nonzero kernel
+fluxes are refused fail-closed.
+
+::: phydrax.discretization.TraceInverseEvidence
+
+---
+
+::: phydrax.discretization.certify_trace_inverse
+
+---
+
+::: phydrax.discretization.rigid_body_moment_rows
+
+## Exterior Nitsche and ghost-penalty actions
+
+`ExteriorNitscheAction` imposes consistent weak Dirichlet, sliding, and
+oblique-roller boundary conditions on scalar or rank-1 vector H1 fields across
+three mutually exclusive `NitscheGeometryMode` routes: `"exterior_facet"`
+(body-fitted 2D/3D facets), `"embedded_surface"` (sharp CutFEM interfaces
+backed by `EmbeddedSurfaceQuadrature`), and `"diffuse_domain"` (regularized
+boundary bands backed by `DiffuseDomainPlan` and a nodal `diffuse_sdf`).
+`ExteriorNitscheVariant` selects `"symmetric"` (`theta = 1`), `"incomplete"`
+(`theta = 0`), or `"nonsymmetric"` (`theta = -1`); `NitscheSymmetryTangentMode`
+selects `"exact"` or `"stop_gradient"` linearization of the symmetry term; and
+`NitscheNormalProjector` (`normal_projector`) builds `"full"`, `"normal"`, or
+`"tangential"` projectors from unit outward normals. `diffusion_nitsche_flux`
+and `linear_elasticity_nitsche_flux` provide built-in conormal flux evaluators
+following the `(..., coord, comp)` vector-gradient convention of
+`CellResidualAction`.
+
+`GhostPenaltyFacetAction` adds interior-facet normal-gradient jump
+stabilization (`order=1`) on cut-adjacent facets for scalar and vector H1
+CutFEM fields, assembling an exact symmetric positive semidefinite sparse
+tangent with coupled owner/neighbor facet blocks.
+
+::: phydrax.equations.ExteriorNitscheAction
+
+---
+
+::: phydrax.equations.ExteriorNitscheVariant
+
+---
+
+::: phydrax.equations.NitscheSymmetryTangentMode
+
+---
+
+::: phydrax.equations.NitscheProjectorMode
+
+---
+
+::: phydrax.equations.NitscheGeometryMode
+
+---
+
+::: phydrax.equations.NitscheNormalProjector
+
+---
+
+::: phydrax.equations.normal_projector
+
+---
+
+::: phydrax.equations.diffusion_nitsche_flux
+
+---
+
+::: phydrax.equations.linear_elasticity_nitsche_flux
+
+---
+
+::: phydrax.equations.GhostPenaltyFacetAction
+
+## Nonlinear CSR tangent assembly
+
+`plan_finite_element_tangent`, `refresh_finite_element_tangent`,
+`assemble_finite_element_tangent`, and
+`CompiledFiniteElementProblem.assemble_tangent` assemble exact sparse CSR
+Jacobians `dR/du` directly from element and facet local Jacobians without
+forming dense global matrices. Supported actions include linear cell actions
+(`DiffusionAction`, `TensorDiffusionAction`, `MassAction`,
+`CellBilinearAction`), nonlinear `CellResidualAction`, `CellEnergyAction`,
+`LocalFunctionalAction` (on cell domains), `ExteriorNitscheAction`, and
+`GhostPenaltyFacetAction`, including embedded quadrature rules and multi-field
+coupled forms. `PreparedFiniteElementTangent` caches the symbolic
+`SparseAssemblyPlan` and optional `PreparedConstraintReduction` so subsequent
+Newton iterations refresh only numeric entries in `O(nnz)` via
+`refresh_finite_element_tangent`, reducing both strong Dirichlet selections
+and general structurally sparse multipoint constraints (`P^T K(u) P`) sparsely
+onto the reduced state space.
+
+::: phydrax.equations.CompiledFiniteElementProblem.assemble_tangent
+
+---
+
+::: phydrax.equations.PreparedFiniteElementTangent
+
+---
+
+::: phydrax.equations.plan_finite_element_tangent
+
+---
+
+::: phydrax.equations.refresh_finite_element_tangent
+
+---
+
+::: phydrax.equations.assemble_finite_element_tangent
+
+## Volumetric stabilization and spatial moduli
+
+`FiniteElementVolumetricStabilizationPlan` selects cell-averaged small-strain
+B-bar (`"b_bar"`, Hughes 1980), blended finite-strain F-bar (`"f_bar"`,
+de Souza Neto et al. 1996, with `f_bar_blend` in `[0, 1]`), or unstabilized
+(`"none"`) kinematics via `FiniteElementVolumetricStabilizationKind`.
+`FBarHyperelasticKernel` evaluates F-bar compressible Neo-Hookean residuals
+for `"coupled_log"` and `"decoupled_isochoric"` formulations, mapping
+inadmissible or inverted quadrature points (`J_q <= 0`, `J_0 <= 0`, or
+`J_bar <= 0`) to `NaN` without repairing them and refusing `"b_bar"` for
+finite-strain solids. `SpatialNeoHookeanModuli` parameterizes spatially
+varying shear modulus and either Lamé lambda or bulk modulus
+(`NeoHookeanSecondModulusKind`) through `VariationalCoefficient` instances.
+
+::: phydrax.equations.FiniteElementVolumetricStabilizationKind
+
+---
+
+::: phydrax.equations.FiniteElementVolumetricStabilizationPlan
+
+---
+
+::: phydrax.equations.NeoHookeanSecondModulusKind
+
+---
+
+::: phydrax.equations.SpatialNeoHookeanModuli
+
+---
+
+::: phydrax.equations.FBarHyperelasticKernel
+
+---
+
+::: phydrax.equations.fem.linear_elasticity_form
+
 ## Local-action IR and high order
 
 ::: phydrax.equations.fem.LocalActionIR
@@ -848,6 +1006,137 @@ differentiates it by the implicit function theorem.
 ---
 
 ::: phydrax.discretization.write_finite_element_field
+
+## Unfitted CutFEM, diffuse domains, and pre-solve diagnostics
+
+Unfitted finite-element preparation exposes two explicit formulations
+(`UnfittedFormulationKind`) with truthful `SharpMeasureFidelity` reporting:
+
+- **Sharp CutFEM (`"sharp_cut"`)**: `prepare_cut_finite_element_plan` clips
+  2D/3D linear P1/Q1 cells (`triangle`, `quadrilateral`, `tetrahedron`,
+  `hexahedron`) onto the active region under `LevelSetSignConvention`
+  (`"negative_inside"` or `"positive_inside"`) via exact piecewise-linear
+  simplex clipping. It returns `CutFiniteElementPlan` with per-cell
+  `CutCellStatus` (`EXTERIOR`, `CUT`, `INTERIOR`), `active_cells`,
+  `cut_cells`, `volume_fractions`, static-capacity-bucketed
+  `EmbeddedQuadrature` (`volume_quadrature`) and `EmbeddedSurfaceQuadrature`
+  (`surface_quadrature`), and a cut-adjacent interior `ghost_facet_domain`.
+  Nodal level sets carry `SharpMeasureFidelity.EXACT`; callable level sets
+  carry `SharpMeasureFidelity.CERTIFIED_BOUNDED_ERROR` when `enclosure_bound`
+  is supplied and `SharpMeasureFidelity.UNQUALIFIED` otherwise.
+  `EmbeddedQuadratureBucket`, `bucket_embedded_quadrature`, and
+  `bucket_embedded_surface_quadrature` provide deterministic static-shape
+  packing for variable per-cell rules.
+- **Diffuse domain (`"diffuse_domain"`)**: `DiffuseDomainPlan` configures
+  regularized `"tanh"` or `"cosine"` (`DiffuseProfileKind`) Heaviside/Dirac
+  profiles, `minimum_density`, and normal renormalization (`normal_epsilon`),
+  always carrying `SharpMeasureFidelity.UNQUALIFIED` and refusing sharper
+  fidelity claims. `evaluate_diffuse_fields` and
+  `evaluate_diffuse_fields_at_points` evaluate `DiffuseQuadratureFields`
+  (`sdf_values`, `sdf_gradients`, `heaviside`, `dirac`, `outward_normals`,
+  `normal_defined`) in pure JAX.
+
+`trim_inactive_cells` compacts active cells and referenced vertices into a
+`TrimmedMeshPlan` preserving source-to-trimmed index lineage.
+`prune_phantom_hp_slaves` compacts an `FiniteElementHPTraceConstraintPlan`
+onto active DOFs while failing closed if any surviving slave retains a nonzero
+dependency on an inactive master DOF.
+
+Pre-solve unfitted diagnostics verify Dirichlet well-posedness and geometric
+resolution before assembly: `certify_support_rigid_modes` solves the centered,
+length-normalized rigid-body Gram matrix `G = sum_q w_q R(x_q)^T P_D(x_q) R(x_q)`
+in pure JAX via `DenseEigh` and returns `SupportRigidModeEvidence`;
+`audit_unfitted_resolution` runs deterministic host-side BVH-accelerated
+Möller–Trumbore ray casting (wall thickness along `-n`, crevice gap along
+`+n`), exact BVH inter-patch load-to-support distance, support-area checks,
+and 3D degree-2 rigid-mode certification, returning
+`UnfittedResolutionEvidence` with bitmask `UnfittedResolutionStatus`.
+
+::: phydrax.discretization.EmbeddedSurfaceQuadrature
+
+---
+
+::: phydrax.discretization.EmbeddedQuadratureBucket
+
+---
+
+::: phydrax.discretization.bucket_embedded_quadrature
+
+---
+
+::: phydrax.discretization.bucket_embedded_surface_quadrature
+
+---
+
+::: phydrax.discretization.UnfittedFormulationKind
+
+---
+
+::: phydrax.discretization.LevelSetSignConvention
+
+---
+
+::: phydrax.discretization.DiffuseProfileKind
+
+---
+
+::: phydrax.discretization.CutCellStatus
+
+---
+
+::: phydrax.discretization.TrimmedMeshPlan
+
+---
+
+::: phydrax.discretization.trim_inactive_cells
+
+---
+
+::: phydrax.discretization.prune_phantom_hp_slaves
+
+---
+
+::: phydrax.discretization.CutFiniteElementPlan
+
+---
+
+::: phydrax.discretization.prepare_cut_finite_element_plan
+
+---
+
+::: phydrax.discretization.DiffuseDomainPlan
+
+---
+
+::: phydrax.discretization.DiffuseQuadratureFields
+
+---
+
+::: phydrax.discretization.evaluate_diffuse_fields
+
+---
+
+::: phydrax.discretization.evaluate_diffuse_fields_at_points
+
+---
+
+::: phydrax.discretization.SupportRigidModeEvidence
+
+---
+
+::: phydrax.discretization.certify_support_rigid_modes
+
+---
+
+::: phydrax.discretization.UnfittedResolutionStatus
+
+---
+
+::: phydrax.discretization.UnfittedResolutionEvidence
+
+---
+
+::: phydrax.discretization.audit_unfitted_resolution
 
 ## Tetrahedral H(curl)
 
