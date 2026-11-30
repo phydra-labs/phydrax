@@ -230,6 +230,55 @@ Low sampled objective or residual values are not certificates. Use independent
 state/adjoint defects, minimum-J checks, reactions, physical stability,
 refinement, held-out parameter cases, and authoritative FE reanalysis.
 
+## Finite-strain Neo-Hookean formulations and small-strain precision
+
+`NeoHookeanFormulation` separates two explicit compressible Neo-Hookean models:
+
+- `"coupled_log"` (`NeoHookeanLaw` and `neo_hookean_*`): logarithmic
+  compressible elasticity parameterized by shear modulus $\mu$ and Lamé's first
+  parameter $\lambda$.
+- `"decoupled_isochoric"` (`DecoupledNeoHookeanLaw` and `decoupled_neo_hookean_*`):
+  additive isochoric-volumetric decomposition
+  $\Psi(F) = \frac{\mu}{2}(J^{-2/3} I_1 - 3) + \frac{\kappa}{2}(\ln J)^2$,
+  parameterized by shear modulus $\mu$ and physical bulk modulus $\kappa$
+  (`NeoHookeanParameters`).
+
+Both laws accept `FiniteStrainKinematics` or raw deformation gradients, return
+consistent energy, first Piola–Kirchhoff stress, Cauchy stress, and fourth-order
+material tangent `dP/dF`, and propagate NaN outputs and false admissibility
+flags whenever $J \le 0$ or material moduli are inadmissible.
+
+At small strains ($\|H\| \ll 1$ for $H = \nabla u$), evaluating $F = I + H$
+and $E = \frac{1}{2}(F^{\mathsf T} F - I)$ in single precision (`float32`)
+cancels leading bits of the identity. Use
+`green_lagrange_strain_from_displacement_gradient(H)` to compute
+$E = \frac{1}{2}(H + H^{\mathsf T} + H^{\mathsf T} H)$ directly without
+cancellation, and audit finite-strain inputs with
+`diagnose_small_strain_precision(H, condition_estimate=..., tolerance=...)`.
+The returned `SmallStrainPrecisionEvidence` is pure JAX and reports
+`estimated_cancellation_digits`, `estimated_relative_strain_error`,
+`condition_amplified_floor`, and `cancellation_risk` so workflows can switch to
+`float64` (or outer `float64` defect correction) whenever `F = I + grad_u`
+loses required accuracy.
+
+```python
+import jax.numpy as jnp
+import phydrax as phx
+
+H = jnp.asarray([[1.0e-5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=jnp.float32)
+strain = phx.operators.green_lagrange_strain_from_displacement_gradient(H)
+precision = phx.operators.diagnose_small_strain_precision(
+    H,
+    condition_estimate=1.0e2,
+    tolerance=1.0e-4,
+)
+# precision.cancellation_risk is True for float32 at 1e-5 strain.
+
+params = phx.operators.NeoHookeanParameters.from_shear_bulk(1.0, 5.0)
+law = phx.operators.DecoupledNeoHookeanLaw(params)
+response = law.evaluate(jnp.eye(3, dtype=jnp.float64) + H.astype(jnp.float64))
+```
+
 ## Discrete continuum mechanics
 
 The [Material Point Method](guides_material_point_method.md) is a separate

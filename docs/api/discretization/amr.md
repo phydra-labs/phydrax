@@ -568,6 +568,37 @@ the mapped-geometry and multivalued cut-complex owners consume unchanged.
 
 ::: phydrax.discretization.prepare_forest_cut_complex
 
+### Feature-anchor adaptation
+
+`ForestFeatureAnchorPolicy` records immutable physical anchor radii, target
+refinement levels, optional outside coarsening (`coarsen_outside`), and a
+`minimum_level` floor with a deterministic `policy_id`.
+`mark_forest_feature_anchors` evaluates fixed-capacity `int32` refine (`+1`),
+keep (`0`), and coarsen (`-1`) leaf marks by testing leaf-to-anchor-sphere
+intersections in physical coordinates—using wrapped periodic distances on
+periodic uniform roots and leaf center/effective-radius geometry via
+`forest_leaf_geometry` on mapped forests. `adapt_forest_to_feature_anchors` and
+`ForestTopologyCompiler.adapt_to_feature_anchors` iteratively mark and adapt
+a forest until every anchor neighborhood satisfies its target level (and
+eligible outside leaves coarsen down to `minimum_level` when requested) while
+preserving 2:1 balance and aggregating adaptation evidence across rounds;
+exceeding leaf capacity returns the unchanged source topology with
+`capacity_exceeded` status.
+
+::: phydrax.discretization.amr.ForestFeatureAnchorPolicy
+
+---
+
+::: phydrax.discretization.amr.mark_forest_feature_anchors
+
+---
+
+::: phydrax.discretization.amr.adapt_forest_to_feature_anchors
+
+---
+
+::: phydrax.discretization.ForestTopologyCompiler.adapt_to_feature_anchors
+
 ### Forest transfer and reflux
 
 ::: phydrax.discretization.ForestFieldTransition

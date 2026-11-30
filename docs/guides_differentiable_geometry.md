@@ -332,6 +332,90 @@ solve occur after the smooth latent optimization and outside every derivative.
 Thresholding is never smuggled into the decoder VJP, and successful relaxed
 mechanics cannot stand in for acceptance of the extracted design.
 
+## Signed-distance reinitialization, boundary blending, and trust gating
+
+Implicit level-set optimization often requires restoring signed-distance
+properties, locking preserved boundary patches, and gating surface movement
+between design epochs:
+
+- **Exact surface-BVH reinitialization** (`reinitialize_sdf_exact`): discovers
+  the zero set of a 3D `CompiledGeometry` adaptively without allocating a dense
+  Cartesian grid, builds a `TriangleBVH`, and evaluates signed distances at
+  arbitrary query points with `SignedDistanceSign` (`"winding_number"` or
+  `"pseudonormal"`). Returns `(distances, SDFReinitializationEvidence)` with
+  sampled Eikonal residuals, zero-set drift, and an honest `FieldCertificate`.
+- **Uniform-grid PDE reinitialization** (`reinitialize_sdf_pde` with
+  `RussoSmerekaPolicy`): runs Russo–Smereka (2000) subcell-corrected upwind
+  reinitialization in pure JAX on 2D or 3D grids with optional `active_mask`,
+  inside `jax.jit` with zero host synchronization, and reports Eikonal
+  residuals, zero-set drift, and acceptance in `SDFReinitializationEvidence`.
+- **Differentiable boundary-patch locking** (`ImplicitBoundaryPatchBlend`):
+  wraps a preserved patch's `TriangleBVH` or `SegmentBVH` and evaluates
+  `C^1` (`"cubic_smoothstep"`) or `C^2` (`"quintic_smoothstep"`) blend weights
+  (`BoundaryPatchBlendProfile`) transitioning from `0` inside `inner_radius` to
+  `1` outside `outer_radius`. Calling `.blend(points, reference_values,
+  design_values)` locks the combined field onto the reference geometry near the
+  patch while remaining differentiable in the design field; `.certificate(
+  reference, design)` honestly downgrades combined distance semantics to
+  `LEVEL_SET` across the transition band.
+- **Host-side surface-distance trust gate** (`audit_surface_distance_trust` with
+  `SurfaceDistanceTrustPolicy`): compares a proposed `TriangleMesh` against a
+  reference `TriangleMesh` via symmetric `TriangleBVH` distances at vertices
+  and face centroids to bound the symmetric `percentile` displacement (default
+  `0.99`), and optionally computes certified directed triangle-to-triangle
+  Hausdorff enclosures when `certify_hausdorff_bounds=True` or
+  `max_hausdorff_distance` is specified. Reject the design proposal or shrink
+  the step whenever `SurfaceDistanceTrustEvidence.accepted` is false.
+
+```python
+import jax.numpy as jnp
+import phydrax as phx
+
+# Pure-JAX PDE reinitialization on a 2D or 3D uniform grid.
+phi_reinit, reinit_evidence = phx.geometry.reinitialize_sdf_pde(
+    phi_grid,
+    (0.05, 0.05),
+    policy=phx.geometry.RussoSmerekaPolicy(steps=20, eikonal_tolerance=0.05),
+)
+
+# Differentiable C2 lock near a preserved boundary patch.
+patch_blend = phx.geometry.ImplicitBoundaryPatchBlend(
+    preserved_patch_bvh,
+    inner_radius=0.02,
+    outer_radius=0.10,
+    profile="quintic_smoothstep",
+)
+combined_phi = patch_blend.blend(query_points, reference_phi, design_phi)
+
+# Host-side trust audit gating surface drift between updates.
+trust = phx.geometry.audit_surface_distance_trust(
+    proposed_mesh,
+    reference_mesh,
+    policy=phx.geometry.SurfaceDistanceTrustPolicy(
+        max_percentile_distance=0.05,
+        max_hausdorff_distance=0.10,
+    ),
+)
+```
+
+## Surface facet selection and quadrature mapping
+
+When loads, supports, or preserved patches are defined geometrically on an
+extracted or imported `TriangleMesh`, use the host-side selectors in
+`phydrax.geometry.surface` (also re-exported from `phydrax.geometry`):
+
+- `select_surface_facets_by_predicate` selects faces matching a vectorized
+  boolean callback `predicate(face_centroids, face_normals)`;
+- `select_surface_facets_by_plane`, `select_surface_facets_by_box`, and
+  `select_surface_facets_by_normal_cone` provide plane-band, axis-aligned box,
+  and normal-cone `SurfaceSelection` constructors and refuse empty selections;
+- `map_quadrature_to_surface_selection(bvh, selection, points,
+  maximum_distance=...)` projects `(Q, 3)` quadrature points onto a
+  `TriangleBVH` and returns a `SurfaceQuadratureMapping` with
+  `nearest_face_indices`, `distances`, outward `normals`, and the boolean
+  `in_selection_mask` (true where the nearest face belongs to `selection` and
+  lies within `maximum_distance`).
+
 ## Choosing another geometry route
 
 Use fixed-topology B-Rep realization when stable CAD charts and source-face
