@@ -1675,7 +1675,6 @@ def _align_closed_section_records(
     return tuple(aligned)
 
 
-@checked
 def unify_bspline_curves(
     curves: Sequence[SectionInput],
     /,

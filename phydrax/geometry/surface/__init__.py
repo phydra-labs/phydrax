@@ -5,7 +5,7 @@
 """Authoritative surface geometry, triangle arrangements, Booleans, and audits."""
 
 from importlib import import_module
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from ..._jax_config import process_numerics
 from ._contracts import (
@@ -138,6 +138,17 @@ _EXPORT_GROUPS = (
             "SurfaceRepairStatus",
         ),
     ),
+    (
+        "._selectors",
+        (
+            "SurfaceQuadratureMapping",
+            "map_quadrature_to_surface_selection",
+            "select_surface_facets_by_box",
+            "select_surface_facets_by_normal_cone",
+            "select_surface_facets_by_plane",
+            "select_surface_facets_by_predicate",
+        ),
+    ),
 )
 from ._intersection import (
     intersect_plane_surface,
@@ -147,6 +158,17 @@ from ._intersection import (
     PlaneSurfaceSection,
 )
 from ._model import SurfaceModel, SurfaceRealization
+
+
+if TYPE_CHECKING:
+    from ._selectors import (
+        map_quadrature_to_surface_selection as map_quadrature_to_surface_selection,
+        select_surface_facets_by_box as select_surface_facets_by_box,
+        select_surface_facets_by_normal_cone as select_surface_facets_by_normal_cone,
+        select_surface_facets_by_plane as select_surface_facets_by_plane,
+        select_surface_facets_by_predicate as select_surface_facets_by_predicate,
+        SurfaceQuadratureMapping as SurfaceQuadratureMapping,
+    )
 
 
 _EXPORT_MODULE_BY_NAME = {
