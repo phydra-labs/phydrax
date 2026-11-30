@@ -296,3 +296,181 @@ def test_resilient_one_shot_solve_has_the_dense_mathematical_derivative() -> Non
     expected = jax.grad(dense)(diagonal)
 
     assert jnp.allclose(actual, expected, rtol=1e-10, atol=1e-11)
+
+
+def test_symmetric_jacobi_equilibration_sparse_congruence_and_zero_materialization() -> (
+    None
+):
+    space = la.ArraySpace((4,), dtype=jnp.float64)
+    dense = jnp.asarray(
+        [
+            [1.0e-4, 1.0e-2, 0.0, 0.0],
+            [1.0e-2, 4.0, -1.0, 0.0],
+            [0.0, -1.0, 2.5e3, 1.0e3],
+            [0.0, 0.0, 1.0e3, 1.0e6],
+        ],
+        dtype=jnp.float64,
+    )
+    rows, cols = jnp.nonzero(dense)
+    relation = phx.sparse.EdgeRelation(cols, rows, source_size=4, target_size=4)
+    operator = phx.sparse.SparseCoordinateOperator(
+        relation,
+        dense[rows, cols],
+        source=space,
+        target=space,
+        properties=_positive_definite_properties(),
+        operator_id="sym-jacobi-sparse-spd",
+    )
+    problem = la.LinearSystem(operator, problem_id="sym-jacobi-problem")
+    tight_mat = la.MaterializationPolicy(max_entries=1, max_bytes=8)
+    policy = la.ResilientSolvePolicy(
+        la.LinearSolvePolicy(
+            la.PCG(),
+            tolerance=la.TolerancePolicy(relative=1e-12, absolute=1e-14, max_steps=20),
+            failure=la.FailurePolicy("status"),
+        ),
+        equilibration=la.EquilibrationPolicy(
+            "symmetric-jacobi",
+            materialization=tight_mat,
+        ),
+        refinement=la.RefinementPolicy(
+            max_steps=2,
+            tolerance=la.TolerancePolicy(relative=1e-10, absolute=1e-12),
+        ),
+        failure=la.FailurePolicy("status"),
+    )
+
+    plan = la.plan_resilient_solve(problem, policy)
+    assert plan.cost.materialization_bytes == 0
+    prepared = la.prepare_resilient_solve(problem, plan)
+    assert prepared.transformed_operator.congruence
+    assert prepared.transformed_operator.properties.certifies("self_adjoint")
+    assert prepared.transformed_operator.properties.certifies("positive_definite")
+    assert bool(prepared.transform.converged)
+    assert int(prepared.transform.steps) == 1
+    assert jnp.allclose(prepared.transform.left_scale, prepared.transform.right_scale)
+    assert jnp.allclose(
+        la.assemble_diagonal(prepared.transformed_operator),
+        jnp.ones((4,), dtype=jnp.float64),
+    )
+    assert jnp.isnan(prepared.condition_before)
+    assert jnp.isnan(prepared.condition_after)
+
+    rhs = jnp.asarray([1.0, -2.0, 3.0, -4.0], dtype=jnp.float64)
+    result = la.solve_resilient(prepared, rhs)
+    compiled = jax.jit(la.solve_resilient)(prepared, rhs)
+    expected = jnp.linalg.solve(dense, rhs)
+    assert bool(result.successful)
+    assert jnp.allclose(result.value, expected, rtol=1e-9, atol=1e-9)
+    assert jnp.allclose(compiled.value, expected, rtol=1e-9, atol=1e-9)
+
+    updated_dense = dense + jnp.diag(jnp.asarray([1.0e-4, 1.0, 5.0e2, 2.0e5]))
+    updated_problem = la.LinearSystem(
+        phx.sparse.SparseCoordinateOperator(
+            relation,
+            updated_dense[rows, cols],
+            source=space,
+            target=space,
+            properties=_positive_definite_properties(),
+            operator_id="sym-jacobi-sparse-spd",
+        ),
+        problem_id="sym-jacobi-problem",
+    )
+    refreshed = la.refresh_resilient_solve(prepared, updated_problem)
+    assert int(refreshed.numeric_version) == 1
+    refreshed_result = la.solve_resilient(refreshed, rhs)
+    assert bool(refreshed_result.successful)
+    assert jnp.allclose(
+        refreshed_result.value,
+        jnp.linalg.solve(updated_dense, rhs),
+        rtol=1e-9,
+        atol=1e-9,
+    )
+
+    # diagnose_condition=True reports improved condition number and spreads.
+    diag_policy = la.ResilientSolvePolicy(
+        la.LinearSolvePolicy(
+            la.PCG(),
+            tolerance=la.TolerancePolicy(relative=1e-12, max_steps=20),
+            failure=la.FailurePolicy("status"),
+        ),
+        equilibration=la.EquilibrationPolicy(
+            "symmetric-jacobi",
+            diagnose_condition=True,
+        ),
+        failure=la.FailurePolicy("status"),
+    )
+    diag_prepared = la.prepare_resilient_solve(problem, diag_policy)
+    assert diag_prepared.plan.cost.materialization_bytes > 0
+    assert float(diag_prepared.condition_after) < float(diag_prepared.condition_before)
+    assert jnp.isfinite(diag_prepared.transform.row_spread)
+    assert jnp.isfinite(diag_prepared.transform.column_spread)
+
+    # Zero diagonal entry falls back to scale 1.0 and clipping bounds apply.
+    zero_diag = la.DenseLinearOperator(
+        jnp.asarray([[0.0, 1.0], [1.0, 1.0e8]], dtype=jnp.float64)
+    )
+    bounded_prepared = la.prepare_resilient_solve(
+        la.LinearSystem(zero_diag),
+        _status_policy(
+            la.EquilibrationPolicy(
+                "symmetric-jacobi",
+                minimum_scale=1.0e-2,
+                maximum_scale=1.0e2,
+            )
+        ),
+    )
+    assert jnp.allclose(
+        bounded_prepared.transform.left_scale,
+        jnp.asarray([1.0, 1.0e-2], dtype=jnp.float64),
+    )
+
+
+def test_symmetric_jacobi_equilibration_validation_refuses_unsupported_operators() -> (
+    None
+):
+    space = la.ArraySpace((2,), dtype=jnp.float64)
+    matrix = jnp.asarray([[4.0, 1.0], [1.0, 3.0]], dtype=jnp.float64)
+    matrix_free = la.FunctionLinearOperator(
+        lambda value: matrix @ value,
+        source=space,
+        target=space,
+        transpose_action=lambda value: matrix.T @ value,
+    )
+    sym_jacobi = la.ResilientSolvePolicy(
+        la.LinearSolvePolicy(la.GMRES()),
+        equilibration=la.EquilibrationPolicy("symmetric-jacobi"),
+    )
+    with pytest.raises(ValueError, match="diagonal assembly"):
+        la.plan_resilient_solve(la.LinearSystem(matrix_free), sym_jacobi)
+
+    complex_op = la.DenseLinearOperator(
+        jnp.asarray([[4.0 + 0.0j, 1.0j], [-1.0j, 3.0 + 0.0j]], dtype=jnp.complex128)
+    )
+    with pytest.raises(ValueError, match="real coordinate"):
+        la.plan_resilient_solve(la.LinearSystem(complex_op), sym_jacobi)
+
+    metric = la.DenseLinearOperator(
+        jnp.asarray([[2.0, 0.5], [0.5, 2.0]], dtype=jnp.float64),
+        properties=_positive_definite_properties(),
+    )
+    non_diag_space = la.ArraySpace(
+        (2,),
+        dtype=jnp.float64,
+        pairing=la.OperatorPairing(
+            metric,
+            inverse_action=lambda value: jnp.linalg.solve(metric.matrix, value),
+        ),
+    )
+    non_diag_op = la.DenseLinearOperator(
+        matrix, source=non_diag_space, target=non_diag_space
+    )
+    with pytest.raises(ValueError, match="diagonal-pairing"):
+        la.plan_resilient_solve(la.LinearSystem(non_diag_op), sym_jacobi)
+
+    with pytest.raises(ValueError, match="only valid for explicit"):
+        la.EquilibrationPolicy(
+            "symmetric-jacobi",
+            left_scale=jnp.ones((2,)),
+            right_scale=jnp.ones((2,)),
+        )

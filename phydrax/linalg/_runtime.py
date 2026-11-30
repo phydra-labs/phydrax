@@ -879,10 +879,11 @@ def _solve_prepared(
         residual_norm / rhs_norm,
         residual_norm,
     )
-    roundoff_relative = (
+    roundoff_relative = jnp.asarray(
         10.0
         * jnp.finfo(canonical_rhs.real.dtype).eps
-        * float(_solve_dimension(prepared, problem.operator))
+        * float(_solve_dimension(prepared, problem.operator)),
+        dtype=rhs_norm.dtype,
     )
     relative_tolerance = (
         prepared.plan.policy.tolerance.relative
@@ -894,14 +895,8 @@ def _solve_prepared(
         if control is None or control.absolute_tolerance is None
         else control.absolute_tolerance
     )
-    relative_tolerance = jnp.asarray(
-        relative_tolerance,
-        dtype=rhs_norm.dtype if type(relative_tolerance) is float else None,
-    )
-    absolute_tolerance = jnp.asarray(
-        absolute_tolerance,
-        dtype=rhs_norm.dtype if type(absolute_tolerance) is float else None,
-    )
+    relative_tolerance = jnp.asarray(relative_tolerance, dtype=rhs_norm.dtype)
+    absolute_tolerance = jnp.asarray(absolute_tolerance, dtype=rhs_norm.dtype)
     effective_relative = jnp.maximum(
         relative_tolerance,
         roundoff_relative,
@@ -1965,16 +1960,20 @@ def _solve_prepared_transformed(
         prepared, transformed_operator.target, canonical_rhs
     )
     relative = jnp.where(rhs_norm > 0.0, residual_norm / rhs_norm, residual_norm)
-    roundoff_relative = (
+    roundoff_relative = jnp.asarray(
         10.0
         * jnp.finfo(canonical_rhs.real.dtype).eps
-        * float(_solve_dimension(prepared, original))
+        * float(_solve_dimension(prepared, original)),
+        dtype=rhs_norm.dtype,
     )
     effective_relative = jnp.maximum(
-        prepared.plan.policy.tolerance.relative,
+        jnp.asarray(prepared.plan.policy.tolerance.relative, dtype=rhs_norm.dtype),
         roundoff_relative,
     )
-    threshold = prepared.plan.policy.tolerance.absolute + effective_relative * rhs_norm
+    threshold = (
+        jnp.asarray(prepared.plan.policy.tolerance.absolute, dtype=rhs_norm.dtype)
+        + effective_relative * rhs_norm
+    )
     status = jnp.where(
         (backend.status == int(LinearSolveStatus.SUCCESS)) & (residual_norm > threshold),
         int(LinearSolveStatus.RESIDUAL_TOO_LARGE),
