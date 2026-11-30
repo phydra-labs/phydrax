@@ -4,6 +4,13 @@
 
 """Robot-model adaptation, kinematics, environments, and backend boundaries."""
 
+from ...discretization.particle._rigid_joint_laws import (
+    ElectromechanicalJointMotorPlan,
+    ElectromechanicalMotorEvaluation,
+    ElectromechanicalMotorLedger,
+    ElectromechanicalMotorStepResult,
+    PreparedElectromechanicalJointMotors,
+)
 from ._analytic_wrap import (
     AnalyticWrapEvaluation,
     AnalyticWrapEvidence,
@@ -25,9 +32,13 @@ from ._articulated_plant import (
     ArticulatedPlantState,
     ArticulatedPlantStatus,
     ArticulatedPlantStepEvidence,
+    ArticulatedPlantStepPolicy,
+    ArticulatedPlantStepResult,
     NativeArticulatedPlantPlan,
+    pool_execution_signature,
     prepare_articulated_plant,
     PreparedArticulatedPlant,
+    PreparedPlantContactStep,
 )
 from ._backend import (
     ObservationFreshness,
@@ -66,6 +77,14 @@ from ._fixed_body_route import (
     FixedBodyRoutePlan,
     FixedBodyRoutePullbackEvidence,
     PreparedFixedBodyRoute,
+)
+from ._heterogeneous_workset import (
+    articulated_workset_signature,
+    HeterogeneousArticulatedWorksetPlan,
+    HeterogeneousWorksetMember,
+    HeterogeneousWorksetResetResult,
+    HeterogeneousWorksetStepResult,
+    PreparedHeterogeneousArticulatedWorkset,
 )
 from ._hybrid_soft import (
     AbstractHybridPlantPort,
@@ -145,7 +164,9 @@ from ._mujoco_model import (
 )
 from ._native_model import (
     AbstractRobotSourceEvidence,
+    graft_rigid_payload,
     lower_native_robot_tree,
+    mount_spinner_rotor,
     NativeRobotModel,
     NativeRobotModelManifest,
     NativeTreeJoint,
@@ -168,6 +189,15 @@ from ._opensim_cylinder_wrap import (
     OpenSimCylinderWrapState,
     OpenSimCylinderWrapStatus,
     PreparedOpenSimCylinderRouteWrap,
+)
+from ._rollout_diagnostics import (
+    analyze_rollout_health,
+    diagnose_initial_model_health,
+    diagnose_timestep_scaling,
+    InitialModelHealthReport,
+    RolloutHealthPolicy,
+    RolloutHealthReport,
+    TimestepScalingReport,
 )
 from ._soft_fem import (
     FEM_ATOMIC_REPLAY_CAPABILITY_ID,
@@ -289,6 +319,8 @@ from ._urdf import (
     URDFJointStopPolicy,
     URDFLinkEvidence,
     URDFStaticPlane,
+    URDFTransmissionEvidence,
+    URDFTransmissionPolicy,
 )
 
 
@@ -325,10 +357,15 @@ __all__ = [
     "mujoco_host_availability",
     "prepare_articulated_plant",
     "AbstractRobotSourceEvidence",
+    "ElectromechanicalJointMotorPlan",
+    "ElectromechanicalMotorEvaluation",
+    "ElectromechanicalMotorLedger",
+    "ElectromechanicalMotorStepResult",
     "NativeRobotModel",
     "NativeRobotModelManifest",
     "NativeTreeJoint",
     "NativeTreeJointKind",
+    "PreparedElectromechanicalJointMotors",
     "PreparedNativeRobotModel",
     "RobotCollisionGeometryPlan",
     "RobotContactLaw",
@@ -339,7 +376,11 @@ __all__ = [
     "URDFJointMotor",
     "URDFJointStopPolicy",
     "URDFStaticPlane",
+    "URDFTransmissionEvidence",
+    "URDFTransmissionPolicy",
+    "graft_rigid_payload",
     "lower_native_robot_tree",
+    "mount_spinner_rotor",
     "CylinderWrapSide",
     "OpenSimCylinderRouteWrapPlan",
     "OpenSimCylinderWrapCandidate",
@@ -545,4 +586,21 @@ __all__ = [
     "prepare_soft_observation_plan",
     "route_attachment_wrench",
     "transform_attachment_frame",
+    "ArticulatedPlantStepPolicy",
+    "ArticulatedPlantStepResult",
+    "HeterogeneousArticulatedWorksetPlan",
+    "HeterogeneousWorksetMember",
+    "HeterogeneousWorksetResetResult",
+    "HeterogeneousWorksetStepResult",
+    "InitialModelHealthReport",
+    "PreparedHeterogeneousArticulatedWorkset",
+    "PreparedPlantContactStep",
+    "RolloutHealthPolicy",
+    "RolloutHealthReport",
+    "TimestepScalingReport",
+    "analyze_rollout_health",
+    "articulated_workset_signature",
+    "diagnose_initial_model_health",
+    "diagnose_timestep_scaling",
+    "pool_execution_signature",
 ]

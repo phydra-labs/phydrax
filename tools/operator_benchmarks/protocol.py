@@ -1452,7 +1452,7 @@ def audit_geometry_scenario(
     quadrature_conservative = True
     boundary_data_consistent = True
     for batch, target in records:
-        source = batch.input("forcing")
+        source = batch.function_input("forcing")
         source_coordinates = host(source.coordinates)
         query_coordinates = host(batch.require_single_query().coordinates)
         case_count = int(np.prod(batch.case_shape, dtype=np.int64))
@@ -1473,7 +1473,8 @@ def audit_geometry_scenario(
                 rtol=float(tolerance),
                 atol=float(tolerance),
             )
-        for samples in batch.inputs.values():
+        for name in batch.inputs:
+            samples = batch.function_input(name)
             weights = host(samples.quadrature_weights)
             quadrature_positive &= bool(
                 np.all(np.isfinite(weights)) and np.all(weights > 0.0)
@@ -1487,10 +1488,10 @@ def audit_geometry_scenario(
                 )
             )
 
-        indicator = host(batch.input("boundary_indicator").values).reshape(
+        indicator = host(batch.function_input("boundary_indicator").values).reshape(
             (case_count, -1)
         )
-        boundary_value = host(batch.input("boundary_value").values).reshape(
+        boundary_value = host(batch.function_input("boundary_value").values).reshape(
             (case_count, -1)
         )
         source_coordinates = source_coordinates.reshape((case_count, -1, 2))
@@ -1571,43 +1572,55 @@ def audit_geometry_scenario(
         sensor = evaluations["sensor_dropout"].batch
         boundary = evaluations["boundary_condition_shift"].batch
         shifts_isolated &= all(
-            same(nominal.input(name).coordinates, independent.input(name).coordinates)
-            and same(nominal.input(name).values, independent.input(name).values)
+            same(
+                nominal.function_input(name).coordinates,
+                independent.function_input(name).coordinates,
+            )
+            and same(
+                nominal.function_input(name).values,
+                independent.function_input(name).values,
+            )
             for name in required_inputs
         )
         shifts_isolated &= (
             nominal.require_single_query().sample_shape
             != independent.require_single_query().sample_shape
-            and nominal.input("forcing").sample_shape
-            != resolution.input("forcing").sample_shape
+            and nominal.function_input("forcing").sample_shape
+            != resolution.function_input("forcing").sample_shape
             and nominal.require_single_query().sample_shape
             != resolution.require_single_query().sample_shape
         )
-        shifts_isolated &= nominal.input("forcing").sample_shape == geometry.input(
+        shifts_isolated &= nominal.function_input(
             "forcing"
-        ).sample_shape and not same(
-            nominal.input("forcing").coordinates,
-            geometry.input("forcing").coordinates,
+        ).sample_shape == geometry.function_input("forcing").sample_shape and not same(
+            nominal.function_input("forcing").coordinates,
+            geometry.function_input("forcing").coordinates,
         )
         shifts_isolated &= all(
-            same(nominal.input(name).coordinates, sensor.input(name).coordinates)
-            and same(nominal.input(name).values, sensor.input(name).values)
+            same(
+                nominal.function_input(name).coordinates,
+                sensor.function_input(name).coordinates,
+            )
+            and same(
+                nominal.function_input(name).values,
+                sensor.function_input(name).values,
+            )
             for name in required_inputs
         )
-        sensor_mask = host(sensor.input("forcing").mask)
+        sensor_mask = host(sensor.function_input("forcing").mask)
         shifts_isolated &= bool(np.any(~sensor_mask) and np.any(sensor_mask))
         shifts_isolated &= (
             same(
-                nominal.input("forcing").coordinates,
-                boundary.input("forcing").coordinates,
+                nominal.function_input("forcing").coordinates,
+                boundary.function_input("forcing").coordinates,
             )
             and same(
-                nominal.input("diffusivity").values,
-                boundary.input("diffusivity").values,
+                nominal.function_input("diffusivity").values,
+                boundary.function_input("diffusivity").values,
             )
             and not same(
-                nominal.input("forcing").values,
-                boundary.input("forcing").values,
+                nominal.function_input("forcing").values,
+                boundary.function_input("forcing").values,
             )
         )
 
@@ -1725,7 +1738,7 @@ def _batch_case_features(batch: phx.nn.operator.OperatorBatch, /) -> np.ndarray 
     case_count = int(np.prod(batch.case_shape, dtype=np.int64))
     parts = []
     for name in sorted(batch.inputs):
-        values = batch.input(name).values
+        values = batch.function_input(name).values
         if values is not None:
             parts.append(
                 np.asarray(jax.device_get(values), dtype=np.float64).reshape(
@@ -2297,7 +2310,8 @@ class _NormalizedOperator(eqx.Module):
             name: (location, scale) for name, location, scale in self.input_statistics
         }
         inputs = {}
-        for name, samples in batch.inputs.items():
+        for name in batch.inputs:
+            samples = batch.function_input(name)
             values = samples.values
             if values is not None:
                 values = jnp.asarray(values)
@@ -2354,7 +2368,8 @@ def _normalization_statistics(
     /,
 ) -> Any:
     statistics = []
-    for name, samples in scenario.train_batch.inputs.items():
+    for name in scenario.train_batch.inputs:
+        samples = scenario.train_batch.function_input(name)
         if samples.values is None:
             raise ValueError("Operator normalization requires valued inputs.")
         values = jnp.asarray(samples.values)

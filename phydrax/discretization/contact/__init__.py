@@ -28,6 +28,7 @@ _DEFERRED_EXPORTS = {
     "prepare_contact_stencil_batch": "._stencils",
     "empty_contact_stencil_batch": "._stencils",
     "pack_contact_stencil_batch": "._stencils",
+    "ContactCapacityWatermarks": "._search",
     "ContactRouteLayouts": "._search",
     "HostContactSearchEvidence": "._search",
     "HostContactSearchResult": "._search",
@@ -46,6 +47,10 @@ _DEFERRED_EXPORTS = {
     "CompiledContactSearchEvidence": "._compiled_search",
     "CompiledContactSearchPlan": "._compiled_search",
     "CompiledContactSearchResult": "._compiled_search",
+    "ConfinementWitnessEvaluation": "._confinement_geometry",
+    "ConfinementWitnessReason": "._confinement_geometry",
+    "ContinuousSupportConfinementWitnessPlan": "._confinement_geometry",
+    "VesselConfinementGeometry": "._confinement_geometry",
     "LBVHContactSearchEvidence": "._compiled_search",
     "LBVHContactSearchPlan": "._compiled_search",
     "LBVHContactSearchResult": "._compiled_search",
@@ -201,6 +206,12 @@ if TYPE_CHECKING:
         LBVHContactSearchResult,
         PreparedRouteCandidates,
     )
+    from ._confinement_geometry import (
+        ConfinementWitnessEvaluation,
+        ConfinementWitnessReason,
+        ContinuousSupportConfinementWitnessPlan,
+        VesselConfinementGeometry,
+    )
     from ._distance import (
         contact_tangent_basis,
         ContactDistanceEvaluation,
@@ -321,6 +332,7 @@ if TYPE_CHECKING:
     )
     from ._search import (
         ContactCandidateEpoch,
+        ContactCapacityWatermarks,
         ContactRouteLayouts,
         ContactSearchLimits,
         ContactSearchStatus,
@@ -381,6 +393,10 @@ __all__ = [
     "CompiledContactSearchEvidence",
     "CompiledContactSearchPlan",
     "CompiledContactSearchResult",
+    "ConfinementWitnessEvaluation",
+    "ConfinementWitnessReason",
+    "ContinuousSupportConfinementWitnessPlan",
+    "VesselConfinementGeometry",
     "LBVHContactSearchEvidence",
     "LBVHContactSearchPlan",
     "LBVHContactSearchResult",
@@ -507,6 +523,7 @@ __all__ = [
     "ContactRouteKeySchema",
     "ContactStencilLayout",
     "ContactStencilPacking",
+    "ContactCapacityWatermarks",
     "ContactRouteLayouts",
     "HostContactSearchEvidence",
     "HostContactSearchResult",

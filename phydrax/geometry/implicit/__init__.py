@@ -64,6 +64,18 @@ from ._realization import (
     ImplicitSurfacePlan,
     ImplicitSurfaceRealization,
 )
+from ._reinitialization import (
+    audit_surface_distance_trust,
+    BoundaryPatchBlendProfile,
+    ImplicitBoundaryPatchBlend,
+    reinitialize_sdf_exact,
+    reinitialize_sdf_pde,
+    RussoSmerekaPolicy,
+    SDFReinitializationEvidence,
+    SDFReinitializationMethod,
+    SurfaceDistanceTrustEvidence,
+    SurfaceDistanceTrustPolicy,
+)
 
 
 __all__ = [
@@ -76,6 +88,8 @@ __all__ = [
     "AdaptiveImplicitSurfaceStatus",
     "AnalyticImplicitFamily",
     "AnalyticImplicitProfile",
+    "BoundaryPatchBlendProfile",
+    "ImplicitBoundaryPatchBlend",
     "ImplicitCurveEvidence",
     "ImplicitCurvePlan",
     "ImplicitCurveRealization",
@@ -97,6 +111,12 @@ __all__ = [
     "PeriodicImplicitSurface",
     "PeriodicLatticeMetrics",
     "PeriodicSurfaceTopology",
+    "RussoSmerekaPolicy",
+    "SDFReinitializationEvidence",
+    "SDFReinitializationMethod",
+    "SurfaceDistanceTrustEvidence",
+    "SurfaceDistanceTrustPolicy",
+    "audit_surface_distance_trust",
     "discover_implicit_curve",
     "ImplicitCoverVolume",
     "ImplicitVolumeClass",
@@ -111,4 +131,6 @@ __all__ = [
     "ParametricChartOutcome",
     "discover_clipped_implicit_surface",
     "discover_parametric_chart_curve",
+    "reinitialize_sdf_exact",
+    "reinitialize_sdf_pde",
 ]

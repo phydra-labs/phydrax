@@ -293,14 +293,14 @@ def test_cochain_contracts() -> None:
         (first, second),
         case_axis="case",
     )
-    padded = phx.nn.operator.pad_function_samples(first.input("edge_source"), 7)
+    padded = phx.nn.operator.pad_function_samples(first.function_input("edge_source"), 7)
     graph = phx.nn.operator.materialize_operator_fields(restacked, _fields())
 
-    topology = restacked.input("edge_source").topology
+    topology = restacked.function_input("edge_source").topology
     query_topology = restacked.query("vertex_query").topology
     padded_topology = padded.topology
-    restacked_values = restacked.input("edge_source").values
-    batch_values = batch.input("edge_source").values
+    restacked_values = restacked.function_input("edge_source").values
+    batch_values = batch.function_input("edge_source").values
     assert topology is not None
     assert query_topology is not None
     assert padded_topology is not None

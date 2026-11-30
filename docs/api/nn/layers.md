@@ -29,6 +29,10 @@ Low-level model building blocks.
       execution share one reset and padding contract.
     - `MeasureNormalizedConvND` separates learned signed kernels from non-negative
       physical quadrature and observation masks.
+    - `RotaryPositionEmbedding` applies orthogonal multi-axis rotary encodings
+      over discrete indices or continuous N-dimensional coordinates without
+      allocating trainable parameters; `attend_with_rotary` pairs it with
+      `MeasureAwareAttention` and optional hoisted KV caches.
 
 `MeasureNormalizedConvND` keeps zero extension as its ordinary default and
 offers an explicit circular mode for periodic same-size fields. Circular
@@ -125,6 +129,43 @@ cluster-projector inspection API instead. The construction follows
         members:
             - __init__
             - __call__
+
+---
+
+## Rotary position embeddings
+
+`RotaryPositionEmbedding` implements continuous or discrete multi-axis rotary
+position embeddings (ND-RoPE). Each attention head of width `head_dim` is
+partitioned into `coord_dim` axial groups of
+`pairs_per_axis = head_dim // (2 * coord_dim)` orthogonal 2D rotation planes,
+leaving any trailing `head_dim - 2 * coord_dim * pairs_per_axis` channels
+unrotated. Because each 2D rotation is orthogonal and linear in phase,
+query–key dot products depend only on relative coordinate displacements and
+preserve head norms.
+
+`apply` accepts rank-4 `(batch, tokens, heads, head_dim)` tensors paired with
+rank-1 discrete 1D indices or rank-2/rank-3 continuous coordinate arrays.
+Non-finite coordinates on masked slots are zeroed before trigonometric
+evaluation so padded tokens cannot contaminate forward outputs or higher-order
+derivatives. The inverse frequency table inherits `NonTrainableState` so
+ordinary optimizer partitions keep it fixed; keyword-only `dtype` selects its
+real floating precision (`None` preserves JAX's default floating dtype).
+
+`attend_with_rotary` wraps `MeasureAwareAttention` with optional rotary
+embeddings and pre-projected, pre-rotated `(projected_key, projected_value)`
+cache tensors so repeated query evaluations reuse source projections without
+recomputing keys or values.
+
+::: phydrax.nn.layers.RotaryPositionEmbedding
+    options:
+        members:
+            - __init__
+            - rotated_dim
+            - apply
+
+---
+
+::: phydrax.nn.layers.attend_with_rotary
 
 ---
 

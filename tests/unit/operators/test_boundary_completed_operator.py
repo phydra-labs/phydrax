@@ -423,7 +423,7 @@ def test_public_exports_contracts_fingerprints_and_fail_closed() -> None:
     assert ext_a.required_inputs == ("dn_u",)
 
     call_ext = CallableBoundaryDataExtractor(
-        lambda b: {"dn_u": b.input("dn_u").values},
+        lambda b: {"dn_u": b.function_input("dn_u").values},
         required_inputs=("dn_u",),
         identity="test.callable.dn_u",
     )
@@ -983,7 +983,7 @@ def test_prepared_context_runs_gr_once_per_batch_and_matches_fd_derivatives() ->
 
     def _counting_extract(b: OperatorBatch) -> Mapping[str, Any]:
         gr_extract_counter.record_python()
-        vals = b.input("dn_u").values
+        vals = b.function_input("dn_u").values
         assert vals is not None
         return {"dn_u": jnp.asarray(vals, dtype=jnp.float64)}
 
@@ -1378,8 +1378,12 @@ def test_functional_solver_differential_pino_with_second_order_optim(
     )
     extractor = CallableBoundaryDataExtractor(
         lambda b: {
-            "left_0": jnp.asarray(b.input("bc").values, dtype=jnp.float64)[..., 0],
-            "right:d1_u": jnp.asarray(b.input("bc").values, dtype=jnp.float64)[..., 1],
+            "left_0": jnp.asarray(b.function_input("bc").values, dtype=jnp.float64)[
+                ..., 0
+            ],
+            "right:d1_u": jnp.asarray(b.function_input("bc").values, dtype=jnp.float64)[
+                ..., 1
+            ],
         },
         required_inputs=("bc",),
         identity="1d.mixed.bc",
@@ -1517,7 +1521,7 @@ def test_implicit_stage_operator_rollout_route_preserves_boundary_and_gr() -> No
     g1_val = -0.2
 
     def _stage_extract(b: OperatorBatch) -> Mapping[str, Any]:
-        u_prev = jnp.asarray(b.input("u_prev").values, dtype=jnp.float64)
+        u_prev = jnp.asarray(b.function_input("u_prev").values, dtype=jnp.float64)
         lead = b.case_shape
         return {
             "u_prev": u_prev,
@@ -1643,7 +1647,7 @@ class _StrictLinearGridOperator(AbstractOperatorModel):
         key: EvalKey = None,
     ) -> Array:
         del key
-        values = batch.input("forcing").values
+        values = batch.function_input("forcing").values
         assert values is not None
         return self.scale * jnp.asarray(values, dtype=jnp.float64)
 
@@ -1859,7 +1863,7 @@ def test_callable_extractor_shared_keys_prevents_shape_coincidence_slicing(
     shared_weights = jnp.asarray([0.1, 0.05, 0.02, 0.01], dtype=jnp.float64)
 
     def _extract_with_shared(b: OperatorBatch) -> Mapping[str, Any]:
-        dn = b.input("dn_u").values
+        dn = b.function_input("dn_u").values
         assert dn is not None
         return {
             "dn_u": jnp.asarray(dn, dtype=jnp.float64),
@@ -1947,7 +1951,9 @@ def test_callable_extractor_missing_shared_key_fails_closed() -> None:
         case_shape=(2,),
     )
     extractor = CallableBoundaryDataExtractor(
-        lambda b: {"dn_u": jnp.asarray(b.input("dn_u").values, dtype=jnp.float64)},
+        lambda b: {
+            "dn_u": jnp.asarray(b.function_input("dn_u").values, dtype=jnp.float64)
+        },
         required_inputs=("dn_u",),
         shared_keys=("missing_key",),
         identity="missing.shared.key",
@@ -1985,7 +1991,7 @@ def test_shared_keys_avoids_broadcasting_shared_leaves_and_handles_mixed_nested_
     q_pts = _disk_interior_points(5, seed=133)
 
     def _extract_zero_copy(b: OperatorBatch) -> Mapping[str, Any]:
-        dn = b.input("dn_u").values
+        dn = b.function_input("dn_u").values
         assert dn is not None
         return {
             "dn_u": jnp.asarray(dn, dtype=jnp.float64),
@@ -2029,7 +2035,7 @@ def test_shared_keys_avoids_broadcasting_shared_leaves_and_handles_mixed_nested_
     def _trace_complete(tbl: Array) -> Any:
         ext_traced = CallableBoundaryDataExtractor(
             lambda b: {
-                "dn_u": jnp.asarray(b.input("dn_u").values, dtype=jnp.float64),
+                "dn_u": jnp.asarray(b.function_input("dn_u").values, dtype=jnp.float64),
                 "shared_table": tbl,
                 "scalar_gain": 0.5,
             },
@@ -2071,7 +2077,7 @@ def test_shared_keys_avoids_broadcasting_shared_leaves_and_handles_mixed_nested_
     const_vec = jnp.asarray([0.2, 0.3, 0.5], dtype=jnp.float64)
 
     def _extract_mixed(b: OperatorBatch) -> Mapping[str, Any]:
-        dn = b.input("dn_u").values
+        dn = b.function_input("dn_u").values
         assert dn is not None
         dn_arr = jnp.asarray(dn, dtype=jnp.float64)
         per_case_val = case_scales if b.case_shape else case_scales[0]

@@ -17,7 +17,7 @@ from ._microstructure import GrainStructure
 from ._precipitation import kwn_population_rate
 from ._profiles import materials_candidate_profiles
 from ._property import TabulatedProperty
-from ._record import MaterialRecord
+from ._record import MaterialConstant, MaterialOrigin, MaterialRecord
 from ._rve import RepresentativeVolumeElement
 from ._spatial import ConservativeMaterialTransfer, SpatialMaterialField
 from ._state import MaterialState
@@ -55,7 +55,9 @@ __all__ = [
     "LinearFE2Plan",
     "HomogenizationBound",
     "LinearMaterialCalibrationResult",
+    "MaterialConstant",
     "MaterialHistory",
+    "MaterialOrigin",
     "MaterialRecord",
     "MaterialState",
     "PropertyValidityRange",

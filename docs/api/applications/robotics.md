@@ -24,17 +24,37 @@ describe usage and evidence.
 existing particle, rigid-body, joint-graph and reduced-articulation plans and
 their zero-configuration reference with named `RobotFramePlan` frames and
 optional `ScalarJointMotorPlan`, `ScalarJointDampingPlan`,
-`ReducedJointStopPlan` and `RobotCollisionGeometryPlan` components; absent
+`ReducedJointStopPlan`, `RobotCollisionGeometryPlan`, `MimicJointCouplingPlan`,
+`JointArmaturePlan`, `ImplicitJointDrivePlan`, `JointFrictionPlan`,
+`JointVelocityLimitPlan`, and closed-loop `loop_joints` components; absent
 components are `None`, never inferred from source bounds.
 `lower_native_robot_tree` builds one from COM-centered bodies and
 `NativeTreeJoint` edges (`NativeTreeJointKind = Literal["fixed", "hinge",
-"prismatic"]`). The supported profile is three-dimensional and fixed-base with a
-fixed root of strictly positive mass; ball and distance joints, floating bases,
-loops, tendons and stateful actuators are refused. `model.prepare()` returns
-`PreparedNativeRobotModel`, binding every owner and the lifted-coordinate
-winding owner to the same reference. `RobotNameIDMap` assigns deterministic
-signed 64-bit sorted-name IDs; `NativeRobotModelManifest` records counts,
-executed capabilities and component identities of `model.model_id`.
+"prismatic", "ball", "d6"]`). Supported topologies include three-dimensional
+fixed-base trees (`root_motion="fixed"`), floating-base trees
+(`root_motion="free"`), multi-root forests (`root_body_names`, `root_motions`),
+and closed kinematic loops (`loop_joints`), with every root declared as a
+physical body of strictly positive mass (`nq != nv` whenever floating roots,
+`ball` joints, or spherical `d6` joints are present). Tendons and stateful
+actuators remain outside this profile and are refused. `model.prepare()` returns
+`PreparedNativeRobotModel`, binding every owner (including optional
+`prepared_armature` from `model.armature`) and the lifted-coordinate winding
+owner to the same reference. `graft_rigid_payload` merges a rigid tool or
+magnet payload onto an existing body frame by exact parallel-axis composition,
+and `mount_spinner_rotor` attaches a dynamic continuous-hinge spinning rotor
+(such as a rotating permanent magnet) with rotating centrifugal imbalance checks
+(when `max_spin_rate_rad_s > 0`). For standalone RL + back-EMF electromechanical
+joint actuation, `ElectromechanicalJointMotorPlan` binds a
+`phydrax.circuit.CoupledInductancePlan` or `PreparedCoupledInductance` to
+selected articulation joints and prepares `PreparedElectromechanicalJointMotors`
+with both dynamic implicit-Euler stepping (`step_dynamic`, returning
+`ElectromechanicalMotorStepResult`) and quasistatic evaluation
+(`evaluate_quasistatic`). `RobotNameIDMap` assigns deterministic signed 64-bit
+sorted-name IDs; `NativeRobotModelManifest` records counts (including
+`root_count`, `ball_count`, `d6_count`, `loop_joint_count`, `mimic_count`,
+`armature_count`, `drive_count`, `friction_joint_count`, and
+`velocity_limit_count`), executed capabilities, and component identities of
+`model.model_id`.
 
 `RobotCollisionGeometryPlan` declares body-attached positive-radius spheres and
 capsules (endpoint order defines the capsule axis) and static planes
@@ -67,7 +87,12 @@ properties are removed:
 `parse_urdf_text`/`parse_urdf_file` return `RobotAdaptation[URDFFormatEvidence]`.
 URDF supplies no contact law, actuator or physical stop: callers declare
 `URDFCollisionPolicy` (materials, link materials, `URDFStaticPlane` planes,
-exclusions), explicit `URDFJointMotor` mappings and
+exclusions), explicit `URDFJointMotor` mappings,
+`transmissions="parse"` (`URDFTransmissionPolicy = Literal["drop", "parse"]`;
+default `"drop"`) with optional `actuator_rotor_inertias` to parse
+`<transmission>` mechanical reductions into `URDFTransmissionEvidence` and
+reflected rotor inertia `N² I_rotor` lowered into `JointArmaturePlan`
+(`model.armature`), and
 `joint_stops="native-unilateral-stops"` (`URDFJointStopPolicy`; the default
 `"evidence-only"` records bounds without stops). Only URDF `<sphere>` collisions
 are lowered (`URDFCollisionEvidence`); boxes, cylinders and meshes are
@@ -78,75 +103,175 @@ compiled public `mujoco.MjModel` on the host (`mujoco_host_availability()`
 probes the optional provider) and retains no provider object. Its closed
 profile is:
 
-- exactly one jointless physical base welded to the world, positive body
-  masses, at most one hinge or slide joint per body (jointless bodies become
-  fixed edges);
+- one physical base welded to the world (`root_motion="fixed"`) or attached by a
+  compiled `mjJNT_FREE` joint (`root_motion="free"`), positive body masses, and
+  at most one hinge, slide, or ball joint per descendant body (jointless bodies
+  become fixed edges);
 - compiled COM offsets, inertial quaternions and principal inertias without an
   extra parallel-axis shift; native coordinate `qpos - qpos0`, velocity `qvel`;
-- stateless joint motors only: joint transmission, no activation dynamics,
-  fixed gain, zero bias, scalar gear, optional `ctrlrange` clamp and symmetric
-  `forcerange` (native gear `gain · gear`, effort limit `|gear| · F`);
-- executed linear DOF damping; body-origin and site frames;
-- joint position/velocity, clock and world-referenced frame
-  position/quaternion/linear/angular-velocity sensors without noise, cutoff,
-  delay, interval or history;
+- stateless joint motors (joint transmission, no activation dynamics, fixed gain,
+  zero bias, scalar gear, optional `ctrlrange` clamp and symmetric `forcerange`,
+  native gear `gain · gear`, effort limit `|gear| · F`) and affine
+  position/velocity servo actuators lowered to `ImplicitJointDrivePlan`;
+- executed linear DOF damping (`dof_damping`), reflected rotor inertia
+  (`dof_armature` lowered to `JointArmaturePlan`), and dry friction loss
+  (`dof_frictionloss` lowered to `JointFrictionPlan`);
+- closed-loop `mjEQ_CONNECT` and `mjEQ_WELD` equalities lowered to native ball
+  and fixed loop joints, and linear 1:1 `mjEQ_JOINT` equalities lowered to
+  `MimicJointCouplingPlan`;
+- body-origin and site frames; joint position/velocity, clock and
+  world-referenced frame position/quaternion/linear/angular-velocity sensors
+  without noise, cutoff, delay, interval or history;
 - with an explicit contact policy, colliding spheres, capsules and world planes.
 
-Free/ball/multi-joint bodies, flex, tendons, equalities, mocap, plugins,
+Multi-joint bodies, flex, tendons, unsupported equality types, mocap, plugins,
 activation state, history buffers, gravity compensation, fluid options,
-stiffness, armature, actuator damping/delay, servo bias, nonjoint transmissions,
-other geoms and sensors, nonzero limit margins and dry friction loss when
-executed are refused with `MujocoModelAdaptationError`. The evidence retains
-timestep, integrator, gravity and option flags; the adapter does not map MuJoCo
-integrators, `solref`/`solimp`, `condim`, margins/gaps or friction mixing.
+passive joint stiffness, actuator damping/delay, nonjoint transmissions,
+other geoms and sensors, and nonzero limit margins are refused with
+`MujocoModelAdaptationError`. The evidence retains timestep, integrator, gravity
+and option flags; the adapter does not map MuJoCo integrators, `solref`/`solimp`,
+`condim`, margins/gaps or friction mixing.
 
 `MujocoModelEvidence` separates two kinds of result. Smooth-mechanics mapping —
-bodies, inertias, joint frames and `qpos0`, motors, damping, frames, sensors —
-is the same model content (`MujocoBodyMap`, `MujocoJointMap`,
-`MujocoActuatorMap`, `MujocoSensorMap`, `coordinate_map`). Contact and limits are
-not mapped: `MujocoNativeContactTransformation` (explicit
-`RobotContactMaterialTable`, rationale) replaces MuJoCo's regularized soft
-contact by the native hard-contact law, `MujocoContactExclusion` removes every
-contact, and `MujocoJointStopTransformation` replaces regularized limits by
-native hard stops on `[range_low - qpos0, range_high - qpos0]`. Each is recorded
-as an interpretation-changing transformed or dropped loss with the caller's
-rationale as its waiver. `MujocoModelEvidence.contact_mode` is one of
-`"no-compiled-contact"`, `"excluded"` or
-`"native-inelastic-coulomb-hard-contact"`, `joint_limit_mode` one of `"none"`,
-`"disabled-in-source"` or `"native-hard-stops"`, and each `MujocoGeomMap.role`
-is `"primitive"`, `"plane"`, `"excluded-contact"` or `"non-colliding"`. A model
-with compiled contact pairs or executed limits but no policy is refused. Pair
-admission follows MuJoCo's explicit pairs, weld/parent filtering, excludes and
-`contype`/`conaffinity`, and must be all-or-none between two native bodies; the
-host pair inventory is refused before scanning when `G(G-1)/2` exceeds
-`maximum_geom_pair_checks`, and the native model keeps only sparse excluded body
-pairs.
+bodies, inertias, joint frames and `qpos0`, motors, implicit drives, damping,
+armature, friction loss, equalities, frames, sensors — is the same model content
+(`MujocoBodyMap`, `MujocoJointMap`, `MujocoActuatorMap`, `MujocoSensorMap`,
+`coordinate_map`). Contact and limits are not mapped:
+`MujocoNativeContactTransformation` (explicit `RobotContactMaterialTable`,
+rationale) replaces MuJoCo's regularized soft contact by the native hard-contact
+law, `MujocoContactExclusion` removes every contact, and
+`MujocoJointStopTransformation` replaces regularized limits by native hard stops
+on `[range_low - qpos0, range_high - qpos0]`. Each is recorded as an
+interpretation-changing transformed or dropped loss with the caller's rationale
+as its waiver. `MujocoModelEvidence.contact_mode` is one of
+`"no-compiled-contact"`, `"excluded"` or `"native-inelastic-coulomb-hard-contact"`,
+`joint_limit_mode` one of `"none"`, `"disabled-in-source"` or
+`"native-hard-stops"`, and each `MujocoGeomMap.role` is `"primitive"`, `"plane"`,
+`"excluded-contact"` or `"non-colliding"`. A model with compiled contact pairs or
+executed limits but no policy is refused. Pair admission follows MuJoCo's
+explicit pairs, weld/parent filtering, excludes and `contype`/`conaffinity`, and
+must be all-or-none between two native bodies; the host pair inventory is refused
+before scanning when `G(G-1)/2` exceeds `maximum_geom_pair_checks`, and the
+native model keeps only sparse excluded body pairs.
 
 ### Complete-state native plant
 
 `prepare_articulated_plant(model, NativeArticulatedPlantPlan(step_policy,
 gravity=..., actuation_mode=..., case_ndim=..., ...))` returns
-`PreparedArticulatedPlant`, an `AbstractDiscretePlant` over the native contact
-step. Its `ArticulatedPlantState` payload is the complete mechanical history:
-principal configuration and integer winding, velocity, contact manifold, stop
-impulses and branches, last command, transition and sensor epochs, sensor
-samples (`ArticulatedPlantSensors`), and the geometry/material revisions. The
-runtime envelope owns clock, step index and typed PRNG key. Reset admits the
-initial payload with the step's static admissibility. A step commits a case's
-whole payload, clock and key only when the native step covered the full
-requested interval and the revisions match the plan (otherwise
+`PreparedArticulatedPlant`, an `AbstractDiscretePlant` over either the certified
+position-level step (`ArticulatedContactStepPolicy`) or the opt-in single-pass
+velocity-level step (`VelocityLevelArticulatedStepPolicy`); the union types are
+`ArticulatedPlantStepPolicy`, `PreparedPlantContactStep`, and
+`ArticulatedPlantStepResult`. Optional plan flags enable fill-free sparse
+Cholesky mass (`use_sparse_mass=True`), bilateral Schur pre-elimination
+(`bilateral_policy`), and per-case dynamic parameter overrides
+(`enable_parameter_overrides=True`, `parameter_case_ndim`). Its
+`ArticulatedPlantState` payload is the complete mechanical history: principal
+configuration and integer winding, velocity, contact manifold, stop impulses and
+branches, last command, transition and sensor epochs, sensor samples
+(`ArticulatedPlantSensors`), and the geometry/material revisions. The runtime
+envelope owns clock, step index and typed PRNG key. Reset admits the initial
+payload with the step's static admissibility. A step commits a case's whole
+payload, clock and key only when the native step covered the full requested
+interval and the revisions match the plan (otherwise
 `ArticulatedPlantStatus.REVISION_MISMATCH`); failed cases keep the complete
 prior state, and `ArticulatedPlantStepEvidence` keeps every staged result.
 `observe` projects accepted states without advancing them
 (`ArticulatedPlantObservation.fresh` is `sensor_epoch == epoch`), `refresh`
 resamples sensors transactionally, and `control_view` gives lifted coordinates
 and velocity. Commands are `ArticulatedPlantCommand` in the declared actuation
-units; autonomous plants take no command. Gravity is the shared dynamic
-parameter `ArticulatedPlantParameters`; bind it with `bind_parameters()`.
-Cases are explicit leading axes (`case_ndim`) over one pure single-case
-transition. Checkpoint, restore and replay are the shared plant lifecycle.
+units; autonomous plants take no command. Dynamic plant parameters are carried in
+`ArticulatedPlantParameters` (gravity plus optional `body_mass_scale`,
+`body_inertia_scale`, `static_friction_scale`, `dynamic_friction_scale`,
+`joint_damping_scale`, and `motor_gear_scale` leaves); bind them with
+`bind_parameters()`. Cases are explicit leading axes (`case_ndim`) over one pure
+single-case transition. Checkpoint, restore and replay are the shared plant
+lifecycle.
+
+### Plant step unions, pooling, worksets, and rollout health
+
+`pool_execution_signature` and `articulated_workset_signature` derive canonical
+execution-pool signatures so compatible embodiments share compiled step paths.
+`HeterogeneousArticulatedWorksetPlan` and
+`PreparedHeterogeneousArticulatedWorkset` schedule multiple distinct
+`PreparedArticulatedPlant` or `PreparedRobotEnvironment` embodiments
+(`HeterogeneousWorksetMember`) under canonical semantic-ID ordering, restartable
+sibling-invariant PRNG addressing, and casewise failure isolation.
+`diagnose_initial_model_health`, `analyze_rollout_health`, and
+`diagnose_timestep_scaling` provide offline rest-pose conditioning, multi-step
+rollout stability/capacity/slip, and empirical timestep-refinement diagnostics.
+
+::: phydrax.applications.robotics.ArticulatedPlantStepPolicy
+
+---
+
+::: phydrax.applications.robotics.PreparedPlantContactStep
+
+---
+
+::: phydrax.applications.robotics.ArticulatedPlantStepResult
+
+---
+
+::: phydrax.applications.robotics.pool_execution_signature
+
+---
+
+::: phydrax.applications.robotics.articulated_workset_signature
+
+---
+
+::: phydrax.applications.robotics.HeterogeneousWorksetMember
+
+---
+
+::: phydrax.applications.robotics.HeterogeneousArticulatedWorksetPlan
+
+---
+
+::: phydrax.applications.robotics.PreparedHeterogeneousArticulatedWorkset
+
+---
+
+::: phydrax.applications.robotics.HeterogeneousWorksetResetResult
+
+---
+
+::: phydrax.applications.robotics.HeterogeneousWorksetStepResult
+
+---
+
+::: phydrax.applications.robotics.RolloutHealthPolicy
+
+---
+
+::: phydrax.applications.robotics.InitialModelHealthReport
+
+---
+
+::: phydrax.applications.robotics.RolloutHealthReport
+
+---
+
+::: phydrax.applications.robotics.TimestepScalingReport
+
+---
+
+::: phydrax.applications.robotics.diagnose_initial_model_health
+
+---
+
+::: phydrax.applications.robotics.analyze_rollout_health
+
+---
+
+::: phydrax.applications.robotics.diagnose_timestep_scaling
 
 ## Reduced articulation
+
+::: phydrax.discretization.ArticulationRootMotion
+
+---
 
 ::: phydrax.discretization.ReducedArticulationPlan
 
@@ -224,9 +349,13 @@ transition. Checkpoint, restore and replay are the shared plant lifecycle.
 
 ---
 
+::: phydrax.discretization.reduced_joint_reaction_wrenches
+
+---
+
 ::: phydrax.discretization.reduced_semi_implicit_velocity_euler_step
 
-## Prepared articulated inertia
+## Prepared articulated inertia, sparse Cholesky, and bilateral Schur
 
 `prepare_articulated_mass(articulation, q, policy=...)` prepares the ABA inertia
 factors of `M(q)` once: transforms, motion subspaces, articulated inertias,
@@ -240,9 +369,17 @@ matrix. `apply_inverse` accepts one vector or an explicit RHS axis (bounded by
 `ArticulatedMassPolicy.maximum_rhs`), certifies each residual and returns zero
 `value` with an inspectable `candidate` on failure; `is_current` and the
 `STALE_BINDING` status refuse a different configuration or inertia.
-`reduced_forward_dynamics(..., mass_policy=...)` returns the factor it used in
-`ReducedForwardDynamicsResult.mass`; without an explicit policy its pivot
-acceptance keeps the former finite-positive rule.
+`extract_active_body_mobility` returns exact 6×6 active-body spatial mobility
+blocks `B_{ab} = J_a M̃⁻¹ J_bᵀ` without dense mass assembly.
+`prepare_sparse_articulated_mass` builds exact fill-free leaf-first reverse-DFS
+Cholesky factors `L` and `L⁻¹` (`PreparedSparseArticulatedMass`) and
+`whiten_constraint_rows` produces `O(m · depth)` mass-whitened contact rows
+`Z_i = J_i Pᵀ L⁻ᵀ`. `prepare_bilateral_constraints` pre-eliminates closed-loop
+and mimic constraints via exact Schur complements (`M_c⁻¹`), and
+`recover_bilateral_impulses` certifies the recovered multipliers and post-impulse
+velocity. `reduced_forward_dynamics(..., mass_policy=...)` returns the factor it
+used in `ReducedForwardDynamicsResult.mass`; without an explicit policy its
+pivot acceptance keeps the former finite-positive rule.
 
 ::: phydrax.discretization.prepare_articulated_mass
 
@@ -289,6 +426,66 @@ acceptance keeps the former finite-positive rule.
 ---
 
 ::: phydrax.discretization.ArticulatedMassStatus
+
+---
+
+::: phydrax.discretization.ActiveBodyMobilityResult
+
+---
+
+::: phydrax.discretization.extract_active_body_mobility
+
+---
+
+::: phydrax.discretization.ArticulatedSparseTopology
+
+---
+
+::: phydrax.discretization.PreparedSparseArticulatedMass
+
+---
+
+::: phydrax.discretization.SparseArticulatedInverseMassOperator
+
+---
+
+::: phydrax.discretization.MassWhitenedRows
+
+---
+
+::: phydrax.discretization.prepare_sparse_articulated_mass
+
+---
+
+::: phydrax.discretization.whiten_constraint_rows
+
+---
+
+::: phydrax.discretization.BilateralSchurPolicy
+
+---
+
+::: phydrax.discretization.BilateralSchurEvidence
+
+---
+
+::: phydrax.discretization.PreparedBilateralConstraints
+
+---
+
+::: phydrax.discretization.ConstrainedArticulatedInverseMassOperator
+
+---
+
+::: phydrax.discretization.BilateralRecoveryResult
+
+---
+
+::: phydrax.discretization.prepare_bilateral_constraints
+
+---
+
+::: phydrax.discretization.recover_bilateral_impulses
 
 ## COM-centered rigid inertial realization
 

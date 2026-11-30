@@ -5,6 +5,7 @@
 
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -712,3 +713,549 @@ next_epoch = refine_tensor_hp_cells(epoch.topology, epoch.geometry, np.asarray([
 assert next_epoch.topology.active_count == 8
 """
     subprocess.run([sys.executable, "-c", script, str(path), epoch.epoch_id], check=True)
+
+
+def _grid_quad_mesh_2x2() -> CellMesh:
+    coordinates = jnp.asarray(
+        tuple((float(x), float(y)) for y in range(3) for x in range(3)),
+        dtype=jnp.float64,
+    )
+
+    def idx(x: int, y: int) -> int:
+        return y * 3 + x
+
+    cells = tuple(
+        (idx(ix, iy), idx(ix + 1, iy), idx(ix + 1, iy + 1), idx(ix, iy + 1))
+        for iy in range(2)
+        for ix in range(2)
+    )
+    return CellMesh(
+        coordinates,
+        (
+            CellBlock(
+                "quads",
+                "quadrilateral",
+                jnp.asarray(cells, dtype=jnp.int32),
+                global_ids=jnp.asarray((10, 20, 30, 40), dtype=jnp.int64),
+            ),
+        ),
+    )
+
+
+def _grid_hex_mesh_2x2x1() -> CellMesh:
+    coordinates = jnp.asarray(
+        tuple(
+            (float(x), float(y), float(z))
+            for z in range(2)
+            for y in range(3)
+            for x in range(3)
+        ),
+        dtype=jnp.float64,
+    )
+
+    def idx(x: int, y: int, z: int) -> int:
+        return z * 9 + y * 3 + x
+
+    cells = tuple(
+        (
+            idx(ix, iy, 0),
+            idx(ix + 1, iy, 0),
+            idx(ix + 1, iy + 1, 0),
+            idx(ix, iy + 1, 0),
+            idx(ix, iy, 1),
+            idx(ix + 1, iy, 1),
+            idx(ix + 1, iy + 1, 1),
+            idx(ix, iy + 1, 1),
+        )
+        for iy in range(2)
+        for ix in range(2)
+    )
+    return CellMesh(
+        coordinates,
+        (
+            CellBlock(
+                "hexes",
+                "hexahedron",
+                jnp.asarray(cells, dtype=jnp.int32),
+                global_ids=jnp.asarray((10, 20, 30, 40), dtype=jnp.int64),
+            ),
+        ),
+    )
+
+
+def _assert_constraint_map_spd_solve_consistent(
+    constraint: phx.linalg.ConstraintMap,
+    seed: int,
+) -> None:
+    full_size = constraint.full_space.size
+    reduced_size = constraint.reduced_space.size
+    basis_cols = np.asarray(
+        [
+            np.asarray(
+                constraint.prolongation.mv(jnp.eye(reduced_size, dtype=jnp.float64)[col])
+            ).reshape((-1,))
+            for col in range(reduced_size)
+        ],
+        dtype=np.float64,
+    ).T
+    rng = np.random.default_rng(seed)
+    factor = rng.normal(scale=0.1, size=(full_size, min(full_size, 12)))
+    stiffness_full = np.eye(full_size, dtype=np.float64) + factor @ factor.T
+    reduced_true = rng.normal(size=(reduced_size,))
+    full_true = np.asarray(
+        constraint.prolongation.mv(jnp.asarray(reduced_true, dtype=jnp.float64))
+    ).reshape((-1,))
+    rhs_full = stiffness_full @ full_true
+    stiffness_reduced = basis_cols.T @ stiffness_full @ basis_cols
+    rhs_reduced = np.asarray(
+        constraint.pullback_dual(jnp.asarray(rhs_full, dtype=jnp.float64))
+    ).reshape((-1,))
+    reduced_sol = np.linalg.solve(stiffness_reduced, rhs_reduced)
+    full_sol = np.asarray(
+        constraint.prolongation.mv(jnp.asarray(reduced_sol, dtype=jnp.float64))
+    ).reshape((-1,))
+    residual_reduced = np.asarray(
+        constraint.pullback_dual(
+            jnp.asarray(stiffness_full @ full_sol - rhs_full, dtype=jnp.float64)
+        )
+    ).reshape((-1,))
+    np.testing.assert_allclose(reduced_sol, reduced_true, atol=1.0e-12, rtol=1.0e-12)
+    np.testing.assert_allclose(full_sol, full_true, atol=1.0e-12, rtol=1.0e-12)
+    np.testing.assert_allclose(residual_reduced, 0.0, atol=1.0e-12)
+
+
+def test_transitive_trace_chains_two_and_three_hop_duplicate_summation_and_ordering() -> (
+    None
+):
+    # 2-hop chain with duplicate-master accumulation:
+    # u_2 = 0.5 u_0 + 0.5 u_1, u_3 = 0.5 u_0 + 0.5 u_2 = 0.75 u_0 + 0.25 u_1
+    two_hop = finite_element_hp_trace_constraint_plan(
+        4,
+        jnp.asarray((2, 3), dtype=jnp.int32),
+        jnp.asarray(((1, 0), (0, 2)), dtype=jnp.int32),
+        jnp.asarray(((0.5, 0.5), (0.5, 0.5)), dtype=jnp.float64),
+    )
+    assert two_hop.full_dof_count == 4
+    assert two_hop.reduced_dof_count == 2
+    np.testing.assert_array_equal(
+        np.asarray(two_hop.row_columns)[3], np.asarray((0, 1), dtype=np.int32)
+    )
+    np.testing.assert_allclose(
+        np.asarray(two_hop.row_weights)[3], np.asarray((0.75, 0.25)), atol=1.0e-15
+    )
+    reduced_2 = jnp.asarray((2.0, 6.0), dtype=jnp.float64)
+    np.testing.assert_allclose(
+        np.asarray(two_hop.expand(reduced_2)),
+        np.asarray((2.0, 6.0, 4.0, 3.0)),
+        atol=1.0e-14,
+    )
+    dual_2 = jnp.asarray((0.3, -1.2, 0.7, 2.4), dtype=jnp.float64)
+    np.testing.assert_allclose(
+        jnp.vdot(two_hop.expand(reduced_2), dual_2),
+        jnp.vdot(reduced_2, two_hop.pullback_raw(dual_2)),
+        atol=1.0e-14,
+    )
+
+    # 3-hop chain with out-of-order slaves, duplicate accumulation, exact
+    # cancellation, variable row widths, and canonical ascending column order:
+    # u_3 = 0.25 u_2 + 0.75 u_0
+    # u_4 = 0.5 u_3 + 0.5 u_1 = 0.375 u_0 + 0.5 u_1 + 0.125 u_2
+    # u_5 = 0.5 u_4 - 0.1875 u_0 + 0.6875 u_2 = 0.25 u_1 + 0.75 u_2 (u_0 cancels!)
+    three_hop = finite_element_hp_trace_constraint_plan(
+        6,
+        jnp.asarray((5, 3, 4), dtype=jnp.int32),
+        jnp.asarray(((4, 0, 2), (2, 0, 1), (3, 1, 0)), dtype=jnp.int32),
+        jnp.asarray(
+            ((0.5, -0.1875, 0.6875), (0.25, 0.75, 0.0), (0.5, 0.5, 0.0)),
+            dtype=jnp.float64,
+        ),
+    )
+    three_hop_reordered = finite_element_hp_trace_constraint_plan(
+        6,
+        jnp.asarray((3, 4, 5), dtype=jnp.int32),
+        jnp.asarray(((2, 0, 1), (3, 1, 0), (4, 0, 2)), dtype=jnp.int32),
+        jnp.asarray(
+            ((0.25, 0.75, 0.0), (0.5, 0.5, 0.0), (0.5, -0.1875, 0.6875)),
+            dtype=jnp.float64,
+        ),
+    )
+    assert three_hop.plan_id == three_hop_reordered.plan_id
+    assert three_hop.reduced_dof_count == 3
+    cols = np.asarray(three_hop.row_columns)
+    weights = np.asarray(three_hop.row_weights)
+    valid = np.asarray(three_hop.row_valid)
+    assert cols.shape == (6, 3)
+    np.testing.assert_array_equal(cols[3, valid[3]], np.asarray((0, 2), dtype=np.int32))
+    np.testing.assert_allclose(weights[3, valid[3]], np.asarray((0.75, 0.25)), atol=1e-15)
+    assert not bool(valid[3, 2])
+    np.testing.assert_array_equal(
+        cols[4, valid[4]], np.asarray((0, 1, 2), dtype=np.int32)
+    )
+    np.testing.assert_allclose(
+        weights[4, valid[4]], np.asarray((0.375, 0.5, 0.125)), atol=1e-15
+    )
+    np.testing.assert_array_equal(cols[5, valid[5]], np.asarray((1, 2), dtype=np.int32))
+    np.testing.assert_allclose(weights[5, valid[5]], np.asarray((0.25, 0.75)), atol=1e-15)
+    assert not bool(valid[5, 2])
+
+    reduced_3 = jnp.asarray((4.0, -2.0, 8.0), dtype=jnp.float64)
+    expected_full = np.asarray((4.0, -2.0, 8.0, 5.0, 1.5, 5.5), dtype=np.float64)
+    np.testing.assert_allclose(
+        np.asarray(three_hop.expand(reduced_3)), expected_full, atol=1.0e-14
+    )
+    dual_3 = jnp.asarray((1.1, -0.4, 2.2, 0.5, -1.7, 0.9), dtype=jnp.float64)
+    np.testing.assert_allclose(
+        jnp.vdot(three_hop.expand(reduced_3), dual_3),
+        jnp.vdot(reduced_3, three_hop.pullback_raw(dual_3)),
+        atol=1.0e-14,
+    )
+
+
+def test_trace_constraint_zero_weight_padded_slaves_and_flat_plan_id_invariance() -> None:
+    from phydrax.discretization.fem._hp_runtime import FiniteElementHPTraceConstraintPlan
+
+    # Flat-input plan_id invariance: non-ascending master order and zero-weight
+    # padding preserve exact column layout and plan_id bit-identically.
+    flat = finite_element_hp_trace_constraint_plan(
+        5,
+        jnp.asarray((3, 4), dtype=jnp.int32),
+        jnp.asarray(((2, 0, 1), (1, 2, 0)), dtype=jnp.int32),
+        jnp.asarray(((0.25, 0.75, 0.0), (0.5, 0.0, 0.5)), dtype=jnp.float64),
+    )
+    expected_cols = np.asarray(
+        ((0, 0, 0), (1, 0, 0), (2, 0, 0), (2, 0, 0), (1, 0, 0)), dtype=np.int32
+    )
+    expected_weights = np.asarray(
+        (
+            (1.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.25, 0.75, 0.0),
+            (0.5, 0.0, 0.5),
+        ),
+        dtype=jnp.float64,
+    )
+    expected_valid = np.asarray(
+        (
+            (True, False, False),
+            (True, False, False),
+            (True, False, False),
+            (True, True, False),
+            (True, False, True),
+        ),
+        dtype=np.bool_,
+    )
+    reference = FiniteElementHPTraceConstraintPlan(
+        expected_cols, expected_weights, expected_valid, reduced_dof_count=3
+    )
+    assert flat.plan_id == reference.plan_id
+
+    # Zero-weight padded slave columns (including self-slot) must NOT trigger
+    # false overlap/cycle refusal and must match the clean flat plan_id.
+    padded_with_slaves = finite_element_hp_trace_constraint_plan(
+        5,
+        jnp.asarray((3, 4), dtype=jnp.int32),
+        jnp.asarray(((2, 0, 4), (1, 3, 0)), dtype=jnp.int32),
+        jnp.asarray(((0.25, 0.75, 0.0), (0.5, 0.0, 0.5)), dtype=jnp.float64),
+    )
+    padded_with_self = finite_element_hp_trace_constraint_plan(
+        5,
+        jnp.asarray((3, 4), dtype=jnp.int32),
+        jnp.asarray(((2, 0, 3), (1, 4, 0)), dtype=jnp.int32),
+        jnp.asarray(((0.25, 0.75, 0.0), (0.5, 0.0, 0.5)), dtype=jnp.float64),
+    )
+    assert padded_with_slaves.plan_id == flat.plan_id
+    assert padded_with_self.plan_id == flat.plan_id
+
+
+def test_trace_constraint_refuses_self_dependency_cycles_and_conflicts() -> None:
+    from phydrax.discretization.fem._hp_runtime import _record_slave_constraint_row
+
+    # Self-dependency with nonzero weight
+    with pytest.raises(ValueError, match="cyclic or self-referential"):
+        finite_element_hp_trace_constraint_plan(
+            3,
+            jnp.asarray((2,), dtype=jnp.int32),
+            jnp.asarray(((0, 2),), dtype=jnp.int32),
+            jnp.asarray(((0.5, 0.5),), dtype=jnp.float64),
+        )
+    # 2-node cycle
+    with pytest.raises(ValueError, match="cyclic or self-referential"):
+        finite_element_hp_trace_constraint_plan(
+            4,
+            jnp.asarray((2, 3), dtype=jnp.int32),
+            jnp.asarray(((0, 3), (1, 2)), dtype=jnp.int32),
+            jnp.asarray(((0.5, 0.5), (0.5, 0.5)), dtype=jnp.float64),
+        )
+    # 3-node cycle
+    with pytest.raises(ValueError, match="cyclic or self-referential"):
+        finite_element_hp_trace_constraint_plan(
+            4,
+            jnp.asarray((1, 2, 3), dtype=jnp.int32),
+            jnp.asarray(((2, 0), (3, 0), (1, 0)), dtype=jnp.int32),
+            jnp.asarray(((0.5, 0.5), (0.5, 0.5), (0.5, 0.5)), dtype=jnp.float64),
+        )
+    # Zero nonzero-weight row
+    with pytest.raises(ValueError, match="nonzero weight"):
+        finite_element_hp_trace_constraint_plan(
+            3,
+            jnp.asarray((2,), dtype=jnp.int32),
+            jnp.asarray(((0, 1),), dtype=jnp.int32),
+            jnp.asarray(((0.0, 0.0),), dtype=jnp.float64),
+        )
+    # Exact cancellation to empty row during substitution
+    with pytest.raises(ValueError, match="nonzero weight"):
+        finite_element_hp_trace_constraint_plan(
+            4,
+            jnp.asarray((2, 3), dtype=jnp.int32),
+            jnp.asarray(((0, 1), (2, 0)), dtype=jnp.int32),
+            jnp.asarray(((1.0, 0.0), (1.0, -1.0)), dtype=jnp.float64),
+        )
+    # Exact cancellation of duplicate masters on the flat path
+    with pytest.raises(ValueError, match="nonzero weight"):
+        finite_element_hp_trace_constraint_plan(
+            3,
+            jnp.asarray((2,), dtype=jnp.int32),
+            jnp.asarray(((0, 0),), dtype=jnp.int32),
+            jnp.asarray(((1.0, -1.0),), dtype=jnp.float64),
+        )
+    # Duplicate non-cancelling masters on the flat path coalesce cleanly
+    flat_dup = finite_element_hp_trace_constraint_plan(
+        3,
+        jnp.asarray((2,), dtype=jnp.int32),
+        jnp.asarray(((0, 0),), dtype=jnp.int32),
+        jnp.asarray(((0.25, 0.75),), dtype=jnp.float64),
+    )
+    np.testing.assert_allclose(
+        np.asarray(flat_dup.expand(jnp.asarray((4.0, -2.0), dtype=jnp.float64))),
+        np.asarray((4.0, -2.0, 4.0)),
+        atol=1e-14,
+    )
+    # Non-inexact integer weights rejected, while complex inexact weights succeed
+    with pytest.raises(ValueError):
+        finite_element_hp_trace_constraint_plan(
+            3,
+            jnp.asarray((2,), dtype=jnp.int32),
+            jnp.asarray(((0, 1),), dtype=jnp.int32),
+            np.asarray(((1, 1),), dtype=np.int32),
+        )
+    complex_flat = finite_element_hp_trace_constraint_plan(
+        3,
+        jnp.asarray((2,), dtype=jnp.int32),
+        jnp.asarray(((0, 1),), dtype=jnp.int32),
+        np.asarray(((0.5 + 0.25j, 0.5 - 0.25j),), dtype=np.complex128),
+    )
+    complex_red = jnp.asarray((2.0 + 1.0j, -1.0 + 3.0j), dtype=jnp.complex128)
+    np.testing.assert_allclose(
+        np.asarray(complex_flat.expand(complex_red)),
+        np.asarray(
+            (
+                2.0 + 1.0j,
+                -1.0 + 3.0j,
+                (0.5 + 0.25j) * (2.0 + 1.0j) + (0.5 - 0.25j) * (-1.0 + 3.0j),
+            ),
+            dtype=np.complex128,
+        ),
+        atol=1e-14,
+    )
+    complex_chain = finite_element_hp_trace_constraint_plan(
+        4,
+        jnp.asarray((2, 3), dtype=jnp.int32),
+        jnp.asarray(((0, 1), (0, 2)), dtype=jnp.int32),
+        np.asarray(((0.5j, 0.5), (0.5, 1.0j)), dtype=np.complex128),
+    )
+    # u_2 = 0.5j u_0 + 0.5 u_1; u_3 = 0.5 u_0 + 1j u_2 = 0.5 u_0 - 0.5 u_0 + 0.5j u_1 = 0.5j u_1
+    np.testing.assert_allclose(
+        np.asarray(complex_chain.expand(complex_red)),
+        np.asarray(
+            (
+                2.0 + 1.0j,
+                -1.0 + 3.0j,
+                0.5j * (2.0 + 1.0j) + 0.5 * (-1.0 + 3.0j),
+                0.5j * (-1.0 + 3.0j),
+            ),
+            dtype=np.complex128,
+        ),
+        atol=1e-14,
+    )
+    # Multi-interface recording checks algebraic consistency and prefers coarser DAG
+    rows: dict[int, tuple[np.ndarray, np.ndarray, tuple[int, int, int]]] = {}
+    _record_slave_constraint_row(
+        rows,
+        5,
+        np.asarray((1, 2, 9), dtype=np.int32),
+        np.asarray((0.5, 0.5, 0.0), dtype=np.float64),
+        1,
+        True,
+    )
+    # Identical master set with conflicting weights (> 1e-12) must fail
+    with pytest.raises(ValueError, match="Inconsistent hp trace constraints"):
+        _record_slave_constraint_row(
+            rows,
+            5,
+            np.asarray((2, 1), dtype=np.int32),
+            np.asarray((0.5 + 1.0e-8, 0.5 - 1.0e-8), dtype=np.float64),
+            1,
+            True,
+        )
+    # Coarser owner level (0 < 1) replaces finer DAG relation cleanly
+    _record_slave_constraint_row(
+        rows,
+        5,
+        np.asarray((0, 1), dtype=np.int32),
+        np.asarray((0.25, 0.75), dtype=np.float64),
+        0,
+        True,
+    )
+    recorded_masters, recorded_weights, recorded_rank = rows[5]
+    np.testing.assert_array_equal(recorded_masters, np.asarray((0, 1), dtype=np.int32))
+    np.testing.assert_allclose(recorded_weights, np.asarray((0.25, 0.75)))
+    assert recorded_rank[0] == 0
+
+
+def test_hp_trace_constraint_2d_and_3d_multilevel_constraint_map_solve_consistency() -> (
+    None
+):
+    # 2D 2-level nonconforming quad mesh (Q2)
+    q_top, q_geom = initial_finite_element_hp_topology(_grid_quad_mesh_2x2(), 2, 32)
+    q_r1 = refine_tensor_hp_cells(
+        q_top, q_geom, jnp.asarray((20, 30, 40), dtype=jnp.int64)
+    )
+    q_active = np.flatnonzero(np.asarray(q_r1.topology.active))
+    q_roots = np.asarray(q_r1.topology.root_cell_ids)
+    q_lower = np.asarray(q_r1.geometry.reference_lower)
+    q_gids = np.asarray(q_r1.topology.cell_global_ids)
+    q_target = [
+        int(q_gids[slot])
+        for slot in q_active
+        if int(q_roots[slot]) == 40 and np.allclose(q_lower[slot], (0.0, 0.0))
+    ]
+    q_r2 = refine_tensor_hp_cells(
+        q_r1.topology, q_r1.geometry, jnp.asarray(q_target, dtype=jnp.int64)
+    )
+    q_epoch = prepare_finite_element_hp_epoch(q_r2.topology, q_r2.geometry, "u")
+    q_disc = q_epoch.discretization
+    assert q_disc is not None
+    q_trace = dict(q_epoch.constraints)["u"]
+    from phydrax.discretization.fem._hp_runtime import FiniteElementHPTraceConstraintPlan
+
+    assert isinstance(q_trace, FiniteElementHPTraceConstraintPlan)
+    assert q_trace.reduced_dof_count < q_trace.full_dof_count
+    q_coords = np.asarray(q_disc.dof_maps[0].dof_coordinates)
+    q_exact = (
+        1.0
+        + 2.0 * q_coords[:, 0]
+        - 3.0 * q_coords[:, 1]
+        + 0.5 * q_coords[:, 0] ** 2
+        - 0.75 * q_coords[:, 0] * q_coords[:, 1]
+        + 0.25 * q_coords[:, 1] ** 2
+    )
+    q_valid = np.asarray(q_trace.row_valid)
+    q_weights = np.asarray(q_trace.row_weights)
+    q_cols = np.asarray(q_trace.row_columns)
+    q_reduced = np.zeros((q_trace.reduced_dof_count,), dtype=np.float64)
+    for row in range(q_trace.full_dof_count):
+        nz = np.flatnonzero(q_valid[row])
+        if nz.size == 1 and np.isclose(q_weights[row, nz[0]], 1.0):
+            q_reduced[q_cols[row, nz[0]]] = q_exact[row]
+    np.testing.assert_allclose(
+        np.asarray(q_trace.expand(jnp.asarray(q_reduced))), q_exact, atol=1.0e-13
+    )
+    q_constraint = finite_element_hp_constraint(q_disc, "u", q_trace)
+    _assert_constraint_map_spd_solve_consistent(q_constraint, seed=17)
+
+    # 3D 2-level nonconforming hex mesh (both Q1 and Q2) with genuine 2-hop
+    # transitive hanging-node chains along the shared vertical edge (1, 1, z).
+    for degree in (1, 2):
+        h_top, h_geom = initial_finite_element_hp_topology(
+            _grid_hex_mesh_2x2x1(), degree, 64
+        )
+        h_r1 = refine_tensor_hp_cells(
+            h_top, h_geom, jnp.asarray((20, 30, 40), dtype=jnp.int64)
+        )
+        h_active = np.flatnonzero(np.asarray(h_r1.topology.active))
+        h_roots = np.asarray(h_r1.topology.root_cell_ids)
+        h_lower = np.asarray(h_r1.geometry.reference_lower)
+        h_gids = np.asarray(h_r1.topology.cell_global_ids)
+        h_target = [
+            int(h_gids[slot])
+            for slot in h_active
+            if int(h_roots[slot]) == 40 and np.allclose(h_lower[slot], (0.0, 0.0, 0.0))
+        ]
+        h_r2 = refine_tensor_hp_cells(
+            h_r1.topology, h_r1.geometry, jnp.asarray(h_target, dtype=jnp.int64)
+        )
+        h_epoch = prepare_finite_element_hp_epoch(h_r2.topology, h_r2.geometry, "u")
+        h_disc = h_epoch.discretization
+        assert h_disc is not None
+        h_trace = dict(h_epoch.constraints)["u"]
+        assert isinstance(h_trace, FiniteElementHPTraceConstraintPlan)
+        assert h_trace.reduced_dof_count < h_trace.full_dof_count
+        h_coords = (
+            np.asarray(h_disc.mesh.coordinates)
+            if degree == 1
+            else np.asarray(h_disc.dof_maps[0].dof_coordinates)
+        )
+        h_exact = (
+            1.5
+            + 2.0 * h_coords[:, 0]
+            - 3.0 * h_coords[:, 1]
+            + 4.0 * h_coords[:, 2]
+            + (
+                0.5 * h_coords[:, 0] ** 2 - 0.25 * h_coords[:, 1] * h_coords[:, 2]
+                if degree == 2
+                else 0.0
+            )
+        )
+        h_valid = np.asarray(h_trace.row_valid)
+        h_weights = np.asarray(h_trace.row_weights)
+        h_cols = np.asarray(h_trace.row_columns)
+        h_reduced = np.zeros((h_trace.reduced_dof_count,), dtype=np.float64)
+        for row in range(h_trace.full_dof_count):
+            nz = np.flatnonzero(h_valid[row])
+            if nz.size == 1 and np.isclose(h_weights[row, nz[0]], 1.0):
+                h_reduced[h_cols[row, nz[0]]] = h_exact[row]
+        np.testing.assert_allclose(
+            np.asarray(h_trace.expand(jnp.asarray(h_reduced))),
+            h_exact,
+            atol=1.0e-13,
+        )
+        h_constraint = finite_element_hp_constraint(h_disc, "u", h_trace)
+        _assert_constraint_map_spd_solve_consistent(h_constraint, seed=31 + degree)
+
+
+def test_traced_assemble_cell_operator_retains_concrete_relation_indices() -> None:
+    from phydrax.sparse._linear import _SparseStoragePlan
+
+    mesh = _grid_quad_mesh_2x2()
+    space = phx.discretization.FiniteElementPlan(
+        mesh,
+        phx.discretization.FiniteElementFieldSpec(
+            "u", phx.discretization.lagrange_element("quadrilateral", 1)
+        ),
+    ).prepare()
+    cell_count = space.dof_maps[0].cell_dofs[0].shape[0]
+    width = space.dof_maps[0].cell_dofs[0].shape[1]
+    local_eye = jnp.broadcast_to(
+        jnp.eye(width, dtype=jnp.float64), (cell_count, width, width)
+    )
+
+    @jax.jit
+    def traced_assemble(scale: jax.Array) -> jax.Array:
+        op = space.assemble_cell_operator(
+            "u", (scale * local_eye,), operator_id="traced-cell-op"
+        )
+        storage = _SparseStoragePlan(op.relation).apply(
+            op.coefficients, relation=op.relation
+        )
+        return storage.values
+
+    values = traced_assemble(jnp.asarray(2.5, dtype=jnp.float64))
+    eager_op = space.assemble_cell_operator(
+        "u", (2.5 * local_eye,), operator_id="traced-cell-op"
+    )
+    np.testing.assert_allclose(
+        np.asarray(values),
+        np.asarray(eager_op.sparse_storage().values),
+        atol=1e-14,
+    )

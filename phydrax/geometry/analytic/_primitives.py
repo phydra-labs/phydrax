@@ -32,6 +32,7 @@ from .._contracts import (
     ContactCurvatureResult,
     GeometryKernel,
     GeometryKind,
+    GeometryMassProperties,
     GeometrySource,
 )
 from .._cubature import (
@@ -344,6 +345,7 @@ class _BallKernel(GeometryKernel):
     @property
     def capabilities(self) -> frozenset[GeometryCapability]:
         capabilities = set(_REGION_CAPABILITIES)
+        capabilities.add(GeometryCapability.SUPPORT_MAP)
         if self.dimension in (2, 3):
             capabilities.update(
                 {
@@ -352,6 +354,8 @@ class _BallKernel(GeometryKernel):
                     GeometryCapability.CUBATURE_ATLAS,
                 }
             )
+        if self.dimension == 3:
+            capabilities.add(GeometryCapability.MASS_PROPERTIES)
         return frozenset(capabilities)
 
     @property
@@ -408,6 +412,31 @@ class _BallKernel(GeometryKernel):
             margin,
             ambient_dimension=self.dimension,
         )
+
+    def support_map(self, state: DesignState, directions: Array, /) -> Array:
+        direction = _check_points(directions, self.dimension)
+        center, radius = self._parameters(state)
+        norm = _finite_norm(direction)
+        nonzero = norm > 0.0
+        safe_norm = jnp.where(nonzero, norm, jnp.ones_like(norm))
+        fallback = jnp.zeros_like(direction).at[..., 0].set(1.0)
+        unit = jnp.where(
+            nonzero[..., None],
+            direction / safe_norm[..., None],
+            fallback,
+        )
+        return jnp.broadcast_to(center, direction.shape) + radius * unit
+
+    def mass_properties(self, state: DesignState, /) -> GeometryMassProperties:
+        if self.dimension != 3:
+            raise NotImplementedError(
+                "Mass properties are available only for three-dimensional balls."
+            )
+        center, radius = self._parameters(state)
+        volume = self.measure(state)
+        moment = 0.4 * volume * radius * radius
+        inertia = moment * jnp.eye(3, dtype=radius.dtype)
+        return GeometryMassProperties(volume, center, inertia)
 
     def bounds(self, state: DesignState, /) -> Array:
         center, radius = self._parameters(state)

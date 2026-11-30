@@ -75,6 +75,7 @@ from ...linalg import SmallLinearSolvePlan, solve_small_linear
 from ...materials import PropertyValidityRange
 from ...nonlinear import LocalRootPlan
 from ...nonlinear._domain_cond import domain_cond
+from ...units import KELVIN
 from ._constants import BOLTZMANN_J_PER_K
 from ._gas_math import (
     broadcast_to_sites,
@@ -107,6 +108,7 @@ from ._hbs import (
     HighBurnupStructurePores,
 )
 from ._intragranular import modal_constants, SpeightTrapping, TurnbullDiffusivity
+from ._specification import MEGAWATT_DAY_PER_KILOGRAM_HM
 
 
 # Floor of ``3 - 2F`` in White's coalescence invariant ``N / (3 - 2F)^3``; it
@@ -265,8 +267,8 @@ def _fission_gas_validity() -> PropertyValidityRange:
     # thesis 2020, Section 3.5.4).
     return PropertyValidityRange(
         {
-            "temperature": (273.15, 3120.0, "K"),
-            "burnup_mwd_per_kghm": (0.0, 130.0, "MWd/kgHM"),
+            "temperature": (273.15, 3120.0, KELVIN),
+            "burnup_mwd_per_kghm": (0.0, 130.0, MEGAWATT_DAY_PER_KILOGRAM_HM),
         },
         source_id="fission-gas:solid-uo2-fink-2000;barani-2020-thesis-3.5.4",
     )

@@ -18,12 +18,14 @@ dense Delassus matrix is formed.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
+from jax.typing import DTypeLike
 from jaxtyping import PyTree
 
 from ..._fingerprint import canonical_fingerprint
@@ -34,6 +36,7 @@ from ...discretization.contact._participant import AbstractContactParticipant
 from ...discretization.particle._articulated_mass import PreparedArticulatedMass
 from ...linalg import (
     AbstractLinearOperator,
+    AbstractVectorSpace,
     ArraySpace,
     DenseLinearOperator,
     DensePropertyEvidence,
@@ -47,15 +50,16 @@ from ...linalg import (
 )
 from ...typing import ConvertibleToArray
 from ._cone import (
+    AnyContactConeSolverPlan,
     build_contact_cone_program,
     certify_contact_cone_impulse,
+    component_velocity_tolerances,
     contact_cone_numeric_revision_matches,
     contact_cone_result_is_certified,
     ContactCertificatePolicy,
     ContactConeEvidence,
     ContactConeProgram,
     ContactConeResult,
-    ContactConeSolverPlan,
     solve_contact_cone,
 )
 from ._materials import ContactMaterialPairTable
@@ -331,21 +335,59 @@ def build_contact_velocity_operator(
     )
 
 
-def build_mixed_contact_velocity_operator(
+type _ValidatedExtraRow = tuple[
+    AbstractLinearOperator, AbstractLinearOperator, int, int, bool
+]
+
+
+def _validate_extra_row_entry(
+    entry: tuple[AbstractLinearOperator, int],
+    tangent: AbstractVectorSpace,
+    width: int,
+    dtype: DTypeLike,
+    /,
+) -> _ValidatedExtraRow:
+    """Validate one ``(operator, active_columns)`` extra row entry."""
+
+    if not isinstance(entry, tuple) or len(entry) != 2:
+        raise TypeError(
+            "extra_operators entries must be (AbstractLinearOperator, int) pairs."
+        )
+    operator, active_cols = entry
+    if not isinstance(operator, AbstractLinearOperator):
+        raise TypeError("extra_operators require AbstractLinearOperator values.")
+    cols = int(active_cols)
+    if cols < 1 or cols > width:
+        raise ValueError("Extra operator active columns must lie in 1..width.")
+    if operator.batch_shape:
+        raise ValueError("Extra mixed row operators cannot be operator-batched.")
+    if not operator.source.compatible(tangent):
+        raise ValueError("Extra row operators must share the generalized tangent.")
+    target = operator.target
+    if not isinstance(target, ArraySpace):
+        raise ValueError("Extra row operators must target an ArraySpace.")
+    if jnp.dtype(target.dtype) != jnp.dtype(dtype):
+        raise ValueError("Extra row operators must match the contact target dtype.")
+    if len(target.shape) == 1:
+        if cols != 1:
+            raise ValueError(
+                "One-dimensional extra row operators require active_columns == 1."
+            )
+        return operator, dual_transpose(operator), target.shape[0], cols, True
+    if len(target.shape) == 2 and target.shape[1] == cols:
+        return operator, dual_transpose(operator), target.shape[0], cols, False
+    raise ValueError(
+        "Extra row operator target must have shape (rows,) or (rows, active_columns)."
+    )
+
+
+def _validate_mixed_base_operators(
     contact_operator: AbstractLinearOperator,
     stop_operator: AbstractLinearOperator,
+    width: int,
     /,
-    *,
-    width: int = 3,
-) -> AbstractLinearOperator:
-    """Stack contact rows and normal-only stop rows into one fixed-width ``G``.
-
-    ``contact_operator`` maps the generalized tangent to ``(contacts, width)``
-    local contact velocities; ``stop_operator`` maps it to ``(stops,)`` stop
-    rates.  Stop rows occupy the normal component of trailing blocks and their
-    padded components are identically zero, so the dual transpose pulls back
-    only the stop normal impulse.
-    """
+) -> tuple[AbstractVectorSpace, ArraySpace, ArraySpace, int]:
+    """Validate contact and stop operators and return their shared tangent, targets, and width."""
 
     if not isinstance(contact_operator, AbstractLinearOperator) or not isinstance(
         stop_operator, AbstractLinearOperator
@@ -357,49 +399,123 @@ def build_mixed_contact_velocity_operator(
     if not stop_operator.source.compatible(tangent):
         raise ValueError("Contact and stop rows must share the generalized tangent.")
     width_ = int(width)
+    if width_ < 1 or width_ > 6:
+        raise ValueError("Mixed contact width must lie in 1..6.")
     contact_target = contact_operator.target
     stop_target = stop_operator.target
     if (
         not isinstance(contact_target, ArraySpace)
         or len(contact_target.shape) != 2
-        or contact_target.shape[1] != width_
+        or not 1 <= contact_target.shape[1] <= width_
     ):
-        raise ValueError("contact_operator must target (contacts, width) blocks.")
+        raise ValueError(
+            "contact_operator must target (contacts, contact_width) blocks within width."
+        )
     if not isinstance(stop_target, ArraySpace) or len(stop_target.shape) != 1:
         raise ValueError("stop_operator must target one normal row per stop.")
-    contacts = contact_target.shape[0]
-    stops = stop_target.shape[0]
+    if jnp.dtype(stop_target.dtype) != jnp.dtype(contact_target.dtype):
+        raise ValueError("stop_operator must match the contact target dtype.")
+    return tangent, contact_target, stop_target, width_
+
+
+def _pad_block_rows(
+    values: Array, rows: int, cols: int, width: int, is_1d: bool, /
+) -> Array:
+    """Place a 1D or ``(rows, cols)`` block into ``(rows, width)`` padded rows."""
+
+    if is_1d:
+        return jnp.zeros((rows, width), dtype=values.dtype).at[:, 0].set(values)
+    if cols == width:
+        return values
+    return jnp.zeros((rows, width), dtype=values.dtype).at[:, :cols].set(values)
+
+
+def build_mixed_contact_velocity_operator(
+    contact_operator: AbstractLinearOperator,
+    stop_operator: AbstractLinearOperator,
+    /,
+    *,
+    width: int = 3,
+    extra_operators: Sequence[tuple[AbstractLinearOperator, int]] = (),
+) -> AbstractLinearOperator:
+    """Stack contact rows, stop rows, and optional extra rows into one ``G``.
+
+    ``contact_operator`` maps the generalized tangent to
+    ``(contacts, contact_width)`` local contact velocities with
+    ``1 <= contact_width <= width <= 6``; ``stop_operator`` maps it to
+    ``(stops,)`` stop rates; each ``(operator, active_columns)`` entry in
+    ``extra_operators`` appends additional unilateral, bilateral, or box rows.
+    Trailing padded columns are identically zero and are excluded from the dual
+    transpose pullback.
+    """
+
+    tangent, contact_target, stop_target, width_ = _validate_mixed_base_operators(
+        contact_operator, stop_operator, width
+    )
     dtype = contact_target.dtype
-    space = ArraySpace((contacts + stops, width_), dtype=dtype)
+    extras = tuple(
+        _validate_extra_row_entry(entry, tangent, width_, dtype)
+        for entry in extra_operators
+    )
+    contacts, contact_width = contact_target.shape
+    stops = stop_target.shape[0]
+    total_rows = contacts + stops + sum(item[2] for item in extras)
+    space = ArraySpace((total_rows, width_), dtype=dtype)
     contact_dual = dual_transpose(contact_operator)
     stop_dual = dual_transpose(stop_operator)
 
     def action(rates: PyTree[Array]) -> Array:
-        stop_rows = (
-            jnp.zeros((stops, width_), dtype=dtype).at[:, 0].set(stop_operator.mv(rates))
-        )
-        return jnp.concatenate((contact_operator.mv(rates), stop_rows), axis=0)
+        blocks: list[Array] = [
+            _pad_block_rows(
+                contact_operator.mv(rates), contacts, contact_width, width_, False
+            ),
+            _pad_block_rows(stop_operator.mv(rates), stops, 1, width_, True),
+        ]
+        for operator, _, rows, cols, is_1d in extras:
+            blocks.append(_pad_block_rows(operator.mv(rates), rows, cols, width_, is_1d))
+        return jnp.concatenate(tuple(blocks), axis=0)
 
     def transpose_action(local_impulse: Array) -> PyTree[Array]:
-        return jax.tree.map(
-            lambda left, right: left + right,
-            contact_dual.mv(local_impulse[:contacts]),
-            stop_dual.mv(local_impulse[contacts:, 0]),
+        contact_slice = (
+            local_impulse[:contacts]
+            if contact_width == width_
+            else local_impulse[:contacts, :contact_width]
         )
+        stop_slice = local_impulse[contacts : contacts + stops, 0]
+        total = jax.tree.map(
+            lambda left, right: left + right,
+            contact_dual.mv(contact_slice),
+            stop_dual.mv(stop_slice),
+        )
+        offset = contacts + stops
+        for _, op_dual, rows, cols, is_1d in extras:
+            row_slice = (
+                local_impulse[offset : offset + rows, 0]
+                if is_1d
+                else local_impulse[offset : offset + rows, :cols]
+            )
+            total = jax.tree.map(
+                lambda left, right: left + right, total, op_dual.mv(row_slice)
+            )
+            offset += rows
+        return total
 
+    fingerprint_payload: dict[str, object] = {
+        "kind": "mixed-contact-velocity-operator",
+        "contact": contact_operator.operator_id,
+        "stop": stop_operator.operator_id,
+        "width": width_,
+    }
+    if contact_width != width_:
+        fingerprint_payload["contact_width"] = contact_width
+    if extras:
+        fingerprint_payload["extra"] = [[item[0].operator_id, item[3]] for item in extras]
     return FunctionLinearOperator(
         action,
         source=tangent,
         target=space,
         transpose_action=transpose_action,
-        operator_id=canonical_fingerprint(
-            {
-                "kind": "mixed-contact-velocity-operator",
-                "contact": contact_operator.operator_id,
-                "stop": stop_operator.operator_id,
-                "width": width_,
-            }
-        ),
+        operator_id=canonical_fingerprint(fingerprint_payload),
     )
 
 
@@ -739,16 +855,7 @@ def apply_articulated_contact_impulse(
     candidate_contact_velocity = prepared.velocity_operator.mv(candidate_post)
     contact_velocity_update = prepared.velocity_operator.mv(candidate_update)
     certificate = certify_contact_cone_impulse(program, candidate_impulse)
-    velocity_tolerance = jnp.concatenate(
-        (
-            certificate.law_velocity_tolerance[:, None],
-            jnp.broadcast_to(
-                certificate.slip_speed_tolerance[:, None],
-                (program.contact_count, program.tangent_dimension),
-            ),
-        ),
-        axis=-1,
-    )
+    velocity_tolerance = component_velocity_tolerances(program)
     valid = program.valid
     equation_difference = jnp.where(
         valid[:, None],
@@ -867,7 +974,7 @@ def solve_articulated_contact(
     prepared: PreparedArticulatedContact,
     /,
     *,
-    solver: ContactConeSolverPlan | None = None,
+    solver: AnyContactConeSolverPlan | None = None,
     initial_impulse: ConvertibleToArray | None = None,
 ) -> ArticulatedContactResult:
     """Solve and fail-closed apply one prepared articulated contact impulse."""

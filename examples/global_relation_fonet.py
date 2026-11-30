@@ -381,8 +381,10 @@ def main() -> None:
     u_bnd_from_z = sol_batch.z @ l_bnd.T
     bnd_lift_err = jnp.max(jnp.abs(u_bnd_pred - u_bnd_from_z), axis=-1)
 
-    dn_test = jnp.asarray(test_batch.input("dn_u").values, dtype=jnp.float64)
-    forcing_test = jnp.asarray(test_batch.input("forcing").values, dtype=jnp.float64)
+    dn_test = jnp.asarray(test_batch.function_input("dn_u").values, dtype=jnp.float64)
+    forcing_test = jnp.asarray(
+        test_batch.function_input("forcing").values, dtype=jnp.float64
+    )
     gr_res_independent = _independent_gr_residual(
         prepared, u_vol_pred, u_bnd_pred, dn_test, forcing_test, bnd_quad
     )

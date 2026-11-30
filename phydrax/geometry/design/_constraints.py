@@ -7,27 +7,32 @@ from __future__ import annotations
 import math
 from abc import abstractmethod
 from collections.abc import Mapping, Sequence
-from typing import final, TYPE_CHECKING
+from typing import assert_never, final, Literal, Protocol, TYPE_CHECKING
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import Array
+from jax import Array, core as jax_core
 from jax.typing import ArrayLike
 
 from ..._fingerprint import canonical_fingerprint
 from ..._mass import require_exact_mass
 from ..._strict import StrictModule
-from ...typing import checked, PRNGKey
+from ..._validation import finite_real_scalar
+from ...typing import checked, parse, PRNGKey
 from .._capabilities import (
     GeometryCapability,
     SeamDiagnosticsProvider,
 )
 from .._contracts import CompiledGeometry, GeometryKernel
+from ..brep._nurbs_quadrature import NURBSQuadraturePlan, NURBSQuadratureState
 from ._schema import DesignState, ParameterId, ParameterSchema
 from ._sketch_certificate import RootDOFEvidence
 from ._solve import solve_design_residual
+
+
+type SurfaceCurvatureKind = Literal["mean", "principal", "gaussian"]
 
 
 if TYPE_CHECKING:
@@ -257,6 +262,18 @@ class InteriorClearance(AbstractDesignConstraint):
         self.clearance = jnp.asarray(clearance, dtype=jnp.float64).reshape(())
         self.scale = jnp.asarray(scale, dtype=jnp.float64).reshape(())
 
+    def signed_margin(
+        self,
+        kernel: GeometryKernel,
+        schema: ParameterSchema,
+        state: DesignState,
+        /,
+    ) -> Array:
+        """Return smooth inequality margin ``(field + clearance) / scale <= 0``."""
+        del schema
+        field = kernel.boundary_field(state, self.points)
+        return (field + self.clearance) / self.scale
+
     def residual(
         self,
         kernel: GeometryKernel,
@@ -264,9 +281,7 @@ class InteriorClearance(AbstractDesignConstraint):
         state: DesignState,
         /,
     ) -> Array:
-        del schema
-        field = kernel.boundary_field(state, self.points)
-        return self._weighted(jax.nn.relu(field + self.clearance) / self.scale)
+        return self._weighted(jax.nn.relu(self.signed_margin(kernel, schema, state)))
 
 
 @final
@@ -295,6 +310,18 @@ class ExteriorClearance(AbstractDesignConstraint):
         self.clearance = jnp.asarray(clearance, dtype=jnp.float64).reshape(())
         self.scale = jnp.asarray(scale, dtype=jnp.float64).reshape(())
 
+    def signed_margin(
+        self,
+        kernel: GeometryKernel,
+        schema: ParameterSchema,
+        state: DesignState,
+        /,
+    ) -> Array:
+        """Return smooth inequality margin ``(clearance - field) / scale <= 0``."""
+        del schema
+        field = kernel.boundary_field(state, self.points)
+        return (self.clearance - field) / self.scale
+
     def residual(
         self,
         kernel: GeometryKernel,
@@ -302,9 +329,7 @@ class ExteriorClearance(AbstractDesignConstraint):
         state: DesignState,
         /,
     ) -> Array:
-        del schema
-        field = kernel.boundary_field(state, self.points)
-        return self._weighted(jax.nn.relu(self.clearance - field) / self.scale)
+        return self._weighted(jax.nn.relu(self.signed_margin(kernel, schema, state)))
 
 
 @final
@@ -330,6 +355,281 @@ class BRepSeamCompatibility(AbstractDesignConstraint):
                 "BRepSeamCompatibility requires a seam-diagnostics geometry kernel."
             )
         return self._weighted(kernel.seam_residual(state) / self.tolerance)
+
+
+_NURBS_ORIENTATION_ERROR = (
+    "NURBS quadrature requires body-outward oriented patches (orientation == +1); "
+    "untrim via untrim_brep_model."
+)
+
+
+def _finite_real_bound(value: float, name: str, /, *, strictly_positive: bool) -> float:
+    scalar = finite_real_scalar(value, name)
+    if scalar <= 0.0 if strictly_positive else scalar < 0.0:
+        qualifier = "positive" if strictly_positive else "non-negative"
+        raise ValueError(f"{name} must be finite and {qualifier}.")
+    return scalar
+
+
+def _active_quadrature_indices(quadrature: NURBSQuadraturePlan, /) -> Array:
+    active = np.flatnonzero(np.asarray(quadrature.active_mask, dtype=np.bool_))
+    if active.size == 0:
+        raise ValueError("quadrature plan must contain at least one active node.")
+    return jnp.asarray(active, dtype=jnp.int32)
+
+
+def _require_outward_nurbs_orientation(orientation: Array, /) -> None:
+    if isinstance(orientation, jax_core.Tracer):
+        return
+    if np.any(np.asarray(orientation, dtype=np.float64) != 1.0):
+        raise ValueError(_NURBS_ORIENTATION_ERROR)
+
+
+class _HasControlPoints(Protocol):
+    @property
+    def control_points(self) -> Array: ...
+
+
+def _guard_nurbs_patches_orientation[T: _HasControlPoints](
+    patches: tuple[T, ...], orientation: Array, /
+) -> tuple[T, ...]:
+    if isinstance(orientation, jax_core.Tracer):
+        bad = jnp.any(orientation != jnp.asarray(1.0, dtype=orientation.dtype))
+        return tuple(
+            eqx.tree_at(
+                lambda p: p.control_points,
+                patch,
+                eqx.error_if(patch.control_points, bad, _NURBS_ORIENTATION_ERROR),
+            )
+            for patch in patches
+        )
+    _require_outward_nurbs_orientation(orientation)
+    return patches
+
+
+def _evaluate_nurbs_quadrature(
+    kernel: GeometryKernel,
+    state: DesignState,
+    quadrature: NURBSQuadraturePlan,
+    /,
+    *,
+    compute_curvatures: bool,
+) -> NURBSQuadratureState:
+    from ..brep._differentiable import _RealizedBSplineSurfacePatch
+    from ..brep._model import BRepBoundaryMap
+    from ..brep._patches import BSplineSurfacePatch
+
+    atlas = kernel.boundary_atlas(state)
+    if not isinstance(atlas.mapping, BRepBoundaryMap):
+        raise TypeError(
+            "NURBS surface design constraints require a geometry kernel whose "
+            "boundary_atlas uses BRepBoundaryMap."
+        )
+    patches: list[BSplineSurfacePatch | _RealizedBSplineSurfacePatch] = []
+    for patch in atlas.mapping.patches:
+        if not isinstance(patch, (BSplineSurfacePatch, _RealizedBSplineSurfacePatch)):
+            raise TypeError(
+                "NURBS surface design constraints require BSplineSurfacePatch or "
+                f"realized NURBS surface patches; got {type(patch).__name__}."
+            )
+        patches.append(patch)
+    guarded = _guard_nurbs_patches_orientation(tuple(patches), atlas.orientation)
+    return quadrature.evaluate(guarded, compute_curvatures=compute_curvatures)
+
+
+@final
+class SurfaceVolumeLowerBound(AbstractDesignConstraint):
+    """Smooth lower bound on divergence-theorem enclosed volume ``V(state) >= V_min``."""
+
+    minimum_volume: Array
+    quadrature: NURBSQuadraturePlan
+    scale: Array
+
+    @checked
+    def __init__(
+        self,
+        minimum_volume: float,
+        quadrature: NURBSQuadraturePlan,
+        /,
+        *,
+        scale: float = 1.0,
+        weight: float = 1.0,
+    ) -> None:
+        super().__init__(weight)
+        min_vol = _finite_real_bound(
+            minimum_volume, "minimum_volume", strictly_positive=False
+        )
+        scale_val = _finite_real_bound(scale, "scale", strictly_positive=True)
+        self.minimum_volume = jnp.asarray(min_vol, dtype=jnp.float64).reshape(())
+        self.quadrature = quadrature
+        self.scale = jnp.asarray(scale_val, dtype=jnp.float64).reshape(())
+
+    def _signed_margin_from_quadrature(self, q_state: NURBSQuadratureState, /) -> Array:
+        return ((self.minimum_volume - q_state.enclosed_volume) / self.scale).reshape(())
+
+    def signed_margin(
+        self,
+        kernel: GeometryKernel,
+        schema: ParameterSchema,
+        state: DesignState,
+        /,
+    ) -> Array:
+        """Return smooth inequality margin ``(minimum_volume - V(state)) / scale <= 0``."""
+        del schema
+        q_state = _evaluate_nurbs_quadrature(
+            kernel, state, self.quadrature, compute_curvatures=False
+        )
+        return self._signed_margin_from_quadrature(q_state)
+
+    def residual(
+        self,
+        kernel: GeometryKernel,
+        schema: ParameterSchema,
+        state: DesignState,
+        /,
+    ) -> Array:
+        return self._weighted(jax.nn.relu(self.signed_margin(kernel, schema, state)))
+
+
+@final
+class SurfaceRegularityLowerBound(AbstractDesignConstraint):
+    """Smooth per-node lower bound on surface Jacobian ``J_q(state) >= J_min``."""
+
+    minimum_jacobian: Array
+    quadrature: NURBSQuadraturePlan
+    active_indices: Array
+    scale: Array
+
+    @checked
+    def __init__(
+        self,
+        minimum_jacobian: float,
+        quadrature: NURBSQuadraturePlan,
+        /,
+        *,
+        scale: float = 1.0,
+        weight: float = 1.0,
+    ) -> None:
+        super().__init__(weight)
+        min_jac = _finite_real_bound(
+            minimum_jacobian, "minimum_jacobian", strictly_positive=False
+        )
+        scale_val = _finite_real_bound(scale, "scale", strictly_positive=True)
+        self.minimum_jacobian = jnp.asarray(min_jac, dtype=jnp.float64).reshape(())
+        self.quadrature = quadrature
+        self.active_indices = _active_quadrature_indices(quadrature)
+        self.scale = jnp.asarray(scale_val, dtype=jnp.float64).reshape(())
+
+    def _signed_margin_from_quadrature(self, q_state: NURBSQuadratureState, /) -> Array:
+        active_jac = q_state.jacobian[self.active_indices]
+        return (self.minimum_jacobian - active_jac) / self.scale
+
+    def signed_margin(
+        self,
+        kernel: GeometryKernel,
+        schema: ParameterSchema,
+        state: DesignState,
+        /,
+    ) -> Array:
+        """Return smooth per-node margin ``(minimum_jacobian - J_q(state)) / scale <= 0``."""
+        del schema
+        q_state = _evaluate_nurbs_quadrature(
+            kernel, state, self.quadrature, compute_curvatures=False
+        )
+        return self._signed_margin_from_quadrature(q_state)
+
+    def residual(
+        self,
+        kernel: GeometryKernel,
+        schema: ParameterSchema,
+        state: DesignState,
+        /,
+    ) -> Array:
+        return self._weighted(jax.nn.relu(self.signed_margin(kernel, schema, state)))
+
+
+@final
+class SurfaceCurvatureUpperBound(AbstractDesignConstraint):
+    """Smooth per-node upper bound on surface curvature ``|kappa_q(state)| <= kappa_max``."""
+
+    maximum_curvature: Array
+    quadrature: NURBSQuadraturePlan
+    active_indices: Array
+    scale: Array
+    kind: SurfaceCurvatureKind = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        maximum_curvature: float,
+        quadrature: NURBSQuadraturePlan,
+        /,
+        *,
+        kind: SurfaceCurvatureKind = "principal",
+        scale: float = 1.0,
+        weight: float = 1.0,
+    ) -> None:
+        super().__init__(weight)
+        max_curv = _finite_real_bound(
+            maximum_curvature, "maximum_curvature", strictly_positive=False
+        )
+        scale_val = _finite_real_bound(scale, "scale", strictly_positive=True)
+        parsed_kind = parse(kind, SurfaceCurvatureKind, "kind")
+        self.maximum_curvature = jnp.asarray(max_curv, dtype=jnp.float64).reshape(())
+        self.quadrature = quadrature
+        self.active_indices = _active_quadrature_indices(quadrature)
+        self.scale = jnp.asarray(scale_val, dtype=jnp.float64).reshape(())
+        self.kind = parsed_kind
+
+    def _signed_margin_from_quadrature(self, q_state: NURBSQuadratureState, /) -> Array:
+        if q_state.mean_curvature is None or q_state.gaussian_curvature is None:
+            raise ValueError(
+                "SurfaceCurvatureUpperBound requires quadrature evaluation with "
+                "compute_curvatures=True."
+            )
+        match self.kind:
+            case "mean":
+                kappa_mag = jnp.abs(q_state.mean_curvature[self.active_indices])
+            case "gaussian":
+                kappa_mag = jnp.abs(q_state.gaussian_curvature[self.active_indices])
+            case "principal":
+                mean_k = q_state.mean_curvature[self.active_indices]
+                gauss_k = q_state.gaussian_curvature[self.active_indices]
+                disc = jnp.maximum(mean_k * mean_k - gauss_k, 0.0)
+                # Double-where avoids reverse-mode sqrt'(0) = inf on planar/umbilic nodes.
+                pos_disc = disc > 1.0e-24
+                sqrt_disc = jnp.where(
+                    pos_disc,
+                    jnp.sqrt(jnp.where(pos_disc, disc, 1.0)),
+                    0.0,
+                )
+                kappa_mag = jnp.abs(mean_k) + sqrt_disc
+            case _:
+                assert_never(self.kind)
+        return (kappa_mag - self.maximum_curvature) / self.scale
+
+    def signed_margin(
+        self,
+        kernel: GeometryKernel,
+        schema: ParameterSchema,
+        state: DesignState,
+        /,
+    ) -> Array:
+        """Return per-node margin ``(|kappa_q(state)| - maximum_curvature) / scale <= 0``."""
+        del schema
+        q_state = _evaluate_nurbs_quadrature(
+            kernel, state, self.quadrature, compute_curvatures=True
+        )
+        return self._signed_margin_from_quadrature(q_state)
+
+    def residual(
+        self,
+        kernel: GeometryKernel,
+        schema: ParameterSchema,
+        state: DesignState,
+        /,
+    ) -> Array:
+        return self._weighted(jax.nn.relu(self.signed_margin(kernel, schema, state)))
 
 
 @final
@@ -362,6 +662,82 @@ class ConstraintSolveResult(StrictModule):
         self.iterations = jnp.asarray(iterations, dtype=jnp.int32).reshape(())
         self.root_evidence = root_evidence
         self.status = jnp.asarray(status, dtype=jnp.int32).reshape(())
+
+
+def _validate_nurbs_surface_constraint(
+    geometry: CompiledGeometry,
+    constraint: SurfaceVolumeLowerBound
+    | SurfaceRegularityLowerBound
+    | SurfaceCurvatureUpperBound,
+    /,
+) -> None:
+    from ..brep._differentiable import _RealizedBSplineSurfacePatch
+    from ..brep._model import BRepBoundaryMap
+    from ..brep._patches import BSplineSurfacePatch
+
+    geometry.require(GeometryCapability.BOUNDARY_ATLAS)
+    atlas = geometry.kernel.boundary_atlas(geometry.state)
+    if not isinstance(atlas.mapping, BRepBoundaryMap):
+        raise TypeError(
+            "NURBS surface design constraints require a geometry kernel whose "
+            "boundary_atlas uses BRepBoundaryMap."
+        )
+    patches = atlas.mapping.patches
+    for patch in patches:
+        if not isinstance(patch, (BSplineSurfacePatch, _RealizedBSplineSurfacePatch)):
+            raise TypeError(
+                "NURBS surface design constraints require BSplineSurfacePatch or "
+                f"realized NURBS surface patches; got {type(patch).__name__}."
+            )
+    if len(patches) != constraint.quadrature.num_patches:
+        raise ValueError(
+            "NURBS surface constraint quadrature patch count "
+            f"({constraint.quadrature.num_patches}) must match geometry patch count "
+            f"({len(patches)})."
+        )
+    _require_outward_nurbs_orientation(atlas.orientation)
+
+
+def _validate_single_constraint(
+    geometry: CompiledGeometry,
+    constraint: AbstractDesignConstraint,
+    /,
+) -> None:
+    schema = geometry.schema
+    if isinstance(constraint, ParameterTarget):
+        index = schema.index(constraint.parameter_id)
+        if constraint.target.shape != schema.specs[index].shape:
+            raise ValueError("ParameterTarget shape does not match its parameter.")
+    elif isinstance(constraint, ParameterEquality):
+        first = schema.specs[schema.index(constraint.first)]
+        second = schema.specs[schema.index(constraint.second)]
+        if first.shape != second.shape:
+            raise ValueError("ParameterEquality requires matching shapes.")
+    elif isinstance(constraint, MeasureTarget):
+        geometry.require(GeometryCapability.INTERIOR_MEASURE)
+        require_exact_mass(geometry.interior_mass, operation="Geometry measure target")
+    elif isinstance(constraint, BoundaryMeasureTarget):
+        geometry.require(GeometryCapability.BOUNDARY_MEASURE)
+        require_exact_mass(
+            geometry.boundary_mass, operation="Geometry boundary-measure target"
+        )
+    elif isinstance(constraint, (BoundaryPoints, InteriorClearance, ExteriorClearance)):
+        geometry.require(GeometryCapability.SIGNED_DISTANCE)
+        if constraint.points.shape[1] != geometry.ambient_dimension:
+            raise ValueError("Constraint point dimension does not match geometry.")
+    elif isinstance(constraint, BRepSeamCompatibility):
+        geometry.require(GeometryCapability.SEAM_DIAGNOSTICS)
+        if not isinstance(geometry.kernel, SeamDiagnosticsProvider):
+            raise TypeError("BRepSeamCompatibility requires a seam-diagnostics geometry.")
+    elif isinstance(
+        constraint,
+        (
+            SurfaceVolumeLowerBound,
+            SurfaceRegularityLowerBound,
+            SurfaceCurvatureUpperBound,
+        ),
+    ):
+        _validate_nurbs_surface_constraint(geometry, constraint)
 
 
 @final
@@ -417,46 +793,8 @@ class DesignConstraintSystem(StrictModule):
         geometry: CompiledGeometry,
         constraints: tuple[AbstractDesignConstraint, ...],
     ) -> None:
-        schema = geometry.schema
         for constraint in constraints:
-            if isinstance(constraint, ParameterTarget):
-                index = schema.index(constraint.parameter_id)
-                if constraint.target.shape != schema.specs[index].shape:
-                    raise ValueError(
-                        "ParameterTarget shape does not match its parameter."
-                    )
-            elif isinstance(constraint, ParameterEquality):
-                first = schema.specs[schema.index(constraint.first)]
-                second = schema.specs[schema.index(constraint.second)]
-                if first.shape != second.shape:
-                    raise ValueError("ParameterEquality requires matching shapes.")
-            elif isinstance(constraint, MeasureTarget):
-                geometry.require(GeometryCapability.INTERIOR_MEASURE)
-                require_exact_mass(
-                    geometry.interior_mass,
-                    operation="Geometry measure target",
-                )
-            elif isinstance(constraint, BoundaryMeasureTarget):
-                geometry.require(GeometryCapability.BOUNDARY_MEASURE)
-                require_exact_mass(
-                    geometry.boundary_mass,
-                    operation="Geometry boundary-measure target",
-                )
-            elif isinstance(
-                constraint,
-                (BoundaryPoints, InteriorClearance, ExteriorClearance),
-            ):
-                geometry.require(GeometryCapability.SIGNED_DISTANCE)
-                if constraint.points.shape[1] != geometry.ambient_dimension:
-                    raise ValueError(
-                        "Constraint point dimension does not match geometry."
-                    )
-            elif isinstance(constraint, BRepSeamCompatibility):
-                geometry.require(GeometryCapability.SEAM_DIAGNOSTICS)
-                if not isinstance(geometry.kernel, SeamDiagnosticsProvider):
-                    raise TypeError(
-                        "BRepSeamCompatibility requires a seam-diagnostics geometry."
-                    )
+            _validate_single_constraint(geometry, constraint)
 
     def pack(self, state: DesignState, /) -> Array:
         if state.schema != self.geometry.schema:
@@ -592,4 +930,8 @@ __all__ = [
     "MeasureTarget",
     "ParameterEquality",
     "ParameterTarget",
+    "SurfaceCurvatureKind",
+    "SurfaceCurvatureUpperBound",
+    "SurfaceRegularityLowerBound",
+    "SurfaceVolumeLowerBound",
 ]

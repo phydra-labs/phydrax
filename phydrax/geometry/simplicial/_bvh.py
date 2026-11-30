@@ -69,11 +69,13 @@ class _SegmentDim(Dim):
 
 def _closest_points_on_segments(points: Array, segments: Array) -> Array:
     direction = segments[..., 1, :] - segments[..., 0, :]
+    zero = jnp.asarray(0.0, dtype=direction.dtype)
+    one = jnp.asarray(1.0, dtype=direction.dtype)
     coordinate = jnp.clip(
         jnp.sum((points - segments[..., 0, :]) * direction, axis=-1)
         / jnp.sum(direction * direction, axis=-1),
-        0.0,
-        1.0,
+        zero,
+        one,
     )
     return segments[..., 0, :] + coordinate[..., None] * direction
 
@@ -200,7 +202,9 @@ class SegmentBVH(StrictModule):
         return values.reshape((-1, 2)), values.shape[:-1]
 
     def _dense_items(self, points: Array, k: int) -> Array:
-        closest = _closest_points_on_segments(points[:, None, :], self.segments)
+        closest = _closest_points_on_segments(
+            points[:, None, :], self.segments[None, :, :, :]
+        )
         squared = jnp.sum((closest - points[:, None, :]) ** 2, axis=-1)
         first = jnp.argmin(squared, axis=-1).astype(jnp.int32)
         if k == 1:
@@ -208,8 +212,8 @@ class SegmentBVH(StrictModule):
         if self.edges.shape[0] == 1:
             return jnp.stack((first, jnp.full_like(first, -1)), axis=-1)
         other = jnp.where(
-            jnp.arange(self.edges.shape[0], dtype=jnp.int32) == first[:, None],
-            jnp.inf,
+            jnp.arange(self.edges.shape[0], dtype=jnp.int32)[None, :] == first[:, None],
+            jnp.asarray(jnp.inf, dtype=squared.dtype),
             squared,
         )
         second = jnp.argmin(other, axis=-1).astype(jnp.int32)
@@ -251,8 +255,9 @@ class SegmentBVH(StrictModule):
 
         def distance(point: Array, items: Array) -> Array:
             selected = self.vertices[self.edges[items]]
-            closest = _closest_points_on_segments(point, selected)
-            return jnp.sum((closest - point) ** 2, axis=-1)
+            point_row = point[None, :]
+            closest = _closest_points_on_segments(point_row, selected)
+            return jnp.sum((closest - point_row) ** 2, axis=-1)
 
         if self._dense_admitted(flat.shape[0]):
             items = self._dense_items(flat, k)
@@ -266,7 +271,9 @@ class SegmentBVH(StrictModule):
         selected = self.vertices[self.edges[jnp.maximum(items, 0)]]
         closest = _closest_points_on_segments(flat[:, None, :], selected)
         squared = jnp.where(
-            items >= 0, jnp.sum((closest - flat[:, None, :]) ** 2, axis=-1), jnp.inf
+            items >= 0,
+            jnp.sum((closest - flat[:, None, :]) ** 2, axis=-1),
+            jnp.asarray(jnp.inf, dtype=closest.dtype),
         )
         return BVHNearestResult(
             items=items.reshape((*leading, k)),
@@ -670,7 +677,7 @@ class TriangleBVH(StrictModule):
 
         def distance(point: Array, items: Array) -> Array:
             selected = self.vertices[self.faces[items]]
-            offset = _closest_points_on_triangles(point, selected) - point
+            offset = _closest_points_on_triangles(point, selected) - point[None, :]
             return dot3(offset, offset)
 
         result = bvh_nearest_items(self.bvh, flat, k=k, item_distance_squared=distance)

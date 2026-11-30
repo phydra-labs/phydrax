@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import assert_never, final, Literal
 
 import equinox as eqx
 import jax
@@ -18,7 +19,22 @@ from phydrax.ein import contract
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...typing import checked
+from ...circuit._coupled_inductance import (
+    CoupledInductancePlan,
+    CoupledInductanceStepResult,
+    PreparedCoupledInductance,
+)
+from ...linalg import (
+    DenseLinearOperator,
+    DenseLU,
+    DifferentiationPolicy,
+    FailurePolicy,
+    LinearSolvePolicy,
+    LinearSystem,
+    solve_checked,
+    TolerancePolicy,
+)
+from ...typing import checked, parse
 from ._reduced_articulation import PreparedReducedArticulation
 from ._rigid_body import (
     _quaternion_conjugate,
@@ -29,7 +45,10 @@ from ._rigid_body import (
     RigidBodyKinematics,
     RigidBodyLoad,
 )
-from ._rigid_joint_coordinates import reduced_scalar_joint_dofs
+from ._rigid_joint_coordinates import (
+    reduced_scalar_joint_coordinate_dofs,
+    reduced_scalar_joint_dofs,
+)
 from ._rigid_joints import PreparedRigidJointGraph, RigidJointKind
 
 
@@ -1502,7 +1521,9 @@ class PreparedScalarJointMotors(StrictModule, NonTrainableState):
             "prepared-scalar-joint-motors", plan.plan_id, articulation.prepared_id
         )
 
-    def evaluate(self, command: ArrayLike, velocity: ArrayLike, /) -> ScalarJointMotorEvaluation:
+    def evaluate(
+        self, command: ArrayLike, velocity: ArrayLike, /
+    ) -> ScalarJointMotorEvaluation:
         rate = jnp.asarray(velocity)
         if rate.shape != (self.nv,) or not jnp.issubdtype(rate.dtype, jnp.floating):
             raise ValueError(f"velocity must be a floating vector of shape {(self.nv,)}.")
@@ -1547,12 +1568,15 @@ class ScalarJointDampingPlan(StrictModule, NonTrainableState):
 
     The generalized effort is ``-c v`` on each listed joint and the
     dissipation rate ``c v^2`` is nonnegative. Units of ``c`` are N m s/rad on
-    hinges and N s/m on prismatic joints.
+    hinges and N s/m on prismatic joints. When ``implicit=True``, prepared
+    damping also exposes the backward-Euler diagonal mass augmentation
+    ``h * c`` on generalized velocity DOFs.
     """
 
     joint_ids: Array
     damping: Array
     plan_id: str = eqx.field(static=True)
+    implicit: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -1560,8 +1584,11 @@ class ScalarJointDampingPlan(StrictModule, NonTrainableState):
         damping: ArrayLike,
         /,
         *,
+        implicit: bool = False,
         plan_id: str | None = None,
     ) -> None:
+        if not isinstance(implicit, bool):
+            raise TypeError("implicit must be a bool.")
         identifiers = _joint_identifiers(joint_ids)
         coefficients = _scalar_values(
             "damping", damping, identifiers.size, nonnegative=True
@@ -1569,6 +1596,7 @@ class ScalarJointDampingPlan(StrictModule, NonTrainableState):
         generated = canonical_fingerprint(
             {
                 "kind": "scalar-joint-damping-plan",
+                "implicit": implicit,
                 "values": array_tree_fingerprint(
                     {"joint_ids": identifiers, "damping": coefficients}
                 ),
@@ -1580,6 +1608,7 @@ class ScalarJointDampingPlan(StrictModule, NonTrainableState):
         self.joint_ids = jnp.asarray(identifiers)
         self.damping = jnp.asarray(coefficients)
         self.plan_id = identifier
+        self.implicit = implicit
 
     @property
     def count(self) -> int:
@@ -1638,12 +1667,1118 @@ class PreparedScalarJointDamping(StrictModule, NonTrainableState):
             generalized, joint_rate, dissipation, finite, finite
         )
 
+    def diagonal_augmentation(self, step_size: ArrayLike, /) -> Array:
+        """Implicit diagonal mass-matrix augmentation ``h * c`` on ``(nv,)``."""
+        step = jnp.asarray(step_size)
+        if step.shape != ():
+            raise ValueError("step_size must be scalar.")
+        dtype = (
+            step.dtype
+            if jnp.issubdtype(step.dtype, jnp.floating)
+            else self.plan.damping.dtype
+        )
+        step_ = step.astype(dtype)
+        zeros = jnp.zeros((self.nv,), dtype=dtype)
+        if not self.plan.implicit:
+            return zeros
+        coefficients = self.plan.damping.astype(dtype)
+        return zeros.at[self.dof_indices].add(step_ * coefficients)
+
+
+type JointDriveMode = Literal["implicit-diagonal", "box-constrained"]
+
+
+@final
+class JointArmaturePlan(StrictModule, NonTrainableState):
+    """Nonnegative reflected rotor inertia (armature) on reduced velocity DOFs.
+
+    When ``joint_ids`` is provided, each armature value binds to every velocity
+    DOF of the named joint. When ``joint_ids`` is ``None``, ``armature`` is a
+    rank-1 vector aligned directly with the articulation's ``nv`` velocity DOFs.
+    Units are kg m^2 on rotational DOFs and kg on translational DOFs.
+    """
+
+    armature: Array
+    joint_ids: Array | None
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        armature: ArrayLike,
+        *,
+        joint_ids: ArrayLike | None = None,
+        plan_id: str | None = None,
+    ) -> None:
+        raw_armature = np.asarray(armature)
+        if np.issubdtype(raw_armature.dtype, np.bool_):
+            raise TypeError("armature must be numeric.")
+        if joint_ids is None:
+            values = raw_armature.astype(np.float64, copy=False)
+            if values.ndim != 1:
+                raise ValueError("Per-DOF armature must be a rank-1 array.")
+            if not np.all(np.isfinite(values)) or np.any(values < 0.0):
+                raise ValueError("armature must be finite and nonnegative.")
+            identifiers: np.ndarray | None = None
+            payload_values: dict[str, np.ndarray] = {"armature": values}
+        else:
+            identifiers = _joint_identifiers(joint_ids)
+            values = _scalar_values(
+                "armature", armature, identifiers.size, nonnegative=True
+            )
+            payload_values = {"joint_ids": identifiers, "armature": values}
+        generated = canonical_fingerprint(
+            {
+                "kind": "joint-armature-plan",
+                "per_joint": identifiers is not None,
+                "values": array_tree_fingerprint(payload_values),
+            }
+        )
+        identifier = generated if plan_id is None else str(plan_id)
+        if not identifier:
+            raise ValueError("plan_id must be nonempty.")
+        self.armature = jnp.asarray(values)
+        self.joint_ids = None if identifiers is None else jnp.asarray(identifiers)
+        self.plan_id = identifier
+
+    @property
+    def count(self) -> int:
+        return self.armature.shape[0]
+
+    def prepare(
+        self, articulation: PreparedReducedArticulation, /
+    ) -> PreparedJointArmature:
+        return PreparedJointArmature(self, articulation)
+
+
+@final
+class PreparedJointArmature(StrictModule, NonTrainableState):
+    """Joint armature bound to reduced velocity DOFs ``(nv,)``."""
+
+    plan: JointArmaturePlan
+    dof_indices: Array
+    source_indices: Array
+    nv: int = eqx.field(static=True)
+    default_dtype: np.dtype = eqx.field(static=True)
+    prepared_id: str = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        plan: JointArmaturePlan,
+        articulation: PreparedReducedArticulation,
+        /,
+    ) -> None:
+        if plan.joint_ids is None:
+            if plan.armature.shape != (articulation.nv,):
+                raise ValueError(
+                    f"Per-DOF armature length {plan.armature.shape[0]} does not "
+                    f"match articulation nv={articulation.nv}."
+                )
+            dofs = np.arange(articulation.nv, dtype=np.int32)
+            sources = np.arange(articulation.nv, dtype=np.int32)
+        else:
+            edges = {
+                int(identifier): edge
+                for edge, identifier in enumerate(
+                    np.asarray(articulation.joint_ids, dtype=np.int64)
+                )
+            }
+            dof_list: list[int] = []
+            source_list: list[int] = []
+            for source_idx, identifier in enumerate(
+                np.asarray(plan.joint_ids, dtype=np.int64)
+            ):
+                edge = edges.get(int(identifier))
+                if edge is None:
+                    raise ValueError(
+                        f"Armature joint ID {int(identifier)} is not an "
+                        "articulation edge."
+                    )
+                v_slice = articulation.joint_velocity_slices[edge]
+                if v_slice.stop <= v_slice.start:
+                    raise ValueError(
+                        f"Armature joint ID {int(identifier)} is a fixed edge "
+                        "without velocity DOFs."
+                    )
+                for dof in range(v_slice.start, v_slice.stop):
+                    dof_list.append(dof)
+                    source_list.append(source_idx)
+            dofs = np.asarray(dof_list, dtype=np.int32)
+            sources = np.asarray(source_list, dtype=np.int32)
+        self.plan = plan
+        self.dof_indices = jnp.asarray(dofs)
+        self.source_indices = jnp.asarray(sources)
+        self.nv = articulation.nv
+        self.default_dtype = np.dtype(articulation.reference_position.dtype)
+        self.prepared_id = _prepared_identifier(
+            "prepared-joint-armature", plan.plan_id, articulation.prepared_id
+        )
+
+    def diagonal_augmentation(self, dtype: DTypeLike | None = None, /) -> Array:
+        """Diagonal reflected-inertia augmentation vector of shape ``(nv,)``."""
+        target_dtype = self.default_dtype if dtype is None else np.dtype(dtype)
+        zeros = jnp.zeros((self.nv,), dtype=target_dtype)
+        return zeros.at[self.dof_indices].add(
+            self.plan.armature[self.source_indices].astype(target_dtype)
+        )
+
+
+@final
+class JointDriveBoxRows(StrictModule):
+    """Box-constrained implicit PD drive rows for coupled velocity solvers.
+
+    Each valid row enforces ``p in [impulse_lower, impulse_upper]`` orthogonal
+    to ``(W + diag(compliance)) p + free_bias`` on velocity DOF ``v_dof_indices``.
+    """
+
+    v_dof_indices: Array
+    compliance: Array
+    free_bias: Array
+    impulse_lower: Array
+    impulse_upper: Array
+    valid: Array
+
+
+@final
+class ImplicitJointDrivePlan(StrictModule, NonTrainableState):
+    """Implicit PD joint drives in diagonal or box-constrained impulse mode.
+
+    ``mode="implicit-diagonal"`` contributes exact linear backward-Euler
+    diagonal mass augmentation ``h * kd + h^2 * ke`` and explicit effort
+    ``ke * (q_tgt - q - h * v) + kd * (v_tgt - v)``. ``mode="box-constrained"``
+    emits compliant box-constrained impulse rows enforcing
+    ``[h * effort_lower, h * effort_upper]`` simultaneously with contact and
+    stop impulses.
+    """
+
+    joint_ids: Array
+    stiffness: Array
+    damping: Array
+    effort_lower: Array
+    effort_upper: Array
+    mode: JointDriveMode = eqx.field(static=True)
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        joint_ids: ArrayLike,
+        stiffness: ArrayLike,
+        damping: ArrayLike,
+        effort_lower: ArrayLike = -np.inf,
+        effort_upper: ArrayLike = np.inf,
+        *,
+        mode: JointDriveMode = "implicit-diagonal",
+        plan_id: str | None = None,
+    ) -> None:
+        identifiers = _joint_identifiers(joint_ids)
+        count = identifiers.size
+        stiffness_ = _scalar_values("stiffness", stiffness, count, nonnegative=True)
+        damping_ = _scalar_values("damping", damping, count, nonnegative=True)
+        lower = _vector_values("effort_lower", effort_lower, count)
+        upper = _vector_values("effort_upper", effort_upper, count)
+        if np.any(lower > upper) or np.any(lower == np.inf) or np.any(upper == -np.inf):
+            raise ValueError(
+                "effort_lower must not exceed effort_upper; +inf lower and -inf "
+                "upper bounds are invalid."
+            )
+        mode_ = parse(mode, JointDriveMode, "mode")
+        generated = canonical_fingerprint(
+            {
+                "kind": "implicit-joint-drive-plan",
+                "mode": mode_,
+                "values": array_tree_fingerprint(
+                    {
+                        "joint_ids": identifiers,
+                        "stiffness": stiffness_,
+                        "damping": damping_,
+                        "effort_lower": lower,
+                        "effort_upper": upper,
+                    }
+                ),
+            }
+        )
+        identifier = generated if plan_id is None else str(plan_id)
+        if not identifier:
+            raise ValueError("plan_id must be nonempty.")
+        self.joint_ids = jnp.asarray(identifiers)
+        self.stiffness = jnp.asarray(stiffness_)
+        self.damping = jnp.asarray(damping_)
+        self.effort_lower = jnp.asarray(lower)
+        self.effort_upper = jnp.asarray(upper)
+        self.mode = mode_
+        self.plan_id = identifier
+
+    @property
+    def count(self) -> int:
+        return self.joint_ids.shape[0]
+
+    def prepare(
+        self, articulation: PreparedReducedArticulation, /
+    ) -> PreparedImplicitJointDrives:
+        return PreparedImplicitJointDrives(self, articulation)
+
+
+@final
+class PreparedImplicitJointDrives(StrictModule, NonTrainableState):
+    """Implicit PD drives bound to scalar configuration and velocity DOFs."""
+
+    plan: ImplicitJointDrivePlan
+    q_dof_indices: Array
+    v_dof_indices: Array
+    hinge_mask: Array
+    nq: int = eqx.field(static=True)
+    nv: int = eqx.field(static=True)
+    prepared_id: str = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        plan: ImplicitJointDrivePlan,
+        articulation: PreparedReducedArticulation,
+        /,
+    ) -> None:
+        q_dofs, v_dofs, hinge = reduced_scalar_joint_coordinate_dofs(
+            articulation, np.asarray(plan.joint_ids), "Implicit drive"
+        )
+        self.plan = plan
+        self.q_dof_indices = jnp.asarray(q_dofs)
+        self.v_dof_indices = jnp.asarray(v_dofs)
+        self.hinge_mask = jnp.asarray(hinge)
+        self.nq = articulation.nq
+        self.nv = articulation.nv
+        self.prepared_id = _prepared_identifier(
+            "prepared-implicit-joint-drives", plan.plan_id, articulation.prepared_id
+        )
+
+    def _drive_inputs(
+        self,
+        lifted_configuration: ArrayLike,
+        velocity: ArrayLike,
+        target_position: ArrayLike,
+        target_velocity: ArrayLike,
+        step_size: ArrayLike,
+        /,
+    ) -> tuple[Array, Array, Array, Array, Array]:
+        q = jnp.asarray(lifted_configuration)
+        if q.shape != (self.nq,) or not jnp.issubdtype(q.dtype, jnp.floating):
+            raise ValueError(
+                f"lifted_configuration must be a floating vector of shape {(self.nq,)}."
+            )
+        v = jnp.asarray(velocity, dtype=q.dtype)
+        if v.shape != (self.nv,):
+            raise ValueError(f"velocity must have shape {(self.nv,)}.")
+        count = self.plan.count
+        q_tgt = jnp.asarray(target_position, dtype=q.dtype)
+        v_tgt = jnp.asarray(target_velocity, dtype=q.dtype)
+        if q_tgt.shape != (count,) or v_tgt.shape != (count,):
+            raise ValueError(
+                f"target_position and target_velocity must have shape {(count,)}."
+            )
+        step = jnp.asarray(step_size, dtype=q.dtype)
+        if step.shape != ():
+            raise ValueError("step_size must be scalar.")
+        return q, v, q_tgt, v_tgt, step
+
+    def implicit_terms(
+        self,
+        lifted_configuration: ArrayLike,
+        velocity: ArrayLike,
+        target_position: ArrayLike,
+        target_velocity: ArrayLike,
+        step_size: ArrayLike,
+        /,
+    ) -> tuple[Array, Array]:
+        """Return ``(diagonal_augmentation, explicit_effort)`` of shape ``(nv,)``."""
+        q, v, q_tgt, v_tgt, step = self._drive_inputs(
+            lifted_configuration, velocity, target_position, target_velocity, step_size
+        )
+        zeros = jnp.zeros((self.nv,), dtype=q.dtype)
+        match self.plan.mode:
+            case "implicit-diagonal":
+                ke = self.plan.stiffness.astype(q.dtype)
+                kd = self.plan.damping.astype(q.dtype)
+                q_joint = q[self.q_dof_indices]
+                v_joint = v[self.v_dof_indices]
+                d_aug_local = step * kd + (step * step) * ke
+                tau_local = ke * (q_tgt - q_joint - step * v_joint) + kd * (
+                    v_tgt - v_joint
+                )
+                diagonal = zeros.at[self.v_dof_indices].add(d_aug_local)
+                effort = zeros.at[self.v_dof_indices].add(tau_local)
+                return diagonal, effort
+            case "box-constrained":
+                return zeros, zeros
+            case unknown:
+                assert_never(unknown)
+
+    def box_constraint_rows(
+        self,
+        lifted_configuration: ArrayLike,
+        velocity: ArrayLike,
+        target_position: ArrayLike,
+        target_velocity: ArrayLike,
+        step_size: ArrayLike,
+        /,
+    ) -> JointDriveBoxRows:
+        """Return compliant box-constrained impulse rows for coupled solvers.
+
+        Each active row encodes ``v_1 + compliance * p + free_bias = 0`` inside
+        the impulse box ``[impulse_lower, impulse_upper]``, which is algebraically
+        equivalent to ``p = h * (ke * (q_tgt - q_0 - h * v_1) + kd * (v_tgt - v_1))``.
+        ``free_bias`` carries only the pure target term without baking in ``v_0``.
+        """
+        q, _, q_tgt, v_tgt, step = self._drive_inputs(
+            lifted_configuration, velocity, target_position, target_velocity, step_size
+        )
+        count = self.plan.count
+        zeros = jnp.zeros((count,), dtype=q.dtype)
+        false = jnp.zeros((count,), dtype=jnp.bool_)
+        match self.plan.mode:
+            case "implicit-diagonal":
+                return JointDriveBoxRows(
+                    self.v_dof_indices, zeros, zeros, zeros, zeros, false
+                )
+            case "box-constrained":
+                ke = self.plan.stiffness.astype(q.dtype)
+                kd = self.plan.damping.astype(q.dtype)
+                q_joint = q[self.q_dof_indices]
+                rate_gain = kd + step * ke
+                active = (step > 0.0) & (rate_gain > 0.0)
+                safe_step = jnp.where(active, step, 1.0)
+                safe_gain = jnp.where(active, rate_gain, 1.0)
+                compliance = jnp.where(active, 1.0 / (safe_step * safe_gain), 0.0)
+                target_effort = ke * (q_tgt - q_joint) + kd * v_tgt
+                free_bias = jnp.where(active, -target_effort / safe_gain, 0.0)
+                lower = self.plan.effort_lower.astype(q.dtype)
+                upper = self.plan.effort_upper.astype(q.dtype)
+                impulse_lower = jnp.where(
+                    active,
+                    jnp.where(jnp.isfinite(lower), step * lower, lower),
+                    0.0,
+                )
+                impulse_upper = jnp.where(
+                    active,
+                    jnp.where(jnp.isfinite(upper), step * upper, upper),
+                    0.0,
+                )
+                return JointDriveBoxRows(
+                    self.v_dof_indices,
+                    compliance,
+                    free_bias,
+                    impulse_lower,
+                    impulse_upper,
+                    active,
+                )
+            case unknown:
+                assert_never(unknown)
+
+
+@final
+class JointFrictionPlan(StrictModule, NonTrainableState):
+    """Dry plus load-dependent Coulomb friction on reduced scalar joints.
+
+    The friction effort limit is ``tau_max = dry_friction + load_coefficient *
+    (||F_j|| + ||T_j||)``, producing symmetric box-impulse bounds
+    ``[-h * tau_max, +h * tau_max]``.
+    """
+
+    joint_ids: Array
+    dry_friction: Array
+    load_coefficient: Array
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        joint_ids: ArrayLike,
+        dry_friction: ArrayLike,
+        load_coefficient: ArrayLike = 0.0,
+        *,
+        plan_id: str | None = None,
+    ) -> None:
+        identifiers = _joint_identifiers(joint_ids)
+        count = identifiers.size
+        dry = _scalar_values("dry_friction", dry_friction, count, nonnegative=True)
+        load = _scalar_values(
+            "load_coefficient", load_coefficient, count, nonnegative=True
+        )
+        generated = canonical_fingerprint(
+            {
+                "kind": "joint-friction-plan",
+                "values": array_tree_fingerprint(
+                    {
+                        "joint_ids": identifiers,
+                        "dry_friction": dry,
+                        "load_coefficient": load,
+                    }
+                ),
+            }
+        )
+        identifier = generated if plan_id is None else str(plan_id)
+        if not identifier:
+            raise ValueError("plan_id must be nonempty.")
+        self.joint_ids = jnp.asarray(identifiers)
+        self.dry_friction = jnp.asarray(dry)
+        self.load_coefficient = jnp.asarray(load)
+        self.plan_id = identifier
+
+    @property
+    def count(self) -> int:
+        return self.joint_ids.shape[0]
+
+    def prepare(
+        self, articulation: PreparedReducedArticulation, /
+    ) -> PreparedJointFriction:
+        return PreparedJointFriction(self, articulation)
+
+
+@final
+class PreparedJointFriction(StrictModule, NonTrainableState):
+    """Dry and load-dependent joint friction bound to reduced DOFs and edges."""
+
+    plan: JointFrictionPlan
+    v_dof_indices: Array
+    edge_indices: Array
+    nv: int = eqx.field(static=True)
+    edge_count: int = eqx.field(static=True)
+    prepared_id: str = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        plan: JointFrictionPlan,
+        articulation: PreparedReducedArticulation,
+        /,
+    ) -> None:
+        requested = np.asarray(plan.joint_ids, dtype=np.int64)
+        v_dofs, _ = reduced_scalar_joint_dofs(articulation, requested, "Joint friction")
+        edge_by_id = {
+            int(identifier): edge
+            for edge, identifier in enumerate(
+                np.asarray(articulation.joint_ids, dtype=np.int64)
+            )
+        }
+        edges = np.asarray(
+            [edge_by_id[int(identifier)] for identifier in requested],
+            dtype=np.int32,
+        )
+        self.plan = plan
+        self.v_dof_indices = jnp.asarray(v_dofs)
+        self.edge_indices = jnp.asarray(edges)
+        self.nv = articulation.nv
+        self.edge_count = articulation.edge_count
+        self.prepared_id = _prepared_identifier(
+            "prepared-joint-friction", plan.plan_id, articulation.prepared_id
+        )
+
+    def impulse_bounds(
+        self,
+        step_size: ArrayLike,
+        joint_wrenches: ArrayLike | None = None,
+        /,
+    ) -> tuple[Array, Array]:
+        """Return symmetric box impulse bounds ``(-h * tau_max, +h * tau_max)``."""
+        step = jnp.asarray(step_size)
+        if step.shape != ():
+            raise ValueError("step_size must be scalar.")
+        if joint_wrenches is None:
+            dtype = (
+                step.dtype
+                if jnp.issubdtype(step.dtype, jnp.floating)
+                else self.plan.dry_friction.dtype
+            )
+            tau_max = self.plan.dry_friction.astype(dtype)
+        else:
+            wrenches = jnp.asarray(joint_wrenches)
+            if wrenches.shape != (self.edge_count, 6) or not jnp.issubdtype(
+                wrenches.dtype, jnp.floating
+            ):
+                raise ValueError(
+                    "joint_wrenches must be a floating array of shape "
+                    f"{(self.edge_count, 6)}."
+                )
+            dtype = wrenches.dtype
+            selected = wrenches[self.edge_indices]
+            force_sq = jnp.sum(selected[:, :3] * selected[:, :3], axis=-1)
+            torque_sq = jnp.sum(selected[:, 3:] * selected[:, 3:], axis=-1)
+            force_norm = jnp.where(
+                force_sq > 0.0,
+                jnp.sqrt(jnp.where(force_sq > 0.0, force_sq, 1.0)),
+                0.0,
+            )
+            torque_norm = jnp.where(
+                torque_sq > 0.0,
+                jnp.sqrt(jnp.where(torque_sq > 0.0, torque_sq, 1.0)),
+                0.0,
+            )
+            tau_max = self.plan.dry_friction.astype(
+                dtype
+            ) + self.plan.load_coefficient.astype(dtype) * (force_norm + torque_norm)
+        bound = step.astype(dtype) * tau_max
+        return -bound, bound
+
+
+def _voltage_bounds(
+    value: tuple[ArrayLike, ArrayLike] | ArrayLike, count: int, /
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate and normalize motor terminal voltage bounds to ``(count,)`` arrays."""
+
+    if isinstance(value, tuple) and len(value) == 2:
+        lower = _vector_values("voltage_lower", value[0], count)
+        upper = _vector_values("voltage_upper", value[1], count)
+    else:
+        array = np.asarray(value, dtype=np.float64)
+        if array.shape == (2,):
+            lower = np.full((count,), array[0], dtype=np.float64)
+            upper = np.full((count,), array[1], dtype=np.float64)
+        elif array.shape == (count, 2):
+            lower = array[:, 0].copy()
+            upper = array[:, 1].copy()
+        else:
+            raise ValueError(
+                f"voltage_bounds must be a (lower, upper) pair or have shape "
+                f"(2,) or ({count}, 2)."
+            )
+        if np.any(np.isnan(lower)) or np.any(np.isnan(upper)):
+            raise ValueError("voltage_bounds must not contain NaN.")
+    if np.any(lower >= upper) or np.any(lower == np.inf) or np.any(upper == -np.inf):
+        raise ValueError("voltage_bounds lower must lie strictly below upper.")
+    return lower, upper
+
+
+@final
+class ElectromechanicalMotorLedger(StrictModule):
+    """Electrical and mechanical energy/power closure ledger for one dynamic step.
+
+    Satisfies the discrete implicit-Euler electromechanical identity
+    ``E_mag^{n+1} - E_mag^n + E_Joule + E_num + E_back_emf = E_elec_in`` to
+    machine precision. When ``K_t == K_e`` and the effort clamp is inactive,
+    ``E_back_emf == mechanical_work_j``.
+    """
+
+    initial_magnetic_energy_j: Array
+    candidate_magnetic_energy_j: Array
+    electrical_input_energy_j: Array
+    resistive_loss_j: Array
+    numerical_dissipation_j: Array
+    back_emf_conversion_energy_j: Array
+    mechanical_work_j: Array
+    electrical_input_power_w: Array
+    resistive_power_w: Array
+    back_emf_power_w: Array
+    mechanical_power_w: Array
+    closure_residual_j: Array
+    finite: Array
+    successful: Array
+
+
+@final
+class ElectromechanicalMotorStepResult(StrictModule):
+    """Dynamic RL+back-EMF implicit-Euler motor step with energy ledger."""
+
+    candidate_current_a: Array
+    accepted_current_a: Array
+    current_rate_a_s: Array
+    generalized_effort: Array
+    actuator_effort: Array
+    clamped_voltage_v: Array
+    back_emf_v: Array
+    net_voltage_v: Array
+    voltage_margin: Array
+    effort_margin: Array
+    voltage_saturated: Array
+    effort_saturated: Array
+    disabled: Array
+    joint_rate: Array
+    circuit: CoupledInductanceStepResult
+    ledger: ElectromechanicalMotorLedger
+    finite: Array
+    successful: Array
+
+
+@final
+class ElectromechanicalMotorEvaluation(StrictModule):
+    """Quasistatic ``L -> 0`` algebraic electromechanical motor evaluation."""
+
+    current_a: Array
+    generalized_effort: Array
+    actuator_effort: Array
+    clamped_voltage_v: Array
+    back_emf_v: Array
+    net_voltage_v: Array
+    voltage_margin: Array
+    effort_margin: Array
+    voltage_saturated: Array
+    effort_saturated: Array
+    disabled: Array
+    joint_rate: Array
+    electrical_input_power_w: Array
+    resistive_power_w: Array
+    back_emf_power_w: Array
+    mechanical_power_w: Array
+    power_closure_residual_w: Array
+    linear_residual_norm: Array
+    finite: Array
+    successful: Array
+
+
+@final
+class ElectromechanicalJointMotorPlan(StrictModule, NonTrainableState):
+    """Coupled RL + back-EMF electromechanical motors on scalar joints.
+
+    Composes a reciprocal `PreparedCoupledInductance` circuit with per-motor
+    torque constants ``K_t``, back-EMF constants ``K_e``, signed gear ratios
+    ``N``, effort limits, and terminal voltage bounds.
+    """
+
+    joint_ids: Array
+    inductance: PreparedCoupledInductance
+    torque_constant_nm_per_a: Array
+    back_emf_constant_v_s_per_rad: Array
+    gear_ratio: Array
+    effort_limit: Array
+    voltage_lower: Array
+    voltage_upper: Array
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        joint_ids: ArrayLike,
+        inductance: CoupledInductancePlan | PreparedCoupledInductance,
+        /,
+        *,
+        torque_constant_nm_per_a: ArrayLike,
+        back_emf_constant_v_s_per_rad: ArrayLike | None = None,
+        gear_ratio: ArrayLike = 1.0,
+        effort_limit: ArrayLike = np.inf,
+        voltage_bounds: tuple[ArrayLike, ArrayLike] | ArrayLike = (-np.inf, np.inf),
+        plan_id: str | None = None,
+    ) -> None:
+        identifiers = np.asarray(joint_ids)
+        if identifiers.ndim != 1 or not np.issubdtype(identifiers.dtype, np.integer):
+            raise TypeError("joint_ids must be a rank-1 integer array.")
+        identifiers = identifiers.astype(np.int64, copy=False)
+        count = identifiers.size
+        if isinstance(inductance, CoupledInductancePlan):
+            prepared_circuit = inductance.prepare()
+        elif isinstance(inductance, PreparedCoupledInductance):
+            prepared_circuit = inductance
+        else:
+            raise TypeError(
+                "inductance must be CoupledInductancePlan or PreparedCoupledInductance."
+            )
+        if prepared_circuit.winding_count != count:
+            raise ValueError(
+                f"inductance winding_count ({prepared_circuit.winding_count}) must "
+                f"equal the number of motor joint_ids ({count})."
+            )
+        kt = _scalar_values(
+            "torque_constant_nm_per_a",
+            torque_constant_nm_per_a,
+            count,
+            positive=True,
+        )
+        ke = (
+            kt.copy()
+            if back_emf_constant_v_s_per_rad is None
+            else _scalar_values(
+                "back_emf_constant_v_s_per_rad",
+                back_emf_constant_v_s_per_rad,
+                count,
+                positive=True,
+            )
+        )
+        gear = _scalar_values("gear_ratio", gear_ratio, count)
+        if np.any(gear == 0.0):
+            raise ValueError(
+                "gear_ratio must be nonzero; disable a motor with effort_limit=0."
+            )
+        limit = _vector_values("effort_limit", effort_limit, count)
+        if np.any(limit < 0.0):
+            raise ValueError("effort_limit must be nonnegative.")
+        v_lower, v_upper = _voltage_bounds(voltage_bounds, count)
+        generated = canonical_fingerprint(
+            {
+                "kind": "electromechanical-joint-motor-plan",
+                "inductance": prepared_circuit.plan_id,
+                "values": array_tree_fingerprint(
+                    {
+                        "joint_ids": identifiers,
+                        "torque_constant_nm_per_a": kt,
+                        "back_emf_constant_v_s_per_rad": ke,
+                        "gear_ratio": gear,
+                        "effort_limit": limit,
+                        "voltage_lower": v_lower,
+                        "voltage_upper": v_upper,
+                    }
+                ),
+            }
+        )
+        identifier = generated if plan_id is None else str(plan_id)
+        if not identifier:
+            raise ValueError("plan_id must be nonempty.")
+        self.joint_ids = jnp.asarray(identifiers)
+        self.inductance = prepared_circuit
+        self.torque_constant_nm_per_a = jnp.asarray(kt)
+        self.back_emf_constant_v_s_per_rad = jnp.asarray(ke)
+        self.gear_ratio = jnp.asarray(gear)
+        self.effort_limit = jnp.asarray(limit)
+        self.voltage_lower = jnp.asarray(v_lower)
+        self.voltage_upper = jnp.asarray(v_upper)
+        self.plan_id = identifier
+
+    @property
+    def count(self) -> int:
+        return self.joint_ids.shape[0]
+
+    @property
+    def voltage_bounds(self) -> tuple[Array, Array]:
+        return self.voltage_lower, self.voltage_upper
+
+    def prepare(
+        self, articulation: PreparedReducedArticulation, /
+    ) -> PreparedElectromechanicalJointMotors:
+        return PreparedElectromechanicalJointMotors(self, articulation)
+
+
+@final
+class PreparedElectromechanicalJointMotors(StrictModule, NonTrainableState):
+    """Electromechanical joint motors bound to reduced velocity DOFs by joint ID."""
+
+    plan: ElectromechanicalJointMotorPlan
+    inductance: PreparedCoupledInductance
+    dof_indices: Array
+    hinge_mask: Array
+    nv: int = eqx.field(static=True)
+    prepared_id: str = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        plan: ElectromechanicalJointMotorPlan,
+        articulation: PreparedReducedArticulation,
+        /,
+    ) -> None:
+        dofs, hinge = reduced_scalar_joint_dofs(
+            articulation, np.asarray(plan.joint_ids), "Electromechanical motor"
+        )
+        self.plan = plan
+        self.inductance = plan.inductance
+        self.dof_indices = jnp.asarray(dofs)
+        self.hinge_mask = jnp.asarray(hinge)
+        self.nv = articulation.nv
+        self.prepared_id = _prepared_identifier(
+            "prepared-electromechanical-joint-motors",
+            plan.plan_id,
+            articulation.prepared_id,
+        )
+
+    def _electrical_drive(
+        self, voltage_v: ArrayLike, joint_velocity: ArrayLike, /
+    ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
+        rate = jnp.asarray(joint_velocity)
+        if rate.shape != (self.nv,) or not jnp.issubdtype(rate.dtype, jnp.floating):
+            raise ValueError(
+                f"joint_velocity must be a floating vector of shape {(self.nv,)}."
+            )
+        circuit_dtype = self.inductance.inductance_h.dtype
+        requested = jnp.asarray(voltage_v, dtype=circuit_dtype)
+        if requested.shape != (self.plan.count,):
+            raise ValueError(f"voltage_v must have shape {(self.plan.count,)}.")
+        v_lower = self.plan.voltage_lower.astype(circuit_dtype)
+        v_upper = self.plan.voltage_upper.astype(circuit_dtype)
+        clamped = jnp.clip(requested, v_lower, v_upper)
+        voltage_margin = jnp.minimum(requested - v_lower, v_upper - requested)
+        voltage_saturated = (requested < v_lower) | (requested > v_upper)
+        joint_rate = rate[self.dof_indices].astype(circuit_dtype)
+        back_emf = (
+            self.plan.back_emf_constant_v_s_per_rad.astype(circuit_dtype)
+            * self.plan.gear_ratio.astype(circuit_dtype)
+            * joint_rate
+        )
+        net_voltage = clamped - back_emf
+        return (
+            rate,
+            requested,
+            clamped,
+            voltage_margin,
+            voltage_saturated,
+            joint_rate,
+            back_emf,
+            net_voltage,
+        )
+
+    def _mechanical_effort(self, current: Array, /) -> tuple[Array, Array, Array, Array]:
+        dtype = current.dtype
+        gear = self.plan.gear_ratio.astype(dtype)
+        kt = self.plan.torque_constant_nm_per_a.astype(dtype)
+        limit = self.plan.effort_limit.astype(dtype)
+        transmitted = gear * kt * current
+        effort = jnp.clip(transmitted, -limit, limit)
+        effort_margin = limit - jnp.abs(transmitted)
+        effort_saturated = jnp.abs(transmitted) > limit
+        disabled = limit == 0.0
+        return effort, effort_margin, effort_saturated, disabled
+
+    def _dynamic_energy_ledger(
+        self,
+        circuit: CoupledInductanceStepResult,
+        clamped: Array,
+        back_emf: Array,
+        joint_rate: Array,
+        safe_dt: Array,
+        /,
+    ) -> ElectromechanicalMotorLedger:
+        circuit_dtype = self.inductance.inductance_h.dtype
+        candidate = circuit.candidate_current_a
+        cand_effort, _, _, _ = self._mechanical_effort(candidate)
+        elec_power = contract("i,i->", candidate, clamped)
+        resistive_power = circuit.energy.resistive_power_w
+        back_emf_power = contract("i,i->", candidate, back_emf)
+        mech_power = contract("i,i->", cand_effort, joint_rate)
+        elec_energy = safe_dt * elec_power
+        back_emf_energy = safe_dt * back_emf_power
+        mech_work = safe_dt * mech_power
+        closure = (
+            circuit.ledger.candidate_energy_j
+            - circuit.ledger.initial_energy_j
+            - elec_energy
+            + circuit.ledger.resistive_loss_j
+            + circuit.ledger.numerical_dissipation_j
+            + back_emf_energy
+        )
+        ledger_finite = (
+            circuit.ledger.finite
+            & jnp.isfinite(elec_energy)
+            & jnp.isfinite(back_emf_energy)
+            & jnp.isfinite(mech_work)
+            & jnp.isfinite(closure)
+        )
+        scale = jnp.maximum(
+            jnp.asarray(1.0, dtype=circuit_dtype),
+            jnp.maximum(
+                jnp.maximum(
+                    jnp.abs(circuit.ledger.initial_energy_j),
+                    jnp.abs(circuit.ledger.candidate_energy_j),
+                ),
+                jnp.maximum(jnp.abs(elec_energy), jnp.abs(back_emf_energy)),
+            ),
+        )
+        tolerance = 1024.0 * jnp.finfo(circuit_dtype).eps * scale
+        ledger_valid = ledger_finite & (jnp.abs(closure) <= tolerance)
+        return ElectromechanicalMotorLedger(
+            circuit.ledger.initial_energy_j,
+            circuit.ledger.candidate_energy_j,
+            elec_energy,
+            circuit.ledger.resistive_loss_j,
+            circuit.ledger.numerical_dissipation_j,
+            back_emf_energy,
+            mech_work,
+            elec_power,
+            resistive_power,
+            back_emf_power,
+            mech_power,
+            closure,
+            ledger_finite,
+            ledger_valid,
+        )
+
+    def step_dynamic(
+        self,
+        current_a: ArrayLike,
+        voltage_v: ArrayLike,
+        joint_velocity: ArrayLike,
+        dt_s: ArrayLike,
+        /,
+    ) -> ElectromechanicalMotorStepResult:
+        """Advance coupled RL winding currents with back-EMF via implicit Euler."""
+
+        (
+            rate,
+            requested,
+            clamped,
+            voltage_margin,
+            voltage_saturated,
+            joint_rate,
+            back_emf,
+            net_voltage,
+        ) = self._electrical_drive(voltage_v, joint_velocity)
+        circuit_dtype = self.inductance.inductance_h.dtype
+        current = jnp.asarray(current_a, dtype=circuit_dtype)
+        dt = jnp.asarray(dt_s, dtype=circuit_dtype)
+        if current.shape != (self.plan.count,) or dt.shape != ():
+            raise ValueError(
+                "current_a must match the motor count and dt_s must be scalar."
+            )
+        circuit = self.inductance.step_implicit_euler(current, net_voltage, dt)
+        safe_dt = jnp.where(
+            circuit.domain_valid, dt, jnp.asarray(1.0, dtype=circuit_dtype)
+        )
+        ledger = self._dynamic_energy_ledger(
+            circuit, clamped, back_emf, joint_rate, safe_dt
+        )
+        input_finite = (
+            jnp.all(jnp.isfinite(current))
+            & jnp.all(jnp.isfinite(requested))
+            & jnp.all(jnp.isfinite(rate))
+            & jnp.isfinite(dt)
+        )
+        provisional_current = jnp.where(
+            input_finite & circuit.successful & ledger.successful,
+            circuit.accepted_current_a,
+            current,
+        )
+        effort, effort_margin, effort_saturated, disabled = self._mechanical_effort(
+            provisional_current
+        )
+        raw_generalized = (
+            jnp.zeros_like(rate).at[self.dof_indices].add(effort.astype(rate.dtype))
+        )
+        finite = (
+            input_finite
+            & circuit.finite
+            & ledger.finite
+            & jnp.all(jnp.isfinite(effort))
+            & jnp.all(jnp.isfinite(raw_generalized))
+        )
+        successful = input_finite & circuit.successful & ledger.successful & finite
+        accepted_current = jnp.where(successful, circuit.accepted_current_a, current)
+        accepted_effort = jnp.where(successful, effort, jnp.zeros_like(effort))
+        generalized = jnp.where(
+            successful, raw_generalized, jnp.zeros_like(raw_generalized)
+        )
+        return ElectromechanicalMotorStepResult(
+            circuit.candidate_current_a,
+            accepted_current,
+            circuit.current_rate_a_s,
+            generalized,
+            accepted_effort.astype(rate.dtype),
+            clamped,
+            back_emf,
+            net_voltage,
+            voltage_margin,
+            effort_margin,
+            voltage_saturated,
+            effort_saturated,
+            disabled,
+            joint_rate.astype(rate.dtype),
+            circuit,
+            ledger,
+            finite,
+            successful,
+        )
+
+    def evaluate_quasistatic(
+        self, voltage_v: ArrayLike, joint_velocity: ArrayLike, /
+    ) -> ElectromechanicalMotorEvaluation:
+        """Evaluate the algebraic ``L -> 0`` steady-current limit ``R I = V - K_e N v``."""
+
+        (
+            rate,
+            requested,
+            clamped,
+            voltage_margin,
+            voltage_saturated,
+            joint_rate,
+            back_emf,
+            net_voltage,
+        ) = self._electrical_drive(voltage_v, joint_velocity)
+        circuit_dtype = self.inductance.inductance_h.dtype
+        resistance = self.inductance.resistance_ohm.astype(circuit_dtype)
+        operator = DenseLinearOperator(
+            resistance, operator_id=f"{self.prepared_id}:resistance"
+        )
+        eps = float(jnp.finfo(circuit_dtype).eps)
+        policy = LinearSolvePolicy(
+            DenseLU(),
+            tolerance=TolerancePolicy(
+                relative=max(1.0e-12, 128.0 * eps),
+                absolute=max(1.0e-14, 128.0 * eps),
+            ),
+            differentiation=DifferentiationPolicy("mathematical"),
+            failure=FailurePolicy("status"),
+        )
+        linear, evidence = solve_checked(
+            LinearSystem(operator), net_voltage, policy=policy
+        )
+        candidate_current = linear.value
+        effort, effort_margin, effort_saturated, disabled = self._mechanical_effort(
+            candidate_current
+        )
+        elec_power = contract("i,i->", candidate_current, clamped)
+        resistive_power = contract(
+            "i,ij,j->", candidate_current, resistance, candidate_current
+        )
+        back_emf_power = contract("i,i->", candidate_current, back_emf)
+        mech_power = contract("i,i->", effort, joint_rate)
+        power_closure = resistive_power + back_emf_power - elec_power
+        raw_generalized = (
+            jnp.zeros_like(rate).at[self.dof_indices].add(effort.astype(rate.dtype))
+        )
+        input_finite = jnp.all(jnp.isfinite(requested)) & jnp.all(jnp.isfinite(rate))
+        finite = (
+            input_finite
+            & evidence.finite
+            & jnp.all(jnp.isfinite(candidate_current))
+            & jnp.all(jnp.isfinite(effort))
+            & jnp.all(jnp.isfinite(raw_generalized))
+            & jnp.isfinite(power_closure)
+        )
+        successful = (
+            input_finite
+            & linear.successful
+            & evidence.valid
+            & finite
+            & (resistive_power >= 0.0)
+        )
+        accepted_current = jnp.where(
+            successful, candidate_current, jnp.zeros_like(candidate_current)
+        )
+        accepted_effort = jnp.where(successful, effort, jnp.zeros_like(effort))
+        generalized = jnp.where(
+            successful, raw_generalized, jnp.zeros_like(raw_generalized)
+        )
+        return ElectromechanicalMotorEvaluation(
+            accepted_current,
+            generalized,
+            accepted_effort.astype(rate.dtype),
+            clamped,
+            back_emf,
+            net_voltage,
+            voltage_margin,
+            effort_margin,
+            voltage_saturated,
+            effort_saturated,
+            disabled,
+            joint_rate.astype(rate.dtype),
+            elec_power,
+            resistive_power,
+            back_emf_power,
+            mech_power,
+            power_closure,
+            evidence.true_residual_norm,
+            finite,
+            successful,
+        )
+
 
 __all__ = [
     "CompliantRigidJointLawPlan",
     "DissipativeRigidJointLawPlan",
+    "ElectromechanicalJointMotorPlan",
+    "ElectromechanicalMotorEvaluation",
+    "ElectromechanicalMotorLedger",
+    "ElectromechanicalMotorStepResult",
+    "ImplicitJointDrivePlan",
+    "JointArmaturePlan",
+    "JointDriveBoxRows",
+    "JointDriveMode",
+    "JointFrictionPlan",
     "PreparedCompliantRigidJointLaw",
     "PreparedDissipativeRigidJointLaw",
+    "PreparedElectromechanicalJointMotors",
+    "PreparedImplicitJointDrives",
+    "PreparedJointArmature",
+    "PreparedJointFriction",
     "PreparedRigidJointEffortMotor",
     "PreparedRigidJointPDServo",
     "PreparedScalarJointDamping",

@@ -18,7 +18,14 @@ from .._iteration import IterationPlan
 from ..typing import parse
 from ._dense_pseudoinverse import apply_pseudoinverse, factor_pseudoinverse
 from ._plans import LinearSolvePlan
-from ._policies import FGMRES, GMRES, LinearSolveControl, LinearSolvePolicy, RankPolicy
+from ._policies import (
+    FGMRES,
+    GMRES,
+    KrylovOrthogonalization,
+    LinearSolveControl,
+    LinearSolvePolicy,
+    RankPolicy,
+)
 from ._prepared import PreparedLinearSolve
 from ._problems import AbstractLinearProblem, LinearSystem
 from ._recycling import (
@@ -238,7 +245,9 @@ def _solve_recycled(
         if control is None or control.absolute_tolerance is None
         else control.absolute_tolerance
     )
-    restart, stagnation = _gmres_configuration(prepared, structural_max_steps)
+    restart, stagnation, orthogonalization = _gmres_configuration(
+        prepared, structural_max_steps
+    )
     from .backends._native_krylov import _fgmres_raw
 
     correction, auxiliary, _ = _fgmres_raw(
@@ -254,6 +263,7 @@ def _solve_recycled(
         absolute_tolerance,
         step_limit=step_limit,
         identity_preconditioner=True,
+        orthogonalization=orthogonalization,
     )
     image_correction = action(correction)
     correction_coefficients = _basis_coefficients(
@@ -1019,15 +1029,21 @@ def _algorithmic_norm(space: AbstractVectorSpace, vector: Array, /) -> Array:
 
 def _gmres_configuration(
     prepared: PreparedLinearSolve, max_steps: int, /
-) -> tuple[int, int]:
+) -> tuple[int, int, KrylovOrthogonalization]:
     method = prepared.plan.policy.method
     if isinstance(method, (GMRES, FGMRES)):
         restart = method.restart
         stagnation = method.stagnation_iterations
+        orthogonalization: KrylovOrthogonalization = method.orthogonalization
     else:
         restart = 30
         stagnation = 8
-    return min(restart, max_steps, prepared.problem.operator.source.size), stagnation
+        orthogonalization = "cgs2"
+    return (
+        min(restart, max_steps, prepared.problem.operator.source.size),
+        stagnation,
+        orthogonalization,
+    )
 
 
 def _recycling_id(

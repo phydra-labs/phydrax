@@ -320,7 +320,7 @@ def test_mapped_geometry_admits_custom_arbitrary_normal_flux_and_refuses_axis_on
     mapped = _structured(system, True, None, _CentralFlux())
     np.testing.assert_allclose(mapped(0.0, state), cartesian(0.0, state), atol=1e-12)
     with pytest.raises(ValueError, match="arbitrary-normal numerical flux"):
-        _structured(system, True, None, phx.discretization.RoeFluxPlan())
+        _structured(system, True, None, phx.discretization.HLLDFluxPlan())
 
 
 def test_triangle_closure_is_applied_at_every_face_and_conserves() -> None:

@@ -80,6 +80,52 @@ Exact or finite-bulk incompressibility uses `MixedHyperelasticModel`,
 nonlinear stationarity root; it is not routed through `FunctionalSolver`
 minimization. Strong Dirichlet conditions use the finite-element constraint map.
 
+### Decoupled and heterogeneous F-bar hyperelasticity
+
+Both `neo_hookean_functional` and `neo_hookean_form` accept
+`formulation: NeoHookeanFormulation` (`"coupled_log"` or
+`"decoupled_isochoric"`) and either uniform `NeoHookeanParameters` or spatially
+varying `SpatialNeoHookeanModuli`:
+
+- `"coupled_log"` (`NeoHookeanLaw`) uses the coupled logarithmic stored energy
+  \(\Psi(F) = \tfrac{\mu}{2}(I_1 - 3) - \mu \ln J + \tfrac{\lambda}{2}(\ln J)^2\).
+- `"decoupled_isochoric"` (`DecoupledNeoHookeanLaw`) separates distortional
+  shear from volumetric compression:
+  \(\Psi(F) = \tfrac{\mu}{2}(J^{-2/3} I_1 - 3) + \tfrac{\kappa}{2}(\ln J)^2\).
+- `SpatialNeoHookeanModuli(shear_modulus, second_modulus, second_kind="bulk_modulus" | "lame_lambda")`
+  wraps two scalar `VariationalCoefficient`s (`"point"`, `"cell"`, or
+  `"quadrature"` locations) for graded, composite, or density-modulated solids.
+
+For near-incompressible low-order Q1 quadrilateral and hexahedral meshes, pass
+`stabilization=FiniteElementVolumetricStabilizationPlan("f_bar", f_bar_blend=1.0)`
+to `neo_hookean_form`. This lowers to a `CellResidualAction` backed by
+`FBarHyperelasticKernel` (requiring `"point"`-located `SpatialNeoHookeanModuli`
+when heterogeneous), rescaling admissible deformation gradients to the blended
+cell-averaged Jacobian while leaving inverted points (`J_q <= 0`, `J_0 <= 0`,
+or `J_bar <= 0`) as `NaN` rather than repairing them. Small-strain `"b_bar"`
+is refused for finite-strain hyperelasticity. Exact sparse CSR tangents
+assemble directly through `compiled.assemble_tangent(u)` or
+`plan_finite_element_tangent` / `refresh_finite_element_tangent`.
+
+```python
+import phydrax as phx
+
+sm = phx.applications.solid_mechanics
+moduli = sm.SpatialNeoHookeanModuli(
+    phx.equations.coefficient(lambda pts, _: 1.0 + 0.5 * pts[..., 0], coefficient_id="mu-x"),
+    phx.equations.coefficient(500.0, coefficient_id="kappa"),
+    second_kind="bulk_modulus",
+)
+form = sm.neo_hookean_form(
+    "u",
+    moduli,
+    formulation="decoupled_isochoric",
+    stabilization=sm.FiniteElementVolumetricStabilizationPlan("f_bar", f_bar_blend=1.0),
+)
+compiled = phx.equations.compile_finite_element_problem(form, discretization)
+tangent = compiled.assemble_tangent(u0)
+```
+
 ## Planar electrical-machine design
 
 `phydrax.applications.electrical_machines` is a native, prescribed-angle 2D
@@ -153,13 +199,98 @@ remanence. Nonlinear B-H response, wave propagation, motion-induced voltage,
 electrical/eddy/hysteresis losses, thermal feedback, coupled rotor dynamics, and
 axial end effects are excluded.
 
+## Unfitted diffuse loads and pre-solve diagnostics
+
+### Local-normal conservative diffuse surface tractions
+
+In unfitted diffuse-domain mechanics, projecting a surface traction onto a
+regularized zero-level-set band \(\delta_\varepsilon(\phi)\) using only a
+distance cutoff spills load onto opposite-facing walls across thin features.
+`phydrax.applications.solid_mechanics.DiffuseSurfaceTraction` (an
+`AbstractMechanicalLoad` with certified potential body-load semantics) resolves
+this by querying pointwise nearest-patch normals \(n_{\mathrm{local}}(x_q)\)
+from a `TriangleBVH` (3D) or `SegmentBVH` (2D) and weighting each quadrature
+point by the local-normal alignment guard
+
+\[
+g_q = \mathbf{1}_{d(x_q) \le d_{\max}} \cdot \mathbf{1}_{\|\nabla\phi_q\| > \varepsilon_n}
+      \cdot \max\!\big(0, \langle n_{\mathrm{sdf}}(x_q), n_{\mathrm{local}}(x_q) \rangle\big).
+\]
+
+This rejects opposite-wall spill while remaining exact on curved, cylindrical,
+and ring-shaped load patches. `prepare_diffuse_surface_traction` computes the
+initial discrete weight \(W_{\mathrm{discrete}} = \sum_q w_q \delta_\varepsilon(\phi_q) g_q\)
+and freezes `conservation_scale = patch_area / W_discrete` **once at initial
+preparation** so subsequent shape updates never spuriously renormalize the
+physical load magnitude. It returns a `DiffuseSurfaceTraction` carrying
+`DiffuseLoadEvidence` (`target_area`, `discrete_weight`, `conservation_scale`,
+`spill_rejected_fraction`, `minimum_normal_alignment`, `valid`) and raises
+`ValueError` if \(W_{\mathrm{discrete}} \le 0\). `diffuse_surface_load_action`
+wraps the prepared traction into a variational `SourceAction` whose callable
+PyTree keeps the load and SDF arrays as dynamic leaves.
+
+```python
+sm = phx.applications.solid_mechanics
+diffuse_plan = phx.discretization.DiffuseDomainPlan(2.0 * h, minimum_density=1e-6)
+traction = sm.prepare_diffuse_surface_traction(
+    traction_vector,
+    load_patch_bvh,
+    patch_area,
+    quad_points,
+    quad_weights,
+    sdf_values,
+    sdf_gradients,
+    diffuse_plan,
+    maximum_patch_distance=2.5 * h,
+)
+load_action = sm.diffuse_surface_load_action(
+    "u", traction, sdf_values, sdf_gradients, action_id="diffuse-load"
+)
+```
+
+### Pre-solve rigid-mode and unfitted resolution diagnostics
+
+Before assembling or solving an unfitted elasticity problem, verify that the
+background mesh resolves thin geometric features and that the Dirichlet support
+eliminates all rigid-body modes:
+
+- `phydrax.discretization.certify_support_rigid_modes(points, weights, projectors=..., dimension=2 | 3, minimum_ratio=1e-6)`
+  forms the centered, length-normalized rigid-body Gram matrix
+  \(G = \sum_q w_q R(x_q)^T P_D(x_q) R(x_q)\) (\(3 \times 3\) in 2D,
+  \(6 \times 6\) in 3D) in pure JAX (zero host synchronization) and solves its
+  spectrum with `DenseEigh`. `projectors` may be `None` (full clamping), a
+  constant `(d, d)` oblique/roller projector, or pointwise `(Q, d, d)`
+  projectors. The returned `SupportRigidModeEvidence` reports `gram_matrix`,
+  `eigenvalues`, `condition_ratio = lambda_min / lambda_max`, and boolean
+  `constrained`.
+- `phydrax.discretization.audit_unfitted_resolution(surface_bvh, mesh_spacing=..., support_selection=..., load_selection=..., ...)`
+  performs a deterministic host-side pre-solve audit combining BVH-accelerated
+  Möller–Trumbore ray casting (inward \(-n\) wall thickness and outward \(+n\)
+  crevice gap), exact BVH inter-patch distance between load and support
+  `SurfaceSelection`s, support-area checks, and exact degree-2 3D support
+  rigid-mode certification. It returns `UnfittedResolutionEvidence` with
+  bitmask `UnfittedResolutionStatus` (`RESOLVED`, `THIN_WALL`,
+  `NARROW_CREVICE`, `LOAD_SUPPORT_CLOSE`, `UNDERRESOLVED_SUPPORT`,
+  `UNCONSTRAINED_RIGID_MODES`) and `accepted` (`status == RESOLVED`).
+
+```python
+resolution = phx.discretization.audit_unfitted_resolution(
+    surface_bvh,
+    mesh_spacing=h,
+    support_selection=support_patch,
+    load_selection=load_patch,
+)
+if not resolution.accepted:
+    raise RuntimeError(f"Unfitted mesh failed pre-solve audit: {resolution.status!r}")
+```
+
 ## Fixed-mesh topology optimization
 
 `TopologyMechanicsProblem` composes one physical `DensityTransform`,
 `MaterialInterpolation`, one or more `LoadCase`s, an explicit aggregation, and
-an authoritative mechanics state solver. Generic conic filtering and tanh
-projection remain in `phydrax.optim`; application density/material/load semantics
-live in solid mechanics.
+an authoritative mechanics state solver. Generic conic and Helmholtz filtering
+and tanh projection remain in `phydrax.optim`; application density/material/load
+semantics live in solid mechanics.
 
 Every candidate carries independently recomputed state and adjoint defect
 evidence. `NeuralVariationalStateSolver` may propose an initial state, but native
@@ -175,6 +306,129 @@ performance.
 Contact-search changes, crack initiation/growth, and undeclared branch changes
 invalidate an ordinary reduced gradient. Learned operators remain proposal-only
 at every design.
+
+## Dual-field implicit shape and topology optimization
+
+`phydrax.applications.solid_mechanics.ImplicitShapeTopologyDesign` and
+`solve_implicit_shape_topology` couple signed-distance boundary evolution with
+hidden-field interior void nucleation in a single-adjoint workflow.
+
+### Single-adjoint hidden-phi coupling
+
+Given a master-space signed distance field `master_sdf` (expanded through an
+optional `ConstraintMap` and blended with `reference_sdf` when a boundary-patch
+blend is active) and a hidden interior density field `phi_interior`, the smooth
+negative-inside SDF indicator is
+\(H_\varepsilon(\phi) = \operatorname{clip}\!\big(\tfrac{1}{2}(1 - \tanh(\phi / \varepsilon)), \rho_{\min}, 1\big)\).
+`ImplicitDesignMode` selects how forward density and sensitivities couple:
+
+- `"boundary_shape"`: \(\rho_{\mathrm{eff}} = H_\varepsilon(\phi)\),
+  evolving only the zero-level-set narrow band.
+- `"hidden_phi_topology"`: \(\rho_{\mathrm{eff}} = \operatorname{sg}(H_\varepsilon(\phi)) + \tilde{\phi} - \operatorname{sg}(\tilde{\phi})\),
+  evaluating forward physics on the crisp SDF indicator while probing interior
+  void nucleation through the filtered field \(\tilde{\phi} = F(\phi_{\mathrm{interior}})\).
+- `"coupled_shape_topology"`: \(\rho_{\mathrm{eff}} = H_\varepsilon(\phi) + \tilde{\phi} - \operatorname{sg}(\tilde{\phi})\),
+  extracting both exact master-space SDF boundary sensitivities (pulled back
+  via `ConstraintMap.pullback_dual` when constrained) and isotropically
+  filtered interior nucleation sensitivities in **one** adjoint solve via
+  `design.split_sensitivities(...)` (`ImplicitSplitSensitivities`, recording
+  `adjoint_solves == 1`).
+
+### Helmholtz filtering, C1 BC-patch blending, and atomic rollback
+
+- **Mesh-topological Helmholtz filtering**: pass a prepared
+  `phydrax.optim.HelmholtzDensityFilterPlan` as `density_filter` to enforce the
+  Lazarov–Sigmund minimum feature radius (\(r = R_{\min} / (2\sqrt{3})\)) via
+  the homogeneous-Neumann Helmholtz PDE \((r^2 K + M)\tilde{\phi} = M\phi\).
+  Because filtering solves on the finite-element mesh, sensitivities respect
+  domain topology and never bleed across exterior gaps or cavities.
+- **C1/C2 boundary-patch preservation**: pass
+  `phx.geometry.ImplicitBoundaryPatchBlend(patch_bvh, inner_radius, outer_radius, profile="cubic_smoothstep" | "quintic_smoothstep")`
+  together with `reference_sdf`. The smoothstep weight
+  \((1 - \alpha)\phi_{\mathrm{ref}} + \alpha\phi_{\mathrm{design}}\) locks
+  the SDF and suppresses void nucleation and reinitialization drift near
+  preserved support and load patches.
+- **Void nucleation, reinitialization, and trust/resolution gates**:
+  `HiddenPhiNucleationPolicy` configures `heaviside_bandwidth`, `void_floor`,
+  `nucleation_threshold`, `allow_interior_nucleation`, `reinitialize_interval`,
+  and `subresolution_rollback`. In `solve_implicit_shape_topology`, optional
+  `reinitializer` (for example `reinitialize_sdf_pde` or
+  `reinitialize_sdf_exact`), `surface_extractor`, `trust_policy`
+  (`SurfaceDistanceTrustPolicy` checking symmetric percentile and optional
+  certified Hausdorff bounds), `resolution_auditor` (accepting
+  `UnfittedResolutionEvidence`, `SupportRigidModeEvidence`, or `bool`), and
+  `state_transition` (`ForestFieldTransition` or custom warm-start callback)
+  gate every outer iteration. Any failed trust, resolution, or primal/adjoint
+  check rolls back atomically, halves the step size, and records the outcome in
+  `ImplicitDesignStepEvidence`. Before returning `ImplicitShapeTopologyResult`,
+  the final design undergoes fresh fail-closed `certify_state_adjoint`
+  verification.
+
+### GCMMA and natural-gradient execution
+
+`design.as_state_design_problem(sdf_bounds=..., phi_bounds=...)` lowers the
+dual-field design directly to Phydrax's canonical `StateDesignProblem`, so
+globally convergent MMA (`phydrax.optim.ReducedMMA` with
+`MMAPolicy(globalization="gcmma", ...)`) can optimize the design through
+`solve_state_design` with full primal/adjoint acceptance certification. Split
+sensitivities also compose directly with `phydrax.optim.pullback_natural_gradient`
+for latent geometric parameterizations.
+
+```python
+sm = phx.applications.solid_mechanics
+helmholtz = phx.optim.HelmholtzDensityFilterPlan(
+    scalar_disc, "rho", 3.0 * h, design_mask
+).prepare()
+bc_blend = phx.geometry.ImplicitBoundaryPatchBlend(
+    preserved_patch_bvh, inner_radius=h, outer_radius=3.0 * h, profile="cubic_smoothstep"
+)
+design = sm.ImplicitShapeTopologyDesign(
+    state_residual,
+    load_cases,
+    helmholtz,
+    sm.MaterialInterpolation(youngs_modulus, minimum=1e-4, penalty=3.0),
+    volume_fraction=0.5,
+    state_solver=state_solver,
+    reference_coordinates=node_coords,
+    reference_sdf=initial_sdf,
+    bc_patch_blend=bc_blend,
+    nucleation_policy=sm.HiddenPhiNucleationPolicy(
+        heaviside_bandwidth=2.0 * h,
+        nucleation_threshold=0.5,
+        reinitialize_interval=5,
+        subresolution_rollback=True,
+    ),
+    trust_policy=phx.geometry.SurfaceDistanceTrustPolicy(max_percentile_distance=h),
+    mode="coupled_shape_topology",
+)
+
+# Route A: dual-field bisection + void nucleation + periodic reinitialization & rollback
+result = sm.solve_implicit_shape_topology(
+    design,
+    initial_sdf,
+    initial_state,
+    steps=20,
+    step_size=0.05,
+    reinitializer=reinitializer,
+    surface_extractor=surface_extractor,
+    resolution_auditor=resolution_auditor,
+)
+
+# Route B: globally convergent MMA on the lowered canonical StateDesignProblem
+state_problem = design.as_state_design_problem(
+    sdf_bounds=phx.optim.Bounds(-1.0, 1.0),
+    phi_bounds=phx.optim.Bounds(0.0, 1.0),
+)
+gcmma_result = phx.optim.solve_state_design(
+    state_problem,
+    initial_state,
+    (initial_sdf, initial_phi),
+    method=phx.optim.ReducedMMA(
+        policy=phx.optim.MMAPolicy(globalization="gcmma", move_limit=0.15)
+    ),
+    termination=phx.optim.OptimizationTermination(maximum_steps=20),
+)
+```
 
 ## Periodic cell homogenization
 

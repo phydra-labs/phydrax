@@ -196,7 +196,7 @@ class _AffineCoordinateOperator(AbstractOperatorModel):
         key: EvalKey = None,
     ) -> Array:
         del key
-        source = batch.input("forcing").values
+        source = batch.function_input("forcing").values
         assert source is not None
         coords = batch.require_single_query().coordinates_array(
             case_shape=batch.case_shape

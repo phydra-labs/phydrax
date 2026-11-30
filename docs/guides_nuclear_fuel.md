@@ -71,6 +71,7 @@ from phydrax.applications.nuclear_fuel import (
 )
 from phydrax.materials import PropertyValidityRange
 from phydrax.nuclear import FissionGasYieldTable
+from phydrax.units import KELVIN
 from tools.nuclear_fuel_qualification import numerical_helium_production
 
 from phydrax import config
@@ -134,7 +135,7 @@ bundle = FuelModelBundle(
             diffusivity=(1e-20, 1e-20),
             henry_constant=(1e12, 1e12),
             validity=PropertyValidityRange(
-                {"temperature": (293.0, 2500.0, "K")},
+                {"temperature": (293.0, 2500.0, KELVIN)},
                 source_id="synthetic-numerical-verification:helium-transport",
             ),
             source_id="synthetic-numerical-verification:helium-transport",

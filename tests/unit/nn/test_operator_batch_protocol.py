@@ -169,7 +169,7 @@ def test_operator_batch_protocol_scenario_1() -> None:
     )
 
     batch = phx.nn.operator.stack_operator_batches((first, second), case_axis="case")
-    input_mask = batch.input("u").mask
+    input_mask = batch.function_input("u").mask
     query_mask = batch.query("query").mask
     assert input_mask is not None
     assert query_mask is not None
@@ -187,7 +187,7 @@ def test_operator_batch_protocol_scenario_1() -> None:
     )
 
     selected = batch.take(1, axis="case")
-    selected_values = selected.input("u").values
+    selected_values = selected.function_input("u").values
     selected_mask = selected.query("query").mask
     assert selected_values is not None
     assert selected_mask is not None
@@ -230,10 +230,11 @@ def _fixed_grid_case_loader(*, mask: Any = None) -> Any:
             source_query_relation="coincident", query_is_fixed=True
         ),
     )
+    values = batch.function_input("u").values
+    assert values is not None
     dataset = op.training.OperatorDataset(
         batch,
-        # ty: ignore[invalid-argument-type]
-        op.OperatorTargetBatch.from_arrays({"u": batch.input("u").values}, batch),
+        op.OperatorTargetBatch.from_arrays({"u": values}, batch),
     )
     loader = op.training.OperatorBatchLoader(
         dataset, batch_size=2, shuffle=False, prefetch=0
@@ -289,11 +290,11 @@ def test_operator_batch_protocol_scenario_2() -> None:
     )
     sliced = batch.take(jnp.asarray([3, 1]))
     # ty: ignore[unresolved-attribute]
-    assert sliced.input("u").coordinates.shape == (5, 1)
+    assert sliced.function_input("u").coordinates.shape == (5, 1)
     # ty: ignore[unresolved-attribute]
-    assert sliced.input("u").mask.shape == (2, 5)
+    assert sliced.function_input("u").mask.shape == (2, 5)
     # ty: ignore[invalid-argument-type]
-    assert jnp.array_equal(sliced.input("u").coordinates, coordinates)
+    assert jnp.array_equal(sliced.function_input("u").coordinates, coordinates)
     source_coordinates = jnp.array(
         [
             [[0.0], [0.5], [1.0]],

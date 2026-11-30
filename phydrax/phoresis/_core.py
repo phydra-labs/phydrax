@@ -6,11 +6,22 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._validation import finite_real_scalar, positive_finite_float
+from ..ein import contract
+from ..electromagnetics._magnetostatics_core import (
+    AbstractMagneticFieldProvider,
+    MagneticFieldSample,
+    VACUUM_PERMEABILITY_SI,
+)
 from ..qualification import CapabilityProfile, SupportTuple
+from ..typing import checked
 
 
 def smoluchowski_electrophoretic_velocity(
@@ -80,6 +91,43 @@ def magnetophoretic_force(
     )
 
 
+@checked
+def magnetophoretic_force_from_provider(
+    provider: AbstractMagneticFieldProvider,
+    positions_m: ArrayLike,
+    actuation_state: Any,
+    particle_volume_m3: float,
+    susceptibility_contrast: float,
+    /,
+    *,
+    time_s: ArrayLike = 0.0,
+    vacuum_permeability: float = VACUUM_PERMEABILITY_SI,
+) -> tuple[Array, MagneticFieldSample]:
+    """Evaluate magnetophoretic force directly from a differentiable field provider.
+
+    Computes the exact magnetic energy density gradient
+    ``grad(|B|^2 / (2 mu_0)) = (1 / mu_0) (grad B)^T B`` from the provider
+    sample and forwards it to :func:`magnetophoretic_force`.
+    """
+    volume = positive_finite_float(particle_volume_m3, "particle_volume_m3")
+    contrast = finite_real_scalar(susceptibility_contrast, "susceptibility_contrast")
+    mu0 = positive_finite_float(vacuum_permeability, "vacuum_permeability")
+    positions = jnp.asarray(positions_m)
+    sample = provider.evaluate(positions, actuation_state, time_s)
+    dtype = sample.field_t.dtype
+    energy_gradient = contract(
+        "nij,ni->nj",
+        sample.gradient_t_per_m,
+        sample.field_t,
+        use_blas=False,
+        precision=jax.lax.Precision.HIGHEST,
+    ) / jnp.asarray(mu0, dtype=dtype)
+    if positions.ndim == 1:
+        energy_gradient = energy_gradient[0]
+    force = magnetophoretic_force(energy_gradient, volume, contrast)
+    return force, sample
+
+
 def phoresis_candidate_profiles() -> tuple[CapabilityProfile, ...]:
     names = (
         "phoresis.electrophoresis",
@@ -106,6 +154,7 @@ __all__ = [
     "dielectrophoretic_force",
     "diffusiophoretic_velocity",
     "magnetophoretic_force",
+    "magnetophoretic_force_from_provider",
     "phoresis_candidate_profiles",
     "smoluchowski_electrophoretic_velocity",
     "thermophoretic_velocity",

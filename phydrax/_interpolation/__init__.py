@@ -77,6 +77,17 @@ from ._rectilinear import (
     rectilinear_stencil,
     RectilinearBoundaryMode,
 )
+from ._spline_table import (
+    AxisInterpolationScheme,
+    AxisSymmetryMode,
+    PreparedSplineAxis,
+    PreparedSplineTable,
+    SplineAxisLocation,
+    SplineAxisSpec,
+    SplineTableEvaluation,
+    SplineTablePlan,
+    TableValueStructure,
+)
 from ._stencil import apply_gather_stencil, gather_patches, GatherStencil
 from ._tensor_bspline import TensorBSplineJetPlan
 from ._tspline import (
@@ -175,6 +186,15 @@ __all__ = [
     "NearestTiePolicy",
     "SnapPolicy",
     "RectilinearBoundaryMode",
+    "AxisInterpolationScheme",
+    "AxisSymmetryMode",
+    "PreparedSplineAxis",
+    "PreparedSplineTable",
+    "SplineAxisLocation",
+    "SplineAxisSpec",
+    "SplineTableEvaluation",
+    "SplineTablePlan",
+    "TableValueStructure",
     "apply_gather_stencil",
     "barycentric_basis",
     "barycentric_differentiation_matrix",

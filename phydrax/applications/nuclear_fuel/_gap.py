@@ -27,6 +27,7 @@ from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...equations import brokaw_mixture_conductivity
 from ...materials import PropertyValidityRange
+from ...units import KELVIN, PASCAL
 from ._host_validation import finite_scalar, finite_vector, host_list
 from ._identity import FUEL_GAS_SPECIES
 
@@ -110,7 +111,7 @@ class FuelGasConductivity(StrictModule):
         self.exponent = exponent_
         self.molar_mass_g_per_mol = FUEL_GAS_MOLAR_MASS_G_PER_MOL
         self.validity = PropertyValidityRange(
-            {"temperature": (*_GTHCON_TEMPERATURE_RANGE_K, "K")}, source_id=source
+            {"temperature": (*_GTHCON_TEMPERATURE_RANGE_K, KELVIN)}, source_id=source
         )
         self.source_id = source
         self.law_id = canonical_fingerprint(
@@ -170,7 +171,7 @@ class ZircaloyMeyerHardness(StrictModule):
         source = "pnnl-19417-rev2:CMHARD"
         self.coefficients = coefficients_
         self.validity = PropertyValidityRange(
-            {"temperature": (*_CMHARD_TEMPERATURE_RANGE_K, "K")}, source_id=source
+            {"temperature": (*_CMHARD_TEMPERATURE_RANGE_K, KELVIN)}, source_id=source
         )
         self.source_id = source
         self.law_id = canonical_fingerprint(
@@ -246,14 +247,14 @@ class GasAccommodationLaw(StrictModule):
         self.coefficients = jnp.asarray(host)
         self.source_id = source_id
         self.validity = PropertyValidityRange(
-            {"gas_temperature": (float(bounds[0]), float(bounds[1]), "K")},
+            {"gas_temperature": (float(bounds[0]), float(bounds[1]), KELVIN)},
             source_id=source_id,
         )
         self.measurement_validity = (
             None
             if measurement_temperature_range is None
             else PropertyValidityRange(
-                {"gas_temperature": (*measurement_temperature_range, "K")},
+                {"gas_temperature": (*measurement_temperature_range, KELVIN)},
                 source_id=source_id,
             )
         )
@@ -263,8 +264,8 @@ class GasAccommodationLaw(StrictModule):
         ):
             self.comparison_validity = PropertyValidityRange(
                 {
-                    "gas_temperature": (*comparison_temperature_range, "K"),
-                    "gas_pressure": (*comparison_pressure_range, "Pa"),
+                    "gas_temperature": (*comparison_temperature_range, KELVIN),
+                    "gas_pressure": (*comparison_pressure_range, PASCAL),
                 },
                 source_id=source_id,
             )

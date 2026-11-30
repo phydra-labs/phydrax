@@ -178,10 +178,10 @@ class LocalIntegralOperator(AbstractOperatorModel):
 
     def _source(self, batch: OperatorBatch, /) -> FunctionSamples:
         if self.source_key is not None:
-            return batch.input(self.source_key)
+            return batch.function_input(self.source_key)
         if len(batch.inputs) != 1:
             raise ValueError("source_key is required for multiple operator inputs.")
-        return next(iter(batch.inputs.values()))
+        return batch.function_input(next(iter(batch.inputs)))
 
     def __call_operator_batch__(
         self,
@@ -320,10 +320,10 @@ class LocalDifferentialOperator(AbstractOperatorModel):
 
     def _source(self, batch: OperatorBatch, /) -> FunctionSamples:
         if self.source_key is not None:
-            return batch.input(self.source_key)
+            return batch.function_input(self.source_key)
         if len(batch.inputs) != 1:
             raise ValueError("source_key is required for multiple operator inputs.")
-        return next(iter(batch.inputs.values()))
+        return batch.function_input(next(iter(batch.inputs)))
 
     def __call_operator_batch__(
         self,

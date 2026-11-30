@@ -637,6 +637,45 @@ and gradient operators from the same topology. Mesh adapters accept native
 triangle arrays, `TriangleMesh`, `NativeMeshData`, and paths accepted by native
 single-file mesh readers.
 
+### Surface facet selectors and quadrature mapping
+
+Host-side surface facet selection and quadrature projection live in
+`phydrax.geometry.surface` (and are re-exported from `phydrax.geometry`).
+`select_surface_facets_by_predicate` builds a `SurfaceSelection` from a
+vectorized boolean predicate over `(face_centroids, face_normals)` and refuses
+empty matches. Geometric convenience selectors cover planar bands
+(`select_surface_facets_by_plane`), axis-aligned boxes
+(`select_surface_facets_by_box`), and outward normal cones
+(`select_surface_facets_by_normal_cone`).
+`map_quadrature_to_surface_selection(bvh, selection, points, *,
+maximum_distance)` projects `(Q, 3)` quadrature points onto a `TriangleBVH` and
+returns an immutable `SurfaceQuadratureMapping` with `nearest_face_indices`,
+`distances`, `normals`, `in_selection_mask` (true when the nearest face belongs
+to `selection` and `distance <= maximum_distance`), and deterministic
+`mapping_id`.
+
+::: phydrax.geometry.surface.SurfaceQuadratureMapping
+
+---
+
+::: phydrax.geometry.surface.select_surface_facets_by_predicate
+
+---
+
+::: phydrax.geometry.surface.select_surface_facets_by_plane
+
+---
+
+::: phydrax.geometry.surface.select_surface_facets_by_box
+
+---
+
+::: phydrax.geometry.surface.select_surface_facets_by_normal_cone
+
+---
+
+::: phydrax.geometry.surface.map_quadrature_to_surface_selection
+
 ## Boundary atlases and measure partitions
 
 `BoundaryAtlas` is the common boundary-integration structure. A chart maps a
@@ -887,6 +926,100 @@ vertices, faces, atlas, and a differentiable seam residual. The validity region
 requires unchanged topology, positive surface Jacobians, and compatible seams;
 `BRepSeamCompatibility` makes the last condition an explicit design constraint.
 
+### Untrimming, NURBS conversion, splitting, quadrature, and embedding
+
+`curve_to_nurbs` and `surface_patch_to_nurbs` convert supported native analytic
+and freeform B-Rep carriers into exact rational `BSplineCurve` and
+`BSplineSurfacePatch` representations without sampling approximation, failing
+closed (`NotImplementedError`) on carriers without an exact rational equivalent
+such as non-analytic `OffsetSurface` trees. Passing `orientation=-1` to
+`surface_patch_to_nurbs` flips the `u` axis so `dS/du × dS/dv` aligns with the
+outward normal.
+
+`untrim_brep_model(model, *, policy=None)` lowers a trimmed or untrimmed
+`BRepModel` into a conforming, watertight multi-patch `UntrimmedBRepAtlas` over
+`[0, 1]^2` charts governed by `UntrimPolicy`. Shared edge and vertex control
+points are deduplicated strictly by exact topological identity into one
+`(num_pool_points, 4)` `homogeneous_pool` (`(w*x, w*y, w*z, w)`), indexed per
+patch through `patch_pool_indices`. Per-patch error bounds, Jacobian lower
+bounds, collocation condition numbers, watertightness, `UntrimStatus`
+(`"exact"`, `"certified"`, or `"refused"`), and explicit refusal reasons are
+preserved in `UntrimmedBRepEvidence`; unsupported or uncertified faces fail
+closed with `"refused"` and retained reached diagnostics.
+
+`prepare_nurbs_patch_split` precomputes exact 1D Boehm knot-insertion and
+subspan extraction matrices (`PreparedNURBSPatchSplit`) for `"uniform"`,
+`"knot_span"`, or `"area_balanced"` refinement, evaluated differentiably in JAX
+via `apply_homogeneous` and `apply_patches`. `prepare_nurbs_quadrature`
+precomputes strictly interior per-knot-span `"gauss_legendre"` or `"midpoint"`
+quadrature and basis-derivative operators (`NURBSQuadraturePlan`) whose
+`evaluate` method returns a differentiable `NURBSQuadratureState` with physical
+coordinates, tangents, body-outward normals, surface areas, divergence-theorem
+enclosed volume, minimum Jacobian, finiteness evidence, and optional
+shape-operator curvatures (`mean_curvature`, `gaussian_curvature`,
+`max_principal_curvature`) solved through the native 2×2 small linear solver.
+
+`UntrimmedAtlasParameterMap` binds an `UntrimmedBRepAtlas`'s shared homogeneous
+pool (optionally restricted to `active_faces`) into a `DesignState` with a
+strictly positive `weight_lower_bound`, preserving watertightness under
+arbitrary continuous deformations and enabling source-only
+`FixedTopologyBRepSource(..., parameter_map=..., quadrature_plan=...)`
+realizations with exact interior and boundary measures without a triangle
+tessellation. `certify_bspline_patches_embedding` certifies global
+non-self-intersection of a rational `BSplineSurfacePatch` collection via exact
+rational Bernstein tiles, adjacent-cone separation, and non-adjacent AABB
+disjointness, returning `(certified_embedded, confirmed_self_intersection, reason)`.
+
+::: phydrax.geometry.brep.curve_to_nurbs
+
+---
+
+::: phydrax.geometry.brep.surface_patch_to_nurbs
+
+---
+
+::: phydrax.geometry.brep.UntrimPolicy
+
+---
+
+::: phydrax.geometry.brep.UntrimmedBRepAtlas
+
+---
+
+::: phydrax.geometry.brep.UntrimmedBRepEvidence
+
+---
+
+::: phydrax.geometry.brep.untrim_brep_model
+
+---
+
+::: phydrax.geometry.brep.PreparedNURBSPatchSplit
+
+---
+
+::: phydrax.geometry.brep.prepare_nurbs_patch_split
+
+---
+
+::: phydrax.geometry.brep.NURBSQuadraturePlan
+
+---
+
+::: phydrax.geometry.brep.NURBSQuadratureState
+
+---
+
+::: phydrax.geometry.brep.prepare_nurbs_quadrature
+
+---
+
+::: phydrax.geometry.brep.UntrimmedAtlasParameterMap
+
+---
+
+::: phydrax.geometry.brep.certify_bspline_patches_embedding
+
 
 ## Physical CAD identity and selection
 
@@ -945,6 +1078,96 @@ tangency. A solved sketch lowers to `PlanarMeshRegion`.
 particular representation. Available constraints include parameter targets and
 equalities, point distances, interior/exterior clearance, measure and boundary
 measure targets, boundary-point conditions, and B-Rep seam compatibility.
+
+### CAD surrogate inverse design and surface constraints
+
+Three smooth inequality constraints in `phydrax.geometry.design` operate
+directly on an untrimmed NURBS `NURBSQuadraturePlan` and expose signed
+feasibility margins (`<= 0` feasible) for constrained optimization as well as
+`relu` penalty residuals for `DesignConstraintSystem`:
+
+- `SurfaceVolumeLowerBound(minimum_volume, quadrature, *, scale=1.0, weight=1.0)`
+  enforces divergence-theorem enclosed volume `V(state) >= minimum_volume` with
+  margin `(minimum_volume - V(state)) / scale`.
+- `SurfaceRegularityLowerBound(minimum_jacobian, quadrature, *, scale=1.0, weight=1.0)`
+  enforces positive per-node surface Jacobian `J_q(state) >= minimum_jacobian`
+  over every active quadrature point.
+- `SurfaceCurvatureUpperBound(maximum_curvature, quadrature, *, kind="principal", scale=1.0, weight=1.0)`
+  bounds per-node `"principal"`, `"mean"`, or `"gaussian"` curvature magnitude
+  `|kappa_q(state)| <= maximum_curvature` using a safe double-`where`
+  discriminant guard so reverse-mode gradients stay finite at planar and umbilic
+  nodes.
+
+`CADSurrogateDesignEvaluator` couples a frozen `TrainedOperator` or `CANTO`
+surrogate (wrapped in `ExplicitFreeze` and guarded with `jax.lax.stop_gradient`
+so design gradients never update surrogate weights), a compiled `GeometrySource`
+with a `BRepBoundaryMap` boundary atlas (such as `FixedTopologyBRepSource`
+backed by `UntrimmedAtlasParameterMap`), a `DesignParameterization`, a
+`NURBSQuadraturePlan`, an optional `PreparedNURBSPatchSplit`, a callable
+`StrictModule` physical functional returning `(objective, equalities, inequalities)`,
+and optional geometric constraints. When a surface constraint shares the
+evaluator's `quadrature.plan_id`, it reuses the single evaluated
+`NURBSQuadratureState` (enabling curvature evaluation automatically when a
+`SurfaceCurvatureUpperBound` is attached). `minimization_problem()` builds a
+bounded constrained `MinimizationProblem`, and `anchored_response_model(...)`
+exposes an `AnchoredResponseModel` for trust-region multifidelity optimization
+through `phydrax.optim.AnchoredTargetProblem`.
+
+Post-optimization host certification is owned by `certify_cad_design(model, *, volume_relative_tolerance=1e-6, check_embedding=True, embedding_max_depth=7, analysis_plan_id="cad-surrogate-design")`,
+returning `CADDesignCertification`. It independently checks interval-enclosed
+volume via `brep_mass_properties`, continuous per-patch surface regularity via
+`certify_surface_regularity`, and (when `check_embedding=True`) global
+per-patch and pairwise (both adjacent and non-adjacent) non-self-intersection
+via rational Bernstein tile subdivision and cone separation, retaining
+`DesignQualificationEvidence` (`DerivativeTier.Q0`), `accepted`, and explicit
+`reasons` on refusal.
+
+Differentiable CAD-to-operator sample bridges in `phydrax.geometry.operator`
+(also re-exported from `phydrax.nn.operator`) pack curves, surfaces, volumes,
+untrimmed B-Rep atlases, realized fixed-topology CAD states, and Boehm-split
+subpatches into gauge-invariant `NURBSPatchSamples`:
+
+::: phydrax.geometry.operator.nurbs_patch_samples_from_patches
+
+---
+
+::: phydrax.geometry.operator.nurbs_patch_samples_from_untrimmed_atlas
+
+---
+
+::: phydrax.geometry.operator.nurbs_patch_samples_from_brep
+
+---
+
+::: phydrax.geometry.operator.nurbs_patch_samples_from_realization
+
+---
+
+::: phydrax.geometry.operator.nurbs_patch_samples_from_split
+
+---
+
+::: phydrax.geometry.design.SurfaceVolumeLowerBound
+
+---
+
+::: phydrax.geometry.design.SurfaceRegularityLowerBound
+
+---
+
+::: phydrax.geometry.design.SurfaceCurvatureUpperBound
+
+---
+
+::: phydrax.geometry.design.CADSurrogateDesignEvaluator
+
+---
+
+::: phydrax.geometry.design.CADDesignCertification
+
+---
+
+::: phydrax.geometry.design.certify_cad_design
 
 ## Bounded global design search
 
@@ -1197,6 +1420,85 @@ signed corner-Jacobian evidence.
 
 See [Differentiable fixed-topology geometry](../guides_differentiable_geometry.md)
 for contracts, nonclaims, and a complete workflow.
+
+## Signed-distance reinitialization, boundary blending, and trust gating
+
+`SDFReinitializationMethod` selects between `"exact_surface"` and
+`"russo_smereka_pde"` signed-distance reinitialization, both returning
+`(values, SDFReinitializationEvidence)` with zero-set drift, L2 and maximum
+Eikonal residuals, iteration counts, acceptance status, and an honest
+`FieldCertificate`:
+
+- `reinitialize_sdf_exact(geometry, query_points, /, *, domain,
+  discovery_policy=None, source_id, sign="winding_number")` adaptively
+  discovers the 3D zero set without allocating a dense Cartesian grid, builds a
+  `TriangleBVH`, and evaluates signed distances directly at arbitrary
+  `query_points` using the declared `SignedDistanceSign`.
+- `reinitialize_sdf_pde(phi, spacing, /, *, policy=None, active_mask=None)`
+  executes pure-JAX Russo–Smereka (2000) subcell-corrected upwind PDE
+  reinitialization on 2D `(nx, ny)` or 3D `(nx, ny, nz)` uniform grids under
+  `RussoSmerekaPolicy` (`steps`, `cfl`, `interface_tolerance`,
+  `eikonal_tolerance`), running inside `jax.jit` with zero host synchronization
+  and clean masking of inactive cells.
+
+`ImplicitBoundaryPatchBlend(patch_bvh, inner_radius, outer_radius, *,
+profile="cubic_smoothstep")` locks an implicit design field near a preserved
+boundary patch (`TriangleBVH` or `SegmentBVH`) using a `C^1`
+(`"cubic_smoothstep"`) or `C^2` (`"quintic_smoothstep"`)
+`BoundaryPatchBlendProfile`. `.weights(points)` evaluates smoothstep weights in
+`[0, 1]` transitioning from `0` inside `inner_radius` to `1` outside
+`outer_radius`; `.blend(points, reference_values, design_values)` computes
+`(1 - alpha) * reference + alpha * design` differentiably; and
+`.certificate(reference, design)` honestly downgrades combined distance
+semantics to `LEVEL_SET` across the transition band.
+
+`audit_surface_distance_trust(proposed_mesh, reference_mesh, /, *, policy)`
+implements a host-only surface-displacement trust gate governed by
+`SurfaceDistanceTrustPolicy` (`max_percentile_distance`, `percentile=0.99`,
+`max_hausdorff_distance`, `certify_hausdorff_bounds`). It computes symmetric
+directed `TriangleBVH` distances at vertices and face centroids for the
+percentile bound, and when `certify_hausdorff_bounds=True` or
+`max_hausdorff_distance` is given, computes rigorous directed triangle-to-triangle
+Hausdorff enclosures (`hausdorff_lower`, `hausdorff_upper`,
+`hausdorff_certified=True`), returning `SurfaceDistanceTrustEvidence`.
+
+::: phydrax.geometry.SDFReinitializationMethod
+
+---
+
+::: phydrax.geometry.BoundaryPatchBlendProfile
+
+---
+
+::: phydrax.geometry.SDFReinitializationEvidence
+
+---
+
+::: phydrax.geometry.RussoSmerekaPolicy
+
+---
+
+::: phydrax.geometry.reinitialize_sdf_exact
+
+---
+
+::: phydrax.geometry.reinitialize_sdf_pde
+
+---
+
+::: phydrax.geometry.ImplicitBoundaryPatchBlend
+
+---
+
+::: phydrax.geometry.SurfaceDistanceTrustPolicy
+
+---
+
+::: phydrax.geometry.SurfaceDistanceTrustEvidence
+
+---
+
+::: phydrax.geometry.audit_surface_distance_trust
 
 ## Reconstruction with provenance
 

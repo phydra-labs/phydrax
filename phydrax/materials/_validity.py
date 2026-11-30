@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import final, Literal, TypeAlias
+from numbers import Real
+from typing import final, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -24,14 +25,40 @@ from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..typing import parse
+from ..units import UnitDefinition
 
 
-ValidityExceedance: TypeAlias = Literal["refuse", "terminal-domain-exit"]
+type ValidityExceedance = Literal["refuse", "terminal-domain-exit"]
+
+
+def _validate_bound(name: str, entry: object, /) -> tuple[float, float, UnitDefinition]:
+    if not isinstance(entry, tuple) or len(entry) != 3:
+        raise TypeError(f"Validity bound {name!r} must be (lower, upper, unit).")
+    low_raw, high_raw, unit = entry
+    if not isinstance(unit, UnitDefinition):
+        raise TypeError(
+            f"Validity bound {name!r} unit must be a UnitDefinition; "
+            f"received {type(unit).__name__}."
+        )
+    if isinstance(low_raw, bool) or not isinstance(low_raw, Real):
+        raise TypeError(f"Validity bound {name!r} lower limit must be a real number.")
+    if isinstance(high_raw, bool) or not isinstance(high_raw, Real):
+        raise TypeError(f"Validity bound {name!r} upper limit must be a real number.")
+    low, high = float(low_raw), float(high_raw)
+    if (
+        math.isnan(low)
+        or math.isnan(high)
+        or low == math.inf
+        or high == -math.inf
+        or not low <= high
+    ):
+        raise ValueError(f"Validity bound {name!r} requires ordered limits.")
+    return low, high, unit
 
 
 @final
 class PropertyValidityRange(StrictModule, NonTrainableState):
-    """Per-variable closed intervals, SI units, and the correlation source.
+    """Per-variable closed intervals, explicit units, and the correlation source.
 
     ``contains`` evaluates on device and returns the elementwise conjunction of
     every declared interval; every declared variable must be supplied, so a
@@ -43,14 +70,14 @@ class PropertyValidityRange(StrictModule, NonTrainableState):
     variables: tuple[str, ...] = eqx.field(static=True)
     lower: tuple[float, ...] = eqx.field(static=True)
     upper: tuple[float, ...] = eqx.field(static=True)
-    units: tuple[str, ...] = eqx.field(static=True)
+    units: tuple[UnitDefinition, ...] = eqx.field(static=True)
     source_id: str = eqx.field(static=True)
     exceedance: ValidityExceedance = eqx.field(static=True)
     range_id: str = eqx.field(static=True)
 
     def __init__(
         self,
-        bounds: Mapping[str, tuple[float, float, str]],
+        bounds: Mapping[str, tuple[float, float, UnitDefinition]],
         /,
         *,
         source_id: str,
@@ -60,8 +87,7 @@ class PropertyValidityRange(StrictModule, NonTrainableState):
             raise TypeError("bounds must be a non-empty mapping.")
         if not isinstance(source_id, str):
             raise TypeError("source_id must be a string.")
-        source = source_id
-        if not source:
+        if not source_id:
             raise ValueError("source_id must be non-empty.")
         policy = parse(exceedance, ValidityExceedance, "exceedance")
         if any(not isinstance(name, str) for name in bounds):
@@ -71,23 +97,9 @@ class PropertyValidityRange(StrictModule, NonTrainableState):
             raise ValueError("Validity variable names must be non-empty.")
         lower: list[float] = []
         upper: list[float] = []
-        units: list[str] = []
+        units: list[UnitDefinition] = []
         for name in names:
-            entry = bounds[name]
-            if not isinstance(entry, tuple) or len(entry) != 3:
-                raise TypeError(f"Validity bound {name!r} must be (lower, upper, unit).")
-            low, high, unit = float(entry[0]), float(entry[1]), str(entry[2])
-            if (
-                math.isnan(low)
-                or math.isnan(high)
-                or low == math.inf
-                or high == -math.inf
-                or not low <= high
-                or not unit
-            ):
-                raise ValueError(
-                    f"Validity bound {name!r} requires ordered limits and a unit."
-                )
+            low, high, unit = _validate_bound(name, bounds[name])
             lower.append(low)
             upper.append(high)
             units.append(unit)
@@ -95,7 +107,7 @@ class PropertyValidityRange(StrictModule, NonTrainableState):
         self.lower = tuple(lower)
         self.upper = tuple(upper)
         self.units = tuple(units)
-        self.source_id = source
+        self.source_id = source_id
         self.exceedance = policy
         self.range_id = canonical_fingerprint(
             {
@@ -103,8 +115,8 @@ class PropertyValidityRange(StrictModule, NonTrainableState):
                 "variables": list(names),
                 "lower": [value if math.isfinite(value) else None for value in lower],
                 "upper": [value if math.isfinite(value) else None for value in upper],
-                "units": units,
-                "source": source,
+                "units": tuple(unit.unit_id for unit in units),
+                "source": source_id,
                 "exceedance": policy,
             }
         )
@@ -124,13 +136,14 @@ class PropertyValidityRange(StrictModule, NonTrainableState):
             inside = inside & jnp.isfinite(value) & (value >= low) & (value <= high)
         return inside
 
-    def bound(self, variable: str, /) -> tuple[float, float, str]:
+    def bound(self, variable: str, /) -> tuple[float, float, UnitDefinition]:
         """Declared ``(lower, upper, unit)`` of one variable."""
 
-        name = str(variable)
-        if name not in self.variables:
-            raise KeyError(f"{name!r} is not a declared validity variable.")
-        index = self.variables.index(name)
+        if not isinstance(variable, str):
+            raise TypeError("variable must be a string.")
+        if variable not in self.variables:
+            raise KeyError(f"{variable!r} is not a declared validity variable.")
+        index = self.variables.index(variable)
         return self.lower[index], self.upper[index], self.units[index]
 
 

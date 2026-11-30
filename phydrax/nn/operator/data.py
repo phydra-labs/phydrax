@@ -8,19 +8,22 @@ import hashlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field as dataclass_field
-from typing import Any, cast, Literal, TypeAlias
+from typing import Any, cast, final, Literal, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import Array
-from jax.typing import DTypeLike
+from jax import Array, core as jax_core
+from jax.typing import ArrayLike, DTypeLike
 
 from ..._dtype_names import real_precision_dtype_name, RealPrecisionDType
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._frozendict import frozendict
+from ..._model import register_artifact_value
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ..._validation import canonical_identifier, positive_integer
 from ...graph._operator_topology import (
     broadcast_operator_topology,
     operator_topology_fingerprint,
@@ -29,7 +32,17 @@ from ...graph._operator_topology import (
     slice_operator_topology,
     stack_operator_topologies,
 )
-from ...typing import checked, parse
+from ...typing import (
+    Bool,
+    checked,
+    Dim,
+    Float,
+    Identifier,
+    Int32,
+    parse,
+    Size,
+    VariadicDim,
+)
 
 
 @dataclass(frozen=True)
@@ -71,6 +84,7 @@ OperatorBasis = Literal[
 ]
 
 
+@final
 class OperatorAxis(StrictModule, NonTrainableState):
     """One named coordinate axis with its integration and basis metadata.
 
@@ -135,6 +149,7 @@ class OperatorAxis(StrictModule, NonTrainableState):
         )
 
 
+@final
 class FunctionSamples(StrictModule, NonTrainableState):
     """A discretized function or query set used by a neural operator.
 
@@ -539,12 +554,586 @@ def function_samples_with_values(
     )
 
 
+class NURBSCaseDims(VariadicDim):
+    """Leading case dimensions of a NURBS patch batch."""
+
+
+class NURBSPatchDim(Dim):
+    """Number of padded NURBS patches per case."""
+
+
+class NURBSControlDim(Dim):
+    """Maximum padded control points per NURBS patch."""
+
+
+class NURBSCoordDim(Dim):
+    """Ambient spatial coordinate dimension of NURBS control points."""
+
+
+class NURBSParamDim(Dim):
+    """Intrinsic parametric dimension of each NURBS patch (1, 2, or 3)."""
+
+
+class NURBSFeatureDim(Dim):
+    """Optional per-patch feature channel count."""
+
+
+def _has_tracer(*values: object) -> bool:
+    return any(
+        isinstance(leaf, jax_core.Tracer) for leaf in jax.tree_util.tree_leaves(values)
+    )
+
+
+def _nurbs_support_id(
+    *,
+    control_points: Array,
+    control_weights: Array,
+    control_param_coords: Array,
+    control_mask: Array,
+    knot_vectors: tuple[Array, ...],
+    knot_masks: tuple[Array, ...],
+    degrees: Array,
+    patch_mask: Array,
+    patch_centroids: Array | None,
+    case_shape: tuple[int, ...],
+    param_dim: int,
+    coord_dim: int,
+    traced: bool,
+) -> str:
+    if traced:
+        return canonical_fingerprint(
+            {
+                "kind": "operator-nurbs-patch-support-traced",
+                "case_shape": list(case_shape),
+                "num_patches": control_points.shape[-3],
+                "max_ctrl": control_points.shape[-2],
+                "param_dim": param_dim,
+                "coord_dim": coord_dim,
+                "knot_lengths": [kv.shape[-1] for kv in knot_vectors],
+                "has_centroids": patch_centroids is not None,
+                "dtype": str(control_points.dtype),
+            }
+        )
+    return canonical_fingerprint(
+        {
+            "kind": "operator-nurbs-patch-support",
+            "control_points": array_tree_fingerprint(control_points),
+            "control_weights": array_tree_fingerprint(control_weights),
+            "control_param_coords": array_tree_fingerprint(control_param_coords),
+            "control_mask": array_tree_fingerprint(control_mask),
+            "knot_vectors": [array_tree_fingerprint(kv) for kv in knot_vectors],
+            "knot_masks": [array_tree_fingerprint(km) for km in knot_masks],
+            "degrees": array_tree_fingerprint(degrees),
+            "patch_mask": array_tree_fingerprint(patch_mask),
+            "patch_centroids": (
+                None
+                if patch_centroids is None
+                else array_tree_fingerprint(patch_centroids)
+            ),
+        }
+    )
+
+
+def _nurbs_measure_id(
+    patch_measure: Array | None,
+    patch_mask: Array,
+    *,
+    support_id: str,
+    measure_id: str | None,
+    traced: bool,
+) -> str | None:
+    if patch_measure is None:
+        if measure_id is not None:
+            raise ValueError("NURBSPatchSamples measure_id requires patch_measure.")
+        return None
+    if measure_id is not None:
+        return canonical_identifier(measure_id, "measure_id")
+    if traced:
+        return canonical_fingerprint(
+            {
+                "kind": "operator-nurbs-patch-measure-traced",
+                "support": support_id,
+                "shape": list(patch_measure.shape),
+                "dtype": str(patch_measure.dtype),
+            }
+        )
+    return canonical_fingerprint(
+        {
+            "kind": "operator-nurbs-patch-measure",
+            "support": support_id,
+            "patch_measure": array_tree_fingerprint(patch_measure),
+            "patch_mask": array_tree_fingerprint(patch_mask),
+        }
+    )
+
+
+def _validate_nurbs_concrete_values(
+    *,
+    control_weights: Array,
+    degrees: Array,
+    patch_mask: Array,
+    patch_measure: Array | None,
+) -> None:
+    cw_host = np.asarray(control_weights)
+    if np.any(~np.isfinite(cw_host) | (cw_host <= 0.0)):
+        raise ValueError(
+            "NURBS control_weights must be finite and strictly positive "
+            "(positive on active control points, 1.0 on padded slots)."
+        )
+    deg_host = np.asarray(degrees)
+    pmask_host = np.asarray(patch_mask, dtype=np.bool_)
+    if np.any(deg_host < 0) or np.any(pmask_host[..., None] & (deg_host < 1)):
+        raise ValueError(
+            "NURBS patch degrees must be non-negative (and positive on active patches)."
+        )
+    if patch_measure is not None:
+        measure_host = np.asarray(patch_measure)
+        if np.any(pmask_host & (~np.isfinite(measure_host) | (measure_host < 0.0))):
+            raise ValueError(
+                "Active NURBS patch_measure entries must be finite and non-negative."
+            )
+
+
+def _validate_nurbs_control_arrays(
+    *,
+    control_points: ArrayLike,
+    control_weights: ArrayLike,
+    control_param_coords: ArrayLike,
+    control_mask: ArrayLike,
+    geometry_dtype: DTypeLike,
+) -> tuple[Array, Array, Array, Array, tuple[int, ...], tuple[int, ...], int, int]:
+    cp = jnp.asarray(control_points, dtype=geometry_dtype)
+    if cp.ndim < 3:
+        raise ValueError(
+            "NURBSPatchSamples control_points must have shape "
+            "case_shape + (num_patches, max_ctrl, coord_dim)."
+        )
+    case_shape = tuple(cp.shape[:-3])
+    num_patches = cp.shape[-3]
+    max_ctrl = cp.shape[-2]
+    coord_dim = cp.shape[-1]
+    if min(num_patches, max_ctrl, coord_dim) <= 0:
+        raise ValueError(
+            "NURBSPatchSamples patch, control, and coordinate dimensions must be positive."
+        )
+    patch_prefix = case_shape + (num_patches,)
+    ctrl_prefix = patch_prefix + (max_ctrl,)
+
+    cw = jnp.asarray(control_weights, dtype=geometry_dtype)
+    if tuple(cw.shape) != ctrl_prefix:
+        raise ValueError(
+            f"NURBSPatchSamples control_weights must have shape {ctrl_prefix}; got {cw.shape}."
+        )
+    cpc = jnp.asarray(control_param_coords, dtype=geometry_dtype)
+    if cpc.ndim != len(ctrl_prefix) + 1 or tuple(cpc.shape[:-1]) != ctrl_prefix:
+        raise ValueError(
+            f"NURBSPatchSamples control_param_coords must have shape "
+            f"{ctrl_prefix} + (param_dim,); got {cpc.shape}."
+        )
+    param_dim = cpc.shape[-1]
+    if param_dim not in (1, 2, 3):
+        raise ValueError(
+            f"NURBSPatchSamples param_dim must be 1, 2, or 3; got {param_dim}."
+        )
+    cmask = jnp.asarray(control_mask, dtype=jnp.bool_)
+    if tuple(cmask.shape) != ctrl_prefix:
+        raise ValueError(
+            f"NURBSPatchSamples control_mask must have shape {ctrl_prefix}; got {cmask.shape}."
+        )
+    return cp, cw, cpc, cmask, case_shape, patch_prefix, param_dim, coord_dim
+
+
+def _validate_nurbs_knots_and_metadata(
+    *,
+    knot_vectors: Sequence[ArrayLike],
+    knot_masks: Sequence[ArrayLike],
+    degrees: ArrayLike,
+    patch_mask: ArrayLike,
+    patch_prefix: tuple[int, ...],
+    param_dim: int,
+    geometry_dtype: DTypeLike,
+) -> tuple[tuple[Array, ...], tuple[Array, ...], Array, Array]:
+    kv_tuple = tuple(jnp.asarray(kv, dtype=geometry_dtype) for kv in knot_vectors)
+    km_tuple = tuple(jnp.asarray(km, dtype=jnp.bool_) for km in knot_masks)
+    if len(kv_tuple) != param_dim or len(km_tuple) != param_dim:
+        raise ValueError(
+            f"NURBSPatchSamples knot_vectors and knot_masks must have length "
+            f"param_dim={param_dim}; got {len(kv_tuple)} and {len(km_tuple)}."
+        )
+    for axis_idx, (kv, km) in enumerate(zip(kv_tuple, km_tuple, strict=True)):
+        if (
+            kv.ndim != len(patch_prefix) + 1
+            or tuple(kv.shape[:-1]) != patch_prefix
+            or kv.shape[-1] <= 0
+        ):
+            raise ValueError(
+                f"NURBSPatchSamples knot_vectors[{axis_idx}] must have shape "
+                f"{patch_prefix} + (max_knots,); got {kv.shape}."
+            )
+        if tuple(km.shape) != tuple(kv.shape):
+            raise ValueError(
+                f"NURBSPatchSamples knot_masks[{axis_idx}] must match "
+                f"knot_vectors[{axis_idx}] shape {kv.shape}; got {km.shape}."
+            )
+    deg = jnp.asarray(degrees, dtype=jnp.int32)
+    if tuple(deg.shape) != patch_prefix + (param_dim,):
+        raise ValueError(
+            f"NURBSPatchSamples degrees must have shape {patch_prefix + (param_dim,)}; "
+            f"got {deg.shape}."
+        )
+    pmask = jnp.asarray(patch_mask, dtype=jnp.bool_)
+    if tuple(pmask.shape) != patch_prefix:
+        raise ValueError(
+            f"NURBSPatchSamples patch_mask must have shape {patch_prefix}; got {pmask.shape}."
+        )
+    return kv_tuple, km_tuple, deg, pmask
+
+
+def _validate_nurbs_optional_arrays(
+    *,
+    patch_measure: ArrayLike | None,
+    patch_centroids: ArrayLike | None,
+    patch_features: ArrayLike | None,
+    patch_prefix: tuple[int, ...],
+    coord_dim: int,
+    geometry_dtype: DTypeLike,
+) -> tuple[Array | None, Array | None, Array | None]:
+    pmeasure: Array | None = None
+    if patch_measure is not None:
+        pmeasure = jnp.asarray(patch_measure, dtype=geometry_dtype)
+        if tuple(pmeasure.shape) != patch_prefix:
+            raise ValueError(
+                f"NURBSPatchSamples patch_measure must have shape {patch_prefix}; "
+                f"got {pmeasure.shape}."
+            )
+
+    pcentroids: Array | None = None
+    if patch_centroids is not None:
+        pcentroids = jnp.asarray(patch_centroids, dtype=geometry_dtype)
+        if tuple(pcentroids.shape) != patch_prefix + (coord_dim,):
+            raise ValueError(
+                f"NURBSPatchSamples patch_centroids must have shape "
+                f"{patch_prefix + (coord_dim,)}; got {pcentroids.shape}."
+            )
+
+    pfeatures: Array | None = None
+    if patch_features is not None:
+        pfeatures = jnp.asarray(patch_features)
+        if not jnp.issubdtype(pfeatures.dtype, jnp.floating):
+            raise TypeError(
+                "NURBSPatchSamples patch_features must have a floating dtype."
+            )
+        if (
+            pfeatures.ndim != len(patch_prefix) + 1
+            or tuple(pfeatures.shape[:-1]) != patch_prefix
+            or pfeatures.shape[-1] <= 0
+        ):
+            raise ValueError(
+                f"NURBSPatchSamples patch_features must have shape "
+                f"{patch_prefix} + (feature_channels,); got {pfeatures.shape}."
+            )
+    return pmeasure, pcentroids, pfeatures
+
+
+@final
+class NURBSPatchSamples(StrictModule, NonTrainableState):
+    """Padded multi-patch rational NURBS CAD geometry for neural operators.
+
+    Each patch carries control points ``(case..., P, C, D)``, positive rational
+    control weights ``(case..., P, C)`` (1.0 on padded slots), Greville
+    parametric coordinates ``(case..., P, C, d_p)`` in ``[0, 1]``, per-axis knot
+    vectors and masks, integer degrees ``(case..., P, d_p)``, and optional patch
+    physical measure (arc length / surface area / volume), centroids, and
+    per-patch features.
+
+    ``dtype`` selects the real floating dtype of all geometry arrays; ``None``
+    keeps canonical float64 geometry. ``patch_features`` retains its given
+    floating dtype.
+    """
+
+    __strict_contract__ = True
+
+    control_points: Float[NURBSCaseDims, NURBSPatchDim, NURBSControlDim, NURBSCoordDim]
+    control_weights: Float[NURBSCaseDims, NURBSPatchDim, NURBSControlDim]
+    control_param_coords: Float[
+        NURBSCaseDims, NURBSPatchDim, NURBSControlDim, NURBSParamDim
+    ]
+    control_mask: Bool[NURBSCaseDims, NURBSPatchDim, NURBSControlDim]
+    knot_vectors: tuple[Array, ...]
+    knot_masks: tuple[Array, ...]
+    degrees: Int32[NURBSCaseDims, NURBSPatchDim, NURBSParamDim]
+    patch_mask: Bool[NURBSCaseDims, NURBSPatchDim]
+    patch_measure: Float[NURBSCaseDims, NURBSPatchDim] | None
+    patch_centroids: Float[NURBSCaseDims, NURBSPatchDim, NURBSCoordDim] | None
+    patch_features: Float[NURBSCaseDims, NURBSPatchDim, NURBSFeatureDim] | None
+    param_dim: Size[NURBSParamDim] = eqx.field(static=True)
+    coord_dim: Size[NURBSCoordDim] = eqx.field(static=True)
+    support_id: Identifier = eqx.field(static=True)
+    measure_id: Identifier | None = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        control_points: ArrayLike,
+        control_weights: ArrayLike,
+        control_param_coords: ArrayLike,
+        control_mask: ArrayLike,
+        knot_vectors: Sequence[ArrayLike],
+        knot_masks: Sequence[ArrayLike],
+        degrees: ArrayLike,
+        patch_mask: ArrayLike,
+        patch_measure: ArrayLike | None = None,
+        patch_centroids: ArrayLike | None = None,
+        patch_features: ArrayLike | None = None,
+        support_id: str | None = None,
+        measure_id: str | None = None,
+        dtype: DTypeLike | None = None,
+    ) -> None:
+        geometry_dtype = (
+            jnp.float64 if dtype is None else real_precision_dtype_name(dtype)
+        )
+        cp, cw, cpc, cmask, case_shape, patch_prefix, param_dim, coord_dim = (
+            _validate_nurbs_control_arrays(
+                control_points=control_points,
+                control_weights=control_weights,
+                control_param_coords=control_param_coords,
+                control_mask=control_mask,
+                geometry_dtype=geometry_dtype,
+            )
+        )
+        kv_tuple, km_tuple, deg, pmask = _validate_nurbs_knots_and_metadata(
+            knot_vectors=knot_vectors,
+            knot_masks=knot_masks,
+            degrees=degrees,
+            patch_mask=patch_mask,
+            patch_prefix=patch_prefix,
+            param_dim=param_dim,
+            geometry_dtype=geometry_dtype,
+        )
+        pmeasure, pcentroids, pfeatures = _validate_nurbs_optional_arrays(
+            patch_measure=patch_measure,
+            patch_centroids=patch_centroids,
+            patch_features=patch_features,
+            patch_prefix=patch_prefix,
+            coord_dim=coord_dim,
+            geometry_dtype=geometry_dtype,
+        )
+        traced = _has_tracer(
+            cp,
+            cw,
+            cpc,
+            cmask,
+            kv_tuple,
+            km_tuple,
+            deg,
+            pmask,
+            pmeasure,
+            pcentroids,
+            pfeatures,
+        )
+        if not traced:
+            _validate_nurbs_concrete_values(
+                control_weights=cw,
+                degrees=deg,
+                patch_mask=pmask,
+                patch_measure=pmeasure,
+            )
+
+        resolved_support_id = (
+            _nurbs_support_id(
+                control_points=cp,
+                control_weights=cw,
+                control_param_coords=cpc,
+                control_mask=cmask,
+                knot_vectors=kv_tuple,
+                knot_masks=km_tuple,
+                degrees=deg,
+                patch_mask=pmask,
+                patch_centroids=pcentroids,
+                case_shape=case_shape,
+                param_dim=param_dim,
+                coord_dim=coord_dim,
+                traced=traced,
+            )
+            if support_id is None
+            else canonical_identifier(support_id, "support_id")
+        )
+        resolved_measure_id = _nurbs_measure_id(
+            pmeasure,
+            pmask,
+            support_id=resolved_support_id,
+            measure_id=measure_id,
+            traced=traced,
+        )
+
+        self.control_points = cp
+        self.control_weights = cw
+        self.control_param_coords = cpc
+        self.control_mask = cmask
+        self.knot_vectors = kv_tuple
+        self.knot_masks = km_tuple
+        self.degrees = deg
+        self.patch_mask = pmask
+        self.patch_measure = pmeasure
+        self.patch_centroids = pcentroids
+        self.patch_features = pfeatures
+        self.param_dim = param_dim
+        self.coord_dim = coord_dim
+        self.support_id = resolved_support_id
+        self.measure_id = resolved_measure_id
+
+    @property
+    def geometry_dtype(self) -> RealPrecisionDType:
+        """Real floating dtype of the NURBS geometry tensors."""
+        return real_precision_dtype_name(self.control_points.dtype)
+
+    @property
+    def sample_shape(self) -> tuple[int, ...]:
+        """Patch-axis sample shape ``(num_patches,)``."""
+        return (self.control_points.shape[-3],)
+
+    @property
+    def geometry_case_shape(self) -> tuple[int, ...]:
+        """Explicit leading case shape, or ``()`` when shared across cases."""
+        return tuple(self.control_points.shape[:-3])
+
+    @property
+    def has_physical_quadrature(self) -> bool:
+        """Whether explicit physical patch measure (length/area/volume) is present."""
+        return self.patch_measure is not None
+
+    def _target_case_shape(
+        self,
+        case_shape: Sequence[int] | None,
+        /,
+    ) -> tuple[int, ...]:
+        explicit = self.geometry_case_shape
+        target = explicit if case_shape is None else tuple(case_shape)
+        if explicit and explicit != target:
+            raise ValueError(
+                f"Geometry case shape {explicit} cannot broadcast to requested {target}."
+            )
+        return target
+
+    def mask_array(
+        self,
+        /,
+        *,
+        case_shape: Sequence[int] | None = None,
+    ) -> Array:
+        """Return Boolean patch validity mask broadcast over cases."""
+        target_cases = self._target_case_shape(case_shape)
+        return jnp.broadcast_to(self.patch_mask, target_cases + self.sample_shape)
+
+    def quadrature(
+        self,
+        /,
+        *,
+        case_shape: Sequence[int] | None = None,
+    ) -> Array:
+        """Return unmasked patch measure broadcast over cases."""
+        target_cases = self._target_case_shape(case_shape)
+        measure = (
+            jnp.ones(self.sample_shape, dtype=self.control_points.dtype)
+            if self.patch_measure is None
+            else self.patch_measure
+        )
+        return jnp.broadcast_to(measure, target_cases + self.sample_shape)
+
+    def weights(
+        self,
+        /,
+        *,
+        normalized: bool = False,
+        case_shape: Sequence[int] | None = None,
+    ) -> Array:
+        """Return patch quadrature times patch mask, optionally normalized per case."""
+        target_cases = self._target_case_shape(case_shape)
+        patch_weights = self.quadrature(case_shape=target_cases)
+        mask = self.mask_array(case_shape=target_cases)
+        patch_weights = jnp.where(
+            mask, patch_weights, jnp.asarray(0.0, dtype=patch_weights.dtype)
+        )
+        if normalized:
+            total = jnp.sum(patch_weights, axis=-1, keepdims=True)
+            patch_weights = jnp.where(
+                total > 0.0,
+                patch_weights
+                / jnp.where(
+                    total > 0.0, total, jnp.asarray(1.0, dtype=patch_weights.dtype)
+                ),
+                jnp.zeros_like(patch_weights),
+            )
+        return patch_weights
+
+    def centroids(
+        self,
+        /,
+        *,
+        case_shape: Sequence[int] | None = None,
+    ) -> Array:
+        """Return physical patch centroids, falling back to weighted control centroids."""
+        target_cases = self._target_case_shape(case_shape)
+        dtype = self.control_points.dtype
+        zero = jnp.asarray(0.0, dtype=dtype)
+        if self.patch_centroids is not None:
+            values = jnp.where(self.patch_mask[..., None], self.patch_centroids, zero)
+        else:
+            active = self.control_mask & self.patch_mask[..., None]
+            eff_w = jnp.where(active, self.control_weights, zero)
+            safe_cp = jnp.where(active[..., None], self.control_points, zero)
+            total_w = jnp.sum(eff_w, axis=-1, keepdims=True)
+            positive = total_w > 0.0
+            denom = jnp.where(positive, total_w, jnp.asarray(1.0, dtype=dtype))
+            weighted_sum = jnp.sum(safe_cp * eff_w[..., None], axis=-2)
+            values = jnp.where(positive, weighted_sum / denom, zero)
+        return jnp.broadcast_to(
+            values, target_cases + self.sample_shape + (self.coord_dim,)
+        )
+
+    def geometry_fingerprint(self) -> str:
+        """Return a host-side digest of physical NURBS patch geometry and measure."""
+        digest = hashlib.sha256()
+
+        def update_array(label: str, value: Array | None) -> None:
+            digest.update(label.encode("utf-8"))
+            if value is None:
+                digest.update(b"none")
+                return
+            array = np.ascontiguousarray(np.asarray(value))
+            digest.update(array.dtype.str.encode("ascii"))
+            digest.update(repr(array.shape).encode("ascii"))
+            digest.update(array.tobytes(order="C"))
+
+        digest.update(b"nurbs_patches")
+        digest.update(repr((self.param_dim, self.coord_dim)).encode("ascii"))
+        update_array("control_points", self.control_points)
+        update_array("control_weights", self.control_weights)
+        update_array("control_param_coords", self.control_param_coords)
+        update_array("control_mask", self.control_mask)
+        for idx, (kv, km) in enumerate(
+            zip(self.knot_vectors, self.knot_masks, strict=True)
+        ):
+            update_array(f"knot_vectors:{idx}", kv)
+            update_array(f"knot_masks:{idx}", km)
+        update_array("degrees", self.degrees)
+        update_array("patch_mask", self.patch_mask)
+        update_array("patch_measure", self.patch_measure)
+        update_array("patch_centroids", self.patch_centroids)
+        return digest.hexdigest()
+
+
+type OperatorInputSamples = FunctionSamples | NURBSPatchSamples
+
+
 def _validate_sample_values(
-    samples: FunctionSamples,
+    samples: OperatorInputSamples,
     /,
     *,
     case_ndim: int,
 ) -> tuple[tuple[int, ...], ...]:
+    if isinstance(samples, NURBSPatchSamples):
+        return ()
     if samples.values is None:
         return ()
     sample_shape = samples.sample_shape
@@ -565,10 +1154,11 @@ def _validate_sample_values(
     return (tuple(array.shape[:case_ndim]),)
 
 
+@final
 class OperatorBatch(StrictModule, NonTrainableState):
     """Canonical named source/query representation for neural-operator evaluation."""
 
-    inputs: frozendict[str, FunctionSamples]
+    inputs: frozendict[str, OperatorInputSamples]
     queries: frozendict[str, FunctionSamples]
     case_axes: tuple[str, ...]
     case_shape: tuple[int, ...]
@@ -576,7 +1166,7 @@ class OperatorBatch(StrictModule, NonTrainableState):
     def __init__(
         self,
         *,
-        inputs: Mapping[str, FunctionSamples],
+        inputs: Mapping[str, OperatorInputSamples],
         queries: Mapping[str, FunctionSamples],
         case_axes: Sequence[str] = (),
         case_shape: Sequence[int] | None = None,
@@ -585,17 +1175,20 @@ class OperatorBatch(StrictModule, NonTrainableState):
             raise ValueError("OperatorBatch requires at least one input function.")
         if not queries:
             raise ValueError("OperatorBatch requires at least one query branch.")
-        for category, samples_by_name in (
-            ("input", inputs),
-            ("query", queries),
-        ):
-            for name, value in samples_by_name.items():
-                if not str(name):
-                    raise ValueError(f"OperatorBatch {category} names must not be empty.")
-                if not isinstance(value, FunctionSamples):
-                    raise TypeError(
-                        f"OperatorBatch {category} {name!r} must be a FunctionSamples value."
-                    )
+        for name, value in inputs.items():
+            if not str(name):
+                raise ValueError("OperatorBatch input names must not be empty.")
+            if not isinstance(value, (FunctionSamples, NURBSPatchSamples)):
+                raise TypeError(
+                    f"OperatorBatch input {name!r} must be FunctionSamples or NURBSPatchSamples."
+                )
+        for name, value in queries.items():
+            if not str(name):
+                raise ValueError("OperatorBatch query names must not be empty.")
+            if not isinstance(value, FunctionSamples):
+                raise TypeError(
+                    f"OperatorBatch query {name!r} must be a FunctionSamples value."
+                )
 
         axes = tuple(str(axis) for axis in case_axes)
         if len(set(axes)) != len(axes):
@@ -636,12 +1229,32 @@ class OperatorBatch(StrictModule, NonTrainableState):
         self.case_axes = axes
         self.case_shape = resolved_shape
 
-    def input(self, name: str, /) -> FunctionSamples:
+    def input(self, name: str, /) -> OperatorInputSamples:
         if name not in self.inputs:
             raise KeyError(
                 f"Unknown operator input {name!r}; expected one of {tuple(self.inputs)}."
             )
         return self.inputs[name]
+
+    def function_input(self, name: str, /) -> FunctionSamples:
+        """Return one named input narrowed to `FunctionSamples`."""
+        sample = self.input(name)
+        if not isinstance(sample, FunctionSamples):
+            raise TypeError(
+                f"Operator input {name!r} must be a FunctionSamples value; "
+                f"got {type(sample).__name__}."
+            )
+        return sample
+
+    def nurbs_input(self, name: str, /) -> NURBSPatchSamples:
+        """Return one named input narrowed to `NURBSPatchSamples`."""
+        sample = self.input(name)
+        if not isinstance(sample, NURBSPatchSamples):
+            raise TypeError(
+                f"Operator input {name!r} must be a NURBSPatchSamples value; "
+                f"got {type(sample).__name__}."
+            )
+        return sample
 
     def query(self, name: str, /) -> FunctionSamples:
         if name not in self.queries:
@@ -681,6 +1294,7 @@ OperatorClassificationTarget: TypeAlias = Literal["hard", "soft"]
 OperatorOrdinalCutpointPolicy: TypeAlias = Literal["fixed", "learned"]
 
 
+@final
 class OperatorClassificationSpec(StrictModule):
     """Portable classification semantics for one operator output.
 
@@ -814,6 +1428,7 @@ class OperatorClassificationSpec(StrictModule):
         )
 
 
+@final
 class OperatorOutputSpec(StrictModule):
     """Explicit prediction and target contracts for one operator output."""
 
@@ -1049,6 +1664,7 @@ class OperatorOutputSpec(StrictModule):
         )
 
 
+@final
 class OperatorFieldBatch(StrictModule, NonTrainableState):
     """Values for one named output field bound to one named query branch."""
 
@@ -1073,6 +1689,7 @@ class OperatorFieldBatch(StrictModule, NonTrainableState):
         self.spec = spec
 
 
+@final
 class OperatorTargetBatch(StrictModule, NonTrainableState):
     """Named supervised fields bound to query branches and case axes."""
 
@@ -1256,6 +1873,7 @@ class OperatorTargetBatch(StrictModule, NonTrainableState):
         )
 
 
+@final
 class OperatorPrediction(StrictModule, NonTrainableState):
     """Named output fields retaining query and case-axis semantics."""
 
@@ -1438,6 +2056,231 @@ def pad_function_samples(
     )
 
 
+def _pad_two_axes(
+    array: Array,
+    first_size: int,
+    first_axis: int,
+    second_size: int,
+    second_axis: int,
+    /,
+    *,
+    value: Any,
+) -> Array:
+    padded = _pad_axis(array, first_size, first_axis, value=value)
+    return _pad_axis(padded, second_size, second_axis, value=value)
+
+
+def _resolve_nurbs_pad_targets(
+    samples: NURBSPatchSamples,
+    *,
+    num_patches: int | None,
+    max_ctrl: int | None,
+    max_knots: Sequence[int] | None,
+) -> tuple[int, int, tuple[int, ...]]:
+    current_patches = samples.control_points.shape[-3]
+    current_ctrl = samples.control_points.shape[-2]
+    current_knots = tuple(kv.shape[-1] for kv in samples.knot_vectors)
+    target_patches = (
+        current_patches
+        if num_patches is None
+        else positive_integer(num_patches, "num_patches")
+    )
+    target_ctrl = (
+        current_ctrl if max_ctrl is None else positive_integer(max_ctrl, "max_ctrl")
+    )
+    if max_knots is None:
+        target_knots = current_knots
+    else:
+        target_knots = tuple(positive_integer(size, "max_knots") for size in max_knots)
+        if len(target_knots) != samples.param_dim:
+            raise ValueError(
+                f"max_knots must have length param_dim={samples.param_dim}; "
+                f"got {len(target_knots)}."
+            )
+    if target_patches < current_patches:
+        raise ValueError(f"Cannot pad {current_patches} patches to {target_patches}.")
+    if target_ctrl < current_ctrl:
+        raise ValueError(f"Cannot pad {current_ctrl} control points to {target_ctrl}.")
+    for axis_idx, (curr, tgt) in enumerate(zip(current_knots, target_knots, strict=True)):
+        if tgt < curr:
+            raise ValueError(f"Cannot pad knot axis {axis_idx} from {curr} to {tgt}.")
+    return target_patches, target_ctrl, target_knots
+
+
+def _broadcast_nurbs_case(
+    array: Array, cases: tuple[int, ...], trailing_ndim: int, /
+) -> Array:
+    return jnp.broadcast_to(array, cases + tuple(array.shape[-trailing_ndim:]))
+
+
+def _pad_nurbs_optional_array(
+    array: Array | None,
+    trailing_ndim: int,
+    *,
+    cases: tuple[int, ...],
+    target_patches: int,
+    fill_value: Array,
+) -> Array | None:
+    if array is None:
+        return None
+    return _pad_axis(
+        _broadcast_nurbs_case(array, cases, trailing_ndim),
+        target_patches,
+        len(cases),
+        value=fill_value,
+    )
+
+
+def _pad_nurbs_control_and_knots(
+    samples: NURBSPatchSamples,
+    *,
+    cases: tuple[int, ...],
+    target_patches: int,
+    target_ctrl: int,
+    target_knots: tuple[int, ...],
+) -> tuple[
+    Array, Array, Array, Array, tuple[Array, ...], tuple[Array, ...], Array, Array
+]:
+    case_ndim = len(cases)
+    dtype = samples.control_points.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    cp = _pad_two_axes(
+        _broadcast_nurbs_case(samples.control_points, cases, 3),
+        target_patches,
+        case_ndim,
+        target_ctrl,
+        case_ndim + 1,
+        value=zero,
+    )
+    cw = _pad_two_axes(
+        _broadcast_nurbs_case(samples.control_weights, cases, 2),
+        target_patches,
+        case_ndim,
+        target_ctrl,
+        case_ndim + 1,
+        value=one,
+    )
+    cpc = _pad_two_axes(
+        _broadcast_nurbs_case(samples.control_param_coords, cases, 3),
+        target_patches,
+        case_ndim,
+        target_ctrl,
+        case_ndim + 1,
+        value=zero,
+    )
+    cmask = _pad_two_axes(
+        _broadcast_nurbs_case(samples.control_mask, cases, 2),
+        target_patches,
+        case_ndim,
+        target_ctrl,
+        case_ndim + 1,
+        value=False,
+    )
+    kv_padded = tuple(
+        _pad_two_axes(
+            _broadcast_nurbs_case(kv, cases, 2),
+            target_patches,
+            case_ndim,
+            tgt_k,
+            case_ndim + 1,
+            value=zero,
+        )
+        for kv, tgt_k in zip(samples.knot_vectors, target_knots, strict=True)
+    )
+    km_padded = tuple(
+        _pad_two_axes(
+            _broadcast_nurbs_case(km, cases, 2),
+            target_patches,
+            case_ndim,
+            tgt_k,
+            case_ndim + 1,
+            value=False,
+        )
+        for km, tgt_k in zip(samples.knot_masks, target_knots, strict=True)
+    )
+    deg = _pad_axis(
+        _broadcast_nurbs_case(samples.degrees, cases, 2),
+        target_patches,
+        case_ndim,
+        value=jnp.asarray(0, dtype=jnp.int32),
+    )
+    pmask = _pad_axis(
+        _broadcast_nurbs_case(samples.patch_mask, cases, 1),
+        target_patches,
+        case_ndim,
+        value=False,
+    )
+    return cp, cw, cpc, cmask, kv_padded, km_padded, deg, pmask
+
+
+@checked
+def pad_nurbs_patch_samples(
+    samples: NURBSPatchSamples,
+    /,
+    *,
+    num_patches: int | None = None,
+    max_ctrl: int | None = None,
+    max_knots: Sequence[int] | None = None,
+    case_shape: Sequence[int] = (),
+) -> NURBSPatchSamples:
+    """Pad patch, control-point, and knot capacities of `NURBSPatchSamples`."""
+    target_patches, target_ctrl, target_knots = _resolve_nurbs_pad_targets(
+        samples,
+        num_patches=num_patches,
+        max_ctrl=max_ctrl,
+        max_knots=max_knots,
+    )
+    cases = samples._target_case_shape(case_shape if case_shape else None)
+    zero = jnp.asarray(0.0, dtype=samples.control_points.dtype)
+    cp, cw, cpc, cmask, kv_padded, km_padded, deg, pmask = _pad_nurbs_control_and_knots(
+        samples,
+        cases=cases,
+        target_patches=target_patches,
+        target_ctrl=target_ctrl,
+        target_knots=target_knots,
+    )
+    pmeasure = _pad_nurbs_optional_array(
+        samples.patch_measure,
+        1,
+        cases=cases,
+        target_patches=target_patches,
+        fill_value=zero,
+    )
+    pcentroids = _pad_nurbs_optional_array(
+        samples.patch_centroids,
+        2,
+        cases=cases,
+        target_patches=target_patches,
+        fill_value=zero,
+    )
+    pfeatures = (
+        None
+        if samples.patch_features is None
+        else _pad_nurbs_optional_array(
+            samples.patch_features,
+            2,
+            cases=cases,
+            target_patches=target_patches,
+            fill_value=jnp.asarray(0.0, dtype=samples.patch_features.dtype),
+        )
+    )
+    return NURBSPatchSamples(
+        control_points=cp,
+        control_weights=cw,
+        control_param_coords=cpc,
+        control_mask=cmask,
+        knot_vectors=kv_padded,
+        knot_masks=km_padded,
+        degrees=deg,
+        patch_mask=pmask,
+        patch_measure=pmeasure,
+        patch_centroids=pcentroids,
+        patch_features=pfeatures,
+        dtype=samples.geometry_dtype,
+    )
+
+
 def _take_array(array: Array, index: Any, axis: int, /) -> Array:
     if isinstance(index, slice):
         selection = [slice(None)] * array.ndim
@@ -1451,7 +2294,7 @@ def _take_array(array: Array, index: Any, axis: int, /) -> Array:
     return jnp.take(array, indices, axis=axis)
 
 
-def _slice_samples(
+def _slice_function_samples(
     samples: FunctionSamples,
     index: Any,
     axis: int,
@@ -1492,6 +2335,55 @@ def _slice_samples(
     )
 
 
+def _slice_nurbs_samples(
+    samples: NURBSPatchSamples,
+    index: Any,
+    axis: int,
+    /,
+) -> NURBSPatchSamples:
+    if not samples.geometry_case_shape:
+        return samples
+    return NURBSPatchSamples(
+        control_points=_take_array(samples.control_points, index, axis),
+        control_weights=_take_array(samples.control_weights, index, axis),
+        control_param_coords=_take_array(samples.control_param_coords, index, axis),
+        control_mask=_take_array(samples.control_mask, index, axis),
+        knot_vectors=tuple(_take_array(kv, index, axis) for kv in samples.knot_vectors),
+        knot_masks=tuple(_take_array(km, index, axis) for km in samples.knot_masks),
+        degrees=_take_array(samples.degrees, index, axis),
+        patch_mask=_take_array(samples.patch_mask, index, axis),
+        patch_measure=(
+            None
+            if samples.patch_measure is None
+            else _take_array(samples.patch_measure, index, axis)
+        ),
+        patch_centroids=(
+            None
+            if samples.patch_centroids is None
+            else _take_array(samples.patch_centroids, index, axis)
+        ),
+        patch_features=(
+            None
+            if samples.patch_features is None
+            else _take_array(samples.patch_features, index, axis)
+        ),
+        dtype=samples.geometry_dtype,
+    )
+
+
+def _slice_samples(
+    samples: OperatorInputSamples,
+    index: Any,
+    axis: int,
+    /,
+    *,
+    case_ndim: int,
+) -> OperatorInputSamples:
+    if isinstance(samples, NURBSPatchSamples):
+        return _slice_nurbs_samples(samples, index, axis)
+    return _slice_function_samples(samples, index, axis, case_ndim=case_ndim)
+
+
 def slice_operator_batch(
     batch: OperatorBatch,
     index: Any,
@@ -1520,7 +2412,7 @@ def slice_operator_batch(
         for name, samples in batch.inputs.items()
     }
     queries = {
-        name: _slice_samples(
+        name: _slice_function_samples(
             samples,
             index,
             position,
@@ -1568,7 +2460,7 @@ def _axes_match(left: tuple[OperatorAxis, ...], right: tuple[OperatorAxis, ...])
     )
 
 
-def _stack_samples(
+def _stack_function_samples(
     samples: Sequence[FunctionSamples],
     case_shapes: Sequence[tuple[int, ...]],
     /,
@@ -1687,13 +2579,177 @@ def _stack_samples(
     )
 
 
+def _validate_nurbs_stack_compatibility(samples: Sequence[NURBSPatchSamples], /) -> None:
+    first = samples[0]
+    if any(
+        item.param_dim != first.param_dim or item.coord_dim != first.coord_dim
+        for item in samples[1:]
+    ):
+        raise ValueError(
+            "NURBSPatchSamples param_dim and coord_dim must match when stacking."
+        )
+    for attr_name, present in (
+        ("patch_measure", tuple(item.patch_measure is not None for item in samples)),
+        ("patch_centroids", tuple(item.patch_centroids is not None for item in samples)),
+        ("patch_features", tuple(item.patch_features is not None for item in samples)),
+    ):
+        if any(present) and not all(present):
+            raise ValueError(
+                f"NURBSPatchSamples {attr_name} must all be present or all be None when stacking."
+            )
+    if first.patch_features is not None:
+        expected_channels = first.patch_features.shape[-1]
+        if any(
+            item.patch_features is None
+            or item.patch_features.shape[-1] != expected_channels
+            for item in samples[1:]
+        ):
+            raise ValueError(
+                "NURBSPatchSamples patch_features channels must match when stacking."
+            )
+
+
+def _nurbs_same_owner(left: NURBSPatchSamples, right: NURBSPatchSamples, /) -> bool:
+    if (
+        right.geometry_case_shape
+        or right.support_id != left.support_id
+        or right.measure_id != left.measure_id
+    ):
+        return False
+    if (
+        right.control_points is not left.control_points
+        or right.control_weights is not left.control_weights
+        or right.control_param_coords is not left.control_param_coords
+        or right.control_mask is not left.control_mask
+        or right.degrees is not left.degrees
+        or right.patch_mask is not left.patch_mask
+        or right.patch_measure is not left.patch_measure
+        or right.patch_centroids is not left.patch_centroids
+        or right.patch_features is not left.patch_features
+    ):
+        return False
+    return all(
+        a is b for a, b in zip(left.knot_vectors, right.knot_vectors, strict=True)
+    ) and all(a is b for a, b in zip(left.knot_masks, right.knot_masks, strict=True))
+
+
+def _pad_nurbs_stack_inputs(
+    samples: Sequence[NURBSPatchSamples],
+    case_shapes: Sequence[tuple[int, ...]],
+    /,
+) -> tuple[NURBSPatchSamples, ...]:
+    max_patches = max(item.control_points.shape[-3] for item in samples)
+    max_ctrl = max(item.control_points.shape[-2] for item in samples)
+    max_knots = tuple(
+        max(item.knot_vectors[axis_idx].shape[-1] for item in samples)
+        for axis_idx in range(samples[0].param_dim)
+    )
+    return tuple(
+        pad_nurbs_patch_samples(
+            item,
+            num_patches=max_patches,
+            max_ctrl=max_ctrl,
+            max_knots=max_knots,
+            case_shape=shape,
+        )
+        for item, shape in zip(samples, case_shapes, strict=True)
+    )
+
+
+def _stack_optional_nurbs_field(
+    prepared: tuple[NURBSPatchSamples, ...],
+    getter: Callable[[NURBSPatchSamples], Array | None],
+    field_name: str,
+    /,
+) -> Array | None:
+    arrays: list[Array] = []
+    for item in prepared:
+        value = getter(item)
+        if value is not None:
+            arrays.append(value)
+    if not arrays:
+        return None
+    if len(arrays) != len(prepared):
+        raise ValueError(
+            f"NURBSPatchSamples {field_name} must all be present or all be None when stacking."
+        )
+    return jnp.stack(tuple(arrays), axis=0)
+
+
+def _stack_nurbs_samples(
+    samples: Sequence[NURBSPatchSamples],
+    case_shapes: Sequence[tuple[int, ...]],
+    /,
+) -> NURBSPatchSamples:
+    first = samples[0]
+    _validate_nurbs_stack_compatibility(samples)
+    if not first.geometry_case_shape and all(
+        _nurbs_same_owner(first, item) for item in samples[1:]
+    ):
+        return first
+
+    prepared = _pad_nurbs_stack_inputs(samples, case_shapes)
+    control_points = jnp.stack(tuple(item.control_points for item in prepared), axis=0)
+    return NURBSPatchSamples(
+        control_points=control_points,
+        control_weights=jnp.stack(
+            tuple(item.control_weights for item in prepared), axis=0
+        ),
+        control_param_coords=jnp.stack(
+            tuple(item.control_param_coords for item in prepared), axis=0
+        ),
+        control_mask=jnp.stack(tuple(item.control_mask for item in prepared), axis=0),
+        knot_vectors=tuple(
+            jnp.stack(tuple(item.knot_vectors[axis_idx] for item in prepared), axis=0)
+            for axis_idx in range(first.param_dim)
+        ),
+        knot_masks=tuple(
+            jnp.stack(tuple(item.knot_masks[axis_idx] for item in prepared), axis=0)
+            for axis_idx in range(first.param_dim)
+        ),
+        degrees=jnp.stack(tuple(item.degrees for item in prepared), axis=0),
+        patch_mask=jnp.stack(tuple(item.patch_mask for item in prepared), axis=0),
+        patch_measure=_stack_optional_nurbs_field(
+            prepared, lambda item: item.patch_measure, "patch_measure"
+        ),
+        patch_centroids=_stack_optional_nurbs_field(
+            prepared, lambda item: item.patch_centroids, "patch_centroids"
+        ),
+        patch_features=_stack_optional_nurbs_field(
+            prepared, lambda item: item.patch_features, "patch_features"
+        ),
+        dtype=real_precision_dtype_name(control_points.dtype),
+    )
+
+
+def _stack_samples(
+    samples: Sequence[OperatorInputSamples],
+    case_shapes: Sequence[tuple[int, ...]],
+    /,
+) -> OperatorInputSamples:
+    first = samples[0]
+    if isinstance(first, NURBSPatchSamples):
+        nurbs_items: list[NURBSPatchSamples] = []
+        for item in samples:
+            if not isinstance(item, NURBSPatchSamples):
+                raise ValueError("Operator input sample kinds must match when stacking.")
+            nurbs_items.append(item)
+        return _stack_nurbs_samples(tuple(nurbs_items), case_shapes)
+    function_items: list[FunctionSamples] = []
+    for item in samples:
+        if not isinstance(item, FunctionSamples):
+            raise ValueError("Operator input sample kinds must match when stacking.")
+        function_items.append(item)
+    return _stack_function_samples(tuple(function_items), case_shapes)
+
+
 def stack_operator_batches(
     batches: Sequence[OperatorBatch],
     /,
     *,
     case_axis: str = "batch",
 ) -> OperatorBatch:
-    """Stack compatible batches, padding point clouds to one compiled shape."""
+    """Stack compatible batches, padding point clouds and NURBS patches to one shape."""
     batches_ = tuple(batches)
     if not batches_:
         raise ValueError("stack_operator_batches requires at least one batch.")
@@ -1719,7 +2775,7 @@ def stack_operator_batches(
         for name in names
     }
     queries = {
-        name: _stack_samples(
+        name: _stack_function_samples(
             tuple(batch.query(name) for batch in batches_),
             case_shapes,
         )
@@ -1733,8 +2789,21 @@ def stack_operator_batches(
     )
 
 
+register_artifact_value(
+    "phydrax.operator:OperatorClassificationSpec", OperatorClassificationSpec
+)
+register_artifact_value("phydrax.operator:OperatorOutputSpec", OperatorOutputSpec)
+
+
 __all__ = [
     "FunctionSamples",
+    "NURBSCaseDims",
+    "NURBSControlDim",
+    "NURBSCoordDim",
+    "NURBSFeatureDim",
+    "NURBSParamDim",
+    "NURBSPatchDim",
+    "NURBSPatchSamples",
     "function_samples_with_values",
     "OperatorAxis",
     "OperatorBasis",
@@ -1742,6 +2811,7 @@ __all__ = [
     "OperatorClassificationKind",
     "OperatorClassificationSpec",
     "OperatorClassificationTarget",
+    "OperatorInputSamples",
     "OperatorOrdinalCutpointPolicy",
     "OperatorFieldBatch",
     "OperatorCaseProvenance",
@@ -1749,6 +2819,7 @@ __all__ = [
     "OperatorPrediction",
     "OperatorTargetBatch",
     "pad_function_samples",
+    "pad_nurbs_patch_samples",
     "slice_operator_batch",
     "stack_operator_batches",
     "tensor_product",

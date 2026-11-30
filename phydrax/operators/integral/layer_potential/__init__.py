@@ -22,6 +22,7 @@ from ._acceleration import (
     LayerBackendEvaluation2D,
 )
 from ._adaptive_boundary import __all__ as _adaptive_boundary_all
+from ._confined_stokes3d import __all__ as _confined_stokes_all
 from ._core import (
     AbstractLayerKernel,
     BoundaryCornerTopology2D,
@@ -102,6 +103,7 @@ from ._quadrature3d import (
 )
 from ._qualification import __all__ as _qualification_all
 from ._rcip import RCIPPreconditioner2D
+from ._regularized_stokes3d import __all__ as _regularized_stokes_all
 from ._scalar_calderon3d import __all__ as _scalar_calderon_all
 from ._scalar_conforming3d import __all__ as _scalar_conforming_all
 from ._scalar_formulations3d import __all__ as _scalar_formulations_all
@@ -132,12 +134,14 @@ from ._scalar_screens3d import __all__ as _scalar_screens_all
 from ._scalar_trace import __all__ as _scalar_trace_all
 from ._stokes2d import __all__ as _stokes2d_all
 from ._stokes3d import __all__ as _stokes_all
+from ._stokes_cdl3d import __all__ as _stokes_cdl_all
 from ._surface3d import SurfacePanelization3D, SurfaceTargetReport3D
 from ._treecode2d import LaplaceTreecodeBackend2D, LaplaceTreecodeEvaluation2D
 
 
 _FACADE_EXPORT_MODULES = (
     "._adaptive_boundary",
+    "._confined_stokes3d",
     "._elasticity2d",
     "._displacement_discontinuity3d",
     "._elasticity3d",
@@ -158,6 +162,7 @@ _FACADE_EXPORT_MODULES = (
     "._periodic_scalar2d",
     "._periodic_vector3d",
     "._qualification",
+    "._regularized_stokes3d",
     "._scalar_calderon3d",
     "._scalar_conforming3d",
     "._scalar_formulations3d",
@@ -166,6 +171,7 @@ _FACADE_EXPORT_MODULES = (
     "._scalar_trace",
     "._stokes2d",
     "._stokes3d",
+    "._stokes_cdl3d",
 )
 
 
@@ -285,6 +291,7 @@ __all__ += [
     name
     for name in (
         *_adaptive_boundary_all,
+        *_confined_stokes_all,
         *_displacement_discontinuity_all,
         *_elasticity2d_all,
         *_elasticity_all,
@@ -304,12 +311,14 @@ __all__ += [
         *_periodic_scalar2d_all,
         *_periodic_modified_helmholtz_all,
         *_qualification_all,
+        *_regularized_stokes_all,
         *_scalar_conforming_all,
         *_scalar_calderon_all,
         *_scalar_formulations_all,
         *_scalar_trace_all,
         *_stokes_all,
         *_stokes2d_all,
+        *_stokes_cdl_all,
     )
     if name not in __all__
 ]
@@ -319,3 +328,33 @@ __all__ += [
     if name not in __all__
 ]
 __all__ += [name for name in _scalar_screens_all if name not in __all__]
+
+
+if TYPE_CHECKING:
+    from ._confined_stokes3d import (
+        AbstractStokesWallKernel3D as AbstractStokesWallKernel3D,
+        CircularTubeStokesWall3D as CircularTubeStokesWall3D,
+        FreeSpaceStokesWall3D as FreeSpaceStokesWall3D,
+        generate_unit_tube_stokes_table as generate_unit_tube_stokes_table,
+        PlaneWallBlakeKernel3D as PlaneWallBlakeKernel3D,
+        TubeWallTableVerificationReport as TubeWallTableVerificationReport,
+    )
+    from ._regularized_stokes3d import (
+        assemble_mrs_point_force_matrix as assemble_mrs_point_force_matrix,
+        assemble_mrs_separated_matrix as assemble_mrs_separated_matrix,
+        BodyFrameMRSCache as BodyFrameMRSCache,
+        BodyFrameMRSEvaluation as BodyFrameMRSEvaluation,
+        force_sums as force_sums,
+        MRSFormulation as MRSFormulation,
+        RegularizedStokesKernel3D as RegularizedStokesKernel3D,
+        rigid_velocity_modes as rigid_velocity_modes,
+        rotate_block_matrix as rotate_block_matrix,
+        rotate_resistance_6x6 as rotate_resistance_6x6,
+        wrench_projection as wrench_projection,
+    )
+    from ._stokes_cdl3d import (
+        prepare_stokes_cdl_dp0_3d as prepare_stokes_cdl_dp0_3d,
+        StokesCDLGeometryBinding3D as StokesCDLGeometryBinding3D,
+        StokesCDLOperator3D as StokesCDLOperator3D,
+        StokesCDLPolicy3D as StokesCDLPolicy3D,
+    )

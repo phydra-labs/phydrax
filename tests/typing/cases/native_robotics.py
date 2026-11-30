@@ -1,11 +1,14 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 """Native robotics contracts: models, plant/control state, contact and rank evidence."""
 
+from collections.abc import Callable
 from typing import assert_type
 
 from jax import Array
 
 from phydrax.applications.contact import (
+    AbstractFactoredContactResponse,
+    AnyContactConeSolverPlan,
     ArticulatedActuationMode,
     ArticulatedContactAdmissibility,
     ArticulatedContactEnergyLedger,
@@ -15,6 +18,7 @@ from phydrax.applications.contact import (
     ArticulatedContactStepPolicy,
     ArticulatedContactStepResult,
     ArticulatedContactStepVJP,
+    build_coplanar_friction_patches,
     certify_contact_cone_impulse,
     classify_contact_cone_branches,
     contact_cone_fixed_branch_admitted,
@@ -22,6 +26,7 @@ from phydrax.applications.contact import (
     contact_cone_solution_jvp,
     contact_cone_solution_vjp,
     ContactBlockLayout,
+    ContactColoringPlan,
     ContactConeBranch,
     ContactConeCertificate,
     ContactConeFixedBranch,
@@ -30,35 +35,87 @@ from phydrax.applications.contact import (
     ContactConeResult,
     ContactConeTangent,
     ContactConeVJP,
+    ContactFrameTransport,
+    ContactFrictionPatchPolicy,
+    ContactFrictionPatchResult,
     ContactManifoldObservation,
     ContactManifoldPolicy,
     ContactManifoldState,
     ContactManifoldTransition,
     fix_contact_cone_branch,
+    kelvin_voigt_contact_compliance,
+    MassWhitenedContactResponse,
+    MatrixFreePGSContactSolverPlan,
+    pgs_whitened_sweep,
+    PGSLocalSolverKind,
+    PGSSweepOrder,
     prepare_contact_cone_sensitivity,
     PreparedArticulatedContactStep,
     PreparedContactConeSensitivity,
+    PreparedVelocityArticulatedStep,
+    SAPContactSolverPlan,
+    SAPRestartMode,
+    se3_midpoint_relative_displacement,
+    solve_bilateral_block_subproblem,
+    solve_box_block_subproblem,
+    solve_contact_cone,
+    solve_contact_pgs,
+    solve_coulomb_2d_disk_subproblem,
+    solve_coulomb_3d_block_subproblem,
+    solve_elliptic_cone_block_subproblem,
     update_contact_manifold,
+    VelocityArticulatedStepResult,
+    VelocityLevelArticulatedStepPolicy,
+    VelocityLevelArticulatedStepStatus,
+    VelocityStepEvidence,
 )
 from phydrax.applications.robotics import (
     adapt_mujoco_model,
+    analyze_rollout_health,
+    articulated_workset_signature,
     ArticulatedPlantCommand,
     ArticulatedPlantControlView,
     ArticulatedPlantObservation,
+    ArticulatedPlantParameters,
     ArticulatedPlantRefreshResult,
+    ArticulatedPlantStepPolicy,
+    ArticulatedPlantStepResult,
+    diagnose_initial_model_health,
+    diagnose_timestep_scaling,
+    ElectromechanicalJointMotorPlan,
+    ElectromechanicalMotorEvaluation,
+    ElectromechanicalMotorStepResult,
+    graft_rigid_payload,
+    HeterogeneousArticulatedWorksetPlan,
+    HeterogeneousWorksetMember,
+    HeterogeneousWorksetResetResult,
+    HeterogeneousWorksetStepResult,
+    InitialModelHealthReport,
+    mount_spinner_rotor,
     MujocoJointStopTransformation,
     MujocoModelEvidence,
     MujocoNativeContactTransformation,
     NativeArticulatedPlantPlan,
     NativeRobotModel,
     parse_urdf_text,
+    pool_execution_signature,
     prepare_articulated_plant,
     PreparedArticulatedPlant,
+    PreparedElectromechanicalJointMotors,
+    PreparedHeterogeneousArticulatedWorkset,
     PreparedNativeRobotModel,
+    PreparedPlantContactStep,
+    PreparedRobotEnvironment,
     RobotAdaptation,
     RobotContactMaterialTable,
+    RolloutHealthPolicy,
+    RolloutHealthReport,
+    TimestepScalingReport,
     URDFFormatEvidence,
+    URDFTransmissionEvidence,
+    URDFTransmissionPolicy,
 )
+from phydrax.circuit import CoupledInductancePlan, PreparedCoupledInductance
 from phydrax.control import (
     AbstractControlParameterization,
     PlantControlDynamics,
@@ -73,6 +130,7 @@ from phydrax.discretization.contact import (
     ArticulatedLiftedPath,
     certify_admissible_path,
     ContactCandidateEpoch,
+    ContactCapacityWatermarks,
     ContactFeatureCatalogue,
     ContactParticipantScene,
     ContactPathEnclosure,
@@ -82,19 +140,57 @@ from phydrax.discretization.contact import (
     ContactStencilLayout,
 )
 from phydrax.discretization.particle import (
+    ActiveBodyMobilityResult,
     ArticulatedInverseMassOperator,
     ArticulatedMassActionResult,
     ArticulatedMassAdjointEvidence,
     ArticulatedMassPolicy,
     ArticulatedMassProductResult,
+    ArticulatedSparseTopology,
+    ArticulationRootMotion,
+    BilateralRecoveryResult,
+    BilateralSchurEvidence,
+    BilateralSchurPolicy,
+    cayley_gyroscopic_velocity_update,
+    CayleyGyroscopicResult,
+    ConstrainedArticulatedInverseMassOperator,
+    D6JointSetPlan,
+    D6RotationMode,
+    extract_active_body_mobility,
+    ImplicitJointDrivePlan,
+    JointArmaturePlan,
+    JointDriveBoxRows,
+    JointDriveMode,
+    JointFrictionPlan,
+    JointVelocityLimitPlan,
     LiftedJointCoordinateState,
     LiftedJointCoordinateUpdate,
+    MassWhitenedRows,
+    MimicJointCouplingPlan,
     prepare_articulated_mass,
+    prepare_bilateral_constraints,
+    prepare_sparse_articulated_mass,
     PreparedArticulatedMass,
+    PreparedBilateralConstraints,
+    PreparedImplicitJointDrives,
+    PreparedJointArmature,
+    PreparedJointFriction,
+    PreparedJointVelocityLimits,
+    PreparedLiftedJointCoordinates,
     PreparedReducedArticulation,
+    PreparedRigidJointGraph,
+    PreparedSparseArticulatedMass,
+    recover_bilateral_impulses,
+    reduced_forward_dynamics,
+    reduced_joint_reaction_wrenches,
+    ReducedArticulationPlan,
+    ReducedForwardDynamicsResult,
+    RigidBodyGyroscopicMode,
     RigidConstraintDiagnostics,
     RigidConstraintRankAudit,
     RigidConstraintRankEvidence,
+    SparseArticulatedInverseMassOperator,
+    whiten_constraint_rows,
 )
 from phydrax.dynamics import (
     ControlVectorCodec,
@@ -116,6 +212,7 @@ from phydrax.linalg import (
     refresh_block_forest,
 )
 from phydrax.linalg.svd import SVDSolvePolicy
+from phydrax.typing import PRNGKey
 
 
 def articulated_mass(
@@ -433,3 +530,499 @@ def rank_evidence(
         BlockForestRankCertificate,
     )
     certify_block_forest_rank(prepared)  # ty: ignore[missing-argument]
+
+
+def wave_4a_robotics_extensions(
+    model: NativeRobotModel,
+    prepared: PreparedNativeRobotModel,
+    articulation: PreparedReducedArticulation,
+    inductance_plan: CoupledInductancePlan,
+    prepared_inductance: PreparedCoupledInductance,
+    configuration: Array,
+    velocity: Array,
+    effort: Array,
+    gravity: Array,
+    armature: Array,
+    joint_ids: Array,
+    torque_constant: Array,
+    gear_ratio: Array,
+    current_a: Array,
+    voltage_v: Array,
+    inertia_3x3: Array,
+) -> tuple[
+    RobotAdaptation[URDFFormatEvidence],
+    NativeRobotModel,
+    ElectromechanicalMotorStepResult,
+    ReducedForwardDynamicsResult,
+]:
+    policy: URDFTransmissionPolicy = "parse"
+    urdf_adapted = parse_urdf_text(
+        "<robot name='arm'/>",
+        root_policy="fixed_world",
+        transmissions=policy,
+        actuator_rotor_inertias={"motor_1": 1.0e-4},
+    )
+    assert_type(urdf_adapted, RobotAdaptation[URDFFormatEvidence])
+    assert_type(urdf_adapted.evidence.transmissions, tuple[URDFTransmissionEvidence, ...])
+    assert_type(urdf_adapted.evidence.transmission_policy, URDFTransmissionPolicy)
+    parse_urdf_text(
+        "<robot name='arm'/>",
+        root_policy="fixed_world",
+        transmissions="ignore",  # ty: ignore[invalid-argument-type]
+    )
+
+    grafted = graft_rigid_payload(
+        model,
+        parent_frame="tool0",
+        payload_name="magnet_holder",
+        mass_kg=0.25,
+        com_in_frame_m=(0.0, 0.0, 0.05),
+        inertia_about_com_kg_m2=inertia_3x3,
+    )
+    assert_type(grafted, NativeRobotModel)
+    graft_rigid_payload(
+        configuration,  # ty: ignore[invalid-argument-type]
+        parent_frame="tool0",
+        payload_name="magnet_holder",
+        mass_kg=0.25,
+        com_in_frame_m=(0.0, 0.0, 0.05),
+        inertia_about_com_kg_m2=inertia_3x3,
+    )
+
+    with_spinner = mount_spinner_rotor(
+        grafted,
+        parent_frame="tool0",
+        spinner_name="permanent_magnet_spinner",
+        spin_axis_in_frame=(0.0, 0.0, 1.0),
+        rotor_mass_kg=0.1,
+        rotor_inertia_about_com_kg_m2=inertia_3x3,
+        max_spin_rate_rad_s=100.0,
+    )
+    assert_type(with_spinner, NativeRobotModel)
+    mount_spinner_rotor(
+        configuration,  # ty: ignore[invalid-argument-type]
+        parent_frame="tool0",
+        spinner_name="permanent_magnet_spinner",
+        spin_axis_in_frame=(0.0, 0.0, 1.0),
+        rotor_mass_kg=0.1,
+        rotor_inertia_about_com_kg_m2=inertia_3x3,
+    )
+
+    assert_type(prepared.prepared_armature, PreparedJointArmature | None)
+    assert_type(
+        prepared.forward_dynamics(configuration, velocity, effort, gravity),
+        ReducedForwardDynamicsResult,
+    )
+    fwd = reduced_forward_dynamics(
+        articulation,
+        configuration,
+        velocity,
+        effort,
+        gravity,
+        diagonal_augmentation=armature,
+    )
+    assert_type(fwd, ReducedForwardDynamicsResult)
+
+    motor_plan = ElectromechanicalJointMotorPlan(
+        joint_ids,
+        inductance_plan,
+        torque_constant_nm_per_a=torque_constant,
+        gear_ratio=gear_ratio,
+    )
+    ElectromechanicalJointMotorPlan(
+        joint_ids,
+        prepared_inductance,
+        torque_constant_nm_per_a=torque_constant,
+    )
+    ElectromechanicalJointMotorPlan(
+        joint_ids,
+        configuration,  # ty: ignore[invalid-argument-type]
+        torque_constant_nm_per_a=torque_constant,
+    )
+    prepared_motors = motor_plan.prepare(articulation)
+    assert_type(prepared_motors, PreparedElectromechanicalJointMotors)
+    motor_plan.prepare(configuration)  # ty: ignore[invalid-argument-type]
+
+    step_result = prepared_motors.step_dynamic(current_a, voltage_v, velocity, 1.0e-3)
+    assert_type(step_result, ElectromechanicalMotorStepResult)
+    quasi_result = prepared_motors.evaluate_quasistatic(voltage_v, velocity)
+    assert_type(quasi_result, ElectromechanicalMotorEvaluation)
+    return urdf_adapted, with_spinner, step_result, fwd
+
+
+def wave1_gyroscopic_and_pgs(
+    angular_velocity: Array,
+    inertia: Array,
+    step_size: Array,
+    program: ContactConeProgram,
+    blocks_3x3: Array,
+    blocks_2x2: Array,
+    rhs: Array,
+    mu: Array,
+    adhesion: Array,
+    lower: Array,
+    upper: Array,
+    mask: Array,
+    rows: MassWhitenedRows,
+    left_bodies: Array,
+    right_bodies: Array,
+) -> None:
+    gyro_mode: RigidBodyGyroscopicMode = "cayley"
+    bad_gyro: RigidBodyGyroscopicMode = "implicit-midpoint"  # ty: ignore[invalid-assignment]
+    del gyro_mode, bad_gyro
+    gyro = cayley_gyroscopic_velocity_update(angular_velocity, inertia, step_size)
+    assert_type(gyro, CayleyGyroscopicResult)
+    assert_type(gyro.angular_velocity, Array)
+    assert_type(gyro.successful, Array)
+    cayley_gyroscopic_velocity_update(
+        angular_velocity,
+        inertia,
+        step_size,
+        iterations="3",  # ty: ignore[invalid-argument-type]
+    )
+
+    compliance_bias = kelvin_voigt_contact_compliance(rhs, mu, adhesion, step_size)
+    assert_type(compliance_bias, tuple[Array, Array])
+    kelvin_voigt_contact_compliance(rhs, mu, adhesion)  # ty: ignore[missing-argument]
+
+    restart_mode: SAPRestartMode = "gradient-adaptive"
+    sap = SAPContactSolverPlan(restart=restart_mode)
+    assert_type(sap.restart, SAPRestartMode)
+    SAPContactSolverPlan(restart="adaptive")  # ty: ignore[invalid-argument-type]
+
+    local_kind: PGSLocalSolverKind = "coupled-3d"
+    sweep_order: PGSSweepOrder = "symmetric-gauss-seidel"
+    pgs_plan = MatrixFreePGSContactSolverPlan(
+        maximum_iterations=32,
+        local_solver=local_kind,
+        sweep_order=sweep_order,
+    )
+    assert_type(pgs_plan, MatrixFreePGSContactSolverPlan)
+    assert_type(pgs_plan.local_solver, PGSLocalSolverKind)
+    assert_type(pgs_plan.sweep_order, PGSSweepOrder)
+    MatrixFreePGSContactSolverPlan(local_solver="jacobi")  # ty: ignore[invalid-argument-type]
+    MatrixFreePGSContactSolverPlan(sweep_order="random")  # ty: ignore[invalid-argument-type]
+
+    solver_union: AnyContactConeSolverPlan = pgs_plan
+    assert_type(solve_contact_cone(program, solver=solver_union), ContactConeResult)
+    solve_contact_cone(program, solver="pgs")  # ty: ignore[invalid-argument-type]
+
+    coloring = ContactColoringPlan.from_body_pairs(left_bodies, right_bodies, mask)
+    assert_type(coloring, ContactColoringPlan)
+    assert_type(coloring.color_count, int)
+    assert_type(
+        solve_contact_pgs(program, solver=pgs_plan, coloring=coloring),
+        ContactConeResult,
+    )
+    solve_contact_pgs(program, solver=sap)  # ty: ignore[invalid-argument-type]
+
+    whitened_response = MassWhitenedContactResponse(rows)
+    factored: AbstractFactoredContactResponse = whitened_response
+    assert_type(whitened_response, MassWhitenedContactResponse)
+    assert_type(factored.diagonal_blocks(), Array)
+    MassWhitenedContactResponse(blocks_3x3)  # ty: ignore[invalid-argument-type]
+
+    assert_type(solve_coulomb_2d_disk_subproblem(blocks_2x2, rhs, mu), Array)
+    assert_type(solve_coulomb_3d_block_subproblem(blocks_3x3, rhs, mu, adhesion), Array)
+    assert_type(
+        solve_elliptic_cone_block_subproblem(blocks_3x3, rhs, mu, adhesion, mask),
+        Array,
+    )
+    assert_type(solve_bilateral_block_subproblem(blocks_3x3, rhs, mask), Array)
+    assert_type(solve_box_block_subproblem(blocks_3x3, rhs, lower, upper, mask), Array)
+    solve_coulomb_2d_disk_subproblem(blocks_2x2, rhs)  # ty: ignore[missing-argument]
+
+
+def wave2_articulation_laws_sparse_bilateral(
+    articulation: PreparedReducedArticulation,
+    prepared_mass: PreparedArticulatedMass,
+    loop_graph: PreparedRigidJointGraph,
+    joint_ids: Array,
+    left_ids: Array,
+    right_ids: Array,
+    anchors: Array,
+    values: Array,
+    configuration: Array,
+    velocity: Array,
+    acceleration: Array,
+    gravity: Array,
+    step_size: Array,
+    body_indices: Array,
+    local_jacobians: Array,
+) -> None:
+    root_motion: ArticulationRootMotion = "free"
+    plan = ReducedArticulationPlan(
+        0,
+        joint_ids,
+        left_ids,
+        right_ids,
+        root_motion=root_motion,
+    )
+    assert_type(plan.root_motions, tuple[ArticulationRootMotion, ...])
+    ReducedArticulationPlan(0, joint_ids, left_ids, right_ids, root_motion="planar")  # ty: ignore[invalid-argument-type]
+
+    rot_mode: D6RotationMode = "spherical"
+    d6_plan = D6JointSetPlan(
+        joint_ids,
+        left_ids,
+        right_ids,
+        anchors,
+        translation_mask=(True, False, True),
+        rotation_mode=rot_mode,
+    )
+    assert_type(d6_plan, D6JointSetPlan)
+    assert_type(d6_plan.rotation_mode, D6RotationMode)
+    D6JointSetPlan(joint_ids, left_ids, right_ids, anchors, rotation_mode="quaternion")  # ty: ignore[invalid-argument-type]
+
+    mimics = MimicJointCouplingPlan(left_ids, right_ids, values)
+    assert_type(mimics, MimicJointCouplingPlan)
+
+    armature_plan = JointArmaturePlan(values, joint_ids=joint_ids)
+    prepared_armature = armature_plan.prepare(articulation)
+    assert_type(prepared_armature, PreparedJointArmature)
+    assert_type(prepared_armature.diagonal_augmentation(), Array)
+
+    drive_mode: JointDriveMode = "box-constrained"
+    drive_plan = ImplicitJointDrivePlan(joint_ids, values, values, mode=drive_mode)
+    prepared_drives = drive_plan.prepare(articulation)
+    assert_type(prepared_drives, PreparedImplicitJointDrives)
+    assert_type(
+        prepared_drives.box_constraint_rows(
+            configuration, velocity, values, values, step_size
+        ),
+        JointDriveBoxRows,
+    )
+    ImplicitJointDrivePlan(joint_ids, values, values, mode="explicit")  # ty: ignore[invalid-argument-type]
+
+    friction_plan = JointFrictionPlan(joint_ids, values)
+    prepared_friction = friction_plan.prepare(articulation)
+    assert_type(prepared_friction, PreparedJointFriction)
+    assert_type(prepared_friction.impulse_bounds(step_size), tuple[Array, Array])
+
+    vel_limit_plan = JointVelocityLimitPlan(joint_ids, -values, values)
+    prepared_vel_limits = vel_limit_plan.prepare(articulation)
+    assert_type(prepared_vel_limits, PreparedJointVelocityLimits)
+    assert_type(prepared_vel_limits.velocity_gaps(velocity), Array)
+
+    mobility = extract_active_body_mobility(
+        prepared_mass, articulation, configuration, body_indices
+    )
+    assert_type(mobility, ActiveBodyMobilityResult)
+    assert_type(mobility.mobility, Array)
+    extract_active_body_mobility(articulation, articulation, configuration, body_indices)  # ty: ignore[invalid-argument-type]
+
+    wrenches = reduced_joint_reaction_wrenches(
+        articulation, configuration, velocity, acceleration, gravity
+    )
+    assert_type(wrenches, Array)
+
+    topology = ArticulatedSparseTopology.from_articulation(articulation)
+    assert_type(topology, ArticulatedSparseTopology)
+    sparse_mass = prepare_sparse_articulated_mass(
+        articulation, configuration, topology=topology
+    )
+    assert_type(sparse_mass, PreparedSparseArticulatedMass)
+    assert_type(sparse_mass.inverse_mass_operator, SparseArticulatedInverseMassOperator)
+    assert_type(sparse_mass.is_current(configuration), Array)
+    whitened = whiten_constraint_rows(sparse_mass, left_ids, right_ids, local_jacobians)
+    assert_type(whitened, MassWhitenedRows)
+    whitened_gen = whiten_constraint_rows(
+        sparse_mass, left_ids, right_ids, generalized_jacobians=local_jacobians
+    )
+    assert_type(whitened_gen, MassWhitenedRows)
+    whiten_constraint_rows(prepared_mass, left_ids, right_ids, local_jacobians)  # ty: ignore[invalid-argument-type]
+
+    schur_policy = BilateralSchurPolicy(max_bilateral_rows=32)
+    assert_type(schur_policy, BilateralSchurPolicy)
+    bilateral = prepare_bilateral_constraints(
+        articulation,
+        sparse_mass,
+        configuration,
+        velocity,
+        step_size,
+        loop_graph=loop_graph,
+        mimics=mimics,
+        policy=schur_policy,
+    )
+    assert_type(bilateral, PreparedBilateralConstraints)
+    assert_type(bilateral.evidence, BilateralSchurEvidence)
+    assert_type(bilateral.evidence.ill_conditioned, Array)
+    assert_type(
+        bilateral.constrained_inverse_mass_operator,
+        ConstrainedArticulatedInverseMassOperator,
+    )
+    recovery = recover_bilateral_impulses(bilateral, velocity, acceleration)
+    assert_type(recovery, BilateralRecoveryResult)
+    assert_type(recovery.impulses, Array)
+    recover_bilateral_impulses(sparse_mass, velocity, acceleration)  # ty: ignore[invalid-argument-type]
+
+
+def wave3_manifold_patches_velocity_workset_health(
+    epoch: ContactCandidateEpoch,
+    poses: Array,
+    points: Array,
+    normals: Array,
+    tangent_basis: Array,
+    weights: Array,
+    valid: Array,
+    body_pairs: Array,
+    z_values: Array,
+    z_dofs: Array,
+    z_mask: Array,
+    diag_blocks: Array,
+    free_vel: Array,
+    compliance: Array,
+    friction: Array,
+    adhesion: Array,
+    initial_impulse: Array,
+    articulation: PreparedReducedArticulation,
+    coordinates: PreparedLiftedJointCoordinates,
+    source: ArticulatedContactSource,
+    actuation: Array,
+    gravity: Array,
+    step_size: Array,
+    plant: PreparedArticulatedPlant,
+    env: PreparedRobotEnvironment,
+    runtime_state: PlantRuntimeState,
+    parameters: PlantParameters,
+    command_fn: Callable[[Array, int], ArticulatedPlantCommand | None],
+    root_key: PRNGKey,
+) -> None:
+    watermarks = epoch.watermarks
+    assert_type(watermarks, ContactCapacityWatermarks)
+    assert_type(watermarks.maximum_utilization, Array)
+
+    manifold_policy = ContactManifoldPolicy(
+        frame_transport=ContactFrameTransport.SE3_ANCHORED,
+        anchor_stiffness=1.0e4,
+    )
+    assert_type(manifold_policy.frame_transport, ContactFrameTransport)
+    se3_disp = se3_midpoint_relative_displacement(
+        poses, poses, poses, poses, points, normals, tangent_basis, valid
+    )
+    assert_type(se3_disp, tuple[Array, Array])
+    se3_midpoint_relative_displacement(
+        poses, poses, poses, poses, points, normals, tangent_basis
+    )  # ty: ignore[missing-argument]
+
+    patch_policy = ContactFrictionPatchPolicy(max_patches=16)
+    assert_type(patch_policy, ContactFrictionPatchPolicy)
+    patches = build_coplanar_friction_patches(
+        patch_policy, body_pairs, points, normals, weights, valid
+    )
+    assert_type(patches, ContactFrictionPatchResult)
+    assert_type(patches.patch_margin, Array)
+    build_coplanar_friction_patches(
+        manifold_policy,  # ty: ignore[invalid-argument-type]
+        body_pairs,
+        points,
+        normals,
+        weights,
+        valid,
+    )
+
+    pgs_out = pgs_whitened_sweep(
+        z_values,
+        z_dofs,
+        z_mask,
+        diag_blocks,
+        free_vel,
+        compliance,
+        friction,
+        adhesion,
+        valid,
+        initial_impulse,
+        dof_count=6,
+    )
+    assert_type(pgs_out, tuple[Array, Array])
+    pgs_whitened_sweep(
+        z_values,
+        z_dofs,
+        z_mask,
+        diag_blocks,
+        free_vel,
+        compliance,
+        friction,
+        adhesion,
+        valid,
+        initial_impulse,
+    )  # ty: ignore[missing-argument]
+
+    vel_policy = VelocityLevelArticulatedStepPolicy(
+        friction_patches=patch_policy,
+        manifold=manifold_policy,
+        gyroscopic_mode="cayley",
+    )
+    assert_type(vel_policy, VelocityLevelArticulatedStepPolicy)
+    assert_type(vel_policy.gyroscopic_mode, RigidBodyGyroscopicMode)
+    VelocityLevelArticulatedStepPolicy(gyroscopic_mode="rk4")  # ty: ignore[invalid-argument-type]
+    vel_step = PreparedVelocityArticulatedStep(articulation, coordinates, vel_policy)
+    assert_type(vel_step, PreparedVelocityArticulatedStep)
+    vel_result = vel_step.step(source, actuation, gravity, step_size)
+    assert_type(vel_result, VelocityArticulatedStepResult)
+    assert_type(vel_result.evidence, VelocityStepEvidence)
+    assert_type(vel_result.evidence.positive_contact_work, Array)
+    box_mixed_branch: ContactConeBranch = ContactConeBranch.BOX_MIXED
+    assert_type(int(box_mixed_branch), int)
+    vel_status: VelocityLevelArticulatedStepStatus = (
+        VelocityLevelArticulatedStepStatus.SUCCESS
+    )
+    assert_type(int(vel_status), int)
+
+    step_policy_union: ArticulatedPlantStepPolicy = vel_policy
+    prepared_step_union: PreparedPlantContactStep = vel_step
+    step_result_union: ArticulatedPlantStepResult = vel_result
+    del step_policy_union, prepared_step_union, step_result_union
+
+    plant_params = ArticulatedPlantParameters(
+        gravity,
+        body_mass_scale=weights,
+        static_friction_scale=step_size,
+    )
+    assert_type(plant_params, ArticulatedPlantParameters)
+
+    plant_sig = pool_execution_signature(plant)
+    assert_type(plant_sig.signature_id, str)
+    workset_sig = articulated_workset_signature(env)
+    assert_type(workset_sig.signature_id, str)
+    pool_execution_signature(env)  # ty: ignore[invalid-argument-type]
+
+    member = HeterogeneousWorksetMember("robot-a", plant, world_count=1)
+    assert_type(member, HeterogeneousWorksetMember)
+    workset_plan = HeterogeneousArticulatedWorksetPlan((member,))
+    assert_type(workset_plan, HeterogeneousArticulatedWorksetPlan)
+    workset = workset_plan.prepare()
+    assert_type(workset, PreparedHeterogeneousArticulatedWorkset)
+    reset_res = workset.reset(root_key)
+    assert_type(reset_res, HeterogeneousWorksetResetResult)
+    step_res = workset.step(reset_res.states, step_size=0.01)
+    assert_type(step_res, HeterogeneousWorksetStepResult)
+    HeterogeneousWorksetMember("robot-a", vel_step)  # ty: ignore[invalid-argument-type]
+
+    health_policy = RolloutHealthPolicy(capacity_utilization_warning=0.8)
+    assert_type(health_policy, RolloutHealthPolicy)
+    init_health = diagnose_initial_model_health(
+        plant, runtime_state, policy=health_policy
+    )
+    assert_type(init_health, InitialModelHealthReport)
+    assert_type(init_health.healthy, Array)
+    diagnose_initial_model_health(env)  # ty: ignore[invalid-argument-type]
+
+    rollout_health = analyze_rollout_health(
+        (vel_result,), step_size=0.01, policy=health_policy
+    )
+    assert_type(rollout_health, RolloutHealthReport)
+    assert_type(rollout_health.warnings, tuple[str, ...])
+    analyze_rollout_health((vel_result,))  # ty: ignore[missing-argument]
+
+    scaling = diagnose_timestep_scaling(
+        plant,
+        runtime_state,
+        command_fn,
+        parameters,
+        duration=0.02,
+        step_sizes=(0.01, 0.005),
+    )
+    assert_type(scaling, TimestepScalingReport)
+    assert_type(scaling.estimated_order, Array)
+    diagnose_timestep_scaling(plant, runtime_state, command_fn, parameters, duration=0.02)  # ty: ignore[missing-argument]

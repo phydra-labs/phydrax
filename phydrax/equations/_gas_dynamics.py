@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax
@@ -45,44 +45,22 @@ from ._mixture_transport import (
 from ._transport_closures import AbstractTransportClosure, TransportProperties
 
 
-@jax.custom_jvp
-def _implicit_density_energy_temperature(
-    temperature: Array,
-    internal_energy_density: Array,
-    evaluated_internal_energy_density: Array,
-    volumetric_heat_capacity: Array,
-    /,
-) -> Array:
-    del (
-        internal_energy_density,
-        evaluated_internal_energy_density,
-        volumetric_heat_capacity,
+def _equilibrated_inverse(matrix: Array, message: str, /) -> Array:
+    """Invert a physical-unit characteristic basis after diagonal equilibration."""
+    row_scale = jnp.max(jnp.abs(matrix), axis=-1)
+    safe_row = jnp.where(row_scale > 0.0, row_scale, jnp.ones_like(row_scale))
+    scaled_rows = matrix / safe_row[..., None]
+    col_scale = jnp.max(jnp.abs(scaled_rows), axis=-2)
+    safe_col = jnp.where(col_scale > 0.0, col_scale, jnp.ones_like(col_scale))
+    equilibrated = scaled_rows / safe_col[..., None, :]
+    inverse_result = inverse(equilibrated)
+    ok = (
+        inverse_result.successful
+        & jnp.all(row_scale > 0.0, axis=-1)
+        & jnp.all(col_scale > 0.0, axis=-1)
     )
-    return temperature
-
-
-@_implicit_density_energy_temperature.defjvp
-def _implicit_density_energy_temperature_jvp(
-    primals: tuple[Array, Array, Array, Array],
-    tangents: tuple[Array, Array, Array, Array],
-) -> tuple[Array, Array]:
-    (
-        temperature,
-        internal_energy_density,
-        evaluated_internal_energy_density,
-        volumetric_heat_capacity,
-    ) = primals
-    (
-        _,
-        internal_energy_tangent,
-        evaluated_internal_energy_tangent,
-        _,
-    ) = tangents
-    del internal_energy_density, evaluated_internal_energy_density
-    temperature_tangent = (
-        internal_energy_tangent - evaluated_internal_energy_tangent
-    ) / volumetric_heat_capacity
-    return temperature, temperature_tangent
+    unscaled = (inverse_result.value / safe_col[..., None]) / safe_row[..., None, :]
+    return eqx.error_if(unscaled, jnp.any(~ok), message)
 
 
 def _normal_frame(normal: Array, dimension: int, /) -> Array:
@@ -111,6 +89,7 @@ def _normal_frame(normal: Array, dimension: int, /) -> Array:
     return jnp.stack((unit, first, second), axis=-2)
 
 
+@final
 class HomogeneousMixtureEulerSystem(
     AbstractCharacteristicSystem,
     AbstractAdmissibleSystem,
@@ -239,38 +218,10 @@ class HomogeneousMixtureEulerSystem(
             / safe_density
         )
         internal_energy = value[..., self.energy_index] - kinetic_energy
-        raw = self.thermodynamics.solve_density_energy(
+        return self.thermodynamics.solve_density_energy(
             species_density,
             internal_energy,
             maximum_iterations=self.maximum_thermal_iterations,
-        )
-        molar_density = jnp.sum(
-            species_density / self.thermodynamics.schema.molar_masses.astype(value.dtype),
-            axis=-1,
-        )
-        evaluated_internal_energy = molar_density * raw.state.molar_internal_energy
-        volumetric_heat_capacity = molar_density * raw.state.molar_heat_capacity_volume
-        temperature = _implicit_density_energy_temperature(
-            raw.state.temperature,
-            internal_energy,
-            evaluated_internal_energy,
-            volumetric_heat_capacity,
-        )
-        thermodynamic_state = self.thermodynamics.evaluate_density_temperature(
-            species_density, temperature
-        )
-        residual = (
-            molar_density * thermodynamic_state.molar_internal_energy - internal_energy
-        )
-        return DensityEnergyStateResult(
-            thermodynamic_state,
-            species_density,
-            internal_energy,
-            residual,
-            raw.temperature_bracket_margin,
-            raw.iteration_count,
-            raw.successful & thermodynamic_state.evidence.successful,
-            raw.model_id,
         )
 
     def pressure(self, state: ArrayLike, /) -> Array:
@@ -321,10 +272,10 @@ class HomogeneousMixtureEulerSystem(
         thermodynamics = self.thermodynamics.evaluate_density_temperature(
             species_density, temperature
         )
-        molar_density = jnp.sum(
-            species_density / self.thermodynamics.schema.molar_masses.astype(value.dtype),
-            axis=-1,
-        )
+        molar_masses = self.thermodynamics.schema.molar_masses.astype(
+            value.dtype
+        ).reshape((1,) * (species_density.ndim - 1) + (self.species_count,))
+        molar_density = jnp.sum(species_density / molar_masses, axis=-1)
         internal_energy = molar_density * thermodynamics.molar_internal_energy
         kinetic_energy = (
             0.5 * density * contract("...d,...d->...", velocity, velocity, backend="jax")
@@ -600,11 +551,8 @@ class HomogeneousMixtureEulerSystem(
             primitive.shape[:-1] + (self.component_count, self.component_count)
         )
         speeds = speeds.reshape(primitive.shape)
-        inverse_result = inverse(right_matrix)
-        left_matrix = eqx.error_if(
-            inverse_result.value,
-            jnp.any(~inverse_result.successful),
-            "Homogeneous-mixture characteristic basis is singular.",
+        left_matrix = _equilibrated_inverse(
+            right_matrix, "Homogeneous-mixture characteristic basis is singular."
         )
         return left_matrix, right_matrix, speeds
 
@@ -673,10 +621,11 @@ class HomogeneousMixtureEulerSystem(
             density[..., None], self.density_floor
         )
         speed_squared = contract("...d,...d->...", velocity, velocity, backend="jax")
+        molar_masses = self.thermodynamics.schema.molar_masses.astype(
+            value.dtype
+        ).reshape((1,) * (value.ndim - 1) + (self.species_count,))
         species_variables = (
-            chemical.chemical_potential
-            / self.thermodynamics.schema.molar_masses.astype(value.dtype)
-            - 0.5 * speed_squared[..., None]
+            chemical.chemical_potential / molar_masses - 0.5 * speed_squared[..., None]
         ) / temperature[..., None]
         variables = jnp.concatenate(
             (
@@ -699,6 +648,7 @@ class HomogeneousMixtureEulerSystem(
         )
 
 
+@final
 class FavreLESCoupledRate(StrictModule):
     """Gradient-aware SGS-energy exchange for one conservative state.
 
@@ -713,6 +663,7 @@ class FavreLESCoupledRate(StrictModule):
     source_positivity_timestep: Array
 
 
+@final
 class HomogeneousMixtureCompressibleNavierStokesSystem(
     AbstractCharacteristicSystem,
     AbstractAdmissibleSystem,
@@ -1108,8 +1059,10 @@ class HomogeneousMixtureCompressibleNavierStokesSystem(
             species_gradient
             - mass_fraction[..., :, None] * density_gradient[..., None, :]
         ) / jnp.maximum(density[..., None, None], self.density_floor)
-        diffusivity = jnp.asarray(self.species_diffusivities, dtype=state.dtype)
-        raw = density[..., None, None] * diffusivity[:, None] * mass_fraction_gradient
+        diffusivity = jnp.asarray(self.species_diffusivities, dtype=state.dtype).reshape(
+            (1,) * (state.ndim - 1) + (self.species_count, 1)
+        )
+        raw = density[..., None, None] * diffusivity * mass_fraction_gradient
         return raw - mass_fraction[..., :, None] * jnp.sum(raw, axis=-2)[..., None, :]
 
     def _validated_favre_conserved_state(self, value: Array, /) -> Array:
@@ -1330,7 +1283,9 @@ class HomogeneousMixtureCompressibleNavierStokesSystem(
             args,
         )
         divergence = jnp.trace(velocity_gradient, axis1=-2, axis2=-1)
-        identity = jnp.eye(self.dimension, dtype=value.dtype)
+        identity = jnp.eye(self.dimension, dtype=value.dtype).reshape(
+            (1,) * (value.ndim - 1) + (self.dimension, self.dimension)
+        )
         deviatoric = (
             velocity_gradient
             + jnp.swapaxes(velocity_gradient, -1, -2)
@@ -1473,7 +1428,9 @@ class HomogeneousMixtureCompressibleNavierStokesSystem(
                 "Primitive gradients and transport coefficients are incompatible."
             )
         divergence = jnp.trace(gradient, axis1=-2, axis2=-1)
-        identity = jnp.eye(self.dimension, dtype=velocity_value.dtype)
+        identity = jnp.eye(self.dimension, dtype=velocity_value.dtype).reshape(
+            (1,) * (velocity_value.ndim - 1) + (self.dimension, self.dimension)
+        )
         deviatoric = (
             gradient
             + jnp.swapaxes(gradient, -1, -2)
@@ -1915,11 +1872,8 @@ class HomogeneousMixtureCompressibleNavierStokesSystem(
             primitive.shape[:-1] + (self.component_count, self.component_count)
         )
         speeds = speeds.reshape(primitive.shape)
-        inverse_result = inverse(right_matrix)
-        left_matrix = eqx.error_if(
-            inverse_result.value,
-            jnp.any(~inverse_result.successful),
-            "Favre coupled characteristic basis is singular.",
+        left_matrix = _equilibrated_inverse(
+            right_matrix, "Favre coupled characteristic basis is singular."
         )
         return left_matrix, right_matrix, speeds
 

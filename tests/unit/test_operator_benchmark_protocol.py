@@ -141,9 +141,13 @@ def test_seeded_scenario_populations_are_deterministic_and_diverse() -> None:
         first = construct(41)
         repeated = construct(41)
         changed = construct(42)
-        first_values = jnp.asarray(first.train_batch.input(source_name).values)
-        repeated_values = jnp.asarray(repeated.train_batch.input(source_name).values)
-        changed_values = jnp.asarray(changed.train_batch.input(source_name).values)
+        first_values = jnp.asarray(first.train_batch.function_input(source_name).values)
+        repeated_values = jnp.asarray(
+            repeated.train_batch.function_input(source_name).values
+        )
+        changed_values = jnp.asarray(
+            changed.train_batch.function_input(source_name).values
+        )
         flattened = first_values.reshape(first_values.shape[0], -1)
 
         assert jnp.array_equal(first_values, repeated_values)
@@ -151,8 +155,12 @@ def test_seeded_scenario_populations_are_deterministic_and_diverse() -> None:
         assert not jnp.array_equal(first_values, changed_values)
         assert int(jnp.linalg.matrix_rank(flattened)) >= 4
 
-    navier_values = _array(populations[0][0](41).train_batch.input("vorticity").values)
-    green_values = _array(populations[1][0](41).train_batch.input("forcing").values)
+    navier_values = _array(
+        populations[0][0](41).train_batch.function_input("vorticity").values
+    )
+    green_values = _array(
+        populations[1][0](41).train_batch.function_input("forcing").values
+    )
     navier_spectrum = jnp.abs(jnp.fft.fftn(navier_values[0]))
     green_spectrum = jnp.abs(jnp.fft.rfft(green_values[0]))
     assert int(jnp.count_nonzero(navier_spectrum > 1e-8 * navier_spectrum.max())) > 8
@@ -237,9 +245,13 @@ def test_remaining_seeded_physical_populations_have_rank_without_case_aliases() 
         first = construct(23)
         repeated = construct(23)
         changed = construct(24)
-        first_source = jnp.asarray(first.train_batch.input(source_name).values)
-        repeated_source = jnp.asarray(repeated.train_batch.input(source_name).values)
-        changed_source = jnp.asarray(changed.train_batch.input(source_name).values)
+        first_source = jnp.asarray(first.train_batch.function_input(source_name).values)
+        repeated_source = jnp.asarray(
+            repeated.train_batch.function_input(source_name).values
+        )
+        changed_source = jnp.asarray(
+            changed.train_batch.function_input(source_name).values
+        )
 
         assert first.seed == 23
         assert dict(first.metadata)["population_seed"] == "23"
@@ -252,7 +264,7 @@ def test_remaining_seeded_physical_populations_have_rank_without_case_aliases() 
         _assert_no_duplicate_cases(first.train_target)
 
         for evaluation in first.evaluations:
-            evaluation_source = evaluation.batch.input(source_name).values
+            evaluation_source = evaluation.batch.function_input(source_name).values
             _assert_population_rank(evaluation_source)
             _assert_population_rank(evaluation.target)
             _assert_no_duplicate_cases(evaluation_source)
@@ -277,7 +289,7 @@ def test_deformed_elliptic_geometry_and_shift_audits_pass() -> None:
     )
     geometry_audit = audit_geometry_scenario(scenario)
     generic_audit = audit_operator_scenario(scenario, quick=True)
-    source = scenario.train_batch.input("forcing")
+    source = scenario.train_batch.function_input("forcing")
     coordinates = jnp.asarray(source.coordinates)
 
     assert dict(scenario.metadata)["population_seed"] == "31"
@@ -623,13 +635,15 @@ def test_burgers_reuses_multimode_realizations_and_preserves_sharp_residuals() -
         ),
     )
     for scenario in scenarios:
-        train_values = jnp.asarray(scenario.train_batch.input("state").values)
+        train_values = jnp.asarray(scenario.train_batch.function_input("state").values)
         resolution_evaluation = next(
             evaluation
             for evaluation in scenario.evaluations
             if evaluation.shift == "resolution"
         )
-        test_values = jnp.asarray(resolution_evaluation.batch.input("state").values)
+        test_values = jnp.asarray(
+            resolution_evaluation.batch.function_input("state").values
+        )
 
         assert jnp.array_equal(train_values, test_values[:, ::2])
         _assert_population_rank(train_values)
@@ -639,7 +653,7 @@ def test_burgers_reuses_multimode_realizations_and_preserves_sharp_residuals() -
         assert scenario.reference_evidence.verification == "discrete_residual"
         assert scenario.reference_evidence.passed
 
-    sharp_values = jnp.asarray(scenarios[1].train_batch.input("state").values)
+    sharp_values = jnp.asarray(scenarios[1].train_batch.function_input("state").values)
     sharp_spectrum = jnp.abs(jnp.fft.rfft(sharp_values[0]))
     spectral_support = jnp.count_nonzero(sharp_spectrum > 1e-8 * sharp_spectrum.max())
     periodic_jump = jnp.max(jnp.abs(sharp_values - jnp.roll(sharp_values, 1, axis=-1)))
@@ -656,7 +670,7 @@ def test_darcy_population_is_positive_bounded_heterogeneous_and_direct_solved() 
         maximum_frequency=3,
         seed=19,
     )
-    permeability = jnp.asarray(scenario.train_batch.input("coefficient").values)
+    permeability = jnp.asarray(scenario.train_batch.function_input("coefficient").values)
 
     assert float(permeability.min()) >= 1.0 - contrast
     assert float(permeability.max()) <= 1.0 + contrast
@@ -680,9 +694,9 @@ def test_multi_input_diffusion_components_and_shifted_targets_are_independent() 
         maximum_frequency=6,
         seed=29,
     )
-    initial = jnp.asarray(scenario.train_batch.input("initial").values)
-    forcing = jnp.asarray(scenario.train_batch.input("forcing").values)
-    diffusivity = jnp.asarray(scenario.train_batch.input("diffusivity").values)
+    initial = jnp.asarray(scenario.train_batch.function_input("initial").values)
+    forcing = jnp.asarray(scenario.train_batch.function_input("forcing").values)
+    diffusivity = jnp.asarray(scenario.train_batch.function_input("diffusivity").values)
     component_statistics = jnp.stack(
         (
             jnp.linalg.norm(initial, axis=-1),
@@ -704,9 +718,11 @@ def test_multi_input_diffusion_components_and_shifted_targets_are_independent() 
         2.0 * jnp.pi * jnp.fft.rfftfreq(initial.shape[-1], d=1.0 / initial.shape[-1])
     ) ** 2
     for evaluation in scenario.evaluations:
-        current_initial = jnp.asarray(evaluation.batch.input("initial").values)
-        current_forcing = jnp.asarray(evaluation.batch.input("forcing").values)
-        current_diffusivity = jnp.asarray(evaluation.batch.input("diffusivity").values)
+        current_initial = jnp.asarray(evaluation.batch.function_input("initial").values)
+        current_forcing = jnp.asarray(evaluation.batch.function_input("forcing").values)
+        current_diffusivity = jnp.asarray(
+            evaluation.batch.function_input("diffusivity").values
+        )
         decay_rate = current_diffusivity * squared_wave_number[None, :]
         attenuation = jnp.exp(-decay_rate * dt)
         safe_rate = jnp.where(decay_rate > 0.0, decay_rate, 1.0)
@@ -725,10 +741,14 @@ def test_multi_input_diffusion_components_and_shifted_targets_are_independent() 
         for evaluation in scenario.evaluations
         if evaluation.shift == "parameter"
     )
-    assert jnp.array_equal(_array(shifted.batch.input("initial").values), initial)
-    assert jnp.array_equal(_array(shifted.batch.input("forcing").values), forcing)
+    assert jnp.array_equal(
+        _array(shifted.batch.function_input("initial").values), initial
+    )
+    assert jnp.array_equal(
+        _array(shifted.batch.function_input("forcing").values), forcing
+    )
     assert jnp.allclose(
-        _array(shifted.batch.input("diffusivity").values),
+        _array(shifted.batch.function_input("diffusivity").values),
         shift_factor * diffusivity,
     )
     assert scenario.reference_evidence is not None
@@ -745,13 +765,13 @@ def test_irregular_and_graph_shifts_reuse_the_same_physical_realizations() -> No
         maximum_frequency=maximum_frequency,
         seed=31,
     )
-    original_samples = irregular.train_batch.input("forcing")
+    original_samples = irregular.train_batch.function_input("forcing")
     shifted_evaluation = next(
         evaluation
         for evaluation in irregular.evaluations
         if evaluation.shift == "geometry"
     )
-    shifted_samples = shifted_evaluation.batch.input("forcing")
+    shifted_samples = shifted_evaluation.batch.function_input("forcing")
     mode_x, mode_y = jnp.meshgrid(
         jnp.arange(maximum_frequency + 1),
         jnp.arange(maximum_frequency + 1),
@@ -820,7 +840,7 @@ def test_irregular_and_graph_shifts_reuse_the_same_physical_realizations() -> No
         maximum_frequency=5,
         seed=37,
     )
-    graph_values = jnp.asarray(graph.train_batch.input("state").values)
+    graph_values = jnp.asarray(graph.train_batch.function_input("state").values)
     resolution_evaluation = next(
         evaluation for evaluation in graph.evaluations if evaluation.shift == "resolution"
     )
@@ -828,11 +848,11 @@ def test_irregular_and_graph_shifts_reuse_the_same_physical_realizations() -> No
         evaluation for evaluation in graph.evaluations if evaluation.shift == "geometry"
     )
     assert jnp.array_equal(
-        _array(resolution_evaluation.batch.input("state").values)[:, ::2],
+        _array(resolution_evaluation.batch.function_input("state").values)[:, ::2],
         graph_values,
     )
     assert jnp.array_equal(
-        _array(geometry_evaluation.batch.input("state").values),
+        _array(geometry_evaluation.batch.function_input("state").values),
         graph_values,
     )
     assert graph.reference_evidence is not None
@@ -847,7 +867,7 @@ def test_multistep_targets_are_nonidentity_and_spherical_degrees_attenuate() -> 
         target_steps=8,
         seed=7,
     )
-    navier_source = jnp.asarray(navier.train_batch.input("vorticity").values)
+    navier_source = jnp.asarray(navier.train_batch.function_input("vorticity").values)
     navier_change = jnp.linalg.norm(
         _array(navier.train_target) - navier_source
     ) / jnp.linalg.norm(navier_source)
@@ -868,13 +888,13 @@ def test_multistep_targets_are_nonidentity_and_spherical_degrees_attenuate() -> 
         maximum_degree=3,
         seed=7,
     )
-    spherical_source = jnp.asarray(spherical.train_batch.input("field").values)
+    spherical_source = jnp.asarray(spherical.train_batch.function_input("field").values)
     spherical_change = jnp.linalg.norm(
         _array(spherical.train_target) - spherical_source
     ) / jnp.linalg.norm(spherical_source)
     assert float(spherical_change) > 0.1
 
-    theta = spherical.train_batch.input("field").axes[0].nodes
+    theta = spherical.train_batch.function_input("field").axes[0].nodes
     cosine = jnp.cos(theta)
     legendre_modes = jnp.stack(
         (
@@ -939,9 +959,9 @@ def test_sensor_corruption_and_dropout_have_distinct_mask_semantics() -> None:
         drop_fraction=0.4,
         seed=23,
     ).evaluations[-1]
-    original_samples = scenario.evaluations[0].batch.input("forcing")
-    corrupted_samples = corrupted.batch.input("forcing")
-    dropped_samples = dropped.batch.input("forcing")
+    original_samples = scenario.evaluations[0].batch.function_input("forcing")
+    corrupted_samples = corrupted.batch.function_input("forcing")
+    dropped_samples = dropped.batch.function_input("forcing")
     original_mask = original_samples.mask_array(
         case_shape=scenario.evaluations[0].batch.case_shape
     )
@@ -957,7 +977,7 @@ def test_sensor_corruption_and_dropout_have_distinct_mask_semantics() -> None:
     )
     assert jnp.array_equal(
         _array(corrupted_samples.values),
-        _array(repeated_corrupted.batch.input("forcing").values),
+        _array(repeated_corrupted.batch.function_input("forcing").values),
     )
     assert jnp.array_equal(
         dropped_mask,
@@ -979,9 +999,9 @@ def test_training_sensor_dropout_is_deterministic_and_training_only() -> None:
     )
     augmented = add_training_sensor_dropout(scenario, drop_fraction=0.4, seed=29)
     repeated = add_training_sensor_dropout(scenario, drop_fraction=0.4, seed=29)
-    augmented_samples = augmented.train_batch.input("forcing")
-    repeated_samples = repeated.train_batch.input("forcing")
-    original_samples = scenario.train_batch.input("forcing")
+    augmented_samples = augmented.train_batch.function_input("forcing")
+    repeated_samples = repeated.train_batch.function_input("forcing")
+    original_samples = scenario.train_batch.function_input("forcing")
     augmented_mask = augmented_samples.mask_array(
         case_shape=augmented.train_batch.case_shape
     )
@@ -1085,7 +1105,7 @@ def test_cochain_benchmarks_preserve_typed_fields_and_matched_architectures(
     assert mixed.task.fields[1].representation == "cochain"
     assert mixed.task.fields[2].representation == "cochain"
     assert harmonic.task.fields[0].representation == "cochain"
-    forcing_topology = _present(mixed.train_batch.input("forcing").topology)
+    forcing_topology = _present(mixed.train_batch.function_input("forcing").topology)
     edge_topology = _present(mixed.train_batch.query("edges").topology)
     assert forcing_topology.graph_fingerprint == edge_topology.graph_fingerprint
     assert audit_operator_scenario(mixed, quick=True).passed
@@ -1688,7 +1708,7 @@ def test_difficulty_audit_detects_persistence_shortcut() -> None:
     assert _present(audit.nearest_realization_relative_distance) >= (
         criteria.minimum_nearest_realization_distance
     )
-    source = jnp.asarray(scenario.train_batch.input("field").values)
+    source = jnp.asarray(scenario.train_batch.function_input("field").values)
     shortcut = replace(scenario, train_target=source)
     shortcut_audit = audit_scenario_difficulty(shortcut, criteria)
     assert not shortcut_audit.passed

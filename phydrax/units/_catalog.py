@@ -11,8 +11,11 @@ from phydrax.units._dimension import (
     CURRENT,
     DIMENSIONLESS,
     ENERGY,
+    FORCE,
     LENGTH,
+    MAGNETIC_FLUX_DENSITY,
     MASS,
+    POWER,
     PRESSURE,
     RESISTANCE,
     TEMPERATURE,
@@ -48,6 +51,7 @@ DALTON = UnitDefinition("dalton", MASS, SI_REFERENCE_SYSTEM_ID, "1.66053906660e-
 SOLAR_MASS = UnitDefinition("solar_mass", MASS, SI_REFERENCE_SYSTEM_ID, "1.98847e30")
 
 SECOND = UnitDefinition("s", TIME, SI_REFERENCE_SYSTEM_ID)
+INVERSE_SECOND = derived_unit("1/s", ((SECOND, -1),))
 HERTZ = derived_unit("Hz", ((SECOND, -1),))
 JANSKY = UnitDefinition("Jy", MASS / TIME**2, SI_REFERENCE_SYSTEM_ID, "1e-26")
 MILLISECOND = UnitDefinition("ms", TIME, SI_REFERENCE_SYSTEM_ID, "0.001")
@@ -56,15 +60,22 @@ PICOSECOND = UnitDefinition("ps", TIME, SI_REFERENCE_SYSTEM_ID, "1e-12")
 FEMTOSECOND = UnitDefinition("fs", TIME, SI_REFERENCE_SYSTEM_ID, "1e-15")
 GIGAYEAR = UnitDefinition("Gyr", TIME, SI_REFERENCE_SYSTEM_ID, "3.15576e16")
 BECQUEREL = derived_unit("Bq", ((SECOND, -1),))
+SQUARE_METER_PER_SECOND = derived_unit("m^2/s", ((METER, 2), (SECOND, -1)))
 
 COULOMB = UnitDefinition("C", CHARGE, SI_REFERENCE_SYSTEM_ID)
 ELEMENTARY_CHARGE = UnitDefinition("e", CHARGE, SI_REFERENCE_SYSTEM_ID, "1.602176634e-19")
 KELVIN = UnitDefinition("K", TEMPERATURE, SI_REFERENCE_SYSTEM_ID)
 MOLE = UnitDefinition("mol", AMOUNT, SI_REFERENCE_SYSTEM_ID)
 RADIAN = UnitDefinition("rad", ANGLE, SI_REFERENCE_SYSTEM_ID)
+RADIAN_PER_SECOND = derived_unit("rad/s", ((RADIAN, 1), (SECOND, -1)))
 DEGREE = UnitDefinition("deg", ANGLE, SI_REFERENCE_SYSTEM_ID, "0.017453292519943295")
 
+NEWTON = UnitDefinition("N", FORCE, SI_REFERENCE_SYSTEM_ID)
+NEWTON_METER = derived_unit("N*m", ((NEWTON, 1), (METER, 1)))
 JOULE = UnitDefinition("J", ENERGY, SI_REFERENCE_SYSTEM_ID)
+WATT = UnitDefinition("W", POWER, SI_REFERENCE_SYSTEM_ID)
+MILLIWATT = UnitDefinition("mW", POWER, SI_REFERENCE_SYSTEM_ID, "0.001")
+WATT_PER_SQUARE_METER = derived_unit("W/m^2", ((WATT, 1), (METER, -2)))
 
 GRAY = derived_unit("Gy", ((JOULE, 1), (KILOGRAM, -1)))
 GRAY_PER_SECOND = derived_unit("Gy/s", ((GRAY, 1), (SECOND, -1)))
@@ -92,6 +103,8 @@ KILOJOULE = UnitDefinition("kJ", ENERGY, SI_REFERENCE_SYSTEM_ID, 1000)
 KILOCALORIE = UnitDefinition("kcal", ENERGY, SI_REFERENCE_SYSTEM_ID, 4184)
 
 AMPERE = UnitDefinition("A", CURRENT, SI_REFERENCE_SYSTEM_ID)
+AMPERE_PER_METER = derived_unit("A/m", ((AMPERE, 1), (METER, -1)))
+AMPERE_SQUARE_METER = derived_unit("A*m^2", ((AMPERE, 1), (METER, 2)))
 MICROAMPERE = UnitDefinition("uA", CURRENT, SI_REFERENCE_SYSTEM_ID, "1e-6")
 NANOAMPERE = UnitDefinition("nA", CURRENT, SI_REFERENCE_SYSTEM_ID, "1e-9")
 
@@ -99,6 +112,8 @@ VOLT = UnitDefinition("V", VOLTAGE, SI_REFERENCE_SYSTEM_ID)
 MILLIVOLT = UnitDefinition("mV", VOLTAGE, SI_REFERENCE_SYSTEM_ID, "0.001")
 WEBER = derived_unit("Wb", ((VOLT, 1), (SECOND, 1)))
 TESLA = derived_unit("T", ((WEBER, 1), (METER, -2)))
+MILLITESLA = UnitDefinition("mT", MAGNETIC_FLUX_DENSITY, SI_REFERENCE_SYSTEM_ID, "0.001")
+TESLA_PER_METER = derived_unit("T/m", ((TESLA, 1), (METER, -1)))
 HENRY = derived_unit("H", ((WEBER, 1), (AMPERE, -1)))
 
 SIEMENS = UnitDefinition("S", CONDUCTANCE, SI_REFERENCE_SYSTEM_ID)
@@ -113,6 +128,7 @@ MICROFARAD = UnitDefinition("uF", CAPACITANCE, SI_REFERENCE_SYSTEM_ID, "1e-6")
 NANOFARAD = UnitDefinition("nF", CAPACITANCE, SI_REFERENCE_SYSTEM_ID, "1e-9")
 
 PASCAL = UnitDefinition("Pa", PRESSURE, SI_REFERENCE_SYSTEM_ID)
+MILLIPASCAL = UnitDefinition("mPa", PRESSURE, SI_REFERENCE_SYSTEM_ID, "0.001")
 KILOPASCAL = UnitDefinition("kPa", PRESSURE, SI_REFERENCE_SYSTEM_ID, 1000)
 MILLIMETER_MERCURY = UnitDefinition(
     "mmHg", PRESSURE, SI_REFERENCE_SYSTEM_ID, "133.322387415"
@@ -122,6 +138,7 @@ CUBIC_METER = UnitDefinition("m3", VOLUME, SI_REFERENCE_SYSTEM_ID)
 CUBIC_METER_PER_SECOND = derived_unit("m3/s", ((CUBIC_METER, 1), (SECOND, -1)))
 KILOGRAM_PER_CUBIC_METER = derived_unit("kg/m3", ((KILOGRAM, 1), (CUBIC_METER, -1)))
 PASCAL_SECOND = derived_unit("Pa*s", ((PASCAL, 1), (SECOND, 1)))
+MILLIPASCAL_SECOND = derived_unit("mPa*s", ((MILLIPASCAL, 1), (SECOND, 1)))
 PASCAL_SECOND_PER_CUBIC_METER = derived_unit(
     "Pa*s/m3", ((PASCAL, 1), (SECOND, 1), (CUBIC_METER, -1))
 )

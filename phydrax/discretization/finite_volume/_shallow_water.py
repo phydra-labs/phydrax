@@ -20,7 +20,12 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ._precision import FiniteVolumePrecisionPolicy
-from ._reconstruction import PiecewiseConstantReconstruction, reconstruct_ghosted_axis
+from ._reconstruction import (
+    KappaReconstruction,
+    MUSCLReconstruction,
+    PiecewiseConstantReconstruction,
+    reconstruct_ghosted_axis,
+)
 
 
 if TYPE_CHECKING:
@@ -602,8 +607,17 @@ def reconstruct_shallow_water_faces(
     ghost_depth: int,
     periodic: bool,
     axis_coordinates: ArrayLike,
+    cell_widths: ArrayLike | None = None,
 ) -> tuple[Array, Array, Array, Array]:
     """Reconstruct free surface, discharge, and bed with one stencil."""
+    if (
+        isinstance(reconstruction, (MUSCLReconstruction, KappaReconstruction))
+        and reconstruction.variable_space == "primitive"
+    ):
+        raise ValueError(
+            "Shallow-water hydrostatic reconstruction operates on surface-elevation "
+            "variables and does not support variable_space='primitive'."
+        )
     state = jnp.asarray(ghosted_state)
     bed = jnp.asarray(ghosted_bathymetry, dtype=state.dtype)
     if bed.shape != state.shape[:-1]:
@@ -614,20 +628,22 @@ def reconstruct_shallow_water_faces(
     left, right = reconstruct_ghosted_axis(
         reconstruction,
         augmented,
-        int(axis),
+        axis,
         interior_cell_count=interior_cell_count,
         ghost_depth=ghost_depth,
         periodic=periodic,
         axis_coordinates=axis_coordinates,
+        cell_widths=cell_widths,
     )
     piecewise_left, piecewise_right = reconstruct_ghosted_axis(
         PiecewiseConstantReconstruction(),
         augmented,
-        int(axis),
+        axis,
         interior_cell_count=interior_cell_count,
         ghost_depth=ghost_depth,
         periodic=periodic,
         axis_coordinates=axis_coordinates,
+        cell_widths=cell_widths,
     )
     piecewise_depth_left = jnp.maximum(
         piecewise_left[..., 0] - piecewise_left[..., -1], 0.0

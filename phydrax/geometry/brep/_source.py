@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
-from math import fsum, isfinite
+from math import cos, fsum, isfinite, pi, sqrt
 from numbers import Real
 
 import equinox as eqx
@@ -44,7 +44,11 @@ from .._sampling import (
     SamplingResult,
 )
 from ..design._schema import _ParameterCollector, DesignState
-from ._measure import brep_mass_properties, BRepMeasureRefusal
+from ._measure import (
+    brep_mass_properties,
+    BRepMassMeasureStatus,
+    BRepMeasureRefusal,
+)
 from ._model import BRepImportReport, BRepModel
 from ._patches import (
     ExactLineCurve,
@@ -236,6 +240,163 @@ def _face_area(model: BRepModel, face: int, /) -> float:
     return float(binary64_norm(area_vector))
 
 
+def _find_unsupported_area_carrier(model: BRepModel, /) -> str | None:
+    """Return a clear refusal reason when any face carrier lacks exact NURBS conversion."""
+    from ._nurbs_conversion import _rail_param_family
+    from ._patches import (
+        AbstractSurfacePatch,
+        BSplineSurfacePatch,
+        ConePatch,
+        CylinderPatch,
+        OffsetSurface,
+        RevolutionSurface,
+        RuledSurface,
+        SpherePatch,
+        TorusPatch,
+    )
+    from ._placed import PlacedSurface
+    from ._tspline import TSplineSurfacePatch
+
+    def check_patch(patch: AbstractSurfacePatch, face: int) -> str | None:
+        if isinstance(patch, PlacedSurface):
+            return check_patch(patch.definition, face)
+        if isinstance(patch, OffsetSurface):
+            equiv = patch.analytic_equivalent()
+            if equiv is None:
+                return (
+                    f"Face {face} uses a non-analytic OffsetSurface without exact "
+                    "NURBS boundary area support."
+                )
+            return check_patch(equiv, face)
+        if isinstance(patch, RuledSurface):
+            f1 = _rail_param_family(patch.first)
+            f2 = _rail_param_family(patch.second)
+            if f1 is None or f2 is None or f1 != f2:
+                return (
+                    f"Face {face} uses a RuledSurface with incompatible rail "
+                    "parameterizations without exact NURBS boundary area support."
+                )
+            return None
+        if isinstance(
+            patch,
+            (
+                BSplineSurfacePatch,
+                PlanePatch,
+                CylinderPatch,
+                ConePatch,
+                SpherePatch,
+                TorusPatch,
+                ExtrusionSurface,
+                RevolutionSurface,
+                TSplineSurfacePatch,
+            ),
+        ):
+            return None
+        return (
+            f"Face {face} uses unsupported surface carrier {type(patch).__name__} "
+            "for curved boundary area certification."
+        )
+
+    for face, patch in enumerate(model.patches):
+        reason = check_patch(patch, face)
+        if reason is not None:
+            return reason
+    return None
+
+
+def _certified_curved_boundary_area(
+    model: BRepModel, relative_tolerance: float, /
+) -> tuple[bool, float, BRepMassMeasureStatus, str]:
+    """Certify total surface area of a curved B-Rep via untrimming and NURBS quadrature."""
+    from ._certified_approximation import CertifiedApproximationPolicy
+    from ._nurbs_quadrature import prepare_nurbs_quadrature
+    from ._untrim import untrim_brep_model, UntrimPolicy
+
+    unsupported_reason = _find_unsupported_area_carrier(model)
+    if unsupported_reason is not None:
+        return False, 0.0, "unsupported", unsupported_reason
+
+    points = np.asarray(model.geometry.vertex_points, dtype=np.float64)
+    scale = (
+        max(1.0e-12, float(np.linalg.norm(np.ptp(points, axis=0))))
+        if points.size > 0
+        else 1.0
+    )
+    pos_tol = max(1.0e-14, 0.05 * relative_tolerance * scale)
+    ang_tol = min(0.25, max(1.0e-6, sqrt(0.5 * relative_tolerance)))
+    policy = UntrimPolicy(
+        approximation=CertifiedApproximationPolicy(
+            position_tolerance=pos_tol,
+            angular_tolerance=ang_tol,
+        )
+    )
+    atlas = untrim_brep_model(model, policy=policy)
+    if atlas.num_patches == 0 or not atlas.evidence.accepted:
+        refused_reasons = [
+            f"patch {idx} (face {atlas.parent_face_indices[idx]}): {reason}"
+            for idx, (status, reason) in enumerate(
+                zip(atlas.evidence.statuses, atlas.evidence.reasons, strict=True)
+            )
+            if status == "refused"
+        ]
+        joined = (
+            "; ".join(refused_reasons) or "CAD untrimming refused boundary certification."
+        )
+        return False, 0.0, "unresolved", joined
+
+    prev_area: float | None = None
+    final_area = 0.0
+    quad_err = float("inf")
+    converged = False
+    for order in (5, 7, 9, 11):
+        plan = prepare_nurbs_quadrature(atlas, rule="gauss_legendre", order=order)
+        state = plan.evaluate(atlas)
+        if not bool(state.finite):
+            return (
+                False,
+                0.0,
+                "unresolved",
+                "NURBS surface quadrature produced non-finite area values.",
+            )
+        final_area = float(state.surface_area)
+        if prev_area is not None:
+            quad_err = abs(final_area - prev_area)
+            tol_abs = max(
+                1.0e-14, 0.5 * relative_tolerance * max(abs(final_area), 1.0e-15)
+            )
+            if quad_err <= tol_abs:
+                converged = True
+                break
+        prev_area = final_area
+    if not converged:
+        return (
+            False,
+            final_area,
+            "unresolved",
+            f"NURBS boundary quadrature did not converge within relative tolerance {relative_tolerance:.3e}.",
+        )
+    eps_p = atlas.evidence.max_position_error
+    eps_a = atlas.evidence.max_normal_angle_error
+    if eps_p > 0.0 or eps_a > 0.0:
+        tilt_factor = (
+            1.0 / cos(min(eps_a, 0.5 * pi - 1.0e-6)) - 1.0 if eps_a > 0.0 else 0.0
+        )
+        approx_err = final_area * tilt_factor + eps_p * (
+            2.0 * final_area / scale + 4.0 * sqrt(max(final_area, 0.0))
+        )
+        total_err = quad_err + approx_err
+        allowed_err = relative_tolerance * max(abs(final_area), 1.0e-15)
+        if not isfinite(total_err) or total_err > allowed_err:
+            return (
+                False,
+                final_area,
+                "unresolved",
+                f"Certified approximation area error bound ({total_err:.3e}) exceeded "
+                f"requested tolerance ({allowed_err:.3e}).",
+            )
+    return True, final_area, "certified", ""
+
+
 def _source_bounds(model: BRepModel, /) -> np.ndarray:
     points = np.asarray(model.geometry.vertex_points, dtype=np.float64)
     if points.size == 0:
@@ -334,6 +495,9 @@ class _BRepKernel(GeometryKernel):
     model: BRepModel
     projection: NativeBRepProjection
     measure_relative_tolerance: float = eqx.field(static=True)
+    curved_boundary_area: tuple[bool, float, BRepMassMeasureStatus, str] | None = (
+        eqx.field(static=True)
+    )
 
     @checked
     def __init__(
@@ -344,9 +508,17 @@ class _BRepKernel(GeometryKernel):
     ) -> None:
         if projection.source_revision != model.source_revision:
             raise ValueError("The prepared projection must match the source revision.")
+        all_planar = all(
+            _affine_planar_face(model, face) for face in range(len(model.patches))
+        )
         self.model = model
         self.projection = projection
         self.measure_relative_tolerance = measure_relative_tolerance
+        self.curved_boundary_area = (
+            None
+            if all_planar
+            else _certified_curved_boundary_area(model, measure_relative_tolerance)
+        )
 
     @property
     def ambient_dimension(self) -> int:
@@ -385,6 +557,8 @@ class _BRepKernel(GeometryKernel):
                     GeometryCapability.INTERIOR_SAMPLING,
                 }
             )
+        elif self.curved_boundary_area is not None and self.curved_boundary_area[0]:
+            capabilities.add(GeometryCapability.BOUNDARY_MEASURE)
         if (
             self.model.patches
             and all(
@@ -652,13 +826,11 @@ class _BRepKernel(GeometryKernel):
 
     def boundary_measure(self, state: DesignState, /) -> Array:
         del state
-        if not all(
-            _affine_planar_face(self.model, face)
-            for face in range(len(self.model.patches))
-        ):
-            raise NotImplementedError(
-                "Native B-Rep boundary measure is unresolved for curved source faces."
-            )
+        if self.curved_boundary_area is not None:
+            certified, area, status, reason = self.curved_boundary_area
+            if not certified:
+                raise BRepMeasureRefusal(status, reason)
+            return jnp.asarray(area, dtype=jnp.float64)
         return jnp.asarray(
             fsum(_face_area(self.model, face) for face in range(len(self.model.patches))),
             dtype=jnp.float64,

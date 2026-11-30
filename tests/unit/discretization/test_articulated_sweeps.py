@@ -28,8 +28,11 @@ from phydrax.discretization.particle._articulated_sweeps import (
     _reduce_world,
     _solve_world,
     factor_articulated_inertia,
+    factor_articulated_inertia_blocks,
     reduce_articulated_forces,
+    reduce_articulated_forces_blocks,
     solve_articulated_factor,
+    solve_articulated_factor_blocks,
 )
 from phydrax.execution import default_device
 
@@ -901,3 +904,507 @@ def test_interfaces_refuse_invalid_layouts() -> None:
         reduce_articulated_forces(
             transforms, subspaces, parents[:2], children, spatial[..., :1]
         )
+
+
+@_DTYPES
+def test_scalar_factor_diagonal_augmentation_matches_dense_mass(
+    dtype: DTypeLike,
+) -> None:
+    tree = _tree(111, 7, 1)
+    spatial, transforms, subspaces, moving, parents, children = tree
+    rng = np.random.default_rng(112)
+    diag_aug = rng.uniform(0.1, 1.5, size=(7,))
+    effort = rng.normal(size=(7, 3))
+    bias = rng.normal(size=(spatial.shape[0], 6, 3))
+    convective = rng.normal(size=(7, 6, 3))
+
+    # Independent dense oracle: (M + diag(aug)) a = tau - J^T (G A_c + p) on moving edges.
+    jacobian = _jacobian(tree)
+    inertia = _block_inertia(spatial)
+    mass_aug = jacobian.T @ inertia @ jacobian + np.diag(np.where(moving, diag_aug, 0.0))
+    rhs = np.array(effort, dtype=np.float64)
+    for col in range(3):
+        drift = np.zeros((spatial.shape[0], 6), dtype=np.float64)
+        for edge in range(7):
+            drift[children[edge]] = (
+                transforms[edge] @ drift[parents[edge]] + convective[edge, :, col]
+            )
+        force = inertia @ drift.reshape(-1) + bias[:, :, col].reshape(-1)
+        rhs[:, col] -= jacobian.T @ force
+    expected = np.zeros_like(rhs)
+    expected[moving] = np.linalg.solve(mass_aug[np.ix_(moving, moving)], rhs[moving])
+
+    operands = _cast(tree, dtype)
+    aug_arr = jnp.asarray(diag_aug, dtype=dtype)
+    articulated, projected, pivots, _, reciprocal = jax.jit(
+        lambda s, t, sub, m, p, c, d: factor_articulated_inertia(
+            s, t, sub, m, p, c, diagonal_augmentation=d
+        )
+    )(*operands, aug_arr)
+    actual = jax.jit(solve_articulated_factor)(
+        articulated,
+        operands[1],
+        operands[2],
+        projected,
+        reciprocal,
+        operands[4],
+        operands[5],
+        jnp.asarray(effort, dtype=dtype),
+        jnp.asarray(bias, dtype=dtype),
+        jnp.asarray(convective, dtype=dtype),
+    )
+    _assert_close(actual, expected, dtype, "diagonal-augmented solve")
+    if np.dtype(dtype) == np.dtype(np.float64):
+        det_expected = np.linalg.det(mass_aug[np.ix_(moving, moving)])
+        det_actual = float(np.prod(np.asarray(pivots)[moving]))
+        assert abs(det_actual - det_expected) <= 1.0e-10 * abs(det_expected)
+
+    # Check vmap and grad w.r.t. diagonal_augmentation.
+    aug_batch = jnp.stack((aug_arr, 2.0 * aug_arr))
+    batched_pivots = jax.jit(
+        jax.vmap(
+            lambda d: factor_articulated_inertia(*operands, diagonal_augmentation=d)[2]
+        )
+    )(aug_batch)
+    _assert_close(
+        batched_pivots[0], np.asarray(pivots, dtype=np.float64), dtype, "vmap diag"
+    )
+
+    if np.dtype(dtype) == np.dtype(np.float64):
+
+        def loss(d: Array) -> Array:
+            art, proj, _, _, rec = factor_articulated_inertia(
+                *operands, diagonal_augmentation=d
+            )
+            acc = solve_articulated_factor(
+                art,
+                operands[1],
+                operands[2],
+                proj,
+                rec,
+                operands[4],
+                operands[5],
+                jnp.asarray(effort, dtype=dtype),
+                None,
+                None,
+            )
+            return jnp.sum(acc * jnp.asarray(effort, dtype=dtype))
+
+        grad_d = jax.grad(loss)(aug_arr)
+        eps = 1.0e-6
+        fd = np.zeros_like(diag_aug)
+        for i in range(7):
+            e_i = np.zeros_like(diag_aug)
+            e_i[i] = eps
+            fd[i] = (
+                float(loss(jnp.asarray(diag_aug + e_i)))
+                - float(loss(jnp.asarray(diag_aug - e_i)))
+            ) / (2.0 * eps)
+        np.testing.assert_allclose(grad_d, fd, rtol=1.0e-6, atol=1.0e-8)
+
+
+def _block_forest_fixture(
+    seed: int,
+    *,
+    edge_widths: tuple[int, ...],
+    parents: tuple[int, ...],
+    children: tuple[int, ...],
+    bodies: int,
+    free_roots: tuple[int, ...],
+    max_d: int,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    rng = np.random.default_rng(seed)
+    edges = len(edge_widths)
+    spatial = np.zeros((bodies, 6, 6), dtype=np.float64)
+    for b in range(bodies):
+        mass = rng.uniform(0.6, 2.2)
+        factor = rng.normal(size=(3, 3))
+        spatial[b, :3, :3] = mass * np.eye(3, dtype=np.float64)
+        spatial[b, 3:, 3:] = factor @ factor.T + 0.4 * np.eye(3, dtype=np.float64)
+    transforms = np.broadcast_to(np.eye(6, dtype=np.float64), (edges, 6, 6)).copy()
+    for e in range(edges):
+        transforms[e, :3, 3:] = -_skew(rng.normal(size=3))
+    subspaces = np.zeros((edges, 6, max_d), dtype=np.float64)
+    for e, w in enumerate(edge_widths):
+        if w > 0:
+            # Ensure linearly independent subspace columns so M(q) is strictly SPD.
+            q, _ = np.linalg.qr(rng.normal(size=(6, w)))
+            subspaces[e, :, :w] = q
+    widths = np.asarray(edge_widths, dtype=np.int32)
+    parent_arr = np.asarray(parents, dtype=np.int32)
+    child_arr = np.asarray(children, dtype=np.int32)
+    edge_diag = np.zeros((edges, max_d), dtype=np.float64)
+    for e, w in enumerate(edge_widths):
+        if w > 0:
+            edge_diag[e, :w] = rng.uniform(0.05, 0.8, size=(w,))
+    root_diag = rng.uniform(0.05, 0.8, size=(len(free_roots), 6))
+    return (
+        spatial,
+        transforms,
+        subspaces,
+        widths,
+        parent_arr,
+        child_arr,
+        edge_diag,
+        root_diag,
+    )
+
+
+def _dense_block_jacobian(
+    bodies: int,
+    transforms: np.ndarray,
+    subspaces: np.ndarray,
+    widths: np.ndarray,
+    parents: np.ndarray,
+    children: np.ndarray,
+    free_roots: tuple[int, ...],
+) -> tuple[np.ndarray, list[slice], list[slice]]:
+    edges = parents.shape[0]
+    root_slices: list[slice] = []
+    cursor = 0
+    for _ in free_roots:
+        root_slices.append(slice(cursor, cursor + 6))
+        cursor += 6
+    edge_slices: list[slice] = []
+    for e in range(edges):
+        w = int(widths[e])
+        edge_slices.append(slice(cursor, cursor + w))
+        cursor += w
+    nv = cursor
+    jac = np.zeros((bodies * 6, nv), dtype=np.float64)
+    for col in range(nv):
+        unit = np.zeros((nv,), dtype=np.float64)
+        unit[col] = 1.0
+        twist = np.zeros((bodies, 6), dtype=np.float64)
+        for r_idx, sl in zip(free_roots, root_slices, strict=True):
+            twist[r_idx] = unit[sl]
+        for e in range(edges):
+            w = int(widths[e])
+            val = transforms[e] @ twist[parents[e]]
+            if w > 0:
+                val = val + subspaces[e, :, :w] @ unit[edge_slices[e]]
+            twist[children[e]] = val
+        jac[:, col] = twist.reshape(-1)
+    return jac, root_slices, edge_slices
+
+
+@pytest.mark.parametrize(
+    "case_name,bodies,parents,children,edge_widths,free_roots,max_d",
+    (
+        ("fixed-multidof", 6, (0, 1, 1, 2, 3), (1, 2, 3, 4, 5), (3, 0, 1, 6, 2), (), 6),
+        ("single-free-body", 1, (), (), (), (0,), 1),
+        ("floating-branched", 5, (0, 0, 1, 2), (1, 2, 3, 4), (3, 1, 0, 4), (0,), 4),
+        (
+            "multi-root-forest",
+            7,
+            (0, 1, 3, 4),
+            (1, 2, 4, 5),
+            (1, 3, 2, 6),
+            (3, 6),
+            6,
+        ),
+    ),
+    ids=("fixed-multidof", "single-free-body", "floating-branched", "multi-root-forest"),
+)
+def test_block_sweeps_match_dense_mass_and_jacobian_transpose(
+    case_name: str,
+    bodies: int,
+    parents: tuple[int, ...],
+    children: tuple[int, ...],
+    edge_widths: tuple[int, ...],
+    free_roots: tuple[int, ...],
+    max_d: int,
+) -> None:
+    (
+        spatial,
+        transforms,
+        subspaces,
+        widths,
+        parent_arr,
+        child_arr,
+        edge_diag,
+        root_diag,
+    ) = _block_forest_fixture(
+        200 + bodies,
+        edge_widths=edge_widths,
+        parents=parents,
+        children=children,
+        bodies=bodies,
+        free_roots=free_roots,
+        max_d=max_d,
+    )
+    edges = len(edge_widths)
+    cols = 3
+    rng = np.random.default_rng(300 + bodies)
+    edge_effort = np.zeros((edges, max_d, cols), dtype=np.float64)
+    for e, w in enumerate(edge_widths):
+        if w > 0:
+            edge_effort[e, :w] = rng.normal(size=(w, cols))
+    root_effort = rng.normal(size=(len(free_roots), 6, cols))
+    bias = rng.normal(size=(bodies, 6, cols))
+    convective = rng.normal(size=(edges, 6, cols))
+
+    # Build independent dense M + diag(aug) oracle.
+    jac, root_slices, edge_slices = _dense_block_jacobian(
+        bodies, transforms, subspaces, widths, parent_arr, child_arr, free_roots
+    )
+    inertia = _block_inertia(spatial)
+    diag_vec = np.concatenate(
+        [root_diag[r] for r in range(len(free_roots))]
+        + [edge_diag[e, : int(widths[e])] for e in range(edges)]
+    )
+    mass_aug = jac.T @ inertia @ jac + np.diag(diag_vec)
+    rhs_vec = np.concatenate(
+        [root_effort[r] for r in range(len(free_roots))]
+        + [edge_effort[e, : int(widths[e])] for e in range(edges)],
+        axis=0,
+    )
+    for c in range(cols):
+        drift = np.zeros((bodies, 6), dtype=np.float64)
+        for e in range(edges):
+            drift[children[e]] = transforms[e] @ drift[parents[e]] + convective[e, :, c]
+        force = inertia @ drift.reshape(-1) + bias[:, :, c].reshape(-1)
+        rhs_vec[:, c] -= jac.T @ force
+    expected_qdd = np.linalg.solve(mass_aug, rhs_vec)
+
+    # Execute block sweeps under JIT.
+    (
+        art,
+        proj_u,
+        piv_d,
+        chol_l,
+        scales,
+        edge_pos,
+        root_l,
+        root_pos,
+    ) = jax.jit(
+        lambda sp, tr, su, wi, pa, ch, ed, rd: factor_articulated_inertia_blocks(
+            sp,
+            tr,
+            su,
+            wi,
+            pa,
+            ch,
+            diagonal_augmentation=ed,
+            free_root_indices=free_roots,
+            free_root_diagonal=rd,
+        )
+    )(
+        jnp.asarray(spatial),
+        jnp.asarray(transforms),
+        jnp.asarray(subspaces),
+        jnp.asarray(widths),
+        jnp.asarray(parent_arr),
+        jnp.asarray(child_arr),
+        jnp.asarray(edge_diag),
+        jnp.asarray(root_diag),
+    )
+    assert bool(jnp.all(edge_pos))
+    assert bool(jnp.all(root_pos))
+    assert piv_d.shape == (edges, max_d, max_d)
+    assert scales.shape == (edges, max_d)
+
+    edge_acc, root_acc = jax.jit(
+        lambda a, tr, su, wi, pu, cl, pa, ch, ee, bi, co, rl, re: (
+            solve_articulated_factor_blocks(
+                a,
+                tr,
+                su,
+                wi,
+                pu,
+                cl,
+                pa,
+                ch,
+                ee,
+                body_bias=bi,
+                edge_convective=co,
+                free_root_indices=free_roots,
+                root_cholesky_L=rl,
+                free_root_effort=re,
+            )
+        )
+    )(
+        art,
+        jnp.asarray(transforms),
+        jnp.asarray(subspaces),
+        jnp.asarray(widths),
+        proj_u,
+        chol_l,
+        jnp.asarray(parent_arr),
+        jnp.asarray(child_arr),
+        jnp.asarray(edge_effort),
+        jnp.asarray(bias),
+        jnp.asarray(convective),
+        root_l,
+        jnp.asarray(root_effort),
+    )
+    for r, sl in enumerate(root_slices):
+        np.testing.assert_allclose(
+            root_acc[r], expected_qdd[sl], rtol=1.0e-12, atol=1.0e-12, err_msg=case_name
+        )
+    for e, sl in enumerate(edge_slices):
+        w = int(widths[e])
+        if w > 0:
+            np.testing.assert_allclose(
+                edge_acc[e, :w],
+                expected_qdd[sl],
+                rtol=1.0e-12,
+                atol=1.0e-12,
+                err_msg=case_name,
+            )
+        if w < max_d:
+            np.testing.assert_array_equal(edge_acc[e, w:], np.zeros((max_d - w, cols)))
+
+    # Verify reduce_articulated_forces_blocks matches J^T f.
+    body_force = rng.normal(size=(bodies, 6, cols))
+    edge_eff, root_wrenches = jax.jit(
+        lambda tr, su, wi, pa, ch, bf: reduce_articulated_forces_blocks(
+            tr, su, wi, pa, ch, bf, free_root_indices=free_roots
+        )
+    )(
+        jnp.asarray(transforms),
+        jnp.asarray(subspaces),
+        jnp.asarray(widths),
+        jnp.asarray(parent_arr),
+        jnp.asarray(child_arr),
+        jnp.asarray(body_force),
+    )
+    expected_jt_f = jac.T @ body_force.reshape(bodies * 6, cols)
+    for r, sl in enumerate(root_slices):
+        np.testing.assert_allclose(
+            root_wrenches[r], expected_jt_f[sl], rtol=1.0e-12, atol=1.0e-12
+        )
+    for e, sl in enumerate(edge_slices):
+        w = int(widths[e])
+        if w > 0:
+            np.testing.assert_allclose(
+                edge_eff[e, :w], expected_jt_f[sl], rtol=1.0e-12, atol=1.0e-12
+            )
+        if w < max_d:
+            np.testing.assert_array_equal(edge_eff[e, w:], np.zeros((max_d - w, cols)))
+
+
+def test_block_sweeps_vmap_grad_and_non_spd_fail_closed() -> None:
+    (
+        spatial,
+        transforms,
+        subspaces,
+        widths,
+        parent_arr,
+        child_arr,
+        edge_diag,
+        root_diag,
+    ) = _block_forest_fixture(
+        401,
+        edge_widths=(3, 2),
+        parents=(0, 1),
+        children=(1, 2),
+        bodies=3,
+        free_roots=(0,),
+        max_d=3,
+    )
+    rng = np.random.default_rng(402)
+    edge_effort = jnp.asarray(rng.normal(size=(2, 3, 2)), dtype=jnp.float64)
+    root_effort = jnp.asarray(rng.normal(size=(1, 6, 2)), dtype=jnp.float64)
+
+    def pipeline(sp: Array, ed: Array, rd: Array) -> tuple[Array, Array]:
+        art, proj_u, _, chol_l, _, _, root_l, _ = factor_articulated_inertia_blocks(
+            sp,
+            jnp.asarray(transforms),
+            jnp.asarray(subspaces),
+            jnp.asarray(widths),
+            jnp.asarray(parent_arr),
+            jnp.asarray(child_arr),
+            diagonal_augmentation=ed,
+            free_root_indices=(0,),
+            free_root_diagonal=rd,
+        )
+        return solve_articulated_factor_blocks(
+            art,
+            jnp.asarray(transforms),
+            jnp.asarray(subspaces),
+            jnp.asarray(widths),
+            proj_u,
+            chol_l,
+            jnp.asarray(parent_arr),
+            jnp.asarray(child_arr),
+            edge_effort,
+            free_root_indices=(0,),
+            root_cholesky_L=root_l,
+            free_root_effort=root_effort,
+        )
+
+    # World batching via vmap.
+    sp_batch = jnp.stack((jnp.asarray(spatial), 1.5 * jnp.asarray(spatial)))
+    ed_batch = jnp.stack((jnp.asarray(edge_diag), 2.0 * jnp.asarray(edge_diag)))
+    rd_batch = jnp.stack((jnp.asarray(root_diag), 0.5 * jnp.asarray(root_diag)))
+    batched_e, batched_r = jax.jit(jax.vmap(pipeline))(sp_batch, ed_batch, rd_batch)
+    for w in range(2):
+        single_e, single_r = pipeline(sp_batch[w], ed_batch[w], rd_batch[w])
+        np.testing.assert_allclose(batched_e[w], single_e, atol=1.0e-12)
+        np.testing.assert_allclose(batched_r[w], single_r, atol=1.0e-12)
+
+    # Differentiability via jax.grad vs finite differences.
+    def objective(ed: Array, rd: Array) -> Array:
+        e_acc, r_acc = pipeline(jnp.asarray(spatial), ed, rd)
+        return jnp.sum(e_acc * edge_effort) + jnp.sum(r_acc * root_effort)
+
+    grad_ed, grad_rd = jax.jit(jax.grad(objective, argnums=(0, 1)))(
+        jnp.asarray(edge_diag), jnp.asarray(root_diag)
+    )
+    eps = 1.0e-6
+    for i in range(6):
+        delta = np.zeros_like(root_diag)
+        delta[0, i] = eps
+        fd = (
+            float(objective(jnp.asarray(edge_diag), jnp.asarray(root_diag + delta)))
+            - float(objective(jnp.asarray(edge_diag), jnp.asarray(root_diag - delta)))
+        ) / (2.0 * eps)
+        assert abs(float(grad_rd[0, i]) - fd) < 1.0e-7
+    assert bool(jnp.all(jnp.isfinite(grad_ed)))
+
+    # Fail-closed non-SPD detection on an edge block and on a free root, with finite grad.
+    bad_edge_diag = jnp.asarray(edge_diag).at[1, 0].set(-1.0e3)
+    _, _, _, _, _, edge_pos, _, root_pos = factor_articulated_inertia_blocks(
+        jnp.asarray(spatial),
+        jnp.asarray(transforms),
+        jnp.asarray(subspaces),
+        jnp.asarray(widths),
+        jnp.asarray(parent_arr),
+        jnp.asarray(child_arr),
+        diagonal_augmentation=bad_edge_diag,
+        free_root_indices=(0,),
+        free_root_diagonal=jnp.asarray(root_diag),
+    )
+    assert not bool(edge_pos[1])
+    assert bool(edge_pos[0])
+    assert bool(root_pos[0])
+
+    bad_root_diag = jnp.asarray(root_diag).at[0, 2].set(-1.0e3)
+    _, _, _, _, _, edge_pos_2, _, root_pos_2 = factor_articulated_inertia_blocks(
+        jnp.asarray(spatial),
+        jnp.asarray(transforms),
+        jnp.asarray(subspaces),
+        jnp.asarray(widths),
+        jnp.asarray(parent_arr),
+        jnp.asarray(child_arr),
+        diagonal_augmentation=jnp.asarray(edge_diag),
+        free_root_indices=(0,),
+        free_root_diagonal=bad_root_diag,
+    )
+    assert bool(jnp.all(edge_pos_2))
+    assert not bool(root_pos_2[0])
+
+    # Gradients remain finite even on non-SPD blocks (no NaN from sqrt of negative).
+    g_bad_ed, g_bad_rd = jax.grad(objective, argnums=(0, 1))(bad_edge_diag, bad_root_diag)
+    assert bool(jnp.all(jnp.isfinite(g_bad_ed)))
+    assert bool(jnp.all(jnp.isfinite(g_bad_rd)))

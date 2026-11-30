@@ -165,7 +165,12 @@ composition rules, and qualified profiles.
         - SealedReducedTubePressurePlan
         - IntrinsicStrainActuationPlan
         - VariableStiffnessActuationPlan
-        - AffineMagneticActuationPlan
+        - MagneticRodActuationPlan
+        - PreparedMagneticRodActuation
+        - MagneticRodTargetKind
+        - MagneticCurrentState
+        - MagneticCurrentCommand
+        - MagneticActuationEvaluation
       show_root_heading: false
       members_order: source
 
@@ -362,6 +367,34 @@ composition rules, and qualified profiles.
         - MPMGridSurfaceObservation
         - MPMSoftObservation
         - MPMSoftPlant
+      show_root_heading: false
+      members_order: source
+
+## Hard-magnetic soft elastomers (HMSE)
+
+Hard-magnetic soft elastomer continuum laws couple a hyperelastic baseline
+response with the reference-configuration Zeeman energy
+`W_mag(F) = −(F M_ref) · B_ext`, contributing the first Piola–Kirchhoff stress
+`P_mag = −B_ext ⊗ M_ref`, the asymmetric Cauchy stress `σ_mag = −J⁻¹ B_ext ⊗ (F M_ref)`,
+and the magnetic body torque `τ_mag = (F M_ref) × B_ext`, together with
+spatially varying field-gradient acceleration for MPM and FEM variational
+forms driven by any `phydrax.electromagnetics.AbstractMagneticFieldProvider`.
+
+::: phydrax.applications.solid_mechanics
+    options:
+      members:
+        - HMSEParameters
+        - HMSEHyperelasticLaw
+        - HMSEMPMParameters
+        - HMSEMPMConstitutivePlan
+        - HMSEMPMGradientAcceleration
+        - hmse_mpm_gradient_acceleration
+        - hmse_functional
+        - hmse_form
+        - hmse_magnetic_reference_energy
+        - hmse_magnetic_first_piola
+        - hmse_magnetic_cauchy
+        - hmse_magnetic_body_torque
       show_root_heading: false
       members_order: source
 

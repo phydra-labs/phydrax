@@ -6193,11 +6193,17 @@ class BSplineSurfacePatch(AbstractSurfacePatch):
 
     @property
     def parameter_domain(self, /) -> tuple[tuple[float, float], tuple[float, float]]:
+        u_source = (
+            self.exact_u_knot_bank if self.exact_u_knot_bank is not None else self.u_knots
+        )
+        v_source = (
+            self.exact_v_knot_bank if self.exact_v_knot_bank is not None else self.v_knots
+        )
         return (
-            (float(self.u_knots[self.u_degree]), float(self.v_knots[self.v_degree])),
+            (float(u_source[self.u_degree]), float(v_source[self.v_degree])),
             (
-                float(self.u_knots[self.control_points.shape[0]]),
-                float(self.v_knots[self.control_points.shape[1]]),
+                float(u_source[self.control_points.shape[0]]),
+                float(v_source[self.control_points.shape[1]]),
             ),
         )
 
@@ -6571,9 +6577,10 @@ class BSplineCurve(AbstractCurve):
 
     @property
     def parameter_domain(self) -> tuple[float, float]:
+        source = self.exact_knot_bank if self.exact_knot_bank is not None else self.knots
         return (
-            float(self.knots[self.degree]),
-            float(self.knots[self.control_points.shape[0]]),
+            float(source[self.degree]),
+            float(source[self.control_points.shape[0]]),
         )
 
     def prepare_spans(self, /) -> PreparedSourceSpans[RationalBSplineCurveSpan]:

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, TypeAlias
+from typing import Any, final, TypeAlias
 
 import equinox as eqx
 from jax import Array
@@ -74,6 +74,10 @@ from ..discretization.spectral import (
 )
 from ..typing import checked
 from ._entropy_pair import ConvexEntropyPair
+from ._gas_dynamics import (
+    HomogeneousMixtureCompressibleNavierStokesSystem,
+    HomogeneousMixtureEulerSystem,
+)
 from ._hyperbolic_systems import (
     AbstractAdmissibleSystem,
     AbstractCharacteristicSystem,
@@ -84,6 +88,7 @@ from ._hyperbolic_systems import (
 )
 from ._multiphase import TwoMaterialVOFSystem
 from ._shallow_water_sources import ShallowWaterCoriolisSource
+from ._spalart_allmaras import SpalartAllmarasCompressibleSystem
 from .fem._conservation import (
     DGSEMConservationDiagnostics,
     DGSEMConservationMethodPlan,
@@ -131,6 +136,7 @@ _ConservationLinearization: TypeAlias = tuple[
 ]
 
 
+@final
 class ConservationProblemIR(StrictModule):
     """Conservation or balance law with explicit system, boundaries, and source."""
 
@@ -217,6 +223,7 @@ class ConservationProblemIR(StrictModule):
         self.problem_id = identifier
 
 
+@final
 class CompiledConservationProblem(StrictModule):
     """Executable conservation semidiscretization with complete provenance."""
 
@@ -444,6 +451,42 @@ def _validate_entropy_pair(
         raise ValueError("entropy_pair dimension must match the system.")
 
 
+_EULER_COMPATIBLE_SYSTEMS = (
+    EulerSystem,
+    CompressibleNavierStokesSystem,
+)
+_HLLC_COMPATIBLE_SYSTEMS = (
+    EulerSystem,
+    CompressibleNavierStokesSystem,
+    HomogeneousMixtureEulerSystem,
+    HomogeneousMixtureCompressibleNavierStokesSystem,
+    SpalartAllmarasCompressibleSystem,
+)
+
+
+def _validate_hllc_or_einfeldt_solver(
+    solver: AbstractNumericalFluxPlan
+    | AbstractWavePropagationPlan
+    | ShallowWaterHydrostaticHLLPlan,
+    system: AbstractConservationSystem,
+    prefix: str,
+    /,
+) -> None:
+    if isinstance(solver, HLLCFluxPlan) and not isinstance(
+        system, _HLLC_COMPATIBLE_SYSTEMS
+    ):
+        raise ValueError(
+            f"{prefix}HLLC flux requires an Euler-compatible, homogeneous-mixture gas, "
+            "or Spalart-Allmaras compressible system."
+        )
+    if isinstance(solver, EinfeldtHLLFluxPlan) and not isinstance(
+        system, _EULER_COMPATIBLE_SYSTEMS
+    ):
+        raise ValueError(
+            f"{prefix}Einfeldt HLL flux requires an Euler-compatible system."
+        )
+
+
 def _validate_method(
     problem: ConservationProblemIR,
     method: FiniteVolumeMethodPlan,
@@ -461,16 +504,10 @@ def _validate_method(
         system, AbstractCharacteristicSystem
     ):
         raise ValueError("Roe flux requires a characteristic conservation system.")
-    euler_systems = (EulerSystem, CompressibleNavierStokesSystem)
-    if isinstance(solver, (HLLCFluxPlan, EinfeldtHLLFluxPlan)) and not isinstance(
-        system, euler_systems
-    ):
-        raise ValueError(
-            "HLLC and Einfeldt HLL fluxes require an Euler-compatible system."
-        )
+    _validate_hllc_or_einfeldt_solver(solver, system, "")
     if isinstance(
         solver, (EntropyConservativeEulerFluxPlan, EntropyStableEulerFluxPlan)
-    ) and not isinstance(system, euler_systems):
+    ) and not isinstance(system, _EULER_COMPATIBLE_SYSTEMS):
         raise ValueError("Euler entropy fluxes require an Euler-compatible system.")
     if isinstance(solver, EntropyStableFluxPlan):
         if entropy_pair is None or solver.entropy_pair.pair_id != entropy_pair.pair_id:
@@ -683,12 +720,9 @@ def _compile_unstructured_conservation(
         raise ValueError(
             "entropy_pair diagnostics currently support structured and mapped finite-volume geometry only."
         )
-    if isinstance(
-        method.interface_solver, (HLLCFluxPlan, EinfeldtHLLFluxPlan)
-    ) and not isinstance(problem.system, (EulerSystem, CompressibleNavierStokesSystem)):
-        raise ValueError(
-            "Unstructured HLLC and Einfeldt HLL fluxes require an Euler-compatible system."
-        )
+    _validate_hllc_or_einfeldt_solver(
+        method.interface_solver, problem.system, "Unstructured "
+    )
     if capacity is not None:
         raise ValueError("Unstructured finite volume does not support capacity fields.")
     if bathymetry is not None:
@@ -770,12 +804,9 @@ def _compile_triangle_conservation(
         raise ValueError(
             "entropy_pair diagnostics currently support structured and mapped finite-volume geometry only."
         )
-    if isinstance(
-        method.interface_solver, (HLLCFluxPlan, EinfeldtHLLFluxPlan)
-    ) and not isinstance(problem.system, (EulerSystem, CompressibleNavierStokesSystem)):
-        raise ValueError(
-            "Triangle HLLC and Einfeldt HLL fluxes require an Euler-compatible system."
-        )
+    _validate_hllc_or_einfeldt_solver(
+        method.interface_solver, problem.system, "Triangle "
+    )
     triangle_reconstruction_geometry = None
     if isinstance(method.reconstruction, TriangleMUSCLReconstructionPlan):
         triangle_reconstruction_geometry = (

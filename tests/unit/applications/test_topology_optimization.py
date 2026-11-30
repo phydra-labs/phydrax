@@ -452,3 +452,107 @@ def test_reference_reanalysis_requires_transfer_primal_and_adjoint_evidence() ->
     assert report.evidence.final_fe_reanalysis
     assert report.accepted
     assert report.discretization_ratio == pytest.approx(1.0)
+
+
+def test_conic_density_transform_id_bit_identical_and_helmholtz_integration() -> None:
+    import numpy as np
+
+    import phydrax as phx
+    from phydrax._fingerprint import array_tree_fingerprint, canonical_fingerprint
+    from phydrax.applications.solid_mechanics._learned_design import (
+        prepare_learned_topology_design,
+    )
+
+    conic_transform = _density_transform(
+        3,
+        radius=1.5,
+        beta=2.0,
+        design_mask=(False, True, False),
+        fixed_density=(1.0, 0.0, 0.0),
+    )
+    conic_plan = conic_transform.prepared.plan.filter
+    assert isinstance(conic_plan, optim.ConicDensityFilterPlan)
+    expected_conic_id = canonical_fingerprint(
+        {
+            "kind": "topology-density-transform",
+            "coordinates": array_tree_fingerprint(conic_plan.coordinates),
+            "measures": array_tree_fingerprint(conic_plan.measures),
+            "design_mask": array_tree_fingerprint(conic_plan.design_mask),
+            "fixed_density": array_tree_fingerprint(conic_plan.fixed_density),
+            "radius": conic_plan.radius,
+            "eta": float(conic_transform.prepared.plan.projection.eta),
+        }
+    )
+    assert conic_transform.transform_id == expected_conic_id
+
+    # Build a 2D FE discretization and wrap HelmholtzDensityFilterPlan in DensityTransform.
+    xs = np.linspace(0.0, 1.0, 4)
+    ys = np.linspace(0.0, 1.0, 4)
+    grid_x, grid_y = np.meshgrid(xs, ys, indexing="ij")
+    vertices = np.stack((grid_x.ravel(), grid_y.ravel()), axis=-1)
+    triangles = []
+    for i in range(3):
+        for j in range(3):
+            v0 = i * 4 + j
+            v1 = (i + 1) * 4 + j
+            v2 = (i + 1) * 4 + (j + 1)
+            v3 = i * 4 + (j + 1)
+            triangles.append([v0, v1, v2])
+            triangles.append([v0, v2, v3])
+    mesh = phx.discretization.CellMesh.from_triangles(
+        jnp.asarray(vertices), jnp.asarray(triangles, dtype=jnp.int32)
+    )
+    element = phx.discretization.lagrange_element("triangle", 1)
+    discretization = phx.discretization.FiniteElementPlan(
+        mesh, phx.discretization.FiniteElementFieldSpec("rho", element)
+    ).prepare()
+    dof_count = discretization.dof_maps[0].global_dof_count
+    mask = jnp.ones((dof_count,), dtype=jnp.bool_).at[0].set(False)
+    fixed = jnp.zeros((dof_count,), dtype=jnp.float64).at[0].set(1.0)
+    helmholtz_plan = optim.HelmholtzDensityFilterPlan(
+        discretization, "rho", 0.6, mask, fixed
+    )
+    prepared = optim.DensityTransformPlan(
+        helmholtz_plan,
+        optim.TanhDensityProjectionPlan(jnp.asarray(0.5)),
+    ).prepare()
+    transform = DensityTransform(prepared, beta=2.5)
+
+    raw = jnp.full((dof_count,), 0.4)
+    physical = transform.apply(raw)
+    gradient = jax.grad(lambda density: jnp.sum(transform.apply(density)))(raw)
+    assert float(physical[0]) == pytest.approx(1.0)
+    assert float(gradient[0]) == pytest.approx(0.0)
+    assert bool(jnp.all(jnp.isfinite(gradient)))
+    assert float(transform.volume_ratio(raw)) > 0.0
+
+    # End-to-end integration with TopologyMechanicsProblem and prepare_learned_topology_design.
+    interpolation = MaterialInterpolation(2.0, minimum=0.2, penalty=2.0)
+    case = LoadCase(jnp.ones((dof_count,)), weight=1.0, case_id="helmholtz-load")
+    problem = TopologyMechanicsProblem(
+        lambda state, material, load_case, args: material * state - load_case.load,
+        (case,),
+        transform,
+        interpolation,
+        0.75,
+        _diagonal_fe_solver(),
+        aggregation=Aggregation(),
+        acceptance_policy=optim.StateAcceptancePolicy(
+            state_relative_tolerance=1.0e-9,
+            state_absolute_tolerance=1.0e-10,
+            adjoint_relative_tolerance=1.0e-9,
+            adjoint_absolute_tolerance=1.0e-10,
+        ),
+        problem_id="helmholtz-topology-mechanics",
+    )
+    learned = prepare_learned_topology_design(
+        problem,
+        lambda latent: jnp.full((dof_count,), jax.nn.sigmoid(latent[0])),
+        jnp.asarray([0.0]),
+        latent_bounds=optim.Bounds(-4.0, 4.0),
+        decoder_id="helmholtz-decoder",
+        realization_id="helmholtz-realization",
+    )
+    decoded = learned.parameterization.decode(jnp.asarray([0.0]))
+    assert float(decoded[0]) == pytest.approx(1.0)
+    assert float(decoded[1]) == pytest.approx(0.5)

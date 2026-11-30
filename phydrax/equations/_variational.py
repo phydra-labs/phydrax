@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -39,14 +40,21 @@ def _rule_data(rule: IntegrationRule, /) -> ReferenceCellData:
 
 
 def _rule_id(rule: IntegrationRule, /) -> str:
-    data = _rule_data(rule)
+    from ..discretization.fem._embedded import EmbeddedQuadrature
+
+    if isinstance(rule, EmbeddedQuadrature):
+        return rule.quadrature_id
+    with jax.ensure_compile_time_eval():
+        data = _rule_data(rule)
+        points = np.asarray(data.points)
+        weights = np.asarray(data.weights)
     return canonical_fingerprint(
         {
             "kind": "integration-rule",
             "rule_type": type(rule).__name__,
             "reference_domain": data.cell,
-            "points": array_tree_fingerprint(np.asarray(data.points)),
-            "weights": array_tree_fingerprint(np.asarray(data.weights)),
+            "points": array_tree_fingerprint(points),
+            "weights": array_tree_fingerprint(weights),
         }
     )
 
@@ -54,13 +62,23 @@ def _rule_id(rule: IntegrationRule, /) -> str:
 def _normalize_rules(
     rules: _IntegrationRules,
     /,
+    *,
+    allow_embedded: bool = False,
 ) -> tuple[tuple[str, IntegrationRule], ...]:
+    from ..discretization.fem._embedded import EmbeddedQuadrature
+
     items = tuple(rules.items()) if isinstance(rules, Mapping) else tuple(rules)
     normalized = tuple(sorted(((str(name), rule) for name, rule in items)))
     names = tuple(name for name, _ in normalized)
     if any(not name for name in names) or len(set(names)) != len(names):
         raise ValueError("Integration-rule block names must be unique and non-empty.")
     for _, rule in normalized:
+        if isinstance(rule, EmbeddedQuadrature):
+            if not allow_embedded:
+                raise TypeError(
+                    "EmbeddedQuadrature rules are only supported on cell volume actions."
+                )
+            continue
         _rule_data(rule)
     return normalized
 
@@ -409,7 +427,7 @@ class DiffusionAction(StrictModule, NonTrainableState):
         )
         self.action_id = identifier
         self.domain = domain
-        self.rules = _normalize_rules(rules)
+        self.rules = _normalize_rules(rules, allow_embedded=True)
 
     @property
     def descriptor(self) -> VariationalActionDescriptor:
@@ -474,7 +492,7 @@ class TensorDiffusionAction(StrictModule, NonTrainableState):
         self.properties = properties_
         self.action_id = identifier
         self.domain = domain
-        self.rules = _normalize_rules(rules)
+        self.rules = _normalize_rules(rules, allow_embedded=True)
 
     def physical_tensor(
         self,
@@ -554,7 +572,7 @@ class MassAction(StrictModule, NonTrainableState):
         )
         self.action_id = identifier
         self.domain = domain
-        self.rules = _normalize_rules(rules)
+        self.rules = _normalize_rules(rules, allow_embedded=True)
 
     @property
     def descriptor(self) -> VariationalActionDescriptor:
@@ -601,7 +619,7 @@ class SourceAction(StrictModule, NonTrainableState):
         )
         self.action_id = identifier
         self.domain = domain
-        self.rules = _normalize_rules(rules)
+        self.rules = _normalize_rules(rules, allow_embedded=True)
 
     @property
     def descriptor(self) -> VariationalActionDescriptor:

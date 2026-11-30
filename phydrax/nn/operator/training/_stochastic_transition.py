@@ -38,7 +38,13 @@ from ....stochastic._realization import (
 from ....stochastic._trajectory import _TrajectoryRecord, StochasticTrajectory
 from ....stochastic._wiener import WienerRealization
 from ....typing import checked, parse, PRNGKey
-from ..data import FunctionSamples, OperatorBatch, OperatorOutputSpec
+from ..data import (
+    FunctionSamples,
+    NURBSPatchSamples,
+    OperatorBatch,
+    OperatorInputSamples,
+    OperatorOutputSpec,
+)
 from ..distribution import (
     AbstractOperatorDistribution,
     AbstractProbabilisticOperatorModel,
@@ -84,13 +90,25 @@ def _reduce(value: Array, reduction: OperatorTransitionReduction, /) -> Array:
     raise ValueError("reduction must be 'none', 'mean', or 'sum'.")
 
 
+def _function_input(batch: OperatorBatch, name: str, /) -> FunctionSamples:
+    samples = batch.input(name)
+    if not isinstance(samples, FunctionSamples):
+        raise TypeError(f"Transition input {name!r} must be a FunctionSamples value.")
+    return samples
+
+
 def _replace_input_values(
     batch: OperatorBatch,
     name: str,
     values: Array,
     /,
 ) -> OperatorBatch:
-    return eqx.tree_at(lambda item: item.inputs[name].values, batch, values)
+    _function_input(batch, name)
+    return eqx.tree_at(
+        lambda item: _function_input(item, name).values,
+        batch,
+        values,
+    )
 
 
 def _case_value(value: ArrayLike, batch: OperatorBatch, /, *, name: str) -> Array:
@@ -124,7 +142,7 @@ def _expand_batch(
     if len(set(axes)) != len(axes) or set(axes) & set(batch.case_axes):
         raise ValueError("Process expansion axes must be new and unique.")
 
-    def expand_samples(samples: FunctionSamples) -> FunctionSamples:
+    def expand_function_samples(samples: FunctionSamples) -> FunctionSamples:
         values = (
             None
             if samples.values is None
@@ -161,10 +179,49 @@ def _expand_batch(
             dtype=samples.geometry_dtype,
         )
 
+    def expand_input_samples(samples: OperatorInputSamples) -> OperatorInputSamples:
+        if isinstance(samples, NURBSPatchSamples):
+            if not samples.geometry_case_shape:
+                return samples
+
+            def bcast(array: Array) -> Array:
+                return jnp.broadcast_to(array, shape + tuple(array.shape))
+
+            return NURBSPatchSamples(
+                control_points=bcast(samples.control_points),
+                control_weights=bcast(samples.control_weights),
+                control_param_coords=bcast(samples.control_param_coords),
+                control_mask=bcast(samples.control_mask),
+                knot_vectors=tuple(bcast(kv) for kv in samples.knot_vectors),
+                knot_masks=tuple(bcast(km) for km in samples.knot_masks),
+                degrees=bcast(samples.degrees),
+                patch_mask=bcast(samples.patch_mask),
+                patch_measure=(
+                    None
+                    if samples.patch_measure is None
+                    else bcast(samples.patch_measure)
+                ),
+                patch_centroids=(
+                    None
+                    if samples.patch_centroids is None
+                    else bcast(samples.patch_centroids)
+                ),
+                patch_features=(
+                    None
+                    if samples.patch_features is None
+                    else bcast(samples.patch_features)
+                ),
+                dtype=samples.geometry_dtype,
+            )
+        return expand_function_samples(samples)
+
     return OperatorBatch(
-        inputs={name: expand_samples(samples) for name, samples in batch.inputs.items()},
+        inputs={
+            name: expand_input_samples(samples) for name, samples in batch.inputs.items()
+        },
         queries={
-            name: expand_samples(samples) for name, samples in batch.queries.items()
+            name: expand_function_samples(samples)
+            for name, samples in batch.queries.items()
         },
         case_axes=axes + batch.case_axes,
         case_shape=shape + batch.case_shape,
@@ -317,7 +374,7 @@ class OperatorTransitionSpec(StrictModule):
         /,
     ) -> tuple[int, ...]:
         binding = self.driver_binding(input_name)
-        values = batch.input(binding.input_name).values
+        values = _function_input(batch, binding.input_name).values
         if values is None:
             raise ValueError("The configured driver input has no values.")
         return tuple(values.shape[len(batch.case_shape) :])
@@ -333,14 +390,14 @@ class OperatorTransitionSpec(StrictModule):
         for input_name in (self.state_input, self.duration_input):
             if input_name not in batch.inputs:
                 raise KeyError(f"Transition batch is missing input {input_name!r}.")
-            if batch.input(input_name).values is None:
+            if _function_input(batch, input_name).values is None:
                 raise ValueError(f"Transition input {input_name!r} has no values.")
         if self.source_time_input is not None:
             if self.source_time_input not in batch.inputs:
                 raise KeyError(
                     f"Transition batch is missing input {self.source_time_input!r}."
                 )
-            if batch.input(self.source_time_input).values is None:
+            if _function_input(batch, self.source_time_input).values is None:
                 raise ValueError("The configured source-time input has no values.")
         if require_driver and not self.driver_bindings:
             raise ValueError("Pathwise transitions require typed driver bindings.")
@@ -349,14 +406,14 @@ class OperatorTransitionSpec(StrictModule):
                 raise KeyError(
                     f"Transition batch is missing input {binding.input_name!r}."
                 )
-            if batch.input(binding.input_name).values is None:
+            if _function_input(batch, binding.input_name).values is None:
                 raise ValueError(
                     f"Configured driver input {binding.input_name!r} has no values."
                 )
         if self.query_name not in batch.queries:
             raise KeyError(f"Transition batch is missing query {self.query_name!r}.")
 
-        state = batch.input(self.state_input)
+        state = _function_input(batch, self.state_input)
         query = batch.query(self.query_name)
         expected = batch.case_shape + self.state_event_shape(batch)
         assert state.values is not None
@@ -390,7 +447,7 @@ class OperatorTransitionSpec(StrictModule):
             jnp.any(~jnp.isfinite(duration)) | jnp.any(duration <= 0.0),
             "Operator transitions require finite t1 > t0.",
         )
-        duration_template = batch.input(self.duration_input).values
+        duration_template = _function_input(batch, self.duration_input).values
         assert duration_template is not None
         conditioned = _replace_input_values(
             batch,
@@ -398,7 +455,7 @@ class OperatorTransitionSpec(StrictModule):
             _broadcast_case_value(duration, duration_template, batch),
         )
         if self.source_time_input is not None:
-            time_template = conditioned.input(self.source_time_input).values
+            time_template = _function_input(conditioned, self.source_time_input).values
             assert time_template is not None
             conditioned = _replace_input_values(
                 conditioned,
@@ -455,7 +512,7 @@ class OperatorTransitionSpec(StrictModule):
         input_name: str | None = None,
     ) -> OperatorBatch:
         binding = self.driver_binding(input_name)
-        template = batch.input(binding.input_name).values
+        template = _function_input(batch, binding.input_name).values
         assert template is not None
         event_shape = tuple(template.shape[len(batch.case_shape) :])
         array = jnp.asarray(values, dtype=template.dtype)
@@ -590,7 +647,7 @@ def _operator_process_output(
     layouts: dict[str, tuple[Array, tuple[int, ...], tuple[int, ...], bool]] = {}
     process_shapes = [state_prefix]
     for binding in spec.driver_bindings:
-        input_values = template.input(binding.input_name).values
+        input_values = _function_input(template, binding.input_name).values
         assert input_values is not None
         event_shape = spec.driver_event_shape(template, binding.input_name)
         array = jnp.asarray(
@@ -1174,7 +1231,7 @@ def marginal_operator_rollout(
     if axis in law.template_batch.case_axes:
         raise ValueError("realization_axis must be distinct from physical case axes.")
     query_times = _time_grid(times)
-    template_state = law.template_batch.input(law.spec.state_input).values
+    template_state = _function_input(law.template_batch, law.spec.state_input).values
     assert template_state is not None
     initial = template_state if initial_state is None else jnp.asarray(initial_state)
     expected = law.template_batch.case_shape + law.state_shape
@@ -1269,7 +1326,7 @@ def pathwise_operator_rollout(
         raise ValueError("realization_axes must match driver.sample_shape rank.")
     if set(axes) & set(law.template_batch.case_axes):
         raise ValueError("Realization and physical case axes must be distinct.")
-    template_state = law.template_batch.input(law.spec.state_input).values
+    template_state = _function_input(law.template_batch, law.spec.state_input).values
     assert template_state is not None
     initial = template_state if initial_state is None else jnp.asarray(initial_state)
     expected = law.template_batch.case_shape + law.state_shape
@@ -1427,7 +1484,7 @@ def process_operator_rollout(
             )
         jump_components[binding.component] = component
 
-    template_state = law.template_batch.input(law.spec.state_input).values
+    template_state = _function_input(law.template_batch, law.spec.state_input).values
     assert template_state is not None
     initial = template_state if initial_state is None else jnp.asarray(initial_state)
     expected_state = law.template_batch.case_shape + law.state_shape

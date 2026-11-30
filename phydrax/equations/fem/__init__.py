@@ -56,6 +56,18 @@ from ._execution import (
     TensorProductAction,
     TensorProductPartialAssemblyOperator,
 )
+from ._exterior_nitsche import (
+    diffusion_nitsche_flux,
+    ExteriorNitscheAction,
+    ExteriorNitscheVariant,
+    GhostPenaltyFacetAction,
+    linear_elasticity_nitsche_flux,
+    NitscheGeometryMode,
+    NitscheNormalProjector,
+    NitscheProjectorMode,
+    NitscheSymmetryTangentMode,
+    normal_projector,
+)
 from ._guided_elasticity import guided_elasticity_form
 from ._hdiv_stokes import (
     hdiv_stokes_form,
@@ -187,6 +199,12 @@ from ._spectral_hp_physics import (
     entropy_stable_wall_evidence,
     EntropyStableWallEvidence,
 )
+from ._tangent_assembly import (
+    assemble_finite_element_tangent,
+    plan_finite_element_tangent,
+    PreparedFiniteElementTangent,
+    refresh_finite_element_tangent,
+)
 from ._topology_adjoint import (
     AcceptedStepAdjointRecord,
     conservative_remap_adjoint_event,
@@ -210,6 +228,19 @@ from ._viscous_conservation import (
     ViscousBoundaryClosure,
     ViscousDGPlan,
     ViscousDGStabilityEvidence,
+)
+from ._volumetric import (
+    b_bar_elasticity_cell_stiffness,
+    b_bar_elasticity_stress_and_residual,
+    b_bar_modified_basis_gradients,
+    b_bar_strain_gradient,
+    cell_averaged_basis_gradients,
+    f_bar_deformation_gradient,
+    FBarHyperelasticKernel,
+    FiniteElementVolumetricStabilizationKind,
+    FiniteElementVolumetricStabilizationPlan,
+    NeoHookeanSecondModulusKind,
+    SpatialNeoHookeanModuli,
 )
 from ._well_balanced import WellBalancedEquilibriumPlan
 from ._worksets import (
@@ -394,4 +425,29 @@ __all__ = [
 __all__ += [
     "MulticomponentAdmissibilityFilterPlan",
     "MulticomponentFilterResult",
+    "ExteriorNitscheAction",
+    "ExteriorNitscheVariant",
+    "GhostPenaltyFacetAction",
+    "NitscheGeometryMode",
+    "NitscheNormalProjector",
+    "NitscheProjectorMode",
+    "NitscheSymmetryTangentMode",
+    "diffusion_nitsche_flux",
+    "linear_elasticity_nitsche_flux",
+    "normal_projector",
+    "PreparedFiniteElementTangent",
+    "assemble_finite_element_tangent",
+    "plan_finite_element_tangent",
+    "refresh_finite_element_tangent",
+    "FBarHyperelasticKernel",
+    "FiniteElementVolumetricStabilizationKind",
+    "FiniteElementVolumetricStabilizationPlan",
+    "NeoHookeanSecondModulusKind",
+    "SpatialNeoHookeanModuli",
+    "b_bar_elasticity_cell_stiffness",
+    "b_bar_elasticity_stress_and_residual",
+    "b_bar_modified_basis_gradients",
+    "b_bar_strain_gradient",
+    "cell_averaged_basis_gradients",
+    "f_bar_deformation_gradient",
 ]

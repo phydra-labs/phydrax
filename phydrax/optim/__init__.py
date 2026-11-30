@@ -68,10 +68,14 @@ from ._convex_outer_approximation import (
     solve_convex_minlp,
 )
 from ._density_transform import (
+    AbstractDensityFilterPlan,
+    AbstractPreparedDensityFilter,
     ConicDensityFilterPlan,
     DensityTransformPlan,
+    HelmholtzDensityFilterPlan,
     PreparedConicDensityFilter,
     PreparedDensityTransform,
+    PreparedHelmholtzDensityFilter,
     TanhDensityProjectionPlan,
     threshold_density,
 )
@@ -226,7 +230,7 @@ from ._mixed_integer_nonlinear import (
     ConvexMINLPEvaluation,
     ConvexMixedIntegerNonlinearProgram,
 )
-from ._mma import MethodOfMovingAsymptotes, MMAEvidence, MMAPolicy
+from ._mma import MethodOfMovingAsymptotes, MMAEvidence, MMAGlobalization, MMAPolicy
 from ._model_based import BOBYQA, COBYQA, ModelBasedKind
 from ._multipoint_state_design import MultipointStateDesignProblem, StateDesignCase
 from ._multistart import (
@@ -389,6 +393,12 @@ from ._proximal import (
     ProximalResult,
     ProximalState,
     SimplexIndicator,
+)
+from ._pullback_metric import (
+    pullback_natural_gradient,
+    PullbackDampingMode,
+    PullbackMetricPolicy,
+    PullbackNaturalGradientResult,
 )
 from ._quasi_newton_dense import (
     BFGS,
@@ -738,10 +748,14 @@ __all__ = [
     "CompositeLeastSquaresResult",
     "ConsensusADMM",
     "ConstrainedOptimalityCertificate",
+    "AbstractDensityFilterPlan",
+    "AbstractPreparedDensityFilter",
     "ConicDensityFilterPlan",
     "DensityTransformPlan",
+    "HelmholtzDensityFilterPlan",
     "PreparedConicDensityFilter",
     "PreparedDensityTransform",
+    "PreparedHelmholtzDensityFilter",
     "TanhDensityProjectionPlan",
     "threshold_density",
     "DifferentialEvolutionSearch",
@@ -808,6 +822,7 @@ __all__ = [
     "L1Functional",
     "MeanVarianceRisk",
     "MMAEvidence",
+    "MMAGlobalization",
     "MMAPolicy",
     "MethodOfMovingAsymptotes",
     "MonteCarloSampling",
@@ -830,6 +845,10 @@ __all__ = [
     "ProximalProblem",
     "ProximalResult",
     "ProximalState",
+    "PullbackDampingMode",
+    "PullbackMetricPolicy",
+    "PullbackNaturalGradientResult",
+    "pullback_natural_gradient",
     "OptimizationCapabilities",
     "OptimizationDiagnostics",
     "OptimizationProvenance",

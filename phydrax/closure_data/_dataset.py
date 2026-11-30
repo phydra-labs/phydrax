@@ -746,9 +746,12 @@ class TrainOnlyNormalizer(StrictModule, NonTrainableState):
             raise ValueError("Training samples must share shape.")
         stacked = jnp.stack(tuple(value.values for value in training), axis=0)
         axes = tuple(range(stacked.ndim - 1))
-        mean = jnp.mean(stacked, axis=axes)
-        variance = jnp.mean(jnp.abs(stacked - mean) ** 2, axis=axes)
-        scale = jnp.maximum(jnp.sqrt(variance), float(epsilon))
+        mean_keepdims = jnp.mean(stacked, axis=axes, keepdims=True)
+        mean = jnp.squeeze(mean_keepdims, axis=axes)
+        variance = jnp.mean(jnp.abs(stacked - mean_keepdims) ** 2, axis=axes)
+        scale = jnp.maximum(
+            jnp.sqrt(variance), jnp.asarray(epsilon, dtype=variance.dtype)
+        )
         assignments = tuple(
             partition.assignment_for(value.sample_id) for value in training
         )
@@ -765,13 +768,15 @@ class TrainOnlyNormalizer(StrictModule, NonTrainableState):
         array = jnp.asarray(values)
         if array.shape[-self.mean.ndim :] != self.mean.shape:
             raise ValueError("Normalizer feature shape does not match values.")
-        return (array - self.mean) / self.scale
+        view_shape = (1,) * (array.ndim - self.mean.ndim) + self.mean.shape
+        return (array - self.mean.reshape(view_shape)) / self.scale.reshape(view_shape)
 
     def denormalize(self, values: ArrayLike, /) -> Array:
         array = jnp.asarray(values)
         if array.shape[-self.mean.ndim :] != self.mean.shape:
             raise ValueError("Normalizer feature shape does not match values.")
-        return array * self.scale + self.mean
+        view_shape = (1,) * (array.ndim - self.mean.ndim) + self.mean.shape
+        return array * self.scale.reshape(view_shape) + self.mean.reshape(view_shape)
 
 
 __all__ = [

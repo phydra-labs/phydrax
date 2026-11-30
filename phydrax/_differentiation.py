@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import StrEnum
-from typing import Any, Literal, TYPE_CHECKING
+from typing import Any, assert_never, Literal, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -18,6 +18,10 @@ from ._fingerprint import canonical_fingerprint
 from ._strict import StrictModule
 from ._trainable import NonTrainableState
 from .typing import checked
+
+
+if TYPE_CHECKING:
+    from ._admissibility import SwitchDeclaration
 
 
 type RegularityPieces = Literal["none", "polynomial", "smooth"]
@@ -722,7 +726,9 @@ class DerivativeAdmission(StrictModule, NonTrainableState):
         if self.runtime_valid is None:
             return self
         if self.runtime_status is None:
-            raise RuntimeError("Resolved derivative evidence is missing its status array.")
+            raise RuntimeError(
+                "Resolved derivative evidence is missing its status array."
+            )
         checked = eqx.error_if(
             self.runtime_valid,
             ~self.runtime_valid,
@@ -1229,6 +1235,65 @@ def _contract_content(contract: DerivativeContract, /) -> dict[str, Any]:
     }
 
 
+def _canonical_switches(
+    switches: Sequence[SwitchDeclaration], /
+) -> tuple[SwitchDeclaration, ...]:
+    from ._admissibility import SwitchDeclaration
+
+    if isinstance(switches, (str, bytes)) or not isinstance(switches, Sequence):
+        raise TypeError("switches must be a sequence of SwitchDeclaration values.")
+    values = tuple(switches)
+    if any(not isinstance(item, SwitchDeclaration) for item in values):
+        raise TypeError("Every switch must be a SwitchDeclaration.")
+    owners = tuple(item.owner for item in values)
+    if len(set(owners)) != len(owners):
+        raise ValueError("Declared switch owners must be unique.")
+    return tuple(sorted(values, key=lambda item: item.owner))
+
+
+def validate_branch_switches(
+    policy: BranchDifferentiationPolicy,
+    switches: Sequence[SwitchDeclaration],
+    /,
+) -> tuple[SwitchDeclaration, ...]:
+    """Validate and canonically sort declared switch sites against ``policy``.
+
+    ``BranchDifferentiationPolicy.SMOOTH`` refuses ``"jump"`` and ``"kink"``
+    switches; every policy requires unique switch owners and returns them in
+    sorted owner order.
+    """
+    if not isinstance(policy, BranchDifferentiationPolicy):
+        raise TypeError("policy must be a BranchDifferentiationPolicy.")
+    canonical = _canonical_switches(switches)
+    match policy:
+        case BranchDifferentiationPolicy.SMOOTH:
+            nonsmooth: list[str] = []
+            for item in canonical:
+                match item.smoothness:
+                    case "jump" | "kink":
+                        nonsmooth.append(item.owner)
+                    case "c1" | "smooth":
+                        pass
+                    case _ as unreachable:
+                        assert_never(unreachable)
+            if nonsmooth:
+                raise ValueError(
+                    "BranchDifferentiationPolicy.SMOOTH cannot declare 'jump' or "
+                    f"'kink' switches: {tuple(nonsmooth)!r}."
+                )
+        case (
+            BranchDifferentiationPolicy.BRANCHWISE
+            | BranchDifferentiationPolicy.FROZEN_DECISION
+            | BranchDifferentiationPolicy.SMOOTH_SURROGATE
+            | BranchDifferentiationPolicy.EVENT_AWARE
+            | BranchDifferentiationPolicy.UNSUPPORTED
+        ):
+            pass
+        case _ as unreachable:
+            assert_never(unreachable)
+    return canonical
+
+
 class OwnerDerivativeCapability(StrictModule, NonTrainableState):
     """Named runtime arguments whose derivatives one prepared scientific owner admits.
 
@@ -1249,6 +1314,7 @@ class OwnerDerivativeCapability(StrictModule, NonTrainableState):
     refused: tuple[tuple[str, str], ...] = eqx.field(static=True)
     derivative_contract: DerivativeContract
     capability_id: str = eqx.field(static=True)
+    switches: tuple[SwitchDeclaration, ...] = eqx.field(static=True)
 
     def __init__(
         self,
@@ -1259,6 +1325,7 @@ class OwnerDerivativeCapability(StrictModule, NonTrainableState):
         refused: Mapping[str, str],
         route: DerivativeRoute,
         conditions: Iterable[str] = (),
+        switches: Sequence[SwitchDeclaration] = (),
     ) -> None:
         owner = _identifier(owner_id, "owner_id")
         admitted_ = tuple(
@@ -1283,6 +1350,7 @@ class OwnerDerivativeCapability(StrictModule, NonTrainableState):
             raise ValueError("Admitted derivative arguments require a non-stopped route.")
         if not admitted_ and route_ is not DerivativeRoute.STOPPED:
             raise ValueError("An owner that admits no argument has a stopped route.")
+        switches_ = () if switches == () else _canonical_switches(switches)
         contract = (
             DerivativeContract.smooth(
                 {surface for _, surface in admitted_},
@@ -1292,19 +1360,21 @@ class OwnerDerivativeCapability(StrictModule, NonTrainableState):
             if admitted_
             else DerivativeContract(route=route_, conditions=conditions)
         )
+        payload: dict[str, Any] = {
+            "kind": "owner-derivative-capability",
+            "owner": owner,
+            "admitted": [[name, surface.value] for name, surface in admitted_],
+            "refused": [list(entry) for entry in refused_],
+            "contract": contract.contract_id,
+        }
+        if switches_:
+            payload["switches"] = [item.declaration_id for item in switches_]
         self.owner_id = owner
         self.admitted = admitted_
         self.refused = refused_
         self.derivative_contract = contract
-        self.capability_id = canonical_fingerprint(
-            {
-                "kind": "owner-derivative-capability",
-                "owner": owner,
-                "admitted": [[name, surface.value] for name, surface in admitted_],
-                "refused": [list(entry) for entry in refused_],
-                "contract": contract.contract_id,
-            }
-        )
+        self.capability_id = canonical_fingerprint(payload)
+        self.switches = switches_
 
     def admits(self, argument: str, /) -> bool:
         """Return whether the owner admits derivatives with respect to `argument`."""
@@ -1438,6 +1508,7 @@ def branch_policy_contract(
     /,
     *,
     surfaces: Iterable[DerivativeSurface],
+    switches: Sequence[SwitchDeclaration] = (),
 ) -> DerivativeContract:
     """Return the canonical derivative contract of a branch policy on `surfaces`.
 
@@ -1456,6 +1527,8 @@ def branch_policy_contract(
     """
     if not isinstance(policy, BranchDifferentiationPolicy):
         raise TypeError("policy must be a BranchDifferentiationPolicy.")
+    if switches != ():
+        validate_branch_switches(policy, switches)
     surfaces_ = _surface_set(surfaces)
     match policy:
         case BranchDifferentiationPolicy.SMOOTH:
@@ -1651,5 +1724,6 @@ __all__ = [
     "gradient_level_at_least",
     "is_owned_surface",
     "resolve_gradient_level",
+    "validate_branch_switches",
     "weakest_level",
 ]

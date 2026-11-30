@@ -32,9 +32,11 @@ from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...materials import PropertyValidityRange
 from ...nonlinear import LocalRootPlan
+from ...units import ONE
 from ._constants import SECONDS_PER_DAY
 from ._material_math import zero_safe_log_power
 from ._material_parameters import finite_parameter, float64_array, positive_parameter
+from ._specification import MEGAWATT_DAY_PER_KILOGRAM_HM
 
 
 _WATT_PER_KILOWATT = 1.0e3
@@ -131,7 +133,7 @@ class UO2Densification(StrictModule):
                 "resintering_density_fraction": (
                     0.0,
                     _FUDENS_MAXIMUM_RESINTERING_FRACTION,
-                    "1",
+                    ONE,
                 )
             },
             source_id="pnnl-19417-rev2:appendix-a.1.6-fudens",
@@ -304,7 +306,7 @@ class UO2SolidSwelling(StrictModule):
         # MatLib-1.2.1 Section 2.1.8.3: 0-100 GWd/MTU, 90-98 %TD (the model has
         # no density dependence, so only the burnup range is checked).
         self.validity = PropertyValidityRange(
-            {"burnup_mwd_per_kghm": (0.0, 100.0, "MWd/kgHM")},
+            {"burnup_mwd_per_kghm": (0.0, 100.0, MEGAWATT_DAY_PER_KILOGRAM_HM)},
             source_id="pnnl-35702:2.1.8.3",
         )
         self.source_id = "pnnl-19418-vol1-rev2:2.4:pnnl-35702-eq-2-17"
@@ -419,7 +421,7 @@ class FuelRelocation(StrictModule):
         # FRAPCON-4.0 Section 1: validated up to a rod-average burnup of
         # 62 GWd/MTU. The report states no power bound for GTRLOC.
         self.validity = PropertyValidityRange(
-            {"burnup_mwd_per_kghm": (0.0, 62.0, "MWd/kgHM")},
+            {"burnup_mwd_per_kghm": (0.0, 62.0, MEGAWATT_DAY_PER_KILOGRAM_HM)},
             source_id="pnnl-19418-vol1-rev2:1",
         )
         self.source_id = "pnnl-19418-vol1-rev2:eq-2.141:section-2.4"

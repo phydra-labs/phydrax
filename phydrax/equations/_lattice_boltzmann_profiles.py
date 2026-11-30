@@ -195,14 +195,18 @@ class WomersleyVelocityParameters(StrictModule):
         self.phase = phase_
 
 
-def _bessel_j0_series(value: Array, terms: int, /) -> Array:
-    squared = -0.25 * value * value
-    result = jnp.ones_like(value)
-    term = jnp.ones_like(value)
+def _bessel_j0_series_from_squared(value_squared: Array, terms: int, /) -> Array:
+    squared = -0.25 * value_squared
+    result = jnp.ones_like(value_squared)
+    term = jnp.ones_like(value_squared)
     for order in range(1, terms):
         term = term * squared / float(order * order)
         result = result + term
     return result
+
+
+def _bessel_j0_series(value: Array, terms: int, /) -> Array:
+    return _bessel_j0_series_from_squared(value * value, terms)
 
 
 class WomersleyVelocityProfilePlan(StrictModule, NonTrainableState):
@@ -299,13 +303,14 @@ class WomersleyVelocityProfilePlan(StrictModule, NonTrainableState):
         )
         transverse = points - center
         transverse = transverse.at[..., self.flow_axis].set(0.0)
-        radial = jnp.sqrt(jnp.sum(transverse * transverse, axis=-1)) / radius
+        radial_sq = jnp.sum(transverse * transverse, axis=-1) / (radius * radius)
         complex_dtype = jnp.complex128 if points.dtype == jnp.float64 else jnp.complex64
         lam = alpha.astype(complex_dtype) * jnp.asarray(
             (-1.0 + 1.0j) / jnp.sqrt(2.0), dtype=complex_dtype
         )
-        wall_value = _bessel_j0_series(lam, self.series_terms)
-        comparison = _bessel_j0_series(lam, self.series_terms - 2)
+        lam_sq = lam * lam
+        wall_value = _bessel_j0_series_from_squared(lam_sq, self.series_terms)
+        comparison = _bessel_j0_series_from_squared(lam_sq, self.series_terms - 2)
         series_tolerance = jnp.asarray(
             1.0e-10 if points.dtype == jnp.float64 else 5.0e-5,
             dtype=points.dtype,
@@ -323,11 +328,15 @@ class WomersleyVelocityProfilePlan(StrictModule, NonTrainableState):
             "Womersley normalization is singular for these parameters.",
         )
         shape = (
-            1.0 - _bessel_j0_series(lam * radial, self.series_terms) / wall_value
+            1.0
+            - _bessel_j0_series_from_squared(
+                lam_sq * radial_sq.astype(complex_dtype), self.series_terms
+            )
+            / wall_value
         ) / center_shape
         oscillation = jnp.exp(1.0j * (frequency * time_ + phase))
         speed = amplitude * jnp.real(shape * oscillation)
-        speed = jnp.where(radial <= 1.0, speed, 0.0)
+        speed = jnp.where(radial_sq <= 1.0, speed, 0.0)
         velocity = jnp.zeros(points.shape, dtype=points.dtype)
         return velocity.at[..., self.flow_axis].set(speed.astype(points.dtype))
 

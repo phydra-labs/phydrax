@@ -94,7 +94,7 @@ class OperatorBatchConditioner(StrictModule):
                 )
             value = jnp.asarray(
                 encoder(
-                    batch.input(name),
+                    batch.function_input(name),
                     case_ndim=len(batch.case_axes),
                     key=keys[index],
                 )

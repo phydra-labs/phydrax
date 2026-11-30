@@ -102,9 +102,10 @@ def test_member_major_layout_and_lead_time_conditions(
     )
     assert dataset.size == 12
     assert dataset.batch.case_axes == ("case",)
-    assert dataset.batch.inputs["initial"].values is not None
+    initial_values = dataset.batch.function_input("initial").values
+    assert initial_values is not None
     np.testing.assert_allclose(
-        dataset.batch.inputs["initial"].values,
+        initial_values,
         np.repeat(
             jax.vmap(initial.discretization.reconstruct)(initial.velocity), 2, axis=0
         ),
@@ -115,9 +116,10 @@ def test_member_major_layout_and_lead_time_conditions(
     np.testing.assert_allclose(
         dataset.targets.fields["velocity"].values, expected.reshape(12, 7, 7, 2)
     )
-    assert dataset.batch.inputs["conditions"].values is not None
+    condition_values = dataset.batch.function_input("conditions").values
+    assert condition_values is not None
     np.testing.assert_allclose(
-        dataset.batch.inputs["conditions"].values,
+        condition_values,
         np.tile([0.02, 0.01], 6).reshape(12, 1, 1),
     )
     assert dataset.provenance is not None
@@ -224,10 +226,9 @@ def test_vorticity_is_native_spectral_curl(dimension: int) -> None:
                 axis=-1,
             )
         )
-    assert dataset.batch.inputs["initial"].values is not None
-    np.testing.assert_allclose(
-        dataset.batch.inputs["initial"].values[0], expected, atol=3e-13
-    )
+    initial_values = dataset.batch.function_input("initial").values
+    assert initial_values is not None
+    np.testing.assert_allclose(initial_values[0], expected, atol=3e-13)
     factor = 1 - 0.01 + 0.01**2 / 2 - 0.01**3 / 6
     np.testing.assert_allclose(
         dataset.targets.fields["vorticity"].values[0], factor * expected, atol=3e-13
@@ -245,9 +246,10 @@ def test_retained_band_downsampling_matches_restricted_initial_state(
         target_time_indices=(1,),
         output_discretization=output,
     )
-    assert dataset.batch.inputs["initial"].values is not None
+    initial_values = dataset.batch.function_input("initial").values
+    assert initial_values is not None
     np.testing.assert_allclose(
-        dataset.batch.inputs["initial"].values,
+        initial_values,
         jax.vmap(output.reconstruct)(restricted.velocity),
         atol=2e-14,
     )

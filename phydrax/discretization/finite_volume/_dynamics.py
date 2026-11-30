@@ -30,7 +30,11 @@ from ._entropy import (
     _evaluate_finite_volume_entropy_diagnostics,
     FiniteVolumeEntropyDiagnostics,
 )
-from ._halo import FiniteVolumeHaloPlan, PreparedFiniteVolumeHaloPlan
+from ._halo import (
+    _padded_axis_widths,
+    FiniteVolumeHaloPlan,
+    PreparedFiniteVolumeHaloPlan,
+)
 from ._high_resolution import (
     CharacteristicReconstructionPlan,
     HighResolutionReconstructionPlan,
@@ -40,6 +44,8 @@ from ._mapped import MappedFiniteVolumeDiscretization
 from ._precision import FiniteVolumePrecisionPolicy
 from ._reconstruction import (
     AbstractFaceReconstructionPlan,
+    KappaReconstruction,
+    MUSCLReconstruction,
     PiecewiseConstantReconstruction,
     reconstruct_ghosted_axis,
 )
@@ -106,7 +112,10 @@ class ConvexStateLimiterPlan(StrictModule, NonTrainableState):
             0,
             self.iterations,
             body,
-            (jnp.zeros(average_.shape[:-1]), jnp.ones(average_.shape[:-1])),
+            (
+                jnp.zeros(average_.shape[:-1], dtype=average_.dtype),
+                jnp.ones(average_.shape[:-1], dtype=average_.dtype),
+            ),
         )
         return average_ + lower[..., None] * direction
 
@@ -257,6 +266,85 @@ class FiniteVolumeMethodPlan(StrictModule):
         )
 
 
+def _primitive_bounds_valid(system: Any, primitive: Array, /) -> Array:
+    from ...equations._gas_dynamics import (
+        HomogeneousMixtureCompressibleNavierStokesSystem,
+        HomogeneousMixtureEulerSystem,
+    )
+    from ...equations._hyperbolic_systems import (
+        CompressibleNavierStokesSystem,
+        EulerSystem,
+    )
+    from ...equations._spalart_allmaras import SpalartAllmarasCompressibleSystem
+
+    finite = jnp.all(jnp.isfinite(primitive), axis=-1)
+    if isinstance(system, (EulerSystem, CompressibleNavierStokesSystem)):
+        return finite & (primitive[..., 0] > 0.0) & (primitive[..., -1] > 0.0)
+    if isinstance(
+        system,
+        (
+            HomogeneousMixtureEulerSystem,
+            HomogeneousMixtureCompressibleNavierStokesSystem,
+            SpalartAllmarasCompressibleSystem,
+        ),
+    ):
+        species = primitive[..., : system.species_count]
+        temperature = primitive[..., system.energy_index]
+        thermo_plan = system.thermodynamics
+        t_min = jnp.asarray(
+            thermo_plan.thermodynamics.minimum_temperature, dtype=primitive.dtype
+        )
+        t_max = jnp.asarray(
+            thermo_plan.thermodynamics.maximum_temperature, dtype=primitive.dtype
+        )
+        valid = (
+            finite
+            & jnp.all(species >= 0.0, axis=-1)
+            & (jnp.sum(species, axis=-1) > 0.0)
+            & (temperature > t_min)
+            & (temperature < t_max)
+        )
+        if (
+            isinstance(system, HomogeneousMixtureCompressibleNavierStokesSystem)
+            and system.transports_sgs_kinetic_energy
+        ):
+            valid = valid & (primitive[..., system.sgs_kinetic_energy_index] >= 0.0)
+        return valid
+    return finite
+
+
+def _limit_primitive_trace(
+    system: Any,
+    average_primitive: Array,
+    face_primitive: Array,
+    iterations: int,
+    /,
+) -> Array:
+    direction = face_primitive - average_primitive
+
+    def _body(_: Array, bounds: tuple[Array, Array]) -> tuple[Array, Array]:
+        lower, upper = bounds
+        midpoint = 0.5 * (lower + upper)
+        candidate = average_primitive + midpoint[..., None] * direction
+        bounds_ok = _primitive_bounds_valid(system, candidate)
+        safe_candidate = jnp.where(bounds_ok[..., None], candidate, average_primitive)
+        valid = bounds_ok & system.admissible(
+            system.primitive_to_conserved(safe_candidate)
+        )
+        return jnp.where(valid, midpoint, lower), jnp.where(valid, upper, midpoint)
+
+    lower, _ = jax.lax.fori_loop(
+        0,
+        iterations,
+        _body,
+        (
+            jnp.zeros(average_primitive.shape[:-1], dtype=average_primitive.dtype),
+            jnp.ones(average_primitive.shape[:-1], dtype=average_primitive.dtype),
+        ),
+    )
+    return average_primitive + lower[..., None] * direction
+
+
 def reconstruct_cartesian_ghosted_axis(
     method: FiniteVolumeMethodPlan,
     system: Any,
@@ -270,6 +358,7 @@ def reconstruct_cartesian_ghosted_axis(
     ghost_depth: int,
     periodic: bool,
     axis_coordinates: ArrayLike,
+    cell_widths: ArrayLike | None = None,
 ) -> tuple[Array, Array]:
     """Apply the canonical FV reconstruction kernel to prepared ghost cells.
 
@@ -277,15 +366,43 @@ def reconstruct_cartesian_ghosted_axis(
     whose edges include this axis's ghost cells); `method` supplies positivity.
     """
     values = precision.reconstruction(ghosted_state)
+    coords = precision.reconstruction(axis_coordinates)
+    widths = None if cell_widths is None else precision.reconstruction(cell_widths)
+    use_primitive = (
+        isinstance(reconstruction, (MUSCLReconstruction, KappaReconstruction))
+        and reconstruction.variable_space == "primitive"
+    )
+    reconstruct_input = system.conserved_to_primitive(values) if use_primitive else values
     left, right = reconstruct_ghosted_axis(
         reconstruction,
-        values,
+        reconstruct_input,
         array_axis,
         interior_cell_count=interior_cell_count,
         ghost_depth=ghost_depth,
         periodic=periodic,
-        axis_coordinates=precision.reconstruction(axis_coordinates),
+        axis_coordinates=coords,
+        cell_widths=widths,
     )
+    if use_primitive:
+        if method.positivity is not None:
+            avg_prim = reconstruct_ghosted_axis(
+                PiecewiseConstantReconstruction(),
+                reconstruct_input,
+                array_axis,
+                interior_cell_count=interior_cell_count,
+                ghost_depth=ghost_depth,
+                periodic=periodic,
+                axis_coordinates=coords,
+                cell_widths=widths,
+            )
+            left = _limit_primitive_trace(
+                system, avg_prim[0], left, method.positivity.iterations
+            )
+            right = _limit_primitive_trace(
+                system, avg_prim[1], right, method.positivity.iterations
+            )
+        left = system.primitive_to_conserved(left)
+        right = system.primitive_to_conserved(right)
     if method.positivity is not None:
         averages = reconstruct_ghosted_axis(
             PiecewiseConstantReconstruction(),
@@ -294,7 +411,8 @@ def reconstruct_cartesian_ghosted_axis(
             interior_cell_count=interior_cell_count,
             ghost_depth=ghost_depth,
             periodic=periodic,
-            axis_coordinates=precision.reconstruction(axis_coordinates),
+            axis_coordinates=coords,
+            cell_widths=widths,
         )
         left = method.positivity.limit(system, averages[0], left)
         right = method.positivity.limit(system, averages[1], right)
@@ -613,6 +731,58 @@ class PreparedFiniteVolumeDynamics(StrictModule):
             self.discretization.cell_volumes
         ) * self.precision.reduction(self.capacity)
 
+    def with_discretization(
+        self,
+        discretization: FiniteVolumeDiscretization | MappedFiniteVolumeDiscretization,
+        /,
+    ) -> "PreparedFiniteVolumeDynamics":
+        """Atomically rebind geometry on dynamics and halo plan purely in JAX."""
+        if not isinstance(
+            discretization,
+            (FiniteVolumeDiscretization, MappedFiniteVolumeDiscretization),
+        ):
+            raise TypeError("discretization must be prepared finite-volume geometry.")
+        if discretization.cell_shape != self.discretization.cell_shape:
+            raise ValueError("Updated discretization must preserve cell_shape.")
+        if discretization.component_count != self.discretization.component_count:
+            raise ValueError("Updated discretization must preserve component_count.")
+        if discretization.grid.axis_names != self.discretization.grid.axis_names:
+            raise ValueError("Updated discretization must preserve grid axis_names.")
+        current_periodic = tuple(
+            axis.periodic for axis in self.discretization.grid.structured_axes
+        )
+        updated_periodic = tuple(
+            axis.periodic for axis in discretization.grid.structured_axes
+        )
+        if updated_periodic != current_periodic:
+            raise ValueError("Updated discretization must preserve axis periodicity.")
+        if (
+            isinstance(discretization, MappedFiniteVolumeDiscretization)
+            and isinstance(self.method.interface_solver, AbstractNumericalFluxPlan)
+            and not isinstance(
+                self.method.interface_solver, AbstractArbitraryNormalNumericalFluxPlan
+            )
+        ):
+            raise ValueError(
+                "Mapped finite volumes require an arbitrary-normal numerical flux; "
+                f"{type(self.method.interface_solver).__name__} evaluates Cartesian axes only."
+            )
+        if isinstance(self.method.reconstruction, NonuniformWENOReconstructionPlan):
+            raise ValueError(
+                "with_discretization does not support NonuniformWENOReconstructionPlan "
+                "because its reconstruction weights are bound to the original cell edges."
+            )
+        if self.bathymetry is not None:
+            raise ValueError(
+                "with_discretization does not support prepared shallow-water bathymetry "
+                "bound to the original discretization."
+            )
+        return eqx.tree_at(
+            lambda item: (item.discretization, item.halo.plan.discretization),
+            self,
+            (discretization, discretization),
+        )
+
     def shallow_water_observables(self, state: ArrayLike, /) -> ShallowWaterObservables:
         solver = self.method.interface_solver
         if not isinstance(solver, ShallowWaterHydrostaticHLLPlan):
@@ -656,7 +826,8 @@ class PreparedFiniteVolumeDynamics(StrictModule):
     ) -> tuple[Array, Array]:
         time = self.precision.decision(time)
         state = self.precision.reconstruction(state)
-        periodic = self.discretization.grid.structured_axes[axis].periodic
+        structured_axis = self.discretization.grid.structured_axes[axis]
+        periodic = structured_axis.periodic
         ghosted = self.halo.materialize_axis(self.system, time, state, axis, args)
         return reconstruct_cartesian_ghosted_axis(
             self.method,
@@ -669,6 +840,7 @@ class PreparedFiniteVolumeDynamics(StrictModule):
             ghost_depth=ghosted.depth,
             periodic=periodic,
             axis_coordinates=ghosted.axis_coordinates,
+            cell_widths=_padded_axis_widths(structured_axis, ghosted.depth),
         )
 
     def _reconstruct_balanced(
@@ -690,7 +862,8 @@ class PreparedFiniteVolumeDynamics(StrictModule):
             )
         time_ = self.precision.decision(time)
         value = self.precision.reconstruction(state)
-        periodic = self.discretization.grid.structured_axes[axis].periodic
+        structured_axis = self.discretization.grid.structured_axes[axis]
+        periodic = structured_axis.periodic
         ghosted = self.halo.materialize_axis(self.system, time_, value, axis, args)
         ghosted_bed = self.bathymetry.ghost_axis(axis, ghosted.depth, periodic=periodic)
         left, right, bed_left, bed_right = reconstruct_shallow_water_faces(
@@ -704,6 +877,9 @@ class PreparedFiniteVolumeDynamics(StrictModule):
             ghost_depth=ghosted.depth,
             periodic=periodic,
             axis_coordinates=self.precision.reconstruction(ghosted.axis_coordinates),
+            cell_widths=self.precision.reconstruction(
+                _padded_axis_widths(structured_axis, ghosted.depth)
+            ),
         )
         return (
             self.precision.reconstruction(left),
@@ -824,13 +1000,37 @@ class PreparedFiniteVolumeDynamics(StrictModule):
                 "Internal invariant failed: isinstance(solver, AbstractArbitraryNormalNumericalFluxPlan)."
             )
         measure = self.discretization.face_measures[axis]
+        area_vector = self.discretization.face_area_vectors[axis]
         left_ = self.precision.flux(left)
         right_ = self.precision.flux(right)
-        normal = self.precision.flux(
-            self.discretization.face_area_vectors[axis] / measure[..., None]
+        allow_degenerate = (
+            isinstance(self.discretization, MappedFiniteVolumeDiscretization)
+            and self.discretization.allow_degenerate_faces
         )
+        if allow_degenerate:
+            nonzero: Array | None = measure > 0.0
+            safe_measure = jnp.where(nonzero, measure, jnp.ones_like(measure))
+            unit_default = jax.nn.one_hot(
+                axis, area_vector.shape[-1], dtype=area_vector.dtype
+            )
+            normal = self.precision.flux(
+                jnp.where(
+                    nonzero[..., None],
+                    area_vector / safe_measure[..., None],
+                    unit_default,
+                )
+            )
+        else:
+            nonzero = None
+            normal = self.precision.flux(area_vector / measure[..., None])
         result = solver.normal_face_flux(self.system, left_, right_, normal, args)
         normal_flux = result.normal_flux
+        max_speed = result.max_speed
+        if nonzero is not None:
+            normal_flux = jnp.where(
+                nonzero[..., None], normal_flux, jnp.zeros_like(normal_flux)
+            )
+            max_speed = jnp.where(nonzero, max_speed, jnp.zeros_like(max_speed))
         if self.method.closure is not None:
             context = FaceFluxContext(
                 normal,
@@ -840,7 +1040,11 @@ class PreparedFiniteVolumeDynamics(StrictModule):
             normal_flux = self.method.closure.apply(
                 self.system, left_, right_, normal_flux, context, args
             )
-        return normal_flux, result.max_speed
+            if nonzero is not None:
+                normal_flux = jnp.where(
+                    nonzero[..., None], normal_flux, jnp.zeros_like(normal_flux)
+                )
+        return normal_flux, max_speed
 
     def face_fluxes(
         self,

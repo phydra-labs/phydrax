@@ -77,7 +77,7 @@ def test_free_boundary_operator_scenario_1() -> None:
         {"density": jnp.asarray((1.0, 1.2))},
     )
 
-    surface = batch.input("free_surface")
+    surface = batch.function_input("free_surface")
     np.testing.assert_array_equal(surface.mask, jnp.asarray((True, False)))
     # ty: ignore[no-matching-overload]
     np.testing.assert_allclose(surface.quadrature_weights, jnp.asarray((1.0, 1.0)))
@@ -159,7 +159,9 @@ def test_vof_adapter_preserves_plic_interface_branch() -> None:
     )
 
     # ty: ignore[no-matching-overload]
-    np.testing.assert_allclose(batch.input("volume_fraction").values, (0.25, 0.75))
-    np.testing.assert_array_equal(batch.input("interface").mask, (True, False))
+    np.testing.assert_allclose(
+        batch.function_input("volume_fraction").values, (0.25, 0.75)
+    )
+    np.testing.assert_array_equal(batch.function_input("interface").mask, (True, False))
     # ty: ignore[unresolved-attribute]
-    assert batch.input("interface").values.shape == (2, 4)
+    assert batch.function_input("interface").values.shape == (2, 4)

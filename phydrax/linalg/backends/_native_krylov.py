@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from typing import Any, cast, Literal, NamedTuple, TypeAlias
+from typing import Any, assert_never, cast, Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax
@@ -25,8 +25,10 @@ from ..._iteration import (
     update_iteration,
 )
 from ..._strict import StrictModule
+from ...ein import contract
+from ...typing import parse
 from .._certificates import KernelCertificate
-from .._norm import scaled_norm
+from .._norm import _safe_sqrt, scaled_norm
 from .._operators import AbstractLinearOperator
 from .._plans import _certified_rank, LinearSolvePlan
 from .._policies import (
@@ -35,6 +37,7 @@ from .._policies import (
     FGMRES,
     GeneralizedLSMR,
     GMRES,
+    KrylovOrthogonalization,
     LinearSolveControl,
     LSMR,
     MINRES,
@@ -954,6 +957,7 @@ def _square_solve(
                 step_limit=max_steps,
                 driver=driver,
                 identity_preconditioner=preconditioner is None,
+                orthogonalization=selected_method.orthogonalization,
                 basis_dtype=(
                     None
                     if plan.policy.precision is None
@@ -1691,7 +1695,7 @@ def _minres_raw(
     residual = rhs - action(initial)
     y = precondition(residual, jnp.asarray(0, dtype=jnp.int32))
     beta_one_squared = jnp.real(inner(residual, y))
-    beta_one = jnp.sqrt(jnp.maximum(beta_one_squared, 0.0))
+    beta_one = _safe_sqrt(beta_one_squared)
     rhs_norm = scaled_norm(rhs, inner)
     threshold = absolute + relative * rhs_norm
     real_dtype = rhs.real.dtype
@@ -1730,8 +1734,8 @@ def _minres_raw(
         true_residual = rhs - action(point)
         witness = precondition(true_residual, index)
         return (
-            jnp.sqrt(jnp.maximum(jnp.real(inner(true_residual, witness)), 0.0)),
-            jnp.sqrt(jnp.maximum(jnp.real(inner(witness, action(witness))), 0.0)),
+            _safe_sqrt(jnp.real(inner(true_residual, witness))),
+            _safe_sqrt(jnp.real(inner(witness, action(witness)))),
         )
 
     def step(index: Array, current: _MINRESCarry) -> _MINRESCarry:
@@ -1804,13 +1808,13 @@ def _minres_raw(
                 next_r2, jnp.asarray(index + 1, dtype=jnp.int32)
             )
             beta_squared = jnp.real(inner(next_r2, preconditioned))
-            next_beta = jnp.sqrt(jnp.maximum(beta_squared, 0.0))
+            next_beta = _safe_sqrt(beta_squared)
             old_epsilon = epsln_i
             delta = cosine_i * dbar_i + sine_i * alpha
             gbar = sine_i * dbar_i - cosine_i * alpha
             next_epsln = sine_i * next_beta
             next_dbar = -cosine_i * next_beta
-            gamma = jnp.sqrt(gbar * gbar + next_beta * next_beta)
+            gamma = _safe_sqrt(gbar * gbar + next_beta * next_beta)
             safe_gamma = jnp.where(gamma > 0.0, gamma, epsilon)
             next_cosine = gbar / safe_gamma
             next_sine = next_beta / safe_gamma
@@ -1827,7 +1831,7 @@ def _minres_raw(
             # beta_0 normalizes the RHS, not the operator's Lanczos matrix.
             operator_beta = jnp.where(index > 0, beta_i, 0.0)
             next_tnorm2 = tnorm2_i + alpha * alpha + operator_beta**2 + next_beta**2
-            anorm = jnp.sqrt(next_tnorm2)
+            anorm = _safe_sqrt(next_tnorm2)
             residual_estimate = jnp.abs(next_phibar)
             nominated = residual_estimate <= threshold
             infinity = jnp.asarray(jnp.inf, dtype=real_dtype)
@@ -1840,7 +1844,7 @@ def _minres_raw(
             confirmation_actions = jnp.where(nominated, 1, 0)
             if row_gram_stop:
                 stationary_nominated = ~converged & (
-                    jnp.sqrt(gbar * gbar + next_dbar * next_dbar)
+                    _safe_sqrt(gbar * gbar + next_dbar * next_dbar)
                     <= stationarity_tolerance * anorm
                 )
                 previous_norm_m, previous_adjoint = jax.lax.cond(
@@ -1850,7 +1854,7 @@ def _minres_raw(
                 )
                 stationary = stationary_nominated & (
                     previous_adjoint
-                    <= stationarity_tolerance * jnp.sqrt(anorm) * previous_norm_m
+                    <= stationarity_tolerance * _safe_sqrt(anorm) * previous_norm_m
                 )
                 confirmation_actions = confirmation_actions + jnp.where(
                     stationary_nominated, 2, 0
@@ -1963,6 +1967,7 @@ def _fgmres_raw(
     step_limit: Array | None = None,
     driver: KrylovLoopDriver = "early-exit",
     identity_preconditioner: bool = False,
+    orthogonalization: KrylovOrthogonalization = "cgs2",
     basis_dtype: PrecisionDType | None = None,
     iteration: IterationPlan | None = None,
     iteration_state: IterationRuntimeState | None = None,
@@ -1975,6 +1980,9 @@ def _fgmres_raw(
     divide. A near-invariant cycle may restart only while making true-residual
     progress. No breakdown rule relaxes the requested residual certificate.
     """
+    orthogonalization_ = parse(
+        orthogonalization, KrylovOrthogonalization, "orthogonalization"
+    )
     if step_limit is None:
         step_limit = jnp.asarray(max_steps, dtype=jnp.int32)
     fixed_trip = _fixed_trip(driver)
@@ -2138,37 +2146,15 @@ def _fgmres_raw(
                         else precondition(vector, iteration_i)
                     )
                     image = action(transformed)
-                    projection = jnp.zeros((restart,), dtype=rhs.dtype)
-
-                    # Early exit bounds the modified Gram-Schmidt passes by the
-                    # dynamic basis size; fixed trip runs the static restart
-                    # length and masks entries beyond `local_index` to exact
-                    # zeros, so active work keeps the same order.
-                    def orthogonalize(
-                        index: Array, state: tuple[Array, Array]
-                    ) -> tuple[Array, Array]:
-                        remainder, coefficients = state
-                        basis_vector = basis_i[index].astype(rhs.dtype)
-                        coefficient = inner(basis_vector, remainder)
-                        reduced = remainder - coefficient * basis_vector
-                        if fixed_trip:
-                            active = index <= local_index
-                            coefficient = jnp.where(active, coefficient, 0)
-                            reduced = jnp.where(active, reduced, remainder)
-                        return reduced, coefficients.at[index].add(coefficient)
-
-                    basis_bound = restart if fixed_trip else local_index + 1
-                    orthogonal, projection = jax.lax.fori_loop(
-                        0,
-                        basis_bound,
-                        orthogonalize,
-                        (image, projection),
-                    )
-                    orthogonal, projection = jax.lax.fori_loop(
-                        0,
-                        basis_bound,
-                        orthogonalize,
-                        (orthogonal, projection),
+                    orthogonal, projection = _arnoldi_orthogonalize(
+                        basis_i,
+                        image,
+                        local_index,
+                        columns,
+                        inner,
+                        restart=restart,
+                        fixed_trip=fixed_trip,
+                        orthogonalization=orthogonalization_,
                     )
                     next_norm = scaled_norm(orthogonal, inner)
                     # Relative to the Hessenberg column scale ||A v||: an
@@ -2843,11 +2829,11 @@ def _lsmr_raw(
             )
             tau_d = (zeta - theta_tilde * tau_tilde) / jnp.where(rho_d == 0.0, 1.0, rho_d)
             accumulated = value.accumulated_residual + beta_check * beta_check
-            residual_norm = jnp.sqrt(
+            residual_norm = _safe_sqrt(
                 accumulated + (beta_d - tau_d) ** 2 + beta_dd * beta_dd
             )
             norm_a_squared = value.norm_a_squared + next_beta**2
-            norm_a = jnp.sqrt(norm_a_squared)
+            norm_a = _safe_sqrt(norm_a_squared)
             norm_a_squared = norm_a_squared + next_alpha**2
             maximum = jnp.maximum(value.maximum_rbar, value.rhobar)
             minimum = jnp.minimum(value.minimum_rbar, jnp.abs(value.rhobar))
@@ -3216,6 +3202,83 @@ def _space_norm(space: AbstractVectorSpace, vector: Array) -> Array:
     return scaled_norm(vector, lambda left, right: _space_inner(space, left, right))
 
 
+def _arnoldi_orthogonalize(
+    basis: Array,
+    image: Array,
+    local_index: Array,
+    columns: Array,
+    inner: Callable[[Array, Array], Array],
+    /,
+    *,
+    restart: int,
+    fixed_trip: bool,
+    orthogonalization: KrylovOrthogonalization,
+) -> tuple[Array, Array]:
+    """Orthogonalize ``image`` against ``basis[: local_index + 1]`` with CGS2 or MGS2."""
+    dtype = image.dtype
+    match orthogonalization:
+        case "cgs2":
+            active_basis = columns <= local_index
+            basis_window = basis[:restart].astype(dtype)
+            zero_scalar = jnp.asarray(0.0, dtype=dtype)
+            zero_projection = jnp.zeros((restart,), dtype=dtype)
+            active_window = jnp.where(active_basis[:, None], basis_window, zero_scalar)
+            first_coefficients = jnp.where(
+                active_basis,
+                jax.vmap(inner, in_axes=(0, None))(active_window, image).astype(dtype),
+                zero_projection,
+            )
+            first_residual = image - contract(
+                "k,kn->n", first_coefficients, active_window
+            )
+            second_coefficients = jnp.where(
+                active_basis,
+                jax.vmap(inner, in_axes=(0, None))(active_window, first_residual).astype(
+                    dtype
+                ),
+                zero_projection,
+            )
+            orthogonal = first_residual - contract(
+                "k,kn->n", second_coefficients, active_window
+            )
+            return orthogonal, first_coefficients + second_coefficients
+        case "mgs2":
+            projection = jnp.zeros((restart,), dtype=dtype)
+
+            # Early exit bounds the modified Gram-Schmidt passes by the
+            # dynamic basis size; fixed trip runs the static restart length and
+            # masks entries beyond `local_index` to exact zeros, so active work
+            # keeps the same order.
+            def orthogonalize(
+                index: Array, state: tuple[Array, Array]
+            ) -> tuple[Array, Array]:
+                remainder, coefficients = state
+                basis_vector = basis[index].astype(dtype)
+                coefficient = inner(basis_vector, remainder)
+                reduced = remainder - coefficient * basis_vector
+                if fixed_trip:
+                    active = index <= local_index
+                    coefficient = jnp.where(active, coefficient, 0)
+                    reduced = jnp.where(active, reduced, remainder)
+                return reduced, coefficients.at[index].add(coefficient)
+
+            basis_bound = restart if fixed_trip else local_index + 1
+            orthogonal, projection = jax.lax.fori_loop(
+                0,
+                basis_bound,
+                orthogonalize,
+                (image, projection),
+            )
+            return jax.lax.fori_loop(
+                0,
+                basis_bound,
+                orthogonalize,
+                (orthogonal, projection),
+            )
+        case _:
+            assert_never(orthogonalization)
+
+
 def _safe_abs(value: Array) -> Array:
     # Value-identical to |z|; complex |z| otherwise has no derivative at zero.
     nonzero = value != 0
@@ -3223,7 +3286,7 @@ def _safe_abs(value: Array) -> Array:
 
 
 def _target_norm(value: _TargetPair, inner: _TargetInner) -> Array:
-    return jnp.sqrt(jnp.maximum(jnp.real(inner(value, value)), 0.0))
+    return _safe_sqrt(jnp.real(inner(value, value)))
 
 
 def _target_subtract(left: _TargetPair, right: _TargetPair) -> _TargetPair:

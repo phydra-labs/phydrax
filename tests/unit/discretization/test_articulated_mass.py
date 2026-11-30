@@ -13,10 +13,12 @@ from jax import Array
 
 import phydrax as phx
 from phydrax.discretization.particle._articulated_mass import (
+    ActiveBodyMobilityResult,
     ArticulatedInverseMassOperator,
     ArticulatedMassOperator,
     ArticulatedMassPolicy,
     ArticulatedMassStatus,
+    extract_active_body_mobility,
     prepare_articulated_mass,
     PreparedArticulatedMass,
 )
@@ -29,6 +31,7 @@ from phydrax.discretization.particle._reduced_dynamics import (
     reduced_mass_matrix,
     ReducedDynamicsStatus,
 )
+from phydrax.discretization.particle._rigid_joints import D6JointSetPlan
 
 
 _ROOT = 9001
@@ -244,9 +247,11 @@ def _com_offsets(articulation: PreparedReducedArticulation) -> Array:
 def _inverse_value(
     articulation: PreparedReducedArticulation, q: Array, effort: Array
 ) -> Array:
-    return prepare_articulated_mass(articulation, q).apply_inverse(
-        articulation, q, effort
-    ).value
+    return (
+        prepare_articulated_mass(articulation, q)
+        .apply_inverse(articulation, q, effort)
+        .value
+    )
 
 
 def _dense_inverse(
@@ -457,7 +462,9 @@ def test_configuration_jvp_vjp_match_dense_reference_and_finite_difference() -> 
     assert jnp.allclose(native_tangent, dense_tangent, rtol=1e-9, atol=1e-11)
     assert jnp.allclose(native_tangent, central, rtol=1e-6, atol=1e-8)
     assert jnp.allclose(native_pullback, dense_pullback, rtol=1e-9, atol=1e-11)
-    assert jnp.allclose(jnp.vdot(cotangent, native_tangent), jnp.vdot(native_pullback, direction))
+    assert jnp.allclose(
+        jnp.vdot(cotangent, native_tangent), jnp.vdot(native_pullback, direction)
+    )
 
 
 def _identity(value: Array) -> Array:
@@ -605,7 +612,11 @@ def test_nonpositive_pivots_are_refused_without_repair() -> None:
     articulation = _mixed_tree()
     q = _configuration()
     effort = jnp.asarray([0.7, -1.2, 0.35, 2.1])
-    leaf = int(np.flatnonzero(np.asarray(articulation.graph.bodies.particles.particle_ids) == 77)[0])
+    leaf = int(
+        np.flatnonzero(
+            np.asarray(articulation.graph.bodies.particles.particle_ids) == 77
+        )[0]
+    )
     inertia = _inertias(articulation).at[leaf].set(jnp.zeros((3, 3)))
     for leaf_mass in (0.0, -0.4):
         changed = _with_leaf(
@@ -644,9 +655,8 @@ def test_nonfinite_inputs_are_reported() -> None:
 
     assert nan_q.status == int(ArticulatedMassStatus.NONFINITE_INPUT)
     assert not nan_q.successful
-    assert (
-        prepare_articulated_mass(nan_inertia, q).status
-        == int(ArticulatedMassStatus.NONFINITE_INPUT)
+    assert prepare_articulated_mass(nan_inertia, q).status == int(
+        ArticulatedMassStatus.NONFINITE_INPUT
     )
     assert not nan_effort.successful
     assert nan_effort.status == int(ArticulatedMassStatus.NONFINITE_INPUT)
@@ -712,9 +722,9 @@ def test_eager_jit_and_vmap_agree() -> None:
         assert jnp.allclose(compiled_batch[0][index], value, rtol=1e-13, atol=1e-15)
     assert jnp.all(batched_success)
 
-    batched_masses = jax.vmap(lambda point: prepare_articulated_mass(articulation, point))(
-        points
-    )
+    batched_masses = jax.vmap(
+        lambda point: prepare_articulated_mass(articulation, point)
+    )(points)
     assert batched_masses.factor.pivots.shape == (3, articulation.edge_count)
     assert jnp.all(batched_masses.successful)
 
@@ -722,7 +732,9 @@ def test_eager_jit_and_vmap_agree() -> None:
 def _device_action(device: jax.Device) -> None:
     articulation = _mixed_tree()
     placed = jax.tree.map(
-        lambda leaf: jax.device_put(leaf, device) if isinstance(leaf, jax.Array) else leaf,
+        lambda leaf: (
+            jax.device_put(leaf, device) if isinstance(leaf, jax.Array) else leaf
+        ),
         articulation,
     )
     q = jax.device_put(_configuration(), device)
@@ -754,3 +766,269 @@ def test_actual_gpu_execution() -> None:
     if not devices:
         pytest.skip("No GPU backend is visible to JAX.")
     _device_action(devices[0])
+
+
+def _floating_multidof_articulation() -> PreparedReducedArticulation:
+    body_ids = jnp.asarray([100, 101, 102, 103], dtype=jnp.int64)
+    particles = phx.discretization.ParticleSetPlan(
+        body_ids,
+        jnp.asarray([2.1, 1.3, 0.8, 0.9], dtype=jnp.float64),
+        ambient_dimension=3,
+    ).prepare()
+    inertias = np.stack(
+        [
+            _inertia(0.3, 0.4, 0.5, 0.02),
+            _inertia(0.11, 0.14, 0.09, -0.01),
+            _inertia(0.06, 0.08, 0.07, 0.005),
+            _inertia(0.09, 0.07, 0.1, 0.01),
+        ]
+    )
+    bodies = phx.discretization.RigidBodySetPlan(
+        jnp.zeros((4,), dtype=jnp.int32),
+        jnp.asarray(inertias),
+        fixed_mask=jnp.asarray([False, False, False, False]),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray(
+            [[0.0, 0.0, 1.0], [0.5, 0.2, 1.0], [1.0, 0.4, 1.1], [-0.4, -0.3, 0.9]],
+            dtype=jnp.float64,
+        ),
+        jnp.zeros((4, 3), dtype=jnp.float64),
+        jnp.broadcast_to(jnp.asarray([1.0, 0.0, 0.0, 0.0], dtype=jnp.float64), (4, 4)),
+        jnp.zeros((4, 3), dtype=jnp.float64),
+    )
+    graph = phx.discretization.RigidJointGraphPlan(
+        ball=phx.discretization.BallJointSetPlan(
+            jnp.asarray([501], dtype=jnp.int64),
+            jnp.asarray([100], dtype=jnp.int64),
+            jnp.asarray([101], dtype=jnp.int64),
+            jnp.asarray([[0.25, 0.1, 1.0]], dtype=jnp.float64),
+        ),
+        hinge=phx.discretization.HingeJointSetPlan(
+            jnp.asarray([502], dtype=jnp.int64),
+            jnp.asarray([101], dtype=jnp.int64),
+            jnp.asarray([102], dtype=jnp.int64),
+            jnp.asarray([[0.75, 0.3, 1.05]], dtype=jnp.float64),
+            jnp.asarray([[0.0, 1.0, 0.2]], dtype=jnp.float64),
+        ),
+        d6=D6JointSetPlan(
+            jnp.asarray([503], dtype=jnp.int64),
+            jnp.asarray([100], dtype=jnp.int64),
+            jnp.asarray([103], dtype=jnp.int64),
+            jnp.asarray([[-0.2, -0.15, 0.95]], dtype=jnp.float64),
+            translation_mask=(True, False, True),
+            rotation_mode="euler-2",
+        ),
+    ).prepare(bodies, reference)
+    return phx.discretization.ReducedArticulationPlan(
+        100,
+        jnp.asarray([501, 502, 503], dtype=jnp.int64),
+        jnp.asarray([100, 101, 100], dtype=jnp.int64),
+        jnp.asarray([101, 102, 103], dtype=jnp.int64),
+        root_motion="free",
+    ).prepare(graph, reference)
+
+
+def _tree_72_dof() -> PreparedReducedArticulation:
+    """72-DOF fixed-base tree (6 branches of depth 12) for chunked mobility extraction."""
+
+    num_branches = 6
+    depth = 12
+    total_bodies = 1 + num_branches * depth
+    body_ids = np.arange(1, total_bodies + 1, dtype=np.int64)
+    masses = np.full((total_bodies,), 0.8, dtype=np.float64)
+    inertias = np.broadcast_to(
+        _inertia(0.05, 0.06, 0.07, 0.002), (total_bodies, 3, 3)
+    ).copy()
+    fixed_mask = np.zeros((total_bodies,), dtype=np.bool_)
+    fixed_mask[0] = True
+
+    positions = np.zeros((total_bodies, 3), dtype=np.float64)
+    joint_ids: list[int] = []
+    parents: list[int] = []
+    children: list[int] = []
+    anchors: list[list[float]] = []
+    axes: list[list[float]] = []
+    body_cursor = 2
+    joint_cursor = 1000
+    for b in range(num_branches):
+        angle = 2.0 * np.pi * b / num_branches
+        direction = np.asarray([np.cos(angle), np.sin(angle), 0.15], dtype=np.float64)
+        direction = direction / np.linalg.norm(direction)
+        parent_id = 1
+        prev_pos = np.zeros((3,), dtype=np.float64)
+        for d in range(depth):
+            child_pos = prev_pos + 0.25 * direction
+            positions[body_cursor - 1] = child_pos
+            joint_ids.append(joint_cursor)
+            parents.append(parent_id)
+            children.append(body_cursor)
+            anchors.append((0.5 * (prev_pos + child_pos)).tolist())
+            axis = [0.0, 0.0, 1.0] if (d % 2 == 0) else [0.0, 1.0, 0.0]
+            axes.append(axis)
+            parent_id = body_cursor
+            prev_pos = child_pos
+            body_cursor += 1
+            joint_cursor += 1
+
+    particles = phx.discretization.ParticleSetPlan(
+        jnp.asarray(body_ids), jnp.asarray(masses), ambient_dimension=3
+    ).prepare()
+    bodies = phx.discretization.RigidBodySetPlan(
+        jnp.zeros((total_bodies,), dtype=jnp.int32),
+        jnp.asarray(inertias),
+        fixed_mask=jnp.asarray(fixed_mask),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray(positions),
+        jnp.zeros((total_bodies, 3), dtype=jnp.float64),
+        jnp.broadcast_to(
+            jnp.asarray([1.0, 0.0, 0.0, 0.0], dtype=jnp.float64), (total_bodies, 4)
+        ),
+        jnp.zeros((total_bodies, 3), dtype=jnp.float64),
+    )
+    graph = phx.discretization.RigidJointGraphPlan(
+        hinge=phx.discretization.HingeJointSetPlan(
+            jnp.asarray(joint_ids, dtype=jnp.int64),
+            jnp.asarray(parents, dtype=jnp.int64),
+            jnp.asarray(children, dtype=jnp.int64),
+            jnp.asarray(anchors, dtype=jnp.float64),
+            jnp.asarray(axes, dtype=jnp.float64),
+        )
+    ).prepare(bodies, reference)
+    return phx.discretization.ReducedArticulationPlan(
+        1,
+        jnp.asarray(joint_ids, dtype=jnp.int64),
+        jnp.asarray(parents, dtype=jnp.int64),
+        jnp.asarray(children, dtype=jnp.int64),
+    ).prepare(graph, reference)
+
+
+@pytest.mark.strict_jax
+def test_floating_multidof_diagonal_augmentation_and_binding_staleness() -> None:
+    articulation = _floating_multidof_articulation()
+    q0 = articulation.reference_configuration()
+    v_seed = jnp.linspace(-0.2, 0.25, articulation.nv, dtype=jnp.float64)
+    q = articulation.integrate_configuration(
+        q0, v_seed, jnp.asarray(1.0, dtype=jnp.float64)
+    )
+    # Combine armature + implicit damping + stiff implicit PD (k_e = 1e6, h = 1e-2 -> h^2 k_e = 100).
+    h = 1.0e-2
+    armature = jnp.full((articulation.nv,), 0.05, dtype=jnp.float64)
+    damping = h * jnp.linspace(0.5, 2.0, articulation.nv, dtype=jnp.float64)
+    stiff_pd = (h * h) * jnp.full((articulation.nv,), 1.0e6, dtype=jnp.float64)
+    diag = armature + damping + stiff_pd
+
+    mass = prepare_articulated_mass(articulation, q, diagonal_augmentation=diag)
+    assert mass.successful
+    assert mass.status == int(ArticulatedMassStatus.SUCCESS)
+
+    dense_m = reduced_mass_matrix(articulation, q, diagonal_augmentation=diag).matrix
+    effort = jnp.linspace(0.4, -1.5, articulation.nv, dtype=jnp.float64)
+    velocity = jnp.linspace(-0.6, 0.9, articulation.nv, dtype=jnp.float64)
+
+    inv_res = mass.apply_inverse(articulation, q, effort, diagonal_augmentation=diag)
+    prod_res = mass.apply_mass(articulation, q, velocity, diagonal_augmentation=diag)
+    assert inv_res.successful and prod_res.successful
+    expected_inv = jnp.linalg.solve(dense_m, effort)
+    assert jnp.allclose(inv_res.value, expected_inv, rtol=1.0e-12, atol=1.0e-12)
+    assert jnp.allclose(prod_res.value, dense_m @ velocity, rtol=1.0e-12, atol=1.0e-12)
+    # Exact round-trip M̃ @ M̃^{-1} f == f.
+    roundtrip = mass.apply_mass(
+        articulation, q, inv_res.value, diagonal_augmentation=diag
+    )
+    assert jnp.allclose(roundtrip.value, effort, rtol=1.0e-12, atol=1.0e-12)
+
+    # Stale binding refusal when diagonal_augmentation changes or is omitted!
+    changed_diag = diag.at[0].add(1.0e-6)
+    assert mass.is_current(articulation, q, diagonal_augmentation=diag)
+    assert not mass.is_current(articulation, q, diagonal_augmentation=changed_diag)
+    assert not mass.is_current(articulation, q)
+    stale = mass.apply_inverse(
+        articulation, q, effort, diagonal_augmentation=changed_diag
+    )
+    assert not stale.successful and not stale.current
+    assert stale.status == int(ArticulatedMassStatus.STALE_BINDING)
+    assert jnp.all(stale.value == 0.0)
+
+    # Exact JVP/grad through block ABA with diagonal_augmentation!
+    def inv_fn(point: Array, aug: Array) -> Array:
+        return (
+            prepare_articulated_mass(articulation, point, diagonal_augmentation=aug)
+            .apply_inverse(articulation, point, effort, diagonal_augmentation=aug)
+            .value
+        )
+
+    def dense_inv_fn(point: Array, aug: Array) -> Array:
+        return jnp.linalg.solve(
+            reduced_mass_matrix(articulation, point, diagonal_augmentation=aug).matrix,
+            effort,
+        )
+
+    dq = jnp.linspace(0.02, -0.03, articulation.nq, dtype=jnp.float64)
+    da = jnp.linspace(0.1, 0.5, articulation.nv, dtype=jnp.float64)
+    _, native_t = jax.jvp(inv_fn, (q, diag), (dq, da))
+    _, dense_t = jax.jvp(dense_inv_fn, (q, diag), (dq, da))
+    assert jnp.allclose(native_t, dense_t, rtol=1.0e-9, atol=1.0e-11)
+
+    # Negative and nonfinite diagonal_augmentation fail closed inside jax.jit without crashing.
+    jit_prep = jax.jit(
+        lambda d: prepare_articulated_mass(articulation, q, diagonal_augmentation=d)
+    )
+    neg_mass = jit_prep(diag.at[2].set(-1.0))
+    nan_mass = jit_prep(diag.at[1].set(jnp.nan))
+    assert not neg_mass.successful
+    assert neg_mass.status == int(ArticulatedMassStatus.INVALID_INPUT)
+    assert not nan_mass.successful
+    assert nan_mass.status == int(ArticulatedMassStatus.INVALID_INPUT)
+    with pytest.raises(ValueError, match="diagonal_augmentation"):
+        prepare_articulated_mass(
+            articulation, q, diagonal_augmentation=jnp.zeros((articulation.nv + 1,))
+        )
+
+
+@pytest.mark.strict_jax
+def test_extract_active_body_mobility_on_72_dof_tree_matches_exact_formula() -> None:
+    articulation = _tree_72_dof()
+    assert articulation.nv == 72
+    q = jnp.linspace(-0.25, 0.25, articulation.nv, dtype=jnp.float64)
+    diag = jnp.linspace(0.01, 0.1, articulation.nv, dtype=jnp.float64)
+    # Use maximum_rhs=16 with 6 active bodies -> 36 RHS columns across 3 chunks!
+    policy = ArticulatedMassPolicy(maximum_rhs=16)
+    mass = prepare_articulated_mass(
+        articulation, q, diagonal_augmentation=diag, policy=policy
+    )
+    assert mass.successful
+
+    active_indices = jnp.asarray([12, 24, 36, 48, 60, 72], dtype=jnp.int32)
+    result = extract_active_body_mobility(mass, articulation, q, active_indices)
+    assert isinstance(result, ActiveBodyMobilityResult)
+    assert result.successful and result.finite
+    assert result.mobility.shape == (6, 6, 6, 6)
+    assert result.diagonal_mobility.shape == (6, 6, 6)
+
+    # Independent reference B_{ab} = J_a M̃^{-1} J_b^T.
+    dense_m = reduced_mass_matrix(articulation, q, diagonal_augmentation=diag).matrix
+    dense_m_inv = jnp.linalg.inv(dense_m)
+    J_body = jax.jacfwd(lambda v: articulation.body_velocity_action(q, v))(
+        jnp.zeros((articulation.nv,), dtype=jnp.float64)
+    )
+    J_act = J_body[active_indices]  # (6, 6, 72)
+    ref = jnp.einsum("ain,nm,bjm->abij", J_act, dense_m_inv, J_act)
+    assert jnp.allclose(result.mobility, ref, rtol=1.0e-12, atol=1.0e-12)
+    for a in range(6):
+        assert jnp.allclose(
+            result.diagonal_mobility[a], ref[a, a], rtol=1.0e-12, atol=1.0e-12
+        )
+        for b in range(6):
+            assert jnp.allclose(
+                result.mobility[a, b], result.mobility[b, a].T, rtol=1.0e-12, atol=1.0e-12
+            )
+
+    # Empty active body set succeeds cleanly.
+    empty_mob = extract_active_body_mobility(
+        mass, articulation, q, jnp.zeros((0,), dtype=jnp.int32)
+    )
+    assert empty_mob.successful
+    assert empty_mob.mobility.shape == (0, 0, 6, 6)
+    assert empty_mob.diagonal_mobility.shape == (0, 6, 6)

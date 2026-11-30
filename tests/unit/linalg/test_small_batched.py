@@ -13,6 +13,10 @@ from phydrax.linalg import (
     SmallLinearSolvePlan,
     solve_small_linear,
 )
+from phydrax.linalg._small_batched import (
+    _factor_small_lu_batch,
+    _solve_small_lu_batch,
+)
 
 
 def test_eager_small_solve_keeps_validation_and_repeated_x64_warnings() -> None:
@@ -65,7 +69,8 @@ def _right(
     return right
 
 
-@pytest.mark.parametrize("dimension", (1, 2, 3, 4))
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("dimension", (1, 2, 3, 4, 5, 6, 7, 8))
 @pytest.mark.parametrize("complex_valued", (False, True))
 @pytest.mark.parametrize("columns", (None, 1, 3, 6))
 def test_local_algebra_solve_matches_dense_reference_and_evidence(
@@ -121,7 +126,7 @@ def test_local_algebra_solve_matches_dense_reference_and_evidence(
     assert bool(jnp.all((result.refinement_iterations <= plan.refinement_iterations)))
 
 
-@pytest.mark.parametrize("dimension", (1, 2, 3, 4))
+@pytest.mark.parametrize("dimension", (1, 2, 3, 4, 5, 6, 7, 8))
 @pytest.mark.parametrize("complex_valued", (False, True))
 @pytest.mark.parametrize("refinement_iterations", (0, 1))
 def test_solution_and_determinant_derivatives_match_implicit_differentiation(
@@ -165,7 +170,7 @@ def test_solution_and_determinant_derivatives_match_implicit_differentiation(
     )
 
 
-@pytest.mark.parametrize("dimension", (1, 2, 3, 4))
+@pytest.mark.parametrize("dimension", (1, 2, 3, 4, 5, 6, 7, 8))
 def test_reverse_mode_is_the_transpose_of_forward_mode(dimension: int) -> None:
     batch = (3,)
     matrix = jnp.asarray(_system(dimension, batch, False, 80 + dimension))
@@ -278,9 +283,9 @@ def test_mixed_batch_reports_independent_status_and_conditioning() -> None:
     )
     assert float(result.condition_estimate[2]) > plan.maximum_condition
     np.testing.assert_allclose(
-        result.value[1], exact, rtol=64.0 * accepted_condition * np.finfo(float).eps
+        result.value[1], exact, rtol=64.0 * accepted_condition * np.finfo(np.float64).eps
     )
-    assert float(result.residual_norm[1]) <= 32.0 * np.finfo(float).eps * float(
+    assert float(result.residual_norm[1]) <= 32.0 * np.finfo(np.float64).eps * float(
         np.linalg.norm(lanes[1]) * np.linalg.norm(exact) + np.linalg.norm(right[1])
     )
     assert not bool(jnp.isfinite(result.determinant[5]))
@@ -323,7 +328,7 @@ def test_refinement_reports_only_residual_reducing_corrections() -> None:
         refined.value,
         expected,
         rtol=0.0,
-        atol=64.0 * condition * np.finfo(float).eps * np.abs(expected).max(),
+        atol=64.0 * condition * np.finfo(np.float64).eps * np.abs(expected).max(),
     )
 
 
@@ -392,4 +397,171 @@ def test_single_precision_and_integer_inputs_keep_dtype_contracts() -> None:
             np.asarray((1.0, 2.0, 3.0)),
         ),
         rtol=1e-14,
+    )
+
+
+def test_small_linear_plan_rejects_out_of_range_dimensions() -> None:
+    for invalid in (0, -1, 9, 12):
+        with pytest.raises(ValueError, match="dimensions 1 through 8"):
+            SmallLinearSolvePlan(invalid)
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("dimension", (5, 6, 7, 8))
+def test_extended_small_lu_pivoting_singularity_and_complex_adjoint(
+    dimension: int,
+) -> None:
+    rng = np.random.default_rng(300 + dimension)
+    # Zero diagonal forces non-trivial row swaps on every column.
+    perm = np.roll(np.eye(dimension, dtype=np.float64), 1, axis=0)
+    shifted = perm + 0.1 * rng.normal(size=(dimension, dimension))
+    np.fill_diagonal(shifted, 0.0)
+    singular = shifted.copy()
+    singular[-1] = singular[0]
+    matrices = np.stack((shifted, singular))
+    rhs = rng.normal(size=(2, dimension))
+    plan = SmallLinearSolvePlan(dimension)
+
+    result = jax.jit(lambda a, b: solve_small_linear(plan, a, b))(
+        jnp.asarray(matrices, dtype=jnp.float64),
+        jnp.asarray(rhs, dtype=jnp.float64),
+    )
+    assert bool(result.successful[0])
+    assert not bool(result.successful[1])
+    assert int(result.status[1]) == 1
+    np.testing.assert_allclose(
+        np.asarray(result.value[0]),
+        np.linalg.solve(shifted, rhs[0]),
+        rtol=1e-12,
+        atol=1e-13,
+    )
+    np.testing.assert_array_equal(np.asarray(result.value[1]), np.zeros(dimension))
+
+    # Complex batched LU helper: primal and exact Hermitian adjoint A^H y = g.
+    complex_a = (
+        rng.normal(size=(3, dimension, dimension))
+        + 1j * rng.normal(size=(3, dimension, dimension))
+        + (dimension + 2.0) * np.eye(dimension, dtype=np.complex128)
+    )
+    complex_vec = rng.normal(size=(3, dimension)) + 1j * rng.normal(size=(3, dimension))
+    complex_mat = rng.normal(size=(3, dimension, 4)) + 1j * rng.normal(
+        size=(3, dimension, 4)
+    )
+    factors, permutation, min_piv = jax.jit(lambda a: _factor_small_lu_batch(a, 1.0e-14))(
+        jnp.asarray(complex_a, dtype=jnp.complex128)
+    )
+    assert bool(jnp.all(min_piv > 1.0e-6))
+
+    primal_vec = jax.jit(lambda f, p, r: _solve_small_lu_batch(f, p, r, adjoint=False))(
+        factors, permutation, jnp.asarray(complex_vec, dtype=jnp.complex128)
+    )
+    adjoint_vec = jax.jit(lambda f, p, r: _solve_small_lu_batch(f, p, r, adjoint=True))(
+        factors, permutation, jnp.asarray(complex_vec, dtype=jnp.complex128)
+    )
+    adjoint_mat = jax.jit(lambda f, p, r: _solve_small_lu_batch(f, p, r, adjoint=True))(
+        factors, permutation, jnp.asarray(complex_mat, dtype=jnp.complex128)
+    )
+
+    expected_primal = np.linalg.solve(complex_a, complex_vec[..., None])[..., 0]
+    a_herm = np.conj(np.swapaxes(complex_a, -1, -2))
+    expected_adj_vec = np.linalg.solve(a_herm, complex_vec[..., None])[..., 0]
+    expected_adj_mat = np.linalg.solve(a_herm, complex_mat)
+
+    np.testing.assert_allclose(
+        np.asarray(primal_vec), expected_primal, rtol=1e-12, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        np.asarray(adjoint_vec), expected_adj_vec, rtol=1e-12, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        np.asarray(adjoint_mat), expected_adj_mat, rtol=1e-12, atol=1e-13
+    )
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("dimension", (4, 5, 6, 7, 8))
+def test_graded_scale_small_lu_succeeds_without_false_singularity(
+    dimension: int,
+) -> None:
+    plan = SmallLinearSolvePlan(dimension)
+    diag64 = np.ones((dimension,), dtype=np.float64)
+    diag64[0] = 100.0
+    rhs64 = np.arange(1.0, dimension + 1.0, dtype=np.float64)
+    res64 = jax.jit(lambda a, b: solve_small_linear(plan, a, b))(
+        jnp.asarray(np.diag(diag64), dtype=jnp.float64),
+        jnp.asarray(rhs64, dtype=jnp.float64),
+    )
+    assert bool(res64.successful)
+    assert int(res64.status) == 0
+    assert int(res64.rank) == dimension
+    np.testing.assert_allclose(np.asarray(res64.value), rhs64 / diag64, rtol=1e-13)
+
+    diag32 = np.ones((dimension,), dtype=np.float32)
+    diag32[0] = 10.0
+    rhs32 = np.arange(1.0, dimension + 1.0, dtype=np.float32)
+    res32 = jax.jit(lambda a, b: solve_small_linear(plan, a, b))(
+        jnp.asarray(np.diag(diag32), dtype=jnp.float32),
+        jnp.asarray(rhs32, dtype=jnp.float32),
+    )
+    assert bool(res32.successful)
+    assert int(res32.status) == 0
+    np.testing.assert_allclose(np.asarray(res32.value), rhs32 / diag32, rtol=1e-6)
+
+    nan_matrix = np.eye(dimension, dtype=np.float64)
+    nan_matrix[0, 0] = np.nan
+    res_nan = solve_small_linear(plan, jnp.asarray(nan_matrix), jnp.asarray(rhs64))
+    assert not bool(res_nan.successful)
+    assert int(res_nan.status) == 1
+
+
+@pytest.mark.parametrize("dimension", (1, 2, 3, 4, 5, 6, 7, 8))
+def test_complex_identity_vjp_is_finite_without_zero_abs_nan(
+    dimension: int,
+) -> None:
+    plan = SmallLinearSolvePlan(dimension)
+    matrix = jnp.eye(dimension, dtype=jnp.complex128)
+    rhs = jnp.asarray(
+        np.arange(1.0, dimension + 1.0) + 0.5j * np.arange(1.0, dimension + 1.0),
+        dtype=jnp.complex128,
+    )
+    cotangent = jnp.asarray(
+        np.linspace(1.0, 2.0, dimension) - 0.25j * np.linspace(0.5, 1.5, dimension),
+        dtype=jnp.complex128,
+    )
+
+    def solve_outputs(
+        a: jax.Array, b: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        result = solve_small_linear(plan, a, b)
+        return result.value, result.residual_norm, result.condition_estimate
+
+    (value, res_norm, cond), pullback = jax.vjp(solve_outputs, matrix, rhs)
+    grad_a, grad_b = pullback(
+        (
+            cotangent,
+            jnp.asarray(1.0, dtype=jnp.float64),
+            jnp.asarray(1.0, dtype=jnp.float64),
+        )
+    )
+    assert bool(jnp.all(jnp.isfinite(grad_a)))
+    assert bool(jnp.all(jnp.isfinite(grad_b)))
+    assert float(res_norm) == 0.0
+    np.testing.assert_allclose(np.asarray(value), np.asarray(rhs), rtol=1e-14)
+    np.testing.assert_allclose(float(cond), 1.0, rtol=1e-13)
+
+    # Pure solution VJP at A = I must match d/dA <cotangent, A^-1 b> exactly.
+    _, value_pullback = jax.vjp(
+        lambda a, b: solve_small_linear(plan, a, b).value, matrix, rhs
+    )
+    pure_grad_a, pure_grad_b = value_pullback(cotangent)
+    assert bool(jnp.all(jnp.isfinite(pure_grad_a)))
+    assert bool(jnp.all(jnp.isfinite(pure_grad_b)))
+    np.testing.assert_allclose(
+        np.asarray(pure_grad_b), np.asarray(cotangent), rtol=1e-12, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        np.asarray(pure_grad_a),
+        -np.outer(np.asarray(cotangent), np.asarray(rhs)),
+        rtol=1e-12,
+        atol=1e-13,
     )

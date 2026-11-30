@@ -175,7 +175,7 @@ class MappingBoundaryDataExtractor(AbstractBoundaryDataExtractor):
                     f"MappingBoundaryDataExtractor missing required input {input_key!r}; "
                     f"available inputs: {tuple(batch.inputs)!r}."
                 )
-            samples = batch.input(input_key)
+            samples = batch.function_input(input_key)
             if samples.values is None:
                 raise ValueError(
                     f"OperatorBatch input {input_key!r} has no values for "

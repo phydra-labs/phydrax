@@ -4,7 +4,7 @@ This page is generated from `phydrax.qualification` declarations. It is an
 inventory, not a release index. Only a trusted signed release index can
 authorize a released support tuple.
 
-Catalog ID: `a2f166364c63514f19871aa1bcb7c98f58f74b467b1f7df06e6005e4625f99cd`
+Catalog ID: `6c868d16fa7ae7f8782054f43c226209847b97fd4d48d6a83d03cbe418ac55a8`
 
 ## Dispositions
 
@@ -12,7 +12,7 @@ Catalog ID: `a2f166364c63514f19871aa1bcb7c98f58f74b467b1f7df06e6005e4625f99cd`
 | --- | ---: |
 | released | 0 |
 | candidate | 354 |
-| research | 172 |
+| research | 174 |
 | internal | 5 |
 | retired | 0 |
 
@@ -79,6 +79,7 @@ Catalog ID: `a2f166364c63514f19871aa1bcb7c98f58f74b467b1f7df06e6005e4625f99cd`
 | `application.magnetism` | `phydrax.applications.magnetism` | research | application-research | 0 |
 | `application.marine-dynamics` | `phydrax.applications.marine_dynamics` | research | application-research | 0 |
 | `application.microfluidics` | `phydrax.applications.microfluidics` | research | application-research | 0 |
+| `application.microrobotics` | `phydrax.applications.microrobotics` | research | application-research | 0 |
 | `application.mineral-processing` | `phydrax.applications.mineral_processing` | research | application-research | 0 |
 | `application.neurofluid` | `phydrax.applications.neurofluid` | research | application-research | 0 |
 | `application.neuroscience` | `phydrax.applications.neuroscience` | research | application-research | 0 |
@@ -341,6 +342,7 @@ Catalog ID: `a2f166364c63514f19871aa1bcb7c98f58f74b467b1f7df06e6005e4625f99cd`
 | `nn.operator.abupt` | `phydrax.nn.operator` | research | research | 0 |
 | `nn.operator.axialfactorizedfno` | `phydrax.nn.operator` | research | experimental | 0 |
 | `nn.operator.axialoperatorattention` | `phydrax.nn.operator` | research | experimental | 0 |
+| `nn.operator.canto` | `phydrax.nn.operator` | research | research | 0 |
 | `nn.operator.chemicalconditionalaffineoperator` | `phydrax.nn.operator` | research | research | 0 |
 | `nn.operator.cno` | `phydrax.nn.operator` | research | experimental | 0 |
 | `nn.operator.cochainneuraloperator` | `phydrax.nn.operator` | research | research | 0 |

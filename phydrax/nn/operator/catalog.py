@@ -11,7 +11,7 @@ from typing import Any, Literal, TypeAlias
 
 
 OperatorArchitectureTier: TypeAlias = Literal["stable", "experimental", "research"]
-OperatorArchitectureConfiguration: TypeAlias = tuple[tuple[str, object], ...]
+type OperatorArchitectureConfiguration = tuple[tuple[str, object], ...]
 
 from .capabilities import (
     ConfiguredOperatorContract,
@@ -384,6 +384,21 @@ def _capabilities_for(name: str, architecture: str, /) -> OperatorCapabilitySpec
             topology="unused",
             input_representations=_ALL_REPRESENTATIONS,
             output_representations=_ALL_REPRESENTATIONS,
+        )
+    if architecture == "CANTO":
+        return OperatorCapabilitySpec(
+            source_geometries=("nurbs_patches", "point_cloud", "tensor_grid"),
+            query_geometries=("point_cloud", "tensor_grid"),
+            spatial_dimensions=(),
+            source_query_relations=("coincident", "independent"),
+            quadrature="optional",
+            masks="supported",
+            topology="optional",
+            input_representations=("geometry",) + _ALL_REPRESENTATIONS,
+            output_representations=_ALL_REPRESENTATIONS,
+            encode_once_decode_many=True,
+            resolution_transfer=True,
+            multiple_queries=True,
         )
     if architecture in ("UPT", "ABUPT"):
         return OperatorCapabilitySpec(
@@ -807,6 +822,14 @@ _OPERATOR_ARCHITECTURE_STATUSES = {
         "Typed anchored branches and bidirectional latent interactions have focused "
         "checks; broad scientific validation remains pending.",
     ),
+    "CANTO": _status(
+        "CANTO",
+        "CANTO",
+        "research",
+        "Gauge-invariant NURBS patch tokenization, area-weighted geometry processing, "
+        "coupled surface-volume physics branches, and chunked field decoding have "
+        "focused checks; broad CAD-PDE benchmark evidence remains pending.",
+    ),
     "CoDANO": _status(
         "CoDANO",
         "CoDANO",
@@ -1001,6 +1024,7 @@ _ALIAS_TARGETS = {
     "nomad": "CoordinateConditionedOperator",
     "universalphysicstransformer": "UPT",
     "anchoredbrancheduniversalphysicstransformer": "ABUPT",
+    "cadnativetransformeroperator": "CANTO",
     "codomainattentionneuraloperator": "CoDANO",
     "equivariantgino": "EqGINO",
     "iconoperator": "InContextOperator",

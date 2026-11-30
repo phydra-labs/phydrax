@@ -32,7 +32,7 @@ from ...linalg import (
     SubspaceCorrectionTerm,
 )
 from ...typing import checked
-from .data import FunctionSamples, OperatorBatch
+from .data import FunctionSamples, NURBSPatchSamples, OperatorBatch
 from .eigen import operator_trial_subspace, OperatorTrialSubspace
 from .training._execution import PreparedOperatorInput
 from .training._trained_operator import TrainedOperator
@@ -310,7 +310,7 @@ class OperatorCorrectionBinding(StrictModule, ExplicitFreeze):
         )
         if len(source_fields) != 1 or source_name not in template.inputs:
             raise ValueError("Residual source must name exactly one bound task input.")
-        residual_samples = template.input(source_name)
+        residual_samples = template.function_input(source_name)
         if residual_samples.values is None:
             raise ValueError("Residual source template requires values.")
         if residual_samples.support_id != model_residual_space.support_id:
@@ -348,8 +348,20 @@ class OperatorCorrectionBinding(StrictModule, ExplicitFreeze):
                     "geometry": samples.geometry_fingerprint(),
                     "values": (
                         None
-                        if name == source_name or samples.values is None
-                        else array_tree_fingerprint(samples.values)
+                        if name == source_name
+                        else (
+                            None
+                            if samples.values is None
+                            else array_tree_fingerprint(samples.values)
+                        )
+                        if isinstance(samples, FunctionSamples)
+                        else (
+                            None
+                            if samples.patch_features is None
+                            else array_tree_fingerprint(samples.patch_features)
+                        )
+                        if isinstance(samples, NURBSPatchSamples)
+                        else None
                     ),
                 }
                 for name, samples in template.inputs.items()

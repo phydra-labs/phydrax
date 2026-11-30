@@ -39,6 +39,7 @@ from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...materials import PropertyValidityRange
 from ...nonlinear import LocalRootPlan
+from ...units import INVERSE_SECOND, KELVIN, ONE, PASCAL
 from ._cladding_properties import (
     CladdingPrincipalStrains,
     ZIRCALOY_ALPHA_PHASE_MAXIMUM_TEMPERATURE,
@@ -54,6 +55,10 @@ from ._material_parameters import (
     float64_array,
     parameter_arrays,
     positive_parameter,
+)
+from ._specification import (
+    NEUTRONS_PER_SQUARE_METER,
+    NEUTRONS_PER_SQUARE_METER_SECOND,
 )
 
 
@@ -303,9 +308,9 @@ class ZircaloyCreep(StrictModule):
         # fast flux 1e17-2e18 n/(m^2 s).
         self.validity = PropertyValidityRange(
             {
-                "temperature": (570.0, 625.0, "K"),
-                "equivalent_stress": (40.0e6, 130.0e6, "Pa"),
-                "fast_flux": (1.0e17, 2.0e18, "n/(m^2 s)"),
+                "temperature": (570.0, 625.0, KELVIN),
+                "equivalent_stress": (40.0e6, 130.0e6, PASCAL),
+                "fast_flux": (1.0e17, 2.0e18, NEUTRONS_PER_SQUARE_METER_SECOND),
             },
             source_id=self.source_id,
         )
@@ -638,10 +643,10 @@ class ZircaloyPlasticity(StrictModule):
         # 2e-6 to 5 1/s); FRAPCON-4.0 Section 2.4.1.3 for cold work 0-0.75.
         self.validity = PropertyValidityRange(
             {
-                "temperature": (293.0, 1273.0, "K"),
-                "fast_fluence": (0.0, 1.4e26, "n/m^2"),
-                "cold_work": (0.0, 0.75, "1"),
-                "equivalent_plastic_strain_rate": (2.0e-6, 5.0, "1/s"),
+                "temperature": (293.0, 1273.0, KELVIN),
+                "fast_fluence": (0.0, 1.4e26, NEUTRONS_PER_SQUARE_METER),
+                "cold_work": (0.0, 0.75, ONE),
+                "equivalent_plastic_strain_rate": (2.0e-6, 5.0, INVERSE_SECOND),
             },
             source_id=self.source_id,
         )
@@ -959,7 +964,8 @@ class ZircaloyIrradiationGrowth(StrictModule):
         )
         # PNNL-19417 Section 3.7.2: up to 12e25 n/m^2 (65 GWd/MTU).
         self.validity = PropertyValidityRange(
-            {"fast_fluence": (0.0, 1.2e26, "n/m^2")}, source_id=self.source_id
+            {"fast_fluence": (0.0, 1.2e26, NEUTRONS_PER_SQUARE_METER)},
+            source_id=self.source_id,
         )
         self.law_id = canonical_fingerprint(
             {

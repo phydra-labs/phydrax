@@ -7,16 +7,46 @@ import pytest
 import phydrax.units as units
 from phydrax.units import (
     AMOUNT,
+    AMPERE_PER_METER,
+    AMPERE_SQUARE_METER,
+    ANGLE,
+    ANGULAR_VELOCITY,
+    AREA,
+    conversion_factor,
+    CURRENT,
     DIMENSIONLESS,
     DimensionSignature,
+    DYNAMIC_VISCOSITY,
     ENERGY,
+    FORCE,
+    INVERSE_SECOND,
+    JOULE,
     LENGTH,
+    MAGNETIC_DIPOLE_MOMENT,
+    MAGNETIC_FIELD_STRENGTH,
+    MAGNETIC_FLUX_DENSITY,
+    MAGNETIC_FLUX_GRADIENT,
     MASS,
+    MILLIPASCAL,
+    MILLIPASCAL_SECOND,
+    MILLITESLA,
+    MILLIWATT,
+    NEWTON,
+    NEWTON_METER,
     parse_unit,
+    PASCAL_SECOND,
+    POWER,
     PRESSURE,
+    RADIAN_PER_SECOND,
+    SQUARE_METER_PER_SECOND,
+    TESLA,
+    TESLA_PER_METER,
     TIME,
+    TORQUE,
     UnitDefinition,
     VELOCITY,
+    WATT,
+    WATT_PER_SQUARE_METER,
 )
 
 
@@ -67,7 +97,7 @@ def test_parse_unit_scenario_2() -> None:
     assert parse_unit("kg/m/s").dimension == DimensionSignature(
         {"mass": 1, "length": -1, "time": -1}
     )
-    for expression in ("furlong", "m/fortnight", "W", "degC"):
+    for expression in ("furlong", "m/fortnight", "slug", "degC"):
         with pytest.raises(ValueError, match="unknown unit symbol") as error:
             parse_unit(expression)
         assert repr(expression) in str(error.value)
@@ -97,3 +127,49 @@ def test_parse_unit_scenario_3() -> None:
     with pytest.raises(TypeError):
         # ty: ignore[invalid-argument-type]
         parse_unit(units.METER)
+
+
+def test_electromagnetic_mechanical_and_power_units_and_dimensions() -> None:
+    assert POWER == ENERGY / TIME
+    assert DYNAMIC_VISCOSITY == PRESSURE * TIME
+    assert MAGNETIC_FLUX_DENSITY == FORCE / (CURRENT * LENGTH)
+    assert MAGNETIC_FIELD_STRENGTH == CURRENT / LENGTH
+    assert MAGNETIC_DIPOLE_MOMENT == CURRENT * AREA
+    assert MAGNETIC_FLUX_GRADIENT == MAGNETIC_FLUX_DENSITY / LENGTH
+    assert ANGULAR_VELOCITY == ANGLE / TIME
+    assert TORQUE == FORCE * LENGTH
+    assert MAGNETIC_DIPOLE_MOMENT * MAGNETIC_FLUX_DENSITY == TORQUE
+    assert MAGNETIC_DIPOLE_MOMENT * MAGNETIC_FLUX_GRADIENT == FORCE
+
+    parsed_catalog = (
+        ("W", WATT, POWER, Fraction(1)),
+        ("mW", MILLIWATT, POWER, Fraction(1, 1000)),
+        ("W/m^2", WATT_PER_SQUARE_METER, POWER / AREA, Fraction(1)),
+        ("T", TESLA, MAGNETIC_FLUX_DENSITY, Fraction(1)),
+        ("mT", MILLITESLA, MAGNETIC_FLUX_DENSITY, Fraction(1, 1000)),
+        ("A/m", AMPERE_PER_METER, MAGNETIC_FIELD_STRENGTH, Fraction(1)),
+        ("A*m^2", AMPERE_SQUARE_METER, MAGNETIC_DIPOLE_MOMENT, Fraction(1)),
+        ("T/m", TESLA_PER_METER, MAGNETIC_FLUX_GRADIENT, Fraction(1)),
+        ("Pa*s", PASCAL_SECOND, DYNAMIC_VISCOSITY, Fraction(1)),
+        ("mPa", MILLIPASCAL, PRESSURE, Fraction(1, 1000)),
+        ("mPa*s", MILLIPASCAL_SECOND, DYNAMIC_VISCOSITY, Fraction(1, 1000)),
+        ("N", NEWTON, FORCE, Fraction(1)),
+        ("N*m", NEWTON_METER, TORQUE, Fraction(1)),
+        ("rad/s", RADIAN_PER_SECOND, ANGULAR_VELOCITY, Fraction(1)),
+        ("m^2/s", SQUARE_METER_PER_SECOND, AREA / TIME, Fraction(1)),
+        ("1/s", INVERSE_SECOND, DIMENSIONLESS / TIME, Fraction(1)),
+    )
+    for symbol, expected_unit, expected_dim, expected_scale in parsed_catalog:
+        resolved = parse_unit(symbol)
+        assert resolved == expected_unit, symbol
+        assert resolved.dimension == expected_dim, symbol
+        assert resolved.scale_to_reference == expected_scale, symbol
+
+    assert conversion_factor(WATT, MILLIWATT) == Fraction(1000)
+    assert conversion_factor(TESLA, MILLITESLA) == Fraction(1000)
+    assert conversion_factor(PASCAL_SECOND, MILLIPASCAL_SECOND) == Fraction(1000)
+    assert conversion_factor(NEWTON_METER, JOULE) == Fraction(1)
+    with pytest.raises(ValueError, match="matching dimensions"):
+        conversion_factor(TESLA, AMPERE_PER_METER)
+    with pytest.raises(ValueError, match="matching dimensions"):
+        conversion_factor(RADIAN_PER_SECOND, INVERSE_SECOND)

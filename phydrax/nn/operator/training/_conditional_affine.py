@@ -72,7 +72,7 @@ def _driver_source(
     driver_size: int,
     /,
 ) -> Array:
-    samples = batch.input(name)
+    samples = batch.function_input(name)
     query = batch.query(query_name)
     if samples.values is None or samples.sample_shape != query.sample_shape:
         raise ValueError(

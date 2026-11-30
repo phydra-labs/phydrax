@@ -490,7 +490,10 @@ def _evaluate_normalized(plan: RodStrainBasisPlan, coordinates: Array, /) -> Arr
     lower = plan.breakpoints[interval_ids]
     upper = plan.breakpoints[interval_ids + 1]
     local = (clipped - lower) / (upper - lower)
-    powers = local[..., None] ** jnp.arange(plan.polynomial_degree + 1, dtype=local.dtype)
+    exponents = jnp.arange(plan.polynomial_degree + 1, dtype=local.dtype).reshape(
+        (1,) * local.ndim + (plan.polynomial_degree + 1,)
+    )
+    powers = local[..., None] ** exponents
     selected = plan.polynomial_coefficients[interval_ids]
     unscaled = ein.contract("...ikp,...p->...ik", selected, powers)
     return unscaled * plan.component_scales[..., None]

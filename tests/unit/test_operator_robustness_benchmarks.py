@@ -61,7 +61,7 @@ def test_operator_robustness_benchmarks_scenario_1() -> None:
     )
     train_target = scenario.train_target
     assert isinstance(train_target, jax.Array)
-    source = scenario.train_batch.input("forcing")
+    source = scenario.train_batch.function_input("forcing")
     train_times = source.coordinates_array(case_shape=scenario.train_batch.case_shape)[
         ..., 0
     ]

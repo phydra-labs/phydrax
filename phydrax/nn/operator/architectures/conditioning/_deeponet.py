@@ -1002,9 +1002,9 @@ class DeepONet(AbstractOperatorModel):
         /,
     ) -> FunctionSamples:
         if name in batch.inputs:
-            return batch.input(name)
+            return batch.function_input(name)
         if len(self.branches) == 1 and len(batch.inputs) == 1:
-            return next(iter(batch.inputs.values()))
+            return batch.function_input(next(iter(batch.inputs)))
         raise KeyError(f"DeepONet branch {name!r} has no matching OperatorBatch input.")
 
     def encode_sources(

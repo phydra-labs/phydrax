@@ -4,8 +4,9 @@ import phydrax as phx
 
 
 def test_advanced_scenario_1() -> None:
-    # ty: ignore[invalid-argument-type]
-    table = phx.materials.TabulatedProperty((300.0, 400.0), (10.0, 20.0), "Pa")
+    table = phx.materials.TabulatedProperty(
+        (300.0, 400.0), (10.0, 20.0), phx.units.PASCAL
+    )
     assert jnp.isclose(table.evaluate(350.0), 15.0)
     # ty: ignore[invalid-argument-type]
     rve = phx.materials.RepresentativeVolumeElement.create((1.0, 3.0), (0, 1))

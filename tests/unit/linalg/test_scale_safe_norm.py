@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from phydrax import config as pxconfig
 from phydrax.linalg._norm import scaled_norm
 
 
@@ -18,7 +19,7 @@ pytestmark = pytest.mark.strict_jax
 def test_eager_batched_norm_does_not_dispatch_float64_parameters(
     caplog: pytest.LogCaptureFixture, complex_input: bool
 ) -> None:
-    with jax.enable_x64(True):
+    with pxconfig.context(pxconfig.NumericsConfig(enable_x64=True)):
         vectors = (
             jnp.asarray([[3.0 + 4.0j, 0.0], [0.0, 0.0]], dtype=jnp.complex64)
             if complex_input

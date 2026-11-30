@@ -156,10 +156,16 @@ def test_reconstructed_samples_keep_selected_geometry_dtype() -> None:
 
     stacked = stack_operator_batches((batch(3), batch(4)))
     assert stacked.case_shape == (2,)
-    for samples in (*stacked.inputs.values(), *stacked.queries.values()):
+    for samples in (
+        *(stacked.function_input(name) for name in stacked.inputs),
+        *stacked.queries.values(),
+    ):
         assert _geometry_dtypes(samples) == {jnp.dtype(jnp.float32)}
     sliced = slice_operator_batch(stacked, 1)
-    for samples in (*sliced.inputs.values(), *sliced.queries.values()):
+    for samples in (
+        *(sliced.function_input(name) for name in sliced.inputs),
+        *sliced.queries.values(),
+    ):
         assert _geometry_dtypes(samples) == {jnp.dtype(jnp.float32)}
 
 

@@ -2,7 +2,7 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Native fixed-base articulated hard-contact step with coupled joint stops.
+"""Native articulated hard-contact step with coupled joint stops and bilateral closures.
 
 One requested interval ``[t0, t0 + H]`` is advanced by the declared
 first-order, position-level, inelastic hard-contact discretization (zero
@@ -80,13 +80,26 @@ from ...discretization.contact._participant import ContactParticipantScene
 from ...discretization.contact._search import (
     contact_route_capacity_bounds,
     ContactCandidateEpoch,
+    ContactCapacityWatermarks,
 )
 from ...discretization.contact._stencils import (
     ContactPrimitiveProfile,
     ContactStencilKind,
     evaluate_contact_stencils,
 )
+from ...discretization.particle._articulated_bilateral import (
+    _select_loop_rows,
+    ArticulatedMassFactor,
+    BilateralSchurPolicy,
+    prepare_bilateral_constraints,
+    PreparedBilateralConstraints,
+    recover_bilateral_impulses,
+)
 from ...discretization.particle._articulated_mass import PreparedArticulatedMass
+from ...discretization.particle._articulated_sparse_mass import (
+    ArticulatedSparseTopology,
+    prepare_sparse_articulated_mass,
+)
 from ...discretization.particle._reduced_articulation import (
     PreparedReducedArticulation,
     ReducedArticulationState,
@@ -102,11 +115,23 @@ from ...discretization.particle._rigid_joint_coordinates import (
     PreparedLiftedJointCoordinates,
 )
 from ...discretization.particle._rigid_joint_laws import (
+    PreparedImplicitJointDrives,
+    PreparedJointArmature,
+    PreparedJointFriction,
     PreparedScalarJointDamping,
     PreparedScalarJointMotors,
 )
-from ...discretization.particle._rigid_unilateral import PreparedReducedJointStops
+from ...discretization.particle._rigid_joints import (
+    MimicJointCouplingPlan,
+    PreparedRigidJointGraph,
+)
+from ...discretization.particle._rigid_unilateral import (
+    PreparedJointVelocityLimits,
+    PreparedReducedJointStops,
+)
+from ...ein import contract
 from ...linalg import (
+    AbstractLinearOperator,
     dual_transpose,
     FunctionLinearOperator,
 )
@@ -125,6 +150,7 @@ from ._closure_sensitivity import (
     fix_contact_cone_branch,
 )
 from ._cone import (
+    AnyContactConeSolverPlan,
     build_contact_cone_result,
     certify_contact_cone_impulse,
     classify_contact_cone_branches,
@@ -138,7 +164,14 @@ from ._cone import (
     ContactConeSolverPlan,
     solve_contact_cone,
 )
+from ._cone_advanced import (
+    PrimalDualContactSolverPlan,
+    SAPContactSolverPlan,
+    SemismoothContactSolverPlan,
+)
+from ._cone_pgs import MatrixFreePGSContactSolverPlan
 from ._manifold import (
+    ContactFrameTransport,
     ContactManifoldObservation,
     ContactManifoldPolicy,
     ContactManifoldState,
@@ -417,7 +450,7 @@ class ArticulatedContactStepPolicy(StrictModule, NonTrainableState):
 
     certificate: ArticulatedContactCertificatePolicy
     path: AdmissiblePathPlan
-    cone_solver: ContactConeSolverPlan
+    cone_solver: AnyContactConeSolverPlan
     manifold: ContactManifoldPolicy
     smooth: ReducedSemiImplicitVelocityEulerStepPolicy
     derivative_regularity: SVDSolvePolicy | None
@@ -440,7 +473,7 @@ class ArticulatedContactStepPolicy(StrictModule, NonTrainableState):
         path: AdmissiblePathPlan,
         /,
         *,
-        cone_solver: ContactConeSolverPlan | None = None,
+        cone_solver: AnyContactConeSolverPlan | None = None,
         manifold: ContactManifoldPolicy | None = None,
         smooth: ReducedSemiImplicitVelocityEulerStepPolicy | None = None,
         maximum_root_iterations: int = 64,
@@ -466,13 +499,26 @@ class ArticulatedContactStepPolicy(StrictModule, NonTrainableState):
             raise ValueError(
                 "The admissible-path gap floor must equal the contact gap tolerance."
             )
-        solver = ContactConeSolverPlan() if cone_solver is None else cone_solver
+        solver: AnyContactConeSolverPlan = (
+            ContactConeSolverPlan() if cone_solver is None else cone_solver
+        )
         history = ContactManifoldPolicy() if manifold is None else manifold
         smooth_ = (
             ReducedSemiImplicitVelocityEulerStepPolicy() if smooth is None else smooth
         )
-        if not isinstance(solver, ContactConeSolverPlan):
-            raise TypeError("cone_solver must be ContactConeSolverPlan or None.")
+        if not isinstance(
+            solver,
+            (
+                ContactConeSolverPlan,
+                SAPContactSolverPlan,
+                SemismoothContactSolverPlan,
+                PrimalDualContactSolverPlan,
+                MatrixFreePGSContactSolverPlan,
+            ),
+        ):
+            raise TypeError(
+                "cone_solver must be a valid contact cone solver plan or None."
+            )
         if not isinstance(history, ContactManifoldPolicy):
             raise TypeError("manifold must be ContactManifoldPolicy or None.")
         if not isinstance(smooth_, ReducedSemiImplicitVelocityEulerStepPolicy):
@@ -731,6 +777,8 @@ class ArticulatedContactSegmentEvidence(StrictModule):
     retryable: Array
     successful: Array
     status: Array
+    peak_watermarks: ContactCapacityWatermarks | None = None
+    peak_cone_iterations: Array | None = None
 
 
 class ArticulatedContactStepBinding(StrictModule):
@@ -787,6 +835,11 @@ class ArticulatedContactStepResult(StrictModule):
     binding: ArticulatedContactStepBinding
     successful: Array
     status: Array
+    peak_watermarks: ContactCapacityWatermarks | None = None
+    peak_history_occupancy: Array | None = None
+    peak_cone_iterations: Array | None = None
+    peak_ccd_intervals: Array | None = None
+    peak_subdivision_depth: Array | None = None
 
 
 class ArticulatedContactAdmissibility(StrictModule):
@@ -974,6 +1027,8 @@ class _RouteCarry(StrictModule):
     history: Array
     done: Array
     revision: Array
+    peak_watermarks: ContactCapacityWatermarks
+    peak_cone_iterations: Array
 
 
 class _RequestCarry(StrictModule):
@@ -994,6 +1049,11 @@ class _RequestCarry(StrictModule):
     attempt_accepted: Array
     status: Array
     done: Array
+    peak_watermarks: ContactCapacityWatermarks | None
+    peak_history_occupancy: Array
+    peak_cone_iterations: Array
+    peak_ccd_intervals: Array
+    peak_subdivision_depth: Array
 
 
 # Differentiated inputs: inexact step leaves, lifted q0, v0, actuation, gravity.
@@ -1001,7 +1061,13 @@ type _StepParameters = tuple[PreparedArticulatedContactStep, Array, Array, Array
 
 type _Predictor = Callable[
     [PreparedArticulatedContactStep, Array, Array, Array, Array],
-    tuple[Array, PreparedArticulatedMass, ContactCertificatePolicy, Array],
+    tuple[
+        Array,
+        PreparedArticulatedMass,
+        AbstractLinearOperator,
+        ContactCertificatePolicy,
+        Array,
+    ],
 ]
 
 
@@ -1054,8 +1120,6 @@ def _validate_step_owners(
         raise ValueError("Lifted coordinates belong to another articulation.")
     if not isinstance(policy, ArticulatedContactStepPolicy):
         raise TypeError("policy must be ArticulatedContactStepPolicy.")
-    if articulation.nq != articulation.nv:
-        raise ValueError("The native contact step requires scalar joint coordinates.")
 
 
 def _validate_joint_laws(
@@ -1073,6 +1137,78 @@ def _validate_joint_laws(
         raise ValueError("Prepared motors are executed only in MAPPED_MOTORS mode.")
     if stops is not None and stops.nv != articulation.nv:
         raise ValueError("Joint stops belong to another articulation.")
+
+
+def _reject_unexecuted_certified_laws(
+    drives: PreparedImplicitJointDrives | None,
+    joint_friction: PreparedJointFriction | None,
+    velocity_limits: PreparedJointVelocityLimits | None,
+    /,
+) -> None:
+    """Fail closed when velocity-only joint laws are passed to the certified step."""
+
+    unsupported = tuple(
+        name
+        for name, value in (
+            ("drives", drives),
+            ("joint_friction", joint_friction),
+            ("velocity_limits", velocity_limits),
+        )
+        if value is not None
+    )
+    if unsupported:
+        joined = " / ".join(unsupported)
+        raise ValueError(
+            f"{joined} are not executed by certified PreparedArticulatedContactStep; "
+            "use VelocityLevelArticulatedStepPolicy."
+        )
+
+
+def _validate_optional_bilateral_laws(
+    articulation: PreparedReducedArticulation,
+    loop_graph: PreparedRigidJointGraph | None,
+    mimics: MimicJointCouplingPlan | None,
+    bilateral_policy: BilateralSchurPolicy | None,
+    /,
+) -> None:
+    """Validate optional bilateral loop graph, mimic couplings, and Schur policy."""
+
+    if loop_graph is not None:
+        if not isinstance(loop_graph, PreparedRigidJointGraph):
+            raise TypeError("loop_graph must be PreparedRigidJointGraph or None.")
+        if loop_graph.bodies.prepared_id != articulation.graph.bodies.prepared_id:
+            raise ValueError("loop_graph belongs to another articulation body set.")
+    if mimics is not None and not isinstance(mimics, MimicJointCouplingPlan):
+        raise TypeError("mimics must be MimicJointCouplingPlan or None.")
+    if bilateral_policy is not None and not isinstance(
+        bilateral_policy, BilateralSchurPolicy
+    ):
+        raise TypeError("bilateral_policy must be BilateralSchurPolicy or None.")
+
+
+def _validate_optional_step_laws(
+    articulation: PreparedReducedArticulation,
+    armature: PreparedJointArmature | None,
+    drives: PreparedImplicitJointDrives | None,
+    joint_friction: PreparedJointFriction | None,
+    velocity_limits: PreparedJointVelocityLimits | None,
+    loop_graph: PreparedRigidJointGraph | None,
+    mimics: MimicJointCouplingPlan | None,
+    bilateral_policy: BilateralSchurPolicy | None,
+    use_sparse_mass: bool,
+    /,
+) -> None:
+    """Validate optional articulated joint laws, bilateral closures, and mass selector."""
+
+    if not isinstance(use_sparse_mass, bool):
+        raise TypeError("use_sparse_mass must be a bool.")
+    if armature is not None:
+        if not isinstance(armature, PreparedJointArmature):
+            raise TypeError("armature must be PreparedJointArmature or None.")
+        if armature.nv != articulation.nv:
+            raise ValueError("armature belongs to another articulation.")
+    _reject_unexecuted_certified_laws(drives, joint_friction, velocity_limits)
+    _validate_optional_bilateral_laws(articulation, loop_graph, mimics, bilateral_policy)
 
 
 def _contact_free(dtype: np.dtype, geometry_id: str | None, /) -> _ContactPreparation:
@@ -1304,10 +1440,20 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
     dynamic_friction_table: Array
     material_available: Array
     stop_hinge: Array
+    armature: PreparedJointArmature | None
+    drives: PreparedImplicitJointDrives | None
+    joint_friction: PreparedJointFriction | None
+    velocity_limits: PreparedJointVelocityLimits | None
+    loop_graph: PreparedRigidJointGraph | None
+    mimics: MimicJointCouplingPlan | None
+    bilateral_policy: BilateralSchurPolicy | None
+    sparse_topology: ArticulatedSparseTopology | None
     actuation_mode: ArticulatedActuationMode = eqx.field(static=True)
     contact_capacity: int = eqx.field(static=True)
     stop_capacity: int = eqx.field(static=True)
     history_capacity: int = eqx.field(static=True)
+    use_sparse_mass: bool = eqx.field(static=True)
+    loop_row_indices: tuple[int, ...] | None = eqx.field(static=True)
     catalogue_id: str = eqx.field(static=True)
     program_id: str = eqx.field(static=True)
     step_id: str = eqx.field(static=True)
@@ -1327,6 +1473,14 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         stops: PreparedReducedJointStops | None = None,
         motors: PreparedScalarJointMotors | None = None,
         damping: PreparedScalarJointDamping | None = None,
+        armature: PreparedJointArmature | None = None,
+        drives: PreparedImplicitJointDrives | None = None,
+        joint_friction: PreparedJointFriction | None = None,
+        velocity_limits: PreparedJointVelocityLimits | None = None,
+        loop_graph: PreparedRigidJointGraph | None = None,
+        mimics: MimicJointCouplingPlan | None = None,
+        bilateral_policy: BilateralSchurPolicy | None = None,
+        use_sparse_mass: bool = False,
         search_backend: ArticulatedContactSearchBackend = "exhaustive",
         route_capacities: tuple[int, int, int, int, int, int] | None = None,
         activation_distance: float | None = None,
@@ -1338,6 +1492,17 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         mode = ArticulatedActuationMode(actuation_mode)
         backend = parse(search_backend, ArticulatedContactSearchBackend, "search_backend")
         _validate_joint_laws(articulation, mode, motors, stops)
+        _validate_optional_step_laws(
+            articulation,
+            armature,
+            drives,
+            joint_friction,
+            velocity_limits,
+            loop_graph,
+            mimics,
+            bilateral_policy,
+            use_sparse_mass,
+        )
         dtype = np.dtype(articulation.reference_position.dtype)
         contact = _prepare_contact(
             articulation,
@@ -1363,6 +1528,11 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         )
         if geometry is not None and history < 1:
             raise ValueError("history_capacity must be positive.")
+        sparse_topology = (
+            ArticulatedSparseTopology.from_articulation(articulation)
+            if use_sparse_mass
+            else None
+        )
         # With a scene, its participant holds this articulation and geometry.
         self._articulation = articulation if contact.scene is None else None
         self.coordinates = coordinates
@@ -1378,29 +1548,75 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         self.dynamic_friction_table = jnp.asarray(contact.dynamic_table, dtype=dtype)
         self.material_available = jnp.asarray(contact.available)
         self.stop_hinge = jnp.asarray(stop_hinge)
+        self.armature = armature
+        self.drives = drives
+        self.joint_friction = joint_friction
+        self.velocity_limits = velocity_limits
+        self.loop_graph = loop_graph
+        self.mimics = mimics
+        self.bilateral_policy = bilateral_policy
+        self.sparse_topology = sparse_topology
         self.actuation_mode = mode
         self.contact_capacity = contact_capacity
         self.stop_capacity = stop_capacity
         self.history_capacity = history
-        self.catalogue_id = contact.catalogue_id
-        self.step_id = canonical_fingerprint(
-            {
-                "kind": "prepared-articulated-contact-step",
-                "articulation": articulation.prepared_id,
-                "coordinates": coordinates.prepared_id,
-                "geometry": None if geometry is None else geometry.geometry_id,
-                "contact_free_geometry": contact.contact_free_geometry,
-                "search": None if search is None else search.plan_id,
-                "stops": None if stops is None else stops.prepared_id,
-                "motors": None if motors is None else motors.prepared_id,
-                "damping": None if damping is None else damping.prepared_id,
-                "policy": policy.policy_id,
-                "layout": None if layout is None else layout.layout_id,
-                "actuation_mode": int(mode),
-                "history_capacity": history,
-                "law": "position-level-inelastic-coulomb-hard-contact-coupled-stops",
-            }
+        self.use_sparse_mass = use_sparse_mass
+        self.loop_row_indices = (
+            None
+            if loop_graph is None
+            else tuple(
+                int(v) for v in _select_loop_rows(articulation, loop_graph).tolist()
+            )
         )
+        self.catalogue_id = contact.catalogue_id
+        step_payload: dict[str, Any] = {
+            "kind": "prepared-articulated-contact-step",
+            "articulation": articulation.prepared_id,
+            "coordinates": coordinates.prepared_id,
+            "geometry": None if geometry is None else geometry.geometry_id,
+            "contact_free_geometry": contact.contact_free_geometry,
+            "search": None if search is None else search.plan_id,
+            "stops": None if stops is None else stops.prepared_id,
+            "motors": None if motors is None else motors.prepared_id,
+            "damping": None if damping is None else damping.prepared_id,
+            "policy": policy.policy_id,
+            "layout": None if layout is None else layout.layout_id,
+            "actuation_mode": int(mode),
+            "history_capacity": history,
+            "law": "position-level-inelastic-coulomb-hard-contact-coupled-stops",
+        }
+        if (
+            any(
+                item is not None
+                for item in (
+                    armature,
+                    drives,
+                    joint_friction,
+                    velocity_limits,
+                    loop_graph,
+                    mimics,
+                    bilateral_policy,
+                )
+            )
+            or use_sparse_mass
+        ):
+            step_payload["extended_laws"] = {
+                "armature": None if armature is None else armature.prepared_id,
+                "drives": None if drives is None else drives.prepared_id,
+                "joint_friction": (
+                    None if joint_friction is None else joint_friction.prepared_id
+                ),
+                "velocity_limits": (
+                    None if velocity_limits is None else velocity_limits.prepared_id
+                ),
+                "loop_graph": None if loop_graph is None else loop_graph.prepared_id,
+                "mimics": None if mimics is None else mimics.plan_id,
+                "bilateral_policy": (
+                    None if bilateral_policy is None else bilateral_policy.policy_id
+                ),
+                "use_sparse_mass": use_sparse_mass,
+            }
+        self.step_id = canonical_fingerprint(step_payload)
         self.program_id = canonical_fingerprint(
             {"kind": "articulated-contact-step-program", "step": self.step_id}
         )
@@ -1478,6 +1694,10 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 ambient_dimension=3,
                 witness_count=2,
                 dtype=dtype,
+                anchored=(
+                    self.policy.manifold.frame_transport
+                    == ContactFrameTransport.SE3_ANCHORED
+                ),
             )
         )
         return ArticulatedContactSource(
@@ -1525,16 +1745,82 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             raise RuntimeError("Contact trajectories require a prepared participant.")
         return participant.trajectory(start, velocity, step_size, revision=revision)
 
+    def _advance_lifted(
+        self, start: Array, velocity: Array, step_size: Array, /
+    ) -> Array:
+        """Advance lifted configuration by ``step_size * velocity`` on the manifold."""
+
+        articulation = self.articulation
+        if articulation.nq == articulation.nv and not articulation.quaternion_q_slices:
+            return start + step_size * velocity
+        advanced = articulation.integrate_configuration(start, velocity, step_size)
+        hinge_pairs = tuple(
+            (q_sl.start, v_sl.start)
+            for q_sl, v_sl in zip(
+                articulation.joint_configuration_slices,
+                articulation.joint_velocity_slices,
+                strict=True,
+            )
+            if (q_sl.stop - q_sl.start == 1)
+            and (v_sl.stop - v_sl.start == 1)
+            and (q_sl.start in articulation.hinge_dof_indices)
+        )
+        if hinge_pairs:
+            q_idx = jnp.asarray([pair[0] for pair in hinge_pairs], dtype=jnp.int32)
+            v_idx = jnp.asarray([pair[1] for pair in hinge_pairs], dtype=jnp.int32)
+            advanced = advanced.at[q_idx].set(start[q_idx] + step_size * velocity[v_idx])
+        return advanced
+
+    def _diagonal_augmentation(self, step_size: Array, /) -> Array | None:
+        """Optional ``(nv,)`` diagonal mass augmentation from armature and implicit damping."""
+
+        has_armature = self.armature is not None
+        has_implicit_damping = self.damping is not None and self.damping.plan.implicit
+        if not (has_armature or has_implicit_damping):
+            return None
+        dtype = step_size.dtype
+        diag = jnp.zeros((self.articulation.nv,), dtype=dtype)
+        if self.armature is not None:
+            diag = diag + self.armature.diagonal_augmentation(dtype)
+        if self.damping is not None and self.damping.plan.implicit:
+            diag = diag + self.damping.diagonal_augmentation(step_size).astype(dtype)
+        return diag
+
+    def _lifted_tangent_delta(self, start: Array, end: Array, /) -> Array:
+        """Velocity-space displacement from ``start`` to ``end`` preserving lifted hinges."""
+
+        articulation = self.articulation
+        if articulation.nq == articulation.nv and not articulation.quaternion_q_slices:
+            return end - start
+        delta = articulation.configuration_difference(start, end)
+        hinge_pairs = tuple(
+            (q_sl.start, v_sl.start)
+            for q_sl, v_sl in zip(
+                articulation.joint_configuration_slices,
+                articulation.joint_velocity_slices,
+                strict=True,
+            )
+            if (q_sl.stop - q_sl.start == 1)
+            and (v_sl.stop - v_sl.start == 1)
+            and (q_sl.start in articulation.hinge_dof_indices)
+        )
+        if hinge_pairs:
+            q_idx = jnp.asarray([pair[0] for pair in hinge_pairs], dtype=jnp.int32)
+            v_idx = jnp.asarray([pair[1] for pair in hinge_pairs], dtype=jnp.int32)
+            delta = delta.at[v_idx].set(end[q_idx] - start[q_idx])
+        return delta
+
     def _search(
         self, trajectory: ArticulatedContactTrajectory, /
-    ) -> ContactCandidateEpoch:
+    ) -> tuple[ContactCandidateEpoch, ContactCapacityWatermarks]:
         if self.search is None or self.scene is None:
             raise RuntimeError("Contact search preparation is incomplete.")
-        return self.search.evaluate(
+        result = self.search.evaluate(
             self.scene,
             trajectory.evaluate(0.0),
             path_enclosure=trajectory.enclosure(0.0, 1.0),
-        ).epoch
+        )
+        return result.epoch, result.watermarks
 
     def route_geometry(
         self, epoch: ContactCandidateEpoch, configuration: Array, /
@@ -1752,22 +2038,31 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         mass: PreparedArticulatedMass,
         certificate: ContactCertificatePolicy,
         /,
+        *,
+        inverse_mass_operator: AbstractLinearOperator | None = None,
     ) -> tuple[ContactConeProgram, FunctionLinearOperator]:
         """Frozen-route mixed cone program relinearized at ``q_hat``.
 
-        ``b_n = (g(q_hat) - G_n(q_hat)(q_hat - q0)) / h``; at ``q_hat = q1``
+        ``b_n = (g(q_hat) - G_n(q_hat) delta(q_hat, q0)) / h``; at ``q_hat = q1``
         the law normal velocity is exactly ``g(q1)/h``.
         """
 
         if self.layout is None:
             raise RuntimeError("A mixed contact program requires its block layout.")
         operator = self.row_operator(rows, relinearization)
-        response = build_delassus_operator(operator, mass.inverse_mass_operator)
+        inv_mass = (
+            mass.inverse_mass_operator
+            if inverse_mass_operator is None
+            else inverse_mass_operator
+        )
+        response = build_delassus_operator(operator, inv_mass)
         keys, valid, gaps, static, dynamic, available = self._block_arrays(
             rows, relinearization
         )
         free = operator.mv(free_velocity)
-        displacement = operator.mv(relinearization - start)[:, 0]
+        displacement = operator.mv(self._lifted_tangent_delta(start, relinearization))[
+            :, 0
+        ]
         bias = jnp.where(valid, (gaps - displacement) / step_size, 0.0)
         program = ContactConeProgram(
             response,
@@ -1792,7 +2087,48 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         geometry_revision: Array,
         material_revision: Array,
         /,
+        *,
+        configuration: Array | None = None,
     ) -> ContactManifoldObservation:
+        if (
+            self.policy.manifold.frame_transport != ContactFrameTransport.SE3_ANCHORED
+            or configuration is None
+        ):
+            return ContactManifoldObservation(
+                rows.route_keys.astype(jnp.int64),
+                rows.valid,
+                rows.normal,
+                rows.tangent_basis,
+                jnp.stack((rows.left_point, rows.right_point), axis=1),
+                material_revision,
+                geometry_revision,
+                catalogue_id=self.catalogue_id,
+            )
+        kin = self.articulation.forward_kinematics(configuration)
+        pos = kin.bodies.position
+        quat = kin.bodies.orientation
+        rot = kin.body_transforms[:, :3, :3]
+        dtype = pos.dtype
+        cap = pos.shape[0]
+        ident_pose = jnp.array((0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0), dtype=dtype)
+
+        def endpoint(body_ids: Array, world_pt: Array) -> tuple[Array, Array]:
+            has_body = (body_ids >= 0) & (body_ids < cap)
+            safe = jnp.clip(body_ids, 0, max(cap - 1, 0))
+            b_pos = pos[safe]
+            b_quat = quat[safe]
+            b_rot = rot[safe]
+            pose = jnp.where(
+                has_body[:, None],
+                jnp.concatenate((b_pos, b_quat), axis=-1),
+                ident_pose[None, :],
+            )
+            local = contract("cji,cj->ci", b_rot, world_pt - b_pos)
+            anchor = jnp.where(has_body[:, None], local, world_pt)
+            return anchor, pose
+
+        left_anchor, left_pose = endpoint(rows.left_body, rows.left_point)
+        right_anchor, right_pose = endpoint(rows.right_body, rows.right_point)
         return ContactManifoldObservation(
             rows.route_keys.astype(jnp.int64),
             rows.valid,
@@ -1802,6 +2138,10 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             material_revision,
             geometry_revision,
             catalogue_id=self.catalogue_id,
+            left_local_anchor=left_anchor,
+            right_local_anchor=right_anchor,
+            left_pose=left_pose,
+            right_pose=right_pose,
         )
 
     # -------------------------------------------------------------- admission
@@ -1823,6 +2163,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         winding_valid = (
             in_range
             & principal_chart
+            & jnp.all(self.coordinates.hinge_mask | (winding == 0))
             & jnp.all(jnp.abs(winding) <= self.coordinates.maximum_turns)
         )
         finite = jnp.all(jnp.isfinite(principal)) & jnp.all(jnp.isfinite(source.velocity))
@@ -1840,7 +2181,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 jnp.asarray(1.0, dtype=dtype),
                 jnp.asarray(0, dtype=jnp.int64),
             )
-            epoch = self._search(trajectory)
+            epoch, _ = self._search(trajectory)
             if self.scene is None:
                 raise RuntimeError("Contact geometry has no prepared scene.")
             path = certify_admissible_path(
@@ -1895,15 +2236,20 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         mass: PreparedArticulatedMass,
         certificate: ContactCertificatePolicy,
         free_epoch: ContactCandidateEpoch | None,
+        free_watermarks: ContactCapacityWatermarks | None,
         geometry_revision: Array,
         material_revision: Array,
         /,
+        *,
+        inverse_mass_operator: AbstractLinearOperator | None = None,
     ) -> tuple[
         Array,
         Array,
         ContactCandidateEpoch | None,
         ContactCandidateEpoch | None,
         ArticulatedContactRootEvidence,
+        Array,
+        ContactCapacityWatermarks | None,
         Array,
     ]:
         """Bounded route epochs around the native fixed-point coupled root.
@@ -1919,6 +2265,11 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         dtype = self.dtype
         blocks = self.block_count
         policy = self.policy
+        inv_mass = (
+            mass.inverse_mass_operator
+            if inverse_mass_operator is None
+            else inverse_mass_operator
+        )
         termination = NonlinearTermination(
             absolute_residual=policy.root_absolute_tolerance,
             relative_residual=policy.root_relative_tolerance,
@@ -1928,16 +2279,10 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
 
         def respond(
             epoch: ContactCandidateEpoch | None, trial_velocity: Array, warm: Array
-        ) -> tuple[Array, Array]:
-            """``(v_free + M0⁻¹ G(q_hat)* p, p)`` of the cone frozen at ``q_hat``.
+        ) -> tuple[Array, Array, Array]:
+            """``(v_free + M0⁻¹ G(q_hat)* p, p, cone_iterations)`` frozen at ``q_hat``."""
 
-            Every evaluation starts the cone iteration from the same history
-            warm start, so the response is a deterministic function of the
-            trial velocity and the outer fixed point is not polluted by the
-            non-unique or ill-conditioned impulse directions of the cone.
-            """
-
-            relinearization = start + step_size * trial_velocity
+            relinearization = self._advance_lifted(start, trial_velocity, step_size)
             rows = None if epoch is None else self.route_geometry(epoch, relinearization)
             program, operator = self.program(
                 rows,
@@ -1947,19 +2292,22 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 free_velocity,
                 mass,
                 certificate,
+                inverse_mass_operator=inv_mass,
             )
             result = solve_contact_cone(
                 program, solver=policy.cone_solver, initial_impulse=warm
             )
             impulse = result.candidate_impulse
-            velocity_update = mass.inverse_mass_operator.mv(
-                dual_transpose(operator).mv(impulse)
+            velocity_update = inv_mass.mv(dual_transpose(operator).mv(impulse))
+            return (
+                free_velocity + velocity_update,
+                impulse,
+                result.evidence.iterations.astype(jnp.int32),
             )
-            return free_velocity + velocity_update, impulse
 
         def solve(
             epoch: ContactCandidateEpoch | None, velocity: Array, warm: Array
-        ) -> tuple[Array, Array, Array, Array, Array]:
+        ) -> tuple[Array, Array, Array, Array, Array, Array]:
             def mapping(trial_velocity: Array, args: Any) -> Array:
                 del args
                 return respond(epoch, trial_velocity, warm)[0]
@@ -1968,13 +2316,14 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 mapping, problem_id=f"{self.program_id}:coupled-root"
             )
             result = method.solve(problem, velocity, termination=termination)
-            _, impulse = respond(epoch, result.state, warm)
+            _, impulse, cone_iters = respond(epoch, result.state, warm)
             return (
                 result.state,
                 impulse,
                 result.status,
                 result.diagnostics.iterations,
                 result.diagnostics.final_residual_norm,
+                cone_iters,
             )
 
         stop_warm = (
@@ -1991,7 +2340,9 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             rows = self.route_geometry(epoch, start)
             transition = update_contact_manifold(
                 source.contact_history,
-                self._observation(rows, geometry_revision, material_revision),
+                self._observation(
+                    rows, geometry_revision, material_revision, configuration=start
+                ),
                 policy=policy.manifold,
             )
             warm = jnp.concatenate((transition.warm_start.astype(dtype), stop_warm))
@@ -2000,7 +2351,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
 
         if free_epoch is None:
             warm, narrow, history = warm_start(None)
-            velocity, impulse, status, iterations, residual = solve(
+            velocity, impulse, status, iterations, residual, cone_iters = solve(
                 None, free_velocity, warm
             )
             evidence = ArticulatedContactRootEvidence(
@@ -2021,8 +2372,11 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 None,
                 evidence,
                 jnp.asarray(0, dtype=jnp.int64),
+                free_watermarks,
+                cone_iters,
             )
 
+        wm0 = free_epoch.watermarks if free_watermarks is None else free_watermarks
         initial = _RouteCarry(
             jnp.asarray(0, dtype=jnp.int32),
             free_epoch,
@@ -2039,6 +2393,8 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             jnp.asarray(True),
             jnp.asarray(False),
             jnp.asarray(0, dtype=jnp.int64),
+            wm0,
+            jnp.asarray(0, dtype=jnp.int32),
         )
 
         def condition(carry: _RouteCarry) -> Array:
@@ -2046,11 +2402,11 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
 
         def body(carry: _RouteCarry) -> _RouteCarry:
             warm, narrow, history = warm_start(carry.epoch)
-            velocity, impulse, status, iterations, residual = solve(
+            velocity, impulse, status, iterations, residual, cone_iters = solve(
                 carry.epoch, carry.velocity, warm
             )
             revision = (carry.rebuild + 1).astype(jnp.int64)
-            coverage = self._search(
+            coverage, coverage_watermarks = self._search(
                 self._trajectory(start, velocity, step_size, revision)
             )
             converged = status == int(NonlinearStatus.SUCCESS)
@@ -2074,6 +2430,10 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 history,
                 done,
                 revision,
+                ContactCapacityWatermarks.maximum(
+                    carry.peak_watermarks, coverage_watermarks
+                ),
+                jnp.maximum(carry.peak_cone_iterations, cone_iters),
             )
 
         final = jax.lax.while_loop(condition, body, initial)
@@ -2095,6 +2455,8 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             final.coverage,
             evidence,
             final.revision,
+            final.peak_watermarks,
+            final.peak_cone_iterations,
         )
 
     def segment(
@@ -2128,19 +2490,24 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         winding = LiftedJointCoordinateState(source.winding)
         start = self.coordinates.lift(principal, winding)
         effort, effort_ok = self.effort(actuation, velocity0)
+        diag_aug = self._diagonal_augmentation(step_size)
+        has_bilateral = self.loop_graph is not None or self.mimics is not None
+        dynamics_q = start if has_bilateral else principal
         free: ReducedSemiImplicitVelocityEulerStepResult = (
             reduced_semi_implicit_velocity_euler_step(
                 articulation,
-                ReducedArticulationState(principal, velocity0),
+                ReducedArticulationState(dynamics_q, velocity0),
                 effort,
                 gravity,
                 step_size,
+                diagonal_augmentation=diag_aug,
                 policy=policy.smooth,
             )
         )
         mass = free.dynamics.mass
-        free_velocity = free.candidate_state.velocity
-        free_principal = free.candidate_state.configuration
+        free_velocity_raw = free.candidate_state.velocity
+        free_principal_raw = free.candidate_state.configuration
+        free_velocity = free_velocity_raw
         input_ok = (
             effort_ok
             & jnp.all(jnp.isfinite(principal))
@@ -2150,17 +2517,106 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             & (step_size > 0.0)
         )
         dynamics_ok = free.dynamics.successful & mass.successful
+        mass_factor: ArticulatedMassFactor = mass
+        if self.use_sparse_mass:
+            sparse_mass = prepare_sparse_articulated_mass(
+                articulation,
+                dynamics_q,
+                diagonal_augmentation=diag_aug,
+                topology=self.sparse_topology,
+            )
+            mass_factor = sparse_mass
+            dynamics_ok = dynamics_ok & sparse_mass.successful
+        bilateral: PreparedBilateralConstraints | None = None
+        inv_mass_op: AbstractLinearOperator = mass_factor.inverse_mass_operator
+        if has_bilateral:
+            bilateral = prepare_bilateral_constraints(
+                articulation,
+                mass_factor,
+                start,
+                velocity0,
+                step_size,
+                loop_graph=self.loop_graph,
+                mimics=self.mimics,
+                policy=self.bilateral_policy,
+                loop_row_indices=self.loop_row_indices,
+            )
+            dynamics_ok = dynamics_ok & bilateral.successful
+            if bilateral.row_count > 0:
+                inv_mass_op = bilateral.constrained_inverse_mass_operator
+                free_rec = recover_bilateral_impulses(
+                    bilateral, free_velocity_raw, jnp.zeros_like(free_velocity_raw)
+                )
+                free_velocity = free_rec.post_velocity
+                dynamics_ok = dynamics_ok & free_rec.successful
+        arm_diag = (
+            jnp.zeros((articulation.nv,), dtype=dtype)
+            if self.armature is None
+            else self.armature.diagonal_augmentation(dtype)
+        )
+        imp_damp_diag = (
+            self.damping.diagonal_augmentation(jnp.asarray(1.0, dtype=dtype)).astype(
+                dtype
+            )
+            if (self.damping is not None and self.damping.plan.implicit)
+            else jnp.zeros((articulation.nv,), dtype=dtype)
+        )
+        has_diag_energy = (self.armature is not None) or (
+            self.damping is not None and self.damping.plan.implicit
+        )
+        energy0 = reduced_energy(articulation, dynamics_q, velocity0, gravity)
+        energy_free = reduced_energy(
+            articulation, free_principal_raw, free_velocity_raw, gravity
+        )
+        half = jnp.asarray(0.5, dtype=dtype)
+        arm_e0 = half * jnp.sum(arm_diag * velocity0 * velocity0)
+        arm_ef = half * jnp.sum(arm_diag * free_velocity_raw * free_velocity_raw)
+        e0_kin = energy0.kinetic + arm_e0
+        e0_tot = energy0.total + arm_e0
+        ef_kin = energy_free.kinetic + arm_ef
+        ef_tot = energy_free.total + arm_ef
+        free_work = free.diagnostics.applied_work - step_size * jnp.sum(
+            imp_damp_diag * free_velocity_raw * (free_velocity_raw - velocity0)
+        )
+        predictor_defect = (
+            ef_tot - e0_tot - free_work
+            if has_diag_energy
+            else free.diagnostics.energy_defect
+        )
+        energy_scale = jnp.maximum(
+            jnp.maximum(
+                jnp.maximum(jnp.abs(e0_kin), jnp.abs(ef_kin)),
+                jnp.abs(energy_free.potential - energy0.potential),
+            ),
+            jnp.asarray(1.0, dtype=dtype),
+        )
+        allowed_defect = (
+            jnp.asarray(policy.smooth.absolute_energy_tolerance, dtype=dtype)
+            + jnp.asarray(policy.smooth.relative_energy_tolerance, dtype=dtype)
+            * energy_scale
+            if has_diag_energy
+            else free.diagnostics.allowed_energy_defect
+        )
+        free_energy_ok = (
+            free.dynamics.successful
+            & free.diagnostics.step_size_within_bound
+            & free.diagnostics.finite
+            & (jnp.abs(predictor_defect) <= allowed_defect)
+            if has_diag_energy
+            else free.successful
+        )
         certificate = policy.certificate.segment_cone_certificate(step_size, fraction)
         block_tolerance = (
             self.block_gap_tolerance() if self.block_count else jnp.zeros((0,), dtype)
         )
-        free_end = start + step_size * free_velocity
+        free_end = self._advance_lifted(start, free_velocity, step_size)
         free_advance = self.coordinates.advance(
             principal, winding, free_velocity, step_size
         )
 
         # Exact contact-free attempt on the native smooth trajectory.
         free_epoch: ContactCandidateEpoch | None = None
+        free_watermarks: ContactCapacityWatermarks | None = None
         free_path: AdmissiblePathEvidence | None = None
         search_ok = jnp.asarray(True)
         narrow_ok = jnp.asarray(True)
@@ -2174,7 +2630,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             trajectory = self._trajectory(
                 start, free_velocity, step_size, jnp.asarray(0, dtype=jnp.int64)
             )
-            free_epoch = self._search(trajectory)
+            free_epoch, free_watermarks = self._search(trajectory)
             free_path = certify_admissible_path(
                 policy.path, self.scene, free_epoch, trajectory
             )
@@ -2212,6 +2668,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 free_velocity,
                 mass,
                 certificate,
+                inverse_mass_operator=inv_mass_op,
             )
             free_law_ok = certify_contact_cone_impulse(
                 free_program, zero_impulse
@@ -2229,7 +2686,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         )
         bypass = (
             ~terminal
-            & free.successful
+            & free_energy_ok
             & free_path_ok
             & stop_free_ok
             & free_law_ok
@@ -2245,8 +2702,19 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             ContactCandidateEpoch | None,
             AdmissiblePathEvidence | None,
             ArticulatedContactRootEvidence,
+            ContactCapacityWatermarks | None,
+            Array,
         ]:
-            velocity, impulse, route_epoch, coverage_epoch, root, revision = self._root(
+            (
+                velocity,
+                impulse,
+                route_epoch,
+                coverage_epoch,
+                root,
+                revision,
+                peak_wm,
+                peak_cone_iters,
+            ) = self._root(
                 source,
                 start,
                 step_size,
@@ -2254,8 +2722,10 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 mass,
                 certificate,
                 free_epoch,
+                free_watermarks,
                 geometry_revision,
                 material_revision,
+                inverse_mass_operator=inv_mass_op,
             )
             path: AdmissiblePathEvidence | None = None
             if coverage_epoch is not None:
@@ -2267,7 +2737,16 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                     coverage_epoch,
                     self._trajectory(start, velocity, step_size, revision),
                 )
-            return velocity, impulse, route_epoch, coverage_epoch, path, root
+            return (
+                velocity,
+                impulse,
+                route_epoch,
+                coverage_epoch,
+                path,
+                root,
+                peak_wm,
+                peak_cone_iters,
+            )
 
         def bypass_branch(
             _: None,
@@ -2278,6 +2757,8 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             ContactCandidateEpoch | None,
             AdmissiblePathEvidence | None,
             ArticulatedContactRootEvidence,
+            ContactCapacityWatermarks | None,
+            Array,
         ]:
             root = ArticulatedContactRootEvidence(
                 jnp.asarray(False),
@@ -2290,19 +2771,42 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 narrow_ok,
                 jnp.asarray(True),
             )
-            return free_velocity, zero_impulse, free_epoch, free_epoch, free_path, root
+            return (
+                free_velocity,
+                zero_impulse,
+                free_epoch,
+                free_epoch,
+                free_path,
+                root,
+                free_watermarks,
+                jnp.asarray(0, dtype=jnp.int32),
+            )
 
         if self.block_count:
-            velocity1, impulse, route_epoch, coverage_epoch, path, root = jax.lax.cond(
-                bypass | terminal, bypass_branch, contact_branch, None
-            )
+            (
+                velocity1,
+                impulse,
+                route_epoch,
+                coverage_epoch,
+                path,
+                root,
+                segment_peak_watermarks,
+                segment_cone_iters,
+            ) = jax.lax.cond(bypass | terminal, bypass_branch, contact_branch, None)
         else:
-            velocity1, impulse, route_epoch, coverage_epoch, path, root = bypass_branch(
-                None
-            )
+            (
+                velocity1,
+                impulse,
+                route_epoch,
+                coverage_epoch,
+                path,
+                root,
+                segment_peak_watermarks,
+                segment_cone_iters,
+            ) = bypass_branch(None)
 
         # Independent recertification of the actual endpoint and trajectory.
-        end = start + step_size * velocity1
+        end = self._advance_lifted(start, velocity1, step_size)
         advance = self.coordinates.advance(principal, winding, velocity1, step_size)
         end_principal = advance.configuration
         rows: ArticulatedRouteGeometry | None = (
@@ -2310,17 +2814,31 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         )
         if self.block_count:
             program, operator = self.program(
-                rows, end, start, step_size, free_velocity, mass, certificate
+                rows,
+                end,
+                start,
+                step_size,
+                free_velocity,
+                mass,
+                certificate,
+                inverse_mass_operator=inv_mass_op,
             )
             pullback = dual_transpose(operator).mv(impulse)
-            response = mass.inverse_mass_operator.mv(pullback)
+            response = inv_mass_op.mv(pullback)
             # Actual endpoint law: with the generalized free velocity
             # ``v1 - M0⁻¹G(q1)* p`` the program's physical velocity is exactly
             # ``G(q1) v1`` and its normal law velocity ``g(q1)/h``, so this
             # certificate measures the accepted state rather than the
             # response map's own prediction ``v_free + M0⁻¹G* p``.
             endpoint_program, _ = self.program(
-                rows, end, start, step_size, velocity1 - response, mass, certificate
+                rows,
+                end,
+                start,
+                step_size,
+                velocity1 - response,
+                mass,
+                certificate,
+                inverse_mass_operator=inv_mass_op,
             )
             response_cone = certify_contact_cone_impulse(program, impulse)
             cone = certify_contact_cone_impulse(endpoint_program, impulse)
@@ -2345,15 +2863,31 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             cone_ok = jnp.asarray(True)
             cone_certificate = None
             response_certificate = None
-        correction = velocity1 - free_velocity
-        mass_correction = mass.apply_mass(articulation, principal, correction)
-        residual_effort = mass_correction.candidate - pullback
-        residual_velocity = mass.apply_inverse(articulation, principal, residual_effort)
-        momentum_energy = 0.5 * jnp.abs(
+        total_pullback = pullback
+        bilateral_work = jnp.asarray(0.0, dtype=dtype)
+        bilateral_rec_ok = jnp.asarray(True)
+        if bilateral is not None and bilateral.row_count > 0:
+            bilateral_rec = recover_bilateral_impulses(
+                bilateral, free_velocity_raw, pullback
+            )
+            total_pullback = pullback + contract(
+                "mn,m->n", bilateral.jacobian, bilateral_rec.impulses
+            )
+            bilateral_work = bilateral_rec.bilateral_work.astype(dtype)
+            bilateral_rec_ok = bilateral_rec.successful
+        correction = velocity1 - free_velocity_raw
+        mass_correction = mass.apply_mass(
+            articulation, dynamics_q, correction, diagonal_augmentation=diag_aug
+        )
+        residual_effort = mass_correction.candidate - total_pullback
+        residual_velocity = mass.apply_inverse(
+            articulation, dynamics_q, residual_effort, diagonal_augmentation=diag_aug
+        )
+        momentum_energy = half * jnp.abs(
             jnp.vdot(residual_effort, residual_velocity.candidate)
         )
         mass_actions_ok = mass_correction.successful & residual_velocity.current
-        momentum_ok = (
+        momentum_ok = bilateral_rec_ok & (
             momentum_energy <= fraction * policy.certificate.momentum_energy_tolerance
         )
 
@@ -2372,47 +2906,51 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         path_ok = stop_path_ok & (jnp.asarray(True) if path is None else path.successful)
 
         # Mechanical-energy ledger (plan section 3.4) with native energy owners.
-        energy0 = reduced_energy(articulation, principal, velocity0, gravity)
         energy1 = reduced_energy(articulation, end_principal, velocity1, gravity)
-        energy_free = reduced_energy(articulation, free_principal, free_velocity, gravity)
+        arm_e1 = half * jnp.sum(arm_diag * velocity1 * velocity1)
+        e1_kin = energy1.kinetic + arm_e1
+        e1_tot = energy1.total + arm_e1
 
         def frozen_kinetic(value: Array) -> Array:
-            return 0.5 * jnp.vdot(
-                value, mass.apply_mass(articulation, principal, value).candidate
+            return half * jnp.vdot(
+                value,
+                mass.apply_mass(
+                    articulation, dynamics_q, value, diagonal_augmentation=diag_aug
+                ).candidate,
             )
 
-        kinetic_free_m0 = frozen_kinetic(free_velocity)
+        kinetic_free_m0 = frozen_kinetic(free_velocity_raw)
         kinetic_one_m0 = frozen_kinetic(velocity1)
-        source_work = step_size * jnp.vdot(effort, velocity1)
-        free_work = free.diagnostics.applied_work
-        contact_work = jnp.sum(impulse * physical)
-        correction_loss = 0.5 * jnp.vdot(correction, mass_correction.candidate)
+        source_work = step_size * jnp.vdot(effort, velocity1) - step_size * jnp.sum(
+            imp_damp_diag * velocity1 * (velocity1 - velocity0)
+        )
+        contact_work = jnp.sum(impulse * physical) + bilateral_work
+        correction_loss = half * jnp.vdot(correction, mass_correction.candidate)
         contact_kinetic_change = kinetic_one_m0 - kinetic_free_m0
-        predictor_defect = free.diagnostics.energy_defect
         geometry_residual = (
             (energy1.potential - energy_free.potential)
-            + (energy1.kinetic - kinetic_one_m0)
-            - (energy_free.kinetic - kinetic_free_m0)
+            + (e1_kin - kinetic_one_m0)
+            - (ef_kin - kinetic_free_m0)
         )
         work_residual = free_work - source_work
         identity_residual = (
-            energy1.total - energy0.total - source_work - contact_work + correction_loss
+            e1_tot - e0_tot - source_work - contact_work + correction_loss
         ) - (predictor_defect + geometry_residual + work_residual)
         friction_work = (
             jnp.asarray(0.0, dtype=dtype)
             if cone_certificate is None
             else cone_certificate.physical_tangential_work
         )
-        surplus = energy1.total - energy0.total - source_work
+        surplus = e1_tot - e0_tot - source_work
         contact_segment = ~bypass
         eps = jnp.finfo(dtype).eps
         roundoff = (
             64.0
             * eps
             * (
-                jnp.abs(energy0.total)
-                + jnp.abs(energy1.total)
-                + jnp.abs(energy_free.total)
+                jnp.abs(e0_tot)
+                + jnp.abs(e1_tot)
+                + jnp.abs(ef_tot)
                 + jnp.abs(source_work)
                 + jnp.abs(free_work)
                 + jnp.abs(contact_work)
@@ -2434,7 +2972,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             fraction * certificate_policy.ledger_tolerance + roundoff
         )
         predictor_ok = free.diagnostics.step_size_within_bound & (
-            jnp.abs(predictor_defect) <= free.diagnostics.allowed_energy_defect
+            jnp.abs(predictor_defect) <= allowed_defect
         )
         surplus_ok = ~contact_segment | (
             surplus <= fraction * certificate_policy.energy_surplus_tolerance + roundoff
@@ -2457,8 +2995,8 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             & energy_free.successful
         )
         ledger = ArticulatedContactEnergyLedger(
-            energy0.total,
-            energy1.total,
+            e0_tot,
+            e1_tot,
             source_work,
             contact_work,
             correction_loss,
@@ -2487,7 +3025,9 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 raise ValueError("A contact source requires its complete history.")
             transition = update_contact_manifold(
                 source.contact_history,
-                self._observation(rows, geometry_revision, material_revision),
+                self._observation(
+                    rows, geometry_revision, material_revision, configuration=end
+                ),
                 policy=policy.manifold,
             )
             found, origin, _, _ = match_route_keys(
@@ -2624,7 +3164,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             fraction,
             bypass,
             free.status,
-            free.successful,
+            free_energy_ok,
             mass.status,
             root,
             route_epoch,
@@ -2660,6 +3200,8 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             ~successful & _retryable(status),
             successful,
             status,
+            segment_peak_watermarks,
+            segment_cone_iters,
         )
         return accepted_target, evidence
 
@@ -2779,6 +3321,28 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 ),
             ).astype(jnp.int32)
             index = carry.count
+            merged_wm = (
+                None
+                if carry.peak_watermarks is None or evidence.peak_watermarks is None
+                else ContactCapacityWatermarks.maximum(
+                    carry.peak_watermarks, evidence.peak_watermarks
+                )
+            )
+            hist_occ = (
+                jnp.asarray(0, dtype=jnp.int32)
+                if target.contact_history is None
+                else jnp.sum(target.contact_history.occupied, dtype=jnp.int32)
+            )
+            cone_it = (
+                jnp.asarray(0, dtype=jnp.int32)
+                if evidence.peak_cone_iterations is None
+                else evidence.peak_cone_iterations
+            )
+            ccd_it = (
+                jnp.asarray(0, dtype=jnp.int32)
+                if evidence.path is None
+                else evidence.path.interval_count.astype(jnp.int32)
+            )
             return _RequestCarry(
                 target,
                 covered,
@@ -2795,6 +3359,11 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 carry.attempt_accepted.at[index].set(accepted),
                 status,
                 complete | terminal | minimum | exhausted,
+                merged_wm,
+                jnp.maximum(carry.peak_history_occupancy, hist_occ),
+                jnp.maximum(carry.peak_cone_iterations, cone_it),
+                jnp.maximum(carry.peak_ccd_intervals, ccd_it),
+                jnp.maximum(carry.peak_subdivision_depth, carry.level),
             )
 
         level0 = jnp.asarray(0, dtype=jnp.int32)
@@ -2804,6 +3373,12 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             evidence.ledger.initial_energy,
             evidence.ledger.initial_energy,
             *(jnp.zeros((), dtype=dtype) for _ in range(15)),
+        )
+        initial_wm = evidence.peak_watermarks
+        initial_hist = (
+            jnp.asarray(0, dtype=jnp.int32)
+            if source.contact_history is None
+            else jnp.sum(source.contact_history.occupied, dtype=jnp.int32)
         )
         initial = _RequestCarry(
             source,
@@ -2821,6 +3396,11 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             jnp.zeros((attempts,), dtype=jnp.bool_),
             jnp.asarray(int(ArticulatedContactStepStatus.SUCCESS), dtype=jnp.int32),
             jnp.asarray(False),
+            initial_wm,
+            initial_hist,
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
         )
         first = advance(initial, target, evidence, span)
 
@@ -2903,6 +3483,11 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             ),
             successful,
             status,
+            final.peak_watermarks,
+            final.peak_history_occupancy,
+            final.peak_cone_iterations,
+            final.peak_ccd_intervals,
+            final.peak_subdivision_depth,
         )
 
     # ------------------------------------------------------------ derivatives
@@ -2922,26 +3507,69 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             velocity0: Array,
             actuation: Array,
             gravity: Array,
-        ) -> tuple[Array, PreparedArticulatedMass, ContactCertificatePolicy, Array]:
+        ) -> tuple[
+            Array,
+            PreparedArticulatedMass,
+            AbstractLinearOperator,
+            ContactCertificatePolicy,
+            Array,
+        ]:
             step_size = result.requested_duration
-            principal = (
-                start - 2.0 * jnp.pi * step.coordinates.hinge_mask * source.winding
+            principal = start - jnp.asarray(2.0 * math.pi, dtype=start.dtype) * jnp.where(
+                step.coordinates.hinge_mask,
+                source.winding.astype(start.dtype),
+                jnp.asarray(0.0, dtype=start.dtype),
             )
             effort, _ = step.effort(actuation, velocity0)
+            diag_aug = step._diagonal_augmentation(step_size)
+            has_bilateral = step.loop_graph is not None or step.mimics is not None
+            dynamics_q = start if has_bilateral else principal
             free = reduced_semi_implicit_velocity_euler_step(
                 step.articulation,
-                ReducedArticulationState(principal, velocity0),
+                ReducedArticulationState(dynamics_q, velocity0),
                 effort,
                 gravity,
                 step_size,
+                diagonal_augmentation=diag_aug,
                 policy=step.policy.smooth,
             )
+            mass = free.dynamics.mass
+            mass_factor: ArticulatedMassFactor = mass
+            if step.use_sparse_mass:
+                mass_factor = prepare_sparse_articulated_mass(
+                    step.articulation,
+                    dynamics_q,
+                    diagonal_augmentation=diag_aug,
+                    topology=step.sparse_topology,
+                )
+            free_velocity = free.candidate_state.velocity
+            inv_mass_op: AbstractLinearOperator = mass_factor.inverse_mass_operator
+            if has_bilateral:
+                bilateral = prepare_bilateral_constraints(
+                    step.articulation,
+                    mass_factor,
+                    start,
+                    velocity0,
+                    step_size,
+                    loop_graph=step.loop_graph,
+                    mimics=step.mimics,
+                    policy=step.bilateral_policy,
+                    loop_row_indices=step.loop_row_indices,
+                )
+                if bilateral.row_count > 0:
+                    inv_mass_op = bilateral.constrained_inverse_mass_operator
+                    free_velocity = recover_bilateral_impulses(
+                        bilateral,
+                        free_velocity,
+                        jnp.zeros_like(free_velocity),
+                    ).post_velocity
             certificate = step.policy.certificate.segment_cone_certificate(
                 step_size, jnp.asarray(1.0, dtype=step_size.dtype)
             )
             return (
-                free.candidate_state.velocity,
-                free.dynamics.mass,
+                free_velocity,
+                mass,
+                inv_mass_op,
                 certificate,
                 principal,
             )
@@ -3045,15 +3673,13 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
 
         # Fix the branch from the certificate of the accepted endpoint law.
         step_star = eqx.combine(dynamic, static)
-        free_star, mass_star, certificate_star, _ = predictor(
+        free_star, mass_star, inv_mass_star, certificate_star, _ = predictor(
             step_star, start, velocity0, command, gravity
         )
-        end_star = start + step_size * velocity_star
+        end_star = self._advance_lifted(start, velocity_star, step_size)
         rows_star = None if epoch is None else self.route_geometry(epoch, end_star)
         operator_star = self.row_operator(rows_star, end_star)
-        response_star = mass_star.inverse_mass_operator.mv(
-            dual_transpose(operator_star).mv(impulse_star)
-        )
+        response_star = inv_mass_star.mv(dual_transpose(operator_star).mv(impulse_star))
         endpoint_program, _ = self.program(
             rows_star,
             end_star,
@@ -3062,6 +3688,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             velocity_star - response_star,
             mass_star,
             certificate_star,
+            inverse_mass_operator=inv_mass_star,
         )
         endpoint_result = _rebound_cone_result(
             endpoint_program, impulse_star, self.policy
@@ -3080,10 +3707,10 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             velocity = unknown[:nv]
             scaled_impulse = unknown[nv:].reshape(shape)
             step = eqx.combine(dynamic_, static)
-            free_velocity, mass, _, _ = predictor(
+            free_velocity, _, inv_mass_op, _, _ = predictor(
                 step, start_, velocity0_, command_, gravity_
             )
-            end = start_ + step_size * velocity
+            end = step._advance_lifted(start_, velocity, step_size)
             rows = None if epoch is None else step.route_geometry(epoch, end)
             operator = step.row_operator(rows, end)
             _, valid, gaps, _, friction, _ = step._block_arrays(rows, end)
@@ -3091,7 +3718,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             momentum = (
                 velocity
                 - free_velocity
-                - mass.inverse_mass_operator.mv(dual_transpose(operator).mv(impulse))
+                - inv_mass_op.mv(dual_transpose(operator).mv(impulse))
             )
             law = operator.mv(velocity)
             law = law.at[:, 0].set(jnp.where(valid, gaps / step_size, law[:, 0]))
@@ -3225,8 +3852,14 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 return predictor(step, start_, velocity0, command_, gravity__)[0]
 
             _, velocity_dot = jax.jvp(free_map, (parameters,), (parameter_tangent,))
-            configuration_dot = parameter_tangent[1] + step_size * velocity_dot
-            finite = jnp.all(jnp.isfinite(velocity_dot))
+            _, configuration_dot = jax.jvp(
+                lambda s, v: self._advance_lifted(s, v, step_size),
+                (start, result.candidate.velocity),
+                (parameter_tangent[1], velocity_dot),
+            )
+            finite = jnp.all(jnp.isfinite(velocity_dot)) & jnp.all(
+                jnp.isfinite(configuration_dot)
+            )
             successful = candidate & binding_current & finite
             true = jnp.asarray(True)
             return ArticulatedContactStepJVP(
@@ -3244,8 +3877,9 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         regularity = self.policy.derivative_regularity
         if regularity is None:
             refused = jnp.asarray(False)
+            zero_config = jnp.zeros((self.articulation.nq,), dtype=dtype)
             return ArticulatedContactStepJVP(
-                zero_velocity,
+                zero_config,
                 zero_velocity,
                 zero_impulse,
                 candidate,
@@ -3272,7 +3906,11 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         impulse_dot = coupled.scale[:, None] * unknown_dot[nv:].reshape(
             zero_impulse.shape
         )
-        configuration_dot = parameter_tangent[1] + step_size * velocity_dot
+        _, configuration_dot = jax.jvp(
+            lambda s, v: self._advance_lifted(s, v, step_size),
+            (start, result.candidate.velocity),
+            (parameter_tangent[1], velocity_dot),
+        )
         finite = jnp.all(jnp.isfinite(unknown_dot)) & jnp.all(
             jnp.isfinite(configuration_dot)
         )
@@ -3324,7 +3962,13 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         configuration_bar, velocity_bar, impulse_bar = (
             jnp.asarray(value, dtype=dtype) for value in cotangents
         )
-        state_bar = velocity_bar + step_size * configuration_bar
+        _, adv_pullback = jax.vjp(
+            lambda s, v: self._advance_lifted(s, v, step_size),
+            start,
+            result.candidate.velocity,
+        )
+        start_direct_bar, vel_from_config_bar = adv_pullback(configuration_bar)
+        state_bar = velocity_bar + vel_from_config_bar
 
         def masked_result(
             parameter_bar: _StepParameters,
@@ -3350,7 +3994,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 )
             return ArticulatedContactStepVJP(
                 step_cotangent,
-                masked[1] + jnp.where(successful, configuration_bar, 0.0),
+                masked[1] + jnp.where(successful, start_direct_bar, 0.0),
                 masked[2],
                 masked[3],
                 masked[4],

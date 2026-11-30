@@ -8,7 +8,7 @@ import abc
 import hashlib
 from collections.abc import Sequence
 from math import prod
-from typing import Literal
+from typing import final, Literal, TypeAlias
 
 import jax.nn as jnn
 import jax.numpy as jnp
@@ -19,21 +19,42 @@ import phydrax.ein as ein
 
 from ..._doc import DOC_KEY0
 from ..._strict import StrictModule
-from ...typing import PRNGKey
-from .data import FunctionSamples
+from ...typing import parse, PRNGKey
+from .data import FunctionSamples, NURBSPatchSamples, OperatorInputSamples
 
 
-ContextKind = Literal["learned", "pooled_geometry", "sampled_anchor"]
+ContextKind: TypeAlias = Literal[
+    "learned", "pooled_geometry", "sampled_anchor", "parametric_patch"
+]
 
 
 def operator_context_fingerprint(
-    samples: FunctionSamples,
+    samples: OperatorInputSamples,
     /,
     *,
     case_shape: Sequence[int],
     normalization_id: str = "",
 ) -> str:
     """Return a stable schema fingerprint without hashing runtime field values."""
+    if isinstance(samples, NURBSPatchSamples):
+        payload = repr(
+            (
+                "nurbs_patches",
+                tuple(case_shape),
+                samples.sample_shape,
+                samples.param_dim,
+                samples.coord_dim,
+                samples.control_points.shape[-2],
+                tuple(kv.shape[-1] for kv in samples.knot_vectors),
+                samples.patch_measure is not None,
+                samples.patch_centroids is not None,
+                None
+                if samples.patch_features is None
+                else samples.patch_features.shape[-1],
+                str(normalization_id),
+            )
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
     axes = tuple(
         (
             axis.name,
@@ -58,6 +79,7 @@ def operator_context_fingerprint(
     return hashlib.sha256(payload).hexdigest()
 
 
+@final
 class EncodedOperatorState(StrictModule):
     """Reusable context state for encode-once/decode-many operators."""
 
@@ -86,6 +108,7 @@ class EncodedOperatorState(StrictModule):
         projected_keys: Sequence[Array] = (),
         projected_values: Sequence[Array] = (),
     ) -> None:
+        resolved_kind = parse(kind, ContextKind, "kind")
         values_ = jnp.asarray(values)
         cases = tuple(case_shape)
         if values_.ndim != len(cases) + 2:
@@ -128,7 +151,7 @@ class EncodedOperatorState(StrictModule):
             raise ValueError("Projected key/value cache lengths must match.")
         if keys and len(keys) != len(layers):
             raise ValueError("Projected key/value caches must cover every context layer.")
-        self.kind = kind
+        self.kind = resolved_kind
         self.values = values_
         self.coordinates = coordinates_
         self.weights = weights_
@@ -233,6 +256,7 @@ class AbstractOperatorContextStrategy(StrictModule):
         raise NotImplementedError
 
 
+@final
 class LearnedTokenContext(AbstractOperatorContextStrategy):
     """A fixed learned abstract token bank for UPT-style operators."""
 
@@ -248,12 +272,14 @@ class LearnedTokenContext(AbstractOperatorContextStrategy):
         initial_scale: float = 1.0,
         key: PRNGKey = DOC_KEY0,
     ) -> None:
-        self.channels = int(channels)
-        self.num_tokens = int(num_tokens)
-        if self.channels <= 0 or self.num_tokens <= 0:
+        resolved_channels = int(channels)
+        resolved_num_tokens = int(num_tokens)
+        if resolved_channels <= 0 or resolved_num_tokens <= 0:
             raise ValueError("channels and num_tokens must be positive.")
+        self.channels = resolved_channels
+        self.num_tokens = resolved_num_tokens
         self.tokens = float(initial_scale) * jr.normal(
-            key, (self.num_tokens, self.channels)
+            key, (resolved_num_tokens, resolved_channels)
         )
 
     def __call__(
@@ -286,6 +312,7 @@ class LearnedTokenContext(AbstractOperatorContextStrategy):
         )
 
 
+@final
 class PooledGeometryContext(AbstractOperatorContextStrategy):
     """Measure-weighted deterministic pooling into geometry-bearing tokens."""
 
@@ -293,10 +320,12 @@ class PooledGeometryContext(AbstractOperatorContextStrategy):
     num_tokens: int
 
     def __init__(self, *, channels: int, num_tokens: int) -> None:
-        self.channels = int(channels)
-        self.num_tokens = int(num_tokens)
-        if self.channels <= 0 or self.num_tokens <= 0:
+        resolved_channels = int(channels)
+        resolved_num_tokens = int(num_tokens)
+        if resolved_channels <= 0 or resolved_num_tokens <= 0:
             raise ValueError("channels and num_tokens must be positive.")
+        self.channels = resolved_channels
+        self.num_tokens = resolved_num_tokens
 
     def __call__(
         self,
@@ -346,6 +375,7 @@ class PooledGeometryContext(AbstractOperatorContextStrategy):
         )
 
 
+@final
 class SampledAnchorContext(AbstractOperatorContextStrategy):
     """A context formed from sampled physical source or geometry locations."""
 
@@ -353,10 +383,12 @@ class SampledAnchorContext(AbstractOperatorContextStrategy):
     num_anchors: int
 
     def __init__(self, *, channels: int, num_anchors: int) -> None:
-        self.channels = int(channels)
-        self.num_anchors = int(num_anchors)
-        if self.channels <= 0 or self.num_anchors <= 0:
+        resolved_channels = int(channels)
+        resolved_num_anchors = int(num_anchors)
+        if resolved_channels <= 0 or resolved_num_anchors <= 0:
             raise ValueError("channels and num_anchors must be positive.")
+        self.channels = resolved_channels
+        self.num_anchors = resolved_num_anchors
 
     def __call__(
         self,

@@ -390,7 +390,7 @@ def quadratic_equilibrium(
     cu = ein.contract("...d,qd->...q", u, c)
     u2 = ein.contract("...d,...d->...", u, u)
     return precision.compute(
-        weights
+        weights.reshape((1,) * rho.ndim + weights.shape)
         * rho[..., None]
         * (1.0 + cu / cs2 + 0.5 * cu**2 / cs2**2 - 0.5 * u2[..., None] / cs2)
     )
