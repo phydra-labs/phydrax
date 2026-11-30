@@ -97,6 +97,7 @@ from ._closure_sensitivity import (
     PreparedContactConeSensitivity,
 )
 from ._cone import (
+    AnyContactConeSolverPlan,
     build_contact_cone_program,
     certify_contact_cone_impulse,
     classify_contact_cone_branches,
@@ -113,6 +114,7 @@ from ._cone import (
     ContactConeResult,
     ContactConeSolverPlan,
     dense_contact_response,
+    kelvin_voigt_contact_compliance,
     local_block_contact_response,
     project_contact_blocks,
     project_signorini_coulomb_product,
@@ -121,10 +123,25 @@ from ._cone import (
 from ._cone_advanced import (
     PrimalDualContactSolverPlan,
     SAPContactSolverPlan,
+    SAPRestartMode,
     SemismoothContactSolverPlan,
     solve_contact_primal_dual,
     solve_contact_sap,
     solve_contact_semismooth,
+)
+from ._cone_pgs import (
+    AbstractFactoredContactResponse,
+    ContactColoringPlan,
+    MassWhitenedContactResponse,
+    MatrixFreePGSContactSolverPlan,
+    PGSLocalSolverKind,
+    PGSSweepOrder,
+    solve_bilateral_block_subproblem,
+    solve_box_block_subproblem,
+    solve_contact_pgs,
+    solve_coulomb_2d_disk_subproblem,
+    solve_coulomb_3d_block_subproblem,
+    solve_elliptic_cone_block_subproblem,
 )
 from ._coupling import (
     CrossDiscretizationContactResult,
@@ -143,6 +160,11 @@ from ._friction import (
     PreparedLaggedCoulombFriction,
     smooth_coulomb_potential,
     smooth_coulomb_tangent_direction,
+)
+from ._friction_patch import (
+    build_coplanar_friction_patches,
+    ContactFrictionPatchPolicy,
+    ContactFrictionPatchResult,
 )
 from ._hydroelastic import (
     evaluate_hydroelastic_contact,
@@ -216,6 +238,7 @@ from ._manifold import (
     ContactManifoldState,
     ContactManifoldTransition,
     record_contact_response,
+    se3_midpoint_relative_displacement,
     update_contact_manifold,
 )
 from ._materials import ContactMaterialPairTable, ContactPairParameters
@@ -250,6 +273,7 @@ from ._participant_adapters import (
     prepare_point_contact_participant,
     RigidContactParticipant,
 )
+from ._pgs_mosaic import pgs_whitened_sweep
 from ._potential import (
     ContactPotentialEvaluation,
     ConvergentContactPotentialPlan,
@@ -358,6 +382,13 @@ from ._transport_laws import (
     assemble_contact_fluxes,
     ContactFluxAssembly,
     CoupledContactTransportLaw,
+)
+from ._velocity_step import (
+    PreparedVelocityArticulatedStep,
+    VelocityArticulatedStepResult,
+    VelocityLevelArticulatedStepPolicy,
+    VelocityLevelArticulatedStepStatus,
+    VelocityStepEvidence,
 )
 from ._weak_forms import (
     ContactMortarEvidence,
@@ -665,4 +696,29 @@ __all__ = [
     "particle_physical_step_norm",
     "platen_normal_stress",
     "prepare_pressure_controlled_abd_platen",
+    "AbstractFactoredContactResponse",
+    "AnyContactConeSolverPlan",
+    "ContactColoringPlan",
+    "ContactFrictionPatchPolicy",
+    "ContactFrictionPatchResult",
+    "MassWhitenedContactResponse",
+    "MatrixFreePGSContactSolverPlan",
+    "PGSLocalSolverKind",
+    "PGSSweepOrder",
+    "PreparedVelocityArticulatedStep",
+    "SAPRestartMode",
+    "VelocityArticulatedStepResult",
+    "VelocityLevelArticulatedStepPolicy",
+    "VelocityLevelArticulatedStepStatus",
+    "VelocityStepEvidence",
+    "build_coplanar_friction_patches",
+    "kelvin_voigt_contact_compliance",
+    "pgs_whitened_sweep",
+    "se3_midpoint_relative_displacement",
+    "solve_bilateral_block_subproblem",
+    "solve_box_block_subproblem",
+    "solve_contact_pgs",
+    "solve_coulomb_2d_disk_subproblem",
+    "solve_coulomb_3d_block_subproblem",
+    "solve_elliptic_cone_block_subproblem",
 ]

@@ -3,24 +3,32 @@
 The default invocation keeps the legacy smooth fixed-base suite (forward
 kinematics, frame-Jacobian actions, RNEA, ABA and a status-aware smooth
 rollout). ``--campaign quick`` and ``--campaign scaling`` run explicit,
-bounded diagnostic rows with phase-separated evidence:
+bounded diagnostic rows with phase-separated evidence across three sections:
 
-* prepared-mass rows: host topology arrays, plan construction, preparation,
-  explicit host-to-device transfer, mass binding, reused vector,
-  repeated-vector and multiple-RHS inverse actions, matched preparation-inside-map
-  work, independent ``M(q)`` actions, configuration JVP/VJP, smooth ABA/RNEA
-  and an independent dense ``JᵀGJ`` reference;
-* native plant rows: host model construction, model and plant preparation,
-  explicit transfer, reset, the canonical and AOT plant step, public step
-  components, the single-case contact step with fixed-branch JVP/VJP, and the
-  complete-state ``PlantControlDynamics`` rollout.
+* ``mass``: host topology arrays, plan construction, preparation, explicit
+  host-to-device transfer, mass binding, reused vector, repeated-vector and
+  multiple-RHS inverse actions, matched preparation-inside-map work,
+  independent ``M(q)`` actions, configuration JVP/VJP, smooth ABA/RNEA and an
+  independent dense ``JᵀGJ`` reference;
+* ``native``: host model construction, model and plant preparation, explicit
+  transfer, reset, the canonical and AOT plant step, public step components,
+  the single-case contact step with fixed-branch JVP/VJP, and the
+  complete-state ``PlantControlDynamics`` rollout;
+* ``unified``: phase-separated Wave 2 and Wave 3 rows covering floating-base
+  Block ABA vs Leaf-First Sparse Cholesky and mass-whitened contact response,
+  bilateral Schur pre-elimination and impulse recovery, active-body ``6x6``
+  spatial mobility extraction, world-scaling across certified position-level
+  and opt-in velocity-level policies (coupled PGS vs Mosaic whitened PGS), and
+  homogeneous plants vs heterogeneous multi-embodiment worksets with dynamic
+  per-case parameter overrides.
 
 Every compiled phase reports lowering, compilation, first and warmed
 execution, XLA compiler estimates and logical array bytes. Provider-external
-memory is never measured here and is reported as such. The native contact law
-is Phydrax's position-level inelastic hard contact; no provider-law
-equivalence is claimed. Unsuccessful, refused and inconclusive work is
-reported beside its timing and never enters a time ratio.
+memory is never measured here and is reported as such. Certified
+position-level hard contact and opt-in velocity-level split-impulse PGS are
+distinct formulations; no equivalence is claimed between them or with any
+external law. Unsuccessful, refused and inconclusive work is reported beside
+its timing and never enters a time ratio.
 """
 
 from __future__ import annotations
@@ -37,7 +45,7 @@ from dataclasses import asdict, dataclass
 from enum import IntEnum
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal
+from typing import Any, assert_never, Literal
 
 import equinox as eqx
 import jax
@@ -63,18 +71,28 @@ from phydrax.applications.contact import (
     ArticulatedContactCertificatePolicy,
     ArticulatedContactStepPolicy,
     ArticulatedContactStepStatus,
+    build_delassus_operator,
     ContactConeSolverPlan,
+    MassWhitenedContactResponse,
+    VelocityLevelArticulatedStepPolicy,
+    VelocityLevelArticulatedStepStatus,
 )
 from phydrax.applications.robotics import (
+    articulated_workset_signature,
     ArticulatedPlantCommand,
+    ArticulatedPlantParameters,
     ArticulatedPlantStatus,
+    HeterogeneousArticulatedWorksetPlan,
+    HeterogeneousWorksetMember,
     lower_native_robot_tree,
     NativeArticulatedPlantPlan,
     NativeRobotModel,
     NativeTreeJoint,
     parse_urdf_text,
+    pool_execution_signature,
     prepare_articulated_plant,
     PreparedArticulatedPlant,
+    PreparedHeterogeneousArticulatedWorkset,
     PreparedNativeRobotModel,
     RobotCollisionGeometryPlan,
     RobotContactMaterialTable,
@@ -92,13 +110,22 @@ from phydrax.discretization import (
     ArticulatedMassPolicy,
     ArticulatedMassStatus,
     ArticulatedPrimitiveKind,
+    ArticulatedSparseTopology,
+    BilateralSchurPolicy,
     ContactSearchStatus,
+    DistanceJointSetPlan,
+    extract_active_body_mobility,
     FixedJointSetPlan,
     HingeJointSetPlan,
+    MimicJointCouplingPlan,
     ParticleSetPlan,
     prepare_articulated_mass,
+    prepare_bilateral_constraints,
+    prepare_sparse_articulated_mass,
     PreparedReducedArticulation,
+    PreparedRigidJointGraph,
     PrismaticJointSetPlan,
+    recover_bilateral_impulses,
     reduced_forward_dynamics,
     reduced_inverse_dynamics,
     reduced_mass_matrix,
@@ -108,6 +135,7 @@ from phydrax.discretization import (
     ReducedSemiImplicitVelocityEulerStepPolicy,
     RigidBodySetPlan,
     RigidJointGraphPlan,
+    whiten_constraint_rows,
 )
 from phydrax.dynamics import (
     ArrayPyTreeSchema,
@@ -120,7 +148,8 @@ from phydrax.dynamics import (
     StateLayout,
     TimeGrid,
 )
-from phydrax.linalg import ArraySpace, MaterializationPolicy
+from phydrax.ein import contract
+from phydrax.linalg import ArraySpace, FunctionLinearOperator, MaterializationPolicy
 from phydrax.linalg.svd import DenseSVD, SVDSolvePolicy
 
 
@@ -487,13 +516,16 @@ def run_benchmarks(*, smoke: bool = False) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 type _Campaign = Literal["quick", "scaling"]
-type _Section = Literal["all", "mass", "native"]
+type _Section = Literal["all", "mass", "native", "unified"]
 type _Topology = Literal["chain", "branched"]
 type _Precision = Literal["float32", "float64"]
 type _Scene = Literal[
     "sphere-chain", "sphere-branched", "capsule-bar", "capsule-bar-stop"
 ]
 type _SearchBackend = Literal["exhaustive", "lbvh"]
+type _UnifiedStepMode = Literal[
+    "certified", "velocity-coupled-pgs", "velocity-mosaic-pgs"
+]
 
 _PROVIDER_MEMORY: dict[str, str] = {
     "status": "not-measured",
@@ -509,6 +541,19 @@ _CONTACT_LAW: dict[str, str] = {
     "equivalence_claim": (
         "none: native Phydrax hard contact is not a MuJoCo or other provider "
         "contact-law equivalent"
+    ),
+}
+_UNIFIED_LAW_DISCLAIMER: dict[str, str] = {
+    "certified_formulation": (
+        "position-level-inelastic-coulomb-hard-contact-coupled-stops"
+    ),
+    "velocity_level_formulation": (
+        "velocity-level-split-impulse-pgs-contact-coupled-stops"
+    ),
+    "equivalence_claim": (
+        "none: certified position-level hard contact and opt-in velocity-level "
+        "split-impulse PGS are distinct formulations; no trajectory or impulse "
+        "equivalence is claimed between them"
     ),
 }
 _STEP_OWNERSHIP: dict[str, Any] = {
@@ -557,6 +602,8 @@ _MASS_TOLERANCES: dict[str, dict[str, float]] = {
     },
 }
 _NATIVE_DUALITY_TOLERANCE = 1.0e-8
+_UNIFIED_AGREEMENT_TOLERANCE = 1.0e-8
+_UNIFIED_BILATERAL_RESIDUAL_TOLERANCE = 1.0e-10
 _REGULARITY_MAX_ENTRIES = 65_536
 _ROLLOUT_RETAINED_LIMIT = 8 * 1024**3
 
@@ -597,6 +644,77 @@ class NativeRow:
             f"-gap{self.initial_gap:g}-b{self.batch_size}-h{self.horizon}"
             f"-{self.search_backend}"
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SparseMassRow:
+    """Floating-base Block ABA vs Leaf-First Sparse Cholesky and Delassus row."""
+
+    nv: int
+    contact_blocks: int = 4
+    precision: _Precision = "float64"
+
+    @property
+    def row_id(self) -> str:
+        return f"unified-sparse-mass-nv{self.nv}-k{self.contact_blocks}-{self.precision}"
+
+
+@dataclass(frozen=True, slots=True)
+class BilateralSchurRow:
+    """Bilateral Schur pre-elimination and impulse recovery row."""
+
+    nv: int
+    bilateral_rows: int
+    loop_count: int
+
+    @property
+    def row_id(self) -> str:
+        return f"unified-bilateral-schur-nv{self.nv}-mb{self.bilateral_rows}"
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveMobilityRow:
+    """Active-body 6x6 spatial mobility extraction vs dense reference row."""
+
+    nv: int
+    active_body_count: int = 4
+
+    @property
+    def row_id(self) -> str:
+        return f"unified-active-mobility-nv{self.nv}-k{self.active_body_count}"
+
+
+@dataclass(frozen=True, slots=True)
+class WorldScalingRow:
+    """World-scaling row comparing certified vs opt-in velocity-level policies."""
+
+    step_mode: _UnifiedStepMode
+    world_count: int
+
+    @property
+    def row_id(self) -> str:
+        return f"unified-world-scaling-{self.step_mode}-w{self.world_count}"
+
+
+@dataclass(frozen=True, slots=True)
+class HeterogeneousWorksetRow:
+    """Homogeneous plant vs heterogeneous multi-embodiment workset override row."""
+
+    world_count: int
+
+    @property
+    def row_id(self) -> str:
+        return f"unified-heterogeneous-workset-w{self.world_count}"
+
+
+type _UnifiedRow = (
+    SparseMassRow
+    | BilateralSchurRow
+    | ActiveMobilityRow
+    | WorldScalingRow
+    | HeterogeneousWorksetRow
+)
+type _AnyRow = MassRow | NativeRow | _UnifiedRow
 
 
 @dataclass(frozen=True, slots=True)
@@ -665,6 +783,49 @@ _SCALING_NATIVE_ROWS: tuple[NativeRow, ...] = (
     NativeRow("capsule-bar", 1, 1, 1.0e-4, 8, 64),
     NativeRow("capsule-bar-stop", 1, 1, 1.0e-4, 8, 32),
     NativeRow("sphere-chain", 8, 1, 1.0e-4, 1, 16, "lbvh"),
+)
+_QUICK_UNIFIED_ROWS: tuple[_UnifiedRow, ...] = (
+    SparseMassRow(18, 4, "float64"),
+    SparseMassRow(36, 4, "float64"),
+    BilateralSchurRow(36, 1, 1),
+    BilateralSchurRow(36, 6, 2),
+    ActiveMobilityRow(36, 4),
+    WorldScalingRow("certified", 1),
+    WorldScalingRow("velocity-coupled-pgs", 1),
+    WorldScalingRow("velocity-coupled-pgs", 32),
+    WorldScalingRow("velocity-coupled-pgs", 256),
+    WorldScalingRow("velocity-mosaic-pgs", 1),
+    WorldScalingRow("velocity-mosaic-pgs", 32),
+    WorldScalingRow("velocity-mosaic-pgs", 256),
+    HeterogeneousWorksetRow(3),
+    HeterogeneousWorksetRow(32),
+    HeterogeneousWorksetRow(256),
+)
+_SCALING_UNIFIED_ROWS: tuple[_UnifiedRow, ...] = (
+    SparseMassRow(18, 4, "float64"),
+    SparseMassRow(36, 4, "float64"),
+    SparseMassRow(72, 4, "float64"),
+    BilateralSchurRow(36, 1, 1),
+    BilateralSchurRow(36, 6, 2),
+    BilateralSchurRow(36, 18, 2),
+    ActiveMobilityRow(36, 4),
+    ActiveMobilityRow(72, 4),
+    WorldScalingRow("certified", 1),
+    WorldScalingRow("certified", 32),
+    WorldScalingRow("certified", 256),
+    WorldScalingRow("certified", 1024),
+    WorldScalingRow("velocity-coupled-pgs", 1),
+    WorldScalingRow("velocity-coupled-pgs", 32),
+    WorldScalingRow("velocity-coupled-pgs", 256),
+    WorldScalingRow("velocity-coupled-pgs", 1024),
+    WorldScalingRow("velocity-mosaic-pgs", 1),
+    WorldScalingRow("velocity-mosaic-pgs", 32),
+    WorldScalingRow("velocity-mosaic-pgs", 256),
+    WorldScalingRow("velocity-mosaic-pgs", 1024),
+    HeterogeneousWorksetRow(3),
+    HeterogeneousWorksetRow(32),
+    HeterogeneousWorksetRow(256),
+    HeterogeneousWorksetRow(1024),
 )
 
 
@@ -2536,26 +2697,1883 @@ def _native_record(
     }
 
 
+# ------------------------------------------------ unified wave 2 / wave 3 rows
+
+
+def _velocity_plant_status_name(value: int, /) -> str:
+    if value == int(ArticulatedPlantStatus.REVISION_MISMATCH):
+        return ArticulatedPlantStatus.REVISION_MISMATCH.name
+    return _enum_namer(VelocityLevelArticulatedStepStatus)(value)
+
+
+@dataclass(frozen=True, slots=True)
+class _FloatingTreeArrays:
+    """Host topology of one 4-limb floating-base tree with exact velocity count."""
+
+    body_ids: np.ndarray
+    parent_indices: np.ndarray
+    tip_body_ids: np.ndarray
+    masses: np.ndarray
+    inertia: np.ndarray
+    positions: np.ndarray
+    orientations: np.ndarray
+    joint_ids: np.ndarray
+    joint_kinds: tuple[str, ...]
+    anchors: np.ndarray
+    axes: np.ndarray
+    dtype: np.dtype
+
+    @property
+    def root_id(self) -> int:
+        return int(self.body_ids[0])
+
+
+def _floating_tree_arrays(nv: int, dtype: np.dtype, /) -> _FloatingTreeArrays:
+    """Build a floating-base 4-limb tree with ``nv = 6 + joint_count``."""
+
+    if nv < 10:
+        raise ValueError("Floating-base unified rows require nv >= 10.")
+    joint_count = nv - 6
+    body_count = joint_count + 1
+    parents = np.full((body_count,), -1, dtype=np.int64)
+    positions = np.zeros((body_count, 3), dtype=np.float64)
+    positions[0] = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+    branch_dirs = np.asarray(
+        [
+            [1.0, 1.0, -0.3],
+            [1.0, -1.0, -0.3],
+            [-1.0, 1.0, -0.3],
+            [-1.0, -1.0, -0.3],
+        ],
+        dtype=np.float64,
+    )
+    tip_indices = np.zeros((4,), dtype=np.int64)
+    cursor = 1
+    base_len = joint_count // 4
+    remainder = joint_count % 4
+    for branch in range(4):
+        limb_len = base_len + (1 if branch < remainder else 0)
+        parent = 0
+        for step in range(limb_len):
+            parents[cursor] = parent
+            wobble = np.asarray(
+                [0.02 * math.sin(cursor), 0.02 * math.cos(step + 1), 0.01],
+                dtype=np.float64,
+            )
+            positions[cursor] = positions[parent] + 0.2 * branch_dirs[branch] + wobble
+            parent = cursor
+            tip_indices[branch] = cursor
+            cursor += 1
+    body_ids = 100_003 + 7_919 * np.arange(body_count, dtype=np.int64)
+    joint_ids = 50_000 + 3 * np.arange(joint_count, dtype=np.int64)
+    children = np.arange(1, body_count, dtype=np.int64)
+    kinds = tuple("hinge" if idx % 2 == 0 else "prismatic" for idx in range(joint_count))
+    masses = np.asarray(
+        [4.0] + [1.0 + 0.05 * (idx % 7) for idx in range(1, body_count)],
+        dtype=dtype,
+    )
+    inertia = np.stack([_body_inertia(idx) for idx in range(body_count)]).astype(dtype)
+    orientations = np.tile(np.asarray([1.0, 0.0, 0.0, 0.0], dtype=dtype), (body_count, 1))
+    anchors = (0.5 * (positions[parents[children]] + positions[children])).astype(dtype)
+    axes = _JOINT_AXES[np.arange(joint_count) % _JOINT_AXES.shape[0]].astype(dtype)
+    return _FloatingTreeArrays(
+        body_ids=body_ids,
+        parent_indices=parents,
+        tip_body_ids=body_ids[tip_indices],
+        masses=masses,
+        inertia=inertia,
+        positions=positions.astype(dtype),
+        orientations=orientations,
+        joint_ids=joint_ids,
+        joint_kinds=kinds,
+        anchors=anchors,
+        axes=axes,
+        dtype=dtype,
+    )
+
+
+def _floating_tree_plans(
+    arrays: _FloatingTreeArrays, /
+) -> tuple[
+    ParticleSetPlan, RigidBodySetPlan, RigidJointGraphPlan, ReducedArticulationPlan
+]:
+    count = arrays.body_ids.shape[0]
+    children = np.arange(1, count, dtype=np.int64)
+    parent_ids = arrays.body_ids[arrays.parent_indices[children]]
+    child_ids = arrays.body_ids[children]
+    kinds = np.asarray(arrays.joint_kinds)
+    hinge = np.flatnonzero(kinds == "hinge")
+    prismatic = np.flatnonzero(kinds == "prismatic")
+    particles = ParticleSetPlan(
+        arrays.body_ids,
+        arrays.masses,
+        ambient_dimension=3,
+        name="benchmark-floating-links",
+        coordinate_dtype=arrays.dtype.name,
+    )
+    bodies = RigidBodySetPlan(
+        np.zeros((count,), dtype=np.int64),
+        arrays.inertia,
+        fixed_mask=np.zeros((count,), dtype=np.bool_),
+        name="benchmark-floating-bodies",
+    )
+    graph = RigidJointGraphPlan(
+        hinge=(
+            None
+            if hinge.size == 0
+            else HingeJointSetPlan(
+                arrays.joint_ids[hinge],
+                parent_ids[hinge],
+                child_ids[hinge],
+                arrays.anchors[hinge],
+                arrays.axes[hinge],
+            )
+        ),
+        prismatic=(
+            None
+            if prismatic.size == 0
+            else PrismaticJointSetPlan(
+                arrays.joint_ids[prismatic],
+                parent_ids[prismatic],
+                child_ids[prismatic],
+                arrays.anchors[prismatic],
+                arrays.axes[prismatic],
+            )
+        ),
+    )
+    articulation = ReducedArticulationPlan(
+        arrays.root_id,
+        arrays.joint_ids,
+        parent_ids,
+        child_ids,
+        root_motion="free",
+    )
+    return particles, bodies, graph, articulation
+
+
+def _prepare_floating_tree(
+    plans: tuple[
+        ParticleSetPlan, RigidBodySetPlan, RigidJointGraphPlan, ReducedArticulationPlan
+    ],
+    arrays: _FloatingTreeArrays,
+    /,
+) -> PreparedReducedArticulation:
+    particles_plan, bodies_plan, graph_plan, articulation_plan = plans
+    particles = particles_plan.prepare()
+    bodies = bodies_plan.prepare(particles)
+    zeros = np.zeros_like(arrays.positions)
+    reference = bodies.kinematics(arrays.positions, zeros, arrays.orientations, zeros)
+    graph = graph_plan.prepare(bodies, reference)
+    return articulation_plan.prepare(graph, reference)
+
+
+def _body_capacity_slots(
+    articulation: PreparedReducedArticulation, target_body_ids: np.ndarray, /
+) -> np.ndarray:
+    art_ids = np.asarray(articulation.body_ids, dtype=np.int64)
+    art_slots = np.asarray(articulation.body_indices, dtype=np.int64)
+    slot_by_id = {
+        int(body_id): int(slot) for body_id, slot in zip(art_ids, art_slots, strict=True)
+    }
+    return np.asarray(
+        [slot_by_id[int(body_id)] for body_id in target_body_ids],
+        dtype=np.int32,
+    )
+
+
+def _contact_local_blocks(
+    contact_count: int, dtype: np.dtype, /
+) -> tuple[jax.Array, jax.Array]:
+    """Deterministic 6D spatial contact Jacobian blocks ``(K, 3, 6)``."""
+
+    blocks = np.zeros((contact_count, 3, 6), dtype=np.float64)
+    for idx in range(contact_count):
+        tilt = 0.08 * (idx + 1)
+        normal = np.asarray([math.sin(tilt), 0.0, math.cos(tilt)], dtype=np.float64)
+        tangent1 = np.asarray([math.cos(tilt), 0.0, -math.sin(tilt)], dtype=np.float64)
+        tangent2 = np.asarray([0.0, 1.0, 0.0], dtype=np.float64)
+        lever = np.asarray([0.02 * (idx + 1), -0.015 * idx, -0.05], dtype=np.float64)
+        for row_idx, direction in enumerate((normal, tangent1, tangent2)):
+            blocks[idx, row_idx, :3] = direction
+            blocks[idx, row_idx, 3:] = np.cross(lever, direction)
+    left = jnp.asarray(blocks, dtype=dtype)
+    right = jnp.zeros_like(left)
+    return left, right
+
+
+def _contact_velocity_operator(
+    articulation: PreparedReducedArticulation,
+    configuration: jax.Array,
+    active_slots: jax.Array,
+    left_blocks: jax.Array,
+    /,
+) -> FunctionLinearOperator:
+    dtype = configuration.dtype
+    nv = articulation.nv
+    contact_count = left_blocks.shape[0]
+    zero_v = jnp.zeros((nv,), dtype=dtype)
+
+    def forward_vel(vel: jax.Array) -> jax.Array:
+        twists = articulation.body_velocity_action(configuration, vel)[active_slots]
+        return contract("cwk,ck->cw", left_blocks, twists)
+
+    def pullback_imp(impulse: jax.Array) -> jax.Array:
+        (effort,) = jax.linear_transpose(forward_vel, zero_v)(impulse)
+        return effort
+
+    return FunctionLinearOperator(
+        forward_vel,
+        source=articulation.generalized_velocity_space,
+        target=ArraySpace((contact_count, 3), dtype=dtype),
+        transpose_action=pullback_imp,
+        operator_id=f"bench-contact-g:{articulation.prepared_id}:k{contact_count}",
+    )
+
+
+def _dense_delassus_matrix(
+    articulation: PreparedReducedArticulation,
+    configuration: jax.Array,
+    active_slots: jax.Array,
+    left_blocks: jax.Array,
+    /,
+) -> jax.Array:
+    mass_matrix = reduced_mass_matrix(articulation, configuration).matrix
+    zero_v = jnp.zeros((articulation.nv,), dtype=configuration.dtype)
+    j_body = jax.jacfwd(
+        lambda vel: articulation.body_velocity_action(configuration, vel)[active_slots]
+    )(zero_v)
+    row_count = left_blocks.shape[0] * 3
+    j_contact = contract("cwk,ckn->cwn", left_blocks, j_body).reshape(
+        (row_count, articulation.nv)
+    )
+    return j_contact @ jnp.linalg.solve(mass_matrix, j_contact.T)
+
+
+def _sparse_mass_aba_phases(
+    articulation: PreparedReducedArticulation,
+    q: jax.Array,
+    columns: jax.Array,
+    left_bodies: jax.Array,
+    left_blocks: jax.Array,
+    impulse: jax.Array,
+    basis_impulses: jax.Array,
+    aba_policy: ArticulatedMassPolicy,
+    settings: CampaignSettings,
+    stage: _Stage,
+    /,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    row_count = basis_impulses.shape[0]
+
+    def aba_bind(art_: PreparedReducedArticulation, q_: jax.Array) -> Any:
+        return prepare_articulated_mass(art_, q_, policy=aba_policy)
+
+    def aba_inv(
+        mass_: Any, art_: PreparedReducedArticulation, q_: jax.Array, cols_: jax.Array
+    ) -> Any:
+        return mass_.apply_inverse(art_, q_, cols_, rhs_axis=1)
+
+    def aba_delassus_mv(
+        mass_: Any,
+        art_: PreparedReducedArticulation,
+        q_: jax.Array,
+        slots_: jax.Array,
+        blocks_: jax.Array,
+        imp_: jax.Array,
+    ) -> jax.Array:
+        g_op = _contact_velocity_operator(art_, q_, slots_, blocks_)
+        return build_delassus_operator(g_op, mass_.inverse_mass_operator).mv(imp_)
+
+    def aba_delassus_form(
+        mass_: Any,
+        art_: PreparedReducedArticulation,
+        q_: jax.Array,
+        slots_: jax.Array,
+        blocks_: jax.Array,
+        basis_: jax.Array,
+    ) -> jax.Array:
+        g_op = _contact_velocity_operator(art_, q_, slots_, blocks_)
+        w_op = build_delassus_operator(g_op, mass_.inverse_mass_operator)
+        return jax.vmap(w_op.mv)(basis_).reshape((row_count, row_count)).T
+
+    phases: dict[str, Any] = {}
+    mass_aba, phases["aba_mass_bind"], _ = _aot_phase(
+        "aba-mass-bind", aba_bind, (articulation, q), settings, stage
+    )
+    aba_12, phases["aba_inverse_action_12rhs"], _ = _aot_phase(
+        "aba-inverse-12rhs",
+        aba_inv,
+        (mass_aba, articulation, q, columns),
+        settings,
+        stage,
+    )
+    aba_mv, phases["aba_delassus_apply"], _ = _aot_phase(
+        "aba-delassus-apply",
+        aba_delassus_mv,
+        (mass_aba, articulation, q, left_bodies, left_blocks, impulse),
+        settings,
+        stage,
+    )
+    w_aba, phases["aba_delassus_formation"], _ = _aot_phase(
+        "aba-delassus-formation",
+        aba_delassus_form,
+        (mass_aba, articulation, q, left_bodies, left_blocks, basis_impulses),
+        settings,
+        stage,
+    )
+    return phases, {
+        "mass_aba": mass_aba,
+        "aba_12": aba_12,
+        "aba_mv": aba_mv,
+        "w_aba": w_aba,
+    }
+
+
+def _sparse_mass_cholesky_phases(
+    articulation: PreparedReducedArticulation,
+    topology: ArticulatedSparseTopology,
+    q: jax.Array,
+    columns: jax.Array,
+    left_bodies: jax.Array,
+    right_bodies: jax.Array,
+    left_blocks: jax.Array,
+    right_blocks: jax.Array,
+    impulse: jax.Array,
+    basis_impulses: jax.Array,
+    settings: CampaignSettings,
+    stage: _Stage,
+    /,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    row_count = basis_impulses.shape[0]
+
+    def sp_bind(
+        art_: PreparedReducedArticulation,
+        q_: jax.Array,
+        topo_: ArticulatedSparseTopology,
+    ) -> Any:
+        return prepare_sparse_articulated_mass(art_, q_, topology=topo_)
+
+    def sp_inv(mass_: Any, cols_: jax.Array) -> jax.Array:
+        return mass_.apply_inverse(cols_)
+
+    def sp_whiten(
+        mass_: Any,
+        left_idx_: jax.Array,
+        right_idx_: jax.Array,
+        left_b_: jax.Array,
+        right_b_: jax.Array,
+    ) -> Any:
+        return whiten_constraint_rows(mass_, left_idx_, right_idx_, (left_b_, right_b_))
+
+    def sp_resp_mv(rows_: Any, imp_: jax.Array) -> jax.Array:
+        return MassWhitenedContactResponse(rows_).mv(imp_)
+
+    def sp_delassus_form(rows_: Any, basis_: jax.Array) -> jax.Array:
+        response = MassWhitenedContactResponse(rows_)
+        return jax.vmap(response.mv)(basis_).reshape((row_count, row_count)).T
+
+    phases: dict[str, Any] = {}
+    mass_sp, phases["sparse_cholesky_bind"], _ = _aot_phase(
+        "sparse-cholesky-bind", sp_bind, (articulation, q, topology), settings, stage
+    )
+    sp_12, phases["sparse_inverse_action_12rhs"], _ = _aot_phase(
+        "sparse-inverse-12rhs", sp_inv, (mass_sp, columns), settings, stage
+    )
+    whitened, phases["sparse_whiten_rows"], _ = _aot_phase(
+        "sparse-whiten-rows",
+        sp_whiten,
+        (mass_sp, left_bodies, right_bodies, left_blocks, right_blocks),
+        settings,
+        stage,
+    )
+    sp_mv, phases["sparse_whitened_response_apply"], _ = _aot_phase(
+        "sparse-whitened-response-apply", sp_resp_mv, (whitened, impulse), settings, stage
+    )
+    w_sp, phases["sparse_whitened_delassus_formation"], _ = _aot_phase(
+        "sparse-whitened-delassus-formation",
+        sp_delassus_form,
+        (whitened, basis_impulses),
+        settings,
+        stage,
+    )
+    w_dense, phases["dense_delassus_formation"], _ = _aot_phase(
+        "dense-delassus-formation",
+        _dense_delassus_matrix,
+        (articulation, q, left_bodies, left_blocks),
+        settings,
+        stage,
+    )
+    return phases, {
+        "mass_sp": mass_sp,
+        "sp_12": sp_12,
+        "whitened": whitened,
+        "sp_mv": sp_mv,
+        "w_sp": w_sp,
+        "w_dense": w_dense,
+    }
+
+
+def _sparse_mass_evidence(
+    vals: Mapping[str, Any],
+    phases: Mapping[str, Any],
+    impulse: jax.Array,
+    contact_blocks: int,
+    dtype: np.dtype,
+    /,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    tol = _UNIFIED_AGREEMENT_TOLERANCE if dtype == np.float64 else 1.0e-3
+    w_dense_np = np.asarray(vals["w_dense"], dtype=np.float64)
+    dense_diag = np.stack(
+        [
+            w_dense_np[3 * i : 3 * (i + 1), 3 * i : 3 * (i + 1)]
+            for i in range(contact_blocks)
+        ],
+        axis=0,
+    )
+    dense_mv = w_dense_np @ np.asarray(impulse, dtype=np.float64).reshape((-1,))
+    diffs = {
+        "aba_vs_sparse_12rhs": _relative_difference(vals["sp_12"], vals["aba_12"].value),
+        "sparse_vs_dense_delassus": _relative_difference(vals["w_sp"], vals["w_dense"]),
+        "aba_vs_dense_delassus": _relative_difference(vals["w_aba"], vals["w_dense"]),
+        "whitened_apply_vs_dense": _relative_difference(
+            np.asarray(vals["sp_mv"]).reshape((-1,)), dense_mv
+        ),
+        "aba_apply_vs_dense": _relative_difference(
+            np.asarray(vals["aba_mv"]).reshape((-1,)), dense_mv
+        ),
+        "whitened_diagonal_vs_dense": _relative_difference(
+            vals["whitened"].diagonal_blocks, dense_diag
+        ),
+    }
+    aba_ok = bool(np.asarray(vals["mass_aba"].successful)) and bool(
+        np.asarray(vals["aba_12"].successful)
+    )
+    sp_ok = bool(np.asarray(vals["mass_sp"].successful)) and bool(
+        np.asarray(vals["whitened"].finite)
+    )
+    checks: dict[str, bool] = {
+        "aba_successful": aba_ok,
+        "sparse_cholesky_successful": sp_ok,
+        "aba_matches_sparse_12rhs": _within(diffs["aba_vs_sparse_12rhs"], tol),
+        "sparse_delassus_matches_dense": _within(diffs["sparse_vs_dense_delassus"], tol),
+        "aba_delassus_matches_dense": _within(diffs["aba_vs_dense_delassus"], tol),
+        "whitened_apply_matches_dense": _within(diffs["whitened_apply_vs_dense"], tol),
+        "whitened_diagonal_matches_dense": _within(
+            diffs["whitened_diagonal_vs_dense"], tol
+        ),
+    }
+    failed = sorted(name for name, ok in checks.items() if not ok)
+    all_matched = not failed
+    comparisons = {
+        "aba_over_sparse_bind_warm_median": _ratio(
+            phases["aba_mass_bind"],
+            phases["sparse_cholesky_bind"],
+            all_matched,
+            "mass preparation failed or results disagreed",
+        ),
+        "aba_over_sparse_12rhs_warm_median": _ratio(
+            phases["aba_inverse_action_12rhs"],
+            phases["sparse_inverse_action_12rhs"],
+            all_matched,
+            "inverse actions failed or disagreed",
+        ),
+        "dense_over_sparse_delassus_formation_warm_median": _ratio(
+            phases["dense_delassus_formation"],
+            phases["sparse_whitened_delassus_formation"],
+            all_matched,
+            "Delassus formation failed or disagreed",
+        ),
+        "aba_over_whitened_delassus_apply_warm_median": _ratio(
+            phases["aba_delassus_apply"],
+            phases["sparse_whitened_response_apply"],
+            all_matched,
+            "Delassus apply failed or disagreed",
+        ),
+    }
+    evidence = {
+        "aba_status": _enum_namer(ArticulatedMassStatus)(
+            int(np.asarray(vals["mass_aba"].status))
+        ),
+        "sparse_successful": sp_ok,
+        "sparse_minimum_pivot": _real(vals["mass_sp"].minimum_pivot),
+        **{f"{key}_relative_difference": val for key, val in diffs.items()},
+    }
+    scientific = {
+        "status": "passed" if not failed else "unsuccessful",
+        "checks": checks,
+        "failed_checks": failed,
+        "tolerance": tol,
+    }
+    return comparisons, evidence, scientific
+
+
+def _sparse_mass_record(
+    row: SparseMassRow, settings: CampaignSettings, stage: _Stage, /
+) -> dict[str, Any]:
+    dtype = np.dtype(row.precision)
+    stage.name = "host-topology-arrays"
+    arrays, host_seconds = measure_host(lambda: _floating_tree_arrays(row.nv, dtype))
+    stage.name = "plan-construction"
+    plans, plan_seconds = measure_synchronized(lambda: _floating_tree_plans(arrays))
+    stage.name = "articulation-preparation"
+    articulation, prep_seconds = measure_synchronized(
+        lambda: _prepare_floating_tree(plans, arrays)
+    )
+    stage.name = "sparse-topology"
+    topology, topo_seconds = measure_synchronized(
+        lambda: ArticulatedSparseTopology.from_articulation(articulation)
+    )
+    transfer = _transfer_record((articulation, topology), stage)
+
+    stage.name = "inputs"
+    nv = articulation.nv
+    contact_blocks = row.contact_blocks
+    row_count = contact_blocks * 3
+    v_perturb = jnp.asarray(
+        0.12 * np.sin(np.arange(1, nv + 1, dtype=np.float64)), dtype=dtype
+    )
+    q = articulation.integrate_configuration(
+        articulation.reference_configuration(),
+        v_perturb,
+        jnp.asarray(1.0, dtype=dtype),
+    )
+    rng = np.random.default_rng(_SEED + nv)
+    columns = jnp.asarray(rng.standard_normal((nv, row_count)), dtype=dtype)
+    impulse = jnp.asarray(rng.standard_normal((contact_blocks, 3)), dtype=dtype)
+    basis_impulses = jnp.eye(row_count, dtype=dtype).reshape(
+        (row_count, contact_blocks, 3)
+    )
+    tip_slots = _body_capacity_slots(articulation, arrays.tip_body_ids[:contact_blocks])
+    left_bodies = jnp.asarray(tip_slots, dtype=jnp.int32)
+    right_bodies = jnp.full((contact_blocks,), -1, dtype=jnp.int32)
+    left_blocks, right_blocks = _contact_local_blocks(contact_blocks, dtype)
+    aba_policy = ArticulatedMassPolicy(maximum_rhs=max(64, row_count))
+
+    aba_phases, aba_vals = _sparse_mass_aba_phases(
+        articulation,
+        q,
+        columns,
+        left_bodies,
+        left_blocks,
+        impulse,
+        basis_impulses,
+        aba_policy,
+        settings,
+        stage,
+    )
+    sp_phases, sp_vals = _sparse_mass_cholesky_phases(
+        articulation,
+        topology,
+        q,
+        columns,
+        left_bodies,
+        right_bodies,
+        left_blocks,
+        right_blocks,
+        impulse,
+        basis_impulses,
+        settings,
+        stage,
+    )
+    phases = {**aba_phases, **sp_phases}
+    vals = {**aba_vals, **sp_vals}
+    comparisons, evidence, scientific = _sparse_mass_evidence(
+        vals, phases, impulse, contact_blocks, dtype
+    )
+    return {
+        "kind": "unified-sparse-mass",
+        "row_id": row.row_id,
+        "row": asdict(row),
+        "status": "completed",
+        "identity": {
+            "articulation_prepared_id": articulation.prepared_id,
+            "sparse_topology_id": topology.topology_id,
+            "aba_mass_id": vals["mass_aba"].mass_id,
+            "sparse_mass_id": vals["mass_sp"].mass_id,
+        },
+        "size": {
+            "root_motion": "free",
+            "body_count": arrays.body_ids.shape[0],
+            "joint_count": arrays.joint_ids.shape[0],
+            "generalized_velocities": nv,
+            "contact_blocks": contact_blocks,
+            "contact_rows": row_count,
+            "sparse_max_depth": topology.max_depth,
+            "sparse_expected_nnz": topology.expected_nnz,
+            "sparse_max_row_nnz": vals["whitened"].max_row_nnz,
+            "dense_entries": nv * nv,
+            "nnz_fraction": topology.expected_nnz / float(nv * nv),
+            "dtype": dtype.name,
+        },
+        "host_phases": {
+            "topology_array_seconds": host_seconds,
+            "plan_construction_seconds": plan_seconds,
+            "articulation_preparation_seconds": prep_seconds,
+            "sparse_topology_seconds": topo_seconds,
+            "explicit_transfer": transfer,
+        },
+        "phases": phases,
+        "comparisons": comparisons,
+        "evidence": evidence,
+        "logical_retained_bytes": {
+            "prepared_articulation": logical_array_bytes(articulation),
+            "sparse_topology": logical_array_bytes(topology),
+            "prepared_mass_aba": logical_array_bytes(vals["mass_aba"]),
+            "prepared_sparse_mass": logical_array_bytes(vals["mass_sp"]),
+            "whitened_rows": logical_array_bytes(vals["whitened"]),
+            "dense_matrix_equivalent": nv * nv * dtype.itemsize,
+        },
+        "provider_memory": _PROVIDER_MEMORY,
+        "scientific": scientific,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _BilateralTreeArrays:
+    """Host topology of one 4-branch fixed-base tree with loops and mimic couplings."""
+
+    body_ids: np.ndarray
+    parent_indices: np.ndarray
+    masses: np.ndarray
+    inertia: np.ndarray
+    positions: np.ndarray
+    orientations: np.ndarray
+    tree_joint_ids: np.ndarray
+    anchors: np.ndarray
+    axes: np.ndarray
+    loop_joint_ids: np.ndarray
+    loop_parent_ids: np.ndarray
+    loop_child_ids: np.ndarray
+    loop_parent_anchors: np.ndarray
+    loop_child_anchors: np.ndarray
+    mimic_follower_ids: np.ndarray
+    mimic_leader_ids: np.ndarray
+    mimic_multipliers: np.ndarray
+    dtype: np.dtype
+
+    @property
+    def root_id(self) -> int:
+        return int(self.body_ids[0])
+
+
+def _bilateral_tree_arrays(
+    nv: int, loop_count: int, mimic_count: int, dtype: np.dtype, /
+) -> _BilateralTreeArrays:
+    """4-branch hinge tree with independent distance loops and downstream mimics."""
+
+    if nv % 4 != 0 or nv < 16:
+        raise ValueError("Bilateral rows require nv >= 16 and divisible by 4.")
+    if loop_count not in (1, 2):
+        raise ValueError("Bilateral rows require loop_count in (1, 2).")
+    branch_len = nv // 4
+    body_count = nv + 1
+    parents = np.full((body_count,), -1, dtype=np.int64)
+    positions = np.zeros((body_count, 3), dtype=np.float64)
+    branch_steps = np.asarray(
+        [
+            [0.3, 0.16, 0.04],
+            [0.3, -0.16, 0.04],
+            [-0.3, 0.16, 0.04],
+            [-0.3, -0.16, 0.04],
+        ],
+        dtype=np.float64,
+    )
+    cursor = 1
+    for branch in range(4):
+        parent = 0
+        for step in range(branch_len):
+            parents[cursor] = parent
+            delta = np.asarray(
+                [0.0, 0.03 * math.sin(step + 1), 0.02 * math.cos(cursor)],
+                dtype=np.float64,
+            )
+            positions[cursor] = positions[parent] + branch_steps[branch] + delta
+            parent = cursor
+            cursor += 1
+
+    body_ids = 10_000 + np.arange(body_count, dtype=np.int64)
+    tree_joint_ids = 20_000 + np.arange(nv, dtype=np.int64)
+    children = np.arange(1, body_count, dtype=np.int64)
+    anchors = (0.5 * (positions[parents[children]] + positions[children])).astype(dtype)
+    axes = _JOINT_AXES[np.arange(nv) % _JOINT_AXES.shape[0]].astype(dtype)
+
+    # Connect link 2 on branch 0 to link 2 on branch 1 (and branch 2 to branch 3).
+    loop_pairs = [(2, branch_len + 2), (2 * branch_len + 2, 3 * branch_len + 2)][
+        :loop_count
+    ]
+    loop_joint_ids = 30_000 + np.arange(loop_count, dtype=np.int64)
+    loop_parent_ids = np.asarray(
+        [body_ids[pair[0]] for pair in loop_pairs], dtype=np.int64
+    )
+    loop_child_ids = np.asarray(
+        [body_ids[pair[1]] for pair in loop_pairs], dtype=np.int64
+    )
+    loop_p_anchors = np.asarray(
+        [positions[pair[0]] + np.asarray([0.05, 0.02, 0.03]) for pair in loop_pairs],
+        dtype=dtype,
+    )
+    loop_c_anchors = np.asarray(
+        [positions[pair[1]] + np.asarray([0.04, -0.02, -0.02]) for pair in loop_pairs],
+        dtype=dtype,
+    )
+
+    # Mimic followers strictly downstream of loop links (indices >= 3 per branch).
+    candidates = [
+        branch * branch_len + local
+        for branch in range(4)
+        for local in range(3, branch_len)
+    ]
+    if mimic_count > len(candidates):
+        raise ValueError(
+            f"mimic_count={mimic_count} exceeds available downstream joints {len(candidates)}."
+        )
+    selected = candidates[:mimic_count]
+    follower_ids = np.asarray([tree_joint_ids[idx] for idx in selected], dtype=np.int64)
+    leader_ids = np.asarray([tree_joint_ids[idx - 1] for idx in selected], dtype=np.int64)
+    multipliers = np.asarray(
+        [0.5 + 0.1 * (k % 3) for k in range(mimic_count)], dtype=dtype
+    )
+    return _BilateralTreeArrays(
+        body_ids=body_ids,
+        parent_indices=parents,
+        masses=np.asarray(
+            [5.0] + [1.0 + 0.05 * (idx % 5) for idx in range(1, body_count)],
+            dtype=dtype,
+        ),
+        inertia=np.stack([_body_inertia(idx) for idx in range(body_count)]).astype(dtype),
+        positions=positions.astype(dtype),
+        orientations=np.tile(
+            np.asarray([1.0, 0.0, 0.0, 0.0], dtype=dtype), (body_count, 1)
+        ),
+        tree_joint_ids=tree_joint_ids,
+        anchors=anchors,
+        axes=axes,
+        loop_joint_ids=loop_joint_ids,
+        loop_parent_ids=loop_parent_ids,
+        loop_child_ids=loop_child_ids,
+        loop_parent_anchors=loop_p_anchors,
+        loop_child_anchors=loop_c_anchors,
+        mimic_follower_ids=follower_ids,
+        mimic_leader_ids=leader_ids,
+        mimic_multipliers=multipliers,
+        dtype=dtype,
+    )
+
+
+def _prepare_bilateral_tree(
+    arrays: _BilateralTreeArrays, /
+) -> tuple[
+    PreparedReducedArticulation,
+    PreparedRigidJointGraph,
+    MimicJointCouplingPlan | None,
+]:
+    count = arrays.body_ids.shape[0]
+    children = np.arange(1, count, dtype=np.int64)
+    parent_ids = arrays.body_ids[arrays.parent_indices[children]]
+    child_ids = arrays.body_ids[children]
+    particles = ParticleSetPlan(
+        arrays.body_ids,
+        arrays.masses,
+        ambient_dimension=3,
+        name="benchmark-bilateral-links",
+        coordinate_dtype=arrays.dtype.name,
+    ).prepare()
+    bodies = RigidBodySetPlan(
+        np.zeros((count,), dtype=np.int64),
+        arrays.inertia,
+        fixed_mask=arrays.body_ids == arrays.root_id,
+        name="benchmark-bilateral-bodies",
+    ).prepare(particles)
+    zeros = np.zeros_like(arrays.positions)
+    reference = bodies.kinematics(arrays.positions, zeros, arrays.orientations, zeros)
+    distance_plan = DistanceJointSetPlan(
+        arrays.loop_joint_ids,
+        arrays.loop_parent_ids,
+        arrays.loop_child_ids,
+        arrays.loop_parent_anchors,
+        arrays.loop_child_anchors,
+    )
+    full_graph = RigidJointGraphPlan(
+        hinge=HingeJointSetPlan(
+            arrays.tree_joint_ids,
+            parent_ids,
+            child_ids,
+            arrays.anchors,
+            arrays.axes,
+        ),
+        distance=distance_plan,
+    ).prepare(bodies, reference)
+    loop_graph = RigidJointGraphPlan(distance=distance_plan).prepare(bodies, reference)
+    articulation = ReducedArticulationPlan(
+        arrays.root_id,
+        arrays.tree_joint_ids,
+        parent_ids,
+        child_ids,
+        loop_joint_ids=tuple(int(val) for val in arrays.loop_joint_ids),
+    ).prepare(full_graph, reference)
+    mimics = (
+        None
+        if arrays.mimic_follower_ids.size == 0
+        else MimicJointCouplingPlan(
+            arrays.mimic_follower_ids,
+            arrays.mimic_leader_ids,
+            arrays.mimic_multipliers,
+        )
+    )
+    return articulation, loop_graph, mimics
+
+
+def _kkt_bilateral_reference(
+    articulation: PreparedReducedArticulation,
+    q: jax.Array,
+    bilateral: Any,
+    v_free: jax.Array,
+    tau_ext: jax.Array,
+    recovered: Any,
+    constrained_dv: jax.Array,
+    /,
+) -> dict[str, float | str]:
+    """Independent full KKT saddle solve for bilateral Schur certification."""
+
+    nv = articulation.nv
+    mass_mat = np.asarray(reduced_mass_matrix(articulation, q).matrix, dtype=np.float64)
+    j_b = np.asarray(bilateral.jacobian, dtype=np.float64)
+    reg = np.asarray(bilateral.regularization, dtype=np.float64)
+    bias = np.asarray(bilateral.bias, dtype=np.float64)
+    v_free_np = np.asarray(v_free, dtype=np.float64)
+    tau_np = np.asarray(tau_ext, dtype=np.float64)
+    kkt = np.block([[mass_mat, j_b.T], [j_b, -np.diag(reg)]])
+    rhs = np.concatenate((tau_np, -(bias + j_b @ v_free_np)))
+    sol = np.linalg.solve(kkt, rhs)
+    expected_v1 = v_free_np + sol[:nv]
+    expected_lam = -sol[nv:]
+    rhs_zero_bias = np.concatenate((tau_np, np.zeros((j_b.shape[0],), dtype=np.float64)))
+    expected_mc_inv = np.linalg.solve(kkt, rhs_zero_bias)[:nv]
+    return {
+        "kkt_post_velocity_relative_difference": _relative_difference(
+            recovered.post_velocity, expected_v1
+        ),
+        "kkt_impulse_relative_difference": _relative_difference(
+            recovered.impulses, expected_lam
+        ),
+        "kkt_constrained_inverse_mass_relative_difference": _relative_difference(
+            constrained_dv, expected_mc_inv
+        ),
+    }
+
+
+def _bilateral_schur_phases(
+    articulation: PreparedReducedArticulation,
+    topology: ArticulatedSparseTopology,
+    loop_graph: PreparedRigidJointGraph,
+    mimics: MimicJointCouplingPlan | None,
+    bil_policy: BilateralSchurPolicy,
+    loop_rows: tuple[int, ...],
+    q: jax.Array,
+    v: jax.Array,
+    v_free: jax.Array,
+    tau_ext: jax.Array,
+    dt: jax.Array,
+    settings: CampaignSettings,
+    stage: _Stage,
+    /,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    def sp_bind(
+        art_: PreparedReducedArticulation, q_: jax.Array, topo_: ArticulatedSparseTopology
+    ) -> Any:
+        return prepare_sparse_articulated_mass(art_, q_, topology=topo_)
+
+    def prep_bil(
+        art_: PreparedReducedArticulation,
+        mass_: Any,
+        q_: jax.Array,
+        v_: jax.Array,
+        dt_: jax.Array,
+        lg_: PreparedRigidJointGraph,
+        mim_: MimicJointCouplingPlan | None,
+    ) -> Any:
+        return prepare_bilateral_constraints(
+            art_,
+            mass_,
+            q_,
+            v_,
+            dt_,
+            loop_graph=lg_,
+            mimics=mim_,
+            policy=bil_policy,
+            loop_row_indices=loop_rows,
+        )
+
+    def mc_inv_mv(bil_: Any, effort_: jax.Array) -> jax.Array:
+        return bil_.constrained_inverse_mass_operator.mv(effort_)
+
+    def recover(bil_: Any, vf_: jax.Array, tau_: jax.Array) -> Any:
+        return recover_bilateral_impulses(bil_, vf_, tau_)
+
+    phases: dict[str, Any] = {}
+    sparse_mass, phases["sparse_mass_bind"], _ = _aot_phase(
+        "bilateral-sparse-mass-bind",
+        sp_bind,
+        (articulation, q, topology),
+        settings,
+        stage,
+    )
+    bilateral, phases["prepare_bilateral_constraints"], _ = _aot_phase(
+        "prepare-bilateral-constraints",
+        prep_bil,
+        (articulation, sparse_mass, q, v, dt, loop_graph, mimics),
+        settings,
+        stage,
+    )
+    constrained_dv, phases["constrained_inverse_mass_action"], _ = _aot_phase(
+        "constrained-inverse-mass-action",
+        mc_inv_mv,
+        (bilateral, tau_ext),
+        settings,
+        stage,
+    )
+    recovered, phases["recover_bilateral_impulses"], _ = _aot_phase(
+        "recover-bilateral-impulses",
+        recover,
+        (bilateral, v_free, tau_ext),
+        settings,
+        stage,
+    )
+    return phases, {
+        "sparse_mass": sparse_mass,
+        "bilateral": bilateral,
+        "constrained_dv": constrained_dv,
+        "recovered": recovered,
+    }
+
+
+def _bilateral_schur_evidence(
+    row: BilateralSchurRow,
+    sparse_mass: Any,
+    bilateral: Any,
+    recovered: Any,
+    kkt_diffs: Mapping[str, float | str],
+    /,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    residual = _real(recovered.constraint_residual)
+    prep_ok = bool(np.asarray(bilateral.successful))
+    rec_ok = bool(np.asarray(recovered.successful))
+    checks: dict[str, bool] = {
+        "sparse_mass_successful": bool(np.asarray(sparse_mass.successful)),
+        "bilateral_prepare_successful": prep_ok,
+        "bilateral_full_rank": not bool(np.asarray(bilateral.evidence.rank_deficient)),
+        "bilateral_recovery_successful": rec_ok,
+        "row_count_matches": bilateral.row_count == row.bilateral_rows,
+        "constraint_residual_within_tolerance": _within(
+            residual, _UNIFIED_BILATERAL_RESIDUAL_TOLERANCE
+        ),
+        "kkt_post_velocity_matches": _within(
+            kkt_diffs["kkt_post_velocity_relative_difference"],
+            _UNIFIED_AGREEMENT_TOLERANCE,
+        ),
+        "kkt_impulse_matches": _within(
+            kkt_diffs["kkt_impulse_relative_difference"], _UNIFIED_AGREEMENT_TOLERANCE
+        ),
+        "kkt_constrained_inverse_mass_matches": _within(
+            kkt_diffs["kkt_constrained_inverse_mass_relative_difference"],
+            _UNIFIED_AGREEMENT_TOLERANCE,
+        ),
+    }
+    failed = sorted(name for name, ok in checks.items() if not ok)
+    evidence = {
+        "prepare_successful": prep_ok,
+        "recovery_successful": rec_ok,
+        "minimum_pivot": _real(bilateral.evidence.minimum_pivot),
+        "condition_estimate": _real(bilateral.evidence.condition_estimate),
+        "rank_deficient": bool(np.asarray(bilateral.evidence.rank_deficient)),
+        "regularization_applied": bool(
+            np.asarray(bilateral.evidence.regularization_applied)
+        ),
+        "prepare_velocity_residual": _real(bilateral.evidence.constraint_residual),
+        "recovery_constraint_residual": residual,
+        "bilateral_work": _real(recovered.bilateral_work),
+        **kkt_diffs,
+    }
+    scientific = {
+        "status": "passed" if not failed else "unsuccessful",
+        "checks": checks,
+        "failed_checks": failed,
+        "residual_tolerance": _UNIFIED_BILATERAL_RESIDUAL_TOLERANCE,
+        "kkt_tolerance": _UNIFIED_AGREEMENT_TOLERANCE,
+    }
+    return evidence, scientific
+
+
+def _bilateral_schur_record(
+    row: BilateralSchurRow, settings: CampaignSettings, stage: _Stage, /
+) -> dict[str, Any]:
+    dtype = np.dtype(np.float64)
+    mimic_count = row.bilateral_rows - row.loop_count
+    stage.name = "host-bilateral-arrays"
+    arrays, host_seconds = measure_host(
+        lambda: _bilateral_tree_arrays(row.nv, row.loop_count, mimic_count, dtype)
+    )
+    stage.name = "bilateral-preparation"
+    (articulation, loop_graph, mimics), prep_seconds = measure_synchronized(
+        lambda: _prepare_bilateral_tree(arrays)
+    )
+    stage.name = "sparse-topology"
+    topology, topo_seconds = measure_synchronized(
+        lambda: ArticulatedSparseTopology.from_articulation(articulation)
+    )
+    transfer = _transfer_record((articulation, loop_graph, topology), stage)
+
+    stage.name = "inputs"
+    nv = articulation.nv
+    rng = np.random.default_rng(_SEED + 100 * row.bilateral_rows + nv)
+    q = jnp.asarray(0.08 * np.sin(np.arange(1, nv + 1, dtype=np.float64)), dtype=dtype)
+    v = jnp.asarray(0.15 * np.cos(np.arange(1, nv + 1, dtype=np.float64)), dtype=dtype)
+    v_free = jnp.asarray(rng.standard_normal(nv) * 0.25, dtype=dtype)
+    tau_ext = jnp.asarray(rng.standard_normal(nv) * 0.5, dtype=dtype)
+    dt = jnp.asarray(_STEP_SECONDS, dtype=dtype)
+    bil_policy = BilateralSchurPolicy(baumgarte_stiffness=0.2)
+    phases, vals = _bilateral_schur_phases(
+        articulation,
+        topology,
+        loop_graph,
+        mimics,
+        bil_policy,
+        tuple(range(row.loop_count)),
+        q,
+        v,
+        v_free,
+        tau_ext,
+        dt,
+        settings,
+        stage,
+    )
+    sparse_mass = vals["sparse_mass"]
+    bilateral = vals["bilateral"]
+    recovered = vals["recovered"]
+    stage.name = "kkt-reference"
+    kkt_diffs = _kkt_bilateral_reference(
+        articulation, q, bilateral, v_free, tau_ext, recovered, vals["constrained_dv"]
+    )
+    evidence, scientific = _bilateral_schur_evidence(
+        row, sparse_mass, bilateral, recovered, kkt_diffs
+    )
+    return {
+        "kind": "unified-bilateral-schur",
+        "row_id": row.row_id,
+        "row": asdict(row),
+        "status": "completed",
+        "identity": {
+            "articulation_prepared_id": articulation.prepared_id,
+            "sparse_mass_id": sparse_mass.mass_id,
+            "bilateral_id": bilateral.bilateral_id,
+            "policy_id": bil_policy.policy_id,
+        },
+        "size": {
+            "generalized_velocities": nv,
+            "bilateral_rows": bilateral.row_count,
+            "loop_rows": row.loop_count,
+            "mimic_rows": mimic_count,
+            "dtype": dtype.name,
+        },
+        "host_phases": {
+            "topology_array_seconds": host_seconds,
+            "preparation_seconds": prep_seconds,
+            "sparse_topology_seconds": topo_seconds,
+            "explicit_transfer": transfer,
+        },
+        "phases": phases,
+        "evidence": evidence,
+        "logical_retained_bytes": {
+            "prepared_articulation": logical_array_bytes(articulation),
+            "prepared_sparse_mass": logical_array_bytes(sparse_mass),
+            "prepared_bilateral": logical_array_bytes(bilateral),
+        },
+        "provider_memory": _PROVIDER_MEMORY,
+        "scientific": scientific,
+    }
+
+
+def _dense_active_mobility(
+    articulation: PreparedReducedArticulation,
+    configuration: jax.Array,
+    active_slots: jax.Array,
+    /,
+) -> jax.Array:
+    count = active_slots.shape[0]
+    mass_matrix = reduced_mass_matrix(articulation, configuration).matrix
+    zero_v = jnp.zeros((articulation.nv,), dtype=configuration.dtype)
+    j_active = jax.jacfwd(
+        lambda vel: articulation.body_velocity_action(configuration, vel)[active_slots]
+    )(zero_v).reshape((6 * count, articulation.nv))
+    solved = jnp.linalg.solve(mass_matrix, j_active.T)
+    return (j_active @ solved).reshape((count, 6, count, 6)).transpose((0, 2, 1, 3))
+
+
+def _active_mobility_phases(
+    articulation: PreparedReducedArticulation,
+    q: jax.Array,
+    active_slots: jax.Array,
+    aba_policy: ArticulatedMassPolicy,
+    settings: CampaignSettings,
+    stage: _Stage,
+    /,
+) -> tuple[dict[str, Any], Any, Any, jax.Array]:
+    def bind(art_: PreparedReducedArticulation, q_: jax.Array) -> Any:
+        return prepare_articulated_mass(art_, q_, policy=aba_policy)
+
+    def extract_only(
+        mass_: Any,
+        art_: PreparedReducedArticulation,
+        q_: jax.Array,
+        slots_: jax.Array,
+    ) -> Any:
+        return extract_active_body_mobility(mass_, art_, q_, slots_)
+
+    def bind_and_extract(
+        art_: PreparedReducedArticulation, q_: jax.Array, slots_: jax.Array
+    ) -> Any:
+        mass_ = prepare_articulated_mass(art_, q_, policy=aba_policy)
+        return extract_active_body_mobility(mass_, art_, q_, slots_)
+
+    phases: dict[str, Any] = {}
+    mass_aba, phases["mass_bind"], _ = _aot_phase(
+        "mobility-mass-bind", bind, (articulation, q), settings, stage
+    )
+    mobility, phases["extract_active_body_mobility"], _ = _aot_phase(
+        "extract-active-body-mobility",
+        extract_only,
+        (mass_aba, articulation, q, active_slots),
+        settings,
+        stage,
+    )
+    _, phases["bind_and_extract_mobility"], _ = _aot_phase(
+        "bind-and-extract-mobility",
+        bind_and_extract,
+        (articulation, q, active_slots),
+        settings,
+        stage,
+    )
+    dense_mob, phases["dense_mass_mobility_reference"], _ = _aot_phase(
+        "dense-mass-mobility-reference",
+        _dense_active_mobility,
+        (articulation, q, active_slots),
+        settings,
+        stage,
+    )
+    return phases, mass_aba, mobility, dense_mob
+
+
+def _active_mobility_record(
+    row: ActiveMobilityRow, settings: CampaignSettings, stage: _Stage, /
+) -> dict[str, Any]:
+    dtype = np.dtype(np.float64)
+    stage.name = "host-topology-arrays"
+    arrays, host_seconds = measure_host(lambda: _floating_tree_arrays(row.nv, dtype))
+    stage.name = "plan-construction"
+    plans, plan_seconds = measure_synchronized(lambda: _floating_tree_plans(arrays))
+    stage.name = "articulation-preparation"
+    articulation, prep_seconds = measure_synchronized(
+        lambda: _prepare_floating_tree(plans, arrays)
+    )
+    transfer = _transfer_record(articulation, stage)
+
+    stage.name = "inputs"
+    nv = articulation.nv
+    active_count = row.active_body_count
+    v_perturb = jnp.asarray(
+        0.12 * np.sin(np.arange(1, nv + 1, dtype=np.float64)), dtype=dtype
+    )
+    q = articulation.integrate_configuration(
+        articulation.reference_configuration(),
+        v_perturb,
+        jnp.asarray(1.0, dtype=dtype),
+    )
+    active_slots = jnp.asarray(
+        _body_capacity_slots(articulation, arrays.tip_body_ids[:active_count]),
+        dtype=jnp.int32,
+    )
+    aba_policy = ArticulatedMassPolicy(maximum_rhs=max(64, 6 * active_count))
+    phases, mass_aba, mobility, dense_mob = _active_mobility_phases(
+        articulation, q, active_slots, aba_policy, settings, stage
+    )
+
+    mob_np = np.asarray(mobility.mobility, dtype=np.float64)
+    sym_diff = _relative_difference(mob_np, mob_np.transpose((1, 0, 3, 2)))
+    dense_diff = _relative_difference(mob_np, dense_mob)
+    dense_np = np.asarray(dense_mob, dtype=np.float64)
+    dense_diag = np.stack([dense_np[i, i] for i in range(active_count)], axis=0)
+    diag_diff = _relative_difference(mobility.diagonal_mobility, dense_diag)
+    mob_ok = bool(np.asarray(mobility.successful)) and bool(np.asarray(mobility.finite))
+    checks: dict[str, bool] = {
+        "mass_bind_successful": bool(np.asarray(mass_aba.successful)),
+        "mobility_successful": mob_ok,
+        "mobility_symmetric": _within(sym_diff, _UNIFIED_AGREEMENT_TOLERANCE),
+        "mobility_matches_dense": _within(dense_diff, _UNIFIED_AGREEMENT_TOLERANCE),
+        "diagonal_blocks_match_dense": _within(diag_diff, _UNIFIED_AGREEMENT_TOLERANCE),
+    }
+    failed = sorted(name for name, ok in checks.items() if not ok)
+    matched = not failed
+    return {
+        "kind": "unified-active-mobility",
+        "row_id": row.row_id,
+        "row": asdict(row),
+        "status": "completed",
+        "identity": {
+            "articulation_prepared_id": articulation.prepared_id,
+            "aba_mass_id": mass_aba.mass_id,
+        },
+        "size": {
+            "root_motion": "free",
+            "generalized_velocities": nv,
+            "active_body_count": active_count,
+            "spatial_rows": 6 * active_count,
+            "dtype": dtype.name,
+        },
+        "host_phases": {
+            "topology_array_seconds": host_seconds,
+            "plan_construction_seconds": plan_seconds,
+            "articulation_preparation_seconds": prep_seconds,
+            "explicit_transfer": transfer,
+        },
+        "phases": phases,
+        "comparisons": {
+            "dense_over_bind_and_extract_warm_median": _ratio(
+                phases["dense_mass_mobility_reference"],
+                phases["bind_and_extract_mobility"],
+                matched,
+                "active-body mobility extraction failed or disagreed with dense reference",
+            ),
+            "dense_over_extract_only_warm_median": _ratio(
+                phases["dense_mass_mobility_reference"],
+                phases["extract_active_body_mobility"],
+                matched,
+                "active-body mobility extraction failed or disagreed with dense reference",
+            ),
+        },
+        "evidence": {
+            "mass_status": _enum_namer(ArticulatedMassStatus)(
+                int(np.asarray(mass_aba.status))
+            ),
+            "mobility_successful": mob_ok,
+            "symmetry_relative_residual": sym_diff,
+            "dense_reference_relative_difference": dense_diff,
+            "diagonal_blocks_relative_difference": diag_diff,
+        },
+        "logical_retained_bytes": {
+            "prepared_articulation": logical_array_bytes(articulation),
+            "prepared_mass": logical_array_bytes(mass_aba),
+            "active_mobility_result": logical_array_bytes(mobility),
+            "dense_matrix_equivalent": nv * nv * dtype.itemsize,
+        },
+        "provider_memory": _PROVIDER_MEMORY,
+        "scientific": {
+            "status": "passed" if not failed else "unsuccessful",
+            "checks": checks,
+            "failed_checks": failed,
+            "tolerance": _UNIFIED_AGREEMENT_TOLERANCE,
+        },
+    }
+
+
+def _world_slider_model() -> NativeRobotModel:
+    """Single-DOF vertical sphere slider above z = 0 with no joint stops."""
+
+    bodies = RobotNameIDMap(("base", "slider"))
+    _, slider = bodies.ids
+    radius = 0.1
+    collision = RobotCollisionGeometryPlan(
+        RobotNameIDMap(("ball",)),
+        (ArticulatedPrimitiveKind.SPHERE,),
+        np.asarray([slider], dtype=np.int64),
+        np.zeros((1, 3), dtype=np.float64),
+        np.zeros((1, 3), dtype=np.float64),
+        np.asarray([radius], dtype=np.float64),
+        np.asarray([1], dtype=np.int64),
+        materials=_materials(),
+        **_floor(),
+    )
+    return lower_native_robot_tree(
+        "benchmark-world-slider",
+        bodies,
+        np.asarray([10.0, 2.0], dtype=np.float64),
+        np.tile(0.1 * np.eye(3, dtype=np.float64), (2, 1, 1)),
+        np.asarray([[0.0, 0.0, -1.0], [0.0, 0.0, radius]], dtype=np.float64),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64), (2, 1)),
+        "base",
+        (NativeTreeJoint("lift", "prismatic", "base", "slider", axis=(0.0, 0.0, 1.0)),),
+        DimensionalScaleContract.si(),
+        _frame(int(slider)),
+        collision=collision,
+    )
+
+
+def _world_pendulum_model() -> NativeRobotModel:
+    """Single-DOF horizontal hinge pendulum with tip sphere above z = -0.5."""
+
+    bodies = RobotNameIDMap(("base", "link"))
+    _, link = bodies.ids
+    collision = RobotCollisionGeometryPlan(
+        RobotNameIDMap(("tip",)),
+        (ArticulatedPrimitiveKind.SPHERE,),
+        np.asarray([link], dtype=np.int64),
+        np.zeros((1, 3), dtype=np.float64),
+        np.zeros((1, 3), dtype=np.float64),
+        np.asarray([0.1], dtype=np.float64),
+        np.asarray([1], dtype=np.int64),
+        materials=RobotContactMaterialTable(
+            np.asarray([[1, 1]], dtype=np.int64),
+            np.asarray([0.5], dtype=np.float64),
+            np.asarray([0.4], dtype=np.float64),
+        ),
+        plane_names=RobotNameIDMap(("floor",)),
+        plane_normals=np.asarray([[0.0, 0.0, 1.0]], dtype=np.float64),
+        plane_offsets=np.asarray([-0.5], dtype=np.float64),
+        plane_material_ids=np.asarray([1], dtype=np.int64),
+    )
+    return lower_native_robot_tree(
+        "benchmark-world-pendulum",
+        bodies,
+        np.asarray([10.0, 1.0], dtype=np.float64),
+        np.tile(0.05 * np.eye(3, dtype=np.float64), (2, 1, 1)),
+        np.asarray([[0.0, 0.0, -1.0], [1.0, 0.0, 0.0]], dtype=np.float64),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64), (2, 1)),
+        "base",
+        (
+            NativeTreeJoint(
+                "swing",
+                "hinge",
+                "base",
+                "link",
+                anchor=(0.0, 0.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+        ),
+        DimensionalScaleContract.si(),
+        _frame(int(link)),
+        collision=collision,
+    )
+
+
+def _unified_step_policy(
+    step_mode: _UnifiedStepMode, /
+) -> ArticulatedContactStepPolicy | VelocityLevelArticulatedStepPolicy:
+    match step_mode:
+        case "certified":
+            return _native_step_policy()
+        case "velocity-coupled-pgs":
+            return VelocityLevelArticulatedStepPolicy(
+                velocity_iterations=16,
+                position_iterations=6,
+                speculative_margin=0.01,
+                use_sparse_mass=True,
+                use_mosaic_pgs=False,
+            )
+        case "velocity-mosaic-pgs":
+            return VelocityLevelArticulatedStepPolicy(
+                velocity_iterations=16,
+                position_iterations=6,
+                speculative_margin=0.01,
+                use_sparse_mass=True,
+                use_mosaic_pgs=True,
+            )
+        case unreachable:
+            assert_never(unreachable)
+
+
+def _build_world_plant(
+    model: NativeRobotModel,
+    step_policy: ArticulatedContactStepPolicy | VelocityLevelArticulatedStepPolicy,
+    q0: Sequence[float],
+    v0: Sequence[float],
+    /,
+    *,
+    enable_overrides: bool,
+) -> PreparedArticulatedPlant:
+    plan = NativeArticulatedPlantPlan(
+        step_policy,
+        gravity=np.asarray([0.0, 0.0, -9.81], dtype=np.float64),
+        actuation_mode=ArticulatedActuationMode.GENERALIZED_EFFORT,
+        initial_lifted_configuration=np.asarray(q0, dtype=np.float64),
+        initial_velocity=np.asarray(v0, dtype=np.float64),
+        case_ndim=1,
+        parameter_case_ndim=1 if enable_overrides else 0,
+        enable_parameter_overrides=enable_overrides,
+        search_backend="exhaustive",
+        activation_distance=0.05,
+        route_capacities=(0, 0, 0, 0, 1, 0),
+    )
+    return prepare_articulated_plant(model, plan)
+
+
+def _per_case_override_parameters(
+    plant: PreparedArticulatedPlant, world_count: int, /
+) -> Any:
+    dtype = np.dtype(plant.contact_step.dtype)
+    body_count = plant.model.articulation.graph.bodies.capacity
+    mass_scales = jnp.linspace(0.8, 1.3, world_count, dtype=dtype)
+    fric_scales = jnp.linspace(0.9, 1.1, world_count, dtype=dtype)
+    gravity = jnp.broadcast_to(
+        jnp.asarray([0.0, 0.0, -9.81], dtype=dtype), (world_count, 3)
+    )
+    return plant.bind_parameters(
+        ArticulatedPlantParameters(
+            gravity,
+            body_mass_scale=jnp.broadcast_to(
+                mass_scales[:, None], (world_count, body_count)
+            ),
+            body_inertia_scale=jnp.ones((world_count, body_count), dtype=dtype),
+            static_friction_scale=fric_scales,
+            dynamic_friction_scale=fric_scales,
+            joint_damping_scale=jnp.ones((world_count,), dtype=dtype),
+            motor_gear_scale=jnp.ones((world_count,), dtype=dtype),
+        )
+    )
+
+
+def _world_scaling_step_evidence(
+    step_mode: _UnifiedStepMode, result: Any, source: PlantRuntimeState, /
+) -> dict[str, Any]:
+    step = result.evidence.step
+    namer = (
+        _plant_status_name if step_mode == "certified" else _velocity_plant_status_name
+    )
+    base: dict[str, Any] = {
+        "successful_worlds": _count(result.successful),
+        "plant_status": _histogram(result.status, namer),
+        "step_status": _histogram(step.status, namer),
+        "rollback": _rollback_evidence(source, result),
+    }
+    if step_mode == "certified":
+        segment = step.last_segment
+        base["covered_fraction_min"] = _reduce(step.covered_fraction, np.min)
+        base["accepted_segments_max"] = _reduce(step.accepted_segments, np.max)
+        base["active_contacts_total"] = _count(segment.active_contact_count)
+    else:
+        ev = step.evidence
+        base["active_contacts_total"] = _count(ev.active_contact_count)
+        base["maximum_penetration_max"] = _reduce(ev.maximum_penetration, np.max)
+        base["momentum_residual_energy_max"] = _reduce(
+            ev.momentum_residual_energy, np.max
+        )
+        base["split_position_correction_norm_max"] = _reduce(
+            ev.split_position_correction_norm, np.max
+        )
+    return base
+
+
+def _world_throughput(
+    world_count: int, accepted_worlds: int, phase: Mapping[str, Any], /
+) -> dict[str, Any]:
+    warm_median = _warm_median(phase)
+    return {
+        "world_count": world_count,
+        "accepted_worlds": accepted_worlds,
+        "acceptance_rate": accepted_worlds / float(world_count),
+        "worlds_per_warm_second": (
+            None if warm_median is None else world_count / warm_median
+        ),
+        "accepted_worlds_per_warm_second": (
+            None if warm_median is None else accepted_worlds / warm_median
+        ),
+    }
+
+
+def _world_scaling_record(
+    row: WorldScalingRow, settings: CampaignSettings, stage: _Stage, /
+) -> dict[str, Any]:
+    stage.name = "host-model-construction"
+    model, model_seconds = measure_synchronized(_world_slider_model)
+    policy = _unified_step_policy(row.step_mode)
+    stage.name = "plant-preparation"
+    plant, prep_seconds = measure_synchronized(
+        lambda: _build_world_plant(model, policy, (0.0,), (-0.2,), enable_overrides=False)
+    )
+    transfer = _transfer_record(plant, stage)
+    dtype = np.dtype(plant.contact_step.dtype)
+    worlds = row.world_count
+    parameters = plant.bind_parameters()
+    keys = jax.random.split(jax.random.key(_SEED), worlds)
+    times = jnp.zeros((worlds,), dtype=dtype)
+    stage.name = "plant-reset"
+    reset_result, reset_seconds = measure_synchronized(
+        lambda: plant.reset(keys, parameters, case_shape=(worlds,), initial_time=times)
+    )
+    source = reset_result.accepted_state
+    context = PlantStepContext(
+        source.time, source.time + _STEP_SECONDS, source.step_index
+    )
+    command = ArticulatedPlantCommand(
+        jnp.zeros((worlds, plant.contact_step.actuation_size), dtype=dtype)
+    )
+
+    def plant_step(
+        plant_: PreparedArticulatedPlant,
+        context_: PlantStepContext,
+        source_: PlantRuntimeState,
+        command_: ArticulatedPlantCommand,
+        parameters_: Any,
+    ) -> Any:
+        return plant_.step(context_, source_, command_, parameters_)
+
+    phases: dict[str, Any] = {}
+    step_result, phases["plant_step"], _ = _aot_phase(
+        f"world-scaling-{row.step_mode}",
+        plant_step,
+        (plant, context, source, command, parameters),
+        settings,
+        stage,
+    )
+    reset_ok = _count(reset_result.successful)
+    step_ev = _world_scaling_step_evidence(row.step_mode, step_result, source)
+    accepted = step_ev["successful_worlds"]
+    reasons: list[str] = []
+    if reset_ok < worlds:
+        reasons.append(f"reset accepted {reset_ok} of {worlds} worlds")
+    if accepted < worlds:
+        reasons.append(f"step accepted {accepted} of {worlds} worlds")
+    if step_ev["active_contacts_total"] < worlds:
+        reasons.append(
+            f"active contacts {step_ev['active_contacts_total']} below world count {worlds}"
+        )
+    if not step_ev["rollback"]["verified"]:
+        reasons.append("failed world mutated accepted state")
+    law_name = (
+        _UNIFIED_LAW_DISCLAIMER["certified_formulation"]
+        if row.step_mode == "certified"
+        else _UNIFIED_LAW_DISCLAIMER["velocity_level_formulation"]
+    )
+    return {
+        "kind": "unified-world-scaling",
+        "row_id": row.row_id,
+        "row": asdict(row),
+        "status": "completed",
+        "law": {
+            "declared": law_name,
+            "step_mode": row.step_mode,
+            **_UNIFIED_LAW_DISCLAIMER,
+        },
+        "identity": {
+            "plant_id": plant.plant_id,
+            "pool_execution_signature_id": pool_execution_signature(plant).signature_id,
+            "step_policy_id": policy.policy_id,
+        },
+        "size": {
+            "step_mode": row.step_mode,
+            "world_count": worlds,
+            "generalized_velocities": plant.model.articulation.nv,
+            "contact_capacity": plant.contact_step.contact_capacity,
+            "step_seconds": _STEP_SECONDS,
+            "dtype": dtype.name,
+        },
+        "host_phases": {
+            "model_construction_seconds": model_seconds,
+            "plant_preparation_seconds": prep_seconds,
+            "plant_reset_seconds": reset_seconds,
+            "explicit_transfer": transfer,
+        },
+        "phases": phases,
+        "throughput": _world_throughput(worlds, accepted, phases["plant_step"]),
+        "evidence": {
+            "reset_successful_worlds": reset_ok,
+            "acceptance_rate": accepted / float(worlds),
+            **step_ev,
+        },
+        "logical_retained_bytes": {
+            "prepared_plant": logical_array_bytes(plant),
+            "runtime_state": logical_array_bytes(source),
+            "bound_parameters": logical_array_bytes(parameters),
+        },
+        "provider_memory": _PROVIDER_MEMORY,
+        "scientific": {
+            "status": "passed" if not reasons else "unsuccessful",
+            "reasons": reasons,
+        },
+    }
+
+
+def _workset_world_split(total_worlds: int, /) -> tuple[int, int, int]:
+    if total_worlds < 3:
+        raise ValueError("HeterogeneousWorksetRow requires world_count >= 3.")
+    slider_a = max(1, total_worlds // 4)
+    slider_b = max(1, total_worlds // 4)
+    pendulum = total_worlds - slider_a - slider_b
+    return slider_a, slider_b, pendulum
+
+
+def _workset_acceptance(result: Any, /) -> tuple[int, int, dict[str, dict[str, int]]]:
+    accepted = 0
+    total = 0
+    histograms: dict[str, dict[str, int]] = {}
+    for semantic_id, member_result in zip(
+        result.semantic_ids, result.results, strict=True
+    ):
+        ok_arr = np.asarray(member_result.successful, dtype=np.bool_).reshape(-1)
+        accepted += int(np.sum(ok_arr))
+        total += ok_arr.size
+        histograms[semantic_id] = _histogram(
+            member_result.status, _velocity_plant_status_name
+        )
+    return accepted, total, histograms
+
+
+def _prepare_workset_benchmark(
+    total_worlds: int,
+    policy: ArticulatedContactStepPolicy | VelocityLevelArticulatedStepPolicy,
+    stage: _Stage,
+    /,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    w_sa, w_sb, w_p = _workset_world_split(total_worlds)
+    stage.name = "host-model-construction"
+    (slider_model, pendulum_model), model_seconds = measure_synchronized(
+        lambda: (_world_slider_model(), _world_pendulum_model())
+    )
+    stage.name = "plant-and-workset-preparation"
+
+    def prepare_all() -> tuple[
+        PreparedArticulatedPlant,
+        PreparedArticulatedPlant,
+        PreparedHeterogeneousArticulatedWorkset,
+    ]:
+        sp = _build_world_plant(
+            slider_model, policy, (0.0,), (-0.2,), enable_overrides=True
+        )
+        pp = _build_world_plant(
+            pendulum_model, policy, (0.1,), (0.5,), enable_overrides=True
+        )
+        ws = HeterogeneousArticulatedWorksetPlan(
+            (
+                HeterogeneousWorksetMember("slider-a", sp, world_count=w_sa),
+                HeterogeneousWorksetMember("slider-b", sp, world_count=w_sb),
+                HeterogeneousWorksetMember("pendulum-0", pp, world_count=w_p),
+            )
+        ).prepare()
+        return sp, pp, ws
+
+    (slider_plant, pendulum_plant, workset), prep_seconds = measure_synchronized(
+        prepare_all
+    )
+    transfer = _transfer_record((slider_plant, pendulum_plant, workset), stage)
+    dtype = np.dtype(slider_plant.contact_step.dtype)
+    homo_params = _per_case_override_parameters(slider_plant, total_worlds)
+    homo_keys = jax.random.split(jax.random.key(_SEED), total_worlds)
+    homo_times = jnp.zeros((total_worlds,), dtype=dtype)
+    stage.name = "homogeneous-reset"
+    homo_reset, homo_reset_seconds = measure_synchronized(
+        lambda: slider_plant.reset(
+            homo_keys, homo_params, case_shape=(total_worlds,), initial_time=homo_times
+        )
+    )
+    ws_params = {
+        "slider-a": _per_case_override_parameters(slider_plant, w_sa),
+        "slider-b": _per_case_override_parameters(slider_plant, w_sb),
+        "pendulum-0": _per_case_override_parameters(pendulum_plant, w_p),
+    }
+    ws_cmds = {
+        "slider-a": ArticulatedPlantCommand(jnp.zeros((w_sa, 1), dtype=dtype)),
+        "slider-b": ArticulatedPlantCommand(jnp.zeros((w_sb, 1), dtype=dtype)),
+        "pendulum-0": ArticulatedPlantCommand(jnp.full((w_p, 1), 0.2, dtype=dtype)),
+    }
+    stage.name = "workset-reset"
+    ws_reset, ws_reset_seconds = measure_synchronized(
+        lambda: workset.reset(jax.random.key(_SEED), parameters_by_id=ws_params)
+    )
+    host_phases = {
+        "model_construction_seconds": model_seconds,
+        "preparation_seconds": prep_seconds,
+        "homogeneous_reset_seconds": homo_reset_seconds,
+        "workset_reset_seconds": ws_reset_seconds,
+        "explicit_transfer": transfer,
+    }
+    bundle = {
+        "slider_plant": slider_plant,
+        "pendulum_plant": pendulum_plant,
+        "workset": workset,
+        "homo_params": homo_params,
+        "homo_reset": homo_reset,
+        "ws_params": ws_params,
+        "ws_cmds": ws_cmds,
+        "ws_reset": ws_reset,
+        "member_counts": {"slider-a": w_sa, "slider-b": w_sb, "pendulum-0": w_p},
+        "dtype": dtype,
+    }
+    return bundle, host_phases
+
+
+def _workset_step_phases(
+    bundle: Mapping[str, Any],
+    total_worlds: int,
+    settings: CampaignSettings,
+    stage: _Stage,
+    /,
+) -> tuple[dict[str, Any], Any, Any]:
+    slider_plant = bundle["slider_plant"]
+    homo_state = bundle["homo_reset"].accepted_state
+    dtype = bundle["dtype"]
+    homo_ctx = PlantStepContext(
+        homo_state.time, homo_state.time + _STEP_SECONDS, homo_state.step_index
+    )
+    homo_cmd = ArticulatedPlantCommand(jnp.zeros((total_worlds, 1), dtype=dtype))
+    dt_arr = jnp.asarray(_STEP_SECONDS, dtype=dtype)
+
+    def homo_step(
+        plant_: PreparedArticulatedPlant,
+        ctx_: PlantStepContext,
+        state_: PlantRuntimeState,
+        cmd_: ArticulatedPlantCommand,
+        params_: Any,
+    ) -> Any:
+        return plant_.step(ctx_, state_, cmd_, params_)
+
+    def ws_step(
+        ws_: PreparedHeterogeneousArticulatedWorkset,
+        states_: tuple[Any, ...],
+        cmds_: dict[str, ArticulatedPlantCommand],
+        params_: dict[str, Any],
+        step_size_: jax.Array,
+    ) -> Any:
+        return ws_.step(states_, cmds_, step_size=step_size_, parameters_by_id=params_)
+
+    phases: dict[str, Any] = {}
+    homo_res, phases["homogeneous_plant_step"], _ = _aot_phase(
+        "homogeneous-override-step",
+        homo_step,
+        (slider_plant, homo_ctx, homo_state, homo_cmd, bundle["homo_params"]),
+        settings,
+        stage,
+    )
+    ws_res, phases["heterogeneous_workset_step"], _ = _aot_phase(
+        "heterogeneous-workset-override-step",
+        ws_step,
+        (
+            bundle["workset"],
+            bundle["ws_reset"].states,
+            bundle["ws_cmds"],
+            bundle["ws_params"],
+            dt_arr,
+        ),
+        settings,
+        stage,
+    )
+    return phases, homo_res, ws_res
+
+
+def _heterogeneous_workset_record(
+    row: HeterogeneousWorksetRow, settings: CampaignSettings, stage: _Stage, /
+) -> dict[str, Any]:
+    total_worlds = row.world_count
+    policy = _unified_step_policy("velocity-mosaic-pgs")
+    bundle, host_phases = _prepare_workset_benchmark(total_worlds, policy, stage)
+    phases, homo_res, ws_res = _workset_step_phases(bundle, total_worlds, settings, stage)
+
+    slider_plant = bundle["slider_plant"]
+    pendulum_plant = bundle["pendulum_plant"]
+    workset = bundle["workset"]
+    homo_accepted = _count(homo_res.successful)
+    ws_accepted, ws_total, ws_hist = _workset_acceptance(ws_res)
+    homo_impulses = np.asarray(
+        homo_res.accepted_state.payload.sensors.contact_normal_impulse, dtype=np.float64
+    ).reshape((total_worlds, -1))
+    override_spread = float(np.ptp(np.sum(homo_impulses, axis=-1)))
+    distinct_sigs = (
+        articulated_workset_signature(slider_plant).signature_id
+        != articulated_workset_signature(pendulum_plant).signature_id
+    )
+    checks: dict[str, bool] = {
+        "distinct_embodiment_signatures": distinct_sigs,
+        "same_signature_pair_grouped": workset.signature_group_count == 2,
+        "homogeneous_reset_accepted": _count(bundle["homo_reset"].successful)
+        == total_worlds,
+        "workset_reset_accepted": bool(np.asarray(bundle["ws_reset"].all_successful)),
+        "homogeneous_step_accepted": homo_accepted == total_worlds,
+        "workset_step_accepted": ws_accepted == total_worlds and ws_total == total_worlds,
+        "dynamic_mass_overrides_effective": override_spread > 1.0e-3,
+    }
+    failed = sorted(name for name, ok in checks.items() if not ok)
+    return {
+        "kind": "unified-heterogeneous-workset",
+        "row_id": row.row_id,
+        "row": asdict(row),
+        "status": "completed",
+        "law": {
+            "declared": _UNIFIED_LAW_DISCLAIMER["velocity_level_formulation"],
+            "step_mode": "velocity-mosaic-pgs",
+            **_UNIFIED_LAW_DISCLAIMER,
+        },
+        "identity": {
+            "slider_signature_id": articulated_workset_signature(
+                slider_plant
+            ).signature_id,
+            "pendulum_signature_id": articulated_workset_signature(
+                pendulum_plant
+            ).signature_id,
+            "workset_id": workset.workset_id,
+            "step_policy_id": policy.policy_id,
+        },
+        "size": {
+            "total_worlds": total_worlds,
+            "member_world_counts": bundle["member_counts"],
+            "member_count": workset.plan.member_count,
+            "signature_group_count": workset.signature_group_count,
+            "enable_parameter_overrides": True,
+            "step_seconds": _STEP_SECONDS,
+            "dtype": bundle["dtype"].name,
+        },
+        "host_phases": host_phases,
+        "phases": phases,
+        "throughput": {
+            "homogeneous": _world_throughput(
+                total_worlds, homo_accepted, phases["homogeneous_plant_step"]
+            ),
+            "heterogeneous_workset": _world_throughput(
+                total_worlds, ws_accepted, phases["heterogeneous_workset_step"]
+            ),
+        },
+        "evidence": {
+            "homogeneous_status": _histogram(
+                homo_res.status, _velocity_plant_status_name
+            ),
+            "workset_member_status": ws_hist,
+            "dynamic_override_impulse_spread_ns": override_spread,
+        },
+        "logical_retained_bytes": {
+            "slider_plant": logical_array_bytes(slider_plant),
+            "pendulum_plant": logical_array_bytes(pendulum_plant),
+            "prepared_workset": logical_array_bytes(workset),
+            "homogeneous_state": logical_array_bytes(bundle["homo_reset"].accepted_state),
+            "workset_states": logical_array_bytes(bundle["ws_reset"].states),
+            "homogeneous_parameters": logical_array_bytes(bundle["homo_params"]),
+            "workset_parameters": logical_array_bytes(bundle["ws_params"]),
+        },
+        "provider_memory": _PROVIDER_MEMORY,
+        "scientific": {
+            "status": "passed" if not failed else "unsuccessful",
+            "checks": checks,
+            "failed_checks": failed,
+        },
+    }
+
+
 # ------------------------------------------------------------ campaign
 
 
 def _campaign_rows(
     campaign: _Campaign, /
-) -> tuple[tuple[MassRow, ...], tuple[NativeRow, ...]]:
+) -> tuple[tuple[MassRow, ...], tuple[NativeRow, ...], tuple[_UnifiedRow, ...]]:
     if campaign == "quick":
-        return _QUICK_MASS_ROWS, _QUICK_NATIVE_ROWS
-    return _SCALING_MASS_ROWS, _SCALING_NATIVE_ROWS
+        return _QUICK_MASS_ROWS, _QUICK_NATIVE_ROWS, _QUICK_UNIFIED_ROWS
+    return _SCALING_MASS_ROWS, _SCALING_NATIVE_ROWS, _SCALING_UNIFIED_ROWS
 
 
 def _selected_rows(
     campaign: _Campaign, section: _Section, row_ids: Sequence[str], /
-) -> tuple[MassRow | NativeRow, ...]:
-    mass_rows, native_rows = _campaign_rows(campaign)
-    rows: list[MassRow | NativeRow] = []
+) -> tuple[_AnyRow, ...]:
+    mass_rows, native_rows, unified_rows = _campaign_rows(campaign)
+    rows: list[_AnyRow] = []
     if section in ("all", "mass"):
         rows.extend(mass_rows)
     if section in ("all", "native"):
         rows.extend(native_rows)
+    if section in ("all", "unified"):
+        rows.extend(unified_rows)
     if not row_ids:
         return tuple(rows)
     requested = set(row_ids)
@@ -2568,21 +4586,60 @@ def _selected_rows(
     return tuple(row for row in rows if row.row_id in requested)
 
 
-def _run_row(row: MassRow | NativeRow, settings: CampaignSettings, /) -> dict[str, Any]:
+def _row_kind(row: _AnyRow, /) -> str:
+    match row:
+        case MassRow():
+            return "prepared-mass"
+        case NativeRow():
+            return "native-plant"
+        case SparseMassRow():
+            return "unified-sparse-mass"
+        case BilateralSchurRow():
+            return "unified-bilateral-schur"
+        case ActiveMobilityRow():
+            return "unified-active-mobility"
+        case WorldScalingRow():
+            return "unified-world-scaling"
+        case HeterogeneousWorksetRow():
+            return "unified-heterogeneous-workset"
+        case unreachable:
+            assert_never(unreachable)
+
+
+def _dispatch_row(
+    row: _AnyRow, settings: CampaignSettings, stage: _Stage, /
+) -> dict[str, Any]:
+    match row:
+        case MassRow():
+            return _mass_record(row, settings, stage)
+        case NativeRow():
+            return _native_record(row, settings, stage)
+        case SparseMassRow():
+            return _sparse_mass_record(row, settings, stage)
+        case BilateralSchurRow():
+            return _bilateral_schur_record(row, settings, stage)
+        case ActiveMobilityRow():
+            return _active_mobility_record(row, settings, stage)
+        case WorldScalingRow():
+            return _world_scaling_record(row, settings, stage)
+        case HeterogeneousWorksetRow():
+            return _heterogeneous_workset_record(row, settings, stage)
+        case unreachable:
+            assert_never(unreachable)
+
+
+def _run_row(row: _AnyRow, settings: CampaignSettings, /) -> dict[str, Any]:
     stage = _Stage()
     jax.clear_caches()
     started = time.perf_counter_ns()
     try:
-        if isinstance(row, MassRow):
-            record = _mass_record(row, settings, stage)
-        else:
-            record = _native_record(row, settings, stage)
+        record = _dispatch_row(row, settings, stage)
     except Exception as error:
         status = _refusal_status(error)
         if status is None:
             raise
         record = {
-            "kind": "prepared-mass" if isinstance(row, MassRow) else "native-plant",
+            "kind": _row_kind(row),
             "row_id": row.row_id,
             "row": asdict(row),
             "status": status,
@@ -2723,13 +4780,16 @@ def run_campaign(
             "scientific_unsuccessful": scientific.count("unsuccessful"),
             "scientific_not_evaluated": scientific.count("not-evaluated"),
         },
+        "law_disclaimer": _UNIFIED_LAW_DISCLAIMER,
         "interpretation": (
             "Capacity-local diagnostic rows. Phase times are separate measurements; "
             "AOT cold end-to-end is the sum of its measured phases and canonical "
             "first calls are measured whole. Time ratios appear only for successful, "
-            "numerically matched work. Same-model smooth measurements (mass and "
-            "baseline rows) are separate from native-contact throughput, which is "
-            "native hard-contact physics with no provider-law equivalence."
+            "numerically matched work. Same-model smooth measurements (mass, sparse "
+            "mass, bilateral Schur, active mobility, and baseline rows) are separate "
+            "from contact-plant throughput. Certified position-level hard contact and "
+            "opt-in velocity-level split-impulse PGS are distinct formulations with "
+            "no equivalence claimed between them or with any external contact law."
         ),
     }
 
@@ -2737,9 +4797,9 @@ def run_campaign(
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Benchmark native fixed-base reduced articulation. Without --campaign "
-            "the legacy smooth suite runs; --campaign runs phase-separated mass and "
-            "native contact plant rows."
+            "Benchmark native reduced articulation. Without --campaign the legacy "
+            "smooth suite runs; --campaign runs phase-separated mass, native contact "
+            "plant, and unified Wave 2/3 scaling rows."
         )
     )
     parser.add_argument(
@@ -2753,7 +4813,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=None,
         help="run the bounded quick rows or the explicit scaling rows",
     )
-    parser.add_argument("--section", choices=("all", "mass", "native"), default="all")
+    parser.add_argument(
+        "--section", choices=("all", "mass", "native", "unified"), default="all"
+    )
     parser.add_argument(
         "--row",
         action="append",

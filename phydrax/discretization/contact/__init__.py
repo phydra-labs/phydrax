@@ -28,6 +28,7 @@ _DEFERRED_EXPORTS = {
     "prepare_contact_stencil_batch": "._stencils",
     "empty_contact_stencil_batch": "._stencils",
     "pack_contact_stencil_batch": "._stencils",
+    "ContactCapacityWatermarks": "._search",
     "ContactRouteLayouts": "._search",
     "HostContactSearchEvidence": "._search",
     "HostContactSearchResult": "._search",
@@ -321,6 +322,7 @@ if TYPE_CHECKING:
     )
     from ._search import (
         ContactCandidateEpoch,
+        ContactCapacityWatermarks,
         ContactRouteLayouts,
         ContactSearchLimits,
         ContactSearchStatus,
@@ -507,6 +509,7 @@ __all__ = [
     "ContactRouteKeySchema",
     "ContactStencilLayout",
     "ContactStencilPacking",
+    "ContactCapacityWatermarks",
     "ContactRouteLayouts",
     "HostContactSearchEvidence",
     "HostContactSearchResult",

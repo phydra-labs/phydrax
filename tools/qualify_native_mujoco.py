@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -57,7 +58,13 @@ from phydrax.applications.contact._articulated_step import (
     ArticulatedContactStepPolicy,
 )
 from phydrax.applications.contact._cone import ContactConeSolverPlan
-from phydrax.applications.robotics import mjx_availability
+from phydrax.applications.robotics import (
+    analyze_rollout_health,
+    diagnose_initial_model_health,
+    InitialModelHealthReport,
+    mjx_availability,
+    RolloutHealthReport,
+)
 from phydrax.applications.robotics._articulated_plant import (
     ArticulatedPlantCommand,
     NativeArticulatedPlantPlan,
@@ -850,6 +857,90 @@ def _check(name: str, passed: bool, /, **values: float) -> dict[str, object]:
     return {"quantity": name, "passed": bool(passed), **values}
 
 
+def _finite_or_none(value: object, /) -> float | None:
+    number = float(np.asarray(value, dtype=np.float64))
+    return number if math.isfinite(number) else None
+
+
+def _initial_model_health_summary(
+    report: InitialModelHealthReport, /
+) -> dict[str, object]:
+    return {
+        "healthy": bool(np.asarray(report.healthy, dtype=np.bool_)),
+        "initial_admissible": bool(np.asarray(report.initial_admissible, dtype=np.bool_)),
+        "minimum_contact_gap_m": _finite_or_none(report.minimum_contact_gap),
+        "minimum_stop_gap": _finite_or_none(report.minimum_stop_gap),
+        "mass_ratio": _finite_or_none(report.mass_ratio),
+        "maximum_inertia_aspect": _finite_or_none(report.maximum_inertia_aspect),
+        "initial_contact_utilization": _finite_or_none(
+            report.initial_contact_utilization
+        ),
+        "warnings": list(report.warnings),
+        "plant_id": report.plant_id,
+        "policy_id": report.policy_id,
+    }
+
+
+def _rollout_health_summary(report: RolloutHealthReport, /) -> dict[str, object]:
+    return {
+        "healthy": bool(np.asarray(report.healthy, dtype=np.bool_)),
+        "step_count": report.step_count,
+        "accepted_rate": _finite_or_none(report.accepted_rate),
+        "rollback_rate": _finite_or_none(report.rollback_rate),
+        "maximum_penetration_m": _finite_or_none(report.maximum_penetration),
+        "penetration_over_half_extent": _finite_or_none(
+            report.penetration_over_half_extent
+        ),
+        "travel_over_margin": _finite_or_none(report.travel_over_margin),
+        "maximum_capacity_utilization": _finite_or_none(
+            report.maximum_capacity_utilization
+        ),
+        "maximum_momentum_residual_energy_J": _finite_or_none(
+            report.maximum_momentum_residual_energy
+        ),
+        "cumulative_energy_surplus_J": _finite_or_none(report.cumulative_energy_surplus),
+        "cumulative_positive_contact_work_J": _finite_or_none(
+            report.cumulative_positive_contact_work
+        ),
+        "maximum_velocity_burst_ratio": _finite_or_none(
+            report.maximum_velocity_burst_ratio
+        ),
+        "frozen_frame_detected": bool(
+            np.asarray(report.frozen_frame_detected, dtype=np.bool_)
+        ),
+        "status_histogram": {str(code): count for code, count in report.status_histogram},
+        "warnings": list(report.warnings),
+        "policy_id": report.policy_id,
+    }
+
+
+def _model_manifest_summary(adaptation: RobotAdaptation, /) -> dict[str, object]:
+    manifest = adaptation.model.manifest
+    return {
+        "body_count": manifest.body_count,
+        "joint_count": manifest.joint_count,
+        "hinge_count": manifest.hinge_count,
+        "prismatic_count": manifest.prismatic_count,
+        "fixed_count": manifest.fixed_count,
+        "frame_count": manifest.frame_count,
+        "actuator_count": manifest.actuator_count,
+        "damped_joint_count": manifest.damped_joint_count,
+        "stopped_joint_count": manifest.stopped_joint_count,
+        "primitive_count": manifest.primitive_count,
+        "plane_count": manifest.plane_count,
+        "root_count": manifest.root_count,
+        "ball_count": manifest.ball_count,
+        "d6_count": manifest.d6_count,
+        "loop_joint_count": manifest.loop_joint_count,
+        "mimic_count": manifest.mimic_count,
+        "armature_count": manifest.armature_count,
+        "drive_count": manifest.drive_count,
+        "friction_joint_count": manifest.friction_joint_count,
+        "velocity_limit_count": manifest.velocity_limit_count,
+        "capabilities": list(manifest.capabilities),
+    }
+
+
 def _contact_physics(
     mujoco: Any,
     model: Any,
@@ -1057,6 +1148,15 @@ def _contact_physics(
             provider_rest_gap_m=provider_gap,
         )
     )
+    initial_health = diagnose_initial_model_health(plant)
+    radii = _array(collision.radii)
+    half_extent = float(np.min(radii)) if radii.size > 0 else None
+    rollout_health = analyze_rollout_health(
+        results,
+        step_size=float(config["step_duration_s"]),
+        activation_distance=float(config["activation_distance_m"]),
+        characteristic_half_extent=half_extent,
+    )
     geometry_tier = _tier(geometry)
     invariant_tier = _tier(checks)
     passed = geometry_tier["status"] == "passed" and invariant_tier["status"] == "passed"
@@ -1065,6 +1165,8 @@ def _contact_physics(
         "comparisons": geometry + checks,
         "geometry_prerequisite": geometry_tier,
         "native_step_invariants": invariant_tier,
+        "initial_model_health": _initial_model_health_summary(initial_health),
+        "rollout_health": _rollout_health_summary(rollout_health),
         "plant_id": plant.plant_id,
         "search_backend": config["search_backend"],
         "reference_search_backend": config["reference_search_backend"],
@@ -1407,6 +1509,7 @@ def qualify_fixture(
             for loss in adaptation.report.losses
         ],
     }
+    record["model_manifest"] = _model_manifest_summary(adaptation)
     record["law"] = {
         "contact": evidence.contact_mode,
         "joint_limits": evidence.joint_limit_mode,

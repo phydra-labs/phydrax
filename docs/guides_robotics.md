@@ -10,28 +10,37 @@ optimization live in `phydrax.control`; articulated impact lives in
 `phydrax.applications.solid_mechanics`; and conversion accounting lives in
 `phydrax.interchange`.
 
-The first native articulation scope is deliberately narrow: three-dimensional,
-fixed-base trees containing fixed, hinge, and prismatic joints. It does not
-provide floating bases or ball joints. Fixed-route articulated contact is an
-operator utility over routes supplied by the caller; it is not collision
-discovery or an atomic robot/contact simulation step. Keeping those boundaries
-explicit lets the native path expose stable layouts, operator duality,
-fail-closed status, and pure-JAX runtime actions without making a broader
-simulation claim.
+The native articulation scope covers three-dimensional fixed-base trees
+(`root_motion="fixed"`), floating-base trees (`root_motion="free"`), and
+multi-root forests (`root_body_names`, `root_motions`) over `fixed`, `hinge`,
+`prismatic`, `ball`, and `d6` (`D6JointSetPlan`) joints — with `nq != nv`
+whenever floating roots, `ball` joints, or spherical `d6` joints are present —
+plus closed kinematic loops (`loop_joints`), affine mimic couplings
+(`MimicJointCouplingPlan`), reflected rotor armature (`JointArmaturePlan`),
+implicit PD drives (`ImplicitJointDrivePlan`), dry/load-dependent joint
+friction (`JointFrictionPlan`), and unilateral joint velocity limits
+(`JointVelocityLimitPlan`). Complete-state robot stepping lives in
+`PreparedArticulatedPlant` over either the certified position-level
+`PreparedArticulatedContactStep` or the opt-in single-pass velocity-level
+`PreparedVelocityArticulatedStep`, while standalone `prepare_articulated_contact`
+remains a fixed-route operator utility over caller-supplied routes. Keeping
+each owner's boundary explicit preserves stable layouts, operator duality,
+fail-closed status, and pure-JAX runtime actions without conflating guarantees.
 
 ## Contract map
 
 | Concern | Public owner | Primary contracts |
 | --- | --- | --- |
-| Native robot model and URDF adaptation | `phydrax.applications.robotics` | `NativeRobotModel`, `PreparedNativeRobotModel`, `lower_native_robot_tree`, `RobotCollisionGeometryPlan`, `RobotContactMaterialTable`, `RobotFramePlan`, `parse_urdf_text`, `parse_urdf_file`, `RobotAdaptation`, `URDFFormatEvidence`, `URDFJointMotor`, `URDFCollisionPolicy` |
-| Stateless joint laws, stops, and winding | `phydrax.discretization` | `ScalarJointMotorPlan`, `ScalarJointDampingPlan`, `ReducedJointStopPlan`, `PreparedLiftedJointCoordinates`, `LiftedJointCoordinateState` |
+| Native robot model and adapters | `phydrax.applications.robotics` | `NativeRobotModel`, `PreparedNativeRobotModel`, `lower_native_robot_tree`, `RobotCollisionGeometryPlan`, `RobotContactMaterialTable`, `RobotFramePlan`, `parse_urdf_text`, `parse_urdf_file`, `adapt_mujoco_model`, `RobotAdaptation`, `URDFFormatEvidence`, `MujocoModelEvidence` |
+| Joint laws, stops, armature, drives, friction, and winding | `phydrax.discretization` | `ScalarJointMotorPlan`, `ScalarJointDampingPlan`, `ReducedJointStopPlan`, `JointArmaturePlan`, `ImplicitJointDrivePlan`, `JointFrictionPlan`, `JointVelocityLimitPlan`, `MimicJointCouplingPlan`, `PreparedLiftedJointCoordinates`, `LiftedJointCoordinateState` |
 | Bounded local resources | `phydrax.interchange` | `ResourceLimits`, `ResourceManifest`, `BoundedResource`, `read_bounded_resource` |
-| Reduced tree kinematics and dynamics | `phydrax.discretization` | `ReducedArticulationPlan`, `PreparedReducedArticulation`, `reduced_inverse_dynamics`, `reduced_forward_dynamics`, `reduced_semi_implicit_velocity_euler_step` |
+| Reduced tree/forest kinematics, dynamics, and sparse/bilateral inertia | `phydrax.discretization` | `ArticulationRootMotion`, `D6JointSetPlan`, `D6RotationMode`, `ReducedArticulationPlan`, `PreparedReducedArticulation`, `reduced_inverse_dynamics`, `reduced_forward_dynamics`, `reduced_joint_reaction_wrenches`, `extract_active_body_mobility`, `prepare_sparse_articulated_mass`, `whiten_constraint_rows`, `prepare_bilateral_constraints`, `recover_bilateral_impulses`, `cayley_gyroscopic_velocity_update` |
 | Inertial design coordinates | `phydrax.discretization` | `RigidBodyMassProperties`, `RigidInertialParameterization`, `RigidInertialRealization`, `RigidBodyReferenceFrameRebase` |
 | Frame IK | `phydrax.applications.robotics` | `FramePositionTask`, `FrameOrientationTask`, `FramePoseTask`, `FrameInverseKinematicsPlan` |
-| Fixed-route articulated impact | `phydrax.applications.contact` | `prepare_articulated_contact`, `ContactConeNumericRevision`, `solve_articulated_contact` |
+| Coupled articulated contact steps & impact | `phydrax.applications.contact` | `PreparedArticulatedContactStep`, `VelocityLevelArticulatedStepPolicy`, `PreparedVelocityArticulatedStep`, `pgs_whitened_sweep`, `ContactFrictionPatchPolicy`, `prepare_articulated_contact`, `ContactConeNumericRevision`, `solve_articulated_contact` |
+| Complete-state native plant, worksets, and rollout health | `phydrax.applications.robotics` | `NativeArticulatedPlantPlan`, `PreparedArticulatedPlant`, `ArticulatedPlantParameters`, `pool_execution_signature`, `HeterogeneousArticulatedWorksetPlan`, `PreparedHeterogeneousArticulatedWorkset`, `diagnose_initial_model_health`, `analyze_rollout_health`, `diagnose_timestep_scaling` |
 | Result-preserving discrete evolution | `phydrax.dynamics` | `DiscreteTransitionResult`, `DiscreteTransitionEvidence`, `DiscreteEvolution` |
-| Status-aware rollout and MPC | `phydrax.control` | `DiscreteControlDynamics`, `ControlTrajectory`, `plan_sampling_mpc` |
+| Status-aware rollout and MPC | `phydrax.control` | `DiscreteControlDynamics`, `PlantControlDynamics`, `ControlTrajectory`, `plan_sampling_mpc` |
 | Manifold transcription | `phydrax.control` | `manifold_radau_stages`, `manifold_radau_collocation_defects` |
 | Task environments | `phydrax.applications.robotics` | `AbstractRobotTask`, `AbstractRobotEnvironmentWrapper`, `PreparedRobotEnvironment` |
 | Reduced and continuum soft robotics | `phydrax.applications.solid_mechanics`, `phydrax.applications.contact`, `phydrax.applications.robotics` | spatial rods, PCS/GVS reconstruction, tendon/contact/floating/hybrid/FEM/MPM profiles |
@@ -77,19 +86,45 @@ deterministic signed 64-bit sorted-name maps: use
 `model.body_names.id_for_name(name)` and `model.joint_names.id_for_name(name)`
 instead of assuming source order. Prepared `joint_ids`,
 `joint_configuration_slices`, and `joint_velocity_slices` identify the
-topological runtime order. The articulation root must be a fixed body with its
-own positive mass properties; a massless world anchor is refused rather than
-given an invented mass.
+topological runtime order. Roots may be fixed (`root_motion="fixed"`) or
+floating 6-DOF SE(3) (`root_motion="free"`), and multi-root forests are declared
+with `root_body_names` and `root_motions`; every root must still be a physical
+body with its own positive mass properties (a massless world anchor is refused
+rather than given an invented mass). Tree edges admit `"fixed"`, `"hinge"`,
+`"prismatic"`, `"ball"`, and `"d6"` (`D6JointSetPlan` with selective
+`translation_mask` and `D6RotationMode`: `"none"`, `"axial-1"`, `"euler-2"`, or
+`"spherical"`), and closed kinematic loops are declared separately via
+`loop_joints`.
 
-### Stateless actuation, damping, and stops
+### Joint actuation, armature, drives, friction, stops, and velocity limits
 
 A `ScalarJointMotorPlan` maps a separate command space (rows in
 `model.actuator_names` order) to generalized effort in a fixed order: clip the
 command to its bounds, multiply by the signed gear, then clip to
 `±effort_limit`. An effort limit of exactly zero is an explicitly disabled
 motor. Evaluations report command and effort margins, saturation flags, and the
-exact source power `tau · v`. `ScalarJointDampingPlan` executes `-c v` and
-reports the nonnegative dissipation rate `c v²`.
+exact source power `tau · v`. `ScalarJointDampingPlan` executes `-c v` (with
+optional backward-Euler implicit diagonal treatment) and reports the nonnegative
+dissipation rate `c v²`.
+
+Additional Wave 2 joint laws compose directly on `NativeRobotModel`:
+
+- `JointArmaturePlan` (`PreparedJointArmature`): adds nonnegative reflected
+  rotor inertia (kg·m² rotational, kg translational) to reduced velocity DOFs
+  via diagonal mass augmentation `M̃(q) = M(q) + diag(d)`.
+- `ImplicitJointDrivePlan` (`PreparedImplicitJointDrives`): backward-Euler PD
+  drives in either `"implicit-diagonal"` mode (exact diagonal mass augmentation
+  `h k_d + h² k_e`) or effort-bounded `"box-constrained"` mode (emitting
+  compliant `JointDriveBoxRows` solved simultaneously with contacts and stops).
+- `JointFrictionPlan` (`PreparedJointFriction`): dry plus reaction-load-dependent
+  Coulomb joint friction (`tau_max = dry_friction + load_coefficient * (||F_j|| + ||T_j||)`)
+  fed by `reduced_joint_reaction_wrenches`, emitting symmetric box impulse bounds.
+- `MimicJointCouplingPlan`: acyclic affine kinematic couplings
+  `q_follower = multiplier * q_leader + offset` enforced together with closed
+  loops in the bilateral Schur complement.
+- `JointVelocityLimitPlan` (`PreparedJointVelocityLimits`): unilateral lower
+  and upper joint velocity bounds `v_j - lower >= 0`, `upper - v_j >= 0`
+  coupled directly into the generalized contact response.
 
 `ReducedJointStopPlan` bounds lifted coordinates (radians with full winding,
 or meters). Its prepared rows are normal-only constraint rows, `(joint, side)`
@@ -101,9 +136,11 @@ derivatives are admitted only away from them.
 
 ### Winding and lifted coordinates
 
-The reduced state keeps principal hinge angles for forward kinematics.
-`PreparedLiftedJointCoordinates` carries the integer winding history that lifts
-it. `advance(q0, state, v, h)` returns the articulation integrator's principal
+The reduced state keeps principal hinge angles and unit quaternions for forward
+kinematics. `PreparedLiftedJointCoordinates` carries the integer winding history
+that lifts hinge DOFs while preserving non-hinge coordinates (including 6-DOF
+floating-root positions/quaternions and `BALL`/`D6` coordinates when `nq != nv`).
+`advance(q0, state, v, h)` returns the articulation integrator's principal
 endpoint and adds the turns removed by its wrap of the actual increment
 `q0 + h v`, so a full turn with identical endpoints still advances the winding.
 The counter range is explicit (`maximum_turns`); overflow is refused and the
@@ -207,11 +244,18 @@ successful adaptation has explicitly selected the `fixed_world` root policy.
 For a prepared articulation:
 
 - `nq` is the number of configuration scalars and `nv` is the number of
-  generalized velocities. In the supported fixed-base scalar-joint scope,
-  `nq == nv`.
-- Fixed edges own no reduced coordinate. Each hinge or prismatic edge owns one.
+  generalized velocities. For pure scalar trees `nq == nv`; when floating
+  6-DOF roots (7 configuration / 6 velocity), `ball` joints (4 unit-quaternion /
+  3 angular velocity), or spherical `d6` joints are present, `nq > nv` and
+  retraction/inverse-retraction act on the product manifold.
+- Fixed edges own no reduced coordinate. Each hinge or prismatic edge owns one;
+  each `ball` joint owns 4 configuration / 3 velocity scalars; each `d6` joint
+  owns `sum(translation_mask) + q_rot` configuration and
+  `sum(translation_mask) + v_rot` velocity scalars.
 - Hinge configurations use principal-angle differences and integration;
-  prismatic configurations are ordinary linear displacements.
+  prismatic configurations are ordinary linear displacements; quaternion
+  coordinates use scalar-first unit quaternions `(w, x, y, z)` retracted via
+  the SO(3) exponential map.
 - `ReducedArticulationState(configuration, velocity)` is the structured state.
   `pack_state` returns the rank-one array `[q, v]`, and `unpack_state` reverses
   it. `state_layout.geometry` supplies the same retraction convention to
@@ -301,19 +345,28 @@ Native reduced dynamics uses the convention
 - `reduced_bias_terms` separates velocity bias, gravity, and their sum.
 - `reduced_inverse_dynamics` uses a topological recursive Newton–Euler action
   and reports its decomposition and external-load power residuals.
-- `reduced_forward_dynamics` uses articulated-body dynamics and certifies the
-  candidate acceleration by inverse reconstruction. Its result carries the
-  configuration-bound factor it used as `mass`. Without `mass_policy` it and
-  the Euler step keep their original pivot acceptance (finite and above the
-  smallest normal number); an explicit `ArticulatedMassPolicy` requires the
-  relative pivot certificate described below.
+- `reduced_joint_reaction_wrenches` runs one reverse topological RNEA wrench
+  accumulation pass returning `(E, 6)` parent-to-child spatial joint reaction
+  wrenches `(force_3, torque_3)` in world axes at each child body COM (feeding
+  load-dependent `JointFrictionPlan` bounds and structural diagnostics).
+- `reduced_forward_dynamics` uses articulated-body dynamics (with optional
+  `diagonal_augmentation` for armature, implicit damping, and implicit PD
+  drives) and certifies the candidate acceleration by inverse reconstruction.
+  Its result carries the configuration-bound factor it used as `mass`. Without
+  `mass_policy` it and the Euler step keep their original pivot acceptance
+  (finite and above the smallest normal number); an explicit
+  `ArticulatedMassPolicy` requires the relative pivot certificate described
+  below.
 - `reduced_energy` reports kinetic, potential, and total energy for an explicit
   world gravity vector.
 - `reduced_semi_implicit_velocity_euler_step` performs bounded semi-implicit
-  velocity Euler on the fixed-base reduced articulation: it advances velocity,
-  integrates configuration with that candidate velocity, checks dynamics,
-  inverse/forward reconstruction, step size, finiteness, and the energy-work
-  defect, then atomically accepts the candidate or retains the source state.
+  velocity Euler on reduced articulations with selectable
+  `gyroscopic_mode: RigidBodyGyroscopicMode` (`"explicit"`, energy-conserving
+  `"cayley"` via `cayley_gyroscopic_velocity_update`, or `"symplectic"`): it
+  advances velocity, retracts configuration on the product manifold with that
+  candidate velocity, checks dynamics, inverse/forward reconstruction, step
+  size, finiteness, and the energy-work defect, then atomically accepts the
+  candidate or retains the source state.
 
 `prepare_articulated_mass(articulation, q)` separates the configuration- and
 inertia-only part of the articulated-body algorithm from velocity, bias, force,
@@ -350,6 +403,40 @@ moving joints is evidence, not bound data. The operators themselves do not gate 
 combine it with the consumer's status. Preparation and actions are
 differentiable in `q`, COM placement, masses, and inertias on the admitted
 positive-pivot domain.
+
+### Active-body mobility, fill-free sparse Cholesky, and bilateral Schur elimination
+
+Three Wave 2 operators compose directly with `PreparedReducedArticulation` and
+`ContactConeProgram` without dense mass-matrix materialization:
+
+- **Active-body 6×6 spatial mobility (`extract_active_body_mobility`)**:
+  computes exact spatial inverse-inertia blocks `B_{ab} = J_a M̃⁻¹ J_bᵀ` across
+  active bodies via chunked multi-RHS ABA substitutions bounded by
+  `ArticulatedMassPolicy.maximum_rhs`, returning `ActiveBodyMobilityResult`
+  (`mobility`, `diagonal_mobility`, `finite`, `successful`).
+- **Fill-free leaf-first sparse Cholesky (`prepare_sparse_articulated_mass`)**:
+  orders reduced velocity DOFs by a deterministic leaf-first reverse-DFS
+  permutation `P` (`ArticulatedSparseTopology.from_articulation`), yielding
+  exact zero fill-in for both `L` and `L⁻¹` of `P M̃ Pᵀ = L Lᵀ`
+  (`nnz(L) = Σ_j (depth(j) + 1)`). `PreparedSparseArticulatedMass` exposes
+  `SparseArticulatedInverseMassOperator`, `is_current`, `apply_inverse`,
+  `apply_mass`, `solve_L`, and `solve_LT`. `whiten_constraint_rows` transforms
+  per-contact body-local `(m, w, 6)` Jacobians (or explicit generalized
+  `(m, w, nv)` rows via `generalized_jacobians=...`) into `O(m · depth)`
+  mass-whitened rows `Z_i = J_i Pᵀ L⁻ᵀ` (`MassWhitenedRows`), which back
+  `MassWhitenedContactResponse` (`W = Z Zᵀ = J M̃⁻¹ Jᵀ`) and the world-batched
+  Mosaic GPU PGS kernel `pgs_whitened_sweep`.
+- **Bilateral Schur pre-elimination (`prepare_bilateral_constraints`)**:
+  eliminates closed-loop closures (`loop_graph`) and affine mimic couplings
+  (`MimicJointCouplingPlan`) under `BilateralSchurPolicy` (relative/floor
+  regularization, optional Baumgarte stiffness, row cap, and spectral condition
+  limit; `BilateralSchurEvidence` separates `ill_conditioned` from
+  `rank_deficient`), forming the exact constrained inverse-mass operator
+  `M_c⁻¹ = H̃⁻¹ - Y_B S_reg⁻¹ Y_Bᵀ` (`ConstrainedArticulatedInverseMassOperator`).
+  After solving contact/external impulses `τ_ext`, `recover_bilateral_impulses`
+  recovers exact multipliers `λ_B` and post-impulse velocity `v_1`
+  (`BilateralRecoveryResult`), certifying `max(|J_B v_1 + R λ_B + b_B|)` and
+  `λ_B · (J_B v_1)`.
 
 On admitted Mosaic GPU targets, inertia factorization, factor substitution and
 the reverse body-force reduction each use one coarse device kernel, with the
@@ -652,6 +739,51 @@ leaves the case at the plant's reset fallback.
 Fixed work and immutable state improve compilation and auditability; they are
 not a hard real-time scheduling guarantee.
 
+## Complete-state plant overrides, velocity stepping, worksets, and rollout health
+
+`NativeArticulatedPlantPlan` and `PreparedArticulatedPlant` expose four Wave 3
+scaling and diagnostic capabilities over the same `AbstractDiscretePlant`
+lifecycle:
+
+- **Certified position-level vs. opt-in velocity-level stepping**: pass either
+  `ArticulatedContactStepPolicy` (full-path CCD, coupled endpoint root, dyadic
+  subdivision, certified energy ledger) or `VelocityLevelArticulatedStepPolicy`
+  (single-pass fixed-iteration PGS with split-impulse penetration pushout,
+  optional `SE3_ANCHORED` manifolds, `ContactFrictionPatchPolicy`, sparse
+  Cholesky `use_sparse_mass=True`, and Mosaic GPU `pgs_whitened_sweep`). Both
+  step results expose `ContactCapacityWatermarks` headroom telemetry without
+  relaxing fail-closed overflow refusal.
+- **Per-case dynamic parameter overrides**: set
+  `enable_parameter_overrides=True` (and `parameter_case_ndim=case_ndim` for
+  per-world overrides) on `NativeArticulatedPlantPlan` so
+  `ArticulatedPlantParameters` carries dynamic `body_mass_scale`,
+  `body_inertia_scale`, `static_friction_scale`, `dynamic_friction_scale`,
+  `joint_damping_scale`, and `motor_gear_scale` leaves alongside `gravity`.
+  Overrides vary across worlds and support differentiation without triggering
+  XLA recompilation; invalid scales (`<= 0` for mass/inertia, `< 0` or
+  `dynamic > static` for friction) fail closed per case.
+- **Heterogeneous multi-embodiment worksets**:
+  `HeterogeneousWorksetMember`, `HeterogeneousArticulatedWorksetPlan`, and
+  `PreparedHeterogeneousArticulatedWorkset` schedule multiple distinct
+  `PreparedArticulatedPlant` or `PreparedRobotEnvironment` embodiments
+  (differing in DOFs, capacities, policies, or dtypes) under canonical
+  semantic-ID ordering. `pool_execution_signature` and
+  `articulated_workset_signature` group compatible embodiments so identical
+  signatures share one batched compiled step path while preserving permutation
+  invariance, sibling-invariant restartable PRNG addressing, and casewise
+  failure isolation.
+- **Offline rollout health and timestep scaling diagnostics**:
+  `diagnose_initial_model_health(plant, ...)` inspects rest-pose contact and
+  stop admissibility, mass ratio, inertia aspect ratio, and initial capacity
+  utilization against `RolloutHealthPolicy` (`InitialModelHealthReport`).
+  `analyze_rollout_health(entries, step_size=..., ...)` aggregates multi-step
+  acceptance/rollback rates, status histograms, peak capacity utilization,
+  penetration-over-half-extent, travel-over-margin, energy ledger drift,
+  velocity bursts, frozen frames, and SE(3) grasp-hold slip
+  (`RolloutHealthReport`). `diagnose_timestep_scaling(plant, ...)` measures
+  endpoint trajectory errors, cumulative energy surplus, and empirical
+  convergence order across refined timesteps (`TimestepScalingReport`).
+
 ## Soft robotics composition
 
 Spatial rods now use the shared four-space geometry and true-dual operator
@@ -710,13 +842,19 @@ implemented.
 
 ## Limits to keep visible
 
-The native reduced rigid tree remains 3-D fixed-base fixed/hinge/prismatic;
-floating bases and ball joints are outside that articulation profile. Frame and
-continuum IK are local, not global. Sampling MPC and SQP do not certify global
-optimality or robust stability. Fixed work is not hard real time. Soft robotics
-claims apply only to the exact capability tuples and exclusions in the soft
-robotics guide and to runtime evidence for the caller's prepared device, dtype,
-capacities, tolerances, and provider releases.
+Native rigid articulations support 3-D fixed-base, floating-base, and
+multi-root forests with `fixed`, `hinge`, `prismatic`, `ball`, and `d6` joints,
+closed loops, mimics, armature, implicit PD drives, joint friction, and
+position/velocity limits; tendons, flex bodies, stateful actuators, and
+mesh/box/cylinder collision inside the articulated plant remain outside that
+profile. Opt-in velocity-level stepping (`VelocityLevelArticulatedStepPolicy`)
+trades full-path CCD and dyadic subdivision for single-pass fixed-iteration PGS
+and split-impulse pushout, and never claims position-level path certificates.
+Frame and continuum IK are local, not global. Sampling MPC and SQP do not
+certify global optimality or robust stability. Fixed work is not hard real time.
+Soft robotics claims apply only to the exact capability tuples and exclusions
+in the soft robotics guide and to runtime evidence for the caller's prepared
+device, dtype, capacities, tolerances, and provider releases.
 
 See the [robotics API reference](api/applications/robotics.md), the
 [soft robotics API reference](api/applications/soft_robotics.md),
