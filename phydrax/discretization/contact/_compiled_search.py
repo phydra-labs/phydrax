@@ -25,6 +25,7 @@ from ._search import (
     contact_route_families,
     contact_search_capacities,
     ContactCandidateEpoch,
+    ContactCapacityWatermarks,
     ContactRouteFamily,
     ContactRouteLayouts,
     ContactSearchScene,
@@ -287,6 +288,7 @@ class CompiledContactSearchEvidence(StrictModule):
 class CompiledContactSearchResult(StrictModule):
     epoch: ContactCandidateEpoch
     evidence: CompiledContactSearchEvidence
+    watermarks: ContactCapacityWatermarks
 
 
 class CompiledContactSearchPlan(StrictModule, NonTrainableState):
@@ -462,7 +464,8 @@ class CompiledContactSearchPlan(StrictModule, NonTrainableState):
             epoch.complete,
             self.plan_id,
         )
-        return CompiledContactSearchResult(epoch, evidence)
+        watermarks = ContactCapacityWatermarks.from_epoch(epoch)
+        return CompiledContactSearchResult(epoch, evidence, watermarks)
 
     def build(
         self,
@@ -509,6 +512,7 @@ class LBVHContactSearchEvidence(StrictModule):
 class LBVHContactSearchResult(StrictModule):
     epoch: ContactCandidateEpoch
     evidence: LBVHContactSearchEvidence
+    watermarks: ContactCapacityWatermarks
 
 
 type _FamilyBuffer = tuple[Array, Array, Array, Array, Array]
@@ -807,7 +811,7 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
         extent = global_max - global_min
         safe_extent = jnp.where(jnp.isfinite(extent) & (extent > 0.0), extent, 1.0)
         maximum_code_coordinate = (1 << self.morton_bits) - 1
-        normalized = (centroid - global_min) / safe_extent
+        normalized = (centroid - global_min[None, :]) / safe_extent[None, :]
         normalized = jnp.where(jnp.isfinite(normalized), normalized, 0.0)
         quantized = jnp.floor(
             jnp.clip(normalized, 0.0, 1.0) * maximum_code_coordinate
@@ -983,7 +987,13 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
             epoch.complete,
             self.plan_id,
         )
-        return LBVHContactSearchResult(epoch, evidence)
+        watermarks = ContactCapacityWatermarks.from_epoch(
+            epoch,
+            traversal_visits=traversal_visits,
+            maximum_traversal_visits=self.maximum_traversal_visits,
+            traversal_exhausted=stack_overflow | visit_overflow,
+        )
+        return LBVHContactSearchResult(epoch, evidence, watermarks)
 
     def build(
         self,
@@ -1053,7 +1063,7 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
             )
             near = (
                 plane_box_clearance(
-                    left_lower, left_upper, normals[plane], offsets[plane]
+                    left_lower, left_upper, normals[plane][None, :], offsets[plane]
                 )
                 <= radius
             )

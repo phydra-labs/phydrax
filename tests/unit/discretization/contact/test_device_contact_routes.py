@@ -27,6 +27,7 @@ from phydrax.discretization.contact._participant import (
 )
 from phydrax.discretization.contact._search import (
     ContactCandidateEpoch,
+    ContactCapacityWatermarks,
     ContactSearchStatus,
     DenseContactSearchPlan,
     SweepAndPruneContactSearchPlan,
@@ -442,8 +443,12 @@ def test_routes_and_kinematics_refuse_foreign_catalogues() -> None:
     space = ArraySpace((4, 2), dtype=np.float64)
     other = PreparedCollisionScene(
         (
-            _segment(space, (40, 41), 42, (0, 1), ((0.0, 0.0), (1.0, 0.0)), participant=0),
-            _segment(space, (43, 44), 45, (2, 3), ((0.0, 0.05), (1.0, 0.05)), participant=1),
+            _segment(
+                space, (40, 41), 42, (0, 1), ((0.0, 0.0), (1.0, 0.0)), participant=0
+            ),
+            _segment(
+                space, (43, 44), 45, (2, 3), ((0.0, 0.05), (1.0, 0.05)), participant=1
+            ),
         )
     )
     epoch = _dense().build(scene, positions)
@@ -601,7 +606,9 @@ def _analytic_scene(
             provenance_id="ground-plane",
         ),
     )
-    scene = ContactParticipantScene((LinearContactParticipant(surface),), planes=(ground,))
+    scene = ContactParticipantScene(
+        (LinearContactParticipant(surface),), planes=(ground,)
+    )
     return scene, positions
 
 
@@ -745,9 +752,7 @@ def test_epoch_binding_refuses_numeric_plane_and_radius_changes() -> None:
     scene, positions = _plane_case()
     plan = _capsule_search(scene, "compiled")
     epoch = plan.build(scene, positions)
-    raised = eqx.tree_at(
-        lambda value: value.planes[0].offset, scene, jnp.asarray(0.5)
-    )
+    raised = eqx.tree_at(lambda value: value.planes[0].offset, scene, jnp.asarray(0.5))
     thicker = eqx.tree_at(
         lambda value: value.participants[0].surface.plan.feature_policy.physical_radius,
         scene,
@@ -801,7 +806,9 @@ def test_changed_pair_policy_of_same_size_cannot_reuse_routes() -> None:
                     ambient_dimension=2,
                     edges=np.asarray(plan.edges),
                     edge_ids=np.asarray(plan.edge_ids),
-                    participant_ids=int(np.asarray(plan.feature_policy.participant_ids)[0]),
+                    participant_ids=int(
+                        np.asarray(plan.feature_policy.participant_ids)[0]
+                    ),
                     body_ids=int(np.asarray(plan.feature_policy.body_ids)[0]),
                     static_mask=bool(np.asarray(plan.feature_policy.static_mask)[0]),
                     pair_policy=ContactPairPolicy(
@@ -818,7 +825,9 @@ def test_changed_pair_policy_of_same_size_cannot_reuse_routes() -> None:
     restricted = PreparedCollisionScene(tuple(excluded))
     epoch = _dense().build(restricted, positions)
 
-    assert restricted.feature_catalogue.catalogue_id == scene.feature_catalogue.catalogue_id
+    assert (
+        restricted.feature_catalogue.catalogue_id == scene.feature_catalogue.catalogue_id
+    )
     assert restricted.routing_id != scene.routing_id
     assert int(epoch.candidate_count) == 0
     with pytest.raises(ValueError, match="another scene, catalogue or routing"):
@@ -982,3 +991,105 @@ def test_host_builder_overflow_makes_every_row_unusable_like_device() -> None:
     assert bool(rebuilt.overflow)
     assert not bool(jnp.any(rebuilt.valid))
     np.testing.assert_array_equal(rebuilt.route_keys, host.route_keys)
+
+
+@pytest.mark.strict_jax
+def test_contact_capacity_watermarks_track_demand_overflow_and_lbvh_visits() -> None:
+    scene, positions = _analytic_scene(
+        [(-0.5, 0.0, 0.06), (0.5, 0.0, 0.06)], [0.05, 0.05], [(0, 1)]
+    )
+    compiled_ok = CompiledContactSearchPlan(
+        scene,
+        vertex_vertex_capacity=0,
+        edge_vertex_capacity=0,
+        edge_edge_capacity=0,
+        face_vertex_capacity=0,
+        vertex_plane_capacity=0,
+        edge_plane_capacity=4,
+        activation_distance=_ACTIVATION,
+        primitive_profile=ContactPrimitiveProfile.SPHERE_CAPSULE,
+    )
+    ok_res = eqx.filter_jit(compiled_ok.evaluate)(scene, positions)
+    assert ok_res.watermarks.allocated_per_kind == (0, 0, 0, 0, 0, 4)
+    np.testing.assert_array_equal(
+        np.asarray(ok_res.watermarks.requested_per_kind), (0, 0, 0, 0, 0, 2)
+    )
+    assert np.isclose(float(ok_res.watermarks.utilization_per_kind[5]), 0.5)
+    assert not bool(ok_res.watermarks.any_overflow)
+    assert not bool(ok_res.watermarks.traversal_exhausted)
+
+    compiled_overflow = CompiledContactSearchPlan(
+        scene,
+        vertex_vertex_capacity=0,
+        edge_vertex_capacity=0,
+        edge_edge_capacity=0,
+        face_vertex_capacity=0,
+        vertex_plane_capacity=0,
+        edge_plane_capacity=1,
+        activation_distance=_ACTIVATION,
+        primitive_profile=ContactPrimitiveProfile.SPHERE_CAPSULE,
+    )
+    ov_res = eqx.filter_jit(compiled_overflow.evaluate)(scene, positions)
+    assert not bool(ov_res.epoch.successful)
+    assert not bool(jnp.any(ov_res.epoch.edge_plane.valid))
+    assert bool(ov_res.watermarks.any_overflow)
+    assert int(ov_res.watermarks.requested_per_kind[5]) == 2
+    assert int(ov_res.watermarks.overflow_per_kind[5]) == 1
+    assert np.isclose(float(ov_res.watermarks.utilization_per_kind[5]), 2.0)
+
+    lbvh = LBVHContactSearchPlan(
+        scene,
+        vertex_vertex_capacity=0,
+        edge_vertex_capacity=0,
+        edge_edge_capacity=0,
+        face_vertex_capacity=0,
+        vertex_plane_capacity=0,
+        edge_plane_capacity=4,
+        activation_distance=_ACTIVATION,
+        maximum_traversal_visits=64,
+        primitive_profile=ContactPrimitiveProfile.SPHERE_CAPSULE,
+    )
+    lbvh_res = eqx.filter_jit(lbvh.evaluate)(scene, positions)
+    assert lbvh_res.watermarks.maximum_traversal_visits == 64
+    assert int(lbvh_res.watermarks.peak_traversal_visits) == int(
+        lbvh_res.evidence.traversal_visits
+    )
+    empty_wm = ContactCapacityWatermarks.empty(
+        (0, 0, 0, 0, 0, 4), maximum_traversal_visits=64
+    )
+    merged = empty_wm.maximum(lbvh_res.watermarks)
+    np.testing.assert_array_equal(
+        np.asarray(merged.requested_per_kind),
+        np.asarray(lbvh_res.watermarks.requested_per_kind),
+    )
+    with pytest.raises(ValueError, match="limits must match"):
+        ok_res.watermarks.maximum(lbvh_res.watermarks)
+    with pytest.raises(TypeError):
+        ContactCapacityWatermarks.from_epoch("not-an-epoch")  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.strict_jax
+def test_watermarks_zero_allocated_capacity_reports_zero_or_inf_utilization() -> None:
+    scene, positions = _analytic_scene(
+        [(-0.5, 0.0, 0.06), (0.5, 0.0, 0.06)], [0.05, 0.05], [(0, 1)]
+    )
+    zero_cap = CompiledContactSearchPlan(
+        scene,
+        vertex_vertex_capacity=0,
+        edge_vertex_capacity=0,
+        edge_edge_capacity=0,
+        face_vertex_capacity=0,
+        vertex_plane_capacity=0,
+        edge_plane_capacity=0,
+        activation_distance=_ACTIVATION,
+        primitive_profile=ContactPrimitiveProfile.SPHERE_CAPSULE,
+    )
+    res = eqx.filter_jit(zero_cap.evaluate)(scene, positions)
+    util = np.asarray(res.watermarks.utilization_per_kind)
+    # Kinds 0..4 have allocated == 0 and requested == 0 -> utilization == 0.0.
+    np.testing.assert_array_equal(util[:5], np.zeros((5,), dtype=util.dtype))
+    # Kind 5 (edge-plane) has allocated == 0 and requested > 0 -> utilization == +inf.
+    assert np.isinf(util[5]) and util[5] > 0.0
+    assert res.watermarks.utilization_per_kind.dtype == jnp.result_type(1.0)
+    empty_wm = ContactCapacityWatermarks.empty((0, 0, 0, 0, 0, 0))
+    assert empty_wm.utilization_per_kind.dtype == jnp.result_type(1.0)

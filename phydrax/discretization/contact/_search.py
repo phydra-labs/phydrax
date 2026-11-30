@@ -9,6 +9,7 @@ import time
 from collections.abc import Sequence
 from enum import IntEnum
 from math import isfinite
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -19,6 +20,7 @@ from jax.typing import ArrayLike
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...typing import checked
 from ._participant import ContactParticipantScene
 from ._stencils import (
     contact_stencil_symmetric,
@@ -226,6 +228,11 @@ class ContactCandidateEpoch(StrictModule, NonTrainableState):
             jnp.asarray(0, dtype=jnp.int32),
         )
 
+    @property
+    def watermarks(self) -> ContactCapacityWatermarks:
+        """Per-kind requested/allocated capacity high-water telemetry of this epoch."""
+        return ContactCapacityWatermarks.from_epoch(self)
+
     def covers(self, lower: ArrayLike, upper: ArrayLike, /) -> Array:
         """Whether per-vertex path boxes lie in the searched box ⊕ envelope ball.
 
@@ -362,6 +369,157 @@ def contact_epoch_identity(
     )
 
 
+@final
+class ContactCapacityWatermarks(StrictModule, NonTrainableState):
+    """Per-kind requested vs. allocated route capacity and traversal watermarks.
+
+    This diagnostic telemetry accompanies fail-closed contact search epochs so
+    callers can size static route and LBVH traversal budgets from observed peak
+    demand without weakening overflow refusal.
+    """
+
+    requested_per_kind: Array
+    overflow_per_kind: Array
+    utilization_per_kind: Array
+    peak_traversal_visits: Array
+    any_overflow: Array
+    traversal_exhausted: Array
+    allocated_per_kind: tuple[int, int, int, int, int, int] = eqx.field(static=True)
+    maximum_traversal_visits: int = eqx.field(static=True)
+
+    @property
+    def maximum_utilization(self) -> Array:
+        return jnp.max(self.utilization_per_kind)
+
+    @property
+    def traversal_utilization(self) -> Array:
+        util_dtype = self.utilization_per_kind.dtype
+        if self.maximum_traversal_visits <= 0:
+            return jnp.asarray(0.0, dtype=util_dtype)
+        return self.peak_traversal_visits.astype(util_dtype) / jnp.asarray(
+            self.maximum_traversal_visits, dtype=util_dtype
+        )
+
+    @classmethod
+    def empty(
+        cls,
+        allocated_per_kind: Sequence[int],
+        /,
+        *,
+        maximum_traversal_visits: int = 0,
+    ) -> ContactCapacityWatermarks:
+        values = tuple(int(value) for value in allocated_per_kind)
+        if len(values) != 6 or any(value < 0 for value in values):
+            raise ValueError(
+                "allocated_per_kind must contain six nonnegative route capacities."
+            )
+        visits_limit = int(maximum_traversal_visits)
+        if visits_limit < 0:
+            raise ValueError("maximum_traversal_visits must be nonnegative.")
+        allocated = (
+            values[0],
+            values[1],
+            values[2],
+            values[3],
+            values[4],
+            values[5],
+        )
+        util_dtype = jnp.result_type(1.0)
+        return cls(
+            requested_per_kind=jnp.zeros((6,), dtype=jnp.int32),
+            overflow_per_kind=jnp.zeros((6,), dtype=jnp.int32),
+            utilization_per_kind=jnp.zeros((6,), dtype=util_dtype),
+            peak_traversal_visits=jnp.asarray(0, dtype=jnp.int32),
+            any_overflow=jnp.asarray(False, dtype=jnp.bool_),
+            traversal_exhausted=jnp.asarray(False, dtype=jnp.bool_),
+            allocated_per_kind=allocated,
+            maximum_traversal_visits=visits_limit,
+        )
+
+    @classmethod
+    @checked
+    def from_epoch(
+        cls,
+        epoch: ContactCandidateEpoch,
+        /,
+        *,
+        traversal_visits: ArrayLike = 0,
+        maximum_traversal_visits: int = 0,
+        traversal_exhausted: ArrayLike = False,
+    ) -> ContactCapacityWatermarks:
+        visits_limit = int(maximum_traversal_visits)
+        if visits_limit < 0:
+            raise ValueError("maximum_traversal_visits must be nonnegative.")
+        batches = epoch.batches
+        allocated = (
+            batches[0].capacity,
+            batches[1].capacity,
+            batches[2].capacity,
+            batches[3].capacity,
+            batches[4].capacity,
+            batches[5].capacity,
+        )
+        requested = jnp.stack(
+            tuple(batch.actual_count.astype(jnp.int32) for batch in batches)
+        )
+        overflow = jnp.stack(
+            tuple(batch.overflow_count.astype(jnp.int32) for batch in batches)
+        )
+        util_dtype = jnp.result_type(1.0)
+        zero = jnp.asarray(0.0, dtype=util_dtype)
+        one = jnp.asarray(1.0, dtype=util_dtype)
+        inf_val = jnp.asarray(jnp.inf, dtype=util_dtype)
+        allocated_array = jnp.asarray(allocated, dtype=util_dtype)
+        requested_float = requested.astype(util_dtype)
+        safe_allocated = jnp.where(allocated_array > zero, allocated_array, one)
+        utilization = jnp.where(
+            allocated_array > zero,
+            requested_float / safe_allocated,
+            jnp.where(requested > 0, inf_val, zero),
+        )
+        any_overflow = jnp.any(overflow > 0)
+        visits = jnp.asarray(traversal_visits, dtype=jnp.int32)
+        exhausted = jnp.asarray(traversal_exhausted, dtype=jnp.bool_)
+        return cls(
+            requested_per_kind=requested,
+            overflow_per_kind=overflow,
+            utilization_per_kind=utilization,
+            peak_traversal_visits=visits,
+            any_overflow=any_overflow,
+            traversal_exhausted=exhausted,
+            allocated_per_kind=allocated,
+            maximum_traversal_visits=visits_limit,
+        )
+
+    @checked
+    def maximum(self, other: ContactCapacityWatermarks, /) -> ContactCapacityWatermarks:
+        if (
+            other.allocated_per_kind != self.allocated_per_kind
+            or other.maximum_traversal_visits != self.maximum_traversal_visits
+        ):
+            raise ValueError(
+                "ContactCapacityWatermarks limits must match to compute a peak."
+            )
+        return ContactCapacityWatermarks(
+            requested_per_kind=jnp.maximum(
+                self.requested_per_kind, other.requested_per_kind
+            ),
+            overflow_per_kind=jnp.maximum(
+                self.overflow_per_kind, other.overflow_per_kind
+            ),
+            utilization_per_kind=jnp.maximum(
+                self.utilization_per_kind, other.utilization_per_kind
+            ),
+            peak_traversal_visits=jnp.maximum(
+                self.peak_traversal_visits, other.peak_traversal_visits
+            ),
+            any_overflow=self.any_overflow | other.any_overflow,
+            traversal_exhausted=self.traversal_exhausted | other.traversal_exhausted,
+            allocated_per_kind=self.allocated_per_kind,
+            maximum_traversal_visits=self.maximum_traversal_visits,
+        )
+
+
 class HostContactSearchEvidence(StrictModule):
     """Host-authority resource evidence, kept outside the scientific epoch."""
 
@@ -373,6 +531,7 @@ class HostContactSearchEvidence(StrictModule):
 class HostContactSearchResult(StrictModule):
     epoch: ContactCandidateEpoch
     evidence: HostContactSearchEvidence
+    watermarks: ContactCapacityWatermarks
 
 
 def _isolated_vertices(scene: ContactSearchScene, /) -> np.ndarray:
@@ -1222,11 +1381,14 @@ def _build_epoch(
         jnp.asarray(candidate_count * _ROUTE_BYTES, dtype=jnp.int64),
         plan.plan_id,
     )
-    return HostContactSearchResult(epoch, evidence)
+    return HostContactSearchResult(
+        epoch, evidence, ContactCapacityWatermarks.from_epoch(epoch)
+    )
 
 
 __all__ = [
     "ContactCandidateEpoch",
+    "ContactCapacityWatermarks",
     "ContactRouteLayouts",
     "ContactSearchLimits",
     "ContactSearchStatus",

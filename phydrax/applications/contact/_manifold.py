@@ -17,16 +17,30 @@ state (:mod:`._route_state`) and monolithic lagged friction remain distinct.
 
 from __future__ import annotations
 
+import math
 from enum import IntEnum
+from typing import assert_never, final, NamedTuple
 
 import equinox as eqx
+import jax.core as jax_core
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax.typing import DTypeLike
 
+from phydrax.ein import contract
+
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...typing import ConvertibleToArray
+from ...discretization.particle._rigid_body import (
+    _normalize_quaternion,
+    _quaternion_conjugate,
+    _quaternion_increment,
+    _quaternion_multiply,
+    _quaternion_relative_rotation_vector,
+    quaternion_rotation_matrix,
+)
+from ...typing import ConvertibleToArray, parse
 from ._cone import ContactConeBranch
 from ._route_state import match_route_keys
 
@@ -40,38 +54,105 @@ class ContactFrameTransport(IntEnum):
     resets that route's history.  ``MATERIAL_FRAME`` declares that both frames
     are attached to the same material carrier (for example frames built from
     body-fixed axes); the world vector then follows the carrier rotation
-    ``F_new F_old^T`` and local components are preserved.
+    ``F_new F_old^T`` and local components are preserved.  ``SE3_ANCHORED``
+    transports two body-local material anchors rigidly through each body's
+    SE(3) pose, evaluates the exact tangential anchor separation in the new
+    contact basis, and transports warm-start impulses through the symmetric
+    relative carrier frame.
     """
 
     NORMAL_PARALLEL = 0
     MATERIAL_FRAME = 1
+    SE3_ANCHORED = 2
 
 
+@final
 class ContactManifoldPolicy(StrictModule, NonTrainableState):
     """Retention and frame-transport policy of a mechanical contact manifold.
 
     An inactive record survives ``retention_steps - 1`` further updates before
     it dies; active records always take priority and active overflow refuses.
     ``frame_transport`` declares how retained impulses and slips follow a
-    changed contact frame.
+    changed contact frame.  When ``anchor_stiffness`` is provided (in N/m),
+    ``SE3_ANCHORED`` updates also report the active anchored elastic energy.
     """
 
     retention_steps: int = eqx.field(static=True)
     frame_transport: ContactFrameTransport = eqx.field(static=True)
+    anchor_stiffness: float | None = eqx.field(static=True)
 
     def __init__(
         self,
         *,
         retention_steps: int = 2,
         frame_transport: ContactFrameTransport = ContactFrameTransport.NORMAL_PARALLEL,
+        anchor_stiffness: float | None = None,
     ) -> None:
         steps = int(retention_steps)
         if steps < 0:
             raise ValueError("retention_steps must be nonnegative.")
+        transport = parse(frame_transport, ContactFrameTransport, "frame_transport")
+        stiffness: float | None
+        if anchor_stiffness is None:
+            stiffness = None
+        else:
+            if isinstance(anchor_stiffness, bool):
+                raise TypeError("anchor_stiffness must be a real float or None.")
+            stiffness = float(anchor_stiffness)
+            if not (math.isfinite(stiffness) and stiffness > 0.0):
+                raise ValueError("anchor_stiffness must be finite and positive.")
         self.retention_steps = steps
-        self.frame_transport = ContactFrameTransport(frame_transport)
+        self.frame_transport = transport
+        self.anchor_stiffness = stiffness
 
 
+def _identity_poses(batch_shape: tuple[int, ...], dtype: DTypeLike, /) -> Array:
+    identity = jnp.array((0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0), dtype=dtype)
+    return jnp.broadcast_to(
+        identity.reshape((1,) * len(batch_shape) + (7,)),
+        batch_shape + (7,),
+    )
+
+
+def _validate_optional_array(
+    value: ConvertibleToArray | None,
+    expected_shape: tuple[int, ...],
+    dtype: DTypeLike,
+    name: str,
+    /,
+) -> Array | None:
+    if value is None:
+        return None
+    array = jnp.asarray(value, dtype=dtype)
+    if array.shape != expected_shape:
+        raise ValueError(f"{name} must have shape {expected_shape}.")
+    return array
+
+
+def _validate_optional_anchored_fields(
+    count: int,
+    ambient: int,
+    dtype: DTypeLike,
+    left_local_anchor: ConvertibleToArray | None,
+    right_local_anchor: ConvertibleToArray | None,
+    left_pose: ConvertibleToArray | None,
+    right_pose: ConvertibleToArray | None,
+    /,
+) -> tuple[Array | None, Array | None, Array | None, Array | None]:
+    left_anchor_ = _validate_optional_array(
+        left_local_anchor, (count, ambient), dtype, "left_local_anchor"
+    )
+    right_anchor_ = _validate_optional_array(
+        right_local_anchor, (count, ambient), dtype, "right_local_anchor"
+    )
+    if (left_pose is not None or right_pose is not None) and ambient != 3:
+        raise ValueError("SE(3) body poses require ambient dimension 3.")
+    left_pose_ = _validate_optional_array(left_pose, (count, 7), dtype, "left_pose")
+    right_pose_ = _validate_optional_array(right_pose, (count, 7), dtype, "right_pose")
+    return left_anchor_, right_anchor_, left_pose_, right_pose_
+
+
+@final
 class ContactManifoldState(StrictModule, NonTrainableState):
     """Fixed-capacity key-sorted mechanical history of one route catalogue."""
 
@@ -94,6 +175,10 @@ class ContactManifoldState(StrictModule, NonTrainableState):
     tangent_dimension: int = eqx.field(static=True)
     witness_count: int = eqx.field(static=True)
     catalogue_id: str = eqx.field(static=True)
+    left_local_anchor: Array | None = None
+    right_local_anchor: Array | None = None
+    left_pose: Array | None = None
+    right_pose: Array | None = None
 
     def __init__(
         self,
@@ -114,6 +199,10 @@ class ContactManifoldState(StrictModule, NonTrainableState):
         /,
         *,
         catalogue_id: str,
+        left_local_anchor: ConvertibleToArray | None = None,
+        right_local_anchor: ConvertibleToArray | None = None,
+        left_pose: ConvertibleToArray | None = None,
+        right_pose: ConvertibleToArray | None = None,
     ) -> None:
         keys = jnp.asarray(route_keys)
         witness_ = jnp.asarray(witness)
@@ -122,16 +211,16 @@ class ContactManifoldState(StrictModule, NonTrainableState):
         dtype = witness_.dtype
         if keys.ndim != 1 or not jnp.issubdtype(keys.dtype, jnp.integer):
             raise TypeError("route_keys must be one integer capacity vector.")
-        capacity = int(keys.shape[0])
+        capacity = keys.shape[0]
         if capacity <= 0:
             raise ValueError("Contact manifold capacity must be positive.")
         if witness_.ndim != 3 or witness_.shape[0] != capacity:
             raise ValueError("witness must have shape (capacity, witnesses, ambient).")
-        witnesses, ambient = int(witness_.shape[1]), int(witness_.shape[2])
+        witnesses, ambient = witness_.shape[1], witness_.shape[2]
         basis = jnp.asarray(tangent_basis, dtype=dtype)
         if basis.ndim != 3 or basis.shape[:2] != (capacity, ambient):
             raise ValueError("tangent_basis must have shape (capacity, ambient, T).")
-        tangent = int(basis.shape[2])
+        tangent = basis.shape[2]
         if ambient not in (2, 3) or tangent != ambient - 1:
             raise ValueError("Contact manifolds need ambient 2 or 3 and T = ambient-1.")
         identifier = str(catalogue_id)
@@ -166,6 +255,17 @@ class ContactManifoldState(StrictModule, NonTrainableState):
         transaction = jnp.asarray(transaction_revision, dtype=jnp.int64)
         if geometry.shape != () or transaction.shape != ():
             raise ValueError("Manifold revisions must be scalars.")
+        left_anchor_, right_anchor_, left_pose_, right_pose_ = (
+            _validate_optional_anchored_fields(
+                capacity,
+                ambient,
+                dtype,
+                left_local_anchor,
+                right_local_anchor,
+                left_pose,
+                right_pose,
+            )
+        )
         self.route_keys = keys
         self.occupied = values["occupied"]
         self.active = values["active"]
@@ -185,6 +285,10 @@ class ContactManifoldState(StrictModule, NonTrainableState):
         self.tangent_dimension = tangent
         self.witness_count = witnesses
         self.catalogue_id = identifier
+        self.left_local_anchor = left_anchor_
+        self.right_local_anchor = right_anchor_
+        self.left_pose = left_pose_
+        self.right_pose = right_pose_
 
     @classmethod
     def empty(
@@ -196,13 +300,22 @@ class ContactManifoldState(StrictModule, NonTrainableState):
         ambient_dimension: int = 3,
         witness_count: int = 2,
         dtype: DTypeLike = jnp.float64,
+        anchored: bool = False,
     ) -> ContactManifoldState:
         count = int(capacity)
         ambient = int(ambient_dimension)
         witnesses = int(witness_count)
         if witnesses <= 0:
             raise ValueError("witness_count must be positive.")
+        if not isinstance(anchored, bool):
+            raise TypeError("anchored must be a bool.")
+        if anchored and ambient != 3:
+            raise ValueError("Anchored contact manifolds require ambient_dimension 3.")
         tangent = ambient - 1
+        left_anchor = jnp.zeros((count, ambient), dtype=dtype) if anchored else None
+        right_anchor = jnp.zeros((count, ambient), dtype=dtype) if anchored else None
+        left_pose = _identity_poses((count,), dtype) if anchored else None
+        right_pose = _identity_poses((count,), dtype) if anchored else None
         return cls(
             jnp.zeros((count,), dtype=jnp.int64),
             jnp.zeros((count,), dtype=jnp.bool_),
@@ -219,9 +332,14 @@ class ContactManifoldState(StrictModule, NonTrainableState):
             jnp.asarray(0, dtype=jnp.int64),
             jnp.asarray(0, dtype=jnp.int64),
             catalogue_id=catalogue_id,
+            left_local_anchor=left_anchor,
+            right_local_anchor=right_anchor,
+            left_pose=left_pose,
+            right_pose=right_pose,
         )
 
 
+@final
 class ContactManifoldObservation(StrictModule):
     """Current canonical routes with witnesses, frames and material revisions."""
 
@@ -233,6 +351,10 @@ class ContactManifoldObservation(StrictModule):
     material_revision: Array
     geometry_revision: Array
     catalogue_id: str = eqx.field(static=True)
+    left_local_anchor: Array | None = None
+    right_local_anchor: Array | None = None
+    left_pose: Array | None = None
+    right_pose: Array | None = None
 
     def __init__(
         self,
@@ -246,17 +368,21 @@ class ContactManifoldObservation(StrictModule):
         /,
         *,
         catalogue_id: str,
+        left_local_anchor: ConvertibleToArray | None = None,
+        right_local_anchor: ConvertibleToArray | None = None,
+        left_pose: ConvertibleToArray | None = None,
+        right_pose: ConvertibleToArray | None = None,
     ) -> None:
         keys = jnp.asarray(route_keys)
         if keys.ndim != 1 or not jnp.issubdtype(keys.dtype, jnp.integer):
             raise TypeError("route_keys must be one integer vector.")
-        count = int(keys.shape[0])
+        count = keys.shape[0]
         normal_ = jnp.asarray(normal)
         if not jnp.issubdtype(normal_.dtype, jnp.floating):
             normal_ = normal_.astype(jnp.float64)
         if normal_.ndim != 2 or normal_.shape[0] != count:
             raise ValueError("normal must have shape (routes, ambient).")
-        ambient = int(normal_.shape[1])
+        ambient = normal_.shape[1]
         basis = jnp.asarray(tangent_basis, dtype=normal_.dtype)
         if basis.shape != (count, ambient, ambient - 1):
             raise ValueError("tangent_basis must have shape (routes, ambient, T).")
@@ -281,6 +407,17 @@ class ContactManifoldObservation(StrictModule):
         identifier = str(catalogue_id)
         if not identifier:
             raise ValueError("catalogue_id must be nonempty.")
+        left_anchor_, right_anchor_, left_pose_, right_pose_ = (
+            _validate_optional_anchored_fields(
+                count,
+                ambient,
+                normal_.dtype,
+                left_local_anchor,
+                right_local_anchor,
+                left_pose,
+                right_pose,
+            )
+        )
         self.route_keys = keys
         self.valid = mask
         self.normal = normal_
@@ -289,12 +426,17 @@ class ContactManifoldObservation(StrictModule):
         self.material_revision = material
         self.geometry_revision = geometry
         self.catalogue_id = identifier
+        self.left_local_anchor = left_anchor_
+        self.right_local_anchor = right_anchor_
+        self.left_pose = left_pose_
+        self.right_pose = right_pose_
 
     @property
     def capacity(self) -> int:
-        return int(self.route_keys.shape[0])
+        return self.route_keys.shape[0]
 
 
+@final
 class ContactManifoldTransition(StrictModule):
     """Atomic candidate history; ``commit`` only after the full step succeeds."""
 
@@ -315,6 +457,7 @@ class ContactManifoldTransition(StrictModule):
     frame_residual: Array
     finite: Array
     successful: Array
+    anchor_elastic_energy: Array
 
     @property
     def state(self) -> ContactManifoldState:
@@ -325,6 +468,176 @@ class ContactManifoldTransition(StrictModule):
 
     def rollback(self, /) -> ContactManifoldState:
         return self.previous
+
+
+def _safe_pose_parts(pose: Array, valid: Array, /) -> tuple[Array, Array]:
+    dtype = pose.dtype
+    batch = pose.shape[:-1]
+    zero_pos = jnp.zeros((1,) * len(batch) + (3,), dtype=dtype)
+    identity_quat = jnp.array((1.0, 0.0, 0.0, 0.0), dtype=dtype).reshape(
+        (1,) * len(batch) + (4,)
+    )
+    mask = valid[..., None]
+    pos = jnp.where(mask, pose[..., :3], zero_pos)
+    quat = jnp.where(mask, pose[..., 3:7], identity_quat)
+    return pos, quat
+
+
+def _left_jacobian_inverse_apply(omega: Array, vector: Array, /) -> Array:
+    """Apply closed-form SE(3) inverse left Jacobian ``V(omega)^{-1}``."""
+
+    dtype = omega.dtype
+    theta_sq = jnp.sum(omega * omega, axis=-1, keepdims=True)
+    threshold = jnp.asarray(
+        1.0e-2 if jnp.finfo(dtype).bits >= 64 else 1.0e-1,
+        dtype=dtype,
+    )
+    small = theta_sq < threshold
+    one = jnp.asarray(1.0, dtype=dtype)
+    half = jnp.asarray(0.5, dtype=dtype)
+    safe_theta_sq = jnp.where(small, one, theta_sq)
+    safe_theta = jnp.sqrt(safe_theta_sq)
+    half_theta = half * safe_theta
+    exact_c = (
+        one - half_theta * jnp.cos(half_theta) / jnp.sin(half_theta)
+    ) / safe_theta_sq
+    taylor_c = (
+        jnp.asarray(1.0 / 12.0, dtype=dtype)
+        + theta_sq * jnp.asarray(1.0 / 720.0, dtype=dtype)
+        + (theta_sq * theta_sq) * jnp.asarray(1.0 / 30240.0, dtype=dtype)
+        + (theta_sq * theta_sq * theta_sq) * jnp.asarray(1.0 / 1209600.0, dtype=dtype)
+    )
+    coeff = jnp.where(small, taylor_c, exact_c)
+    cross_1 = jnp.cross(omega, vector)
+    cross_2 = jnp.cross(omega, cross_1)
+    return vector - half * cross_1 + coeff * cross_2
+
+
+def _body_se3_screw_displacement(
+    pose_prev: Array,
+    pose_curr: Array,
+    contact_point: Array,
+    valid: Array,
+    /,
+) -> Array:
+    pos_prev, quat_prev = _safe_pose_parts(pose_prev, valid)
+    pos_curr, quat_curr = _safe_pose_parts(pose_curr, valid)
+    omega = _quaternion_relative_rotation_vector(quat_prev, quat_curr)
+    q_delta = _normalize_quaternion(
+        _quaternion_multiply(quat_curr, _quaternion_conjugate(quat_prev))
+    )
+    rot_delta = quaternion_rotation_matrix(q_delta)
+    rel_prev = pos_prev - contact_point
+    rel_curr = pos_curr - contact_point
+    delta_t = rel_curr - contract("...ij,...j->...i", rot_delta, rel_prev)
+    return _left_jacobian_inverse_apply(omega, delta_t)
+
+
+def se3_midpoint_relative_displacement(
+    left_pose_prev: ConvertibleToArray,
+    right_pose_prev: ConvertibleToArray,
+    left_pose_curr: ConvertibleToArray,
+    right_pose_curr: ConvertibleToArray,
+    contact_point: ConvertibleToArray,
+    normal: ConvertibleToArray,
+    tangent_basis: ConvertibleToArray,
+    valid: ConvertibleToArray,
+    /,
+) -> tuple[Array, Array]:
+    """Incremental SE(3)-log relative screw displacement at ``contact_point``.
+
+    Each pose has trailing shape ``7 = (pos_3, quat_wxyz_4)`` (world COM or
+    body-origin position and scalar-first unit quaternion).  For each body,
+    the spatial rigid increment ``T_curr T_prev^{-1}`` is mapped to its exact
+    ``se(3)`` screw ``(omega, u)`` via closed-form ``SO(3)`` logarithm and
+    inverse left Jacobian ``V(omega)^{-1}``, evaluated at ``contact_point``
+    as ``V(omega)^{-1}((p_curr - x_c) - R_delta(p_prev - x_c)) = u + omega x x_c``.
+    The formulation is left-right antisymmetric, body-origin invariant,
+    branch-safe for padded ``~valid`` slots, and smooth through zero and
+    near-``pi`` rotations.  Returns ``(tangential_displacement,
+    normal_displacement)`` masked to zero where ``~valid``.
+    """
+
+    left_prev = jnp.asarray(left_pose_prev)
+    if not jnp.issubdtype(left_prev.dtype, jnp.floating):
+        left_prev = left_prev.astype(jnp.float64)
+    dtype = left_prev.dtype
+    right_prev = jnp.asarray(right_pose_prev, dtype=dtype)
+    left_curr = jnp.asarray(left_pose_curr, dtype=dtype)
+    right_curr = jnp.asarray(right_pose_curr, dtype=dtype)
+    point = jnp.asarray(contact_point, dtype=dtype)
+    normal_ = jnp.asarray(normal, dtype=dtype)
+    basis = jnp.asarray(tangent_basis, dtype=dtype)
+    mask = jnp.asarray(valid, dtype=jnp.bool_)
+    if left_prev.ndim < 1 or left_prev.shape[-1] != 7:
+        raise ValueError("SE(3) poses must have trailing dimension 7.")
+    batch = left_prev.shape[:-1]
+    pose_shape = batch + (7,)
+    if (
+        right_prev.shape != pose_shape
+        or left_curr.shape != pose_shape
+        or right_curr.shape != pose_shape
+    ):
+        raise ValueError("All SE(3) pose inputs must share shape (..., 7).")
+    vector_shape = batch + (3,)
+    if point.shape != vector_shape or normal_.shape != vector_shape:
+        raise ValueError("contact_point and normal must have shape (..., 3).")
+    if (
+        basis.ndim != len(batch) + 2
+        or basis.shape[:-1] != vector_shape
+        or basis.shape[-1] < 1
+    ):
+        raise ValueError("tangent_basis must have shape (..., 3, T) with T >= 1.")
+    if mask.shape != batch:
+        raise ValueError("valid must match the pose leading batch shape.")
+    zero = jnp.asarray(0.0, dtype=dtype)
+    safe_point = jnp.where(mask[..., None], point, zero)
+    safe_normal = jnp.where(mask[..., None], normal_, zero)
+    safe_basis = jnp.where(mask[..., None, None], basis, zero)
+    left_disp = _body_se3_screw_displacement(left_prev, left_curr, safe_point, mask)
+    right_disp = _body_se3_screw_displacement(right_prev, right_curr, safe_point, mask)
+    rel_disp = jnp.where(mask[..., None], left_disp - right_disp, zero)
+    tangential = contract("...ij,...i->...j", safe_basis, rel_disp)
+    normal_disp = jnp.sum(safe_normal * rel_disp, axis=-1)
+    return (
+        jnp.where(mask[..., None], tangential, zero),
+        jnp.where(mask, normal_disp, zero),
+    )
+
+
+def _carrier_rotation(
+    old_left_pose: Array,
+    old_right_pose: Array,
+    curr_left_pose: Array,
+    curr_right_pose: Array,
+    valid: Array,
+    /,
+) -> Array:
+    """Symmetric SO(3) geodesic midpoint of the left and right body rotations."""
+
+    _, q_l_prev = _safe_pose_parts(old_left_pose, valid)
+    _, q_r_prev = _safe_pose_parts(old_right_pose, valid)
+    _, q_l_curr = _safe_pose_parts(curr_left_pose, valid)
+    _, q_r_curr = _safe_pose_parts(curr_right_pose, valid)
+    q_l_delta = _normalize_quaternion(
+        _quaternion_multiply(q_l_curr, _quaternion_conjugate(q_l_prev))
+    )
+    q_r_delta = _normalize_quaternion(
+        _quaternion_multiply(q_r_curr, _quaternion_conjugate(q_r_prev))
+    )
+    half_rel = jnp.asarray(
+        0.5, dtype=old_left_pose.dtype
+    ) * _quaternion_relative_rotation_vector(q_r_delta, q_l_delta)
+    q_carrier = _normalize_quaternion(
+        _quaternion_multiply(_quaternion_increment(half_rel), q_r_delta)
+    )
+    return quaternion_rotation_matrix(q_carrier)
+
+
+def _anchored_world_points(pose: Array, local_anchor: Array, valid: Array, /) -> Array:
+    pos, quat = _safe_pose_parts(pose, valid)
+    rot = quaternion_rotation_matrix(quat)
+    return contract("...ij,...j->...i", rot, local_anchor) + pos
 
 
 def _frame_rotation(old_normal: Array, new_normal: Array, /) -> tuple[Array, Array]:
@@ -361,6 +674,187 @@ def _frame_rotation(old_normal: Array, new_normal: Array, /) -> tuple[Array, Arr
     return rotation, defined
 
 
+def _project_world_impulse(
+    world_impulse: Array,
+    new_normal: Array,
+    new_basis: Array,
+    /,
+) -> Array:
+    normal_part = jnp.sum(new_normal * world_impulse, axis=-1, keepdims=True)
+    tangent_part = contract("cij,ci->cj", new_basis, world_impulse)
+    return jnp.concatenate((normal_part, tangent_part), axis=-1)
+
+
+def _normal_parallel_transport(
+    old_normal: Array,
+    old_basis: Array,
+    old_impulse: Array,
+    old_slip: Array,
+    new_normal: Array,
+    new_basis: Array,
+    /,
+) -> tuple[Array, Array, Array]:
+    rotation, defined = _frame_rotation(old_normal, new_normal)
+    world_impulse = old_normal * old_impulse[:, :1] + contract(
+        "cij,cj->ci", old_basis, old_impulse[:, 1:]
+    )
+    world_slip = contract("cij,cj->ci", old_basis, old_slip)
+    moved_impulse = contract("cij,cj->ci", rotation, world_impulse)
+    moved_slip = contract("cij,cj->ci", rotation, world_slip)
+    impulse = _project_world_impulse(moved_impulse, new_normal, new_basis)
+    slip = contract("cij,ci->cj", new_basis, moved_slip)
+    return impulse, slip, defined
+
+
+class _AnchoredInputs(NamedTuple):
+    state_left_anchor: Array
+    state_right_anchor: Array
+    state_left_pose: Array
+    state_right_pose: Array
+    obs_left_anchor: Array
+    obs_right_anchor: Array
+    obs_left_pose: Array
+    obs_right_pose: Array
+    state_had_anchors: bool
+
+
+def _prepare_anchored_inputs(
+    state: ContactManifoldState,
+    observation: ContactManifoldObservation,
+    dtype: DTypeLike,
+    /,
+) -> _AnchoredInputs:
+    if state.ambient_dimension != 3:
+        raise ValueError(
+            "SE3_ANCHORED frame transport requires three-dimensional contact manifolds."
+        )
+    obs_left_anchor = observation.left_local_anchor
+    obs_right_anchor = observation.right_local_anchor
+    obs_left_pose = observation.left_pose
+    obs_right_pose = observation.right_pose
+    if (
+        obs_left_anchor is None
+        or obs_right_anchor is None
+        or obs_left_pose is None
+        or obs_right_pose is None
+    ):
+        raise ValueError(
+            "SE3_ANCHORED frame transport requires observation local anchors and body poses."
+        )
+    st_left_anchor = state.left_local_anchor
+    st_right_anchor = state.right_local_anchor
+    st_left_pose = state.left_pose
+    st_right_pose = state.right_pose
+    present_count = sum(
+        field is not None
+        for field in (st_left_anchor, st_right_anchor, st_left_pose, st_right_pose)
+    )
+    if 0 < present_count < 4:
+        raise ValueError(
+            "ContactManifoldState has incomplete anchored pose/anchor fields."
+        )
+    if (
+        st_left_anchor is None
+        or st_right_anchor is None
+        or st_left_pose is None
+        or st_right_pose is None
+    ):
+        if not isinstance(state.occupied, jax_core.Tracer) and bool(
+            np.any(np.asarray(state.occupied))
+        ):
+            raise ValueError(
+                "SE3_ANCHORED frame transport requires anchored state history for occupied routes."
+            )
+        return _AnchoredInputs(
+            state_left_anchor=jnp.zeros((state.capacity, 3), dtype=dtype),
+            state_right_anchor=jnp.zeros((state.capacity, 3), dtype=dtype),
+            state_left_pose=_identity_poses((state.capacity,), dtype),
+            state_right_pose=_identity_poses((state.capacity,), dtype),
+            obs_left_anchor=obs_left_anchor.astype(dtype),
+            obs_right_anchor=obs_right_anchor.astype(dtype),
+            obs_left_pose=obs_left_pose.astype(dtype),
+            obs_right_pose=obs_right_pose.astype(dtype),
+            state_had_anchors=False,
+        )
+    return _AnchoredInputs(
+        state_left_anchor=st_left_anchor.astype(dtype),
+        state_right_anchor=st_right_anchor.astype(dtype),
+        state_left_pose=st_left_pose.astype(dtype),
+        state_right_pose=st_right_pose.astype(dtype),
+        obs_left_anchor=obs_left_anchor.astype(dtype),
+        obs_right_anchor=obs_right_anchor.astype(dtype),
+        obs_left_pose=obs_left_pose.astype(dtype),
+        obs_right_pose=obs_right_pose.astype(dtype),
+        state_had_anchors=True,
+    )
+
+
+def _se3_anchored_transport(
+    state: ContactManifoldState,
+    source: Array,
+    obs_normal: Array,
+    obs_basis: Array,
+    anchored: _AnchoredInputs,
+    valid: Array,
+    found: Array,
+    material_changed: Array,
+    anchor_stiffness: float | None,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    dtype = obs_normal.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    old_normal = state.normal[source]
+    old_basis = state.tangent_basis[source]
+    old_impulse = state.impulse[source]
+    carrier = _carrier_rotation(
+        anchored.state_left_pose[source],
+        anchored.state_right_pose[source],
+        anchored.obs_left_pose,
+        anchored.obs_right_pose,
+        valid & found,
+    )
+    old_world_impulse = old_normal * old_impulse[:, :1] + contract(
+        "cij,cj->ci", old_basis, old_impulse[:, 1:]
+    )
+    carrier_normal = contract("cij,cj->ci", carrier, old_normal)
+    carrier_impulse = contract("cij,cj->ci", carrier, old_world_impulse)
+    align_rot, defined = _frame_rotation(carrier_normal, obs_normal)
+    if not anchored.state_had_anchors:
+        defined = jnp.zeros_like(defined)
+    moved_impulse = contract("cij,cj->ci", align_rot, carrier_impulse)
+    transported_impulse = _project_world_impulse(moved_impulse, obs_normal, obs_basis)
+    inherit = found & ~material_changed & defined
+    active_left_anchor = jnp.where(
+        inherit[:, None], anchored.state_left_anchor[source], anchored.obs_left_anchor
+    )
+    active_right_anchor = jnp.where(
+        inherit[:, None], anchored.state_right_anchor[source], anchored.obs_right_anchor
+    )
+    x_left_world = _anchored_world_points(
+        anchored.obs_left_pose, active_left_anchor, valid
+    )
+    x_right_world = _anchored_world_points(
+        anchored.obs_right_pose, active_right_anchor, valid
+    )
+    du_anchor = contract("cij,ci->cj", obs_basis, x_left_world - x_right_world)
+    du_anchor = jnp.where(valid[:, None], du_anchor, zero)
+    if anchor_stiffness is None:
+        energy = zero
+    else:
+        squared_du = jnp.sum(du_anchor * du_anchor, axis=-1)
+        energy = jnp.asarray(0.5 * anchor_stiffness, dtype=dtype) * jnp.sum(
+            jnp.where(valid, squared_du, zero)
+        )
+    return (
+        transported_impulse,
+        du_anchor,
+        defined,
+        active_left_anchor,
+        active_right_anchor,
+        energy,
+    )
+
+
 def _transport(
     policy: ContactManifoldPolicy,
     old_normal: Array,
@@ -371,24 +865,17 @@ def _transport(
     new_basis: Array,
     /,
 ) -> tuple[Array, Array, Array]:
-    if policy.frame_transport == ContactFrameTransport.MATERIAL_FRAME:
-        return old_impulse, old_slip, jnp.ones(old_impulse.shape[:1], dtype=jnp.bool_)
-    rotation, defined = _frame_rotation(old_normal, new_normal)
-    world_impulse = (
-        old_normal * old_impulse[:, :1] + (old_basis @ old_impulse[:, 1:, None])[..., 0]
-    )
-    world_slip = (old_basis @ old_slip[..., None])[..., 0]
-    moved_impulse = (rotation @ world_impulse[..., None])[..., 0]
-    moved_slip = (rotation @ world_slip[..., None])[..., 0]
-    impulse = jnp.concatenate(
-        (
-            jnp.sum(new_normal * moved_impulse, axis=-1, keepdims=True),
-            (jnp.swapaxes(new_basis, -1, -2) @ moved_impulse[..., None])[..., 0],
-        ),
-        axis=-1,
-    )
-    slip = (jnp.swapaxes(new_basis, -1, -2) @ moved_slip[..., None])[..., 0]
-    return impulse, slip, defined
+    match policy.frame_transport:
+        case ContactFrameTransport.MATERIAL_FRAME:
+            return old_impulse, old_slip, jnp.ones(old_impulse.shape[:1], dtype=jnp.bool_)
+        case ContactFrameTransport.NORMAL_PARALLEL:
+            return _normal_parallel_transport(
+                old_normal, old_basis, old_impulse, old_slip, new_normal, new_basis
+            )
+        case ContactFrameTransport.SE3_ANCHORED:
+            raise ValueError("SE3_ANCHORED transport requires pose and anchor payloads.")
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 def _padded_sorted(keys: Array, selected: Array, /) -> Array:
@@ -397,64 +884,45 @@ def _padded_sorted(keys: Array, selected: Array, /) -> Array:
     return jnp.where(ordered == sentinel, -1, ordered)
 
 
-def update_contact_manifold(
+def _frame_residual(
+    valid: Array, normal: Array, tangent_basis: Array, tangent_dimension: int, /
+) -> Array:
+    dtype = normal.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    observed_basis = jnp.where(valid[:, None, None], tangent_basis, zero)
+    observed_normal = jnp.where(valid[:, None], normal, zero)
+    normal_residual = jnp.max(
+        jnp.abs(contract("cij,ci->cj", observed_basis, observed_normal)),
+        initial=zero,
+    )
+    gram = contract("cik,cij->ckj", observed_basis, observed_basis)
+    identity = jnp.eye(tangent_dimension, dtype=dtype)[None]
+    orthogonal_residual = jnp.max(
+        jnp.where(valid[:, None, None], jnp.abs(gram - identity), zero),
+        initial=zero,
+    )
+    unit_residual = jnp.max(
+        jnp.where(valid, jnp.abs(jnp.sum(observed_normal**2, axis=-1) - 1.0), zero),
+        initial=zero,
+    )
+    return jnp.maximum(
+        jnp.maximum(normal_residual, orthogonal_residual), unit_residual
+    ).astype(dtype)
+
+
+def _select_manifold_records(
+    keys: Array,
+    valid: Array,
     state: ContactManifoldState,
-    observation: ContactManifoldObservation,
-    /,
-    *,
     policy: ContactManifoldPolicy,
-) -> ContactManifoldTransition:
-    """Join current routes into history; return the atomic candidate transition."""
-
-    if not isinstance(state, ContactManifoldState):
-        raise TypeError("state must be ContactManifoldState.")
-    if not isinstance(observation, ContactManifoldObservation):
-        raise TypeError("observation must be ContactManifoldObservation.")
-    if not isinstance(policy, ContactManifoldPolicy):
-        raise TypeError("policy must be ContactManifoldPolicy.")
-    if observation.catalogue_id != state.catalogue_id:
-        raise ValueError("Route keys are not transferable across catalogues.")
-    if (
-        observation.normal.shape[1] != state.ambient_dimension
-        or observation.witness.shape[1] != state.witness_count
-    ):
-        raise ValueError("Observation geometry does not match the manifold schema.")
+    new_age: Array,
+    old_continued: Array,
+    /,
+) -> tuple[Array, Array, Array, Array, Array]:
     capacity = state.capacity
-    count = observation.capacity
-    dtype = state.impulse.dtype
-    valid = observation.valid
-    keys = observation.route_keys.astype(state.route_keys.dtype)
-    found, source, duplicate, old_continued = match_route_keys(
-        keys, valid, state.route_keys, state.occupied
-    )
-    material_changed = found & (
-        state.material_revision[source] != observation.material_revision
-    )
-    transported_impulse, transported_slip, defined = _transport(
-        policy,
-        state.normal[source],
-        state.tangent_basis[source],
-        state.impulse[source],
-        state.slip[source],
-        observation.normal.astype(dtype),
-        observation.tangent_basis.astype(dtype),
-    )
-    frame_reset = found & ~material_changed & ~defined
-    inherit = found & ~material_changed & defined
-    warm = jnp.where(inherit[:, None], transported_impulse, 0.0)
-    warm = jnp.where(valid[:, None], warm, 0.0)
-    new_slip = jnp.where(inherit[:, None], transported_slip, 0.0)
-    new_branch = jnp.where(
-        inherit, state.branch[source], int(ContactConeBranch.UNCLASSIFIED)
-    ).astype(jnp.int8)
-    new_age = jnp.where(found, state.age[source] + 1, 0).astype(jnp.int32)
-    resurrected = found & ~state.active[source]
-    born = valid & ~found
-
+    count = keys.shape[0]
     remaining = state.retention - 1
     retained = state.occupied & ~old_continued & (remaining > 0)
-
-    # Candidate records: current observations first, then retained history.
     present = jnp.concatenate((valid, retained))
     active = jnp.concatenate((valid, jnp.zeros((capacity,), dtype=jnp.bool_)))
     record_keys = jnp.concatenate((keys, state.route_keys))
@@ -473,57 +941,13 @@ def update_contact_manifold(
     order = jnp.lexsort((record_keys[top], ~selected))
     final = top[order]
     occupied = selected[order]
-
-    def gather(current: Array, history: Array) -> Array:
-        merged = jnp.concatenate((current, history.astype(current.dtype)), axis=0)
-        values = merged[final]
-        mask = occupied.reshape(occupied.shape + (1,) * (values.ndim - 1))
-        return jnp.where(mask, values, jnp.zeros_like(values))
-
     kept = jnp.zeros((count + capacity,), dtype=jnp.bool_).at[top].set(selected)
-    active_count = jnp.sum(valid, dtype=jnp.int32)
-    active_overflow = active_count > capacity
-    candidate = ContactManifoldState(
-        gather(keys, state.route_keys),
-        occupied,
-        gather(valid, jnp.zeros((capacity,), dtype=jnp.bool_)),
-        gather(observation.witness.astype(dtype), state.witness),
-        gather(observation.normal.astype(dtype), state.normal),
-        gather(observation.tangent_basis.astype(dtype), state.tangent_basis),
-        gather(warm, state.impulse),
-        gather(new_branch, state.branch),
-        gather(new_slip, state.slip),
-        gather(new_age, state.age + 1),
-        gather(record_retention[:count], remaining),
-        gather(observation.material_revision, state.material_revision),
-        observation.geometry_revision,
-        state.transaction_revision + 1,
-        catalogue_id=state.catalogue_id,
-    )
-    died = state.occupied & ~old_continued & ~kept[count:]
-    duplicate_count = jnp.sum(duplicate, dtype=jnp.int32)
-    stale_geometry = observation.geometry_revision < state.geometry_revision
-    observed_basis = jnp.where(valid[:, None, None], observation.tangent_basis, 0.0)
-    observed_normal = jnp.where(valid[:, None], observation.normal, 0.0)
-    normal_residual = jnp.max(
-        jnp.abs(
-            (jnp.swapaxes(observed_basis, -1, -2) @ observed_normal[..., None])[..., 0]
-        ),
-        initial=0.0,
-    )
-    gram = jnp.swapaxes(observed_basis, -1, -2) @ observed_basis
-    identity = jnp.eye(state.tangent_dimension, dtype=gram.dtype)[None]
-    orthogonal_residual = jnp.max(
-        jnp.where(valid[:, None, None], jnp.abs(gram - identity), 0.0), initial=0.0
-    )
-    unit_residual = jnp.max(
-        jnp.where(valid, jnp.abs(jnp.sum(observed_normal**2, axis=-1) - 1.0), 0.0),
-        initial=0.0,
-    )
-    frame_residual = jnp.maximum(
-        jnp.maximum(normal_residual, orthogonal_residual), unit_residual
-    ).astype(dtype)
-    frame_tolerance = jnp.sqrt(jnp.finfo(dtype).eps)
+    return final, occupied, kept, remaining, record_retention
+
+
+def _manifold_finite(
+    candidate: ContactManifoldState, warm: Array, anchor_elastic_energy: Array, /
+) -> Array:
     finite = (
         jnp.all(jnp.isfinite(candidate.witness))
         & jnp.all(jnp.isfinite(candidate.normal))
@@ -531,14 +955,269 @@ def update_contact_manifold(
         & jnp.all(jnp.isfinite(candidate.impulse))
         & jnp.all(jnp.isfinite(candidate.slip))
         & jnp.all(jnp.isfinite(warm))
+        & jnp.isfinite(anchor_elastic_energy)
     )
+    if (
+        candidate.left_local_anchor is not None
+        and candidate.right_local_anchor is not None
+        and candidate.left_pose is not None
+        and candidate.right_pose is not None
+    ):
+        finite = (
+            finite
+            & jnp.all(jnp.isfinite(candidate.left_local_anchor))
+            & jnp.all(jnp.isfinite(candidate.right_local_anchor))
+            & jnp.all(jnp.isfinite(candidate.left_pose))
+            & jnp.all(jnp.isfinite(candidate.right_pose))
+        )
+    return finite
+
+
+def _gather_record(
+    current: Array, history: Array, final: Array, occupied: Array, /
+) -> Array:
+    merged = jnp.concatenate((current, history.astype(current.dtype)), axis=0)
+    values = merged[final]
+    mask = occupied.reshape(occupied.shape + (1,) * (values.ndim - 1))
+    return jnp.where(mask, values, jnp.zeros_like(values))
+
+
+def _gather_pose_record(
+    current: Array, history: Array, final: Array, occupied: Array, dtype: DTypeLike, /
+) -> Array:
+    merged = jnp.concatenate((current, history.astype(current.dtype)), axis=0)
+    values = merged[final]
+    return jnp.where(
+        occupied[:, None], values, _identity_poses((occupied.shape[0],), dtype)
+    )
+
+
+def _pose_quaternion_residual(
+    valid: Array, left_pose: Array, right_pose: Array, /
+) -> Array:
+    """Maximum unit-quaternion norm defect ``| ||q||^2 - 1 |`` over valid routes."""
+
+    dtype = left_pose.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    left_q = jnp.where(valid[:, None], left_pose[:, 3:7], zero)
+    right_q = jnp.where(valid[:, None], right_pose[:, 3:7], zero)
+    left_defect = jnp.max(
+        jnp.where(valid, jnp.abs(jnp.sum(left_q * left_q, axis=-1) - one), zero),
+        initial=zero,
+    )
+    right_defect = jnp.max(
+        jnp.where(valid, jnp.abs(jnp.sum(right_q * right_q, axis=-1) - one), zero),
+        initial=zero,
+    )
+    return jnp.maximum(left_defect, right_defect).astype(dtype)
+
+
+def _validate_manifold_update_inputs(
+    state: ContactManifoldState,
+    observation: ContactManifoldObservation,
+    policy: ContactManifoldPolicy,
+    /,
+) -> None:
+    if not isinstance(state, ContactManifoldState):
+        raise TypeError("state must be ContactManifoldState.")
+    if not isinstance(observation, ContactManifoldObservation):
+        raise TypeError("observation must be ContactManifoldObservation.")
+    if not isinstance(policy, ContactManifoldPolicy):
+        raise TypeError("policy must be ContactManifoldPolicy.")
+    if observation.catalogue_id != state.catalogue_id:
+        raise ValueError("Route keys are not transferable across catalogues.")
+    if (
+        observation.normal.shape[1] != state.ambient_dimension
+        or observation.witness.shape[1] != state.witness_count
+    ):
+        raise ValueError("Observation geometry does not match the manifold schema.")
+
+
+def _build_candidate_manifold_state(
+    state: ContactManifoldState,
+    observation: ContactManifoldObservation,
+    keys: Array,
+    valid: Array,
+    obs_normal: Array,
+    obs_basis: Array,
+    warm: Array,
+    new_branch: Array,
+    new_slip: Array,
+    new_age: Array,
+    record_retention: Array,
+    remaining: Array,
+    final: Array,
+    occupied: Array,
+    anchored_inputs: _AnchoredInputs | None,
+    active_anchors: tuple[Array, Array] | None,
+    dtype: DTypeLike,
+    /,
+) -> ContactManifoldState:
+    capacity, count = state.capacity, observation.capacity
+    cand_left_anchor = (
+        _gather_record(
+            active_anchors[0], anchored_inputs.state_left_anchor, final, occupied
+        )
+        if anchored_inputs is not None and active_anchors is not None
+        else None
+    )
+    cand_right_anchor = (
+        _gather_record(
+            active_anchors[1], anchored_inputs.state_right_anchor, final, occupied
+        )
+        if anchored_inputs is not None and active_anchors is not None
+        else None
+    )
+    cand_left_pose = (
+        _gather_pose_record(
+            anchored_inputs.obs_left_pose,
+            anchored_inputs.state_left_pose,
+            final,
+            occupied,
+            dtype,
+        )
+        if anchored_inputs is not None
+        else None
+    )
+    cand_right_pose = (
+        _gather_pose_record(
+            anchored_inputs.obs_right_pose,
+            anchored_inputs.state_right_pose,
+            final,
+            occupied,
+            dtype,
+        )
+        if anchored_inputs is not None
+        else None
+    )
+    return ContactManifoldState(
+        _gather_record(keys, state.route_keys, final, occupied),
+        occupied,
+        _gather_record(valid, jnp.zeros((capacity,), dtype=jnp.bool_), final, occupied),
+        _gather_record(observation.witness.astype(dtype), state.witness, final, occupied),
+        _gather_record(obs_normal, state.normal, final, occupied),
+        _gather_record(obs_basis, state.tangent_basis, final, occupied),
+        _gather_record(warm, state.impulse, final, occupied),
+        _gather_record(new_branch, state.branch, final, occupied),
+        _gather_record(new_slip, state.slip, final, occupied),
+        _gather_record(new_age, state.age + 1, final, occupied),
+        _gather_record(record_retention[:count], remaining, final, occupied),
+        _gather_record(
+            observation.material_revision, state.material_revision, final, occupied
+        ),
+        observation.geometry_revision,
+        state.transaction_revision + 1,
+        catalogue_id=state.catalogue_id,
+        left_local_anchor=cand_left_anchor,
+        right_local_anchor=cand_right_anchor,
+        left_pose=cand_left_pose,
+        right_pose=cand_right_pose,
+    )
+
+
+def _transport_manifold_routes(
+    state: ContactManifoldState,
+    observation: ContactManifoldObservation,
+    policy: ContactManifoldPolicy,
+    source: Array,
+    obs_normal: Array,
+    obs_basis: Array,
+    valid: Array,
+    found: Array,
+    material_changed: Array,
+    dtype: DTypeLike,
+    /,
+) -> tuple[
+    Array,
+    Array,
+    Array,
+    Array,
+    _AnchoredInputs | None,
+    tuple[Array, Array] | None,
+]:
+    zero = jnp.asarray(0.0, dtype=dtype)
+    if policy.frame_transport == ContactFrameTransport.SE3_ANCHORED:
+        anchored_inputs = _prepare_anchored_inputs(state, observation, dtype)
+        (
+            transported_impulse,
+            transported_slip,
+            defined,
+            active_left,
+            active_right,
+            anchor_elastic_energy,
+        ) = _se3_anchored_transport(
+            state,
+            source,
+            obs_normal,
+            obs_basis,
+            anchored_inputs,
+            valid,
+            found,
+            material_changed,
+            policy.anchor_stiffness,
+        )
+        return (
+            transported_impulse,
+            transported_slip,
+            defined,
+            anchor_elastic_energy,
+            anchored_inputs,
+            (active_left, active_right),
+        )
+    transported_impulse, transported_slip, defined = _transport(
+        policy,
+        state.normal[source],
+        state.tangent_basis[source],
+        state.impulse[source],
+        state.slip[source],
+        obs_normal,
+        obs_basis,
+    )
+    return transported_impulse, transported_slip, defined, zero, None, None
+
+
+def _finalize_manifold_transition(
+    state: ContactManifoldState,
+    observation: ContactManifoldObservation,
+    candidate: ContactManifoldState,
+    keys: Array,
+    valid: Array,
+    obs_normal: Array,
+    obs_basis: Array,
+    warm: Array,
+    born: Array,
+    died: Array,
+    resurrected: Array,
+    material_changed: Array,
+    frame_reset: Array,
+    duplicate: Array,
+    anchored_inputs: _AnchoredInputs | None,
+    anchor_elastic_energy: Array,
+    dtype: DTypeLike,
+    /,
+) -> ContactManifoldTransition:
+    active_overflow = jnp.sum(valid, dtype=jnp.int32) > state.capacity
+    duplicate_count = jnp.sum(duplicate, dtype=jnp.int32)
+    stale_geometry = observation.geometry_revision < state.geometry_revision
+    frame_residual = _frame_residual(
+        valid, obs_normal, obs_basis, state.tangent_dimension
+    )
+    if anchored_inputs is not None:
+        quat_residual = _pose_quaternion_residual(
+            valid, anchored_inputs.obs_left_pose, anchored_inputs.obs_right_pose
+        )
+        frame_residual = jnp.maximum(frame_residual, quat_residual)
+    finite = _manifold_finite(candidate, warm, anchor_elastic_energy)
     successful = (
         finite
         & (duplicate_count == 0)
         & ~active_overflow
         & ~stale_geometry
-        & (frame_residual <= frame_tolerance)
+        & (frame_residual <= jnp.sqrt(jnp.finfo(dtype).eps))
     )
+    if anchored_inputs is not None and not anchored_inputs.state_had_anchors:
+        successful = successful & ~jnp.any(state.occupied)
     return ContactManifoldTransition(
         previous=state,
         candidate=candidate,
@@ -557,6 +1236,109 @@ def update_contact_manifold(
         frame_residual=frame_residual,
         finite=finite,
         successful=successful,
+        anchor_elastic_energy=anchor_elastic_energy,
+    )
+
+
+def update_contact_manifold(
+    state: ContactManifoldState,
+    observation: ContactManifoldObservation,
+    /,
+    *,
+    policy: ContactManifoldPolicy,
+) -> ContactManifoldTransition:
+    """Join current routes into history; return the atomic candidate transition."""
+
+    _validate_manifold_update_inputs(state, observation, policy)
+    count, dtype = observation.capacity, state.impulse.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    valid = observation.valid
+    keys = observation.route_keys.astype(state.route_keys.dtype)
+    obs_normal = observation.normal.astype(dtype)
+    obs_basis = observation.tangent_basis.astype(dtype)
+    found, source, duplicate, old_continued = match_route_keys(
+        keys, valid, state.route_keys, state.occupied
+    )
+    material_changed = found & (
+        state.material_revision[source] != observation.material_revision
+    )
+    anchored_mode = policy.frame_transport == ContactFrameTransport.SE3_ANCHORED
+    (
+        transported_impulse,
+        transported_slip,
+        defined,
+        anchor_elastic_energy,
+        anchored_inputs,
+        active_anchors,
+    ) = _transport_manifold_routes(
+        state,
+        observation,
+        policy,
+        source,
+        obs_normal,
+        obs_basis,
+        valid,
+        found,
+        material_changed,
+        dtype,
+    )
+    frame_reset = found & ~material_changed & ~defined
+    inherit = found & ~material_changed & defined
+    warm = jnp.where(
+        valid[:, None], jnp.where(inherit[:, None], transported_impulse, zero), zero
+    )
+    new_slip = (
+        transported_slip
+        if anchored_mode
+        else jnp.where(inherit[:, None], transported_slip, zero)
+    )
+    new_branch = jnp.where(
+        inherit, state.branch[source], int(ContactConeBranch.UNCLASSIFIED)
+    ).astype(jnp.int8)
+    new_age = jnp.where(found, state.age[source] + 1, 0).astype(jnp.int32)
+    resurrected = found & ~state.active[source]
+    born = valid & ~found
+    final, occupied, kept, remaining, record_retention = _select_manifold_records(
+        keys, valid, state, policy, new_age, old_continued
+    )
+    candidate = _build_candidate_manifold_state(
+        state,
+        observation,
+        keys,
+        valid,
+        obs_normal,
+        obs_basis,
+        warm,
+        new_branch,
+        new_slip,
+        new_age,
+        record_retention,
+        remaining,
+        final,
+        occupied,
+        anchored_inputs,
+        active_anchors,
+        dtype,
+    )
+    died = state.occupied & ~old_continued & ~kept[count:]
+    return _finalize_manifold_transition(
+        state,
+        observation,
+        candidate,
+        keys,
+        valid,
+        obs_normal,
+        obs_basis,
+        warm,
+        born,
+        died,
+        resurrected,
+        material_changed,
+        frame_reset,
+        duplicate,
+        anchored_inputs,
+        anchor_elastic_energy,
+        dtype,
     )
 
 
@@ -581,7 +1363,7 @@ def record_contact_response(
     if not isinstance(state, ContactManifoldState):
         raise TypeError("state must be ContactManifoldState.")
     keys = jnp.asarray(route_keys).astype(state.route_keys.dtype)
-    count = int(keys.shape[0])
+    count = keys.shape[0]
     dtype = state.impulse.dtype
     impulse_ = jnp.asarray(impulse, dtype=dtype)
     branch_ = jnp.asarray(branch, dtype=jnp.int8)
@@ -624,6 +1406,10 @@ def record_contact_response(
         state.geometry_revision,
         state.transaction_revision + 1,
         catalogue_id=state.catalogue_id,
+        left_local_anchor=state.left_local_anchor,
+        right_local_anchor=state.right_local_anchor,
+        left_pose=state.left_pose,
+        right_pose=state.right_pose,
     )
 
 
@@ -634,5 +1420,6 @@ __all__ = [
     "ContactManifoldState",
     "ContactManifoldTransition",
     "record_contact_response",
+    "se3_midpoint_relative_displacement",
     "update_contact_manifold",
 ]
