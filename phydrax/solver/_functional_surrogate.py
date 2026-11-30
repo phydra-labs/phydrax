@@ -31,6 +31,7 @@ from ..nn.neural_tangent import (
     NTKDiagnosticsPolicy,
     prepare_empirical_ntk,
 )
+from ..operators.differential._runtime import derivative_runtime_context
 from ..sampling.collocation import CausalTimeSlabSchedule
 from ..terms import ResidualBlockRef, ResidualPenalty
 from ..typing import checked, PRNGKey
@@ -112,6 +113,24 @@ class _BlockScaledEvaluator(StrictModule, BatchEvaluator):
         return self._scale(value, dims)
 
 
+def _apply_residual_enforcement(
+    enforcement: Any,
+    functions: Mapping[str, DomainFunction],
+    residual: PreparedFunctionalResidual,
+    /,
+) -> Any:
+    if enforcement is None:
+        return functions
+    with derivative_runtime_context():
+        if residual.enforcement_key is None:
+            return enforcement.apply(functions, state=residual.enforcement_state)
+        return enforcement.apply(
+            functions,
+            state=residual.enforcement_state,
+            key=residual.enforcement_key,
+        )
+
+
 def _scale_domain_function(
     source: DomainFunction,
     weights: Any,
@@ -169,19 +188,15 @@ class PseudoTransientResidualTransform(StrictModule):
     ) -> DomainFunction:
         selected = self._policy(term.index)
         current_functions = eqx.combine(params, residual.non_trainable)
-        current = (
-            current_functions
-            if self.enforcement is None
-            else self.enforcement.apply(current_functions)
+        current = _apply_residual_enforcement(
+            self.enforcement, current_functions, residual
         )
         physical = term.term.condition.residual(current)
         if selected is None:
             return physical
         policy, inverse_step = selected
-        previous = (
-            self.previous_functions
-            if self.enforcement is None
-            else self.enforcement.apply(self.previous_functions)
+        previous = _apply_residual_enforcement(
+            self.enforcement, self.previous_functions, residual
         )
         current_state = policy.relaxation.field(current)
         previous_state = policy.relaxation.field(previous)
@@ -198,8 +213,6 @@ class PseudoTransientResidualTransform(StrictModule):
         residual: PreparedFunctionalResidual,
         term: PreparedResidualTerm,
     ) -> tuple[ResidualRootBlock, ...]:
-        from ._functional_residual import evaluate_prepared_residual_term
-
         return evaluate_prepared_residual_term(
             params,
             residual.non_trainable,
@@ -207,6 +220,8 @@ class PseudoTransientResidualTransform(StrictModule):
             term,
             iteration=residual.iteration,
             residual_override=self.residual_override(params, residual, term),
+            enforcement_state=residual.enforcement_state,
+            key=residual.enforcement_key,
         )
 
 
@@ -321,10 +336,8 @@ class CausalResidualTransform(StrictModule):
     ) -> DomainFunction:
         if self.inner is None:
             current_functions = eqx.combine(params, residual.non_trainable)
-            current = (
-                current_functions
-                if residual.enforcement is None
-                else residual.enforcement.apply(current_functions)
+            current = _apply_residual_enforcement(
+                residual.enforcement, current_functions, residual
             )
             base = term.term.condition.residual(current)
         else:
@@ -343,8 +356,6 @@ class CausalResidualTransform(StrictModule):
         residual: PreparedFunctionalResidual,
         term: PreparedResidualTerm,
     ) -> tuple[ResidualRootBlock, ...]:
-        from ._functional_residual import evaluate_prepared_residual_term
-
         return evaluate_prepared_residual_term(
             params,
             residual.non_trainable,
@@ -352,6 +363,8 @@ class CausalResidualTransform(StrictModule):
             term,
             iteration=residual.iteration,
             residual_override=self.residual_override(params, residual, term),
+            enforcement_state=residual.enforcement_state,
+            key=residual.enforcement_key,
         )
 
 
@@ -418,10 +431,8 @@ def _prepare_causal_gates(
     /,
 ) -> tuple[tuple[int, tuple[cx.AxisArray, ...]], ...]:
     current_functions = eqx.combine(params, residual.non_trainable)
-    current = (
-        current_functions
-        if residual.enforcement is None
-        else residual.enforcement.apply(current_functions)
+    current = _apply_residual_enforcement(
+        residual.enforcement, current_functions, residual
     )
     prepared_gates = []
     for policy in policies:
@@ -512,6 +523,8 @@ class BalancedResidualTransform(StrictModule):
                 residual.enforcement,
                 term,
                 iteration=residual.iteration,
+                enforcement_state=residual.enforcement_state,
+                key=residual.enforcement_key,
             )
         else:
             blocks = self.inner.term_blocks(params, residual, term)
@@ -908,15 +921,11 @@ def _adapt_pseudo_inverse_steps(
     if not policies:
         return tuple(inverse_steps)
     current_functions = eqx.combine(params, residual.non_trainable)
-    current = (
-        current_functions
-        if residual.enforcement is None
-        else residual.enforcement.apply(current_functions)
+    current = _apply_residual_enforcement(
+        residual.enforcement, current_functions, residual
     )
-    previous = (
-        previous_functions
-        if residual.enforcement is None
-        else residual.enforcement.apply(previous_functions)
+    previous = _apply_residual_enforcement(
+        residual.enforcement, previous_functions, residual
     )
     step = int(jax.device_get(jnp.asarray(residual.iteration)).reshape(()))
     updated = []
@@ -972,6 +981,8 @@ def _adapt_pseudo_inverse_steps(
             term,
             iteration=residual.iteration,
             residual_override=residual_change,
+            enforcement_state=residual.enforcement_state,
+            key=residual.enforcement_key,
         )
         state_blocks = evaluate_prepared_residual_term(
             params,
@@ -980,6 +991,8 @@ def _adapt_pseudo_inverse_steps(
             term,
             iteration=residual.iteration,
             residual_override=state_change,
+            enforcement_state=residual.enforcement_state,
+            key=residual.enforcement_key,
         )
         names = (
             (term.label,)
@@ -1084,6 +1097,8 @@ def prepare_functional_update(
             residual.layout,
             residual.iteration,
             transform,
+            enforcement_state=residual.enforcement_state,
+            enforcement_key=residual.enforcement_key,
         )
     multipliers = jnp.asarray(term_multipliers, dtype=jnp.float64).reshape((-1,))
     block_gradients: tuple[Any, ...] = ()
@@ -1128,6 +1143,8 @@ def prepare_functional_update(
             residual.layout,
             residual.iteration,
             transform,
+            enforcement_state=residual.enforcement_state,
+            enforcement_key=residual.enforcement_key,
         )
     intra_alignment = jnp.asarray(jnp.nan)
     inter_alignment = jnp.asarray(jnp.nan)

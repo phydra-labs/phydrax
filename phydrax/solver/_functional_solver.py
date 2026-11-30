@@ -39,7 +39,7 @@ from ..discretization import (
     DiscretizationRecord,
     DiscretizationRole,
 )
-from ..enforcement import EnforcementProgram
+from ..enforcement import EnforcementProgram, EnforcementState
 from ..equations.trefftz import TrialSpaceCertificate
 from ..integration import FixedIntegration
 from ..nn.parameters import ParameterSubspace
@@ -70,6 +70,7 @@ from ._functional_objective import (
 )
 from ._functional_precision import FunctionalPrecisionPolicy
 from ._functional_training import FunctionalTrainingPlan, FunctionalTrainingState
+from ._jet_factored_linearization import JetFactoredLinearizationPolicy
 
 
 EXPLORATORY_REGULARITY_POLICY = RegularityPolicy(allow_undeclared=True)
@@ -405,16 +406,30 @@ class FunctionalSolver(StrictModule):
         self,
         *,
         key: PRNGKey = DOC_KEY0,
-        accepted_step: int = 0,
+        accepted_step: int | None = None,
         parameter_revision: int = 0,
+        state: EnforcementState | None = None,
     ) -> frozendict[str, DomainFunction]:
         r"""Return the current field mapping after applying enforcement (if configured)."""
+        if state is not None and not isinstance(state, EnforcementState):
+            raise TypeError("state must be an EnforcementState or None.")
         if self.enforcement is None:
             return self.functions
+        resolved_state = (
+            self.training_state.enforcement_state
+            if state is None and self.training_state is not None
+            else state
+        )
+        resolved_step = (
+            (0 if resolved_state is None else resolved_state.accepted_step)
+            if accepted_step is None
+            else accepted_step
+        )
         return self.enforcement.apply(
             self.functions,
+            state=resolved_state,
             key=key,
-            accepted_step=accepted_step,
+            accepted_step=resolved_step,
             parameter_revision=parameter_revision,
         )
 
@@ -506,6 +521,7 @@ class FunctionalSolver(StrictModule):
         gradient_accumulation: int = 1,
         precision: FunctionalPrecisionPolicy | None = None,
         training: FunctionalTrainingPlan | None = None,
+        residual_linearization_policy: JetFactoredLinearizationPolicy | None = None,
         resume: bool = False,
         _accepted_update_hook: Any = None,
     ) -> "FunctionalSolver":
@@ -516,7 +532,8 @@ class FunctionalSolver(StrictModule):
         observed data, are never trained, and MODEL_STATE leaves are carried
         unchanged. Undeclared inexact leaves raise `ValueError` before training.
         An explicit `parameter_subspace` is itself the parameter declaration and
-        restricts supported Optax runs to exact selected leaves.
+        restricts supported Optax, native least-squares, and scalar iterative
+        runs to exact selected leaves.
 
         - Standard and extra-argument Optax transformations are accepted.
         - `phydrax.optim.kfac(...)` configurations are accepted and receive frozen
@@ -533,8 +550,9 @@ class FunctionalSolver(StrictModule):
           selection, and the returned solver. Mirror and Riemannian optimizers reject
           ambient evaluation transforms because they need not preserve geometric
           membership.
-        - Explicit parameter subspaces are initially supported only by standard and
-          extra-argument Optax transformations.
+        - Explicit parameter subspaces are supported by standard and extra-argument
+          Optax transformations, native least-squares methods, and scalar iterative
+          optimizers; mirror and Riemannian optimizers remain unsupported.
         - Experimental `FunctionalTrainingPlan.update_alignment` projects the exact
           standard-Optax proposal against all authored physical objective components.
           It requires one microstep, every term active, and no attached model losses;
@@ -692,5 +710,6 @@ class FunctionalSolver(StrictModule):
             resume=bool(resume),
             accepted_update_hook=_accepted_update_hook,
             target_policy=target_policy,
+            residual_linearization_policy=residual_linearization_policy,
         )
         return _solve(self, optim=optimizer, config=config)

@@ -24,6 +24,7 @@ from .._training import (
 from ._functional_objective import _FunctionalObjective
 from ._functional_precision import FunctionalPrecisionPolicy
 from ._functional_training import FunctionalTrainingPlan
+from ._jet_factored_linearization import JetFactoredLinearizationPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +57,7 @@ class FunctionalSolveConfig:
     target_policy: DelayedTargetPolicy | ExponentialMovingAverageTargetPolicy | None = (
         None
     )
+    residual_linearization_policy: JetFactoredLinearizationPolicy | None = None
 
     def __post_init__(self) -> None:
         iterations = int(self.num_iter)
@@ -113,6 +115,12 @@ class FunctionalSolveConfig:
             (DelayedTargetPolicy, ExponentialMovingAverageTargetPolicy),
         ):
             raise TypeError("target_policy has an unsupported type.")
+        if self.residual_linearization_policy is not None and not isinstance(
+            self.residual_linearization_policy, JetFactoredLinearizationPolicy
+        ):
+            raise TypeError(
+                "residual_linearization_policy must be a JetFactoredLinearizationPolicy or None."
+            )
         if self.parameter_paths is None:
             if (
                 self.parameter_shapes
@@ -172,7 +180,7 @@ def select_train_terms(
         shape=(int(sample_size),),
         replace=False,
     )
-    active_indices = tuple(np.asarray(sampled, dtype=np.int32))
+    active_indices = tuple(index.item() for index in np.asarray(sampled, dtype=np.int32))
     active = tuple(terms[index] for index in active_indices)
     scale = jnp.asarray(count / int(sample_size), dtype=jnp.float64)
     return active, active_indices, scale
