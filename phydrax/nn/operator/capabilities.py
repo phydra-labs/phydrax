@@ -16,13 +16,19 @@ from jax import core as jax_core
 
 from ...exterior._form_type import FormType
 from ...typing import parse
-from .data import FunctionSamples, OperatorBatch
+from .data import (
+    FunctionSamples,
+    NURBSPatchSamples,
+    OperatorBatch,
+    OperatorInputSamples,
+)
 
 
 OperatorGeometryKind: TypeAlias = Literal[
     "abstract",
     "tensor_grid",
     "point_cloud",
+    "nurbs_patches",
     "graph",
     "simplicial",
     "cell_complex",
@@ -64,6 +70,7 @@ OperatorFieldRepresentation: TypeAlias = Literal[
     "tensor",
     "clifford_multivector",
     "cochain",
+    "geometry",
 ]
 OperatorTrainingRegime: TypeAlias = Literal[
     "task_specific",
@@ -304,7 +311,9 @@ class ConfiguredOperatorContract:
         )
 
 
-def _geometry_kind(samples: FunctionSamples, /) -> OperatorGeometryKind:
+def _geometry_kind(samples: OperatorInputSamples, /) -> OperatorGeometryKind:
+    if isinstance(samples, NURBSPatchSamples):
+        return "nurbs_patches"
     if samples.topology is not None:
         return samples.topology.kind
     if samples.axes:
@@ -316,7 +325,9 @@ def _geometry_kind(samples: FunctionSamples, /) -> OperatorGeometryKind:
     return "abstract"
 
 
-def _coordinate_dimension(samples: FunctionSamples, /) -> int | None:
+def _coordinate_dimension(samples: OperatorInputSamples, /) -> int | None:
+    if isinstance(samples, NURBSPatchSamples):
+        return samples.coord_dim
     if samples.axes:
         return len(samples.axes)
     if samples.coordinates is not None:
@@ -330,7 +341,18 @@ def _contains_tracer(value: object, /) -> bool:
     )
 
 
-def _same_geometry(left: FunctionSamples, right: FunctionSamples, /) -> bool:
+def _same_geometry(left: OperatorInputSamples, right: OperatorInputSamples, /) -> bool:
+    if isinstance(left, NURBSPatchSamples) or isinstance(right, NURBSPatchSamples):
+        if not (
+            isinstance(left, NURBSPatchSamples) and isinstance(right, NURBSPatchSamples)
+        ):
+            return False
+        return (
+            left.sample_shape == right.sample_shape
+            and left.param_dim == right.param_dim
+            and left.coord_dim == right.coord_dim
+            and left.support_id == right.support_id
+        )
     if left.sample_shape != right.sample_shape or len(left.axes) != len(right.axes):
         return False
     if left.topology is not None or right.topology is not None:
@@ -373,7 +395,9 @@ def _same_geometry(left: FunctionSamples, right: FunctionSamples, /) -> bool:
     return np.array_equal(np.asarray(left.coordinates), np.asarray(right.coordinates))
 
 
-def _shared_topology(left: FunctionSamples, right: FunctionSamples, /) -> bool:
+def _shared_topology(left: OperatorInputSamples, right: OperatorInputSamples, /) -> bool:
+    if isinstance(left, NURBSPatchSamples) or isinstance(right, NURBSPatchSamples):
+        return False
     return (
         left.topology is not None
         and right.topology is not None
@@ -455,7 +479,11 @@ def _native_cochain_pairing_admission(samples: FunctionSamples, /) -> bool | Non
     return None if deferred else True
 
 
-def _all_valid(samples: FunctionSamples, /) -> bool:
+def _all_valid(samples: OperatorInputSamples, /) -> bool:
+    if isinstance(samples, NURBSPatchSamples):
+        if _contains_tracer(samples.patch_mask):
+            return True
+        return bool(np.all(np.asarray(samples.patch_mask)))
     if samples.mask is None or _contains_tracer(samples.mask):
         return True
     return bool(np.all(np.asarray(samples.mask)))
@@ -522,12 +550,16 @@ def _operator_sources(
     capability: OperatorCapabilitySpec,
     issues: list[OperatorCompatibilityIssue],
     /,
-) -> tuple[tuple[str, FunctionSamples], ...]:
+) -> tuple[tuple[str, OperatorInputSamples], ...]:
     all_sources = tuple(batch.inputs.items())
     source_by_name = dict(all_sources)
     for name in capability.global_condition_sources:
         condition = source_by_name.get(name)
-        if condition is None or condition.sample_shape != (1,):
+        if (
+            condition is None
+            or not isinstance(condition, FunctionSamples)
+            or condition.sample_shape != (1,)
+        ):
             issues.append(
                 _issue(
                     "INVALID_GLOBAL_CONDITION",
@@ -567,14 +599,16 @@ def _operator_sources(
 def _validate_operator_samples(
     batch: OperatorBatch,
     capability: OperatorCapabilitySpec,
-    sources: tuple[tuple[str, FunctionSamples], ...],
+    sources: tuple[tuple[str, OperatorInputSamples], ...],
     issues: list[OperatorCompatibilityIssue],
     /,
 ) -> None:
-    all_samples = sources + tuple(
+    all_samples: tuple[tuple[str, OperatorInputSamples], ...] = sources + tuple(
         (f"query:{name}", samples) for name, samples in batch.queries.items()
     )
     for name, samples in all_samples:
+        topology = samples.topology if isinstance(samples, FunctionSamples) else None
+        axes = samples.axes if isinstance(samples, FunctionSamples) else ()
         kind = _geometry_kind(samples)
         accepted = (
             capability.query_geometries
@@ -615,7 +649,7 @@ def _validate_operator_samples(
                 )
             )
         if capability.quadrature == "native_pairing_required" and (
-            samples.topology is None or not samples.topology.graph.cochain_bindings
+            topology is None or not topology.graph.cochain_bindings
         ):
             issues.append(
                 _issue(
@@ -634,7 +668,7 @@ def _validate_operator_samples(
                     name,
                 )
             )
-        if capability.topology == "required" and samples.topology is None:
+        if capability.topology == "required" and topology is None:
             issues.append(
                 _issue(
                     "TOPOLOGY_REQUIRED",
@@ -642,7 +676,7 @@ def _validate_operator_samples(
                     name,
                 )
             )
-        if capability.topology == "unused" and samples.topology is not None:
+        if capability.topology == "unused" and topology is not None:
             issues.append(
                 _issue(
                     "TOPOLOGY_UNUSED",
@@ -651,7 +685,7 @@ def _validate_operator_samples(
                 )
             )
         if capability.axis_requirement != "none":
-            if not samples.axes:
+            if not axes:
                 issues.append(
                     _issue(
                         "TENSOR_GRID_REQUIRED",
@@ -666,7 +700,7 @@ def _validate_operator_samples(
                     in ("positive_uniform", "periodic_fourier_uniform")
                     else _uniform_axis
                 )
-                if any(not axis_validator(axis.nodes) for axis in samples.axes):
+                if any(not axis_validator(axis.nodes) for axis in axes):
                     issues.append(
                         _issue(
                             "NONUNIFORM_AXIS",
@@ -678,7 +712,7 @@ def _validate_operator_samples(
                     "periodic_uniform",
                     "periodic_fourier_uniform",
                     "periodic_square",
-                ) and any(not axis.periodic for axis in samples.axes):
+                ) and any(not axis.periodic for axis in axes):
                     issues.append(
                         _issue(
                             "NONPERIODIC_AXIS",
@@ -687,7 +721,7 @@ def _validate_operator_samples(
                         )
                     )
                 if capability.axis_requirement == "periodic_fourier_uniform" and any(
-                    axis.basis not in ("uniform", "fourier") for axis in samples.axes
+                    axis.basis not in ("uniform", "fourier") for axis in axes
                 ):
                     issues.append(
                         _issue(
@@ -698,7 +732,7 @@ def _validate_operator_samples(
                     )
                 if (
                     capability.axis_requirement == "periodic_square"
-                    and len({axis.size for axis in samples.axes}) != 1
+                    and len({axis.size for axis in axes}) != 1
                 ):
                     issues.append(
                         _issue(
@@ -708,7 +742,7 @@ def _validate_operator_samples(
                         )
                     )
                 if capability.minimum_axis_size is not None and any(
-                    axis.size < capability.minimum_axis_size for axis in samples.axes
+                    axis.size < capability.minimum_axis_size for axis in axes
                 ):
                     issues.append(
                         _issue(
@@ -718,7 +752,7 @@ def _validate_operator_samples(
                         )
                     )
                 if capability.axis_size_divisor is not None and any(
-                    axis.size % capability.axis_size_divisor for axis in samples.axes
+                    axis.size % capability.axis_size_divisor for axis in axes
                 ):
                     issues.append(
                         _issue(
@@ -734,7 +768,7 @@ def _validate_operator_relation(
     capability: OperatorCapabilitySpec,
     physical: OperatorProblemSpec,
     problem: OperatorProblemSpec | None,
-    sources: tuple[tuple[str, FunctionSamples], ...],
+    sources: tuple[tuple[str, OperatorInputSamples], ...],
     issues: list[OperatorCompatibilityIssue],
     /,
 ) -> None:
@@ -819,20 +853,22 @@ def _validate_operator_fields(
                 )
             )
 
-        bound_samples: list[tuple[str, FunctionSamples]] = []
+        bound_samples: list[tuple[str, OperatorInputSamples]] = []
         if field.is_source:
-            assert field.source_name is not None
-            if field.source_name not in batch.inputs:
+            source_name = field.source_name
+            if source_name is None:
+                raise ValueError(f"Source field {field.name!r} requires a source_name.")
+            if source_name not in batch.inputs:
                 if field.required:
                     issues.append(
                         _issue(
                             "UNKNOWN_SOURCE_REPRESENTATION",
-                            f"field was bound to unknown input {field.source_name!r}",
-                            field.source_name,
+                            f"field was bound to unknown input {source_name!r}",
+                            source_name,
                         )
                     )
             else:
-                bound_samples.append((field.source_name, batch.input(field.source_name)))
+                bound_samples.append((source_name, batch.input(source_name)))
                 if field.representation not in capability.input_representations:
                     issues.append(
                         _issue(
@@ -850,15 +886,24 @@ def _validate_operator_fields(
                         field.name,
                     )
                 )
-            assert field.query_name is not None
-            if field.query_name in batch.queries:
-                bound_samples.append(
-                    (f"query:{field.query_name}", batch.query(field.query_name))
-                )
+            query_name = field.query_name
+            if query_name is None:
+                raise ValueError(f"Target field {field.name!r} requires a query_name.")
+            if query_name in batch.queries:
+                bound_samples.append((f"query:{query_name}", batch.query(query_name)))
 
         if not is_cochain or form_type is None:
             continue
         for location, samples in bound_samples:
+            if not isinstance(samples, FunctionSamples):
+                issues.append(
+                    _issue(
+                        "COCHAIN_TOPOLOGY_MISMATCH",
+                        "cochain fields require native cell-complex topology",
+                        location,
+                    )
+                )
+                continue
             topology = samples.topology
             if topology is None or topology.kind != "cell_complex":
                 issues.append(

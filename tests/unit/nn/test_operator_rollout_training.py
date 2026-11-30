@@ -285,7 +285,7 @@ def test_operator_rollout_training_scenario_1() -> None:
     assert jnp.array_equal(first, control)
     assert jnp.array_equal(second, 2.0 * control)
     # ty: ignore[invalid-argument-type]
-    assert jnp.array_equal(rollout.final_batch.input("control").values, control)
+    assert jnp.array_equal(rollout.final_batch.function_input("control").values, control)
 
 
 def _zero_envelope(coordinates: Any, batch: Any, *, key: Any) -> float:

@@ -965,9 +965,9 @@ class _AbstractFNO(AbstractOperatorModel):
                 raise ValueError(
                     "FNO requires source_key when OperatorBatch has multiple sources."
                 )
-            source = next(iter(batch.inputs.values()))
+            source = batch.function_input(next(iter(batch.inputs)))
         else:
-            source = batch.input(self.source_key)
+            source = batch.function_input(self.source_key)
         if not batch.require_single_query().axes:
             raise ValueError("FNO requires tensor-product query axes.")
         axes = source.axes or batch.require_single_query().axes

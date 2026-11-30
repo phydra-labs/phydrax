@@ -44,7 +44,12 @@ def _batch_with_source(
     /,
 ) -> OperatorBatch:
     inputs = dict(batch.inputs)
-    inputs[source_name] = function_samples_with_values(inputs[source_name], values)
+    source = inputs[source_name]
+    if not isinstance(source, FunctionSamples):
+        raise ValueError(
+            f"Linearization source {source_name!r} must be FunctionSamples with values."
+        )
+    inputs[source_name] = function_samples_with_values(source, values)
     return OperatorBatch(
         inputs=inputs,
         queries=batch.queries,
@@ -184,7 +189,12 @@ class OperatorLinearization:
 
     @property
     def source_samples(self) -> FunctionSamples:
-        return self.batch.input(self.source_name)
+        source = self.batch.input(self.source_name)
+        if not isinstance(source, FunctionSamples):
+            raise ValueError(
+                f"Linearization source {self.source_name!r} must be FunctionSamples."
+            )
+        return source
 
     @property
     def output_samples(self) -> FunctionSamples:
@@ -305,6 +315,10 @@ def linearize_operator(
             f"Unknown linearization source {source_name!r}; expected one of {tuple(batch.inputs)!r}."
         )
     source = batch.input(source_name)
+    if not isinstance(source, FunctionSamples):
+        raise ValueError(
+            f"Linearization source {source_name!r} must be FunctionSamples with values."
+        )
     if source.values is None:
         raise ValueError(f"Linearization source {source_name!r} has no values.")
     prediction = _predict(operator, batch, key)

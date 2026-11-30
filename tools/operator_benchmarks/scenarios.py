@@ -388,7 +388,7 @@ class OperatorBenchmarkScenario:
                 raise ValueError(
                     "Symmetry source representations must name training-batch inputs."
                 )
-            primary = self.train_batch.input(source_names[0])
+            primary = self.train_batch.function_input(source_names[0])
             axis_names = tuple(axis.name for axis in primary.axes)
             if any(name not in axis_names for name in self.symmetry.spatial_axes):
                 raise ValueError(
@@ -605,7 +605,8 @@ def augment_square_group_training(
         return jax.tree_util.tree_map(augment_leaf, values)
 
     inputs = {}
-    for name, samples in scenario.train_batch.inputs.items():
+    for name in scenario.train_batch.inputs:
+        samples = scenario.train_batch.function_input(name)
         if (
             samples.coordinates is not None
             or samples.topology is not None
@@ -5108,7 +5109,7 @@ def add_input_noise_shift(
     keys = iter(jr.split(jr.key(seed), len(reference.batch.inputs)))
     inputs = {}
     for name, samples in reference.batch.inputs.items():
-        if samples.values is None:
+        if not isinstance(samples, FunctionSamples) or samples.values is None:
             inputs[name] = samples
             continue
         values = jnp.asarray(samples.values)
@@ -5154,7 +5155,7 @@ def _sensor_dropout_batch(
     keys = iter(jr.split(jr.key(seed), len(batch.inputs)))
     inputs = {}
     for name, samples in batch.inputs.items():
-        if not samples.sample_shape:
+        if not isinstance(samples, FunctionSamples) or not samples.sample_shape:
             inputs[name] = samples
             continue
         shape = batch.case_shape + samples.sample_shape

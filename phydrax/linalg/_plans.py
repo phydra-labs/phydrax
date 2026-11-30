@@ -2492,6 +2492,7 @@ def _method_configuration(
     if isinstance(method, (GMRES, FGMRES)):
         configuration["restart"] = method.restart
         configuration["stagnation_iterations"] = method.stagnation_iterations
+        configuration["orthogonalization"] = method.orthogonalization
     elif isinstance(method, BlockGMRES):
         configuration["restart"] = method.restart
     elif isinstance(method, (LSMR, GeneralizedLSMR)):

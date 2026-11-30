@@ -1395,16 +1395,14 @@ class Flower(AbstractOperatorModel):
 
     def _source(self, batch: OperatorBatch, /) -> FunctionSamples:
         if self.source_key is not None:
-            return batch.input(self.source_key)
+            return batch.function_input(self.source_key)
         condition_names = {name for name, _ in self.conditioning_channels}
-        candidates = tuple(
-            value for name, value in batch.inputs.items() if name not in condition_names
-        )
+        candidates = tuple(name for name in batch.inputs if name not in condition_names)
         if len(candidates) != 1:
             raise ValueError(
                 "Flower requires source_key when OperatorBatch does not contain exactly one nonconditioning source."
             )
-        return candidates[0]
+        return batch.function_input(candidates[0])
 
     def _conditions(self, batch: OperatorBatch, /) -> Array | None:
         if not self.conditioning_channels:
@@ -1412,7 +1410,7 @@ class Flower(AbstractOperatorModel):
         vectors = []
         case_ndim = len(batch.case_shape)
         for name, channels in self.conditioning_channels:
-            samples = batch.input(name)
+            samples = batch.function_input(name)
             if samples.values is None:
                 raise ValueError(f"Flower condition {name!r} has no values.")
             array = samples.values

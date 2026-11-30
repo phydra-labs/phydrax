@@ -1154,7 +1154,16 @@ positive-width bounds and a feasible initial point, keeps the separable
 subproblem matrix-free in design dimension, and solves only the small
 constraint dual. Equality constraints are rejected. Final success is based on
 the original objective and constraints through an active-KKT certificate, not
-on convergence of the convex approximation alone.
+on convergence of the convex approximation alone. Setting
+`MMAPolicy(globalization="gcmma", ...)` (`MMAGlobalization`: `"none"` or
+`"gcmma"`) activates Svanberg's globally convergent MMA (GCMMA) inner
+conservatism loop governed by `rho_initial`, `rho_minimum`, `rho_scale_factor`,
+`max_inner_steps`, and `conservatism_tolerance`: each outer iteration increases
+the objective and per-constraint conservatism parameters until the convex
+approximating model majorizes the true objective and constraints at the trial
+point (or `max_inner_steps` is reached), recording total inner steps in
+`MMAEvidence.inner_iterations`. The default `globalization="none"` preserves
+standard MMA behavior and canonical `MMAPolicy.policy_id`.
 
 `prepare_constrained_model` remains the canonical dense equality/lower/upper
 model. `SQP(hessian_update=...)` supports damped BFGS, SR1, and exact Lagrangian
@@ -1350,7 +1359,8 @@ acceptance policy separate. `ReducedAdjoint` solves the state for each accepted
 unconstrained design and obtains the reduced gradient with one transpose solve.
 `ReducedMMA` adds scalar inequalities, reuses the accepted state linearization,
 and computes one objective adjoint plus only the state-dependent constraint
-adjoints. It requires at least one finite inequality and does not accept vector
+adjoints. It supports the same `MMAPolicy(globalization="gcmma")` inner
+conservatism loop over accepted state solves. It requires at least one finite inequality and does not accept vector
 constraints or equalities. `SimultaneousKKT` is the unconstrained coupled
 state/adjoint/stationarity alternative.
 
@@ -1475,6 +1485,27 @@ returns `LatentStateDesignVJP`. Optimization of
 `parameterization.problem` certifies stationarity only within the decoder
 image: latent stationarity is not stationarity, feasibility, or optimality in
 the unrestricted physical design space.
+
+To precondition latent updates by the physical geometry of the decoder image,
+call `pullback_natural_gradient(decode_or_parameterization, latent,
+physical_gradient, *, policy=None, physical_metric=None, weight_mask=None,
+initial_step=None)` or `StateDesignParameterization.natural_gradient(...)`.
+The routine prepares `prepare_linearization(decode, latent)` once and solves
+the damped pullback-metric SPD system `(J^T M_w J + lambda I) step = J^T
+physical_gradient` matrix-free through `phydrax.linalg` (defaulting to `PCG`),
+reusing the tangent (`jvp`) and cotangent (`vjp`) actions across every Krylov
+iteration without forming `J` or a dense latent metric matrix. An optional
+symmetric PSD `physical_metric` (`AbstractLinearOperator` or callable) and
+non-negative `weight_mask` (applied symmetrically as `W^(1/2) M W^(1/2)` to
+preserve self-adjointness and PSD for non-diagonal metrics such as consistent
+FE mass matrices) weight the physical space, and `initial_step` supplies a
+Krylov warm start when `PullbackMetricPolicy.use_warm_start=True`.
+`PullbackMetricPolicy` configures `damping`, `damping_mode`
+(`PullbackDampingMode`: `"fixed"` or `"rayleigh_relative"`, which scales
+`damping` by the Rayleigh quotient `<J g, M_w J g> / ||g||^2` floored at
+`minimum_damping`), and `linear_policy`. The returned
+`PullbackNaturalGradientResult` exposes `step`, `raw_gradient`,
+`effective_damping`, `linear_result`, `metric_norm`, and `accepted`.
 
 #### Anchored physical target matching
 
@@ -1858,6 +1889,10 @@ single-process measurements, not backend-independent performance claims.
 
 ---
 
+::: phydrax.optim.MMAGlobalization
+
+---
+
 ::: phydrax.optim.MMAPolicy
 
 ---
@@ -1951,11 +1986,31 @@ single-process measurements, not backend-independent performance claims.
 
 ---
 
+::: phydrax.optim.StateDesignParameterization.natural_gradient
+
+---
+
 ::: phydrax.optim.LatentStateDesignVJP
 
 ---
 
 ::: phydrax.optim.reparameterize_state_design
+
+---
+
+::: phydrax.optim.PullbackDampingMode
+
+---
+
+::: phydrax.optim.PullbackMetricPolicy
+
+---
+
+::: phydrax.optim.PullbackNaturalGradientResult
+
+---
+
+::: phydrax.optim.pullback_natural_gradient
 
 ---
 
@@ -2558,11 +2613,30 @@ Optimistix interoperation remains explicit through `OptimistixMethod`.
 
 ## Metric-aware density transforms
 
-`ConicDensityFilterPlan` prepares a sparse, positive, row-normalized conic
-filter from physical sample coordinates, an optional positive measure, and
-explicit design/fixed-region values. The radius is a physical distance rather
-than a grid-index count. Zero radius is the identity, fixed values participate
-in boundary context, and fixed locations are restored after filtering.
+`AbstractDensityFilterPlan` and `AbstractPreparedDensityFilter` define the
+common differentiable spatial-filter contract consumed by
+`DensityTransformPlan` and topology-design workflows. Two concrete filter
+families implement this contract:
+
+- `ConicDensityFilterPlan` / `PreparedConicDensityFilter` prepare a sparse,
+  positive, row-normalized conic filter from physical sample coordinates, an
+  optional positive measure, and explicit design/fixed-region values. The
+  radius is a physical distance rather than a grid-index count. Zero radius is
+  the identity, fixed values participate in boundary context, and fixed
+  locations are restored after filtering.
+- `HelmholtzDensityFilterPlan` / `PreparedHelmholtzDensityFilter` solve the
+  homogeneous-Neumann Helmholtz PDE `(r^2 K + M) rho_tilde = M rho` on one
+  scalar finite-element field of a `FiniteElementDiscretization` using the
+  Lazarov–Sigmund (2011) physical feature-radius convention
+  `r = R_min / (2 * sqrt(3))` (`helmholtz_length = radius / (2 * sqrt(3))`).
+  Because filtering acts on the finite-element mesh, it respects domain
+  topology and never bleeds across exterior gaps or cavities. Preparation
+  assembles a reusable SPD `PreparedLinearSolve` requiring
+  `DifferentiationPolicy("mathematical")` so forward and reverse gradients
+  differentiate implicitly through the linear solve; zero radius reduces to
+  the exact masked identity, fixed regions supply boundary context and are
+  restored after filtering, and nonfinite or nonconverged solves fail
+  explicitly.
 
 `TanhDensityProjectionPlan` applies a finite-beta monotone tanh projection.
 `DensityTransformPlan` composes filtering and projection while leaving density
@@ -2570,11 +2644,27 @@ and beta as differentiable numeric arrays. Hard binarization is a separate
 `threshold_density` operation with stopped derivatives; it is not an
 optimization-gradient claim.
 
+::: phydrax.optim.AbstractDensityFilterPlan
+
+---
+
+::: phydrax.optim.AbstractPreparedDensityFilter
+
+---
+
 ::: phydrax.optim.ConicDensityFilterPlan
 
 ---
 
 ::: phydrax.optim.PreparedConicDensityFilter
+
+---
+
+::: phydrax.optim.HelmholtzDensityFilterPlan
+
+---
+
+::: phydrax.optim.PreparedHelmholtzDensityFilter
 
 ---
 

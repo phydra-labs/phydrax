@@ -168,8 +168,10 @@ def test_geophysical_learning_scenario_1() -> None:
     assert fit.completed_steps == 2
     # ty: ignore[unresolved-attribute]
     normalized = fit.normalization.normalize_batch(experiment.split.train.batch)
-    values = normalized.input("state").values
-    weights = normalized.input("state").quadrature(case_shape=normalized.case_shape)
+    values = normalized.function_input("state").values
+    weights = normalized.function_input("state").quadrature(
+        case_shape=normalized.case_shape
+    )
     np.testing.assert_allclose(
         # ty: ignore[unsupported-operator]
         jnp.sum(values * weights) / jnp.sum(weights),
@@ -179,13 +181,17 @@ def test_geophysical_learning_scenario_1() -> None:
     # Holding out cases cannot pull the training normalization toward their mean.
     heldout = experiment.split.test.batch
     # ty: ignore[unresolved-attribute]
-    normalized_test = fit.normalization.normalize_batch(heldout).input("state").values
-    train_physical = experiment.split.train.batch.input("state").values
+    normalized_test = (
+        fit.normalization.normalize_batch(heldout).function_input("state").values
+    )
+    train_physical = experiment.split.train.batch.function_input("state").values
     # ty: ignore[unsupported-operator]
     train_mean = jnp.sum(train_physical * weights) / jnp.sum(weights)
-    test_weights = heldout.input("state").quadrature(case_shape=heldout.case_shape)
+    test_weights = heldout.function_input("state").quadrature(
+        case_shape=heldout.case_shape
+    )
     # ty: ignore[unsupported-operator]
-    test_mean = jnp.sum(heldout.input("state").values * test_weights) / jnp.sum(
+    test_mean = jnp.sum(heldout.function_input("state").values * test_weights) / jnp.sum(
         test_weights
     )
     # ty: ignore[unsupported-operator]

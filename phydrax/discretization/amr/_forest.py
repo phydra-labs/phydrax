@@ -23,9 +23,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from enum import IntEnum, StrEnum
 from math import prod
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -34,7 +35,7 @@ from jax.typing import ArrayLike
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...typing import checked
+from ...typing import checked, ConvertibleToArray
 from .._tensor_support import PreparedTensorGrid
 from .._topology_epoch import TopologyEpoch
 from ..spatial import morton_encode_integer
@@ -1215,6 +1216,36 @@ class ForestTopologyCompiler(StrictModule, NonTrainableState):
             evidence,
         )
 
+    def adapt_to_feature_anchors(
+        self,
+        source: ForestHierarchyTopology,
+        anchor_points: ConvertibleToArray,
+        /,
+        *,
+        radii: ConvertibleToArray | None = None,
+        target_levels: ConvertibleToArray | None = None,
+        coarsen_outside: bool | None = None,
+        minimum_level: int | None = None,
+        max_rounds: int | None = None,
+        policy: ForestFeatureAnchorPolicy | None = None,
+        time: ArrayLike = 0.0,
+        args: object = None,
+    ) -> ForestAdaptResult:
+        """Iteratively adapt ``source`` to satisfy feature-anchor level targets."""
+        return adapt_forest_to_feature_anchors(
+            self,
+            source,
+            anchor_points,
+            radii=radii,
+            target_levels=target_levels,
+            coarsen_outside=coarsen_outside,
+            minimum_level=minimum_level,
+            max_rounds=max_rounds,
+            policy=policy,
+            time=time,
+            args=args,
+        )
+
 
 def _reference_identity(points: Any, time: Any, args: Any) -> Any:
     """Identity chart from global reference coordinates to physical space."""
@@ -1570,6 +1601,551 @@ def prepare_forest_cut_complex(
     )
 
 
+def _validate_forest_int(value: object, name: str, /) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer.")
+    return int(value)
+
+
+def _normalize_anchor_radii(
+    radii: ConvertibleToArray,
+    expected_count: int | None,
+    /,
+) -> np.ndarray:
+    array = np.asarray(radii)
+    if array.ndim == 1 and array.size == 0:
+        values = np.empty((0,), dtype=np.float64)
+    elif not (
+        np.issubdtype(array.dtype, np.floating) or np.issubdtype(array.dtype, np.integer)
+    ):
+        raise TypeError("Feature-anchor radii must be real numeric values.")
+    elif array.ndim == 0:
+        scalar = float(array)
+        if not np.isfinite(scalar) or scalar < 0.0:
+            raise ValueError("Feature-anchor radii must be finite and nonnegative.")
+        size = 1 if expected_count is None else expected_count
+        return np.full((size,), scalar, dtype=np.float64)
+    elif array.ndim == 1:
+        values = array.astype(np.float64)
+    else:
+        raise ValueError("Feature-anchor radii must be a scalar or 1D sequence.")
+    if expected_count is not None and values.shape[0] != expected_count:
+        raise ValueError("Feature-anchor radii must match the number of anchor points.")
+    if np.any(~np.isfinite(values)) or np.any(values < 0.0):
+        raise ValueError("Feature-anchor radii must be finite and nonnegative.")
+    return values
+
+
+def _normalize_anchor_levels(
+    target_levels: ConvertibleToArray,
+    expected_count: int | None,
+    maximum_level: int | None,
+    /,
+) -> np.ndarray:
+    array = np.asarray(target_levels)
+    if array.ndim == 1 and array.size == 0:
+        values = np.empty((0,), dtype=np.int64)
+    elif not np.issubdtype(array.dtype, np.integer):
+        raise TypeError("Feature-anchor target_levels must be integers.")
+    elif array.ndim == 0:
+        scalar = int(array)
+        if scalar < 0 or (maximum_level is not None and scalar > maximum_level):
+            raise ValueError("Feature-anchor target_levels lie outside admitted levels.")
+        size = 1 if expected_count is None else expected_count
+        return np.full((size,), scalar, dtype=np.int64)
+    elif array.ndim == 1:
+        values = array.astype(np.int64)
+    else:
+        raise ValueError("Feature-anchor target_levels must be a scalar or 1D sequence.")
+    if expected_count is not None and values.shape[0] != expected_count:
+        raise ValueError(
+            "Feature-anchor target_levels must match the number of anchor points."
+        )
+    if np.any(values < 0) or (
+        maximum_level is not None and np.any(values > maximum_level)
+    ):
+        raise ValueError("Feature-anchor target_levels lie outside admitted levels.")
+    return values
+
+
+@final
+class ForestFeatureAnchorPolicy(StrictModule, NonTrainableState):
+    """Static feature-anchor refinement and outside-coarsening policy."""
+
+    radii: tuple[float, ...] = eqx.field(static=True)
+    target_levels: tuple[int, ...] = eqx.field(static=True)
+    coarsen_outside: bool = eqx.field(static=True)
+    minimum_level: int = eqx.field(static=True)
+    policy_id: str = eqx.field(static=True)
+    max_rounds: int | None = eqx.field(static=True)
+
+    def __init__(
+        self,
+        radii: ConvertibleToArray,
+        target_levels: ConvertibleToArray,
+        /,
+        *,
+        coarsen_outside: bool = False,
+        minimum_level: int = 0,
+        max_rounds: int | None = None,
+    ) -> None:
+        if not isinstance(coarsen_outside, (bool, np.bool_)):
+            raise TypeError("coarsen_outside must be a boolean.")
+        minimum_ = _validate_forest_int(minimum_level, "minimum_level")
+        if minimum_ < 0:
+            raise ValueError("minimum_level must be nonnegative.")
+        if max_rounds is None:
+            rounds_: int | None = None
+        else:
+            rounds_ = _validate_forest_int(max_rounds, "max_rounds")
+            if rounds_ <= 0:
+                raise ValueError("max_rounds must be a positive integer.")
+        radii_is_scalar = np.asarray(radii).ndim == 0
+        levels_is_scalar = np.asarray(target_levels).ndim == 0
+        radii_values = _normalize_anchor_radii(radii, None)
+        level_values = _normalize_anchor_levels(target_levels, None, None)
+        radii_tuple = tuple(float(value) for value in radii_values.tolist())
+        levels_tuple = tuple(int(value) for value in level_values.tolist())
+        if len(radii_tuple) != len(levels_tuple):
+            if radii_is_scalar and len(levels_tuple) == 0:
+                radii_tuple = ()
+            elif levels_is_scalar and len(radii_tuple) == 0:
+                levels_tuple = ()
+            elif len(radii_tuple) == 1 and len(levels_tuple) > 1:
+                radii_tuple = radii_tuple * len(levels_tuple)
+            elif len(levels_tuple) == 1 and len(radii_tuple) > 1:
+                levels_tuple = levels_tuple * len(radii_tuple)
+            else:
+                raise ValueError(
+                    "Feature-anchor radii and target_levels must have matching lengths."
+                )
+        coarsen_ = bool(coarsen_outside)
+        payload: dict[str, Any] = {
+            "kind": "forest-feature-anchor-policy",
+            "radii": list(radii_tuple),
+            "target_levels": list(levels_tuple),
+            "coarsen_outside": coarsen_,
+            "minimum_level": minimum_,
+        }
+        if rounds_ is not None:
+            payload["max_rounds"] = rounds_
+        self.radii = radii_tuple
+        self.target_levels = levels_tuple
+        self.coarsen_outside = coarsen_
+        self.minimum_level = minimum_
+        self.policy_id = canonical_fingerprint(payload)
+        self.max_rounds = rounds_
+
+
+def _cell_reference_bounds(
+    plan: ForestPlan,
+    levels: np.ndarray,
+    coordinates: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Host ``(N, d)`` reference lower/upper corners for arbitrary forest cells."""
+    spacing = (
+        np.asarray(plan.root_spacing, dtype=np.float64)[None, :] / (2.0**levels)[:, None]
+    )
+    lower = np.asarray(plan.lower_bounds, dtype=np.float64)[None, :] + (
+        spacing * coordinates.astype(np.float64)
+    )
+    return lower, lower + spacing
+
+
+def _mapped_corner_bounds(
+    plan: ForestPlan,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    /,
+    *,
+    time: ArrayLike,
+    args: object,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate ``plan.maps`` at all ``2**d`` reference corners for physical AABBs."""
+    maps = plan.maps
+    if maps is None:
+        raise ValueError("Mapped corner bounds require a mapped forest plan.")
+    time_ = jnp.asarray(time)
+    if time_.shape != ():
+        raise ValueError("Feature-anchor time must be scalar.")
+    cell_count = lower.shape[0]
+    dimension = plan.dimension
+    corner_count = 1 << dimension
+    corner_bits = np.indices((2,) * dimension).reshape(dimension, -1).T.astype(np.float64)
+    ref_corners = (
+        lower[:, None, :] + (upper - lower)[:, None, :] * corner_bits[None, :, :]
+    )
+    flat_corners = jnp.asarray(ref_corners.reshape((-1, dimension)), dtype=jnp.float64)
+    mapped_flat = np.asarray(
+        jax.vmap(lambda reference: maps.evaluate("", reference, time_, args))(
+            flat_corners
+        ),
+        dtype=np.float64,
+    )
+    if mapped_flat.shape != (cell_count * corner_count, dimension):
+        raise ValueError("Mapped forest corner coordinates do not match plan dimension.")
+    if np.any(~np.isfinite(mapped_flat)):
+        raise ValueError("Mapped forest geometry has nonfinite corner coordinates.")
+    mapped = mapped_flat.reshape((cell_count, corner_count, dimension))
+    return np.min(mapped, axis=1), np.max(mapped, axis=1)
+
+
+def _anchor_box_intersections(
+    plan: ForestPlan,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    anchors: np.ndarray,
+    radii: np.ndarray,
+    /,
+    *,
+    time: ArrayLike,
+    args: object,
+) -> np.ndarray:
+    """Boolean ``(cell_count, anchor_count)`` matrix of cell-AABB/anchor-sphere hits."""
+    if plan.maps is not None:
+        if any(plan.periodic_axes):
+            raise ValueError(
+                "Mapped feature-anchor intersection does not support periodic axes."
+            )
+        box_lower, box_upper = _mapped_corner_bounds(
+            plan, lower, upper, time=time, args=args
+        )
+        gap = np.maximum(
+            np.maximum(box_lower[:, None, :] - anchors[None, :, :], 0.0),
+            anchors[None, :, :] - box_upper[:, None, :],
+        )
+        return np.sum(gap * gap, axis=-1) <= radii[None, :] ** 2
+    non_periodic = np.maximum(
+        np.maximum(lower[:, None, :] - anchors[None, :, :], 0.0),
+        anchors[None, :, :] - upper[:, None, :],
+    )
+    periodic = np.asarray(plan.periodic_axes, dtype=np.bool_)
+    if np.any(periodic):
+        center = 0.5 * (lower + upper)
+        half = 0.5 * (upper - lower)
+        period = np.asarray(plan.root_shape, dtype=np.float64) * np.asarray(
+            plan.root_spacing, dtype=np.float64
+        )
+        half_period = 0.5 * period
+        delta = anchors[None, :, :] - center[:, None, :]
+        wrapped = (
+            np.mod(delta + half_period[None, None, :], period[None, None, :])
+            - half_period[None, None, :]
+        )
+        periodic_gap = np.maximum(np.abs(wrapped) - half[:, None, :], 0.0)
+        gap = np.where(periodic[None, None, :], periodic_gap, non_periodic)
+    else:
+        gap = non_periodic
+    return np.sum(gap * gap, axis=-1) <= radii[None, :] ** 2
+
+
+def _anchor_leaf_intersections(
+    topology: ForestHierarchyTopology,
+    anchors: np.ndarray,
+    radii: np.ndarray,
+    /,
+    *,
+    time: ArrayLike,
+    args: object,
+) -> np.ndarray:
+    """Boolean ``(leaf_count, anchor_count)`` matrix of leaf/anchor-sphere hits."""
+    leaf_count = topology.leaf_count
+    lower_all, upper_all = topology.reference_bounds()
+    return _anchor_box_intersections(
+        topology.plan,
+        lower_all[:leaf_count],
+        upper_all[:leaf_count],
+        anchors,
+        radii,
+        time=time,
+        args=args,
+    )
+
+
+def _veto_refining_parent_coarsening(
+    topology: ForestHierarchyTopology,
+    leaf_levels: np.ndarray,
+    coarsen: np.ndarray,
+    anchors: np.ndarray,
+    radii_vec: np.ndarray,
+    target_vec: np.ndarray,
+    /,
+    *,
+    time: ArrayLike,
+    args: object,
+) -> np.ndarray:
+    """Clear coarsening marks whose parent cell would re-trigger refinement."""
+    if not np.any(coarsen):
+        return coarsen
+    coarsen_idx = np.flatnonzero(coarsen)
+    parent_levels = leaf_levels[coarsen_idx] - 1
+    parent_coords = topology.leaf_coordinates()[coarsen_idx] >> 1
+    parent_keys = np.column_stack((parent_levels, parent_coords))
+    unique_keys, inverse = np.unique(parent_keys, axis=0, return_inverse=True)
+    unique_levels = unique_keys[:, 0]
+    unique_coords = unique_keys[:, 1:]
+    p_lower, p_upper = _cell_reference_bounds(topology.plan, unique_levels, unique_coords)
+    parent_hits = _anchor_box_intersections(
+        topology.plan,
+        p_lower,
+        p_upper,
+        anchors,
+        radii_vec,
+        time=time,
+        args=args,
+    )
+    parent_would_refine = np.any(
+        parent_hits & (unique_levels[:, None] < target_vec[None, :]), axis=1
+    )
+    updated = coarsen.copy()
+    updated[coarsen_idx[parent_would_refine[inverse.reshape(-1)]]] = False
+    return updated
+
+
+def _resolve_anchor_settings(
+    radii: ConvertibleToArray | None,
+    target_levels: ConvertibleToArray | None,
+    coarsen_outside: bool | None,
+    minimum_level: int | None,
+    max_rounds: int | None,
+    policy: ForestFeatureAnchorPolicy | None,
+    /,
+) -> tuple[ConvertibleToArray, ConvertibleToArray, bool, int, int | None]:
+    """Resolve feature-anchor parameters from either explicit kwargs or a policy."""
+    if policy is not None:
+        if any(
+            value is not None
+            for value in (
+                radii,
+                target_levels,
+                coarsen_outside,
+                minimum_level,
+                max_rounds,
+            )
+        ):
+            raise ValueError(
+                "Pass either policy or explicit feature-anchor parameters, not both."
+            )
+        radii_out: ConvertibleToArray = (
+            policy.radii[0] if len(policy.radii) == 1 else policy.radii
+        )
+        levels_out: ConvertibleToArray = (
+            policy.target_levels[0]
+            if len(policy.target_levels) == 1
+            else policy.target_levels
+        )
+        return (
+            radii_out,
+            levels_out,
+            policy.coarsen_outside,
+            policy.minimum_level,
+            policy.max_rounds,
+        )
+    if radii is None or target_levels is None:
+        raise ValueError(
+            "Feature-anchor operations require either policy or both radii and target_levels."
+        )
+    coarsen_ = False if coarsen_outside is None else coarsen_outside
+    minimum_ = 0 if minimum_level is None else minimum_level
+    return radii, target_levels, coarsen_, minimum_, max_rounds
+
+
+def _validate_anchor_points(
+    anchor_points: ConvertibleToArray,
+    dimension: int,
+    /,
+) -> np.ndarray:
+    raw_anchors = np.asarray(anchor_points)
+    if raw_anchors.ndim != 2 or raw_anchors.shape[1] != dimension:
+        raise ValueError(
+            f"anchor_points must have shape (M, {dimension}); got {raw_anchors.shape}."
+        )
+    if raw_anchors.shape[0] > 0 and not (
+        np.issubdtype(raw_anchors.dtype, np.floating)
+        or np.issubdtype(raw_anchors.dtype, np.integer)
+    ):
+        raise TypeError("anchor_points must contain real numeric coordinates.")
+    anchors = raw_anchors.astype(np.float64)
+    if np.any(~np.isfinite(anchors)):
+        raise ValueError("anchor_points must contain finite coordinates.")
+    return anchors
+
+
+@checked
+def mark_forest_feature_anchors(
+    topology: ForestHierarchyTopology,
+    anchor_points: ConvertibleToArray,
+    /,
+    *,
+    radii: ConvertibleToArray | None = None,
+    target_levels: ConvertibleToArray | None = None,
+    coarsen_outside: bool | None = None,
+    minimum_level: int | None = None,
+    policy: ForestFeatureAnchorPolicy | None = None,
+    time: ArrayLike = 0.0,
+    args: object = None,
+) -> Array:
+    """Compute fixed-capacity ``int32`` refine/coarsen marks for feature anchors."""
+    radii_, target_levels_, coarsen_val, minimum_val, _ = _resolve_anchor_settings(
+        radii, target_levels, coarsen_outside, minimum_level, None, policy
+    )
+    plan = topology.plan
+    dimension = plan.dimension
+    maximum_level = plan.maximum_level
+    if not isinstance(coarsen_val, (bool, np.bool_)):
+        raise TypeError("coarsen_outside must be a boolean.")
+    coarsen_outside_ = bool(coarsen_val)
+    minimum_level_ = _validate_forest_int(minimum_val, "minimum_level")
+    if minimum_level_ < 0 or minimum_level_ > maximum_level:
+        raise ValueError("minimum_level lies outside the forest's admitted levels.")
+    anchors = _validate_anchor_points(anchor_points, dimension)
+    anchor_count = anchors.shape[0]
+    radii_vec = _normalize_anchor_radii(radii_, anchor_count)
+    target_vec = _normalize_anchor_levels(target_levels_, anchor_count, maximum_level)
+    leaf_count = topology.leaf_count
+    leaf_levels = topology.leaf_levels()
+    if anchor_count == 0:
+        active_marks = (
+            np.where(leaf_levels > minimum_level_, -1, 0).astype(np.int32)
+            if coarsen_outside_
+            else np.zeros((leaf_count,), dtype=np.int32)
+        )
+    else:
+        hits = _anchor_leaf_intersections(
+            topology, anchors, radii_vec, time=time, args=args
+        )
+        refine = np.any(hits & (leaf_levels[:, None] < target_vec[None, :]), axis=1)
+        coarsen = (
+            (~np.any(hits, axis=1)) & (leaf_levels > minimum_level_)
+            if coarsen_outside_
+            else np.zeros((leaf_count,), dtype=np.bool_)
+        )
+        if coarsen_outside_:
+            coarsen = _veto_refining_parent_coarsening(
+                topology,
+                leaf_levels,
+                coarsen,
+                anchors,
+                radii_vec,
+                target_vec,
+                time=time,
+                args=args,
+            )
+        active_marks = np.where(refine, 1, np.where(coarsen, -1, 0)).astype(np.int32)
+    marks = np.zeros((topology.signature.leaf_capacity,), dtype=np.int32)
+    marks[:leaf_count] = active_marks
+    return jnp.asarray(marks, dtype=jnp.int32)
+
+
+@checked
+def adapt_forest_to_feature_anchors(
+    compiler: ForestTopologyCompiler,
+    source: ForestHierarchyTopology,
+    anchor_points: ConvertibleToArray,
+    /,
+    *,
+    radii: ConvertibleToArray | None = None,
+    target_levels: ConvertibleToArray | None = None,
+    coarsen_outside: bool | None = None,
+    minimum_level: int | None = None,
+    max_rounds: int | None = None,
+    policy: ForestFeatureAnchorPolicy | None = None,
+    time: ArrayLike = 0.0,
+    args: object = None,
+) -> ForestAdaptResult:
+    """Iteratively mark and adapt a forest until anchor level targets converge."""
+    if source.plan.plan_id != compiler.plan.plan_id:
+        raise ValueError("Forest adaptation source does not match its plan.")
+    radii_, target_levels_, coarsen_val, minimum_val, rounds_val = (
+        _resolve_anchor_settings(
+            radii, target_levels, coarsen_outside, minimum_level, max_rounds, policy
+        )
+    )
+    if rounds_val is None:
+        rounds = max(2 * compiler.plan.maximum_level + 1, 1)
+    else:
+        rounds = _validate_forest_int(rounds_val, "max_rounds")
+        if rounds <= 0:
+            raise ValueError("max_rounds must be a positive integer.")
+    totals = {
+        "requested_refinements": 0,
+        "depth_limited_refinements": 0,
+        "balance_refinements": 0,
+        "requested_coarsenings": 0,
+        "coarsened_families": 0,
+        "balance_vetoed_families": 0,
+    }
+    current = source
+    seen_topology_ids: set[str] = {source.topology_id}
+    for _ in range(rounds):
+        marks = mark_forest_feature_anchors(
+            current,
+            anchor_points,
+            radii=radii_,
+            target_levels=target_levels_,
+            coarsen_outside=coarsen_val,
+            minimum_level=minimum_val,
+            time=time,
+            args=args,
+        )
+        step = compiler.adapt(current, marks)
+        totals["requested_refinements"] += step.evidence.requested_refinements
+        totals["depth_limited_refinements"] += step.evidence.depth_limited_refinements
+        totals["balance_refinements"] += step.evidence.balance_refinements
+        totals["requested_coarsenings"] += step.evidence.requested_coarsenings
+        totals["coarsened_families"] += step.evidence.coarsened_families
+        totals["balance_vetoed_families"] += step.evidence.balance_vetoed_families
+        if step.status.code == "capacity_exceeded":
+            return ForestAdaptResult(
+                source,
+                step.status,
+                ForestAdaptEvidence(
+                    **totals,
+                    source_leaf_count=source.leaf_count,
+                    target_leaf_count=step.evidence.target_leaf_count,
+                    source_signature_id=source.signature.signature_id,
+                    target_signature_id=source.signature.signature_id,
+                ),
+            )
+        if step.status.code == "unchanged":
+            break
+        if step.topology.topology_id in seen_topology_ids:
+            raise RuntimeError(
+                "Feature-anchor forest adaptation encountered a topology cycle."
+            )
+        seen_topology_ids.add(step.topology.topology_id)
+        current = step.topology
+    unchanged = (
+        current.topology_id == source.topology_id
+        and current.partition_id == source.partition_id
+    )
+    final_topology = source if unchanged else current
+    status = (
+        ForestAdaptStatus(
+            "unchanged", True, False, "Feature-anchor marks preserve the epoch."
+        )
+        if unchanged
+        else ForestAdaptStatus(
+            "success",
+            True,
+            True,
+            "Feature-anchor adaptation compiled into a successor epoch.",
+        )
+    )
+    return ForestAdaptResult(
+        final_topology,
+        status,
+        ForestAdaptEvidence(
+            **totals,
+            source_leaf_count=source.leaf_count,
+            target_leaf_count=final_topology.leaf_count,
+            source_signature_id=source.signature.signature_id,
+            target_signature_id=final_topology.signature.signature_id,
+        ),
+    )
+
+
 __all__ = [
     "AMRBalanceStencil",
     "ForestAdaptEvidence",
@@ -1578,13 +2154,16 @@ __all__ = [
     "ForestBlockLowering",
     "ForestCutComplex",
     "ForestFaceKind",
+    "ForestFeatureAnchorPolicy",
     "ForestHierarchyTopology",
     "ForestLeafGeometry",
     "ForestLeafWorkset",
     "ForestPlan",
     "ForestTopologyCompiler",
     "ForestWorksetSignature",
+    "adapt_forest_to_feature_anchors",
     "forest_common_refinement",
     "forest_leaf_geometry",
+    "mark_forest_feature_anchors",
     "prepare_forest_cut_complex",
 ]

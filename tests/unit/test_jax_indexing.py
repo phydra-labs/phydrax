@@ -40,13 +40,22 @@ configuration_spec.loader.exec_module(configuration)
 """
 
 
-def _run_contract(source: str) -> None:
+def _run_contract(source: str, *, strict_promotion: bool = False) -> None:
     environment = {
         key: value
         for key, value in os.environ.items()
-        if key not in ("JAX_PLATFORMS", "JAX_ENABLE_X64", "XLA_FLAGS", "PYTHONPATH")
+        if key
+        not in (
+            "JAX_PLATFORMS",
+            "JAX_ENABLE_X64",
+            "JAX_NUMPY_DTYPE_PROMOTION",
+            "XLA_FLAGS",
+            "PYTHONPATH",
+        )
     }
     environment.update(JAX_PLATFORMS="cpu", JAX_ENABLE_X64="1")
+    if strict_promotion:
+        environment["JAX_NUMPY_DTYPE_PROMOTION"] = "strict"
     result = subprocess.run(
         [sys.executable, "-I", "-c", _LOAD + source, str(_SOURCE)],
         env=environment,
@@ -216,7 +225,6 @@ import numpy as np
 
 module.register_gather_lowering("cpu")
 module.register_scatter_lowering("cpu")
-jax.config.update("jax_numpy_dtype_promotion", "strict")
 values = np.arange(800, dtype=np.float32).reshape(200, 4)
 rows = np.asarray([-1, -128, -1, 127], np.int8)
 cols = np.asarray([-1, 0, -5, 2], np.int8)
@@ -242,7 +250,8 @@ expected = values.copy()
 expected[valid] = seed[[0, 1, 3]]
 np.testing.assert_array_equal(da, expected)
 np.testing.assert_array_equal(du, [799, 288, 0, 510])
-"""
+""",
+        strict_promotion=True,
     )
 
 

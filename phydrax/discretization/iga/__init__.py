@@ -22,7 +22,11 @@ from ..._interpolation import (
     TVertex2D,
 )
 from ._basis import IsogeometricQuadraturePolicy
-from ._brep_surface_binding import BRepSplineManifoldBinding
+from ._brep_surface_binding import (
+    BRepSplineManifoldBinding,
+    iga_complex_from_untrimmed_atlas,
+    UntrimmedIGAComplex,
+)
 from ._compatible import (
     AssembledSplineDeRhamComplex,
     BoundarySide,
@@ -66,6 +70,8 @@ __all__ = [
     "AssembledSplineDeRhamComplex",
     "BoundarySide",
     "BRepSplineManifoldBinding",
+    "UntrimmedIGAComplex",
+    "iga_complex_from_untrimmed_atlas",
     "ManifoldBasisRealization",
     "ManifoldPointGeometry",
     "ParametricBasisPayload",

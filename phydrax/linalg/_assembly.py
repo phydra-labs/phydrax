@@ -46,6 +46,7 @@ from ._structured_operators import (
     PermutationLinearOperator,
     TriangularLinearOperator,
     TridiagonalLinearOperator,
+    TwoSidedScaledLinearOperator,
 )
 
 
@@ -172,6 +173,7 @@ SparseAssemblyKind: TypeAlias = Literal[
     "local-block",
     "materialized",
     "scale",
+    "two-sided-scale",
     "sum",
     "composition",
     "transpose",
@@ -1332,6 +1334,17 @@ def _plan_sparse_algebra(
             children=(child,),
             contribution_count=child.rows.size,
         )
+    if isinstance(operator, TwoSidedScaledLinearOperator):
+        child = _plan_sparse_recipe(operator.operator, policy)
+        return _make_sparse_recipe(
+            "two-sided-scale",
+            operator,
+            np.asarray(child.rows),
+            np.asarray(child.columns),
+            policy,
+            children=(child,),
+            contribution_count=child.rows.size,
+        )
     if isinstance(operator, SumLinearOperator):
         children = (
             _plan_sparse_recipe(operator.left, policy),
@@ -1422,6 +1435,17 @@ def _evaluate_sparse_algebra(
             )
             dtype = _coordinate_dtype(operator.target)
             return scaled.scalar.astype(dtype) * child_values.astype(dtype)
+        case "two-sided-scale":
+            two_sided = cast(TwoSidedScaledLinearOperator, operator)
+            child_values = _evaluate_sparse_recipe(
+                recipe.children[0], two_sided.operator, policy
+            )
+            dtype = _coordinate_dtype(operator.target)
+            return (
+                two_sided.left_scale[rows].astype(dtype)
+                * child_values.astype(dtype)
+                * two_sided.right_scale[recipe.columns].astype(dtype)
+            )
         case "sum":
             summed = cast(SumLinearOperator, operator)
             return _sum_recipe_contributions(recipe, (summed.left, summed.right), policy)

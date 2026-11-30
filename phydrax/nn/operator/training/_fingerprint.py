@@ -10,14 +10,41 @@ import jax.numpy as jnp
 
 from ...._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ....graph import operator_topology_fingerprint
-from ..data import FunctionSamples, OperatorBatch, OperatorTargetBatch
+from ..data import (
+    NURBSPatchSamples,
+    OperatorBatch,
+    OperatorInputSamples,
+    OperatorTargetBatch,
+)
 from ._dataset import OperatorDataset
 
 
 _OPERATOR_DATASET_FINGERPRINT_FORMAT = "phydrax-operator-dataset"
 
 
-def _samples_schema(samples: FunctionSamples, /) -> dict[str, Any]:
+def _samples_schema(samples: OperatorInputSamples, /) -> dict[str, Any]:
+    if isinstance(samples, NURBSPatchSamples):
+        features = (
+            None
+            if samples.patch_features is None
+            else {
+                "shape": list(samples.patch_features.shape),
+                "dtype": str(samples.patch_features.dtype),
+            }
+        )
+        return {
+            "kind": "nurbs_patches",
+            "sample_shape": list(samples.sample_shape),
+            "geometry_case_shape": list(samples.geometry_case_shape),
+            "param_dim": samples.param_dim,
+            "coord_dim": samples.coord_dim,
+            "max_control_points": samples.control_points.shape[-2],
+            "knot_lengths": [kv.shape[-1] for kv in samples.knot_vectors],
+            "has_patch_measure": samples.patch_measure is not None,
+            "has_patch_centroids": samples.patch_centroids is not None,
+            "patch_features": features,
+            "geometry_dtype": samples.geometry_dtype,
+        }
     values = None
     if samples.values is not None:
         array = jnp.asarray(samples.values)
@@ -112,7 +139,23 @@ def operator_fit_schema(
     target.validate(batch)
     case_rank = len(batch.case_shape)
 
-    def field_schema(samples: FunctionSamples) -> dict[str, Any]:
+    def field_schema(samples: OperatorInputSamples) -> dict[str, Any]:
+        if isinstance(samples, NURBSPatchSamples):
+            return {
+                "kind": "nurbs_patches",
+                "param_dim": samples.param_dim,
+                "coord_dim": samples.coord_dim,
+                "has_patch_measure": samples.patch_measure is not None,
+                "has_patch_centroids": samples.patch_centroids is not None,
+                "patch_features": (
+                    None
+                    if samples.patch_features is None
+                    else {
+                        "channels": samples.patch_features.shape[-1],
+                        "dtype": str(samples.patch_features.dtype),
+                    }
+                ),
+            }
         value = None
         if samples.values is not None:
             array = jnp.asarray(samples.values)

@@ -69,11 +69,11 @@ class NativeGraphOperator(AbstractOperatorModel):
 
     def _source(self, batch: OperatorBatch, /) -> FunctionSamples:
         if self.source_name is not None:
-            return batch.input(self.source_name)
+            return batch.function_input(self.source_name)
         candidates = tuple(
             (name, samples)
             for name, samples in batch.inputs.items()
-            if samples.values is not None
+            if isinstance(samples, FunctionSamples) and samples.values is not None
         )
         if len(candidates) != 1:
             raise ValueError(

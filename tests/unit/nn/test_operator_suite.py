@@ -112,6 +112,7 @@ def test_operator_contracts() -> None:
         ("Transolver++", "TransolverPlusPlus"),
         ("Koopman neural operator", "KoopmanTemporalOperator"),
         ("Green neural operator", "GreenKernelOperator"),
+        ("CAD-native transformer operator", "CANTO"),
     ):
         assert (
             phx.nn.operator.operator_architecture_status(alias)
@@ -161,6 +162,7 @@ def test_operator_contracts() -> None:
             "UPT",
             "CochainNeuralOperator",
             "ABUPT",
+            "CANTO",
             "CoDANO",
             "EqGINO",
             "InContextOperator",
@@ -742,11 +744,17 @@ def test_external_operator_manifest_roundtrip_and_adapter(tmp_path: Any) -> None
     assert jnp.allclose(adapter(batch), 2.0 * jnp.arange(5.0))
     compiled = eqx.filter_jit(lambda model, operator_batch: model(operator_batch))
     assert jnp.allclose(compiled(adapter, batch), 2.0 * jnp.arange(5.0))
+
+    def _input_u_values(operator_batch: Any, _: Any) -> Any:
+        sample = operator_batch.input("u")
+        assert isinstance(sample, phx.nn.operator.FunctionSamples)
+        return sample.values
+
     verified = phx.nn.operator.adapters.load_external_operator_adapter(
         path,
         checkpoint,
         lambda operator_manifest, checkpoint_path: lambda payload, key: 2.0 * payload,
-        input_adapter=lambda operator_batch, _: operator_batch.input("u").values,
+        input_adapter=_input_u_values,
         output_adapter=lambda output, operator_batch, _: output,
         capabilities=capabilities,
         in_size="scalar",
@@ -761,7 +769,7 @@ def test_external_operator_manifest_roundtrip_and_adapter(tmp_path: Any) -> None
             path,
             checkpoint,
             lambda operator_manifest, checkpoint_path: lambda payload, key: payload,
-            input_adapter=lambda operator_batch, _: operator_batch.input("u").values,
+            input_adapter=_input_u_values,
             output_adapter=lambda output, operator_batch, _: output,
             capabilities=capabilities,
             in_size="scalar",

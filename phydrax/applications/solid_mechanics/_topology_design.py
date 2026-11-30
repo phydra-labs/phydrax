@@ -19,7 +19,7 @@ from jaxtyping import PyTree
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...optim import PreparedDensityTransform
+from ...optim import ConicDensityFilterPlan, PreparedDensityTransform
 from ...typing import checked
 
 
@@ -78,17 +78,29 @@ class DensityTransform(StrictModule, NonTrainableState):
         self.prepared = prepared
         self.beta = jnp.asarray(beta_value, dtype=jnp.float64)
         plan = prepared.plan.filter
-        self.transform_id = canonical_fingerprint(
-            {
-                "kind": "topology-density-transform",
-                "coordinates": array_tree_fingerprint(plan.coordinates),
-                "measures": array_tree_fingerprint(plan.measures),
-                "design_mask": array_tree_fingerprint(plan.design_mask),
-                "fixed_density": array_tree_fingerprint(plan.fixed_density),
-                "radius": plan.radius,
-                "eta": float(prepared.plan.projection.eta),
-            }
-        )
+        if isinstance(plan, ConicDensityFilterPlan):
+            self.transform_id = canonical_fingerprint(
+                {
+                    "kind": "topology-density-transform",
+                    "coordinates": array_tree_fingerprint(plan.coordinates),
+                    "measures": array_tree_fingerprint(plan.measures),
+                    "design_mask": array_tree_fingerprint(plan.design_mask),
+                    "fixed_density": array_tree_fingerprint(plan.fixed_density),
+                    "radius": plan.radius,
+                    "eta": float(prepared.plan.projection.eta),
+                }
+            )
+        else:
+            self.transform_id = canonical_fingerprint(
+                {
+                    "kind": "topology-density-transform",
+                    "filter": plan.filter_id,
+                    "measures": array_tree_fingerprint(plan.measures),
+                    "design_mask": array_tree_fingerprint(plan.design_mask),
+                    "fixed_density": array_tree_fingerprint(plan.fixed_density),
+                    "eta": float(prepared.plan.projection.eta),
+                }
+            )
 
     @property
     def measures(self) -> Array:
@@ -99,7 +111,7 @@ class DensityTransform(StrictModule, NonTrainableState):
         return self.prepared.plan.filter.design_mask
 
     def filtered(self, raw_density: ArrayLike, /) -> Array:
-        """Return the contextual conic-filter output before projection."""
+        """Return the contextual spatial-filter output before projection."""
 
         return self.prepared.filter.apply(raw_density)
 

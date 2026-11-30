@@ -4,24 +4,49 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from math import prod
-from typing import Any, final, Literal, Sequence, TypeAlias
+from numbers import Integral
+from typing import Any, final, Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import Array
-from jax.typing import DTypeLike
+from jax import Array, core as jax_core
+from jax.typing import ArrayLike, DTypeLike
 
 from .._doc import DOC_KEY0
 from .._dtype_names import real_precision_dtype_name
 from .._mass import require_exact_mass
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from .._validation import positive_integer
+from ..ein import contract
 from ..graph._operator_topology import OperatorTopology
-from ..nn.operator.data import FunctionSamples, OperatorAxis
+from ..nn.operator.data import FunctionSamples, NURBSPatchSamples, OperatorAxis
 from ..typing import parse, PRNGKey
+
+
+if TYPE_CHECKING:
+    from ..discretization.iga._volume import BlockComplex, TensorNURBSVolume
+    from .brep._differentiable import (
+        _RealizedBSplineCurve,
+        _RealizedBSplineSurfacePatch,
+        FixedTopologyBRepRealization,
+    )
+    from .brep._model import BRepModel
+    from .brep._nurbs_quadrature import NURBSQuadraturePlan, PreparedNURBSPatchSplit
+    from .brep._patches import BSplineCurve, BSplineSurfacePatch
+    from .brep._untrim import UntrimmedBRepAtlas, UntrimPolicy
+
+type _NURBSPatchItem = (
+    BSplineCurve
+    | _RealizedBSplineCurve
+    | BSplineSurfacePatch
+    | _RealizedBSplineSurfacePatch
+    | TensorNURBSVolume
+)
 
 
 BoundsPolicy: TypeAlias = Literal["global", "case_bbox"]
@@ -610,6 +635,815 @@ def function_samples_from_mesh(
     )
 
 
+def _resolve_max_knots(
+    max_knots: int | Sequence[int] | None,
+    required: tuple[int, ...],
+    param_dim: int,
+    /,
+) -> tuple[int, ...]:
+    if max_knots is None:
+        return required
+    if isinstance(max_knots, bool):
+        raise TypeError("max_knots must be an integer or sequence of integers.")
+    if isinstance(max_knots, Integral):
+        resolved = (positive_integer(max_knots, "max_knots"),) * param_dim
+    elif isinstance(max_knots, Sequence) and not isinstance(max_knots, (str, bytes)):
+        resolved = tuple(
+            positive_integer(size, f"max_knots[{idx}]")
+            for idx, size in enumerate(max_knots)
+        )
+        if len(resolved) != param_dim:
+            raise ValueError(
+                f"max_knots must have length param_dim={param_dim}; got {len(resolved)}."
+            )
+    else:
+        raise TypeError("max_knots must be an integer or sequence of integers.")
+    for axis_idx, (req, tgt) in enumerate(zip(required, resolved, strict=True)):
+        if tgt < req:
+            raise ValueError(
+                f"max_knots[{axis_idx}]={tgt} is smaller than required length {req}."
+            )
+    return resolved
+
+
+def _safe_norm(vectors: Array, /) -> Array:
+    sq = jnp.sum(vectors * vectors, axis=-1)
+    pos = sq > 0.0
+    one = jnp.asarray(1.0, dtype=vectors.dtype)
+    zero = jnp.asarray(0.0, dtype=vectors.dtype)
+    return jnp.where(pos, jnp.sqrt(jnp.where(pos, sq, one)), zero)
+
+
+def _normalize_knots_and_greville_1d(
+    knots: Array, degree: int, dtype: jnp.dtype, /
+) -> tuple[Array, Array]:
+    """Normalize a 1D knot vector to ``[0, 1]`` and compute clamped Greville abscissae."""
+    kv = jnp.asarray(knots, dtype=dtype).reshape((-1,))
+    n_ctrl = kv.shape[0] - degree - 1
+    u_lo = kv[degree]
+    u_hi = kv[n_ctrl]
+    span = u_hi - u_lo
+    safe_span = jnp.where(span > 0.0, span, jnp.asarray(1.0, dtype=dtype))
+    kv_norm = (kv - u_lo) / safe_span
+    idx = (
+        jnp.arange(n_ctrl, dtype=jnp.int32)[:, None]
+        + jnp.arange(1, degree + 1, dtype=jnp.int32)[None, :]
+    )
+    grev = jnp.mean(kv_norm[idx], axis=-1)
+    grev = grev.at[0].set(kv_norm[degree]).at[-1].set(kv_norm[n_ctrl])
+    return kv_norm, grev
+
+
+def _quadrature_1d_basis(
+    knots: Array,
+    degree: int,
+    n_ctrl: int,
+    order: int,
+    dtype: jnp.dtype,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Return 1D quadrature ``(B0, B1, weights)`` over active knot spans."""
+    if not isinstance(knots, jax_core.Tracer):
+        from .brep._bspline_ops import bspline_basis_deriv1_matrices
+
+        kv_host = np.asarray(knots, dtype=np.float64).reshape((-1,))
+        active = kv_host[degree : n_ctrl + 1]
+        bps: list[float] = [float(active[0])]
+        for val in active[1:]:
+            fval = float(val)
+            if fval - bps[-1] > 1.0e-13:
+                bps.append(fval)
+        ref_x, ref_w = np.polynomial.legendre.leggauss(order)
+        nodes_parts: list[np.ndarray] = []
+        weights_parts: list[np.ndarray] = []
+        for lo, hi in zip(bps[:-1], bps[1:], strict=True):
+            half = 0.5 * (hi - lo)
+            mid = 0.5 * (lo + hi)
+            nodes_parts.append(mid + half * ref_x)
+            weights_parts.append(half * ref_w)
+        nodes = np.concatenate(nodes_parts, axis=0)
+        weights = np.concatenate(weights_parts, axis=0)
+        b0, b1 = bspline_basis_deriv1_matrices(kv_host, degree, n_ctrl, nodes)
+        return (
+            jnp.asarray(b0, dtype=dtype),
+            jnp.asarray(b1, dtype=dtype),
+            jnp.asarray(weights, dtype=dtype),
+        )
+
+    from .brep._differentiable import _realized_bspline_basis
+
+    kv = jnp.asarray(knots, dtype=dtype).reshape((-1,))
+    lo = kv[degree:n_ctrl]
+    hi = kv[degree + 1 : n_ctrl + 1]
+    ref_x_j, ref_w_j = np.polynomial.legendre.leggauss(order)
+    half_scalar = jnp.asarray(0.5, dtype=dtype)
+    half = half_scalar * (hi - lo)
+    mid = half_scalar * (lo + hi)
+    ref_x_arr = jnp.asarray(ref_x_j, dtype=dtype)
+    ref_w_arr = jnp.asarray(ref_w_j, dtype=dtype)
+    nodes_j = (mid[:, None] + half[:, None] * ref_x_arr[None, :]).reshape((-1,))
+    weights_j = (half[:, None] * ref_w_arr[None, :]).reshape((-1,))
+
+    def basis_at(param: Array) -> Array:
+        return _realized_bspline_basis(kv, degree, n_ctrl, param)
+
+    b0_j = jax.vmap(basis_at)(nodes_j)
+    b1_j = jax.vmap(jax.jacfwd(basis_at))(nodes_j)
+    return b0_j, b1_j, weights_j
+
+
+def _weighted_control_centroid(cp: Array, w: Array, /) -> Array:
+    cp_flat = cp.reshape((-1, cp.shape[-1]))
+    w_flat = w.reshape((-1,))
+    total_w = jnp.sum(w_flat)
+    tiny = jnp.asarray(jnp.finfo(cp.dtype).tiny, dtype=cp.dtype)
+    return jnp.sum(cp_flat * w_flat[:, None], axis=0) / jnp.maximum(total_w, tiny)
+
+
+def _patch_measure_and_centroid(
+    cp: Array,
+    w: Array,
+    knots: tuple[Array, ...],
+    degrees: tuple[int, ...],
+    order_override: int | None,
+    dtype: jnp.dtype,
+    /,
+) -> tuple[Array, Array]:
+    """Differentiable physical measure (length/area/volume) and centroid of one patch."""
+    param_dim = len(degrees)
+    coord_dim = cp.shape[-1]
+    cp_d = jnp.asarray(cp, dtype=dtype)
+    w_d = jnp.asarray(w, dtype=dtype)
+    hom = jnp.concatenate((cp_d * w_d[..., None], w_d[..., None]), axis=-1)
+    orders = tuple(
+        max(2, min(deg + 2, 5)) if order_override is None else order_override
+        for deg in degrees
+    )
+    basis_1d = tuple(
+        _quadrature_1d_basis(kv, deg, cp_d.shape[axis_idx], order, dtype)
+        for axis_idx, (kv, deg, order) in enumerate(
+            zip(knots, degrees, orders, strict=True)
+        )
+    )
+    tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
+    fallback_centroid = _weighted_control_centroid(cp_d, w_d)
+
+    if param_dim == 1:
+        b0, b1, qw = basis_1d[0]
+        a = b0 @ hom
+        au = b1 @ hom
+        ww = a[:, -1:]
+        x = a[:, :-1] / ww
+        dx = (au[:, :-1] - au[:, -1:] * x) / ww
+        dm = qw * _safe_norm(dx)
+        measure = jnp.sum(dm)
+        centroid = jnp.where(
+            measure > tiny,
+            jnp.sum(dm[:, None] * x, axis=0) / jnp.maximum(measure, tiny),
+            fallback_centroid,
+        )
+        return measure, centroid
+
+    if param_dim == 2:
+        (b0_u, b1_u, qw_u), (b0_v, b1_v, qw_v) = basis_1d
+        a = contract("au,bv,uvk->abk", b0_u, b0_v, hom)
+        au = contract("au,bv,uvk->abk", b1_u, b0_v, hom)
+        av = contract("au,bv,uvk->abk", b0_u, b1_v, hom)
+        ww = a[..., -1:]
+        x = a[..., :-1] / ww
+        su = (au[..., :-1] - au[..., -1:] * x) / ww
+        sv = (av[..., :-1] - av[..., -1:] * x) / ww
+        if coord_dim == 3:
+            jac = _safe_norm(jnp.cross(su, sv))
+        elif coord_dim == 2:
+            jac = jnp.abs(su[..., 0] * sv[..., 1] - su[..., 1] * sv[..., 0])
+        else:
+            zero = jnp.asarray(0.0, dtype=dtype)
+            one = jnp.asarray(1.0, dtype=dtype)
+            e_val = jnp.sum(su * su, axis=-1)
+            f_val = jnp.sum(su * sv, axis=-1)
+            g_val = jnp.sum(sv * sv, axis=-1)
+            det_g = jnp.maximum(e_val * g_val - f_val * f_val, zero)
+            pos = det_g > zero
+            jac = jnp.where(pos, jnp.sqrt(jnp.where(pos, det_g, one)), zero)
+        dm = (qw_u[:, None] * qw_v[None, :]) * jac
+        measure = jnp.sum(dm)
+        centroid = jnp.where(
+            measure > tiny,
+            jnp.sum(dm[..., None] * x, axis=(0, 1)) / jnp.maximum(measure, tiny),
+            fallback_centroid,
+        )
+        return measure, centroid
+
+    if param_dim == 3:
+        (b0_u, b1_u, qw_u), (b0_v, b1_v, qw_v), (b0_w, b1_w, qw_w) = basis_1d
+        a = contract("au,bv,cw,uvwk->abck", b0_u, b0_v, b0_w, hom)
+        au = contract("au,bv,cw,uvwk->abck", b1_u, b0_v, b0_w, hom)
+        av = contract("au,bv,cw,uvwk->abck", b0_u, b1_v, b0_w, hom)
+        aw = contract("au,bv,cw,uvwk->abck", b0_u, b0_v, b1_w, hom)
+        ww = a[..., -1:]
+        x = a[..., :-1] / ww
+        su = (au[..., :-1] - au[..., -1:] * x) / ww
+        sv = (av[..., :-1] - av[..., -1:] * x) / ww
+        sw = (aw[..., :-1] - aw[..., -1:] * x) / ww
+        if coord_dim == 3:
+            jac = jnp.abs(jnp.sum(su * jnp.cross(sv, sw), axis=-1))
+        else:
+            zero = jnp.asarray(0.0, dtype=dtype)
+            one = jnp.asarray(1.0, dtype=dtype)
+            tangents = jnp.stack((su, sv, sw), axis=-2)
+            gram = contract("...id,...jd->...ij", tangents, tangents)
+            g00, g01, g02 = gram[..., 0, 0], gram[..., 0, 1], gram[..., 0, 2]
+            g10, g11, g12 = gram[..., 1, 0], gram[..., 1, 1], gram[..., 1, 2]
+            g20, g21, g22 = gram[..., 2, 0], gram[..., 2, 1], gram[..., 2, 2]
+            det_raw = (
+                g00 * (g11 * g22 - g12 * g21)
+                - g01 * (g10 * g22 - g12 * g20)
+                + g02 * (g10 * g21 - g11 * g20)
+            )
+            det_g = jnp.maximum(det_raw, zero)
+            pos = det_g > zero
+            jac = jnp.where(pos, jnp.sqrt(jnp.where(pos, det_g, one)), zero)
+        dm = (qw_u[:, None, None] * qw_v[None, :, None] * qw_w[None, None, :]) * jac
+        measure = jnp.sum(dm)
+        centroid = jnp.where(
+            measure > tiny,
+            jnp.sum(dm[..., None] * x, axis=(0, 1, 2)) / jnp.maximum(measure, tiny),
+            fallback_centroid,
+        )
+        return measure, centroid
+
+    raise ValueError(
+        f"Unsupported NURBS parametric dimension {param_dim}; expected 1, 2, or 3."
+    )
+
+
+def _unpack_nurbs_patch(
+    item: object, /
+) -> tuple[Array, Array, tuple[Array, ...], tuple[int, ...]]:
+    from ..discretization.iga._volume import TensorNURBSVolume
+    from .brep._differentiable import (
+        _RealizedBSplineCurve,
+        _RealizedBSplineSurfacePatch,
+    )
+    from .brep._patches import BSplineCurve, BSplineSurfacePatch
+
+    if isinstance(item, (BSplineCurve, _RealizedBSplineCurve)):
+        return (
+            jnp.asarray(item.control_points),
+            jnp.asarray(item.weights),
+            (jnp.asarray(item.knots),),
+            (item.degree,),
+        )
+    if isinstance(item, (BSplineSurfacePatch, _RealizedBSplineSurfacePatch)):
+        return (
+            jnp.asarray(item.control_points),
+            jnp.asarray(item.weights),
+            (jnp.asarray(item.u_knots), jnp.asarray(item.v_knots)),
+            (item.u_degree, item.v_degree),
+        )
+    if isinstance(item, TensorNURBSVolume):
+        return (
+            jnp.asarray(item.geometry.control_points),
+            jnp.asarray(item.geometry.weights),
+            tuple(jnp.asarray(axis.knots) for axis in item.basis.axes),
+            item.basis.degrees,
+        )
+    raise TypeError(
+        "Expected BSplineCurve, BSplineSurfacePatch, realized NURBS patch, "
+        f"or TensorNURBSVolume; got {type(item).__name__}."
+    )
+
+
+def _pad_axis_0(array: Array, target: int, value: object, /) -> Array:
+    width = target - array.shape[0]
+    if width == 0:
+        return array
+    padding = [(0, width)] + [(0, 0)] * (array.ndim - 1)
+    return jnp.pad(array, padding, constant_values=value)
+
+
+def _resolve_pack_targets(
+    unpacked: Sequence[tuple[Array, Array, tuple[Array, ...], tuple[int, ...]]],
+    /,
+    *,
+    max_patches: int | None,
+    max_ctrl: int | None,
+    max_knots: int | Sequence[int] | None,
+) -> tuple[int, int, int, int, tuple[int, ...]]:
+    param_dim = len(unpacked[0][3])
+    coord_dim = unpacked[0][0].shape[-1]
+    if param_dim not in (1, 2, 3):
+        raise ValueError(f"NURBS param_dim must be 1, 2, or 3; got {param_dim}.")
+
+    ctrl_counts: list[int] = []
+    knot_lengths_by_axis: list[list[int]] = [[] for _ in range(param_dim)]
+    for cp, _, knots_t, degs in unpacked:
+        if len(degs) != param_dim:
+            raise ValueError(
+                "All NURBS patches must share the same parametric dimension."
+            )
+        if cp.shape[-1] != coord_dim:
+            raise ValueError(
+                "All NURBS patches must share the same coordinate dimension."
+            )
+        ctrl_counts.append(prod(cp.shape[:-1]))
+        for axis_idx, kv in enumerate(knots_t):
+            knot_lengths_by_axis[axis_idx].append(kv.reshape((-1,)).shape[0])
+
+    num_active = len(unpacked)
+    target_patches = (
+        num_active
+        if max_patches is None
+        else positive_integer(max_patches, "max_patches")
+    )
+    if target_patches < num_active:
+        raise ValueError(
+            f"max_patches={target_patches} is smaller than patch count {num_active}."
+        )
+    req_ctrl = max(ctrl_counts)
+    target_ctrl = req_ctrl if max_ctrl is None else positive_integer(max_ctrl, "max_ctrl")
+    if target_ctrl < req_ctrl:
+        raise ValueError(
+            f"max_ctrl={target_ctrl} is smaller than maximum patch control count {req_ctrl}."
+        )
+    req_knots = tuple(max(lengths) for lengths in knot_lengths_by_axis)
+    target_knots = _resolve_max_knots(max_knots, req_knots, param_dim)
+    return param_dim, coord_dim, target_patches, target_ctrl, target_knots
+
+
+def _pack_one_nurbs_patch(
+    cp: Array,
+    w: Array,
+    knots_t: tuple[Array, ...],
+    degs: tuple[int, ...],
+    /,
+    *,
+    param_dim: int,
+    coord_dim: int,
+    target_ctrl: int,
+    target_knots: tuple[int, ...],
+    q_order: int | None,
+    geometry_dtype: jnp.dtype,
+    compute_measure: bool,
+) -> tuple[
+    Array,
+    Array,
+    Array,
+    Array,
+    tuple[Array, ...],
+    tuple[Array, ...],
+    Array,
+    Array | None,
+    Array | None,
+]:
+    zero = jnp.asarray(0.0, dtype=geometry_dtype)
+    one = jnp.asarray(1.0, dtype=geometry_dtype)
+    cp_d = jnp.asarray(cp, dtype=geometry_dtype)
+    w_d = jnp.asarray(w, dtype=geometry_dtype)
+    n_c = prod(cp_d.shape[:-1])
+
+    norm_knots_list: list[Array] = []
+    grev_list: list[Array] = []
+    padded_kv: list[Array] = []
+    padded_km: list[Array] = []
+    for axis_idx, (kv, deg) in enumerate(zip(knots_t, degs, strict=True)):
+        kv_norm, grev = _normalize_knots_and_greville_1d(kv, deg, geometry_dtype)
+        norm_knots_list.append(kv_norm)
+        grev_list.append(grev)
+        padded_kv.append(_pad_axis_0(kv_norm, target_knots[axis_idx], zero))
+        padded_km.append(
+            _pad_axis_0(
+                jnp.ones((kv_norm.shape[0],), dtype=jnp.bool_),
+                target_knots[axis_idx],
+                False,
+            )
+        )
+
+    if param_dim == 1:
+        param_coords = grev_list[0][:, None]
+    else:
+        mesh = jnp.meshgrid(*grev_list, indexing="ij")
+        param_coords = jnp.stack(mesh, axis=-1).reshape((n_c, param_dim))
+
+    cp_row = _pad_axis_0(cp_d.reshape((n_c, coord_dim)), target_ctrl, zero)
+    cw_row = _pad_axis_0(w_d.reshape((n_c,)), target_ctrl, one)
+    cpc_row = _pad_axis_0(param_coords, target_ctrl, zero)
+    cmask_row = _pad_axis_0(jnp.ones((n_c,), dtype=jnp.bool_), target_ctrl, False)
+    deg_row = jnp.asarray(degs, dtype=jnp.int32)
+    p_measure: Array | None = None
+    p_centroid: Array | None = None
+    if compute_measure:
+        p_measure, p_centroid = _patch_measure_and_centroid(
+            cp_d, w_d, tuple(norm_knots_list), degs, q_order, geometry_dtype
+        )
+    return (
+        cp_row,
+        cw_row,
+        cpc_row,
+        cmask_row,
+        tuple(padded_kv),
+        tuple(padded_km),
+        deg_row,
+        p_measure,
+        p_centroid,
+    )
+
+
+def _pad_patch_features(
+    patch_features: ArrayLike | None,
+    num_active: int,
+    target_patches: int,
+    /,
+) -> Array | None:
+    if patch_features is None:
+        return None
+    feat = jnp.asarray(patch_features)
+    if feat.ndim != 2 or feat.shape[0] not in (num_active, target_patches):
+        raise ValueError(
+            f"patch_features must have shape ({num_active}, F) or "
+            f"({target_patches}, F); got {feat.shape}."
+        )
+    if feat.shape[0] == num_active:
+        return _pad_axis_0(feat, target_patches, jnp.asarray(0.0, dtype=feat.dtype))
+    return feat
+
+
+def _pack_nurbs_patches(
+    unpacked: Sequence[tuple[Array, Array, tuple[Array, ...], tuple[int, ...]]],
+    /,
+    *,
+    precomputed_measure: Array | None = None,
+    precomputed_centroids: Array | None = None,
+    patch_features: ArrayLike | None = None,
+    quadrature_points_per_span: int | None = None,
+    max_patches: int | None = None,
+    max_ctrl: int | None = None,
+    max_knots: int | Sequence[int] | None = None,
+    dtype: DTypeLike | None = None,
+) -> NURBSPatchSamples:
+    if not unpacked:
+        raise ValueError("At least one NURBS patch is required.")
+    q_order = (
+        None
+        if quadrature_points_per_span is None
+        else positive_integer(quadrature_points_per_span, "quadrature_points_per_span")
+    )
+    geometry_dtype = jnp.dtype(
+        jnp.float64 if dtype is None else real_precision_dtype_name(dtype)
+    )
+    param_dim, coord_dim, target_patches, target_ctrl, target_knots = (
+        _resolve_pack_targets(
+            unpacked,
+            max_patches=max_patches,
+            max_ctrl=max_ctrl,
+            max_knots=max_knots,
+        )
+    )
+    num_active = len(unpacked)
+    compute_measure = precomputed_measure is None or precomputed_centroids is None
+    zero = jnp.asarray(0.0, dtype=geometry_dtype)
+    one = jnp.asarray(1.0, dtype=geometry_dtype)
+
+    cp_rows: list[Array] = []
+    cw_rows: list[Array] = []
+    cpc_rows: list[Array] = []
+    cmask_rows: list[Array] = []
+    kv_rows: list[list[Array]] = [[] for _ in range(param_dim)]
+    km_rows: list[list[Array]] = [[] for _ in range(param_dim)]
+    deg_rows: list[Array] = []
+    measure_rows: list[Array] = []
+    centroid_rows: list[Array] = []
+
+    for cp, w, knots_t, degs in unpacked:
+        packed = _pack_one_nurbs_patch(
+            cp,
+            w,
+            knots_t,
+            degs,
+            param_dim=param_dim,
+            coord_dim=coord_dim,
+            target_ctrl=target_ctrl,
+            target_knots=target_knots,
+            q_order=q_order,
+            geometry_dtype=geometry_dtype,
+            compute_measure=compute_measure,
+        )
+        cp_rows.append(packed[0])
+        cw_rows.append(packed[1])
+        cpc_rows.append(packed[2])
+        cmask_rows.append(packed[3])
+        for axis_idx in range(param_dim):
+            kv_rows[axis_idx].append(packed[4][axis_idx])
+            km_rows[axis_idx].append(packed[5][axis_idx])
+        deg_rows.append(packed[6])
+        if packed[7] is not None and packed[8] is not None:
+            measure_rows.append(packed[7])
+            centroid_rows.append(packed[8])
+
+    measure_base = (
+        jnp.stack(measure_rows, axis=0)
+        if precomputed_measure is None
+        else jnp.asarray(precomputed_measure, dtype=geometry_dtype)
+    )
+    centroid_base = (
+        jnp.stack(centroid_rows, axis=0)
+        if precomputed_centroids is None
+        else jnp.asarray(precomputed_centroids, dtype=geometry_dtype)
+    )
+    return NURBSPatchSamples(
+        control_points=_pad_axis_0(jnp.stack(cp_rows, axis=0), target_patches, zero),
+        control_weights=_pad_axis_0(jnp.stack(cw_rows, axis=0), target_patches, one),
+        control_param_coords=_pad_axis_0(
+            jnp.stack(cpc_rows, axis=0), target_patches, zero
+        ),
+        control_mask=_pad_axis_0(jnp.stack(cmask_rows, axis=0), target_patches, False),
+        knot_vectors=tuple(
+            _pad_axis_0(jnp.stack(rows, axis=0), target_patches, zero) for rows in kv_rows
+        ),
+        knot_masks=tuple(
+            _pad_axis_0(jnp.stack(rows, axis=0), target_patches, False)
+            for rows in km_rows
+        ),
+        degrees=_pad_axis_0(
+            jnp.stack(deg_rows, axis=0), target_patches, jnp.asarray(0, dtype=jnp.int32)
+        ),
+        patch_mask=_pad_axis_0(
+            jnp.ones((num_active,), dtype=jnp.bool_), target_patches, False
+        ),
+        patch_measure=_pad_axis_0(measure_base, target_patches, zero),
+        patch_centroids=_pad_axis_0(centroid_base, target_patches, zero),
+        patch_features=_pad_patch_features(patch_features, num_active, target_patches),
+        dtype=dtype,
+    )
+
+
+def nurbs_patch_samples_from_patches(
+    patches: BlockComplex | Sequence[_NURBSPatchItem],
+    /,
+    *,
+    patch_features: ArrayLike | None = None,
+    quadrature_points_per_span: int | None = None,
+    max_patches: int | None = None,
+    max_ctrl: int | None = None,
+    max_knots: int | Sequence[int] | None = None,
+    dtype: DTypeLike | None = None,
+) -> NURBSPatchSamples:
+    """Pack 1D curves, 2D surfaces, or 3D NURBS volumes into ``NURBSPatchSamples``."""
+    from ..discretization.iga._volume import BlockComplex
+
+    items: Sequence[object] = (
+        patches.volumes if isinstance(patches, BlockComplex) else patches
+    )
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+        raise TypeError(
+            "nurbs_patch_samples_from_patches requires a BlockComplex or sequence of NURBS patches."
+        )
+    unpacked = tuple(_unpack_nurbs_patch(item) for item in items)
+    return _pack_nurbs_patches(
+        unpacked,
+        patch_features=patch_features,
+        quadrature_points_per_span=quadrature_points_per_span,
+        max_patches=max_patches,
+        max_ctrl=max_ctrl,
+        max_knots=max_knots,
+        dtype=dtype,
+    )
+
+
+def nurbs_patch_samples_from_untrimmed_atlas(
+    atlas: UntrimmedBRepAtlas,
+    /,
+    *,
+    homogeneous_pool: ArrayLike | None = None,
+    patch_features: ArrayLike | None = None,
+    quadrature_plan: NURBSQuadraturePlan | None = None,
+    max_patches: int | None = None,
+    max_ctrl: int | None = None,
+    max_knots: int | Sequence[int] | None = None,
+    dtype: DTypeLike | None = None,
+) -> NURBSPatchSamples:
+    """Build differentiable ``NURBSPatchSamples`` from an ``UntrimmedBRepAtlas``."""
+    from .brep._nurbs_quadrature import NURBSQuadraturePlan
+    from .brep._untrim import UntrimmedBRepAtlas
+
+    if not isinstance(atlas, UntrimmedBRepAtlas):
+        raise TypeError(
+            "nurbs_patch_samples_from_untrimmed_atlas requires an UntrimmedBRepAtlas."
+        )
+    realized = atlas.realize_patches(homogeneous_pool)
+    unpacked = tuple(_unpack_nurbs_patch(patch) for patch in realized)
+    pre_measure: Array | None = None
+    pre_centroids: Array | None = None
+    if quadrature_plan is not None:
+        if not isinstance(quadrature_plan, NURBSQuadraturePlan):
+            raise TypeError("quadrature_plan must be a NURBSQuadraturePlan or None.")
+        q_state = quadrature_plan.evaluate(atlas, homogeneous_pool=homogeneous_pool)
+        pre_measure = q_state.patch_areas
+        pre_centroids = q_state.patch_centroids
+    return _pack_nurbs_patches(
+        unpacked,
+        precomputed_measure=pre_measure,
+        precomputed_centroids=pre_centroids,
+        patch_features=patch_features,
+        max_patches=max_patches,
+        max_ctrl=max_ctrl,
+        max_knots=max_knots,
+        dtype=dtype,
+    )
+
+
+def nurbs_patch_samples_from_brep(
+    model: BRepModel,
+    /,
+    *,
+    untrim_policy: UntrimPolicy | None = None,
+    patch_features: ArrayLike | None = None,
+    quadrature_points_per_span: int | None = None,
+    max_patches: int | None = None,
+    max_ctrl: int | None = None,
+    max_knots: int | Sequence[int] | None = None,
+    dtype: DTypeLike | None = None,
+) -> NURBSPatchSamples:
+    """Untrim a ``BRepModel`` and pack its certified patches into ``NURBSPatchSamples``."""
+    from .brep._model import BRepModel
+    from .brep._untrim import untrim_brep_model, UntrimPolicy
+
+    if not isinstance(model, BRepModel):
+        raise TypeError("nurbs_patch_samples_from_brep requires a BRepModel.")
+    if untrim_policy is not None and not isinstance(untrim_policy, UntrimPolicy):
+        raise TypeError("untrim_policy must be an UntrimPolicy or None.")
+    atlas = untrim_brep_model(model, policy=untrim_policy)
+    if not atlas.evidence.accepted:
+        reasons = "; ".join(reason for reason in atlas.evidence.reasons if reason)
+        raise ValueError(
+            f"BRepModel untrimming was refused before NURBS packing: {reasons}"
+        )
+    return nurbs_patch_samples_from_patches(
+        atlas.patches,
+        patch_features=patch_features,
+        quadrature_points_per_span=quadrature_points_per_span,
+        max_patches=max_patches,
+        max_ctrl=max_ctrl,
+        max_knots=max_knots,
+        dtype=dtype,
+    )
+
+
+def nurbs_patch_samples_from_realization(
+    realization: FixedTopologyBRepRealization,
+    /,
+    *,
+    patch_features: ArrayLike | None = None,
+    quadrature_plan: NURBSQuadraturePlan | None = None,
+    max_patches: int | None = None,
+    max_ctrl: int | None = None,
+    max_knots: int | Sequence[int] | None = None,
+    dtype: DTypeLike | None = None,
+) -> NURBSPatchSamples:
+    """Pack a differentiable ``FixedTopologyBRepRealization`` into ``NURBSPatchSamples``."""
+    from .brep._differentiable import (
+        _RealizedBSplineSurfacePatch,
+        FixedTopologyBRepRealization,
+    )
+    from .brep._nurbs_quadrature import NURBSQuadraturePlan
+    from .brep._patches import BSplineSurfacePatch
+
+    if not isinstance(realization, FixedTopologyBRepRealization):
+        raise TypeError(
+            "nurbs_patch_samples_from_realization requires a FixedTopologyBRepRealization."
+        )
+    nurbs_patches: list[BSplineSurfacePatch | _RealizedBSplineSurfacePatch] = []
+    for patch in realization.patches:
+        if not isinstance(patch, (BSplineSurfacePatch, _RealizedBSplineSurfacePatch)):
+            raise TypeError(
+                "nurbs_patch_samples_from_realization requires all realized patches to be "
+                f"BSplineSurfacePatch or realized NURBS surfaces; got {type(patch).__name__}."
+            )
+        nurbs_patches.append(patch)
+    unpacked = tuple(_unpack_nurbs_patch(patch) for patch in nurbs_patches)
+    pre_measure: Array | None = None
+    pre_centroids: Array | None = None
+    if quadrature_plan is not None:
+        if not isinstance(quadrature_plan, NURBSQuadraturePlan):
+            raise TypeError("quadrature_plan must be a NURBSQuadraturePlan or None.")
+        q_state = quadrature_plan.evaluate(nurbs_patches)
+        pre_measure = q_state.patch_areas
+        pre_centroids = q_state.patch_centroids
+    return _pack_nurbs_patches(
+        unpacked,
+        precomputed_measure=pre_measure,
+        precomputed_centroids=pre_centroids,
+        patch_features=patch_features,
+        max_patches=max_patches,
+        max_ctrl=max_ctrl,
+        max_knots=max_knots,
+        dtype=dtype,
+    )
+
+
+def nurbs_patch_samples_from_split(
+    split_plan: PreparedNURBSPatchSplit,
+    source: UntrimmedBRepAtlas
+    | FixedTopologyBRepRealization
+    | Sequence[BSplineSurfacePatch | _RealizedBSplineSurfacePatch],
+    /,
+    *,
+    homogeneous_pool: ArrayLike | None = None,
+    patch_features: ArrayLike | None = None,
+    quadrature_plan: NURBSQuadraturePlan | None = None,
+    max_patches: int | None = None,
+    max_ctrl: int | None = None,
+    max_knots: int | Sequence[int] | None = None,
+    dtype: DTypeLike | None = None,
+) -> NURBSPatchSamples:
+    """Subdivide patches differentiably via ``split_plan`` and pack into ``NURBSPatchSamples``."""
+    from .brep._differentiable import (
+        _RealizedBSplineSurfacePatch,
+        FixedTopologyBRepRealization,
+    )
+    from .brep._nurbs_quadrature import NURBSQuadraturePlan, PreparedNURBSPatchSplit
+    from .brep._patches import BSplineSurfacePatch
+    from .brep._untrim import UntrimmedBRepAtlas
+
+    if not isinstance(split_plan, PreparedNURBSPatchSplit):
+        raise TypeError(
+            "nurbs_patch_samples_from_split requires a PreparedNURBSPatchSplit."
+        )
+    if isinstance(source, UntrimmedBRepAtlas):
+        if split_plan.parent_pool_indices is not None:
+            pool = (
+                source.homogeneous_pool if homogeneous_pool is None else homogeneous_pool
+            )
+            child_homs = split_plan.apply_homogeneous(pool)
+            child_patches = tuple(
+                _RealizedBSplineSurfacePatch(
+                    hom[..., :3] / hom[..., 3:4],
+                    hom[..., 3],
+                    uk,
+                    vk,
+                    ud,
+                    vd,
+                    parameter_domain=((0.0, 0.0), (1.0, 1.0)),
+                )
+                for hom, uk, vk, ud, vd in zip(
+                    child_homs,
+                    split_plan.child_u_knots,
+                    split_plan.child_v_knots,
+                    split_plan.child_u_degrees,
+                    split_plan.child_v_degrees,
+                    strict=True,
+                )
+            )
+        else:
+            child_patches = split_plan.apply_patches(
+                source.realize_patches(homogeneous_pool)
+            )
+    else:
+        if homogeneous_pool is not None:
+            raise ValueError(
+                "homogeneous_pool may only be provided when source is an UntrimmedBRepAtlas."
+            )
+        if isinstance(source, FixedTopologyBRepRealization):
+            parent_patches: list[BSplineSurfacePatch | _RealizedBSplineSurfacePatch] = []
+            for patch in source.patches:
+                if not isinstance(
+                    patch, (BSplineSurfacePatch, _RealizedBSplineSurfacePatch)
+                ):
+                    raise TypeError(
+                        "nurbs_patch_samples_from_split requires NURBS patches in realization."
+                    )
+                parent_patches.append(patch)
+            child_patches = split_plan.apply_patches(parent_patches)
+        elif isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
+            child_patches = split_plan.apply_patches(source)
+        else:
+            raise TypeError(
+                "nurbs_patch_samples_from_split source must be an UntrimmedBRepAtlas, "
+                "FixedTopologyBRepRealization, or sequence of NURBS surface patches."
+            )
+
+    unpacked = tuple(_unpack_nurbs_patch(patch) for patch in child_patches)
+    pre_measure: Array | None = None
+    pre_centroids: Array | None = None
+    if quadrature_plan is not None:
+        if not isinstance(quadrature_plan, NURBSQuadraturePlan):
+            raise TypeError("quadrature_plan must be a NURBSQuadraturePlan or None.")
+        q_state = quadrature_plan.evaluate(child_patches)
+        pre_measure = q_state.patch_areas
+        pre_centroids = q_state.patch_centroids
+    return _pack_nurbs_patches(
+        unpacked,
+        precomputed_measure=pre_measure,
+        precomputed_centroids=pre_centroids,
+        patch_features=patch_features,
+        max_patches=max_patches,
+        max_ctrl=max_ctrl,
+        max_knots=max_knots,
+        dtype=dtype,
+    )
+
+
 __all__ = [
     "BoundsPolicy",
     "GeometryComponent",
@@ -620,4 +1454,9 @@ __all__ = [
     "function_samples_from_geometry",
     "function_samples_from_mesh",
     "function_samples_from_point_cloud",
+    "nurbs_patch_samples_from_brep",
+    "nurbs_patch_samples_from_patches",
+    "nurbs_patch_samples_from_realization",
+    "nurbs_patch_samples_from_split",
+    "nurbs_patch_samples_from_untrimmed_atlas",
 ]

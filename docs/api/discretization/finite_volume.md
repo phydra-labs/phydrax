@@ -1023,3 +1023,46 @@ consume the same policy and retain content-addressed evidence.
 ::: phydrax.discretization.WallRegimePolicy
 
 ::: phydrax.discretization.MaxwellSmoluchowskiContinuumWallPlan
+
+## High-resolution limiters, diamond viscous gradients, and steady RANS
+
+`MUSCLReconstruction` accepts explicit `spacing_mode` (`MUSCLSpacingMode`: `"physical"`
+or `"index"`) and `variable_space` (`ReconstructionVariableSpace`: `"conserved"` or
+`"primitive"`), alongside `VanAlbadaLimiter`, `SmoothVanAlbadaLimiter`, and
+`KappaReconstruction`. `ViscousFluxPlan` selects `"cell-averaged"`, `"diamond"`, or
+`"thin-layer"` face gradients via `ViscousGradientScheme`. `FiniteVolumeFullHalo`
+materializes full corner-inclusive halos (wall-first) for compact diamond stencils.
+`evaluate_mapped_finite_volume_geometry_from_vertices` recomputes mapped geometry purely
+in JAX for shape differentiation, and `FiniteVolumeDecompositionPlan` selects
+`DistributedHaloMode` (`"shard-map"` or `"gspmd"`). `SteadyCompressibleFVPlan` composes
+`EquationScalingPlan`, `CompressibleUpdateRelaxationPlan`,
+`FiniteVolumeLocalCFLMassFactory`, `SteadyLinearizationMode`, and
+`AdjointPreconditionerSource`; `AirfoilOGridPlan` selects `AirfoilOGridBlending`.
+One-dimensional boundary-layer stretching plans are documented in the
+[meshing API](../meshing.md).
+
+::: phydrax.discretization.evaluate_mapped_finite_volume_geometry_from_vertices
+
+::: phydrax.discretization.VanAlbadaLimiter
+
+::: phydrax.discretization.SmoothVanAlbadaLimiter
+
+::: phydrax.discretization.KappaReconstruction
+
+::: phydrax.discretization.FiniteVolumeFullHalo
+
+::: phydrax.applications.compressible_flow.EquationScalingPlan
+
+::: phydrax.applications.compressible_flow.CompressibleUpdateRelaxationPlan
+
+::: phydrax.applications.compressible_flow.FiniteVolumeLocalCFLMassFactory
+
+::: phydrax.applications.compressible_flow.SteadyCompressibleFVPlan
+
+::: phydrax.applications.compressible_flow.SteadyCompressibleFVResult
+
+::: phydrax.applications.compressible_flow.naca4_coordinates
+
+::: phydrax.applications.compressible_flow.kulfan_cst_coordinates
+
+::: phydrax.applications.compressible_flow.closest_distance_to_loop

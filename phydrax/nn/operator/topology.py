@@ -112,7 +112,7 @@ def materialize_operator_fields(
                         f"Missing required source field {field.source_name!r}."
                     )
             else:
-                bound.append((field.name, batch.input(field.source_name)))
+                bound.append((field.name, batch.function_input(field.source_name)))
         if field.is_target:
             assert field.query_name is not None
             if field.query_name not in batch.queries:
@@ -147,7 +147,7 @@ def materialize_operator_fields(
         assert field.source_name is not None
         if field.source_name not in batch.inputs:
             continue
-        samples = batch.input(field.source_name)
+        samples = batch.function_input(field.source_name)
         if samples.values is None:
             raise ValueError(f"Source field {field.name!r} has no sampled values.")
         nodes[f"field:{field.name}"] = scatter_operator_graph_entities(

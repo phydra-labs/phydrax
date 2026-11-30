@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -58,6 +58,7 @@ def _termination_identity(termination: NonlinearTermination, /) -> tuple[Any, ..
     )
 
 
+@final
 class FiniteVolumeImplicitStage(StrictModule):
     """Dynamic data for one backward-Euler finite-volume stage."""
 
@@ -80,6 +81,7 @@ class FiniteVolumeImplicitStage(StrictModule):
         self.dynamics_args = dynamics_args
 
 
+@final
 class _FiniteVolumeBackwardEulerResidual(StrictModule):
     dynamics: ImplicitFVDynamics
 
@@ -116,6 +118,7 @@ class _FiniteVolumeBackwardEulerResidual(StrictModule):
         return jnp.asarray(True)
 
 
+@final
 class FiniteVolumeImplicitStepResult(StrictModule):
     """Fail-closed accepted state plus complete nonlinear evidence."""
 
@@ -132,6 +135,7 @@ class FiniteVolumeImplicitStepResult(StrictModule):
         return self.nonlinear.successful
 
 
+@final
 class FiniteVolumeBackwardEulerPlan(StrictModule):
     """Matrix-free backward Euler using the canonical nonlinear solver stack."""
 
@@ -193,7 +197,7 @@ class FiniteVolumeBackwardEulerPlan(StrictModule):
         )
         state_shape = dynamics.discretization.state_shape
         cell_weights = jnp.broadcast_to(
-            fv_precision.reduction(dynamics.discretization.cell_volumes[:, None]),
+            fv_precision.reduction(dynamics.discretization.cell_volumes[..., None]),
             state_shape,
         )
         state_space = ArraySpace(
@@ -281,6 +285,7 @@ class FiniteVolumeBackwardEulerPlan(StrictModule):
         ).solve()
 
 
+@final
 class PreparedFiniteVolumeBackwardEulerStep(StrictModule):
     """Reusable symbolic Newton plan bound to one implicit FV stage."""
 

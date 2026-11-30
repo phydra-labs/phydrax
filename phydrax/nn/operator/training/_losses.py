@@ -338,7 +338,7 @@ class CochainResidualLoss(AbstractOperatorLossTerm):
                 raise ValueError(f"Task field {binding.field!r} is not a source field.")
             assert task_field.source_name is not None
             actual_name = task_field.source_name
-        samples = batch.input(actual_name)
+        samples = batch.function_input(actual_name)
         if samples.values is None:
             raise ValueError(f"Source field {actual_name!r} has no sampled values.")
         return samples, jnp.asarray(samples.values)

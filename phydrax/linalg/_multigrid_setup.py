@@ -57,6 +57,7 @@ from ._preconditioning import (
 from ._properties import LinearCapabilityError, OperatorCapabilities, OperatorProperties
 from ._spaces import _coordinate_dtype, AbstractVectorSpace, ArraySpace
 from ._sparse_contract import AbstractSparseLinearOperator
+from ._structured_operators import TwoSidedScaledLinearOperator
 from ._subspaces import LinearSubspace
 
 
@@ -106,6 +107,35 @@ def _operator_content_fingerprint(operator: AbstractLinearOperator, /) -> str | 
         arrays: tuple[Array, ...] = (storage.values, storage.indices, storage.indptr)
     elif isinstance(operator, DenseLinearOperator):
         arrays = (operator.matrix,)
+    elif isinstance(operator, TwoSidedScaledLinearOperator):
+        inner = _operator_content_fingerprint(operator.operator)
+        if inner is None:
+            return None
+        scales: tuple[Array, ...] = (operator.left_scale, operator.right_scale)
+        if any(isinstance(value, jax_core.Tracer) for value in scales):
+            return None
+        properties = operator.properties
+        return canonical_fingerprint(
+            {
+                "type": f"{type(operator).__module__}.{type(operator).__qualname__}",
+                "operator_id": operator.operator_id,
+                "inner": inner,
+                "source": operator.source.space_id,
+                "target": operator.target.space_id,
+                "congruence": operator.congruence,
+                "scales": array_tree_fingerprint(scales),
+                "properties": {
+                    "diagonal": properties.diagonal,
+                    "triangular": properties.triangular,
+                    "self_adjoint": properties.self_adjoint,
+                    "positive_definite": properties.positive_definite,
+                    "positive_semidefinite": properties.positive_semidefinite,
+                    "block_diagonal": properties.block_diagonal,
+                    "rank": properties.rank,
+                    "evidence": properties.evidence,
+                },
+            }
+        )
     else:
         return None
     if any(isinstance(value, jax_core.Tracer) for value in arrays):
@@ -536,6 +566,7 @@ class SmoothedAggregationPolicy(StrictModule):
     maximum_operator_complexity: float | None = eqx.field(static=True)
     maximum_level_storage_bytes: int | None = eqx.field(static=True)
     maximum_compatible_relaxation_factor: float | None = eqx.field(static=True)
+    block_size: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -552,6 +583,7 @@ class SmoothedAggregationPolicy(StrictModule):
         maximum_operator_complexity: float | None = None,
         maximum_level_storage_bytes: int | None = None,
         maximum_compatible_relaxation_factor: float | None = None,
+        block_size: int = 1,
     ) -> None:
         threshold = float(strength_threshold)
         levels = int(max_levels)
@@ -614,6 +646,10 @@ class SmoothedAggregationPolicy(StrictModule):
             raise ValueError(
                 "maximum_compatible_relaxation_factor must be finite and nonnegative."
             )
+        if isinstance(block_size, bool) or not isinstance(block_size, int):
+            raise TypeError("block_size must be an integer.")
+        if block_size < 1:
+            raise ValueError("block_size must be positive.")
         self.strength_threshold = threshold
         self.max_levels = levels
         self.minimum_coarse_size = coarse_size
@@ -626,6 +662,7 @@ class SmoothedAggregationPolicy(StrictModule):
         self.maximum_operator_complexity = operator_limit
         self.maximum_level_storage_bytes = level_byte_limit
         self.maximum_compatible_relaxation_factor = relaxation_limit
+        self.block_size = block_size
 
 
 class SmoothedAggregationHierarchyBuilder(AbstractPreconditionerBuilder):
@@ -685,25 +722,28 @@ class SmoothedAggregationHierarchyBuilder(AbstractPreconditionerBuilder):
         self.refresh_mode = mode
         self.assembly = assembly
         self._properties_supplied = properties is not None
+        policy_payload: dict[str, Any] = {
+            "strength_threshold": policy.strength_threshold,
+            "max_levels": policy.max_levels,
+            "minimum_coarse_size": policy.minimum_coarse_size,
+            "prolongation_smoothing_steps": (policy.prolongation_smoothing_steps),
+            "prolongation_damping": policy.prolongation_damping,
+            "candidate_rank_tolerance": policy.candidate_rank_tolerance,
+            "pre_smoothing": policy.pre_smoothing,
+            "post_smoothing": policy.post_smoothing,
+            "maximum_grid_complexity": policy.maximum_grid_complexity,
+            "maximum_operator_complexity": policy.maximum_operator_complexity,
+            "maximum_level_storage_bytes": (policy.maximum_level_storage_bytes),
+            "maximum_compatible_relaxation_factor": (
+                policy.maximum_compatible_relaxation_factor
+            ),
+        }
+        if policy.block_size != 1:
+            policy_payload["block_size"] = policy.block_size
         self._builder_id = canonical_fingerprint(
             {
                 "kind": "smoothed-aggregation-hierarchy-builder",
-                "policy": {
-                    "strength_threshold": policy.strength_threshold,
-                    "max_levels": policy.max_levels,
-                    "minimum_coarse_size": policy.minimum_coarse_size,
-                    "prolongation_smoothing_steps": (policy.prolongation_smoothing_steps),
-                    "prolongation_damping": policy.prolongation_damping,
-                    "candidate_rank_tolerance": policy.candidate_rank_tolerance,
-                    "pre_smoothing": policy.pre_smoothing,
-                    "post_smoothing": policy.post_smoothing,
-                    "maximum_grid_complexity": policy.maximum_grid_complexity,
-                    "maximum_operator_complexity": policy.maximum_operator_complexity,
-                    "maximum_level_storage_bytes": (policy.maximum_level_storage_bytes),
-                    "maximum_compatible_relaxation_factor": (
-                        policy.maximum_compatible_relaxation_factor
-                    ),
-                },
+                "policy": policy_payload,
                 "smoother": _source_identifier(smoother),
                 "coarse_solver": _source_identifier(coarse_solver),
                 "near_nullspaces": [
@@ -735,7 +775,10 @@ class SmoothedAggregationHierarchyBuilder(AbstractPreconditionerBuilder):
         setup_operator: AbstractLinearOperator,
         /,
     ) -> PreconditionerProperties:
-        _validate_sa_operator(setup_operator, self.near_nullspaces)
+        _validate_sa_operator(
+            setup_operator,
+            self.near_nullspaces,
+        )
         components = (
             _source_properties(self.smoother, setup_operator),
             _source_properties(self.coarse_solver, setup_operator),
@@ -768,7 +811,7 @@ class SmoothedAggregationHierarchyBuilder(AbstractPreconditionerBuilder):
             raise TypeError("materialization must be a MaterializationPolicy or None.")
         explicit = isinstance(
             setup_operator, (DenseLinearOperator, AbstractSparseLinearOperator)
-        )
+        ) or _is_scaled_sparse_operator(setup_operator)
         semantic_candidates = isinstance(setup_operator.source, ArraySpace) or bool(
             self.near_nullspaces
         )
@@ -1166,7 +1209,7 @@ def _build_smoothed_aggregation_levels(
     reuse_aggregates = bool(reused_assignments)
     retain_products = builder.refresh_mode == "reuse-symbolic-sparse-products"
     current_operator = setup_operator
-    current_matrix = _explicit_host_matrix(setup_operator)
+    current_matrix = _explicit_host_matrix(setup_operator, builder.assembly)
     current_candidates = _initial_candidates(
         setup_operator.source, builder.near_nullspaces
     )
@@ -1203,11 +1246,13 @@ def _build_smoothed_aggregation_levels(
             aggregate_workspace = aggregate.nbytes
             aggregate_decision = "aggregates-reused"
         else:
-            strength = _strength_graph(
-                current_matrix, policy.strength_threshold * 0.5**index
+            aggregate, aggregate_workspace = _compute_level_aggregates(
+                current_matrix,
+                policy.strength_threshold * 0.5**index,
+                index,
+                policy.block_size,
+                candidate_ranks[-1] if candidate_ranks else None,
             )
-            aggregate = _vanek_aggregates(strength)
-            aggregate_workspace = _csr_bytes(strength) + aggregate.nbytes
             aggregate_decision = "aggregates-rebuilt"
         aggregate_count = int(aggregate.max()) + 1
         if aggregate_count == 0 or aggregate_count >= dimension:
@@ -1473,13 +1518,38 @@ def _validate_endomorphism(operator: AbstractLinearOperator, /) -> None:
         raise ValueError("Hierarchy setup requires an unbatched endomorphism.")
 
 
+def _non_materializing_sparse_policy(
+    assembly: SparseAssemblyPolicy | None, /
+) -> SparseAssemblyPolicy:
+    if assembly is None:
+        return SparseAssemblyPolicy()
+    if assembly.materialization is None:
+        return assembly
+    return SparseAssemblyPolicy(
+        max_nnz=assembly.max_nnz,
+        max_bytes=assembly.max_bytes,
+        max_contributions=assembly.max_contributions,
+        max_workspace_bytes=assembly.max_workspace_bytes,
+        materialization=None,
+    )
+
+
+def _is_scaled_sparse_operator(operator: AbstractLinearOperator, /) -> bool:
+    return isinstance(
+        operator, TwoSidedScaledLinearOperator
+    ) and _is_sparse_galerkin_operand(operator)
+
+
 def _validate_sa_operator(
     operator: AbstractLinearOperator,
     near_nullspaces: tuple[LinearSubspace, ...],
     /,
 ) -> None:
     _validate_endomorphism(operator)
-    if not isinstance(operator, (DenseLinearOperator, AbstractSparseLinearOperator)):
+    if not (
+        isinstance(operator, (DenseLinearOperator, AbstractSparseLinearOperator))
+        or _is_scaled_sparse_operator(operator)
+    ):
         raise LinearCapabilityError(
             "Smoothed aggregation requires an explicit dense or canonical sparse "
             "operator; matrix-free setup is not supported."
@@ -1941,11 +2011,7 @@ def _construct_galerkin_operator(
                 sparse_assembly,
             )
     explicit = all(
-        _is_explicit_operator(value)
-        and (
-            not isinstance(value, AbstractSparseLinearOperator)
-            or _is_canonical_sparse(value)
-        )
+        _is_explicit_operator(value) and _has_canonical_sparse_leaves(value)
         for value in operands
     )
     if explicit:
@@ -2041,11 +2107,23 @@ def _refresh_galerkin_operator(
     )
 
 
-def _explicit_host_matrix(operator: AbstractLinearOperator, /) -> sp.csr_matrix:
+def _explicit_host_matrix(
+    operator: AbstractLinearOperator,
+    assembly: SparseAssemblyPolicy | None = None,
+    /,
+) -> sp.csr_matrix:
     if isinstance(operator, DenseLinearOperator):
         return sp.csr_matrix(np.asarray(operator.matrix))
     if isinstance(operator, AbstractSparseLinearOperator):
         return _canonical_csr(operator)
+    if isinstance(operator, TwoSidedScaledLinearOperator):
+        plan = plan_sparse_assembly(operator, _non_materializing_sparse_policy(assembly))
+        if plan.uses_materialization:
+            raise LinearCapabilityError(
+                "Host setup requires a non-materializing sparse operator."
+            )
+        assembled = prepare_sparse_assembly(plan, operator).operator
+        return _canonical_csr(assembled)
     raise LinearCapabilityError(
         "Host setup requires an explicit dense or canonical sparse operator."
     )
@@ -2056,15 +2134,19 @@ def _is_canonical_sparse(operator: AbstractSparseLinearOperator, /) -> bool:
     return bool(storage.canonical and storage.sorted_indices)
 
 
+def _is_sparse_galerkin_operand(operator: AbstractLinearOperator, /) -> bool:
+    if isinstance(operator, AbstractSparseLinearOperator):
+        return _is_canonical_sparse(operator)
+    if isinstance(operator, TwoSidedScaledLinearOperator):
+        return _is_sparse_galerkin_operand(operator.operator)
+    return False
+
+
 def _all_canonical_sparse(
     operators: tuple[AbstractLinearOperator, ...],
     /,
 ) -> bool:
-    return all(
-        isinstance(operator, AbstractSparseLinearOperator)
-        and _is_canonical_sparse(operator)
-        for operator in operators
-    )
+    return all(_is_sparse_galerkin_operand(operator) for operator in operators)
 
 
 def _resident_dense_arrays(
@@ -2073,7 +2155,7 @@ def _resident_dense_arrays(
 ) -> tuple[Array, ...]:
     if isinstance(operator, DenseLinearOperator):
         return (operator.matrix,)
-    if isinstance(operator, AdjointLinearOperator):
+    if isinstance(operator, (AdjointLinearOperator, TwoSidedScaledLinearOperator)):
         return _resident_dense_arrays(operator.operator)
     return ()
 
@@ -2158,9 +2240,17 @@ def _galerkin_stored_state_bytes(
 def _is_explicit_operator(operator: AbstractLinearOperator, /) -> bool:
     if isinstance(operator, (DenseLinearOperator, AbstractSparseLinearOperator)):
         return True
-    if isinstance(operator, AdjointLinearOperator):
+    if isinstance(operator, (AdjointLinearOperator, TwoSidedScaledLinearOperator)):
         return _is_explicit_operator(operator.operator)
     return False
+
+
+def _has_canonical_sparse_leaves(operator: AbstractLinearOperator, /) -> bool:
+    if isinstance(operator, AbstractSparseLinearOperator):
+        return _is_canonical_sparse(operator)
+    if isinstance(operator, (AdjointLinearOperator, TwoSidedScaledLinearOperator)):
+        return _has_canonical_sparse_leaves(operator.operator)
+    return True
 
 
 def _explicit_operator_dtype(operator: AbstractLinearOperator, /) -> np.dtype:
@@ -2170,6 +2260,12 @@ def _explicit_operator_dtype(operator: AbstractLinearOperator, /) -> np.dtype:
         return np.dtype(operator.sparse_storage().values.dtype)
     if isinstance(operator, AdjointLinearOperator):
         return _explicit_operator_dtype(operator.operator)
+    if isinstance(operator, TwoSidedScaledLinearOperator):
+        return np.result_type(
+            _explicit_operator_dtype(operator.operator),
+            np.dtype(operator.left_scale.dtype),
+            np.dtype(operator.right_scale.dtype),
+        )
     raise LinearCapabilityError("An explicit operator dtype was required.")
 
 
@@ -2186,6 +2282,16 @@ def _explicit_dense_matrix(
         return np.asarray(operator.matrix)
     if isinstance(operator, AbstractSparseLinearOperator):
         return _canonical_csr(operator).toarray()
+    if isinstance(operator, TwoSidedScaledLinearOperator) and _is_explicit_operator(
+        operator.operator
+    ):
+        left = np.asarray(operator.left_scale)
+        right = np.asarray(operator.right_scale)
+        return (
+            left[:, None]
+            * _explicit_dense_matrix(operator.operator, policy)
+            * right[None, :]
+        )
     if isinstance(operator, AdjointLinearOperator) and _is_explicit_operator(
         operator.operator
     ):
@@ -2273,6 +2379,126 @@ def _initial_candidates(
     if not np.isfinite(norm) or norm <= 0.0:
         raise ValueError("The default constant candidate has invalid pairing norm.")
     return np.asarray(candidate / norm)[:, None]
+
+
+def _level_block_offsets(
+    dimension: int,
+    level_index: int,
+    policy_block_size: int,
+    previous_ranks: tuple[int, ...] | None,
+    /,
+) -> np.ndarray | None:
+    """Return cumulative supernode offsets for nodal-block amalgamation, or ``None``."""
+    if policy_block_size == 1:
+        return None
+    if level_index == 0:
+        if dimension % policy_block_size != 0:
+            raise LinearCapabilityError(
+                f"Fine dimension {dimension} must be divisible by block_size "
+                f"{policy_block_size}."
+            )
+        return np.arange(0, dimension + 1, policy_block_size, dtype=np.int64)
+    if previous_ranks is None:
+        raise LinearCapabilityError(
+            f"Coarse level {level_index} nodal-block setup requires previous aggregate ranks."
+        )
+    positive_ranks = np.asarray(
+        [rank for rank in previous_ranks if rank > 0], dtype=np.int64
+    )
+    if int(np.sum(positive_ranks, dtype=np.int64)) != dimension:
+        raise LinearCapabilityError(
+            f"Coarse level {level_index} dimension {dimension} does not match "
+            "previous aggregate candidate ranks."
+        )
+    return np.concatenate(
+        (np.zeros((1,), dtype=np.int64), np.cumsum(positive_ranks, dtype=np.int64))
+    )
+
+
+def _amalgamate_block_strength_graph(
+    matrix: sp.csr_matrix,
+    block_offsets: np.ndarray,
+    threshold: float,
+    /,
+) -> sp.csr_matrix:
+    """Symmetrized nodal strength graph using block Frobenius norms."""
+    canonical = matrix.tocsr(copy=True)
+    canonical.sum_duplicates()
+    canonical.sort_indices()
+    block_sizes = np.diff(block_offsets)
+    num_blocks = block_sizes.size
+    dof_to_block = np.repeat(np.arange(num_blocks, dtype=np.int64), block_sizes)
+    coo = canonical.tocoo()
+    mags = np.abs(coo.data).astype(np.float64, copy=False)
+    if mags.size > 0:
+        peak = float(np.max(mags))
+        if peak > 0.0 and np.isfinite(peak):
+            mags = mags / peak
+    sq_magnitudes = mags * mags
+    sq_blocks = sp.coo_matrix(
+        (sq_magnitudes, (dof_to_block[coo.row], dof_to_block[coo.col])),
+        shape=(num_blocks, num_blocks),
+    ).tocsr()
+    sq_blocks.sum_duplicates()
+    sq_blocks.sort_indices()
+    diag_frob = np.sqrt(np.maximum(sq_blocks.diagonal(), 0.0))
+    block_coo = sq_blocks.tocoo()
+    off_diagonal = block_coo.row != block_coo.col
+    rows = block_coo.row[off_diagonal]
+    columns = block_coo.col[off_diagonal]
+    norms = np.sqrt(np.maximum(block_coo.data[off_diagonal], 0.0))
+    scales = np.sqrt(diag_frob[rows] * diag_frob[columns])
+    strong = (norms >= threshold * scales) & (norms > 0.0)
+    with np.errstate(divide="ignore"):
+        weights = norms[strong] / scales[strong]
+    adjacency = sp.coo_matrix(
+        (weights, (rows[strong], columns[strong])),
+        shape=(num_blocks, num_blocks),
+    ).tocsr()
+    adjacency = adjacency.maximum(adjacency.transpose()).tocsr()
+    adjacency.sort_indices()
+    return adjacency
+
+
+def _lift_supernode_aggregates(
+    supernode_aggregates: np.ndarray,
+    block_offsets: np.ndarray,
+    /,
+) -> np.ndarray:
+    """Broadcast nodal supernode aggregate labels to their constituent DOFs."""
+    block_sizes = np.diff(block_offsets)
+    if supernode_aggregates.shape != (block_sizes.size,):
+        raise ValueError(
+            "Supernode aggregate assignment does not match the level block count."
+        )
+    return np.repeat(
+        np.asarray(supernode_aggregates, dtype=np.int64),
+        block_sizes,
+    )
+
+
+def _compute_level_aggregates(
+    matrix: sp.csr_matrix,
+    threshold: float,
+    level_index: int,
+    policy_block_size: int,
+    previous_ranks: tuple[int, ...] | None,
+    /,
+) -> tuple[np.ndarray, int]:
+    block_offsets = _level_block_offsets(
+        matrix.shape[0],
+        level_index,
+        policy_block_size,
+        previous_ranks,
+    )
+    if block_offsets is None:
+        strength = _strength_graph(matrix, threshold)
+        aggregate = _vanek_aggregates(strength)
+        return aggregate, _csr_bytes(strength) + aggregate.nbytes
+    strength = _amalgamate_block_strength_graph(matrix, block_offsets, threshold)
+    supernode_aggregates = _vanek_aggregates(strength)
+    aggregate = _lift_supernode_aggregates(supernode_aggregates, block_offsets)
+    return aggregate, _csr_bytes(strength) + aggregate.nbytes
 
 
 def _strength_graph(matrix: sp.csr_matrix, threshold: float, /) -> sp.csr_matrix:
@@ -2634,6 +2860,8 @@ def _setup_diagnostics(
 def _operator_nnz(operator: AbstractLinearOperator, /) -> int | None:
     if isinstance(operator, AbstractSparseLinearOperator):
         return operator.sparse_storage().values.size
+    if isinstance(operator, TwoSidedScaledLinearOperator):
+        return _operator_nnz(operator.operator)
     if isinstance(operator, DenseLinearOperator) and not isinstance(
         operator.matrix, jax_core.Tracer
     ):
@@ -2706,6 +2934,15 @@ def _operator_pattern_fingerprint(
                 "shape": list(storage.shape),
                 "indices": array_tree_fingerprint(storage.indices),
                 "indptr": array_tree_fingerprint(storage.indptr),
+                "source": operator.source.space_id,
+                "target": operator.target.space_id,
+            }
+        )
+    if isinstance(operator, TwoSidedScaledLinearOperator):
+        return canonical_fingerprint(
+            {
+                "kind": "two-sided-scaled-pattern",
+                "operator": _operator_pattern_fingerprint(operator.operator),
                 "source": operator.source.space_id,
                 "target": operator.target.space_id,
             }

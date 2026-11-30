@@ -419,11 +419,13 @@ def test_operator_loader_scenario_2() -> None:
 
     with synchronous.epoch(2) as sync_batches:
         sync_result = tuple(
-            (batch.indices, batch.batch.input("state").values) for batch in sync_batches
+            (batch.indices, batch.batch.function_input("state").values)
+            for batch in sync_batches
         )
     with prefetched.epoch(2) as async_batches:
         async_result = tuple(
-            (batch.indices, batch.batch.input("state").values) for batch in async_batches
+            (batch.indices, batch.batch.function_input("state").values)
+            for batch in async_batches
         )
 
     assert tuple(indices for indices, _ in sync_result) == tuple(
@@ -548,9 +550,9 @@ def test_operator_loader_scenario_3() -> None:
     assert jnp.array_equal(mask, jnp.asarray((True, True, True, False)))
     assert jnp.array_equal(
         # ty: ignore[not-subscriptable]
-        batch.input("state").values[-1],
+        batch.function_input("state").values[-1],
         # ty: ignore[not-subscriptable]
-        batch.input("state").values[-2],
+        batch.function_input("state").values[-2],
     )
     result = run_data_plane_benchmark(
         cases=7,
@@ -589,8 +591,8 @@ def test_sharded_tail_padding_preserves_logical_cases_and_masks_capacity() -> No
     assert capacity % jax.device_count() == 0
     assert int(jnp.sum(batch.case_mask)) == dataset.size
     assert jnp.array_equal(
-        jnp.asarray(batch.batch.input("state").values)[: dataset.size],
-        dataset.batch.input("state").values,
+        jnp.asarray(batch.batch.function_input("state").values)[: dataset.size],
+        dataset.batch.function_input("state").values,
     )
 
 

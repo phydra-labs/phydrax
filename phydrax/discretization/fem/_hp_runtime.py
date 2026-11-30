@@ -1637,6 +1637,208 @@ class FiniteElementHPTraceConstraintPlan(StrictModule, NonTrainableState):
         return self.prolongation.transpose_mv(value)
 
 
+def _accumulate_trace_term(
+    terms: dict[int, float | complex],
+    master: int,
+    weight: float | complex,
+    /,
+) -> None:
+    total = terms.get(master, 0.0) + weight
+    if total == 0.0:
+        terms.pop(master, None)
+    else:
+        terms[master] = total
+
+
+def _initial_trace_terms(
+    slaves: np.ndarray,
+    masters: np.ndarray,
+    weights: np.ndarray,
+    nonzero: np.ndarray,
+    /,
+) -> tuple[dict[int, dict[int, float | complex]], dict[int, dict[int, float | complex]]]:
+    slave_list = slaves.tolist()
+    slave_set = set(slave_list)
+    is_complex = np.iscomplexobj(weights)
+    resolved: dict[int, dict[int, float | complex]] = {}
+    pending: dict[int, dict[int, float | complex]] = {}
+    for slave_val, row_masters, row_weights, row_nz in zip(
+        slave_list, masters, weights, nonzero, strict=True
+    ):
+        terms: dict[int, float | complex] = {}
+        for master_val, weight_val in zip(
+            row_masters[row_nz].tolist(), row_weights[row_nz].tolist(), strict=True
+        ):
+            term_weight: float | complex = (
+                complex(weight_val) if is_complex else float(weight_val)
+            )
+            _accumulate_trace_term(terms, int(master_val), term_weight)
+        if not terms:
+            raise ValueError("hp trace slave rows must have at least one nonzero weight.")
+        if slave_val in terms:
+            raise ValueError(
+                "hp trace constraints contain a cyclic or self-referential dependency."
+            )
+        if any(master in slave_set for master in terms):
+            pending[slave_val] = terms
+        else:
+            resolved[slave_val] = terms
+    return resolved, pending
+
+
+def _substitute_resolved_masters(
+    terms: dict[int, float | complex],
+    resolved: dict[int, dict[int, float | complex]],
+    /,
+) -> dict[int, float | complex]:
+    expanded: dict[int, float | complex] = {}
+    for master_val, outer_weight in terms.items():
+        inner = resolved.get(master_val)
+        if inner is None:
+            _accumulate_trace_term(expanded, master_val, outer_weight)
+        else:
+            for independent_master, inner_weight in inner.items():
+                _accumulate_trace_term(
+                    expanded, independent_master, outer_weight * inner_weight
+                )
+    if not expanded:
+        raise ValueError("hp trace slave rows must have at least one nonzero weight.")
+    return expanded
+
+
+def _pack_resolved_trace_rows(
+    full_count: int,
+    independent: np.ndarray,
+    column_by_dof: np.ndarray,
+    slaves: np.ndarray,
+    resolved: dict[int, dict[int, float | complex]],
+    weight_dtype: np.dtype[np.inexact],
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ordered_rows: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    width = 1
+    for slave_val in slaves.tolist():
+        entries: list[tuple[int, float | complex]] = []
+        for master_val, weight_val in resolved[slave_val].items():
+            if np.asarray(weight_val, dtype=weight_dtype).item() != 0:
+                entries.append((int(column_by_dof[master_val]), weight_val))
+        if not entries:
+            raise ValueError("hp trace slave rows must have at least one nonzero weight.")
+        entries.sort(key=lambda item: item[0])
+        width = max(width, len(entries))
+        ordered_rows[slave_val] = (
+            np.asarray([item[0] for item in entries], dtype=np.int32),
+            np.asarray([item[1] for item in entries], dtype=weight_dtype),
+        )
+    columns = np.zeros((full_count, width), dtype=np.int32)
+    row_weights = np.zeros((full_count, width), dtype=weight_dtype)
+    valid = np.zeros((full_count, width), dtype=np.bool_)
+    columns[independent, 0] = column_by_dof[independent]
+    row_weights[independent, 0] = 1.0
+    valid[independent, 0] = True
+    for slave_val, (row_cols, row_w) in ordered_rows.items():
+        count = row_cols.size
+        columns[slave_val, :count] = row_cols
+        row_weights[slave_val, :count] = row_w
+        valid[slave_val, :count] = True
+    return columns, row_weights, valid
+
+
+def _validate_trace_chain_inputs(
+    full_dof_count: int,
+    slaves: np.ndarray,
+    masters: np.ndarray,
+    weights: np.ndarray,
+    /,
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    full_count = _host_integer(full_dof_count, "full_dof_count")
+    slaves_ = np.asarray(slaves, dtype=np.int32)
+    masters_ = np.asarray(masters, dtype=np.int32)
+    weights_ = np.asarray(weights)
+    if (
+        full_count <= 0
+        or slaves_.ndim != 1
+        or masters_.ndim != 2
+        or masters_.shape[1] == 0
+        or weights_.shape != masters_.shape
+        or not np.issubdtype(weights_.dtype, np.inexact)
+        or masters_.shape[0] != slaves_.size
+    ):
+        raise ValueError("hp trace slave, master, or interpolation routes are invalid.")
+    if (
+        np.unique(slaves_).size != slaves_.size
+        or np.any((slaves_ < 0) | (slaves_ >= full_count))
+        or np.any((masters_ < 0) | (masters_ >= full_count))
+        or np.any(~np.isfinite(weights_))
+    ):
+        raise ValueError("hp trace slave, master, or interpolation routes are invalid.")
+    nonzero = weights_ != 0.0
+    if np.any(~np.any(nonzero, axis=1)):
+        raise ValueError("hp trace slave rows must have at least one nonzero weight.")
+    return full_count, slaves_, masters_, weights_, nonzero
+
+
+def _has_duplicate_row_masters(masters: np.ndarray, nonzero: np.ndarray, /) -> bool:
+    for row_masters, row_nz in zip(masters, nonzero, strict=True):
+        active = row_masters[row_nz]
+        if active.size > 1 and np.unique(active).size != active.size:
+            return True
+    return False
+
+
+def _resolve_transitive_trace_chains(
+    full_dof_count: int,
+    slaves: np.ndarray,
+    masters: np.ndarray,
+    weights: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Validate and resolve flat or transitive slave-to-master trace rows."""
+    full_count, slaves_, masters_, weights_, nonzero = _validate_trace_chain_inputs(
+        full_dof_count, slaves, masters, weights
+    )
+    independent = np.setdiff1d(np.arange(full_count, dtype=np.int32), slaves_)
+    column_by_dof = np.full((full_count,), -1, dtype=np.int32)
+    column_by_dof[independent] = np.arange(independent.size, dtype=np.int32)
+    if not np.any(
+        column_by_dof[masters_[nonzero]] < 0
+    ) and not _has_duplicate_row_masters(masters_, nonzero):
+        width = masters_.shape[1]
+        columns = np.zeros((full_count, width), dtype=np.int32)
+        row_weights = np.zeros((full_count, width), dtype=weights_.dtype)
+        valid = np.zeros((full_count, width), dtype=np.bool_)
+        columns[independent, 0] = column_by_dof[independent]
+        row_weights[independent, 0] = 1.0
+        valid[independent, 0] = True
+        columns[slaves_] = np.where(nonzero, column_by_dof[masters_], 0)
+        row_weights[slaves_] = np.where(nonzero, weights_, 0.0)
+        valid[slaves_] = nonzero
+        return columns, row_weights, valid, independent.size
+    resolved, pending = _initial_trace_terms(slaves_, masters_, weights_, nonzero)
+    for _ in range(slaves_.size):
+        if not pending:
+            break
+        ready = [
+            slave_val
+            for slave_val, terms in pending.items()
+            if pending.keys().isdisjoint(terms)
+        ]
+        if not ready:
+            break
+        for slave_val in ready:
+            resolved[slave_val] = _substitute_resolved_masters(
+                pending.pop(slave_val), resolved
+            )
+    if pending:
+        raise ValueError(
+            "hp trace constraints contain a cyclic or self-referential dependency."
+        )
+    columns, row_weights, valid = _pack_resolved_trace_rows(
+        full_count, independent, column_by_dof, slaves_, resolved, weights_.dtype
+    )
+    return columns, row_weights, valid, independent.size
+
+
 def finite_element_hp_trace_constraint_plan(
     full_dof_count: int,
     slave_dofs: ArrayLike,
@@ -1646,48 +1848,18 @@ def finite_element_hp_trace_constraint_plan(
 ) -> FiniteElementHPTraceConstraintPlan:
     """Build one sparse master-trace prolongation from slave interpolation rows.
 
-    Masters must be independent DOFs: a hanging DOF constrained by another hanging
-    DOF (a constraint chain) is rejected. Zero-weight master entries are inert.
+    Acyclic transitive slave-to-slave constraint chains are resolved onto
+    independent DOFs; zero-weight master entries are inert, and cyclic or
+    self-referential dependencies are rejected.
     """
-
-    full_count = int(full_dof_count)
-    slaves = np.asarray(slave_dofs, dtype=np.int32)
-    masters = np.asarray(master_dofs, dtype=np.int32)
-    weights = np.asarray(interpolation)
-    if (
-        full_count <= 0
-        or slaves.ndim != 1
-        or masters.ndim != 2
-        or masters.shape[1] == 0
-        or weights.shape != masters.shape
-        or not np.issubdtype(weights.dtype, np.inexact)
-        or masters.shape[0] != slaves.size
-        or np.unique(slaves).size != slaves.size
-        or np.any(slaves < 0)
-        or np.any(slaves >= full_count)
-        or np.any(masters < 0)
-        or np.any(masters >= full_count)
-        or np.intersect1d(slaves, masters).size
-        or np.any(~np.isfinite(weights))
-    ):
-        raise ValueError("hp trace slave, master, or interpolation routes are invalid.")
-    independent = np.setdiff1d(np.arange(full_count, dtype=np.int32), slaves)
-    column_by_dof = np.full((full_count,), -1, dtype=np.int32)
-    column_by_dof[independent] = np.arange(independent.size, dtype=np.int32)
-    if np.any(column_by_dof[masters] < 0):
-        raise ValueError("Every hp trace master must be an independent DOF.")
-    width = masters.shape[1]
-    columns = np.zeros((full_count, width), dtype=np.int32)
-    row_weights = np.zeros((full_count, width), dtype=weights.dtype)
-    valid = np.zeros((full_count, width), dtype=np.bool_)
-    columns[independent, 0] = column_by_dof[independent]
-    row_weights[independent, 0] = 1.0
-    valid[independent, 0] = True
-    columns[slaves] = column_by_dof[masters]
-    row_weights[slaves] = weights
-    valid[slaves] = weights != 0.0
+    columns, row_weights, valid, reduced_dof_count = _resolve_transitive_trace_chains(
+        full_dof_count,
+        np.asarray(slave_dofs, dtype=np.int32),
+        np.asarray(master_dofs, dtype=np.int32),
+        np.asarray(interpolation),
+    )
     return FiniteElementHPTraceConstraintPlan(
-        columns, row_weights, valid, reduced_dof_count=independent.size
+        columns, row_weights, valid, reduced_dof_count=reduced_dof_count
     )
 
 
@@ -1748,8 +1920,7 @@ def tensor_trace_interpolation(
         )
         tensor_values *= values.reshape(reshape)
     canonical = tensor_values.reshape((points.shape[0], -1))
-    inverse = np.argsort(lexicographic)
-    return jnp.asarray(canonical[:, inverse])
+    return jnp.asarray(canonical[:, lexicographic])
 
 
 def _epoch_slot_elements(
@@ -2612,6 +2783,70 @@ def _tensor_facet_axis_side(
     return values[index]
 
 
+def _record_slave_constraint_row(
+    slave_rows: dict[int, tuple[np.ndarray, np.ndarray, tuple[int, int, int]]],
+    slave: int,
+    masters: np.ndarray,
+    weights: np.ndarray,
+    owner_level: int,
+    is_mortar: bool,
+    /,
+    *,
+    tolerance: float = 1.0e-12,
+) -> None:
+    """Record one nonzero-filtered slave row, checking consistency across interfaces."""
+    nonzero = weights != 0.0
+    filtered_masters = masters[nonzero]
+    filtered_weights = weights[nonzero]
+    if filtered_masters.size == 0:
+        raise ValueError("hp trace slave rows must have at least one nonzero weight.")
+    order = np.argsort(filtered_masters, kind="stable")
+    cand_masters = filtered_masters[order].copy()
+    cand_weights = filtered_weights[order].copy()
+    cand_rank = (owner_level, 0 if is_mortar else 1, cand_masters.size)
+    existing = slave_rows.get(slave)
+    if existing is None:
+        slave_rows[slave] = (cand_masters, cand_weights, cand_rank)
+        return
+    prev_masters, prev_weights, prev_rank = existing
+    if np.array_equal(prev_masters, cand_masters):
+        if float(np.max(np.abs(prev_weights - cand_weights))) > tolerance:
+            raise ValueError(f"Inconsistent hp trace constraints for slave DOF {slave}.")
+        if cand_rank < prev_rank:
+            slave_rows[slave] = (cand_masters, cand_weights, cand_rank)
+        return
+    if cand_rank < prev_rank:
+        slave_rows[slave] = (cand_masters, cand_weights, cand_rank)
+    elif cand_rank == prev_rank:
+        raise ValueError(f"Conflicting hp trace master sets for slave DOF {slave}.")
+
+
+def _field_slot_trace_data(
+    discretization: FiniteElementDiscretization,
+    active_cell_slots: np.ndarray,
+    field_index: int,
+    /,
+) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    dof_map = discretization.dof_maps[field_index]
+    is_vertex_assoc = dof_map.association == "vertex"
+    slot_data: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    offset = 0
+    for block, cell_dofs, element in zip(
+        discretization.mesh.blocks,
+        dof_map.cell_dofs,
+        discretization.elements[field_index],
+        strict=True,
+    ):
+        nodes = np.asarray(element.reference_nodes)
+        if is_vertex_assoc:
+            nodes = nodes[[entity[0] for entity in element.entity_dofs[0]]]
+        for local_cell in range(block.cell_count):
+            slot = int(active_cell_slots[offset + local_cell])
+            slot_data[slot] = (np.asarray(cell_dofs[local_cell], dtype=np.int32), nodes)
+        offset += block.cell_count
+    return slot_data
+
+
 def _hp_trace_constraint_for_field(
     topology: FiniteElementHPTopology,
     interfaces: FiniteElementHPInterfacePlan,
@@ -2620,102 +2855,72 @@ def _hp_trace_constraint_for_field(
     field_index: int,
     /,
 ) -> FiniteElementHPTraceConstraintPlan:
-    slot_data = {}
-    offset = 0
-    for block_index, (block, cell_dofs, element) in enumerate(
-        zip(
-            discretization.mesh.blocks,
-            discretization.dof_maps[field_index].cell_dofs,
-            discretization.elements[field_index],
-            strict=True,
-        )
-    ):
-        for local_cell in range(block.cell_count):
-            slot = int(active_cell_slots[offset + local_cell])
-            slot_data[slot] = (
-                block_index,
-                np.asarray(cell_dofs[local_cell], dtype=np.int32),
-                element,
-            )
-        offset += block.cell_count
-    slave_rows: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    slot_data = _field_slot_trace_data(discretization, active_cell_slots, field_index)
+    slave_rows: dict[int, tuple[np.ndarray, np.ndarray, tuple[int, int, int]]] = {}
+    levels = np.asarray(topology.levels, dtype=np.int32)
     valid = np.asarray(interfaces.valid)
     relation_codes = np.asarray(interfaces.relation_codes)
+    owner_slots = np.asarray(interfaces.owner_slots)
+    neighbor_slots = np.asarray(interfaces.neighbor_slots)
+    owner_facets = np.asarray(interfaces.owner_local_facets)
+    neighbor_facets = np.asarray(interfaces.neighbor_local_facets)
+    child_indices = np.asarray(interfaces.child_indices)
+    child_counts = np.asarray(interfaces.child_counts)
     for row in np.flatnonzero(valid):
-        neighbor_slot = int(np.asarray(interfaces.neighbor_slots)[row])
+        neighbor_slot = int(neighbor_slots[row])
         if neighbor_slot < 0:
             continue
-        owner_slot = int(np.asarray(interfaces.owner_slots)[row])
-        owner_facet = int(np.asarray(interfaces.owner_local_facets)[row])
-        neighbor_facet = int(np.asarray(interfaces.neighbor_local_facets)[row])
-        _, owner_dofs, owner_element = slot_data[owner_slot]
-        _, neighbor_dofs, neighbor_element = slot_data[neighbor_slot]
+        owner_slot = int(owner_slots[row])
+        owner_dofs, owner_nodes = slot_data[owner_slot]
+        neighbor_dofs, neighbor_nodes = slot_data[neighbor_slot]
         owner_axis, owner_side, owner_tangent = _tensor_facet_axis_side(
-            topology.cell_kind, owner_facet
+            topology.cell_kind, int(owner_facets[row])
         )
         neighbor_axis, neighbor_side, neighbor_tangent = _tensor_facet_axis_side(
-            topology.cell_kind, neighbor_facet
+            topology.cell_kind, int(neighbor_facets[row])
         )
-        owner_nodes = np.asarray(owner_element.reference_nodes)
-        neighbor_nodes = np.asarray(neighbor_element.reference_nodes)
         owner_trace = np.flatnonzero(
             np.isclose(owner_nodes[:, owner_axis], float(owner_side))
         )
         neighbor_trace = np.flatnonzero(
             np.isclose(neighbor_nodes[:, neighbor_axis], float(neighbor_side))
         )
+        is_mortar = bool(relation_codes[row] == _HP_RELATIONS["mortar"])
         if (
             owner_trace.size > neighbor_trace.size
             and relation_codes[row] == _HP_RELATIONS["conforming"]
         ):
-            (
-                owner_slot,
-                neighbor_slot,
-                owner_dofs,
-                neighbor_dofs,
-                owner_element,
-                neighbor_element,
-                owner_nodes,
-                neighbor_nodes,
-                owner_trace,
-                neighbor_trace,
-                owner_tangent,
-                neighbor_tangent,
-            ) = (
-                neighbor_slot,
-                owner_slot,
-                neighbor_dofs,
-                owner_dofs,
-                neighbor_element,
-                owner_element,
-                neighbor_nodes,
-                owner_nodes,
-                neighbor_trace,
-                owner_trace,
-                neighbor_tangent,
-                owner_tangent,
-            )
+            owner_slot, neighbor_slot = neighbor_slot, owner_slot
+            owner_dofs, neighbor_dofs = neighbor_dofs, owner_dofs
+            owner_nodes, neighbor_nodes = neighbor_nodes, owner_nodes
+            owner_trace, neighbor_trace = neighbor_trace, owner_trace
+            owner_tangent, neighbor_tangent = neighbor_tangent, owner_tangent
         master_global = owner_dofs[owner_trace]
         slave_global = neighbor_dofs[neighbor_trace]
         master_nodes = owner_nodes[owner_trace][:, owner_tangent]
         evaluation = neighbor_nodes[neighbor_trace][:, neighbor_tangent]
-        if relation_codes[row] == _HP_RELATIONS["mortar"]:
-            child = int(np.asarray(interfaces.child_indices)[row])
-            child_count = int(np.asarray(interfaces.child_counts)[row])
+        if is_mortar:
+            child = int(child_indices[row])
+            child_count = int(child_counts[row])
             if topology.dimension == 2:
                 evaluation = (evaluation + child) / child_count
             else:
                 width = int(round(child_count**0.5))
-                child_coordinates = np.asarray(
+                child_coords = np.asarray(
                     (child % width, child // width), dtype=np.float64
                 )
-                evaluation = (evaluation + child_coordinates) / width
+                evaluation = (evaluation + child_coords) / width
         interpolation = np.asarray(tensor_trace_interpolation(master_nodes, evaluation))
         hanging = ~np.isin(slave_global, master_global)
+        owner_level = int(levels[owner_slot])
         for local_row in np.flatnonzero(hanging):
-            slave_rows.setdefault(
+            _record_slave_constraint_row(
+                slave_rows,
                 int(slave_global[local_row]),
-                (master_global.copy(), interpolation[local_row].copy()),
+                master_global,
+                interpolation[local_row],
+                owner_level,
+                is_mortar,
             )
     full_count = discretization.dof_maps[field_index].global_dof_count
     if not slave_rows:
@@ -2725,21 +2930,16 @@ def _hp_trace_constraint_for_field(
             np.empty((0, 1), dtype=np.int32),
             np.empty((0, 1), dtype=np.float64),
         )
-    max_width = max(masters.size for masters, _ in slave_rows.values())
+    max_width = max(row_masters.size for row_masters, _, _ in slave_rows.values())
     slaves = np.asarray(sorted(slave_rows), dtype=np.int32)
     masters = np.empty((slaves.size, max_width), dtype=np.int32)
     weights = np.zeros((slaves.size, max_width), dtype=np.float64)
     for row, slave in enumerate(slaves):
-        local_masters, local_weights = slave_rows[int(slave)]
+        local_masters, local_weights, _ = slave_rows[int(slave)]
         masters[row] = local_masters[0]
         masters[row, : local_masters.size] = local_masters
         weights[row, : local_weights.size] = local_weights
-    return finite_element_hp_trace_constraint_plan(
-        full_count,
-        slaves,
-        masters,
-        weights,
-    )
+    return finite_element_hp_trace_constraint_plan(full_count, slaves, masters, weights)
 
 
 def prepare_finite_element_hp_epoch(

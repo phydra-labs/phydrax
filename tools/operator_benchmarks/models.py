@@ -33,7 +33,7 @@ class IdentityBaseline(eqx.Module):
         self.source_key = str(source_key)
 
     def __call__(self, batch: phx.nn.operator.OperatorBatch) -> Any:
-        source = batch.input(self.source_key)
+        source = batch.function_input(self.source_key)
         if (
             source.values is None
             or source.sample_shape != batch.require_single_query().sample_shape
@@ -52,7 +52,7 @@ class WeightedMeanBaseline(eqx.Module):
         self.source_key = str(source_key)
 
     def __call__(self, batch: phx.nn.operator.OperatorBatch) -> Any:
-        source = batch.input(self.source_key)
+        source = batch.function_input(self.source_key)
         if source.values is None or not source.sample_shape:
             raise ValueError(
                 "WeightedMeanBaseline requires sampled scalar source values."
@@ -83,7 +83,7 @@ class NearestNeighborBaseline(eqx.Module):
         self.source_key = str(source_key)
 
     def __call__(self, batch: phx.nn.operator.OperatorBatch) -> Any:
-        source = batch.input(self.source_key)
+        source = batch.function_input(self.source_key)
         if source.values is None or not source.sample_shape:
             raise ValueError("NearestNeighborBaseline requires sampled source values.")
         source_dim = _coordinate_dimension(source)
@@ -164,7 +164,7 @@ class LinearInterpolationBaseline(eqx.Module):
         self.source_key = str(source_key)
 
     def __call__(self, batch: phx.nn.operator.OperatorBatch) -> Any:
-        source = batch.input(self.source_key)
+        source = batch.function_input(self.source_key)
         if source.values is None or _coordinate_dimension(source) != 1:
             raise ValueError(
                 "LinearInterpolationBaseline requires one-dimensional source values."
@@ -212,7 +212,7 @@ def _flatten_batch_inputs(
     case_count = prod(batch.case_shape) if batch.case_shape else 1
     features = []
     for name in names:
-        values = batch.input(name).values
+        values = batch.function_input(name).values
         if values is None:
             raise ValueError("Reduced-order baselines require valued operator inputs.")
         features.append(jnp.asarray(values).reshape((case_count, -1)))
@@ -284,7 +284,7 @@ class PointwiseAffineBaseline(eqx.Module, phx.ParameterOwner):
         self.bias = jnp.zeros(())
 
     def __call__(self, batch: phx.nn.operator.OperatorBatch) -> Any:
-        source = batch.input(self.source_key)
+        source = batch.function_input(self.source_key)
         if (
             source.values is None
             or source.sample_shape != batch.require_single_query().sample_shape
@@ -311,6 +311,7 @@ _BENCHMARK_CAPABILITY_ARCHITECTURES = {
     "gnot": "GNOT",
     "transolver": "Transolver",
     "upt": "UPT",
+    "canto": "CANTO",
     "fno": "FNO",
     "fno_p4_augmented": "FNO",
     "tfno": "TFNO",
@@ -351,7 +352,10 @@ def _operator_problem_spec(
     source_name, _ = _primary_source(scenario)
 
     def has_shared_topology(batch: phx.nn.operator.OperatorBatch, /) -> bool:
-        source_topology = batch.input(source_name).topology
+        source = batch.input(source_name)
+        if not isinstance(source, phx.nn.operator.FunctionSamples):
+            return False
+        source_topology = source.topology
         query_topology = batch.require_single_query().topology
         if source_topology is None or query_topology is None:
             return False
@@ -359,14 +363,17 @@ def _operator_problem_spec(
             source_topology
         ) == phx.nn.operator.operator_topology_fingerprint(query_topology)
 
-    shared_topology = all(has_shared_topology(batch) for batch in batches)
-    coincident = all(
-        _same_query_geometry(
-            batch.input(source_name),
+    def is_coincident(batch: phx.nn.operator.OperatorBatch, /) -> bool:
+        source = batch.input(source_name)
+        return isinstance(
+            source, phx.nn.operator.FunctionSamples
+        ) and _same_query_geometry(
+            source,
             batch.require_single_query(),
         )
-        for batch in batches
-    )
+
+    shared_topology = all(has_shared_topology(batch) for batch in batches)
+    coincident = all(is_coincident(batch) for batch in batches)
     source_query_relation = (
         "shared_topology"
         if shared_topology
@@ -427,22 +434,31 @@ def _operator_field_specs(
     def field_representation(representation: str) -> str:
         return "tensor" if structured_tensors else representation
 
-    return (
-        *(
-            phx.nn.operator.OperatorFieldSpec(
+    def source_field_spec(name: str) -> phx.nn.operator.OperatorFieldSpec:
+        samples = scenario.train_batch.input(name)
+        if isinstance(samples, phx.nn.operator.NURBSPatchSamples):
+            channels = (
+                0 if samples.patch_features is None else samples.patch_features.shape[-1]
+            )
+            return phx.nn.operator.OperatorFieldSpec(
                 name,
+                channels=channels,
                 role="source",
                 source_name=name,
-                # ty: ignore[invalid-argument-type]
-                representation=field_representation(
-                    source_representations.get(name, "scalar")
-                ),
-                tensor_layout=field_layout(
-                    name, source_representations.get(name, "scalar")
-                ),
+                representation="geometry",
             )
-            for name in scenario.train_batch.inputs
-        ),
+        representation = source_representations.get(name, "scalar")
+        return phx.nn.operator.OperatorFieldSpec(
+            name,
+            role="source",
+            source_name=name,
+            # ty: ignore[invalid-argument-type]
+            representation=field_representation(representation),
+            tensor_layout=field_layout(name, representation),
+        )
+
+    return (
+        *(source_field_spec(name) for name in scenario.train_batch.inputs),
         phx.nn.operator.OperatorFieldSpec(
             "solution",
             role="target",
@@ -639,7 +655,8 @@ def _deeponet_factory(*, pod: bool, quick: bool) -> Any:
         )
         keys = iter(jr.split(jr.key(seed), 2 * len(batch.inputs) + 2))
         branches = {}
-        for name, samples in batch.inputs.items():
+        for name in batch.inputs:
+            samples = batch.function_input(name)
             if samples.values is None:
                 raise ValueError("DeepONet benchmark inputs require values.")
             if samples.sample_shape:
@@ -717,6 +734,8 @@ def _minimum_function_frame_equations(
         if tuple(batch.inputs) != (source_name,):
             return 0
         source = batch.input(source_name)
+        if not isinstance(source, phx.nn.operator.FunctionSamples):
+            return 0
         if (
             source.values is None
             or not source.sample_shape
@@ -790,23 +809,27 @@ def _function_frame_compatible(scenario: OperatorBenchmarkScenario, /) -> bool:
         *(() if scenario.validation is None else (scenario.validation.batch,)),
         *(evaluation.batch for evaluation in scenario.evaluations),
     )
+
+    def batch_compatible(batch: phx.nn.operator.OperatorBatch, /) -> bool:
+        if tuple(batch.inputs) != (source_name,):
+            return False
+        candidate = batch.input(source_name)
+        if not isinstance(candidate, phx.nn.operator.FunctionSamples):
+            return False
+        batch_query = batch.require_single_query()
+        return (
+            candidate.values is not None
+            and bool(candidate.sample_shape)
+            and (bool(candidate.axes) or candidate.coordinates is not None)
+            and bool(batch_query.sample_shape)
+            and (bool(batch_query.axes) or batch_query.coordinates is not None)
+            and _sample_channels(candidate, batch.case_shape) == 1
+            and _coordinate_dimension(candidate) == source_dim
+            and _coordinate_dimension(batch_query) == target_dim
+        )
+
     return _minimum_function_frame_equations(scenario) > 0 and all(
-        tuple(batch.inputs) == (source_name,)
-        and batch.input(source_name).values is not None
-        and bool(batch.input(source_name).sample_shape)
-        and (
-            bool(batch.input(source_name).axes)
-            or batch.input(source_name).coordinates is not None
-        )
-        and bool(batch.require_single_query().sample_shape)
-        and (
-            bool(batch.require_single_query().axes)
-            or batch.require_single_query().coordinates is not None
-        )
-        and _sample_channels(batch.input(source_name), batch.case_shape) == 1
-        and _coordinate_dimension(batch.input(source_name)) == source_dim
-        and _coordinate_dimension(batch.require_single_query()) == target_dim
-        for batch in batches
+        batch_compatible(batch) for batch in batches
     )
 
 
@@ -1557,10 +1580,10 @@ def _gnot_factory(*, quick: bool) -> Any:
         source_channels = {
             name: (
                 "scalar"
-                if _sample_channels(samples, batch.case_shape) == 1
-                else _sample_channels(samples, batch.case_shape)
+                if _sample_channels(batch.function_input(name), batch.case_shape) == 1
+                else _sample_channels(batch.function_input(name), batch.case_shape)
             )
-            for name, samples in batch.inputs.items()
+            for name in batch.inputs
         }
         output_channels = _target_channels(scenario)
         query_channels = (
@@ -1612,6 +1635,233 @@ def _upt_factory(*, quick: bool) -> Any:
     return build
 
 
+def _canto_input_keys(
+    batch: phx.nn.operator.OperatorBatch,
+    /,
+) -> tuple[str, str | None] | None:
+    nurbs_keys = [
+        name
+        for name, samples in batch.inputs.items()
+        if isinstance(samples, phx.nn.operator.NURBSPatchSamples)
+    ]
+    function_keys = [
+        name
+        for name, samples in batch.inputs.items()
+        if isinstance(samples, phx.nn.operator.FunctionSamples)
+    ]
+    if len(nurbs_keys) != 1 or len(function_keys) > 1:
+        return None
+    return nurbs_keys[0], (function_keys[0] if function_keys else None)
+
+
+def _canto_target_shape(
+    batch: phx.nn.operator.OperatorBatch,
+    target: Any,
+    /,
+) -> tuple[int, ...] | None:
+    if len(batch.queries) != 1:
+        return None
+    query = batch.require_single_query()
+    return tuple(
+        jnp.asarray(target).shape[len(batch.case_shape) + len(query.sample_shape) :]
+    )
+
+
+def _canto_batch_matches(
+    batch: phx.nn.operator.OperatorBatch,
+    *,
+    expected_inputs: tuple[str, ...],
+    geo_key: str,
+    vol_key: str | None,
+    coord_dim: int,
+    param_dim: int,
+    patch_features_ch: int,
+    expected_vol_layout: tuple[int, ...] | None,
+) -> bool:
+    if len(batch.queries) != 1 or tuple(batch.inputs) != expected_inputs:
+        return False
+    geo = batch.input(geo_key)
+    if not isinstance(geo, phx.nn.operator.NURBSPatchSamples):
+        return False
+    geo_features_ch = 0 if geo.patch_features is None else geo.patch_features.shape[-1]
+    if (
+        geo.coord_dim != coord_dim
+        or geo.param_dim != param_dim
+        or geo_features_ch != patch_features_ch
+    ):
+        return False
+    if _coordinate_dimension(batch.require_single_query()) != coord_dim:
+        return False
+    if vol_key is None:
+        return True
+    vol = batch.input(vol_key)
+    return (
+        isinstance(vol, phx.nn.operator.FunctionSamples)
+        and bool(vol.sample_shape)
+        and _coordinate_dimension(vol) == coord_dim
+        and _channel_layout(vol, batch.case_shape) == expected_vol_layout
+    )
+
+
+def _canto_compatible(scenario: OperatorBenchmarkScenario, /) -> bool:
+    train = scenario.train_batch
+    if len(train.queries) != 1:
+        return False
+    keys = _canto_input_keys(train)
+    if keys is None:
+        return False
+    geo_key, vol_key = keys
+    train_geo = train.nurbs_input(geo_key)
+    coord_dim = train_geo.coord_dim
+    param_dim = train_geo.param_dim
+    patch_features_ch = (
+        0 if train_geo.patch_features is None else train_geo.patch_features.shape[-1]
+    )
+    expected_inputs = tuple(train.inputs)
+    expected_vol_layout: tuple[int, ...] | None = None
+    if vol_key is not None:
+        expected_vol_layout = _channel_layout(
+            train.function_input(vol_key), train.case_shape
+        )
+        if expected_vol_layout is not None and len(expected_vol_layout) > 1:
+            return False
+
+    expected_target = _canto_target_shape(train, scenario.train_target)
+    if expected_target is None or len(expected_target) > 1:
+        return False
+
+    if not all(
+        _canto_batch_matches(
+            batch,
+            expected_inputs=expected_inputs,
+            geo_key=geo_key,
+            vol_key=vol_key,
+            coord_dim=coord_dim,
+            param_dim=param_dim,
+            patch_features_ch=patch_features_ch,
+            expected_vol_layout=expected_vol_layout,
+        )
+        for batch in _all_source_batches(scenario)
+    ):
+        return False
+
+    return all(
+        _canto_target_shape(evaluation.batch, evaluation.target) == expected_target
+        for evaluation in scenario.evaluations
+    )
+
+
+def _canto_factory(*, quick: bool) -> Any:
+    def build(scenario: OperatorBenchmarkScenario, seed: int, size_scale: float) -> Any:
+        batch = scenario.train_batch
+        keys = _canto_input_keys(batch)
+        if keys is None:
+            raise ValueError(
+                "CANTO requires one NURBSPatchSamples input and at most one volume source."
+            )
+        geo_key, vol_key = keys
+        geo = batch.nurbs_input(geo_key)
+        coord_dim = geo.coord_dim
+        param_dim = geo.param_dim
+        patch_feature_channels = (
+            0 if geo.patch_features is None else geo.patch_features.shape[-1]
+        )
+        output_channels = _target_channels(scenario)
+        out_spec: int | Literal["scalar"] = (
+            "scalar" if output_channels == 1 else output_channels
+        )
+        heads = 2
+        head_dim = max(
+            2 * coord_dim,
+            round((6 if quick else 12) * size_scale),
+        )
+        width = heads * head_dim
+        query_name = batch.single_query_name()
+        common_kwargs: dict[str, Any] = {
+            "coord_dim": coord_dim,
+            "param_dim": param_dim,
+            "geometry_source_key": geo_key,
+            "width": width,
+            "geometry_depth": 1 if quick else 2,
+            "physics_depth": 1 if quick else 3,
+            "decoder_depth": 1 if quick else 2,
+            "num_heads": heads,
+            "feed_forward_multiplier": 2.0 if quick else 4.0,
+            "patch_feature_channels": patch_feature_channels,
+            "control_latents": 2 if quick else 4,
+            "knot_latents": 1 if quick else 2,
+            "key": jr.key(seed),
+        }
+        if vol_key is None:
+            return phx.nn.operator.architectures.CANTO(
+                surface_out_channels=out_spec,
+                surface_query_key=query_name,
+                **common_kwargs,
+            )
+        vol_samples = batch.function_input(vol_key)
+        vol_channels: int | Literal["scalar"] = (
+            0
+            if vol_samples.values is None
+            else (
+                "scalar"
+                if _sample_channels(vol_samples, batch.case_shape) == 1
+                else _sample_channels(vol_samples, batch.case_shape)
+            )
+        )
+        min_vol_points = min(
+            prod(current.function_input(vol_key).sample_shape)
+            for current in _all_source_batches(scenario)
+        )
+        vol_anchors = min(
+            max(1, round((4 if quick else 16) * size_scale)),
+            min_vol_points,
+        )
+        return phx.nn.operator.architectures.CANTO(
+            volume_out_channels=out_spec,
+            volume_source_key=vol_key,
+            volume_input_channels=vol_channels,
+            volume_anchor_count=vol_anchors,
+            volume_query_key=query_name,
+            **common_kwargs,
+        )
+
+    return build
+
+
+def _nurbs_architectures(
+    scenario: OperatorBenchmarkScenario,
+    /,
+    *,
+    quick: bool,
+) -> tuple[OperatorArchitecture, ...]:
+    candidates = [
+        OperatorArchitecture(
+            "constant",
+            "baseline",
+            lambda current, seed, scale: ConstantOutputBaseline(current),
+            False,
+            normalization="none",
+            promotion_scope="reference",
+        )
+    ]
+    if _canto_compatible(scenario):
+        candidates.append(
+            OperatorArchitecture(
+                "canto",
+                "cad_native_transformer",
+                _canto_factory(quick=quick),
+                True,
+                normalization="none",
+                promotion_scope="specialized",
+            )
+        )
+    return tuple(
+        architecture
+        for architecture in candidates
+        if architecture.runtime_compatible(scenario)
+    )
+
+
 def _gino_settings(
     scenario: OperatorBenchmarkScenario,
     size_scale: float,
@@ -1625,8 +1875,8 @@ def _gino_settings(
     base_width = 4 if quick else 24
     width = max(2, round(base_width * float(size_scale)))
     source_channels = {
-        name: _sample_channels(samples, batch.case_shape)
-        for name, samples in batch.inputs.items()
+        name: _sample_channels(batch.function_input(name), batch.case_shape)
+        for name in batch.inputs
     }
     query_channels = (
         0
@@ -1639,8 +1889,10 @@ def _gino_settings(
     ]
     output_channels = 1 if not target_trailing else int(prod(target_trailing))
     all_coordinates = [
-        samples.coordinates_array(case_shape=batch.case_shape, flatten=True)
-        for samples in batch.inputs.values()
+        batch.function_input(name).coordinates_array(
+            case_shape=batch.case_shape, flatten=True
+        )
+        for name in batch.inputs
     ] + [
         batch.require_single_query().coordinates_array(
             case_shape=batch.case_shape, flatten=True
@@ -1829,8 +2081,8 @@ def _rigno_settings(
     base_width = 4 if quick else 24
     width = max(2, round(base_width * float(size_scale)))
     source_channels = {
-        name: _sample_channels(samples, batch.case_shape)
-        for name, samples in batch.inputs.items()
+        name: _sample_channels(batch.function_input(name), batch.case_shape)
+        for name in batch.inputs
     }
     query_channels = (
         0
@@ -1932,8 +2184,8 @@ def _gaot_settings(
         round(2 * width / transformer_heads),
     )
     source_channels = {
-        name: _sample_channels(samples, batch.case_shape)
-        for name, samples in batch.inputs.items()
+        name: _sample_channels(batch.function_input(name), batch.case_shape)
+        for name in batch.inputs
     }
     query_channels = (
         0
@@ -1946,8 +2198,10 @@ def _gaot_settings(
     ]
     output_channels = 1 if not target_trailing else int(prod(target_trailing))
     all_coordinates = [
-        samples.coordinates_array(case_shape=batch.case_shape, flatten=True)
-        for samples in batch.inputs.values()
+        batch.function_input(name).coordinates_array(
+            case_shape=batch.case_shape, flatten=True
+        )
+        for name in batch.inputs
     ] + [
         batch.require_single_query().coordinates_array(
             case_shape=batch.case_shape, flatten=True
@@ -2024,6 +2278,8 @@ def _geometry_compatible(scenario: OperatorBenchmarkScenario, /) -> bool:
         if query_dim not in (1, 2):
             return False
         for samples in batch.inputs.values():
+            if not isinstance(samples, phx.nn.operator.FunctionSamples):
+                return False
             if (
                 samples.values is None
                 or not samples.sample_shape
@@ -2047,6 +2303,8 @@ def _domain_support_compatible(scenario: OperatorBenchmarkScenario, /) -> bool:
         if support_key not in batch.inputs:
             return False
         support = batch.input(support_key)
+        if not isinstance(support, phx.nn.operator.FunctionSamples):
+            return False
         if (
             support.values is None
             or not support.sample_shape
@@ -2068,6 +2326,8 @@ def _conservative_geometry_compatible(
         if source_key not in batch.inputs:
             return False
         source = batch.input(source_key)
+        if not isinstance(source, phx.nn.operator.FunctionSamples):
+            return False
         if _sample_channels(source, batch.case_shape) != target_channels:
             return False
         query_has_quadrature = (
@@ -2098,11 +2358,16 @@ def _matching_coordinate_dimensions(scenario: OperatorBenchmarkScenario, /) -> b
     batches = (scenario.train_batch,) + tuple(
         evaluation.batch for evaluation in scenario.evaluations
     )
-    return all(
-        _coordinate_dimension(batch.input(source_name))
-        == _coordinate_dimension(batch.require_single_query())
-        for batch in batches
-    )
+
+    def matches(batch: phx.nn.operator.OperatorBatch, /) -> bool:
+        source = batch.input(source_name)
+        return isinstance(
+            source, phx.nn.operator.FunctionSamples
+        ) and _coordinate_dimension(source) == _coordinate_dimension(
+            batch.require_single_query()
+        )
+
+    return all(matches(batch) for batch in batches)
 
 
 def _fixed_input_shapes(scenario: OperatorBenchmarkScenario, /) -> bool:
@@ -2113,7 +2378,10 @@ def _fixed_input_shapes(scenario: OperatorBenchmarkScenario, /) -> bool:
             return None
         shapes = []
         for name in expected_names:
-            values = batch.input(name).values
+            samples = batch.input(name)
+            if not isinstance(samples, phx.nn.operator.FunctionSamples):
+                return None
+            values = samples.values
             if values is None:
                 return None
             shapes.append(tuple(jnp.asarray(values).shape[len(batch.case_shape) :]))
@@ -2141,9 +2409,14 @@ def _field_channels_compatible(scenario: OperatorBenchmarkScenario, /) -> bool:
     train = scenario.train_batch
     query = train.require_single_query()
     names = tuple(train.inputs)
+    if any(
+        not isinstance(samples, phx.nn.operator.FunctionSamples)
+        for samples in train.inputs.values()
+    ):
+        return False
     expected_sources = {
-        name: _channel_layout(samples, train.case_shape)
-        for name, samples in train.inputs.items()
+        name: _channel_layout(train.function_input(name), train.case_shape)
+        for name in names
     }
     expected_query = _channel_layout(query, train.case_shape)
     expected_target = tuple(
@@ -2163,11 +2436,13 @@ def _field_channels_compatible(scenario: OperatorBenchmarkScenario, /) -> bool:
     for batch, target in ((train, scenario.train_target),) + pairs:
         if tuple(batch.inputs) != names:
             return False
-        if any(
-            _channel_layout(batch.input(name), batch.case_shape) != expected_sources[name]
-            for name in names
-        ):
-            return False
+        for name in names:
+            candidate = batch.input(name)
+            if (
+                not isinstance(candidate, phx.nn.operator.FunctionSamples)
+                or _channel_layout(candidate, batch.case_shape) != expected_sources[name]
+            ):
+                return False
         if (
             _channel_layout(batch.require_single_query(), batch.case_shape)
             != expected_query
@@ -2207,17 +2482,20 @@ def _coincident_tensor_grid_compatible(
     batches = (scenario.train_batch,) + tuple(
         evaluation.batch for evaluation in scenario.evaluations
     )
-    return (
-        _field_channels_compatible(scenario)
-        and all(tuple(batch.inputs) == (source_name,) for batch in batches)
-        and all(
-            len(batch.input(source_name).axes) >= minimum_dimensions
-            and _same_query_geometry(
-                batch.input(source_name), batch.require_single_query()
-            )
-            and all(_uniform_axis(axis) for axis in batch.input(source_name).axes)
-            for batch in batches
+
+    def grid_matches(batch: phx.nn.operator.OperatorBatch, /) -> bool:
+        if tuple(batch.inputs) != (source_name,):
+            return False
+        source = batch.input(source_name)
+        return (
+            isinstance(source, phx.nn.operator.FunctionSamples)
+            and len(source.axes) >= minimum_dimensions
+            and _same_query_geometry(source, batch.require_single_query())
+            and all(_uniform_axis(axis) for axis in source.axes)
         )
+
+    return _field_channels_compatible(scenario) and all(
+        grid_matches(batch) for batch in batches
     )
 
 
@@ -2254,7 +2532,7 @@ def _periodic_tensor_grid_compatible(scenario: OperatorBenchmarkScenario, /) -> 
         return False
     source_name, _ = _primary_source(scenario)
     return all(
-        all(axis.periodic for axis in batch.input(source_name).axes)
+        all(axis.periodic for axis in batch.function_input(source_name).axes)
         for batch in _all_source_batches(scenario)
     )
 
@@ -2442,6 +2720,11 @@ def compatible_architectures(
         for field in scenario.task.fields
     ):
         return _cochain_architectures(scenario, quick=quick)
+    if any(
+        isinstance(samples, phx.nn.operator.NURBSPatchSamples)
+        for samples in scenario.train_batch.inputs.values()
+    ):
+        return _nurbs_architectures(scenario, quick=quick)
     source_name, source = _primary_source(scenario)
     candidates = [
         OperatorArchitecture(

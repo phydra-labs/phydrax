@@ -27,6 +27,19 @@ _CONSTRAINT_EXPORTS = frozenset(
         "MeasureTarget",
         "ParameterEquality",
         "ParameterTarget",
+        "SurfaceCurvatureKind",
+        "SurfaceCurvatureUpperBound",
+        "SurfaceRegularityLowerBound",
+        "SurfaceVolumeLowerBound",
+    }
+)
+_SURROGATE_DESIGN_EXPORTS = frozenset(
+    {
+        "AnchoredCorrectionKind",
+        "CADDesignCertification",
+        "CADSurrogateDesignEvaluator",
+        "CADSurrogateEvaluation",
+        "certify_cad_design",
     }
 )
 _CONTINUATION_EXPORTS = frozenset(
@@ -127,6 +140,8 @@ def __getattr__(name: str) -> Any:
             from . import _naming as module
         elif name in _ROOT_EVIDENCE_EXPORTS:
             from . import _sketch_certificate as module
+        elif name in _SURROGATE_DESIGN_EXPORTS:
+            from . import _surrogate_design as module
         else:
             raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
         value = vars(module)[name]
@@ -168,6 +183,15 @@ __all__ = [
     "Parallel",
     "ParameterEquality",
     "ParameterTarget",
+    "AnchoredCorrectionKind",
+    "CADDesignCertification",
+    "CADSurrogateDesignEvaluator",
+    "CADSurrogateEvaluation",
+    "certify_cad_design",
+    "SurfaceCurvatureKind",
+    "SurfaceCurvatureUpperBound",
+    "SurfaceRegularityLowerBound",
+    "SurfaceVolumeLowerBound",
     "PreparedCSGContinuation",
     "SketchBranchWitness",
     "SketchContinuationReference",

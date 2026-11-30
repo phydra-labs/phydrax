@@ -584,7 +584,7 @@ def deploy_column_closure(
         # Binding validation fixed the source role; predict validated its values.
         if not (source_name is not None):
             raise RuntimeError("Internal invariant failed: source_name is not None.")
-        values = batch.input(source_name).values
+        values = batch.function_input(source_name).values
         if not (values is not None):
             raise RuntimeError("Internal invariant failed: values is not None.")
         states.append(values)

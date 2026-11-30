@@ -789,3 +789,145 @@ Plane–cylinder and plane–plane implicit boundary curves are integrated one
 certified chart at a time. Root-owned endpoint incidence does not erase the
 gap to a binary64 endpoint representative: source derivative bounds and the
 root's parameter enclosure bound that realization error explicitly.
+
+## Watertight B-Rep untrimming, analytic-to-NURBS conversion, and parametric NURBS quadrature / splitting
+
+Phydrax converts native analytic and freeform B-Rep carriers into exact rational
+NURBS representations, untrims trimmed or multi-loop `BRepModel` solids into
+conforming watertight all-quad multi-patch NURBS atlases, and prepares
+differentiable Boehm patch splits and per-knot-span surface quadrature directly
+on those rational patches.
+
+### Exact analytic-to-NURBS conversion
+
+`curve_to_nurbs(curve, parameter_range, *, normalize_domain=True)` and
+`surface_patch_to_nurbs(patch, parameter_bounds, *, orientation=1, normalize_domain=True)`
+in `phydrax.geometry.brep` convert supported native carriers without sampling
+approximation:
+
+- Curves: lines, circles, ellipses, parabolas, hyperbolas, B-spline subintervals
+  (via exact Boehm knot insertion), affine-placed curves, and single-patch
+  isoparametric curves return an exact rational `BSplineCurve`.
+- Surfaces: planes, cylinders, cones, spheres, tori, extrusions, ruled surfaces,
+  revolutions, affine-placed surfaces, analytic-equivalent offsets, B-spline
+  sub-boxes, and T-spline Bézier spans return a tuple of exact rational
+  `BSplineSurfacePatch` surfaces. Passing `orientation=-1` reverses the `u` axis
+  so `dS/du × dS/dv` aligns with the positive outward normal `orientation * N`.
+- Carriers without an exact NURBS equivalent—such as a curved non-analytic
+  `OffsetSurface`—raise `NotImplementedError` rather than silently fitting an
+  unrequested approximation.
+
+### Watertight untrimming and shared homogeneous control pool
+
+`untrim_brep_model(model, *, policy=None)` converts a trimmed or untrimmed
+`BRepModel` into an `UntrimmedBRepAtlas` of conforming rational
+`BSplineSurfacePatch` charts over `[0, 1]^2` with body-outward normals
+`dS/du × dS/dv` and explicit topological `adjacencies` (`UntrimmedPatchAdjacency`).
+
+Watertightness is enforced structurally rather than by coordinate proximity:
+
+- Every patch control net gathers `(w*x, w*y, w*z, w)` from one shared
+  `homogeneous_pool` of shape `(num_pool_points, 4)` indexed per patch by
+  `patch_pool_indices`.
+- Control points along shared topological edges and vertices are deduplicated
+  strictly by exact topological incidence after edge-space unification (common
+  degree and knot refinement across adjacent patch sides).
+- `atlas.realize_patches(homogeneous_pool)` gathers per-patch rational surfaces
+  in pure JAX and fails closed if any pool entry is nonfinite or any weight
+  satisfies `w <= 0`. Arbitrary continuous updates to `homogeneous_pool`
+  therefore preserve exact geometric watertightness across every seam.
+- `atlas.to_boundary_atlas(homogeneous_pool=None)` constructs an untrimmed
+  `BoundaryAtlas` over `[0, 1]^2` charts, and `atlas.to_brep_model()` rebuilds
+  an untrimmed watertight `BRepModel` (retaining closed solid shells whenever
+  `atlas.is_solid and atlas.evidence.watertight`).
+
+### Fail-closed `UntrimStatus = "refused"` reached diagnostics
+
+`UntrimPolicy` controls the certified approximation policy
+(`CertifiedApproximationPolicy`), collocation regularization (`"none"` or
+`"tikhonov"` with `tikhonov_lambda`), `max_edge_refinement_rounds`,
+`max_patches_per_face`, and `enforce_regularity`. Every patch receives an
+explicit `UntrimStatus` (`"exact"`, `"certified"`, or `"refused"`) recorded in
+`atlas.evidence` (`UntrimmedBRepEvidence`), and `atlas.evidence.accepted` is
+`True` only when every patch is `"exact"` or `"certified"`.
+
+When untrimming cannot certify a face—for example when a face exceeds
+`max_patches_per_face`, carries a non-analytic `OffsetSurface`, fails edge
+unification, or violates regularity or error tolerances—it fails closed by
+marking the affected patch `status == "refused"`, setting `watertight=False`,
+populating explicit messages in `atlas.evidence.reasons`, and retaining the
+per-patch reached diagnostics (`position_error_bounds`, `normal_angle_bounds`,
+`jacobian_lower_bounds`, and `collocation_condition_numbers`) so callers can
+inspect why admission was refused.
+
+### Differentiable NURBS patch splitting and per-span quadrature
+
+`prepare_nurbs_patch_split(source, *, splits_u=2, splits_v=2, strategy="uniform", target_patches=None)`
+precomputes exact 1D Boehm knot-insertion and subspan extraction matrices
+(`PreparedNURBSPatchSplit`) on the host for `"uniform"`, `"knot_span"`, or
+`"area_balanced"` partitioning. At runtime in JAX, `apply_homogeneous(pool)`
+and `apply_patches(patches)` evaluate the child patches purely through
+`phydrax.ein.contract` with machine-precision geometric invariance and exact
+reverse-mode gradients.
+
+`prepare_nurbs_quadrature(source, *, rule="gauss_legendre", order=4, patch_ids=None)`
+precomputes strictly interior per-knot-span quadrature nodes, reference weights,
+and basis-derivative matrices (`NURBSQuadraturePlan`) over an
+`UntrimmedBRepAtlas`, a `PreparedNURBSPatchSplit`, or a sequence of
+`BSplineSurfacePatch` surfaces (`"gauss_legendre"` via `BSplineGrid.quadrature`
+or `"midpoint"`). Calling `plan.evaluate(source, homogeneous_pool=..., compute_curvatures=...)`
+returns a differentiable `NURBSQuadratureState` with physical `coordinates`,
+`tangents`, body-outward `normals`, `jacobian`, `area_weights`, `patch_areas`,
+`patch_centroids`, total `surface_area`, divergence-theorem `enclosed_volume`,
+`minimum_jacobian`, `finite`, and—when `compute_curvatures=True`—`mean_curvature`,
+`gaussian_curvature`, and `max_principal_curvature` solved natively via the 2×2
+shape-operator system without forming an explicit matrix inverse.
+`plan.to_immersed_marker_plan()` converts the layout directly into an
+`ImmersedMarkerQuadraturePlan`.
+
+```python
+import jax
+import jax.numpy as jnp
+import phydrax as phx
+from phydrax.geometry.brep import (
+    PlanarProfile,
+    ProfileLoop,
+    ProfilePlane,
+    UntrimPolicy,
+    brep_extrusion,
+    prepare_nurbs_patch_split,
+    prepare_nurbs_quadrature,
+    untrim_brep_model,
+)
+
+si = phx.SpatialCoordinateContract.si()
+xy = ProfilePlane((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+outer = ProfileLoop.polygon(((0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)))
+hole = ProfileLoop.polygon(((1.0, 1.0), (1.0, 3.0), (3.0, 3.0), (3.0, 1.0)))
+plate = brep_extrusion(
+    PlanarProfile(xy, outer, (hole,)),
+    (0.0, 0.0, 1.0),
+    coordinate_contract=si,
+)
+
+# Watertight untrimming with shared homogeneous pool and per-patch evidence.
+atlas = untrim_brep_model(plate)
+assert atlas.evidence.accepted and atlas.evidence.watertight
+
+# Fail-closed refusal preserves reached diagnostics when constraints cannot be met.
+refused = untrim_brep_model(plate, policy=UntrimPolicy(max_patches_per_face=1))
+assert not refused.evidence.accepted
+assert "refused" in refused.evidence.statuses
+assert refused.evidence.reasons
+
+# Exact differentiable Boehm splitting and per-knot-span surface quadrature.
+split = prepare_nurbs_patch_split(atlas, strategy="area_balanced", target_patches=24)
+child_hom_nets = split.apply_homogeneous(atlas.homogeneous_pool)
+plan = prepare_nurbs_quadrature(atlas, rule="gauss_legendre", order=4)
+
+def area_and_volume(pool: jax.Array) -> jax.Array:
+    state = plan.evaluate(atlas, homogeneous_pool=pool, compute_curvatures=True)
+    return state.surface_area + state.enclosed_volume
+
+grad_pool = jax.jit(jax.grad(area_and_volume))(atlas.homogeneous_pool)
+```

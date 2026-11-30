@@ -420,9 +420,21 @@ residual-space pairing to define any physical component weighting.
 The canonical `NonlinearPrecisionPolicy` controls state, residual/model,
 direction, accumulation, decision/certificate, linear-solve, and output roles.
 Its embedded `MixedPrecisionPolicy` is composed into native linear plans rather
-than bypassing `phydrax.linalg`. `MixedPrecisionRootExecution` iterates in model
-precision, re-evaluates the original problem in certificate precision, and
-retains the model solve as nested precision and transformation evidence.
+than bypassing `phydrax.linalg`. `MixedPrecisionRootExecution(precision,
+defect_correction_steps=0)` iterates in model precision, re-evaluates the
+original problem in certificate precision (typically `float64`), and retains
+the model solve as nested precision and transformation evidence. When
+`defect_correction_steps > 0` and the initial certificate-precision residual
+does not yet pass tolerance, `MixedPrecisionRootExecution` runs up to
+`defect_correction_steps` outer certificate-precision (`float64`)
+defect-correction sweeps: each sweep evaluates the exact certificate-precision
+residual defect, solves for a correction direction through a model-precision
+JVP linearization in `phydrax.linalg`, safeguards the step with certificate-
+precision backtracking line search and validity checks, and accumulates the
+state update in certificate precision. Diagnostics aggregate inner model-solve
+and outer defect-correction work, `component_evidence` records
+`"defect-correction-enabled"`, and an uncertified final residual reports
+`TRANSFORMATION_CERTIFICATION_FAILED`.
 
 Pure guarded residual batching substitutes a valid lane reference only for
 declared mapped operands. Shared numerical parameters remain unmapped, explicit,
@@ -635,6 +647,10 @@ in one run and the observed crossover.
 ---
 
 ::: phydrax.nonlinear.NonlinearPrecisionPolicy
+
+---
+
+::: phydrax.nonlinear.MixedPrecisionRootExecution
 
 ---
 
@@ -861,3 +877,18 @@ two-result `(root, diagnostics)` interface.
 ---
 
 ::: phydrax.nonlinear.VectorLocalRootPlan
+
+---
+
+## Pseudo-transient continuation extensions
+
+`PseudoTransient` supports local/state-dependent mass operators, defect-correction
+linearization residuals, step relaxation hooks, stall detection, acceptance rules
+(`PseudoTransientAcceptance`: `"monotone"` or `"linear-reduction"`), residual norm
+references (`PseudoTransientNormReference`: `"initial"` or `"peak"`), and early
+observable-settled termination via `ObservableSettledPolicy`. Enabling
+`observable_settled` sets `capabilities().implicit_differentiation = False` because
+stopping before residual convergence does not satisfy the implicit-function root
+contract.
+
+::: phydrax.nonlinear.ObservableSettledPolicy

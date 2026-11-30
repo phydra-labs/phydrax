@@ -16,6 +16,7 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...discretization._local_variational import PreparedLocalRegion
+from ...discretization.fem._embedded import EmbeddedQuadrature
 from ...discretization.fem._mortar import (
     FiniteElementMortarMetricData,
     FiniteElementMortarPlan,
@@ -413,6 +414,7 @@ class CompiledWorkset(StrictModule, NonTrainableState):
     neighbor_gathers: tuple[tuple[str, Array], ...]
     valid: Array
     workset_id: str = eqx.field(static=True)
+    embedded_quadrature: EmbeddedQuadrature | None
 
     @checked
     def __init__(
@@ -445,6 +447,7 @@ class CompiledWorkset(StrictModule, NonTrainableState):
         coordinate_tabulations: tuple[tuple[Array, Array], ...] = (),
         neighbor_coordinate_tabulations: tuple[tuple[Array, Array], ...] = (),
         valid: ArrayLike | None = None,
+        embedded_quadrature: EmbeddedQuadrature | None = None,
     ) -> None:
         actions, entities, owners, neighbors = _workset_index_routes(
             action_indices, entity_indices, owner_cells, neighbor_cells
@@ -478,6 +481,15 @@ class CompiledWorkset(StrictModule, NonTrainableState):
         )
         if valid_.shape != (count,):
             raise ValueError("Workset validity must have one entry per entity.")
+        if embedded_quadrature is not None:
+            if embedded_quadrature.domain.support_id != signature.support_id:
+                raise ValueError(
+                    "Embedded quadrature support does not match workset signature."
+                )
+            if embedded_quadrature.reference_points.shape[0] != count:
+                raise ValueError(
+                    "Embedded quadrature cell count must match workset entity count."
+                )
         self.signature = signature
         self.local_region = local_region
         self.reference = reference
@@ -520,6 +532,7 @@ class CompiledWorkset(StrictModule, NonTrainableState):
             (name, jnp.asarray(route)) for name, route in neighbor_items
         )
         self.valid = jnp.asarray(valid_)
+        self.embedded_quadrature = embedded_quadrature
         self.workset_id = canonical_fingerprint(
             {
                 "kind": "compiled-local-workset",
@@ -536,6 +549,11 @@ class CompiledWorkset(StrictModule, NonTrainableState):
                         "volume_weights": array_tree_fingerprint(volume_weights),
                     }
                     if volume_points is not None
+                    else {}
+                ),
+                **(
+                    {"embedded_quadrature": embedded_quadrature.quadrature_id}
+                    if embedded_quadrature is not None
                     else {}
                 ),
                 "neighbor_reference": (

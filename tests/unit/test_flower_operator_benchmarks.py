@@ -44,7 +44,7 @@ def test_flower_operator_benchmarks_scenario_1() -> None:
         maximum_frequency=5,
         seed=11,
     )
-    initial = jnp.asarray(scenario.train_batch.input("state").values)
+    initial = jnp.asarray(scenario.train_batch.function_input("state").values)
 
     assert jnp.allclose(
         _array_target(scenario.train_target), jnp.roll(initial, 1, axis=-1), atol=2e-6
@@ -95,7 +95,7 @@ def test_flower_operator_benchmarks_scenario_1() -> None:
         maximum_wavenumber=6,
         seed=13,
     )
-    initial = jnp.asarray(scenario.train_batch.input("state").values)
+    initial = jnp.asarray(scenario.train_batch.function_input("state").values)
     target = jnp.asarray(scenario.train_target)
     impedance = 3.0
     right_initial = initial[..., 0] + impedance * initial[..., 1]
@@ -166,7 +166,7 @@ def test_flower_operator_benchmarks_scenario_2() -> None:
         maximum_frequency=6,
         seed=14,
     )
-    initial = jnp.asarray(scenario.train_batch.input("state").values)
+    initial = jnp.asarray(scenario.train_batch.function_input("state").values)
     target = jnp.asarray(scenario.train_target)
     gradient = jnp.abs(jnp.roll(initial, -1, axis=-1) - initial)
 

@@ -417,7 +417,7 @@ class ConservationProjection(AbstractOperatorOutputTransform):
             assert self.target_total_fn is not None
             target_total = self.target_total_fn(batch, key=fold_in_eval_key(key, 0))
         else:
-            source = batch.input(self.source_name)
+            source = batch.function_input(self.source_name)
             if source.values is None:
                 raise ValueError(
                     f"Conservation source {self.source_name!r} has no values."

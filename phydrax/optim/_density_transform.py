@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
-from math import isfinite
+import abc
+import dataclasses
+from math import isfinite, sqrt
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -15,10 +18,32 @@ from jax.typing import ArrayLike
 from scipy.spatial import cKDTree
 
 from .._dtype_names import inexact_result_type
+from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..sparse import EdgeRelation, SparseLinearMap
+from ..linalg import (
+    AbstractLinearOperator,
+    AbstractPreconditioner,
+    AbstractPreconditionerBuilder,
+    DifferentiationPolicy,
+    JacobiPreconditionerBuilder,
+    LinearDerivativeSolvePolicy,
+    LinearSolvePolicy,
+    LinearSystem,
+    OperatorProperties,
+    PCG,
+    PreconditioningPolicy,
+    prepare as prepare_linear_solve,
+    PreparedLinearSolve,
+    solve as solve_linear_system,
+    TolerancePolicy,
+)
+from ..sparse import EdgeRelation, SparseCoordinateOperator, SparseLinearMap
 from ..typing import checked
+
+
+if TYPE_CHECKING:
+    from ..discretization.fem import FiniteElementDiscretization
 
 
 _DEFAULT_MAXIMUM_CONNECTIONS = 5_000_000
@@ -37,7 +62,297 @@ def _unit_interval_array(name: str, value: ArrayLike, /) -> np.ndarray:
     return array
 
 
-class ConicDensityFilterPlan(StrictModule, NonTrainableState):
+def _validate_mask_and_fixed(
+    sample_count: int,
+    design_mask: ArrayLike,
+    fixed_density: ArrayLike | None,
+    fixed_dtype: np.dtype,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    mask_value = np.asarray(design_mask)
+    if mask_value.dtype != np.dtype(np.bool_):
+        raise TypeError("design_mask must have boolean dtype.")
+    mask = np.asarray(mask_value, dtype=np.bool_)
+    if mask.shape != (sample_count,):
+        raise ValueError(
+            f"design_mask must have shape ({sample_count},); got {mask.shape}."
+        )
+    if fixed_density is None:
+        fixed = np.zeros((sample_count,), dtype=fixed_dtype)
+    else:
+        fixed = _unit_interval_array("fixed_density", fixed_density).astype(
+            fixed_dtype, copy=False
+        )
+        if fixed.shape != (sample_count,):
+            raise ValueError(
+                f"fixed_density must have shape ({sample_count},); got {fixed.shape}."
+            )
+    return mask, fixed
+
+
+def _default_helmholtz_linear_policy() -> LinearSolvePolicy:
+    return LinearSolvePolicy(
+        PCG(),
+        tolerance=TolerancePolicy(relative=1.0e-10, absolute=1.0e-12),
+        preconditioning=PreconditioningPolicy(JacobiPreconditionerBuilder()),
+        differentiation=DifferentiationPolicy("mathematical"),
+        derivative_solve=LinearDerivativeSolvePolicy(
+            relative_tolerance=1.0e-10,
+            absolute_tolerance=1.0e-12,
+        ),
+    )
+
+
+def _canonical_policy_value(value: object, /) -> object:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, AbstractLinearOperator):
+        return {"operator_id": value.operator_id}
+    if isinstance(value, AbstractPreconditioner):
+        return {"preconditioner_id": value.preconditioner_id}
+    if isinstance(value, AbstractPreconditionerBuilder):
+        return {"builder_id": value.builder_id}
+    if isinstance(value, (jax.Array, np.ndarray, np.generic)):
+        return array_tree_fingerprint(value)
+    if isinstance(value, (tuple, list)):
+        return [_canonical_policy_value(item) for item in value]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            "type": f"{type(value).__module__}.{type(value).__qualname__}",
+            "fields": {
+                field.name: _canonical_policy_value(getattr(value, field.name))
+                for field in dataclasses.fields(value)
+            },
+        }
+    return repr(value)
+
+
+def _preconditioning_identity(
+    preconditioning: PreconditioningPolicy | None, /
+) -> dict[str, object] | None:
+    if preconditioning is None:
+        return None
+    return {
+        "preconditioner": (
+            None
+            if preconditioning.preconditioner is None
+            else preconditioning.preconditioner.preconditioner_id
+        ),
+        "builder": (
+            None
+            if preconditioning.builder is None
+            else preconditioning.builder.builder_id
+        ),
+        "setup_operator": (
+            None
+            if preconditioning.setup_operator is None
+            else preconditioning.setup_operator.operator_id
+        ),
+        "side": preconditioning.side,
+        "refresh_policy": preconditioning.refresh_policy,
+    }
+
+
+def _linear_policy_identity(policy: LinearSolvePolicy, /) -> dict[str, object]:
+    ds = policy.derivative_solve
+    prec = policy.precision
+    rec = policy.recycling
+    return {
+        "method": {
+            "name": policy.method.name,
+            "parameters": _canonical_policy_value(policy.method),
+        },
+        "tolerance": {
+            "relative": policy.tolerance.relative,
+            "absolute": policy.tolerance.absolute,
+            "max_steps": policy.tolerance.max_steps,
+        },
+        "rank": {
+            "relative_cutoff": policy.rank.relative_cutoff,
+            "absolute_cutoff": policy.rank.absolute_cutoff,
+            "require_full_rank": policy.rank.require_full_rank,
+        },
+        "materialization": {
+            "max_entries": policy.materialization.max_entries,
+            "max_bytes": policy.materialization.max_bytes,
+            "max_workspace_bytes": policy.materialization.max_workspace_bytes,
+        },
+        "preconditioning": _preconditioning_identity(policy.preconditioning),
+        "recycling": (
+            None
+            if rec is None
+            else {
+                "capacity": rec.capacity,
+                "extraction": rec.extraction,
+                "refresh": rec.refresh,
+            }
+        ),
+        "differentiation": policy.differentiation.mode,
+        "derivative_solve": {
+            "relative_tolerance": ds.relative_tolerance,
+            "absolute_tolerance": ds.absolute_tolerance,
+            "maximum_steps": ds.maximum_steps,
+            "nullspace_tolerance": ds.nullspace_tolerance,
+            "stability_lower_bound": (
+                None
+                if ds.stability_lower_bound is None
+                else ds.stability_lower_bound.certificate_id
+            ),
+            "require_nullspace": ds.require_nullspace,
+            "route": ds.route,
+        },
+        "failure": policy.failure.mode,
+        "resources": {
+            "factorization_bytes": policy.resources.factorization_bytes,
+            "workspace_bytes": policy.resources.workspace_bytes,
+            "krylov_basis_bytes": policy.resources.krylov_basis_bytes,
+            "preconditioner_bytes": policy.resources.preconditioner_bytes,
+            "recycling_state_bytes": policy.resources.recycling_state_bytes,
+        },
+        "precision": (
+            None
+            if prec is None
+            else {
+                "operator_dtype": prec.operator_dtype,
+                "factorization_dtype": prec.factorization_dtype,
+                "preconditioner_dtype": prec.preconditioner_dtype,
+                "krylov_dtype": prec.krylov_dtype,
+                "residual_dtype": prec.residual_dtype,
+                "accumulation_dtype": prec.accumulation_dtype,
+                "maximum_refinement_steps": prec.maximum_refinement_steps,
+                "condition_limit": prec.condition_limit,
+            }
+        ),
+        "require_device_binding": policy.require_device_binding,
+    }
+
+
+def _spd_construction_properties() -> OperatorProperties:
+    return OperatorProperties(
+        self_adjoint=True,
+        positive_definite=True,
+        positive_semidefinite=True,
+        evidence={
+            "self_adjoint": "construction",
+            "positive_definite": "construction",
+            "positive_semidefinite": "construction",
+        },
+    )
+
+
+def _helmholtz_mass_operator(
+    discretization: FiniteElementDiscretization,
+    field_name: str,
+    /,
+) -> SparseCoordinateOperator:
+    from ..equations import (
+        compile_finite_element_problem,
+        FiniteElementForm,
+        MassAction,
+    )
+
+    mass_form = FiniteElementForm(
+        f"helmholtz-density-filter-mass:{field_name}",
+        field_name,
+        (MassAction(field_name, 1.0),),
+    )
+    compiled = compile_finite_element_problem(mass_form, discretization)
+    assembled = compiled.prepare_sparse_assembly().operator
+    if not isinstance(assembled, SparseCoordinateOperator):
+        raise TypeError("Helmholtz mass assembly must produce SparseCoordinateOperator.")
+    return SparseCoordinateOperator(
+        assembled.relation,
+        assembled.coefficients,
+        source=assembled.source,
+        target=assembled.target,
+        properties=_spd_construction_properties(),
+        operator_id=canonical_fingerprint(
+            {
+                "kind": "helmholtz-density-filter-mass",
+                "discretization": discretization.prepared_id,
+                "field_name": field_name,
+            }
+        ),
+    )
+
+
+def _helmholtz_system_operator(
+    discretization: FiniteElementDiscretization,
+    field_name: str,
+    r_squared: float,
+    /,
+) -> SparseCoordinateOperator:
+    from ..equations import (
+        compile_finite_element_problem,
+        DiffusionAction,
+        FiniteElementForm,
+        MassAction,
+    )
+
+    helmholtz_form = FiniteElementForm(
+        f"helmholtz-density-filter:{field_name}",
+        field_name,
+        (
+            DiffusionAction(field_name, r_squared),
+            MassAction(field_name, 1.0),
+        ),
+    )
+    compiled = compile_finite_element_problem(helmholtz_form, discretization)
+    assembled = compiled.prepare_sparse_assembly().operator
+    if not isinstance(assembled, SparseCoordinateOperator):
+        raise TypeError(
+            "Helmholtz operator assembly must produce SparseCoordinateOperator."
+        )
+    return SparseCoordinateOperator(
+        assembled.relation,
+        assembled.coefficients,
+        source=assembled.source,
+        target=assembled.target,
+        properties=_spd_construction_properties(),
+        operator_id=canonical_fingerprint(
+            {
+                "kind": "helmholtz-density-filter-operator",
+                "discretization": discretization.prepared_id,
+                "field_name": field_name,
+                "r_squared": r_squared,
+            }
+        ),
+    )
+
+
+class AbstractDensityFilterPlan(StrictModule, NonTrainableState):
+    """Abstract plan for a differentiable spatial density filter."""
+
+    __strict_abstract__ = True
+
+    measures: eqx.AbstractVar[Array]
+    design_mask: eqx.AbstractVar[Array]
+    fixed_density: eqx.AbstractVar[Array]
+
+    @property
+    @abc.abstractmethod
+    def filter_id(self) -> str:
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def prepare(self, /) -> AbstractPreparedDensityFilter:
+        raise NotImplementedError
+
+
+class AbstractPreparedDensityFilter(StrictModule, NonTrainableState):
+    """Abstract prepared differentiable spatial density filter."""
+
+    __strict_abstract__ = True
+
+    plan: eqx.AbstractVar[AbstractDensityFilterPlan]
+
+    @abc.abstractmethod
+    def apply(self, density: ArrayLike, /) -> Array:
+        raise NotImplementedError
+
+
+@final
+class ConicDensityFilterPlan(AbstractDensityFilterPlan):
     """A sparse conic filter over physical sample coordinates.
 
     ``design_mask`` partitions the samples into design and fixed regions. Filter rows
@@ -85,15 +400,10 @@ class ConicDensityFilterPlan(StrictModule, NonTrainableState):
         if not isfinite(radius_) or radius_ < 0.0:
             raise ValueError("radius must be finite and non-negative.")
 
-        mask_value = np.asarray(design_mask)
-        if mask_value.dtype != np.dtype(np.bool_):
-            raise TypeError("design_mask must have boolean dtype.")
-        mask = np.asarray(mask_value, dtype=np.bool_)
         sample_count = points.shape[0]
-        if mask.shape != (sample_count,):
-            raise ValueError(
-                f"design_mask must have shape ({sample_count},); got {mask.shape}."
-            )
+        mask, fixed = _validate_mask_and_fixed(
+            sample_count, design_mask, fixed_density, np.dtype(np.float64)
+        )
 
         if measures is None:
             volumes = np.ones((sample_count,), dtype=np.float64)
@@ -112,15 +422,6 @@ class ConicDensityFilterPlan(StrictModule, NonTrainableState):
             if np.any(~np.isfinite(volumes)) or np.any(volumes <= 0.0):
                 raise ValueError("measures must be finite and strictly positive.")
 
-        if fixed_density is None:
-            fixed = np.zeros((sample_count,), dtype=np.float64)
-        else:
-            fixed = _unit_interval_array("fixed_density", fixed_density)
-            if fixed.shape != (sample_count,):
-                raise ValueError(
-                    f"fixed_density must have shape ({sample_count},); got {fixed.shape}."
-                )
-
         if isinstance(maximum_connections, bool):
             raise TypeError("maximum_connections must be an integer.")
         connection_limit = int(maximum_connections)
@@ -134,12 +435,26 @@ class ConicDensityFilterPlan(StrictModule, NonTrainableState):
         self.radius = radius_
         self.maximum_connections = connection_limit
 
-    def prepare(self, /) -> "PreparedConicDensityFilter":
+    @property
+    def filter_id(self) -> str:
+        return canonical_fingerprint(
+            {
+                "kind": "conic-density-filter",
+                "coordinates": array_tree_fingerprint(self.coordinates),
+                "measures": array_tree_fingerprint(self.measures),
+                "design_mask": array_tree_fingerprint(self.design_mask),
+                "fixed_density": array_tree_fingerprint(self.fixed_density),
+                "radius": self.radius,
+            }
+        )
+
+    def prepare(self, /) -> PreparedConicDensityFilter:
         """Materialize the bounded sparse physical-radius operator."""
         return PreparedConicDensityFilter(self)
 
 
-class PreparedConicDensityFilter(StrictModule, NonTrainableState):
+@final
+class PreparedConicDensityFilter(AbstractPreparedDensityFilter):
     """Prepared sparse conic operator with explicit fixed-region context."""
 
     plan: ConicDensityFilterPlan
@@ -238,6 +553,193 @@ class PreparedConicDensityFilter(StrictModule, NonTrainableState):
         return jnp.where(self.plan.design_mask, filtered, self.plan.fixed_density)
 
 
+@final
+class HelmholtzDensityFilterPlan(AbstractDensityFilterPlan):
+    """Homogeneous-Neumann Helmholtz PDE density filter on one scalar FE field.
+
+    Uses the Lazarov--Sigmund (2011) physical feature-radius convention
+    ``helmholtz_length = radius / (2 * sqrt(3))`` so that
+    ``(r^2 K + M) rho_tilde = M rho`` matches the conic physical length scale while
+    respecting domain topology and never bleeding across exterior gaps or cavities.
+    """
+
+    discretization: FiniteElementDiscretization
+    measures: Array
+    design_mask: Array
+    fixed_density: Array
+    linear_policy: LinearSolvePolicy
+    field_name: str = eqx.field(static=True)
+    radius: float = eqx.field(static=True)
+    helmholtz_length: float = eqx.field(static=True)
+    _filter_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        discretization: FiniteElementDiscretization,
+        field_name: str,
+        radius: float,
+        design_mask: ArrayLike,
+        fixed_density: ArrayLike | None = None,
+        /,
+        *,
+        linear_policy: LinearSolvePolicy | None = None,
+    ) -> None:
+        from ..discretization.fem import FiniteElementDiscretization
+
+        if not isinstance(discretization, FiniteElementDiscretization):
+            raise TypeError("discretization must be a FiniteElementDiscretization.")
+        if not isinstance(field_name, str):
+            raise TypeError("field_name must be a string.")
+        if not field_name:
+            raise ValueError("field_name must be non-empty.")
+        field_names = tuple(
+            field_space.name for field_space in discretization.field_spaces
+        )
+        try:
+            field_index = field_names.index(field_name)
+        except ValueError as exc:
+            raise ValueError(
+                f"Unknown finite-element field {field_name!r}; "
+                f"available fields are {field_names!r}."
+            ) from exc
+        dof_map = discretization.dof_maps[field_index]
+        if dof_map.component_shape != ():
+            raise ValueError(
+                "HelmholtzDensityFilterPlan requires a scalar finite-element field."
+            )
+        if isinstance(radius, bool):
+            raise TypeError("radius must be a real number, not bool.")
+        radius_ = float(radius)
+        if not isfinite(radius_) or radius_ < 0.0:
+            raise ValueError("radius must be finite and non-negative.")
+
+        policy = (
+            _default_helmholtz_linear_policy() if linear_policy is None else linear_policy
+        )
+        if not isinstance(policy, LinearSolvePolicy):
+            raise TypeError("linear_policy must be LinearSolvePolicy or None.")
+        if policy.differentiation.mode != "mathematical":
+            raise ValueError(
+                "HelmholtzDensityFilterPlan requires DifferentiationPolicy('mathematical')."
+            )
+
+        sample_count = dof_map.global_dof_count
+        coeff_dtype = np.dtype(discretization.coefficient_dtype)
+        mask, fixed = _validate_mask_and_fixed(
+            sample_count, design_mask, fixed_density, coeff_dtype
+        )
+
+        mass_operator = _helmholtz_mass_operator(discretization, field_name)
+        ones = jnp.ones((sample_count,), dtype=coeff_dtype)
+        lumped_mass = mass_operator.mv(ones)
+        volumes = np.asarray(lumped_mass, dtype=np.float64)
+        if (
+            volumes.shape != (sample_count,)
+            or np.any(~np.isfinite(volumes))
+            or np.any(volumes <= 0.0)
+        ):
+            raise ValueError(
+                "Helmholtz density filter requires finite strictly positive nodal mass measures."
+            )
+
+        self.discretization = discretization
+        self.measures = jnp.asarray(lumped_mass)
+        self.design_mask = jnp.asarray(mask)
+        self.fixed_density = jnp.asarray(fixed)
+        self.linear_policy = policy
+        self.field_name = field_name
+        self.radius = radius_
+        self.helmholtz_length = radius_ / (2.0 * sqrt(3.0))
+        self._filter_id = canonical_fingerprint(
+            {
+                "kind": "helmholtz-density-filter",
+                "discretization": discretization.prepared_id,
+                "field_name": field_name,
+                "radius": radius_,
+                "linear_policy": _linear_policy_identity(policy),
+                "measures": array_tree_fingerprint(self.measures),
+                "design_mask": array_tree_fingerprint(self.design_mask),
+                "fixed_density": array_tree_fingerprint(self.fixed_density),
+            }
+        )
+
+    @property
+    def filter_id(self) -> str:
+        return self._filter_id
+
+    def prepare(self, /) -> PreparedHelmholtzDensityFilter:
+        """Assemble the SPD Helmholtz and mass operators and prepare the linear solve."""
+        return PreparedHelmholtzDensityFilter(self)
+
+
+@final
+class PreparedHelmholtzDensityFilter(AbstractPreparedDensityFilter):
+    """Prepared homogeneous-Neumann Helmholtz PDE filter with reusable SPD solve."""
+
+    plan: HelmholtzDensityFilterPlan
+    mass_operator: AbstractLinearOperator
+    prepared_solve: PreparedLinearSolve | None
+
+    @checked
+    def __init__(self, plan: HelmholtzDensityFilterPlan, /) -> None:
+        mass_operator = _helmholtz_mass_operator(plan.discretization, plan.field_name)
+        if plan.radius == 0.0:
+            prepared_solve = None
+        else:
+            r_squared = plan.helmholtz_length**2
+            helmholtz_operator = _helmholtz_system_operator(
+                plan.discretization, plan.field_name, r_squared
+            )
+            prepared_solve = prepare_linear_solve(
+                LinearSystem(helmholtz_operator),
+                plan.linear_policy,
+            )
+        self.plan = plan
+        self.mass_operator = mass_operator
+        self.prepared_solve = prepared_solve
+
+    def apply(self, density: ArrayLike, /) -> Array:
+        """Solve ``(r^2 K + M) rho_tilde = M rho`` while preserving fixed regions."""
+        value = jnp.asarray(density)
+        if jnp.issubdtype(value.dtype, jnp.complexfloating) or not (
+            jnp.issubdtype(value.dtype, jnp.floating)
+            or jnp.issubdtype(value.dtype, jnp.integer)
+        ):
+            raise TypeError("density must be real-valued.")
+        expected_shape = self.plan.design_mask.shape
+        if value.shape != expected_shape:
+            raise ValueError(
+                f"density must have shape {expected_shape}; got {value.shape}."
+            )
+        invalid_design = self.plan.design_mask & (
+            ~jnp.isfinite(value) | (value < 0.0) | (value > 1.0)
+        )
+        value = eqx.error_if(
+            value,
+            jnp.any(invalid_design),
+            "Design density must be finite and lie in [0, 1].",
+        )
+        target_dtype = self.plan.fixed_density.dtype
+        contextual_density = jnp.where(
+            self.plan.design_mask,
+            value.astype(target_dtype),
+            self.plan.fixed_density,
+        )
+        if self.prepared_solve is None:
+            filtered = contextual_density
+        else:
+            rhs = self.mass_operator.mv(contextual_density)
+            solve_result = solve_linear_system(self.prepared_solve, rhs)
+            filtered = eqx.error_if(
+                solve_result.value,
+                ~jnp.all(jnp.isfinite(solve_result.value))
+                | ~solve_result.diagnostics.converged,
+                "Helmholtz density filter linear solve did not converge.",
+            )
+        return jnp.where(self.plan.design_mask, filtered, self.plan.fixed_density)
+
+
+@final
 class TanhDensityProjectionPlan(StrictModule, NonTrainableState):
     """A monotone finite-beta tanh projection with dynamic scalar parameters."""
 
@@ -281,38 +783,40 @@ class TanhDensityProjectionPlan(StrictModule, NonTrainableState):
         return numerator / denominator
 
 
+@final
 class DensityTransformPlan(StrictModule, NonTrainableState):
-    """Compose one conic filter and one differentiable density projection."""
+    """Compose one spatial density filter and one differentiable density projection."""
 
-    filter: ConicDensityFilterPlan
+    filter: AbstractDensityFilterPlan
     projection: TanhDensityProjectionPlan
 
     @checked
     def __init__(
         self,
-        filter: ConicDensityFilterPlan,
+        filter: AbstractDensityFilterPlan,
         projection: TanhDensityProjectionPlan,
         /,
     ) -> None:
         self.filter = filter
         self.projection = projection
 
-    def prepare(self, /) -> "PreparedDensityTransform":
-        """Prepare the sparse filtering stage for repeated differentiable application."""
+    def prepare(self, /) -> PreparedDensityTransform:
+        """Prepare the filtering stage for repeated differentiable application."""
         return PreparedDensityTransform(self, self.filter.prepare())
 
 
+@final
 class PreparedDensityTransform(StrictModule, NonTrainableState):
     """Prepared filter-project chain with dynamic beta continuation."""
 
     plan: DensityTransformPlan
-    filter: PreparedConicDensityFilter
+    filter: AbstractPreparedDensityFilter
 
     @checked
     def __init__(
         self,
         plan: DensityTransformPlan,
-        filter: PreparedConicDensityFilter,
+        filter: AbstractPreparedDensityFilter,
         /,
     ) -> None:
         if filter.plan is not plan.filter:
@@ -323,6 +827,12 @@ class PreparedDensityTransform(StrictModule, NonTrainableState):
     def apply(self, density: ArrayLike, beta: ArrayLike, /) -> Array:
         """Return physical density while preserving fixed values exactly."""
         filtered = self.filter.apply(density)
+        if isinstance(self.filter, PreparedHelmholtzDensityFilter):
+            # Consistent-mass Helmholtz solves can exhibit small discrete Gibbs
+            # or Krylov overshoot near 0/1 bounds; clamp before unit-interval projection.
+            zero = jnp.asarray(0.0, dtype=filtered.dtype)
+            one = jnp.asarray(1.0, dtype=filtered.dtype)
+            filtered = jnp.clip(filtered, zero, one)
         projected = self.plan.projection.apply(filtered, beta)
         filter_plan = self.plan.filter
         return jnp.where(filter_plan.design_mask, projected, filter_plan.fixed_density)
@@ -354,10 +864,14 @@ def threshold_density(density: ArrayLike, eta: ArrayLike = 0.5, /) -> Array:
 
 
 __all__ = [
+    "AbstractDensityFilterPlan",
+    "AbstractPreparedDensityFilter",
     "ConicDensityFilterPlan",
     "DensityTransformPlan",
+    "HelmholtzDensityFilterPlan",
     "PreparedConicDensityFilter",
     "PreparedDensityTransform",
+    "PreparedHelmholtzDensityFilter",
     "TanhDensityProjectionPlan",
     "threshold_density",
 ]
